@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import {
+  computeCacheSavings,
   computeCost,
   loadBundledCatalog,
   parseModelsDevApi,
@@ -26,7 +27,80 @@ describe("model pricing catalog", () => {
     expect(opus!.cacheWrite1h).toBeCloseTo(2 * opus!.input, 9);
   });
 
-  it("computes cost to 1e-9 precision with separate input, output, cache read and cache write rates", () => {
+  it("matches normalized model IDs across date suffixes, variant/window tags, dot-dash, and routing/Bedrock prefixes", () => {
+    const catalog = new PriceCatalog();
+
+    // Real bundled models with routing prefix, `:high` variant, and `[1m]` context mark
+    const glm = catalog.lookup("claude", "zhipu/glm-5.4:high[1m]");
+    expect(glm).toBeDefined();
+    expect(glm!.input).toBeGreaterThan(0);
+
+    // Date-suffixed Anthropic snapshot
+    const sonnetSnap = catalog.lookup("claude", "claude-sonnet-4-5-20250929");
+    expect(sonnetSnap).toBeDefined();
+    expect(sonnetSnap!.input).toBeCloseTo(3, 6);
+    expect(sonnetSnap!.output).toBeCloseTo(15, 6);
+
+    // Dot-dash equivalence + MMDD snapshot date
+    const deepseek = catalog.lookup("deepseek", "deepseek-v4-1-flash-1017");
+    expect(deepseek).toBeDefined();
+    expect(deepseek!.input).toBeGreaterThan(0);
+
+    // Dot-dash equivalence: 4.6 <-> 4-6
+    const opusDot = catalog.lookup("anthropic", "claude-opus-4.6");
+    const opusDash = catalog.lookup("anthropic", "claude-opus-4-6");
+    expect(opusDot).toBeDefined();
+    expect(opusDash).toBeDefined();
+    expect(opusDot!.input).toBeCloseTo(opusDash!.input, 9);
+
+    // Parenthetical variant and `-latest` suffix
+    expect(
+      catalog.lookup("claude", "claude-opus-4-6(high)")?.input,
+    ).toBeCloseTo(opusDash!.input, 9);
+    expect(
+      catalog.lookup("claude", "claude-opus-4-6-latest")?.input,
+    ).toBeCloseTo(opusDash!.input, 9);
+
+    // Bedrock geo + maker + version framing
+    const bedrock = catalog.lookup(
+      "bedrock",
+      "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+    );
+    expect(bedrock).toBeDefined();
+    expect(bedrock!.input).toBeGreaterThan(0);
+
+    // Cross-provider routing prefix
+    const routed = catalog.lookup(
+      "custom",
+      "openrouter/anthropic/claude-opus-4.6:thinking[1m]",
+    );
+    expect(routed).toBeDefined();
+    expect(routed!.input).toBeCloseTo(opusDash!.input, 9);
+
+    // Vertex `@YYYYMMDD` snapshot
+    const synthetic = new PriceCatalog({
+      catalog: parseModelsDevApi({
+        anthropic: {
+          models: {
+            "claude-sonnet-4-5": {
+              id: "claude-sonnet-4-5",
+              cost: {
+                input: 3,
+                output: 15,
+                cache_read: 0.3,
+                cache_write: 3.75,
+              },
+            },
+          },
+        },
+      }),
+    });
+    expect(
+      synthetic.lookup("vertex", "claude-sonnet-4-5@20250929")?.input,
+    ).toBe(3);
+  });
+
+  it("computes cost to 1e-9 precision with separate input, output, cache read, 5m and 1h cache write rates", () => {
     const price = withOneHourFor("claude-sonnet-test", {
       input: 3,
       output: 15,
@@ -41,14 +115,24 @@ describe("model pricing catalog", () => {
       output: 20_000,
       cacheRead: 500_000,
       cacheWrite: 50_000,
+      cacheWrite1h: 20_000,
     });
     const expected =
-      (100_000 * 3 + 20_000 * 15 + 500_000 * 0.3 + 50_000 * 3.75) / 1e6;
+      (100_000 * 3 + 20_000 * 15 + 500_000 * 0.3 + 30_000 * 3.75 + 20_000 * 6) /
+      1e6;
     expect(Math.abs(cost - expected)).toBeLessThan(1e-9);
 
-    // Cache read/write rates differ from input rate and are reflected in the total.
-    const asInput = ((100_000 + 500_000 + 50_000) * 3 + 20_000 * 15) / 1e6;
-    expect(cost).not.toBeCloseTo(asInput, 6);
+    // Cache savings: read saved 500k * (3 - 0.3), minus write premiums 30k*0.75 + 20k*3
+    const savings = computeCacheSavings(price, {
+      input: 100_000,
+      output: 20_000,
+      cacheRead: 500_000,
+      cacheWrite: 50_000,
+      cacheWrite1h: 20_000,
+    });
+    const expectedSavings =
+      (500_000 * (3 - 0.3) - 30_000 * 0.75 - 20_000 * 3) / 1e6;
+    expect(Math.abs(savings - expectedSavings)).toBeLessThan(1e-9);
   });
 
   it("does not double-count reasoning tokens (already part of output)", () => {
@@ -86,7 +170,7 @@ describe("model pricing catalog", () => {
     ).toBeLessThan(1e-9);
   });
 
-  it("marks unknown models as unpriced (cost = 0, priceKnown = false) without guessing", () => {
+  it("marks unknown models as unpriced (cost = 0, priceKnown = false) without unbounded prefix guessing", () => {
     const catalog = new PriceCatalog({
       catalog: parseModelsDevApi({
         anthropic: {
@@ -104,15 +188,96 @@ describe("model pricing catalog", () => {
         },
       }),
     });
-    // Even a nearby name must not borrow claude-opus-5's price.
-    const unknown = catalog.price("anthropic", "claude-opus-5-custom-ft", {
-      input: 100_000,
-      output: 50_000,
+    for (const bad of [
+      "claude-opus-5-custom-ft",
+      "claude-opus-5-pro-private",
+      "unknown-model",
+      "default",
+      "auto",
+      "",
+    ]) {
+      const unknown = catalog.price("anthropic", bad, {
+        input: 100_000,
+        output: 50_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+      });
+      expect(unknown.priceKnown, bad).toBe(false);
+      expect(unknown.cost, bad).toBe(0);
+    }
+  });
+
+  it("applies user custom price overrides ahead of catalog defaults", () => {
+    const catalog = new PriceCatalog({
+      catalog: parseModelsDevApi({
+        anthropic: {
+          models: {
+            "claude-opus-5": {
+              id: "claude-opus-5",
+              cost: { input: 5, output: 25 },
+            },
+          },
+        },
+      }),
+      customPrices: [
+        {
+          provider: "",
+          model: "my-private-model",
+          input: 1.5,
+          output: 6,
+          cacheRead: 0.15,
+          cacheWrite: 0,
+          cacheWrite1h: 0,
+          updatedAt: 1000,
+        },
+        {
+          provider: "anthropic",
+          model: "claude-opus-5",
+          input: 2,
+          output: 10,
+          cacheRead: 0.2,
+          cacheWrite: 2.5,
+          cacheWrite1h: 4,
+          updatedAt: 1000,
+        },
+      ],
+    });
+
+    const priv = catalog.price("custom", "my-private-model:high[1m]", {
+      input: 1_000_000,
+      output: 100_000,
       cacheRead: 0,
       cacheWrite: 0,
     });
-    expect(unknown.priceKnown).toBe(false);
-    expect(unknown.cost).toBe(0);
+    expect(priv.priceKnown).toBe(true);
+    expect(priv.cost).toBeCloseTo(1.5 + 0.6, 9);
+
+    const overridden = catalog.price("claude", "claude-opus-5", {
+      input: 1_000_000,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+    });
+    expect(overridden.cost).toBeCloseTo(2, 9);
+
+    // Clearing custom overrides restores catalog & unpriced state.
+    catalog.setCustomPrices([]);
+    expect(
+      catalog.price("custom", "my-private-model", {
+        input: 1_000_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      }).priceKnown,
+    ).toBe(false);
+    expect(
+      catalog.price("claude", "claude-opus-5", {
+        input: 1_000_000,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      }).cost,
+    ).toBeCloseTo(5, 9);
   });
 
   it("applies context-length tiers based on total prompt tokens", () => {

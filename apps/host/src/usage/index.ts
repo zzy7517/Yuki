@@ -1,277 +1,453 @@
 /*
- * Host-side usage aggregation and retention ledger.
+ * Host-side usage aggregation, custom pricing, and retention ledger.
  *
- * Reads the `usage` table (one row per assistant message that reported tokens) and publishes:
- * - the `usage` target (`agents`, `days`, `providers`, `models`, `routines`, `pricing`),
- * - `usage.refreshPricing` to refresh the models.dev price catalog on demand,
- * - per-conversation totals (`conversation(id)`),
- * - periodic 30-day retention pruning (`prune()`).
+ * Reads the `usage` table through the single shared evaluator (`aggregate.ts`) and publishes:
+ * - the `usage` target (`agents`, `days`, `providers`, `models`, `routines`, `hourly`, `since`,
+ *   `customPrices`, `pricing`),
+ * - `usage.refreshPricing` to refresh the models.dev catalog on demand (immediately re-pricing
+ *   historical rows on read),
+ * - `usage.setCustomPrice` / `usage.deleteCustomPrice` to manage host-persisted custom model rates,
+ * - per-conversation totals with per-member breakdown (`conversation(id)`),
+ * - periodic 90-day retention pruning (`prune()`).
  */
 import {
   USAGE_WINDOWS,
   type AgentUsage,
   type ConversationUsage,
+  type CustomModelPrice,
   type DayUsage,
   type ModelUsage,
   type ProviderUsage,
   type RoutineUsage,
+  type UsageHourBucket,
   type UsagePricingStatus,
   type UsageTotals,
   type UsageWindow,
 } from "@eta/client-contracts";
 import type { Wire } from "../pipe/wire-service";
 import type { Row, Store } from "../store";
-import { op, publish } from "../wire";
+import { op, publish, Refusal } from "../wire";
+import {
+  deleteCustomPrice,
+  emptyUsageTotals,
+  evaluateUsageRow,
+  loadCustomPrices,
+  parseRawUsageRow,
+  RAW_USAGE_COLUMNS,
+  upsertCustomPrice,
+  UsageAccumulator,
+  type RawUsageRow,
+} from "./aggregate";
 import { PriceCatalog, type RefreshResult } from "./pricing";
 
-export const RETENTION_DAYS = 30;
+export const RETENTION_DAYS = 90;
 export const RETENTION_MS = RETENTION_DAYS * 86_400_000;
+
+/** Hourly buckets published on the `usage` target: 65 days covers 30d + 30d prior + TZ offsets. */
+export const HOURLY_WINDOW_DAYS = 65;
+export const HOURLY_WINDOW_MS = HOURLY_WINDOW_DAYS * 86_400_000;
 
 const WINDOW_MS: Readonly<Record<UsageWindow, number>> = {
   "5h": 5 * 3_600_000,
   "24h": 24 * 3_600_000,
   "7d": 7 * 86_400_000,
-  "30d": RETENTION_MS,
+  "30d": 30 * 86_400_000,
 };
 
 export function emptyTotals(): UsageTotals {
-  return {
-    requests: 0,
-    failed: 0,
-    input: 0,
-    output: 0,
-    cacheRead: 0,
-    cacheWrite: 0,
-    reasoning: 0,
-    total: 0,
-    cost: 0,
-    unpriced: 0,
-  };
+  return emptyUsageTotals();
 }
 
 function emptyWindows(): Record<UsageWindow, UsageTotals> {
   return {
-    "5h": emptyTotals(),
-    "24h": emptyTotals(),
-    "7d": emptyTotals(),
-    "30d": emptyTotals(),
+    "5h": emptyUsageTotals(),
+    "24h": emptyUsageTotals(),
+    "7d": emptyUsageTotals(),
+    "30d": emptyUsageTotals(),
   };
 }
 
-function totalsFromRow(row: Row): UsageTotals {
-  return {
-    requests: Number(row.requests ?? 0),
-    failed: Number(row.failed ?? 0),
-    input: Number(row.input ?? 0),
-    output: Number(row.output ?? 0),
-    cacheRead: Number(row.cache_read ?? 0),
-    cacheWrite: Number(row.cache_write ?? 0),
-    reasoning: Number(row.reasoning ?? 0),
-    total: Number(row.total ?? 0),
-    cost: Number(row.cost ?? 0),
-    unpriced: Number(row.unpriced ?? 0),
-  };
+function utcDayOf(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
 }
 
-const SUM_COLS = `
-  COUNT(*) AS requests,
-  SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS failed,
-  COALESCE(SUM(input), 0) AS input,
-  COALESCE(SUM(output), 0) AS output,
-  COALESCE(SUM(cache_read), 0) AS cache_read,
-  COALESCE(SUM(cache_write), 0) AS cache_write,
-  COALESCE(SUM(reasoning), 0) AS reasoning,
-  COALESCE(SUM(total), 0) AS total,
-  COALESCE(SUM(cost), 0) AS cost,
-  SUM(CASE WHEN price_known = 0 THEN 1 ELSE 0 END) AS unpriced
-`;
+function finiteNonNegative(value: unknown, name: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Refusal(
+      "invalid_price",
+      `${name} must be a non-negative number`,
+      { field: name },
+    );
+  }
+  return value;
+}
 
 export class UsageLedger {
   readonly #store: Store;
   readonly #pricing: PriceCatalog;
   readonly #now: () => number;
+  readonly #onPricingChange: (() => void) | undefined;
 
   constructor(
     store: Store,
     options: {
       pricing: PriceCatalog;
       now?: (() => number) | undefined;
+      /** Called after catalog refresh or custom price edits so task/chat/session views re-push. */
+      onPricingChange?: (() => void) | undefined;
     },
   ) {
     this.#store = store;
     this.#pricing = options.pricing;
     this.#now = options.now ?? Date.now;
+    this.#onPricingChange = options.onPricingChange;
+    this.reloadCustomPrices();
   }
 
   get pricing(): PriceCatalog {
     return this.#pricing;
   }
 
+  /** Sync persisted custom prices from SQLite into the live `PriceCatalog`. */
+  reloadCustomPrices(): CustomModelPrice[] {
+    const list = loadCustomPrices(this.#store);
+    this.#pricing.setCustomPrices(list);
+    return list;
+  }
+
+  customPrices(): CustomModelPrice[] {
+    return this.#pricing.customPrices();
+  }
+
+  setCustomPrice(input: {
+    provider?: string | undefined;
+    model: string;
+    input: number;
+    output: number;
+    cacheRead?: number | undefined;
+    cacheWrite?: number | undefined;
+    cacheWrite1h?: number | undefined;
+  }): CustomModelPrice {
+    const model = input.model.trim();
+    if (model === "") {
+      throw new Refusal("invalid_model", "model must not be empty");
+    }
+    const provider = (input.provider ?? "").trim().toLowerCase();
+    const saved = upsertCustomPrice(
+      this.#store,
+      {
+        provider,
+        model,
+        input: finiteNonNegative(input.input, "input"),
+        output: finiteNonNegative(input.output, "output"),
+        cacheRead:
+          input.cacheRead === undefined
+            ? 0
+            : finiteNonNegative(input.cacheRead, "cacheRead"),
+        cacheWrite:
+          input.cacheWrite === undefined
+            ? 0
+            : finiteNonNegative(input.cacheWrite, "cacheWrite"),
+        cacheWrite1h:
+          input.cacheWrite1h === undefined
+            ? 0
+            : finiteNonNegative(input.cacheWrite1h, "cacheWrite1h"),
+      },
+      this.#now(),
+    );
+    this.reloadCustomPrices();
+    this.#onPricingChange?.();
+    return saved;
+  }
+
+  deleteCustomPrice(provider: string, model: string): boolean {
+    const removed = deleteCustomPrice(this.#store, provider, model);
+    if (removed) {
+      this.reloadCustomPrices();
+      this.#onPricingChange?.();
+    }
+    return removed;
+  }
+
   pricingStatus(): UsagePricingStatus {
     return {
       models: this.#pricing.modelCount,
       updatedAt: this.#pricing.updatedAt,
+      customCount: this.#pricing.customCount,
     };
   }
 
-  /** Delete usage rows older than 30 days. Does not affect 5h/24h/7d/30d windows. */
+  /** Earliest recorded usage timestamp in epoch ms, or null when no usage exists yet. */
+  since(): number | null {
+    const row = this.#store.get<Row>("SELECT MIN(at) AS first_at FROM usage");
+    return typeof row?.first_at === "number" ? row.first_at : null;
+  }
+
+  /** Delete usage rows older than 90 days. */
   prune(now = this.#now()): number {
     const cutoff = now - RETENTION_MS;
     return this.#store.run("DELETE FROM usage WHERE at < ?", cutoff).changes;
   }
 
-  /** Rolling windows + per-model breakdown for every agent with rows in the retention window. */
+  #rowsSince(sinceMs: number): RawUsageRow[] {
+    const rows = this.#store.all<Row>(
+      `SELECT ${RAW_USAGE_COLUMNS} FROM usage WHERE at >= ? ORDER BY at ASC, id ASC`,
+      sinceMs,
+    );
+    return rows.map(parseRawUsageRow);
+  }
+
+  /**
+   * UTC hourly buckets `(hour, agentId, provider, model)` over the last 65 days so clients can
+   * slice days in the viewer's local timezone and compute same-basis period-over-period changes.
+   */
+  hourly(now = this.#now()): UsageHourBucket[] {
+    const cutoff = now - HOURLY_WINDOW_MS;
+    const rows = this.#rowsSince(cutoff);
+    const buckets = new Map<
+      string,
+      {
+        hour: number;
+        agentId: string | null;
+        provider: string;
+        model: string;
+        acc: UsageAccumulator;
+      }
+    >();
+
+    for (const row of rows) {
+      const hour = Math.floor(row.at / 3_600_000) * 3_600_000;
+      const key = `${hour}\u0000${row.agentId ?? ""}\u0000${row.agentId === null ? "0" : "1"}\u0000${row.provider}\u0000${row.model}`;
+      let entry = buckets.get(key);
+      if (entry === undefined) {
+        entry = {
+          hour,
+          agentId: row.agentId,
+          provider: row.provider,
+          model: row.model,
+          acc: new UsageAccumulator(),
+        };
+        buckets.set(key, entry);
+      }
+      entry.acc.add(row, evaluateUsageRow(row, this.#pricing));
+    }
+
+    return [...buckets.values()]
+      .sort((a, b) => a.hour - b.hour)
+      .map((entry) =>
+        entry.acc.toHourBucket(
+          entry.hour,
+          entry.agentId,
+          entry.provider,
+          entry.model,
+        ),
+      );
+  }
+
+  /** Rolling windows + per-model breakdown for every agent with rows in the 30-day window. */
   agents(now = this.#now()): AgentUsage[] {
     const cutoff30d = now - WINDOW_MS["30d"];
-    const byAgent = new Map<string, AgentUsage>();
-    const keyOf = (agentId: string | null): string =>
-      agentId === null ? "\u0000null" : agentId;
+    const rows = this.#rowsSince(cutoff30d);
 
-    const ensure = (agentId: string | null): AgentUsage => {
-      const k = keyOf(agentId);
+    interface AgentBuild {
+      agentId: string | null;
+      windows: Record<UsageWindow, UsageAccumulator>;
+      models: Map<
+        string,
+        { provider: string; model: string; acc: UsageAccumulator }
+      >;
+    }
+    const byAgent = new Map<string, AgentBuild>();
+    const ensure = (agentId: string | null): AgentBuild => {
+      const k = agentId === null ? "\u0000null" : agentId;
       let entry = byAgent.get(k);
       if (entry === undefined) {
         entry = {
           agentId,
-          windows: emptyWindows(),
-          models: [],
+          windows: {
+            "5h": new UsageAccumulator(),
+            "24h": new UsageAccumulator(),
+            "7d": new UsageAccumulator(),
+            "30d": new UsageAccumulator(),
+          },
+          models: new Map(),
         };
         byAgent.set(k, entry);
       }
       return entry;
     };
 
-    for (const win of USAGE_WINDOWS) {
-      const since = now - WINDOW_MS[win];
-      const rows = this.#store.all<Row>(
-        `SELECT agent_id, ${SUM_COLS} FROM usage WHERE at >= ? GROUP BY agent_id`,
-        since,
-      );
-      for (const row of rows) {
-        const agentId = typeof row.agent_id === "string" ? row.agent_id : null;
-        ensure(agentId).windows[win] = totalsFromRow(row);
+    for (const row of rows) {
+      const evaluated = evaluateUsageRow(row, this.#pricing);
+      const entry = ensure(row.agentId);
+      for (const win of USAGE_WINDOWS) {
+        if (row.at >= now - WINDOW_MS[win]) {
+          entry.windows[win].add(row, evaluated);
+        }
       }
+      const mk = `${row.provider}\u0000${row.model}`;
+      let m = entry.models.get(mk);
+      if (m === undefined) {
+        m = {
+          provider: row.provider,
+          model: row.model,
+          acc: new UsageAccumulator(),
+        };
+        entry.models.set(mk, m);
+      }
+      m.acc.add(row, evaluated);
     }
 
-    const modelRows = this.#store.all<Row>(
-      `SELECT agent_id, provider, model, ${SUM_COLS} FROM usage WHERE at >= ? GROUP BY agent_id, provider, model ORDER BY total DESC`,
-      cutoff30d,
-    );
-    for (const row of modelRows) {
-      const agentId = typeof row.agent_id === "string" ? row.agent_id : null;
-      ensure(agentId).models.push({
-        provider: String(row.provider ?? ""),
-        model: String(row.model ?? ""),
-        ...totalsFromRow(row),
-      });
-    }
-
-    return [...byAgent.values()].sort(
-      (a, b) => b.windows["30d"].total - a.windows["30d"].total,
-    );
+    return [...byAgent.values()]
+      .map((entry): AgentUsage => {
+        const windows = emptyWindows();
+        for (const win of USAGE_WINDOWS) {
+          windows[win] = entry.windows[win].toUsageTotals();
+        }
+        const models: ModelUsage[] = [...entry.models.values()]
+          .map((m) => ({
+            provider: m.provider,
+            model: m.model,
+            ...m.acc.toUsageTotals(),
+          }))
+          .sort((a, b) => b.total - a.total);
+        return { agentId: entry.agentId, windows, models };
+      })
+      .sort((a, b) => b.windows["30d"].total - a.windows["30d"].total);
   }
 
-  /** Daily totals in UTC (`YYYY-MM-DD`), oldest first, over the 30-day retention window. */
+  /** Daily totals in UTC (`YYYY-MM-DD`), oldest first, over the 30-day window (backwards-compat). */
   days(now = this.#now()): DayUsage[] {
-    const cutoff = now - RETENTION_MS;
-    const rows = this.#store.all<Row>(
-      `SELECT strftime('%Y-%m-%d', at / 1000, 'unixepoch') AS day, ${SUM_COLS}
-       FROM usage
-       WHERE at >= ?
-       GROUP BY day
-       ORDER BY day ASC`,
-      cutoff,
-    );
-    return rows.map((row) => ({
-      day: String(row.day ?? ""),
-      ...totalsFromRow(row),
-    }));
+    const cutoff = now - WINDOW_MS["30d"];
+    const rows = this.#rowsSince(cutoff);
+    const byDay = new Map<string, UsageAccumulator>();
+    for (const row of rows) {
+      const day = utcDayOf(row.at);
+      let acc = byDay.get(day);
+      if (acc === undefined) {
+        acc = new UsageAccumulator();
+        byDay.set(day, acc);
+      }
+      acc.add(row, evaluateUsageRow(row, this.#pricing));
+    }
+    return [...byDay.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([day, acc]) => ({ day, ...acc.toUsageTotals() }));
   }
 
-  /** Rolling windows by provider/runtime over the 30-day retention window. */
+  /** Rolling windows by provider/runtime over the 30-day window. */
   providers(now = this.#now()): ProviderUsage[] {
-    const byProvider = new Map<string, ProviderUsage>();
-    const ensure = (provider: string): ProviderUsage => {
+    const cutoff30d = now - WINDOW_MS["30d"];
+    const rows = this.#rowsSince(cutoff30d);
+    const byProvider = new Map<string, Record<UsageWindow, UsageAccumulator>>();
+    const ensure = (provider: string) => {
       let entry = byProvider.get(provider);
       if (entry === undefined) {
-        entry = { provider, windows: emptyWindows() };
+        entry = {
+          "5h": new UsageAccumulator(),
+          "24h": new UsageAccumulator(),
+          "7d": new UsageAccumulator(),
+          "30d": new UsageAccumulator(),
+        };
         byProvider.set(provider, entry);
       }
       return entry;
     };
 
-    for (const win of USAGE_WINDOWS) {
-      const since = now - WINDOW_MS[win];
-      const rows = this.#store.all<Row>(
-        `SELECT provider, ${SUM_COLS} FROM usage WHERE at >= ? GROUP BY provider`,
-        since,
-      );
-      for (const row of rows) {
-        const provider = String(row.provider ?? "");
-        ensure(provider).windows[win] = totalsFromRow(row);
+    for (const row of rows) {
+      const evaluated = evaluateUsageRow(row, this.#pricing);
+      const entry = ensure(row.provider);
+      for (const win of USAGE_WINDOWS) {
+        if (row.at >= now - WINDOW_MS[win]) {
+          entry[win].add(row, evaluated);
+        }
       }
     }
 
-    return [...byProvider.values()].sort(
-      (a, b) => b.windows["30d"].total - a.windows["30d"].total,
-    );
+    return [...byProvider.entries()]
+      .map(([provider, wins]): ProviderUsage => {
+        const windows = emptyWindows();
+        for (const win of USAGE_WINDOWS) {
+          windows[win] = wins[win].toUsageTotals();
+        }
+        return { provider, windows };
+      })
+      .sort((a, b) => b.windows["30d"].total - a.windows["30d"].total);
   }
 
-  /** Per-model totals over the 30-day retention window, most tokens first. */
+  /** Per-model totals over the 30-day window, most tokens first. */
   models(now = this.#now()): ModelUsage[] {
-    const cutoff = now - RETENTION_MS;
-    const rows = this.#store.all<Row>(
-      `SELECT provider, model, ${SUM_COLS}
-       FROM usage
-       WHERE at >= ?
-       GROUP BY provider, model
-       ORDER BY total DESC`,
-      cutoff,
-    );
-    return rows.map((row) => ({
-      provider: String(row.provider ?? ""),
-      model: String(row.model ?? ""),
-      ...totalsFromRow(row),
-    }));
+    const cutoff = now - WINDOW_MS["30d"];
+    const rows = this.#rowsSince(cutoff);
+    const byModel = new Map<
+      string,
+      { provider: string; model: string; acc: UsageAccumulator }
+    >();
+    for (const row of rows) {
+      const mk = `${row.provider}\u0000${row.model}`;
+      let entry = byModel.get(mk);
+      if (entry === undefined) {
+        entry = {
+          provider: row.provider,
+          model: row.model,
+          acc: new UsageAccumulator(),
+        };
+        byModel.set(mk, entry);
+      }
+      entry.acc.add(row, evaluateUsageRow(row, this.#pricing));
+    }
+    return [...byModel.values()]
+      .map((entry) => ({
+        provider: entry.provider,
+        model: entry.model,
+        ...entry.acc.toUsageTotals(),
+      }))
+      .sort((a, b) => b.total - a.total);
   }
 
   routines(): RoutineUsage[] {
     return [];
   }
 
-  /** Aggregated usage for one conversation (direct or group chat). Null when no rows exist. */
+  /**
+   * Aggregated usage for one conversation (direct or group chat), including per-member breakdown.
+   * Returns null when no usage rows exist for this conversation.
+   */
   conversation(conversationId: string): ConversationUsage | null {
-    const row = this.#store.get<Row>(
-      `SELECT
-        COUNT(*) AS requests,
-        COALESCE(SUM(input), 0) AS input,
-        COALESCE(SUM(output), 0) AS output,
-        COALESCE(SUM(cache_read), 0) AS cache_read,
-        COALESCE(SUM(cache_write), 0) AS cache_write,
-        SUM(reasoning) AS reasoning,
-        COALESCE(SUM(total), 0) AS total,
-        SUM(CASE WHEN price_known = 1 THEN cost ELSE 0 END) AS cost,
-        SUM(CASE WHEN price_known = 1 THEN 1 ELSE 0 END) AS priced,
-        SUM(CASE WHEN price_known = 0 THEN 1 ELSE 0 END) AS unpriced
-      FROM usage
-      WHERE conversation_id = ?`,
-      conversationId,
-    );
-    const requests = Number(row?.requests ?? 0);
-    if (requests === 0) return null;
-    const priced = Number(row?.priced ?? 0);
-    return {
-      conversationId,
-      requests,
-      input: Number(row?.input ?? 0),
-      output: Number(row?.output ?? 0),
-      cacheRead: Number(row?.cache_read ?? 0),
-      cacheWrite: Number(row?.cache_write ?? 0),
-      reasoning: typeof row?.reasoning === "number" ? row.reasoning : null,
-      total: Number(row?.total ?? 0),
-      cost: priced > 0 ? Number(row?.cost ?? 0) : null,
-      unpriced: Number(row?.unpriced ?? 0),
-    };
+    const rows = this.#store
+      .all<Row>(
+        `SELECT ${RAW_USAGE_COLUMNS} FROM usage WHERE conversation_id = ? ORDER BY at ASC, id ASC`,
+        conversationId,
+      )
+      .map(parseRawUsageRow);
+    if (rows.length === 0) return null;
+
+    const totalAcc = new UsageAccumulator();
+    const byMember = new Map<
+      string,
+      { agentId: string | null; acc: UsageAccumulator }
+    >();
+
+    for (const row of rows) {
+      const evaluated = evaluateUsageRow(row, this.#pricing);
+      totalAcc.add(row, evaluated);
+      const mk = row.agentId === null ? "\u0000null" : row.agentId;
+      let member = byMember.get(mk);
+      if (member === undefined) {
+        member = { agentId: row.agentId, acc: new UsageAccumulator() };
+        byMember.set(mk, member);
+      }
+      member.acc.add(row, evaluated);
+    }
+
+    const members = [...byMember.values()]
+      .map((m) => m.acc.toConversationMemberUsage(m.agentId))
+      .sort((a, b) => b.total - a.total);
+    return totalAcc.toConversationUsage(conversationId, members);
   }
 
   /** Publish the `usage` target and actions on `wire`. Returns a teardown function. */
@@ -283,12 +459,55 @@ export class UsageLedger {
         providers: () => this.providers(),
         models: () => this.models(),
         routines: () => this.routines(),
+        hourly: () => this.hourly(),
+        since: () => this.since(),
+        customPrices: () => this.customPrices(),
         pricing: () => this.pricingStatus(),
       }),
       op(wire, "usage", "refreshPricing", async (): Promise<RefreshResult> => {
         const res = await this.#pricing.refresh(fetch, this.#now);
         wire.pushNow("usage");
+        if (res.ok) this.#onPricingChange?.();
         return res;
+      }),
+      op(wire, "usage", "setCustomPrice", (args): CustomModelPrice => {
+        const model = args.optionalString("model") ?? "";
+        const provider = args.optionalString("provider") ?? "";
+        const input = args.raw("input");
+        const output = args.raw("output");
+        const cacheRead = args.raw("cacheRead");
+        const cacheWrite = args.raw("cacheWrite");
+        const cacheWrite1h = args.raw("cacheWrite1h");
+        const saved = this.setCustomPrice({
+          provider,
+          model,
+          input: finiteNonNegative(input, "input"),
+          output: finiteNonNegative(output, "output"),
+          cacheRead:
+            cacheRead === undefined
+              ? 0
+              : finiteNonNegative(cacheRead, "cacheRead"),
+          cacheWrite:
+            cacheWrite === undefined
+              ? 0
+              : finiteNonNegative(cacheWrite, "cacheWrite"),
+          cacheWrite1h:
+            cacheWrite1h === undefined
+              ? 0
+              : finiteNonNegative(cacheWrite1h, "cacheWrite1h"),
+        });
+        wire.pushNow("usage");
+        return saved;
+      }),
+      op(wire, "usage", "deleteCustomPrice", (args): { removed: boolean } => {
+        const provider = args.optionalString("provider") ?? "";
+        const model = args.optionalString("model") ?? "";
+        if (model.trim() === "") {
+          throw new Refusal("invalid_model", "model must not be empty");
+        }
+        const removed = this.deleteCustomPrice(provider, model);
+        if (removed) wire.pushNow("usage");
+        return { removed };
       }),
     ];
 

@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Store } from "../src/store";
 import { computeTaskUsage, computeTaskUsageBrief } from "../src/tasks/usage";
-import { UsageLedger } from "../src/usage";
+import { RETENTION_DAYS, UsageLedger } from "../src/usage";
 import { parseModelsDevApi, PriceCatalog } from "../src/usage/pricing";
 
 function openTestStore(): { store: Store; cleanup: () => void } {
@@ -28,10 +28,10 @@ function openTestStore(): { store: Store; cleanup: () => void } {
 }
 
 describe("UsageLedger and task usage queries", () => {
-  it("aggregates agents, days, providers, models, and conversations accurately", () => {
+  it("aggregates agents, days, hourly buckets, providers, models, and conversations with member breakdown", () => {
     const { store, cleanup } = openTestStore();
     try {
-      const now = Date.UTC(2026, 11, 12, 12, 0, 0);
+      const now = Date.UTC(2026, 11, 12, 12, 30, 0);
       const pricing = new PriceCatalog({
         catalog: parseModelsDevApi({
           anthropic: {
@@ -51,7 +51,6 @@ describe("UsageLedger and task usage queries", () => {
       });
       const ledger = new UsageLedger(store, { pricing, now: () => now });
 
-      // Insert 3 rows: 2h ago (priced), 3d ago (unpriced), 10d ago (priced, error)
       const insert = (
         at: number,
         agentId: string | null,
@@ -62,14 +61,14 @@ describe("UsageLedger and task usage queries", () => {
         output: number,
         cacheRead: number,
         cacheWrite: number,
-        cost: number,
-        priceKnown: number,
+        cacheReported: number,
         status: "ok" | "error" | "aborted" = "ok",
+        providerCost: number | null = null,
       ) => {
         store.run(
           `INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model,
-            input, output, cache_read, cache_write, reasoning, total, cache_reported, cost, price_known, status)
-           VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, ?, ?, ?)`,
+            input, output, cache_read, cache_write, reasoning, total, cache_reported, cost, price_known, provider_cost, status)
+           VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 0, 0, ?, ?)`,
           at,
           agentId,
           convId,
@@ -80,12 +79,13 @@ describe("UsageLedger and task usage queries", () => {
           cacheRead,
           cacheWrite,
           input + output + cacheRead + cacheWrite,
-          cost,
-          priceKnown,
+          cacheReported,
+          providerCost,
           status,
         );
       };
 
+      // Row 1: 2h ago (priced via catalog, cache_reported = 1)
       insert(
         now - 2 * 3_600_000,
         "agent-1",
@@ -96,9 +96,9 @@ describe("UsageLedger and task usage queries", () => {
         2_000,
         5_000,
         1_000,
-        0.10875,
         1,
       );
+      // Row 2: 3d ago (unpriced, cache_reported = 0)
       insert(
         now - 3 * 86_400_000,
         "agent-1",
@@ -110,8 +110,8 @@ describe("UsageLedger and task usage queries", () => {
         0,
         0,
         0,
-        0,
       );
+      // Row 3: 10d ago (priced via catalog, error)
       insert(
         now - 10 * 86_400_000,
         "agent-2",
@@ -122,9 +122,23 @@ describe("UsageLedger and task usage queries", () => {
         4_000,
         0,
         0,
-        0.2,
         1,
         "error",
+      );
+      // Row 4: 1h ago in conv-1 by agent-2 with authoritative provider_cost
+      insert(
+        now - 3_600_000,
+        "agent-2",
+        "conv-1",
+        "custom",
+        "unknown-gateway-model",
+        2_000,
+        500,
+        0,
+        0,
+        0,
+        "ok",
+        0.042,
       );
 
       const agents = ledger.agents(now);
@@ -134,12 +148,31 @@ describe("UsageLedger and task usage queries", () => {
       expect(a1.windows["5h"].unpriced).toBe(0);
       expect(a1.windows["7d"].total).toBe(23_000);
       expect(a1.windows["7d"].unpriced).toBe(1);
+      expect(a1.windows["7d"].unpricedTokens).toBe(5_000);
+      // Live-evaluated cost = (10k*5 + 2k*25 + 5k*0.5 + 1k*6.25)/1e6 = 0.10875
       expect(Math.abs(a1.windows["30d"].cost - 0.10875)).toBeLessThan(1e-9);
       expect(a1.models).toHaveLength(2);
 
       const days = ledger.days(now);
       expect(days).toHaveLength(3);
       expect(days[days.length - 1]!.day).toBe("2026-12-12");
+
+      // Hourly buckets carry UTC hour boundaries, cacheReportedPrompt/Read, and providerCost
+      const hourly = ledger.hourly(now);
+      expect(hourly).toHaveLength(4);
+      const h1 = hourly.find(
+        (h) => h.agentId === "agent-1" && h.model === "claude-opus-5",
+      )!;
+      expect(h1.hour).toBe(Date.UTC(2026, 11, 12, 10, 0, 0));
+      expect(h1.cacheReportedRequests).toBe(1);
+      expect(h1.cacheReportedPrompt).toBe(16_000);
+      expect(h1.cacheReportedRead).toBe(5_000);
+      expect(h1.cacheSavings).toBeGreaterThan(0);
+
+      const hAuth = hourly.find((h) => h.model === "unknown-gateway-model")!;
+      expect(hAuth.cost).toBeCloseTo(0.042, 9);
+      expect(hAuth.providerCost).toBeCloseTo(0.042, 9);
+      expect(hAuth.unpriced).toBe(0);
 
       const providers = ledger.providers(now);
       expect(
@@ -150,19 +183,111 @@ describe("UsageLedger and task usage queries", () => {
       expect(models[0]!.model).toBe("claude-opus-5");
       expect(models[0]!.total).toBe(42_000);
 
-      // Conversation aggregation
+      // Conversation aggregation includes both members + cache hit counters + authoritative cost
       const c1 = ledger.conversation("conv-1")!;
-      expect(c1.requests).toBe(2);
-      expect(c1.total).toBe(23_000);
+      expect(c1.requests).toBe(3);
+      expect(c1.total).toBe(25_500);
       expect(c1.unpriced).toBe(1);
-      expect(Math.abs(c1.cost! - 0.10875)).toBeLessThan(1e-9);
+      expect(c1.unpricedTokens).toBe(5_000);
+      expect(c1.cacheReportedPrompt).toBe(16_000);
+      expect(c1.cacheReportedRead).toBe(5_000);
+      expect(Math.abs(c1.cost! - (0.10875 + 0.042))).toBeLessThan(1e-9);
+      expect(c1.members).toHaveLength(2);
+      expect(c1.members![0]!.agentId).toBe("agent-1");
+      expect(c1.members![1]!.agentId).toBe("agent-2");
+      expect(c1.members![1]!.cost).toBeCloseTo(0.042, 9);
       expect(ledger.conversation("conv-empty")).toBeNull();
     } finally {
       cleanup();
     }
   });
 
-  it("prunes rows older than 30 days without affecting 5h/24h/7d windows", () => {
+  it("re-prices historical unpriced/changed rows immediately after catalog refresh or custom price changes", async () => {
+    const { store, cleanup } = openTestStore();
+    try {
+      const now = Date.UTC(2026, 11, 14, 12, 0, 0);
+      const pricing = new PriceCatalog({
+        catalog: parseModelsDevApi({}),
+      });
+      let pricingChangedCalls = 0;
+      const ledger = new UsageLedger(store, {
+        pricing,
+        now: () => now,
+        onPricingChange: () => {
+          pricingChangedCalls += 1;
+        },
+      });
+
+      // Historical row written when the model was unpriced (cost = 0, price_known = 0).
+      store.run(
+        `INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model,
+          input, output, cache_read, cache_write, reasoning, total, cache_reported, cost, price_known, provider_cost, status)
+         VALUES (?, NULL, 'a1', 'c1', 'custom', 'new-model-x', 1000000, 100000, 0, 0, NULL, 1100000, 0, 0, 0, NULL, 'ok')`,
+        now - 3 * 86_400_000,
+      );
+
+      // Initially unpriced.
+      expect(ledger.models(now)[0]!.unpriced).toBe(1);
+      expect(ledger.models(now)[0]!.cost).toBe(0);
+      expect(ledger.conversation("c1")!.cost).toBeNull();
+
+      // 1. Add host custom price -> immediately reprices historical rows & persists in SQLite!
+      ledger.setCustomPrice({
+        provider: "",
+        model: "new-model-x",
+        input: 2,
+        output: 10,
+      });
+      expect(pricingChangedCalls).toBe(1);
+      expect(ledger.models(now)[0]!.unpriced).toBe(0);
+      expect(ledger.models(now)[0]!.cost).toBeCloseTo(3, 9);
+      expect(ledger.conversation("c1")!.cost).toBeCloseTo(3, 9);
+
+      // Survives reloading from SQLite (simulating host restart).
+      const reloadedCatalog = new PriceCatalog({
+        catalog: parseModelsDevApi({}),
+      });
+      const reloadedLedger = new UsageLedger(store, {
+        pricing: reloadedCatalog,
+        now: () => now,
+      });
+      expect(reloadedLedger.customPrices()).toHaveLength(1);
+      expect(reloadedLedger.models(now)[0]!.cost).toBeCloseTo(3, 9);
+
+      // 2. Delete custom price -> returns to unpriced.
+      expect(ledger.deleteCustomPrice("", "new-model-x")).toBe(true);
+      expect(ledger.models(now)[0]!.unpriced).toBe(1);
+      expect(ledger.models(now)[0]!.cost).toBe(0);
+
+      // 3. Refresh models.dev catalog containing `new-model-x` -> immediately reprices historical row!
+      const refreshRes = await pricing.refresh(
+        async () =>
+          new Response(
+            JSON.stringify({
+              custom: {
+                models: {
+                  "new-model-x": {
+                    id: "new-model-x",
+                    cost: { input: 4, output: 20 },
+                  },
+                },
+              },
+            }),
+            { status: 200 },
+          ),
+        () => now,
+      );
+      expect(refreshRes.ok).toBe(true);
+      expect(ledger.models(now)[0]!.unpriced).toBe(0);
+      expect(ledger.models(now)[0]!.cost).toBeCloseTo(6, 9);
+      expect(ledger.conversation("c1")!.cost).toBeCloseTo(6, 9);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("prunes rows older than 90 days while keeping 60d history for period comparisons", () => {
+    expect(RETENTION_DAYS).toBe(90);
     const { store, cleanup } = openTestStore();
     try {
       const now = Date.UTC(2026, 11, 12, 12, 0, 0);
@@ -182,7 +307,8 @@ describe("UsageLedger and task usage queries", () => {
         );
       };
 
-      add(31, 999_000); // older than 30d -> should be pruned
+      add(91, 999_000); // older than 90d -> pruned
+      add(45, 45_000); // within 90d & 65d hourly -> kept
       add(5, 5_000);
       add(0.1, 1_000);
 
@@ -198,15 +324,30 @@ describe("UsageLedger and task usage queries", () => {
       expect(after.windows["24h"].total).toBe(before24h);
       expect(after.windows["7d"].total).toBe(before7d);
       expect(after.windows["30d"].total).toBe(6_000);
+      // 45-day-old row still present in hourly() for 30d period-over-period comparisons
+      expect(ledger.hourly(now).reduce((s, b) => s + b.total, 0)).toBe(51_000);
     } finally {
       cleanup();
     }
   });
 
-  it("computes task usage and subtask rollup without double-counting shared sessions", () => {
+  it("attributes task usage directly by task_id/task_run_id and falls back to time windows for legacy rows", () => {
     const { store, cleanup } = openTestStore();
     try {
       const now = Date.UTC(2026, 11, 12, 12, 0, 0);
+      const pricing = new PriceCatalog({
+        catalog: parseModelsDevApi({
+          anthropic: {
+            models: {
+              "claude-opus-5": {
+                id: "claude-opus-5",
+                cost: { input: 5, output: 25 },
+              },
+            },
+          },
+        }),
+      });
+
       store.run(
         `INSERT INTO task (id, title, description, status, assignee_agent, created_at, updated_at)
          VALUES ('t-parent', 'Parent', '', 'in_progress', 'a1', ?, ?)`,
@@ -241,7 +382,6 @@ describe("UsageLedger and task usage queries", () => {
         now - 8_000,
         now - 6_000,
       );
-
       store.run(
         `INSERT INTO agent (id, name, runtime, created_at, updated_at)
          VALUES ('a1', 'Agent 1', 'claude', ?, ?)`,
@@ -256,48 +396,54 @@ describe("UsageLedger and task usage queries", () => {
         now,
         now,
       );
-      // Usage rows for s1 (in r1 and r2) and s2 (in r3)
+
+      // Legacy row (no task_id / task_run_id) in r1's time window
       store.run(
         `INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model,
           input, output, cache_read, cache_write, reasoning, total, cache_reported, cost, price_known, status)
-         VALUES (?, 's1', 'a1', NULL, 'claude', 'claude-opus-5', 1000, 200, 0, 0, NULL, 1200, 0, 0.01, 1, 'ok')`,
+         VALUES (?, 's1', 'a1', NULL, 'claude', 'claude-opus-5', 1000, 200, 0, 0, NULL, 1200, 0, 0, 0, 'ok')`,
         now - 8_000,
       );
+      // Direct row with explicit task_id + task_run_id = 'r2' EVEN THOUGH `at` is slightly outside r2's window
       store.run(
-        `INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model,
+        `INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
           input, output, cache_read, cache_write, reasoning, total, cache_reported, cost, price_known, status)
-         VALUES (?, 's1', 'a1', NULL, 'claude', 'claude-opus-5', 2000, 300, 0, 0, NULL, 2300, 0, 0.02, 1, 'ok')`,
-        now - 2_000,
+         VALUES (?, 's1', 'a1', NULL, 't-parent', 'r2', 'claude', 'claude-opus-5', 2000, 300, 0, 0, NULL, 2300, 0, 0, 0, 'ok')`,
+        now - 6_000,
       );
+      // Direct row on child task r3
       store.run(
-        `INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model,
+        `INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model,
           input, output, cache_read, cache_write, reasoning, total, cache_reported, cost, price_known, status)
-         VALUES (?, 's2', 'a1', NULL, 'claude', 'claude-opus-5', 500, 100, 0, 0, NULL, 600, 0, 0.005, 1, 'ok')`,
+         VALUES (?, 's2', 'a1', NULL, 't-child', 'r3', 'claude', 'claude-opus-5', 500, 100, 0, 0, NULL, 600, 0, 0, 0, 'ok')`,
         now - 7_000,
       );
 
-      const parentOnly = computeTaskUsage(store, "t-parent", false);
+      const parentOnly = computeTaskUsage(store, "t-parent", false, pricing);
       expect(parentOnly.totals.tokens?.total).toBe(3_500);
       expect(parentOnly.runs).toHaveLength(2);
+      // Legacy row went to r1, direct task_run_id row went strictly to r2 despite timestamp!
       expect(parentOnly.runs[0]!.tokens?.total).toBe(1_200);
       expect(parentOnly.runs[1]!.tokens?.total).toBe(2_300);
+      // Live-evaluated cost across r1 (1k*5 + 200*25 = 0.01) + r2 (2k*5 + 300*25 = 0.0175) = 0.0275
+      expect(parentOnly.totals.tokens?.cost).toBeCloseTo(0.0275, 9);
 
-      const withSubtasks = computeTaskUsage(store, "t-parent", true);
+      const withSubtasks = computeTaskUsage(store, "t-parent", true, pricing);
       expect(withSubtasks.totals.tokens?.total).toBe(4_100);
       expect(withSubtasks.taskIds).toEqual(["t-parent", "t-child"]);
 
-      const brief = computeTaskUsageBrief(store, "t-parent", true);
+      const brief = computeTaskUsageBrief(store, "t-parent", true, pricing);
       expect(brief?.tokens?.total).toBe(4_100);
       expect(brief?.model).toBe("claude-opus-5");
 
-      // A row from before either run of the shared session belongs to the first run, not the last.
+      // Legacy row from before either run of the shared session falls back to the first run.
       store.run(
         `INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model,
           input, output, cache_read, cache_write, reasoning, total, cache_reported, cost, price_known, status)
-         VALUES (?, 's1', 'a1', NULL, 'claude', 'claude-opus-5', 50, 50, 0, 0, NULL, 100, 0, 0, 1, 'ok')`,
+         VALUES (?, 's1', 'a1', NULL, 'claude', 'claude-opus-5', 50, 50, 0, 0, NULL, 100, 0, 0, 0, 'ok')`,
         now - 20_000,
       );
-      const early = computeTaskUsage(store, "t-parent", false);
+      const early = computeTaskUsage(store, "t-parent", false, pricing);
       expect(early.runs[0]!.tokens?.total).toBe(1_300);
       expect(early.runs[1]!.tokens?.total).toBe(2_300);
       expect(early.totals.tokens?.total).toBe(3_600);

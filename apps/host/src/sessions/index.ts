@@ -79,9 +79,17 @@ import { modelAskedFor } from "./model-id";
 import { type RemoteRuntimes, type Taken, ThinRuntime } from "../ssh/runtimes";
 import { messageOf, newId, type Row, type Store } from "../store";
 import { publish } from "../wire";
+import { aggregateSessionUsage } from "../usage/aggregate";
 import { PriceCatalog } from "../usage/pricing";
 import { restored, SessionContext, type ContextSaved } from "./context";
-import { emptyUsage, Fold, type RunEnd } from "./fold";
+import {
+  type ChargedBaseline,
+  type CommittedUsage,
+  emptyUsage,
+  Fold,
+  parseChargedBaseline,
+  type RunEnd,
+} from "./fold";
 
 /** Rows of a transcript a client is sent; older ones are paged for with `sessions.history`. */
 const TRANSCRIPT_WINDOW = 200;
@@ -145,10 +153,15 @@ export interface SessionRecord {
    * taking the session up again folds nothing twice. Null on this machine's.
    */
   remoteSeq: number | null;
+  /**
+   * Last persisted cumulative usage baseline (`{ root?, total? }`) so resuming after an idle
+   * release or host restart does not re-bill historical turns.
+   */
+  chargedUsage?: ChargedBaseline | null;
 }
 
 const COLUMNS =
-  "id, agent_id, conversation_id, task_id, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq";
+  "id, agent_id, conversation_id, task_id, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage";
 
 /** The host's tools of one task session, served over MCP: what a runtime session is opened with, and how to stop serving them. */
 export interface TaskToolServer {
@@ -191,6 +204,8 @@ interface Turn {
   rows: AgentMessage[];
   done: Promise<RunEnd>;
   settle: (end: RunEnd) => void;
+  /** Active task_run.id when this turn executes a task run, for direct usage attribution. */
+  taskRunId: string | null;
 }
 
 /** A rough count of what a message holds, as eta estimates it: four characters a token. */
@@ -220,6 +235,7 @@ function recordOf(row: Row): SessionRecord {
     updatedAt: Number(row.updated_at),
     lastSeq: Number(row.last_seq),
     remoteSeq: (row.remote_seq as number | null | undefined) ?? null,
+    chargedUsage: parseChargedBaseline(row.charged_usage),
     context:
       row.context_observed_at === null || row.context_observed_at === undefined
         ? null
@@ -532,6 +548,8 @@ export class Live {
     rows: AgentMessage[],
     fold: Fold,
     remoteSeq: number | null,
+    extraUsage: readonly CommittedUsage[],
+    taskRunId: string | null,
   ) => void;
   readonly #onChange: (live: Live) => void;
   readonly #onIdle: (live: Live) => void;
@@ -562,8 +580,8 @@ export class Live {
   #turn: Turn | undefined;
   /** The turn whose stop was asked (`abort`): it is stopped, not failed, however the machine ends it. */
   #stopping: Turn | undefined;
-  /** The running token total the last message was charged up to; a reopened runtime counts anew. */
-  #charged: TokenTotals | undefined;
+  /** The running token total baseline the last message was charged up to; persisted on `session`. */
+  #charged: ChargedBaseline | undefined;
   #model: string | null;
   #gone = false;
   #idle: ReturnType<typeof setTimeout> | undefined;
@@ -611,6 +629,8 @@ export class Live {
       rows: AgentMessage[],
       fold: Fold,
       remoteSeq: number | null,
+      extraUsage: readonly CommittedUsage[],
+      taskRunId: string | null,
     ) => void;
     onChange: (live: Live) => void;
     onIdle: (live: Live) => void;
@@ -626,6 +646,8 @@ export class Live {
       | undefined;
     /** A turn is under way on the machine there: it is this host's from the first record replayed. */
     underWay?: boolean | undefined;
+    /** The task run owning the rejoined turn, when a task run is taken up again. */
+    taskRunId?: string | null | undefined;
     /** The runtime takes images (`capabilities.images`). Anything else is not handed one. */
     images?: boolean | undefined;
     /** A question the runtime asks the person during a turn (`TurnOpen.onAsk`). */
@@ -642,6 +664,9 @@ export class Live {
     this.remote = options.remote === true;
     this.#images = options.images === true;
     this.#onAsk = options.onAsk;
+    // Restore persisted baseline so resumed/reopened runtimes that report cumulative totals
+    // across turns do not re-bill historical usage.
+    this.#charged = options.record.chargedUsage ?? undefined;
     // The machine tells of every session of its that is over, by the machine's id of it: of this
     // one's alone is something made. (Told of any one's, as this was, every session of the machine
     // took the first to end for its own end, and ended its turn as failed.)
@@ -669,7 +694,7 @@ export class Live {
         ? undefined
         : { sessionId: options.session.id, afterSeq: this.#skipBefore };
     if (cursor !== undefined && options.underWay === true)
-      this.#rejoined = this.#outcome(this.#begin());
+      this.#rejoined = this.#outcome(this.#begin(options.taskRunId ?? null));
     // Claude Code's reading is in its turn's result frame: its frames are read, and before the
     // events oar read out of them (observers hear a record in the order they came).
     this.#offFrames =
@@ -951,6 +976,7 @@ export class Live {
     onStart?: (start: { runFrom: number; sessionId: string }) => void,
     images: readonly InputImage[] = [],
     origin?: InputOrigin,
+    taskRunId: string | null = null,
   ): Promise<RunOutcome> {
     const runFrom = this.record.lastSeq;
     if (this.#gone) throw new Gone();
@@ -964,7 +990,7 @@ export class Live {
     );
     let settle!: (end: RunEnd) => void;
     const done = new Promise<RunEnd>((resolve) => (settle = resolve));
-    const turn: Turn = { id: newId(), fold, rows: [], done, settle };
+    const turn: Turn = { id: newId(), fold, rows: [], done, settle, taskRunId };
     this.#turn = turn;
     // The briefing waits in the fold: it is written only once the runtime has taken it.
     fold.user(text);
@@ -1023,7 +1049,14 @@ export class Live {
     );
     let settle!: (end: RunEnd) => void;
     const done = new Promise<RunEnd>((resolve) => (settle = resolve));
-    const turn: Turn = { id: newId(), fold, rows: [], done, settle };
+    const turn: Turn = {
+      id: newId(),
+      fold,
+      rows: [],
+      done,
+      settle,
+      taskRunId: null,
+    };
     this.#turn = turn;
     fold.user(text);
     this.#onChange(this);
@@ -1175,7 +1208,7 @@ export class Live {
   }
 
   /** A turn of this host's, for one that is under way on the machine already: what it says from here is folded into it. */
-  #begin(): Turn {
+  #begin(taskRunId: string | null = null): Turn {
     let settle!: (end: RunEnd) => void;
     const done = new Promise<RunEnd>((resolve) => (settle = resolve));
     const turn: Turn = {
@@ -1184,6 +1217,7 @@ export class Live {
       rows: [],
       done,
       settle,
+      taskRunId,
     };
     this.#turn = turn;
     this.#disarmIdle();
@@ -1288,6 +1322,7 @@ export class Live {
   /** Hand what the fold committed since last time to the store, in order, with where the machine's stream stands. */
   #commit(turn: Turn): void {
     const rows = turn.fold.take();
+    const extraUsage = turn.fold.takeExtraUsage();
     // A message that committed is over: how fast it was written is a fact now, not an estimate.
     for (const row of rows)
       if (row.role === "assistant" && row === this.#measuring)
@@ -1299,7 +1334,7 @@ export class Live {
       this.#measuring = open;
       if (open !== undefined) this.#restart();
     }
-    if (rows.length === 0) return;
+    if (rows.length === 0 && extraUsage.length === 0) return;
     turn.rows.push(...rows);
     // Where the transcript stands for the store: through the record just folded when no message
     // is being written, and before the one being written otherwise. What went into that one is in
@@ -1310,6 +1345,8 @@ export class Live {
       rows,
       turn.fold,
       turn.fold.open === undefined ? this.#remoteSeq : this.#beforeOpen,
+      extraUsage,
+      turn.taskRunId,
     );
   }
 
@@ -1403,7 +1440,7 @@ export class Live {
     if (this.#stopping === turn) this.#stopping = undefined;
     if (this.#turn !== turn) return;
     this.#turn = undefined;
-    this.#charged = turn.fold.charged;
+    this.#charged = turn.fold.chargedBaseline;
     this.#context.end();
     this.#restart();
     turn.settle(end);
@@ -1636,6 +1673,7 @@ export class Sessions {
       lastSeq: 0,
       context: null,
       remoteSeq: null,
+      chargedUsage: null,
     };
     this.#insert(record);
     this.#show(record);
@@ -1774,6 +1812,7 @@ export class Sessions {
       lastSeq: 0,
       context: null,
       remoteSeq: null,
+      chargedUsage: null,
     };
     this.#store.transaction(() => {
       this.#insert(record);
@@ -1856,6 +1895,8 @@ export class Sessions {
        * is wrapped around it (`conversations/slash.ts`).
        */
       verbatim?: boolean;
+      /** Active task_run.id when running a task, for direct usage row attribution. */
+      taskRunId?: string | null;
     } = {},
   ): Promise<RunOutcome & { record: SessionRecord }> {
     let first = await this.open(record, agent, name, hooks);
@@ -1873,6 +1914,7 @@ export class Sessions {
             hooks.onStart,
             hooks.images ?? [],
             hooks.origin,
+            hooks.taskRunId ?? null,
           )),
           record: first.record,
         };
@@ -1925,6 +1967,7 @@ export class Sessions {
     record: SessionRecord,
     agent: AgentSnapshot,
     tools?: TaskToolServer | undefined,
+    taskRunId?: string | null | undefined,
   ): Promise<
     | { live: Live; outcome: Promise<RunOutcome> | null }
     | { gone: true; why: string }
@@ -1957,8 +2000,8 @@ export class Sessions {
       resumed: true,
       instructed: true,
       warn: this.#warn,
-      onCommit: (open, rows, fold, seq) =>
-        this.#append(open.record, rows, fold, seq),
+      onCommit: (open, rows, fold, seq, extraUsage, runId) =>
+        this.#append(open.record, rows, fold, seq, extraUsage, runId),
       onChange: (open) => this.#changed(open.record.id),
       onIdle: (open) => void this.#letGo(open),
       onContext: (open, saved) => this.#saveContext(open.record, saved),
@@ -1966,6 +2009,7 @@ export class Sessions {
       // The turn is begun before the replay, as one still going there is, so that what it said
       // from where the transcript stood is folded into it and not passed over.
       underWay: taken.underWay || ended,
+      taskRunId: taskRunId ?? null,
       remote: true,
       closed: (handler) => remote.onClosed(handler),
       tools,
@@ -2456,37 +2500,13 @@ export class Sessions {
       : undefined;
   }
 
-  /** What the session cost so far: zero when the runtime has reported nothing. */
+  /** What the session cost so far (evaluated live against the catalog): zero when nothing reported. */
   usage(record: SessionRecord): Usage {
-    const row = this.#store.get<Row>(
-      "SELECT SUM(input) AS input, SUM(output) AS output, SUM(cache_read) AS cache_read, SUM(cache_write) AS cache_write, SUM(reasoning) AS reasoning, SUM(total) AS total, SUM(cost) AS cost FROM usage WHERE session_id = ?",
+    return aggregateSessionUsage(
+      this.#store,
       record.id,
-    );
-    const count = (value: unknown): number =>
-      typeof value === "number" ? value : 0;
-    const input = count(row?.input);
-    const output = count(row?.output);
-    const cacheRead = count(row?.cache_read);
-    const cacheWrite = count(row?.cache_write);
-    const totalCost = count(row?.cost);
-    return {
-      ...emptyUsage(),
-      input,
-      output,
-      cacheRead,
-      cacheWrite,
-      ...(typeof row?.reasoning === "number"
-        ? { reasoning: row.reasoning }
-        : {}),
-      totalTokens: count(row?.total) || input + output + cacheRead + cacheWrite,
-      cost: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        total: totalCost,
-      },
-    };
+      this.#pricing,
+    ).toSessionUsage();
   }
 
   /** The model the session runs on, and the thinking level it was asked for. */
@@ -2531,24 +2551,18 @@ export class Sessions {
    * null (never a zero that was not one), and one some reported is marked partial.
    */
   spend(record: SessionRecord): MemberSpend {
-    const row = this.#store.get<Row>(
-      "SELECT COUNT(*) AS messages, SUM(input) AS input, SUM(output) AS output, SUM(cache_read) + SUM(cache_write) AS cache, SUM(cache_reported) AS with_cache FROM usage WHERE session_id = ?",
+    return aggregateSessionUsage(
+      this.#store,
       record.id,
-    );
-    const count = Number(row?.messages ?? 0);
-    if (count === 0) return { input: null, output: null, cache: null };
-    const cached = Number(row?.with_cache ?? 0);
-    return {
-      input: { value: Number(row?.input ?? 0), coverage: "complete" },
-      output: { value: Number(row?.output ?? 0), coverage: "complete" },
-      cache:
-        cached === 0
-          ? null
-          : {
-              value: Number(row?.cache ?? 0),
-              coverage: cached === count ? "complete" : "partial",
-            },
-    };
+      this.#pricing,
+    ).toMemberSpend();
+  }
+
+  /** Push updated usage sections for all shown sessions (e.g. after catalog refresh or custom price change). */
+  pushAllUsage(): void {
+    for (const id of this.#shown.keys()) {
+      this.#wire.push(`sessions.${id}`);
+    }
   }
 
   /** Keep what a reading was, with the session: it is told the same after a restart. */
@@ -2666,8 +2680,8 @@ export class Sessions {
       resumed: record.nativeId !== null,
       instructed: started.instructed,
       warn: this.#warn,
-      onCommit: (open, rows, fold, seq) =>
-        this.#append(open.record, rows, fold, seq),
+      onCommit: (open, rows, fold, seq, extraUsage, runId) =>
+        this.#append(open.record, rows, fold, seq, extraUsage, runId),
       onChange: (open) => this.#changed(open.record.id),
       onIdle: (open) => void this.#letGo(open),
       onContext: (open, saved) => this.#saveContext(open.record, saved),
@@ -2939,6 +2953,7 @@ export class Sessions {
       lastSeq: 0,
       context: null,
       remoteSeq: null,
+      chargedUsage: null,
     };
     this.#store.transaction(() => {
       this.#store.run(
@@ -2981,7 +2996,7 @@ export class Sessions {
 
   #insert(record: SessionRecord): void {
     this.#store.run(
-      "INSERT INTO session (id, agent_id, conversation_id, task_id, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO session (id, agent_id, conversation_id, task_id, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       record.id,
       record.agentId,
       record.conversationId,
@@ -2996,17 +3011,21 @@ export class Sessions {
       record.lastSeq,
       ...contextOf(record.context),
       record.remoteSeq,
+      record.chargedUsage == null ? null : JSON.stringify(record.chargedUsage),
     );
   }
 
-  /** Write what a turn committed, in order; usage rides with each assistant message that reported it. */
+  /** Write what a turn committed, in order; usage rides with each assistant message that reported it, plus any trailing turn-end usage. */
   #append(
     record: SessionRecord,
     rows: readonly AgentMessage[],
     fold: Fold,
     remoteSeq: number | null = null,
+    extraUsage: readonly CommittedUsage[] = [],
+    taskRunId: string | null = null,
   ): void {
     const now = this.#now();
+    let usageWritten = false;
     this.#store.transaction(() => {
       let seq = record.lastSeq;
       for (const row of rows) {
@@ -3018,21 +3037,44 @@ export class Sessions {
           JSON.stringify(row),
           row.timestamp,
         );
-        if (row.role === "assistant") this.#noteUsage(record, row, fold, now);
+        if (row.role === "assistant") {
+          if (this.#noteUsage(record, row, fold, now, taskRunId)) {
+            usageWritten = true;
+          }
+        }
       }
+      for (const extra of extraUsage) {
+        this.#insertUsageRow(record, {
+          at: now,
+          model: extra.model,
+          usage: extra.usage,
+          cacheReported: extra.cacheReported,
+          cacheWrite1h: extra.cacheWrite1h,
+          status: extra.status,
+          error: extra.error ?? null,
+          taskRunId,
+        });
+        usageWritten = true;
+      }
+      const nextBaseline = fold.chargedBaseline ?? null;
+      const serializedBaseline =
+        nextBaseline === null ? null : JSON.stringify(nextBaseline);
       // On an SSH machine's session, where its stream stands too: a host taking the session up
-      // again folds nothing twice.
+      // again folds nothing twice. Persist `charged_usage` so a resumed session keeps its baseline.
       this.#store.run(
-        "UPDATE session SET last_seq = ?, updated_at = ?, remote_seq = COALESCE(?, remote_seq) WHERE id = ?",
+        "UPDATE session SET last_seq = ?, updated_at = ?, remote_seq = COALESCE(?, remote_seq), charged_usage = COALESCE(?, charged_usage) WHERE id = ?",
         seq,
         now,
         remoteSeq,
+        serializedBaseline,
         record.id,
       );
       record.lastSeq = seq;
       record.updatedAt = now;
       if (remoteSeq !== null) record.remoteSeq = remoteSeq;
+      if (nextBaseline !== null) record.chargedUsage = nextBaseline;
     });
+    if (usageWritten) this.#onUsage?.(record);
   }
 
   #noteUsage(
@@ -3040,7 +3082,8 @@ export class Sessions {
     message: Extract<AgentMessage, { role: "assistant" }>,
     fold: Fold,
     at: number,
-  ): void {
+    taskRunId: string | null,
+  ): boolean {
     const reported = modelAskedFor(message.model);
     if (reported !== null && record.model !== reported) {
       // An id the CLI named, kept for the next launch. A display name is not:
@@ -3053,45 +3096,80 @@ export class Sessions {
       );
     }
     // A runtime that reported no total said nothing: that is no row, never a zero.
-    if (!fold.reported(message)) return;
-    const usage = message.usage;
+    if (!fold.reported(message)) return false;
+    this.#insertUsageRow(record, {
+      at,
+      model: message.model,
+      usage: message.usage,
+      cacheReported: fold.reportedCache(message),
+      cacheWrite1h: fold.cacheWrite1h(message),
+      status:
+        message.stopReason === "error"
+          ? "error"
+          : message.stopReason === "aborted"
+            ? "aborted"
+            : "ok",
+      error: message.errorMessage ?? null,
+      taskRunId,
+    });
+    return true;
+  }
+
+  #insertUsageRow(
+    record: SessionRecord,
+    entry: {
+      at: number;
+      model: string;
+      usage: Usage;
+      cacheReported: boolean;
+      cacheWrite1h: number | null;
+      status: "ok" | "error" | "aborted";
+      error: string | null;
+      taskRunId: string | null;
+    },
+  ): void {
+    const { usage } = entry;
+    const providerCost =
+      Number.isFinite(usage.cost.total) && usage.cost.total > 0
+        ? usage.cost.total
+        : null;
     const priced = this.#pricing.price(
       record.runtime,
-      message.model,
+      entry.model,
       {
         input: usage.input,
         output: usage.output,
         cacheRead: usage.cacheRead,
         cacheWrite: usage.cacheWrite,
+        cacheWrite1h: entry.cacheWrite1h ?? undefined,
         reasoning: usage.reasoning,
       },
-      usage.cost.total > 0 ? usage.cost.total : undefined,
+      providerCost ?? undefined,
     );
     this.#store.run(
-      "INSERT INTO usage (at, session_id, agent_id, conversation_id, provider, model, input, output, cache_read, cache_write, reasoning, total, cache_reported, cost, price_known, status, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      at,
+      "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      entry.at,
       record.id,
       record.agentId,
       record.conversationId,
+      record.taskId,
+      entry.taskRunId,
       record.runtime,
-      message.model,
+      entry.model,
       usage.input,
       usage.output,
       usage.cacheRead,
       usage.cacheWrite,
+      entry.cacheWrite1h,
       usage.reasoning ?? null,
       usage.totalTokens,
-      fold.reportedCache(message) ? 1 : 0,
+      entry.cacheReported ? 1 : 0,
       priced.cost,
       priced.priceKnown ? 1 : 0,
-      message.stopReason === "error"
-        ? "error"
-        : message.stopReason === "aborted"
-          ? "aborted"
-          : "ok",
-      message.errorMessage ?? null,
+      providerCost,
+      entry.status,
+      entry.error,
     );
-    this.#onUsage?.(record);
   }
 
   #rows(

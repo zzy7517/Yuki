@@ -1513,7 +1513,12 @@ export class TaskRunner implements TaskRuns {
       record.taskId === null
         ? undefined
         : await this.#deps.tools?.(agent.id, record.taskId);
-    const taken = await this.#deps.sessions.rejoin(record, agent, tools);
+    const taken = await this.#deps.sessions.rejoin(
+      record,
+      agent,
+      tools,
+      run.id,
+    );
     if ("gone" in taken) {
       await tools?.close().catch(() => undefined);
       return gone(taken.why);
@@ -1927,6 +1932,7 @@ export class TaskRunner implements TaskRuns {
             {
               go: () => !this.#closing && live.stopped === undefined,
               images,
+              taskRunId: run.id,
             },
           );
         } catch (error) {

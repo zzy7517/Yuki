@@ -45,6 +45,7 @@ import type {
   TaskWorkspaceMode,
 } from "./tasks";
 import type { SessionHistoryResult, SessionImage } from "./types";
+import type { CustomModelPrice } from "./usage";
 import type {
   WorkspacesRemoveResult,
   WorkspacesRunNowResult,
@@ -155,7 +156,7 @@ export const OPERATION_ACTIONS = {
     "setSettings",
     "workspaceFor",
   ],
-  usage: ["refreshPricing"],
+  usage: ["refreshPricing", "setCustomPrice", "deleteCustomPrice"],
   workspaces: ["scan", "setSettings", "runNow", "remove"],
 } as const;
 
@@ -211,6 +212,8 @@ export interface OperationResults extends UnknownResults {
   usage: {
     /** Not written down either: the host's own `RefreshResult` (`usage/pricing.ts`). */
     refreshPricing: unknown;
+    setCustomPrice: CustomModelPrice;
+    deleteCustomPrice: { removed: boolean };
   };
   workspaces: {
     scan: WorkspacesScanResult;
@@ -399,9 +402,22 @@ export interface InboxArgs {
 
 /* ------------------------------------------------------------------ usage */
 
-/** What a usage call reads: nothing, and it asks the pricing source again anyway. */
+/** What a usage call reads: pricing refresh or host-persisted custom model price overrides. */
 export interface UsageArgs {
   refreshPricing: Record<string, never>;
+  setCustomPrice: {
+    provider?: string;
+    model: string;
+    input: number;
+    output: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    cacheWrite1h?: number;
+  };
+  deleteCustomPrice: {
+    provider?: string;
+    model: string;
+  };
 }
 
 /* ------------------------------------------------------------------ agents */

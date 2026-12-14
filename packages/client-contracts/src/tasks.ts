@@ -937,13 +937,25 @@ export interface TaskTokenTotals {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** Portion of `cacheWrite` billed at 1-hour retention TTL. Absent from older hosts. */
+  cacheWrite1h?: number;
   /** A subset of `output`. Null when none of the messages broke reasoning out. */
   reasoning: number | null;
   total: number;
   /** USD cost summed from priced rows; null when no row was priced. Absent from older hosts. */
   cost?: number | null;
+  /** Portion of `cost` from authoritative provider-reported cost. Absent from older hosts. */
+  providerCost?: number;
   /** Requests whose model had no known price. Absent from older hosts. */
   unpriced?: number;
+  /** Total tokens belonging to unpriced requests. Absent from older hosts. */
+  unpricedTokens?: number;
+  /** Prompt tokens across requests where runtime reported cache counters separately. */
+  cacheReportedPrompt?: number;
+  /** Cache read tokens across requests where runtime reported cache counters separately. */
+  cacheReportedRead?: number;
+  /** Net USD saved by prompt cache reads relative to full input pricing. */
+  cacheSavings?: number;
 }
 
 /**

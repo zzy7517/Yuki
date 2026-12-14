@@ -18,6 +18,9 @@
  * - Only the root agent's facts become the transcript. A runtime's own subagent works inside one
  *   of the root's tool calls, so its steps ride on that call's result as `details.children`.
  * - Usage is a running total from oar; a message costs what the total grew by since the last one.
+ *   Child agent usage, session-wide `UsageReport.total` excess (subagents, sidechains, compaction),
+ *   per-report `cacheWriteByTtl["1h"]`, and trailing usage arriving after the last open message has
+ *   already closed are all accounted without double-counting.
  */
 import type {
   CredentialProblem,
@@ -25,6 +28,7 @@ import type {
   FailureClass,
   TokenTotals,
   ToolOutputPart,
+  UsageReport,
 } from "@botiverse/oar";
 import type {
   AgentMessage,
@@ -80,6 +84,79 @@ export type RunEnd =
       /** For a sign-in failure, which one it is when the runtime says. */
       credential?: CredentialProblem | undefined;
     };
+
+/**
+ * Persisted cumulative usage baseline for a session across turns, idle releases, and restarts.
+ * Keeps root-agent `tokens` and session-wide `total` baselines separately so reconciling
+ * `UsageReport.total` neither drops nor double-counts subagents/compaction.
+ */
+export interface ChargedBaseline {
+  readonly root?: TokenTotals | undefined;
+  readonly total?: TokenTotals | undefined;
+}
+
+/**
+ * Usage committed when no open assistant message existed to carry it (for example a Claude `result`
+ * frame arriving after the final tool-calling message already closed, or a turn with only usage).
+ */
+export interface CommittedUsage {
+  readonly model: string;
+  readonly usage: Usage;
+  readonly cacheReported: boolean;
+  readonly cacheWrite1h: number | null;
+  readonly status: "ok" | "error" | "aborted";
+  readonly error?: string | undefined;
+  readonly at: number;
+}
+
+interface BilledAccumulator {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning: number;
+}
+
+function zeroBilled(): BilledAccumulator {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+}
+
+function addBilled(acc: BilledAccumulator, usage: Usage): void {
+  acc.input += usage.input;
+  acc.output += usage.output;
+  acc.cacheRead += usage.cacheRead;
+  acc.cacheWrite += usage.cacheWrite;
+  acc.reasoning += usage.reasoning ?? 0;
+}
+
+function isTokenTotals(value: unknown): value is TokenTotals {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as TokenTotals).input === "number" &&
+    typeof (value as TokenTotals).output === "number"
+  );
+}
+
+/** Parse a persisted `session.charged_usage` JSON column back into a `ChargedBaseline`. */
+export function parseChargedBaseline(raw: unknown): ChargedBaseline | null {
+  if (typeof raw !== "string" || raw.trim() === "") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (isTokenTotals(parsed)) return { root: parsed };
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const rec = parsed as Record<string, unknown>;
+    const root = isTokenTotals(rec.root) ? rec.root : undefined;
+    const total = isTokenTotals(rec.total) ? rec.total : undefined;
+    if (root === undefined && total === undefined) return null;
+    return {
+      ...(root === undefined ? {} : { root }),
+      ...(total === undefined ? {} : { total }),
+    };
+  } catch {
+    return null;
+  }
+}
 
 export function emptyUsage(): Usage {
   return {
@@ -191,39 +268,73 @@ interface PendingCall {
   children: ChildStep[];
 }
 
+interface ReportedMeta {
+  readonly cache: boolean;
+  readonly cacheWrite1h: number | null;
+}
+
 /**
  * One run's fold: from the prompt that opened it to the turn's end. What it commits goes to
- * `take()`; the message still being written is `streaming()`.
+ * `take()`; trailing usage with no open assistant message goes to `takeExtraUsage()`; the message
+ * still being written is `streaming()`.
  */
 export class Fold {
   readonly #runtime: string;
   #model: string;
-  /** The running total the last message was charged up to. */
-  #charged: TokenTotals | undefined;
-  /** The running total the runtime reported last. */
-  #reported: TokenTotals | undefined;
+  /** The running root total the last message was charged up to. */
+  #chargedRoot: TokenTotals | undefined;
+  /** The running session-wide `UsageReport.total` last accounted up to. */
+  #chargedTotal: TokenTotals | undefined;
+  /** Per-subagent-path running totals charged within this turn. */
+  readonly #chargedChildren = new Map<string, TokenTotals>();
+  /** Latest root `UsageReport.tokens` awaiting commit. */
+  #reportedRoot: TokenTotals | undefined;
+  /** Latest session-wide `UsageReport.total` awaiting commit. */
+  #reportedTotal: TokenTotals | undefined;
+  /** Latest child-path `UsageReport.tokens` awaiting commit. */
+  readonly #reportedChildren = new Map<string, TokenTotals>();
+  /** Non-cumulative 1h prompt-cache write tokens reported since the last usage drain. */
+  #reportedCache1h: number | null = null;
+  /** Tokens already billed via root/child paths since the last `UsageReport.total` reconciliation. */
+  #billedSinceTotal: BilledAccumulator = zeroBilled();
+  /** Whether at least one usage commit already happened in this turn. */
+  #hadUsageInTurn = false;
   #open: OpenMessage | undefined;
   readonly #pending = new Map<string, PendingCall>();
   #rows: AgentMessage[] = [];
+  #extraUsage: CommittedUsage[] = [];
   /**
-   * The assistant messages that committed with a usage report, and whether that report told the
-   * cache counters apart from the rest of the input; the others said nothing.
+   * The assistant messages that committed with a usage report, whether that report told the
+   * cache counters apart from the rest of the input, and any 1h cache-write split.
    */
-  readonly #reportedOf = new WeakMap<object, { cache: boolean }>();
+  readonly #reportedOf = new WeakMap<object, ReportedMeta>();
   /** Timestamps only move forward, so a client can tell the streamed message from a committed one. */
   #clock = 0;
 
   /**
-   * @param charged the total charged before this run: usage is counted from the session's opening
+   * @param charged the total (or full baseline) charged before this run: usage is counted from the session's opening
    */
   constructor(
     runtime: string,
     model: string,
-    charged: TokenTotals | undefined,
+    charged: TokenTotals | ChargedBaseline | undefined,
   ) {
     this.#runtime = runtime;
     this.#model = model;
-    this.#charged = charged;
+    if (charged !== undefined) {
+      if (isTokenTotals(charged)) {
+        this.#chargedRoot = charged;
+      } else {
+        this.#chargedRoot = charged.root;
+        this.#chargedTotal = charged.total;
+      }
+    }
+    // If prior turns only reported root `tokens` (never session `total`), remember that those
+    // root tokens were already billed so a later `total` frame only adds the unattributed excess.
+    if (this.#chargedRoot !== undefined && this.#chargedTotal === undefined) {
+      const prior = usageBetween(undefined, this.#chargedRoot);
+      if (prior !== undefined) addBilled(this.#billedSinceTotal, prior);
+    }
   }
 
   /** The model in effect, as the runtime last reported it (or as it was asked for). */
@@ -231,9 +342,24 @@ export class Fold {
     return this.#model;
   }
 
-  /** The total charged so far, for the next run of the same runtime session to start from. */
+  /**
+   * The root total charged so far (or session total when only `total` was ever reported), for
+   * callers that inspect or pass a single `TokenTotals`.
+   */
   get charged(): TokenTotals | undefined {
-    return this.#charged;
+    return this.#chargedRoot ?? this.#chargedTotal;
+  }
+
+  /** Full persisted baseline (root + session total) for the next turn or after a restart. */
+  get chargedBaseline(): ChargedBaseline | undefined {
+    if (this.#chargedRoot === undefined && this.#chargedTotal === undefined)
+      return undefined;
+    return {
+      ...(this.#chargedRoot === undefined ? {} : { root: this.#chargedRoot }),
+      ...(this.#chargedTotal === undefined
+        ? {}
+        : { total: this.#chargedTotal }),
+    };
   }
 
   /** The assistant message being written, by reference: the same object for as long as it is. */
@@ -254,11 +380,23 @@ export class Fold {
     return this.#reportedOf.get(message)?.cache === true;
   }
 
+  /** The 1-hour cache-write portion of `message.usage.cacheWrite`, or null when TTL was not split. */
+  cacheWrite1h(message: AgentMessage): number | null {
+    return this.#reportedOf.get(message)?.cacheWrite1h ?? null;
+  }
+
   /** The rows committed since the last `take()`. */
   take(): AgentMessage[] {
     const rows = this.#rows;
     this.#rows = [];
     return rows;
+  }
+
+  /** Trailing/unattached usage committed without an open assistant message since the last call. */
+  takeExtraUsage(): CommittedUsage[] {
+    const extra = this.#extraUsage;
+    this.#extraUsage = [];
+    return extra;
   }
 
   /** The assistant message being written, while one is. */
@@ -276,7 +414,11 @@ export class Fold {
 
   see(event: Event): void {
     if (event.agentPath.length > 0) {
-      this.#seeChild(event);
+      if (event.kind === "usage") {
+        this.#recordUsageEvent(event.agentPath, event.usage);
+      } else {
+        this.#seeChild(event);
+      }
       return;
     }
     switch (event.kind) {
@@ -304,8 +446,7 @@ export class Fold {
         );
         break;
       case "usage":
-        if (event.usage.tokens !== undefined)
-          this.#reported = event.usage.tokens;
+        this.#recordUsageEvent(event.agentPath, event.usage);
         break;
       case "model":
         this.#model = event.model;
@@ -316,18 +457,44 @@ export class Fold {
   }
 
   /**
-   * The run's turn ended: the message in flight ends with it. A call that never came back gets a
-   * result that says so, or the transcript would hold a call nobody answered.
+   * The run's turn ended: the message in flight ends with it. Any usage reported after the last
+   * open message already closed (such as Claude's final `result` frame or subagent/compaction
+   * excess) is flushed via `takeExtraUsage()`. A call that never came back gets a result that says
+   * so, or the transcript would hold a call nobody answered.
    */
   end(end: RunEnd): void {
-    this.#close(
+    const stopReason: AssistantMessage["stopReason"] =
       end.status === "aborted"
         ? "aborted"
         : end.status === "failed"
           ? "error"
-          : "stop",
-      end.status === "failed" ? end.error : undefined,
-    );
+          : "stop";
+    const errorMessage = end.status === "failed" ? end.error : undefined;
+    this.#close(stopReason, errorMessage);
+    // Flush any usage that arrived when `#open` was undefined (e.g. turn tail / `result` frame
+    // after the final tool call closed, or a turn that emitted only usage).
+    const trailing = this.#takeUsage();
+    if (trailing !== undefined) {
+      const hasNonZero =
+        trailing.usage.totalTokens > 0 || (trailing.usage.reasoning ?? 0) > 0;
+      if (hasNonZero || !this.#hadUsageInTurn) {
+        this.#hadUsageInTurn = true;
+        this.#extraUsage.push({
+          model: this.#model,
+          usage: trailing.usage,
+          cacheReported: trailing.cache,
+          cacheWrite1h: trailing.cacheWrite1h,
+          status:
+            end.status === "failed"
+              ? "error"
+              : end.status === "aborted"
+                ? "aborted"
+                : "ok",
+          ...(errorMessage === undefined ? {} : { error: errorMessage }),
+          at: this.#stamp(),
+        });
+      }
+    }
     for (const [callId, call] of [...this.#pending]) {
       this.#result(
         callId,
@@ -354,20 +521,152 @@ export class Fold {
     return this.#clock;
   }
 
-  #takeUsage(): { usage: Usage; cache: boolean } | undefined {
-    const report = this.#reported;
-    this.#reported = undefined;
-    if (report === undefined) return undefined;
-    // Asked of the report alone: a baseline that once named the cache does not make this
-    // message's zeros facts.
-    const cache =
-      report.cacheRead !== undefined || report.cacheWrite !== undefined;
-    const reset = isCounterReset(this.#charged, report);
-    const usage = usageBetween(this.#charged, report);
-    // On a counter reset, start the new baseline from this report; otherwise keep optional
-    // counters that may disappear temporarily.
-    this.#charged = reset ? { ...report } : { ...this.#charged, ...report };
-    return { usage: usage!, cache };
+  #recordUsageEvent(agentPath: readonly string[], report: UsageReport): void {
+    if (report.tokens !== undefined) {
+      if (agentPath.length === 0) {
+        this.#reportedRoot = report.tokens;
+      } else {
+        this.#reportedChildren.set(JSON.stringify(agentPath), report.tokens);
+      }
+    }
+    if (report.total !== undefined) {
+      this.#reportedTotal = report.total;
+    }
+    if (report.cacheWriteByTtl !== undefined) {
+      const oneHour = report.cacheWriteByTtl["1h"];
+      const add =
+        typeof oneHour === "number" && Number.isFinite(oneHour) && oneHour > 0
+          ? oneHour
+          : 0;
+      this.#reportedCache1h = (this.#reportedCache1h ?? 0) + add;
+    }
+  }
+
+  #takeUsage():
+    | { usage: Usage; cache: boolean; cacheWrite1h: number | null }
+    | undefined {
+    const hasRoot = this.#reportedRoot !== undefined;
+    const hasTotal = this.#reportedTotal !== undefined;
+    const hasChildren = this.#reportedChildren.size > 0;
+    if (!hasRoot && !hasTotal && !hasChildren) {
+      this.#reportedCache1h = null;
+      return undefined;
+    }
+
+    let input = 0;
+    let output = 0;
+    let cacheRead = 0;
+    let cacheWrite = 0;
+    let reasoning = 0;
+    let hasReasoning = false;
+    let cache = false;
+
+    const addPart = (delta: Usage): void => {
+      input += delta.input;
+      output += delta.output;
+      cacheRead += delta.cacheRead;
+      cacheWrite += delta.cacheWrite;
+      if (delta.reasoning !== undefined) {
+        reasoning += delta.reasoning;
+        hasReasoning = true;
+      }
+    };
+
+    // 1. Root agent running total delta.
+    if (this.#reportedRoot !== undefined) {
+      const report = this.#reportedRoot;
+      this.#reportedRoot = undefined;
+      if (report.cacheRead !== undefined || report.cacheWrite !== undefined)
+        cache = true;
+      const reset = isCounterReset(this.#chargedRoot, report);
+      if (reset && this.#chargedTotal === undefined) {
+        this.#billedSinceTotal = zeroBilled();
+      }
+      const delta = usageBetween(this.#chargedRoot, report)!;
+      this.#chargedRoot = reset
+        ? { ...report }
+        : { ...this.#chargedRoot, ...report };
+      addPart(delta);
+      addBilled(this.#billedSinceTotal, delta);
+    }
+
+    // 2. Child agent-path running total deltas (subagents reporting their own tokens).
+    if (this.#reportedChildren.size > 0) {
+      for (const [pathKey, report] of this.#reportedChildren) {
+        if (report.cacheRead !== undefined || report.cacheWrite !== undefined)
+          cache = true;
+        const prev = this.#chargedChildren.get(pathKey);
+        const reset = isCounterReset(prev, report);
+        const delta = usageBetween(prev, report)!;
+        this.#chargedChildren.set(
+          pathKey,
+          reset ? { ...report } : { ...prev, ...report },
+        );
+        addPart(delta);
+        addBilled(this.#billedSinceTotal, delta);
+      }
+      this.#reportedChildren.clear();
+    }
+
+    // 3. Session-wide `UsageReport.total` reconciliation: add only the unattributed excess
+    // beyond what root + child paths already billed since the last `total` baseline.
+    if (this.#reportedTotal !== undefined) {
+      const report = this.#reportedTotal;
+      this.#reportedTotal = undefined;
+      if (report.cacheRead !== undefined || report.cacheWrite !== undefined)
+        cache = true;
+      const reset = isCounterReset(this.#chargedTotal, report);
+      const totalDelta = usageBetween(this.#chargedTotal, report)!;
+      this.#chargedTotal = reset
+        ? { ...report }
+        : { ...this.#chargedTotal, ...report };
+
+      const excessInput = Math.max(
+        0,
+        totalDelta.input - this.#billedSinceTotal.input,
+      );
+      const excessOutput = Math.max(
+        0,
+        totalDelta.output - this.#billedSinceTotal.output,
+      );
+      const excessCacheRead = Math.max(
+        0,
+        totalDelta.cacheRead - this.#billedSinceTotal.cacheRead,
+      );
+      const excessCacheWrite = Math.max(
+        0,
+        totalDelta.cacheWrite - this.#billedSinceTotal.cacheWrite,
+      );
+      input += excessInput;
+      output += excessOutput;
+      cacheRead += excessCacheRead;
+      cacheWrite += excessCacheWrite;
+      if (totalDelta.reasoning !== undefined) {
+        const excessReasoning = Math.max(
+          0,
+          totalDelta.reasoning - this.#billedSinceTotal.reasoning,
+        );
+        reasoning += excessReasoning;
+        hasReasoning = true;
+      }
+      this.#billedSinceTotal = zeroBilled();
+    }
+
+    const raw1h = this.#reportedCache1h;
+    this.#reportedCache1h = null;
+    const cacheWrite1h =
+      raw1h === null ? null : Math.min(Math.max(0, raw1h), cacheWrite);
+
+    const usage: Usage = {
+      ...emptyUsage(),
+      input,
+      output,
+      cacheRead,
+      cacheWrite,
+      ...(hasReasoning ? { reasoning } : {}),
+      totalTokens: input + output + cacheRead + cacheWrite,
+    };
+    return { usage, cache, cacheWrite1h };
   }
 
   #ensure(nativeId: string | undefined): OpenMessage {
@@ -570,8 +869,12 @@ export class Fold {
     if (errorMessage !== undefined) message.errorMessage = errorMessage;
     const reported = this.#takeUsage();
     if (reported !== undefined) {
+      this.#hadUsageInTurn = true;
       message.usage = reported.usage;
-      this.#reportedOf.set(message, { cache: reported.cache });
+      this.#reportedOf.set(message, {
+        cache: reported.cache,
+        cacheWrite1h: reported.cacheWrite1h,
+      });
     }
     this.#rows.push(message);
   }

@@ -429,6 +429,7 @@ export function registerProduct(deps: ProductDeps): Product {
   };
   const machineOf: MachineOf = (machineId) => machineAt(machineId, machineDeps);
 
+  const pricing = deps.pricing ?? new PriceCatalog();
   const tasks = new Tasks({
     store,
     wire,
@@ -458,6 +459,7 @@ export function registerProduct(deps: ProductDeps): Product {
     ...(deps.timer === undefined ? {} : { timer: deps.timer }),
     ...(deps.now === undefined ? {} : { now: deps.now }),
     ...(deps.taskRuns === undefined ? {} : { runs: deps.taskRuns }),
+    pricing,
     dataDir: deps.dataDir,
     worktreesDir: deps.worktreesDir,
     ssh,
@@ -491,8 +493,15 @@ export function registerProduct(deps: ProductDeps): Product {
     tasks.serveConversationTools(agentId, conversationId);
 
   const usage = new UsageLedger(store, {
-    pricing: deps.pricing ?? new PriceCatalog(),
+    pricing,
     now: deps.now,
+    onPricingChange: () => {
+      tasks.notifyAllUsage();
+      sessions.pushAllUsage();
+      for (const conversation of engine.conversations.list()) {
+        wire.push(`conversations.${conversation.id}`);
+      }
+    },
   });
   if (deps.usageHook !== undefined) {
     deps.usageHook.onUsage = (record) => {

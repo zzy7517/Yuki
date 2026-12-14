@@ -1,16 +1,27 @@
 /*
  * Task-level usage aggregation: `tasks.usage`, `tasks.<id>.usage`, and `BoardTaskView.usage` /
  * `usageWithSubtasks`.
+ *
+ * Uses the unified host evaluator (`../usage/aggregate.ts`) so prices reflect catalog refreshes and
+ * custom price overrides immediately. Attributes rows directly by `task_run_id` / `task_id` when
+ * recorded, falling back to `session_id` + run time window for legacy rows.
  */
 import type {
   TaskModelUsage,
   TaskRunStatus,
   TaskRunUsage,
-  TaskTokenTotals,
   TaskUsageBrief,
   TaskUsageView,
 } from "@eta/client-contracts";
 import type { Row, Store } from "../store";
+import {
+  evaluateUsageRow,
+  parseRawUsageRow,
+  RAW_USAGE_COLUMNS,
+  UsageAccumulator,
+  type RawUsageRow,
+} from "../usage/aggregate";
+import { PriceCatalog } from "../usage/pricing";
 
 interface RunRow {
   id: string;
@@ -24,52 +35,10 @@ interface RunRow {
   created_at: number;
 }
 
-interface UsageRow {
-  session_id: string;
-  at: number;
-  provider: string;
-  model: string;
-  input: number;
-  output: number;
-  cache_read: number;
-  cache_write: number;
-  reasoning: number | null;
-  total: number;
-  cost: number;
-  price_known: number;
-}
-
-function addTokens(
-  acc: TaskTokenTotals | null,
-  row: UsageRow,
-): TaskTokenTotals {
-  const input = (acc?.input ?? 0) + row.input;
-  const output = (acc?.output ?? 0) + row.output;
-  const cacheRead = (acc?.cacheRead ?? 0) + row.cache_read;
-  const cacheWrite = (acc?.cacheWrite ?? 0) + row.cache_write;
-  const reasoning =
-    row.reasoning !== null
-      ? (acc?.reasoning ?? 0) + row.reasoning
-      : (acc?.reasoning ?? null);
-  const total = (acc?.total ?? 0) + row.total;
-  const pricedBefore = acc?.cost !== undefined && acc.cost !== null;
-  const cost =
-    row.price_known === 1
-      ? (acc?.cost ?? 0) + row.cost
-      : pricedBefore
-        ? acc!.cost!
-        : null;
-  const unpriced = (acc?.unpriced ?? 0) + (row.price_known === 0 ? 1 : 0);
-  return {
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    reasoning,
-    total,
-    cost,
-    unpriced,
-  };
+let defaultCatalog: PriceCatalog | undefined;
+function fallbackCatalog(): PriceCatalog {
+  if (defaultCatalog === undefined) defaultCatalog = new PriceCatalog();
+  return defaultCatalog;
 }
 
 /** Return `[taskId, ...allDescendantIds]` when `includeSubtasks` is true, else `[taskId]`. */
@@ -108,7 +77,7 @@ export function taskAncestorIds(store: Store, taskId: string): string[] {
 function loadRunsAndUsage(
   store: Store,
   taskIds: string[],
-): { runs: RunRow[]; usageRows: UsageRow[] } {
+): { runs: RunRow[]; usageRows: RawUsageRow[] } {
   if (taskIds.length === 0) return { runs: [], usageRows: [] };
   const placeholders = taskIds.map(() => "?").join(", ");
   const runs = store.all<Row>(
@@ -128,83 +97,94 @@ function loadRunsAndUsage(
         .filter((s): s is string => typeof s === "string" && s !== ""),
     ),
   ];
-  if (sessionIds.length === 0) return { runs, usageRows: [] };
 
-  const sPlaceholders = sessionIds.map(() => "?").join(", ");
-  const rawUsage = store.all<Row>(
-    `SELECT session_id, at, provider, model,
-            COALESCE(input, 0) AS input,
-            COALESCE(output, 0) AS output,
-            COALESCE(cache_read, 0) AS cache_read,
-            COALESCE(cache_write, 0) AS cache_write,
-            reasoning,
-            COALESCE(total, 0) AS total,
-            COALESCE(cost, 0) AS cost,
-            COALESCE(price_known, 0) AS price_known
-     FROM usage
-     WHERE session_id IN (${sPlaceholders})
-     ORDER BY at ASC, id ASC`,
-    ...sessionIds,
-  );
-  const usageRows: UsageRow[] = rawUsage.map((r) => ({
-    session_id: String(r.session_id),
-    at: Number(r.at),
-    provider: String(r.provider ?? ""),
-    model: String(r.model ?? ""),
-    input: Number(r.input ?? 0),
-    output: Number(r.output ?? 0),
-    cache_read: Number(r.cache_read ?? 0),
-    cache_write: Number(r.cache_write ?? 0),
-    reasoning: typeof r.reasoning === "number" ? r.reasoning : null,
-    total: Number(r.total ?? 0),
-    cost: Number(r.cost ?? 0),
-    price_known: Number(r.price_known ?? 0),
-  }));
-  return { runs, usageRows };
+  // Match rows directly attributed to these tasks (by task_id), plus legacy rows that only have session_id.
+  let rawUsage: Row[];
+  if (sessionIds.length > 0) {
+    const sPlaceholders = sessionIds.map(() => "?").join(", ");
+    rawUsage = store.all<Row>(
+      `SELECT ${RAW_USAGE_COLUMNS}
+       FROM usage
+       WHERE task_id IN (${placeholders})
+          OR (task_id IS NULL AND session_id IN (${sPlaceholders}))
+       ORDER BY at ASC, id ASC`,
+      ...taskIds,
+      ...sessionIds,
+    );
+  } else {
+    rawUsage = store.all<Row>(
+      `SELECT ${RAW_USAGE_COLUMNS}
+       FROM usage
+       WHERE task_id IN (${placeholders})
+       ORDER BY at ASC, id ASC`,
+      ...taskIds,
+    );
+  }
+
+  return { runs, usageRows: rawUsage.map(parseRawUsageRow) };
 }
 
-/** Partition usage rows of a shared session across runs by time window so nothing is double-counted. */
+/**
+ * Attribute usage rows to task runs:
+ * 1. Direct attribution by `row.taskRunId` when present and matching a known run.
+ * 2. Fallback for legacy rows without `task_run_id`: match by `session_id` and run time window.
+ */
 function usageForRuns(
   runs: RunRow[],
-  usageRows: UsageRow[],
-): Map<string, UsageRow[]> {
+  usageRows: RawUsageRow[],
+): Map<string, RawUsageRow[]> {
+  const byRunId = new Map<string, RunRow>();
   const bySession = new Map<string, RunRow[]>();
-  for (const r of runs) {
-    if (r.session_id === null) continue;
-    const list = bySession.get(r.session_id) ?? [];
-    list.push(r);
-    bySession.set(r.session_id, list);
-  }
-  const result = new Map<string, UsageRow[]>();
-  for (const r of runs) result.set(r.id, []);
+  const byTask = new Map<string, RunRow[]>();
+  const result = new Map<string, RawUsageRow[]>();
 
-  for (const row of usageRows) {
-    const sRuns = bySession.get(row.session_id);
-    if (sRuns === undefined || sRuns.length === 0) continue;
-    if (sRuns.length === 1) {
-      result.get(sRuns[0]!.id)!.push(row);
-      continue;
+  for (const r of runs) {
+    byRunId.set(r.id, r);
+    result.set(r.id, []);
+    if (r.session_id !== null) {
+      const list = bySession.get(r.session_id) ?? [];
+      list.push(r);
+      bySession.set(r.session_id, list);
     }
-    // Find the run whose window contains `row.at`, falling back to the last run that started before `row.at`.
-    let matched: RunRow | undefined;
-    for (const r of sRuns) {
+    const tList = byTask.get(r.task_id) ?? [];
+    tList.push(r);
+    byTask.set(r.task_id, tList);
+  }
+
+  const pickByWindow = (
+    candidates: RunRow[],
+    at: number,
+  ): RunRow | undefined => {
+    if (candidates.length === 0) return undefined;
+    if (candidates.length === 1) return candidates[0];
+    for (const r of candidates) {
       const start = r.started_at ?? r.created_at;
       const end = r.finished_at ?? Number.POSITIVE_INFINITY;
-      if (row.at >= start && row.at <= end) {
-        matched = r;
-        break;
-      }
+      if (at >= start && at <= end) return r;
     }
-    if (matched === undefined) {
-      // Nothing in a window: the latest run that had already started, or the first run when
-      // the row is from before any of them. Starting from the last run put that early row
-      // on the last run, because the loop never moved off it.
-      matched = sRuns[0]!;
-      for (const r of sRuns) {
-        if ((r.started_at ?? r.created_at) <= row.at) matched = r;
-      }
+    // Nothing in a window: latest run that had already started, or first run for an early row.
+    let matched = candidates[0]!;
+    for (const r of candidates) {
+      if ((r.started_at ?? r.created_at) <= at) matched = r;
     }
-    result.get(matched.id)!.push(row);
+    return matched;
+  };
+
+  for (const row of usageRows) {
+    // 1. Direct `task_run_id` attribution (exact, no guessing).
+    if (row.taskRunId !== null && byRunId.has(row.taskRunId)) {
+      result.get(row.taskRunId)!.push(row);
+      continue;
+    }
+    // 2. Legacy fallback: session_id time window, or task_id time window if session_id was cleared.
+    const candidates =
+      (row.sessionId !== null ? bySession.get(row.sessionId) : undefined) ??
+      (row.taskId !== null ? byTask.get(row.taskId) : undefined);
+    if (candidates === undefined || candidates.length === 0) continue;
+    const matched = pickByWindow(candidates, row.at);
+    if (matched !== undefined) {
+      result.get(matched.id)!.push(row);
+    }
   }
   return result;
 }
@@ -213,12 +193,13 @@ export function computeTaskUsage(
   store: Store,
   taskId: string,
   includeSubtasks = false,
+  pricing: PriceCatalog = fallbackCatalog(),
 ): TaskUsageView {
   const taskIds = taskTreeIds(store, taskId, includeSubtasks);
   const { runs, usageRows } = loadRunsAndUsage(store, taskIds);
   const byRun = usageForRuns(runs, usageRows);
 
-  let totalsTokens: TaskTokenTotals | null = null;
+  const totalsAcc = new UsageAccumulator();
   let runsWithoutData = 0;
 
   const modelMap = new Map<
@@ -226,7 +207,7 @@ export function computeTaskUsage(
     {
       provider: string;
       model: string;
-      tokens: TaskTokenTotals | null;
+      acc: UsageAccumulator;
       runIds: Set<string>;
     }
   >();
@@ -235,36 +216,44 @@ export function computeTaskUsage(
 
   for (const run of runs) {
     const rows = byRun.get(run.id) ?? [];
-    let runTokens: TaskTokenTotals | null = null;
+    const runAcc = new UsageAccumulator();
     const runModels = new Map<
       string,
-      { provider: string; model: string; tokens: TaskTokenTotals | null }
+      { provider: string; model: string; acc: UsageAccumulator }
     >();
 
     for (const row of rows) {
-      runTokens = addTokens(runTokens, row);
-      totalsTokens = addTokens(totalsTokens, row);
+      const evaluated = evaluateUsageRow(row, pricing);
+      runAcc.add(row, evaluated);
+      totalsAcc.add(row, evaluated);
 
       const mk = `${row.provider}\u0000${row.model}`;
-      const rm = runModels.get(mk) ?? {
-        provider: row.provider,
-        model: row.model,
-        tokens: null,
-      };
-      rm.tokens = addTokens(rm.tokens, row);
-      runModels.set(mk, rm);
+      let rm = runModels.get(mk);
+      if (rm === undefined) {
+        rm = {
+          provider: row.provider,
+          model: row.model,
+          acc: new UsageAccumulator(),
+        };
+        runModels.set(mk, rm);
+      }
+      rm.acc.add(row, evaluated);
 
-      const gm = modelMap.get(mk) ?? {
-        provider: row.provider,
-        model: row.model,
-        tokens: null,
-        runIds: new Set<string>(),
-      };
-      gm.tokens = addTokens(gm.tokens, row);
+      let gm = modelMap.get(mk);
+      if (gm === undefined) {
+        gm = {
+          provider: row.provider,
+          model: row.model,
+          acc: new UsageAccumulator(),
+          runIds: new Set<string>(),
+        };
+        modelMap.set(mk, gm);
+      }
+      gm.acc.add(row, evaluated);
       gm.runIds.add(run.id);
-      modelMap.set(mk, gm);
     }
 
+    const runTokens = runAcc.toTaskTokenTotals();
     if (runTokens === null) runsWithoutData += 1;
 
     const mentioned = run.agent_id !== null;
@@ -277,9 +266,13 @@ export function computeTaskUsage(
       startedAt: run.started_at,
       finishedAt: run.finished_at,
       tokens: runTokens,
-      models: [...runModels.values()].sort(
-        (a, b) => (b.tokens?.total ?? 0) - (a.tokens?.total ?? 0),
-      ),
+      models: [...runModels.values()]
+        .map((m) => ({
+          provider: m.provider,
+          model: m.model,
+          tokens: m.acc.toTaskTokenTotals(),
+        }))
+        .sort((a, b) => (b.tokens?.total ?? 0) - (a.tokens?.total ?? 0)),
     });
   }
 
@@ -287,7 +280,7 @@ export function computeTaskUsage(
     .map((m) => ({
       provider: m.provider,
       model: m.model,
-      tokens: m.tokens,
+      tokens: m.acc.toTaskTokenTotals(),
       runs: m.runIds.size,
       runsWithoutData: 0,
     }))
@@ -298,7 +291,7 @@ export function computeTaskUsage(
     includesSubtasks: includeSubtasks,
     taskIds,
     totals: {
-      tokens: totalsTokens,
+      tokens: totalsAcc.toTaskTokenTotals(),
       runs: runs.length,
       runsWithoutData,
     },
@@ -311,8 +304,9 @@ export function computeTaskUsageBrief(
   store: Store,
   taskId: string,
   includeSubtasks = false,
+  pricing: PriceCatalog = fallbackCatalog(),
 ): TaskUsageBrief | null {
-  const view = computeTaskUsage(store, taskId, includeSubtasks);
+  const view = computeTaskUsage(store, taskId, includeSubtasks, pricing);
   if (view.totals.runs === 0) return null;
   const activeRun = store.get<Row>(
     `SELECT session_id FROM task_run

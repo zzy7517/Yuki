@@ -76,6 +76,7 @@ import type { Sessions, TaskToolServer } from "../sessions";
 import type { Settings } from "../settings";
 import type { SshHosts } from "../ssh/hosts";
 import type { Store } from "../store";
+import type { PriceCatalog } from "../usage/pricing";
 import { Args, op, publish, Refusal } from "../wire";
 import {
   computeTaskUsage,
@@ -442,6 +443,8 @@ interface TasksDeps {
   }) => void;
   /** False, and tasks do not run: the board alone, for a test of it. */
   runs?: boolean | undefined;
+  /** Shared live pricing catalog so task usage reflects refreshes and custom prices immediately. */
+  pricing?: PriceCatalog | undefined;
 }
 
 export class Tasks {
@@ -473,7 +476,12 @@ export class Tasks {
     this.board = new TaskBoard({
       store: deps.store,
       usageBrief: (taskId, includeSubtasks) =>
-        computeTaskUsageBrief(deps.store, taskId, includeSubtasks),
+        computeTaskUsageBrief(
+          deps.store,
+          taskId,
+          includeSubtasks,
+          deps.pricing,
+        ),
       tasks,
       runs,
       conversations: deps.conversations,
@@ -1008,6 +1016,15 @@ export class Tasks {
     wire.push("tasks");
   }
 
+  /** Push updated usage to the board and every task target (after catalog refresh or custom price change). */
+  notifyAllUsage(): void {
+    const wire = this.#deps.wire;
+    for (const task of this.board.list({ archived: "include" })) {
+      wire.push(`tasks.${task.id}`);
+    }
+    wire.push("tasks");
+  }
+
   register(): () => void {
     const { wire } = this.#deps;
     const board = this.board;
@@ -1065,7 +1082,8 @@ export class Tasks {
         publish(wire, `tasks.${id}`, {
           task: () => board.detail(id)!,
           activity: () => board.activity(id),
-          usage: () => computeTaskUsage(this.#deps.store, id, true),
+          usage: () =>
+            computeTaskUsage(this.#deps.store, id, true, this.#deps.pricing),
         }),
       );
     };
@@ -1127,7 +1145,12 @@ export class Tasks {
           });
         }
         return {
-          usage: computeTaskUsage(this.#deps.store, taskId, includeSubtasks),
+          usage: computeTaskUsage(
+            this.#deps.store,
+            taskId,
+            includeSubtasks,
+            this.#deps.pricing,
+          ),
         };
       }),
 
