@@ -1,23 +1,32 @@
 import type { App } from "nsh/test";
+import type { PaletteId } from "../src/components/palettes";
 import { expect, open, test } from "nsh/test";
+import { paletteIds } from "../src/components/palettes";
+import { classic } from "../src/components/window-style";
+import { buttons, onLine } from "./fixtures/inbox-actions";
 
 // The inbox on a desktop with the sidebar expanded: the rows are the sidebar's section and the
-// page asks which one to open (PR #46). What #46 left out is here too: the other views are the
-// page's list, the "…" beside the section's title reaches the rows in the sidebar, Captain's
-// proposals and the routines' reports stay on the page, and the section leaves the chat list and
+// page asks which one to open (PR #46). Neither the section's title row nor the page's header has
+// a "…" menu (#63): there is no archived or snoozed list to switch to, and nothing archives in
+// bulk. The rows are the open ones only; Captain's proposals and the routines' reports stay on
+// the page; a row on the page still archives and snoozes, each with its undo; the collapsed
+// sidebar's bell keeps right-click "Mark all as read"; and the section leaves the chat list and
 // Settings their room (see fixtures/inbox-sidebar.tsx).
 
 const fixture = "./fixtures/inbox-sidebar.tsx";
 /** The sidebar's width (`sizes.sidebar`): a row at x below it is the sidebar's, beyond it the page's. */
 const sidebarWidth = 288;
+const railWidth = 56;
 const firstRow = "label:#480 Row 1";
 
-async function window(height = 900, many = false) {
+async function window(height = 900, many = false, skin: PaletteId = "default") {
   const app = await open(fixture, {
+    platform: "web",
     width: 1440,
     height,
     locale: "en-US",
     ...(many ? { urlScheme: "eta://fixture/inbox-sidebar/many" } : {}),
+    storage: { "eta.appearance.palette": skin },
   });
   await app.waitFor("text:Design review");
   return app;
@@ -29,36 +38,69 @@ const where = (app: App, selector: string) => {
   if (at === undefined) return "gone";
   return at < sidebarWidth ? "sidebar" : "page";
 };
-/** From a task, the section's "…" is the way back to the page: picking Archived moves there, and
- * picking it again returns to the open view. */
-async function comeBack(app: App) {
-  await app.press("label:Inbox options");
-  await app.press("label:Archived");
-  await app.press("label:Inbox options");
-  await app.press("label:Archived");
-}
 
 test("with the rows in the sidebar the page asks which one to open, and a row opens the task page", async () => {
   const app = await window();
   expect(where(app, firstRow)).toBe("sidebar");
+  expect(where(app, "label:#488 Filed")).toBe("gone");
   expect(app.shows("text:Select a notification")).toBe(true);
   await app.press(firstRow);
   await app.waitFor("text:Tasks page");
 });
 
-test("the archived view is the page's list: the sidebar goes on showing the open rows", async () => {
-  const app = await window();
-  // The "…" beside the section's title.
-  await app.press("label:Inbox options");
-  await app.press("label:Archived");
-  expect(where(app, "label:#488 Filed")).toBe("page");
-  expect(where(app, firstRow)).toBe("sidebar");
-  expect(app.shows("text:Select a notification")).toBe(false);
-  // Back to the open view (the item is the view's switch): the rows are the sidebar's again.
-  await app.press("label:Inbox options");
-  await app.press("label:Archived");
-  expect(where(app, "label:#488 Filed")).toBe("gone");
-  expect(app.shows("text:Select a notification")).toBe(true);
+/** What the title row is in a skin, read off the window: the title, its fold, and where the row
+ * ends. With a "…" at the right of the row (#63's own shape) the row ended 36 further in. */
+function titleRow(app: App, skin: PaletteId) {
+  const sidebar = app.layout("id:desktop-sidebar")!;
+  const title = app.layout("id:desktop-sidebar >> label:Inbox")!;
+  const fold = app.layout("label:Collapse")!;
+  // The title and its fold are the row's two buttons, next to each other.
+  const row = buttons(app).filter(
+    (one) => one.x < sidebarWidth && onLine(one, title),
+  );
+  // A modern skin reads title, then fold; a classic one keeps its tree mark on the left.
+  const [left, right] = classic(skin) ? [fold, title] : [title, fold];
+  return {
+    row,
+    gap: right.x - (left.x + left.width),
+    // Past the last of them there is room for the row's padding alone, not for a 32-wide "…".
+    after: sidebar.x + sidebar.width - (right.x + right.width),
+  };
+}
+/** The buttons drawn after the page header's count, on its line: where the header's "…" was. */
+const afterCount = (app: App) => {
+  const count = app.layout("label:1 waiting for you")!;
+  return buttons(app).filter(
+    (one) => one.x >= count.x + count.width && onLine(one, count),
+  );
+};
+
+test("the section's title row is the title and its fold, and the page's header ends with its count: no '…', in every built-in skin", async () => {
+  for (const skin of paletteIds) {
+    const app = await window(900, false, skin);
+    expect(titleRow(app, skin).row).toHaveLength(2);
+    expect(titleRow(app, skin).gap).toBeLessThanOrEqual(4);
+    expect(titleRow(app, skin).after).toBeLessThanOrEqual(9);
+    expect(app.shows("label:Inbox options")).toBe(false);
+    expect(afterCount(app)).toEqual([]);
+    // One thing is called Inbox, the section's title. The header's "…" was a second.
+    expect(app.count("label:Inbox")).toBe(1);
+    // An archived row is in no list: the section's rows are the open ones.
+    expect(app.shows("label:#488 Filed")).toBe(false);
+
+    // Folding and unfolding work the same in every skin: the rows become the page's and return.
+    await app.press("label:Collapse");
+    expect(where(app, firstRow)).toBe("page");
+    expect(app.shows("label:Collapse")).toBe(false);
+    expect(app.shows("label:Expand")).toBe(true);
+    expect(afterCount(app)).toEqual([]);
+    expect(app.count("label:Inbox")).toBe(1);
+    await app.press("label:Expand");
+    expect(where(app, firstRow)).toBe("sidebar");
+    expect(app.shows("text:Select a notification")).toBe(true);
+
+    app.dispose();
+  }
 });
 
 test("a folded section hands its rows to the page, and unfolding takes them back", async () => {
@@ -72,28 +114,50 @@ test("a folded section hands its rows to the page, and unfolding takes them back
   expect(app.shows("text:Select a notification")).toBe(true);
 });
 
-test("the section menu has no snoozed view, and sits at the right of the title", async () => {
+test("the inbox page keeps single-row archive and snooze with undo, without unarchive/wake menu items", async () => {
   const app = await window();
-  const title = app.layout("id:desktop-sidebar >> label:Inbox")!;
-  const fold = app.layout("label:Collapse")!;
-  const menu = app.layout("label:Inbox options")!;
-  expect(menu.x).toBeGreaterThan(fold.x);
-  expect(menu.x + menu.width).toBeGreaterThan(title.x + title.width);
-  await app.press("label:Inbox options");
-  expect(app.shows("label:Snoozed")).toBe(false);
-  expect(app.shows("label:Archived")).toBe(true);
+  // Fold the sidebar section so the open rows are drawn on the inbox page.
+  await app.press("label:Collapse");
+  expect(where(app, firstRow)).toBe("page");
+
+  // Right-click menu offers single-row actions only.
+  await app.rightClick(firstRow);
+  await app.waitFor("label:Archive");
+  expect(app.shows("label:Unarchive")).toBe(false);
+  expect(app.shows("label:Bring it back now")).toBe(false);
+  expect(app.shows("label:Archive all")).toBe(false);
+  await app.press("label:Archive");
+  await app.waitUntil(() => where(app, firstRow) === "gone");
+  await app.waitFor("id:toast >> label:Undo");
+  await app.press("id:toast >> label:Undo");
+  await app.waitUntil(() => where(app, firstRow) === "page");
+
+  // Single-row snooze and undo bring the row back.
+  await app.rightClick(firstRow);
+  await app.waitFor("label:Snooze 1 hour");
+  await app.press("label:Snooze 1 hour");
+  await app.waitUntil(() => where(app, firstRow) === "gone");
+  await app.waitFor("id:toast >> label:Undo");
+  await app.press("id:toast >> label:Undo");
+  await app.waitUntil(() => where(app, firstRow) === "page");
 });
 
-test("the open view comes back whole, with no row held back", async () => {
+test("the collapsed sidebar bell keeps right-click Mark all as read", async () => {
   const app = await window();
-  await app.press(firstRow);
-  await app.waitFor("text:Tasks page");
-  // The way back is the section's "…", and the open view is whole again.
-  await comeBack(app);
-  await app.waitFor("text:Select a notification");
-  expect(where(app, firstRow)).toBe("sidebar");
-  expect(app.shows("label:#481 Row 2")).toBe(true);
-  expect(app.shows("label:#482 Row 3")).toBe(true);
+  expect(app.shows("label:1 waiting for you")).toBe(true);
+  await app.press("label:Collapse sidebar");
+  // Collapsing the sidebar removes the section; the page lists the rows with no header "…" button.
+  expect(app.shows("label:Inbox options")).toBe(false);
+  expect(app.count("label:Inbox")).toBe(1);
+  // With the sidebar collapsed to its 56px icon rail, the page starts at railWidth.
+  expect(x(app, firstRow)).toBeGreaterThanOrEqual(railWidth);
+  await app.rightClick("label:Inbox");
+  await app.waitFor("label:Mark all as read");
+  await app.press("label:Mark all as read");
+  await app.waitFor("label:0 waiting for you");
+  await app.waitFor("id:toast >> label:Undo");
+  await app.press("id:toast >> label:Undo");
+  await app.waitFor("label:1 waiting for you");
 });
 
 test("the section's title folds and unfolds it, and is not a way to the page", async () => {

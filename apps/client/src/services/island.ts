@@ -3,7 +3,7 @@ import type {
   InboxItemView,
   InteractionView,
 } from "@eta/client-contracts";
-import { selectRows } from "./inbox/order";
+import { selectOpenRows } from "./inbox/order";
 
 // The island (docs/DESIGN.md §17): the one line at the top of the window that says what the host
 // is doing and whether any of it waits for the person. It keeps nothing of its own — it reads
@@ -213,11 +213,7 @@ export function islandView(input: {
   now: number;
 }): IslandView | undefined {
   const asked = input.questions.map(questionRow);
-  const open = selectRows({
-    items: input.inbox,
-    view: "open",
-    now: input.now,
-  }).flatMap((item) => {
+  const open = selectOpenRows(input.inbox, input.now).flatMap((item) => {
     const kind = islandKindOf(item);
     if (!kind) return [];
     return [

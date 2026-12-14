@@ -1,6 +1,6 @@
 import type { InboxItemView } from "@eta/client-contracts";
 import { signal } from "nsh";
-import { inInboxView } from "./inbox/order";
+import { isOpenInboxRow } from "./inbox/order";
 
 /** Task ids in the order the inbox was showing when one of them was opened. */
 export const inboxTrail = signal<string[] | null>(null);
@@ -57,12 +57,8 @@ export function inboxOpenUnread(
   items: readonly InboxItemView[],
   now = Date.now(),
 ): number {
-  return items.filter(
-    (item) =>
-      item.unread &&
-      !item.archived &&
-      (item.snoozeUntil === null || item.snoozeUntil <= now),
-  ).length;
+  return items.filter((item) => item.unread && isOpenInboxRow(item, now))
+    .length;
 }
 
 /** Remember the list, then open the task. Opening a task from anywhere else clears it. */
@@ -98,7 +94,7 @@ export function nextInboxTask(
   if (at < 0) return { type: "none" };
   const stillIn = new Set(
     items
-      .filter((item) => inInboxView(item, "open", now) && item.taskId !== null)
+      .filter((item) => isOpenInboxRow(item, now) && item.taskId !== null)
       .map((item) => item.taskId as string),
   );
   for (let index = at + 1; index < trail.length; index++) {

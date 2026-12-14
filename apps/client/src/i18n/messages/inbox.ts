@@ -1,12 +1,8 @@
 /** The inbox page, its row actions, and the task-page row that follows one. */
 export const inboxMessages = {
-  inboxOptions: ["Inbox options", "收件箱选项"],
-  inboxViewOpen: ["Inbox", "收件箱"],
-  inboxViewArchived: ["Archived", "已归档"],
   inboxMarkRead: ["Mark as read", "标为已读"],
   inboxMarkUnread: ["Mark as unread", "标为未读"],
   inboxArchive: ["Archive", "归档"],
-  inboxUnarchive: ["Unarchive", "取消归档"],
   inboxSnooze: ["Snooze", "延后"],
   inboxSnooze1h: ["1 hour", "1 小时"],
   inboxSnooze3h: ["3 hours", "3 小时"],
@@ -14,11 +10,7 @@ export const inboxMessages = {
   inboxSnooze3d: ["3 days", "3 天"],
   inboxSnooze1w: ["1 week", "1 周"],
   inboxSnoozeCustom: ["Pick a time", "自己挑时间"],
-  inboxWakeNow: ["Bring it back now", "现在回来"],
   inboxMarkAllRead: ["Mark all as read", "全部标为已读"],
-  inboxArchiveRead: ["Archive read", "归档全部已读"],
-  inboxArchiveCompleted: ["Archive completed", "归档已完成"],
-  inboxArchiveAll: ["Archive all", "归档全部"],
   inboxSnoozeReturned: [
     "Snooze ended · {{count}} updates while away",
     "延后到期 · 这期间 {{count}} 条动态",
@@ -37,8 +29,6 @@ export const inboxMessages = {
   inboxKindFailed: ["Run failed", "运行失败"],
   inboxKindComment: ["Comment", "评论"],
   inboxKindCreated: ["New task", "新任务"],
-  inboxEmptyArchived: ["Nothing archived", "没有已归档的"],
-  inboxEmptySnoozed: ["Nothing snoozed", "没有延后的"],
   inboxCustomTime: ["Time", "时间"],
   inboxCustomHint: ["2026-12-10 09:00", "2026-12-10 09:00"],
   inboxLineQuestion: ["Waiting for your answer", "等你回答"],
