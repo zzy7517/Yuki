@@ -258,7 +258,7 @@ test("the inbox row of the open task stays marked", async () => {
   );
 });
 
-test("two quiet runs fold, a failed run stays, and its log can be searched", async () => {
+test("two quiet runs fold, a failed run stays, and its log reads without a step search", async () => {
   const app = await open(fixture, {
     width: 1440,
     height: 800,
@@ -276,6 +276,6 @@ test("two quiet runs fold, a failed run stays, and its log can be searched", asy
   expect(app.count("id:run-row")).toBe(1);
   expect(said).not.toContain("Done");
   await app.press("label:Execution log >> nth=0");
-  await app.waitFor("id:step-search");
-  expect(app.texts().join("\n")).toContain("0 / 0 steps");
+  await app.waitFor("id:run-identity");
+  expect(app.count("id:step-search")).toBe(0);
 });

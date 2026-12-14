@@ -56,7 +56,7 @@ import {
 import { uiText, useText } from "../../i18n";
 import { CaptainFace } from "../../navigation/captain";
 import { RailButton } from "../../navigation/rail-controls";
-import { projectsOf } from "../../services/bindings";
+import { conversationProjects } from "../../services/bindings";
 import { shouldMarkRead } from "../../services/unread";
 import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -187,9 +187,10 @@ export function Conversation(props: {
       .find((item) => item.id === (info()?.projectId ?? summary()?.projectId));
   /** Every project the group works in, in its order: the one it says, or all of them. */
   const projects = () =>
-    projectsOf(info() ?? summary() ?? { projectId: "", projectIds: [] })
-      .map((id) => host.projects().find((item) => item.id === id))
-      .filter((one): one is ProjectView => one !== undefined);
+    conversationProjects(
+      info() ?? summary() ?? { projectId: "", projectIds: [] },
+      host.projects(),
+    );
   const stewardId = () => (info() ? info()!.stewardId : summary()?.stewardId);
   const timeline = () => host.section<TimelineSection>(target(), "timeline");
   const approvals = () =>
@@ -805,19 +806,6 @@ export function Conversation(props: {
             })}
           </Label>
         </If>
-        <If when={detailed() && project()?.kind === "project"}>
-          <View style={{ ...row, minWidth: 0, flexShrink: 1, gap: space[4] }}>
-            <Icon name="folder" size={icon.md} tone="buttonInk" />
-            <Label
-              variant="caption"
-              tone="buttonInk"
-              lines={1}
-              style={{ minWidth: 0, flexShrink: 1 }}
-            >
-              {project()?.display}
-            </Label>
-          </View>
-        </If>
         <View style={{ flex: 1 }} />
         <View
           desktop={{ windowDrag: false }}
@@ -1204,7 +1192,7 @@ export function Conversation(props: {
                 name={title()}
                 projects={projects()
                   .filter((one) => one.kind !== "agent_home")
-                  .map((one) => one.display ?? one.path)}
+                  .map((one) => one.name)}
                 members={members()}
                 onClose={closeDrawer}
                 onInspect={member.set}

@@ -13,11 +13,7 @@ import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 import { taskMoment } from "./facts";
 import { useRunBlocks } from "./run-blocks";
-import {
-  rememberStepFilter,
-  rememberedStepFilter,
-  runOutcome,
-} from "./run-fold";
+import { runOutcome } from "./run-fold";
 import { tokens } from "./usage";
 import { useSshHosts } from "../../services/ssh-hosts";
 import {
@@ -385,21 +381,6 @@ export function TaskRunLog(props: {
   const phone = () => props.layout === "phone";
   const host = useHost();
   follow(() => "machines");
-  const savedFilter = rememberedStepFilter(props.run.id);
-  const stepQuery = signal(savedFilter.query);
-  const stepKind = signal(savedFilter.kind);
-  let seenRun = props.run.id;
-  effect(() => {
-    const id = props.run.id;
-    if (id !== seenRun) {
-      seenRun = id;
-      const next = rememberedStepFilter(id);
-      stepQuery.set(next.query);
-      stepKind.set(next.kind);
-      return;
-    }
-    rememberStepFilter(id, stepQuery(), stepKind());
-  });
   const machine = () =>
     host
       .list<MachineView>("machines")
@@ -468,10 +449,6 @@ export function TaskRunLog(props: {
             meta={phone() ? undefined : meta()}
             nextRunAt={props.nextRunAt}
             phone={phone()}
-            stepQuery={() => stepQuery()}
-            stepKind={() => stepKind()}
-            onStepQuery={stepQuery.set}
-            onStepKind={stepKind.set}
             onClose={props.onClose}
           />
         )}

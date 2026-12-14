@@ -57,32 +57,6 @@ export interface RunOutcome {
   commands: number;
 }
 
-interface RememberedFilter {
-  query: string;
-  kind: string;
-}
-
-const rememberedFilters = new Map<string, RememberedFilter>();
-
-/** The search and type filter last used for a run's log, including after the dialog closes. */
-export function rememberedStepFilter(runId: string): RememberedFilter {
-  const saved = rememberedFilters.get(runId);
-  return saved ? { ...saved } : { query: "", kind: "" };
-}
-
-export function rememberStepFilter(
-  runId: string,
-  query: string,
-  kind: string,
-): void {
-  rememberedFilters.set(runId, { query, kind });
-}
-
-/** Tests reset the module map so one case does not leak into the next. */
-export function clearRememberedFilters(): void {
-  rememberedFilters.clear();
-}
-
 function publishes(
   run: TaskRunView,
   comment: TimelineEntry,
@@ -163,42 +137,6 @@ export function pageTimeline<E extends TimelineEntry>(
   }
   flush();
   return { pieces, logOn };
-}
-
-function blob(step: StepLike): string {
-  let input = "";
-  if (typeof step.input === "string") input = step.input;
-  else if (step.input !== undefined) {
-    try {
-      input = JSON.stringify(step.input);
-    } catch {
-      input = "";
-    }
-  }
-  return `${step.name ?? ""} ${step.text ?? ""} ${input} ${step.output ?? ""}`.toLowerCase();
-}
-
-/** Steps whose type matches (empty kind is every type) and whose text contains the query. */
-export function filterSteps<T extends StepLike>(
-  steps: readonly T[],
-  query: string,
-  kind: string,
-): T[] {
-  const needle = query.trim().toLowerCase();
-  return steps.filter((step) => {
-    if (kind && step.type !== kind) return false;
-    if (!needle) return true;
-    return blob(step).includes(needle);
-  });
-}
-
-export function stepKindCounts(
-  steps: readonly StepLike[],
-): { type: string; count: number }[] {
-  const counts = new Map<string, number>();
-  for (const step of steps)
-    counts.set(step.type, (counts.get(step.type) ?? 0) + 1);
-  return [...counts.entries()].map(([type, count]) => ({ type, count }));
 }
 
 function lineCount(value: unknown): number | undefined {

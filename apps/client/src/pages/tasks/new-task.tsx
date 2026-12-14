@@ -15,7 +15,7 @@ import {
   textStyle,
 } from "../../components";
 import { sendShortcut } from "../../components/eta-editor";
-import { control, icon, radius, space } from "../../components/tokens";
+import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { agentAllowedOnMachine } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
@@ -25,6 +25,8 @@ import { taskGroups } from "./task-place";
 
 /** A property menu's width: wide enough for a task's title. */
 const propertyMenuWidth = 240;
+/** The column a property's name takes, so the boxes line up under one another. */
+const rowLabelWidth = 80;
 
 export function NewTask(props: {
   phone: boolean;
@@ -115,6 +117,16 @@ export function NewTask(props: {
   const description = createDescription({
     text: "",
     onSubmit: () => void save(),
+  });
+  /**
+   * A property's box: one line for its value, filling the row so every box lines up under the
+   * last, as the title and the description do.
+   */
+  const box = () => ({
+    height: props.phone ? control.touch : control.lg,
+    flexGrow: 1,
+    flexShrink: 1,
+    minWidth: 0,
   });
   const ready = () =>
     !!title().trim() && !!executor() && !busy() && !description.tooLong();
@@ -224,149 +236,158 @@ export function NewTask(props: {
             />
           </View>
         </View>
-        <View
-          style={{
-            ...row,
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: space[8],
-            flexShrink: 0,
-          }}
-        >
-          <FieldPill
-            label={uiText("newTaskStart")}
-            value={uiText(start() === "backlog" ? "backlogFirst" : "whenReady")}
-            phone={props.phone}
-          >
-            <ActionItem
-              label={uiText("whenReady")}
-              checked={start() === "ready"}
-              onSelect={() => start.set("ready")}
-            />
-            <ActionItem
-              label={uiText("backlogFirst")}
-              checked={start() === "backlog"}
-              onSelect={() => start.set("backlog")}
-            />
-          </FieldPill>
-          <FieldPill
-            label={uiText("executor")}
-            value={host.agent(executor())?.name ?? uiText("notSet")}
-            empty={!executor()}
-            phone={props.phone}
-            emptyMenu={
-              eligiblePeople().length ? undefined : uiText("noAgentsToPick")
-            }
-          >
-            <Each of={eligiblePeople()} key={(entry) => entry.id}>
-              {(entry) => (
-                <ActionItem
-                  label={entry().name}
-                  checked={executor() === entry().id}
-                  onSelect={() => agent.set(entry().id)}
-                />
+        <View style={{ gap: space[8], flexShrink: 0 }}>
+          <NewTaskRow label={uiText("newTaskStart")}>
+            <ActionMenu
+              label={uiText("newTaskStart")}
+              value={uiText(
+                start() === "backlog" ? "backlogFirst" : "whenReady",
               )}
-            </Each>
-          </FieldPill>
-          <FieldPill
-            label={uiText("newTaskIn")}
-            value={groupName() || uiText("notSet")}
-            empty={!chosenConversation()}
-            phone={props.phone}
-            clearLabel={chosenConversation() ? uiText("clearIn") : undefined}
-            onClear={
-              chosenConversation() ? () => conversation.set("") : undefined
-            }
-          >
-            <ActionItem
-              label={uiText("none")}
-              checked={!chosenConversation()}
-              onSelect={() => conversation.set("")}
-            />
-            <Each of={groups()} key={(entry) => entry.id}>
-              {(entry) => (
-                <ActionItem
-                  label={entry().name}
-                  checked={chosenConversation() === entry().id}
-                  onSelect={() => selectConversation(entry().id)}
-                />
-              )}
-            </Each>
-          </FieldPill>
-          <FieldPill
-            label={uiText("taskWaitsForLabel")}
-            value={
-              waitsFor().length
-                ? waitsFor().map(titleOf).join(", ")
-                : uiText("notSet")
-            }
-            empty={!waitsFor().length}
-            phone={props.phone}
-            emptyMenu={tasks().length ? undefined : uiText("noTasksToWaitFor")}
-          >
-            <Each of={tasks()} key={(task) => task.id}>
-              {(task) => (
-                <ActionItem
-                  label={`#${task().number} ${task().title}`}
-                  checked={waitsFor().includes(task().id)}
-                  onSelect={() =>
-                    waitsFor.update((ids) =>
-                      ids.includes(task().id)
-                        ? ids.filter((id) => id !== task().id)
-                        : [...ids, task().id],
-                    )
-                  }
-                />
-              )}
-            </Each>
-          </FieldPill>
-          <FieldPill
-            label={uiText("newTaskProject")}
-            value={projectName() || uiText("notSet")}
-            empty={!projectName()}
-            phone={props.phone}
-            clearLabel={projectName() ? uiText("clearProject") : undefined}
-            onClear={projectName() ? clearProject : undefined}
-            emptyMenu={
-              projects().length ? undefined : uiText("noProjectsToPick")
-            }
-          >
-            <ActionItem
-              label={uiText("none")}
-              checked={!shownProjectId()}
-              onSelect={clearProject}
-            />
-            <Each of={projects()} key={(entry) => entry.id}>
-              {(entry) => (
-                <ActionItem
-                  label={entry().name}
-                  checked={shownProjectId() === entry().id}
-                  onSelect={() => selectProject(entry().id)}
-                />
-              )}
-            </Each>
-          </FieldPill>
-          <FieldPill
-            label={uiText("taskBelongsTo")}
-            value={parent() ? titleOf(parent()) : uiText("notSet")}
-            empty={!parent()}
-            phone={props.phone}
-          >
-            <ActionItem
-              label={uiText("none")}
-              checked={!parent()}
-              onSelect={() => parent.set("")}
-            />
-            <Each of={tasks()} key={(task) => task.id}>
-              {(task) => (
-                <ActionItem
-                  label={`#${task().number} ${task().title}`}
-                  checked={parent() === task().id}
-                  onSelect={() => parent.set(task().id)}
-                />
-              )}
-            </Each>
-          </FieldPill>
+              popupWidth={propertyMenuWidth}
+              triggerStyle={box()}
+            >
+              <ActionItem
+                label={uiText("whenReady")}
+                checked={start() === "ready"}
+                onSelect={() => start.set("ready")}
+              />
+              <ActionItem
+                label={uiText("backlogFirst")}
+                checked={start() === "backlog"}
+                onSelect={() => start.set("backlog")}
+              />
+            </ActionMenu>
+          </NewTaskRow>
+          <NewTaskRow label={uiText("executor")}>
+            <ActionMenu
+              label={uiText("executor")}
+              value={host.agent(executor())?.name ?? uiText("notSet")}
+              valueTone={executor() ? undefined : "muted"}
+              truncateValue
+              popupWidth={propertyMenuWidth}
+              triggerStyle={box()}
+              empty={
+                eligiblePeople().length ? undefined : uiText("noAgentsToPick")
+              }
+            >
+              <Each of={eligiblePeople()} key={(entry) => entry.id}>
+                {(entry) => (
+                  <ActionItem
+                    label={entry().name}
+                    checked={executor() === entry().id}
+                    onSelect={() => agent.set(entry().id)}
+                  />
+                )}
+              </Each>
+            </ActionMenu>
+          </NewTaskRow>
+          <NewTaskRow label={uiText("newTaskProject")}>
+            <ActionMenu
+              label={uiText("newTaskProject")}
+              value={projectName() || uiText("notSet")}
+              valueTone={projectName() ? undefined : "muted"}
+              truncateValue
+              popupWidth={propertyMenuWidth}
+              triggerStyle={box()}
+              empty={projects().length ? undefined : uiText("noProjectsToPick")}
+            >
+              <ActionItem
+                label={uiText("none")}
+                checked={!shownProjectId()}
+                onSelect={clearProject}
+              />
+              <Each of={projects()} key={(entry) => entry.id}>
+                {(entry) => (
+                  <ActionItem
+                    label={entry().name}
+                    checked={shownProjectId() === entry().id}
+                    onSelect={() => selectProject(entry().id)}
+                  />
+                )}
+              </Each>
+            </ActionMenu>
+          </NewTaskRow>
+          <NewTaskRow label={uiText("newTaskIn")}>
+            <ActionMenu
+              label={uiText("newTaskIn")}
+              value={groupName() || uiText("notSet")}
+              valueTone={chosenConversation() ? undefined : "muted"}
+              truncateValue
+              popupWidth={propertyMenuWidth}
+              triggerStyle={box()}
+            >
+              <ActionItem
+                label={uiText("none")}
+                checked={!chosenConversation()}
+                onSelect={() => conversation.set("")}
+              />
+              <Each of={groups()} key={(entry) => entry.id}>
+                {(entry) => (
+                  <ActionItem
+                    label={entry().name}
+                    checked={chosenConversation() === entry().id}
+                    onSelect={() => selectConversation(entry().id)}
+                  />
+                )}
+              </Each>
+            </ActionMenu>
+          </NewTaskRow>
+          <NewTaskRow label={uiText("taskWaitsForLabel")}>
+            <ActionMenu
+              label={uiText("taskWaitsForLabel")}
+              value={
+                waitsFor().length
+                  ? waitsFor().map(titleOf).join(", ")
+                  : uiText("notSet")
+              }
+              valueTone={waitsFor().length ? undefined : "muted"}
+              truncateValue
+              popupWidth={propertyMenuWidth}
+              triggerStyle={box()}
+              empty={tasks().length ? undefined : uiText("noTasksToWaitFor")}
+            >
+              <Each of={tasks()} key={(task) => task.id}>
+                {(task) => (
+                  <ActionItem
+                    label={`#${task().number} ${task().title}`}
+                    checked={waitsFor().includes(task().id)}
+                    onSelect={() =>
+                      waitsFor.update((ids) =>
+                        ids.includes(task().id)
+                          ? ids.filter((id) => id !== task().id)
+                          : [...ids, task().id],
+                      )
+                    }
+                  />
+                )}
+              </Each>
+            </ActionMenu>
+          </NewTaskRow>
+          <NewTaskRow label={uiText("taskBelongsTo")}>
+            <ActionMenu
+              label={uiText("taskBelongsTo")}
+              value={parent() ? titleOf(parent()) : uiText("notSet")}
+              valueTone={parent() ? undefined : "muted"}
+              truncateValue
+              popupWidth={propertyMenuWidth}
+              triggerStyle={box()}
+            >
+              <ActionItem
+                label={uiText("none")}
+                checked={!parent()}
+                onSelect={() => parent.set("")}
+              />
+              <Each of={tasks()} key={(task) => task.id}>
+                {(task) => (
+                  <ActionItem
+                    label={`#${task().number} ${task().title}`}
+                    checked={parent() === task().id}
+                    onSelect={() => parent.set(task().id)}
+                  />
+                )}
+              </Each>
+            </ActionMenu>
+          </NewTaskRow>
         </View>
         <View
           style={{
@@ -391,63 +412,21 @@ export function NewTask(props: {
   );
 }
 
-/** One property on the toolbar: a pill that opens its menu. An empty value is a quiet "not set". */
-function FieldPill(props: {
-  label: string;
-  value: string;
-  empty?: boolean;
-  phone: boolean;
-  clearLabel?: string;
-  onClear?: () => void;
-  emptyMenu?: string;
-  children?: JSX.Element;
-}) {
-  const c = colors();
-  const height = () => (props.phone ? control.touch : control.lg);
+/** A property: its name, then the box that opens its menu on the value. */
+function NewTaskRow(props: { label: string; children: JSX.Element }) {
   return (
     <View
-      style={{
-        ...row,
-        alignItems: "center",
-        flexShrink: 1,
-        minWidth: 0,
-        maxWidth: "100%",
-        borderWidth: 1,
-        borderColor: c().border,
-        borderRadius: radius.pill,
-        backgroundColor: c().canvas,
-      }}
+      style={{ ...row, alignItems: "center", gap: space[12], width: "100%" }}
     >
-      <ActionMenu
-        label={props.label}
-        value={props.value}
-        valueTone={props.empty ? "muted" : undefined}
-        truncateValue
-        popupWidth={propertyMenuWidth}
-        empty={props.emptyMenu}
-        triggerStyle={{
-          height: height(),
-          borderWidth: 0,
-          borderRadius: radius.pill,
-          flexShrink: 1,
-          minWidth: 0,
-          maxWidth: "100%",
-          backgroundColor: "transparent",
-        }}
+      <Label
+        variant="small"
+        tone="mutedInk"
+        lines={1}
+        style={{ width: rowLabelWidth, flexShrink: 0 }}
       >
-        {props.children}
-      </ActionMenu>
-      <If when={props.onClear}>
-        <Button
-          label={props.clearLabel ?? props.label}
-          icon="close"
-          iconOnly
-          tone="ghost"
-          size={height()}
-          iconSize={icon.sm}
-          onPress={() => props.onClear?.()}
-        />
-      </If>
+        {props.label}
+      </Label>
+      {props.children}
     </View>
   );
 }

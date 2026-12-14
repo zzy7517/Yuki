@@ -37,8 +37,6 @@ import {
   weight,
 } from "../../../components/tokens";
 import { formatLocale, uiText } from "../../../i18n";
-import { ActionItem, ActionMenu, SearchField } from "../../../ui";
-import { filterSteps, stepKindCounts } from "../../tasks/run-fold";
 import { clock, followSession, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { activeReply } from "../member-status";
@@ -127,11 +125,6 @@ export function MemberRun(props: {
   inserts?: MessageView[];
   /** Tabs drawn in the header row before Expand and Close, off a phone (the member's Inspect). */
   tabs?: JSX.Element;
-  /** A task log's step search. Absent on a chat reply, which does not filter. */
-  stepQuery?: () => string;
-  stepKind?: () => string;
-  onStepQuery?: (value: string) => void;
-  onStepKind?: (kind: string) => void;
   onClose: () => void;
 }) {
   const host = useHost();
@@ -250,25 +243,11 @@ export function MemberRun(props: {
       ? props.reply.text || uiText("runGenericFailure")
       : undefined;
   };
-  const visible = computed(() => {
-    if (!props.stepQuery)
-      return blocks().filter(
-        (block) => block.type !== "thinking" || expanded() || open()[block.id],
-      );
-    return filterSteps(blocks(), props.stepQuery(), props.stepKind?.() ?? "");
-  });
-  const kindCounts = computed(() =>
-    props.stepQuery ? stepKindCounts(blocks()) : [],
+  const visible = computed(() =>
+    blocks().filter(
+      (block) => block.type !== "thinking" || expanded() || open()[block.id],
+    ),
   );
-  const kindLabel = (type: string) => {
-    if (type === "thinking") return uiText("stepKindThinking");
-    if (type === "text") return uiText("stepKindText");
-    if (type === "tool") return uiText("stepKindTool");
-    if (type === "user") return uiText("stepKindUser");
-    if (type === "error") return uiText("stepKindError");
-    if (type === "summary") return uiText("stepKindSummary");
-    return type;
-  };
 
   /** A task run's state: a small mark, its word, and how long it took. */
   const runState = () => {
@@ -560,62 +539,6 @@ export function MemberRun(props: {
             tone="ghost"
             onPress={host.reconnect}
           />
-        </View>
-      </If>
-      <If when={props.stepQuery}>
-        <View
-          testID="step-search"
-          style={{
-            ...row,
-            gap: space[8],
-            paddingHorizontal: inset,
-            paddingVertical: space[8],
-            alignItems: "center",
-          }}
-        >
-          <SearchField
-            label={uiText("stepSearch")}
-            value={props.stepQuery?.() ?? ""}
-            onChange={(value) => props.onStepQuery?.(value)}
-            style={{ flex: 1, minWidth: 0 }}
-          />
-          <Label variant="caption" tone="muted">
-            {uiText("stepMatch", {
-              shown: visible().length,
-              total: blocks().length,
-            })}
-          </Label>
-          <ActionMenu
-            label={uiText("stepFilter")}
-            value={() =>
-              props.stepKind?.()
-                ? kindLabel(props.stepKind())
-                : uiText("stepFilterAll")
-            }
-          >
-            <ActionItem
-              label={uiText("stepFilterAll")}
-              checked={() => !props.stepKind?.()}
-              onSelect={() => props.onStepKind?.("")}
-            />
-            <Each of={kindCounts()} key={(item) => item.type}>
-              {(item) => (
-                <ActionItem
-                  label={kindLabel(item().type)}
-                  detail={String(item().count)}
-                  checked={() => props.stepKind?.() === item().type}
-                  onSelect={() => props.onStepKind?.(item().type)}
-                />
-              )}
-            </Each>
-            <ActionItem
-              label={uiText("stepFilterClear")}
-              onSelect={() => {
-                props.onStepQuery?.("");
-                props.onStepKind?.("");
-              }}
-            />
-          </ActionMenu>
         </View>
       </If>
       {/* A task's execution log shows its bar; a reply's process and a member's inspect do not. */}

@@ -10,6 +10,7 @@ import type {
   BoardTaskDetail,
   BoardTaskView,
   ConversationSummary,
+  ProjectView,
   ProjectWorkspace,
   TaskWorkspace,
 } from "@eta/client-contracts";
@@ -30,6 +31,30 @@ export function groupInProject(
   projectId: string,
 ): boolean {
   return projectsOf(conversation).includes(projectId);
+}
+
+/** Resolved projects a conversation works in, in order. */
+export function conversationProjects(
+  conversation: Bindings,
+  projects: readonly ProjectView[],
+): ProjectView[] {
+  const byId = new Map(projects.map((project) => [project.id, project]));
+  return projectsOf(conversation)
+    .map((id) => byId.get(id))
+    .filter((one): one is ProjectView => one !== undefined);
+}
+
+/**
+ * A conversation's project names joined for subtitles and headers.
+ * Returns `null` when the conversation is a general chat (`agent_home`).
+ */
+export function conversationProjectNames(
+  conversation: Bindings,
+  projects: readonly ProjectView[],
+): string | null {
+  const list = conversationProjects(conversation, projects);
+  if (list.some((one) => one.kind === "agent_home")) return null;
+  return list.map((one) => one.name).join(" · ");
 }
 
 /** What a task needs said of it: where it works, in brief. */
