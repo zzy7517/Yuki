@@ -56,10 +56,7 @@ import {
 import { uiText, useText } from "../../i18n";
 import { CaptainFace } from "../../navigation/captain";
 import { RailButton } from "../../navigation/rail-controls";
-import {
-  conversationProjectNames,
-  conversationProjects,
-} from "../../services/bindings";
+import { conversationProjects } from "../../services/bindings";
 import { shouldMarkRead } from "../../services/unread";
 import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -191,11 +188,6 @@ export function Conversation(props: {
   /** Every project the group works in, in its order: the one it says, or all of them. */
   const projects = () =>
     conversationProjects(
-      info() ?? summary() ?? { projectId: "", projectIds: [] },
-      host.projects(),
-    );
-  const projectNames = () =>
-    conversationProjectNames(
       info() ?? summary() ?? { projectId: "", projectIds: [] },
       host.projects(),
     );
@@ -813,21 +805,6 @@ export function Conversation(props: {
                 ((hasOlder() ?? timeline()?.hasMore) ? "+" : ""),
             })}
           </Label>
-        </If>
-        <If when={detailed() && projectNames()}>
-          {(names) => (
-            <View style={{ ...row, minWidth: 0, flexShrink: 1, gap: space[4] }}>
-              <Icon name="folder" size={icon.md} tone="buttonInk" />
-              <Label
-                variant="caption"
-                tone="buttonInk"
-                lines={1}
-                style={{ minWidth: 0, flexShrink: 1 }}
-              >
-                {names()}
-              </Label>
-            </View>
-          )}
         </If>
         <View style={{ flex: 1 }} />
         <View

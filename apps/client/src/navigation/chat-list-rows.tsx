@@ -24,13 +24,12 @@ import {
 } from "../components/tokens";
 import { classic, classicEdge, Skin } from "../components/window-style";
 import { uiText } from "../i18n";
-import { conversationProjectNames } from "../services/bindings";
-import { relativeTime, useHost } from "../services/host";
+import { relativeTime } from "../services/host";
 import { formatUnread } from "../services/unread";
 import { UnreadPill } from "../ui";
 import { RailEntry } from "./rail-controls";
 
-const groupRowHeight = { phone: 64, regular: 52 } as const;
+const groupRowHeight = { phone: 64, regular: space[40] } as const;
 /** A phone's group row: its members' faces, overlapped. */
 const facesWidth = 36;
 const branchHeight = "50%";
@@ -67,7 +66,6 @@ export function GroupRow(props: {
   /** Drawn over the row, such as its menu. */
   children?: JSX.Element;
 }) {
-  const host = useHost();
   const menu = {
     onContextMenu: (event: { position: Point }) =>
       props.onMenu?.(event.position),
@@ -86,10 +84,6 @@ export function GroupRow(props: {
   const titleWeight = () =>
     unread() ? weight.strong : phone() ? weight.medium : weight.regular;
   const people = () => props.group.participants.slice(0, 3);
-  const projectLabel = () => {
-    const names = conversationProjectNames(props.group, host.projects());
-    return names === null ? uiText("generalChatSubtitle") : names;
-  };
   const time = () =>
     relativeTime(
       Math.max(props.group.lastMessageAt ?? 0, props.group.updatedAt),
@@ -157,6 +151,7 @@ export function GroupRow(props: {
               minHeight: phone()
                 ? groupRowHeight.phone
                 : groupRowHeight.regular,
+              justifyContent: phone() ? undefined : "center",
               paddingRight: phone() ? space[12] : space[16],
               paddingVertical: phone() ? 0 : space[8],
               gap: phone() ? space[12] : space[2],
@@ -270,11 +265,11 @@ export function GroupRow(props: {
             {restore()}
           </If>
         </View>
-        <Label variant="caption" tone="muted" lines={1}>
-          {tree()
-            ? uiText("explorerLastMessage", { time: time() })
-            : projectLabel()}
-        </Label>
+        <If when={tree()}>
+          <Label variant="caption" tone="muted" lines={1}>
+            {uiText("explorerLastMessage", { time: time() })}
+          </Label>
+        </If>
       </If>
     </View>
   );
