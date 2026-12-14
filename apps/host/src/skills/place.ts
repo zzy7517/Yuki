@@ -30,12 +30,27 @@ import { mkdir, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { copyFolder } from "./files";
 import { dirname, join, resolve } from "node:path";
 
-/** The environment as the runtimes read it: a value that is empty is not set. */
+/** The environment as the runtimes read it. */
 export type Env = Record<string, string | undefined>;
 
-export const read = (env: Env, name: string): string | undefined => {
+/** A variable of the environment, as the runtimes read it: one that is empty is not set. */
+const valueOf = (env: Env, name: string): string | undefined => {
   const value = env[name];
   return value === undefined || value === "" ? undefined : value;
+};
+
+/**
+ * A variable of the environment by the name a runtime reads it. On Windows a name has no case,
+ * and a process may be given it in any: `claude_config_dir` is `CLAUDE_CONFIG_DIR` there.
+ */
+export const read = (env: Env, name: string): string | undefined => {
+  const direct = valueOf(env, name);
+  if (direct !== undefined || process.platform !== "win32") return direct;
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(env))
+    if (key.toLowerCase() === lower && value !== undefined && value !== "")
+      return value;
+  return undefined;
 };
 
 /** A runtime that reads skills from a folder of its own, and where that folder is. */
