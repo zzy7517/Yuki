@@ -1,0 +1,21 @@
+apps/client/src/navigation/inbox-options.tsx
+  s_765b13f2ef84ee::t_44bf6f04250360 8-9
+apps/client/src/pages/chat/pending.tsx
+  s_765b13f2ef84ee::t_ab19e14185951b 47-50
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7993b7670256e4c7a5d0e7e1ae97ec966c78e7d0",
+  "prompts": {},
+  "sessions": {
+    "s_765b13f2ef84ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ae0cd071-b07a-4043-a490-00cf0b94fba3",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
