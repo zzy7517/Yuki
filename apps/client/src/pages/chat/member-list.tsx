@@ -1,5 +1,6 @@
 import type {
   ConversationInfo,
+  ConversationMemberUsage,
   ConversationUsage,
   GenerationRate,
   MemberSpend,
@@ -25,10 +26,17 @@ import { RollingNumber } from "../../components/rolling-number";
 import { StatusDot } from "../../components/status-dot";
 import { avatar, control, icon, sizes, space } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
+import {
+  exactTokens,
+  formatConversationUsageLine,
+  formatCost,
+  formatHitRateValue,
+  formatUsd,
+  hitRateValue,
+} from "../../usage";
 import { useHost } from "../../services/host";
 import { activeReply, memberStatus } from "./member-status";
 import { MemberStepsLedger, MemberStepsToggle } from "./member-steps";
-import { exactTokens, formatUsd, tokens } from "../tasks/usage";
 
 function formatRss(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
@@ -36,6 +44,14 @@ function formatRss(bytes: number): string {
 }
 
 /** The bar atop the member list. */
+
+/** Labels for the one shared conversation usage line (`src/usage/format.ts`). */
+const usageLabels = () => ({
+  tok: (count: string) => uiText("usageTok", { count }),
+  unpriced: (count: string) => uiText("usageUnpricedCount", { count }),
+  cacheHit: (rate: string) => uiText("usageCacheHitShort", { rate }),
+  locale: formatLocale(),
+});
 
 export function ConversationMembers(props: {
   members: MemberView[];
@@ -64,19 +80,36 @@ export function ConversationMembers(props: {
           "usage",
         ) ?? undefined)
       : undefined;
-  const convUsageLine = (u: ConversationUsage) => {
-    const parts = [uiText("usageTok", { count: tokens(u.total) })];
-    if (u.cost !== null && u.cost > 0) parts.push(formatUsd(u.cost));
-    if (u.unpriced > 0)
-      parts.push(uiText("usageUnpricedCount", { count: String(u.unpriced) }));
-    return parts.join(" · ");
+  const convUsageLine = (u: ConversationUsage) =>
+    formatConversationUsageLine(u, usageLabels());
+  const convUsageHint = (u: ConversationUsage) => {
+    const locale = formatLocale();
+    const lines = [
+      uiText("usageBreakdown", {
+        input: exactTokens(u.input, locale),
+        output: exactTokens(u.output, locale),
+        cache: exactTokens(u.cacheRead + u.cacheWrite, locale),
+      }),
+    ];
+    if (u.cost !== null && u.cost > 0) {
+      lines.push(
+        `${uiText("usageCost")}: ${formatCost(u.cost, u.unpriced, locale)}`,
+      );
+    }
+    if (u.cacheSavings !== undefined && u.cacheSavings > 0) {
+      lines.push(
+        `${uiText("usageCacheSavings")}: ${formatUsd(u.cacheSavings, { locale })}`,
+      );
+    }
+    if (u.unpriced > 0) {
+      lines.push(uiText("usageUnpricedCount", { count: String(u.unpriced) }));
+    }
+    return lines.join("\n");
   };
-  const convUsageHint = (u: ConversationUsage) =>
-    uiText("usageBreakdown", {
-      input: exactTokens(u.input),
-      output: exactTokens(u.output),
-      cache: exactTokens(u.cacheRead + u.cacheWrite),
-    });
+  const memberUsageOf = (
+    agentId: string,
+  ): ConversationMemberUsage | undefined =>
+    convUsage()?.members?.find((m) => m.agentId === agentId);
   return (
     <>
       <View
@@ -199,6 +232,7 @@ export function ConversationMembers(props: {
                         session={session()}
                         model={host.agent(entry().agentId)?.model}
                         direct={props.members.length === 1}
+                        memberUsage={memberUsageOf(entry().agentId)}
                       />
                     </>
                   )}
@@ -517,6 +551,8 @@ function MemberStats(props: {
   model?: string | null;
   /** A one-seat chat reads the runtime's own usage, context and session file. */
   direct?: boolean;
+  /** Per-member cumulative usage from `conversations.<id>.usage.members`. */
+  memberUsage?: ConversationMemberUsage;
 }) {
   const host = useHost();
   const c = colors();
@@ -532,14 +568,42 @@ function MemberStats(props: {
     host.section<{ id: string }>(target(), "model")?.id ??
     props.model ??
     uiText("defaultModel");
-  const spent = () =>
-    `${uiText("memberUsage", {
+  const spent = () => {
+    const mu = props.memberUsage;
+    if (mu !== undefined && mu.requests > 0) {
+      const summary = formatConversationUsageLine(mu, usageLabels());
+      return tools()
+        ? `${uiText("usageSpendLabel")} ${summary} · ${uiText("memberTools", {
+            count: String(tools()!.length),
+          })}`
+        : `${uiText("usageSpendLabel")} ${summary}`;
+    }
+    return `${uiText("memberUsage", {
       input: spend("input"),
       output: spend("output"),
       cache: spend("cache"),
     })} · ${uiText("memberTools", {
       count: tools() ? String(tools()!.length) : "—",
     })}`;
+  };
+  const spentTooltip = () => {
+    const mu = props.memberUsage;
+    if (mu === undefined || mu.requests === 0) return model();
+    const locale = formatLocale();
+    const parts = [
+      model(),
+      uiText("usageBreakdown", {
+        input: exactTokens(mu.input, locale),
+        output: exactTokens(mu.output, locale),
+        cache: exactTokens(mu.cacheRead + mu.cacheWrite, locale),
+      }),
+    ];
+    const hit = hitRateValue(mu.cacheReportedRead, mu.cacheReportedPrompt);
+    if (hit !== null) {
+      parts.push(`${uiText("usageCacheHitRate")}: ${formatHitRateValue(hit)}`);
+    }
+    return parts.join("\n");
+  };
   /** How full the context is, said whole for assistive technologies and a hover. */
   const reading = () => {
     const current = context();
@@ -587,13 +651,16 @@ function MemberStats(props: {
     return bits.join(" · ");
   };
   return (
-    <View tooltip={hint(model(), c)} style={{ minWidth: 0 }}>
-      <View style={{ ...row, minWidth: 0 }}>
+    <View
+      tooltip={hint(spentTooltip(), c)}
+      style={{ minWidth: 0, gap: space[2] }}
+    >
+      <View style={{ ...row, minWidth: 0, gap: space[4] }}>
         <If when={context()}>
           {(current) => (
             <View
               role="button"
-              accessibilityLabel={uiText("contextRead")}
+              accessibilityLabel={reading() ?? uiText("contextRead")}
               tooltip={hint(reading(), c)}
               onPress={() =>
                 void host.action(async () => {
@@ -635,22 +702,29 @@ function MemberStats(props: {
                   );
                 })
               }
-              style={{ flexShrink: 0 }}
+              style={{ ...row, gap: space[4], flexShrink: 0 }}
             >
+              <Label variant="caption" tone="muted">
+                {uiText("usageContextLabel")}
+              </Label>
               <Label variant="caption">{current().label}</Label>
             </View>
           )}
         </If>
-        <Label variant="caption" tone="muted" lines={1} style={{ flex: 1 }}>
-          {context() ? ` · ${spent()}` : spent()}
-          {facts()?.effort
-            ? ` · ${uiText("runtimeEffort", { level: facts()?.effort ?? "" })}`
-            : ""}
-          {facts()?.serviceTier
-            ? ` · ${uiText("serviceTier", { tier: facts()?.serviceTier ?? "" })}`
-            : ""}
-        </Label>
+        <If when={facts()?.effort || facts()?.serviceTier}>
+          <Label variant="caption" tone="muted" lines={1} style={{ flex: 1 }}>
+            {facts()?.effort
+              ? ` · ${uiText("runtimeEffort", { level: facts()?.effort ?? "" })}`
+              : ""}
+            {facts()?.serviceTier
+              ? ` · ${uiText("serviceTier", { tier: facts()?.serviceTier ?? "" })}`
+              : ""}
+          </Label>
+        </If>
       </View>
+      <Label variant="caption" tone="muted" lines={1}>
+        {spent()}
+      </Label>
       <If when={ledgerLine()}>
         {(text) => (
           <Label variant="caption" tone="muted" lines={1}>

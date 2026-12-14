@@ -8,14 +8,19 @@ import type { Layout } from "../../components";
 import { cleanup, effect, signal, View } from "nsh";
 import { Button, colors, grow, Label, row } from "../../components";
 import { space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
+import { formatLocale, uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
+import {
+  formatCost,
+  formatHitRateValue,
+  hitRateValue,
+  tokens,
+} from "../../usage";
 import { taskMoment } from "./facts";
 import { useRunBlocks } from "./run-blocks";
 import { runOutcome } from "./run-fold";
 import { runStateText } from "./run-state";
-import { tokens } from "./usage";
 import { useSshHosts } from "../../services/ssh-hosts";
 import {
   MachineLinkNote,
@@ -210,7 +215,26 @@ function RunFacts(props: {
     const run = usage();
     if (!run) return "";
     if (!run.tokens) return uiText("runNoUsage");
-    return uiText("runUsageTokens", { count: tokens(run.tokens.total) });
+    const parts = [
+      uiText("runUsageTokens", { count: tokens(run.tokens.total) }),
+    ];
+    const cost = run.tokens.cost;
+    const unpriced = run.tokens.unpriced ?? 0;
+    if (cost !== null && cost !== undefined && cost > 0) {
+      parts.push(formatCost(cost, unpriced, formatLocale()));
+    } else if (unpriced > 0) {
+      parts.push(uiText("usageUnpricedCount", { count: String(unpriced) }));
+    }
+    const hit = hitRateValue(
+      run.tokens.cacheReportedRead,
+      run.tokens.cacheReportedPrompt,
+    );
+    if (hit !== null) {
+      parts.push(
+        uiText("usageCacheHitShort", { rate: formatHitRateValue(hit) }),
+      );
+    }
+    return parts.join(" · ");
   };
   const outcome = () =>
     props.run.sessionId && loaded() ? runOutcome(blocks()) : undefined;

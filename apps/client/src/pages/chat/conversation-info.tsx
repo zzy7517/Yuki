@@ -1,4 +1,8 @@
-import type { ConversationUsage, MemberView } from "@eta/client-contracts";
+import type {
+  ConversationMemberUsage,
+  ConversationUsage,
+  MemberView,
+} from "@eta/client-contracts";
 import type { JSX } from "nsh";
 import type { TextVariant } from "../../components";
 import { View } from "nsh";
@@ -24,12 +28,12 @@ import {
   space,
   weight,
 } from "../../components/tokens";
-import { uiText } from "../../i18n";
+import { formatLocale, uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { useFeatures } from "../../services/features";
 import { useLoadState } from "../../services/load-status";
+import { formatConversationUsageLine } from "../../usage";
 import { statusName, TaskGlyph } from "../tasks/status";
-import { formatUsd, tokens } from "../tasks/usage";
 import { memberStatus } from "./member-status";
 import { SubtaskProgress, SubtaskToggle } from "./panel-tasks";
 import { needingYou, setParentOpen, taskRoots, treeRows } from "./panel-tree";
@@ -39,6 +43,8 @@ import { needingYou, setParentOpen, taskRoots, treeRows } from "./panel-tree";
  */
 /** A task's row, and a row with a second line (a member). */
 const rowHeight = { task: 48, twoLine: 52 } as const;
+/** Max width of a member's cumulative spend summary at the trailing end of its phone row. */
+const memberUsageWidth = 168;
 /** An empty section's card, in from the edge as the rows are, with room above and below it. */
 const infoEmpty = {
   paddingHorizontal: space[16],
@@ -67,13 +73,18 @@ export function PhoneConversationInfo(props: {
       `conversations.${props.id}`,
       "usage",
     ) ?? undefined;
-  const convUsageLine = (u: ConversationUsage) => {
-    const parts = [uiText("usageTok", { count: tokens(u.total) })];
-    if (u.cost !== null && u.cost > 0) parts.push(formatUsd(u.cost));
-    if (u.unpriced > 0)
-      parts.push(uiText("usageUnpricedCount", { count: String(u.unpriced) }));
-    return parts.join(" · ");
-  };
+  const usageLabels = () => ({
+    tok: (count: string) => uiText("usageTok", { count }),
+    unpriced: (count: string) => uiText("usageUnpricedCount", { count }),
+    cacheHit: (rate: string) => uiText("usageCacheHitShort", { rate }),
+    locale: formatLocale(),
+  });
+  const convUsageLine = (u: ConversationUsage) =>
+    formatConversationUsageLine(u, usageLabels());
+  const memberUsageOf = (
+    agentId: string,
+  ): ConversationMemberUsage | undefined =>
+    convUsage()?.members?.find((member) => member.agentId === agentId);
   const tasks = () =>
     host
       .tasks()
@@ -146,12 +157,13 @@ export function PhoneConversationInfo(props: {
           {(member) => (
             <MemberRow
               member={member()}
+              usage={memberUsageOf(member().agentId)}
               onInspect={(session) =>
                 props.onInspect({ id: member().agentId, session })
               }
             />
           )}
-        </Each>
+        </Each>{" "}
         <If when={!props.members.length}>
           <EmptyState
             size="row"
@@ -253,21 +265,48 @@ export function PhoneConversationInfo(props: {
 }
 
 /**
- * A member in the sheet: its face, and its status with how full its context is beside it in
- * words (there is no ring to read on a phone, and no hover to ask).
+ * A member in the sheet: its face, its status with how full its context is beside it in words
+ * (there is no ring to read on a phone, and no hover to ask), and what it has spent so far in
+ * this chat (tokens, cost, cache hit), apart from the context reading.
  */
 function MemberRow(props: {
   member: MemberView;
+  usage: ConversationMemberUsage | undefined;
   onInspect: (session: string) => void;
 }) {
   const host = useHost();
   const usage = useContextUsage(() => props.member.sessionId ?? undefined);
+  const locale = formatLocale();
   const detail = () => {
     const status = memberStatus(props.member.status);
     const current = usage();
     return current
       ? `${status} · ${current.label === "N/A" ? current.detail : current.label}`
       : status;
+  };
+  const spent = () => {
+    const mu = props.usage;
+    if (mu === undefined || mu.requests === 0) return undefined;
+    return `${uiText("usageSpendLabel")} ${formatConversationUsageLine(mu, {
+      tok: (count: string) => uiText("usageTok", { count }),
+      unpriced: (count: string) => uiText("usageUnpricedCount", { count }),
+      cacheHit: (rate: string) => uiText("usageCacheHitShort", { rate }),
+      locale,
+    })}`;
+  };
+  const trailing = () => {
+    const text = spent();
+    if (text === undefined) return undefined;
+    return (
+      <Label
+        variant="caption"
+        tone="muted"
+        lines={1}
+        style={{ maxWidth: memberUsageWidth }}
+      >
+        {text}
+      </Label>
+    );
   };
   return (
     <InfoRow
@@ -276,6 +315,7 @@ function MemberRow(props: {
       title={host.agent(props.member.agentId)?.name ?? uiText("agent")}
       titleVariant="body"
       detail={detail()}
+      trailing={trailing()}
       onPress={
         props.member.sessionId
           ? () => props.onInspect(props.member.sessionId!)

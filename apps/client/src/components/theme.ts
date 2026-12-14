@@ -45,6 +45,11 @@ export const light = {
   scrim: "#0000001e",
   sheetScrim: "#00000029",
   highlight: "#f5e6a8",
+  // Validated 4-series categorical chart colors (all >= 3:1 vs canvas & surface, CVD Delta E >= 11.5).
+  chartInput: "#257de0",
+  chartOutput: "#d95d1e",
+  chartCacheWrite: "#00917a",
+  chartCacheRead: "#6a4ce2",
 };
 
 /** The same, at night: the page a hair above black, the shell black itself. */
@@ -78,6 +83,11 @@ const dark: typeof light = {
   scrim: "#00000048",
   sheetScrim: "#00000099",
   highlight: "#4a3f14",
+  // Dark-surface stepped chart series (all >= 3:1 vs dark canvas & surface, CVD Delta E >= 12.8).
+  chartInput: "#338ced",
+  chartOutput: "#e76624",
+  chartCacheWrite: "#00a888",
+  chartCacheRead: "#9887ef",
 };
 
 export const Palette = context<() => typeof light>(() => light);

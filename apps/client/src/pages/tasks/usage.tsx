@@ -10,6 +10,20 @@ import { colors, Label, row } from "../../components";
 import { space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
+import {
+  exactTokens,
+  formatCost,
+  formatHitRateValue,
+  hitRateValue,
+  tokens,
+} from "../../usage";
+
+import { HintBox } from "../../usage/hint-box";
+
+// The formatters and HintBox live in `src/usage/` now (one contract for Settings, Tasks and Chat);
+// they are re-exported here only for the task pages' existing import sites inside this directory.
+export { exactTokens, tokens } from "../../usage";
+export { HintBox } from "../../usage/hint-box";
 
 /**
  * A task's token usage where tasks are listed (#669): the board's cards, the list's rows, the
@@ -45,42 +59,6 @@ export function setUsageShown(next: boolean): void {
   void Storage.setItem(shownKey, String(next)).catch(() => {});
 }
 
-/** 2,431,906 → "2.4M", 12,345 → "12.3k": a token count as the members' sidebar says it. */
-export function tokens(count: number | undefined): string {
-  return count === undefined
-    ? "—"
-    : count >= 1_000_000
-      ? `${(count / 1_000_000).toFixed(1)}M`
-      : count >= 1_000
-        ? `${(count / 1_000).toFixed(1)}k`
-        : String(count);
-}
-
-/** The exact count, grouped: what a hover (a tap on a phone) shows. */
-export function exactTokens(count: number): string {
-  return count.toLocaleString(formatLocale());
-}
-
-/**
- * Format a USD amount with 4 significant digits; `<$0.01` for positive amounts under one cent;
- * `—` when null/undefined (never `$0.00` for unpriced usage).
- */
-export function formatUsd(cost: number | null | undefined): string {
-  if (cost === null || cost === undefined || !Number.isFinite(cost)) return "—";
-  if (cost === 0) return "$0.00";
-  if (cost > 0 && cost < 0.01) return "<$0.01";
-  const rounded = Number(cost.toPrecision(4));
-  const text =
-    rounded >= 100
-      ? rounded.toLocaleString(formatLocale(), { maximumFractionDigits: 2 })
-      : rounded >= 10
-        ? rounded.toFixed(2)
-        : rounded >= 1
-          ? rounded.toFixed(3)
-          : rounded.toFixed(4);
-  return `$${text}`;
-}
-
 export function runsText(count: number): string {
   return count === 1
     ? uiText("usageRun")
@@ -89,7 +67,9 @@ export function runsText(count: number): string {
 
 /** "in 1.2M · out 98.1k · cache 1.1M", or the exact counts. */
 export function breakdown(totals: TaskTokenTotals, exact = false): string {
-  const say = exact ? exactTokens : tokens;
+  const locale = formatLocale();
+  const say = (count: number) =>
+    exact ? exactTokens(count, locale) : tokens(count);
   return uiText("usageBreakdown", {
     input: say(totals.input),
     output: say(totals.output),
@@ -142,11 +122,28 @@ function runsSummary(
     : runsText(group.runs);
 }
 
-/** The lines of a usage hover: exact total and runs, the split, the models. */
+/** The lines of a usage hover: exact total and runs, cost & cache hit, the split, the models. */
 function usageHint(brief: TaskUsageBrief): string[] {
   if (!brief.tokens) return [uiText("usageNoData"), runsText(brief.runs)];
+  const locale = formatLocale();
+  const cost = brief.tokens.cost;
+  const unpriced = brief.tokens.unpriced ?? 0;
+  const hit = hitRateValue(
+    brief.tokens.cacheReportedRead,
+    brief.tokens.cacheReportedPrompt,
+  );
+  const meta: string[] = [];
+  if (cost !== null && cost !== undefined && cost > 0) {
+    meta.push(formatCost(cost, unpriced, locale));
+  } else if (unpriced > 0) {
+    meta.push(uiText("usageUnpricedCount", { count: String(unpriced) }));
+  }
+  if (hit !== null) {
+    meta.push(uiText("usageCacheHitShort", { rate: formatHitRateValue(hit) }));
+  }
   return [
-    `${uiText("usageExact", { count: exactTokens(brief.tokens.total) })} · ${runsSummary(brief)}`,
+    `${uiText("usageExact", { count: exactTokens(brief.tokens.total, locale) })} · ${runsSummary(brief)}`,
+    ...(meta.length > 0 ? [meta.join(" · ")] : []),
     breakdown(brief.tokens, true),
     ...(brief.model
       ? [brief.models > 1 ? `${brief.model} +${brief.models - 1}` : brief.model]
@@ -154,30 +151,7 @@ function usageHint(brief: TaskUsageBrief): string[] {
   ];
 }
 
-/** A dark tooltip of a few lines, as the context ring's. */
-export function HintBox(props: { lines: string[] }) {
-  const c = colors();
-  return (
-    <View
-      style={{
-        paddingHorizontal: space[12],
-        paddingVertical: space[8],
-        gap: space[2],
-        backgroundColor: c().ink,
-      }}
-    >
-      <Each of={props.lines}>
-        {(line) => (
-          <Label variant="small" tone="canvas" weight={weight.regular}>
-            {line()}
-          </Label>
-        )}
-      </Each>
-    </View>
-  );
-}
-
-/** "2.4M tok · gpt-5.1-codex +1", "4.8M tok · with subtasks", or "No token data". */
+/** "2.4M tok · $0.42 · gpt-5.1-codex +1", "4.8M tok · with subtasks", or "No token data". */
 export function usageText(
   usage: { brief: TaskUsageBrief; withSubtasks: boolean },
   options: { model?: boolean; short?: boolean } = {},
@@ -186,6 +160,10 @@ export function usageText(
   if (!brief.tokens)
     return uiText(options.short ? "usageNoDataShort" : "usageNoData");
   const parts = [uiText("usageTok", { count: tokens(brief.tokens.total) })];
+  const cost = brief.tokens.cost;
+  if (cost !== null && cost !== undefined && cost > 0) {
+    parts.push(formatCost(cost, brief.tokens.unpriced ?? 0, formatLocale()));
+  }
   if (withSubtasks) parts.push(uiText("usageWithSubtasks"));
   else if (options.model && brief.model)
     parts.push(

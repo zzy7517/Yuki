@@ -68,6 +68,10 @@ function colors(
     overlay: `${f.text}08`,
     ...scrims,
     highlight: mix(f.yellow, f.base, 0.35),
+    chartInput: f.blue,
+    chartOutput: f.peach,
+    chartCacheWrite: f.teal,
+    chartCacheRead: f.lavender,
   };
 }
 

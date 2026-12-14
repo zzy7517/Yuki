@@ -457,7 +457,7 @@ export function Settings(
                 <ArchiveSettings phone={phone()} />
               </If>
               <If when={current() === "Usage"}>
-                <UsageSettings />
+                <UsageSettings phone={phone()} />
               </If>
               <If when={current() === "Notifications"}>
                 <NotificationSettings />

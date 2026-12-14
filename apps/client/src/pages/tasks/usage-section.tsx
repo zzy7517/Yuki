@@ -14,12 +14,19 @@ import { Caption, colors, Icon, Label, row } from "../../components";
 import { dotSize } from "../../components/status-dot";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { control, icon, radius, space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
+import { formatLocale, uiText } from "../../i18n";
 import { clock, useHost } from "../../services/host";
+import {
+  addTaskTokenTotals,
+  formatCost,
+  formatDuration,
+  formatHitRateValue,
+  formatUsd,
+  hitRateValue,
+} from "../../usage";
 import {
   breakdown,
   exactTokens,
-  formatUsd,
   HintBox,
   runsText,
   tokens,
@@ -37,6 +44,9 @@ const columnWidth = {
   number: 32,
   runs: 60,
   tokens: 92,
+  cost: 72,
+  costTablet: 64,
+  hit: 56,
   run: 120,
   runTablet: 96,
   started: 64,
@@ -49,22 +59,11 @@ const headerHeight = 24;
 
 const OPEN = new Set(["queued", "starting", "running"]);
 
-const plus = (a: TaskTokenTotals | null, b: TaskTokenTotals | null) => {
-  if (!b) return a;
-  if (!a) return { ...b };
-  const reasoning =
-    a.reasoning === null && b.reasoning === null
-      ? null
-      : (a.reasoning ?? 0) + (b.reasoning ?? 0);
-  return {
-    input: a.input + b.input,
-    output: a.output + b.output,
-    cacheRead: a.cacheRead + b.cacheRead,
-    cacheWrite: a.cacheWrite + b.cacheWrite,
-    reasoning,
-    total: a.total + b.total,
-  };
-};
+/**
+ * Merge two runs' token totals. `cost`, `unpriced` and the cache hit counters used to be dropped
+ * here, which erased the cost of every multi-round non-parent task (#70): all of them are kept.
+ */
+const plus = addTaskTokenTotals;
 
 /** The view narrowed to the task's own runs: totals and models summed again from them. */
 function ownOnly(view: TaskUsageView, taskId: string): TaskUsageView {
@@ -106,18 +105,35 @@ function ownOnly(view: TaskUsageView, taskId: string): TaskUsageView {
 const reported = (view: TaskUsageView) =>
   view.models.filter((model) => model.tokens);
 
+/** A cost cell: `—` when nothing in the group was priced, `$X.XX+` when part is unpriced. */
+function costOf(tokensTotals: TaskTokenTotals | null | undefined): string {
+  if (!tokensTotals) return "—";
+  const cost = tokensTotals.cost;
+  if (cost === null || cost === undefined || cost <= 0) {
+    return (tokensTotals.unpriced ?? 0) > 0
+      ? uiText("usageUnpricedShort")
+      : "—";
+  }
+  return formatCost(cost, tokensTotals.unpriced ?? 0, formatLocale());
+}
+
+/** A cache hit cell over rows whose runtime reported cache counters; `—` when none did. */
+function hitOf(tokensTotals: TaskTokenTotals | null | undefined): string {
+  if (!tokensTotals) return "—";
+  return formatHitRateValue(
+    hitRateValue(
+      tokensTotals.cacheReportedRead,
+      tokensTotals.cacheReportedPrompt,
+    ),
+  );
+}
+
 function took(run: TaskRunUsage): number | undefined {
   if (run.startedAt === null) return undefined;
   return Math.max(0, (run.finishedAt ?? Date.now()) - run.startedAt);
 }
 
-function duration(ms: number | undefined): string {
-  if (ms === undefined) return "—";
-  const seconds = Math.floor(ms / 1000);
-  return seconds < 60
-    ? `${seconds}s`
-    : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
-}
+const duration = formatDuration;
 
 /** A finished run's output over how long it took, tool time included: an average, not a speed. */
 function average(run: TaskRunUsage): number | undefined {
@@ -188,11 +204,12 @@ export function TaskUsageSection(props: {
       });
     else if (going() && current.totals.runs > 1)
       text = uiText("usageStillGoing", { runs });
+    // Cost and the unpriced marker survive the merge of several runs (#70).
     const cost = current.totals.tokens?.cost;
-    if (cost !== undefined && cost !== null && cost > 0) {
-      text = `${text} · ${formatUsd(cost)}`;
-    }
     const unpriced = current.totals.tokens?.unpriced ?? 0;
+    if (cost !== undefined && cost !== null && cost > 0) {
+      text = `${text} · ${formatCost(cost, unpriced, formatLocale())}`;
+    }
     if (unpriced > 0) {
       text = `${text} · ${uiText("usageUnpricedCount", { count: String(unpriced) })}`;
     }
@@ -313,65 +330,129 @@ function WideUsage(props: {
                 </View>
               }
             >
-              {(sum) => (
-                <View
-                  style={{ ...row, gap: space[24], alignItems: "flex-end" }}
-                >
-                  <Figure
-                    label={uiText("usageTotal")}
-                    value={tokens(sum().total)}
-                    hint={[
-                      uiText("usageExact", { count: exactTokens(sum().total) }),
-                      breakdown(sum(), true),
-                    ]}
-                    strong
-                  />
-                  <Figure
-                    label={uiText("usageInput")}
-                    value={tokens(sum().input)}
-                  />
-                  <Figure
-                    label={uiText("usageOutput")}
-                    value={tokens(sum().output)}
-                    after={
-                      sum().reasoning && !props.tablet
-                        ? uiText("usageReasoning", {
-                            count: tokens(sum().reasoning!),
-                          })
-                        : undefined
-                    }
-                  />
-                  <If
-                    when={props.tablet}
-                    else={
-                      <>
-                        <Figure
-                          label={uiText("usageCacheRead")}
-                          value={tokens(sum().cacheRead)}
-                        />
-                        <Figure
-                          label={uiText("usageCacheWrite")}
-                          value={tokens(sum().cacheWrite)}
-                        />
-                      </>
-                    }
+              {(sum) => {
+                const costHint = (): string[] | undefined => {
+                  const lines: string[] = [];
+                  const savings = sum().cacheSavings;
+                  if (savings !== undefined && savings > 0) {
+                    lines.push(
+                      `${uiText("usageCacheSavings")}: ${formatUsd(savings, { locale: formatLocale() })}`,
+                    );
+                  }
+                  const unpriced = sum().unpriced ?? 0;
+                  if (unpriced > 0) {
+                    lines.push(
+                      uiText("usagePartialCostNote", {
+                        count: String(unpriced),
+                        tokens: tokens(sum().unpricedTokens ?? 0),
+                      }),
+                    );
+                  }
+                  return lines.length > 0 ? lines : undefined;
+                };
+                return (
+                  <View
+                    style={{
+                      ...row,
+                      gap: space[24],
+                      rowGap: space[12],
+                      alignItems: "flex-end",
+                      flexWrap: "wrap",
+                    }}
                   >
                     <Figure
-                      label={uiText("usageCache")}
-                      value={tokens(sum().cacheRead + sum().cacheWrite)}
+                      label={uiText("usageTotal")}
+                      value={tokens(sum().total)}
+                      hint={[
+                        uiText("usageExact", {
+                          count: exactTokens(sum().total, formatLocale()),
+                        }),
+                        breakdown(sum(), true),
+                      ]}
+                      strong
                     />
-                  </If>
-                  <If when={props.live}>
-                    {(rate) => (
+                    <Figure
+                      label={uiText("usageCost")}
+                      value={costOf(sum())}
+                      hint={costHint()}
+                      strong={Boolean(sum().cost && sum().cost! > 0)}
+                    />
+                    <If
+                      when={
+                        hitRateValue(
+                          sum().cacheReportedRead,
+                          sum().cacheReportedPrompt,
+                        ) !== null
+                      }
+                    >
                       <Figure
-                        label={uiText("usageNow")}
-                        value={uiText("usageRate", { rate: rate().toFixed(1) })}
-                        tone="green"
+                        label={uiText("usageCacheHitRate")}
+                        value={hitOf(sum())}
+                        after={
+                          sum().cacheSavings &&
+                          sum().cacheSavings! > 0 &&
+                          !props.tablet
+                            ? formatUsd(sum().cacheSavings, {
+                                locale: formatLocale(),
+                              })
+                            : undefined
+                        }
                       />
-                    )}
-                  </If>
-                </View>
-              )}
+                    </If>
+                    <Figure
+                      label={uiText("usageInput")}
+                      value={tokens(sum().input)}
+                    />
+                    <Figure
+                      label={uiText("usageOutput")}
+                      value={tokens(sum().output)}
+                      after={
+                        sum().reasoning && !props.tablet
+                          ? uiText("usageReasoning", {
+                              count: tokens(sum().reasoning!),
+                            })
+                          : undefined
+                      }
+                    />
+                    <If
+                      when={props.tablet}
+                      else={
+                        <>
+                          <Figure
+                            label={uiText("usageCacheRead")}
+                            value={tokens(sum().cacheRead)}
+                          />
+                          <Figure
+                            label={uiText("usageCacheWrite")}
+                            value={tokens(sum().cacheWrite)}
+                            after={
+                              (sum().cacheWrite1h ?? 0) > 0
+                                ? uiText("usageCacheWrite1h")
+                                : undefined
+                            }
+                          />
+                        </>
+                      }
+                    >
+                      <Figure
+                        label={uiText("usageCache")}
+                        value={tokens(sum().cacheRead + sum().cacheWrite)}
+                      />
+                    </If>
+                    <If when={props.live}>
+                      {(rate) => (
+                        <Figure
+                          label={uiText("usageNow")}
+                          value={uiText("usageRate", {
+                            rate: rate().toFixed(1),
+                          })}
+                          tone="green"
+                        />
+                      )}
+                    </If>
+                  </View>
+                );
+              }}
             </If>
             <If when={byModel()}>
               <Table
@@ -382,6 +463,7 @@ function WideUsage(props: {
                   { title: uiText("usageOutput"), width: columnWidth.tokens },
                   { title: uiText("usageCache"), width: columnWidth.tokens },
                   { title: uiText("usageTotal"), width: columnWidth.tokens },
+                  { title: uiText("usageCost"), width: columnWidth.cost },
                 ]}
               >
                 <Each of={models()} key={(m) => `${m.provider}/${m.model}`}>
@@ -422,6 +504,9 @@ function WideUsage(props: {
                       </Cell>
                       <Cell width={columnWidth.tokens} strong>
                         {tokens(model().tokens?.total)}
+                      </Cell>
+                      <Cell width={columnWidth.cost}>
+                        {costOf(model().tokens)}
                       </Cell>
                     </TableRow>
                   )}
@@ -502,6 +587,10 @@ function RunsTable(props: {
     ...(!props.tablet
       ? [{ title: uiText("usageOutput"), width: columnWidth.output }]
       : []),
+    {
+      title: uiText("usageCost"),
+      width: props.tablet ? columnWidth.costTablet : columnWidth.cost,
+    },
     { title: uiText("usageRateColumn"), width: columnWidth.rate },
   ];
   return (
@@ -554,6 +643,9 @@ function RunsTable(props: {
                               count: runs().filter((run) => !run.tokens).length,
                             }),
                           ]
+                        : []),
+                      ...(sum() && (sum()!.cost ?? 0) > 0
+                        ? [costOf(sum())]
                         : []),
                     ].join(" · ")}
                   </Label>
@@ -643,11 +735,15 @@ function RunLineRow(props: {
             tone="faint"
             style={{
               width: props.tablet
-                ? columnWidth.total + columnWidth.rate + space[8]
+                ? columnWidth.total +
+                  columnWidth.costTablet +
+                  columnWidth.rate +
+                  space[16]
                 : columnWidth.total +
                   columnWidth.output +
+                  columnWidth.cost +
                   columnWidth.rate +
-                  space[16],
+                  space[24],
               textAlign: "right",
               flexShrink: 0,
             }}
@@ -666,6 +762,12 @@ function RunLineRow(props: {
                 {tokens(sum().output)}
               </Cell>
             </If>
+            <Cell
+              width={props.tablet ? columnWidth.costTablet : columnWidth.cost}
+              tone={sum().cost ? "ink" : "faint"}
+            >
+              {costOf(sum())}
+            </Cell>
             <Cell
               width={columnWidth.rate}
               tone={going() && rate() ? "green" : "mutedInk"}
@@ -800,7 +902,7 @@ function Cell(props: {
   children?: string;
   strong?: boolean;
   align?: "left" | "right";
-  tone?: "muted" | "mutedInk" | "green";
+  tone?: "ink" | "muted" | "mutedInk" | "faint" | "green";
   variant?: "small" | "caption";
   style?: TextStyle;
 }) {
@@ -914,7 +1016,15 @@ function PhoneUsage(props: {
               </View>
             </If>
             <Label variant="small" tone="muted">
-              {breakdown(sum())}
+              {[
+                breakdown(sum()),
+                ...(hitRateValue(
+                  sum().cacheReportedRead,
+                  sum().cacheReportedPrompt,
+                ) !== null
+                  ? [uiText("usageCacheHitShort", { rate: hitOf(sum()) })]
+                  : []),
+              ].join(" · ")}
             </Label>
             <If
               when={models().length > 1 && props.parent}
@@ -957,6 +1067,16 @@ function PhoneUsage(props: {
                         }}
                       >
                         {tokens(model().tokens?.total)}
+                      </Label>
+                      <Label
+                        variant="caption"
+                        tone={model().tokens?.cost ? "mutedInk" : "faint"}
+                        style={{
+                          width: columnWidth.costTablet,
+                          textAlign: "right",
+                        }}
+                      >
+                        {costOf(model().tokens)}
                       </Label>
                     </View>
                   )}
@@ -1017,7 +1137,14 @@ export function PhoneRunTokens(props: {
         <View style={{ alignItems: "flex-end", gap: 1, flexShrink: 0 }}>
           <Label variant="caption" tone={current().tokens ? "ink" : "faint"}>
             {current().tokens
-              ? uiText("usageTok", { count: tokens(current().tokens!.total) })
+              ? [
+                  uiText("usageTok", {
+                    count: tokens(current().tokens!.total),
+                  }),
+                  ...(current().tokens!.cost && current().tokens!.cost! > 0
+                    ? [costOf(current().tokens)]
+                    : []),
+                ].join(" · ")
               : uiText("usageNoDataShort")}
           </Label>
           <If
