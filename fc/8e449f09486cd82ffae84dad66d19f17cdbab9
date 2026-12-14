@@ -1,0 +1,41 @@
+apps/host/src/skills/index.ts
+  s_c125d5989ae9c3::t_8b4e70c60512d8 525-530
+  s_c125d5989ae9c3::t_4a285d5cc78ee3 436-438
+  s_c125d5989ae9c3::t_56dec884a20b81 485
+  s_c125d5989ae9c3::t_25977a4b98c285 531-534,548,552
+  s_c125d5989ae9c3::t_a6d5fa55733aef 215-216
+  s_c125d5989ae9c3::t_762ca6dca9b111 382-387,389-401
+  s_60cbeef112eb15::t_966a4a84fd5b24 553-554,992
+apps/host/test/skills-projects.test.ts
+  s_c125d5989ae9c3::t_58711721352f64 70-71
+  s_c125d5989ae9c3::t_97a808a1c1cd93 159-162,164-167,171,175,181
+  s_c125d5989ae9c3::t_09a3cd67789150 1-69,72-144,146-157,163,168-170,172,174,176-180,182-348
+  s_c125d5989ae9c3::t_d2861d491dea5d 145,158,173
+  s_60cbeef112eb15::t_397141f97b98c8 349-392
+apps/host/src/skills/project.ts
+  s_c125d5989ae9c3::t_3e5ec669e86bb3 92-100
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fc8e449f09486cd82ffae84dad66d19f17cdbab9",
+  "prompts": {},
+  "sessions": {
+    "s_60cbeef112eb15": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27540-c2fe-7131-870f-2fe46897b200",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
