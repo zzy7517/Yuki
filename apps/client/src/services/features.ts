@@ -26,6 +26,8 @@ export interface Features {
   pending: () => boolean;
   routines: () => boolean;
   plugins: () => boolean;
+  /** The host's own library of skills, each a folder with a `SKILL.md` (the `skillLibrary` target). */
+  skills: () => boolean;
   /** Model providers of the host's own (`providers`, `llm`): eta's built-in runtime has them; a host of external runtimes has none. */
   models: () => boolean;
   mcp: () => boolean;
@@ -65,6 +67,9 @@ export function useFeatures(): Features {
     pending: served("inbox", "captain"),
     routines: served("routines"),
     plugins: served("plugins", "skills"),
+    // Not `skills`: that target, with its `skills.*` ops, is what turns eta's plugin pages and
+    // their market on, and this host's library is no market.
+    skills: served("skillLibrary"),
     models: served("providers", "llm"),
     mcp: served("mcp"),
     externalAgents: served("acp"),

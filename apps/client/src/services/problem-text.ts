@@ -2,6 +2,7 @@ import { WireError } from "@eta/client-contracts/wire";
 import { uiText } from "../i18n";
 import { machineRefusal, machineRefusalText } from "./machine-refusal";
 import type { RefusalNames } from "./machine-refusal";
+import { skillRefusal, skillRefusalText } from "./skill-refusal";
 
 // What the user reads when something fails (#378): never the raw message ("connection closed",
 // "not connected", ECONNRESET, a status code, a stack). The raw text goes to the console and is
@@ -46,8 +47,9 @@ function timeoutProblem(problem: unknown): boolean {
 /**
  * A failure in the user's words: the connection, a wait that ran out, a host's own sentence as it
  * wrote it, or a plain "it did not go through" for a code, a stack or anything else raw. The
- * third phase's refusals of another machine are said by their code, with the names `names` has.
- * Where a failure is caught, `logProblem` keeps the raw text in the console.
+ * third phase's refusals of another machine, and the skill library's, are said by their code,
+ * with the names `names` has. Where a failure is caught, `logProblem` keeps the raw text in the
+ * console.
  */
 export function problemText(
   problem: unknown,
@@ -57,6 +59,8 @@ export function problemText(
   if (raw === "") return "";
   const refused = machineRefusalText(problem, names);
   if (refused !== undefined) return refused;
+  const ofSkills = skillRefusalText(problem);
+  if (ofSkills !== undefined) return ofSkills;
   if (offlineProblem(problem)) return uiText("problemOffline");
   if (timeoutProblem(problem)) return uiText("problemTimeout");
   return readable(raw) ? raw : uiText("problemOther");
@@ -68,6 +72,7 @@ export function problemHasDetail(problem: unknown): boolean {
   return (
     raw !== "" &&
     (machineRefusal(problem) !== undefined ||
+      skillRefusal(problem) !== undefined ||
       offlineProblem(problem) ||
       timeoutProblem(problem) ||
       !readable(raw))
@@ -93,6 +98,11 @@ export function problemReason(
   if (refused !== undefined) {
     logProblem(problem);
     return refused;
+  }
+  const ofSkills = skillRefusalText(problem);
+  if (ofSkills !== undefined) {
+    logProblem(problem);
+    return ofSkills;
   }
   logProblem(problem);
   const raw = problemDetail(problem);
