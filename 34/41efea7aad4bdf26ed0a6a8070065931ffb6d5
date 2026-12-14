@@ -1,0 +1,19 @@
+docs/DESIGN.md
+  s_2a29bf78368603::t_b1fdd41655d783 435,593
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3441efea7aad4bdf26ed0a6a8070065931ffb6d5",
+  "prompts": {},
+  "sessions": {
+    "s_2a29bf78368603": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "861b015f-2162-4632-849e-0f893c91ed55",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
