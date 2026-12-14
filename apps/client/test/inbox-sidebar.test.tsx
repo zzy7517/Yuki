@@ -29,8 +29,8 @@ const where = (app: App, selector: string) => {
   if (at === undefined) return "gone";
   return at < sidebarWidth ? "sidebar" : "page";
 };
-/** The section's title folds the section now, and this fixture has no palette: the way back to
- * the page is the "…" itself, through the archived view and back to the open one. */
+/** From a task, the section's "…" is the way back to the page: picking Archived moves there, and
+ * picking it again returns to the open view. */
 async function comeBack(app: App) {
   await app.press("label:Inbox options");
   await app.press("label:Archived");
@@ -72,16 +72,23 @@ test("a folded section hands its rows to the page, and unfolding takes them back
   expect(app.shows("text:Select a notification")).toBe(true);
 });
 
+test("the section menu has no snoozed view, and sits at the right of the title", async () => {
+  const app = await window();
+  const title = app.layout("id:desktop-sidebar >> label:Inbox")!;
+  const fold = app.layout("label:Collapse")!;
+  const menu = app.layout("label:Inbox options")!;
+  expect(menu.x).toBeGreaterThan(fold.x);
+  expect(menu.x + menu.width).toBeGreaterThan(title.x + title.width);
+  await app.press("label:Inbox options");
+  expect(app.shows("label:Snoozed")).toBe(false);
+  expect(app.shows("label:Archived")).toBe(true);
+});
+
 test("the open view comes back whole, with no row held back", async () => {
   const app = await window();
-  // Another view first: Snoozed, its list on the page (the page's own menu, the second thing
-  // called Inbox). The section goes on drawing the open rows.
-  await app.press("label:Inbox >> nth=1");
-  await app.press("label:Snoozed");
-  expect(where(app, firstRow)).toBe("sidebar");
-  // A row opens its task; the way back is the section's "…", and the open view is whole again.
   await app.press(firstRow);
   await app.waitFor("text:Tasks page");
+  // The way back is the section's "…", and the open view is whole again.
   await comeBack(app);
   await app.waitFor("text:Select a notification");
   expect(where(app, firstRow)).toBe("sidebar");

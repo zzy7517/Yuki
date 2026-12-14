@@ -9,10 +9,10 @@ import { inboxView } from "../services/inbox/view";
 export type InboxCall = { ids: string[] };
 
 /**
- * The inbox's two other views and its bulk moves, wherever its list is drawn: the page's own
- * header menu, and the "…" beside the sidebar section's title. A view that is not the open one
- * keeps its list on the page, so picking one moves there (`onViewChange`); coming back to the
- * open view does not.
+ * The inbox's archived view and its bulk moves, wherever its list is drawn: the page's own
+ * header menu, and the "…" at the right of the sidebar section's title. The archived view keeps
+ * its list on the page, so picking it moves there (`onViewChange`); coming back to the open view
+ * does not. Snoozed rows stay out of the open list until they are due; there is no list of them.
  */
 export function InboxOptionItems(props: { onViewChange?: () => void }) {
   const host = useHost();
@@ -39,8 +39,8 @@ export function InboxOptionItems(props: { onViewChange?: () => void }) {
       action: { label: uiText("undo"), onPress: run },
     });
   }
-  function pickView(next: "archived" | "snoozed") {
-    const to = inboxView() === next ? "open" : next;
+  function pickArchived() {
+    const to = inboxView() === "archived" ? "open" : "archived";
     inboxView.set(to);
     if (to !== "open") props.onViewChange?.();
   }
@@ -49,12 +49,7 @@ export function InboxOptionItems(props: { onViewChange?: () => void }) {
       <ActionItem
         label={uiText("inboxViewArchived")}
         checked={inboxView() === "archived"}
-        onSelect={() => pickView("archived")}
-      />
-      <ActionItem
-        label={uiText("inboxViewSnoozed")}
-        checked={inboxView() === "snoozed"}
-        onSelect={() => pickView("snoozed")}
+        onSelect={pickArchived}
       />
       <ActionItem
         label={uiText("inboxMarkAllRead")}

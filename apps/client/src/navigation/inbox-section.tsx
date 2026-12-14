@@ -38,8 +38,9 @@ const menuWidth = 220;
 /**
  * The inbox section in the expanded desktop sidebar: the rows of the inbox's open view. A row
  * opens the existing task page; the list stays here. The title folds and unfolds the section — it
- * is not a way to the page, whose list is this section's while it is open; the "…" beside it is
- * (`navigation/inbox-options.tsx`), and so are the collapsed sidebar's bell and the palette.
+ * is not a way to the page, whose list is this section's while it is open; the "…" at the right
+ * of the title row is (`navigation/inbox-options.tsx`), and so are the collapsed sidebar's bell
+ * and the palette.
  *
  * The section shares its column with the chat list, and is the one part of the sidebar that
  * gives way on a short window: its rows scroll inside what the column has for them once the chat
@@ -118,7 +119,6 @@ export function InboxSection(props: {
       <View
         style={{
           ...row,
-          flexDirection: tree() ? "row-reverse" : "row",
           flexShrink: 0,
           height: headerHeight,
           paddingRight: space[8],
@@ -128,45 +128,71 @@ export function InboxSection(props: {
         }}
       >
         <View
-          role="button"
-          accessibilityLabel={text("pending")}
-          accessibilityState={{ expanded: !folded() }}
-          onPress={() => inboxSectionFolded.set(!folded())}
-          hoverStyle={{ backgroundColor: c().selected }}
-          focusVisibleStyle={focusRing(c())}
           style={{
             ...row,
             flex: 1,
-            height: space[32],
+            height: headerHeight,
             gap: space[4],
-            cursor: "pointer",
+            flexDirection: tree() ? "row-reverse" : "row",
           }}
         >
-          <NavIcon
-            name="bell"
-            size={icon.sm}
-            tone="ink"
-            testID="sidebar-nav-icon-pending"
-          />
-          <Label variant="small" tone="ink" style={{ flex: 1 }}>
-            {text("pending")}
-          </Label>
-          <If when={unread() > 0}>
-            <If
-              when={tree()}
-              else={
-                <Label variant="small" tone="blue">
-                  {formatUnread(unread())}
-                </Label>
-              }
-            >
-              <UnreadPill
-                count={unread()}
-                label={formatUnread(unread())}
-                roll
-              />
+          <View
+            role="button"
+            accessibilityLabel={text("pending")}
+            accessibilityState={{ expanded: !folded() }}
+            onPress={() => inboxSectionFolded.set(!folded())}
+            hoverStyle={{ backgroundColor: c().selected }}
+            focusVisibleStyle={focusRing(c())}
+            style={{
+              ...row,
+              flex: 1,
+              height: space[32],
+              gap: space[4],
+              cursor: "pointer",
+            }}
+          >
+            <NavIcon
+              name="bell"
+              size={icon.sm}
+              tone="ink"
+              testID="sidebar-nav-icon-pending"
+            />
+            <Label variant="small" tone="ink" style={{ flex: 1 }}>
+              {text("pending")}
+            </Label>
+            <If when={unread() > 0}>
+              <If
+                when={tree()}
+                else={
+                  <Label variant="small" tone="blue">
+                    {formatUnread(unread())}
+                  </Label>
+                }
+              >
+                <UnreadPill
+                  count={unread()}
+                  label={formatUnread(unread())}
+                  roll
+                />
+              </If>
             </If>
-          </If>
+          </View>
+          <View
+            role="button"
+            accessibilityLabel={uiText(folded() ? "inboxExpand" : "inboxFold")}
+            accessibilityState={{ expanded: !folded() }}
+            focusVisibleStyle={focusRing(c())}
+            onPress={() => inboxSectionFolded.set(!folded())}
+            style={{
+              width: icon.lg,
+              height: icon.lg,
+              alignItems: "center",
+              justifyContent: "center",
+              cursor: "pointer",
+            }}
+          >
+            <DisclosureMark open={!folded()} />
+          </View>
         </View>
         <ActionMenu
           label={uiText("inboxOptions")}
@@ -177,22 +203,6 @@ export function InboxSection(props: {
         >
           <InboxOptionItems onViewChange={props.onNavigate} />
         </ActionMenu>
-        <View
-          role="button"
-          accessibilityLabel={uiText(folded() ? "inboxExpand" : "inboxFold")}
-          accessibilityState={{ expanded: !folded() }}
-          focusVisibleStyle={focusRing(c())}
-          onPress={() => inboxSectionFolded.set(!folded())}
-          style={{
-            width: icon.lg,
-            height: icon.lg,
-            alignItems: "center",
-            justifyContent: "center",
-            cursor: "pointer",
-          }}
-        >
-          <DisclosureMark open={!folded()} />
-        </View>
       </View>
       <If when={!folded()}>
         <If

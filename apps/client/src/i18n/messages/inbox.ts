@@ -3,7 +3,6 @@ export const inboxMessages = {
   inboxOptions: ["Inbox options", "收件箱选项"],
   inboxViewOpen: ["Inbox", "收件箱"],
   inboxViewArchived: ["Archived", "已归档"],
-  inboxViewSnoozed: ["Snoozed", "已延后"],
   inboxMarkRead: ["Mark as read", "标为已读"],
   inboxMarkUnread: ["Mark as unread", "标为未读"],
   inboxArchive: ["Archive", "归档"],
