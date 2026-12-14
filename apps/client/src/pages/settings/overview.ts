@@ -25,6 +25,7 @@ export const sections = [
   ["Machines", "monitor", "machines"],
   ["SSH hosts", "hardDrives", "sshHosts"],
   ["Messaging", "chat", "channels"],
+  ["Chats", "chat", "chats"],
   ["MCP servers", "plug", "mcpServers"],
   ["Plugins", "plugins", "plugins"],
   ["External agents", "terminal", "externalAgents"],
@@ -198,6 +199,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
       case "External agents":
         return { text: String(externalAgents().length) };
       case "Tasks":
+      case "Chats":
       case "Usage":
         return { text: "" };
       case "Workspaces": {

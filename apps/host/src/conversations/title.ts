@@ -1,0 +1,395 @@
+/*
+ * Naming a chat after what was said in it.
+ *
+ * A chat of one member used to be called after its agent, and two chats with two agents of the
+ * same name read the same in the sidebar. So the first thing the user says names the chat
+ * (`deriveFromMessage`, for free), and — once an agent was chosen in `设置 › 聊天` — that agent
+ * tidies the title once (`namingPrompt`, `tidyTitle`). Both steps are Multica's behaviour, not its
+ * code (`server/internal/handler/chat_title.go`): the derived title is written at once and the
+ * tidy runs after it, out of the way of the reply the message started.
+ *
+ * Nothing here is in the way of a chat: a failure leaves the title it had, says so in the log, and
+ * never reaches the timeline. A name the user typed is never written over (`name_source`), and
+ * neither is a title the user asked to take again while a tidy was running (every write asks the
+ * chat to still read as it did when what is being written was read).
+ *
+ * The tidy is asked in a session of its own (`Sessions.oneshot`), never in the chat's: "give this
+ * chat a name" is not something the chat's agent should remember, and the chat's own turn is the
+ * one that must not wait.
+ */
+import type { ChatNamingMode, ChatNamingSettings } from "@eta/client-contracts";
+import { CHAT_NAMING_MODES } from "@eta/client-contracts";
+import type { AgentSnapshot, Agents } from "../agents";
+import type { Sessions } from "../sessions";
+import type { RunEnd } from "../sessions/fold";
+import type { Settings } from "../settings";
+import { messageOf } from "../store";
+import { Refusal } from "../wire";
+import {
+  deriveFromMessage,
+  messageWords,
+  namingPrompt,
+  tidyTitle,
+} from "./naming";
+import type { ConversationRecord, Conversations, Timeline } from "./store";
+
+/** The setting's key: `ChatNamingSettings`; a host that never set it derives titles. */
+const NAMING_SETTING = "conversation.naming";
+
+/** How long one tidy may take before the title it would fix is left as it is (Multica's 20 s). */
+const TIDY_TIMEOUT_MS = 20_000;
+
+/** What a try-out from the settings tidies, when the page has no sample of its own. */
+const SAMPLE_TEXT =
+  "The sidebar shows two chats with the same name after the update; can we tell them apart?";
+
+/** Why there is no tidied title when the agent had its time and took longer: said in `试一次`. */
+function outOfTime(timeoutMs: number): string {
+  const seconds = timeoutMs / 1_000;
+  return `it did not answer within ${seconds < 1 ? "under 1" : Math.round(seconds)} s`;
+}
+
+/** What a host that was never told otherwise does: a title from the first message, no tidy. */
+const DEFAULT_NAMING: ChatNamingSettings = {
+  mode: "derived",
+  agentId: null,
+  model: null,
+};
+
+/** The naming settings as stored; anything unreadable is the default. */
+export function namingSettings(
+  settings: Pick<Settings, "get">,
+): ChatNamingSettings {
+  const raw = settings.get(NAMING_SETTING);
+  const stored =
+    typeof raw === "object" && raw !== null
+      ? (raw as Record<string, unknown>)
+      : {};
+  return {
+    mode: (CHAT_NAMING_MODES as readonly unknown[]).includes(stored.mode)
+      ? (stored.mode as ChatNamingSettings["mode"])
+      : DEFAULT_NAMING.mode,
+    agentId:
+      typeof stored.agentId === "string" && stored.agentId !== ""
+        ? stored.agentId
+        : null,
+    model:
+      typeof stored.model === "string" && stored.model !== ""
+        ? stored.model
+        : null,
+  };
+}
+
+/**
+ * Check and keep what a caller asked for; a value the settings do not offer is refused, and
+ * nothing is kept. It is one write of the whole setting, so a refused call changes nothing.
+ */
+export function saveNamingSettings(
+  settings: Pick<Settings, "get" | "set" | "transaction">,
+  input: { mode?: unknown; agentId?: unknown; model?: unknown },
+): ChatNamingSettings {
+  if (
+    input.mode !== undefined &&
+    !(CHAT_NAMING_MODES as readonly unknown[]).includes(input.mode)
+  )
+    throw new Error(
+      `mode is one of ${CHAT_NAMING_MODES.join(", ")}, not ${JSON.stringify(input.mode)}`,
+    );
+  for (const key of ["agentId", "model"] as const) {
+    const value = input[key];
+    if (value !== undefined && value !== null && typeof value !== "string")
+      throw new Error(
+        `${key} is an id, or null for none, not ${JSON.stringify(value)}`,
+      );
+  }
+  const current = namingSettings(settings);
+  return settings.transaction(() => {
+    settings.set(NAMING_SETTING, {
+      mode: (input.mode as ChatNamingMode | undefined) ?? current.mode,
+      agentId:
+        input.agentId === undefined
+          ? current.agentId
+          : (input.agentId as string | null),
+      model:
+        input.model === undefined
+          ? current.model
+          : (input.model as string | null),
+    });
+    return namingSettings(settings);
+  });
+}
+
+/**
+ * What a tidy came to: a title, an answer with no usable title (`empty`), or a failure of the
+ * turn itself (`failed`, with `why`), and how long it took.
+ */
+type Tidied =
+  | { kind: "title"; title: string; elapsedMs: number }
+  | { kind: "empty"; elapsedMs: number }
+  | { kind: "failed"; why: string; elapsedMs: number };
+
+interface TitleDeps {
+  conversations: Conversations;
+  timeline: Timeline;
+  agents: Agents;
+  /** A turn of the host's own, for the tidy (`Sessions.oneshot`). */
+  sessions: Sessions;
+  /** What the user chose in `设置 › 聊天`. */
+  settings: Pick<Settings, "get" | "set" | "transaction">;
+  /** A chat's lists moved: its row says a new name now. */
+  changed: (conversationIds: readonly string[]) => void;
+  warn: (message: string) => void;
+  now?: () => number;
+  /** How long a tidy may take; a test hands in a short one. */
+  tidyTimeoutMs?: number;
+}
+
+export class ChatTitles {
+  readonly #conversations: Conversations;
+  readonly #timeline: Timeline;
+  readonly #agents: Agents;
+  readonly #sessions: Sessions;
+  readonly #settings: Pick<Settings, "get" | "set" | "transaction">;
+  readonly #changed: (conversationIds: readonly string[]) => void;
+  readonly #warn: (message: string) => void;
+  readonly #now: () => number;
+  readonly #tidyTimeoutMs: number;
+  /** The chats a tidy is under way for: one at a time for a chat, however often it is asked for. */
+  readonly #tidying = new Set<string>();
+
+  constructor(deps: TitleDeps) {
+    this.#conversations = deps.conversations;
+    this.#timeline = deps.timeline;
+    this.#agents = deps.agents;
+    this.#sessions = deps.sessions;
+    this.#settings = deps.settings;
+    this.#changed = deps.changed;
+    this.#warn = deps.warn;
+    this.#now = deps.now ?? Date.now;
+    this.#tidyTimeoutMs = deps.tidyTimeoutMs ?? TIDY_TIMEOUT_MS;
+  }
+
+  /**
+   * A user message landed, after the row is written and before the reply it started says
+   * anything: when it is the first thing said in a chat of one, and nothing has named that chat
+   * yet, the chat takes its title from it, and — once an agent was chosen for it — that agent
+   * tidies the title. Never awaited by the send; a failure is the log's.
+   */
+  async afterUserMessage(
+    conversationId: string,
+    messageId: string,
+  ): Promise<void> {
+    try {
+      if (namingSettings(this.#settings).mode === "off") return;
+      const conversation = this.#conversations.get(conversationId);
+      if (conversation === undefined) return;
+      // Only a chat of one is named: a group is named by its user, and Captain's chat is not a
+      // row of the sidebar at all.
+      if (
+        conversation.kind !== "group" ||
+        this.#conversations.participants(conversationId).length !== 1
+      )
+        return;
+      // A name that came from the content already is not taken again on the next message.
+      if (conversation.nameSource !== "agent") return;
+      const first = this.#timeline.firstUserMessage(conversationId);
+      if (first === undefined || first.id !== messageId) return;
+      this.#derive(conversationId);
+      await this.#refine(conversationId);
+    } catch (error) {
+      this.#warn(
+        `[naming] naming a chat after its first message failed: ${messageOf(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Take a chat's name from its content again, when the user asked for it in the row's menu: the
+   * title the first message gives is written at once, over whatever the chat was called (a name
+   * the user typed included, since they asked for this one), and the one tidy a derived title
+   * gets is asked for after it, out of the call's way. The chat as it reads with the title
+   * written; the tidied one, when an agent was chosen and answers, is pushed later.
+   *
+   * Refused, and nothing changed, for anything but a chat of one (the only kind named this way)
+   * and for a chat whose first message gives no title: nothing said in it yet, or a picture
+   * alone. Such a chat keeps the name it has, and where that name came from.
+   */
+  regenerate(conversationId: string): ConversationRecord {
+    const conversation = this.#conversations.require(conversationId);
+    if (
+      conversation.kind !== "group" ||
+      this.#conversations.participants(conversationId).length !== 1
+    )
+      throw new Refusal(
+        "not_a_chat",
+        "only a chat of one is named after what is said in it",
+      );
+    const first = this.#timeline.firstUserMessage(conversationId);
+    const title = first === undefined ? undefined : deriveFromMessage(first);
+    if (title === undefined)
+      throw new Refusal(
+        "nothing_to_name_by",
+        "nothing said in this chat gives it a name",
+        { conversationId },
+      );
+    // Asking for it is not automatic, so the title is written whatever the setting says; the
+    // tidy stays the setting's to allow, since it is the one that spends something.
+    this.#conversations.takeTitleAgain(conversationId, title, this.#now());
+    this.#changed([conversationId]);
+    // Not waited for. A model takes its time, and the call that asked must not: what a client
+    // sends after `regenerateName` stands behind it until it is answered.
+    void this.#refine(conversationId).catch((error) =>
+      this.#warn(
+        `[naming] tidying the title of a chat again failed: ${messageOf(error)}`,
+      ),
+    );
+    return this.#conversations.require(conversationId);
+  }
+
+  /**
+   * What an agent answers for a sample, for `试一次` in the settings: the same prompt a title is
+   * tidied with, and how long it took. Nothing is written, and the spending belongs to no chat.
+   */
+  async tryWith(
+    agentId: string,
+    text?: string,
+  ): Promise<{ title: string | null; elapsedMs: number; error?: string }> {
+    const agent = this.#agents.get(agentId);
+    if (agent === undefined)
+      throw new Refusal("unknown_agent", `no agent is ${agentId}`, { agentId });
+    const tried = await this.#tidy(
+      agent,
+      null,
+      text === undefined || text.trim() === "" ? SAMPLE_TEXT : text,
+    );
+    if (tried.kind === "title")
+      return { title: tried.title, elapsedMs: tried.elapsedMs };
+    if (tried.kind === "empty")
+      return { title: null, elapsedMs: tried.elapsedMs };
+    return {
+      title: null,
+      elapsedMs: tried.elapsedMs,
+      error: tried.why,
+    };
+  }
+
+  /** The title the first thing said in a chat gives it: written once, and never over a rename. */
+  #derive(conversationId: string): boolean {
+    const conversation = this.#conversations.get(conversationId);
+    if (conversation === undefined) return false;
+    const first = this.#timeline.firstUserMessage(conversationId);
+    if (first === undefined) return false;
+    const title = deriveFromMessage(first);
+    // Nothing to take: pictures alone, or space. The chat keeps the name it has.
+    if (title === undefined) return false;
+    const written = this.#conversations.setDerivedTitle(
+      conversationId,
+      conversation.name,
+      title,
+      this.#now(),
+    );
+    if (written) this.#changed([conversationId]);
+    return written;
+  }
+
+  /**
+   * The one tidy a chat gets, when an agent was chosen for it (`mode: "refined"`): the agent is
+   * asked for a title in a session of its own, and the title replaces the derived one only while
+   * the chat still reads as it did when it was asked. A failure of any kind leaves the derived
+   * title, says so in the log, and is not asked again.
+   */
+  async #refine(conversationId: string): Promise<void> {
+    const naming = namingSettings(this.#settings);
+    if (naming.mode !== "refined" || naming.agentId === null) return;
+    const conversation = this.#conversations.get(conversationId);
+    if (conversation === undefined || conversation.kind !== "group") return;
+    // One tidy a chat: what was tried is kept, whether it answered or not.
+    if (
+      conversation.nameSource !== "derived" ||
+      conversation.nameGeneratedAt !== 0
+    )
+      return;
+    // And one at a time: asked for again while the agent is still writing, the answer on its
+    // way is the answer. A second ask would be a second spend for the same title.
+    if (this.#tidying.has(conversationId)) return;
+    const agent = this.#agents.get(naming.agentId);
+    if (agent === undefined) return;
+    const first = this.#timeline.firstUserMessage(conversationId);
+    if (first === undefined) return;
+    const words = messageWords(first);
+    // A message with no words (a file alone) named the chat after the file. There is nothing in
+    // it for a model to make a better title of: asked with no message, it would make one up.
+    if (words.trim() === "") return;
+
+    const observed = conversation.name;
+    this.#tidying.add(conversationId);
+    let tried: Tidied;
+    try {
+      tried = await this.#tidy(agent, conversationId, words);
+    } finally {
+      this.#tidying.delete(conversationId);
+    }
+    if (tried.kind !== "title") {
+      this.#conversations.markTitleTried(conversationId, this.#now());
+      const why =
+        tried.kind === "empty" ? "the answer held no title" : tried.why;
+      this.#warn(
+        `[naming] ${agent.name} did not tidy the title of a chat (${why}); it keeps the one it had`,
+      );
+      return;
+    }
+    const written = this.#conversations.setRefinedTitle(
+      conversationId,
+      observed,
+      tried.title,
+      this.#now(),
+    );
+    // Somebody renamed the chat, or asked for its title again, while the agent was writing: what
+    // it answered is dropped rather than written over what they chose.
+    if (written) this.#changed([conversationId]);
+  }
+
+  /** One turn of the agent's own, asked to tidy a title; nothing of the chat's session is used. */
+  async #tidy(
+    agent: AgentSnapshot,
+    conversationId: string | null,
+    text: string,
+  ): Promise<Tidied> {
+    const started = Date.now();
+    let answer: { text: string; end: RunEnd; timedOut: boolean };
+    try {
+      answer = await this.#sessions.oneshot(agent, {
+        conversationId,
+        cwd: this.#agents.ensureHome(agent.id).path,
+        prompt: namingPrompt(text),
+        name: `${agent.name} · naming`,
+        timeoutMs: this.#tidyTimeoutMs,
+      });
+    } catch (error) {
+      return {
+        kind: "failed",
+        why: messageOf(error),
+        elapsedMs: Date.now() - started,
+      };
+    }
+    if (answer.timedOut)
+      return {
+        kind: "failed",
+        why: outOfTime(this.#tidyTimeoutMs),
+        elapsedMs: Date.now() - started,
+      };
+    if (answer.end.status !== "completed")
+      return {
+        kind: "failed",
+        why:
+          answer.end.status === "failed"
+            ? answer.end.error
+            : `it was ${answer.end.status}`,
+        elapsedMs: Date.now() - started,
+      };
+    const title = tidyTitle(answer.text);
+    return title === undefined
+      ? { kind: "empty", elapsedMs: Date.now() - started }
+      : { kind: "title", title, elapsedMs: Date.now() - started };
+  }
+}

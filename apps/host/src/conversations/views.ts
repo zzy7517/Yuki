@@ -14,6 +14,16 @@ import type { Conversations, ConversationRecord, Timeline } from "./store";
 
 /** Rows of a timeline a client is sent; older ones are paged for with `conversations.history`. */
 const TIMELINE_WINDOW = 200;
+/**
+ * The most the timeline section of one state frame runs to: past it the newest rows are kept and
+ * the rest left to `conversations.history` (`hasMore` says so). A count alone does not bound it —
+ * one agent message can carry hundreds of kilobytes of thinking and data, and two hundred of
+ * those swelled a snapshot past a desktop client's WebSocket message limit, whose connection
+ * then died on it and came back only to die on it again, a skeleton the while.
+ */
+const TIMELINE_BUDGET_BYTES = 2 * 1024 * 1024;
+/** However big single rows are, at least this many of the newest are sent. */
+const TIMELINE_FLOOR_ROWS = 10;
 
 interface ViewDeps {
   conversations: Conversations;
@@ -56,6 +66,7 @@ export class Views {
       projectIds: conversation.projectIds,
       kind: conversation.kind,
       name: conversation.name,
+      nameSource: conversation.nameSource,
       archived: conversation.archived,
       stewardId: conversation.stewardId,
       participants: this.membersOf(conversation.id),
@@ -87,12 +98,24 @@ export class Views {
     };
   }
 
-  /** The newest rows, oldest first. Nothing is held back from a timeline here (see the engine's `send`). */
+  /** The newest rows, oldest first, within the byte budget; older ones are the history call's. */
   timeline(conversationId: string): TimelineSection {
     const { messages, hasMore } = this.#timeline.window(
       conversationId,
       TIMELINE_WINDOW,
     );
-    return { messages, hasMore, held: [] };
+    let kept = 0;
+    let total = 0;
+    for (let newest = messages.length - 1; newest >= 0; newest--) {
+      total += JSON.stringify(messages[newest])?.length ?? 0;
+      kept += 1;
+      if (kept >= TIMELINE_FLOOR_ROWS && total > TIMELINE_BUDGET_BYTES) break;
+    }
+    const from = messages.length - kept;
+    return {
+      messages: messages.slice(from),
+      hasMore: hasMore || from > 0,
+      held: [],
+    };
   }
 }

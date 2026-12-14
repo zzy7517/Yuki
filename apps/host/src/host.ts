@@ -77,6 +77,8 @@ export interface HostOptions {
   now?: (() => number) | undefined;
   /** False leaves tasks where they are: the board alone, for a test of it. */
   taskRuns?: boolean | undefined;
+  /** How long an agent may take to tidy a chat's title; a test hands in a short one. */
+  namingTimeoutMs?: number | undefined;
   /** A test hands in its own runtimes (a scripted one); by default it is oar's registry plus Cursor CLI. */
   runtimes?:
     | { get(id: string): Runtime | undefined; list(): readonly Runtime[] }
@@ -291,6 +293,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
     dataDir,
     worktreesDir,
     ...(options.taskRuns === undefined ? {} : { taskRuns: options.taskRuns }),
+    ...(options.namingTimeoutMs === undefined
+      ? {}
+      : { namingTimeoutMs: options.namingTimeoutMs }),
     taskTools,
     conversationTools,
     usageHook,

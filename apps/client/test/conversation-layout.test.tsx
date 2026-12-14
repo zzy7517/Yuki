@@ -75,6 +75,27 @@ test("a phone that lost the host before any message shows the error in the messa
   expect(app.shows(`${messages} >> ${composer}`)).toBe(false);
 });
 
+test("a timeline that never comes says so after its patience, though other state churns", async () => {
+  const app = await open(fixture, {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    urlScheme: "eta://fixture/loading-churn",
+    clock: {},
+  });
+  // The skeleton first: the wait has just begun.
+  await app.wait(motion.reveal + 50);
+  expect(app.shows(`${messages} >> ${skeleton}`)).toBe(true);
+  // Fifteen seconds of it, with an unrelated target changing every second: the patience
+  // must not be reset by churn it never waited for, or the page stays a skeleton forever.
+  await app.clock!.runFor(16_000);
+  // The slow-failure view replaces the page's middle; the skeleton is gone from it.
+  expect(
+    app.shows("text:The host didn't answer in time. Nothing is lost."),
+  ).toBe(true);
+  expect(app.shows(`${messages} >> ${skeleton}`)).toBe(false);
+});
+
 for (const [name, width, height] of sizes)
   test(`a queued message waits above the composer, not in the transcript, until a lane takes it (${name})`, async () => {
     const app = await open(fixture, {

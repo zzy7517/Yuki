@@ -31,8 +31,11 @@ use super::{
 };
 use crate::element::{Held, JsError, Later, Spawned, System, io_code, spawn};
 
-/// The largest message one write sends or one read returns.
-const LIMIT: usize = 8 * 1024 * 1024;
+/// The largest message one write sends or one read returns. The stock 8 MiB was
+/// too small for a conversation timeline snapshot (issue: the mac client's
+/// connection died on one and never reconnected past it), so the vendored copy
+/// carries a bigger cap; the host now also byte-budgets its snapshots.
+const LIMIT: usize = 32 * 1024 * 1024;
 /// How long resolving, connecting with the handshake, a write and closing
 /// may take.
 const TIMEOUT: Duration = Duration::from_secs(30);

@@ -53,3 +53,15 @@ test("the name of another group in the project is refused, one in another projec
   await app.waitFor("label:Docs >> nth=1");
   expect(app.shows("label:Pricing page")).toBe(false);
 });
+
+test("a chat of one is named from what was said in it, and a group is not offered that", async () => {
+  const app = await sidebar();
+  await app.rightClick("label:Ada");
+  await app.press("label:Name it from the chat");
+  await app.waitFor("label:Named from the chat");
+
+  // A group is named by its user: the same menu has no such row.
+  await app.rightClick("label:Launch");
+  await app.waitFor("label:Rename…");
+  expect(app.shows("label:Name it from the chat")).toBe(false);
+});

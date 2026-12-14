@@ -66,16 +66,34 @@ export function useLoadState(options: {
   const status = () =>
     !over() ? ("loading" as const) : here() ? "ready" : "error";
 
-  // Patience runs while it is loading, from when it started to.
+  // Patience runs while it is loading, from when it started to. Only what changed its mind
+  // re-arms it: a different set of targets, the connection coming and going, or some of what it
+  // waits for arriving (progress earns fresh patience). Any other state update must not, or a
+  // busy host's churn resets the timer forever and a region that never loads stays a skeleton
+  // with no way to say it did not come.
   let timer: ReturnType<typeof setTimeout> | undefined;
   const key = () => names().join("|");
+  const presence = signal("");
+  let seen = "";
+  effect(() => {
+    const now = names()
+      .map((name) => Number(name !== undefined && !!host.state().targets[name]))
+      .join(",");
+    if (now === seen) return;
+    seen = now;
+    untracked(() => presence.set(now));
+  });
   effect(() => {
     key();
-    const waiting = !here() && !host.disconnected();
+    presence();
+    const waiting =
+      untracked(() => !here()) && !untracked(() => host.disconnected());
     clearTimeout(timer);
     timer = undefined;
     untracked(() => late.set(false));
-    if (waiting) timer = setTimeout(() => late.set(true), LOAD_PATIENCE_MS);
+    if (waiting) {
+      timer = setTimeout(() => untracked(() => late.set(true)), LOAD_PATIENCE_MS);
+    }
   });
   // A retry is over when it landed or failed again.
   let settle: ReturnType<typeof setTimeout> | undefined;
