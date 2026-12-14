@@ -9,11 +9,7 @@ import { Palette, SafeArea, palette } from "../../src/components";
 import { Workspace } from "../../src/app/workspace";
 import { Host, createHost } from "../../src/services/host";
 import { inboxTrail } from "../../src/services/inbox-trail";
-import {
-  inboxSectionFolded,
-  inboxUnreadOnly,
-  inboxView,
-} from "../../src/services/inbox/view";
+import { inboxSectionFolded, inboxView } from "../../src/services/inbox/view";
 
 // The whole workspace on a host whose inbox holds two tasks, "Row A" and "Row B", at the layout
 // the window's width picks. Archiving a row archives it, as the host would.
@@ -132,10 +128,8 @@ function Fixture() {
     );
     return { ids } as T;
   };
-  // The inbox's view, its switches and its trail are kept outside its page: each window starts
-  // as new.
+  // The inbox's view and its trail are kept outside its page: each window starts as new.
   inboxView.set("open");
-  inboxUnreadOnly.set(false);
   inboxSectionFolded.set(false);
   inboxTrail.set(null);
 

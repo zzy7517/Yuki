@@ -3,14 +3,15 @@ import { reflowSteps } from "../components/motion";
 import { showToast, undoMs } from "../components/toast";
 import { uiText } from "../i18n";
 import { useHost } from "../services/host";
-import { inboxUnreadOnly, inboxView } from "../services/inbox/view";
+import { inboxView } from "../services/inbox/view";
 
 type InboxCall = { ids: string[] };
 
 /**
- * The inbox's switches and its bulk moves, wherever its list is drawn: the page's own header menu,
- * and the "…" beside the sidebar section's title. A view that is not the open one keeps its list on
- * the page, so picking one moves there (`onViewChange`); coming back to the open view does not.
+ * The inbox's two other views and its bulk moves, wherever its list is drawn: the page's own
+ * header menu, and the "…" beside the sidebar section's title. A view that is not the open one
+ * keeps its list on the page, so picking one moves there (`onViewChange`); coming back to the
+ * open view does not.
  */
 export function InboxOptionItems(props: { onViewChange?: () => void }) {
   const host = useHost();
@@ -44,11 +45,6 @@ export function InboxOptionItems(props: { onViewChange?: () => void }) {
   }
   return (
     <>
-      <ActionItem
-        label={uiText("inboxUnreadOnly")}
-        checked={inboxUnreadOnly()}
-        onSelect={() => inboxUnreadOnly.set(!inboxUnreadOnly())}
-      />
       <ActionItem
         label={uiText("inboxViewArchived")}
         checked={inboxView() === "archived"}

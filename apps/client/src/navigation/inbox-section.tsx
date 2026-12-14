@@ -22,7 +22,7 @@ import { TaskGlyph } from "../pages/tasks/status";
 import { rowFocus, openFromInbox } from "../services/inbox-trail";
 import { inboxSecondLine } from "../services/inbox/detail";
 import { selectRows } from "../services/inbox/order";
-import { inboxQuery, inboxSectionFolded } from "../services/inbox/view";
+import { inboxSectionFolded } from "../services/inbox/view";
 import { relativeTime, useHost } from "../services/host";
 import { useLoadState } from "../services/load-status";
 import { formatUnread } from "../services/unread";
@@ -36,11 +36,10 @@ const headerHeight = space[32];
 const menuWidth = 220;
 
 /**
- * The inbox section in the expanded desktop sidebar: the rows of the open inbox, as the inbox
- * page's switches leave them. A row opens the existing task page; the list stays here. The title
- * folds and unfolds the section — it is not a way to the page, whose list is this section's while
- * it is open; the "…" beside it is (`navigation/inbox-options.tsx`), and so are the collapsed
- * sidebar's bell and the palette.
+ * The inbox section in the expanded desktop sidebar: the rows of the inbox's open view. A row
+ * opens the existing task page; the list stays here. The title folds and unfolds the section — it
+ * is not a way to the page, whose list is this section's while it is open; the "…" beside it is
+ * (`navigation/inbox-options.tsx`), and so are the collapsed sidebar's bell and the palette.
  *
  * The section shares its column with the chat list, and is the one part of the sidebar that
  * gives way on a short window: its rows scroll inside what the column has for them once the chat
@@ -64,19 +63,9 @@ export function InboxSection(props: {
   const load = useLoadState({ targets: () => ["inbox"] });
   const items = () => host.list<InboxItemView>("inbox", "items");
   const now = () => Date.now();
-  /** Every row that is in the inbox. The count beside the title is of these, whatever the
-   * switches leave. */
-  const inInbox = () =>
-    selectRows({ items: items(), view: "open", now: now() });
-  const unread = () => inInbox().filter((item) => item.unread).length;
-  /** The rows as the inbox page's switches leave them. */
-  const rows = () =>
-    selectRows({
-      items: items(),
-      view: "open",
-      now: now(),
-      query: inboxQuery(),
-    });
+  /** The rows of the open view, newest first. The count beside the title is of these. */
+  const rows = () => selectRows({ items: items(), view: "open", now: now() });
+  const unread = () => rows().filter((item) => item.unread).length;
   const visible = () => {
     const all = rows();
     if (expanded() || all.length <= limit()) return all;

@@ -55,12 +55,7 @@ import {
   parseSnoozeTime,
   snoozeUntil,
 } from "../../services/inbox-trail";
-import {
-  inboxQuery,
-  inboxSectionFolded,
-  inboxUnreadOnly,
-  inboxView,
-} from "../../services/inbox/view";
+import { inboxSectionFolded, inboxView } from "../../services/inbox/view";
 import { useLoadState } from "../../services/load-status";
 import { TaskGlyph } from "../tasks/status";
 import { Proposal, Question } from "./approvals";
@@ -73,8 +68,6 @@ const proposalSheetHeight = 620;
 const rowHeight = 56;
 const phoneSectionHeight = 32;
 const menuWidth = 220;
-
-type InboxCall = { ids: string[] };
 
 const SNOOZE = [
   ["1h", "inboxSnooze1h"],
@@ -149,10 +142,9 @@ export function Pending(props: {
   const host = useHost();
   const c = colors();
   const phone = () => props.layout === "phone";
-  // The view and its filters are the inbox's, not this page's: the sidebar's section draws by
-  // them too, and they are as they were when the page comes back (`services/inbox/view`).
+  // The view is the inbox's, not this page's: the sidebar's section draws by it too, and it is
+  // as it was when the page comes back (`services/inbox/view`).
   const view = inboxView;
-  const unreadOnly = inboxUnreadOnly;
   /**
    * The rows are in the expanded desktop sidebar's section, so the page only asks which one to
    * open. Not while the section is folded or another view is chosen: those lists are the page's.
@@ -173,13 +165,7 @@ export function Pending(props: {
   const now = () => Date.now();
   const snoozed = (item: InboxItemView) =>
     item.snoozeUntil !== null && item.snoozeUntil > now();
-  const rows = () =>
-    selectRows({
-      items: stored(),
-      view: view(),
-      now: now(),
-      query: inboxQuery(),
-    });
+  const rows = () => selectRows({ items: stored(), view: view(), now: now() });
   const taskIds = () =>
     rows()
       .map((item) => item.taskId)
@@ -187,7 +173,7 @@ export function Pending(props: {
   const operations = () =>
     host.list<CaptainOperationView>("captain", "operations");
   const proposals = () =>
-    view() === "open" && !unreadOnly()
+    view() === "open"
       ? operations().filter(
           (op) => op.requiresApproval && op.status === "pending",
         )
@@ -195,7 +181,7 @@ export function Pending(props: {
   const proposal = () => operations().find((op) => op.id === proposalId());
   const routines = () => host.list<RoutineSummary>("routines");
   const reports = () =>
-    view() === "open" && !unreadOnly()
+    view() === "open"
       ? routines().filter((item) => item.unseenReports || item.unseenFailures)
       : [];
   const chosen = () => host.pending().find((entry) => entry.id === chosenId());
