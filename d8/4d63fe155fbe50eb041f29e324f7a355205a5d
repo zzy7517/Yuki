@@ -1,0 +1,742 @@
+VENDORED.md
+  h_7d719833ef4700 158-160,175-185
+apps/client/.cargo/config.toml
+  h_7d719833ef4700 1-11
+apps/client/src/app/workspace.tsx
+  h_7d719833ef4700 122-126,810,837,1214
+apps/client/src/components/agent-face.tsx
+  h_7d719833ef4700 3-4,11,14,46,48-56,79-85,91-92,138-157
+apps/client/src/components/avatar-custom.ts
+  h_7d719833ef4700 4-5,16-18,26-28,32
+apps/client/src/components/island.tsx
+  h_7d719833ef4700 1,3,21,34-38,41,45-50,129-130,136-147,154-155,161-162,166,175,177-180,185,189-196,199,261-264,266,280
+apps/client/src/i18n/index.ts
+  h_7d719833ef4700 17
+apps/client/src/i18n/messages/conversations.ts
+  h_7d719833ef4700 31-39
+apps/client/src/i18n/messages/island.ts
+  h_7d719833ef4700 2-10
+apps/client/src/i18n/messages/settings.ts
+  h_7d719833ef4700 120-157,598-633,635-636
+apps/client/src/navigation/group-actions.tsx
+  h_7d719833ef4700 7,42,46-73,121-126
+apps/client/src/navigation/inbox-section.tsx
+  h_7d719833ef4700 87-89
+apps/client/src/navigation/sidebar.tsx
+  h_7d719833ef4700 533-535
+apps/client/src/navigation/tablet-rail.tsx
+  h_7d719833ef4700 124-129
+apps/client/src/pages/settings/agents/avatar.tsx
+  h_7d719833ef4700 29,31,78-85,224-229,369-396
+apps/client/src/pages/settings/chats.tsx
+  h_7d719833ef4700 1-9,11-12,17-25,27-32,34-67,69-78,80-130,132-142,144,146-152,154-182,184-191,193-219,221-224,226-229,231-237,239-240
+apps/client/src/pages/settings/mcp/server-list.tsx
+  h_7d719833ef4700 1-10,12-16,18-19,22-76,82,84-90,92-98,101,105,107-126,129-140,142-156,158-511
+apps/client/src/pages/settings/overview.ts
+  h_7d719833ef4700 28,187-189,195,202
+apps/client/src/pages/settings/settings.tsx
+  h_7d719833ef4700 42,451-453
+apps/client/src/pages/tasks/run-row.tsx
+  h_7d719833ef4700 67-69,74,195-196
+apps/client/src/services/host.ts
+  h_7d719833ef4700 178-186,246-263
+apps/client/src/services/island.ts
+  h_7d719833ef4700 1,4-6,8-10,12-13,16,21,23,38,49-50,58-59,67-68,75,80-97,99-100,103-124,128-129,132,145-146
+apps/client/src/services/load-status.ts
+  h_7d719833ef4700 69-73,76-85,88-90,94-96
+apps/client/test/agent-avatar.test.tsx
+  h_7d719833ef4700 14,28,66-75
+apps/client/test/avatar-custom.test.ts
+  h_7d719833ef4700 10,30-33
+apps/client/test/chat-card-widths.test.tsx
+  h_7d719833ef4700 100-120,157-159,237-238
+apps/client/test/chats-settings.test.tsx
+  h_7d719833ef4700 1-90
+apps/client/test/conversation-layout.test.tsx
+  h_7d719833ef4700 78-98
+apps/client/test/fixtures/agent-avatar.tsx
+  h_7d719833ef4700 21,27,39-44,47,100-101,107
+apps/client/test/fixtures/chat-card-widths.tsx
+  h_7d719833ef4700 59
+apps/client/test/fixtures/chats-settings.tsx
+  h_7d719833ef4700 1-124
+apps/client/test/fixtures/conversation-layout.tsx
+  h_7d719833ef4700 260-274
+apps/client/test/fixtures/group-actions.tsx
+  h_7d719833ef4700 14-15,23,49,56-59,66-76
+apps/client/test/fixtures/island.tsx
+  h_7d719833ef4700 1,11-14,16,21,30,40-52,54,59,69-70
+apps/client/test/flaky-connection.test.tsx
+  h_7d719833ef4700 72-89
+apps/client/test/group-actions.test.tsx
+  h_7d719833ef4700 56-67
+apps/client/test/island-card.test.tsx
+  h_7d719833ef4700 3-4,8,18,21-29,32-45,50,54-55,57,60,65,69-77,86,109
+apps/client/test/island.test.ts
+  h_7d719833ef4700 1,7,10-11,15-19,21-32,34,39,43,61,63,68-71,74,77-78,80-85,88,92-95,98-114,117,120-124,127-128,131,134-136,138-139,142,145-149,157-159
+apps/host/src/attachments.ts
+  h_7d719833ef4700 334-374
+apps/host/src/channels/capability.ts
+  h_7d719833ef4700 1-51
+apps/host/src/channels/dingtalk.ts
+  h_7d719833ef4700 3-5,7-10,12-13,31-33,36,38,40-117,121,123,125-133
+apps/host/src/channels/discord.ts
+  h_7d719833ef4700 6-7,12-15,17-18,38-119,122,125,132
+apps/host/src/channels/http.ts
+  h_7d719833ef4700 32-68
+apps/host/src/channels/index.ts
+  h_7d719833ef4700 10,20-29,40,95-97
+apps/host/src/channels/mark.ts
+  h_7d719833ef4700 13-14,30-33,38-39,44
+apps/host/src/channels/markdown.ts
+  h_7d719833ef4700 1-38
+apps/host/src/channels/outbound.ts
+  h_7d719833ef4700 1-24
+apps/host/src/channels/parse.ts
+  h_7d719833ef4700 6-14,24-36,61-67,71,73,76-77,81-117,132-139,153-156,162,164-165,177-207,224-225,236-237,249-330,363,371-372,388,390,404-435,454-457,462-463,468,478,480-481
+apps/host/src/channels/platforms.ts
+  h_7d719833ef4700 1-91
+apps/host/src/channels/render.ts
+  h_7d719833ef4700 1-166
+apps/host/src/channels/service.ts
+  h_7d719833ef4700 10-15,19,21-30,38,46,52-60,70-76,87-95,103-104,246-248,254-288,391-406,411,413,417,420,426-479,482,484,486-520,522,530-551,558,561-562
+apps/host/src/channels/slack.ts
+  h_7d719833ef4700 4-6,8-11,13-14,29-30,32-133,136-137,139-189,191-193,195-196
+apps/host/src/channels/split.ts
+  h_7d719833ef4700 1-116
+apps/host/src/channels/telegram.ts
+  h_7d719833ef4700 2-4,6-9,11-12,57-118,121-122,124-186,189-195
+apps/host/src/conversations/engine.ts
+  h_7d719833ef4700 179-184,187-193,248-251,257-259,287-288,290,461-463,842-845,1144,1449,1476-1483
+apps/host/src/conversations/naming.ts
+  h_7d719833ef4700 1-230
+apps/host/src/conversations/store.ts
+  h_7d719833ef4700 14,40-43,69,97-98,276-279,291,295,313-318,340,342,352-420,1057-1065
+apps/host/src/conversations/title.ts
+  h_7d719833ef4700 1-395
+apps/host/src/conversations/views.ts
+  h_7d719833ef4700 17-26,69,101,107-119
+apps/host/src/host.ts
+  h_7d719833ef4700 39,80-81,296-298,317-327,348,382-384
+apps/host/src/machine-work.ts
+  h_7d719833ef4700 48-51,257-260
+apps/host/src/mcp/backend.ts
+  h_7d719833ef4700 1-634
+apps/host/src/mcp/catalog.ts
+  h_7d719833ef4700 1-452
+apps/host/src/mcp/frame.ts
+  h_7d719833ef4700 1-72
+apps/host/src/mcp/hub.ts
+  h_7d719833ef4700 1-388
+apps/host/src/mcp/index.ts
+  h_7d719833ef4700 1-193
+apps/host/src/mcp/names.ts
+  h_7d719833ef4700 1-140
+apps/host/src/mcp/oauth.ts
+  h_7d719833ef4700 1-339
+apps/host/src/mcp/session.ts
+  h_7d719833ef4700 1-28
+apps/host/src/migrations/0023-conversation-naming.sql
+  h_7d719833ef4700 1-10
+apps/host/src/migrations/0024-session-purpose.sql
+  h_7d719833ef4700 1-10
+apps/host/src/migrations/0025-mcp-catalog.sql
+  h_7d719833ef4700 1-21
+apps/host/src/product.ts
+  h_7d719833ef4700 39-43,127-128,386-392,408-409,411-412,420-432,435-436,441-461,606-611,945-978
+apps/host/src/sessions/index.ts
+  h_7d719833ef4700 62,130-137,144-145,175,240,1637-1646,1688,1788-1794,1796-1799,1801,1817,1838,1865-1975,2131-2146,2150-2151,2394-2396,2401,2407,2778,2782,2916-2918,2940-2943,2956,3169,3174,3409-3419
+apps/host/src/ssh/runtimes.ts
+  h_7d719833ef4700 965-973,1047-1052,1081-1086
+apps/host/src/tasks/runner.ts
+  h_7d719833ef4700 1725-1726
+apps/host/src/tasks/workspace.ts
+  h_7d719833ef4700 19
+apps/host/test/channels-format.test.ts
+  h_7d719833ef4700 1-198
+apps/host/test/channels-session.test.ts
+  h_7d719833ef4700 98-107
+apps/host/test/channels.test.ts
+  h_7d719833ef4700 14-15,31-48,78,82,92,97,100-108,110-128,135-138,142-144,246-354,451,456-461,464-620,623-645
+apps/host/test/chat-title.test.ts
+  h_7d719833ef4700 1-965
+apps/host/test/conversation-tools.test.ts
+  h_7d719833ef4700 133-134
+apps/host/test/e2e.test.ts
+  h_7d719833ef4700 1121-1125,1127
+apps/host/test/mcp.test.ts
+  h_7d719833ef4700 1-423
+apps/host/test/naming.test.ts
+  h_7d719833ef4700 1-317
+apps/host/test/reading.test.ts
+  h_7d719833ef4700 228
+apps/host/test/ssh-agents.test.ts
+  h_7d719833ef4700 303,364-371,374,1412
+apps/host/test/ssh-remote.test.ts
+  h_7d719833ef4700 750
+apps/host/test/ssh.remote.lab.test.ts
+  h_7d719833ef4700 813,1182
+apps/host/test/task-runs.test.ts
+  h_7d719833ef4700 640,1104,1917,2285,3476,4296-4301,4412-4417,4454-4458,4577-4582,4649-4654
+apps/host/test/worktree.test.ts
+  h_7d719833ef4700 94-95
+apps/host/test/world.ts
+  h_7d719833ef4700 172-173,213-215
+apps/remote/src/daemon/services.ts
+  h_7d719833ef4700 341-344
+apps/remote/src/protocol.ts
+  h_7d719833ef4700 544-547
+apps/remote/src/self.ts
+  h_7d719833ef4700 32
+apps/remote/test/daemon.test.ts
+  h_7d719833ef4700 851,927,930,936,951,959,1014-1015
+docs/DESIGN.md
+  h_7d719833ef4700 420-421,507,523-524,602
+packages/client-contracts/src/channels.ts
+  h_7d719833ef4700 10-15
+packages/client-contracts/src/mcp.ts
+  h_7d719833ef4700 2,4-6,9-12,15-19,21-33,38-40,45-78
+packages/client-contracts/src/operations.ts
+  h_7d719833ef4700 22,66-68,100,191,262
+packages/client-contracts/src/product.ts
+  h_7d719833ef4700 167-197,259-263,1323-1342,1403-1406
+packages/reposcan/src/cleanup.ts
+  h_7d719833ef4700 856-858,862-865,888-890,900-909,911,913,921-922,929-934
+packages/reposcan/src/worktree.ts
+  h_7d719833ef4700 13-14,37,125,127-136,219-231,295-310
+packages/reposcan/test/cleanup.test.ts
+  h_7d719833ef4700 71,581,593,656-660
+packages/reposcan/test/worktree.test.ts
+  h_7d719833ef4700 152,160,165,204-205,217-222,224-225,424-425
+scripts/vendor/nsh-core-0.9.0-issue5608/.cargo_vcs_info.json
+  h_7d719833ef4700 1-6
+scripts/vendor/nsh-core-0.9.0-issue5608/Cargo.lock
+  h_7d719833ef4700 1-2963
+scripts/vendor/nsh-core-0.9.0-issue5608/Cargo.toml
+  h_7d719833ef4700 1-282
+scripts/vendor/nsh-core-0.9.0-issue5608/Cargo.toml.orig
+  h_7d719833ef4700 1-165
+scripts/vendor/nsh-core-0.9.0-issue5608/README.md
+  h_7d719833ef4700 1-275
+scripts/vendor/nsh-core-0.9.0-issue5608/src/access.rs
+  h_7d719833ef4700 1-4999
+scripts/vendor/nsh-core-0.9.0-issue5608/src/actions.rs
+  h_7d719833ef4700 1-795
+scripts/vendor/nsh-core-0.9.0-issue5608/src/actions/default-linux.json
+  h_7d719833ef4700 1-331
+scripts/vendor/nsh-core-0.9.0-issue5608/src/actions/default-macos.json
+  h_7d719833ef4700 1-350
+scripts/vendor/nsh-core-0.9.0-issue5608/src/actions/default-windows.json
+  h_7d719833ef4700 1-333
+scripts/vendor/nsh-core-0.9.0-issue5608/src/actions/defaults.matrix
+  h_7d719833ef4700 1-197
+scripts/vendor/nsh-core-0.9.0-issue5608/src/actions/platform_tests.rs
+  h_7d719833ef4700 1-490
+scripts/vendor/nsh-core-0.9.0-issue5608/src/animation/animator.rs
+  h_7d719833ef4700 1-1047
+scripts/vendor/nsh-core-0.9.0-issue5608/src/animation/driver.rs
+  h_7d719833ef4700 1-1161
+scripts/vendor/nsh-core-0.9.0-issue5608/src/animation/graph.rs
+  h_7d719833ef4700 1-5285
+scripts/vendor/nsh-core-0.9.0-issue5608/src/animation/mod.rs
+  h_7d719833ef4700 1-36
+scripts/vendor/nsh-core-0.9.0-issue5608/src/animation/motion.rs
+  h_7d719833ef4700 1-1246
+scripts/vendor/nsh-core-0.9.0-issue5608/src/animation/ops.rs
+  h_7d719833ef4700 1-549
+scripts/vendor/nsh-core-0.9.0-issue5608/src/animation/reach.rs
+  h_7d719833ef4700 1-652
+scripts/vendor/nsh-core-0.9.0-issue5608/src/app_dirs.rs
+  h_7d719833ef4700 1-80
+scripts/vendor/nsh-core-0.9.0-issue5608/src/audio.rs
+  h_7d719833ef4700 1-564
+scripts/vendor/nsh-core-0.9.0-issue5608/src/byte_size.rs
+  h_7d719833ef4700 1-68
+scripts/vendor/nsh-core-0.9.0-issue5608/src/canvas.rs
+  h_7d719833ef4700 1-1859
+scripts/vendor/nsh-core-0.9.0-issue5608/src/canvas/damage.rs
+  h_7d719833ef4700 1-1212
+scripts/vendor/nsh-core-0.9.0-issue5608/src/canvas/hit.rs
+  h_7d719833ef4700 1-660
+scripts/vendor/nsh-core-0.9.0-issue5608/src/canvas/render.rs
+  h_7d719833ef4700 1-188
+scripts/vendor/nsh-core-0.9.0-issue5608/src/canvas/tiles.rs
+  h_7d719833ef4700 1-1300
+scripts/vendor/nsh-core-0.9.0-issue5608/src/chunked_slab.rs
+  h_7d719833ef4700 1-989
+scripts/vendor/nsh-core-0.9.0-issue5608/src/clipboard.rs
+  h_7d719833ef4700 1-62
+scripts/vendor/nsh-core-0.9.0-issue5608/src/color.rs
+  h_7d719833ef4700 1-979
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/canvas_render.rs
+  h_7d719833ef4700 1-182
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/classes.rs
+  h_7d719833ef4700 1-3246
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/classes.rs.orig
+  h_7d719833ef4700 1-3238
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/component_host_tests.rs
+  h_7d719833ef4700 1-640
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/components.rs
+  h_7d719833ef4700 1-10270
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/cull.rs
+  h_7d719833ef4700 1-1389
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/each_placeholder_tests.rs
+  h_7d719833ef4700 1-693
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/focus_ring.rs
+  h_7d719833ef4700 1-162
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/follow.rs
+  h_7d719833ef4700 1-284
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/host_children_tests.rs
+  h_7d719833ef4700 1-1020
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/layout_cache.rs
+  h_7d719833ef4700 1-277
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/layout_scope.rs
+  h_7d719833ef4700 1-184
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/layout_tree.rs
+  h_7d719833ef4700 1-2569
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/list.rs
+  h_7d719833ef4700 1-5337
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/list_motion.rs
+  h_7d719833ef4700 1-207
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/measure.rs
+  h_7d719833ef4700 1-918
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/mod.rs
+  h_7d719833ef4700 1-16861
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/mod.rs.orig
+  h_7d719833ef4700 1-16838
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/overlay.rs
+  h_7d719833ef4700 1-3521
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/overlay.rs.orig
+  h_7d719833ef4700 1-3519
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/pace.rs
+  h_7d719833ef4700 1-449
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/parent_viewport.rs
+  h_7d719833ef4700 1-847
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/reconciliation_tests.rs
+  h_7d719833ef4700 1-595
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/relations.rs
+  h_7d719833ef4700 1-414
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/renders.rs
+  h_7d719833ef4700 1-305
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/resize_anchor.rs
+  h_7d719833ef4700 1-125
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/scrollbars.rs
+  h_7d719833ef4700 1-280
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/selection_ends.rs
+  h_7d719833ef4700 1-240
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/services.rs
+  h_7d719833ef4700 1-88
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/shared.rs
+  h_7d719833ef4700 1-806
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/shared.rs.orig
+  h_7d719833ef4700 1-801
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/slots.rs
+  h_7d719833ef4700 1-719
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/sticky.rs
+  h_7d719833ef4700 1-265
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/terminal_layout.rs
+  h_7d719833ef4700 1-3892
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/tests.rs
+  h_7d719833ef4700 1-76749
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/tests.rs.orig
+  h_7d719833ef4700 1-76547
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/touch.rs
+  h_7d719833ef4700 1-459
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/views.rs
+  h_7d719833ef4700 1-1356
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/watch.rs
+  h_7d719833ef4700 1-394
+scripts/vendor/nsh-core-0.9.0-issue5608/src/core/web_evaluation.rs
+  h_7d719833ef4700 1-218
+scripts/vendor/nsh-core-0.9.0-issue5608/src/css.rs
+  h_7d719833ef4700 1-1762
+scripts/vendor/nsh-core-0.9.0-issue5608/src/css_named.rs
+  h_7d719833ef4700 1-153
+scripts/vendor/nsh-core-0.9.0-issue5608/src/default-env
+  h_7d719833ef4700 1-44
+scripts/vendor/nsh-core-0.9.0-issue5608/src/desktop.rs
+  h_7d719833ef4700 1-2302
+scripts/vendor/nsh-core-0.9.0-issue5608/src/desktop/login_item.rs
+  h_7d719833ef4700 1-288
+scripts/vendor/nsh-core-0.9.0-issue5608/src/desktop/menu.json
+  h_7d719833ef4700 1-298
+scripts/vendor/nsh-core-0.9.0-issue5608/src/desktop/menu_icon.rs
+  h_7d719833ef4700 1-210
+scripts/vendor/nsh-core-0.9.0-issue5608/src/desktop/window.rs
+  h_7d719833ef4700 1-1395
+scripts/vendor/nsh-core-0.9.0-issue5608/src/desktop/window_state.rs
+  h_7d719833ef4700 1-439
+scripts/vendor/nsh-core-0.9.0-issue5608/src/effects.rs
+  h_7d719833ef4700 1-1998
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/accessor.rs
+  h_7d719833ef4700 1-211
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/ambient.rs
+  h_7d719833ef4700 1-2402
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/animated.rs
+  h_7d719833ef4700 1-2377
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/asset.rs
+  h_7d719833ef4700 1-257
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/audio.rs
+  h_7d719833ef4700 1-893
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/back.rs
+  h_7d719833ef4700 1-98
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/builder.rs
+  h_7d719833ef4700 1-3953
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/call.rs
+  h_7d719833ef4700 1-452
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/callback.rs
+  h_7d719833ef4700 1-642
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/class.rs
+  h_7d719833ef4700 1-1278
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/component.rs
+  h_7d719833ef4700 1-2606
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/description.rs
+  h_7d719833ef4700 1-1013
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/desktop.rs
+  h_7d719833ef4700 1-2077
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/element_ref.rs
+  h_7d719833ef4700 1-1001
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/engine_context.rs
+  h_7d719833ef4700 1-158
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/env.rs
+  h_7d719833ef4700 1-183
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/events.rs
+  h_7d719833ef4700 1-1126
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/flow.rs
+  h_7d719833ef4700 1-820
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/header.rs
+  h_7d719833ef4700 1-405
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/host.rs
+  h_7d719833ef4700 1-3206
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/host_events.rs
+  h_7d719833ef4700 1-93
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/js.rs
+  h_7d719833ef4700 1-606
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/json_host.rs
+  h_7d719833ef4700 1-331
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/keyboard.rs
+  h_7d719833ef4700 1-17
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/keys.rs
+  h_7d719833ef4700 1-142
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/menus.rs
+  h_7d719833ef4700 1-162
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/mod.rs
+  h_7d719833ef4700 1-376
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/module.rs
+  h_7d719833ef4700 1-512
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/once.rs
+  h_7d719833ef4700 1-279
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/palette.rs
+  h_7d719833ef4700 1-127
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/prop.rs
+  h_7d719833ef4700 1-418
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/quit.rs
+  h_7d719833ef4700 1-141
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/reactive.rs
+  h_7d719833ef4700 1-1612
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/reactive/tests.rs
+  h_7d719833ef4700 1-962
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/renderer.rs
+  h_7d719833ef4700 1-521
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/resource.rs
+  h_7d719833ef4700 1-217
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/responder.rs
+  h_7d719833ef4700 1-266
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/rows.rs
+  h_7d719833ef4700 1-572
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/scrollable.rs
+  h_7d719833ef4700 1-281
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/services.rs
+  h_7d719833ef4700 1-302
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/status_bar.rs
+  h_7d719833ef4700 1-96
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/style.rs
+  h_7d719833ef4700 1-5419
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/system.rs
+  h_7d719833ef4700 1-1033
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/task.rs
+  h_7d719833ef4700 1-1242
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/tokens.rs
+  h_7d719833ef4700 1-790
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/value.rs
+  h_7d719833ef4700 1-1192
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/virtual_list.rs
+  h_7d719833ef4700 1-603
+scripts/vendor/nsh-core-0.9.0-issue5608/src/element/watch.rs
+  h_7d719833ef4700 1-214
+scripts/vendor/nsh-core-0.9.0-issue5608/src/fake.rs
+  h_7d719833ef4700 1-43
+scripts/vendor/nsh-core-0.9.0-issue5608/src/file_dialog.rs
+  h_7d719833ef4700 1-373
+scripts/vendor/nsh-core-0.9.0-issue5608/src/file_type.rs
+  h_7d719833ef4700 1-263
+scripts/vendor/nsh-core-0.9.0-issue5608/src/filesystem.rs
+  h_7d719833ef4700 1-103
+scripts/vendor/nsh-core-0.9.0-issue5608/src/geometry/length.rs
+  h_7d719833ef4700 1-301
+scripts/vendor/nsh-core-0.9.0-issue5608/src/geometry/mod.rs
+  h_7d719833ef4700 1-55
+scripts/vendor/nsh-core-0.9.0-issue5608/src/geometry/shapes.rs
+  h_7d719833ef4700 1-985
+scripts/vendor/nsh-core-0.9.0-issue5608/src/geometry/taffy.rs
+  h_7d719833ef4700 1-153
+scripts/vendor/nsh-core-0.9.0-issue5608/src/geometry/tests.rs
+  h_7d719833ef4700 1-78
+scripts/vendor/nsh-core-0.9.0-issue5608/src/geometry/unit_scan.rs
+  h_7d719833ef4700 1-267
+scripts/vendor/nsh-core-0.9.0-issue5608/src/geometry/unit_types.rs
+  h_7d719833ef4700 1-56
+scripts/vendor/nsh-core-0.9.0-issue5608/src/geometry/units.rs
+  h_7d719833ef4700 1-543
+scripts/vendor/nsh-core-0.9.0-issue5608/src/gpu.rs
+  h_7d719833ef4700 1-48
+scripts/vendor/nsh-core-0.9.0-issue5608/src/grid.rs
+  h_7d719833ef4700 1-377
+scripts/vendor/nsh-core-0.9.0-issue5608/src/host_channel.rs
+  h_7d719833ef4700 1-433
+scripts/vendor/nsh-core-0.9.0-issue5608/src/i18n.rs
+  h_7d719833ef4700 1-448
+scripts/vendor/nsh-core-0.9.0-issue5608/src/id_table.rs
+  h_7d719833ef4700 1-241
+scripts/vendor/nsh-core-0.9.0-issue5608/src/image.rs
+  h_7d719833ef4700 1-583
+scripts/vendor/nsh-core-0.9.0-issue5608/src/image/animation.rs
+  h_7d719833ef4700 1-713
+scripts/vendor/nsh-core-0.9.0-issue5608/src/image/cache.rs
+  h_7d719833ef4700 1-951
+scripts/vendor/nsh-core-0.9.0-issue5608/src/image/cache/tests.rs
+  h_7d719833ef4700 1-956
+scripts/vendor/nsh-core-0.9.0-issue5608/src/image/decoded.rs
+  h_7d719833ef4700 1-597
+scripts/vendor/nsh-core-0.9.0-issue5608/src/image/header.rs
+  h_7d719833ef4700 1-120
+scripts/vendor/nsh-core-0.9.0-issue5608/src/image/loader.rs
+  h_7d719833ef4700 1-1233
+scripts/vendor/nsh-core-0.9.0-issue5608/src/image/loader/tests.rs
+  h_7d719833ef4700 1-1137
+scripts/vendor/nsh-core-0.9.0-issue5608/src/image/memory.rs
+  h_7d719833ef4700 1-866
+scripts/vendor/nsh-core-0.9.0-issue5608/src/image/natural.rs
+  h_7d719833ef4700 1-36
+scripts/vendor/nsh-core-0.9.0-issue5608/src/input.rs
+  h_7d719833ef4700 1-2082
+scripts/vendor/nsh-core-0.9.0-issue5608/src/js/animation.rs
+  h_7d719833ef4700 1-767
+scripts/vendor/nsh-core-0.9.0-issue5608/src/js/canvas.rs
+  h_7d719833ef4700 1-448
+scripts/vendor/nsh-core-0.9.0-issue5608/src/js/host.rs
+  h_7d719833ef4700 1-1302
+scripts/vendor/nsh-core-0.9.0-issue5608/src/js/host_values.rs
+  h_7d719833ef4700 1-1253
+scripts/vendor/nsh-core-0.9.0-issue5608/src/js/limits.rs
+  h_7d719833ef4700 1-278
+scripts/vendor/nsh-core-0.9.0-issue5608/src/js/mod.rs
+  h_7d719833ef4700 1-298
+scripts/vendor/nsh-core-0.9.0-issue5608/src/js/ops.rs
+  h_7d719833ef4700 1-263
+scripts/vendor/nsh-core-0.9.0-issue5608/src/js/protocol.rs
+  h_7d719833ef4700 1-37
+scripts/vendor/nsh-core-0.9.0-issue5608/src/js/style.rs
+  h_7d719833ef4700 1-120
+scripts/vendor/nsh-core-0.9.0-issue5608/src/keyboard.rs
+  h_7d719833ef4700 1-275
+scripts/vendor/nsh-core-0.9.0-issue5608/src/keymap.rs
+  h_7d719833ef4700 1-1697
+scripts/vendor/nsh-core-0.9.0-issue5608/src/lib.rs
+  h_7d719833ef4700 1-192
+scripts/vendor/nsh-core-0.9.0-issue5608/src/list_diff.rs
+  h_7d719833ef4700 1-1450
+scripts/vendor/nsh-core-0.9.0-issue5608/src/log_file.rs
+  h_7d719833ef4700 1-24
+scripts/vendor/nsh-core-0.9.0-issue5608/src/main_thread.rs
+  h_7d719833ef4700 1-167
+scripts/vendor/nsh-core-0.9.0-issue5608/src/mobile.rs
+  h_7d719833ef4700 1-493
+scripts/vendor/nsh-core-0.9.0-issue5608/src/mount.rs
+  h_7d719833ef4700 1-1312
+scripts/vendor/nsh-core-0.9.0-issue5608/src/navigation.rs
+  h_7d719833ef4700 1-557
+scripts/vendor/nsh-core-0.9.0-issue5608/src/notifications.rs
+  h_7d719833ef4700 1-303
+scripts/vendor/nsh-core-0.9.0-issue5608/src/open_url.rs
+  h_7d719833ef4700 1-654
+scripts/vendor/nsh-core-0.9.0-issue5608/src/ops.rs
+  h_7d719833ef4700 1-4669
+scripts/vendor/nsh-core-0.9.0-issue5608/src/overlay.rs
+  h_7d719833ef4700 1-497
+scripts/vendor/nsh-core-0.9.0-issue5608/src/picker.rs
+  h_7d719833ef4700 1-1101
+scripts/vendor/nsh-core-0.9.0-issue5608/src/platform.rs
+  h_7d719833ef4700 1-2546
+scripts/vendor/nsh-core-0.9.0-issue5608/src/platform/clipboard.rs
+  h_7d719833ef4700 1-509
+scripts/vendor/nsh-core-0.9.0-issue5608/src/platform/web_evaluation.js
+  h_7d719833ef4700 1-71
+scripts/vendor/nsh-core-0.9.0-issue5608/src/platform/web_evaluation.rs
+  h_7d719833ef4700 1-161
+scripts/vendor/nsh-core-0.9.0-issue5608/src/prelude.rs
+  h_7d719833ef4700 1-314
+scripts/vendor/nsh-core-0.9.0-issue5608/src/props.rs
+  h_7d719833ef4700 1-1045
+scripts/vendor/nsh-core-0.9.0-issue5608/src/reactive.rs
+  h_7d719833ef4700 1-1651
+scripts/vendor/nsh-core-0.9.0-issue5608/src/reactive/tests.rs
+  h_7d719833ef4700 1-1075
+scripts/vendor/nsh-core-0.9.0-issue5608/src/resource.rs
+  h_7d719833ef4700 1-215
+scripts/vendor/nsh-core-0.9.0-issue5608/src/restart.rs
+  h_7d719833ef4700 1-333
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/accessibility.rs
+  h_7d719833ef4700 1-23
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/android.rs
+  h_7d719833ef4700 1-19
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/app_settings.rs
+  h_7d719833ef4700 1-47
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/audio.rs
+  h_7d719833ef4700 1-823
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/clipboard.rs
+  h_7d719833ef4700 1-167
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/desktop.rs
+  h_7d719833ef4700 1-719
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/device.rs
+  h_7d719833ef4700 1-40
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/fonts.rs
+  h_7d719833ef4700 1-347
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/fps.rs
+  h_7d719833ef4700 1-33
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/fs.rs
+  h_7d719833ef4700 1-2098
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/haptics.rs
+  h_7d719833ef4700 1-36
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/host.rs
+  h_7d719833ef4700 1-92
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/image.rs
+  h_7d719833ef4700 1-215
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/mod.rs
+  h_7d719833ef4700 1-174
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/net.rs
+  h_7d719833ef4700 1-327
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/notifications.rs
+  h_7d719833ef4700 1-240
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/os.rs
+  h_7d719833ef4700 1-151
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/picker.rs
+  h_7d719833ef4700 1-245
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/process.rs
+  h_7d719833ef4700 1-2012
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/storage.rs
+  h_7d719833ef4700 1-151
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/updater.rs
+  h_7d719833ef4700 1-3402
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/updater/abort.rs
+  h_7d719833ef4700 1-155
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/updater/prompt.rs
+  h_7d719833ef4700 1-467
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/url_scheme.rs
+  h_7d719833ef4700 1-304
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/websocket.rs
+  h_7d719833ef4700 1-1182
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/websocket/native.rs
+  h_7d719833ef4700 1-578
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime/webview.rs
+  h_7d719833ef4700 1-40
+scripts/vendor/nsh-core-0.9.0-issue5608/src/runtime_data.rs
+  h_7d719833ef4700 1-223
+scripts/vendor/nsh-core-0.9.0-issue5608/src/scroll.rs
+  h_7d719833ef4700 1-3902
+scripts/vendor/nsh-core-0.9.0-issue5608/src/scroll/wheel_glide.rs
+  h_7d719833ef4700 1-357
+scripts/vendor/nsh-core-0.9.0-issue5608/src/selection.rs
+  h_7d719833ef4700 1-4497
+scripts/vendor/nsh-core-0.9.0-issue5608/src/shader.rs
+  h_7d719833ef4700 1-1695
+scripts/vendor/nsh-core-0.9.0-issue5608/src/shape.rs
+  h_7d719833ef4700 1-355
+scripts/vendor/nsh-core-0.9.0-issue5608/src/single_instance.rs
+  h_7d719833ef4700 1-125
+scripts/vendor/nsh-core-0.9.0-issue5608/src/storage.rs
+  h_7d719833ef4700 1-972
+scripts/vendor/nsh-core-0.9.0-issue5608/src/style.rs
+  h_7d719833ef4700 1-6152
+scripts/vendor/nsh-core-0.9.0-issue5608/src/svg/drawing.rs
+  h_7d719833ef4700 1-543
+scripts/vendor/nsh-core-0.9.0-issue5608/src/svg/drawings.rs
+  h_7d719833ef4700 1-89
+scripts/vendor/nsh-core-0.9.0-issue5608/src/svg/layers.rs
+  h_7d719833ef4700 1-233
+scripts/vendor/nsh-core-0.9.0-issue5608/src/svg/mod.rs
+  h_7d719833ef4700 1-1457
+scripts/vendor/nsh-core-0.9.0-issue5608/src/svg/sniff.rs
+  h_7d719833ef4700 1-40
+scripts/vendor/nsh-core-0.9.0-issue5608/src/svg/testdata/half-alpha.svg
+  h_7d719833ef4700 1
+scripts/vendor/nsh-core-0.9.0-issue5608/src/svg/testdata/icon.svg
+  h_7d719833ef4700 1
+scripts/vendor/nsh-core-0.9.0-issue5608/src/svg/testdata/logo.svg
+  h_7d719833ef4700 1-7
+scripts/vendor/nsh-core-0.9.0-issue5608/src/svg/testdata/text.svg
+  h_7d719833ef4700 1
+scripts/vendor/nsh-core-0.9.0-issue5608/src/svg/tests.rs
+  h_7d719833ef4700 1-1223
+scripts/vendor/nsh-core-0.9.0-issue5608/src/svg_off.rs
+  h_7d719833ef4700 1-81
+scripts/vendor/nsh-core-0.9.0-issue5608/src/tailwind/mod.rs
+  h_7d719833ef4700 1-1812
+scripts/vendor/nsh-core-0.9.0-issue5608/src/tailwind/palette.rs
+  h_7d719833ef4700 1-191
+scripts/vendor/nsh-core-0.9.0-issue5608/src/tailwind/tests.rs
+  h_7d719833ef4700 1-2980
+scripts/vendor/nsh-core-0.9.0-issue5608/src/tailwind/theme.rs
+  h_7d719833ef4700 1-797
+scripts/vendor/nsh-core-0.9.0-issue5608/src/tailwind/utilities.rs
+  h_7d719833ef4700 1-3723
+scripts/vendor/nsh-core-0.9.0-issue5608/src/text.rs
+  h_7d719833ef4700 1-3598
+scripts/vendor/nsh-core-0.9.0-issue5608/src/text/woff.rs
+  h_7d719833ef4700 1-191
+scripts/vendor/nsh-core-0.9.0-issue5608/src/text_edit.rs
+  h_7d719833ef4700 1-887
+scripts/vendor/nsh-core-0.9.0-issue5608/src/time.rs
+  h_7d719833ef4700 1-417
+scripts/vendor/nsh-core-0.9.0-issue5608/src/transform.rs
+  h_7d719833ef4700 1-730
+scripts/vendor/nsh-core-0.9.0-issue5608/src/transition.rs
+  h_7d719833ef4700 1-2233
+scripts/vendor/nsh-core-0.9.0-issue5608/src/url_host.rs
+  h_7d719833ef4700 1-592
+scripts/vendor/nsh-core-0.9.0-issue5608/src/url_scheme.rs
+  h_7d719833ef4700 1-1089
+scripts/vendor/nsh-core-0.9.0-issue5608/src/web_resource.rs
+  h_7d719833ef4700 1-310
+scripts/vendor/nsh-core-0.9.0-issue5608/src/websocket.rs
+  h_7d719833ef4700 1-100
+scripts/vendor/nsh-core-0.9.0-issue5608/src/webview.rs
+  h_7d719833ef4700 1-111
+scripts/vendor/nsh-core-0.9.0-issue5608/src/webview/downloads.rs
+  h_7d719833ef4700 1-949
+scripts/vendor/nsh-core-0.9.0-issue5608/src/webview/downloads/coordinator.rs
+  h_7d719833ef4700 1-1491
+scripts/vendor/nsh-core-0.9.0-issue5608/src/webview/downloads/shutdown.rs
+  h_7d719833ef4700 1-365
+scripts/vendor/nsh-core-0.9.0-issue5608/tests/attachment_compat.rs
+  h_7d719833ef4700 1-99
+scripts/vendor/nsh-core-0.9.0-issue5608/tests/scroll_compat.rs
+  h_7d719833ef4700 1-84
+scripts/vendor/nsh-core-0.9.0-issue5608/unitless.txt
+  h_7d719833ef4700 1-510
+scripts/vendor/nsh-core-0.9.0-issue5608/untyped.txt
+  h_7d719833ef4700 1-3
+todo.md
+  h_7d719833ef4700 5,72-79
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d84d63fe155fbe50eb041f29e324f7a355205a5d",
+  "prompts": {},
+  "humans": {
+    "h_7d719833ef4700": {
+      "author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
