@@ -6,6 +6,7 @@ import type {
   McpServerView,
   ProvidersView,
   SshHostView,
+  SkillView,
   WorkspaceSections,
 } from "@eta/client-contracts";
 import type { IconName } from "../../components/icons";
@@ -27,6 +28,7 @@ export const sections = [
   ["Messaging", "chat", "channels"],
   ["Chats", "chat", "chats"],
   ["MCP servers", "plug", "mcpServers"],
+  ["Skills", "book", "skills"],
   ["Plugins", "plugins", "plugins"],
   ["External agents", "terminal", "externalAgents"],
   ["Tasks", "tasks", "tasks"],
@@ -52,6 +54,7 @@ export const settingSectionsOf = (
     Features,
     | "models"
     | "mcp"
+    | "skills"
     | "plugins"
     | "externalAgents"
     | "tasks"
@@ -68,6 +71,8 @@ export const settingSectionsOf = (
         return features.models();
       case "MCP servers":
         return features.mcp();
+      case "Skills":
+        return features.skills();
       case "Plugins":
         return features.plugins();
       case "External agents":
@@ -103,6 +108,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   follow(() => "machines");
   // Asked for only where the host has them: a target it lacks is answered missing.
   follow(() => (features.mcp() ? "mcp" : undefined));
+  follow(() => (features.skills() ? "skillLibrary" : undefined));
   follow(() => (features.externalAgents() ? "acp" : undefined));
   // Eager in hello, but pushes (a scan, a new worktree, a run) only reach subscribers.
   follow(() => (features.workspaces() ? "workspaces" : undefined));
@@ -193,6 +199,19 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
               tone: "warning",
             }
           : { text: String(servers.length) };
+      }
+      case "Skills": {
+        // How many there are, or how many stand somewhere they were not put.
+        const skills = host.list<SkillView>("skillLibrary");
+        const conflicts = skills.filter((skill) =>
+          skill.placements.some((one) => one.state === "conflict"),
+        ).length;
+        return conflicts
+          ? {
+              text: uiText("settingsNeedsAttentionCount", { count: conflicts }),
+              tone: "warning",
+            }
+          : { text: String(skills.length) };
       }
       case "Plugins":
         return { text: "" };
