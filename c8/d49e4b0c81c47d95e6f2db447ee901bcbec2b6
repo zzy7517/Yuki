@@ -2,6 +2,36 @@ apps/client/src/navigation/group-actions.tsx
   s_21891b3abf9eab::t_2dfc576b8592be 41,45-67,115-120
 apps/client/test/group-actions.test.tsx
   s_21891b3abf9eab::t_ebc58d0245c2bd 56-67
+apps/client/src/pages/settings/settings.tsx
+  s_c326de32dee5a9::t_4eef40347704dc 42,451-452
+apps/client/test/chats-settings.test.tsx
+  s_c326de32dee5a9::t_4eef40347704dc 1-69
+apps/client/test/fixtures/chats-settings.tsx
+  s_c326de32dee5a9::t_4eef40347704dc 1-107
+apps/host/test/chat-title.test.ts
+  s_c326de32dee5a9::t_4eef40347704dc 16,378-467
+apps/host/src/conversations/views.ts
+  s_c326de32dee5a9::t_4eef40347704dc 59
+packages/client-contracts/src/operations.ts
+  s_c326de32dee5a9::t_ad9aaebf28a390 66-67
+apps/client/src/pages/settings/chats.tsx
+  s_c326de32dee5a9::t_4eef40347704dc 1-216
+apps/client/src/i18n/index.ts
+  s_c326de32dee5a9::t_4eef40347704dc 17
+apps/client/test/fixtures/group-actions.tsx
+  s_c326de32dee5a9::t_4eef40347704dc 14-15,23,49,56-59,66-76
+apps/host/test/e2e.test.ts
+  s_c326de32dee5a9::t_4eef40347704dc 1123-1125
+packages/client-contracts/src/product.ts
+  s_c326de32dee5a9::t_4eef40347704dc 259-263,1333-1342,1404-1406
+apps/host/src/product.ts
+  s_c326de32dee5a9::t_4eef40347704dc 925-947
+apps/client/src/i18n/messages/settings.ts
+  s_c326de32dee5a9::t_4eef40347704dc 563-598
+apps/client/src/i18n/messages/conversations.ts
+  s_c326de32dee5a9::t_4eef40347704dc 31-35
+apps/client/src/pages/settings/overview.ts
+  s_c326de32dee5a9::t_4eef40347704dc 28,204
 ---
 {
   "schema_version": "authorship/3.0.0",
@@ -14,6 +44,14 @@ apps/client/test/group-actions.test.tsx
         "tool": "claude",
         "id": "ffda7380-c072-442b-bbcf-390414668fb6",
         "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_c326de32dee5a9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bdaf5cd7-c32c-4376-acb8-eb116106ac47",
+        "model": "zhipu/glm-5.4:high"
       },
       "human_author": "zhangzhongyuan <zz7517@proton.me>"
     }
