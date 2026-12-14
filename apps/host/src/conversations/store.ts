@@ -11,6 +11,7 @@
  * stands, and how a reply a dead process left in flight ends.
  */
 import type {
+  ChatNameSource,
   MessageKind,
   MessageStatus,
   MessageView,
@@ -36,6 +37,10 @@ export interface ConversationRecord {
   projectIds: string[];
   kind: "group" | "captain";
   name: string;
+  /** Where that name came from: an agent's, a title from the content, or the user's (`naming.ts`). */
+  nameSource: ChatNameSource;
+  /** When a model was last asked to tidy the title, whatever it answered; 0 is never asked. */
+  nameGeneratedAt: number;
   goal: string;
   decided: string;
   /** Who a message that names nobody goes to: a member, or none. */
@@ -61,7 +66,7 @@ interface ParticipantRecord {
 export type MessageRecord = MessageView;
 
 const CONVERSATION_COLUMNS =
-  "id, project_id, kind, name, goal, decided, steward_id, archived, read_seq, last_seq, created_at, updated_at";
+  "id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, archived, read_seq, last_seq, created_at, updated_at";
 
 const MESSAGE_COLUMNS =
   "id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at";
@@ -89,6 +94,8 @@ function conversationOf(
     projectIds: projectIds.length === 0 ? [first] : [...projectIds],
     kind: row.kind as ConversationRecord["kind"],
     name: row.name as string,
+    nameSource: row.name_source as ChatNameSource,
+    nameGeneratedAt: Number(row.name_generated_at),
     goal: row.goal as string,
     decided: row.decided as string,
     stewardId: (row.steward_id as string | null) ?? null,
@@ -266,6 +273,10 @@ export class Conversations {
       projectIds: [project.id, ...others.map((one) => one.id)],
       kind: "group",
       name,
+      // A chat nobody named is called after its agent until something said in it names it
+      // (`naming.ts`), and a name somebody gave it is theirs.
+      nameSource: given === undefined || given === "" ? "agent" : "user",
+      nameGeneratedAt: 0,
       goal: "",
       decided: "",
       stewardId,
@@ -277,10 +288,11 @@ export class Conversations {
     };
     this.#store.transaction(() => {
       this.#store.run(
-        "INSERT INTO conversation (id, project_id, kind, name, goal, decided, steward_id, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, 'group', ?, '', '', ?, 0, 0, 0, ?, ?)",
+        "INSERT INTO conversation (id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, 'group', ?, ?, 0, '', '', ?, 0, 0, 0, ?, ?)",
         record.id,
         record.projectId,
         record.name,
+        record.nameSource,
         record.stewardId,
         record.createdAt,
         record.updatedAt,
@@ -298,7 +310,12 @@ export class Conversations {
     return record;
   }
 
-  /** Rename a conversation, say what it is for or what was decided, or put it away (bring it back). */
+  /**
+   * Rename a conversation, say what it is for or what was decided, or put it away (bring it back).
+   *
+   * A name given here is the user's: it is the one thing nothing automatic writes over, so a
+   * chat that was renamed keeps that name whatever is said in it afterwards.
+   */
   update(
     id: string,
     change: {
@@ -320,8 +337,9 @@ export class Conversations {
     )
       return current;
     this.#store.run(
-      "UPDATE conversation SET name = ?, goal = ?, decided = ?, archived = ?, updated_at = ? WHERE id = ?",
+      "UPDATE conversation SET name = ?, name_source = ?, goal = ?, decided = ?, archived = ?, updated_at = ? WHERE id = ?",
       name ?? current.name,
+      name === undefined ? current.nameSource : "user",
       change.goal ?? current.goal,
       change.decided ?? current.decided,
       (change.archived ?? current.archived) ? 1 : 0,
@@ -329,6 +347,73 @@ export class Conversations {
       id,
     );
     return this.require(id);
+  }
+
+  /**
+   * Name a chat after what was said in it, when it still reads as it was when the title was
+   * derived: a name the user typed meanwhile is theirs, and the title is dropped. False when it
+   * was not written.
+   */
+  setDerivedTitle(
+    id: string,
+    observed: string,
+    title: string,
+    at: number,
+  ): boolean {
+    const { changes } = this.#store.run(
+      "UPDATE conversation SET name = ?, name_source = 'derived', updated_at = ? WHERE id = ? AND name_source IN ('agent', 'derived') AND name = ?",
+      title,
+      at,
+      id,
+      observed,
+    );
+    return changes > 0;
+  }
+
+  /**
+   * Put the title a model tidied in place of the derived one, when the chat still reads as it was
+   * when the model was asked: a name the user typed meanwhile is theirs, and the answer is dropped.
+   */
+  setRefinedTitle(
+    id: string,
+    observed: string,
+    title: string,
+    at: number,
+  ): boolean {
+    const { changes } = this.#store.run(
+      "UPDATE conversation SET name = ?, name_source = 'model', name_generated_at = ?, updated_at = ? WHERE id = ? AND name_source != 'user' AND name = ?",
+      title,
+      at,
+      at,
+      id,
+      observed,
+    );
+    return changes > 0;
+  }
+
+  /**
+   * Keep that the one tidy a chat gets was tried, whatever came of it, so it is not asked again on
+   * every message. Nothing is written over a name the user typed meanwhile.
+   */
+  markTitleTried(id: string, at: number): boolean {
+    const { changes } = this.#store.run(
+      "UPDATE conversation SET name_generated_at = ? WHERE id = ? AND name_source != 'user' AND name_generated_at = 0",
+      at,
+      id,
+    );
+    return changes > 0;
+  }
+
+  /**
+   * Take a chat's name from its content again, when the user asked for it: the name is a derived
+   * one again, and the one tidy after it is free to run.
+   */
+  resetTitle(id: string): void {
+    this.#store.run(
+      "UPDATE conversation SET name_source = 'derived', name_generated_at = 0, updated_at = ? WHERE id = ?",
+      this.#now(),
+      id,
+    );
   }
 
   participant(
@@ -965,6 +1050,15 @@ export class Timeline {
         messageId,
       )
       .map(messageOfRow);
+  }
+
+  /** The first thing the user said in a conversation: what a chat is named after, when they spoke. */
+  firstUserMessage(conversationId: string): MessageRecord | undefined {
+    const row = this.#store.get<Row>(
+      `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ? AND author = 'user' ORDER BY seq LIMIT 1`,
+      conversationId,
+    );
+    return row === undefined ? undefined : messageOfRow(row);
   }
 
   /** How many agent-to-agent wakes descend from a user row: what one message may start is capped. */

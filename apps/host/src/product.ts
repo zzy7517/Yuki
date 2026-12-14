@@ -36,6 +36,7 @@ import type { Args } from "./wire";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
 import { slashCatalog } from "./conversations/slash";
 import { RESTART_TEXT } from "./conversations/store";
+import { ChatTitles } from "./conversations/title";
 import { Views } from "./conversations/views";
 import { createRepository } from "./git";
 import {
@@ -404,6 +405,16 @@ export function registerProduct(deps: ProductDeps): Product {
   const views = new Views({
     conversations: engine.conversations,
     timeline: engine.timeline,
+  });
+  // A chat of one is named after what is said in it first (`conversations/title.ts`): the title
+  // is written after the user's row, and the reply it woke is never held up by it.
+  const titles = new ChatTitles({
+    conversations: engine.conversations,
+    timeline: engine.timeline,
+    settings: new Settings(store),
+    changed: moved,
+    warn: deps.warn,
+    ...(deps.now === undefined ? {} : { now: deps.now }),
   });
   const places = new Places({
     store,
@@ -950,7 +961,7 @@ export function registerProduct(deps: ProductDeps): Product {
           mode,
         });
       const blocks = args.raw("blocks");
-      return await engine.send({
+      const sent = await engine.send({
         conversationId: args.string("conversationId"),
         text: (args.optionalString("text") ?? "").trim(),
         mentions: args.strings("mentions"),
@@ -961,6 +972,12 @@ export function registerProduct(deps: ProductDeps): Product {
           : undefined,
         attachments: args.strings("attachments"),
       });
+      // Named from its first message once the row is written: never in this call's way.
+      void titles.afterUserMessage(
+        sent.message.conversationId,
+        sent.message.id,
+      );
+      return sent;
     }),
     // A message the runtime is still holding for a later turn (`Session.queue`) can be taken
     // back until that turn starts. Anything else has already been said.

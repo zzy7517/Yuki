@@ -130,6 +130,8 @@ const conversation: ConversationRecord = {
   projectIds: ["notes"],
   kind: "group",
   name: "Group",
+  nameSource: "agent",
+  nameGeneratedAt: 0,
   goal: "",
   decided: "",
   stewardId: null,

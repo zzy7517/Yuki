@@ -165,6 +165,37 @@ export interface ProjectView {
 type ConversationKind = "group" | "captain";
 
 /**
+ * Where a chat's name came from. `agent` is what a chat was called before it had a name of its
+ * own (the project's name, which for a chat of one is the agent's); `derived` is a title taken
+ * from the first message by rule; `model` is such a title a model tidied once; `user` is a name a
+ * person typed, which nothing writes over.
+ */
+export type ChatNameSource = "agent" | "derived" | "model" | "user";
+
+/** How far a chat is named from what is said in it, as `设置 › 聊天` offers it. */
+export const CHAT_NAMING_MODES = ["off", "derived", "refined"] as const;
+export type ChatNamingMode = (typeof CHAT_NAMING_MODES)[number];
+
+/**
+ * How a chat is named after what is said in it, on `conversations`. A chat that was renamed by
+ * hand keeps that name whatever this says.
+ */
+export interface ChatNamingSettings {
+  /**
+   * `off` leaves every chat with the name it has (its agent's); `derived` takes the title from the
+   * first message, for free; `refined` then has an agent tidy that title once.
+   */
+  mode: ChatNamingMode;
+  /** The agent that tidies the title, when `mode` is `refined`; null when none was chosen. */
+  agentId: string | null;
+  /**
+   * Where a model would be chosen instead of an agent, once the host reaches a model of its own.
+   * Kept and echoed, read by nothing yet: this host names a chat through an agent.
+   */
+  model?: string | null;
+}
+
+/**
  * Whether a conversation is one agent's own chat: a group whose only member is that agent.
  *
  * This is what "talk to this agent" means: a private chat is a group of one. Three things are
