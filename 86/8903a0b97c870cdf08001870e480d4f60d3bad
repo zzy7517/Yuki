@@ -1,0 +1,20 @@
+apps/host/test/chat-title.test.ts
+  s_c326de32dee5a9::t_3975b584c32e34 15
+  s_c326de32dee5a9::t_2a51e1a3ff829d 930-964
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "868903a0b97c870cdf08001870e480d4f60d3bad",
+  "prompts": {},
+  "sessions": {
+    "s_c326de32dee5a9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bdaf5cd7-c32c-4376-acb8-eb116106ac47",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
