@@ -11,7 +11,7 @@ CREATE TABLE skill (
   source TEXT NOT NULL,                 -- the folder's path, or the git address as it is fetched
   ref TEXT,                             -- git: the ref; NULL is the repository's head
   sub_path TEXT,                        -- git: the skill's folder in the repository; NULL is the top
-  commit TEXT,                          -- git: the head it was fetched at
+  commit_id TEXT,                       -- git: the head it was fetched at (`commit` is SQL's own word)
   hash TEXT NOT NULL,                   -- the files as added or last updated
   frontmatter TEXT NOT NULL CHECK (frontmatter IN ('ok','unreadable')),
   agents TEXT NOT NULL,                 -- JSON array of agent ids

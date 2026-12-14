@@ -58,7 +58,8 @@ interface SqlRow extends Row {
   source: string;
   ref: string | null;
   sub_path: string | null;
-  commit: string | null;
+  /** The head it was fetched at. The column is not `commit`: that is SQL's own word. */
+  commit_id: string | null;
   hash: string;
   frontmatter: string;
   agents: string;
@@ -69,7 +70,7 @@ interface SqlRow extends Row {
 }
 
 const COLUMNS =
-  "id, name, description, source_kind, source, ref, sub_path, commit, hash, frontmatter, agents, update_state, update_note, created_at, updated_at";
+  "id, name, description, source_kind, source, ref, sub_path, commit_id, hash, frontmatter, agents, update_state, update_note, created_at, updated_at";
 
 /** A JSON array of strings, or none when the column holds anything else. */
 function stringsOf(text: string): string[] {
@@ -90,7 +91,7 @@ function read(row: Row): SkillRow {
     source: sql.source,
     ref: sql.ref ?? null,
     subPath: sql.sub_path ?? null,
-    commit: sql.commit ?? null,
+    commit: sql.commit_id ?? null,
     hash: sql.hash,
     frontmatter: sql.frontmatter === "unreadable" ? "unreadable" : "ok",
     agents: stringsOf(sql.agents),
@@ -167,7 +168,7 @@ export class Catalog {
     const now = this.now();
     this.store.run(
       `INSERT INTO skill (
-         id, name, description, source_kind, source, ref, sub_path, commit, hash, frontmatter,
+         id, name, description, source_kind, source, ref, sub_path, commit_id, hash, frontmatter,
          agents, update_state, update_note, created_at, updated_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
@@ -205,7 +206,7 @@ export class Catalog {
   /** What a git update left the skill as: its files, the commit they are at, and that it is current. */
   updated(id: string, about: About, hash: string, commit: string): SkillRow {
     this.store.run(
-      `UPDATE skill SET name = ?, description = ?, frontmatter = ?, hash = ?, commit = ?,
+      `UPDATE skill SET name = ?, description = ?, frontmatter = ?, hash = ?, commit_id = ?,
          update_state = 'current', update_note = NULL, updated_at = ? WHERE id = ?`,
       about.name,
       about.description,
@@ -243,7 +244,7 @@ export class Catalog {
 
   /** A commit the skill is at after a look found its files unchanged there. */
   atCommit(id: string, commit: string): void {
-    this.store.run("UPDATE skill SET commit = ? WHERE id = ?", commit, id);
+    this.store.run("UPDATE skill SET commit_id = ? WHERE id = ?", commit, id);
   }
 
   /** The skill's row, and every row that hung on it. The library's folder is the caller's. */
