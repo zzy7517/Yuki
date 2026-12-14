@@ -1,0 +1,19 @@
+apps/client/src/navigation/inbox-options.tsx
+  s_c326de32dee5a9::t_33d6f16559785a 12-15,42-43,52
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0329d33b7ae7b5b7e6089294e610045755b3d7d2",
+  "prompts": {},
+  "sessions": {
+    "s_c326de32dee5a9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bdaf5cd7-c32c-4376-acb8-eb116106ac47",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
