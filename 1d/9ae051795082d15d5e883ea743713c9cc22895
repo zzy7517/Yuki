@@ -1,0 +1,50 @@
+apps/client/src/pages/chat/pending.tsx
+  s_7ac35730746a61::t_45b9d0879104de 390
+  s_7ac35730746a61::t_959f0dfe90d37a 192,200
+  s_7ac35730746a61::t_b7810e29188c2d 77
+  s_7ac35730746a61::t_cbbe9c5e383449 47
+apps/client/src/navigation/inbox-section.tsx
+  s_7ac35730746a61::t_e624ab852aa852 36,40-43
+  s_7ac35730746a61::t_6f29d3f53b2573 20
+  s_7ac35730746a61::t_ac837067290a00 4
+  s_7ac35730746a61::t_4b3ac242d01cf7 182-190
+  s_7ac35730746a61::t_000138eba26576 144-145
+apps/client/src/navigation/inbox-options.tsx
+  s_7ac35730746a61::t_3bc105e8ad761f 78,87,96
+  s_7ac35730746a61::t_0af48df1638717 1-77,79-86,88-95,97-102
+apps/client/test/inbox-navigation.test.tsx
+  s_7ac35730746a61::t_546e99bfabb9e5 107-112
+apps/client/test/task-page.test.tsx
+  s_7ac35730746a61::t_285c24948c6854 244
+apps/client/test/inbox-sidebar.test.tsx
+  s_7ac35730746a61::t_ed9eda29d30696 75,78,83,85,90,95,101-102,105-111
+  s_7ac35730746a61::t_3efbb4a061dd88 32-33,35-38
+  s_7ac35730746a61::t_c5a35affc12c33 51-52,58
+  s_7ac35730746a61::t_bdb0718869a19a 103-104
+  s_7ac35730746a61::t_e2734702f8a4b6 5-6
+  s_7ac35730746a61::t_8061b0c55425e9 34,39
+  s_7ac35730746a61::t_d60ee4502c62d0 112-113
+apps/client/src/i18n/messages/inbox.ts
+  s_7ac35730746a61::t_f92cc10a37621a 4
+apps/client/src/services/inbox/view.ts
+  s_7ac35730746a61::t_c235b99617fc82 15
+docs/DESIGN.md
+  s_7ac35730746a61::t_a5e6e7bc76562f 310
+  s_7ac35730746a61::t_61a0dfbab8e466 590
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1d9ae051795082d15d5e883ea743713c9cc22895",
+  "prompts": {},
+  "sessions": {
+    "s_7ac35730746a61": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "59d1c2cb-0d7e-4edb-992b-6a3b52f4bf53",
+        "model": "zhipu/glm-5.3"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
