@@ -89,9 +89,15 @@ function withBlock(
       : [BEGIN, ...entries.map((entry) => patternOf(`${prefix}${entry}`)), END];
   const begin = lines.indexOf(BEGIN);
   const end = lines.indexOf(END, begin + 1);
-  if (begin !== -1 && end !== -1)
-    lines.splice(begin, end - begin + 1, ...block);
-  else if (block.length > 0) {
+  if (begin !== -1 && end !== -1) {
+    // When the block goes altogether, the blank line put before it, to set it apart from what
+    // is the user's, goes with it.
+    const from =
+      block.length === 0 && begin > 0 && lines[begin - 1] === ""
+        ? begin - 1
+        : begin;
+    lines.splice(from, end - from + 1, ...block);
+  } else if (block.length > 0) {
     if (lines.length > 0 && lines.at(-1) !== "") lines.push("");
     lines.push(...block);
   }

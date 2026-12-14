@@ -212,6 +212,8 @@ class Library {
   readonly #healing = new Set<string>();
   /** Those that were left with a placement still gone after that: not asked for again until something is written. */
   readonly #worn = new Set<string>();
+  /** Why the last try could not place a skill at a placement, by skill and placement: what a view says where nothing stands. */
+  readonly #lastWhy = new Map<string, string>();
 
   constructor(private readonly deps: SkillsDeps) {
     this.#catalog = new Catalog(deps.store, deps.now ?? Date.now);
@@ -377,22 +379,26 @@ class Library {
   }
 
   /**
-   * The placements wanted of a skill as they stand. A wanted placement with nothing at it is
-   * the user's doing (a link deleted, a folder swapped for one of their own and that taken away
-   * again): the skill is reconciled in the background, once, and the page is told. One that was
-   * left that way by a try is not asked for again until something is written.
+   * How a wanted placement stands, as a view tells of it. Nothing at it is usually the user's
+   * doing (a link deleted, a folder swapped for one of their own and that taken away again): the
+   * skill is reconciled in the background, and the page is told when it is. Unless the last try
+   * said why it could not be placed there (the project's folder is gone, a file stands where the
+   * runtime's would be made): then that is what the view says, as `error`, and nothing is tried
+   * again until something is written.
    */
-  standings(
-    id: string,
-    folder: string,
-    wanted: readonly Wanted[],
-    kept: ReadonlySet<string>,
-  ): SkillPlacementView[] {
-    return wanted.map((one) => {
-      const standing = standingAt(id, folder, one.directory);
-      if (standing.state === "absent") this.heal(id);
-      return this.shown(one, standing, kept);
-    });
+  standingOf(id: string, folder: string, one: Wanted): Standing {
+    const standing = standingAt(id, folder, one.directory);
+    if (standing.state !== "absent") return standing;
+    const why = this.#lastWhy.get(`${id}\u0000${one.where}`);
+    if (why !== undefined) return { state: "error", detail: why };
+    this.heal(id);
+    return standing;
+  }
+
+  /** Forget what the last tries said of a skill's placements. */
+  forgetWhy(id: string): void {
+    for (const key of this.#lastWhy.keys())
+      if (key.startsWith(`${id}\u0000`)) this.#lastWhy.delete(key);
   }
 
   /** A skill as the page sees it. */
@@ -427,7 +433,9 @@ class Library {
           wanted.map((one) =>
             this.shown(one, { state: "error", detail: GONE }, kept),
           )
-        : this.standings(row.id, folder, wanted, kept),
+        : wanted.map((one) =>
+            this.shown(one, this.standingOf(row.id, folder, one), kept),
+          ),
       projects: [...projects],
     };
   }
@@ -474,8 +482,7 @@ class Library {
         views.set(projectId, view);
         const standing = missing
           ? ({ state: "error", detail: GONE } as const)
-          : standingAt(row.id, folder, one.directory);
-        if (standing.state === "absent") this.heal(row.id);
+          : this.standingOf(row.id, folder, one);
         view.placements.push(this.shown(one, standing, kept));
       }
       for (const [projectId, view] of views) (out[projectId] ??= []).push(view);
@@ -515,11 +522,19 @@ class Library {
       ...this.projectWanted(current, this.#catalog.givenTo(id)),
     ];
     const wheres = new Set(wanted.map((one) => one.where));
-    const projects = new Set<string>();
+    // Every project the skill is given to has its block in the exclude file written again, not
+    // only where this write changed something: whether what stands in a folder is this host's
+    // own can have changed without a write seeing it (a folder the user swapped in).
+    const projects = new Set(
+      wanted.flatMap((one) =>
+        one.project === undefined ? [] : [one.project.id],
+      ),
+    );
+    // What the last tries said is said again by the views until this try has had its own word.
+    this.forgetWhy(id);
     let absent = false;
     if (this.here(folder)) {
       for (const one of wanted) {
-        const before = standingAt(id, folder, one.directory);
         const after = await ensurePlaced({
           id,
           library: folder,
@@ -530,18 +545,13 @@ class Library {
           aside: this.toBackups(labelOf(one, current.name)),
           within: one.project?.path,
         });
-        if (after.state === "error")
+        if (after.state === "error") {
           this.deps.warn(
             `[skills] could not place ${current.name} at ${one.directory}: ${after.detail}`,
           );
-        if (after.state === "absent") absent = true;
-        const projectId = one.project?.id;
-        if (
-          projectId !== undefined &&
-          (before.state !== after.state ||
-            (rewrite && after.state === "copied"))
-        )
-          projects.add(projectId);
+          // Kept, for a view to say where nothing stands.
+          this.#lastWhy.set(`${id}\u0000${one.where}`, after.detail);
+        } else if (after.state === "absent") absent = true;
       }
     }
     await this.takeAwayEverywhere(id, folder, current.name, (where) =>
@@ -979,6 +989,7 @@ class Library {
       this.#hashes.forget(folder);
       this.#healing.delete(id);
       this.#worn.delete(id);
+      this.forgetWhy(id);
     });
     await this.excludes(projects);
     this.changed();
