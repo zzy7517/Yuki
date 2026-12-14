@@ -1,0 +1,27 @@
+apps/client/test/agent-models.test.tsx
+  s_60cbeef112eb15::t_bc598dd51bc3b5 1-126
+  s_60cbeef112eb15::t_cc3e58821654b9 127-128
+apps/client/test/fixtures/agent-models.tsx
+  s_60cbeef112eb15::t_bc598dd51bc3b5 1-102
+  s_60cbeef112eb15::t_a7940e47cdebc5 103-142
+apps/client/src/pages/settings/agents/form.ts
+  s_60cbeef112eb15::t_c553b8e676837f 18,89,246-250,253-256,258,260-261,264-265,269-270,272-274,276,279-294,459
+apps/client/src/pages/settings/agents/general.tsx
+  s_60cbeef112eb15::t_3bb61c191624c8 7-9,50,61-64,99,273,279,287,310,313-332
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "695848394ef02caf11cc8f4e3186edede5718dcb",
+  "prompts": {},
+  "sessions": {
+    "s_60cbeef112eb15": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27540-c2fe-7131-870f-2fe46897b200",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
