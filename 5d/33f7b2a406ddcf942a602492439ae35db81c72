@@ -1,0 +1,14 @@
+apps/client/test/fixtures/task-page.tsx
+  h_7d719833ef4700 261
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "5d33f7b2a406ddcf942a602492439ae35db81c72",
+  "prompts": {},
+  "humans": {
+    "h_7d719833ef4700": {
+      "author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
