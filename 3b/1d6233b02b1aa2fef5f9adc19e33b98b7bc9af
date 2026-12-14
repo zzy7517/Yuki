@@ -1,0 +1,21 @@
+apps/client/test/fixtures/draft-conversation.tsx
+  s_60cbeef112eb15::t_e23c40bd419a7b 94,113
+apps/client/test/task-draft-detail.test.tsx
+  s_60cbeef112eb15::t_6e9daecd6e25f9 146,307,309-310
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3b1d6233b02b1aa2fef5f9adc19e33b98b7bc9af",
+  "prompts": {},
+  "sessions": {
+    "s_60cbeef112eb15": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27540-c2fe-7131-870f-2fe46897b200",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
