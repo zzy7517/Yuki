@@ -1,0 +1,23 @@
+packages/client-contracts/src/operations.ts
+  s_c125d5989ae9c3::t_e450f8c791d73a 281
+  s_c125d5989ae9c3::t_f2bb65353d23ae 116
+  s_c125d5989ae9c3::t_c2d38831fdb4d9 229
+packages/client-contracts/src/skill-library.ts
+  s_c125d5989ae9c3::t_9e0eb8ea6b3b9d 2,11-13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c3f4fed73a7ffefcd1ed8910a75a9e5411fdc4b7",
+  "prompts": {},
+  "sessions": {
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
