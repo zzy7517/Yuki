@@ -5,7 +5,8 @@ import { uiText } from "../i18n";
 import { useHost } from "../services/host";
 import { inboxView } from "../services/inbox/view";
 
-type InboxCall = { ids: string[] };
+/** What an inbox call that moves rows answers: the rows it changed, so the client can undo it. */
+export type InboxCall = { ids: string[] };
 
 /**
  * The inbox's two other views and its bulk moves, wherever its list is drawn: the page's own

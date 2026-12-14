@@ -44,7 +44,10 @@ import { hoverFade, reflowSteps } from "../../components/motion";
 import { justCompleted } from "../../services/completed";
 import { uiText } from "../../i18n";
 import { CaptainFace } from "../../navigation/captain";
-import { InboxOptionItems } from "../../navigation/inbox-options";
+import {
+  InboxOptionItems,
+  type InboxCall,
+} from "../../navigation/inbox-options";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { inboxSecondLine } from "../../services/inbox/detail";
 import { selectRows } from "../../services/inbox/order";
