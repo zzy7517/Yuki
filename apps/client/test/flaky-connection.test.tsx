@@ -69,6 +69,24 @@ test("coming back to the foreground starts again after the retries gave up", asy
   expect(app.shows("text:Attempts 7")).toBe(true);
 });
 
+test("a host that comes back while the app sits untouched is found again", async () => {
+  const app = await connected();
+  await app.press("Drop");
+  // Five failed attempts in a row: the app stops retrying and says the host is lost.
+  for (const pause of [500, 1_000, 2_000, 4_000, 8_000]) {
+    await app.clock!.runFor(pause);
+    await app.press("Drop");
+  }
+  await app.clock!.runFor(30_000);
+  expect(app.shows("text:Attempts 6")).toBe(true);
+  // A desktop window that stays open never leaves the foreground, so nothing
+  // wakes the app: a minute after giving up, it tries again by itself.
+  await app.clock!.runFor(30_000);
+  expect(app.shows("text:Attempts 7")).toBe(true);
+  await app.press("Greet");
+  expect(app.shows(lost)).toBe(false);
+});
+
 test("a host that stops answering pings counts as gone", async () => {
   const app = await open(fixture, {
     width: 390,

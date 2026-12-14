@@ -87,7 +87,9 @@ export function InboxSection(props: {
 
   function openRow(item: InboxItemView) {
     if (item.unread && !item.archived)
-      void host.call("inbox", "markRead", { ids: [item.id], unread: false });
+      void host
+        .call("inbox", "markRead", { ids: [item.id], unread: false })
+        .catch(() => {});
     if (item.kind === "draft" && item.conversationId) {
       rowFocus.set(item.messageId);
       props.onConversation(item.conversationId);

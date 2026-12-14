@@ -175,6 +175,15 @@ function openSocket(
  */
 const RECONNECT_GRACE_MS = 2_000;
 
+/**
+ * How long the app stays given up after five attempts in a row never reached the host. A phone
+ * saves its battery that way; a desktop window that stays open has nothing to wake it (the
+ * foreground comes back only when the app is switched to, which never happens while it is being
+ * watched), so after this long the host is tried again by itself: one that came back is found
+ * without the app being reopened, foregrounded or relaunched.
+ */
+const GIVEN_UP_RETRY_MS = 60_000;
+
 export interface HostOptions {
   /** How a socket to `address` is opened; a test supplies its own. */
   openSocket?: (address: HostAddress, events: WireSocketEvents) => WireSocket;
@@ -233,6 +242,24 @@ export function createHost(options: HostOptions = {}) {
       });
     active = now;
   });
+
+  // The retries gave up: the app stays given up for a while (a phone saves its battery), but not
+  // forever — nothing may ever wake a desktop window that just sits there open, so the host is
+  // tried again by itself, the same restart the foreground makes.
+  let revive: ReturnType<typeof setTimeout> | undefined;
+  effect(() => {
+    clearTimeout(revive);
+    revive = undefined;
+    if (!paused()) return;
+    const at = untracked(address);
+    if (!at) return;
+    revive = setTimeout(() => {
+      revive = undefined;
+      if (untracked(paused) && untracked(address) === at)
+        start(at, { keepWorkspace: true });
+    }, GIVEN_UP_RETRY_MS);
+  });
+  cleanup(() => clearTimeout(revive));
 
   /**
    * Opens the wire to `next`, or closes it. `keepWorkspace` is for the app waking up and

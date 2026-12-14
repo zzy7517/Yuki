@@ -531,7 +531,9 @@ export function DesktopSidebar(
                 action: {
                   label: uiText("undo"),
                   onPress: () => {
-                    void host.call("inbox", "markRead", { ids, unread: true });
+                    void host
+                      .call("inbox", "markRead", { ids, unread: true })
+                      .catch(() => {});
                   },
                 },
               });

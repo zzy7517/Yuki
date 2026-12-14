@@ -64,12 +64,14 @@ export function RunTimelineRow(props: {
   function stop() {
     const taskId = props.taskId;
     if (!taskId) return;
-    void host.call("tasks", "interrupt", { taskId, runId: props.run.id });
+    void host
+      .call("tasks", "interrupt", { taskId, runId: props.run.id })
+      .catch(() => {});
   }
   function retry() {
     const taskId = props.taskId;
     if (!taskId) return;
-    void host.call("tasks", "rerun", { taskId });
+    void host.call("tasks", "rerun", { taskId }).catch(() => {});
   }
   return (
     <View testID="run-row" style={{ gap: space[4] }}>
@@ -190,7 +192,8 @@ export function QuietRuns(props: {
           size={buttonSize()}
           onPress={() => {
             const taskId = props.taskId;
-            if (taskId) void host.call("tasks", "rerun", { taskId });
+            if (taskId)
+              void host.call("tasks", "rerun", { taskId }).catch(() => {});
           }}
         />
       </If>
