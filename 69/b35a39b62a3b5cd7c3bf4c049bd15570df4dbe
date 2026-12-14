@@ -1,0 +1,123 @@
+apps/client/src/pages/settings/agents/instructions.tsx
+  s_60cbeef112eb15::t_f52589f501deb4 15,24
+apps/client/test/fixtures/external-runtime-bounds.tsx
+  s_60cbeef112eb15::t_f52589f501deb4 463
+  s_60cbeef112eb15::t_df24bc822f61d2 90,93-95,97,104,223,231,261-262,401,465,467,491
+apps/client/src/pages/settings/agents/form.ts
+  s_60cbeef112eb15::t_f52589f501deb4 50,104,124-133,153-159,182-183,185-187,189-190,192-193,196-198,202-204,238-241,243-245,250-251,260
+  s_60cbeef112eb15::t_cdd67e7c9267d8 188,261-263,281,294,376
+apps/client/src/pages/settings/agents/general.tsx
+  s_60cbeef112eb15::t_f52589f501deb4 3,41,57,63,66-67,79,87,94-95,97,104-110,132-134,190
+  s_60cbeef112eb15::t_237c09d359b5b1 96,198,236,238-244,247-257,259-277
+apps/client/src/pages/settings/agents/machine-field.tsx
+  s_60cbeef112eb15::t_f52589f501deb4 137,155,180
+  s_60cbeef112eb15::t_e4d5f6f30903c7 23,25,32-33,52-53,71,127
+apps/client/src/i18n/messages/usage.ts
+  s_60cbeef112eb15::t_e44e4f564a42a7 188-189
+apps/client/src/pages/chat/members.tsx
+  s_60cbeef112eb15::t_b687ed351a1580 450
+apps/client/src/pages/chat/run/member-context.tsx
+  s_60cbeef112eb15::t_6d697dcfb594b3 85,106,163-164,166
+apps/client/src/pages/new-group/conversation-members.tsx
+  s_60cbeef112eb15::t_eb58de5bb8fc1c 74
+apps/client/src/pages/settings/agents/editor.tsx
+  s_60cbeef112eb15::t_fff79db53abb6d 275,349
+apps/client/src/pages/settings/machines/machine-dialogs.tsx
+  s_60cbeef112eb15::t_a302c059a53dc4 181-184
+apps/client/src/pages/settings/setting-row.tsx
+  s_60cbeef112eb15::t_9a132c86d21d24 8,30,87,94,104,124-130,145,147,157-159,282-283
+apps/client/src/services/agent-machine.ts
+  s_60cbeef112eb15::t_f5fd295a0dc2a4 10,15,40
+apps/client/src/services/machine-refusal.ts
+  s_60cbeef112eb15::t_27a85c68ee050f 95,97,146-148
+apps/client/src/ui/select.tsx
+  s_60cbeef112eb15::t_b8a7d733289144 242
+apps/client/test/agent-avatar.test.tsx
+  s_60cbeef112eb15::t_bf6a4687670e40 28
+apps/client/test/agent-machine.test.tsx
+  s_60cbeef112eb15::t_0de5575a738163 128-130,146
+apps/client/test/agent-models.test.tsx
+  s_60cbeef112eb15::t_848b4580176f67 102-107,109,111-113,117-135,137-144
+apps/client/test/agents-list.test.tsx
+  s_60cbeef112eb15::t_753088e3a26ad4 68,72
+apps/client/test/external-runtime-bounds.test.tsx
+  s_60cbeef112eb15::t_f1d0486471bbb3 18-19
+apps/client/test/fixtures/agent-avatar.tsx
+  s_60cbeef112eb15::t_4b0e6ad425d064 85,102
+apps/client/test/fixtures/agent-models.tsx
+  s_60cbeef112eb15::t_366068e97a4319 5,30-34,36-38,42-47,49,64-74,86-87,89
+apps/client/test/fixtures/agents-list.tsx
+  s_60cbeef112eb15::t_08f61b989648d9 15,44-60,107
+apps/client/test/fixtures/draft-conversation.tsx
+  s_60cbeef112eb15::t_58465c34fb1795 113
+apps/client/test/fixtures/group-sections-list.tsx
+  s_60cbeef112eb15::t_df4ff896c4f9b7 35
+apps/client/test/fixtures/inbox-sidebar.tsx
+  s_60cbeef112eb15::t_9f04921c39f6cb 41
+apps/client/test/fixtures/machines-remove.tsx
+  s_60cbeef112eb15::t_e7a36834755c90 87-88,114,164,267-269,302
+apps/client/test/fixtures/member-inspect.tsx
+  s_60cbeef112eb15::t_510c3009173d5f 9-13,39
+apps/client/test/fixtures/new-group.tsx
+  s_60cbeef112eb15::t_ca939b26c91d16 19,21-23,37,40,48,52-53
+apps/client/test/fixtures/notifications.tsx
+  s_60cbeef112eb15::t_54edd3ff0eb94d 104
+apps/client/test/fixtures/phone-list-time.tsx
+  s_60cbeef112eb15::t_7467e46c3fd907 20
+apps/client/test/fixtures/places-fake.ts
+  s_60cbeef112eb15::t_96670ef2b4cfd4 243-244,301,548-550
+apps/client/test/fixtures/plugins-composio-agent-late-old-host.tsx
+  s_60cbeef112eb15::t_08fda64719d1c0 47
+apps/client/test/fixtures/plugins-composio-agent-late.tsx
+  s_60cbeef112eb15::t_13d4d2feaded1f 62
+apps/client/test/fixtures/plugins-composio-agent.tsx
+  s_60cbeef112eb15::t_cca81e03b15ff7 39
+apps/client/test/fixtures/sidebar-alignment.tsx
+  s_60cbeef112eb15::t_b1901218455242 22,42
+apps/client/test/fixtures/thinking.tsx
+  s_60cbeef112eb15::t_f565e9fe02d38b 10,38-54,85,92-95,97-98,100,128
+apps/client/test/fixtures/unread-badge.tsx
+  s_60cbeef112eb15::t_cbd0db106f32a0 24
+apps/client/test/machine-refusal.test.ts
+  s_60cbeef112eb15::t_2a79bec9efdeab 74,78
+apps/client/test/machines-remove.test.tsx
+  s_60cbeef112eb15::t_7d3a7edcf9356c 23
+apps/client/test/new-group.test.tsx
+  s_60cbeef112eb15::t_105674b08d08c9 503-507,511,515,523,525,528,540
+apps/client/test/runtimes.test.tsx
+  s_60cbeef112eb15::t_e16c16b4e4bbdf 181,185,223
+apps/client/test/start-chat.test.ts
+  s_60cbeef112eb15::t_78ff751730d42b 9-12,17
+apps/client/test/thinking.test.tsx
+  s_60cbeef112eb15::t_440168a021d382 97
+apps/host/test/conversation-tools.test.ts
+  s_60cbeef112eb15::t_3c967aaf422aed 193,346
+apps/host/test/e2e.test.ts
+  s_60cbeef112eb15::t_5dfe7d6eb35bb6 329
+apps/host/test/ssh-agents.test.ts
+  s_60cbeef112eb15::t_6653ddd75d2f7f 1607,1618
+packages/client-contracts/src/product.ts
+  s_60cbeef112eb15::t_75d020cf46fe96 36,39,42,416,428-429,463,516,518,521,535,561
+packages/client-contracts/src/thinking.ts
+  s_60cbeef112eb15::t_a04a108788cdc4 5,46-47,72,85
+packages/client-contracts/test/thinking.test.ts
+  s_60cbeef112eb15::t_24b2af18f3082c 42,68-69,72-73,78-79,81
+packages/runtimes/src/offer.ts
+  s_60cbeef112eb15::t_9662dcf96d84f6 13,45-46,102-107
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "69b35a39b62a3b5cd7c3bf4c049bd15570df4dbe",
+  "prompts": {},
+  "sessions": {
+    "s_60cbeef112eb15": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27540-c2fe-7131-870f-2fe46897b200",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
