@@ -1,0 +1,42 @@
+apps/client/test/skill-library-skins.test.tsx
+  s_c125d5989ae9c3::t_0aa3324dc1535f 34-36
+  s_c125d5989ae9c3::t_f90ec1b2f33089 29,33
+  s_c125d5989ae9c3::t_d1c9364f6a99f0 26-28,30
+  s_c125d5989ae9c3::t_0d1d24cd3dbbdf 31-32
+  s_c125d5989ae9c3::t_9d3c1a95211b1b 1-25,37-47
+apps/client/test/project-skills.test.tsx
+  s_c125d5989ae9c3::t_a0c8abfb274b2c 1-44,65-76,83-101,106-107,109-124,128-130,134-153,157-158,165-168,172-173
+  s_c125d5989ae9c3::t_6282b32020ec1a 62-64,77-82,125-127,131-133,154-156,159-164,169-171
+  s_c125d5989ae9c3::t_905a2bced42d6d 45-61,102,104-105,108
+  s_c125d5989ae9c3::t_814346694e999b 103
+apps/client/test/skill-refusal.test.tsx
+  s_c125d5989ae9c3::t_dbcf2178f31b93 10,98,185-195,199,203,208-212,214,221-225,227-236,241,244
+  s_c125d5989ae9c3::t_de7d940d5682da 6-9,11-17,19-27,33-51,55-57,61-97,100-101,103-107,116-123,131-133,138-176,180-184,196-198,200-202,204-207,213,226,237-240,242-243,248
+  s_c125d5989ae9c3::t_4fbb0807c79546 99,102
+  s_c125d5989ae9c3::t_6282b32020ec1a 1-5,18,28-32,52-54,58-60,108-115,124-130,134-137,177-179,215-220,245-247
+apps/client/test/fixtures/project-detail.tsx
+  s_c125d5989ae9c3::t_3b23bc5aeade97 6,8-10
+  s_c125d5989ae9c3::t_deae38ee45d3de 27-29
+  s_c125d5989ae9c3::t_78ef9e6ba538a4 600-611
+  s_c125d5989ae9c3::t_4761562ff9af0b 216-290,298-299,303-322
+  s_c125d5989ae9c3::t_0b91dc930a1f90 369-371,376-388
+  s_c125d5989ae9c3::t_77c9a9495158b9 499-505,510-549
+  s_c125d5989ae9c3::t_6282b32020ec1a 506-509
+  s_c125d5989ae9c3::t_186fd033919371 550
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d9b74e99ca4e253c6cdc4e1b101fb2b1cc379063",
+  "prompts": {},
+  "sessions": {
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
