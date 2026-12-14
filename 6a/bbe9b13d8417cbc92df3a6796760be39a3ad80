@@ -16,6 +16,120 @@ packages/client-contracts/src/operations.ts
   s_b08f5dd5470eef::t_d247b4519edf72 1-19,21-53,55-160,162-449,452-522,524-525,527-619
 apps/host/src/machine-work.ts
   s_b08f5dd5470eef::t_8be58c47e5ef80 1-258
+apps/host/src/tasks/workspace.ts
+  s_2a29bf78368603::t_896c82287ea69e 13-18,92-94,100
+apps/client/src/pages/onboarding/index.tsx
+  s_2a29bf78368603::t_896c82287ea69e 311
+apps/client/test/i18n-messages.test.ts
+  s_2a29bf78368603::t_896c82287ea69e 1-28
+apps/host/src/places.ts
+  s_2a29bf78368603::t_896c82287ea69e 15,17-18,28,31,150-152,165,176,179,185,191,195,203,309,312-314,316-319,322-331,334,345-352
+apps/host/src/sessions/index.ts
+  s_2a29bf78368603::t_896c82287ea69e 40,59,1703-1707,1893-1909,1932,2579
+packages/client-contracts/test/operations.test.ts
+  s_2a29bf78368603::t_896c82287ea69e 1-76
+apps/client/src/pages/tasks/activity.tsx
+  s_2a29bf78368603::t_896c82287ea69e 10,13,15,149-154,156-157,196-200,203-211
+apps/client/src/pages/tasks/desktop-overview.tsx
+  s_2a29bf78368603::t_896c82287ea69e 1-365
+apps/host/test/inbox.test.ts
+  s_2a29bf78368603::t_896c82287ea69e 101,111-115,187,199-203,318-322,336-340,360,372,375,388,391
+apps/host/src/conversations/briefing.ts
+  s_2a29bf78368603::t_896c82287ea69e 20,108,113,232,240
+apps/host/src/tasks/store.ts
+  s_2a29bf78368603::t_896c82287ea69e 19,457-460,472,478,480,483-486
+apps/client/src/pages/tasks/task-parts.tsx
+  s_2a29bf78368603::t_896c82287ea69e 1-312
+docs/adr/0001-default-steer-while-running.md
+  s_2a29bf78368603::t_896c82287ea69e 49-53,58,66,68-75
+packages/client-contracts/test/task-entries.test.ts
+  s_2a29bf78368603::t_896c82287ea69e 1-138
+apps/host/src/ssh/runtimes.ts
+  s_2a29bf78368603::t_896c82287ea69e 62,85-97,482-485,487-492,495,508-531,606,616,795-798,800,802,813-837,850,943,1005,1048,1090-1091,1097,1129-1145,1153,1156,1169,1201-1203,1210-1214,1216-1218,1220-1222,1232-1234
+apps/remote/src/protocol.ts
+  s_2a29bf78368603::t_896c82287ea69e 20-22,24-56,58,95-589
+apps/host/test/db.test.ts
+  s_2a29bf78368603::t_896c82287ea69e 5-11,28-42,69-79,168,187-189,226,256-258,279-281
+apps/client/src/pages/tasks/run-log.tsx
+  s_2a29bf78368603::t_896c82287ea69e 17,129-152,293,359,411
+apps/client/src/i18n/index.ts
+  s_2a29bf78368603::t_896c82287ea69e 193-200
+apps/host/src/tasks/board.ts
+  s_2a29bf78368603::t_896c82287ea69e 44,823,1369-1370
+apps/host/test/worktree.test.ts
+  s_2a29bf78368603::t_896c82287ea69e 86,123,142
+apps/host/src/git.ts
+  s_2a29bf78368603::t_896c82287ea69e 42-48,294-303,309-310,314,316-322,325,327-328,331-337,339-340,342-346
+apps/client/src/pages/tasks/task-detail.tsx
+  s_2a29bf78368603::t_896c82287ea69e 3,19,36-40,47-48,50-80,86,88,134,143-144,216,219,221-223,306,364
+apps/host/src/tasks/index.ts
+  s_2a29bf78368603::t_896c82287ea69e 36-38,48,64,67,223,249,281,288,396-401,535,570-573,611-618,624,678,745,751,753,755-756,759,768,935,958,1052,1338,1621-1623,1627,1630-1633,1636,1639,1642,1649,1653
+apps/client/test/fixtures/i18n-placeholders.tsx
+  s_2a29bf78368603::t_896c82287ea69e 1-16
+apps/client/src/pages/tasks/tablet-overview.tsx
+  s_2a29bf78368603::t_896c82287ea69e 18,20,22,27,236-240
+apps/host/src/db.ts
+  s_2a29bf78368603::t_896c82287ea69e 40-47
+packages/client-contracts/test/compatibility.test.ts
+  s_2a29bf78368603::t_896c82287ea69e 4,156,158-159,162-165,169
+apps/client/src/pages/chat/panel-activity.tsx
+  s_2a29bf78368603::t_896c82287ea69e 10,173-175,181
+apps/host/test/ssh.remote.lab.test.ts
+  s_2a29bf78368603::t_896c82287ea69e 52,438,532,583,634,1270,1460,1518
+apps/client/src/pages/tasks/docked-overview.tsx
+  s_2a29bf78368603::t_896c82287ea69e 1-391
+apps/host/src/ssh/deploy.ts
+  s_2a29bf78368603::t_896c82287ea69e 472
+apps/client/src/pages/tasks/task-overview.tsx
+  s_2a29bf78368603::t_896c82287ea69e 1-2,4-5,9-13,23,26,33,36,42-46,48
+apps/client/src/pages/tasks/run-row.tsx
+  s_2a29bf78368603::t_896c82287ea69e 14,59-62
+apps/host/test/projects.test.ts
+  s_2a29bf78368603::t_896c82287ea69e 449-451,458
+apps/host/src/conversations/store.ts
+  s_2a29bf78368603::t_896c82287ea69e 77,356-362
+apps/host/src/ssh/hosts.ts
+  s_2a29bf78368603::t_896c82287ea69e 48-53,713,771,823,843,845-847,862-865,1936-1938
+packages/client-contracts/src/product.ts
+  s_2a29bf78368603::t_896c82287ea69e 19,387-388,1142-1143
+apps/client/test/i18n-placeholders.test.tsx
+  s_2a29bf78368603::t_896c82287ea69e 1-15
+apps/client/src/pages/chat/panel-task.tsx
+  s_2a29bf78368603::t_896c82287ea69e 2,4-7,15-21
+apps/host/src/ssh/remote.ts
+  s_2a29bf78368603::t_896c82287ea69e 26,34-38,41-44,121,207,331,369-394,396,398,424,455-459,474,477,540-541,545
+apps/host/test/task-runs.test.ts
+  s_2a29bf78368603::t_896c82287ea69e 20,4643-4717,5522-5555
+apps/client/src/pages/tasks/run-state.ts
+  s_2a29bf78368603::t_896c82287ea69e 1-46
+apps/host/src/tasks/conversation-tools.ts
+  s_2a29bf78368603::t_896c82287ea69e 39,696,702
+apps/remote/src/daemon/daemon.ts
+  s_2a29bf78368603::t_896c82287ea69e 76-78,150-156,1250-1273,1279-1299,1302-1308,1310-1312,1315-1343,1345,1347-1348,1351-1365,1368,1370-1429,1431-1487,1489-1494,1496-1498,1500-1501,1504-1505,1507-1509,1512-1514,1518-1525,1527-1640
+apps/host/src/tasks/inbox.ts
+  s_2a29bf78368603::t_896c82287ea69e 11,155-156,164,172,238-240,245,247,250-255,273,445,466,482,494,543,563,637
+apps/host/src/wire.ts
+  s_2a29bf78368603::t_896c82287ea69e 7-12,54-64,69-72,74,86-108,110-111,118-121,125-128,131-134,142-143,148-151,155-158,162-163,167-170,184-187,189-192,194-198,204-206
+apps/client/src/pages/tasks/phone-overview.tsx
+  s_2a29bf78368603::t_896c82287ea69e 1-578
+apps/host/src/tasks/tools.ts
+  s_2a29bf78368603::t_896c82287ea69e 48,50,270-284,290-292,294
+packages/client-contracts/src/tasks.ts
+  s_2a29bf78368603::t_896c82287ea69e 387-392,585-767
+apps/client/src/pages/tasks/facts.ts
+  s_2a29bf78368603::t_896c82287ea69e 5,89-98,100
+apps/host/src/conversations/handoff.ts
+  s_2a29bf78368603::t_896c82287ea69e 10,55
+apps/host/src/tasks/questions.ts
+  s_2a29bf78368603::t_896c82287ea69e 30,100,487-502
+packages/client-contracts/test/browser-consumer.ts
+  s_2a29bf78368603::t_896c82287ea69e 4,10,13,15-17,19,36,51,53-56,58,60,63
+apps/client/src/i18n/messages/tasks.ts
+  s_2a29bf78368603::t_896c82287ea69e 385
+apps/client/src/i18n/messages/index.ts
+  s_2a29bf78368603::t_896c82287ea69e 25-88
+apps/client/test/fixtures/places-fake.ts
+  s_2a29bf78368603::t_896c82287ea69e 386,739
 ---
 {
   "schema_version": "authorship/3.0.0",
@@ -23,6 +137,14 @@ apps/host/src/machine-work.ts
   "base_commit_sha": "6abbe9b13d8417cbc92df3a6796760be39a3ad80",
   "prompts": {},
   "sessions": {
+    "s_2a29bf78368603": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "861b015f-2162-4632-849e-0f893c91ed55",
+        "model": "zhipu/glm-5.3"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
     "s_b08f5dd5470eef": {
       "agent_id": {
         "tool": "claude",
