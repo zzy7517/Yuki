@@ -1,0 +1,49 @@
+apps/client/src/ui/window-caption.tsx
+  s_b08f5dd5470eef::t_d9e545bf06a8fd 11
+  s_b08f5dd5470eef::t_8a511bf1e2a114 38-41,44-46
+  s_b08f5dd5470eef::t_319b32ac85ca8d 56
+apps/client/App.tsx
+  s_b08f5dd5470eef::t_e10a466af7e2bb 277-282,284-303
+  s_b08f5dd5470eef::t_80af0aa7c99aaa 42-44
+  s_b08f5dd5470eef::t_06d9c8de30060e 27
+  s_b08f5dd5470eef::t_b5121342c2ec1e 248-251
+apps/client/src/ui/desktop-frame.tsx
+  s_b08f5dd5470eef::t_0c1a9e2814ef35 74-78
+  s_b08f5dd5470eef::t_002e33e292dbdf 3
+  s_b08f5dd5470eef::t_6c2017597fc46d 24-30
+  s_b08f5dd5470eef::t_5c28c861dfbbb6 7-12
+docs/DESIGN.md
+  s_b08f5dd5470eef::t_15f8013f8b1430 96
+  s_b08f5dd5470eef::t_40094910a5968d 520-522
+apps/client/src/components/window-style.tsx
+  s_b08f5dd5470eef::t_8539a4843936a5 153-154,158
+  s_b08f5dd5470eef::t_f9a916b0a0a660 133-137,140
+  s_b08f5dd5470eef::t_9474d9446b2adc 81-90,92-99
+apps/client/src/app/workspace.tsx
+  s_b08f5dd5470eef::t_fe38ed510e92e5 140-141,144
+  s_b08f5dd5470eef::t_5ab0ea0ba8165f 117-122
+apps/client/src/pages/settings/theme-preview.tsx
+  s_b08f5dd5470eef::t_8a2d1d0bde5aea 44-54,67-68
+apps/client/test/palettes.test.tsx
+  s_b08f5dd5470eef::t_d3efba29f13491 62,65-68
+  s_b08f5dd5470eef::t_0712d59150ea34 63
+  s_b08f5dd5470eef::t_50065560b1c081 69-72
+apps/client/test/chat-card-widths.test.tsx
+  s_b08f5dd5470eef::t_7550703248cb5f 142-144
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d7e955d3384367ba8b82a23b2da72c7c390e1cdb",
+  "prompts": {},
+  "sessions": {
+    "s_b08f5dd5470eef": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f274e9dd-1458-4500-972b-47335dc608a4",
+        "model": "zhipu/glm-5.3"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
