@@ -7,6 +7,7 @@ import type { ConversationRecord, MessageRecord } from "../conversations/store";
 import type { Store } from "../store";
 import type { Wire } from "../pipe/wire-service";
 import { op, publish } from "../wire";
+import type { OutboundFile } from "./outbound";
 import { ChannelService } from "./service";
 import { ChannelsStore } from "./store";
 
@@ -16,6 +17,16 @@ export function registerChannels(deps: {
   engine: Engine;
   warn: (message: string) => void;
   now?: () => number;
+  /** A picture or file from a platform, stored as one of the conversation's files. */
+  files?:
+    | {
+        save(
+          conversationId: string,
+          file: { name: string; contentType: string; bytes: Buffer },
+        ): Promise<{ id: string }>;
+        read(id: string): Promise<OutboundFile | undefined>;
+      }
+    | undefined;
 }) {
   const channels = new ChannelService({
     store: new ChannelsStore(deps.store, deps.now ?? Date.now),
@@ -26,6 +37,7 @@ export function registerChannels(deps: {
     },
     warn: deps.warn,
     changed: () => deps.wire.pushNow("channels"),
+    ...(deps.files === undefined ? {} : { files: deps.files }),
   });
   const offs = [
     publish(
@@ -80,6 +92,9 @@ export function registerChannels(deps: {
     stop: () => channels.stop(),
     deliver: (reply: MessageRecord, conversation: ConversationRecord) =>
       channels.deliver(reply, conversation),
+    working: (reply: MessageRecord, conversation: ConversationRecord) =>
+      channels.working(reply, conversation),
+    done: (reply: MessageRecord) => channels.done(reply),
     dispose: () => {
       channels.stop();
       for (const off of offs.reverse()) off();

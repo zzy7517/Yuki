@@ -386,6 +386,10 @@ export function registerProduct(deps: ProductDeps): Product {
   let onUserMessage:
     | ((conversationId: string, messageId: string) => void)
     | undefined;
+  let working: typeof deliver;
+  let ended:
+    | ((reply: import("./conversations/store").MessageRecord) => void)
+    | undefined;
   const engine = new EngineClass({
     store,
     agents,
@@ -401,6 +405,8 @@ export function registerProduct(deps: ProductDeps): Product {
       online: (machineId) => ssh.online(machineId),
     },
     onReply: (reply, conversation) => deliver?.(reply, conversation),
+    onWorking: (reply, conversation) => working?.(reply, conversation),
+    onEnd: (reply) => ended?.(reply),
     onAsks: () => wire.pushNow("inbox"),
     onUserMessage: (conversationId, messageId) =>
       onUserMessage?.(conversationId, messageId),
@@ -411,8 +417,23 @@ export function registerProduct(deps: ProductDeps): Product {
     engine,
     warn: deps.warn,
     ...(deps.now === undefined ? {} : { now: deps.now }),
+    files: {
+      save: (conversationId, file) =>
+        attachments.save({ kind: "conversation", id: conversationId }, file),
+      read: async (id) => {
+        const found = await attachments.read(id);
+        if (found === undefined) return undefined;
+        return {
+          name: found.attachment.name,
+          contentType: found.attachment.contentType,
+          bytes: await readFile(found.path),
+        };
+      },
+    },
   });
   deliver = (reply, conversation) => channels.deliver(reply, conversation);
+  working = (reply, conversation) => channels.working(reply, conversation);
+  ended = (reply) => channels.done(reply);
   const views = new Views({
     conversations: engine.conversations,
     timeline: engine.timeline,
