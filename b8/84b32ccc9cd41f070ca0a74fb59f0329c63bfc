@@ -1,0 +1,44 @@
+apps/client/src/services/problem-text.ts
+  s_dd046668ae0f92::t_b5d8b95ca19eb6 102-106
+  s_dd046668ae0f92::t_d26e7ea62b6ab6 50-52,62-63,75
+  s_dd046668ae0f92::t_0c23734551db24 5
+apps/client/src/i18n/messages/index.ts
+  s_dd046668ae0f92::t_9e1b74ddcb94d3 46
+  s_dd046668ae0f92::t_c1e45b7b240140 15
+apps/client/src/services/skill-refusal.ts
+  s_dd046668ae0f92::t_3796d8ae3214d1 1-95
+apps/client/src/i18n/messages/skill-library.ts
+  s_dd046668ae0f92::t_d45339075a9851 37-45
+  s_c125d5989ae9c3::t_626416d0b32fd1 114-117,153-156
+  s_dd046668ae0f92::t_2840052cdf5788 1-36,46-112,119-152,157-204
+  s_dd046668ae0f92::t_c059651b31fbca 113,118
+apps/client/src/services/features.ts
+  s_dd046668ae0f92::t_70ba758b368429 29-30
+  s_dd046668ae0f92::t_2fed514f891eec 70-72
+apps/client/src/i18n/index.ts
+  s_dd046668ae0f92::t_8826575735adc7 19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b884b32ccc9cd41f070ca0a74fb59f0329c63bfc",
+  "prompts": {},
+  "sessions": {
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_dd046668ae0f92": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c36e6a16-c1cf-400c-9dc2-0c4b6c9496da",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
