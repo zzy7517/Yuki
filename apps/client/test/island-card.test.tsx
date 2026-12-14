@@ -16,6 +16,22 @@ async function island(shape: "busy" | "quiet" = "busy") {
   return app;
 }
 
+test("the line is centered on the window and tall enough for its text", async () => {
+  const app = await island();
+  await app.waitFor("id:island-capsule");
+  const line = app.layout("id:island")!;
+  const capsule = app.layout("id:island-capsule")!;
+  const mid = capsule.x + capsule.width / 2;
+  // Hung on the window, not shoved to one side of a bar.
+  expect(Math.abs(mid - (line.x + line.width / 2))).toBeLessThan(2);
+  expect(line.width).toBeGreaterThan(900);
+  expect(capsule.clipped).toBe(false);
+  // `small` is 13/18. The box has to hold that line, not a clipped slice of it.
+  expect(capsule.height).toBeGreaterThanOrEqual(18);
+  expect(capsule.y).toBeGreaterThanOrEqual(40);
+  expect(capsule.y).toBeLessThan(80);
+});
+
 test("the line counts what waits on the person first, and what runs after it", async () => {
   const app = await island();
   await app.waitFor("id:island-capsule");

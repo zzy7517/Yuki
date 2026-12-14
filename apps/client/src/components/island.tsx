@@ -26,7 +26,7 @@ import { NotificationPreferences } from "../services/notification-preferences";
 import { screenInsets } from "./safe-area";
 import { StatusDot } from "./status-dot";
 import { Caption, Label } from "./text";
-import { colors, focusRing, row } from "./theme";
+import { colors, focusRing, row, textFaces } from "./theme";
 import { buttonFace, classic, corner, Skin, titleInk } from "./window-style";
 import {
   border,
@@ -51,7 +51,12 @@ import {
 
 /** The open card's width: wide enough for a task's title beside its number. */
 const islandWidth = 320;
-/** Where the line stands: below the bar each page draws at the top (40) and its own 8 of air. */
+/**
+ * Where the line stands, under the window's own caption, with air beneath it.
+ * The parent has to be the workspace (the whole window). The caption's trailing
+ * slot is only the space beside the title, so a float mounted there sits on the
+ * right and is cut off by the bar.
+ */
 const islandTop = space[48];
 
 /** One row of the open card: the thing's title, its number, and the word for what it is. */
@@ -194,7 +199,12 @@ export function Island(props: {
   const c = colors();
   const insets = screenInsets();
   const skin = Skin();
+  const type = textFaces();
   const inCaption = () => !props.phone && classic(skin());
+  // `small` is 13/18. The float is that line, the air around it, and the hair
+  // border, so the pill does not cut the glyphs. A fixed control height would
+  // be the caption's own and would clip them.
+  const floatHeight = () => type("small").line + space[8] + border.hair * 2;
   const notes = NotificationPreferences();
   const open = signal(false);
   /** The runs that stopped a moment ago; each leaves the line after `islandDoneDwell`. */
@@ -310,8 +320,12 @@ export function Island(props: {
                     ...row,
                     gap: space[8],
                     maxWidth: inCaption() ? islandWidth : undefined,
-                    height: inCaption() ? control.sm : control.lg,
+                    // Classic stays a 24px control inside the bar, still taller
+                    // than the 18px line. The float sizes to the line.
+                    height: inCaption() ? control.sm : floatHeight(),
+                    paddingVertical: inCaption() ? undefined : space[4],
                     paddingHorizontal: inCaption() ? space[8] : space[12],
+                    overflow: "visible",
                     borderWidth: border.hair,
                     borderColor: c().border,
                     borderRadius: inCaption()
