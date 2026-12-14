@@ -23,6 +23,7 @@ import { EmptyState } from "../../components/empty-state";
 import { showToast } from "../../components/toast";
 import { control, icon, space, weight } from "../../components/tokens";
 import { formatLocale, uiText, useText } from "../../i18n";
+import { conversationProjectNames } from "../../services/bindings";
 import { useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { messageTime } from "../chat/message-time";
@@ -202,10 +203,8 @@ export function ArchiveSettings(props: { phone?: boolean }) {
                         .join(" · ")}
                     </Label>
                   ) : (
-                    (host
-                      .projects()
-                      .find((project) => project.id === item().projectId)
-                      ?.display ?? "")
+                    (conversationProjectNames(item(), host.projects()) ??
+                    uiText("generalChatSubtitle"))
                   )
                 }
                 lane={false}
