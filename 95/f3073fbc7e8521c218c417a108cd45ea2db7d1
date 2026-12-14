@@ -1,0 +1,79 @@
+apps/host/src/mcp/frame.ts
+  s_9caae3fa5af7ae::t_94dbf13117c3c2 1-71
+  s_9caae3fa5af7ae::t_9d828088bc0cf9 72
+apps/host/src/mcp/index.ts
+  s_9caae3fa5af7ae::t_16497c4b8f70fe 1-182,185-187
+  s_9caae3fa5af7ae::t_a42a588bb8a636 183-184
+  s_9caae3fa5af7ae::t_6609b73e629cc5 188-190
+apps/host/src/mcp/oauth.ts
+  s_9caae3fa5af7ae::t_6f69a9122ac809 1-293
+  s_9caae3fa5af7ae::t_8696633dc6ab76 294-296
+apps/host/src/mcp/hub.ts
+  s_9caae3fa5af7ae::t_34ef4fc3bf08f7 1-354
+  s_9caae3fa5af7ae::t_594295774913e4 355-357
+packages/client-contracts/src/mcp.ts
+  s_9caae3fa5af7ae::t_32034ac097e2af 2,4-6,9-12,15-19,21-33,38-40,45-77
+  s_9caae3fa5af7ae::t_622b4200c56a41 78
+apps/host/src/mcp/names.ts
+  s_9caae3fa5af7ae::t_0c297c58598b70 1-133
+  s_9caae3fa5af7ae::t_271ac7e5615f40 134-136
+apps/host/src/migrations/0023-mcp-catalog.sql
+  s_9caae3fa5af7ae::t_68edfbd9ef56c5 1-21
+apps/host/test/mcp.test.ts
+  s_9caae3fa5af7ae::t_bbcc13e178c0ee 1-368,376,381,385,387
+  s_9caae3fa5af7ae::t_1e1ebf1f42260a 369-371,373-375
+  s_9caae3fa5af7ae::t_eeca9561b30132 377-380
+  s_9caae3fa5af7ae::t_0820ce195b6ca0 382-384
+  s_9caae3fa5af7ae::t_1d2f16092d0bf0 386
+  s_9caae3fa5af7ae::t_11ae6c3ee62531 388-390
+apps/host/src/mcp/catalog.ts
+  s_9caae3fa5af7ae::t_ada9d648763294 1-408
+  s_9caae3fa5af7ae::t_0cd6d0ff8bce21 409-411
+apps/client/src/pages/settings/mcp/server-list.tsx
+  s_9caae3fa5af7ae::t_2f7fb4826ee6bb 1-10,12-16,18-19,22-76,82,84-90,92-98,101,105,107-126,129-140,142-156,158-477,480-481
+  s_9caae3fa5af7ae::t_b4789b059c246c 478-479
+  s_9caae3fa5af7ae::t_fc660511660c9f 482-484
+apps/host/src/mcp/backend.ts
+  s_9caae3fa5af7ae::t_e8578eab3b420e 1-546
+  s_9caae3fa5af7ae::t_22ae3606b62143 547-549
+apps/host/src/mcp/session.ts
+  s_9caae3fa5af7ae::t_7ecc6038e09536 1-28
+packages/client-contracts/src/operations.ts
+  s_1b102aa30347b0::t_c130c1a9f21edb 22,97,188,259
+apps/client/src/i18n/messages/settings.ts
+  s_16cc047aae4a5a::t_f82d7a4ff91249 120-157,599-600
+apps/client/src/pages/settings/overview.ts
+  s_16cc047aae4a5a::t_cd32db7732601d 186-188,194
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "95f3073fbc7e8521c218c417a108cd45ea2db7d1",
+  "prompts": {},
+  "sessions": {
+    "s_16cc047aae4a5a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "57c65add-ac55-4c55-92eb-a74b4c283dd9",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_1b102aa30347b0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "55dd9d49-3d9e-4fde-8a9d-8d2fd725edcb",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_9caae3fa5af7ae": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eadd0204-6700-4a09-a0c9-208180658865",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
