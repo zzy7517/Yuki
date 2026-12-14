@@ -54,7 +54,7 @@ test("a chat of one member is not a place a task can be filed, even when it is o
   expect(args.conversationId).toBeUndefined();
 });
 
-test("In is a clearable pill, and on a phone the pills sit above Create", async () => {
+test("In is cleared from its menu, and on a phone the rows sit above Create", async () => {
   const app = await open(fixture, {
     platform: "ios",
     width: 390,
@@ -66,8 +66,10 @@ test("In is a clearable pill, and on a phone the pills sit above Create", async 
   await app.press("label:In");
   await app.waitFor("label:Design");
   await app.press("label:Design");
-  await app.waitFor("label:Clear conversation");
-  await app.press("label:Clear conversation");
+  await app.waitFor("label:In >> text:Design");
+  await app.press("label:In");
+  await app.waitFor("label:None");
+  await app.press("label:None");
   await app.waitFor("label:In >> text:Not set");
 
   const create = app.layout("label:Create");
