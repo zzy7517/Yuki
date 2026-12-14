@@ -1,0 +1,22 @@
+apps/host/src/skills/place.ts
+  s_c125d5989ae9c3::t_b12ad0122b133f 277-279
+apps/host/src/skills/index.ts
+  s_c125d5989ae9c3::t_371ec85dae53bf 457,465-466,470-471
+  s_c125d5989ae9c3::t_bb2cfa3140617d 472-474,479,481
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9ef65ca76b58a9823a10492947d110afecf0ea3d",
+  "prompts": {},
+  "sessions": {
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
