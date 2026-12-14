@@ -1,0 +1,21 @@
+apps/client/test/chat-card-widths.test.tsx
+  s_56c952946ce4c4::t_1d9cfb27e731e0 100-120,157-159
+apps/client/test/island-card.test.tsx
+  s_56c952946ce4c4::t_a9e7330b91f2ac 19-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "98860ab74c23035e0d7a1eb006dc00f56808e8da",
+  "prompts": {},
+  "sessions": {
+    "s_56c952946ce4c4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "590eaf68-0beb-42a4-8e06-ad219312442f",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
