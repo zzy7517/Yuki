@@ -1,32 +1,24 @@
-import type {
-  BoardTaskView,
-  InboxItemView,
-  InteractionView,
-} from "@eta/client-contracts";
+import type { ConversationSummary, InboxItemView } from "@eta/client-contracts";
 import type { Accessor } from "nsh";
-import { effect, signal, untracked, View, windowSize } from "nsh";
+import { signal, View, windowSize } from "nsh";
 import { uiText } from "../i18n";
 import {
-  islandDoneDwell,
-  islandFinished,
   islandGroupKey,
   islandKindKey,
   islandPhraseKey,
   islandRowOpens,
   islandView,
-  type IslandDone,
   type IslandGroup,
   type IslandRow,
   type IslandView,
 } from "../services/island";
 import { Button } from "../ui/button";
 import { Popover } from "../ui/popover";
-import { rowFocus } from "../services/inbox-trail";
 import { NotificationPreferences } from "../services/notification-preferences";
 import { screenInsets } from "./safe-area";
 import { StatusDot } from "./status-dot";
 import { Caption, Label } from "./text";
-import { colors, focusRing, row } from "./theme";
+import { colors, focusRing, row, textFaces } from "./theme";
 import { buttonFace, classic, corner, Skin, titleInk } from "./window-style";
 import {
   border,
@@ -39,19 +31,23 @@ import {
   weight,
 } from "./tokens";
 
-// The island (docs/DESIGN.md §17): one line saying what waits for the person, what is running and
-// what just finished, and — pressed — the few newest of those, each a press away from where it
-// lives. It hangs under the top bar in every layout: a phone's bottom is the composer's, and a line
-// that covered the field a reply is typed in would be in the way. It is this device's, as the icon
-// badge is: Settings › Notifications › the line at the top sends it away.
+// The island (docs/DESIGN.md §17): one line for unread tasks and unread group chats, and — pressed
+// — the few newest of those, each a press away from where it lives. One unread thing is named;
+// more than one is counted. It hangs under the top bar in every layout: a phone's bottom is the
+// composer's, and a line that covered the field a reply is typed in would be in the way. It is
+// this device's, as the icon badge is: Settings › Notifications › the line at the top sends it away.
 //
 // The rule it speaks from is `islandView`, which is a pure function of the host's own lists; this
-// file only draws it. Nothing here animates on its own: the popup's rise is `ui/popover.tsx`'s,
-// and the running mark breathes on the engine (`components/status-dot.tsx`).
+// file only draws it. The popup's rise is `ui/popover.tsx`'s.
 
 /** The open card's width: wide enough for a task's title beside its number. */
 const islandWidth = 320;
-/** Where the line stands: below the bar each page draws at the top (40) and its own 8 of air. */
+/**
+ * Where the line stands, under the window's own caption, with air beneath it.
+ * The parent has to be the workspace (the whole window). The caption's trailing
+ * slot is only the space beside the title, so a float mounted there sits on the
+ * right and is cut off by the bar.
+ */
 const islandTop = space[48];
 
 /** One row of the open card: the thing's title, its number, and the word for what it is. */
@@ -128,127 +124,81 @@ function IslandCard(props: {
   view: IslandView;
   onRow: (row: IslandRow) => void;
   onOpenInbox: () => void;
-  onOpenTasks: () => void;
 }) {
   const c = colors();
-  const waits = () =>
-    props.view.groups.some((group) => group.phase !== "running");
-  const runs = () =>
-    props.view.groups.some((group) => group.phase === "running");
+  const tasks = () =>
+    props.view.groups.some((group) => group.phase === "tasks");
   return (
     <View testID="island-card">
       <Each of={props.view.groups} key={(group) => group.phase}>
         {(group) => <IslandGroupLines group={group} onRow={props.onRow} />}
       </Each>
-      <View
-        style={{
-          ...row,
-          gap: space[8],
-          marginTop: space[4],
-          paddingHorizontal: space[8],
-          paddingVertical: space[4],
-          borderTopWidth: border.hair,
-          borderColor: c().border,
-        }}
-      >
-        <If when={waits()}>
+      <If when={tasks()}>
+        <View
+          style={{
+            ...row,
+            gap: space[8],
+            marginTop: space[4],
+            paddingHorizontal: space[8],
+            paddingVertical: space[4],
+            borderTopWidth: border.hair,
+            borderColor: c().border,
+          }}
+        >
           <Button
             label={uiText("islandOpenInbox")}
             tone="ghost"
             labelTone="muted"
             onPress={props.onOpenInbox}
           />
-        </If>
-        <If when={runs()}>
-          <Button
-            label={uiText("islandOpenTasks")}
-            tone="ghost"
-            labelTone="muted"
-            onPress={props.onOpenTasks}
-          />
-        </If>
-      </View>
+        </View>
+      </If>
     </View>
   );
 }
 
 /**
- * The line and its card. It draws nothing when nothing waits and nothing runs, and it is not on a
- * phone. `questions`, `inbox` and `tasks` are the host's own accessors, so a new question, a row
- * archived or a run finishing moves the line where it stands.
+ * The line and its card. It draws nothing when nothing is unread. `conversations` and `inbox`
+ * are the host's own accessors, so a chat read or a task marked read moves the line.
  */
 export function Island(props: {
   phone: boolean;
-  questions: () => readonly InteractionView[];
+  conversations: () => readonly ConversationSummary[];
   inbox: () => readonly InboxItemView[];
-  tasks: () => readonly BoardTaskView[];
-  /** The task the page under the line has open: it is not said to have stopped over its own page. */
-  watching?: () => string;
-  /** The host is answering. A line that was away takes the board as it now is, silently. */
-  connected?: () => boolean;
   onOpenConversation: (id: string) => void;
   onOpenTask: (id: string) => void;
   onOpenInbox: () => void;
-  onOpenTasks: () => void;
 }) {
   const c = colors();
   const insets = screenInsets();
   const skin = Skin();
+  const type = textFaces();
   const inCaption = () => !props.phone && classic(skin());
+  // `small` is 13/18. The float is that line, the air around it, and the hair
+  // border, so the pill does not cut the glyphs. A fixed control height would
+  // be the caption's own and would clip them.
+  const floatHeight = () => type("small").line + space[8] + border.hair * 2;
   const notes = NotificationPreferences();
   const open = signal(false);
-  /** The runs that stopped a moment ago; each leaves the line after `islandDoneDwell`. */
-  const finished = signal<IslandDone[]>([]);
-  let wasRunning: readonly BoardTaskView[] = [];
-  let wasLive = true;
-  effect(() => {
-    const tasks = props.tasks();
-    const live = props.connected?.() ?? true;
-    untracked(() => {
-      // A line that was away comes back to a board where several runs stopped at once: those are
-      // not news, they are what the person missed. It takes the board as it now is, silently.
-      const just =
-        live && wasLive
-          ? islandFinished({
-              was: wasRunning,
-              tasks,
-              watching: props.watching?.() ?? null,
-              at: Date.now(),
-            })
-          : [];
-      wasRunning = tasks;
-      wasLive = live;
-      if (!just.length) return;
-      finished.update((all) => [...just, ...all]);
-      setTimeout(() => {
-        const at = Date.now();
-        finished.update((all) =>
-          all.filter((one) => one.at > at - islandDoneDwell),
-        );
-      }, islandDoneDwell + 50);
-    });
-  });
   const view = () =>
     islandView({
-      questions: props.questions(),
+      conversations: props.conversations(),
       inbox: props.inbox(),
-      tasks: props.tasks(),
-      done: finished(),
       now: Date.now(),
     });
-  const phrases = () =>
-    (view()?.groups ?? []).map((group) =>
+  // One unread thing is named, the way a notch names the session you have not
+  // opened. More than one is counted.
+  const alone = () =>
+    view()?.total === 1 ? (view()?.lead.rows[0]?.title ?? "") : "";
+  const phrases = () => {
+    const name = alone();
+    if (name) return [name];
+    return (view()?.groups ?? []).map((group) =>
       uiText(islandPhraseKey(group.phase), { count: group.count }),
     );
+  };
   const lead = () => phrases()[0] ?? "";
   const rest = () => phrases().slice(1).join(" · ");
-  /** The mark's colour: the colour of the state the line speaks for (DESIGN §9). */
-  const mark = () => {
-    const phase = view()?.lead.phase;
-    if (phase === "needs-you") return c().red;
-    if (phase === "review") return c().warning;
-    return phase === "running" ? c().blue : c().green;
-  };
   const openRow = (line: IslandRow) => {
     open.set(false);
     if (line.taskId) {
@@ -256,8 +206,6 @@ export function Island(props: {
       return;
     }
     if (!line.conversationId) return;
-    // A question lands on the reply it was asked in, as the inbox's own rows do.
-    if (line.messageId) rowFocus.set(line.messageId);
     props.onOpenConversation(line.conversationId);
   };
   const width = () =>
@@ -310,8 +258,12 @@ export function Island(props: {
                     ...row,
                     gap: space[8],
                     maxWidth: inCaption() ? islandWidth : undefined,
-                    height: inCaption() ? control.sm : control.lg,
+                    // Classic stays a 24px control inside the bar, still taller
+                    // than the 18px line. The float sizes to the line.
+                    height: inCaption() ? control.sm : floatHeight(),
+                    paddingVertical: inCaption() ? undefined : space[4],
                     paddingHorizontal: inCaption() ? space[8] : space[12],
+                    overflow: "visible",
                     borderWidth: border.hair,
                     borderColor: c().border,
                     borderRadius: inCaption()
@@ -325,12 +277,7 @@ export function Island(props: {
                     cursor: "pointer",
                   }}
                 >
-                  <StatusDot
-                    testID="island-mark"
-                    color={mark()}
-                    running={said().lead.phase === "running"}
-                    failed={said().failed}
-                  />
+                  <StatusDot testID="island-mark" color={c().brand} />
                   <Label variant="small" weight={weight.medium} lines={1}>
                     {lead()}
                   </Label>
@@ -358,10 +305,6 @@ export function Island(props: {
                 onOpenInbox={() => {
                   open.set(false);
                   props.onOpenInbox();
-                }}
-                onOpenTasks={() => {
-                  open.set(false);
-                  props.onOpenTasks();
                 }}
               />
             </Popover>

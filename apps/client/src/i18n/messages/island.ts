@@ -1,18 +1,14 @@
 export const islandMessages = {
-  // The line at the top of the window (docs/DESIGN.md §17): what waits for the person and what is
-  // running. Counted, never a name, so it stays one width as things come and go.
-  islandNeedsYou: ["{{count}} waiting on you", "{{count}} 等你"],
-  islandReview: ["{{count}} to review", "{{count}} 待验收"],
-  islandRunning: ["{{count}} running", "{{count}} 在跑"],
-  // Said for a few seconds after a run stops (`islandDoneDwell`), then it is gone.
-  islandDone: ["{{count}} just finished", "{{count}} 刚完成"],
-  islandWaitingOnYou: ["Waiting on you", "等你"],
-  islandForReview: ["For you to review", "等你验收"],
-  islandRunningNow: ["Running now", "正在跑"],
-  islandJustFinished: ["Just finished", "刚完成"],
-  // The card's two ways out, named as the pages are.
+  // The line at the top (docs/DESIGN.md §17): unread tasks and unread group chats.
+  // One of them is named; more than one is counted.
+  islandUnreadTasks: ["{{count}} unread tasks", "{{count}} 个未读任务"],
+  islandUnreadChats: ["{{count}} unread chats", "{{count}} 个未读群聊"],
+  islandUnreadTaskHeading: ["Unread tasks", "未读任务"],
+  islandUnreadChatHeading: ["Unread chats", "未读群聊"],
+  islandKindTask: ["Task", "任务"],
+  islandKindChat: ["Chat", "群聊"],
+  // The card's way to the inbox, where the unread tasks live.
   islandOpenInbox: ["Inbox", "收件箱"],
-  islandOpenTasks: ["Tasks", "任务"],
   // The rows a group has past the few it lists.
   islandMoreRows: ["{{count}} more", "还有 {{count}} 条"],
   // What the line says to a screen reader, from its own words.
