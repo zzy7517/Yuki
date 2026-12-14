@@ -48,7 +48,13 @@ function Fixture() {
   const host = createHost();
   const calls = signal<string[]>([]);
   const naming = signal<ChatNamingSettings | undefined>(
-    page === "empty" ? undefined : NAMING,
+    page === "empty"
+      ? undefined
+      : page === "try-fail" || page === "try-empty"
+        ? { ...NAMING, mode: "refined", agentId: "a-bob" }
+        : page === "deleted-agent"
+          ? { ...NAMING, mode: "refined", agentId: "a-gone" }
+          : NAMING,
   );
   const draw = () => {
     host.state.update((state) => ({
@@ -89,6 +95,17 @@ function Fixture() {
       draw();
       return { settings: naming() } as T;
     }
+    if (page === "try-fail")
+      return {
+        title: null,
+        elapsedMs: 420,
+        error: "the model is not signed in",
+      } as ConversationResults["tryTitle"] as T;
+    if (page === "try-empty")
+      return {
+        title: null,
+        elapsedMs: 310,
+      } as ConversationResults["tryTitle"] as T;
     return {
       title: "Fix the login bug",
       elapsedMs: 1_250,

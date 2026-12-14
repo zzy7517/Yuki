@@ -78,12 +78,13 @@ export function ChatSettings() {
     saving.set(false);
   }
   async function tryOnce() {
-    if (trying() || naming().agentId === null) return;
+    const agent = chosenAgent();
+    if (trying() || agent === undefined) return;
     trying.set(true);
     tried.set(undefined);
     const answer = await host.action(() =>
-      host.call<ConversationResults["tryTitle"]>("conversations", "tryTitle", {
-        agentId: naming().agentId,
+      host.call("conversations", "tryTitle", {
+        agentId: agent.id,
       }),
     );
     tried.set(answer);
@@ -94,12 +95,36 @@ export function ChatSettings() {
     ms < 1_000
       ? uiText("chatNamingTookMs", { ms: String(Math.round(ms)) })
       : uiText("chatNamingTookSeconds", { seconds: (ms / 1_000).toFixed(1) });
-  const triedLabel = (): string => {
+  /** The last try's outcome, beside the button, with how long it took. */
+  const triedLabel = ():
+    | { text: string; tone: "muted" | "red" }
+    | undefined => {
     const answer = tried();
-    if (answer === undefined) return "";
-    if (answer.title === null)
-      return `${uiText("chatNamingTryEmpty")} · ${took(answer.elapsedMs)}`;
-    return `${uiText("chatNamingTryTitle", { title: answer.title })} · ${took(answer.elapsedMs)}`;
+    if (answer === undefined) return undefined;
+    const time = took(answer.elapsedMs);
+    if (answer.title !== null)
+      return {
+        text: `${uiText("chatNamingTryTitle", { title: answer.title })} · ${time}`,
+        tone: "muted",
+      };
+    // The turn failed (the agent could not be asked, ran out of time, or failed): said as one,
+    // and why is said under the name (`triedWhy`).
+    if (answer.error !== undefined && answer.error !== "")
+      return {
+        text: `${uiText("chatNamingFailed")} · ${time}`,
+        tone: "red",
+      };
+    return {
+      text: `${uiText("chatNamingTryEmpty")} · ${time}`,
+      tone: "muted",
+    };
+  };
+  /** Why the last try failed, in red under the name in the hint's place while it stands. */
+  const triedWhy = (): string | undefined => {
+    const answer = tried();
+    return answer !== undefined && answer.title === null && answer.error
+      ? answer.error
+      : undefined;
   };
   // On a phone the button and what it said stand under the name, across the row.
   const layout = Screen();
@@ -183,6 +208,7 @@ export function ChatSettings() {
             wide
             name={uiText("chatNamingTry")}
             hint={uiText("chatNamingTryHint")}
+            error={triedWhy()}
           >
             <View
               style={
@@ -199,13 +225,15 @@ export function ChatSettings() {
                 }
                 tone="plain"
                 busy={trying()}
-                disabled={naming().agentId === null}
+                disabled={chosenAgent() === undefined}
                 onPress={() => void tryOnce()}
               />
-              <If when={triedLabel() !== ""}>
-                <Label variant="small" tone="muted" lines={1}>
-                  {triedLabel()}
-                </Label>
+              <If when={triedLabel()}>
+                {(outcome) => (
+                  <Label variant="small" tone={outcome().tone} lines={1}>
+                    {outcome().text}
+                  </Label>
+                )}
               </If>
             </View>
           </SettingRow>

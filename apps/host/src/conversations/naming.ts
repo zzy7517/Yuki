@@ -60,6 +60,13 @@ const TRAILING_MARK = /[\s.。,，;；:：!！?？…、]+$/u;
 const HAS_WORD = /[\p{L}\p{N}]/u;
 
 /**
+ * An HTML tag, which markdown allows inline (`<br>`, `<b>`). HTML's own names only: an
+ * angle-bracketed type (`Array<string>`) or a component (`<Card>`) is words, and stays.
+ */
+const HTML_TAG =
+  /<\/?(?:a|abbr|b|bdi|bdo|blockquote|br|caption|code|col|dd|del|details|div|dl|dt|em|figcaption|figure|h[1-6]|hr|i|img|ins|kbd|li|mark|ol|p|pre|q|rp|rt|ruby|s|samp|small|span|strike|strong|sub|summary|sup|table|tbody|td|tfoot|th|thead|tr|u|ul|var|wbr)\b[^>]*>/g;
+
+/**
  * The title the first message gives a chat: its first line that says something, without the
  * markdown that made it look the way it did, cut to `DERIVED_TITLE_MAX` code points with one `…`.
  *
@@ -101,12 +108,31 @@ export function deriveFromFiles(
   return undefined;
 }
 
+/**
+ * The words a user wrote in a message: a message from an external channel carries a
+ * `[platform] sender (id)` header on its first line (`channels/mark.ts`), which is not the title.
+ */
+export function messageWords(message: {
+  text: string;
+  data: Record<string, unknown>;
+}): string {
+  if (message.data.channel === undefined) return message.text;
+  const nl = message.text.indexOf("\n");
+  if (nl === -1) return "";
+  // The words come quoted, a line each (`> `), as the timeline shows them.
+  return message.text
+    .slice(nl + 1)
+    .split("\n")
+    .map((line) => line.replace(/^> ?/, ""))
+    .join("\n");
+}
+
 /** What a chat's first message gives it: its words when it has them, else a file's name. */
 export function deriveFromMessage(message: {
   text: string;
   data: Record<string, unknown>;
 }): string | undefined {
-  const said = deriveTitle(message.text);
+  const said = deriveTitle(messageWords(message));
   if (said !== undefined) return said;
   const files = Array.isArray(message.data.attachments)
     ? (message.data.attachments as Pick<
@@ -129,19 +155,24 @@ export function tidyTitle(raw: string): string | undefined {
     .map((one) => one.trim())
     .find((one) => one !== "");
   if (line === undefined) return undefined;
-  let text = line.replace(TITLE_LABEL, "").trim();
-  // A pair that wraps the whole title is the model's punctuation, not part of the words.
-  for (let round = 0; round < 3; round++) {
+  let text = line;
+  // A model may wrap the label and the title together (`"Title: ..."` or `**标题：...**`): peel
+  // markdown, wrappers and labels until none remain.
+  for (let round = 0; round < 4; round++) {
+    const before = text;
+    text = unmarkdown(text);
     const pair = PAIRS.find(
       ([open, close]) =>
         text.length > open.length + close.length - 1 &&
         text.startsWith(open) &&
         text.endsWith(close),
     );
-    if (pair === undefined) break;
-    text = text.slice(pair[0].length, text.length - pair[1].length).trim();
+    if (pair !== undefined)
+      text = text.slice(pair[0].length, text.length - pair[1].length).trim();
+    text = text.replace(TITLE_LABEL, "").trim();
+    if (text === before) break;
   }
-  text = unmarkdown(text).replace(TRAILING_MARK, "").trim();
+  text = text.replace(TRAILING_MARK, "").trim();
   if (text === "" || !HAS_WORD.test(text)) return undefined;
   return capped(text, REFINED_TITLE_MAX) || undefined;
 }
@@ -180,7 +211,8 @@ function unmarkdown(line: string): string {
       .replace(/\*{1,3}([^*\n]+)\*{1,3}/g, "$1")
       .replace(/~~([^~\n]+)~~/g, "$1")
       .replace(/(?:^|\s)_{1,2}([^_\n]+)_{1,2}(?=\s|$)/g, " $1")
-      .replace(/<[^>]*>/g, "")
+      // An HTML tag is not words; `Array<string>` is.
+      .replace(HTML_TAG, "")
       // What is left of a marker that had no pair.
       .replace(/[*`]+/g, "")
       .replace(/\s+/gu, " ")

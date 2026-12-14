@@ -383,6 +383,9 @@ export function registerProduct(deps: ProductDeps): Product {
         conversation: import("./conversations/store").ConversationRecord,
       ) => void)
     | undefined;
+  let onUserMessage:
+    | ((conversationId: string, messageId: string) => void)
+    | undefined;
   const engine = new EngineClass({
     store,
     agents,
@@ -399,6 +402,8 @@ export function registerProduct(deps: ProductDeps): Product {
     },
     onReply: (reply, conversation) => deliver?.(reply, conversation),
     onAsks: () => wire.pushNow("inbox"),
+    onUserMessage: (conversationId, messageId) =>
+      onUserMessage?.(conversationId, messageId),
   });
   const channels = registerChannels({
     store,
@@ -430,6 +435,9 @@ export function registerProduct(deps: ProductDeps): Product {
       ? {}
       : { tidyTimeoutMs: deps.namingTimeoutMs }),
   });
+  onUserMessage = (conversationId, messageId) => {
+    void titles.afterUserMessage(conversationId, messageId);
+  };
   const places = new Places({
     store,
     wire,
@@ -922,13 +930,15 @@ export function registerProduct(deps: ProductDeps): Product {
       wire.pushNow("conversations");
       return { settings: naming };
     }),
-    // A chat's name taken from what is said in it again (the row's menu): the title is derived
-    // again from its first message, and tidied again once when an agent was chosen for it.
-    op(wire, "conversations", "regenerateName", async (args) => {
+    // A chat's name taken from what is said in it again (the row's menu): the title is written at
+    // once, and tidied again once when an agent was chosen for it, out of this call's way. The
+    // tidy is not waited for: a client's later calls stand behind this one until it is answered,
+    // and a model takes its time.
+    op(wire, "conversations", "regenerateName", (args) => {
       const id = args.string("conversationId");
-      await titles.regenerate(id);
+      const record = titles.regenerate(id);
       moved([id]);
-      return { conversation: conversationNow(id) };
+      return { conversation: views.summary(record) };
     }),
     // What an agent would answer for a sample title, for the settings' try-out: nothing is
     // written, and the answer is the title and how long it took to write it.
@@ -1012,7 +1022,7 @@ export function registerProduct(deps: ProductDeps): Product {
           mode,
         });
       const blocks = args.raw("blocks");
-      const sent = await engine.send({
+      return await engine.send({
         conversationId: args.string("conversationId"),
         text: (args.optionalString("text") ?? "").trim(),
         mentions: args.strings("mentions"),
@@ -1023,12 +1033,6 @@ export function registerProduct(deps: ProductDeps): Product {
           : undefined,
         attachments: args.strings("attachments"),
       });
-      // Named from its first message once the row is written: never in this call's way.
-      void titles.afterUserMessage(
-        sent.message.conversationId,
-        sent.message.id,
-      );
-      return sent;
     }),
     // A message the runtime is still holding for a later turn (`Session.queue`) can be taken
     // back until that turn starts. Anything else has already been said.

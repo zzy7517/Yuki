@@ -405,13 +405,15 @@ export class Conversations {
   }
 
   /**
-   * Take a chat's name from its content again, when the user asked for it: the name is a derived
-   * one again, and the one tidy after it is free to run.
+   * Name a chat from its content because its user asked, whatever it was called until now (a
+   * name they typed included). It is a derived title again, so the one tidy a derived title gets
+   * is free to run again: one write, with no state in between.
    */
-  resetTitle(id: string): void {
+  takeTitleAgain(id: string, title: string, at: number): void {
     this.#store.run(
-      "UPDATE conversation SET name_source = 'derived', name_generated_at = 0, updated_at = ? WHERE id = ?",
-      this.#now(),
+      "UPDATE conversation SET name = ?, name_source = 'derived', name_generated_at = 0, updated_at = ? WHERE id = ?",
+      title,
+      at,
       id,
     );
   }

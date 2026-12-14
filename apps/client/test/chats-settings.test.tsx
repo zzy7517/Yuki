@@ -67,3 +67,24 @@ test("a host that cannot name chats says so instead of drawing the settings", as
   await app.waitFor("text:This host cannot name chats yet");
   expect(app.shows("label:Name chats automatically")).toBe(false);
 });
+
+test("try-out shows why an agent failed, and distinguishes an empty answer", async () => {
+  const failed = await page("try-fail");
+  await failed.waitFor("label:Try it once");
+  await failed.press("label:Try it once");
+  await failed.waitFor("text:That agent could not answer · 420 ms");
+  await failed.waitFor("text:the model is not signed in");
+
+  const empty = await page("try-empty");
+  await empty.waitFor("label:Try it once");
+  await empty.press("label:Try it once");
+  await empty.waitFor(
+    "text:It answered nothing a title could be made of · 310 ms",
+  );
+});
+
+test("a deleted agent shows as No agent and keeps Try it once disabled", async () => {
+  const app = await page("deleted-agent");
+  await app.waitFor("text:No agent");
+  expect(app.enabled("label:Try it once")).toBe(false);
+});

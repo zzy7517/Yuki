@@ -9,6 +9,7 @@ import {
   deriveFromFiles,
   deriveFromMessage,
   deriveTitle,
+  messageWords,
   namingPrompt,
   REFINED_TITLE_MAX,
   tidyTitle,
@@ -67,6 +68,21 @@ describe("the title a first message gives a chat", () => {
     expect(deriveTitle("keep snake_case as it is")).toBe(
       "keep snake_case as it is",
     );
+    expect(deriveTitle("Fix Array<string> parsing")).toBe(
+      "Fix Array<string> parsing",
+    );
+    expect(deriveTitle("Check x < 10 && y > 5")).toBe("Check x < 10 && y > 5");
+    expect(deriveTitle("Why does Map<K, V> need two")).toBe(
+      "Why does Map<K, V> need two",
+    );
+    expect(deriveTitle("Say <b>hello</b> <span>world</span>")).toBe(
+      "Say hello world",
+    );
+    expect(deriveTitle("line one<br>line two")).toBe("line oneline two");
+    // A component is words, not a tag.
+    expect(deriveTitle("the <Card> component overflows")).toBe(
+      "the <Card> component overflows",
+    );
   });
 
   it("skips what a code fence holds, and what is nothing but mentions", () => {
@@ -123,6 +139,20 @@ describe("the title a first message gives a chat", () => {
         },
       }),
     ).toBe("notes.md");
+    // A message from an external channel carries a header line that is not the title.
+    expect(
+      deriveFromMessage({
+        text: "[telegram] Alice (42)\n> Fix the login bug\n> on mobile",
+        data: { channel: { platform: "telegram" } },
+      }),
+    ).toBe("Fix the login bug");
+    expect(
+      messageWords({
+        text: "[telegram] Alice (42)\n> Fix the login bug\n> on mobile",
+        data: { channel: { platform: "telegram" } },
+      }),
+    ).toBe("Fix the login bug\non mobile");
+    expect(messageWords({ text: "Plain words", data: {} })).toBe("Plain words");
   });
 });
 
@@ -138,6 +168,9 @@ describe("a title a model answered", () => {
       "Fix the login bug",
     );
     expect(tidyTitle("**Fix the login bug**")).toBe("Fix the login bug");
+    expect(tidyTitle('"标题：修好登录问题"')).toBe("修好登录问题");
+    expect(tidyTitle("**Title: Fix the login bug**")).toBe("Fix the login bug");
+    expect(tidyTitle('"**Fix the login bug**"')).toBe("Fix the login bug");
   });
 
   it("says nothing when it says nothing, and is cut at one line", () => {

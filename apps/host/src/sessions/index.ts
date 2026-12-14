@@ -1774,10 +1774,20 @@ export class Sessions {
     return remote.get(runtimeId);
   }
 
-  /** Show every session a conversation's member points at, for clients that follow one. */
+  /**
+   * The host is starting: every session a conversation's member points at is shown, for clients
+   * that follow one.
+   *
+   * A naming turn is over when its host is. One that was under way when the host stopped is left
+   * unretired in the row (nobody was there to end it): it is retired here, and shown by nobody.
+   */
   showAll(): void {
+    this.#store.run(
+      "UPDATE session SET retired = 1, updated_at = ? WHERE purpose = 'naming' AND retired = 0",
+      this.#now(),
+    );
     for (const row of this.#store.all<Row>(
-      `SELECT ${COLUMNS} FROM session WHERE retired = 0`,
+      `SELECT ${COLUMNS} FROM session WHERE retired = 0 AND purpose != 'naming'`,
     ))
       this.#show(recordOf(row));
   }
@@ -1842,14 +1852,17 @@ export class Sessions {
   }
 
   /**
-   * One turn in a session of the host's own: `prompt` given as it is (verbatim, with no agent's
-   * instructions around it), its answer, and the session retired as soon as it ends.
+   * One turn in a session of the host's own: `prompt` given as it is (verbatim, with none of the
+   * agent's instructions around it, and with none of the host's tools to call), its answer, and the
+   * session retired as soon as it ends.
    *
    * This is how a chat's title is tidied (`conversations/title.ts`) without borrowing the chat's
    * own session: what is asked here never enters the conversation's context. It is no side of any
    * chat (`purpose: "naming"`), so nothing that reads a chat's sessions finds it; what it spends
    * is the chat's all the same, since its row names the conversation. A turn that runs past
-   * `timeoutMs` is stopped, and what it had said by then is thrown away.
+   * `timeoutMs` is stopped, and what it had said by then is thrown away. The time is the caller's
+   * whatever the runtime does: a runtime session that is still being opened when it runs out is
+   * never given the words, and is let go when its opening ends.
    */
   async oneshot(
     agent: AgentSnapshot,
@@ -1865,7 +1878,13 @@ export class Sessions {
       /** How long the one turn may take. */
       timeoutMs: number;
     },
-  ): Promise<{ text: string; end: RunEnd; elapsedMs: number }> {
+  ): Promise<{
+    text: string;
+    end: RunEnd;
+    elapsedMs: number;
+    /** The turn ran out of time: it was stopped, and `text` is nothing. */
+    timedOut: boolean;
+  }> {
     const now = this.#now();
     const record: SessionRecord = {
       id: newId(),
@@ -1883,44 +1902,63 @@ export class Sessions {
       lastSeq: 0,
       context: null,
       remoteSeq: null,
+      chargedUsage: null,
     };
     this.#insert(record);
     const started = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // Said by the clock, and never taken back: from then on nothing more is asked of the runtime,
+    // wherever its opening stands.
+    let timedOut = false;
+    const running = this.run(record, agent, input.prompt, input.name, {
+      verbatim: true,
+      // Asked once the runtime session is open and before it is given the words: a turn whose time
+      // ran out while its session was still being opened asks nothing of it.
+      go: () => !timedOut,
+    });
+    // What is open for the turn is let go, as soon as there is something to let go of. It may be
+    // nobody yet: a runtime session that was still being opened when the turn ran out of time.
+    const release = (): void => {
+      const live = this.#live.get(record.id);
+      if (live !== undefined) void this.#letGo(live);
+    };
     try {
-      const running = this.run(record, agent, input.prompt, input.name, {
-        verbatim: true,
-      });
       const late = new Promise<undefined>((resolve) => {
         timer = setTimeout(() => resolve(undefined), input.timeoutMs);
       });
       const outcome = await Promise.race([running, late]);
       if (outcome === undefined) {
-        // Asked to stop, and waited for: the turn ends as one that was stopped, not as an answer.
+        timedOut = true;
+        // A turn under way is stopped. A runtime session still being opened is left to finish
+        // opening by itself: nothing is asked of it when it does (`go`), and it is let go then,
+        // by the watch the end of this method keeps. The answer is not waited for either way.
         await this.stop(record.id).catch(() => undefined);
-        await running.catch(() => undefined);
         return {
           text: "",
           end: { status: "aborted" },
           elapsedMs: Date.now() - started,
+          timedOut: true,
         };
       }
       return {
         text: answerOf(outcome.rows),
         end: outcome.end,
         elapsedMs: Date.now() - started,
+        timedOut: false,
       };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-      // Over as soon as it answered: the row says so, and its process is let go now rather than
-      // when it goes idle.
+      // Over as soon as it answered, or as soon as its time ran out: the row says so, and its
+      // process is let go now rather than when it goes idle.
       this.#store.run(
         "UPDATE session SET retired = 1, updated_at = ? WHERE id = ?",
         this.#now(),
         record.id,
       );
-      const live = this.#live.get(record.id);
-      if (live !== undefined) void this.#letGo(live);
+      release();
+      // The turn may still be ending, stopped, or an opening that outlasted its time: whatever it
+      // leaves open is let go when it settles.
+      void running.catch(() => undefined).then(release);
     }
   }
 
@@ -2325,7 +2363,9 @@ export class Sessions {
    */
   async clearConversation(conversationId: string): Promise<string[]> {
     const live = [...this.#live.values()].filter(
-      (one) => one.record.conversationId === conversationId,
+      (one) =>
+        one.record.conversationId === conversationId &&
+        one.record.purpose === "chat",
     );
     await Promise.all(live.map((one) => this.#letGo(one)));
     const records = this.#store
@@ -2707,11 +2747,11 @@ export class Sessions {
               : await remote.effortsFor(first.runtime, first.model),
           );
     // A task's session is opened with the tools of its task (`taskTools`), a chat's with the ones
-    // it dispatches work through (`conversationTools`); the two are not mixed.
+    // it dispatches work through (`conversationTools`); a naming turn gets no tools at all.
     const tools =
       first.taskId !== null
         ? await this.#taskTools?.(first.agentId, first.taskId)
-        : first.conversationId !== null
+        : first.conversationId !== null && first.purpose === "chat"
           ? await this.#conversationTools?.(first.agentId, first.conversationId)
           : undefined;
     this.#keepLaunchModel(first, agent.model);
@@ -2845,7 +2885,9 @@ export class Sessions {
       throw new Unavailable(
         `a session on ${runtime.brand?.name ?? runtime.id} cannot be given the host's tools`,
       );
-    const instructions = agent.instructions.trim();
+    // A naming turn asks for a title verbatim: the agent's own chat instructions must not steer it.
+    const instructions =
+      record.purpose === "naming" ? "" : agent.instructions.trim();
     // A runtime that declares a continued session keeps the instructions it was opened with is
     // not told them again: some refuse the repeat, and what is saved stays in effect.
     const keeps =

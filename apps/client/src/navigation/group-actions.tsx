@@ -4,6 +4,7 @@
  * phones, the bottom sheet on a phone); each choice opens its dialog.
  */
 import type { ConversationSummary } from "@eta/client-contracts";
+import { WireError } from "@eta/client-contracts/wire";
 import type { Point } from "nsh";
 import { signal, View } from "nsh";
 import { ActionItem, Button, Label, Modal, row } from "../components";
@@ -57,13 +58,18 @@ export function GroupMenu(props: {
       .call("conversations", "regenerateName", {
         conversationId: props.group.id,
       })
-      .catch((problem) =>
+      .catch((problem) => {
+        const code =
+          problem instanceof WireError ? problem.problem?.code : undefined;
         showToast({
           title: uiText("regenerateNameFailed"),
-          body: problemBody(problem),
+          body:
+            code === "nothing_to_name_by"
+              ? uiText("regenerateNameEmpty")
+              : problemBody(problem),
           tone: "red",
-        }),
-      );
+        });
+      });
   }
   // The ellipsis says a dialog follows, which is only so while a reply stands open.
   const archiveLabel = () =>

@@ -1402,7 +1402,7 @@ export interface ConversationResults {
   create: { conversation: ConversationSummary };
   setSettings: { settings: ChatNamingSettings };
   regenerateName: { conversation: ConversationSummary };
-  /** `title` is null when the agent answered nothing a title could be made of (`error` says why). */
+  /** `title` is null when the agent gave no usable title (no `error`) or the turn failed (`error` says why). */
   tryTitle: { title: string | null; elapsedMs: number; error?: string };
   update: { conversation: ConversationSummary };
   invite: { conversation: ConversationSummary };

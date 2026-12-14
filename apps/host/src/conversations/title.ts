@@ -25,8 +25,13 @@ import type { RunEnd } from "../sessions/fold";
 import type { Settings } from "../settings";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
-import { deriveFromMessage, namingPrompt, tidyTitle } from "./naming";
-import type { Conversations, Timeline } from "./store";
+import {
+  deriveFromMessage,
+  messageWords,
+  namingPrompt,
+  tidyTitle,
+} from "./naming";
+import type { ConversationRecord, Conversations, Timeline } from "./store";
 
 /** The setting's key: `ChatNamingSettings`; a host that never set it derives titles. */
 const NAMING_SETTING = "conversation.naming";
@@ -37,6 +42,12 @@ const TIDY_TIMEOUT_MS = 20_000;
 /** What a try-out from the settings tidies, when the page has no sample of its own. */
 const SAMPLE_TEXT =
   "The sidebar shows two chats with the same name after the update; can we tell them apart?";
+
+/** Why there is no tidied title when the agent had its time and took longer: said in `试一次`. */
+function outOfTime(timeoutMs: number): string {
+  const seconds = timeoutMs / 1_000;
+  return `it did not answer within ${seconds < 1 ? "under 1" : Math.round(seconds)} s`;
+}
 
 /** What a host that was never told otherwise does: a title from the first message, no tidy. */
 const DEFAULT_NAMING: ChatNamingSettings = {
@@ -108,10 +119,14 @@ export function saveNamingSettings(
   });
 }
 
-/** What a tidy came to: a title, or why there is none, and how long it was asked for. */
+/**
+ * What a tidy came to: a title, an answer with no usable title (`empty`), or a failure of the
+ * turn itself (`failed`, with `why`), and how long it took.
+ */
 type Tidied =
-  | { title: string; elapsedMs: number }
-  | { why: string; elapsedMs: number };
+  | { kind: "title"; title: string; elapsedMs: number }
+  | { kind: "empty"; elapsedMs: number }
+  | { kind: "failed"; why: string; elapsedMs: number };
 
 interface TitleDeps {
   conversations: Conversations;
@@ -139,6 +154,8 @@ export class ChatTitles {
   readonly #warn: (message: string) => void;
   readonly #now: () => number;
   readonly #tidyTimeoutMs: number;
+  /** The chats a tidy is under way for: one at a time for a chat, however often it is asked for. */
+  readonly #tidying = new Set<string>();
 
   constructor(deps: TitleDeps) {
     this.#conversations = deps.conversations;
@@ -188,10 +205,16 @@ export class ChatTitles {
 
   /**
    * Take a chat's name from its content again, when the user asked for it in the row's menu: the
-   * title is derived again from the first message, and tidied again once when an agent was
-   * chosen. Refused for anything but a chat of one, which is the only kind named this way.
+   * title the first message gives is written at once, over whatever the chat was called (a name
+   * the user typed included, since they asked for this one), and the one tidy a derived title
+   * gets is asked for after it, out of the call's way. The chat as it reads with the title
+   * written; the tidied one, when an agent was chosen and answers, is pushed later.
+   *
+   * Refused, and nothing changed, for anything but a chat of one (the only kind named this way)
+   * and for a chat whose first message gives no title: nothing said in it yet, or a picture
+   * alone. Such a chat keeps the name it has, and where that name came from.
    */
-  async regenerate(conversationId: string): Promise<void> {
+  regenerate(conversationId: string): ConversationRecord {
     const conversation = this.#conversations.require(conversationId);
     if (
       conversation.kind !== "group" ||
@@ -201,11 +224,26 @@ export class ChatTitles {
         "not_a_chat",
         "only a chat of one is named after what is said in it",
       );
-    this.#conversations.resetTitle(conversationId);
-    // Asking for it is not automatic, so it is done whatever the setting says; the tidy stays
-    // the setting's to allow, since it is the one that spends something.
-    this.#derive(conversationId);
-    await this.#refine(conversationId);
+    const first = this.#timeline.firstUserMessage(conversationId);
+    const title = first === undefined ? undefined : deriveFromMessage(first);
+    if (title === undefined)
+      throw new Refusal(
+        "nothing_to_name_by",
+        "nothing said in this chat gives it a name",
+        { conversationId },
+      );
+    // Asking for it is not automatic, so the title is written whatever the setting says; the
+    // tidy stays the setting's to allow, since it is the one that spends something.
+    this.#conversations.takeTitleAgain(conversationId, title, this.#now());
+    this.#changed([conversationId]);
+    // Not waited for. A model takes its time, and the call that asked must not: what a client
+    // sends after `regenerateName` stands behind it until it is answered.
+    void this.#refine(conversationId).catch((error) =>
+      this.#warn(
+        `[naming] tidying the title of a chat again failed: ${messageOf(error)}`,
+      ),
+    );
+    return this.#conversations.require(conversationId);
   }
 
   /**
@@ -224,13 +262,15 @@ export class ChatTitles {
       null,
       text === undefined || text.trim() === "" ? SAMPLE_TEXT : text,
     );
-    return "title" in tried
-      ? { title: tried.title, elapsedMs: tried.elapsedMs }
-      : {
-          title: null,
-          elapsedMs: tried.elapsedMs,
-          error: tried.why,
-        };
+    if (tried.kind === "title")
+      return { title: tried.title, elapsedMs: tried.elapsedMs };
+    if (tried.kind === "empty")
+      return { title: null, elapsedMs: tried.elapsedMs };
+    return {
+      title: null,
+      elapsedMs: tried.elapsedMs,
+      error: tried.why,
+    };
   }
 
   /** The title the first thing said in a chat gives it: written once, and never over a rename. */
@@ -269,17 +309,32 @@ export class ChatTitles {
       conversation.nameGeneratedAt !== 0
     )
       return;
+    // And one at a time: asked for again while the agent is still writing, the answer on its
+    // way is the answer. A second ask would be a second spend for the same title.
+    if (this.#tidying.has(conversationId)) return;
     const agent = this.#agents.get(naming.agentId);
     if (agent === undefined) return;
     const first = this.#timeline.firstUserMessage(conversationId);
     if (first === undefined) return;
+    const words = messageWords(first);
+    // A message with no words (a file alone) named the chat after the file. There is nothing in
+    // it for a model to make a better title of: asked with no message, it would make one up.
+    if (words.trim() === "") return;
 
     const observed = conversation.name;
-    const tried = await this.#tidy(agent, conversationId, first.text);
-    if ("why" in tried) {
+    this.#tidying.add(conversationId);
+    let tried: Tidied;
+    try {
+      tried = await this.#tidy(agent, conversationId, words);
+    } finally {
+      this.#tidying.delete(conversationId);
+    }
+    if (tried.kind !== "title") {
       this.#conversations.markTitleTried(conversationId, this.#now());
+      const why =
+        tried.kind === "empty" ? "the answer held no title" : tried.why;
       this.#warn(
-        `[naming] ${agent.name} did not tidy the title of a chat (${tried.why}); it keeps the one it had`,
+        `[naming] ${agent.name} did not tidy the title of a chat (${why}); it keeps the one it had`,
       );
       return;
     }
@@ -301,7 +356,7 @@ export class ChatTitles {
     text: string,
   ): Promise<Tidied> {
     const started = Date.now();
-    let answer: { text: string; end: RunEnd };
+    let answer: { text: string; end: RunEnd; timedOut: boolean };
     try {
       answer = await this.#sessions.oneshot(agent, {
         conversationId,
@@ -311,10 +366,21 @@ export class ChatTitles {
         timeoutMs: this.#tidyTimeoutMs,
       });
     } catch (error) {
-      return { why: messageOf(error), elapsedMs: Date.now() - started };
+      return {
+        kind: "failed",
+        why: messageOf(error),
+        elapsedMs: Date.now() - started,
+      };
     }
+    if (answer.timedOut)
+      return {
+        kind: "failed",
+        why: outOfTime(this.#tidyTimeoutMs),
+        elapsedMs: Date.now() - started,
+      };
     if (answer.end.status !== "completed")
       return {
+        kind: "failed",
         why:
           answer.end.status === "failed"
             ? answer.end.error
@@ -323,7 +389,7 @@ export class ChatTitles {
       };
     const title = tidyTitle(answer.text);
     return title === undefined
-      ? { why: "the answer held no title", elapsedMs: Date.now() - started }
-      : { title, elapsedMs: Date.now() - started };
+      ? { kind: "empty", elapsedMs: Date.now() - started }
+      : { kind: "title", title, elapsedMs: Date.now() - started };
   }
 }

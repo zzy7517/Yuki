@@ -33,6 +33,10 @@ export const conversationsMessages = {
     "The chat could not be named again",
     "没能按内容重新取名",
   ],
+  regenerateNameEmpty: [
+    "Nothing said in this chat gives it a name yet",
+    "这条聊天里还没有能用来起名的话",
+  ],
   resetContextMenu: ["Clear context…", "清理上下文…"],
   resetContextTitle: [
     "Clear the context of “{{name}}”?",

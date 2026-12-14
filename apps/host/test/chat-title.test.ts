@@ -3,6 +3,7 @@
  * first message gave it, once, when one was chosen in the settings. Its own session, its own
  * spending, and never a hand-typed name written over.
  */
+import type { Runtime, SessionOptions } from "@botiverse/oar";
 import type {
   ChatNamingSettings,
   ConversationResults,
@@ -112,7 +113,7 @@ describe("the naming settings", () => {
 
 describe("a chat named through an agent", () => {
   it("is tidied once, and the agent's answer is cleaned into a title", async () => {
-    const agent = claude('标题： "Fix the login bug."');
+    const agent = claude('标题： "Login bug fix."');
     const one = await World.start({ runtimes: registryOf(agent.runtime) });
     try {
       const { conversation } = await one.chat();
@@ -129,9 +130,13 @@ describe("a chat named through an agent", () => {
         text: "Fix the login bug",
       });
       await until(
-        () => nameOf(one, conversation.id) === "Fix the login bug",
+        () => nameOf(one, conversation.id) === "Login bug fix",
         "the title the agent tidied",
       );
+      expect(
+        one.conversations().find((chat) => chat.id === conversation.id)
+          ?.nameSource,
+      ).toBe("model");
       await one.settled(conversation.id, first.message.id, "done");
       expect(agent.asked).toHaveLength(1);
       expect(agent.asked[0]).toContain("Fix the login bug");
@@ -144,7 +149,7 @@ describe("a chat named through an agent", () => {
       await one.settled(conversation.id, second.message.id, "done");
       await settle();
       expect(agent.asked).toHaveLength(1);
-      expect(nameOf(one, conversation.id)).toBe("Fix the login bug");
+      expect(nameOf(one, conversation.id)).toBe("Login bug fix");
     } finally {
       await one.stop();
     }
@@ -405,11 +410,17 @@ describe("a chat named through an agent", () => {
       >("conversations", "regenerateName", {
         conversationId: conversation.id,
       });
+      // The call returns as soon as the derived title is written, without waiting for the model.
+      expect(again.name).toBe("Fix the login bug");
+      expect(again.nameSource).toBe("derived");
       await until(
         () => nameOf(one, conversation.id) === "A tidier title",
         "the title taken again",
       );
-      expect(again.nameSource).toBe("model");
+      expect(
+        one.conversations().find((chat) => chat.id === conversation.id)
+          ?.nameSource,
+      ).toBe("model");
       // The one tidy is free again, so the agent is asked a second time.
       expect(agent.asked).toHaveLength(2);
     } finally {
@@ -507,6 +518,412 @@ describe("a chat named through an agent", () => {
       expect(spending.every((row) => row.task_id === null)).toBe(true);
     } finally {
       await one.stop();
+    }
+  });
+
+  it("gives the naming session no chat tools and none of the agent's instructions", async () => {
+    const opened: SessionOptions[] = [];
+    const prompts: string[] = [];
+    const base = runtimeOf("claude", (turn) => {
+      prompts.push(turn.input);
+      if (turn.input.includes(ASKED_FOR_A_TITLE)) turn.say("Login bug fix");
+      else turn.say("Here you go.");
+    });
+    const observed: Runtime = {
+      ...base,
+      session: (installation, options) => {
+        opened.push(options);
+        return base.session(installation, options);
+      },
+    };
+    const one = await World.start({ runtimes: registryOf(observed) });
+    try {
+      const { agent: ada } = await one.call<{ agent: { id: string } }>(
+        "agents",
+        "create",
+        {
+          name: "Ada",
+          runtime: "claude",
+          instructions: "ALWAYS ANSWER IN STRICT JSON ONLY",
+        },
+      );
+      const project = await one.project();
+      const conversation = await one.conversation(project.project.id, [ada.id]);
+      await one.call("conversations", "setSettings", {
+        mode: "refined",
+        agentId: ada.id,
+      });
+      const sent = await one.send({
+        conversationId: conversation.id,
+        text: "Fix the login bug",
+      });
+      await until(
+        () => nameOf(one, conversation.id) === "Login bug fix",
+        "the tidied title",
+      );
+      await one.settled(conversation.id, sent.message.id, "done");
+
+      const namingOpen = opened.find((opt) => opt.name?.includes("naming"));
+      const chatOpen = opened.find((opt) => !opt.name?.includes("naming"));
+      expect(chatOpen).toBeDefined();
+      expect(namingOpen).toBeDefined();
+      // The chat session gets the agent's instructions and conversation tools; the naming one gets neither.
+      expect(chatOpen!.appendSystemPrompt).toContain(
+        "ALWAYS ANSWER IN STRICT JSON ONLY",
+      );
+      expect(chatOpen!.mcpServers?.length ?? 0).toBeGreaterThan(0);
+      expect(namingOpen!.appendSystemPrompt).toBeUndefined();
+      expect(namingOpen!.mcpServers).toBeUndefined();
+      const namingPromptSent = prompts.find((p) =>
+        p.includes(ASKED_FOR_A_TITLE),
+      );
+      expect(namingPromptSent).toBeDefined();
+      expect(namingPromptSent).not.toContain(
+        "ALWAYS ANSWER IN STRICT JSON ONLY",
+      );
+    } finally {
+      await one.stop();
+    }
+  });
+
+  it("does not block later calls on the same connection while regenerating, so a manual rename wins CAS", async () => {
+    let release!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const entered = new Promise<void>((resolve) => (started = resolve));
+    let count = 0;
+    const one = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", async (turn) => {
+          if (!turn.input.includes(ASKED_FOR_A_TITLE)) {
+            turn.say("Here you go.");
+            return;
+          }
+          count++;
+          if (count === 1) {
+            turn.say("First tidy");
+            return;
+          }
+          started();
+          turn.say("Second tidy");
+          await gate;
+        }),
+      ),
+    });
+    try {
+      const { agent: ada, conversation } = await one.chat();
+      await one.call("conversations", "setSettings", {
+        mode: "refined",
+        agentId: ada.id,
+      });
+      const sent = await one.send({
+        conversationId: conversation.id,
+        text: "Fix the login bug",
+      });
+      await until(
+        () => nameOf(one, conversation.id) === "First tidy",
+        "initial refined title",
+      );
+      await one.settled(conversation.id, sent.message.id, "done");
+
+      // Regenerate returns immediately with the derived title while the second tidy is still gated.
+      const { conversation: immediate } = await one.call<
+        ConversationResults["regenerateName"]
+      >("conversations", "regenerateName", { conversationId: conversation.id });
+      expect(immediate.name).toBe("Fix the login bug");
+      expect(immediate.nameSource).toBe("derived");
+      await entered;
+
+      // On the exact same connection, a manual rename runs immediately while the tidy is in flight.
+      await one.call("conversations", "update", {
+        conversationId: conversation.id,
+        name: "Hand-picked while tidying",
+      });
+      expect(nameOf(one, conversation.id)).toBe("Hand-picked while tidying");
+
+      release();
+      await settle(150);
+      expect(nameOf(one, conversation.id)).toBe("Hand-picked while tidying");
+    } finally {
+      release();
+      await one.stop();
+    }
+  });
+
+  it("skips refining a file-only first message instead of sending an empty prompt", async () => {
+    const agent = claude("Hallucinated title");
+    const one = await World.start({ runtimes: registryOf(agent.runtime) });
+    try {
+      const { agent: ada, conversation } = await one.chat();
+      await one.call("conversations", "setSettings", {
+        mode: "refined",
+        agentId: ada.id,
+      });
+      await one.call("conversations", "attach", {
+        conversationId: conversation.id,
+        uploadId: "up-csv",
+        name: "quarterly.csv",
+        contentType: "text/csv",
+        index: 0,
+        last: true,
+        data: Buffer.from("a,b\n1,2\n").toString("base64"),
+      });
+      const sent = await one.send({
+        conversationId: conversation.id,
+        text: "",
+        attachments: ["up-csv"],
+      });
+      await until(
+        () => nameOf(one, conversation.id) === "quarterly.csv",
+        "the filename derived title",
+      );
+      await one.settled(conversation.id, sent.message.id, "done");
+      await settle();
+      expect(nameOf(one, conversation.id)).toBe("quarterly.csv");
+      expect(agent.asked).toHaveLength(0);
+    } finally {
+      await one.stop();
+    }
+  });
+
+  it("refuses regenerateName when nothing can name the chat, leaving name_source intact", async () => {
+    const agent = claude("Refined title");
+    const one = await World.start({ runtimes: registryOf(agent.runtime) });
+    try {
+      const { agent: ada, conversation } = await one.chat();
+      await one.call("conversations", "setSettings", {
+        mode: "refined",
+        agentId: ada.id,
+      });
+      // Brand-new chat with no user messages: refused, and still auto-names on its first message.
+      await refused(
+        one.call("conversations", "regenerateName", {
+          conversationId: conversation.id,
+        }),
+        "nothing_to_name_by",
+      );
+      expect(
+        one.conversations().find((c) => c.id === conversation.id)?.nameSource,
+      ).toBe("agent");
+      const first = await one.send({
+        conversationId: conversation.id,
+        text: "Fix the login bug",
+      });
+      await until(
+        () => nameOf(one, conversation.id) === "Refined title",
+        "auto-naming still runs after refused regenerateName",
+      );
+      await one.settled(conversation.id, first.message.id, "done");
+
+      // Picture-only chat with a manual name: refused, manual name and source untouched, no model call.
+      const project = await one.project();
+      const picChat = await one.conversation(project.project.id, [ada.id]);
+      await one.call("conversations", "attach", {
+        conversationId: picChat.id,
+        uploadId: "up-pic",
+        name: "shot.png",
+        contentType: "image/png",
+        index: 0,
+        last: true,
+        data: Buffer.from("\x89PNG\r\n\x1a\n").toString("base64"),
+      });
+      const picSent = await one.send({
+        conversationId: picChat.id,
+        text: "",
+        attachments: ["up-pic"],
+      });
+      await one.settled(picChat.id, picSent.message.id, "done");
+      await one.call("conversations", "update", {
+        conversationId: picChat.id,
+        name: "Logo draft",
+      });
+      const askedBefore = agent.asked.length;
+      await refused(
+        one.call("conversations", "regenerateName", {
+          conversationId: picChat.id,
+        }),
+        "nothing_to_name_by",
+      );
+      await settle();
+      expect(nameOf(one, picChat.id)).toBe("Logo draft");
+      expect(
+        one.conversations().find((c) => c.id === picChat.id)?.nameSource,
+      ).toBe("user");
+      expect(agent.asked).toHaveLength(askedBefore);
+    } finally {
+      await one.stop();
+    }
+  });
+
+  it("does not prompt or leak a session that finished opening after the timeout", async () => {
+    let releaseOpen!: () => void;
+    const openGate = new Promise<void>((resolve) => (releaseOpen = resolve));
+    let prompted = false;
+    let disposed = false;
+    const base = runtimeOf("claude", () => {
+      prompted = true;
+    });
+    const slowOpen: Runtime = {
+      ...base,
+      session: async (installation, options) => {
+        await openGate;
+        const inner = await base.session(installation, options);
+        return {
+          ...inner,
+          prompt: (...args) => {
+            prompted = true;
+            return inner.prompt(...args);
+          },
+          dispose: async () => {
+            disposed = true;
+            await inner.dispose();
+          },
+        };
+      },
+    };
+    const one = await World.start({
+      runtimes: registryOf(slowOpen),
+      namingTimeoutMs: 60,
+    });
+    try {
+      const { agent: ada } = await one.chat();
+      const tried = await one.call<ConversationResults["tryTitle"]>(
+        "conversations",
+        "tryTitle",
+        { agentId: ada.id },
+      );
+      expect(tried.title).toBeNull();
+      expect(tried.error).toMatch(/did not answer within/);
+      expect(
+        rows<{ retired: number }>(
+          one,
+          "SELECT retired FROM session WHERE purpose = 'naming'",
+        ),
+      ).toEqual([{ retired: 1 }]);
+
+      // Even after the slow open eventually resolves, the prompt is never sent and the session is disposed.
+      releaseOpen();
+      await until(() => disposed, "late opened naming session to be disposed");
+      expect(prompted).toBe(false);
+    } finally {
+      releaseOpen();
+      await one.stop();
+    }
+  });
+
+  it("keeps an in-flight naming session running when the chat's context is cleared", async () => {
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const namingStarted = new Promise<void>((resolve) => (entered = resolve));
+    const one = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", async (turn) => {
+          if (!turn.input.includes(ASKED_FOR_A_TITLE)) {
+            turn.say("Here you go.");
+            return;
+          }
+          entered();
+          await gate;
+          turn.say("Survived clear");
+        }),
+      ),
+    });
+    try {
+      const { agent: ada, conversation } = await one.chat();
+      await one.call("conversations", "setSettings", {
+        mode: "refined",
+        agentId: ada.id,
+      });
+      const sent = await one.send({
+        conversationId: conversation.id,
+        text: "Fix the login bug",
+      });
+      await one.settled(conversation.id, sent.replies[0]!.id, "done");
+      await namingStarted;
+
+      const cleared = await one.call<ConversationResults["resetContext"]>(
+        "conversations",
+        "resetContext",
+        { conversationId: conversation.id },
+      );
+      expect(cleared.cleared).toBe(1);
+
+      release();
+      await until(
+        () => nameOf(one, conversation.id) === "Survived clear",
+        "in-flight naming turn finishes after clearConversation",
+      );
+    } finally {
+      release();
+      await one.stop();
+    }
+  });
+
+  it("retires and hides orphaned naming sessions left behind on startup", async () => {
+    const agent = claude("A tidier title");
+    const first = await World.start({ runtimes: registryOf(agent.runtime) });
+    const dataDir = first.dataDir;
+    const { agent: ada, conversation } = await first.chat();
+    // Simulate a crash mid-oneshot: an unretired naming row left in SQLite.
+    first.host.store.run(
+      "INSERT INTO session (id, agent_id, conversation_id, task_id, purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq) VALUES ('orphan-naming', ?, ?, NULL, 'naming', 'claude', NULL, ?, NULL, 0, 1, 1, 0)",
+      ada.id,
+      conversation.id,
+      dataDir,
+    );
+    await first.halt();
+
+    const second = await World.start({
+      runtimes: registryOf(agent.runtime),
+      dataDir,
+    });
+    try {
+      expect(
+        rows<{ retired: number }>(
+          second,
+          "SELECT retired FROM session WHERE id = 'orphan-naming'",
+        ),
+      ).toEqual([{ retired: 1 }]);
+      second.client.wire.subscribe("sessions.orphan-naming");
+      await settle();
+      expect(second.core("orphan-naming")).toBeUndefined();
+    } finally {
+      await second.stop();
+    }
+  });
+
+  it("distinguishes an empty answer from an agent failure in tryTitle", async () => {
+    const empty = claude("...！？");
+    const one = await World.start({ runtimes: registryOf(empty.runtime) });
+    try {
+      const { agent: ada } = await one.chat();
+      const blank = await one.call<ConversationResults["tryTitle"]>(
+        "conversations",
+        "tryTitle",
+        { agentId: ada.id },
+      );
+      expect(blank.title).toBeNull();
+      expect(blank.error).toBeUndefined();
+    } finally {
+      await one.stop();
+    }
+
+    const broken = runtimeOf("claude", () => {
+      throw new Error("the model is not signed in");
+    });
+    const two = await World.start({ runtimes: registryOf(broken) });
+    try {
+      const { agent: ada } = await two.chat();
+      const failed = await two.call<ConversationResults["tryTitle"]>(
+        "conversations",
+        "tryTitle",
+        { agentId: ada.id },
+      );
+      expect(failed.title).toBeNull();
+      expect(failed.error).toContain("the model is not signed in");
+    } finally {
+      await two.stop();
     }
   });
 });
