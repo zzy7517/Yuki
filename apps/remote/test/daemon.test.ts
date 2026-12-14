@@ -848,7 +848,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
       projectId: "p1",
       number: 7,
     });
-    const made = join(one.paths.root, "worktrees", "p1", "task-7");
+    const made = join(one.paths.root, "worktrees", "task-7");
     expect(first).toEqual({
       path: made,
       cwd: made,
@@ -924,14 +924,16 @@ describe("the daemon", { timeout: 90_000 }, () => {
       projectPath: project,
       projectId: "p2",
       number: 7,
+      primary: false,
     });
     expect(other).toMatchObject({ branch: "yuki/task-7-p2", created: true });
-    expect(other.path).toBe(join(one.paths.root, "worktrees", "p2", "task-7"));
+    expect(other.path).toBe(join(one.paths.root, "worktrees", "task-7-p2"));
     expect(
       await client.ask("worktree.create", {
         projectPath: project,
         projectId: "p2",
         number: 7,
+        primary: false,
         known: other.branch,
       }),
     ).toMatchObject({ path: other.path, branch: other.branch, created: false });
@@ -946,6 +948,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
         projectPath: project,
         projectId: "p2",
         number: 7,
+        primary: false,
         known: other.branch,
       }),
     ).toMatchObject({ path: other.path, branch: other.branch, created: true });
@@ -953,7 +956,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
     const refused = await client.refuse("worktree.create", {
       projectPath: project,
       projectId: "p3",
-      number: 7,
+      number: 8,
       base: "no-such-branch",
     });
     expect(refused.code).toBe(ErrorCode.runtime_error);
@@ -1008,8 +1011,8 @@ describe("the daemon", { timeout: 90_000 }, () => {
       number: 7,
     });
     expect(made).toEqual({
-      path: join(one.paths.root, "worktrees", "p1", "task-7"),
-      cwd: join(one.paths.root, "worktrees", "p1", "task-7"),
+      path: join(one.paths.root, "worktrees", "task-7"),
+      cwd: join(one.paths.root, "worktrees", "task-7"),
       branch: "yuki/task-7",
       created: true,
     });

@@ -10,7 +10,8 @@
  * failure by, with git's own words apart for the log. What is not here is how a git process is
  * started on a machine: that is the runner handed in (`GitRunner`), the host's `execFile` and the
  * remote program's process group each staying where it is. The worktree lives outside the
- * project, under the root given (`<root>/<project id>/task-<number>`): the project's `git status`
+ * project, under the root given (`<root>/task-<number>`, or `task-<number>-<mark>` for
+ * another project of the same task): the project's `git status`
  * stays clean, the path is a function of the task (so a rerun finds its way back to the same
  * files), and it stays while the task is open, since it holds the work that is being reviewed; a
  * finished, archived or deleted task's clean worktree is removed, the branch always staying, for
@@ -33,7 +34,7 @@
  */
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { branchNames, branchOf, taskNumberIn } from "./branches";
+import { branchNames, branchOf, projectMark, taskNumberIn } from "./branches";
 
 /** Which program is asking: the two differ by where a page reads git's own words. */
 export type Build = "host" | "remote";
@@ -121,8 +122,18 @@ export interface WorktreeInput {
   readonly projectPath: string;
   readonly projectId: string;
   readonly number: number;
-  /** Where worktrees live: `<root>/<project id>/task-<N>`. */
+  /** Where worktrees live: `<root>/task-<N>`, and `task-<N>-<mark>` for a later project. */
   readonly root: string;
+  /**
+   * The task's first project. Another project of the same number takes
+   * `task-<N>-<the project's mark>`. Absent is the first.
+   */
+  readonly primary?: boolean | undefined;
+  /**
+   * A worktree an earlier run left at this path. Used while it is still a checkout,
+   * including one made under `<root>/<project id>/task-<N>`. Absent allocates a new directory.
+   */
+  readonly place?: string | null | undefined;
   /**
    * The branch or commit the worktree starts at, as the task named it (`#N` already resolved to
    * that task's branch). Absent is the project checkout's HEAD, which is where a worktree has
@@ -205,6 +216,19 @@ const isCheckout = async (path: string): Promise<boolean> => {
   return marker?.isFile() === true || marker?.isDirectory() === true;
 };
 
+/** `task-<N>` for the task's first project; `task-<N>-<mark>` for another project of that number. */
+function worktreePath(
+  root: string,
+  number: number,
+  projectId: string,
+  primary: boolean,
+): string {
+  const name = primary
+    ? `task-${number}`
+    : `task-${number}-${projectMark(projectId)}`;
+  return join(root, name);
+}
+
 /**
  * Make the worktree of a task, or find the one an earlier run made (`WorktreeInput`). The
  * worktree is on the branch `yuki/task-<N>`, or the next of the task's names when another task
@@ -268,7 +292,22 @@ export async function prepareWorktree(
   )
     .trim()
     .replace(/\/$/, "");
-  const path = join(input.root, input.projectId, `task-${input.number}`);
+  const allocated = worktreePath(
+    input.root,
+    input.number,
+    input.projectId,
+    input.primary !== false,
+  );
+  // An earlier run's directory stays the worktree while it is still a checkout, so a task
+  // made under the longer path is not given a second one.
+  const remembered = input.place?.trim() ?? "";
+  const path =
+    remembered !== "" &&
+    remembered !== allocated &&
+    (await isDirectory(remembered)) &&
+    (await isCheckout(remembered))
+      ? remembered
+      : allocated;
   const cwd = prefix === "" ? path : join(path, prefix);
   // Made by an earlier run and still there: it is used as it is, on whatever branch it was made
   // (the first of the task's names, or one with the project's mark), which is read of it.

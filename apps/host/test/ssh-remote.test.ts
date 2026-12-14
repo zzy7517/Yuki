@@ -747,7 +747,7 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
         projectId: "p1",
         number: 3,
       });
-      const path = join(lab.home, ".yuki-remote", "worktrees", "p1", "task-3");
+      const path = join(lab.home, ".yuki-remote", "worktrees", "task-3");
       expect(made).toEqual({
         path,
         cwd: path,

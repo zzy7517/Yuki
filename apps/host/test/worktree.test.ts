@@ -91,8 +91,8 @@ describe("a task's worktree on this machine", () => {
         else process.env[name] = value;
     }
     expect(made).toMatchObject({
-      path: join(dir, "data", "worktrees", "p1", "task-1"),
-      cwd: join(dir, "data", "worktrees", "p1", "task-1"),
+      path: join(dir, "data", "worktrees", "task-1"),
+      cwd: join(dir, "data", "worktrees", "task-1"),
       branch: "yuki/task-1",
       created: true,
     });

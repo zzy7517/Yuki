@@ -149,7 +149,7 @@ describe("a task's worktree", () => {
     const project = repository(join(dir, "project"));
     const runner = runnerOf("remote");
     const root = join(dir, "worktrees");
-    mkdirSync(join(root, "p1", "task-7"), { recursive: true });
+    mkdirSync(join(root, "task-7"), { recursive: true });
     const made = await prepareWorktree(runner, {
       projectPath: project,
       projectId: "p1",
@@ -157,12 +157,12 @@ describe("a task's worktree", () => {
       root,
     });
     expect(made).toMatchObject({
-      path: join(root, "p1", "task-7"),
+      path: join(root, "task-7"),
       branch: "yuki/task-7",
       created: true,
     });
     expect(readFileSync(join(made.path, "README.md"), "utf8")).toBe("Repo\n");
-    const blocked = join(root, "p1", "task-8");
+    const blocked = join(root, "task-8");
     mkdirSync(blocked, { recursive: true });
     writeFileSync(join(blocked, "keep.txt"), "keep");
     expect(
@@ -201,8 +201,8 @@ describe("a task's worktree", () => {
       number: 7,
     });
     expect(made).toEqual({
-      path: join(dir, "worktrees", "p1", "task-7"),
-      cwd: join(dir, "worktrees", "p1", "task-7"),
+      path: join(dir, "worktrees", "task-7"),
+      cwd: join(dir, "worktrees", "task-7"),
       branch: "yuki/task-7",
       created: true,
     });
@@ -214,10 +214,15 @@ describe("a task's worktree", () => {
     expect(await listWorktrees(runner, project)).toEqual([project, made.path]);
     // The same number of another project: the first name is taken, so the next, with its mark.
     expect(
-      await prepareWorktree(runner, { ...input, projectId: "p2", number: 7 }),
+      await prepareWorktree(runner, {
+        ...input,
+        projectId: "p2",
+        number: 7,
+        primary: false,
+      }),
     ).toEqual({
-      path: join(dir, "worktrees", "p2", "task-7"),
-      cwd: join(dir, "worktrees", "p2", "task-7"),
+      path: join(dir, "worktrees", `task-7-${projectMark("p2")}`),
+      cwd: join(dir, "worktrees", `task-7-${projectMark("p2")}`),
       branch: `yuki/task-7-${projectMark("p2")}`,
       created: true,
     });
@@ -416,8 +421,8 @@ describe("a task's worktree", () => {
       base: "yuki/task-2",
     });
     expect(made).toEqual({
-      path: join(dir, "worktrees", "p1", "task-3"),
-      cwd: join(dir, "worktrees", "p1", "task-3"),
+      path: join(dir, "worktrees", "task-3"),
+      cwd: join(dir, "worktrees", "task-3"),
       branch: "yuki/task-3",
       created: true,
       baseGone: true,
