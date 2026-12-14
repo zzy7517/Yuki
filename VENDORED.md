@@ -155,9 +155,9 @@ eta host offers; against Yuki's host, what the host does not have leaves no empt
   and the first page's words are Yuki's.
 
 **What this host does not serve.** Yuki's host registers `places`, `projects`, `sshHosts`,
-`tasks`, `workspaces`, `inbox`, `agents`, `conversations` and `sessions`, so of the keys in
-`src/services/features.ts` only `projects`, `sshHosts`, `tasks`, `workspaces` and `pending` are
-on. The others stay false against it, and what they leave out is unreachable. It is still in the
+`tasks`, `workspaces`, `inbox`, `agents`, `conversations`, `sessions` and `mcp`, so of the keys in
+`src/services/features.ts` only `projects`, `sshHosts`, `tasks`, `workspaces`, `pending` and `mcp`
+are on. The others stay false against it, and what they leave out is unreachable. It is still in the
 repository (the routines pages are the base for the scheduled work in `todo.md`, and a key turns
 on again when a host serves it), so a search for "task" or "agent" lands in it: this is the list,
 with the key that keeps each part out.
@@ -168,10 +168,20 @@ with the key that keeps each part out.
 | `routines`       | `routines.*`                           | The Routines section and its editor                                         | `src/pages/routines/` (9 files)                                                                                                                                            |
 | `plugins`        | `plugins.*`, `skills.*`                | The Plugins section, the market, the plugin and skill editors               | `src/pages/plugins/` (26 files), `src/pages/settings/plugins.tsx`, `src/pages/settings/agents/plugins.tsx`                                                                 |
 | `models`         | `providers.*`, `llm.*`                 | Model services, model sources, a provider's detail, an agent's model fields | `src/pages/settings/models/` (9 files), `src/i18n/messages/model-sources.ts`                                                                                               |
-| `mcp`            | `mcp.*`                                | MCP servers                                                                 | `src/pages/settings/mcp/` (3 files)                                                                                                                                        |
 | `externalAgents` | `acp.*`                                | External agents (ACP)                                                       | `src/pages/settings/external-agent{,-form,-list}.tsx`                                                                                                                      |
 | `upgrade`        | `upgrade.*`                            | Update, the host's and the app's                                            | `src/pages/settings/updates/` (11 files)                                                                                                                                   |
 | `attachments`    | `conversations.attach`, `tasks.attach` | The attach button of the composer, and of a task's comment box              | parts of `src/pages/chat/composer.tsx`, `src/pages/tasks/comment-files.ts`                                                                                                 |
+
+**MCP servers.** The host keeps one catalog (`mcp`, `src/pages/settings/mcp/`): a name, a stdio
+command or an http/sse URL, whether it is on, and which agents receive it. The page adds, edits,
+removes and ticks agents. OAuth tokens and header values stay on the host; the page shows whether
+a URL is signed in, and not the token. A new session of a ticked agent is given one
+router entry beside the task tools (`mcp__yuki__*`, left as they are). The same stdio command is
+one process, stopped after ten minutes with no call. A command marked direct is started by that
+session in its project directory, not in the shared process. More than ten tools, for a runtime
+the host cannot tell searches for itself, are `find_tools` and `call_tool`. A URL that needs a
+sign-in is signed in once on the host; sessions call it through the router. Agent config files
+are not read or written.
 
 **Artifacts are gone, not behind a key.** eta's artifacts (versioned pages an agent publishes, with
 a preview, PDF export, ZIP download and a public share) are deleted from this client rather than

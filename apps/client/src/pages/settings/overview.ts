@@ -183,17 +183,15 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
         };
       case "MCP servers": {
         const servers = host.list<McpServerView>("mcp");
-        const needsLogin = new Set(
-          servers
-            .filter((item) => item.auth === "needs_login")
-            .map((item) => item.server),
-        ).size;
+        const needsLogin = servers.filter(
+          (item) => item.auth === "needs_login",
+        ).length;
         return needsLogin
           ? {
               text: uiText("settingsNeedsSignInCount", { count: needsLogin }),
               tone: "warning",
             }
-          : { text: String(new Set(servers.map((item) => item.server)).size) };
+          : { text: String(servers.length) };
       }
       case "Plugins":
         return { text: "" };

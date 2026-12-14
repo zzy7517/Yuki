@@ -59,6 +59,7 @@ import {
   type UserQuestionAnswer,
 } from "@botiverse/oar";
 import { userQuestionOf } from "@botiverse/oar/observe";
+import { mergeMcpServers, type SessionMcp } from "../mcp/session";
 import type {
   AgentMessage,
   AssistantMessage,
@@ -1622,6 +1623,16 @@ export class Sessions {
     this.#conversationTools = options.conversationTools;
   }
 
+  #mcp: SessionMcp | undefined;
+
+  /**
+   * The catalog a session is opened with, beside the task tools. Set once the router is
+   * listening; until then a session is opened with the task tools alone.
+   */
+  useMcp(mcp: SessionMcp): void {
+    this.#mcp = mcp;
+  }
+
   /**
    * The session a run of a task works in. `existing` names the session the run carries on in: it
    * is that one, brought to the directory this run works in, unless it is gone (deleted, or moved
@@ -1983,10 +1994,27 @@ export class Sessions {
         why: `${record.runtime} is not a runtime that SSH host has`,
       };
     let taken: Taken;
+    const named = new Map<
+      string,
+      { url: string; headers: Readonly<Record<string, string>> }
+    >();
+    const yukiServed =
+      tools === undefined ? undefined : remote.servedOf(tools.server);
+    if (tools !== undefined && yukiServed !== undefined)
+      named.set(tools.server.name, yukiServed);
+    for (const server of this.#mcp?.serversFor(
+      record.agentId,
+      record.runtime,
+    ) ?? []) {
+      if (!("type" in server) || server.type !== "http") continue;
+      const served = remote.servedOf(server);
+      if (served !== undefined) named.set(server.name, served);
+    }
     try {
       taken = await remote.resume(
         record.nativeId,
-        tools === undefined ? undefined : remote.servedOf(tools.server),
+        yukiServed,
+        named.size === 0 ? undefined : named,
       );
     } catch (error) {
       return { gone: true, why: messageOf(error) };
@@ -2771,6 +2799,10 @@ export class Sessions {
           kept.userQuestions &&
           refused.userQuestions === undefined;
         const disallowed = disallowedToolsFor(record.runtime, refused, asks);
+        const mcpServers = mergeMcpServers(
+          tools?.server,
+          this.#mcp?.serversFor(agent.id, record.runtime) ?? [],
+        );
         return {
           cwd: record.cwd,
           ...(model === null ? {} : { model }),
@@ -2783,7 +2815,7 @@ export class Sessions {
             ? { appendSystemPrompt: instructions }
             : {}),
           ...(label === undefined ? {} : { name: label }),
-          ...(tools === undefined ? {} : { mcpServers: [tools.server] }),
+          ...(mcpServers.length === 0 ? {} : { mcpServers }),
           ...(asks ? { userQuestions: "host" as const } : {}),
           ...(hostQuestions && kept.goals && refused.goals === undefined
             ? { goals: true as const }
