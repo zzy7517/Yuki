@@ -108,7 +108,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   follow(() => "machines");
   // Asked for only where the host has them: a target it lacks is answered missing.
   follow(() => (features.mcp() ? "mcp" : undefined));
-  follow(() => (features.skills() ? "skillLibrary" : undefined));
+  follow(() => (features.skills() ? "skills" : undefined));
   follow(() => (features.externalAgents() ? "acp" : undefined));
   // Eager in hello, but pushes (a scan, a new worktree, a run) only reach subscribers.
   follow(() => (features.workspaces() ? "workspaces" : undefined));
@@ -202,7 +202,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
       }
       case "Skills": {
         // How many there are, or how many stand somewhere they were not put.
-        const skills = host.list<SkillView>("skillLibrary");
+        const skills = host.list<SkillView>("skills");
         const conflicts = skills.filter((skill) =>
           skill.placements.some((one) => one.state === "conflict"),
         ).length;

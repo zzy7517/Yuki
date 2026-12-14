@@ -61,7 +61,7 @@ export function SkillEditor(props: {
     cleanup(() => {
       current = false;
     });
-    void host.call("skillLibrary", "read", { id: props.skillId }).then(
+    void host.call("skills", "read", { id: props.skillId }).then(
       (result) => {
         if (!current) return;
         text.set(result.text);
@@ -79,7 +79,7 @@ export function SkillEditor(props: {
     saving.set(true);
     failure.set(undefined);
     try {
-      await host.call("skillLibrary", "save", {
+      await host.call("skills", "save", {
         id: props.skillId,
         text: sent,
       });

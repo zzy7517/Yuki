@@ -2,7 +2,7 @@ import { WireError } from "@eta/client-contracts/wire";
 import { uiText } from "../i18n";
 
 /**
- * One of the skill library's refusals, for what is asked of the library (`skillLibrary`): the
+ * One of the skill library's refusals, for what is asked of the library (`skills`): the
  * code the host sent, each with the names it sent for it, possibly left out.
  */
 type SkillRefusal =

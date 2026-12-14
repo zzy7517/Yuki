@@ -40,17 +40,17 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
   const host = useHost();
   const text = useText();
   const phone = () => props.layout === "phone";
-  follow(() => "skillLibrary");
+  follow(() => "skills");
   follow(() => "agents");
   // This computer's id, for which agents are on the machine the library is on.
   follow(() => "machines");
   const adding = signal(false);
   const opened = signal<string | undefined>(undefined);
   const editing = signal<string | undefined>(undefined);
-  const skills = () => host.list<SkillView>("skillLibrary");
-  const load = useLoadState({ targets: () => ["skillLibrary"] });
+  const skills = () => host.list<SkillView>("skills");
+  const load = useLoadState({ targets: () => ["skills"] });
   const agents = () => host.people();
-  const roots = () => host.section<SkillRootsView>("skillLibrary", "roots");
+  const roots = () => host.section<SkillRootsView>("skills", "roots");
   const primaryId = () =>
     host.list<MachineView>("machines").find((one) => one.kind === "primary")
       ?.id;
@@ -111,7 +111,7 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
               label={uiText("libraryAdd")}
               tone="primary"
               icon="plus"
-              disabled={!host.can("skillLibrary.add")}
+              disabled={!host.can("skills.add")}
               onPress={() => adding.set(true)}
             />
           </View>

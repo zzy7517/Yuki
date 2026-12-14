@@ -77,7 +77,7 @@ export function AddSkillDialog(props: {
             ...(subPath().trim() === "" ? {} : { subPath: subPath().trim() }),
           };
     try {
-      const result = await host.call("skillLibrary", "add", args);
+      const result = await host.call("skills", "add", args);
       props.onAdded(result.skill);
     } catch (problem) {
       failure.set(skillFailure(problem));

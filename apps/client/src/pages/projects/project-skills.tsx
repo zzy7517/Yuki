@@ -60,7 +60,7 @@ export function ProjectSkills(props: {
   const project = () => props.project;
   /** The host has a library (`services/features`); only then is its target followed. */
   const supported = () => features.skills();
-  follow(() => (supported() ? "skillLibrary" : undefined));
+  follow(() => (supported() ? "skills" : undefined));
   /** On another machine than this one: a project's skills are given on the machine it is on. */
   const elsewhere = () => {
     const primaryId = host
@@ -75,16 +75,16 @@ export function ProjectSkills(props: {
   const loaded = () => {
     const state = host.state();
     return (
-      state.targets.skillLibrary !== undefined ||
-      state.missing.skillLibrary === true
+      state.targets.skills !== undefined ||
+      state.missing.skills === true
     );
   };
   const given = () =>
     host.section<Record<string, ProjectSkillView[]>>(
-      "skillLibrary",
+      "skills",
       "projects",
     )?.[project().id] ?? [];
-  const library = () => host.list<SkillView>("skillLibrary");
+  const library = () => host.list<SkillView>("skills");
   const picking = signal(false);
   const at = signal(false);
   const failure = signal<SkillFailure | undefined>(undefined);
@@ -105,13 +105,13 @@ export function ProjectSkills(props: {
   }
   const remove = (id: string) =>
     attempt(() =>
-      host.call("skillLibrary", "removeFromProject", {
+      host.call("skills", "removeFromProject", {
         projectId: project().id,
         id,
       }),
     );
   const resolve = (id: string, where: string, choice: PlacementChoice) =>
-    attempt(() => host.call("skillLibrary", "resolve", { id, where, choice }));
+    attempt(() => host.call("skills", "resolve", { id, where, choice }));
   return (
     <RailSection
       label={uiText("skillsTab")}
@@ -181,7 +181,7 @@ export function ProjectSkills(props: {
           failure={failure()}
           onPick={(id) =>
             void attempt(() =>
-              host.call("skillLibrary", "addToProject", {
+              host.call("skills", "addToProject", {
                 projectId: project().id,
                 id,
               }),

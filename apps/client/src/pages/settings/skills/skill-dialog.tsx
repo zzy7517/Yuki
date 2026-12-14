@@ -107,11 +107,11 @@ export function SkillDialog(props: {
   }
   const setAgents = (agents: string[]) =>
     attempt(failure, "agents", () =>
-      host.call("skillLibrary", "setAgents", { id: skill().id, agents }),
+      host.call("skills", "setAgents", { id: skill().id, agents }),
     );
   const resolve = (where: string, choice: PlacementChoice) =>
     attempt(failure, "resolve", () =>
-      host.call("skillLibrary", "resolve", {
+      host.call("skills", "resolve", {
         id: skill().id,
         where,
         choice,
@@ -119,7 +119,7 @@ export function SkillDialog(props: {
     );
   const check = () =>
     attempt(failure, "check", () =>
-      host.call("skillLibrary", "checkUpdate", { id: skill().id }),
+      host.call("skills", "checkUpdate", { id: skill().id }),
     );
   async function applyUpdate(replaceEdited: boolean) {
     // From its confirmation, a refusal is said there; the dialog stays to be read again.
@@ -128,7 +128,7 @@ export function SkillDialog(props: {
       fromConfirm ? confirmFailure : failure,
       "update",
       () =>
-        host.call("skillLibrary", "applyUpdate", {
+        host.call("skills", "applyUpdate", {
           id: skill().id,
           ...(replaceEdited ? { replaceEdited: true } : {}),
         }),
@@ -144,7 +144,7 @@ export function SkillDialog(props: {
   };
   async function remove() {
     const done = await attempt(confirmFailure, "remove", () =>
-      host.call("skillLibrary", "remove", { id: skill().id }),
+      host.call("skills", "remove", { id: skill().id }),
     );
     if (done) props.onRemoved();
   }
@@ -159,7 +159,7 @@ export function SkillDialog(props: {
   /** The skills given to each project, by the project's id. */
   const projectSkills = () =>
     host.section<Record<string, ProjectSkillView[]>>(
-      "skillLibrary",
+      "skills",
       "projects",
     ) ?? {};
   /** Where it is placed inside each project it is given to, the project named. */
