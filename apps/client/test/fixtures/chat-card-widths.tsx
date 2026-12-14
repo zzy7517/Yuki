@@ -56,7 +56,7 @@ const summary: ConversationSummary = {
   ],
   lastSeq: 5,
   readSeq: 5,
-  unread: 0,
+  unread: 1,
   preview: "",
   lastMessageAt: null,
   createdAt: 0,

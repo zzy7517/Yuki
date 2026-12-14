@@ -105,7 +105,7 @@ test("the status line hangs centered under the caption, and its text is not cut"
     urlScheme: "eta://fixture?width=standard&theme=light",
   });
   await app.waitFor("id:island-capsule");
-  await app.waitFor("text:1 在跑");
+  await app.waitFor("text:eta");
   const bar = app.layout("id:window-caption")!;
   const status = app.layout("id:island-capsule")!;
   const mid = status.x + status.width / 2;
@@ -234,8 +234,8 @@ test("phone keeps draft and task cards full column width", async () => {
     locale: "en-US",
     urlScheme: "eta://fixture?width=standard&theme=light",
   });
-  await app.waitFor("text:eta");
-  await app.press("text:eta");
+  await app.waitFor("id:unread-group");
+  await app.press("id:unread-group");
   await app.waitFor("label:Task draft");
   assertAligned(app, phoneTaskCardLabel, 390);
   app.dispose();
