@@ -69,6 +69,11 @@ apps/host/src/tasks/runner.ts
 apps/host/test/pricing.test.ts
   s_765b13f2ef84ee::t_936d71a8cb83da 6,30-103,118,121-122,125-135,173,191-248,252-279
   s_765b13f2ef84ee::t_79bbdcd273043f 280
+packages/client-contracts/src/operations.ts
+  s_765b13f2ef84ee::t_4918268dfa2467 48
+  s_765b13f2ef84ee::t_23493fb0c59d95 159
+  s_765b13f2ef84ee::t_8f44b686677fa3 215-216
+  s_765b13f2ef84ee::t_ba570bb660e12a 405,408-420
 ---
 {
   "schema_version": "authorship/3.0.0",
