@@ -119,6 +119,11 @@ export function Workspace(props: {
   // draws instead (`ui/window-caption.tsx`) is drawn in every skin, not only the classic ones.
   // A phone draws none of it.
   const framed = () => props.layout !== "phone";
+  // The float is positioned against this view, the whole window. The caption's
+  // trailing slot is only the space beside the title, so mounting the line
+  // there puts it on the right and cuts it to the bar. Classic skins keep it
+  // in the bar, as a control.
+  const islandInCaption = () => framed() && classic(skin());
   const win = useDesktopFrame();
   const chatCaption = signal<(() => JSX.Element) | undefined>(undefined);
   const start = workspaceLocation();
@@ -802,15 +807,11 @@ export function Workspace(props: {
   const status = () => (
     <Island
       phone={phone()}
-      questions={() => host.pending()}
+      conversations={() => host.conversations()}
       inbox={() => host.list<InboxItemView>("inbox", "items")}
-      tasks={() => host.tasks()}
-      watching={() => task()}
-      connected={() => host.state().status === "open"}
       onOpenConversation={open}
       onOpenTask={openTask}
       onOpenInbox={() => navigate("pending")}
-      onOpenTasks={showTasksPage}
     />
   );
   const workspace = () => {
@@ -833,7 +834,7 @@ export function Workspace(props: {
               onAppearance={() => showSettings("Appearance")}
             >
               <If when={chatCaption()}>{(render) => render()()}</If>
-              {status()}
+              <If when={islandInCaption()}>{status()}</If>
             </WindowCaption>
           </If>
           <If
@@ -1210,7 +1211,7 @@ export function Workspace(props: {
               );
             }}
           </If>
-          <If when={!framed()}>{status()}</If>
+          <If when={!islandInCaption()}>{status()}</If>
           <If when={framed() ? win : undefined}>
             {(native) => <WindowResizeEdges win={native()} />}
           </If>
