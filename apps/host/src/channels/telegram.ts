@@ -1,15 +1,15 @@
 /**
- * Telegram: long-poll `getUpdates` for private messages, and `sendMessage` back.
- * The bot token is a path segment, so a failure never quotes the URL.
+ * Telegram: long-poll `getUpdates` for private messages, and send the reply back
+ * as HTML, in pieces, with its files. The bot token is a path segment, so a
+ * failure never quotes the URL.
  */
+import { MAX_ATTACHMENT_BYTES } from "@eta/client-contracts";
+import type { ChannelMark } from "./mark";
+import type { Outbound, OutboundFile } from "./outbound";
+import type { InboundFile } from "./parse";
 import type { ChannelRecord } from "./store";
-import { platformFetch } from "./http";
-import {
-  ChannelError,
-  telegramInbound,
-  type Inbound,
-  outboundText,
-} from "./parse";
+import { platformBytes, platformFetch } from "./http";
+import { ChannelError, telegramInbound, type Inbound } from "./parse";
 
 export interface ChannelSession {
   poll(
@@ -55,19 +55,142 @@ export function openTelegram(
 
 export async function sendTelegram(
   channel: ChannelRecord,
-  replyTo: string,
-  text: string,
+  outbound: Outbound,
 ): Promise<void> {
-  await platformFetch(
-    `${root(channel.token)}/sendMessage`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        chat_id: replyTo,
-        text: outboundText(text),
-      }),
-    },
+  for (const piece of outbound.pieces)
+    await sendText(channel, outbound.replyTo, piece, outbound.quoteId);
+  for (const file of outbound.files)
+    await sendFile(channel, outbound.replyTo, file, outbound.quoteId);
+}
+
+/** `sendChatAction` shows "typing" for a few seconds. One call, not a loop. */
+export async function typeTelegram(
+  channel: ChannelRecord,
+  mark: ChannelMark,
+): Promise<void> {
+  await call(channel, "sendChatAction", {
+    chat_id: mark.replyTo,
+    action: "typing",
+  });
+}
+
+/** `getFile`, then the file URL. A miss is nothing, so the chat can say a file arrived. */
+export async function pullTelegram(
+  channel: ChannelRecord,
+  file: InboundFile,
+): Promise<OutboundFile | undefined> {
+  try {
+    const body = await platformFetch(
+      `${root(channel.token)}/getFile?file_id=${encodeURIComponent(file.ref)}`,
+      {},
+      channel.token,
+    );
+    const result = (
+      body as { result?: { file_path?: unknown; file_size?: unknown } }
+    ).result;
+    if (
+      typeof result?.file_size === "number" &&
+      result.file_size > MAX_ATTACHMENT_BYTES
+    )
+      return undefined;
+    if (typeof result?.file_path !== "string" || result.file_path === "")
+      return undefined;
+    const path = result.file_path
+      .split("/")
+      .map((part) => encodeURIComponent(part))
+      .join("/");
+    const bytes = await platformBytes(
+      `https://api.telegram.org/file/bot${encodeURIComponent(channel.token)}/${path}`,
+      {},
+      MAX_ATTACHMENT_BYTES,
+    );
+    if (bytes === undefined) return undefined;
+    return {
+      name: file.name,
+      contentType: file.contentType ?? "application/octet-stream",
+      bytes,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+async function sendText(
+  channel: ChannelRecord,
+  replyTo: string,
+  piece: Outbound["pieces"][number],
+  quoteId: string | undefined,
+): Promise<void> {
+  const reply = replyParameters(quoteId);
+  try {
+    await call(channel, "sendMessage", {
+      chat_id: replyTo,
+      text: piece.body,
+      parse_mode: "HTML",
+      ...(reply === undefined ? {} : { reply_parameters: reply }),
+    });
+  } catch (error) {
+    // HTML the platform rejects is sent as the markdown it was cut from.
+    if (!(error instanceof ChannelError) || !error.message.includes("400"))
+      throw error;
+    await call(channel, "sendMessage", {
+      chat_id: replyTo,
+      text: piece.source,
+      ...(reply === undefined ? {} : { reply_parameters: reply }),
+    });
+  }
+}
+
+async function sendFile(
+  channel: ChannelRecord,
+  replyTo: string,
+  file: OutboundFile,
+  quoteId: string | undefined,
+): Promise<void> {
+  const photo = /^image\/(jpeg|png|gif|webp)$/u.test(file.contentType);
+  const form = new FormData();
+  form.append("chat_id", replyTo);
+  form.append(
+    photo ? "photo" : "document",
+    new Blob([file.bytes], { type: file.contentType }),
+    file.name,
+  );
+  const reply = replyParameters(quoteId);
+  if (reply !== undefined)
+    form.append("reply_parameters", JSON.stringify(reply));
+  await call(channel, photo ? "sendPhoto" : "sendDocument", form);
+}
+
+function replyParameters(
+  quoteId: string | undefined,
+): { message_id: number } | undefined {
+  if (quoteId === undefined || !/^\d+$/u.test(quoteId)) return undefined;
+  return { message_id: Number(quoteId) };
+}
+
+async function call(
+  channel: ChannelRecord,
+  method: string,
+  body: Record<string, unknown> | FormData,
+): Promise<void> {
+  const init: RequestInit =
+    body instanceof FormData
+      ? { method: "POST", body }
+      : {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        };
+  const answered = await platformFetch(
+    `${root(channel.token)}/${method}`,
+    init,
     channel.token,
   );
+  const read = answered as { ok?: unknown; description?: unknown } | null;
+  if (read?.ok === false)
+    throw new ChannelError(
+      typeof read.description === "string" && read.description !== ""
+        ? read.description
+        : "Telegram refused the message",
+    );
 }

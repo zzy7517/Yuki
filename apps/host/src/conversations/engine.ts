@@ -176,6 +176,12 @@ interface EngineDeps {
   onReply?:
     | ((reply: MessageRecord, conversation: ConversationRecord) => void)
     | undefined;
+  /** A reply started being written: a channel can show that, once. */
+  onWorking?:
+    | ((reply: MessageRecord, conversation: ConversationRecord) => void)
+    | undefined;
+  /** A reply ended, however it ended: a channel can take a typing signal down. */
+  onEnd?: ((reply: MessageRecord) => void) | undefined;
   /** The inbox moved: a direct chat is waiting on a runtime question, or no longer is. */
   onAsks?: (() => void) | undefined;
 }
@@ -232,6 +238,10 @@ export class Engine {
   readonly #onReply:
     | ((reply: MessageRecord, conversation: ConversationRecord) => void)
     | undefined;
+  readonly #onWorking:
+    | ((reply: MessageRecord, conversation: ConversationRecord) => void)
+    | undefined;
+  readonly #onEnd: ((reply: MessageRecord) => void) | undefined;
   /** The lanes: what each (conversation, agent) still has to run, in order. */
   readonly #chains = new Map<string, Promise<void>>();
   /** The reply each lane has under way. */
@@ -264,6 +274,8 @@ export class Engine {
         deps.sessions.takesImages(runtimeId, machineId),
     });
     this.#onReply = deps.onReply;
+    this.#onWorking = deps.onWorking;
+    this.#onEnd = deps.onEnd;
     this.#onAsks = deps.onAsks;
   }
 
@@ -813,6 +825,10 @@ export class Engine {
           if (row === undefined || row.status !== "queued") return;
           this.#timeline.setData(reply.id, { ...row.data, runFrom });
           this.#timeline.transition(reply.id, ["queued"], "working");
+          this.#onWorking?.(
+            this.#timeline.get(reply.id) ?? reply,
+            conversation,
+          );
           this.#running.set(laneKey(conversation.id, agentId), {
             replyId: reply.id,
             sessionId,
@@ -1111,6 +1127,7 @@ export class Engine {
       return;
     }
     this.#changed([conversationId]);
+    this.#onWorking?.(this.#timeline.get(replyId) ?? reply, conversation);
     try {
       const snapshot = this.#snapshot(agent, conversation);
       const name = `${agent.name} · ${conversation.name}`;
@@ -1415,6 +1432,7 @@ export class Engine {
         this.#onReply?.(finished, conversation);
       }
     }
+    this.#ended(reply.id);
   }
 
   /** The run could not be made at all: the runtime is not there, or would not open the conversation. */
@@ -1441,6 +1459,14 @@ export class Engine {
         data: { ...base, code: "run_failed", error: said },
       });
     }
+    this.#ended(reply.id);
+  }
+
+  /** The row has reached an end. A channel takes down whatever it showed while the reply was written. */
+  #ended(id: string): void {
+    const finished = this.#timeline.get(id);
+    if (finished !== undefined && ENDED.has(finished.status))
+      this.#onEnd?.(finished);
   }
 
   /** A reply that names other members wakes them, under the wake budget of the message it descends from. */

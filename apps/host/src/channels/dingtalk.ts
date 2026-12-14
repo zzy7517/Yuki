@@ -1,10 +1,16 @@
 /**
  * DingTalk's stream: the host opens the platform's WebSocket, so no public address is needed.
- * A robot text message carries a `sessionWebhook` that answers that one chat.
+ * A robot message carries a `sessionWebhook` that answers that one chat. The webhook takes a
+ * markdown message and cannot quote, send a file, or show typing. A picture or a file the
+ * person sent is downloaded when the robot API allows it, and otherwise left as a line of text.
  */
+import { MAX_ATTACHMENT_BYTES } from "@eta/client-contracts";
+import type { Outbound, OutboundFile } from "./outbound";
+import type { InboundFile } from "./parse";
+import { dingtalkTitle } from "./render";
 import type { ChannelRecord } from "./store";
-import { platformFetch } from "./http";
-import { ChannelError, dingtalkInbound, outboundText } from "./parse";
+import { platformBytes, platformFetch } from "./http";
+import { ChannelError, dingtalkInbound } from "./parse";
 import { pushSession } from "./socket";
 import type { ChannelSession } from "./telegram";
 
@@ -22,25 +28,109 @@ export function openDingtalk(
   );
 }
 
+const TOKEN = "https://api.dingtalk.com/v1.0/oauth2/accessToken";
+const DOWNLOAD = "https://api.dingtalk.com/v1.0/robot/messageFiles/download";
+
 export async function sendDingtalk(
   _channel: ChannelRecord,
-  replyTo: string,
-  text: string,
+  outbound: Outbound,
 ): Promise<void> {
-  if (!replyTo.startsWith("https://"))
+  if (!outbound.replyTo.startsWith("https://"))
     throw new ChannelError("DingTalk did not give an address to answer at");
-  await platformFetch(
-    replyTo,
+  for (const piece of outbound.pieces) {
+    await platformFetch(
+      outbound.replyTo,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          msgtype: "markdown",
+          markdown: {
+            title: dingtalkTitle(piece.source),
+            text: piece.body,
+          },
+        }),
+      },
+      "",
+    );
+  }
+}
+
+/**
+ * A picture or file's download code, exchanged for a URL. The code may carry
+ * the robot code after a newline. A failure is nothing: the chat says the file
+ * arrived without its bytes.
+ */
+export async function pullDingtalk(
+  channel: ChannelRecord,
+  file: InboundFile,
+): Promise<OutboundFile | undefined> {
+  try {
+    const token = await accessToken(channel);
+    if (token === undefined) return undefined;
+    const [code, robot] = file.ref.split("\n");
+    const robotCode = robot || channel.appKey;
+    if (
+      code === undefined ||
+      code === "" ||
+      robotCode === null ||
+      robotCode === ""
+    )
+      return undefined;
+    const opened = await platformFetch(
+      DOWNLOAD,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-acs-dingtalk-access-token": token,
+        },
+        body: JSON.stringify({ downloadCode: code, robotCode }),
+      },
+      channel.token,
+    );
+    const url = (opened as { downloadUrl?: unknown }).downloadUrl;
+    if (typeof url !== "string" || !url.startsWith("https://"))
+      return undefined;
+    const bytes = await platformBytes(url, {}, MAX_ATTACHMENT_BYTES);
+    if (bytes === undefined) return undefined;
+    return {
+      name: file.name,
+      contentType: file.contentType ?? "application/octet-stream",
+      bytes,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+const tokens = new Map<string, { token: string; until: number }>();
+
+async function accessToken(
+  channel: ChannelRecord,
+): Promise<string | undefined> {
+  const key = channel.appKey;
+  if (key === null || key === "") return undefined;
+  const cached = tokens.get(key);
+  if (cached !== undefined && cached.until > Date.now()) return cached.token;
+  const body = await platformFetch(
+    TOKEN,
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        msgtype: "text",
-        text: { content: outboundText(text) },
-      }),
+      body: JSON.stringify({ appKey: key, appSecret: channel.token }),
     },
-    "",
+    channel.token,
   );
+  const token = (body as { accessToken?: unknown }).accessToken;
+  const expireIn = (body as { expireIn?: unknown }).expireIn;
+  if (typeof token !== "string" || token === "") return undefined;
+  const seconds = typeof expireIn === "number" ? expireIn : 7_200;
+  tokens.set(key, {
+    token,
+    until: Date.now() + Math.max(60, seconds - 60) * 1_000,
+  });
+  return token;
 }
 
 async function connect(

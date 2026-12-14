@@ -29,6 +29,43 @@ export async function platformFetch(
   return body;
 }
 
+/**
+ * The bytes of one file. A failure is nothing: the caller says the file could
+ * not be fetched, and the URL (which may carry a token) is never the error.
+ * More than `max` bytes is the same as a failure, so a huge file is not kept.
+ */
+export async function platformBytes(
+  url: string,
+  init: RequestInit,
+  max: number,
+): Promise<Buffer | undefined> {
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch {
+    return undefined;
+  }
+  if (!response.ok || response.body === null) return undefined;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  const reader = response.body.getReader();
+  try {
+    for (;;) {
+      const step = await reader.read();
+      if (step.done) break;
+      size += step.value.byteLength;
+      if (size > max) {
+        await reader.cancel();
+        return undefined;
+      }
+      chunks.push(Buffer.from(step.value));
+    }
+  } catch {
+    return undefined;
+  }
+  return Buffer.concat(chunks);
+}
+
 function told(body: unknown, token: string): boolean {
   const description = (
     body as { description?: unknown; error?: unknown } | null

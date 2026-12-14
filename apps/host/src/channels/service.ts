@@ -7,15 +7,27 @@
  * inside `poll` the same way Telegram's long poll does.
  */
 import { createHash } from "node:crypto";
-import type { ChannelPlatform, ChannelView } from "@eta/client-contracts";
+import {
+  MAX_ATTACHMENT_BYTES,
+  type ChannelPlatform,
+  type ChannelView,
+} from "@eta/client-contracts";
+import { filesOfRow } from "../conversations/briefing";
 import type { ConversationRecord, MessageRecord } from "../conversations/store";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
-import { openDingtalk, sendDingtalk } from "./dingtalk";
-import { openDiscord, sendDiscord } from "./discord";
+import { Cap, has } from "./capability";
 import { inboundText, channelMark, type ChannelMark } from "./mark";
-import { ChannelAuthError, TargetUnavailable, type Inbound } from "./parse";
-import { openSlack, sendSlack } from "./slack";
+import type { Outbound, OutboundFile } from "./outbound";
+import {
+  ChannelAuthError,
+  TargetUnavailable,
+  fileNote,
+  type Inbound,
+  type InboundFile,
+} from "./parse";
+import { platforms } from "./platforms";
+import { splitMarkdown } from "./split";
 import {
   ChannelsStore,
   isPlatform,
@@ -23,7 +35,7 @@ import {
   viewOf,
   type ChannelRecord,
 } from "./store";
-import { openTelegram, sendTelegram, type ChannelSession } from "./telegram";
+import type { ChannelSession } from "./telegram";
 
 interface ChannelEngine {
   send(input: {
@@ -31,9 +43,19 @@ interface ChannelEngine {
     text: string;
     clientId: string;
     channel: ChannelMark;
+    attachments?: readonly string[] | undefined;
   }): Promise<{ message: MessageRecord }>;
   message(id: string): MessageRecord | undefined;
   conversation(id: string): ConversationRecord | undefined;
+}
+
+/** A file kept for the conversation, the same way a message's upload is kept. */
+interface ChannelFiles {
+  save(
+    conversationId: string,
+    file: { name: string; contentType: string; bytes: Buffer },
+  ): Promise<{ id: string }>;
+  read(id: string): Promise<OutboundFile | undefined>;
 }
 
 const NEEDS_APP_KEY = new Set<ChannelPlatform>(["dingtalk", "slack"]);
@@ -45,6 +67,13 @@ export class ChannelService {
   readonly #changed: () => void;
   readonly #open: typeof openOf;
   readonly #sendBack: typeof sendOf;
+  readonly #files: ChannelFiles | undefined;
+  readonly #pull:
+    | ((
+        channel: ChannelRecord,
+        file: InboundFile,
+      ) => Promise<OutboundFile | undefined>)
+    | undefined;
   readonly #loops = new Map<string, AbortController>();
 
   constructor(deps: {
@@ -55,6 +84,15 @@ export class ChannelService {
     /** A test speaks for the platform. Absent, each platform speaks for itself. */
     open?: typeof openOf;
     send?: typeof sendOf;
+    /** Where a fetched file is kept. Absent, a file is named and not stored. */
+    files?: ChannelFiles | undefined;
+    /** A test fetches a file. Absent, the platform does. */
+    pull?:
+      | ((
+          channel: ChannelRecord,
+          file: InboundFile,
+        ) => Promise<OutboundFile | undefined>)
+      | undefined;
   }) {
     this.#store = deps.store;
     this.#engine = deps.engine;
@@ -62,6 +100,8 @@ export class ChannelService {
     this.#changed = deps.changed;
     this.#open = deps.open ?? openOf;
     this.#sendBack = deps.send ?? sendOf;
+    this.#files = deps.files;
+    this.#pull = deps.pull;
   }
 
   list(): ChannelView[] {
@@ -203,13 +243,49 @@ export class ChannelService {
   deliver(reply: MessageRecord, conversation: ConversationRecord): void {
     if (reply.status !== "done" || reply.author !== "agent") return;
     const text = reply.text.trim();
-    if (text === "" || reply.rootMessageId === null) return;
+    const files = filesOfRow(reply);
+    if ((text === "" && files.length === 0) || reply.rootMessageId === null)
+      return;
     const root = this.#engine.message(reply.rootMessageId);
     const mark = root === undefined ? undefined : channelMark(root.data);
     if (mark === undefined || root?.conversationId !== conversation.id) return;
     const channel = this.#store.get(mark.channelId);
     if (channel === undefined || !channel.mirror || !channel.enabled) return;
-    void this.#send(channel, mark.replyTo, text);
+    void this.#send(channel, mark, text, files);
+  }
+
+  /**
+   * The agent has started writing the reply. Platforms that can show it get one
+   * signal; the ones that cannot are left alone.
+   */
+  working(reply: MessageRecord, conversation: ConversationRecord): void {
+    const found = this.#marked(reply, conversation.id);
+    if (found === undefined) return;
+    const { channel, mark, platform } = found;
+    if (
+      platform.typing === undefined ||
+      !has(platform.capabilities, Cap.typing)
+    )
+      return;
+    void platform.typing(channel, mark).catch((error: unknown) => {
+      this.#warn(
+        `[channels] ${channel.name} could not show typing: ${scrub(messageOf(error), channel.token, channel.appKey)}`,
+      );
+    });
+  }
+
+  /** The turn ended. A signal that stays up until then (Slack's reaction) comes down. */
+  done(reply: MessageRecord): void {
+    if (reply.rootMessageId === null) return;
+    const root = this.#engine.message(reply.rootMessageId);
+    const mark = root === undefined ? undefined : channelMark(root.data);
+    if (mark === undefined || root?.conversationId !== reply.conversationId)
+      return;
+    const channel = this.#store.get(mark.channelId);
+    if (channel === undefined) return;
+    const clear = platforms[channel.platform].clearTyping;
+    if (clear === undefined) return;
+    void clear(channel, mark).catch(() => undefined);
   }
 
   #require(id: string): ChannelRecord {
@@ -312,30 +388,138 @@ export class ChannelService {
     const conversation = this.#engine.conversation(channel.conversationId);
     if (conversation === undefined || conversation.archived)
       throw new TargetUnavailable();
+    const senderName = await this.#name(
+      channel,
+      message.senderId,
+      message.senderName,
+    );
+    const notes: string[] = [];
+    const attachmentIds: string[] = [];
+    for (const file of message.files ?? []) {
+      const kept = await this.#keep(channel, file);
+      if (kept === undefined) notes.push(fileNote(file));
+      else attachmentIds.push(kept);
+    }
+    const body = [message.text.trim(), ...notes]
+      .filter((line) => line !== "")
+      .join("\n");
+    if (body === "" && attachmentIds.length === 0) return;
     const mark: ChannelMark = {
       channelId,
       platform: channel.platform,
       senderId: message.senderId,
-      senderName: message.senderName,
+      senderName,
       replyTo: message.replyTo,
+      ...(message.quoteId === undefined ? {} : { messageId: message.quoteId }),
     };
     await this.#engine.send({
       conversationId: conversation.id,
-      text: inboundText(mark, message.text),
+      text: inboundText(mark, body),
       clientId: clientId(channelId, message.id),
       channel: mark,
+      ...(attachmentIds.length === 0 ? {} : { attachments: attachmentIds }),
     });
     this.#store.heard(channelId);
     this.#changed();
   }
 
+  async #name(
+    channel: ChannelRecord,
+    senderId: string,
+    fallback: string,
+  ): Promise<string> {
+    const lookup = platforms[channel.platform].senderName;
+    if (lookup === undefined) return fallback;
+    try {
+      const named = await lookup(channel, senderId);
+      return named === undefined || named === "" ? fallback : named;
+    } catch (error) {
+      this.#warn(
+        `[channels] ${channel.name} could not read a sender's name: ${scrub(messageOf(error), channel.token, channel.appKey)}`,
+      );
+      return fallback;
+    }
+  }
+
+  /** The file's id once it is stored, or nothing when it could not be fetched. */
+  async #keep(
+    channel: ChannelRecord,
+    file: InboundFile,
+  ): Promise<string | undefined> {
+    if (this.#files === undefined) return undefined;
+    if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES)
+      return undefined;
+    const pull = this.#pull ?? platforms[channel.platform].pull;
+    if (pull === undefined) return undefined;
+    let got: OutboundFile | undefined;
+    try {
+      got = await pull(channel, file);
+    } catch (error) {
+      this.#warn(
+        `[channels] ${channel.name} could not fetch a file: ${scrub(messageOf(error), channel.token, channel.appKey)}`,
+      );
+      return undefined;
+    }
+    if (got === undefined || got.bytes.byteLength === 0) return undefined;
+    if (got.bytes.byteLength > MAX_ATTACHMENT_BYTES) return undefined;
+    try {
+      const saved = await this.#files.save(channel.conversationId, {
+        name: got.name === "" ? file.name : got.name,
+        contentType: got.contentType,
+        bytes: got.bytes,
+      });
+      return saved.id;
+    } catch (error) {
+      this.#warn(
+        `[channels] ${channel.name} could not keep a file: ${scrub(messageOf(error), channel.token, channel.appKey)}`,
+      );
+      return undefined;
+    }
+  }
+
   async #send(
     channel: ChannelRecord,
-    replyTo: string,
+    mark: ChannelMark,
     text: string,
+    files: readonly { id: string; name: string }[],
   ): Promise<void> {
+    const platform = platforms[channel.platform];
+    const chunks =
+      text === "" ? [] : splitMarkdown(text, platform.limit, platform.render);
+    const pieces = chunks.map((source) => ({
+      source,
+      body: platform.render(source),
+    }));
+    const outboundFiles: OutboundFile[] = [];
+    if (files.length > 0 && !has(platform.capabilities, Cap.attachment))
+      this.#warn(
+        text === ""
+          ? `[channels] ${channel.name}: this platform cannot take a file, and there was no text to send`
+          : `[channels] ${channel.name}: this platform cannot take a file, so only the text was sent`,
+      );
+    else if (this.#files !== undefined) {
+      for (const file of files) {
+        const read = await this.#files.read(file.id);
+        if (read === undefined) {
+          this.#warn(
+            `[channels] ${channel.name} could not read ${file.name} to send it back`,
+          );
+          continue;
+        }
+        outboundFiles.push(read);
+      }
+    }
+    if (pieces.length === 0 && outboundFiles.length === 0) return;
+    const outbound: Outbound = {
+      replyTo: mark.replyTo,
+      ...(has(platform.capabilities, Cap.quote) && mark.messageId !== undefined
+        ? { quoteId: mark.messageId }
+        : {}),
+      pieces,
+      files: outboundFiles,
+    };
     try {
-      await this.#sendBack(channel, replyTo, text);
+      await this.#sendBack(channel, outbound);
     } catch (error) {
       const said = scrub(messageOf(error), channel.token, channel.appKey);
       this.#warn(`[channels] ${channel.name} could not answer: ${said}`);
@@ -343,39 +527,39 @@ export class ChannelService {
       this.#changed();
     }
   }
+
+  #marked(
+    reply: MessageRecord,
+    conversationId: string,
+  ):
+    | {
+        channel: ChannelRecord;
+        mark: ChannelMark;
+        platform: (typeof platforms)[ChannelPlatform];
+      }
+    | undefined {
+    if (reply.author !== "agent" || reply.rootMessageId === null)
+      return undefined;
+    const root = this.#engine.message(reply.rootMessageId);
+    const mark = root === undefined ? undefined : channelMark(root.data);
+    if (mark === undefined || root?.conversationId !== conversationId)
+      return undefined;
+    const channel = this.#store.get(mark.channelId);
+    if (channel === undefined || !channel.mirror || !channel.enabled)
+      return undefined;
+    return { channel, mark, platform: platforms[channel.platform] };
+  }
 }
 
 function openOf(
   channel: ChannelRecord,
   signal: AbortSignal,
 ): Promise<ChannelSession> | ChannelSession {
-  switch (channel.platform) {
-    case "telegram":
-      return openTelegram(channel, signal);
-    case "discord":
-      return openDiscord(channel, signal);
-    case "dingtalk":
-      return openDingtalk(channel, signal);
-    case "slack":
-      return openSlack(channel, signal);
-  }
+  return platforms[channel.platform].open(channel, signal);
 }
 
-function sendOf(
-  channel: ChannelRecord,
-  replyTo: string,
-  text: string,
-): Promise<void> {
-  switch (channel.platform) {
-    case "telegram":
-      return sendTelegram(channel, replyTo, text);
-    case "discord":
-      return sendDiscord(channel, replyTo, text);
-    case "dingtalk":
-      return sendDingtalk(channel, replyTo, text);
-    case "slack":
-      return sendSlack(channel, replyTo, text);
-  }
+function sendOf(channel: ChannelRecord, outbound: Outbound): Promise<void> {
+  return platforms[channel.platform].send(channel, outbound);
 }
 
 function clientId(channelId: string, messageId: string): string {
