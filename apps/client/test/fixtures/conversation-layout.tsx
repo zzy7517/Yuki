@@ -257,6 +257,21 @@ function Fixture() {
     },
   }));
   host.address.set({ origin: "http://example.invalid" });
+  // "loading-churn": the timeline never comes while an unrelated target keeps changing, the
+  // way a busy host churns other state at a page that is waiting for its own.
+  if (scenario === "loading-churn") {
+    let tick = 0;
+    setInterval(() => {
+      tick += 1;
+      host.state.update((s) => ({
+        ...s,
+        targets: {
+          ...s.targets,
+          noise: { sections: { n: tick }, revisions: {}, version: tick },
+        },
+      }));
+    }, 1_000);
+  }
   const deliver = () =>
     host.state.update((s) => ({
       ...s,
