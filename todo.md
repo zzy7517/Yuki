@@ -2,7 +2,7 @@
 
 第三期（远端机器上跑智能体、群组绑定项目、照 orca 添加项目和 SSH 主机）收尾时剩下的，按优先级排。每条写问题、位置、改法、怎么验。
 
-原先的 1–8、10–15 条已经做完并进了 main（2026-12-01）。剩下的两条重新编了号：第 1 条是原来的第 9 条，第 2 条是原来的第 16 条。第 3 条是 2026-12-01 新记下的想法，不急着做。第 4 条是同一天向用户提问（PR #10）合并时记下的。第 6、7 条是 2026-12-11 评审 PR #46–#48 以后记下的。
+原先的 1–8、10–15 条已经做完并进了 main（2026-12-01）。剩下的两条重新编了号：第 1 条是原来的第 9 条，第 2 条是原来的第 16 条。第 3 条是 2026-12-01 新记下的想法，不急着做。第 4 条是同一天向用户提问（PR #10）合并时记下的。第 6、7 条是 2026-12-11 评审 PR #46–#48 以后记下的。第 8 条是 2026-12-14 会话快照超限事故（见三、毛边里的连线）修完以后记下的后半截。
 
 ## 一、待验证
 
@@ -68,6 +68,14 @@ PR #48 把客户端升到 nsh 0.9；0.8.0 的发布说明里有这一条（#3719
 - **工作流**：把每个状态交给谁、带什么指令存在项目上，任务改状态时自动派发。任务图已有依赖和子任务，缺的是按状态自动交接。参考 multica 的 `apps/docs/content/docs/workflows.zh.mdx`。
 - **做之前要定的**：到点跑的时候没人看着，做完的东西怎么让人看到、要不要人确认（eta 是每次必须交一份报告，或者说一句没什么新情况）；时钟放在哪，主机停着的时候定时的活还跑不跑（eta 的时钟只在它自己的进程里，停了就错过；orca 给一个宽限期，错过的补跑一次）。
 - **怎么判断好不好用**：先只做定时任务，挑一件自己每周都要重复的事试两周，再决定要不要做工作流。
+
+### 8. 运行日志和任务动态接分页（12-14 快照超限的后半截）
+
+12-14 修了会话消息那一路：host 给 `conversations.<id>` 的 `timeline` 段加了 2 MiB 字节预算（超了置 `hasMore`，客户端走已有的 `conversations.history` 分页；`apps/host/src/conversations/views.ts`）。运行日志和任务动态两路还是只进不出的：`sessions.<id>` 的 `transcript` 段按行数开窗（200 行）但不限字节，当天实测一个 session 的状态帧已经 2 MiB；`tasks.<id>` 的 `activity` 段连行数窗口都没有。目前靠客户端 runner 的 32 MiB 兜底（`917a5bd`）顶着，任务跑得越长越接近上限。
+
+- 问题：客户端这两处都是一把读全量，没有「加载更早」的入口——运行日志是 `apps/client/src/pages/tasks/run-blocks.tsx`（`transcript().messages` 按时间段过滤），任务动态是 `apps/client/src/pages/tasks/activity.tsx`。host 单方面截断会让旧日志无声缺一段，所以顺序必须是先接客户端分页、host 再开窗。
+- 改法：运行日志这半边接口现成——host 已有 `sessions.history`（`beforeSeq`+`limit`，`apps/host/src/sessions/index.ts` 的 `history()`），transcript 段也带 `messagesBefore`；给 run-log 视图照 `conversation.tsx` 的 `history()`/`older()` 加游标翻页，然后 host 的 `transcript()` 加和 timeline 一样的字节预算。任务动态那半边要两头动：host 给 `board.activity(id)`（`apps/host/src/tasks/index.ts:1084` 一带）开窗并加一条 history 查询，客户端 `activity()` 同样接游标。
+- 怎么验：副本库上起 scratch host（`sqlite3 -readonly ~/.yuki/yuki.sqlite ".backup /tmp/x/yuki.sqlite"`，`node --import tsx src/main.ts --port 8799 --data-dir /tmp/x`），探针订阅长任务用过的 `sessions.<id>` 和 `tasks.<id>`：状态帧落在 2 MiB 上下，`messagesBefore`/`hasMore` 和截掉的行数对得上；真窗口里往回翻能拉到旧日志、翻到底不缺行。清场时按 `/tmp/x` 路径杀（它会照副本配置连 SSH），别按进程名。
 
 ## 三、已知毛边（可改可不改）
 
