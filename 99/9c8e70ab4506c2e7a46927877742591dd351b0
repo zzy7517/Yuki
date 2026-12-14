@@ -1,0 +1,29 @@
+apps/client/test/new-task-scope.test.tsx
+  s_faba9c4977bd17::t_14dc53579ec7e1 57,69-72
+apps/client/src/pages/tasks/description-box.tsx
+  s_765b13f2ef84ee::t_bd591274978f8a 18-19,262,273-274
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "999c8e70ab4506c2e7a46927877742591dd351b0",
+  "prompts": {},
+  "sessions": {
+    "s_765b13f2ef84ee": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ae0cd071-b07a-4043-a490-00cf0b94fba3",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_faba9c4977bd17": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8be0de3d-2567-4a4d-ad0a-705f553b573a",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
