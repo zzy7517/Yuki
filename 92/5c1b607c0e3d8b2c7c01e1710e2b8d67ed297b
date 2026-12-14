@@ -1,0 +1,22 @@
+apps/client/test/chat-list-skins.test.tsx
+  s_21891b3abf9eab::t_5e1b567f37e60a 124,129-130
+  s_21891b3abf9eab::t_011c31d6325edd 120-121
+docs/DESIGN.md
+  s_21891b3abf9eab::t_23b8344dff37a5 505-506
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "925c1b607c0e3d8b2c7c01e1710e2b8d67ed297b",
+  "prompts": {},
+  "sessions": {
+    "s_21891b3abf9eab": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ffda7380-c072-442b-bbcf-390414668fb6",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
