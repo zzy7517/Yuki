@@ -30,6 +30,7 @@ import type {
   SshHostResults,
 } from "./product";
 import type { PlacesResults } from "./places";
+import type { SkillLibraryArgs, SkillLibraryResults } from "./skill-library";
 import type {
   PullRequestsScanResult,
   PullRequestsScanTaskResult,
@@ -112,6 +113,18 @@ export const OPERATION_ACTIONS = {
   ],
   projects: ["create", "add", "createFresh", "update", "files", "scanNested"],
   pullRequests: ["scan", "scanTask"],
+  skillLibrary: [
+    "add",
+    "remove",
+    "read",
+    "save",
+    "setAgents",
+    "resolve",
+    "checkUpdate",
+    "applyUpdate",
+    "addToProject",
+    "removeFromProject",
+  ],
   sessions: [
     "setGoal",
     "clearGoal",
@@ -213,6 +226,7 @@ export interface OperationResults extends UnknownResults {
     history: SessionHistoryResult;
     image: SessionImage;
   };
+  skillLibrary: SkillLibraryResults;
   sshHosts: SshHostResults;
   tasks: TaskResults;
   usage: {
@@ -264,6 +278,7 @@ export interface OperationArgs extends UnknownArgs {
   projects: ProjectArgs;
   pullRequests: PullRequestArgs;
   sessions: SessionArgs;
+  skillLibrary: SkillLibraryArgs;
   sshHosts: SshHostArgs;
   tasks: TaskArgs;
   usage: UsageArgs;
