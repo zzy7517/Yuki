@@ -1,0 +1,35 @@
+apps/host/src/migrations/0026-skill-library.sql
+  s_dd046668ae0f92::t_5ce8f8f7360bb8 1-4,8,10-18,24,26
+  s_dd046668ae0f92::t_3dfa1b6105c382 5-7,9,19-23,25,27-35
+apps/host/src/skills/catalog.ts
+  s_c125d5989ae9c3::t_6f358e938b2815 305-309,319-321,335-363
+  s_c125d5989ae9c3::t_87a3a8569eb3b1 145-149,151-154
+  s_c125d5989ae9c3::t_ca0d29dd397be4 47-49
+  s_c125d5989ae9c3::t_e6567fa3037a78 310-318
+  s_dd046668ae0f92::t_38ceddce96bbc8 1-46,50-97,102-129,134-144,150,155,163-262,266-304,322-326,330-334,364-382
+  s_c125d5989ae9c3::t_93c609f64636b5 98-101,130-133,156-162,263-265,327-329
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a81eee09f96f7936b847068aacd3e34f08d881f6",
+  "prompts": {},
+  "sessions": {
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_dd046668ae0f92": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c36e6a16-c1cf-400c-9dc2-0c4b6c9496da",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
