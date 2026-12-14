@@ -63,6 +63,8 @@ export const OPERATION_ACTIONS = {
   conversations: [
     "create",
     "setSettings",
+    "regenerateName",
+    "tryTitle",
     "update",
     "invite",
     "remove",

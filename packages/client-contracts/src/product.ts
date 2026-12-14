@@ -256,6 +256,11 @@ export interface ConversationSummary {
   projectIds?: string[];
   kind: ConversationKind;
   name: string;
+  /**
+   * Where that name came from (`ChatNameSource`): the agent's, a title from what was said in it,
+   * a model's tidying of that title, or the user's. Absent from a host older than this field.
+   */
+  nameSource?: ChatNameSource;
   archived: boolean;
   /**
    * Who takes a user message that names nobody: one of the members, or null for none. Nobody is
@@ -1325,6 +1330,16 @@ export interface ConversationArgs {
     agentId?: string | null;
     model?: string | null;
   };
+  /**
+   * Name a chat from what is said in it again, as its row's menu offers: the title is derived
+   * again from its first message, and tidied again once when an agent was chosen for it.
+   */
+  regenerateName: { conversationId: string };
+  /**
+   * What an agent would answer for a sample title, for `试一次` in the settings: the title it
+   * gives and how long it took. Nothing is written, and nothing of a chat is read.
+   */
+  tryTitle: { agentId?: string; text?: string };
   /** Moves the user's read mark forward to `seq` (never back, never past the newest row). */
   read: { conversationId: string; seq: number };
   /** The page of rows before `beforeSeq` (the newest when omitted), oldest first. */
@@ -1386,6 +1401,9 @@ export interface HistoryResult {
 export interface ConversationResults {
   create: { conversation: ConversationSummary };
   setSettings: { settings: ChatNamingSettings };
+  regenerateName: { conversation: ConversationSummary };
+  /** `title` is null when the agent answered nothing a title could be made of (`error` says why). */
+  tryTitle: { title: string | null; elapsedMs: number; error?: string };
   update: { conversation: ConversationSummary };
   invite: { conversation: ConversationSummary };
   remove: { conversation: ConversationSummary };

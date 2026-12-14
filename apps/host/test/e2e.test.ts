@@ -1120,9 +1120,9 @@ describe("a conversation", () => {
       );
       // The chat is named after its first message by then (`conversations/title.ts`), and what
       // the session is told names the chat as it is now.
-      const named = world.conversations().find(
-        (one) => one.id === conversation.id,
-      )!.name;
+      const named = world
+        .conversations()
+        .find((one) => one.id === conversation.id)!.name;
       expect(row.text).toBe(
         `started and took: [conversation: ${named}]\nthe user says:\nand also this`,
       );

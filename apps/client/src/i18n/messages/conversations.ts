@@ -28,6 +28,11 @@ export const conversationsMessages = {
   restoreGroup: ["Restore chat", "恢复聊天"],
   restoreGroupChat: ["Restore group chat", "恢复群聊"],
   renameGroupMenu: ["Rename…", "重命名…"],
+  regenerateNameMenu: ["Name it from the chat", "按内容重新取名"],
+  regenerateNameFailed: [
+    "The chat could not be named again",
+    "没能按内容重新取名",
+  ],
   resetContextMenu: ["Clear context…", "清理上下文…"],
   resetContextTitle: [
     "Clear the context of “{{name}}”?",

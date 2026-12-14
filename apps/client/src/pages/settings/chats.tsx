@@ -1,0 +1,216 @@
+import type {
+  AgentView,
+  ChatNamingMode,
+  ChatNamingSettings,
+  ConversationResults,
+  MachineView,
+} from "@eta/client-contracts";
+import { CHAT_NAMING_MODES } from "@eta/client-contracts";
+import { signal, View } from "nsh";
+import {
+  ActionItem,
+  ActionMenu,
+  Button,
+  grow,
+  Label,
+  row,
+  Screen,
+} from "../../components";
+import { EmptyState } from "../../components/empty-state";
+import { space } from "../../components/tokens";
+import { uiText } from "../../i18n";
+import { machineOfAgent } from "../../services/agent-machine";
+import { useHost } from "../../services/host";
+import { SettingGroup, SettingRow, settingTriggerStyle } from "../../ui";
+import { emptyStyle } from "./section";
+
+/**
+ * Settings › Chats: how a chat of one is named after what is said in it (`conversations/title.ts`
+ * on the host). The title from the first message is free; an agent that tidies it is the user's
+ * choice, and the agent it is sent to may not be on this machine at all.
+ */
+export function ChatSettings() {
+  const host = useHost();
+  const saving = signal(false);
+  const trying = signal(false);
+  const tried = signal<ConversationResults["tryTitle"] | undefined>(undefined);
+  const supported = () => host.can("conversations.setSettings");
+  const naming = (): ChatNamingSettings =>
+    host.section<ChatNamingSettings>("conversations", "settings") ?? {
+      mode: "derived",
+      agentId: null,
+      model: null,
+    };
+  const mode = () => naming().mode;
+  const agents = () => host.people();
+  const primaryId = () =>
+    host.list<MachineView>("machines").find((one) => one.kind === "primary")
+      ?.id;
+  /** An agent as the list names it: what it is called, and the machine it runs on. */
+  const agentLabel = (agent: AgentView): string => {
+    const machine = host.names.machine?.(
+      machineOfAgent(agent, primaryId()) ?? "",
+    );
+    return machine === undefined || machine === ""
+      ? agent.name
+      : `${agent.name} · ${machine}`;
+  };
+  const chosenAgent = () =>
+    agents().find((agent) => agent.id === naming().agentId);
+  const modeLabel = (value: ChatNamingMode): string => {
+    switch (value) {
+      case "off":
+        return uiText("chatNamingModeOff");
+      case "derived":
+        return uiText("chatNamingModeDerived");
+      case "refined":
+        return uiText("chatNamingModeRefined");
+    }
+  };
+  async function save(change: {
+    mode?: ChatNamingMode;
+    agentId?: string | null;
+  }) {
+    if (saving()) return;
+    saving.set(true);
+    tried.set(undefined);
+    await host.action(() => host.call("conversations", "setSettings", change));
+    saving.set(false);
+  }
+  async function tryOnce() {
+    if (trying() || naming().agentId === null) return;
+    trying.set(true);
+    tried.set(undefined);
+    const answer = await host.action(() =>
+      host.call<ConversationResults["tryTitle"]>("conversations", "tryTitle", {
+        agentId: naming().agentId,
+      }),
+    );
+    tried.set(answer);
+    trying.set(false);
+  }
+  /** How long it took, as §13 says a short wait is said: milliseconds under a second. */
+  const took = (ms: number): string =>
+    ms < 1_000
+      ? uiText("chatNamingTookMs", { ms: String(Math.round(ms)) })
+      : uiText("chatNamingTookSeconds", { seconds: (ms / 1_000).toFixed(1) });
+  const triedLabel = (): string => {
+    const answer = tried();
+    if (answer === undefined) return "";
+    if (answer.title === null)
+      return `${uiText("chatNamingTryEmpty")} · ${took(answer.elapsedMs)}`;
+    return `${uiText("chatNamingTryTitle", { title: answer.title })} · ${took(answer.elapsedMs)}`;
+  };
+  // On a phone the button and what it said stand under the name, across the row.
+  const layout = Screen();
+  return (
+    <View style={grow}>
+      <If when={!supported()}>
+        <EmptyState
+          size="page"
+          width="narrow"
+          style={emptyStyle}
+          status={host.state().ops.length ? "error" : "loading"}
+          loading={uiText("loadingEllipsis")}
+          error={{
+            title: uiText("chatsUnsupported"),
+            description: uiText("loadFailedUnsupported"),
+          }}
+          empty={{ title: uiText("chatsUnsupported") }}
+        />
+      </If>
+      <If when={supported()}>
+        <SettingGroup title={uiText("chatNaming")}>
+          <SettingRow
+            wide
+            name={uiText("chatNamingMode")}
+            hint={uiText("chatNamingModeHint")}
+          >
+            <ActionMenu
+              label={uiText("chatNamingMode")}
+              value={modeLabel(mode())}
+              triggerStyle={settingTriggerStyle()}
+            >
+              <Each of={[...CHAT_NAMING_MODES]}>
+                {(choice) => (
+                  <ActionItem
+                    label={modeLabel(choice())}
+                    checked={choice() === mode()}
+                    onSelect={() => {
+                      if (choice() !== mode()) void save({ mode: choice() });
+                    }}
+                  />
+                )}
+              </Each>
+            </ActionMenu>
+          </SettingRow>
+          <SettingRow
+            wide
+            name={uiText("chatNamingAgent")}
+            hint={uiText("chatNamingAgentHint")}
+          >
+            <ActionMenu
+              label={uiText("chatNamingAgent")}
+              value={
+                chosenAgent()
+                  ? agentLabel(chosenAgent()!)
+                  : uiText("chatNamingAgentNone")
+              }
+              triggerStyle={settingTriggerStyle()}
+            >
+              <ActionItem
+                label={uiText("chatNamingAgentNone")}
+                checked={naming().agentId === null}
+                onSelect={() => {
+                  if (naming().agentId !== null) void save({ agentId: null });
+                }}
+              />
+              <Each of={agents()}>
+                {(agent) => (
+                  <ActionItem
+                    label={agentLabel(agent())}
+                    checked={agent().id === naming().agentId}
+                    onSelect={() => {
+                      if (agent().id !== naming().agentId)
+                        void save({ agentId: agent().id });
+                    }}
+                  />
+                )}
+              </Each>
+            </ActionMenu>
+          </SettingRow>
+          <SettingRow
+            wide
+            name={uiText("chatNamingTry")}
+            hint={uiText("chatNamingTryHint")}
+          >
+            <View
+              style={
+                layout() === "phone"
+                  ? { ...row, gap: space[12], flexWrap: "wrap" }
+                  : { ...row, gap: space[12] }
+              }
+            >
+              <Button
+                label={
+                  trying()
+                    ? uiText("chatNamingTrying")
+                    : uiText("chatNamingTry")
+                }
+                tone="plain"
+                busy={trying()}
+                disabled={naming().agentId === null}
+                onPress={() => void tryOnce()}
+              />
+              <If when={triedLabel() !== ""}>
+                <Label variant="small" tone="muted" lines={1}>
+                  {triedLabel()}
+                </Label>
+              </If>
+            </View>
+          </SettingRow>
+        </SettingGroup>
+      </If>
+    </View>
+  );
+}

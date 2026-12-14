@@ -13,6 +13,7 @@ import { describe, expect, it } from "vitest";
 import type { Settings } from "../src/settings";
 import { namingSettings, saveNamingSettings } from "../src/conversations/title";
 import {
+  refused,
   registryOf,
   runtimeOf,
   section,
@@ -369,6 +370,97 @@ describe("a chat named through an agent", () => {
         { conversationId: conversation.id },
       );
       expect(cleared.cleared).toBe(1);
+    } finally {
+      await one.stop();
+    }
+  });
+
+  it("is taken from the content again when the user asks for it", async () => {
+    const agent = claude("A tidier title");
+    const one = await World.start({ runtimes: registryOf(agent.runtime) });
+    try {
+      const { agent: ada, conversation } = await one.chat();
+      await one.call("conversations", "setSettings", {
+        mode: "refined",
+        agentId: ada.id,
+      });
+      const sent = await one.send({
+        conversationId: conversation.id,
+        text: "Fix the login bug",
+      });
+      await until(
+        () => nameOf(one, conversation.id) === "A tidier title",
+        "the tidied title",
+      );
+      await one.settled(conversation.id, sent.message.id, "done");
+
+      // A name the user typed stays until they ask for the content's name again.
+      await one.call("conversations", "update", {
+        conversationId: conversation.id,
+        name: "Hand-picked",
+      });
+      expect(nameOf(one, conversation.id)).toBe("Hand-picked");
+      const { conversation: again } = await one.call<
+        ConversationResults["regenerateName"]
+      >("conversations", "regenerateName", {
+        conversationId: conversation.id,
+      });
+      await until(
+        () => nameOf(one, conversation.id) === "A tidier title",
+        "the title taken again",
+      );
+      expect(again.nameSource).toBe("model");
+      // The one tidy is free again, so the agent is asked a second time.
+      expect(agent.asked).toHaveLength(2);
+    } finally {
+      await one.stop();
+    }
+  });
+
+  it("is not named from its content when it is a group", async () => {
+    const agent = claude("A tidier title");
+    const one = await World.start({ runtimes: registryOf(agent.runtime) });
+    try {
+      const ada = await one.agent("Ada");
+      const bob = await one.agent("Bob");
+      const project = await one.project();
+      const group = await one.conversation(project.project.id, [
+        ada.id,
+        bob.id,
+      ]);
+      await refused(
+        one.call("conversations", "regenerateName", {
+          conversationId: group.id,
+        }),
+        "not_a_chat",
+      );
+    } finally {
+      await one.stop();
+    }
+  });
+
+  it("answers a sample without writing anything, when asked to try", async () => {
+    const agent = claude("A tidier title");
+    const one = await World.start({ runtimes: registryOf(agent.runtime) });
+    try {
+      const { agent: ada, conversation } = await one.chat();
+      const before = nameOf(one, conversation.id);
+      const tried = await one.call<ConversationResults["tryTitle"]>(
+        "conversations",
+        "tryTitle",
+        { agentId: ada.id },
+      );
+      expect(tried.title).toBe("A tidier title");
+      expect(tried.elapsedMs).toBeGreaterThanOrEqual(0);
+      expect(tried.error).toBeUndefined();
+      // Nothing was named by it: no title written, and the session it ran in is gone.
+      expect(nameOf(one, conversation.id)).toBe(before);
+      expect(
+        rows<{ retired: number }>(
+          one,
+          "SELECT retired FROM session WHERE purpose = 'naming'",
+        ),
+      ).toEqual([{ retired: 1 }]);
     } finally {
       await one.stop();
     }

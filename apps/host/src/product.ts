@@ -922,6 +922,29 @@ export function registerProduct(deps: ProductDeps): Product {
       wire.pushNow("conversations");
       return { settings: naming };
     }),
+    // A chat's name taken from what is said in it again (the row's menu): the title is derived
+    // again from its first message, and tidied again once when an agent was chosen for it.
+    op(wire, "conversations", "regenerateName", async (args) => {
+      const id = args.string("conversationId");
+      await titles.regenerate(id);
+      moved([id]);
+      return { conversation: conversationNow(id) };
+    }),
+    // What an agent would answer for a sample title, for the settings' try-out: nothing is
+    // written, and the answer is the title and how long it took to write it.
+    op(
+      wire,
+      "conversations",
+      "tryTitle",
+      async (args) => {
+        const chosen =
+          args.optionalString("agentId") ?? namingSettings(settings).agentId;
+        if (chosen === null)
+          throw new Refusal("no_agent", "no agent was chosen to name a chat");
+        return await titles.tryWith(chosen, args.optionalString("text"));
+      },
+      { unordered: true },
+    ),
     op(wire, "conversations", "update", (args) => {
       const id = args.string("conversationId");
       const record = engine.conversations.update(id, {
