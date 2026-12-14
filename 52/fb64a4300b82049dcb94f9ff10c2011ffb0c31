@@ -1,0 +1,30 @@
+apps/host/src/conversations/naming.ts
+  h_7d719833ef4700 1-198
+apps/host/src/conversations/store.ts
+  h_7d719833ef4700 14,40-43,69,97-98,276-279,291,295,313-318,340,342,352-418,1055-1063
+apps/host/src/conversations/title.ts
+  h_7d719833ef4700 1-135
+apps/host/src/migrations/0023-conversation-naming.sql
+  h_7d719833ef4700 1-10
+apps/host/src/product.ts
+  h_7d719833ef4700 39,409-418,964,975-980
+apps/host/test/conversation-tools.test.ts
+  h_7d719833ef4700 133-134
+apps/host/test/e2e.test.ts
+  h_7d719833ef4700 1121-1125,1127
+apps/host/test/naming.test.ts
+  h_7d719833ef4700 1-284
+packages/client-contracts/src/product.ts
+  h_7d719833ef4700 167-197
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "52fb64a4300b82049dcb94f9ff10c2011ffb0c31",
+  "prompts": {},
+  "humans": {
+    "h_7d719833ef4700": {
+      "author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}

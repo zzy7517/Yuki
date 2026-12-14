@@ -1,0 +1,21 @@
+apps/client/src/navigation/group-actions.tsx
+  s_21891b3abf9eab::t_2dfc576b8592be 41,45-67,115-120
+apps/client/test/group-actions.test.tsx
+  s_21891b3abf9eab::t_ebc58d0245c2bd 56-67
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c8d49e4b0c81c47d95e6f2db447ee901bcbec2b6",
+  "prompts": {},
+  "sessions": {
+    "s_21891b3abf9eab": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ffda7380-c072-442b-bbcf-390414668fb6",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}

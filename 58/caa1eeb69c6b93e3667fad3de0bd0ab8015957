@@ -1,0 +1,23 @@
+apps/host/src/host.ts
+  s_21891b3abf9eab::t_38719e289594f0 79-80,295-297
+apps/host/src/product.ts
+  s_21891b3abf9eab::t_2a64ed9915209a 39-43,127-128,415-417,423-425,429-431,577-582,916-924
+apps/host/test/world.ts
+  s_21891b3abf9eab::t_8cf910f9456bb5 172-173,213-215
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "58caa1eeb69c6b93e3667fad3de0bd0ab8015957",
+  "prompts": {},
+  "sessions": {
+    "s_21891b3abf9eab": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ffda7380-c072-442b-bbcf-390414668fb6",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
