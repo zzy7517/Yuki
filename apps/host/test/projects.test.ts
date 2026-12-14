@@ -446,14 +446,16 @@ describe("a new project", () => {
   it("leaves nothing behind when git cannot even begin the repository", async () => {
     authorConfig(true);
     const dir = mkdtempSync(join(tmpdir(), "yuki-projects-"));
-    // A git that fails `init` after starting a repository, and is the machine's own otherwise.
+    // A git that fails `init` after starting a repository, and is the machine's own otherwise. It
+    // is pointed at a directory as every git here is asked (`git -C <dir> <args>`): the half-made
+    // repository goes in that one, and not in the directory the host was started from.
     const real = execFileSync("sh", ["-c", "command -v git"], {
       encoding: "utf8",
     }).trim();
     const broken = join(dir, "git-no-init");
     writeFileSync(
       broken,
-      `#!/bin/sh\nif [ "$1" = init ]; then mkdir -p "$PWD/.git/objects"; echo "init: broken" >&2; exit 1; fi\nexec "${real}" "$@"\n`,
+      `#!/bin/sh\nd="$PWD"\n[ "$1" = "-C" ] && d="$2"\nfor a in "$@"; do\n  if [ "$a" = init ]; then mkdir -p "$d/.git/objects"; echo "init: broken" >&2; exit 1; fi\ndone\nexec "${real}" "$@"\n`,
     );
     chmodSync(broken, 0o755);
     const { create, close } = await yard({ git: broken });

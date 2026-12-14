@@ -41,7 +41,7 @@ import { section, until } from "./world";
 import { reads } from "./sentence";
 import { anotherBuild, FENCE, repository, usual, yard } from "./sshyard";
 import { sha256Of } from "../src/ssh/node-runtime";
-import type { RemoteHello } from "../src/ssh/remote";
+import type { Hello } from "@yuki/remote/protocol";
 import { describe, expect, it } from "vitest";
 
 /** The build the host sends, as its build says of it. */
@@ -349,7 +349,7 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       // Asked of itself: the build, and what it keeps.
       const hello = await lab.world.host.ssh
         .requireProgram(host.machineId)
-        .request<RemoteHello>("hello");
+        .request("hello", {});
       expect(hello).toMatchObject({
         sha256,
         protocol: 1,
@@ -382,7 +382,7 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       expect(log).not.toContain("did not go");
       const hello = await lab.world.host.ssh
         .requireProgram(host.machineId)
-        .request<RemoteHello>("hello");
+        .request("hello", {});
       expect(hello.sha256).toBe(built().sha256);
     } finally {
       await lab.close();
@@ -685,6 +685,33 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
     }
   });
 
+  it("takes a new project's folder away again there when its git cannot finish the job", async () => {
+    const lab = await yard({}, usual);
+    try {
+      const { world } = lab;
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const machineId = host.machineId;
+      // No identity on the machine to commit under: the folder is made, the repository begun, and
+      // the commit is what fails. What this call made goes again, by the machine's own shell.
+      writeFileSync(
+        join(lab.home, ".gitconfig"),
+        "[user]\n\tname = \n\temail = \n",
+      );
+      await expect(
+        world.call("projects", "createFresh", {
+          machineId,
+          parent: "~",
+          name: "half-made",
+        }),
+      ).rejects.toMatchObject({ problem: { code: "git_identity_missing" } });
+      expect(existsSync(join(lab.home, "half-made"))).toBe(false);
+    } finally {
+      await lab.close();
+    }
+  });
+
   it("runs git there and makes a task's worktree, as the host does here", async () => {
     const lab = await yard({}, usual);
     try {
@@ -832,10 +859,7 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
         eventsOf(records, sessionId).filter((one) => one.kind === "text_delta"),
       ).toHaveLength(60);
       expect(closed).toEqual([]);
-      const status = await second.request<{
-        sessions: { sessionId: string; live: boolean }[];
-        clients: unknown[];
-      }>("daemon.status");
+      const status = await second.request("daemon.status", {});
       expect(status.sessions).toEqual([
         expect.objectContaining({ sessionId, live: true }),
       ]);
@@ -899,9 +923,7 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
         "the remote program is running there already",
       );
       const again = ssh.requireProgram(host.machineId);
-      const status = await again.request<{
-        sessions: { sessionId: string; live: boolean }[];
-      }>("daemon.status");
+      const status = await again.request("daemon.status", {});
       expect(status.sessions).toEqual([
         expect.objectContaining({ sessionId, live: true }),
       ]);
@@ -1109,7 +1131,7 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       expect(start).toContain(`'${node}'`);
       const hello = await world.host.ssh
         .requireProgram(host.machineId)
-        .request<RemoteHello>("hello");
+        .request("hello", {});
       expect(hello.node).toBe(process.version);
       await lab.disconnect(host.id);
     } finally {
@@ -1271,7 +1293,7 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
           .sort(),
       );
       expect(
-        await ssh.requireProgram(host.machineId).request<RemoteHello>("hello"),
+        await ssh.requireProgram(host.machineId).request("hello", {}),
       ).toMatchObject({ sha256: builds.first.sha256 });
       // The session ends; the disconnect stops the daemon with no session alive in it; the next
       // connection puts the new build in its place, and takes the old one away.
@@ -1452,12 +1474,12 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       expect(log).not.toContain("with work under way");
       // The daemon there is the new build, with no session: the old one's went with it.
       const now = ssh.requireProgram(host.machineId);
-      expect(await now.request<RemoteHello>("hello")).toMatchObject({
+      expect(await now.request("hello", {})).toMatchObject({
         sha256: builds.another.sha256,
       });
-      expect(
-        await now.request<{ sessions: unknown[] }>("daemon.status"),
-      ).toMatchObject({ sessions: [] });
+      expect(await now.request("daemon.status", {})).toMatchObject({
+        sessions: [],
+      });
       expect(
         readdirSync(join(lab.home, ".yuki-remote", "versions")).sort(),
       ).toEqual([

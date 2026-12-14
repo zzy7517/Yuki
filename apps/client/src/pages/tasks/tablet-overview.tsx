@@ -8,7 +8,6 @@ import { propertyHeight } from "../../components/rail-section";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { TaskActivity } from "./activity";
 import { actorLabel } from "./creator";
 import { NeighbourStrip, Prerequisites, Subtasks } from "./dependencies";
 import { taskMoment, workspaceText } from "./facts";
@@ -16,21 +15,16 @@ import { activeTaskRun, latestExecutorRun } from "./run-log";
 import { Segmented } from "./segmented";
 import { statusName, TaskGlyph, tones } from "./status";
 import { StatusSelect } from "./status-select";
-import {
-  cardStyle,
-  descriptionRoom,
-  pageWidth,
-  PartTitle,
-  standingOf,
-} from "./page-bits";
+import { cardStyle, descriptionRoom, pageWidth, standingOf } from "./page-bits";
 import { TaskCommentBox, taskRunText } from "./task-fields";
+import { TaskPageScroll } from "./task-page-scroll";
 import {
+  ActivityPart,
   DescriptionEditor,
   EditDescriptionLink,
   RunLine,
   TitleInPlace,
-} from "./task-overview";
-import { TaskPageScroll } from "./task-page-scroll";
+} from "./task-parts";
 import { TaskUsageSection } from "./usage-section";
 
 /**
@@ -239,19 +233,11 @@ export function TabletOverview(props: {
             </View>
           </If>
           <TaskUsageSection item={item()} layout="tablet" />
-          <View style={{ gap: space[8] }}>
-            <PartTitle title={uiText("activity")} />
-            <TaskActivity
-              heading="bare"
-              entries={activity()}
-              runs={item().runs}
-              createdBy={item().createdBy}
-              taskId={item().id}
-              executorId={item().assigneeAgentId ?? item().createdBy.agentId}
-              onLog={(run) => props.state.log.set(run)}
-              onTask={props.onTask}
-            />
-          </View>
+          <ActivityPart
+            item={item()}
+            state={props.state}
+            onTask={props.onTask}
+          />
         </View>
       </TaskPageScroll>
       <View

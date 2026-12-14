@@ -1,5 +1,6 @@
 import { corner, Skin } from "../../components/window-style";
 import type { Layout } from "../../components";
+import type { TaskDetailState } from "./task-detail-state";
 import { signal, View } from "nsh";
 import {
   Button,
@@ -15,6 +16,7 @@ import { settled } from "../../components/pending";
 import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { DockedOverview } from "./docked-overview";
 import { TaskMenu, TaskMenuItem } from "./menu";
 import { TaskPlan } from "./plan";
 import { activeTaskRun, latestExecutorRun } from "./run-log";
@@ -31,23 +33,59 @@ import { TaskTopBar } from "./top-bar";
 const menuWidth = 172;
 const menuRowHeight = 32;
 
+/**
+ * A task's page: one module owning the state and the parts, its layout the only seam. A screen of
+ * its own arranges them one of three ways (`TaskOverview`); opened in the chat's side panel it is
+ * `docked`, and the panel's own arrangement takes over.
+ */
 export function TaskDetail(props: {
   id: string;
   layout: Layout;
-  docked?: boolean;
   onClose: () => void;
   /** Opens a task related to this one: over it, with a way back to it. */
   onTask: (id: string) => void;
+  /** In the chat's side panel: under its tabs, its own top bar, a way back to the tabs. */
+  docked?: boolean;
 }) {
+  const state = createTaskDetailState(props);
+  return (
+    <If
+      when={!props.docked}
+      else={
+        <DockedOverview
+          layout={props.layout}
+          onClose={props.onClose}
+          onTask={props.onTask}
+          state={state}
+        />
+      }
+    >
+      <ScreenPage
+        layout={props.layout}
+        onClose={props.onClose}
+        onTask={props.onTask}
+        state={state}
+      />
+    </If>
+  );
+}
+
+/** The page on a screen of its own: the header it is opened from, and the task under it. */
+function ScreenPage(props: {
+  layout: Layout;
+  onClose: () => void;
+  onTask: (id: string) => void;
+  state: TaskDetailState;
+}) {
+  const { state } = props;
   const skin = Skin();
   const host = useHost();
   const c = colors();
-  const state = createTaskDetailState(props);
   /** The desktop page, which edits its title and description in place and
    * starts over from its rail. */
-  const page = () => props.layout === "desktop" && !props.docked;
+  const page = () => props.layout === "desktop";
   /** Beside the task list on tablet: no way back, the list is there. */
-  const paned = () => props.layout === "tablet" && !props.docked;
+  const paned = () => props.layout === "tablet";
   const {
     archive,
     editing,
@@ -93,7 +131,7 @@ export function TaskDetail(props: {
         label: uiText("rerun"),
         run: () =>
           void host.action(() =>
-            host.call("tasks", "rerun", { taskId: props.id }),
+            host.call("tasks", "rerun", { taskId: state.id }),
           ),
       });
     list.push(
@@ -102,8 +140,8 @@ export function TaskDetail(props: {
             label: uiText("unarchive"),
             run: () =>
               void host.action(() =>
-                host.optimistic(props.id, { archivedAt: null }, () =>
-                  host.call("tasks", "unarchive", { taskId: props.id }),
+                host.optimistic(state.id, { archivedAt: null }, () =>
+                  host.call("tasks", "unarchive", { taskId: state.id }),
                 ),
               ),
           }
@@ -175,28 +213,14 @@ export function TaskDetail(props: {
         when={phone()}
         else={
           <Header
-            title={
-              props.docked
-                ? task()
-                  ? uiText("task", { number: task()?.number })
-                  : "Task"
-                : (task()?.title ?? "Task")
-            }
+            title={task()?.title ?? "Task"}
             layout={props.layout}
             onBack={paned() ? undefined : props.onClose}
-            inset={props.docked ? space[8] : paned() ? space[16] : undefined}
+            inset={paned() ? space[16] : undefined}
             end={paned() ? space[12] : undefined}
-            titleVariant={
-              props.layout === "desktop" && !props.docked ? "small" : undefined
-            }
-            backIcon={
-              props.layout === "desktop" && !props.docked
-                ? "arrowLeft"
-                : undefined
-            }
-            backIconSize={
-              props.layout === "desktop" && !props.docked ? icon.md : undefined
-            }
+            titleVariant={props.layout === "desktop" ? "small" : undefined}
+            backIcon={props.layout === "desktop" ? "arrowLeft" : undefined}
+            backIconSize={props.layout === "desktop" ? icon.md : undefined}
           >
             <View style={{ flex: 1 }} />
             <If when={task()}>
@@ -270,7 +294,6 @@ export function TaskDetail(props: {
                 <TaskOverview
                   item={item()}
                   layout={props.layout}
-                  docked={props.docked}
                   onTask={props.onTask}
                   state={state}
                 />
@@ -280,13 +303,12 @@ export function TaskDetail(props: {
                 task={item}
                 onOpen={props.onTask}
                 desktop={props.layout === "desktop"}
-                tablet={props.layout === "tablet" && !props.docked}
+                tablet={props.layout === "tablet"}
               />
             </If>
             <If
               when={
                 props.layout === "tablet" &&
-                !props.docked &&
                 !plan() &&
                 item().status === "in_review" &&
                 !item().children?.length &&
@@ -339,7 +361,7 @@ export function TaskDetail(props: {
         )}
       </If>
       <TaskDetailDialogs
-        id={props.id}
+        id={state.id}
         layout={props.layout}
         onClose={props.onClose}
         state={state}

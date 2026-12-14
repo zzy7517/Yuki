@@ -49,7 +49,7 @@ import type {
 import { describe, expect, it } from "vitest";
 import { bundleOf, type RemoteBundle } from "../src/ssh/deploy";
 import { NODE_BUILDS, NODE_VERSION, sha256Of } from "../src/ssh/node-runtime";
-import type { RemoteHello } from "../src/ssh/remote";
+import type { Hello } from "@yuki/remote/protocol";
 import { controlSocket } from "../src/ssh/run";
 import { CLAUDE, registryOf, section, until, World } from "./world";
 
@@ -435,7 +435,7 @@ describe.skipIf(LAB === undefined)(
         });
         const hello = await ssh
           .requireProgram(host.machineId)
-          .request<RemoteHello>("hello");
+          .request("hello", {});
         expect(hello).toMatchObject({
           sha256,
           // (The system's node is a link: the daemon names it by where the link points.)
@@ -529,10 +529,7 @@ describe.skipIf(LAB === undefined)(
           ),
         ).toHaveLength(80);
         const again = ssh.requireProgram(host.machineId);
-        const status = await again.request<{
-          sessions: { sessionId: string; live: boolean }[];
-          clients: { kind: string }[];
-        }>("daemon.status");
+        const status = await again.request("daemon.status", {});
         expect(status.sessions).toEqual([
           expect.objectContaining({ sessionId, live: true }),
         ]);
@@ -583,7 +580,7 @@ describe.skipIf(LAB === undefined)(
         );
         const hello = await s.world.host.ssh
           .requireProgram(host.machineId)
-          .request<RemoteHello>("hello");
+          .request("hello", {});
         // (The nvm directory's node is a link to the machine's one binary: the daemon names it by where it is.)
         expect(hello.node).toBe("v24.22.3");
         expect(
@@ -634,7 +631,7 @@ describe.skipIf(LAB === undefined)(
         expect(log).toContain("the remote program is up");
         const hello = await s.world.host.ssh
           .requireProgram(host.machineId)
-          .request<RemoteHello>("hello");
+          .request("hello", {});
         expect(hello.execPath).toMatch(
           /^\/home\/lab\/\.yuki-remote\/runtimes\/node-[0-9a-f]{64}\/bin\/node$/,
         );
@@ -1270,7 +1267,7 @@ describe.skipIf(LAB === undefined)(
         // PATH. Its runtimes are oar's own: the scripted one was not given it.
         const hello = await s.world.host.ssh
           .requireProgram(host.machineId)
-          .request<RemoteHello & { loginShell: { status: string } }>("hello");
+          .request("hello", {});
         expect(hello.loginShell.status).toBe("captured");
         expect(hello.runtimes).toContain("claude");
         expect(hello.runtimes).not.toContain("scripted");
@@ -1460,7 +1457,7 @@ describe.skipIf(LAB === undefined)(
         // A session with a turn that outlasts the connection.
         const ssh = s.world.host.ssh;
         const program = ssh.requireProgram(host.machineId);
-        const hello = await program.request<RemoteHello>("hello");
+        const hello = await program.request("hello", {});
         const records: Seen[] = [];
         ssh.watch(host.machineId, (method, params) => {
           if (method === "session.record")
@@ -1518,9 +1515,7 @@ describe.skipIf(LAB === undefined)(
             .sort(),
         );
         expect(
-          await ssh
-            .requireProgram(host.machineId)
-            .request<RemoteHello>("hello"),
+          await ssh.requireProgram(host.machineId).request("hello", {}),
         ).toMatchObject({ sha256: builds.first.sha256 });
         // The session ends; the disconnect stops the daemon with no session alive in it; the next
         // connection puts the new build in its place, and takes the old one away.

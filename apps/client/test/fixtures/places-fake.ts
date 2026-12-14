@@ -383,7 +383,7 @@ export function placesFakeHost(variant: string) {
       ...lines,
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
-  host.call = async <T>(target: string, action: string, args?: unknown) => {
+  host.call = (async <T>(target: string, action: string, args?: unknown) => {
     const input = (args ?? {}) as Record<string, string>;
     if (target === "places" && action === "capabilities") {
       log(target, action, args);
@@ -736,6 +736,6 @@ export function placesFakeHost(variant: string) {
       return { project, existed: false } as T;
     }
     return inner<T>(target, action, args);
-  };
+  }) as typeof host.call;
   return { host, calls, clones };
 }

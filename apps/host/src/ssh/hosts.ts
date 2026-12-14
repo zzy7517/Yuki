@@ -45,6 +45,12 @@ import type {
 } from "@eta/client-contracts";
 import { PathRules } from "@eta/places";
 import type { ProjectFilesOp } from "@yuki/remote/project-files";
+import {
+  ErrorCode,
+  type ParamsOf,
+  type ReplyOf,
+  type WorktreeMethod,
+} from "@yuki/remote/protocol";
 import { DEPS_INSTALL_TIMEOUT_MS } from "@yuki/reposcan";
 import {
   closeSync,
@@ -704,11 +710,7 @@ export class SshHosts {
     hooks.signal?.addEventListener("abort", cancel);
     try {
       // A clone may take its minutes.
-      return await program.request<MachinePlaceReply>(
-        "places.serve",
-        { callId, op },
-        10 * 60_000,
-      );
+      return await program.request("places.serve", { callId, op }, 10 * 60_000);
     } catch (error) {
       throw this.#unreached(error);
     } finally {
@@ -766,7 +768,7 @@ export class SshHosts {
     op: MachinePlaceOp | ProjectFilesOp,
   ): Promise<unknown> {
     return program
-      .request<MachinePlaceReply>("places.serve", { callId: newId(), op })
+      .request("places.serve", { callId: newId(), op })
       .then((reply) => {
         if (reply.ok) return reply.value;
         throw placeRefusal(reply.failure);
@@ -818,7 +820,7 @@ export class SshHosts {
   async scanNested(machineId: string, path: string): Promise<NestedScan> {
     const program = this.requireProgram(machineId);
     try {
-      return await program.request<NestedScan>("repos.scan", { path });
+      return await program.request("repos.scan", { path });
     } catch (error) {
       if (error instanceof RemoteRefusal && error.remoteCode !== -1)
         throw new Refusal(
@@ -838,17 +840,11 @@ export class SshHosts {
    * gone, as plain files). A refusal comes as the program's sentence, with what it said of it
    * (`said`) apart, as `detail`.
    */
-  async worktree(
+  async worktree<M extends WorktreeMethod>(
     machineId: string,
-    method:
-      | "worktree.create"
-      | "worktree.remove"
-      | "worktree.list"
-      | "worktree.inspect"
-      | "worktree.leftovers"
-      | "worktree.removeDead",
-    params: Record<string, unknown>,
-  ): Promise<unknown> {
+    method: M,
+    params: ParamsOf<M>,
+  ): Promise<ReplyOf<M>> {
     const program = this.requireProgram(machineId);
     try {
       // Making a worktree there puts its dependencies in too, before the answer comes (an install
@@ -863,7 +859,10 @@ export class SshHosts {
           : undefined,
       );
     } catch (error) {
-      if (error instanceof RemoteRefusal && error.remoteCode === -32005) {
+      if (
+        error instanceof RemoteRefusal &&
+        error.remoteCode === ErrorCode.runtime_error
+      ) {
         // What the program said apart from its sentence (git's words of a worktree, `apps/remote`).
         const data = error.data as { said?: unknown } | undefined;
         throw new Refusal("other", error.message, {
@@ -1934,10 +1933,9 @@ export class SshHosts {
           "that is not a path on the host",
         );
       try {
-        const found = await program.request<{
-          root: string | null;
-          repository: boolean;
-        }>("repos.root", { path: resolved.path });
+        const found = await program.request("repos.root", {
+          path: resolved.path,
+        });
         return {
           // What the machine's git said the root is, when that is a path: else the directory asked for.
           root: reportedPath(found.root ?? undefined) ?? resolved.path,

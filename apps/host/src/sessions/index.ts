@@ -37,6 +37,7 @@ import {
   SessionNotFoundError,
   SessionUnavailableError,
   UnsupportedOptionError,
+  type AnswerQuestionOutcome,
   type AvailableInstallation,
   type ContextBreakdown,
   type ContextUsage,
@@ -55,6 +56,7 @@ import {
   type SessionUsage,
   type TokenTotals,
   type TurnOutcome,
+  type UserQuestionAnswer,
 } from "@botiverse/oar";
 import { userQuestionOf } from "@botiverse/oar/observe";
 import type {
@@ -1698,19 +1700,16 @@ export class Sessions {
     }
   }
 
-  /** A machine as named by a caller, when it is not this one: null for this one's (by id or unnamed). */
+  /**
+   * A machine as named by a caller, when it is not this one: null for this one's, by id or unnamed.
+   * An agent's machine is asked the same way (`#machineNamed(agent.machineId)`): an agent pinned
+   * to none, and one on the machine this host runs on, have their sessions here.
+   */
   #machineNamed(machineId: string | null | undefined): string | null {
     return machineId !== null &&
       machineId !== undefined &&
       machineId !== this.#primary.id
       ? machineId
-      : null;
-  }
-
-  /** The machine an agent's sessions are on, when it is not this one: null for this one's. */
-  #machineOf(agent: Pick<AgentSnapshot, "machineId">): string | null {
-    return agent.machineId !== null && agent.machineId !== this.#primary.id
-      ? agent.machineId
       : null;
   }
 
@@ -1892,6 +1891,23 @@ export class Sessions {
   }
 
   /**
+   * Give the runtime session holding a question the person's answer (`Session.answerQuestion`):
+   * what it answered with, and the turn goes on. Null when the session is not open any more, or
+   * its runtime takes no answer of the host's. A question that is already settled is the
+   * runtime's own to say, in the outcome's `code` (`already_resolved`, `unknown_request`).
+   */
+  async answerQuestion(
+    recordId: string,
+    requestId: string,
+    answer: UserQuestionAnswer,
+  ): Promise<AnswerQuestionOutcome | null> {
+    const live = this.#live.get(recordId);
+    const ask = live?.session.answerQuestion;
+    if (live === undefined || ask === undefined) return null;
+    return await ask.call(live.session, requestId, answer);
+  }
+
+  /**
    * Take up again a session of an SSH machine that a host starting again finds there: the agent's
    * runtime session on the machine is attached from what the transcript stood at, and the turn
    * under way there, if any, is a turn of this host's until it ends (`outcome`; null where none
@@ -1913,7 +1929,7 @@ export class Sessions {
     | { live: Live; outcome: Promise<RunOutcome> | null }
     | { gone: true; why: string }
   > {
-    const machineId = this.#machineOf(agent);
+    const machineId = this.#machineNamed(agent.machineId);
     if (machineId === null || record.nativeId === null)
       return { gone: true, why: "the session is not on an SSH machine" };
     const remote = this.#remote(machineId);
@@ -2560,7 +2576,7 @@ export class Sessions {
     const again = this.#live.get(first.id);
     if (again !== undefined) return again;
 
-    const machineId = this.#machineOf(agent);
+    const machineId = this.#machineNamed(agent.machineId);
     const remote = machineId === null ? null : this.#remote(machineId);
     const runtime = this.#runtimeOf(first.runtime, machineId);
     if (runtime === undefined)

@@ -74,7 +74,7 @@ export const IN_FLIGHT: readonly MessageStatus[] = [
   "stopping",
 ];
 
-const IN_FLIGHT_SQL = "('queued', 'working', 'waiting_for_input', 'stopping')";
+const IN_FLIGHT_SQL = `(${IN_FLIGHT.map((status) => `'${status}'`).join(", ")})`;
 
 function conversationOf(
   row: Row,
@@ -351,6 +351,15 @@ export class Conversations {
         conversationId,
       )
       .map(participantOf);
+  }
+
+  /**
+   * A chat of one member is a direct chat: that member answers every message, so a turn there is
+   * the runtime's own (a slash command is run, not sent as words) and a person's words are marked
+   * as theirs (`USER_ORIGIN`). A chat nobody has joined is not one.
+   */
+  directChat(conversationId: string): boolean {
+    return this.participants(conversationId).length === 1;
   }
 
   /** Add members (all of them or none). The ones already in are left as they are. */

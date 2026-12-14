@@ -41,13 +41,13 @@
  *   again as the machine is linked (`#lookAtWorktrees`): eta's one machine is never away.
  */
 import type {
-  AttachmentView,
   BoardTaskDetail,
   CommentDelivery,
   TaskActor,
   TaskActivityView,
   TaskQueueReason,
 } from "@eta/client-contracts";
+import { commentEntry, commentNames } from "@eta/client-contracts";
 import type {
   InputImage,
   RefusedSessionOptions,
@@ -70,12 +70,13 @@ import {
 import { explain } from "../sessions/failure";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
-import { depsRoot, prepareDeps } from "@yuki/reposcan";
+import { AgentFiles, onThisHost } from "../agent-files";
+import type { MachineOf } from "../machine-work";
 import { workable } from "./status";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 import type { TaskBoard, TaskRuns } from "./board";
 import { type RunFailure, type RunRecord, type TaskRunStore } from "./runs";
-import { prepareWorktree, type Worktree, WorktreeFailure } from "./workspace";
+import { type Worktree, WorktreeFailure } from "./workspace";
 import type { WorkspaceCleanup } from "./cleanup";
 
 /** What a run says when the agent that is to execute the task is not in the registry. */
@@ -232,29 +233,6 @@ const actorOf = (run: RunRecord): TaskActor | undefined =>
 
 const SYSTEM: TaskActor = { kind: "system", agentId: null };
 
-/** The files a comment carries, as its row keeps them (`data.attachments`). */
-function filesOfActivity(
-  activity: TaskActivityView,
-): readonly AttachmentView[] {
-  const kept = activity.data.attachments;
-  return Array.isArray(kept) ? (kept as AttachmentView[]) : [];
-}
-
-/** How a comment asks to be handed over. Absent, or anything else, is a steer. */
-function deliveryOf(activity: TaskActivityView): CommentDelivery {
-  const raw = activity.data.delivery;
-  if (raw === "queue" || raw === "restart" || raw === "record") return raw;
-  return "steer";
-}
-
-/** The agents a comment mentions, as its data keeps them. */
-const mentionsOf = (activity: TaskActivityView): string[] => {
-  const raw = activity.data.mentions;
-  return Array.isArray(raw)
-    ? raw.filter((id): id is string => typeof id === "string")
-    : [];
-};
-
 function failureFromThrown(error: unknown): RunFailure | undefined {
   if (typeof error !== "object" || error === null || !("code" in error))
     return undefined;
@@ -376,6 +354,11 @@ interface TaskRunnerDeps {
   attachments: Attachments;
   /** This machine, the primary: where a run of a project on it works. */
   machine: () => MachineRecord;
+  /**
+   * The machine a run works on, whoever it is: this one, or an SSH host (`machine-work.ts`). What
+   * a worktree needs is asked of that machine alone, so nothing here decides which kind it is.
+   */
+  machineOf: MachineOf;
   /** The projects tasks work in: their paths, and what the user wrote about them for the agents. */
   projects: {
     get(id: string):
@@ -405,8 +388,8 @@ interface TaskRunnerDeps {
     | "takesImages"
   >;
   /**
-   * The SSH machines tasks work on too (`ssh/hosts.ts`): how each stands, when one moves, and
-   * the worktrees made there. Left out, tasks work on this machine alone.
+   * The SSH machines tasks work on too (`ssh/hosts.ts`): how each stands, and when one moves. Left
+   * out, tasks work on this machine alone.
    */
   ssh?:
     | {
@@ -416,12 +399,6 @@ interface TaskRunnerDeps {
         standing(machineId: string): "online" | "trying" | "down";
         /** Told whenever how a host stands moved; what it returns stops that. */
         onChange(handler: () => void): () => void;
-        /** A task's worktree on the machine, made or taken away by the remote program. */
-        worktree(
-          machineId: string,
-          method: "worktree.create" | "worktree.remove",
-          params: Record<string, unknown>,
-        ): Promise<unknown>;
         /** A line for the Details of the SSH host a machine is: what a page shows a sentence of, in full (what git said of a worktree). */
         note?(machineId: string, line: string): void;
       }
@@ -437,16 +414,6 @@ interface TaskRunnerDeps {
     /** The machine an agent runs on, as a failed run's sentence names it when it is not this one (`sessions/failure.ts`). */
     elsewhere?(machineId?: string | null): string | null;
   };
-  /** The git program the worktrees are made with. */
-  git: string;
-  /** The host's data directory. */
-  dataDir: string;
-  /**
-   * Where the worktrees go: `<data dir>/worktrees` unless the host was given another place. It is
-   * also where the dependency clones are kept (`tasks/deps.ts`), since a clone is only cheap when
-   * it is on the same filesystem as the worktree it is cloned into.
-   */
-  worktreesDir: string;
   /** The result goes where the task came from, in the executor's name. */
   post: (input: {
     conversationId: string;
@@ -505,6 +472,8 @@ export class TaskRunner implements TaskRuns {
     { lane: Lane; texts: Said[]; fresh?: boolean }
   >();
   readonly #work = new Set<Promise<void>>();
+  /** Whether a run's files are on this host, and what its runtime makes of them (`agent-files.ts`). */
+  readonly #files: AgentFiles;
   #attached = false;
   #closing = false;
   /** `pump` is going; a call from inside it (a run ended, a task was blocked) asks for one more pass. */
@@ -513,6 +482,11 @@ export class TaskRunner implements TaskRuns {
 
   constructor(deps: TaskRunnerDeps) {
     this.#deps = deps;
+    this.#files = new AgentFiles({
+      primary: () => deps.machine().id,
+      takesImages: (runtimeId, machineId) =>
+        deps.sessions.takesImages(runtimeId, machineId),
+    });
     deps.board.attach(this);
   }
 
@@ -542,7 +516,7 @@ export class TaskRunner implements TaskRuns {
         continue;
       }
       const machineId = run.machineId;
-      if (machineId === null || machineId === this.#deps.machine().id) {
+      if (!this.#elsewhere(machineId)) {
         this.#away.delete(runId);
         continue;
       }
@@ -606,8 +580,7 @@ export class TaskRunner implements TaskRuns {
    * their machines are linked (`#lookAgain`).
    */
   recover(): void {
-    const goesOn = (run: RunRecord): boolean =>
-      run.machineId !== null && run.machineId !== this.#deps.machine().id;
+    const goesOn = (run: RunRecord): boolean => this.#elsewhere(run.machineId);
     for (const run of this.#deps.runs.recover(RUN_RESTART_TEXT, goesOn)) {
       this.#deps.board.runEvent(run.taskId, {
         kind: "run_failed",
@@ -795,47 +768,34 @@ export class TaskRunner implements TaskRuns {
     if (activity.body === null || activity.actor.kind === "system") return;
     const task = this.#deps.tasks.get(taskId);
     if (task === undefined) return;
+    // A note is kept on the timeline and handed to nobody.
+    const comment = commentEntry(activity.data);
+    if (comment.delivery === "record") return;
     const who =
       activity.actor.kind === "user"
         ? "the user"
         : (this.#deps.agents.get(activity.actor.agentId ?? "")?.name ??
           "another agent");
     const executor = this.#executorOf(task);
-    /** Whether the agent a lane belongs to works on this machine, where a file's path means something. */
-    const onThisMachine = (agentId: string | null): boolean => {
-      const id = agentId ?? executor;
-      const agent = id === null ? undefined : this.#deps.agents.get(id);
-      return (
-        agent === undefined ||
-        agent.machineId === null ||
-        agent.machineId === this.#deps.machine().id
-      );
-    };
     /**
      * What one lane is told of it: the comment, and the files that came with it — a path it can
      * open, or that the file stays on this host (`Attachments.tell`). Told per lane, because two
      * agents of one comment can work on two machines.
      */
     const saidFor = async (agentId: string | null): Promise<Said> => {
-      const files = filesOfActivity(activity);
+      const files = comment.files;
       const id = agentId ?? executor;
       const agent = id === null ? undefined : this.#deps.agents.get(id);
       let lines: string[] = [];
       let images: readonly InputImage[] = [];
       if (files.length > 0) {
         // Unknown, it takes none: a prompt carrying an image the runtime refuses fails the turn.
-        const takes =
-          agent === undefined
-            ? false
-            : await this.#deps.sessions.takesImages(
-                agent.runtime,
-                agent.machineId,
-              );
+        const handed = await this.#files.handedTo(agent);
         const told = await this.#deps.attachments.tell(
           { kind: "task", id: task.id },
           files,
-          onThisMachine(agentId),
-          { machineId: agent?.machineId ?? null, images: takes },
+          handed.onThisMachine,
+          { machineId: agent?.machineId ?? null, images: handed.images },
         );
         lines = [
           "",
@@ -854,11 +814,9 @@ export class TaskRunner implements TaskRuns {
         ...(images.length === 0 ? {} : { images }),
       };
     };
-    // A note is kept on the timeline and handed to nobody.
-    const delivery = deliveryOf(activity);
-    if (delivery === "record") return;
+    const delivery = comment.delivery;
     // Only the user calls agents in: agents mentioning each other could wake one another forever.
-    const mentions = activity.actor.kind === "user" ? mentionsOf(activity) : [];
+    const mentions = activity.actor.kind === "user" ? comment.mentions : [];
     for (const agentId of mentions) {
       if (agentId === executor) continue;
       if (this.#deps.agents.get(agentId) === undefined) {
@@ -870,9 +828,7 @@ export class TaskRunner implements TaskRuns {
       this.#hand({ taskId, agentId }, await saidFor(agentId), true, delivery);
     }
     const forExecutor =
-      options.wake !== false &&
-      (mentions.length === 0 ||
-        (executor !== null && mentions.includes(executor)));
+      options.wake !== false && commentNames(mentions, executor);
     // Words left with a task that will not be worked on again are none of the runner's business,
     // and a task with subtasks is not worked on itself: a run of it that is going (an executor
     // above work someone put under it) still reads them, but nothing wakes one.
@@ -1337,7 +1293,7 @@ export class TaskRunner implements TaskRuns {
       else if (gate?.state === "waiting") reason = "waiting_deps";
       else if (
         machine === undefined ||
-        (machine.id !== this.#deps.machine().id &&
+        (this.#elsewhere(machine.id) &&
           this.#deps.ssh?.standing(machine.id) !== "online")
       )
         reason = "machine_offline";
@@ -1359,12 +1315,22 @@ export class TaskRunner implements TaskRuns {
   }
 
   /**
+   * Whether a run works on another machine than this host's own: the one `#away` holds its runs
+   * for, whose queue waits for its host to be linked, and whose session the host is a thin client
+   * of (`agent-files.ts` says which machine is this one's).
+   */
+  #elsewhere(machineId: string | null): machineId is string {
+    return (
+      machineId !== null && !onThisHost(this.#deps.machine().id, machineId)
+    );
+  }
+
+  /**
    * The machine a run works on, as the queue reads it: this one as it is, an SSH one as its host
    * says; undefined for one that is not this host's any more.
    */
   #machineOf(machineId: string | null): { id: string } | undefined {
-    const primary = this.#deps.machine();
-    if (machineId === null || machineId === primary.id) return primary;
+    if (!this.#elsewhere(machineId)) return this.#deps.machine();
     return this.#deps.ssh?.machineOf(machineId);
   }
 
@@ -1704,7 +1670,7 @@ export class TaskRunner implements TaskRuns {
       };
     // On an SSH machine the session is the machine's, and the host's a thin client of it
     // (`ssh/runtimes.ts`): as the host stops, the run goes on there.
-    const remote = machineId !== this.#deps.machine().id;
+    const remote = this.#elsewhere(machineId);
     live.remote = remote;
 
     // A runtime that takes no tools from the host cannot be told to report on the task, and a run
@@ -1727,7 +1693,9 @@ export class TaskRunner implements TaskRuns {
     // They are made one after another, the first first, and every one is made before the session
     // opens: a task that works in two projects works in both or in neither.
     if (task.workspaceMode === "worktree") {
-      const ssh = this.#deps.ssh;
+      // The machine the work is on: this one, or an SSH host, which makes the worktree and fills
+      // it by the same rules (`machine-work.ts`). Nothing here asks which kind it is.
+      const machine = this.#deps.machineOf(machineId);
       for (const [at, one] of where.entries()) {
         const there =
           one.projectId === project.id ? project : projects.get(one.projectId)!;
@@ -1743,28 +1711,13 @@ export class TaskRunner implements TaskRuns {
         const base = asked.base;
         let made: Worktree;
         try {
-          made = remote
-            ? ((await ssh?.worktree(machineId, "worktree.create", {
-                projectPath: there.path,
-                projectId: there.id,
-                number: task.number,
-                // No base is the checkout's HEAD, as it is here: said as nothing, not as a word.
-                ...(base === null ? {} : { base }),
-                // The branch an earlier run made: made again on it, were its worktree gone.
-                ...(before?.branch == null ? {} : { known: before.branch }),
-              })) as Worktree)
-            : await prepareWorktree(
-                this.#deps.git,
-                {
-                  projectPath: there.path,
-                  projectId: there.id,
-                  number: task.number,
-                  base,
-                  known: before?.branch ?? null,
-                  root: this.#deps.dataDir,
-                },
-                this.#deps.worktreesDir,
-              );
+          made = await machine.worktree({
+            projectPath: there.path,
+            projectId: there.id,
+            number: task.number,
+            base,
+            known: before?.branch ?? null,
+          });
         } catch (error) {
           return {
             ended: {
@@ -1788,25 +1741,20 @@ export class TaskRunner implements TaskRuns {
       }
       if (live.stopped !== undefined)
         return { ended: { status: "interrupted" } };
-    }
-    // The dependencies the project installs, cloned from what an earlier task of the same lockfile
-    // left rather than installed over again (`deps.ts`). This is the host's own machine: a worktree
-    // on an SSH machine is the remote program's to fill, and it has the same rules to apply in its
-    // own time. Nothing of it fails the run — an install the host cannot do is a line in the log,
-    // and the executor installs what it needs as it always did.
-    if (task.workspaceMode === "worktree" && !remote) {
+      // The dependencies the project installs, cloned from what an earlier task of the same
+      // lockfile left rather than installed over again (`deps.ts`), where the machine does not
+      // fill a worktree as it makes it. Nothing of it fails the run — an install that could not be
+      // made is a line in the log, and the executor installs what it needs as it always did.
       for (const one of where) {
         if (live.stopped !== undefined)
           return { ended: { status: "interrupted" } };
         const inProject =
           one.projectId === project.id ? project : projects.get(one.projectId);
         if (inProject === undefined) continue;
-        await prepareDeps({
+        await machine.deps({
           projectPath: inProject.path,
           worktreePath: one.cwd,
-          cacheRoot: depsRoot(this.#deps.worktreesDir),
           projectId: one.projectId,
-          warn: this.#deps.warn,
         });
       }
     }
@@ -1908,17 +1856,12 @@ export class TaskRunner implements TaskRuns {
   ): Promise<{ lines: string[]; images: readonly InputImage[] }> {
     const files = task.descriptionAttachments;
     if (files.length === 0) return { lines: [], images: [] };
-    const onThisMachine =
-      agent.machineId === null || agent.machineId === this.#deps.machine().id;
-    const takes = await this.#deps.sessions.takesImages(
-      agent.runtime,
-      agent.machineId,
-    );
+    const handed = await this.#files.handedTo(agent);
     const told = await this.#deps.attachments.tell(
       { kind: "task", id: task.id },
       files,
-      onThisMachine,
-      { machineId: agent.machineId, images: takes },
+      handed.onThisMachine,
+      { machineId: agent.machineId, images: handed.images },
     );
     return {
       lines: [

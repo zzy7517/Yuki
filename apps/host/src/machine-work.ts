@@ -1,0 +1,258 @@
+/*
+ * One machine, as a rule that works on it asks of it: this host's own, or an SSH host reached by
+ * its remote program. `machines.ts` is the table of which machines there are; this is what one of
+ * them can be asked, once it is named, and the two adapters below are the only places that know
+ * which machine they are. A rule says what a directory of a machine needs — a new project's, a
+ * task's worktree — and the machine it names decides how that is done there.
+ *
+ * The questions are the ones those rules ask, and no others: the machine's path rules, one of its
+ * place ops (`places.ts`, the `MachinePlaceOp` seam), git run there, a path taken away, the
+ * project at one, a directory added as a project, a task's worktree made or found, and the
+ * dependencies a worktree is given. The SSH adapter delegates to `ssh/hosts.ts` (and through it
+ * `ssh/remote.ts`); this machine answers with its own place ops and its own git, run here.
+ */
+import type { MachinePlaceOp } from "@eta/client-contracts";
+import type { PathRules } from "@eta/places";
+import type { NestedScan } from "@eta/client-contracts";
+import {
+  depsRoot,
+  prepareDeps,
+  scanNested,
+  type Worktree,
+} from "@yuki/reposcan";
+import {
+  nodeProjectFilesFs,
+  walkProjectFiles,
+} from "@yuki/remote/project-files";
+import { mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import type { AskGit } from "./git";
+import type { MachineRecord } from "./machines";
+import type { Places } from "./places";
+import type { ProjectRecord, Projects } from "./projects";
+import type { SshHostRecord, SshHosts } from "./ssh/hosts";
+import { shellQuote } from "./ssh/run";
+import { gitHere, prepareWorktree } from "./tasks/workspace";
+import { Refusal } from "./wire";
+
+/** A task's worktree, as a machine makes it: what `@yuki/reposcan`'s rules are asked of it. */
+export interface WorktreeWanted {
+  /** The project's own directory: the checkout the worktree is made of. */
+  readonly projectPath: string;
+  readonly projectId: string;
+  readonly number: number;
+  /** What it starts at; nothing is the checkout's HEAD. */
+  readonly base?: string | null | undefined;
+  /** The branch an earlier run made, when its worktree is gone: made again on it. */
+  readonly known?: string | null | undefined;
+}
+
+/** The dependencies a project installs, for a worktree of it. */
+export interface DepsWanted {
+  readonly projectPath: string;
+  readonly worktreePath: string;
+  readonly projectId: string;
+}
+
+/** One machine, as the rules that work on it ask of it. */
+export interface Machine {
+  /** Its rules for its paths and its folders' names (`~`, a drive). */
+  rules(): Promise<PathRules>;
+  /**
+   * One of its place ops (`MachinePlaceOp`), answered there: this machine's own answer, or a
+   * host's by its remote program (`places.ts`). What failed is thrown as `Places` throws it.
+   */
+  place<T>(op: MachinePlaceOp): Promise<T>;
+  /** Git run on the machine, as `@yuki/reposcan` asks a machine's own git. */
+  git: AskGit;
+  /** Take a path away with everything in it: what a rule that failed made, and nothing else. A path that is not there is nothing to say. */
+  discard(path: string): Promise<void>;
+  /** The project of this machine at a path, however the path is spelled; undefined where there is none. */
+  projectAt(path: string): Promise<ProjectRecord | undefined>;
+  /**
+   * A directory of the machine as a project of it: the one there already, or a new row. A
+   * subdirectory of a repository is the project of the work tree's root, which the machine finds
+   * its own way (`projects.add` here, its remote program's `repos.root` there).
+   */
+  addProject(input: {
+    path: string;
+    name?: string | undefined;
+  }): Promise<{ record: ProjectRecord; existed: boolean }>;
+  /** A directory's files, relative to it, shallow ones first; `limit` stops the walk short. */
+  files(
+    path: string,
+    limit?: number,
+  ): Promise<{ files: string[]; truncated: boolean }>;
+  /** The repositories inside one of its directories, for adding several projects at once. */
+  scanNested(path: string): Promise<NestedScan>;
+  /** A new agent's own directory on the machine: made, and named as the machine writes it. */
+  agentHome(id: string): Promise<{ id: string; home: string }>;
+  /** A task's worktree on the machine, made or found. */
+  worktree(wanted: WorktreeWanted): Promise<Worktree>;
+  /**
+   * Give a worktree the dependencies its project installs (`@yuki/reposcan`'s `prepareDeps`),
+   * cloned from what an earlier task of the same lockfile left where that is cheap. Nothing on a
+   * machine whose own program fills a worktree as it makes it.
+   */
+  deps(wanted: DepsWanted): Promise<void>;
+}
+
+/** The machine an id names, as a rule asks it (`machineAt`). */
+export type MachineOf = (machineId: string) => Machine;
+
+/** What the rules need of the host around them, whichever machine they work on. */
+export interface MachineDeps {
+  /** This host's own machine. */
+  primary: MachineRecord;
+  /** The place ops of every machine, asked the one way of whichever a call names (`places.ts`). */
+  places: Places;
+  projects: Projects;
+  /** The git program this machine's work runs; a test hands in a scripted one. */
+  git: string;
+  /** Where this machine's worktrees go (`host.ts`), and the dependency clones with them. */
+  worktreesDir: string;
+  /** Where this machine keeps an agent's own directory (`host.ts`). */
+  agentsHome: string;
+  /** The SSH hosts; left out, this host has one machine. */
+  ssh?: SshHosts | undefined;
+  warn: (message: string) => void;
+}
+
+/**
+ * The machine `machineId` names: this host's own, or one of its SSH hosts. A machine that is
+ * neither is refused as `unknown_machine`, as everywhere a machine is named.
+ */
+export function machineAt(machineId: string, deps: MachineDeps): Machine {
+  if (machineId === deps.primary.id) return here(deps);
+  if (deps.ssh === undefined)
+    throw new Refusal("unknown_machine", "this host has one machine", {
+      machineId,
+    });
+  return there(deps.ssh, deps.ssh.requireMachine(machineId), deps);
+}
+
+/** This machine: its directories answered here (`@eta/places`), its git in a child process. */
+function here(deps: MachineDeps): Machine {
+  return {
+    rules: async () => deps.places.rules,
+    place: (op) => deps.places.place(deps.primary.id, op),
+    git: gitHere(deps.git).ask,
+    // What a failed rule made goes, and a path that is not there is nothing to say (`force`).
+    discard: async (path) => {
+      await rm(path, { recursive: true, force: true }).catch(() => undefined);
+    },
+    projectAt: (path) => deps.projects.atSpellings(deps.primary.id, path),
+    addProject: async (input) =>
+      await deps.projects.add({
+        machineId: deps.primary.id,
+        // The directory as this machine spells it, read as its own path rules read it.
+        path: await deps.places.directory(input.path),
+        ...(input.name === undefined ? {} : { name: input.name }),
+      }),
+    files: (path, limit) => walkProjectFiles(nodeProjectFilesFs, path, limit),
+    scanNested: async (path) =>
+      await scanNested(await deps.places.directory(path)),
+    agentHome: async (id) => {
+      const home = join(deps.agentsHome, id);
+      await mkdir(home, { recursive: true });
+      return { id, home };
+    },
+    worktree: (wanted) =>
+      prepareWorktree(deps.git, { ...wanted, root: deps.worktreesDir }),
+    deps: async (wanted) => {
+      await prepareDeps({
+        ...wanted,
+        cacheRoot: depsRoot(deps.worktreesDir),
+        warn: deps.warn,
+      });
+    },
+  };
+}
+
+/**
+ * An SSH host's machine: its directories and its git over the connection, by its remote program
+ * where one runs (`ssh/hosts.ts`).
+ */
+function there(
+  ssh: SshHosts,
+  record: SshHostRecord,
+  deps: MachineDeps,
+): Machine {
+  const machineId = record.machineId;
+  return {
+    rules: () => ssh.rules(record),
+    place: (op) => deps.places.place(machineId, op),
+    git: async (args, cwd, what) => {
+      const answer = await ssh.git(machineId, args, cwd);
+      if (answer.missing)
+        return {
+          ok: false,
+          why: "missing",
+          said: `${what}: git is not installed on the host`,
+        };
+      if (answer.code === 0) return { ok: true, stdout: answer.stdout };
+      const said = answer.stderr.trim();
+      return {
+        ok: false,
+        why: answer.timedOut ? "timeout" : "refused",
+        said:
+          said === ""
+            ? `${what} (exit ${answer.code === null ? "nothing" : answer.code})`
+            : said,
+      };
+    },
+    // No place op removes anything: what a rule made goes by the host's own shell, as its folders
+    // are read where its program does not run. That it did not go is not a failure of the call
+    // that is ending.
+    discard: async (path) => {
+      await ssh
+        .run(record, `rm -rf -- ${shellQuote(path)}`)
+        .catch(() => undefined);
+    },
+    projectAt: (path) => deps.projects.atSpellings(machineId, path),
+    addProject: async (input) => {
+      const found = await ssh.probe(machineId, input.path);
+      return deps.projects.addRemote({
+        machineId,
+        path: found.root,
+        repository: found.repository,
+        ...(input.name === undefined ? {} : { name: input.name }),
+      });
+    },
+    files: (path, limit) => ssh.files(machineId, path, limit),
+    // Asked of the machine's program, which asks nothing of ssh when none is joined, and refuses
+    // a path that is not a directory of the host before anything is scanned there.
+    scanNested: async (path) => {
+      ssh.requireProgram(machineId);
+      const there = await ssh.resolve(machineId, path);
+      if (!there.exists)
+        throw new Refusal(
+          "not_found",
+          "there is nothing at that path on the host",
+          { path: there.path },
+        );
+      if (!there.directory)
+        throw new Refusal("not_directory", `${there.path} is not a directory`, {
+          path: there.path,
+        });
+      return await ssh.scanNested(machineId, there.path);
+    },
+    agentHome: async (id) => ({
+      id,
+      home: (await ssh.agentHome(machineId, id)).path,
+    }),
+    worktree: (wanted) =>
+      ssh.worktree(machineId, "worktree.create", {
+        projectPath: wanted.projectPath,
+        projectId: wanted.projectId,
+        number: wanted.number,
+        // No base is the checkout's HEAD, as it is here: said as nothing, not as a word.
+        ...(wanted.base == null ? {} : { base: wanted.base }),
+        // The branch an earlier run made: made again on it, were its worktree gone.
+        ...(wanted.known == null ? {} : { known: wanted.known }),
+      }),
+    // The program makes the worktree and fills it before it answers (`ssh/hosts.ts`,
+    // `worktree`), by the same rules and in its own time.
+    deps: async () => undefined,
+  };
+}

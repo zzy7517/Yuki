@@ -7,6 +7,7 @@ import type {
   TaskActivityView,
   TaskRunView,
 } from "@eta/client-contracts";
+import { statusEntry } from "@eta/client-contracts";
 import { computed, View } from "nsh";
 import { AgentFace } from "../../components/agent-face";
 import { colors, focusRing, Label, row } from "../../components";
@@ -169,15 +170,15 @@ export function groupActivity(input: {
         });
     }
     for (const entry of page.activity) {
-      const to = entry.data.to;
-      if (entry.kind !== "status" || typeof to !== "string") continue;
-      if (!toldStatuses.has(to)) continue;
+      if (entry.kind !== "status") continue;
+      const to = statusEntry(entry.data)?.to;
+      if (to === undefined || !toldStatuses.has(to)) continue;
       events.push({
         id: `task:${task.id}:status:${entry.id}`,
         kind: "taskStatus",
         at: entry.createdAt,
         ...named,
-        status: to as BoardTaskStatus,
+        status: to,
       });
     }
   }

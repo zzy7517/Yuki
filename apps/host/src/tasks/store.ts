@@ -16,6 +16,7 @@ import type {
   TaskRunStatus,
   TaskWorkspaceMode,
 } from "@eta/client-contracts";
+import { conversationData, statusData, titleData } from "@eta/client-contracts";
 /**
  * The task board's rows.
  *
@@ -453,7 +454,10 @@ export class TaskStore {
     };
     const entries: [TaskActivityKind, Record<string, unknown>][] = [];
     if (next.title !== before.title)
-      entries.push(["title", { from: before.title, to: next.title }]);
+      entries.push([
+        "title",
+        titleData({ from: before.title, to: next.title }),
+      ]);
     if (
       next.description !== before.description ||
       !sameAttachments(
@@ -465,20 +469,22 @@ export class TaskStore {
     if (next.status !== before.status)
       entries.push([
         "status",
-        {
+        statusData({
           from: before.status,
           to: next.status,
           ...(changes.statusReason === undefined
             ? {}
             : { reason: changes.statusReason }),
-        },
+        }),
       ]);
-    if (next.conversationId !== before.conversationId) {
+    if (next.conversationId !== before.conversationId)
       entries.push([
         "conversation",
-        { from: before.conversationId, to: next.conversationId },
+        conversationData({
+          from: before.conversationId,
+          to: next.conversationId,
+        }),
       ]);
-    }
     if (entries.length === 0) return before;
     this.#store.transaction(() => {
       this.#store.run(

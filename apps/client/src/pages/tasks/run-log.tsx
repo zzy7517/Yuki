@@ -14,6 +14,7 @@ import { problemText } from "../../services/problem-text";
 import { taskMoment } from "./facts";
 import { useRunBlocks } from "./run-blocks";
 import { runOutcome } from "./run-fold";
+import { runStateText } from "./run-state";
 import { tokens } from "./usage";
 import { useSshHosts } from "../../services/ssh-hosts";
 import {
@@ -125,6 +126,30 @@ export function runDoingText(doing: RunDoing, name: string): string {
   );
 }
 
+/** Who works in a run, by name: the agent mentioned into it, or the task's executor. */
+export function useRunName(executor: () => { name: string } | undefined) {
+  const host = useHost();
+  return (run: TaskRunView) =>
+    (run.agentId === null ? executor()?.name : host.agent(run.agentId)?.name) ??
+    uiText("executor");
+}
+
+/**
+ * The link to the machine of the task's active run, where it is down: what runs there goes on
+ * all the same, and the task says so over its runs.
+ */
+export function useRunLink(item: () => BoardTaskDetail) {
+  const sshHosts = useSshHosts();
+  return () => {
+    const active = liveRuns(item()).filter((line) => activeTaskRun(line.run));
+    // One under way says so for all; one that has not begun waits for the link instead.
+    const line = active.find((one) => one.run.status !== "queued") ?? active[0];
+    if (!line) return undefined;
+    const link = machineLinkOf(sshHosts(), line.run.machineId);
+    return link && { link, what: machineLinkWhat(line.run) };
+  };
+}
+
 /** The time now, ticking each second while `on` holds: what a running run's clock reads. */
 export function runClock(on: () => boolean) {
   const now = signal(Date.now());
@@ -147,21 +172,6 @@ export function runElapsed(run: TaskRunView, now = Date.now()): string {
   return seconds < 60
     ? `${seconds}s`
     : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-}
-
-function runState(run: TaskRunView): string {
-  switch (run.status) {
-    case "completed":
-      return uiText("taskRunDone");
-    case "failed":
-      return uiText("failed");
-    case "interrupted":
-      return uiText("taskRunStopped");
-    case "queued":
-      return uiText("taskRunQueued");
-    default:
-      return uiText("taskRunRunning");
-  }
 }
 
 function triggerOf(run: TaskRunView): string {
@@ -280,7 +290,7 @@ function RunFacts(props: {
         }}
       >
         <Label variant="small" weight={weight.strong}>
-          {runState(props.run)}
+          {runStateText(props.run.status, "log")}
         </Label>
         <Label variant="small">{props.executor}</Label>
         <Label variant="caption" tone="muted">
@@ -346,7 +356,7 @@ function RunFacts(props: {
           </If>
           <If when={(outcome()?.commands ?? 0) > 0}>
             <Label variant="caption">
-              {uiText("runCommands", { count: outcome()!.commands })}
+              {uiText("runCommandCount", { count: outcome()!.commands })}
             </Label>
           </If>
           <If when={props.branch}>
@@ -398,7 +408,7 @@ export function TaskRunLog(props: {
         number: runNumber(props.runs, props.run),
         elapsed: runElapsed(props.run),
       }),
-      runState(props.run),
+      runStateText(props.run.status, "log"),
       machine() && uiText("taskRunMachine", { name: machine()! }),
     ]
       .filter(Boolean)

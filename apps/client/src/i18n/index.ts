@@ -190,9 +190,14 @@ export function uiText(
 ) {
   const chinese = formatLocale() === "zh-CN";
   const text: string = clientMessages[key][chinese ? 1 : 0];
-  return values
-    ? text.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(values[name]))
-    : text;
+  if (values === undefined) return text;
+  // A placeholder the caller did not fill stays as it is written: the text names what is
+  // missing, and `undefined` on the screen reads as a value the database did not have.
+  return text.replace(/\{\{(\w+)\}\}/g, (placeholder, name: string) =>
+    values[name] === undefined || values[name] === null
+      ? placeholder
+      : String(values[name]),
+  );
 }
 
 export function localizedText(english: string, chinese: string) {

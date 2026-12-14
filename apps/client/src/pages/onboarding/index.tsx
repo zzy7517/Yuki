@@ -308,7 +308,7 @@ export function Onboard(props: { phone: boolean; onClose: () => void }) {
                             ? [uiText("sourceApiKey")]
                             : []),
                           uiText("sourceModelCount", {
-                            length: source().models.length,
+                            count: source().models.length,
                           }),
                         ].join(" · ")}
                       </Label>

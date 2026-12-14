@@ -46,16 +46,16 @@ Multica 产品内 Chat 与任务评论在可插话时**默认 steer**（偏好 `
 
 **先分清三层，勿把「Yuki 适配器没接线」说成「CLI / 协议不支持」。**
 
-| 接入                                | 产品 / CLI 是否支持 mid-turn 插话                                                                                                                                                                                                                                                                                                                             | Yuki 适配器现状                                                                                                                                                    |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **oar**（`defaultRuntimes`）        | 视具体 CLI：Claude / Codex / Pi 等有原生 steer；Qwen 等没有。以会话是否暴露 `session.steer` 为准。                                                                                                                                                                                                                                                            | 已接线（有 `steer` 的运行时可用）。                                                                                                                                |
-| **cursor**（`cursor-cli.ts`）       | **支持。** 交互 CLI：`Enter` 在安全边界把排队消息送进当前轮，再 `Enter` 才打断（[CLI changelog v2026.08.11](https://cursor.com/docs/cli/changelog)；[Agent overview](https://cursor.com/docs/agent/overview)）。Headless `--print`：无独立 stdin 插话通道，用 `postToolUse` / `postToolUseFailure` hook 的 `additional_context` 注入（Cursor ≥ 2026.10.14）。 | **已接线**（`cursor-hooks.ts`）：可装托管 hooks 时暴露 `session.steer`；cwd 已有非托管 `hooks.json`、版本过旧等装不上时省略 `steer`，退回 queue。                  |
-| **mistral / vibe**（`vibe-cli.ts`） | **交互 CLI 支持**（[Work with the CLI](https://docs.mistral.ai/vibe/code/cli/work-with-cli)）。原生是 app_server 的 `turn/steer`。`vibe-acp` 的 `session/prompt` 仍走 `turn/start`，忙轮会拒；ACP `session/steer` 在 vibe-acp 3.2.0 未实现。                                                                                                                  | **已接线（优先 app-server）**：PATH 有 `vibe-app-server` 时用其开会话，并暴露 `session.steer` → `turn/steer`；只有 `vibe-acp` 时退回 ACP（仅 queue，与从前一致）。 |
+| 接入                                               | 产品 / CLI 是否支持 mid-turn 插话                                                                                                                                                                                                                                                                                                                             | Yuki 适配器现状                                                                                                                                                               |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **oar**（`defaultRuntimes`）                       | 视具体 CLI：Claude / Codex / Pi 等有原生 steer；Qwen 等没有。以会话是否暴露 `session.steer` 为准。                                                                                                                                                                                                                                                            | 已接线（有 `steer` 的运行时可用）。                                                                                                                                           |
+| **cursor**（`cursor-cli.ts`）                      | **支持。** 交互 CLI：`Enter` 在安全边界把排队消息送进当前轮，再 `Enter` 才打断（[CLI changelog v2026.08.11](https://cursor.com/docs/cli/changelog)；[Agent overview](https://cursor.com/docs/agent/overview)）。Headless `--print`：无独立 stdin 插话通道，用 `postToolUse` / `postToolUseFailure` hook 的 `additional_context` 注入（Cursor ≥ 2026.10.14）。 | **已接线**（`cursor-hooks.ts`）：可装托管 hooks 时暴露 `session.steer`；cwd 已有非托管 `hooks.json`、版本过旧等装不上时省略 `steer`，退回 queue。                             |
+| **mistral / vibe**（oar 的 `createVibeRuntime()`） | Vibe 的交互 CLI 能插话（原生是 `turn/steer`，[Work with the CLI](https://docs.mistral.ai/vibe/code/cli/work-with-cli)）；这里接的是它的 ACP 入口 `vibe-acp`，ACP 3.2.1 没有 `session/steer`，一轮进行中再发 `session/prompt` 答 -32603 "A turn is already running"。                                                                                          | **不暴露 `session.steer`**：本仓库不写 Vibe，用 oar 社区运行方式（`offer.ts`），其 `sessionCapabilities().steer === false`，忙轮发不进去，走第 3 条退路——本轮结束后再开一轮。 |
 
 **结论：**
 
 1. 交互 CLI 能插话——文档成立。
-2. Yuki 适配器：Cursor（hooks）与 Vibe（`vibe-app-server`）已暴露 `session.steer`；装不上 hooks 或只有 `vibe-acp` 时仍走 ADR 第 3 条退路。
+2. 本仓库写的适配器只有 Cursor（`cursor-hooks.ts`）：装得上托管 hooks 时暴露 `session.steer`，装不上时走第 3 条退路。Vibe 用 oar 的 `createVibeRuntime()`，不暴露 `session.steer`，一律走退路。
 3. 不改变「默认尝试 steer、失败有退路」的产品约束。
 
 ## 后果
@@ -63,16 +63,16 @@ Multica 产品内 Chat 与任务评论在可插话时**默认 steer**（偏好 `
 - 新的发送入口必须遵守本 ADR；代码评审时核对 `mode` / `#hand` 是否默认插话。
 - 与 `docs/DESIGN.md` §1「用的时候要感到事情在自己手里」一致：纠偏不必先停再开。
 
-## 现状（2026-12-03）
+## 现状（2026-12-03，运行时一行 2026-12-12 更正）
 
-| 入口                                     | 约束要求                 | 现状                                                                           |
-| ---------------------------------------- | ------------------------ | ------------------------------------------------------------------------------ |
-| 任务评论                                 | 运行中默认 steer         | 已符合（合约 + `runner.#hand`）                                                |
-| 群聊：插入到某条回复（`insert-message`） | steer                    | 已符合（`mode: "steer"`）                                                      |
-| 群聊：主输入框发信（`composer-draft`）   | 默认 steer               | 已符合（`mode: "steer"`）                                                      |
-| 主机 `conversations.send` 省略 `mode`    | 默认 steer               | 已符合（`mode !== "queue"` 即 join）                                           |
-| 乐观 UI / 收件人提示                     | 不按排队猜位置；提示插话 | 已符合（`waitsForOf` 对 steer 返回空；文案「插话到当前这一轮」）               |
-| 各运行时都能 mid-turn 插话               | 不要求；失败有退路       | oar / Cursor hooks / Vibe app-server 已接线；仅 vibe-acp 或 hooks 装不上时退路 |
+| 入口                                     | 约束要求                 | 现状                                                                                |
+| ---------------------------------------- | ------------------------ | ----------------------------------------------------------------------------------- |
+| 任务评论                                 | 运行中默认 steer         | 已符合（合约 + `runner.#hand`）                                                     |
+| 群聊：插入到某条回复（`insert-message`） | steer                    | 已符合（`mode: "steer"`）                                                           |
+| 群聊：主输入框发信（`composer-draft`）   | 默认 steer               | 已符合（`mode: "steer"`）                                                           |
+| 主机 `conversations.send` 省略 `mode`    | 默认 steer               | 已符合（`mode !== "queue"` 即 join）                                                |
+| 乐观 UI / 收件人提示                     | 不按排队猜位置；提示插话 | 已符合（`waitsForOf` 对 steer 返回空；文案「插话到当前这一轮」）                    |
+| 各运行时都能 mid-turn 插话               | 不要求；失败有退路       | oar / Cursor hooks 能插话；Vibe（oar 的 `vibe-acp`）与装不上 hooks 的 Cursor 走退路 |
 
 任务评论在执行者有进行中的运行时，发送前可以选择排队、停掉并从头开始，或只留下。没选时仍是 steer。群聊要排队仍须由调用方传 `mode: "queue"`。
 

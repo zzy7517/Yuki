@@ -45,7 +45,9 @@ import {
   archivedEntry,
   dependencyEntry,
   parentEntry,
+  statusEntry,
   subtaskEntry,
+  titleEntry,
   unarchivedEntry,
 } from "@eta/client-contracts";
 import { serveMcpTools } from "@botiverse/oar";
@@ -265,16 +267,31 @@ function reading(deps: TaskReadingDeps) {
       : `Back on the board: something new happened on it (${read.cause}).`;
   };
 
+  /** A move kept as a value, in words: the status or the title it went from and to. */
+  const moveSaid = (activity: TaskActivityView): string | null => {
+    const moved = (from: string | null, to: string) =>
+      `${from ?? "nothing"} -> ${to}`;
+    if (activity.kind === "status") {
+      const move = statusEntry(activity.data);
+      return move === undefined ? null : moved(move.from ?? null, move.to);
+    }
+    if (activity.kind === "title") {
+      const retitled = titleEntry(activity.data);
+      return retitled === undefined ? null : moved(retitled.from, retitled.to);
+    }
+    return null;
+  };
+
   const entry = (activity: TaskActivityView): string => {
     const { data } = activity;
     const said =
       (activity.kind === "dependency"
         ? dependencySaid(data)
-        : (treeSaid(activity) ?? archiveSaid(activity))) ??
+        : (treeSaid(activity) ??
+          archiveSaid(activity) ??
+          moveSaid(activity))) ??
       activity.body ??
-      (activity.kind === "status" || activity.kind === "title"
-        ? `${String(data.from)} -> ${String(data.to)}`
-        : "");
+      "";
     return (
       `${new Date(activity.createdAt).toISOString()} [${activity.kind}] ` +
       `${whoIs(activity.actor)}${said === "" ? "" : `: ${said}`}`

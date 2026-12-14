@@ -179,7 +179,6 @@ export const pluginsMessages = {
   pluginSkillsHeading: ["Skills", "技能"],
   pluginNoSkills: ["No skills", "没有技能"],
   testConnection: ["Test connection", "测试连接"],
-  testing: ["Testing…", "正在测试…"],
   testOk: ["Connected", "已连接"],
   testFailed: ["Failed", "连接失败"],
   testNeedsLogin: ["Needs login", "需要登录"],

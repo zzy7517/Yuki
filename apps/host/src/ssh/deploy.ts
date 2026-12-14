@@ -469,9 +469,7 @@ export class Deployer {
           await this.#joinedAndAttach(hostId, existing);
           return { program: existing, failure: null, update: false };
         }
-        const status = await existing.request<{
-          sessions: { live: boolean; running?: boolean; unread?: boolean }[];
-        }>("daemon.status");
+        const status = await existing.request("daemon.status", {});
         // What a build is kept for: work under way (a turn a session has not ended), or what a
         // session said that no host has read yet. A daemon of a build that says neither is asked
         // of `live` alone: its sessions are kept, whatever is going on in them.

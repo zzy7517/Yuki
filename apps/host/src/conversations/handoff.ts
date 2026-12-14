@@ -7,13 +7,7 @@
  * on purpose, and switching agents does not bring them back.
  */
 import type { MessageView } from "@eta/client-contracts";
-
-const IN_FLIGHT = new Set([
-  "queued",
-  "working",
-  "waiting_for_input",
-  "stopping",
-]);
+import { IN_FLIGHT } from "./store";
 
 export interface Handoff {
   text: string;
@@ -58,7 +52,7 @@ export function messageHandoff(input: {
       if (!blocked) seen = Math.max(seen, row.seq);
       continue;
     }
-    if (IN_FLIGHT.has(row.status)) {
+    if (IN_FLIGHT.includes(row.status)) {
       blocked = true;
       lines.push(`${input.nameOf(row)} is still writing a reply.`);
       continue;

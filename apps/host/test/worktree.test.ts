@@ -83,7 +83,7 @@ describe("a task's worktree on this machine", () => {
         projectPath: project,
         projectId: "p1",
         number: 1,
-        root: join(dir, "data"),
+        root: join(dir, "data", "worktrees"),
       });
     } finally {
       for (const [name, value] of Object.entries(before))
@@ -120,7 +120,7 @@ describe("a task's worktree on this machine", () => {
       projectPath: project,
       projectId: "p1",
       number: 1,
-      root: join(dir, "data"),
+      root: join(dir, "data", "worktrees"),
     }).then(
       () => {
         throw new Error("it was made");
@@ -139,7 +139,7 @@ describe("a task's worktree on this machine", () => {
       projectPath: join(dir, "plain"),
       projectId: "p1",
       number: 1,
-      root: join(dir, "data"),
+      root: join(dir, "data", "worktrees"),
     }).then(
       () => {
         throw new Error("it was made");

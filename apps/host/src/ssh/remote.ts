@@ -23,6 +23,7 @@ import type { SshRemoteInfo } from "@eta/client-contracts";
 import {
   encodeFrame,
   encodeJson,
+  ErrorCode,
   FrameDecoder,
   FrameType,
   KEEPALIVE_MS,
@@ -30,31 +31,20 @@ import {
   SENTINEL_MS,
   SentinelReader,
   TIMEOUT_MS,
+  type Attached,
+  type ControlAnswers,
+  type ControlCall,
+  type ControlOp,
+  type Hello,
   type JsonRpcMessage,
   type JsonRpcResponse,
+  type MethodName,
+  type ParamsOf,
+  type ReplyOf,
+  type Started,
 } from "@yuki/remote/protocol";
 import { Refusal } from "../wire";
 import type { SshStream } from "./run";
-
-/** What the daemon said of itself and of its machine (`hello`). */
-export interface RemoteHello {
-  name: string;
-  version: string;
-  protocol: number;
-  oar: string;
-  node: string;
-  execPath: string;
-  sha256: string;
-  platform: string;
-  arch: string;
-  libc: string | null;
-  pid: number;
-  capabilities: string[];
-  runtimes: string[];
-  idleMs: number;
-  retainBytes: number;
-  home: string;
-}
 
 /** A refusal as the daemon made it: its code, its sentence, what it kept of the matter. */
 export class RemoteRefusal extends Refusal {
@@ -108,10 +98,6 @@ export interface RemoteOptions {
   readonly requestMs?: number;
 }
 
-/** The daemon's own codes, as the host reads them (`apps/remote/src/protocol.ts`). */
-const GAP = -32001;
-const UNKNOWN_SESSION = -32002;
-
 /** The last few lines of what ssh said, for the Details. */
 function lastLines(text: string): string {
   const said = text
@@ -132,7 +118,7 @@ interface Waiting {
 
 /** The client of one daemon over one connection. */
 export class RemoteProgram {
-  #hello: RemoteHello | null = null;
+  #hello: Hello | null = null;
   readonly #stream: SshStream;
   readonly #timings: {
     timeoutMs: number;
@@ -218,7 +204,7 @@ export class RemoteProgram {
   }
 
   /** What the daemon said of itself; before the hello was answered there is none. */
-  get hello(): RemoteHello {
+  get hello(): Hello {
     const hello = this.#hello;
     if (hello === null)
       throw new Error("the remote program has not said hello yet");
@@ -342,7 +328,7 @@ export class RemoteProgram {
       );
     }
     clearTimeout(timer);
-    let hello: RemoteHello;
+    let hello: Hello;
     try {
       hello = await client.request("hello", {}, sentinelMs);
     } catch (error) {
@@ -380,12 +366,36 @@ export class RemoteProgram {
     return client;
   }
 
-  /** A request answered with its result; a refusal as the daemon made it; the end of the client otherwise. */
-  async request<T = Record<string, unknown>>(
-    method: string,
-    params: Record<string, unknown> = {},
+  /**
+   * A request answered with its result, its name and shapes from the protocol's one catalog
+   * (`@yuki/remote/protocol`, `Methods`); a refusal as the daemon made it; the end of the client
+   * otherwise.
+   */
+  async request<M extends MethodName>(
+    method: M,
+    params: ParamsOf<M>,
     limitMs?: number,
-  ): Promise<T> {
+  ): Promise<ReplyOf<M>> {
+    return (await this.#ask(method, params, limitMs)) as ReplyOf<M>;
+  }
+
+  /** A control of a session there: what it answers is its op's own (`ControlAnswers`). */
+  async control<O extends ControlOp>(
+    call: ControlCall<O>,
+    limitMs?: number,
+  ): Promise<ControlAnswers[O]> {
+    return (await this.#ask(
+      "session.control",
+      call,
+      limitMs,
+    )) as ControlAnswers[O];
+  }
+
+  async #ask(
+    method: string,
+    params: Record<string, unknown>,
+    limitMs?: number,
+  ): Promise<unknown> {
     if (this.#ended !== null)
       throw new RemoteRefusal(
         -1,
@@ -411,7 +421,7 @@ export class RemoteProgram {
         message.error.message,
         message.error.data,
       );
-    return message.result as T;
+    return message.result;
   }
 
   /** A notification: nothing is answered. */
@@ -442,13 +452,11 @@ export class RemoteProgram {
   }
 
   /** Open a session on the machine, reading its stream from the first record. */
-  async startSession<
-    T extends { sessionId: string; hostId: string } = {
-      sessionId: string;
-      hostId: string;
-    },
-  >(params: Record<string, unknown>, limitMs?: number): Promise<T> {
-    const opened = await this.request<T>("session.start", params, limitMs);
+  async startSession(
+    params: ParamsOf<"session.start">,
+    limitMs?: number,
+  ): Promise<Started> {
+    const opened = await this.request("session.start", params, limitMs);
     // The records the start produced came before its answer: the stream was read to the last of them.
     const last = this.#seen.get(opened.sessionId) ?? -1;
     this.attached.set(opened.sessionId, last);
@@ -463,13 +471,10 @@ export class RemoteProgram {
   }
 
   /** Attach to a session again from where its stream was read to: what came since is replayed. */
-  async attach(
-    sessionId: string,
-    limitMs?: number,
-  ): Promise<Record<string, unknown>> {
+  async attach(sessionId: string, limitMs?: number): Promise<Attached> {
     const session = this.#sessions.get(sessionId);
     const afterSeq = session?.lastSeq ?? -1;
-    const attached = await this.request<Record<string, unknown>>(
+    const attached = await this.request(
       "session.attach",
       { sessionId, afterSeq },
       limitMs,
@@ -532,11 +537,12 @@ export class RemoteProgram {
         // the host's record of the session is nothing now either way, and the consumer is told by the closed one.
         if (
           error instanceof RemoteRefusal &&
-          (error.remoteCode === GAP || error.remoteCode === UNKNOWN_SESSION)
+          (error.remoteCode === ErrorCode.gap ||
+            error.remoteCode === ErrorCode.unknown_session)
         ) {
           session.dead = true;
           session.reason =
-            error.remoteCode === GAP
+            error.remoteCode === ErrorCode.gap
               ? "what the daemon kept of it was lost"
               : "not known on the machine any more";
           for (const handler of this.#handlers.get("session.closed") ?? [])

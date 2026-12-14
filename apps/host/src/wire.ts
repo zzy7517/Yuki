@@ -4,6 +4,12 @@
  * cordis: there is no plugin loader here, a module is a function that registers and returns.
  */
 import type { CallFrame } from "@eta/client-wire-proto";
+import type {
+  OperationActions,
+  OperationArgsOf,
+  OperationResultOf,
+  OperationTarget,
+} from "@eta/client-contracts";
 import type { OpMeta } from "./pipe/types";
 import type { Wire } from "./pipe/wire-service";
 import { createHash } from "node:crypto";
@@ -46,11 +52,26 @@ function revisionOf(value: unknown): string {
 }
 
 /**
+ * A field of `A` that can be read as `V`. An operation whose args the catalog does not write down
+ * (`unknown`, which is most of them) takes any field: the handler is the only check there is.
+ */
+type ArgKey<A, V> = [keyof A] extends [never]
+  ? string
+  : Extract<
+      { [K in keyof A]-?: NonNullable<A[K]> extends V ? K : never }[keyof A],
+      string
+    >;
+
+/**
  * A call's arguments, read with the complaints a client can act on. The wire carries untrusted
  * JSON, so nothing is assumed: a missing or mistyped field is an error naming the call and the
  * field.
+ *
+ * `A` is what the catalog (`@eta/client-contracts`) says this call's args are: with one, a field
+ * it does not name, or one read as the wrong type, does not compile. Without one, every field
+ * name is allowed and each is checked at runtime, as it comes.
  */
-export class Args {
+export class Args<A = unknown> {
   readonly #values: Record<string, unknown>;
   readonly #call: string;
 
@@ -62,30 +83,55 @@ export class Args {
     this.#values = raw as Record<string, unknown>;
   }
 
-  /** A string that is there and not blank. */
-  string(key: string): string {
-    const value = this.optionalString(key);
-    if (value === undefined || value.trim() === "")
-      throw new Error(`${this.#call} needs ${key}`);
-    return value;
+  /** A field as it came: the key checks are for the reader, the value is still the wire's. */
+  #field(key: string): unknown {
+    return this.#values[key];
   }
 
-  /** A string if one was sent; `undefined` when the field is absent. */
-  optionalString(key: string): string | undefined {
-    const value = this.#values[key];
+  /** A string field, or `undefined` when it is absent; anything else is refused. */
+  #string(key: string): string | undefined {
+    const value = this.#field(key);
     if (value === undefined) return undefined;
     if (typeof value !== "string")
       throw new TypeError(`${this.#call}: ${key} must be a string`);
     return value;
   }
 
-  /** A string, or `null` to clear it, or `undefined` for "leave it". */
-  nullableString(key: string): string | null | undefined {
-    return this.#values[key] === null ? null : this.optionalString(key);
+  /** An integer field, or `undefined` when it is absent; anything else is refused. */
+  #integer(key: string): number | undefined {
+    const value = this.#field(key);
+    if (value === undefined) return undefined;
+    if (typeof value !== "number" || !Number.isInteger(value))
+      throw new TypeError(`${this.#call}: ${key} must be an integer`);
+    return value;
   }
 
-  optionalBoolean(key: string): boolean | undefined {
-    const value = this.#values[key];
+  /** A string that is there and not blank. */
+  string<K extends string & ArgKey<A, string>>(key: K): string {
+    const value = this.#string(key);
+    if (value === undefined || value.trim() === "")
+      throw new Error(`${this.#call} needs ${key}`);
+    return value;
+  }
+
+  /** A string if one was sent; `undefined` when the field is absent. */
+  optionalString<K extends string & ArgKey<A, string | undefined>>(
+    key: K,
+  ): string | undefined {
+    return this.#string(key);
+  }
+
+  /** A string, or `null` to clear it, or `undefined` for "leave it". */
+  nullableString<K extends string & ArgKey<A, string | null | undefined>>(
+    key: K,
+  ): string | null | undefined {
+    return this.#field(key) === null ? null : this.#string(key);
+  }
+
+  optionalBoolean<K extends string & ArgKey<A, boolean | undefined>>(
+    key: K,
+  ): boolean | undefined {
+    const value = this.#field(key);
     if (value === undefined) return undefined;
     if (typeof value !== "boolean")
       throw new TypeError(`${this.#call}: ${key} must be true or false`);
@@ -93,33 +139,35 @@ export class Args {
   }
 
   /** An integer that is there. */
-  integer(key: string): number {
-    const value = this.optionalInteger(key);
+  integer<K extends string & ArgKey<A, number>>(key: K): number {
+    const value = this.#integer(key);
     if (value === undefined) throw new TypeError(`${this.#call} needs ${key}`);
     return value;
   }
 
-  optionalInteger(key: string): number | undefined {
-    const value = this.#values[key];
-    if (value === undefined) return undefined;
-    if (typeof value !== "number" || !Number.isInteger(value))
-      throw new TypeError(`${this.#call}: ${key} must be an integer`);
-    return value;
+  optionalInteger<K extends string & ArgKey<A, number | undefined>>(
+    key: K,
+  ): number | undefined {
+    return this.#integer(key);
   }
 
   /** An integer, or `null` to clear it, or `undefined` for "leave it". */
-  nullableInteger(key: string): number | null | undefined {
-    return this.#values[key] === null ? null : this.optionalInteger(key);
+  nullableInteger<K extends string & ArgKey<A, number | null | undefined>>(
+    key: K,
+  ): number | null | undefined {
+    return this.#field(key) === null ? null : this.#integer(key);
   }
 
   /** A field as it came, for a handler that checks its shape itself. */
-  raw(key: string): unknown {
-    return this.#values[key];
+  raw<K extends string & ArgKey<A, unknown>>(key: K): unknown {
+    return this.#field(key);
   }
 
   /** A list of strings; absent is empty. */
-  strings(key: string): string[] {
-    const value = this.#values[key];
+  strings<K extends string & ArgKey<A, string[] | undefined>>(
+    key: K,
+  ): string[] {
+    const value = this.#field(key);
     if (value === undefined) return [];
     if (
       !Array.isArray(value) ||
@@ -133,18 +181,29 @@ export class Args {
 /**
  * Register an action whose whole answer is what `run` returns; what it throws is the call's
  * error (`Refusal` for one a client can act on).
+ *
+ * The action has to be one the catalog (`@eta/client-contracts`) knows, and a target whose answer
+ * the catalog writes down has to be answered with that shape: the names and the results the two
+ * ends agree on are declared once, there.
  */
-export function op(
+export function op<
+  T extends OperationTarget,
+  A extends OperationActions[T][number],
+>(
   wire: Wire,
-  target: string,
-  action: string,
-  run: (args: Args) => unknown | Promise<unknown>,
+  target: T,
+  action: A,
+  run: (
+    args: Args<OperationArgsOf<T, A>>,
+  ) => OperationResultOf<T, A> | Promise<OperationResultOf<T, A>>,
   meta: OpMeta = {},
 ): () => void {
   return wire.handle(
     target,
     action,
-    async (call) => ({ result: await run(new Args(call)) }),
+    async (call) => ({
+      result: await run(new Args<OperationArgsOf<T, A>>(call)),
+    }),
     meta,
   );
 }

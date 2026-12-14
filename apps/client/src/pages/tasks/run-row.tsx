@@ -11,23 +11,7 @@ import { taskMoment } from "./facts";
 import { useRunBlocks } from "./run-blocks";
 import { latestSteps, runningActivity, runSteps } from "./run-fold";
 import { isActiveRunStatus, runClock, runElapsed } from "./run-log";
-
-function statusWord(status: TaskRunView["status"]): string {
-  switch (status) {
-    case "completed":
-      return uiText("taskRunDone");
-    case "failed":
-      return uiText("failed");
-    case "interrupted":
-      return uiText("taskRunStopped");
-    case "queued":
-      return uiText("taskRunQueued");
-    case "starting":
-      return uiText("runStarting");
-    default:
-      return uiText("taskRunRunning");
-  }
-}
+import { runStateText } from "./run-state";
 
 function RunMark(props: { status: TaskRunView["status"] }) {
   if (props.status === "failed")
@@ -72,10 +56,10 @@ export function RunTimelineRow(props: {
   const steps = () => runSteps(blocks());
   const windowed = () => latestSteps(steps(), earlier());
   const active = () => isActiveRunStatus(props.run.status);
-  const word = () => {
-    if (props.run.status !== "running") return statusWord(props.run.status);
-    return runningActivity(blocks()) || statusWord(props.run.status);
-  };
+  const word = () =>
+    props.run.status === "running"
+      ? runningActivity(blocks()) || runStateText("running", "timeline")
+      : runStateText(props.run.status, "timeline");
   const buttonSize = () => (touchScreen ? control.touch : control.sm);
   function stop() {
     const taskId = props.taskId;

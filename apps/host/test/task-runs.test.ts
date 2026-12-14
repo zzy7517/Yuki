@@ -17,6 +17,7 @@ import type {
   ConversationSummary,
   InboxResponse,
   InboxResults,
+  InboxItemView,
   InteractionView,
   ProjectResults,
   ProjectView,
@@ -4639,6 +4640,81 @@ describe("a task in several projects", { timeout: 30_000 }, () => {
   });
 });
 
+/* ---------------------------------------------------------------- the inbox row */
+
+/** The rows the inbox hands a client, newest first, once it follows the target. */
+const inboxItems = (world: World): InboxItemView[] =>
+  section<InboxItemView[]>(world.client, "inbox", "items") ?? [];
+
+describe("a task's inbox row", () => {
+  it("says a task is ready for review when its executor reports", async () => {
+    const ada = model(finishes("Added hello.txt."));
+    const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
+    try {
+      await world.follow("inbox");
+      const made = await task({ title: "Greet" });
+      await page(world, made.id);
+      await runIs(world, made.id, "completed");
+      await taskIs(world, made.id, "in_review");
+      await until(
+        () => inboxItems(world).some((row) => row.kind === "review"),
+        "the task's row to say it is ready for review",
+      );
+      expect(
+        inboxItems(world).find((row) => row.taskId === made.id),
+      ).toMatchObject({
+        kind: "review",
+        detail: "Ready for review",
+        status: "in_review",
+        unread: true,
+      });
+    } finally {
+      await world.stop();
+    }
+  }, 30_000);
+
+  it("is published when an agent's own tool changes it", async () => {
+    const ada = model(finishes("Added hello.txt."), async (turn, tools) => {
+      const said = await served(tools).call("mark_inbox_read", {
+        tasks: ["#1"],
+      });
+      turn.say(said.text);
+    });
+    const { world, conversation, task } = await yard({
+      runtimes: [claude(ada.turn)],
+    });
+    try {
+      await world.follow("inbox");
+      const made = await task({ title: "Greet" });
+      await page(world, made.id);
+      await runIs(world, made.id, "completed");
+      const row = (id: string) =>
+        inboxItems(world).find((each) => each.taskId === id);
+      await until(() => row(made.id)?.kind === "review", "the review row");
+      expect(row(made.id)!.unread).toBe(true);
+
+      // The chat's agent tidies the inbox with its own tool, not through a call of the client's.
+      // The row is published all the same: the inbox says when it moved.
+      const { replies } = await world.send({
+        conversationId: conversation.id,
+        text: "I have seen it.",
+      });
+      const reply = await world.settled(
+        conversation.id,
+        replies[0]!.id,
+        "done",
+      );
+      expect(reply.text).toBe("Marked 1 inbox row read.");
+      await until(
+        () => row(made.id)?.unread === false,
+        "the row to read as read",
+      );
+    } finally {
+      await world.stop();
+    }
+  }, 30_000);
+});
+
 /* ---------------------------------------------------------------- a task's question to the user */
 
 /** The questions the client holds from the inbox target, once it follows it. */
@@ -5438,6 +5514,41 @@ describe("a task's question to the user", () => {
         sessionId: first.sessionId,
       });
       expect(ada.told[1]!.input).toContain("Use greeting.txt.");
+    } finally {
+      await world.stop();
+    }
+  }, 30_000);
+
+  it("keeps the question waiting when the comment is a note, which is handed to nobody", async () => {
+    const ada = model(asks("Which name should the file have?"));
+    const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
+    try {
+      const made = await task({ title: "Greet", description: "Say hello." });
+      await page(world, made.id);
+      await runIs(world, made.id, "completed");
+      await world.follow("inbox");
+      const card = pendingIn(world);
+
+      // A note (`record`) is kept on the timeline and handed to nobody, the executor included
+      // (`runner.ts`, `deliver`): it is no answer, so the card stays and the task keeps waiting.
+      await world.call("tasks", "comment", {
+        taskId: made.id,
+        body: "Just a note.",
+        delivery: "record",
+      });
+      await until(
+        () =>
+          logOf(world, made.id).some(
+            (entry) =>
+              entry.kind === "comment" && entry.body === "Just a note.",
+          ),
+        "the note to be on the timeline",
+      );
+      expect(questionsOf(world, made.id).map((one) => one.status)).toEqual([
+        "pending",
+      ]);
+      expect(pendingIn(world).id).toBe(card.id);
+      expect(ada.told).toHaveLength(1);
     } finally {
       await world.stop();
     }

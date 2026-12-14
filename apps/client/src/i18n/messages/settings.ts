@@ -322,7 +322,6 @@ export const settingsMessages = {
   sourceName: ["Source name", "来源名称"],
   subscriptions: ["Subscriptions", "订阅登录"],
   test: ["Test", "测试"],
-  testing: ["Testing…", "测试中…"],
   thinkingLevel: ["Thinking level", "思考档"],
   thinkingCleared: [
     "The new model does not take {{level}}; set back to the model's default.",
