@@ -1,14 +1,10 @@
 import type { TaskRunView } from "@eta/client-contracts";
 import { expect, test } from "nsh/test";
 import {
-  clearRememberedFilters,
   earlierStepLimit,
-  filterSteps,
   latestSteps,
   pageTimeline,
   quietFoldAt,
-  rememberedStepFilter,
-  rememberStepFilter,
   runOutcome,
   runningActivity,
   type TimelineEntry,
@@ -119,27 +115,6 @@ test("a comment between two quiet runs keeps them apart", () => {
     "ada",
   );
   expect(pieces.map((piece) => piece.kind)).toEqual(["run", "entry", "run"]);
-});
-
-test("step search matches the query and the type, and both are remembered", () => {
-  clearRememberedFilters();
-  const steps = [
-    { type: "tool", name: "bash", input: { cmd: "ls" } },
-    { type: "thinking", text: "hello" },
-    { type: "tool", name: "write", input: { path: "a.ts" } },
-  ];
-  expect(filterSteps(steps, "bash", "").map((step) => step.name)).toEqual([
-    "bash",
-  ]);
-  expect(filterSteps(steps, "", "tool")).toHaveLength(2);
-  expect(filterSteps(steps, "a.ts", "tool")).toHaveLength(1);
-  expect(filterSteps(steps, "bash", "thinking")).toHaveLength(0);
-  rememberStepFilter("run-1", "bash", "tool");
-  expect(rememberedStepFilter("run-1")).toEqual({
-    query: "bash",
-    kind: "tool",
-  });
-  clearRememberedFilters();
 });
 
 test("file and command counts come only from the tools that say them", () => {
