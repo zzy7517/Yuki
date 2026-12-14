@@ -1,0 +1,24 @@
+apps/client/src/components/agent-face.tsx
+  h_7d719833ef4700 3-4,11,14,46,48-56,79-85,91-92,138-157
+apps/client/src/components/avatar-custom.ts
+  h_7d719833ef4700 4-5,16-18,26-28,32
+apps/client/src/pages/settings/agents/avatar.tsx
+  h_7d719833ef4700 29,31,78-85,224-229,369-396
+apps/client/test/agent-avatar.test.tsx
+  h_7d719833ef4700 14,28,66-75
+apps/client/test/avatar-custom.test.ts
+  h_7d719833ef4700 10,30-33
+apps/client/test/fixtures/agent-avatar.tsx
+  h_7d719833ef4700 21,27,39-44,47,100-101,107
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a7d9a236795bf700445fd0c8c95db71401201488",
+  "prompts": {},
+  "humans": {
+    "h_7d719833ef4700": {
+      "author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
