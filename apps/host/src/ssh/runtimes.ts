@@ -59,6 +59,7 @@ import {
   type SkillEntry,
   type InstallationProbeOptions,
   type InstallationSnapshot,
+  type InventoryOptions,
   type InputOptions,
   type ListModelsOptions,
   type ListModelsResult,
@@ -81,114 +82,22 @@ import {
   type SessionResources,
 } from "@botiverse/oar";
 import type { AgentRuntimeInfo } from "@eta/client-contracts";
-import { ErrorCode } from "@yuki/remote/protocol";
+import {
+  ErrorCode,
+  type Attached,
+  type ControlAnswers,
+  type ControlOp,
+  type Inventory,
+  type MembersReply,
+  type MethodName,
+  type ParamsOf,
+  type RemoteSessionStatus,
+  type ReplyOf,
+  type Started,
+} from "@yuki/remote/protocol";
 import { rowOf, RUNTIME_UNNAMED } from "@yuki/runtimes";
 import { Refusal } from "../wire";
 import { RemoteProgram, RemoteRefusal } from "./remote";
-
-/** What the machine says of a runtime (`runtime.inventory`): its declarations and what it found installed. */
-interface Inventory {
-  readonly id: string;
-  readonly brand: RuntimeBrand;
-  readonly execution: "process" | "in_process" | null;
-  readonly placement: PlacementRequest;
-  readonly minVersion?: string;
-  readonly verifiedPlatforms?: readonly RuntimePlatform[];
-  readonly installation: InstallationSnapshot | undefined;
-  readonly refusedSessionOptions?: Record<string, string>;
-  readonly resumedSessionOptions?: ResumedSessionOptions;
-  readonly mcpToolsListChanged?: McpToolsListChanged;
-  readonly manualCompaction?: ManualCompaction;
-  readonly capabilities?: SessionCapabilityDeclaration;
-  readonly has: {
-    listModels: boolean;
-    authStatus: boolean;
-    install: boolean;
-    login: boolean;
-  };
-}
-
-/** Which of the optional members the session on the machine has. */
-export interface Members {
-  readonly steer: boolean;
-  readonly withdraw: boolean;
-  readonly stopTask: boolean;
-  readonly compact: boolean;
-  /**
-   * The daemon's control op `compact` exists. Older daemons advertise `compact` from the session
-   * member and reject the op, so a host calls it only when this is set.
-   */
-  readonly compactControl?: boolean;
-  readonly answerQuestion: boolean;
-  /** The session was opened with native goals. */
-  readonly goal?: boolean;
-  /** The daemon's control ops `goalSet`, `goalRead` and `goalClear` exist. */
-  readonly goalControl?: boolean;
-  readonly resources: boolean;
-  readonly contextBreakdown: boolean;
-  readonly nativeSessionFile: boolean;
-  readonly lastModelRequest: boolean;
-}
-
-/** What `session.start` answers: what the session is, as the machine opened it. */
-export interface Started {
-  readonly sessionId: string;
-  readonly hostId: string;
-  readonly runtimeId: string;
-  readonly capabilities: SessionCapabilities;
-  readonly placement: Session["placement"];
-  readonly members: Members;
-  readonly lastSeq: number;
-}
-
-/** What `session.attach` answers: the same of a session the host takes up again, and how far its records were replayed. */
-interface Attached {
-  readonly sessionId: string;
-  readonly hostId: string;
-  readonly runtimeId: string;
-  readonly capabilities: SessionCapabilities;
-  readonly placement: Session["placement"];
-  readonly members: Members;
-  readonly fromSeq: number;
-  readonly toSeq: number;
-  readonly replayed: number;
-  readonly dead: boolean;
-  readonly reason: string | null;
-  /** The host's tools the session was opened with, by bridge: served again by a host that takes the session up. */
-  readonly bridges: readonly { bridgeId: string; name: string }[];
-}
-
-/** What `session.members` answers. */
-interface MembersReply {
-  readonly resources?: SessionResources | { error: string } | null;
-  readonly contextBreakdown?: ContextBreakdown | { error: string } | null;
-  readonly nativeSessionFile?: string | { error: string } | null;
-  readonly model: unknown;
-  readonly effort: unknown;
-  readonly usage: unknown;
-  readonly contextUsage: unknown;
-  readonly status: unknown;
-  readonly dead: boolean;
-  readonly reason: string | null;
-  readonly firstSeq: number;
-  readonly lastSeq: number;
-}
-
-/** A session the daemon has, as `daemon.status` says of it. */
-interface RemoteSessionStatus {
-  readonly sessionId: string;
-  readonly hostId: string;
-  readonly runtimeId: string;
-  readonly cwd: string | null;
-  readonly live: boolean;
-  /** A turn under way in it, as the runtime there says (not said by a daemon of an earlier build). */
-  readonly running?: boolean;
-  /** Whether it said what no host has read yet: kept on the machine until one does (the same builds say it). */
-  readonly unread?: boolean;
-  readonly reason: string | null;
-  readonly startedAt?: number;
-  readonly ageMs: number;
-}
 
 /** The daemon no longer has the records after `afterSeq`: the host must open the conversation again, not resume. */
 class GapError extends Error {
@@ -570,20 +479,20 @@ function idsOf(line: string): (number | string)[] {
 
 /** One remote runtime, as thin as the `Runtime` contract allows. */
 export class ThinRuntime implements Runtime {
-  /** The machine's own command or skill list. An older daemon, or a failed ask, is unsupported. */
+  /**
+   * The machine's own command or skill list, its CLI asked there. An older daemon, or a failed
+   * ask, is unsupported.
+   */
   readonly #catalog =
-    <T>(kind: "commands" | "skills"): InventoryReader<T> =>
+    <T>(
+      ask: (
+        installation: AvailableInstallation,
+        options?: InventoryOptions,
+      ) => Promise<InventoryResult<T>>,
+    ): InventoryReader<T> =>
     async (installation, options) => {
       try {
-        return await this.runtimes.rpc<InventoryResult<T>>(
-          `runtime.${kind}`,
-          {
-            runtimeId: this.id,
-            installation,
-            ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
-          },
-          120_000,
-        );
+        return await ask(installation, options);
       } catch (error) {
         return {
           kind: "unsupported",
@@ -596,8 +505,30 @@ export class ThinRuntime implements Runtime {
       }
     };
 
-  readonly skills: InventoryReader<SkillEntry> = this.#catalog("skills");
-  readonly commands: InventoryReader<CommandEntry> = this.#catalog("commands");
+  readonly skills: InventoryReader<SkillEntry> = this.#catalog(
+    async (installation, options) =>
+      await this.runtimes.rpc(
+        "runtime.skills",
+        {
+          runtimeId: this.id,
+          installation,
+          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+        },
+        120_000,
+      ),
+  );
+  readonly commands: InventoryReader<CommandEntry> = this.#catalog(
+    async (installation, options) =>
+      await this.runtimes.rpc(
+        "runtime.commands",
+        {
+          runtimeId: this.id,
+          installation,
+          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+        },
+        120_000,
+      ),
+  );
   readonly mcpServers: InventoryReader<never> = unsupported;
   readonly tools: InventoryReader<never> = unsupported;
 
@@ -672,7 +603,7 @@ export class ThinRuntime implements Runtime {
     installation: AvailableInstallation,
     options?: ListModelsOptions,
   ): Promise<ListModelsResult> =>
-    await this.runtimes.rpc<ListModelsResult>("runtime.models", {
+    await this.runtimes.rpc("runtime.models", {
       runtimeId: this.id,
       installation,
       options,
@@ -682,7 +613,7 @@ export class ThinRuntime implements Runtime {
     installation: AvailableInstallation,
     options?: AuthStatusOptions,
   ): Promise<AuthStatus> {
-    return await this.runtimes.rpc<AuthStatus>("runtime.authStatus", {
+    return await this.runtimes.rpc("runtime.authStatus", {
       runtimeId: this.id,
       installation,
       options,
@@ -861,14 +792,14 @@ export class RemoteRuntimes {
     for (const handler of [...this.#closed]) handler(sessionId, reason);
   }
 
-  /** A request answered with its result; what oar threw there is rebuilt here as the class it was. */
-  async rpc<T>(
-    method: string,
-    params: Record<string, unknown> = {},
+  /** A request answered with its result, its shapes from the protocol's catalog; what oar threw there is rebuilt here as the class it was. */
+  async rpc<M extends MethodName>(
+    method: M,
+    params: ParamsOf<M>,
     limitMs?: number,
-  ): Promise<T> {
+  ): Promise<ReplyOf<M>> {
     try {
-      return await this.require().request<T>(method, params, limitMs);
+      return await this.require().request(method, params, limitMs);
     } catch (error) {
       if (
         error instanceof RemoteRefusal &&
@@ -877,6 +808,31 @@ export class RemoteRuntimes {
         throw rebuildRemoteError(error);
       throw error;
     }
+  }
+
+  /**
+   * A control of a session there: its answer is its op's own (`ControlAnswers`), and the call is
+   * named so that one repeated is answered from the machine's record of the first rather than
+   * asked again (`Control`).
+   */
+  async control<O extends ControlOp>(
+    sessionId: string,
+    op: O,
+    args: Record<string, unknown> = {},
+    limitMs?: number,
+  ): Promise<ControlAnswers[O]> {
+    return await this.require().control(
+      {
+        sessionId,
+        op,
+        args,
+        clientOperationId: randomUUID(),
+        payloadFingerprint: createHash("sha256")
+          .update(JSON.stringify({ op, args }))
+          .digest("hex"),
+      },
+      limitMs,
+    );
   }
 
   /** What the machine says of a runtime now (its CLI is asked there): kept a minute unless `fresh`. */
@@ -891,7 +847,7 @@ export class RemoteRuntimes {
       this.#now() - kept.at < STANDS_MS
     )
       return kept.inventory;
-    const inventory = await this.rpc<Inventory>(
+    const inventory = await this.rpc(
       "runtime.inventory",
       { runtimeId, options },
       120_000,
@@ -984,7 +940,7 @@ export class RemoteRuntimes {
     };
     let started: Started;
     try {
-      started = await this.rpc<Started>(
+      started = await this.rpc(
         "session.start",
         {
           hostId,
@@ -1046,11 +1002,7 @@ export class RemoteRuntimes {
     let mirror = new Mirror(sessionId, 0);
     this.#mirrors.set(sessionId, mirror);
     const attach = async (afterSeq: number): Promise<Attached> =>
-      await this.rpc<Attached>(
-        "session.attach",
-        { sessionId, afterSeq },
-        120_000,
-      );
+      await this.rpc("session.attach", { sessionId, afterSeq }, 120_000);
     let attached: Attached;
     try {
       attached = await attach(-1).catch((error: unknown) => {
@@ -1093,11 +1045,7 @@ export class RemoteRuntimes {
     // Everything the machine keeps: the stream is derived from the session's start where that
     // is kept, and from the earliest record kept where it is not.
     const attach = async (afterSeq: number): Promise<Attached> =>
-      await this.rpc<Attached>(
-        "session.attach",
-        { sessionId, afterSeq },
-        120_000,
-      );
+      await this.rpc("session.attach", { sessionId, afterSeq }, 120_000);
     let attached: Attached;
     try {
       attached = await attach(-1);
@@ -1139,16 +1087,14 @@ export class RemoteRuntimes {
   }
 
   /** The sessions the machine has, as `daemon.status` says of them. */
-  async sessionsOf(): Promise<RemoteSessionStatus[]> {
-    const status = await this.rpc<{
-      sessions: RemoteSessionStatus[];
-    }>("daemon.status");
+  async sessionsOf(): Promise<readonly RemoteSessionStatus[]> {
+    const status = await this.rpc("daemon.status", {});
     return status.sessions;
   }
 
   /** End a session of the machine there, as its own dispose would. */
   async stop(sessionId: string): Promise<void> {
-    await this.rpc("session.control", { sessionId, op: "dispose" }, 30_000);
+    await this.control(sessionId, "dispose", {}, 30_000);
   }
 
   /** Hold the stream of a session from now on (records of it may have come first). */
@@ -1180,6 +1126,23 @@ export class RemoteRuntimes {
   }
 }
 
+/** A control that writes a request and a response on the stream: the host reads its pair off its mirror by the request's id. */
+type RecordPairOp =
+  | "prompt"
+  | "steer"
+  | "queue"
+  | "withdraw"
+  | "stopTask"
+  | "abort"
+  | "dispose";
+
+/**
+ * What the machine answered a control, as the face answers with it: oar's outcome, whose two
+ * records stay on the machine (the host reads them from its mirror). The daemon sends the
+ * outcome's words alone (`apps/remote/src/daemon/daemon.ts`, `outcomeOf`).
+ */
+const asOutcome = <T>(answer: unknown): T => answer as T;
+
 /** The face over a mirror; `sealSession` derives the rest (the folds, `events()`, `deliver`). */
 function sealMirror(
   mirror: Mirror,
@@ -1187,23 +1150,10 @@ function sealMirror(
   runtimes: RemoteRuntimes,
 ): Session {
   const control = async (
-    op: string,
+    op: RecordPairOp,
     args: Record<string, unknown>,
   ): Promise<ControlResult> => {
-    const clientOperationId = randomUUID();
-    const payloadFingerprint = createHash("sha256")
-      .update(JSON.stringify({ op, args }))
-      .digest("hex");
-    const answer = await runtimes.rpc<{ requestId?: string }>(
-      "session.control",
-      {
-        sessionId: mirror.sessionId,
-        op,
-        args,
-        clientOperationId,
-        payloadFingerprint,
-      },
-    );
+    const answer = await runtimes.control(mirror.sessionId, op, args);
     if (answer.requestId === undefined)
       throw new Error(
         `the machine answered ${op} without naming its request record`,
@@ -1216,9 +1166,7 @@ function sealMirror(
     return pair;
   };
   const members = async (): Promise<MembersReply> =>
-    await runtimes.rpc<MembersReply>("session.members", {
-      sessionId: mirror.sessionId,
-    });
+    await runtimes.rpc("session.members", { sessionId: mirror.sessionId });
   const { members: has } = started;
   // `compact` and `answerQuestion` answer with an outcome of their own, not with a record pair:
   // they take the machine's answer as it is (the fourth step's finding).
@@ -1250,50 +1198,28 @@ function sealMirror(
     ...(has.compact && has.compactControl
       ? {
           compact: async (): Promise<CompactionOutcome> =>
-            await runtimes.rpc<CompactionOutcome>("session.control", {
-              sessionId: mirror.sessionId,
-              op: "compact",
-              args: {},
-              clientOperationId: randomUUID(),
-              payloadFingerprint: createHash("sha256")
-                .update(JSON.stringify({ op: "compact", args: {} }))
-                .digest("hex"),
-            }),
+            asOutcome<CompactionOutcome>(
+              await runtimes.control(mirror.sessionId, "compact"),
+            ),
         }
       : {}),
     ...(has.goal && has.goalControl
       ? {
           goal: {
             set: async (options: GoalSetOptions) =>
-              await runtimes.rpc<ControlOutcome>("session.control", {
-                sessionId: mirror.sessionId,
-                op: "goalSet",
-                args: { options },
-                clientOperationId: randomUUID(),
-                payloadFingerprint: createHash("sha256")
-                  .update(JSON.stringify({ op: "goalSet", args: { options } }))
-                  .digest("hex"),
-              }),
+              asOutcome<ControlOutcome>(
+                await runtimes.control(mirror.sessionId, "goalSet", {
+                  options,
+                }),
+              ),
             read: async () =>
-              await runtimes.rpc<ControlOutcome>("session.control", {
-                sessionId: mirror.sessionId,
-                op: "goalRead",
-                args: {},
-                clientOperationId: randomUUID(),
-                payloadFingerprint: createHash("sha256")
-                  .update(JSON.stringify({ op: "goalRead", args: {} }))
-                  .digest("hex"),
-              }),
+              asOutcome<ControlOutcome>(
+                await runtimes.control(mirror.sessionId, "goalRead"),
+              ),
             clear: async () =>
-              await runtimes.rpc<ControlOutcome>("session.control", {
-                sessionId: mirror.sessionId,
-                op: "goalClear",
-                args: {},
-                clientOperationId: randomUUID(),
-                payloadFingerprint: createHash("sha256")
-                  .update(JSON.stringify({ op: "goalClear", args: {} }))
-                  .digest("hex"),
-              }),
+              asOutcome<ControlOutcome>(
+                await runtimes.control(mirror.sessionId, "goalClear"),
+              ),
           },
         }
       : {}),
@@ -1303,19 +1229,9 @@ function sealMirror(
             requestId: unknown,
             answer: unknown,
           ): Promise<AnswerOutcome> =>
-            await runtimes.rpc<AnswerOutcome>("session.control", {
-              sessionId: mirror.sessionId,
-              op: "answerQuestion",
-              args: { requestId, answer },
-              clientOperationId: randomUUID(),
-              payloadFingerprint: createHash("sha256")
-                .update(
-                  JSON.stringify({
-                    op: "answerQuestion",
-                    args: { requestId, answer },
-                  }),
-                )
-                .digest("hex"),
+            await runtimes.control(mirror.sessionId, "answerQuestion", {
+              requestId,
+              answer,
             }),
         }
       : {}),

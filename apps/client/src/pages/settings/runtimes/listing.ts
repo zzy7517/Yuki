@@ -93,8 +93,13 @@ export function createRuntimeListing() {
 
   const accountKey = (machine: MachineView, runtime: string) =>
     `${machine.id}\n${runtime}`;
-  /** A built-in runtime's sign-in and plan usage, asked the first time its row opens. */
+  /**
+   * A built-in runtime's sign-in and plan usage, asked the first time its row opens. Only a host
+   * that offers the action is asked (`hello.ops`); none registers it yet, so its row opens with
+   * no account section instead of a call that can only fail.
+   */
   function loadAccount(machine: MachineView, runtime: string) {
+    if (!host.can("agents.runtimeAccount")) return;
     const key = accountKey(machine, runtime);
     if (accounts()[key]) return;
     set<Account>(accounts, key, { state: "loading" });

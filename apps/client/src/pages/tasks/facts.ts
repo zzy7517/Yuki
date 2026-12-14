@@ -2,6 +2,7 @@ import type { BoardTaskView } from "@eta/client-contracts";
 import { uiText } from "../../i18n";
 import { taskProjectsOf } from "../../services/bindings";
 import { clock, type createHost } from "../../services/host";
+import { runStateText } from "./run-state";
 
 /**
  * Where a task's runs work, in a line: the one worktree or directory, as a page has always said
@@ -85,27 +86,18 @@ export function runUnderWay(task: BoardTaskView): boolean {
  * character, whose size follows the font that has it, and that is not the same on every machine.
  */
 export function runLine(task: BoardTaskView, host: RunLineHost): string {
-  switch (task.runStatus) {
-    case "queued": {
-      // Why it waits is the board row's to say (`queueReason`), which an older host does not send.
-      if (task.queueReason !== "machine_offline")
-        return uiText("taskRunQueued");
-      const executor = task.assigneeAgentId ?? task.createdBy.agentId;
-      const machineId = executor ? host.agent(executor)?.machineId : undefined;
-      const machine = machineId ? host.names.machine?.(machineId) : undefined;
-      return machine
-        ? uiText("taskQueuedForMachine", { machine })
-        : uiText("taskRunQueued");
-    }
-    case "failed":
-      return uiText("failed");
-    case "interrupted":
-      return uiText("taskRunStopped");
-    case "completed":
-      return uiText("taskRunDone");
-    default:
-      return runningFor(task);
+  const status = task.runStatus;
+  // A host older than `runStatus`, and a run that has just begun, are the run's clock, not a state.
+  if (status == null || status === "starting" || status === "running")
+    return runningFor(task);
+  // Why it waits is the board row's to say (`queueReason`), which an older host does not send.
+  if (status === "queued" && task.queueReason === "machine_offline") {
+    const executor = task.assigneeAgentId ?? task.createdBy.agentId;
+    const machineId = executor ? host.agent(executor)?.machineId : undefined;
+    const machine = machineId ? host.names.machine?.(machineId) : undefined;
+    if (machine) return uiText("taskQueuedForMachine", { machine });
   }
+  return runStateText(status, "log");
 }
 
 /**

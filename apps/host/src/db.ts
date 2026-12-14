@@ -37,9 +37,14 @@ export function loadMigrations(dir: string): Migration[] {
       sql: readFileSync(join(dir, file), "utf8"),
     });
   }
-  const numbers = migrations.map((migration) => migration.id.slice(0, 4));
-  if (new Set(numbers).size !== numbers.length)
-    throw new Error(`${dir}: two migrations claim one number`);
+  const numbers = new Map<string, string>();
+  for (const migration of migrations) {
+    const number = migration.id.slice(0, 4);
+    const also = numbers.get(number);
+    if (also !== undefined)
+      throw new Error(`${dir}: ${also} and ${migration.id} claim one number`);
+    numbers.set(number, migration.id);
+  }
   return migrations.sort((left, right) => left.id.localeCompare(right.id));
 }
 

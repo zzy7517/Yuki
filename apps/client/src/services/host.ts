@@ -5,6 +5,8 @@ import type {
   ConversationSummary,
   InteractionView,
   MachineView,
+  OperationArgsOf,
+  OperationResultOf,
   ProjectView,
   SshHostView,
   UpgradeCheckView,
@@ -55,6 +57,15 @@ export interface HostAddress {
 
 /** How long a change shown ahead of the host stays after the host took it, for its copy to land. */
 const optimisticHold = 2000;
+
+/**
+ * What a call answers: the type the caller named, else the catalog's for that target and action.
+ */
+type CallResult<Given, Target extends string, Action extends string> = [
+  Given,
+] extends [never]
+  ? OperationResultOf<Target, Action>
+  : Given;
 
 export function addressFrom(value: string): string {
   const trimmed = value.trim();
@@ -367,14 +378,28 @@ export function createHost(options: HostOptions = {}) {
     return section<T[]>(target, key) ?? [];
   }
 
-  async function call<T>(
-    target: string,
-    action: string,
-    args?: unknown,
+  /**
+   * Call `target.action`. The names decide the answer's type, from the catalog
+   * (`@eta/client-contracts`), so a call need not say it; one that does say it keeps what it
+   * said, for a plugin's target or a host whose answer the catalog does not write down yet.
+   */
+  async function call<
+    Given = never,
+    Target extends string = string,
+    Action extends string = string,
+  >(
+    target: Target,
+    action: Action,
+    args?: OperationArgsOf<Target, Action>,
     options?: { timeoutMs?: number },
-  ): Promise<T> {
+  ): Promise<CallResult<Given, Target, Action>> {
     if (!wire) throw new Error("Connect to a host first.");
-    return wire.call<T>(target, action, args, options);
+    return wire.call<CallResult<Given, Target, Action>>(
+      target,
+      action,
+      args,
+      options,
+    );
   }
 
   /** This computer, as the machines list names it by id. */

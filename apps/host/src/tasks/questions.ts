@@ -27,6 +27,7 @@ import type {
   InteractionView,
   TaskActor,
 } from "@eta/client-contracts";
+import { commentEntry, commentForExecutor } from "@eta/client-contracts";
 import { type Row, type Store, newId } from "../store";
 import type { TaskBoard } from "./board";
 import type { TaskRunner } from "./runner";
@@ -96,7 +97,7 @@ interface TaskQuestionDeps {
   store: Store;
   board: Pick<
     TaskBoard,
-    "find" | "isParent" | "comment" | "update" | "onChange"
+    "find" | "isParent" | "comment" | "update" | "onChange" | "activity"
   >;
   runner: Pick<TaskRunner, "asked" | "answered" | "tell" | "workingRunOf">;
   /** Told when a question is asked, answered or cancelled: what the inbox shows moved. */
@@ -483,22 +484,22 @@ export class TaskQuestions {
       this.cancelPendingOf(taskId, "the task was archived");
       return;
     }
-    // A comment is the answer when it is one the executor is given as its own: one that names
-    // nobody, or the executor among others (`runner.ts`, `deliver`). One that calls in other
-    // agents alone is not: it wakes nobody of the task's, so the question goes on waiting.
-    const answered = Number(
-      this.#deps.store.value(
-        `SELECT COUNT(*) FROM task_activity
-          WHERE task_id = ? AND kind = 'comment' AND actor = 'user' AND created_at >= ?
-            AND (json_extract(data, '$.mentions') IS NULL OR EXISTS (
-              SELECT 1 FROM json_each(task_activity.data, '$.mentions')
-                WHERE json_each.value = ?))`,
-        taskId,
-        Number(pending.created_at),
-        executorOf(task),
-      ),
-    );
-    if (answered > 0)
+    // A comment is the answer when it is one the executor is handed as its own, which is the
+    // reading the runner hands comments over on (`commentForExecutor`): one that names nobody, or
+    // the executor among others, and not a note. One that calls in other agents alone wakes nobody
+    // of the task's, so the question goes on waiting.
+    const executor = executorOf(task);
+    const asked = Number(pending.created_at);
+    const answered = this.#deps.board
+      .activity(taskId)
+      .some(
+        (entry) =>
+          entry.kind === "comment" &&
+          entry.actor.kind === "user" &&
+          entry.createdAt >= asked &&
+          commentForExecutor(commentEntry(entry.data), executor),
+      );
+    if (answered)
       this.cancelPendingOf(taskId, "the user answered with a comment");
   }
 }

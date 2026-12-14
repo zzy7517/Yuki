@@ -258,7 +258,7 @@ function Fixture(props: { mode: string; entry: string; length: string }) {
     return (
       <Host.Provider value={host}>
         <View style={{ flex: 1, width: 300 }}>
-          <Pending layout="tablet" taskId="t2" beside onTask={noop} />
+          <Pending layout="tablet" taskId="t2" onTask={noop} />
         </View>
       </Host.Provider>
     );

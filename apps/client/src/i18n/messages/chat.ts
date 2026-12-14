@@ -491,7 +491,6 @@ export const chatMessages = {
   replyOf: ["{{name}}'s reply", "{{name}} 的回复"],
   saveFile: ["Save {{name}} · {{size}}", "保存 {{name}} · {{size}}"],
   fileSaved: ["Saved {{name}}", "已保存 {{name}}"],
-  saving: ["saving…", "正在保存…"],
   fileSaveFailed: ["Couldn't save {{name}}", "无法保存 {{name}}"],
   // The share sheet left `nsh` with 0.9 (it is `nsh-extra`'s now, which this app does not
   // install), so a phone has nowhere to put a file it saved.

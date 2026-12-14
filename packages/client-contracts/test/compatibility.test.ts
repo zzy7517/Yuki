@@ -1,8 +1,8 @@
 import type { StateSnapshot } from "@eta/client-wire-proto";
 import type {
   HelloFrame,
+  OperationCall,
   ProvidersView,
-  SessionCall,
   SessionHistoryResult,
   SessionViewSections,
 } from "../src/index";
@@ -153,20 +153,20 @@ describe("existing business JSON on the generic pipe", () => {
     expect(stateSection(snapshot, "prompt")).toBeUndefined();
   });
   it("preserves operation names and request payloads", () => {
-    const call: SessionCall = {
+    const call: OperationCall<"tasks"> = {
       op: "call",
-      target: "sessions",
-      action: "prompt",
+      target: "tasks",
+      action: "update",
       requestId: "7",
       args: {
-        session: "s1",
-        text: "look",
-        mode: "steer",
-        images: [{ mime: "image/png", dataBase64: "AA==" }],
+        taskId: "t1",
+        title: "look",
+        attachments: ["f1"],
+        status: "in_review",
       },
     };
     expect(JSON.stringify(call)).toBe(
-      '{"op":"call","target":"sessions","action":"prompt","requestId":"7","args":{"session":"s1","text":"look","mode":"steer","images":[{"mime":"image/png","dataBase64":"AA=="}]}}',
+      '{"op":"call","target":"tasks","action":"update","requestId":"7","args":{"taskId":"t1","title":"look","attachments":["f1"],"status":"in_review"}}',
     );
   });
 });

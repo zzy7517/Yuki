@@ -1,54 +1,622 @@
-/** Bundled operation vocabulary. The generic wire package accepts arbitrary plugin actions. */
-
+/**
+ * The operations: every target the host registers and the client calls, declared once.
+ *
+ * One list of targets and their actions, with what each reads and what it answers. The host's
+ * `op()` (`apps/host/src/wire.ts`) and the client's `host.call`
+ * (`apps/client/src/services/host.ts`) both take their words from here, so an action one of them
+ * does not have, or an answer of a shape the other does not expect, is a compile error rather
+ * than a call that fails at runtime. `test/operations.test.ts` holds this list to the host's own
+ * sources.
+ *
+ * The names are the ones this host registers (`op(wire, <target>, <action>` in `apps/host/src`).
+ * What is still to be written down, target by target:
+ *
+ * - Answers: `usage.refreshPricing` answers `unknown` (the host's own `RefreshResult`,
+ *   `usage/pricing.ts`), and so does the reading inside `sessions.breakdown`, which is oar's
+ *   shape to give.
+ * - Arguments: every target is written down, so the host's reads and the client's calls are
+ *   checked against this table.
+ */
 import type { CallFrame } from "@eta/client-wire-proto";
-import type { JsonValue, Task, TaskStatus, ThinkingLevel } from "./data";
+import type { ChannelResults } from "./channels";
+import type { InboxResponse, InboxResults } from "./inbox";
+import type {
+  AgentResults,
+  ConversationArgs,
+  ConversationResults,
+  ProjectArgs,
+  ProjectResults,
+  SshHostResults,
+} from "./product";
+import type { PlacesResults } from "./places";
+import type {
+  PullRequestsScanResult,
+  PullRequestsScanTaskResult,
+} from "./pull-requests";
+import type {
+  BoardTaskStatus,
+  CommentDelivery,
+  TaskArchivedFilter,
+  TaskBoardSettings,
+  TaskDraftEdits,
+  TaskDraftTimeout,
+  TaskFields,
+  TaskResults,
+  TaskWorkspaceMode,
+} from "./tasks";
+import type { SessionHistoryResult, SessionImage } from "./types";
+import type {
+  WorkspacesRemoveResult,
+  WorkspacesRunNowResult,
+  WorkspacesScanResult,
+  WorkspacesSetSettingsResult,
+} from "./workspaces";
 
-/** The actions this target has. One list, so the wire and the plugin cannot disagree. */
-export const SESSION_ACTIONS = [
-  "create",
-  "delete",
-  "focus",
-  "resync",
-  "prompt",
-  "abort",
-  "rename",
-  "pin",
-  "archive",
-  "fork",
-  "compact",
-  "history",
-  "image",
-  "search",
-  "goal",
-  "taskCreate",
-  "taskUpdate",
-  "taskSet",
-  "taskRemove",
-  "stateDelete",
-  "answer",
-  "askAbort",
-  "modelSet",
-  "thinkingLevel",
-  "queueRemove",
-] as const;
-type SessionAction = (typeof SESSION_ACTIONS)[number];
+/**
+ * Every action the client may call, by target. The wire itself takes any name a plugin brings;
+ * this is what this host has.
+ */
+export const OPERATION_ACTIONS = {
+  agents: ["create", "update", "delete", "runtimes"],
+  channels: ["add", "update", "remove", "setEnabled"],
+  conversations: [
+    "create",
+    "update",
+    "invite",
+    "remove",
+    "setSteward",
+    "send",
+    "recall",
+    "deliverNow",
+    "stop",
+    "retract",
+    "commands",
+    "resetContext",
+    "answerAsk",
+    "rewind",
+    "read",
+    "history",
+    "attach",
+    "unattach",
+    "attachment",
+  ],
+  inbox: [
+    "answer",
+    "markRead",
+    "archive",
+    "unarchive",
+    "snooze",
+    "wake",
+    "markAllRead",
+    "archiveRead",
+    "archiveCompleted",
+    "archiveAll",
+  ],
+  places: [
+    "capabilities",
+    "resolve",
+    "list",
+    "search",
+    "mkdir",
+    "repos",
+    "clone",
+    "cancelClone",
+    "remember",
+    "importRecent",
+  ],
+  projects: ["create", "add", "createFresh", "update", "files", "scanNested"],
+  pullRequests: ["scan", "scanTask"],
+  sessions: [
+    "setGoal",
+    "clearGoal",
+    "resources",
+    "nativeFile",
+    "stopTask",
+    "breakdown",
+    "resync",
+    "history",
+    "image",
+  ],
+  sshHosts: [
+    "add",
+    "update",
+    "remove",
+    "connect",
+    "disconnect",
+    "submit",
+    "details",
+    "sessions",
+    "stopSession",
+    "test",
+    "configHosts",
+    "resolveConfigHost",
+    "importConfig",
+  ],
+  tasks: [
+    "usage",
+    "create",
+    "confirmDraft",
+    "discardDraft",
+    "update",
+    "comment",
+    "attach",
+    "unattach",
+    "attachment",
+    "delete",
+    "link",
+    "setParent",
+    "list",
+    "archive",
+    "interrupt",
+    "rerun",
+    "unarchive",
+    "addDependency",
+    "removeDependency",
+    "setSettings",
+    "workspaceFor",
+  ],
+  usage: ["refreshPricing"],
+  workspaces: ["scan", "setSettings", "runNow", "remove"],
+} as const;
 
+export type OperationActions = typeof OPERATION_ACTIONS;
+/** A target this host registers. */
+export type OperationTarget = keyof OperationActions;
+/** An action of any of them. */
+export type OperationAction = OperationActions[OperationTarget][number];
+
+/**
+ * Every action of every target, answering `unknown`: what `OperationResults` builds on, so a
+ * target that forgets an action is caught where it is written rather than where it is called.
+ */
+type UnknownResults = {
+  [T in OperationTarget]: Record<OperationActions[T][number], unknown>;
+};
+
+/**
+ * What each action answers. A target whose shapes are all written points at its table; one whose
+ * shapes are the host's alone says `unknown` per action.
+ */
+export interface OperationResults extends UnknownResults {
+  agents: AgentResults;
+  channels: ChannelResults;
+  conversations: ConversationResults;
+  inbox: InboxResults;
+  places: PlacesResults;
+  projects: ProjectResults;
+  pullRequests: {
+    /** One look at every tracked pull request. */
+    scan: PullRequestsScanResult;
+    /** One look at the task's own pull request. */
+    scanTask: PullRequestsScanTaskResult;
+  };
+  sessions: {
+    /** Whether the session took the goal: the runtime's own answer, and false when it has none. */
+    setGoal: { set: boolean };
+    clearGoal: { cleared: boolean };
+    /** What the runtime's own process is using, while the session is open. */
+    resources: { resources: { rss: number; processes: number } | null };
+    /** The runtime's session file, while the session is open. */
+    nativeFile: { path: string | null };
+    stopTask: { stopped: boolean };
+    /** What its context is made of: the runtime's own reading, which is oar's to shape. */
+    breakdown: { breakdown: unknown };
+    /** The session was pushed afresh: what a client following one waits for. */
+    resync: { session: string };
+    history: SessionHistoryResult;
+    image: SessionImage;
+  };
+  sshHosts: SshHostResults;
+  tasks: TaskResults;
+  usage: {
+    /** Not written down either: the host's own `RefreshResult` (`usage/pricing.ts`). */
+    refreshPricing: unknown;
+  };
+  workspaces: {
+    scan: WorkspacesScanResult;
+    setSettings: WorkspacesSetSettingsResult;
+    runNow: WorkspacesRunNowResult;
+    remove: WorkspacesRemoveResult;
+  };
+}
+
+/**
+ * What `target.action` answers. `unknown` for a target or an action this host does not have: the
+ * wire carries plugins too, and a client that calls one of theirs knows its own shape.
+ */
+export type OperationResultOf<
+  T extends string,
+  A extends string,
+> = T extends keyof OperationResults
+  ? A extends keyof OperationResults[T]
+    ? OperationResults[T][A]
+    : unknown
+  : unknown;
+
+/**
+ * Every action of every target reading `unknown`: what `OperationArgs` builds on, as
+ * `UnknownResults` does for answers.
+ */
+type UnknownArgs = {
+  [T in OperationTarget]: Record<OperationActions[T][number], unknown>;
+};
+
+/**
+ * What each action's `args` are. Only the targets whose fields have been read against the host
+ * are here; the rest say `unknown` per action, and the host checks them as it reads them.
+ */
+export interface OperationArgs extends UnknownArgs {
+  agents: AgentArgs;
+  channels: ChannelArgs;
+  conversations: ConversationArgs;
+  inbox: InboxArgs;
+  places: PlaceArgs;
+  projects: ProjectArgs;
+  pullRequests: PullRequestArgs;
+  sessions: SessionArgs;
+  sshHosts: SshHostArgs;
+  tasks: TaskArgs;
+  usage: UsageArgs;
+  workspaces: WorkspaceArgs;
+}
+
+/**
+ * What `target.action`'s `args` are. `unknown` where the shape is not written down, which is a
+ * call the host checks field by field (`Args` in `apps/host/src/wire.ts`).
+ */
+export type OperationArgsOf<
+  T extends string,
+  A extends string,
+> = T extends keyof OperationArgs
+  ? A extends keyof OperationArgs[T]
+    ? OperationArgs[T][A]
+    : unknown
+  : unknown;
+
+/**
+ * One call, as a client sends it: the frame with its target, an action of that target, and the
+ * args the catalog has. `args` stays optional, as on the wire, for a call that takes none.
+ */
+export type OperationCall<T extends OperationTarget = OperationTarget> = {
+  [A in OperationActions[T][number]]: Omit<
+    CallFrame,
+    "target" | "action" | "args"
+  > & {
+    target: T;
+    action: A;
+    args?: OperationArgsOf<T, A> | undefined;
+  };
+}[OperationActions[T][number]];
+
+/* ------------------------------------------------------------------ tasks */
+
+/** One task of a `tasks.create` batch: what the board reads, as a client writes it. */
+export interface NewTaskInput {
+  title: string;
+  description?: string;
+  /** Who does it: an agent's id, or its name as the user typed it. */
+  assignee: string;
+  dependsOn?: { task: string; requireDone?: boolean }[];
+  /** Earlier tasks of the batch it waits for, by index. */
+  after?: number[];
+  /** An earlier task of the batch it is a subtask of, by index; else the batch's parent. */
+  under?: number;
+  /** Where its worktree starts (`#N`, a branch or a commit); absent or empty is derived. */
+  base?: string;
+}
+
+/** What the `tasks` calls read: a task by id, and the fields a change may carry. */
+export interface TaskArgs {
+  /** `includeSubtasks` counts the subtasks' runs in the totals too. */
+  usage: { taskId: string; includeSubtasks?: boolean };
+  /**
+   * A batch of at least one task. `parent` and `conversationId` say where it goes, and on which
+   * of their projects it works; `projectId` is read only for a task made on a project's page.
+   */
+  create: {
+    tasks: NewTaskInput[];
+    parent?: string;
+    conversationId?: string;
+    projectId?: string;
+    projectIds?: string[];
+    status?: BoardTaskStatus;
+    workspace?: TaskWorkspaceMode;
+  };
+  /** The agent's proposal becomes a task, with what the user changed in the form. */
+  confirmDraft: {
+    conversationId: string;
+    messageId: string;
+    edits?: TaskDraftEdits;
+  };
+  discardDraft: { conversationId: string; messageId: string };
+  update: { taskId: string } & TaskFields;
+  /** `clientId` tells a retried comment from a second one; `delivery` says how it reaches a run. */
+  comment: {
+    taskId: string;
+    body?: string;
+    clientId?: string;
+    mentions?: string[];
+    attachments?: string[];
+    delivery?: CommentDelivery;
+  };
+  /**
+   * One chunk of a file on its way to the task, in the order of `index`: the protocol a
+   * conversation's attachments take (`ConversationArgs["attach"]`).
+   */
+  attach: {
+    taskId: string;
+    uploadId: string;
+    name: string;
+    contentType?: string;
+    index: number;
+    last?: boolean;
+    data: string;
+  };
+  unattach: { taskId: string; attachmentId: string };
+  attachment: { taskId: string; attachmentId: string };
+  delete: { taskId: string };
+  /** `conversationId` null takes the task out of the conversation it is in. */
+  link: { taskId: string; conversationId: string | null };
+  /** `parent` null makes it a task of its own. */
+  setParent: { taskId: string; parent: string | null };
+  list: { archived?: TaskArchivedFilter };
+  /** Refused while a run is going, unless `stopRuns` stops it first. */
+  archive: { taskId: string; stopRuns?: boolean };
+  interrupt: { taskId: string; runId: string };
+  rerun: { taskId: string };
+  /** One id or a list of them, and at least one. */
+  unarchive: { taskId?: string; taskIds?: string[] };
+  addDependency: { taskId: string; dependsOn: string; requireDone?: boolean };
+  removeDependency: { taskId: string; dependsOn: string };
+  /**
+   * Absent fields keep their setting; what each one means is `TaskBoardSettings`. The draft
+   * timeout is a setting of its own, and a call may change one of its fields alone.
+   */
+  setSettings: Partial<Omit<TaskBoardSettings, "draftTimeout">> & {
+    draftTimeout?: Partial<TaskDraftTimeout>;
+  };
+  /** Where a task made here would work: its parent's or its conversation's own. */
+  workspaceFor: { parent?: string; conversationId?: string };
+}
+
+/* ------------------------------------------------------------------ inbox */
+
+/** What the `inbox` calls read. `ids` are `InteractionView.id`s. */
+export interface InboxArgs {
+  answer: { id: string; response: InboxResponse };
+  /** `unread` also takes back a row its session already read. */
+  markRead: { ids: string[]; unread?: boolean };
+  archive: { ids: string[] };
+  unarchive: { ids: string[] };
+  /** `until` is when the rows come back, in milliseconds since the epoch. */
+  snooze: { ids: string[]; until: number };
+  wake: { ids: string[] };
+  markAllRead: Record<string, never>;
+  archiveRead: Record<string, never>;
+  archiveCompleted: Record<string, never>;
+  archiveAll: Record<string, never>;
+}
+
+/* ------------------------------------------------------------------ usage */
+
+/** What a usage call reads: nothing, and it asks the pricing source again anyway. */
+export interface UsageArgs {
+  refreshPricing: Record<string, never>;
+}
+
+/* ------------------------------------------------------------------ agents */
+
+/**
+ * What an agent call reads. An agent runs on one machine for good (`machine_fixed`): its
+ * directory, its chats and its sessions are there. `runtime` and `model` together name a model
+ * the machine offers; `machineId` is the machine it runs on, absent being this host's.
+ */
+export interface AgentArgs {
+  /** `name` is required by the host, which refuses a blank one (`name_required`). */
+  create: {
+    name?: string;
+    instructions?: string;
+    persona?: string;
+    runtime?: string;
+    model?: string | null;
+    thinkingLevel?: string | null;
+    machineId?: string | null;
+    plugins?: string[];
+  };
+  /** Absent fields keep their value; null clears a model or a thinking level. */
+  update: {
+    agentId: string;
+    name?: string;
+    instructions?: string;
+    persona?: string;
+    runtime?: string;
+    model?: string | null;
+    thinkingLevel?: string | null;
+    plugins?: string[];
+    /** The face it wears from now on; the ones it wore stay in the list. */
+    avatarSeed?: string;
+  };
+  delete: { agentId: string };
+  /** What the machine runs, in its inventory's order: `fresh` asks it again instead of reading what it kept. */
+  runtimes: { machineId?: string | null; fresh?: boolean };
+}
+
+/* ------------------------------------------------------------------ pull requests */
+
+/** A look at the pull requests of the tracked repositories, or at one task's own. */
+export interface PullRequestArgs {
+  scan: Record<string, never>;
+  scanTask: { taskId: string };
+}
+
+/* ------------------------------------------------------------------ sessions */
+
+/**
+ * What a session call reads. `session` is the record the page follows; `goal` is the one the
+ * session is working to, and `tokenBudget` caps what it spends on it.
+ */
+export interface SessionArgs {
+  setGoal: {
+    session: string;
+    objective: string;
+    tokenBudget?: number;
+    status?: string;
+  };
+  clearGoal: { session: string };
+  resources: { session: string };
+  /** The file the session's own program wrote, as a path a person can open. */
+  nativeFile: { session: string };
+  /** Stop the turn a task's run is under, in this session. */
+  stopTask: { session: string; taskId: string };
+  /** What the session's context is made of. */
+  breakdown: { session: string };
+  /** Push the session afresh: what a page following one waits for after a restart. */
+  resync: { session: string };
+  history: { session: string; beforeSeq?: number; limit?: number };
+  /** One picture of a message's, by index (`-1`: the first). */
+  image: { session: string; entryId: string; index?: number };
+}
+
+/* ------------------------------------------------------------------ workspaces */
+
+/**
+ * The worktrees of every machine, and the rules that take them away: `keys` are the ones a person
+ * picked out of the list. A removal takes what the rules say it may, and what the call allows it
+ * to (`discardChanges`, `discardIgnoredFiles`, `deleteBranches`).
+ */
+export interface WorkspaceArgs {
+  scan: Record<string, never>;
+  /** Absent fields keep their setting; null makes one never. */
+  setSettings: {
+    finished?: boolean;
+    merged?: number | null;
+    idle?: number | null;
+    keepIgnoredFiles?: boolean;
+    deleteMergedBranch?: boolean;
+  };
+  runNow: Record<string, never>;
+  remove: {
+    keys: string[];
+    discardChanges?: boolean;
+    discardIgnoredFiles?: boolean;
+    deleteBranches?: boolean;
+  };
+}
+
+/* ------------------------------------------------------------------ places */
+
+/** What a place call reads. `machineId` is the machine it is asked of; absent is this host's. */
+export interface PlaceArgs {
+  capabilities: { machineId?: string | null };
+  resolve: { path: string; machineId?: string | null };
+  /** `files` lists the files as well as the directories; `path` absent is the machine's home. */
+  list: { path?: string; files?: boolean; machineId?: string | null };
+  search: {
+    query: string;
+    limit?: number;
+    machineId?: string | null;
+  };
+  /** A directory of `name` under `parent`, as a folder name the machine accepts. */
+  mkdir: { parent: string; name: string; machineId?: string | null };
+  /** An empty `query` is the account's own repositories. */
+  repos: { query?: string; machineId?: string | null };
+  /**
+   * A clone into `parent`, named `name` or after the repository. `protocol` is how the account is
+   * reached; absent lets git decide.
+   */
+  clone: {
+    url: string;
+    parent: string;
+    name?: string;
+    protocol?: "https" | "ssh";
+    machineId?: string | null;
+  };
+  cancelClone: { cloneId: string };
+  /** A directory a person used: it goes first in the list of them. */
+  remember: { path: string; machineId?: string | null };
+  importRecent: Record<string, never>;
+}
+
+/* ------------------------------------------------------------------ channels */
+
+/** What a channel call reads: one platform's way into a chat. */
+export interface ChannelArgs {
+  add: {
+    platform: string;
+    name: string;
+    conversationId: string;
+    token: string;
+    appKey?: string;
+    /** Who may write through it; empty is anybody the platform lets through. */
+    allowedSenders: string[];
+    mirror?: boolean;
+    enabled?: boolean;
+  };
+  /** Absent fields keep their setting; a null `allowedSenders` list clears it. */
+  update: {
+    channelId: string;
+    name?: string;
+    conversationId?: string;
+    token?: string;
+    appKey?: string;
+    allowedSenders?: string[];
+    mirror?: boolean;
+    enabled?: boolean;
+  };
+  remove: { channelId: string };
+  setEnabled: { channelId: string; enabled: boolean };
+}
+
+/* ------------------------------------------------------------------ ssh hosts */
+
+/**
+ * What an SSH host call reads. `name` is the label a person gave it, `host` the name or address
+ * ssh reaches it at; `port`, `username`, `identityFile`, `proxyCommand` and `jumpHost` are what
+ * `~/.ssh/config` would have said. A field the host already has keeps its value unless the call
+ * names it, and null clears one.
+ */
+export interface SshHostArgs {
+  add: {
+    name?: string;
+    host?: string;
+    port?: number;
+    username?: string;
+    identityFile?: string;
+    proxyCommand?: string;
+    jumpHost?: string;
+  };
+  update: {
+    hostId: string;
+    name?: string;
+    host?: string;
+    port?: number | null;
+    username?: string | null;
+    identityFile?: string | null;
+    proxyCommand?: string | null;
+    jumpHost?: string | null;
+  };
+  remove: { hostId: string };
+  connect: { hostId: string };
+  disconnect: { hostId: string };
+  /** The answer to a question the host asked while connecting (`promptId`), or to one it asked before. */
+  submit: { promptId: string; value: string | null };
+  details: { hostId: string };
+  sessions: { hostId: string };
+  stopSession: { hostId: string; sessionId: string };
+  test: { hostId: string };
+  /** The hosts `~/.ssh/config` names, as this machine reads it. */
+  configHosts: Record<string, never>;
+  resolveConfigHost: { alias: string };
+  /** Take the named ones of `~/.ssh/config` as hosts of this one, all or none. */
+  importConfig: { aliases: string[] };
+}
+
+/* ------------------------------------------------------------------ providers */
+
+/** One picture a prompt carries, by mime type, base64. */
 export interface PromptImage {
   mime: string;
   dataBase64: string;
-}
-
-interface PromptInput {
-  text: string;
-  mode?: "queue" | "steer" | undefined;
-  images?: PromptImage[] | undefined;
-  /**
-   * Take the words only into a run in flight: on a session with no run the call fails and nothing
-   * is queued. Without it a steer into an idle session starts a run with the words. The session's
-   * own machine answers this, so a caller elsewhere (the primary, for a daemon's session) does not
-   * race the end of the turn with a check of its own.
-   */
-  ifRunning?: boolean | undefined;
 }
 
 /** The actions this target has. One list, so the wire and the plugin cannot disagree. */
@@ -64,82 +632,6 @@ const PROVIDER_ACTIONS = [
   "logos",
   "readBalance",
 ] as const;
-
-interface CreateSessionInput {
-  cwd?: string;
-  title?: string;
-  persona?: string;
-  model?: string;
-}
-interface ForkSessionInput {
-  entryId?: string;
-  position?: "at" | "before";
-  title?: string;
-}
-
-interface Session {
-  session: string;
-}
-
-/** Valid requests from a client. The server still validates untrusted JSON at runtime. */
-interface SessionArgs {
-  create: CreateSessionInput;
-  delete: Session;
-  focus: Session;
-  resync: Session;
-  prompt: Session & PromptInput;
-  abort: Session;
-  rename: Session & { title?: string };
-  pin: Session & { pinned: boolean };
-  archive: Session & { archived: boolean };
-  fork: Session & ForkSessionInput;
-  compact: Session & { instructions?: string };
-  history: Session & { beforeSeq?: number; limit?: number };
-  /**
-   * One picture a view left out (`ImageContent.bytes` set, `data` empty): the image part at
-   * `index` in the `content` of the message entry `entryId`. Answers `SessionImage`.
-   */
-  image: Session & { entryId: string; index: number };
-  search: { query: string };
-  goal: Session & {
-    action: "set" | "pause" | "resume" | "clear";
-    objective?: string;
-  };
-  taskCreate: Session & { content: string; priority?: Task["priority"] };
-  taskUpdate: Session & {
-    id: string;
-    content?: string;
-    status?: TaskStatus;
-    deps?: string[];
-    priority?: Task["priority"];
-  };
-  taskSet: Session & { id: string; status: TaskStatus };
-  taskRemove: Session & { id: string };
-  stateDelete: Session & { key: string };
-  answer: Session & { questionId: string; response?: JsonValue };
-  askAbort: Session & { questionId: string };
-  modelSet: Session & { model: string };
-  /**
-   * `null` follows the model's default. `fallback` keeps a level the model does not take as the
-   * session's ask and runs on the model's default instead of refusing it (an agent's level).
-   */
-  thinkingLevel: Session & { level: ThinkingLevel | null; fallback?: boolean };
-  /**
-   * Take one queued input back out of the lane. The answer says whether it was still there: a run
-   * drains the queue at tool boundaries, so "the chip is gone" proves nothing and the caller has to
-   * be told. Removed: false means a run took it first and the message is already on its way.
-   */
-  queueRemove: Session & { entryId: string };
-}
-
-/** A discriminated call union, assignable to the vocabulary-free CallFrame. */
-export type SessionCall = {
-  [A in SessionAction]: Omit<CallFrame, "target" | "action" | "args"> & {
-    target: "sessions";
-    action: A;
-    args: SessionArgs[A];
-  };
-}[SessionAction];
 
 type ProviderAction = (typeof PROVIDER_ACTIONS)[number];
 interface ProviderInput {

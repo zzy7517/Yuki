@@ -41,6 +41,7 @@ import type {
 import { basename } from "node:path";
 import type { AgentSnapshot } from "../agents";
 import type { Attachments } from "../attachments";
+import { AgentFiles } from "../agent-files";
 import { Agents } from "../agents";
 import type { ProjectRecord, Projects } from "../projects";
 import { Sessions, Unavailable, type HeldLanding } from "../sessions";
@@ -226,6 +227,8 @@ export class Engine {
   readonly #machines:
     | { primaryId: string; online(machineId: string): boolean }
     | undefined;
+  /** Whether a member's files are on this host, and what its runtime makes of them (`agent-files.ts`). */
+  readonly #files: AgentFiles;
   readonly #onReply:
     | ((reply: MessageRecord, conversation: ConversationRecord) => void)
     | undefined;
@@ -255,6 +258,11 @@ export class Engine {
     this.#changed = deps.changed;
     this.#stopGraceMs = deps.stopGraceMs ?? 8_000;
     this.#machines = deps.machines;
+    this.#files = new AgentFiles({
+      primary: () => deps.machines?.primaryId,
+      takesImages: (runtimeId, machineId) =>
+        deps.sessions.takesImages(runtimeId, machineId),
+    });
     this.#onReply = deps.onReply;
     this.#onAsks = deps.onAsks;
   }
@@ -270,6 +278,21 @@ export class Engine {
   /* ---------------------------------------------------------------- send */
 
   /**
+   * A conversation in a project on an SSH host wakes agents there: while the host is not linked,
+   * nothing can be asked of it, and the message is not written (`machine_offline`). Asked before
+   * anything is written or changed on the conversation, its two ways of waking agents being a
+   * message and a rewind.
+   */
+  #wakeThere(conversation: ConversationRecord): void {
+    const machines = this.#machines;
+    if (machines === undefined) return;
+    const project = this.#projects.get(conversation.projectId);
+    if (project === undefined) return;
+    if (project.machineId === machines.primaryId) return;
+    if (!machines.online(project.machineId)) throw offline(project.machineId);
+  }
+
+  /**
    * The user says something. The row is written and the wakes are queued before this returns; the
    * runs happen after it. A `steer` joins an agent that is already answering instead of starting a
    * second reply, and a retry with the same `clientId` is the same message.
@@ -282,18 +305,7 @@ export class Engine {
     const text = (input.text ?? "").trim();
     if (text === "" && files.length === 0)
       throw new Refusal("empty", "there is nothing in the message to send");
-    // A conversation on an SSH host wakes agents there: while the host is not linked, nothing can
-    // be asked of it, and the message is not written (`machine_offline`).
-    const machines = this.#machines;
-    if (machines !== undefined) {
-      const project = this.#projects.get(conversation.projectId);
-      if (
-        project !== undefined &&
-        project.machineId !== machines.primaryId &&
-        !machines.online(project.machineId)
-      )
-        throw offline(project.machineId);
-    }
+    this.#wakeThere(conversation);
     if (input.clientId !== undefined) {
       if (input.clientId === "" || input.clientId.length > 128)
         throw new Refusal(
@@ -329,8 +341,7 @@ export class Engine {
     // A slash command is the runtime's own only as its own turn. Steered into a running
     // turn it arrives as ordinary text, and OAR will not run it (`conversations/slash.ts`).
     const command =
-      files.length === 0 &&
-      this.#conversations.participants(conversation.id).length === 1
+      files.length === 0 && this.#conversations.directChat(conversation.id)
         ? runtimeSlash(text)
         : undefined;
     const planned: { agentId: string; join: boolean }[] = [];
@@ -476,8 +487,7 @@ export class Engine {
       // `lastSeq` was reset to 0 mid-turn (for example after `#replace`).
       true,
     );
-    const direct =
-      this.#conversations.participants(conversation.id).length === 1;
+    const direct = this.#conversations.directChat(conversation.id);
     if (
       !(await running.steer(
         participant.sessionId,
@@ -646,16 +656,7 @@ export class Engine {
         `no user message is ${input.messageId}`,
       );
 
-    const machines = this.#machines;
-    if (machines !== undefined) {
-      const project = this.#projects.get(conversation.projectId);
-      if (
-        project !== undefined &&
-        project.machineId !== machines.primaryId &&
-        !machines.online(project.machineId)
-      )
-        throw offline(project.machineId);
-    }
+    this.#wakeThere(conversation);
 
     const text = (input.text ?? message.text).trim();
     const carried = filesOfRow(message);
@@ -787,27 +788,20 @@ export class Engine {
     const trigger = this.#timeline.get(reply.replyToId ?? "");
     let images: InputImage[] = [];
     if (agent !== undefined && trigger !== undefined) {
-      const imagesOk = await this.#sessions.takesImages(
-        agent.runtime,
-        agent.machineId,
-      );
+      const handing = await this.#files.handedTo(agent);
       const files = filesOfRow(trigger);
-      if (imagesOk && files.length > 0) {
-        const onThisMachine =
-          agent.machineId === null ||
-          agent.machineId === this.#machines?.primaryId;
-        const handed = await this.#attachments.tell(
+      if (handing.images && files.length > 0) {
+        const told = await this.#attachments.tell(
           { kind: "conversation", id: conversation.id },
           files,
-          onThisMachine,
-          { machineId: agent.machineId, images: true },
+          handing.onThisMachine,
+          { machineId: agent.machineId, images: handing.images },
         );
-        images = [...handed.images];
+        images = [...told.images];
       }
     }
     if (text.trim() === "" && images.length === 0) return false;
-    const direct =
-      this.#conversations.participants(conversation.id).length === 1;
+    const direct = this.#conversations.directChat(conversation.id);
     return await this.#sessions.enqueue(
       participant.sessionId,
       text,
@@ -920,8 +914,7 @@ export class Engine {
     conversationId: string,
     messageId: string,
   ): Promise<HeldLanding> {
-    if (this.#conversations.participants(conversationId).length !== 1)
-      return "rejected";
+    if (!this.#conversations.directChat(conversationId)) return "rejected";
     const message = this.#timeline.get(messageId);
     if (
       message === undefined ||
@@ -1004,7 +997,7 @@ export class Engine {
     // the one leaving held there goes with it.
     const replacing =
       agentId !== null &&
-      this.#conversations.participants(conversationId).length === 1 &&
+      this.#conversations.directChat(conversationId) &&
       this.#conversations.participant(conversationId, agentId) === undefined;
     let nextProject: ProjectRecord | undefined;
     if (replacing && agentId !== null) {
@@ -1073,17 +1066,16 @@ export class Engine {
     if (trigger === undefined)
       return fail("gone", "The message this reply answers is gone.");
 
-    const oneSeat =
-      this.#conversations.participants(conversation.id).length === 1;
+    const direct = this.#conversations.directChat(conversation.id);
     const fresh = participant.sessionId === null || participant.lastSeq === 0;
     const command =
-      oneSeat && filesOfRow(trigger).length === 0
+      direct && filesOfRow(trigger).length === 0
         ? runtimeSlash(trigger.text)
         : undefined;
     // Messages go over on the new session's first turn. A slash command cannot both carry
     // that transcript and be executed, so the messages win until the session holds them.
     const transferred =
-      oneSeat && fresh
+      direct && fresh
         ? await this.#transferFor(conversation, trigger, agent)
         : undefined;
     const told =
@@ -1147,8 +1139,8 @@ export class Engine {
         },
         images: told.images,
         verbatim,
-        ...(oneSeat ? { origin: USER_ORIGIN } : {}),
-        hostQuestions: oneSeat,
+        ...(direct ? { origin: USER_ORIGIN } : {}),
+        hostQuestions: direct,
         additionalDirectories: this.#extraDirectories(conversation),
         onAsk: (ask: ChatAsk | null) =>
           this.#asked(conversationId, replyId, ask),
@@ -1289,14 +1281,16 @@ export class Engine {
         ? undefined
         : this.#running.get(laneKey(row.conversationId, row.agentId))
             ?.sessionId;
-    const live =
-      sessionId === undefined ? undefined : this.#sessions.live(sessionId);
-    if (live?.session.answerQuestion === undefined)
+    const outcome =
+      sessionId === undefined
+        ? null
+        : await this.#sessions.answerQuestion(
+            sessionId,
+            held.ask.requestId,
+            answer,
+          );
+    if (outcome === null)
       throw new Refusal("unavailable", "the session cannot take an answer now");
-    const outcome = await live.session.answerQuestion(
-      held.ask.requestId,
-      answer,
-    );
     if (outcome.kind === "rejected") {
       if (
         outcome.code === "already_resolved" ||
@@ -1510,9 +1504,7 @@ export class Engine {
     trigger: MessageRecord,
     me: AgentSnapshot,
   ): Promise<(Briefing & { images: readonly InputImage[] }) | undefined> {
-    const onThisMachine =
-      me.machineId === null || me.machineId === this.#machines?.primaryId;
-    const imagesOk = await this.#sessions.takesImages(me.runtime, me.machineId);
+    const handing = await this.#files.handedTo(me);
     const rows = this.#timeline.after(conversation.id, 0);
     const shown = rows.some((row) => row.id === trigger.id)
       ? rows
@@ -1529,8 +1521,8 @@ export class Engine {
         await this.#attachments.tell(
           { kind: "conversation", id: conversation.id },
           files,
-          onThisMachine,
-          { machineId: me.machineId, images: imagesOk },
+          handing.onThisMachine,
+          { machineId: me.machineId, images: handing.images },
         ),
       );
     }
@@ -1565,9 +1557,7 @@ export class Engine {
   ): Promise<Briefing & { images: readonly InputImage[] }> {
     // Placed before `briefing` is called: `filesOf` stays synchronous, and a push onto another
     // machine is the only thing here that waits.
-    const onThisMachine =
-      me.machineId === null || me.machineId === this.#machines?.primaryId;
-    const imagesOk = await this.#sessions.takesImages(me.runtime, me.machineId);
+    const handing = await this.#files.handedTo(me);
     const rows = this.#timeline.after(conversation.id, participant.lastSeq);
     const shown = rows.some((row) => row.id === trigger.id)
       ? rows
@@ -1584,8 +1574,8 @@ export class Engine {
         await this.#attachments.tell(
           { kind: "conversation", id: conversation.id },
           files,
-          onThisMachine,
-          { machineId: me.machineId, images: imagesOk },
+          handing.onThisMachine,
+          { machineId: me.machineId, images: handing.images },
         ),
       );
     }

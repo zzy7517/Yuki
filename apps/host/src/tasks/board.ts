@@ -41,7 +41,7 @@ import type { Agents } from "../agents";
 import type { Attachments } from "../attachments";
 import type { Conversations } from "../conversations/store";
 import type { Store } from "../store";
-import { TASK_STATUSES } from "@eta/client-contracts";
+import { commentData, statusEntry, TASK_STATUSES } from "@eta/client-contracts";
 import { branchOf, taskNumberIn } from "@yuki/reposcan";
 import { assigneeScopeFor, resolveAssignee } from "./assignee";
 import { branchKnown, nameOf, TaskGraph } from "./graph";
@@ -818,15 +818,9 @@ export class TaskBoard {
       // The files it carries, claimed in this write: a comment that fails leaves them unsent, and
       // the same ids go with the retry.
       const carried = this.#deps.attachments.claim({ kind: "task", id }, files);
-      const data = {
-        ...(clientId === undefined ? {} : { clientId }),
-        ...(mentions.length === 0 ? {} : { mentions }),
-        ...(carried.length === 0 ? {} : { attachments: carried }),
-        ...(delivery === "steer" ? {} : { delivery }),
-      };
       activity = this.#deps.tasks.record(id, "comment", actor, {
         body,
-        data: Object.keys(data).length === 0 ? undefined : data,
+        data: commentData({ delivery, mentions, files: carried, clientId }),
       })!;
     });
     if (options.deliver !== false)
@@ -1372,7 +1366,8 @@ export class TaskBoard {
       for (const task of this.#deps.tasks.list()) {
         if (task.status !== "blocked") continue;
         const last = this.#deps.tasks.lastStatusEntry(task.id);
-        if (last?.data.reason !== DEPENDENCY_CANCELLED) continue;
+        if (last === undefined) continue;
+        if (statusEntry(last.data)?.reason !== DEPENDENCY_CANCELLED) continue;
         if (this.graph().gate(task.id).state === "broken") continue;
         this.#commit(
           task.id,

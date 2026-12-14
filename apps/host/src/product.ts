@@ -20,13 +20,16 @@
 import type {
   AgentFields,
   MachineView,
+  PlaceListing,
+  PlaceRef,
+  PlaceResolved,
   ProjectView,
   ThinkingLevel,
 } from "@eta/client-contracts";
 import { isThinkingLevel, parseChatAnswer } from "@eta/client-contracts";
-import { PathRules } from "@eta/places";
-import { mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
-import { basename, dirname, join, posix } from "node:path";
+import { PathRules, PlaceError } from "@eta/places";
+import { readFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { Agents, type AgentSnapshot } from "./agents";
 import { Attachments } from "./attachments";
 import type { Args } from "./wire";
@@ -35,8 +38,13 @@ import { slashCatalog } from "./conversations/slash";
 import { RESTART_TEXT } from "./conversations/store";
 import { Views } from "./conversations/views";
 import { createRepository } from "./git";
+import {
+  machineAt,
+  type Machine,
+  type MachineDeps,
+  type MachineOf,
+} from "./machine-work";
 import type { MachineRecord } from "./machines";
-import { scanNested } from "@yuki/reposcan";
 import { Places, folderNameOk } from "./places";
 import {
   agentOtherMachine,
@@ -174,6 +182,138 @@ function agentFields(args: Args, whole: boolean): Partial<AgentFields> {
   };
 }
 
+/** What a new project's name may not be, as "Add project" says it (`folderNameOk`). */
+const NAME_INVALID =
+  'a project\'s name is one folder\'s name: no separator or control character, not "." or ".." or ".git", and nothing a folder cannot be called';
+
+/**
+ * The refusals that are about a machine and not about a place of it: nothing could be asked of it
+ * (not connected, no program to ask there, ssh itself refused), or the asking went. A step that
+ * fails with one of these never reached the directory, and what it says is the machine's.
+ */
+const UNASKED = new Set([
+  "not_connected",
+  "unsupported",
+  "offline",
+  "unknown_machine",
+  "ssh_failed",
+]);
+
+/** What a failed step said of itself, for the detail a page shows underneath its own sentence. */
+function detailOf(error: unknown): string {
+  if (error instanceof PlaceError)
+    return error.failure.detail ?? error.failure.code;
+  return messageOf(error);
+}
+
+/**
+ * A step of a rule that failed, said as the rule's own refusal (`code`) — unless what failed was
+ * the machine itself, which is the machine's to say (`UNASKED`), and no directory's.
+ */
+function stepFailed(
+  code: string,
+  text: string,
+  error: unknown,
+  params: Record<string, string>,
+): Refusal {
+  if (error instanceof Refusal && UNASKED.has(error.problem.code)) return error;
+  return new Refusal(code, text, { ...params, detail: detailOf(error) });
+}
+
+/**
+ * A new project: a directory of `name` under `parent`, made a repository with one empty commit on
+ * it (orca's `repos:create`), then added. The rule is written once, of the machine it is on: what
+ * the machine does of each step — the folder made, the repository initialised, the project added,
+ * and what a failure leaves behind — is the machine's (`machine-work.ts`). The name is one
+ * folder's name by the machine's own rules (`folderNameOk`), never git's own `.git`. A target that
+ * is there already is refused unless it is an empty directory, which is taken as it is; a target
+ * that is a project already, however its parent is spelled (a link), is that project. Only what
+ * this call made is taken away on a failure.
+ */
+async function freshProject(
+  machine: Machine,
+  input: { parent: string; name: string },
+): Promise<{ record: ProjectRecord; existed: boolean }> {
+  const name = input.name;
+  const rules = await machine.rules();
+  if (!folderNameOk(name, rules))
+    throw new Refusal("name_invalid", NAME_INVALID, { name });
+  const parent = await machine.place<PlaceResolved>({
+    op: "resolve",
+    path: input.parent,
+  });
+  if (!parent.exists)
+    throw new Refusal("not_found", "there is nothing at that path", {
+      path: parent.path,
+    });
+  if (!parent.directory)
+    throw new Refusal("not_directory", `${parent.path} is not a directory`, {
+      path: parent.path,
+    });
+  const target = rules.join(parent.path, name);
+  const known = await machine.projectAt(target);
+  if (known !== undefined) return { record: known, existed: true };
+  const there = await machine.place<PlaceResolved>({
+    op: "resolve",
+    path: target,
+  });
+  let made = false;
+  if (there.exists) {
+    if (!there.directory)
+      throw new Refusal("not_directory", `${target} is not a directory`, {
+        path: target,
+      });
+    let entries: PlaceListing["entries"];
+    try {
+      entries = (
+        await machine.place<PlaceListing>({
+          op: "list",
+          path: target,
+          files: true,
+        })
+      ).entries;
+    } catch (error) {
+      throw stepFailed(
+        "target_inaccessible",
+        `${target} could not be read: ${detailOf(error)}`,
+        error,
+        { path: target },
+      );
+    }
+    if (entries.length > 0)
+      throw new Refusal(
+        "target_not_empty",
+        `${name} already exists at this location and is not empty`,
+        { name, path: target },
+      );
+  } else {
+    try {
+      await machine.place<PlaceRef>({
+        op: "mkdir",
+        parent: parent.path,
+        name,
+      });
+    } catch (error) {
+      throw stepFailed(
+        "create_directory_failed",
+        `${target} could not be made: ${detailOf(error)}`,
+        error,
+        { path: target },
+      );
+    }
+    made = true;
+  }
+  try {
+    await createRepository(target, machine.git);
+  } catch (error) {
+    // Only what this call made goes: the directory, if it was made here; else the repository it
+    // made in the empty directory that was there.
+    await machine.discard(made ? target : rules.join(target, ".git"));
+    throw error;
+  }
+  return await machine.addProject({ path: target, name });
+}
+
 export function registerProduct(deps: ProductDeps): Product {
   const { store, wire, agents, projects, sessions, runtimes, primary, ssh } =
     deps;
@@ -276,6 +416,18 @@ export function registerProduct(deps: ProductDeps): Product {
     ...(deps.git === undefined ? {} : { git: deps.git }),
     ssh,
   });
+  // The machines the rules of this file work on: this one, and every SSH host (`machine-work.ts`).
+  const machineDeps: MachineDeps = {
+    primary,
+    places,
+    projects,
+    git: deps.git ?? "git",
+    worktreesDir: deps.worktreesDir,
+    agentsHome: agents.home,
+    warn: deps.warn,
+    ssh,
+  };
+  const machineOf: MachineOf = (machineId) => machineAt(machineId, machineDeps);
 
   const tasks = new Tasks({
     store,
@@ -283,6 +435,7 @@ export function registerProduct(deps: ProductDeps): Product {
     agents,
     attachments,
     projects,
+    machineOf,
     conversations: engine.conversations,
     // A draft an agent proposes is a row of the conversation's timeline (`tasks/drafts.ts`), and
     // moves the conversation as any row does: its readers are told as it is written.
@@ -447,16 +600,10 @@ export function registerProduct(deps: ProductDeps): Product {
       "create",
       async (args) => {
         const fields = agentFields(args, true) as AgentFields;
-        // Asked first, so that a refusal leaves nothing anywhere.
+        // Asked first, so that a refusal leaves nothing anywhere: the agent's own directory is
+        // the machine's to make, on this one or on an SSH host.
         const draft = agents.draft(fields);
-        let placed: { id: string; home: string } | undefined;
-        if (draft.machineId !== primary.id) {
-          const id = newId();
-          placed = {
-            id,
-            home: (await ssh.agentHome(draft.machineId, id)).path,
-          };
-        }
+        const placed = await machineOf(draft.machineId).agentHome(newId());
         const agent = agents.create(fields, placed);
         listsMoved();
         return { agent };
@@ -534,12 +681,12 @@ export function registerProduct(deps: ProductDeps): Product {
       async (args) => {
         const fresh = args.optionalBoolean("fresh") === true;
         const machineId = args.nullableString("machineId") ?? primary.id;
-        return {
-          runtimes:
-            machineId === primary.id
-              ? await runtimes.rows(fresh)
-              : await ssh.requireRuntimes(machineId).infos(fresh),
-        };
+        // The primary's rows are the inventory's own, read-only: the wire sends a list.
+        const rows =
+          machineId === primary.id
+            ? await runtimes.rows(fresh)
+            : await ssh.requireRuntimes(machineId).infos(fresh);
+        return { runtimes: [...rows] };
       },
       { unordered: true },
     ),
@@ -596,23 +743,8 @@ export function registerProduct(deps: ProductDeps): Product {
     // host the directory is the host's to ask of (`ssh/hosts.ts`): the same rule, by its word.
     op(wire, "projects", "add", async (args) => {
       const machineId = args.nullableString("machineId") ?? primary.id;
-      if (machineId !== primary.id) {
-        const found = await ssh.probe(machineId, args.string("path"));
-        const result = added(
-          projects.addRemote({
-            machineId,
-            path: found.root,
-            repository: found.repository,
-            name: args.optionalString("name"),
-          }),
-        );
-        projectMoved();
-        return result;
-      }
-      const path = await places.directory(args.string("path"));
-      const found = await projects.add({
-        machineId: primary.id,
-        path,
+      const found = await machineOf(machineId).addProject({
+        path: args.string("path"),
         name: args.optionalString("name"),
       });
       // Said after the project is as it will be: one put away comes back first.
@@ -622,196 +754,20 @@ export function registerProduct(deps: ProductDeps): Product {
     }),
     /**
      * A new project: a directory of `name` under `parent`, made a repository with one empty
-     * commit on it (orca's `repos:create`), then added. The parent is read by the machine's rules
-     * (`~`, a drive); the name is one folder's name (`folderNameOk`), never git's own `.git`. A
-     * target that is there already is refused unless it is an empty directory, which is taken as
-     * it is; a target that is a project already, however its parent is spelled (a link), is that
-     * project. Only what this call made is taken away on a failure.
+     * commit on it (orca's `repos:create`), then added. The rule is the same on every machine
+     * (`freshProject`); the machine it names is what makes the directory, initialises the
+     * repository and adds the project (`machine-work.ts`).
      */
     op(wire, "projects", "createFresh", async (args) => {
       const machineId = args.nullableString("machineId") ?? primary.id;
       const name = (args.optionalString("name") ?? "").trim();
       if (name === "")
         throw new Refusal("name_required", "a new project needs a name");
-      // On an SSH host the folder is made there by its remote program and git runs there, by the
-      // same rules (`ssh/hosts.ts`): the machine has to be connected and to run the program.
-      if (machineId !== primary.id) {
-        // Asked of the machine's program: refused before anything is asked of ssh when there is none.
-        ssh.requireProgram(machineId);
-        const record = ssh.requireMachine(machineId);
-        const rules = new PathRules("posix", (await ssh.facts(record)).home);
-        if (!folderNameOk(name, rules))
-          throw new Refusal(
-            "name_invalid",
-            'a project\'s name is one folder\'s name: no separator or control character, not "." or ".." or ".git", and nothing a folder cannot be called',
-            { name },
-          );
-        const parent = await ssh.resolve(machineId, args.string("parent"));
-        if (!parent.exists)
-          throw new Refusal(
-            "not_found",
-            "there is nothing at that path on the host",
-            { path: parent.path },
-          );
-        if (!parent.directory)
-          throw new Refusal(
-            "not_directory",
-            `${parent.path} is not a directory`,
-            { path: parent.path },
-          );
-        const target = posix.join(parent.path, name);
-        const known = await projects.atSpellings(machineId, target);
-        if (known !== undefined) {
-          const result = added({ record: known, existed: true });
-          projectMoved();
-          return result;
-        }
-        const there = await ssh.resolve(machineId, target);
-        if (there.exists) {
-          if (!there.directory)
-            throw new Refusal("not_directory", `${target} is not a directory`, {
-              path: target,
-            });
-          if ((await ssh.listing(machineId, target)).entries.length > 0)
-            throw new Refusal(
-              "target_not_empty",
-              `${name} already exists at this location and is not empty`,
-              {
-                name,
-                path: target,
-              },
-            );
-        } else {
-          const made = await ssh.serve(machineId, {
-            op: "mkdir",
-            parent: parent.path,
-            name,
-          });
-          if (!made.ok)
-            throw new Refusal(
-              "create_directory_failed",
-              `${target} could not be made on the host`,
-              {
-                path: target,
-                detail: made.failure.detail ?? made.failure.code,
-              },
-            );
-        }
-        const init = await ssh.git(machineId, ["init", "--quiet"], target);
-        if (init.missing)
-          throw new Refusal(
-            "no_git",
-            "git is not installed on the SSH host, so a new project cannot be made a repository",
-          );
-        if (init.code !== 0)
-          throw new Refusal(
-            "git_init_failed",
-            `git init failed on the host: ${init.stderr.trim().slice(0, 200)}`,
-            {
-              path: target,
-              detail: init.stderr.trim().slice(0, 200),
-            },
-          );
-        const commit = await ssh.git(
-          machineId,
-          ["commit", "--quiet", "--allow-empty", "-m", "Initial commit"],
-          target,
-        );
-        if (commit.code !== 0) {
-          const said = commit.stderr.trim();
-          if (
-            /tell me who you are|unable to auto-detect email address/i.test(
-              said,
-            )
-          )
-            throw new Refusal(
-              "git_identity_missing",
-              "git on the SSH host has no user name or email set, so the first commit could not be made",
-              { path: target, detail: said.slice(0, 200) },
-            );
-          throw new Refusal(
-            "git_commit_failed",
-            `the first commit failed on the host: ${said.slice(0, 200)}`,
-            {
-              path: target,
-              detail: said.slice(0, 200),
-            },
-          );
-        }
-        const result = added(
-          await projects.addRemote({
-            machineId,
-            path: target,
-            repository: true,
-            name,
-          }),
-        );
-        projectMoved();
-        return result;
-      }
-      if (!folderNameOk(name, places.rules))
-        throw new Refusal(
-          "name_invalid",
-          'a project\'s name is one folder\'s name: no separator or control character, not "." or ".." or ".git", and nothing a folder cannot be called',
-          { name },
-        );
-      const parent = await places.directory(args.string("parent"));
-      const target = join(parent, name);
-      const known = await projects.atSpellings(primary.id, target);
-      if (known !== undefined) {
-        const result = added({ record: known, existed: true });
-        projectMoved();
-        return result;
-      }
-      const there = await stat(target).catch(() => undefined);
-      let made = false;
-      if (there === undefined) {
-        try {
-          await mkdir(target);
-        } catch (error) {
-          throw new Refusal(
-            "create_directory_failed",
-            `${target} could not be made: ${messageOf(error)}`,
-            { path: target, detail: messageOf(error) },
-          );
-        }
-        made = true;
-      } else {
-        if (!there.isDirectory())
-          throw new Refusal("not_directory", `${target} is not a directory`, {
-            path: target,
-          });
-        let entries: string[];
-        try {
-          entries = await readdir(target);
-        } catch (error) {
-          throw new Refusal(
-            "target_inaccessible",
-            `${target} could not be read: ${messageOf(error)}`,
-            { path: target, detail: messageOf(error) },
-          );
-        }
-        if (entries.length > 0)
-          throw new Refusal(
-            "target_not_empty",
-            `${name} already exists at this location and is not empty`,
-            { name, path: target },
-          );
-      }
-      try {
-        await createRepository(target, deps.git ?? "git");
-      } catch (error) {
-        // Only what this call made goes: the directory, if it was made here; else the repository
-        // it made in the empty directory that was there.
-        await rm(made ? target : join(target, ".git"), {
-          recursive: true,
-          force: true,
-        }).catch(() => undefined);
-        throw error;
-      }
-      const result = added(
-        await projects.add({ machineId: primary.id, path: target, name }),
-      );
+      const found = await freshProject(machineOf(machineId), {
+        parent: args.string("parent"),
+        name,
+      });
+      const result = added(found);
       projectMoved();
       return result;
     }),
@@ -835,12 +791,10 @@ export function registerProduct(deps: ProductDeps): Product {
       "files",
       async (args) => {
         const record = projects.require(args.string("projectId"));
-        const limit = args.optionalInteger("limit");
-        if (record.machineId === primary.id)
-          return await projects.files(record, limit);
-        // Refused before anything is asked of ssh when no program is joined.
-        ssh.requireProgram(record.machineId);
-        return await ssh.files(record.machineId, record.path, limit);
+        return await machineOf(record.machineId).files(
+          record.path,
+          args.optionalInteger("limit"),
+        );
       },
       { unordered: true },
     ),
@@ -854,26 +808,7 @@ export function registerProduct(deps: ProductDeps): Product {
       "scanNested",
       async (args) => {
         const machineId = args.nullableString("machineId") ?? primary.id;
-        const path = args.string("path");
-        if (machineId !== primary.id) {
-          // Asked of the machine's program: refused before anything is asked of ssh when there is none.
-          ssh.requireProgram(machineId);
-          const there = await ssh.resolve(machineId, path);
-          if (!there.exists)
-            throw new Refusal(
-              "not_found",
-              "there is nothing at that path on the host",
-              { path: there.path },
-            );
-          if (!there.directory)
-            throw new Refusal(
-              "not_directory",
-              `${there.path} is not a directory`,
-              { path: there.path },
-            );
-          return await ssh.scanNested(machineId, there.path);
-        }
-        return await scanNested(await places.directory(path));
+        return await machineOf(machineId).scanNested(args.string("path"));
       },
       { unordered: true },
     ),

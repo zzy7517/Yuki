@@ -22,10 +22,6 @@ import {
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, sep } from "node:path";
 import {
-  nodeProjectFilesFs,
-  walkProjectFiles,
-} from "@yuki/remote/project-files";
-import {
   compareKey,
   inspect,
   pathKeys,
@@ -642,17 +638,5 @@ export class Projects {
 
   #factsOf(id: string): TaskFacts {
     return factsOf(this.#store.get<Row>(FACTS_ONE, id));
-  }
-
-  /**
-   * The project's files, relative to its directory, shallow ones first (`project-files.ts`,
-   * `@yuki/remote`): the walk a machine's project gets from the remote program.
-   */
-  async files(
-    record: ProjectRecord,
-    limit?: number,
-  ): Promise<{ files: string[]; truncated: boolean }> {
-    // The same walk the remote program makes of a machine's project (`@yuki/remote`).
-    return await walkProjectFiles(nodeProjectFilesFs, record.path, limit);
   }
 }

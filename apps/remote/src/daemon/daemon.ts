@@ -73,6 +73,9 @@ import {
   parseJson,
   type JsonRpcMessage,
   type JsonRpcRequest,
+  type MethodName,
+  type NotificationName,
+  type WorktreeMethod,
 } from "../protocol";
 import { loginShellEnvironment, type LoginShellCapture } from "../login-env";
 import { identity, logLine, ownProcess, type Paths, selfPath } from "../self";
@@ -117,30 +120,6 @@ export interface DaemonEnd {
   readonly why: string;
 }
 
-const CAPABILITIES = [
-  "session.start",
-  "session.attach",
-  "session.control",
-  "session.record",
-  "session.members",
-  "runtime.inventory",
-  "runtime.models",
-  "runtime.authStatus",
-  "places.serve",
-  "repos.scan",
-  "repos.root",
-  "git.run",
-  "worktree.create",
-  "worktree.remove",
-  "worktree.list",
-  "worktree.inspect",
-  "worktree.leftovers",
-  "worktree.removeDead",
-  "mcp.open",
-  "daemon.status",
-  "daemon.stop",
-] as const;
-
 /** Why a session the daemon let go is over, as the host that comes back reads it. */
 const LET_GO = "let go: nothing under way with no host connected";
 
@@ -167,6 +146,13 @@ interface Entry {
   /** The last record a host was sent, or said it had read; what comes after it no host has read. */
   readTo: number;
 }
+
+/** What answers one method of the protocol: who asked, the request's id, and what it carried. */
+type Handling = (
+  client: Client,
+  id: number,
+  params: Record<string, unknown>,
+) => void | Promise<void>;
 
 interface Deferred {
   readonly sessionId: string | null;
@@ -1261,392 +1247,397 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     });
   };
 
+  /**
+   * What the daemon does for each notification of the host's (`Notifications`), by name: one it
+   * does not know is a line in the log, as it always was.
+   */
+  const notified = {
+    "client.hello": (client, params) => {
+      void log("client", "hello", {
+        client: client.id,
+        kind: params.kind,
+        pid: params.pid,
+        ppid: params.ppid,
+      });
+    },
+    "mcp.open": (client, params) => {
+      const bridgeId = String(params.bridgeId ?? "");
+      const bridge = bridges.get(bridgeId);
+      if (bridge === undefined) {
+        toShimError(
+          client,
+          bridgeId,
+          null,
+          `no bridge ${bridgeId}: the session it was made for is gone`,
+        );
+        log("mcp", "shim asked for an unknown bridge", {
+          bridgeId,
+          client: client.id,
+        });
+        return;
+      }
+      client.kind = "shim";
+      bridge.shim = client;
+      // What the server before it was waiting on ended with it: the ids it knew are not the
+      // ones this one will write.
+      bridge.pending.clear();
+      client.bridges.add(bridgeId);
+      log("mcp", "shim connected", {
+        bridgeId,
+        name: bridge.name,
+        client: client.id,
+        owner: bridge.owner?.id ?? null,
+      });
+    },
+    "mcp.write": (client, params) => {
+      const bridgeId = String(params.bridgeId ?? "");
+      const bridge = bridges.get(bridgeId);
+      const data = String(params.data ?? "");
+      if (bridge === undefined) {
+        const parsed = parseMcp(data);
+        if (parsed?.id !== undefined && client.kind === "shim")
+          toShimError(client, bridgeId, parsed.id, `no bridge ${bridgeId}`);
+        return;
+      }
+      if (client.kind === "shim") {
+        const parsed = parseMcp(data);
+        if (parsed?.id !== undefined) bridge.pending.add(parsed.id);
+        if (bridge.owner === null || bridge.owner.closed) {
+          if (parsed?.id !== undefined)
+            toShimError(
+              client,
+              bridgeId,
+              parsed.id,
+              "the Yuki host is not connected to this machine right now; its tools cannot be reached until it reconnects",
+            );
+          return;
+        }
+        notify(bridge.owner, "mcp.write", { bridgeId, data });
+        return;
+      }
+      // The host's answer: the bridge speaks over the connection that last wrote for it.
+      bridge.owner = client;
+      client.bridges.add(bridgeId);
+      const parsed = parseMcp(data);
+      if (parsed?.id !== undefined) bridge.pending.delete(parsed.id);
+      if (bridge.shim === null || bridge.shim.closed) {
+        notify(client, "mcp.close", {
+          bridgeId,
+          reason: "the CLI's MCP server process is gone",
+        });
+        return;
+      }
+      notify(bridge.shim, "mcp.write", { bridgeId, data });
+    },
+    "mcp.close": (client, params) => {
+      const bridgeId = String(params.bridgeId ?? "");
+      const bridge = bridges.get(bridgeId);
+      if (bridge === undefined) return;
+      if (client.kind === "shim") {
+        // The CLI's MCP server process ended (stdin's end or its exit). The bridge stays the
+        // session's: the CLI starts its server again (a probe, a later turn), and that one
+        // asks for the same id and is served on it. Only the session's end closes it.
+        bridge.shim = null;
+        client.bridges.delete(bridgeId);
+        if (bridge.owner !== null && !bridge.owner.closed)
+          notify(bridge.owner, "mcp.close", {
+            bridgeId,
+            reason: String(params.reason ?? "the CLI closed its MCP server"),
+          });
+        log("mcp", "shim closed", { bridgeId, pending: bridge.pending.size });
+        bridge.pending.clear();
+        return;
+      }
+      bridge.owner = null;
+      if (bridge.shim !== null && !bridge.shim.closed)
+        notify(bridge.shim, "mcp.close", {
+          bridgeId,
+          reason: String(params.reason ?? "closed by the host"),
+        });
+    },
+    "places.cancel": (_client, params) => {
+      services.cancelPlace(String(params.callId ?? ""));
+    },
+  } satisfies {
+    readonly [M in NotificationName]: (
+      client: Client,
+      params: Record<string, unknown>,
+    ) => void;
+  };
+
   const onNotification = (
     client: Client,
     method: string,
     params: Record<string, unknown>,
   ): void => {
-    switch (method) {
-      case "client.hello":
-        log("client", "hello", {
-          client: client.id,
-          kind: params.kind,
-          pid: params.pid,
-          ppid: params.ppid,
-        });
-        return;
-      case "mcp.open": {
-        const bridgeId = String(params.bridgeId ?? "");
-        const bridge = bridges.get(bridgeId);
-        if (bridge === undefined) {
-          toShimError(
-            client,
-            bridgeId,
-            null,
-            `no bridge ${bridgeId}: the session it was made for is gone`,
-          );
-          log("mcp", "shim asked for an unknown bridge", {
-            bridgeId,
-            client: client.id,
-          });
-          return;
-        }
-        client.kind = "shim";
-        bridge.shim = client;
-        // What the server before it was waiting on ended with it: the ids it knew are not the
-        // ones this one will write.
-        bridge.pending.clear();
-        client.bridges.add(bridgeId);
-        log("mcp", "shim connected", {
-          bridgeId,
-          name: bridge.name,
-          client: client.id,
-          owner: bridge.owner?.id ?? null,
-        });
-        return;
-      }
-      case "mcp.write": {
-        const bridgeId = String(params.bridgeId ?? "");
-        const bridge = bridges.get(bridgeId);
-        const data = String(params.data ?? "");
-        if (bridge === undefined) {
-          const parsed = parseMcp(data);
-          if (parsed?.id !== undefined && client.kind === "shim")
-            toShimError(client, bridgeId, parsed.id, `no bridge ${bridgeId}`);
-          return;
-        }
-        if (client.kind === "shim") {
-          const parsed = parseMcp(data);
-          if (parsed?.id !== undefined) bridge.pending.add(parsed.id);
-          if (bridge.owner === null || bridge.owner.closed) {
-            if (parsed?.id !== undefined)
-              toShimError(
-                client,
-                bridgeId,
-                parsed.id,
-                "the Yuki host is not connected to this machine right now; its tools cannot be reached until it reconnects",
-              );
-            return;
-          }
-          notify(bridge.owner, "mcp.write", { bridgeId, data });
-        } else {
-          // The host's answer: the bridge speaks over the connection that last wrote for it.
-          bridge.owner = client;
-          client.bridges.add(bridgeId);
-          const parsed = parseMcp(data);
-          if (parsed?.id !== undefined) bridge.pending.delete(parsed.id);
-          if (bridge.shim === null || bridge.shim.closed) {
-            notify(client, "mcp.close", {
-              bridgeId,
-              reason: "the CLI's MCP server process is gone",
-            });
-            return;
-          }
-          notify(bridge.shim, "mcp.write", { bridgeId, data });
-        }
-        return;
-      }
-      case "mcp.close": {
-        const bridgeId = String(params.bridgeId ?? "");
-        const bridge = bridges.get(bridgeId);
-        if (bridge === undefined) return;
-        if (client.kind === "shim") {
-          // The CLI's MCP server process ended (stdin's end or its exit). The bridge stays the
-          // session's: the CLI starts its server again (a probe, a later turn), and that one
-          // asks for the same id and is served on it. Only the session's end closes it.
-          bridge.shim = null;
-          client.bridges.delete(bridgeId);
-          if (bridge.owner !== null && !bridge.owner.closed)
-            notify(bridge.owner, "mcp.close", {
-              bridgeId,
-              reason: String(params.reason ?? "the CLI closed its MCP server"),
-            });
-          log("mcp", "shim closed", { bridgeId, pending: bridge.pending.size });
-          bridge.pending.clear();
-          return;
-        }
-        bridge.owner = null;
-        if (bridge.shim !== null && !bridge.shim.closed)
-          notify(bridge.shim, "mcp.close", {
-            bridgeId,
-            reason: String(params.reason ?? "closed by the host"),
-          });
-        return;
-      }
-      case "places.cancel":
-        services.cancelPlace(String(params.callId ?? ""));
-        return;
-      default:
-        log("protocol", "unknown notification", { method, client: client.id });
+    if (!Object.hasOwn(notified, method)) {
+      log("protocol", "unknown notification", { method, client: client.id });
+      return;
     }
+    notified[method as NotificationName](client, params);
+  };
+
+  /** A worktree method of the machine's, answered by the rules the host applies on its own machine too (`@yuki/reposcan`). */
+  const worktrees =
+    (method: WorktreeMethod): Handling =>
+    async (client, id, params) => {
+      respond(client, id, await services.worktree(method, params));
+    };
+
+  /**
+   * What the daemon does for each method of the protocol (`Methods`), by name: this is its
+   * dispatch whole, and what it says it can do (`hello.capabilities`) — a method the catalog
+   * names cannot be left out here, and one it has not is no method at all.
+   *
+   * What arrives is JSON, read as it arrives: `params` is whatever the frame carried, and each
+   * handler takes of it what it needs as the protocol has always been read (`text`,
+   * `directory`). What the daemon answers with is the catalog's (`ssh/remote.ts` reads it by it).
+   */
+  const handling: { readonly [M in MethodName]: Handling } = {
+    hello: (client, id) =>
+      respond(client, id, {
+        ...self,
+        own,
+        capabilities: Object.keys(handling),
+        runtimes: services.registry.list().map((runtime) => runtime.id),
+        loginShell: {
+          status: login.status,
+          shell: login.shell,
+          ms: login.ms,
+          timedOut: login.timedOut,
+          ...(login.problem === undefined ? {} : { problem: login.problem }),
+          pathSegments: login.pathSegments.length,
+        },
+        idleMs,
+        unattendedMs,
+        retainBytes,
+        home: process.env.HOME ?? "",
+      }),
+    ping: (client, id) =>
+      respond(client, id, {
+        pong: Date.now(),
+        pid: process.pid,
+        uptimeMs: Date.now() - startedAt,
+      }),
+    "daemon.status": (client, id) => respond(client, id, status()),
+    "daemon.stop": (client, id, params) => {
+      const live = liveSessions();
+      if (live.length > 0 && params.force !== true)
+        throw new Refused(
+          ErrorCode.busy,
+          `${live.length} session(s) still open`,
+          { sessions: live.map((entry) => entry.sessionId) },
+        );
+      respond(client, id, { stopping: true, sessions: live.length });
+      void shutdown("request", live.length > 0);
+    },
+    "runtime.inventory": async (client, id, params) =>
+      respond(client, id, await services.inventory(text(params, "runtimeId"))),
+    "runtime.commands": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.commands(
+          text(params, "runtimeId"),
+          params.installation,
+          params.cwd,
+        ),
+      ),
+    "runtime.skills": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.skills(
+          text(params, "runtimeId"),
+          params.installation,
+          params.cwd,
+        ),
+      ),
+    "runtime.models": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.models(text(params, "runtimeId"), params.installation),
+      ),
+    "runtime.authStatus": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.authStatus(
+          text(params, "runtimeId"),
+          params.installation,
+        ),
+      ),
+    "session.start": async (client, id, params) => {
+      const opened = await startSession(client, params);
+      respondAfter(
+        client,
+        id,
+        opened.reply(),
+        opened.sessionId,
+        opened.targetSeq,
+      );
+    },
+    "session.attach": async (client, id, params) => {
+      const sessionId = text(params, "sessionId");
+      const afterSeq = Number(params.afterSeq);
+      // What is asked is checked before what it asks of: a malformed attach is nobody's.
+      if (!Number.isInteger(afterSeq) || afterSeq < -1)
+        throw badRequest(
+          `afterSeq must be an integer of at least -1, not ${String(params.afterSeq)}`,
+        );
+      const entry = entries.get(sessionId);
+      if (entry === undefined)
+        throw new Refused(
+          ErrorCode.unknown_session,
+          `session ${sessionId} is not known here`,
+          { sessionId, afterSeq, earliestSeq: null },
+        );
+      if (afterSeq > entry.ring.lastSeq)
+        throw badRequest(
+          `the host has records past the end (${afterSeq} > ${entry.ring.lastSeq})`,
+        );
+      if (!entry.ring.has(afterSeq)) {
+        log("session", "gap", {
+          sessionId,
+          afterSeq,
+          earliestSeq: entry.ring.firstSeq,
+          lastSeq: entry.ring.lastSeq,
+        });
+        throw new Refused(
+          ErrorCode.gap,
+          `records ${afterSeq + 1}..${entry.ring.firstSeq - 1} of session ${sessionId} are no longer kept`,
+          {
+            sessionId,
+            afterSeq,
+            earliestSeq: entry.ring.firstSeq,
+            lastSeq: entry.ring.lastSeq,
+          },
+        );
+      }
+      // The session's bridges speak over the newest connection that attached to it.
+      let tookOver = 0;
+      for (const bridge of bridges.values()) {
+        if (bridge.hostId !== entry.hostId) continue;
+        bridge.owner?.bridges.delete(bridge.bridgeId);
+        bridge.owner = client;
+        client.bridges.add(bridge.bridgeId);
+        tookOver += 1;
+      }
+      client.attached.set(sessionId, afterSeq);
+      if (afterSeq > entry.readTo) entry.readTo = afterSeq;
+      const toSeq = entry.ring.lastSeq;
+      const replayed = toSeq - afterSeq;
+      log("session", "attached", {
+        sessionId,
+        hostId: entry.hostId,
+        afterSeq,
+        lastSeq: toSeq,
+        replayed,
+        dead: entry.dead,
+        client: client.id,
+        bridgesTakenOver: tookOver,
+      });
+      respondAfter(
+        client,
+        id,
+        {
+          sessionId,
+          hostId: entry.hostId,
+          runtimeId: entry.runtimeId,
+          fromSeq: afterSeq,
+          toSeq,
+          replayed,
+          dead: entry.dead,
+          reason: entry.reason,
+          capabilities: entry.session.capabilities,
+          placement: entry.session.placement,
+          // Which of the optional members it has, as the start said: a host that takes the
+          // session up again (after its own restart) derives its face from this.
+          members: membersOf(entry),
+          // The host's tools the session was opened with, by bridge: a host that takes the
+          // session up again serves them from its new self, or the CLI's calls go unanswered.
+          bridges: [...bridges.values()]
+            .filter((bridge) => bridge.hostId === entry.hostId)
+            .map((bridge) => ({
+              bridgeId: bridge.bridgeId,
+              name: bridge.name,
+            })),
+        },
+        sessionId,
+        toSeq,
+      );
+    },
+    "session.control": async (client, id, params) => {
+      const entry = requireEntry(params);
+      const outcome = await control(entry, params);
+      if ("deferred" in outcome) {
+        const targetSeq = outcome.targetSeq;
+        respondAfter(client, id, outcome.reply(), outcome.sessionId, targetSeq);
+      } else respond(client, id, outcome.result);
+    },
+    "session.members": async (client, id, params) =>
+      respond(client, id, await members(requireEntry(params))),
+    "session.records": (client, id, params) => {
+      // The daemon's own copy of the stream, for the host to compare its mirror against.
+      const entry = requireEntry(params);
+      respond(client, id, {
+        sessionId: entry.sessionId,
+        records: entry.ring.all(),
+      });
+    },
+    "places.serve": async (client, id, params) => {
+      const callId = text(params, "callId");
+      const reply = await services.places(
+        callId,
+        params.op as MachinePlaceOp | ProjectFilesOp,
+        {
+          emit: (event) => notify(client, "places.event", { callId, event }),
+        },
+      );
+      client.places.add(callId);
+      respond(client, id, reply);
+    },
+    "places.cancel": (client, id, params) =>
+      respond(client, id, {
+        cancelled: services.cancelPlace(text(params, "callId")),
+      }),
+    "repos.scan": async (client, id, params) =>
+      respond(client, id, await services.reposScan(params.path)),
+    "repos.root": async (client, id, params) =>
+      respond(client, id, await services.reposRoot(params.path)),
+    "git.run": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.git({
+          args: (params.args ?? []) as string[],
+          cwd: String(params.cwd ?? ""),
+          ...(params.limitMs === undefined
+            ? {}
+            : { limitMs: Number(params.limitMs) }),
+        }),
+      ),
+    "worktree.create": worktrees("worktree.create"),
+    "worktree.remove": worktrees("worktree.remove"),
+    "worktree.list": worktrees("worktree.list"),
+    "worktree.inspect": worktrees("worktree.inspect"),
+    "worktree.leftovers": worktrees("worktree.leftovers"),
+    "worktree.removeDead": worktrees("worktree.removeDead"),
   };
 
   const onRequest = async (
     client: Client,
     request: JsonRpcRequest,
   ): Promise<void> => {
-    const params = (request.params ?? {}) as Record<string, unknown>;
-    const id = request.id;
-    switch (request.method) {
-      case "hello":
-        respond(client, id, {
-          ...self,
-          own,
-          capabilities: CAPABILITIES,
-          runtimes: services.registry.list().map((runtime) => runtime.id),
-          loginShell: {
-            status: login.status,
-            shell: login.shell,
-            ms: login.ms,
-            timedOut: login.timedOut,
-            ...(login.problem === undefined ? {} : { problem: login.problem }),
-            pathSegments: login.pathSegments.length,
-          },
-          idleMs,
-          unattendedMs,
-          retainBytes,
-          home: process.env.HOME ?? "",
-        });
-        return;
-      case "ping":
-        respond(client, id, {
-          pong: Date.now(),
-          pid: process.pid,
-          uptimeMs: Date.now() - startedAt,
-        });
-        return;
-      case "daemon.status":
-        respond(client, id, status());
-        return;
-      case "daemon.stop": {
-        const live = liveSessions();
-        if (live.length > 0 && params.force !== true)
-          throw new Refused(
-            ErrorCode.busy,
-            `${live.length} session(s) still open`,
-            { sessions: live.map((entry) => entry.sessionId) },
-          );
-        respond(client, id, { stopping: true, sessions: live.length });
-        void shutdown("request", live.length > 0);
-        return;
-      }
-      case "runtime.inventory":
-        respond(
-          client,
-          id,
-          await services.inventory(text(params, "runtimeId")),
-        );
-        return;
-      case "runtime.commands":
-        respond(
-          client,
-          id,
-          await services.commands(
-            text(params, "runtimeId"),
-            params.installation,
-            params.cwd,
-          ),
-        );
-        return;
-      case "runtime.skills":
-        respond(
-          client,
-          id,
-          await services.skills(
-            text(params, "runtimeId"),
-            params.installation,
-            params.cwd,
-          ),
-        );
-        return;
-      case "runtime.models":
-        respond(
-          client,
-          id,
-          await services.models(text(params, "runtimeId"), params.installation),
-        );
-        return;
-      case "runtime.authStatus":
-        respond(
-          client,
-          id,
-          await services.authStatus(
-            text(params, "runtimeId"),
-            params.installation,
-          ),
-        );
-        return;
-      case "session.start": {
-        const opened = await startSession(client, params);
-        const sessionId = opened.sessionId;
-        const targetSeq = opened.targetSeq;
-        respondAfter(client, id, opened.reply(), sessionId, targetSeq);
-        return;
-      }
-      case "session.attach": {
-        const sessionId = text(params, "sessionId");
-        const afterSeq = Number(params.afterSeq);
-        // What is asked is checked before what it asks of: a malformed attach is nobody's.
-        if (!Number.isInteger(afterSeq) || afterSeq < -1)
-          throw badRequest(
-            `afterSeq must be an integer of at least -1, not ${String(params.afterSeq)}`,
-          );
-        const entry = entries.get(sessionId);
-        if (entry === undefined)
-          throw new Refused(
-            ErrorCode.unknown_session,
-            `session ${sessionId} is not known here`,
-            { sessionId, afterSeq, earliestSeq: null },
-          );
-        if (afterSeq > entry.ring.lastSeq)
-          throw badRequest(
-            `the host has records past the end (${afterSeq} > ${entry.ring.lastSeq})`,
-          );
-        if (!entry.ring.has(afterSeq)) {
-          log("session", "gap", {
-            sessionId,
-            afterSeq,
-            earliestSeq: entry.ring.firstSeq,
-            lastSeq: entry.ring.lastSeq,
-          });
-          throw new Refused(
-            ErrorCode.gap,
-            `records ${afterSeq + 1}..${entry.ring.firstSeq - 1} of session ${sessionId} are no longer kept`,
-            {
-              sessionId,
-              afterSeq,
-              earliestSeq: entry.ring.firstSeq,
-              lastSeq: entry.ring.lastSeq,
-            },
-          );
-        }
-        // The session's bridges speak over the newest connection that attached to it.
-        let tookOver = 0;
-        for (const bridge of bridges.values()) {
-          if (bridge.hostId !== entry.hostId) continue;
-          bridge.owner?.bridges.delete(bridge.bridgeId);
-          bridge.owner = client;
-          client.bridges.add(bridge.bridgeId);
-          tookOver += 1;
-        }
-        client.attached.set(sessionId, afterSeq);
-        if (afterSeq > entry.readTo) entry.readTo = afterSeq;
-        const toSeq = entry.ring.lastSeq;
-        const replayed = toSeq - afterSeq;
-        log("session", "attached", {
-          sessionId,
-          hostId: entry.hostId,
-          afterSeq,
-          lastSeq: toSeq,
-          replayed,
-          dead: entry.dead,
-          client: client.id,
-          bridgesTakenOver: tookOver,
-        });
-        respondAfter(
-          client,
-          id,
-          {
-            sessionId,
-            hostId: entry.hostId,
-            runtimeId: entry.runtimeId,
-            fromSeq: afterSeq,
-            toSeq,
-            replayed,
-            dead: entry.dead,
-            reason: entry.reason,
-            capabilities: entry.session.capabilities,
-            placement: entry.session.placement,
-            // Which of the optional members it has, as the start said: a host that takes the
-            // session up again (after its own restart) derives its face from this.
-            members: membersOf(entry),
-            // The host's tools the session was opened with, by bridge: a host that takes the
-            // session up again serves them from its new self, or the CLI's calls go unanswered.
-            bridges: [...bridges.values()]
-              .filter((bridge) => bridge.hostId === entry.hostId)
-              .map((bridge) => ({
-                bridgeId: bridge.bridgeId,
-                name: bridge.name,
-              })),
-          },
-          sessionId,
-          toSeq,
-        );
-        return;
-      }
-      case "session.control": {
-        const entry = requireEntry(params);
-        const outcome = await control(entry, params);
-        if ("deferred" in outcome) {
-          const targetSeq = outcome.targetSeq;
-          respondAfter(
-            client,
-            id,
-            outcome.reply(),
-            outcome.sessionId,
-            targetSeq,
-          );
-        } else respond(client, id, outcome.result);
-        return;
-      }
-      case "session.members":
-        respond(client, id, await members(requireEntry(params)));
-        return;
-      case "session.records":
-        // The daemon's own copy of the stream, for the host to compare its mirror against.
-        respond(client, id, {
-          sessionId: requireEntry(params).sessionId,
-          records: requireEntry(params).ring.all(),
-        });
-        return;
-      case "places.serve": {
-        const callId = text(params, "callId");
-        const reply = await services.places(
-          callId,
-          params.op as MachinePlaceOp | ProjectFilesOp,
-          {
-            emit: (event) => notify(client, "places.event", { callId, event }),
-          },
-        );
-        client.places.add(callId);
-        respond(client, id, reply);
-        return;
-      }
-      case "places.cancel":
-        respond(client, id, {
-          cancelled: services.cancelPlace(text(params, "callId")),
-        });
-        return;
-      case "repos.scan":
-        respond(client, id, await services.reposScan(params.path));
-        return;
-      case "repos.root":
-        respond(client, id, await services.reposRoot(params.path));
-        return;
-      case "git.run":
-        respond(
-          client,
-          id,
-          await services.git({
-            args: (params.args ?? []) as string[],
-            cwd: String(params.cwd ?? ""),
-            ...(params.limitMs === undefined
-              ? {}
-              : { limitMs: Number(params.limitMs) }),
-          }),
-        );
-        return;
-      case "worktree.create":
-      case "worktree.remove":
-      case "worktree.list":
-      case "worktree.inspect":
-      case "worktree.leftovers":
-      case "worktree.removeDead":
-        respond(client, id, await services.worktree(request.method, params));
-        return;
-      default:
-        throw badRequest(`no method ${request.method}`);
-    }
+    const method = request.method;
+    if (!Object.hasOwn(handling, method))
+      throw badRequest(`no method ${method}`);
+    await handling[method as MethodName](
+      client,
+      request.id,
+      (request.params ?? {}) as Record<string, unknown>,
+    );
   };
 
   const handleMessage = async (

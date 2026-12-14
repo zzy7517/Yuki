@@ -2,7 +2,13 @@
  * The database and its migrations (`db.ts`): brought up to date once, in order, and never under
  * a migration that changed after it was applied.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +23,21 @@ function migrations(files: Record<string, string>): string {
   for (const [name, sql] of Object.entries(files))
     writeFileSync(join(dir, name), sql);
   return dir;
+}
+
+/** The directory the host reads its own from (`host.ts`); nothing bundles or copies the files. */
+const shippedDir = fileURLToPath(
+  new URL("../src/migrations/", import.meta.url),
+);
+
+/** The migrations the host ships, read as it reads them: what these tests expect from. */
+const shipped = loadMigrations(shippedDir);
+
+/** Where a migration the host ships sits in that order; a name it does not have is a stale test. */
+function at(id: string): number {
+  const index = shipped.findIndex((one) => one.id === id);
+  if (index < 0) throw new Error(`${shippedDir}: no migration ${id}`);
+  return index;
 }
 
 describe("migrations", () => {
@@ -43,6 +64,17 @@ describe("migrations", () => {
     } finally {
       rmSync(twice, { recursive: true, force: true });
     }
+  });
+
+  it("are numbered 0001 up in one step, so the next one cannot take a number already merged", () => {
+    // Two branches that add a migration in the same week collide, and `loadMigrations` refuses
+    // the pair by name. A number below the newest is free only where a number was skipped, so
+    // the numbers running 0001 up with no hole leaves a collision as the only way to take one.
+    // Read off the directory: a new migration is a file, and no list here to keep in step.
+    const numbers = readdirSync(shippedDir)
+      .map((file) => Number(file.slice(0, 4)))
+      .sort((left, right) => left - right);
+    expect(numbers).toEqual(numbers.map((_, index) => index + 1));
   });
 
   it("apply once, each in its own transaction, and are recorded with a checksum", () => {
@@ -131,16 +163,9 @@ describe("migrations", () => {
 
   it("give what was made before them a row each, equal to the columns they keep", () => {
     const db = openDatabase(":memory:");
-    const all = loadMigrations(
-      fileURLToPath(new URL("../src/migrations/", import.meta.url)),
-    );
     // A data directory as it was before groups had several projects: its conversation and its
     // task are what those migrations of theirs made.
-    const before = all.slice(
-      0,
-      all.findIndex((one) => one.id === "0010-multi-project-groups"),
-    );
-    applyMigrations(db, before);
+    applyMigrations(db, shipped.slice(0, at("0010-multi-project-groups")));
     db.prepare(
       "INSERT INTO machine (id, kind, name, created_at) VALUES ('m1', 'primary', 'here', 0)",
     ).run();
@@ -159,20 +184,9 @@ describe("migrations", () => {
       "INSERT INTO task (id, title, status, created_at, updated_at) VALUES ('t2', 'A note', 'todo', 0, 0)",
     ).run();
 
-    expect(applyMigrations(db, all)).toEqual([
-      "0010-multi-project-groups",
-      "0011-task-questions",
-      "0012-workspace-cleanup",
-      "0013-attachments",
-      "0014-attachment-owners",
-      "0015-open-pull-requests",
-      "0016-description-attachments",
-      "0017-one-agent",
-      "0018-channels",
-      "0019-inbox",
-      "0020-agent-home-paths",
-      "0021-usage-pricing",
-    ]);
+    expect(applyMigrations(db, shipped)).toEqual(
+      shipped.slice(at("0010-multi-project-groups")).map((one) => one.id),
+    );
     // The group works in the one project its own column names, the first of its rows.
     expect(
       db
@@ -209,14 +223,7 @@ describe("migrations", () => {
 
   it("leaves a conversation one agent: its steward, or else the earliest", () => {
     const db = openDatabase(":memory:");
-    const all = loadMigrations(
-      fileURLToPath(new URL("../src/migrations/", import.meta.url)),
-    );
-    const before = all.slice(
-      0,
-      all.findIndex((one) => one.id === "0017-one-agent"),
-    );
-    applyMigrations(db, before);
+    applyMigrations(db, shipped.slice(0, at("0017-one-agent")));
     db.prepare(
       "INSERT INTO machine (id, kind, name, created_at) VALUES ('m1', 'primary', 'here', 0)",
     ).run();
@@ -246,13 +253,9 @@ describe("migrations", () => {
     join.run("c2", "ada", 1);
     join.run("c2", "bob", 5);
 
-    expect(applyMigrations(db, all)).toEqual([
-      "0017-one-agent",
-      "0018-channels",
-      "0019-inbox",
-      "0020-agent-home-paths",
-      "0021-usage-pricing",
-    ]);
+    expect(applyMigrations(db, shipped)).toEqual(
+      shipped.slice(at("0017-one-agent")).map((one) => one.id),
+    );
     expect(
       db
         .prepare(
@@ -273,35 +276,9 @@ describe("migrations", () => {
 
   it("the host's own, bring up a schema whose foreign keys all point somewhere", () => {
     const db = openDatabase(":memory:");
-    const applied = applyMigrations(
-      db,
-      loadMigrations(
-        fileURLToPath(new URL("../src/migrations/", import.meta.url)),
-      ),
-    );
-    expect(applied).toEqual([
-      "0001-init",
-      "0002-tasks",
-      "0003-task-runs",
-      "0004-projects",
-      "0005-unused-indexes",
-      "0006-ssh-hosts",
-      "0007-ssh-connections",
-      "0008-remote-agents",
-      "0009-drop-machine-max-active-runs",
-      "0010-multi-project-groups",
-      "0011-task-questions",
-      "0012-workspace-cleanup",
-      "0013-attachments",
-      "0014-attachment-owners",
-      "0015-open-pull-requests",
-      "0016-description-attachments",
-      "0017-one-agent",
-      "0018-channels",
-      "0019-inbox",
-      "0020-agent-home-paths",
-      "0021-usage-pricing",
-    ]);
+    // Every file the directory holds, in the order they sort in: one skipped, or two applied
+    // out of order, shows here as a difference.
+    expect(applyMigrations(db, shipped)).toEqual(shipped.map((one) => one.id));
     // The per-machine limit on runs is gone: `machine` no longer carries its column.
     expect(
       db

@@ -98,7 +98,7 @@ describe("what opens an inbox row", () => {
           status: "in_review",
           activities: [
             activity("r", "status", "agent", 3, {
-              data: { status: "in_review" },
+              data: { from: "in_progress", to: "in_review" },
             }),
           ],
         }),
@@ -108,7 +108,11 @@ describe("what opens an inbox row", () => {
           status: "blocked",
           activities: [
             activity("b", "status", "system", 4, {
-              data: { status: "blocked", reason: "dependency_cancelled" },
+              data: {
+                from: "todo",
+                to: "blocked",
+                reason: "dependency_cancelled",
+              },
             }),
           ],
         }),
@@ -180,7 +184,7 @@ describe("what opens an inbox row", () => {
         activities: [
           failed,
           activity("r", "status", "agent", 2, {
-            data: { status: "in_review" },
+            data: { from: "in_progress", to: "in_review" },
           }),
         ],
       }),
@@ -192,7 +196,11 @@ describe("what opens an inbox row", () => {
         activities: [
           failed,
           activity("b", "status", "system", 2, {
-            data: { status: "blocked", reason: "dependency_cancelled" },
+            data: {
+              from: "todo",
+              to: "blocked",
+              reason: "dependency_cancelled",
+            },
           }),
         ],
       }),
@@ -307,7 +315,11 @@ describe("the inbox table", () => {
         activities: [
           activity("c", "created", "agent", now, { agentId: "ada" }),
           activity("b", "status", "system", now + 1, {
-            data: { status: "blocked", reason: "dependency_cancelled" },
+            data: {
+              from: "todo",
+              to: "blocked",
+              reason: "dependency_cancelled",
+            },
           }),
         ],
       }),
@@ -321,7 +333,11 @@ describe("the inbox table", () => {
         activities: [
           activity("c", "created", "agent", now, { agentId: "ada" }),
           activity("b", "status", "system", now + 1, {
-            data: { status: "blocked", reason: "dependency_cancelled" },
+            data: {
+              from: "todo",
+              to: "blocked",
+              reason: "dependency_cancelled",
+            },
           }),
           activity("n", "comment", "agent", now + 2, {
             agentId: "bo",
@@ -341,7 +357,7 @@ describe("the inbox table", () => {
         status: "in_review",
         activities: [
           activity("r", "status", "agent", now, {
-            data: { status: "in_review" },
+            data: { from: "in_progress", to: "in_review" },
           }),
         ],
       }),
@@ -353,10 +369,10 @@ describe("the inbox table", () => {
         status: "done",
         activities: [
           activity("r", "status", "agent", now, {
-            data: { status: "in_review" },
+            data: { from: "in_progress", to: "in_review" },
           }),
           activity("d", "status", "user", now + 1, {
-            data: { status: "done" },
+            data: { from: "in_review", to: "done" },
           }),
         ],
       }),
@@ -369,10 +385,10 @@ describe("the inbox table", () => {
         status: "in_progress",
         activities: [
           activity("r", "status", "agent", now, {
-            data: { status: "in_review" },
+            data: { from: "in_progress", to: "in_review" },
           }),
           activity("d", "status", "user", now + 1, {
-            data: { status: "done" },
+            data: { from: "in_review", to: "done" },
           }),
           activity("m", "comment", "agent", now + 2, { body: "Reopened" }),
         ],

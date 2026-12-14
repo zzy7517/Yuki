@@ -1,26 +1,22 @@
 import type {
   AgentMessage,
   HelloFrame,
+  OperationCall,
   ServerFrame,
-  SessionCall,
   SessionViewBtwThread,
   SessionViewSubagent,
 } from "@eta/client-contracts";
 import type { CallFrame } from "@eta/client-wire-proto";
-import { SESSION_ACTIONS, stateSection } from "@eta/client-contracts";
+import { OPERATION_ACTIONS, stateSection } from "@eta/client-contracts";
 import { encodeFrame, stateDiff } from "@eta/client-wire-proto";
 
-const prompt: SessionCall = {
+const create: OperationCall<"tasks"> = {
   op: "call",
-  target: "sessions",
-  action: "prompt",
-  args: {
-    session: "s1",
-    text: "hello",
-    images: [{ mime: "image/png", dataBase64: "AA==" }],
-  },
+  target: "tasks",
+  action: "create",
+  args: { tasks: [{ title: "port the wire", assignee: "claude" }] },
 };
-const transport: CallFrame = prompt;
+const transport: CallFrame = create;
 JSON.stringify(transport);
 const hello: HelloFrame = {
   type: "hello",
@@ -37,7 +33,7 @@ const hello: HelloFrame = {
 const frame: ServerFrame = hello;
 encodeFrame(frame);
 hello.mounted[0]?.descriptor?.slot satisfies string | undefined;
-SESSION_ACTIONS satisfies readonly string[];
+OPERATION_ACTIONS.sessions satisfies readonly string[];
 const state = {
   sections: { core: { session: "s1", running: false } },
   revisions: { core: "1" },
@@ -52,19 +48,19 @@ const btw: SessionViewBtwThread = {
 };
 const subagent: SessionViewSubagent = { id: "a", status: "done", turns: 2 };
 JSON.stringify([btw, subagent]);
-// @ts-expect-error Known operations keep their required payload fields.
-const bad: SessionCall = {
+const bad: OperationCall<"tasks"> = {
   op: "call",
-  target: "sessions",
-  action: "prompt",
-  args: { session: "s1" },
+  target: "tasks",
+  action: "create",
+  // @ts-expect-error A task of a batch is its title and its executor.
+  args: { tasks: [{ assignee: "claude" }] },
 };
-const runtime: SessionCall = {
+const runtime: OperationCall<"tasks"> = {
   op: "call",
-  target: "sessions",
+  target: "tasks",
   action: "create",
   // @ts-expect-error Runtime pools do not belong in client create requests.
-  args: { subagents: { dispose() {} } },
+  args: { tasks: [{ title: "t", assignee: "a", subagents: { dispose() {} } }] },
 };
 const message: AgentMessage = {
   role: "toolResult",

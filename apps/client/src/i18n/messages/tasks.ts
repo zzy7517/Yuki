@@ -382,7 +382,7 @@ export const tasksMessages = {
   runNoUsage: ["No usage recorded", "没有用量记录"],
   runFilesChanged: ["{{count}} files", "{{count}} 个文件"],
   runLineDelta: ["+{{added}} −{{removed}}", "+{{added}} −{{removed}}"],
-  runCommands: ["{{count}} commands", "{{count}} 条命令"],
+  runCommandCount: ["{{count}} commands", "{{count}} 条命令"],
   runDetails: ["Run details", "运行详情"],
   runInfoRuntime: ["Runtime", "运行方式"],
   runInfoProvider: ["Provider", "提供方"],

@@ -16,6 +16,7 @@ import type { CallFrame } from "@eta/client-wire-proto";
 import type { ChatAnswer } from "./ask";
 import type { ThinkingLevel } from "./data";
 import type { DaemonInstall } from "./link";
+import { OPERATION_ACTIONS } from "./operations";
 
 /* ------------------------------------------------------------------ views */
 
@@ -383,14 +384,8 @@ export interface ConversationSections {
 
 /* ------------------------------------------------------------------ agents */
 
-/** The actions this target has. One list, so the wire and the plugin cannot disagree. */
-const AGENT_ACTIONS = [
-  "create",
-  "update",
-  "delete",
-  "runtimes",
-  "runtimeAccount",
-] as const;
+/** What this target has, from the catalog (`operations.ts`): the actions the host registers. */
+const AGENT_ACTIONS = OPERATION_ACTIONS.agents;
 type AgentAction = (typeof AGENT_ACTIONS)[number];
 
 /**
@@ -1144,27 +1139,8 @@ export interface ProjectResults {
 
 /* ------------------------------------------------------------------ conversations */
 
-const CONVERSATION_ACTIONS = [
-  "create",
-  "recall",
-  "deliverNow",
-  "update",
-  "invite",
-  "remove",
-  "setSteward",
-  "send",
-  "rewind",
-  "retract",
-  "resetContext",
-  "commands",
-  "answerAsk",
-  "stop",
-  "read",
-  "history",
-  "attach",
-  "unattach",
-  "attachment",
-] as const;
+/** What this target has, from the catalog (`operations.ts`): the actions the host registers. */
+const CONVERSATION_ACTIONS = OPERATION_ACTIONS.conversations;
 type ConversationAction = (typeof CONVERSATION_ACTIONS)[number];
 
 export interface ConversationArgs {

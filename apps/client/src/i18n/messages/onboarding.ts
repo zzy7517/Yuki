@@ -37,8 +37,6 @@ export const onboardingMessages = {
   isntReadyYet: ["{{hostname}} isn't ready yet", "{{hostname}} 尚未就绪"],
   loadingAgents: ["Loading agents…", "正在加载智能体…"],
   loadingEllipsis: ["Loading…", "正在加载…"],
-  sourceApiKey: ["API key", "API 密钥"],
-  sourceModelCount: ["{{length}} models", "{{length}} 个模型"],
   nextStep: ["Next", "下一步"],
   nextInstallAgents: ["Next: Install agents", "下一步：安装智能体"],
   noPersonaCardsToInstall: [

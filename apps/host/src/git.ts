@@ -39,7 +39,13 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { stat } from "node:fs/promises";
-import { compareKey, gitEnv, markerRoot, realPath } from "@yuki/reposcan";
+import {
+  compareKey,
+  type GitReply,
+  gitEnv,
+  markerRoot,
+  realPath,
+} from "@yuki/reposcan";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { Refusal } from "./wire";
 
@@ -285,62 +291,57 @@ async function mainCheckoutOf(
 const NO_AUTHOR =
   /Please tell me who you are|user\.name|user\.email|auto-detect email/i;
 
-/** The last lines of what git said, for the end of a sentence. */
-const said = (error: unknown): string => {
-  const stderr = (error as { stderr?: unknown })?.stderr;
-  const text =
-    typeof stderr === "string" && stderr.trim() !== ""
-      ? stderr
-      : error instanceof Error
-        ? error.message
-        : String(error);
-  return text
-    .trim()
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .slice(-3)
-    .join("\n")
-    .slice(0, 500);
-};
+/**
+ * Git asked on a machine (`machine-work.ts`'s `Machine`): a question in a directory, and what came
+ * of it, as `@yuki/reposcan` asks it of the worktree rules. `what` names the question for what is
+ * said of it when git itself said nothing.
+ */
+export type AskGit = (
+  args: readonly string[],
+  cwd: string,
+  what: string,
+) => Promise<GitReply>;
 
 /**
  * Make `dir` a repository with one empty commit on it (orca's `repos:create`): `git init`, then
  * `git commit --allow-empty -m "Initial commit"`, for a worktree needs a HEAD. What is left
  * behind on a failure is the caller's to take away; this says which step failed. A machine with
- * no git, and a git with no author configured, each say so in a sentence.
+ * no git, and a git with no author configured, each say so in a sentence. The git is the
+ * machine's (`AskGit`): the same rule on this machine and on an SSH host.
  */
 export async function createRepository(
   dir: string,
-  git = "git",
+  ask: AskGit,
 ): Promise<void> {
-  try {
-    await runGit(git, ["init", "--quiet"], dir);
-  } catch (error) {
-    if ((error as GitError).code === "ENOENT")
+  const init = await ask(
+    ["init", "--quiet"],
+    dir,
+    "could not make the repository (git init)",
+  );
+  if (!init.ok) {
+    if (init.why === "missing")
       throw new Refusal(
         "no_git",
-        "git is not installed on this machine, so a new project cannot be made a repository",
+        "git is not installed on the machine, so a new project cannot be made a repository",
       );
-    throw new Refusal("git_init_failed", `git init failed: ${said(error)}`, {
-      detail: said(error),
+    throw new Refusal("git_init_failed", `git init failed: ${init.said}`, {
+      detail: init.said,
     });
   }
-  try {
-    await runGit(
-      git,
-      ["commit", "--quiet", "--allow-empty", "-m", "Initial commit"],
-      dir,
-    );
-  } catch (error) {
-    if (NO_AUTHOR.test(said(error)))
-      throw new Refusal(
-        "git_identity_missing",
-        'Git has no author configured. Run `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`, then try again.',
-      );
+  const commit = await ask(
+    ["commit", "--quiet", "--allow-empty", "-m", "Initial commit"],
+    dir,
+    "could not make the first commit (git commit --allow-empty)",
+  );
+  if (commit.ok) return;
+  if (commit.why !== "missing" && NO_AUTHOR.test(commit.said))
     throw new Refusal(
-      "initial_commit_failed",
-      `the first commit could not be made: ${said(error)}`,
-      { detail: said(error) },
+      "git_identity_missing",
+      'Git has no author configured. Run `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`, then try again.',
     );
-  }
+  throw new Refusal(
+    "initial_commit_failed",
+    `the first commit could not be made: ${commit.said}`,
+    { detail: commit.said },
+  );
 }

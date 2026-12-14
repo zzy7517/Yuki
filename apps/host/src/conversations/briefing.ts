@@ -17,6 +17,7 @@
  * for one put to itself.
  */
 import type { AttachmentView, MessageView } from "@eta/client-contracts";
+import { IN_FLIGHT } from "./store";
 
 /** The files a row carries, as the host keeps them in its `data` (`MessageView.data`). */
 export function filesOfRow(message: MessageView): readonly AttachmentView[] {
@@ -28,13 +29,6 @@ export function filesOfRow(message: MessageView): readonly AttachmentView[] {
 const MAX_EARLIER = 100;
 /** The most of one row's text a briefing carries. */
 const MAX_TEXT = 2_000;
-
-const IN_FLIGHT = new Set([
-  "queued",
-  "working",
-  "waiting_for_input",
-  "stopping",
-]);
 
 const BACKGROUND =
   "(The above is background: handled already, or not for you. Answer only the message below, unless it asks you to take up something above.)";
@@ -111,12 +105,12 @@ export function briefing(input: {
     // Its own row is what it said in this session already — unless this is a new session, in which
     // it said nothing yet, or the row is a run's report. A reply of its own still in flight is this
     // very reply, or one queued behind it: never its past.
-    const mine = own && (IN_FLIGHT.has(row.status) || (!report && !fresh));
+    const mine = own && (IN_FLIGHT.includes(row.status) || (!report && !fresh));
     if (row.id === input.trigger.id || mine) {
       if (!blocked) seen = Math.max(seen, row.seq);
       continue;
     }
-    if (IN_FLIGHT.has(row.status)) {
+    if (IN_FLIGHT.includes(row.status)) {
       blocked = true;
       // Its text is not final, but that it is being written is news: left out, a question being
       // answered right now reads as one nobody took up. Not for another agent answering the same
@@ -235,7 +229,7 @@ function addressee(
     replies.some(
       (reply) =>
         reply.agentId === id &&
-        !IN_FLIGHT.has(reply.status) &&
+        !IN_FLIGHT.includes(reply.status) &&
         reply.text.trim() !== "",
     ),
   );
@@ -243,7 +237,7 @@ function addressee(
     (id) =>
       !replied.includes(id) &&
       replies.some(
-        (reply) => reply.agentId === id && IN_FLIGHT.has(reply.status),
+        (reply) => reply.agentId === id && IN_FLIGHT.includes(reply.status),
       ),
   );
   const notes = [`to ${to.join(", ")}`];

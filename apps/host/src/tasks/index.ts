@@ -33,6 +33,9 @@ import type {
   PullRequestsScanTaskResult,
   TaskActor,
   TaskArchivedFilter,
+  TaskArgs,
+  TaskDraftEdits,
+  TaskFields,
   TaskResults,
   TaskWorkspaceMode,
   WorkspaceCleanupSettings,
@@ -42,11 +45,7 @@ import type {
   WorkspacesScanResult,
   WorkspacesSetSettingsResult,
 } from "@eta/client-contracts";
-import {
-  COMMENT_DELIVERIES,
-  TASK_ARCHIVED_FILTERS,
-  type CommentDelivery,
-} from "@eta/client-contracts";
+import { askedDelivery, TASK_ARCHIVED_FILTERS } from "@eta/client-contracts";
 import {
   DepsTidy,
   depsRoot,
@@ -55,8 +54,6 @@ import {
   leftoverWorktrees,
   removeDeadWorktree,
   takeAwayWorktree,
-  type Leftover,
-  type WorktreeFacts,
 } from "@yuki/reposcan";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -64,8 +61,10 @@ import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { promisify } from "node:util";
 import type { Agents } from "../agents";
+import { onThisHost } from "../agent-files";
 import type { Attachments } from "../attachments";
 import type { Conversations } from "../conversations/store";
+import type { MachineOf } from "../machine-work";
 import type { MachineRecord } from "../machines";
 import type { Wire } from "../pipe/wire-service";
 import {
@@ -188,16 +187,6 @@ function archivedFilterOf(value: unknown): TaskArchivedFilter | undefined {
   return value as TaskArchivedFilter;
 }
 
-/** How a comment asks to be delivered. Absent is a steer; anything else is refused. */
-function deliveryAsked(value: unknown): CommentDelivery {
-  if (value === undefined) return "steer";
-  if (!(COMMENT_DELIVERIES as readonly unknown[]).includes(value))
-    throw new TypeError(
-      `tasks.comment: delivery is ${COMMENT_DELIVERIES.join(" or ")}`,
-    );
-  return value as CommentDelivery;
-}
-
 /** `inbox.answer`'s response, as the contract has it; a shape it does not have is refused. */
 function responseOf(value: unknown): InboxResponse {
   if (!isObject(value))
@@ -231,7 +220,7 @@ function responseOf(value: unknown): InboxResponse {
 }
 
 /** The fields a call may carry, as strings: the board says which are valid. */
-function fieldsOf(args: Args): FieldsInput {
+function fieldsOf(args: Args<TaskFields>): FieldsInput {
   // Absent `attachments` leaves the description's files as they are; `[]` clears them.
   const attachments = args.raw("attachments");
   return {
@@ -257,7 +246,7 @@ function draftEditsOf(args: Args): FieldsInput & {
   if (raw === undefined || raw === null) return {};
   if (!isObject(raw))
     throw new TypeError("tasks.confirmDraft: edits must be an object");
-  const edits = new Args({
+  const edits = new Args<TaskDraftEdits>({
     op: "call",
     target: "tasks",
     action: "confirmDraft",
@@ -289,14 +278,14 @@ function stringOf(value: unknown, what: string): string {
 }
 
 /** `create`'s `tasks`: what each one is, as the board reads it (`NewTaskInput`). */
-function newTasksOf(args: Args): NewTaskInput[] {
+function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
   const raw = args.raw("tasks");
   if (!Array.isArray(raw) || raw.length === 0)
     throw new TypeError("tasks.create: tasks must be a list of at least one");
   return raw.map((entry, i) => {
     if (!isObject(entry))
       throw new TypeError(`tasks.create: tasks[${i}] must be an object`);
-    const one = new Args({
+    const one = new Args<NewTaskInput>({
       op: "call",
       target: "tasks",
       action: "create",
@@ -404,6 +393,12 @@ interface TasksDeps {
   };
   /** This machine, the primary: where a run of a project on it works. */
   primary: MachineRecord;
+  /**
+   * The machine a run works on, whoever it is: this one, or an SSH host (`machine-work.ts`). A
+   * run asks it where its worktrees are made and what git says of them, and no caller decides
+   * which kind of machine it has.
+   */
+  machineOf: MachineOf;
   /**
    * The SSH hosts, whose projects tasks work in too: asked whether a project's host is linked,
    * and how the machine a run works on stands. Left out, a task works on this machine alone.
@@ -537,13 +532,11 @@ export class Tasks {
       agents: deps.agents,
       attachments: deps.attachments,
       machine: () => deps.primary,
+      machineOf: deps.machineOf,
       projects: deps.projects,
       conversations: deps.conversations,
       sessions: deps.sessions,
       runtimes: deps.runtimes,
-      git,
-      dataDir: deps.dataDir,
-      worktreesDir: deps.worktreesDir,
       post: deps.post,
       warn: deps.warn,
       reactToResults: () => boardSettings(deps.settings).reactToResults,
@@ -559,8 +552,6 @@ export class Tasks {
               },
               standing: (machineId) => ssh.standing(machineId),
               onChange: (handler) => ssh.onChange(handler),
-              worktree: (machineId, method, params) =>
-                ssh.worktree(machineId, method, params),
               note: (machineId, line) => ssh.noteMachine(machineId, line),
             },
           }),
@@ -576,11 +567,10 @@ export class Tasks {
       ...(deps.now === undefined ? {} : { now: deps.now }),
       onChange: () => deps.wire.pushNow("inbox"),
     });
-    this.#inbox = new TaskInbox(deps.store, deps.now);
-    deps.drafts.listen((event) => {
-      this.#inbox.draft(event);
-      deps.wire.pushNow("inbox");
-    });
+    this.#inbox = new TaskInbox(deps.store, deps.now, () =>
+      deps.wire.pushNow("inbox"),
+    );
+    deps.drafts.listen((event) => this.#inbox.draft(event));
     this.#archiver = new TaskArchiver({
       board: this.board,
       questions: this.#questions,
@@ -619,11 +609,19 @@ export class Tasks {
   }
 
   /**
+   * Whether a machine is this host's own (`agent-files.ts`): where a project's files are read,
+   * where its worktrees are made, and the one machine that is there for as long as this host is.
+   */
+  #onThisHost(machineId: string | null | undefined): boolean {
+    return onThisHost(this.#deps.primary.id, machineId);
+  }
+
+  /**
    * A project on an SSH host needs its host linked (`machine_offline`): the worktree of its
    * tasks is made there, and their sessions run there.
    */
   #onThisMachine(project: ProjectRecord | undefined): void {
-    if (project !== undefined && project.machineId !== this.#deps.primary.id)
+    if (project !== undefined && !this.#onThisHost(project.machineId))
       this.#deps.ssh?.requireRuntimes(project.machineId);
   }
 
@@ -677,8 +675,7 @@ export class Tasks {
     let git: boolean | undefined;
     try {
       git =
-        project.machineId === this.#deps.primary.id ||
-        this.#deps.ssh === undefined
+        this.#onThisHost(project.machineId) || this.#deps.ssh === undefined
           ? await this.#isRepository(project.path)
           : (await this.#deps.ssh.probe(project.machineId, project.path))
               .repository;
@@ -745,21 +742,21 @@ export class Tasks {
         name: view.name,
         online: view.status === "online",
         inspect: async (input) =>
-          (await ssh.worktree(id, "worktree.inspect", {
+          await ssh.worktree(id, "worktree.inspect", {
             path: input.path,
             ...(input.projectPath === undefined
               ? {}
               : { projectPath: input.projectPath }),
             ...(input.base === undefined ? {} : { base: input.base }),
-          })) as WorktreeFacts,
+          }),
         leftovers: async (claimed) => {
-          const answer = (await ssh.worktree(id, "worktree.leftovers", {
+          const answer = await ssh.worktree(id, "worktree.leftovers", {
             claimed: [...claimed],
-          })) as { leftovers?: Leftover[] };
-          return answer.leftovers ?? [];
+          });
+          return [...answer.leftovers];
         },
         take: async (input) => {
-          const answer = (await ssh.worktree(id, "worktree.remove", {
+          const answer = await ssh.worktree(id, "worktree.remove", {
             path: input.path,
             ...(input.projectPath === undefined
               ? {}
@@ -768,7 +765,7 @@ export class Tasks {
             ...(input.base == null ? {} : { base: input.base }),
             ...(input.discardChanges === true ? { discardChanges: true } : {}),
             ...(input.deleteBranch === true ? { deleteBranch: true } : {}),
-          })) as { result?: string; branch?: string };
+          });
           // The program's words are the rule's own (`WorktreeTaking`): kept for work not committed,
           // gone, or not there. A worktree it kept is the one way of `kept`.
           if (answer.result === "kept")
@@ -895,12 +892,6 @@ export class Tasks {
     }
   }
 
-  /** An inbox write the client asked for: publish it, and give back what changed. */
-  #touchInbox(ids: string[]): string[] {
-    if (ids.length > 0) this.#deps.wire.pushNow("inbox");
-    return ids;
-  }
-
   /**
    * The host's tools for one task session, served over MCP (`tools.ts`): what its runtime session
    * is opened with. `agentId` is the agent the session is, `taskId` the task it works on; a call
@@ -941,7 +932,7 @@ export class Tasks {
         primary: this.#deps.primary,
         machineName: (machineId) => this.#machineName(machineId),
         machineOnline: (machineId) =>
-          machineId === this.#deps.primary.id ||
+          this.#onThisHost(machineId) ||
           this.#deps.ssh?.standing(machineId) === "online",
         agentOf: (id) => this.#deps.agents.get(id),
         proposals: this.#proposals,
@@ -964,7 +955,7 @@ export class Tasks {
   /** What a machine is called in a sentence: this one, or the SSH host's own name. */
   #machineName(machineId: string | null | undefined): string {
     if (machineId === null || machineId === undefined) return "another machine";
-    if (machineId === this.#deps.primary.id) return this.#deps.primary.name;
+    if (this.#onThisHost(machineId)) return this.#deps.primary.name;
     return this.#deps.ssh?.byMachine(machineId)?.label ?? machineId;
   }
 
@@ -1058,7 +1049,7 @@ export class Tasks {
       );
       hourly.unref();
       inboxClock = setInterval(() => {
-        if (this.#inbox.wakeDue().length > 0) wire.pushNow("inbox");
+        this.#inbox.wakeDue();
       }, 30_000);
       inboxClock.unref();
       // Open PRs: discover + refresh once at startup and every hour (`pull-requests.ts`).
@@ -1119,7 +1110,6 @@ export class Tasks {
           this.#inbox.archive([taskId]);
         } else this.#syncInbox(taskId);
         wire.pushNow("tasks");
-        wire.pushNow("inbox");
         if (kind !== "removed") wire.pushNow(`tasks.${taskId}`);
       }),
       () => {
@@ -1345,7 +1335,7 @@ export class Tasks {
               clientId: args.optionalString("clientId"),
               mentions: args.strings("mentions"),
               attachments: args.strings("attachments"),
-              delivery: deliveryAsked(args.optionalString("delivery")),
+              delivery: askedDelivery(args.optionalString("delivery")),
             },
           ),
       ),
@@ -1628,44 +1618,39 @@ export class Tasks {
         },
       ),
       op(wire, "inbox", "markRead", (args): InboxResults["markRead"] => ({
-        ids: this.#touchInbox(
-          this.#inbox.markRead(
-            args.strings("ids"),
-            args.optionalBoolean("unread") === true,
-          ),
+        ids: this.#inbox.markRead(
+          args.strings("ids"),
+          args.optionalBoolean("unread") === true,
         ),
       })),
       op(wire, "inbox", "archive", (args): InboxResults["archive"] => ({
-        ids: this.#touchInbox(this.#inbox.archive(args.strings("ids"))),
+        ids: this.#inbox.archive(args.strings("ids")),
       })),
       op(wire, "inbox", "unarchive", (args): InboxResults["unarchive"] => ({
-        ids: this.#touchInbox(this.#inbox.unarchive(args.strings("ids"))),
+        ids: this.#inbox.unarchive(args.strings("ids")),
       })),
-      op(wire, "inbox", "snooze", (args): InboxResults["snooze"] => {
-        const until = args.integer("until");
-        return {
-          ids: this.#touchInbox(this.#inbox.snooze(args.strings("ids"), until)),
-        };
-      }),
+      op(wire, "inbox", "snooze", (args): InboxResults["snooze"] => ({
+        ids: this.#inbox.snooze(args.strings("ids"), args.integer("until")),
+      })),
       op(wire, "inbox", "wake", (args): InboxResults["wake"] => ({
-        ids: this.#touchInbox(this.#inbox.wake(args.strings("ids"))),
+        ids: this.#inbox.wake(args.strings("ids")),
       })),
       op(wire, "inbox", "markAllRead", (): InboxResults["markAllRead"] => ({
-        ids: this.#touchInbox(this.#inbox.markAllRead()),
+        ids: this.#inbox.markAllRead(),
       })),
       op(wire, "inbox", "archiveRead", (): InboxResults["archiveRead"] => ({
-        ids: this.#touchInbox(this.#inbox.archiveRead()),
+        ids: this.#inbox.archiveRead(),
       })),
       op(
         wire,
         "inbox",
         "archiveCompleted",
         (): InboxResults["archiveCompleted"] => ({
-          ids: this.#touchInbox(this.#inbox.archiveCompleted()),
+          ids: this.#inbox.archiveCompleted(),
         }),
       ),
       op(wire, "inbox", "archiveAll", (): InboxResults["archiveAll"] => ({
-        ids: this.#touchInbox(this.#inbox.archiveAll()),
+        ids: this.#inbox.archiveAll(),
       })),
     ];
 

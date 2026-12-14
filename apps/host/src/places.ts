@@ -12,9 +12,10 @@
  * from here (`unsupported`). The recent directories are this machine's alone.
  *
  * Each op is the machine's answer to a `MachinePlaceOp` (the contracts'), asked the one way of
- * whichever machine the call names (`#asked`), with what is the host's added to it: which
+ * whichever machine the call names (`place`), with what is the host's added to it: which
  * entries are projects, and which were used lately; and, of what a machine can do, where a clone
- * goes when nothing else was chosen.
+ * goes when nothing else was chosen. Anything else that works on a machine asks `place` of it
+ * rather than deciding itself how a machine is walked (`machine-work.ts`).
  */
 import type {
   CloneProgress,
@@ -24,8 +25,10 @@ import type {
   PlaceCapabilities,
   PlaceListing,
   PlaceRef,
+  PlaceResolved,
   PlaceSearchResult,
   RecentPlace,
+  ReposResult,
 } from "@eta/client-contracts";
 import { isCloneable } from "@eta/client-contracts";
 import { PathRules, PlaceError, Places as MachinePlaces } from "@eta/places";
@@ -144,9 +147,9 @@ export class Places {
           // A machine answers what it can do without it (`Omit<PlaceCapabilities,
           // "cloneParent">`, as the contracts say): where a clone goes when nothing else was
           // chosen is the host's to say, of any machine the same — the home, which is there.
-          const found = (await this.#asked(args, () => ({
-            op: "capabilities",
-          }))) as Omit<PlaceCapabilities, "cloneParent">;
+          const found = await this.#asked<
+            Omit<PlaceCapabilities, "cloneParent">
+          >(args, () => ({ op: "capabilities" }));
           return {
             ...found,
             cloneParent: { path: found.home, display: "~" },
@@ -159,7 +162,7 @@ export class Places {
         "places",
         "resolve",
         (args) =>
-          this.#asked(args, () => ({
+          this.#asked<PlaceResolved>(args, () => ({
             op: "resolve",
             path: args.string("path"),
           })),
@@ -170,26 +173,26 @@ export class Places {
         "places",
         "list",
         async (args) => {
-          const listing = (await this.#asked(args, () => {
+          const listing = await this.#asked<PlaceListing>(args, () => {
             const files = args.optionalBoolean("files") === true;
             return { op: "list", path: args.optionalString("path"), files };
-          })) as PlaceListing;
+          });
           return this.#listed(listing, this.#named(args));
         },
         { unordered: true },
       ),
       op(this.#wire, "places", "search", async (args) => {
-        const found = (await this.#asked(args, () => ({
+        const found = await this.#asked<PlaceSearchResult>(args, () => ({
           op: "search",
           query: args.string("query"),
           ...(args.optionalInteger("limit") === undefined
             ? {}
             : { limit: args.optionalInteger("limit") }),
-        }))) as PlaceSearchResult;
+        }));
         return this.#found(found, this.#named(args));
       }),
       op(this.#wire, "places", "mkdir", (args) =>
-        this.#asked(args, () => ({
+        this.#asked<PlaceRef>(args, () => ({
           op: "mkdir",
           parent: args.string("parent"),
           name: args.string("name"),
@@ -197,7 +200,7 @@ export class Places {
       ),
       op(this.#wire, "places", "repos", (args) => {
         // An empty query is the account's own repositories, as the contracts say.
-        return this.#asked(args, () => ({
+        return this.#asked<ReposResult>(args, () => ({
           op: "repos",
           query: args.optionalString("query") ?? "",
         }));
@@ -303,23 +306,32 @@ export class Places {
   }
 
   /**
-   * A place op asked of the machine the call names, and answered as the machine's own value: this
+   * One place op of the machine `machineId` names, and answered as that machine's own value: this
    * machine's, from `@eta/places` here, or an SSH host's (`ssh/hosts.ts`: by its remote program
    * where one runs, by `sh -c` alone where none can). A failure of the place is thrown as this
-   * machine throws one (`PlaceError`), so a page is told the same of any machine. `op` is read
-   * once the machine is known, as the arguments are read in their order.
+   * machine throws one (`PlaceError`), so a page is told the same of any machine. `T` is the
+   * answer the contracts say the op has (`PlacesResults`), which the machine's own value is taken
+   * as. What is the host's is added by the op, not here.
    */
-  async #asked(args: Args, op: () => MachinePlaceOp): Promise<unknown> {
-    const remote = this.#remote(args);
-    if (remote !== undefined) return await this.#ssh!.place(remote, op());
-    const asked = op();
-    const reply = await this.#machine.serve(asked);
+  async place<T>(machineId: string, op: MachinePlaceOp): Promise<T> {
+    if (machineId !== this.#machineId)
+      return (await this.#ssh!.place(this.#sshMachine(machineId), op)) as T;
+    const reply = await this.#machine.serve(op);
     if (!reply.ok)
       throw new PlaceError(reply.failure.code, reply.failure.detail);
-    return reply.value;
+    return reply.value as T;
   }
 
-  /** The machine a call names, this one when it names none: what the entries of its answers are projects on (`#remote` has refused one that is neither). */
+  /**
+   * A place op asked of the machine the call names, as `place` asks it of a machine named: `op` is
+   * read once the machine is known, as the arguments are read in their order.
+   */
+  async #asked<T>(args: Args, op: () => MachinePlaceOp): Promise<T> {
+    const remote = this.#remote(args);
+    return await this.place<T>(remote ?? this.#machineId, op());
+  }
+
+  /** The machine a call names, this one when it names none: what the entries of its answers are projects on. */
   #named(args: Args): string {
     return args.nullableString("machineId") ?? this.#machineId;
   }
@@ -330,8 +342,14 @@ export class Places {
    * no way to is everywhere.
    */
   #remote(args: Args): string | undefined {
-    const machineId = args.nullableString("machineId") ?? this.#machineId;
-    if (machineId === this.#machineId) return undefined;
+    const machineId = this.#named(args);
+    return machineId === this.#machineId
+      ? undefined
+      : this.#sshMachine(machineId);
+  }
+
+  /** An SSH host's machine id, refused as `unknown_machine` where this host has no such one. */
+  #sshMachine(machineId: string): string {
     if (this.#ssh === undefined)
       throw new Refusal("unknown_machine", "this host has one machine", {
         machineId,

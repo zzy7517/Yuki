@@ -8,6 +8,7 @@
  * row. Nothing is deleted.
  */
 import type { InboxItemKind, InboxItemView } from "@eta/client-contracts";
+import { statusEntry } from "@eta/client-contracts";
 import type { Row, Store } from "../store";
 
 export type InboxKind = InboxItemKind;
@@ -84,14 +85,6 @@ export function snoozeDeadline(
 
 const askPrefix = "Question for the user:";
 
-function textOf(
-  data: Record<string, unknown>,
-  key: string,
-): string | undefined {
-  const value = data[key];
-  return typeof value === "string" ? value : undefined;
-}
-
 /**
  * What the task's latest relevant activity means for its row. The person's own actions are
  * skipped. Done, cancelled and archived tasks leave. A question that is no longer waiting is
@@ -159,9 +152,8 @@ function noteOf(
     };
   }
   if (activity.kind === "status") {
-    const status = textOf(activity.data, "status");
-    const reason = textOf(activity.data, "reason");
-    if (status === "in_review") {
+    const move = statusEntry(activity.data);
+    if (move?.to === "in_review") {
       return {
         ...base,
         kind: "review",
@@ -169,7 +161,7 @@ function noteOf(
         detail: "Ready for review",
       };
     }
-    if (reason === "dependency_cancelled") {
+    if (move?.reason === "dependency_cancelled") {
       return {
         ...base,
         kind: "blocked",
@@ -177,7 +169,7 @@ function noteOf(
         detail: "A task it waits on was cancelled",
       };
     }
-    if (status === "blocked" && task.question) {
+    if (move?.to === "blocked" && task.question) {
       return {
         ...base,
         kind: "question",
@@ -243,14 +235,24 @@ const viewOf = (row: InboxRecord): InboxItemView => ({
 /**
  * The inbox table. `list` and the unread count wake anything whose snooze has run out, so a
  * reader never sees a row that should already be back.
+ *
+ * A write and the telling of it are one thing: whichever of these methods changes a row says so
+ * through `onChange`, so no caller has to remember to publish the inbox after it.
  */
 export class TaskInbox {
   readonly #store: Store;
   readonly #now: () => number;
+  readonly #onChange: (() => void) | undefined;
 
-  constructor(store: Store, now?: () => number) {
+  constructor(store: Store, now?: () => number, onChange?: () => void) {
     this.#store = store;
     this.#now = now ?? Date.now;
+    this.#onChange = onChange;
+  }
+
+  /** The rows moved: tell whoever is looking. Called once per change, by what made it. */
+  #changed(): void {
+    this.#onChange?.();
   }
 
   /** Bring back rows whose snooze has run out. The ids that came back. */
@@ -268,6 +270,7 @@ export class TaskInbox {
       now,
       now,
     );
+    this.#changed();
     return due.map((row) => row.id);
   }
 
@@ -439,6 +442,7 @@ export class TaskInbox {
       );
       changed.push(id);
     }
+    if (changed.length > 0) this.#changed();
     return changed;
   }
 
@@ -459,6 +463,7 @@ export class TaskInbox {
           AND (snooze_until IS NULL OR snooze_until <= ?)`,
       now,
     );
+    this.#changed();
     return ids;
   }
 
@@ -474,6 +479,7 @@ export class TaskInbox {
       changed.push(id);
     }
     void now;
+    if (changed.length > 0) this.#changed();
     return changed;
   }
 
@@ -485,6 +491,7 @@ export class TaskInbox {
       this.#store.run("UPDATE inbox_item SET archived = 0 WHERE id = ?", id);
       changed.push(id);
     }
+    if (changed.length > 0) this.#changed();
     return changed;
   }
 
@@ -533,6 +540,7 @@ export class TaskInbox {
       );
       changed.push(id);
     }
+    if (changed.length > 0) this.#changed();
     return changed;
   }
 
@@ -552,6 +560,7 @@ export class TaskInbox {
       );
       changed.push(id);
     }
+    if (changed.length > 0) this.#changed();
     return changed;
   }
 
@@ -625,5 +634,6 @@ export class TaskInbox {
       note.at,
       flags.surfacedAt,
     );
+    this.#changed();
   }
 }

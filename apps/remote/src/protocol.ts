@@ -17,8 +17,45 @@
  * Before the first frame the relay prints one line, the sentinel, so that the host can tell a
  * live relay from the noise a login script prints, from a relay that found no daemon, and from
  * a machine where the program could not even start.
+ *
+ * What the frames carry is the methods of `Methods` and the notifications of `Notifications`,
+ * named once for both programs, and the refusals' codes (`ErrorCode`).
  */
+import type {
+  AuthStatus,
+  CommandEntry,
+  ContextBreakdown,
+  InstallationProbeOptions,
+  InstallationSnapshot,
+  InventoryResult,
+  ListModelsResult,
+  McpToolsListChanged,
+  ManualCompaction,
+  PlacementRequest,
+  RawEvent,
+  ResumedSessionOptions,
+  RuntimeBrand,
+  RuntimePlatform,
+  Session,
+  SessionCapabilities,
+  SessionCapabilityDeclaration,
+  SessionOptions,
+  SessionResources,
+  SkillEntry,
+} from "@botiverse/oar";
+import type {
+  MachinePlaceOp,
+  MachinePlaceReply,
+  NestedScan,
+} from "@eta/client-contracts";
+import type {
+  Leftover,
+  Worktree,
+  WorktreeFacts,
+  WorktreeRemoval,
+} from "@yuki/reposcan";
 import { StringDecoder } from "node:string_decoder";
+import type { ProjectFilesOp } from "./project-files";
 
 /** The protocol's major version: a daemon of another one is not spoken to. */
 export const PROTOCOL = 1;
@@ -54,6 +91,502 @@ export const ErrorCode = {
   bad_request: -32008,
   bridge_disconnected: -32009,
 } as const;
+
+/** One method of the protocol: what it takes, what it answers, and how it may be refused. */
+export interface Method<Params, Reply, Errors = never> {
+  readonly params: Params;
+  readonly reply: Reply;
+  /** The codes it is refused with, beyond the protocol's own (`bad_request`, `gap`, `unknown_session`). */
+  readonly errors: Errors;
+}
+
+/**
+ * The methods the host asks of the remote program, and there is no second list of them: this one
+ * names the `case`s the daemon dispatches (`daemon/daemon.ts`), what the daemon advertises as its
+ * capabilities (`hello.capabilities`), and what the host calls (`ssh/remote.ts`), so a method
+ * added, renamed or reshaped on one side does not compile on the other.
+ *
+ * A reply says what crosses and what the host reads of it, which is less than the daemon holds
+ * (`daemon.status` carries its clients, its bridges and its memory; a host reads the sessions).
+ * The names and the payloads are the wire: a daemon of this build answers a host of any build of
+ * the same `PROTOCOL`, so an entry changes with the protocol's major version and not before.
+ */
+export interface Methods {
+  /** What the daemon is (`self.ts`): asked before anything else, and what the host keeps of it. */
+  readonly hello: Method<Record<string, never>, Hello>;
+  readonly ping: Method<Record<string, never>, Pong>;
+  /** The daemon's own account of itself: its sessions as they stand, and the runtimes it has. */
+  readonly "daemon.status": Method<Record<string, never>, DaemonStatus>;
+  /** Ask the daemon to go: refused `busy` while a session is alive in it, unless `force`. */
+  readonly "daemon.stop": Method<
+    { readonly force?: boolean },
+    { readonly stopping: true; readonly sessions: number },
+    typeof ErrorCode.busy
+  >;
+  /** What a runtime is on the machine (installed, which models, whether it takes the host's tools), its CLI asked there. */
+  readonly "runtime.inventory": Method<
+    {
+      readonly runtimeId: string;
+      readonly options?: InstallationProbeOptions;
+    },
+    Inventory,
+    typeof ErrorCode.unknown_runtime
+  >;
+  readonly "runtime.commands": Method<
+    {
+      readonly runtimeId: string;
+      readonly installation: unknown;
+      readonly cwd?: string;
+    },
+    InventoryResult<CommandEntry>,
+    typeof ErrorCode.unknown_runtime
+  >;
+  readonly "runtime.skills": Method<
+    {
+      readonly runtimeId: string;
+      readonly installation: unknown;
+      readonly cwd?: string;
+    },
+    InventoryResult<SkillEntry>,
+    typeof ErrorCode.unknown_runtime
+  >;
+  /** `options` is carried and not read there: the runtime's own lists take none yet. */
+  readonly "runtime.models": Method<
+    {
+      readonly runtimeId: string;
+      readonly installation: unknown;
+      readonly options?: unknown;
+    },
+    ListModelsResult,
+    typeof ErrorCode.unknown_runtime
+  >;
+  readonly "runtime.authStatus": Method<
+    {
+      readonly runtimeId: string;
+      readonly installation: unknown;
+      readonly options?: unknown;
+    },
+    AuthStatus,
+    typeof ErrorCode.unknown_runtime
+  >;
+  /** Open a session on the machine; its first records come before the answer (the host's `ssh/runtimes.ts`). */
+  readonly "session.start": Method<
+    SessionOpening,
+    Started,
+    | typeof ErrorCode.already_exists
+    | typeof ErrorCode.unknown_runtime
+    | typeof ErrorCode.runtime_error
+  >;
+  /** Read a session's stream again from `afterSeq`: what came since is replayed, or refused `gap`. */
+  readonly "session.attach": Method<
+    { readonly sessionId: string; readonly afterSeq: number },
+    Attached,
+    typeof ErrorCode.gap | typeof ErrorCode.unknown_session
+  >;
+  /** A control of a session there: its op says which member answers, and the answer is that op's. */
+  readonly "session.control": Method<
+    Control,
+    ControlAnswers[ControlOp],
+    typeof ErrorCode.runtime_error | typeof ErrorCode.unknown_session
+  >;
+  /** Which of the optional members the session has, and what it holds now. */
+  readonly "session.members": Method<
+    { readonly sessionId: string },
+    MembersReply,
+    typeof ErrorCode.unknown_session
+  >;
+  /** The daemon's own copy of a session's records, for the host to compare its mirror against. */
+  readonly "session.records": Method<
+    { readonly sessionId: string },
+    { readonly sessionId: string; readonly records: readonly RawEvent[] },
+    typeof ErrorCode.unknown_session
+  >;
+  /** One of a machine's place ops (`@eta/places`, and the host's own `files`), answered there. */
+  readonly "places.serve": Method<
+    { readonly callId: string; readonly op: MachinePlaceOp | ProjectFilesOp },
+    MachinePlaceReply
+  >;
+  /** Stop a place op that is running there (`places.cancel`). */
+  readonly "places.cancel": Method<
+    { readonly callId: string },
+    { readonly cancelled: boolean }
+  >;
+  /** The repositories inside a folder of the machine, found there by the host's own scan (`@yuki/reposcan`). */
+  readonly "repos.scan": Method<
+    { readonly path: string },
+    NestedScan,
+    typeof ErrorCode.runtime_error
+  >;
+  /** The root of the repository a folder of the machine is in, and whether it is one. */
+  readonly "repos.root": Method<
+    { readonly path: string },
+    { readonly root: string | null; readonly repository: boolean }
+  >;
+  /** Git on the machine, for the host's own rules: what came of it, as it ended. */
+  readonly "git.run": Method<
+    {
+      readonly args: readonly string[];
+      readonly cwd: string;
+      readonly limitMs?: number;
+    },
+    GitRun
+  >;
+  /** A task's worktree on the machine, made by the rules the host applies here (`@yuki/reposcan`). */
+  readonly "worktree.create": Method<
+    WorktreeMaking,
+    Worktree,
+    typeof ErrorCode.runtime_error
+  >;
+  /** Take a task's worktree away there, and its branch where it was asked for. */
+  readonly "worktree.remove": Method<
+    WorktreeTaking,
+    {
+      readonly result: WorktreeRemoval;
+      readonly branch?: "deleted" | "kept";
+    },
+    typeof ErrorCode.runtime_error
+  >;
+  readonly "worktree.list": Method<
+    { readonly projectPath: string; readonly root?: string },
+    { readonly worktrees: readonly Worktree[] },
+    typeof ErrorCode.runtime_error
+  >;
+  /** What a worktree holds, read before anything is done to it (`@yuki/reposcan`'s `cleanup.ts`). */
+  readonly "worktree.inspect": Method<
+    {
+      readonly path: string;
+      readonly projectPath?: string;
+      readonly base?: string;
+      readonly root?: string;
+    },
+    WorktreeFacts,
+    typeof ErrorCode.runtime_error
+  >;
+  /** The worktrees under the machine's root that no path of `claimed` names. */
+  readonly "worktree.leftovers": Method<
+    { readonly root?: string; readonly claimed: readonly string[] },
+    { readonly leftovers: readonly Leftover[] },
+    typeof ErrorCode.runtime_error
+  >;
+  /** A leftover whose repository is gone, removed as plain files: only what git cannot read. */
+  readonly "worktree.removeDead": Method<
+    { readonly path: string; readonly root?: string },
+    { readonly removed: true },
+    typeof ErrorCode.runtime_error
+  >;
+}
+
+/** A method of the protocol: one of the names in `Methods`. */
+export type MethodName = keyof Methods;
+/** The methods that answer with a worktree: answered by one service there (`daemon/services.ts`), and by one set of rules here. */
+export type WorktreeMethod = Extract<MethodName, `worktree.${string}`>;
+/** What a method takes. */
+export type ParamsOf<M extends MethodName> = Methods[M]["params"];
+/** What a method answers. */
+export type ReplyOf<M extends MethodName> = Methods[M]["reply"];
+/** The codes a method is refused with, beyond the protocol's own. */
+export type ErrorsOf<M extends MethodName> = Methods[M]["errors"];
+
+/**
+ * The notifications the host sends the daemon, which nothing answers. The daemon's own
+ * (`session.record`, `session.closed`, `places.event`, `mcp.write`, ...) are answered by the
+ * runtime and the place it belongs to (`ssh/runtimes.ts`, `ssh/hosts.ts`).
+ */
+export interface Notifications {
+  /** A client says what it is, as it joins: the relay of a connection, or a CLI's MCP server. */
+  readonly "client.hello": {
+    readonly kind: string;
+    readonly pid?: number;
+    readonly ppid?: number;
+  };
+  /** The CLI's stdio MCP server, asking for the bridge its session was opened with. */
+  readonly "mcp.open": { readonly bridgeId: string };
+  /** A JSON-RPC line of that server's, on its way to the host's tools (and back). */
+  readonly "mcp.write": { readonly bridgeId: string; readonly data: string };
+  readonly "mcp.close": { readonly bridgeId: string; readonly reason?: string };
+  /** A place op the host no longer waits for. */
+  readonly "places.cancel": { readonly callId: string };
+}
+
+/** A notification of the host's: one of the names in `Notifications`. */
+export type NotificationName = keyof Notifications;
+
+/** What the daemon says of itself, and what the host keeps of it (`RemoteProgram.hello`). */
+export interface Hello {
+  readonly name: string;
+  readonly version: string;
+  readonly protocol: number;
+  readonly oar: string;
+  readonly node: string;
+  readonly execPath: string;
+  readonly bundle: string;
+  readonly sha256: string;
+  readonly platform: string;
+  readonly arch: string;
+  readonly libc: string | null;
+  readonly pid: number;
+  /** The methods this build answers: `Methods`' names, as the daemon dispatches them. */
+  readonly capabilities: readonly string[];
+  readonly runtimes: readonly string[];
+  /** How the CLIs' environment was taken from the login shell, and whether it was. */
+  readonly loginShell: {
+    readonly status: string;
+    readonly shell: string;
+    readonly ms: number;
+    readonly timedOut: boolean;
+    readonly problem?: string;
+    readonly pathSegments: number;
+  };
+  readonly idleMs: number;
+  readonly unattendedMs: number;
+  readonly retainBytes: number;
+  readonly home: string;
+  /** The daemon's own process, as it started (`self.ts`, `ownProcess`). */
+  readonly own: Record<string, unknown>;
+}
+
+/** What `ping` answers: that the daemon is there, and how long it has been. */
+export interface Pong {
+  readonly pong: number;
+  readonly pid: number;
+  readonly uptimeMs: number;
+}
+
+/** A session the daemon has, as `daemon.status` says of it. */
+export interface RemoteSessionStatus {
+  readonly sessionId: string;
+  readonly hostId: string;
+  readonly runtimeId: string;
+  readonly cwd: string | null;
+  readonly live: boolean;
+  /** A turn under way in it, as the runtime there says (not said by a daemon of an earlier build). */
+  readonly running?: boolean;
+  /** Whether it said what no host has read yet: kept on the machine until one does (the same builds say it). */
+  readonly unread?: boolean;
+  readonly reason: string | null;
+  readonly startedAt?: number;
+  readonly ageMs: number;
+}
+
+/** A connection the daemon has now: a host's, or a CLI's MCP server (`daemon.ts`, `status()`). */
+export interface RemoteClientStatus {
+  readonly id: number;
+  readonly kind: "host" | "shim";
+}
+
+/** The daemon's own account of itself (`daemon.status`), of which the host reads the sessions. */
+export interface DaemonStatus {
+  readonly sessions: readonly RemoteSessionStatus[];
+  readonly clients: readonly RemoteClientStatus[];
+  readonly runtimes: readonly string[];
+}
+
+/** What `session.start` and `session.attach` say a session has: the face over it is derived from this. */
+export interface Members {
+  readonly steer: boolean;
+  readonly withdraw: boolean;
+  readonly stopTask: boolean;
+  readonly compact: boolean;
+  /**
+   * The daemon's control op `compact` exists. Older daemons advertise `compact` from the session
+   * member and reject the op, so a host calls it only when this is set.
+   */
+  readonly compactControl?: boolean;
+  readonly answerQuestion: boolean;
+  /** The session was opened with native goals. */
+  readonly goal?: boolean;
+  /** The daemon's control ops `goalSet`, `goalRead` and `goalClear` exist. */
+  readonly goalControl?: boolean;
+  readonly resources: boolean;
+  readonly contextBreakdown: boolean;
+  readonly nativeSessionFile: boolean;
+  readonly lastModelRequest: boolean;
+}
+
+/** What `session.start` answers: what the session is, as the machine opened it. */
+export interface Started {
+  readonly sessionId: string;
+  readonly hostId: string;
+  readonly runtimeId: string;
+  readonly capabilities: SessionCapabilities;
+  readonly placement: Session["placement"];
+  readonly members: Members;
+  readonly lastSeq: number;
+}
+
+/** What `session.attach` answers: the same of a session the host takes up again, and how far its records were replayed. */
+export interface Attached {
+  readonly sessionId: string;
+  readonly hostId: string;
+  readonly runtimeId: string;
+  readonly capabilities: SessionCapabilities;
+  readonly placement: Session["placement"];
+  readonly members: Members;
+  readonly fromSeq: number;
+  readonly toSeq: number;
+  readonly replayed: number;
+  readonly dead: boolean;
+  readonly reason: string | null;
+  /** The host's tools the session was opened with, by bridge: served again by a host that takes the session up. */
+  readonly bridges: readonly {
+    readonly bridgeId: string;
+    readonly name: string;
+  }[];
+}
+
+/** What `session.members` answers. */
+export interface MembersReply {
+  readonly resources?: SessionResources | { readonly error: string } | null;
+  readonly contextBreakdown?:
+    | ContextBreakdown
+    | { readonly error: string }
+    | null;
+  readonly nativeSessionFile?: string | { readonly error: string } | null;
+  readonly model: unknown;
+  readonly effort: unknown;
+  readonly usage: unknown;
+  readonly contextUsage: unknown;
+  readonly status: unknown;
+  readonly dead: boolean;
+  readonly reason: string | null;
+  readonly firstSeq: number;
+  readonly lastSeq: number;
+}
+
+/**
+ * What a control that writes a request and a response on the stream answers: the outcome's words,
+ * and the id of the request record the host reads its pair from in its mirror. The records
+ * themselves stay on the machine (they are its stream, which the host mirrors).
+ */
+export interface ToldOutcome {
+  readonly kind: "accepted" | "rejected";
+  readonly seq: number;
+  /** The request record's id; absent where the runtime wrote no request (a `dispose` of a session that had none). */
+  readonly requestId?: string;
+  readonly code?: string;
+  readonly reason?: string;
+  readonly failure?: unknown;
+}
+
+/** What `compact` answers: which way the compaction went, and why where it did not. */
+export interface Compacted {
+  readonly kind: "completed" | "aborted" | "rejected" | "failed";
+  readonly code?: string;
+  readonly reason?: string;
+}
+
+/** What answering the question a session is held on says (`Session["answerQuestion"]`). */
+export type AnswerOutcome = Awaited<
+  ReturnType<NonNullable<Session["answerQuestion"]>>
+>;
+
+/** What a control answers, by the op it names: the outcome's words, `compact`'s, or an answer's. */
+export interface ControlAnswers {
+  readonly prompt: ToldOutcome;
+  readonly steer: ToldOutcome;
+  readonly queue: ToldOutcome;
+  readonly withdraw: ToldOutcome;
+  readonly stopTask: ToldOutcome;
+  readonly abort: ToldOutcome;
+  readonly dispose: ToldOutcome;
+  readonly goalSet: ToldOutcome;
+  readonly goalRead: ToldOutcome;
+  readonly goalClear: ToldOutcome;
+  readonly compact: Compacted;
+  readonly answerQuestion: AnswerOutcome;
+}
+
+/** An op of `session.control`: which member of the session answers there. */
+export type ControlOp = keyof ControlAnswers;
+
+/**
+ * What `session.control` takes. `clientOperationId` names the call for the host: one repeated with
+ * the same `payloadFingerprint` (the op and its args, hashed) is answered from the daemon's record
+ * of the first, and a repeat with other arguments is refused.
+ */
+export type Control = {
+  readonly sessionId: string;
+  readonly op: ControlOp;
+  /** What the op takes: `input` and `options` for a prompt, `value` for a withdrawal, `requestId` and `answer` for an answer. */
+  readonly args?: Record<string, unknown>;
+  readonly clientOperationId?: string;
+  readonly payloadFingerprint?: string;
+};
+
+/** A control narrowed to the op it names: what the host asks one answer by. */
+export type ControlCall<O extends ControlOp> = Control & { readonly op: O };
+
+/** What `session.start` takes: a session for one of the host's, on one of the machine's runtimes. */
+export type SessionOpening = {
+  readonly hostId: string;
+  readonly runtimeId: string;
+  readonly placement?: "auto" | "shared" | "isolated";
+  /** What the runtime is there, as `runtime.inventory` said of it. */
+  readonly installation: unknown;
+  readonly options?: SessionOptions;
+  /** The host's tools the session needs, by bridge: each becomes an MCP server the CLI starts there (`mcp-shim.ts`). */
+  readonly mcp?: readonly {
+    readonly name: string;
+    readonly bridgeId: string;
+  }[];
+};
+
+/** What `worktree.create` takes: a task's worktree, under the machine's root unless one is named. */
+export type WorktreeMaking = {
+  readonly projectPath: string;
+  readonly projectId: string;
+  readonly number: number;
+  readonly root?: string;
+  /** The branch (or commit) it starts at; absent, the project's checkout HEAD. */
+  readonly base?: string;
+  /** The branch an earlier run of the task made its worktree on, where it was there and is gone. */
+  readonly known?: string;
+};
+
+/** What `worktree.remove` takes: which worktree, and how much of it goes. */
+export type WorktreeTaking = {
+  readonly path: string;
+  readonly projectPath?: string;
+  readonly branch?: string;
+  readonly base?: string;
+  readonly discardChanges?: boolean;
+  readonly deleteBranch?: boolean;
+  readonly root?: string;
+};
+
+/** What the machine's runtime is, as `runtime.inventory` asks it there (its CLI's own `--version` runs there, not here). */
+export interface Inventory {
+  readonly id: string;
+  readonly brand: RuntimeBrand;
+  readonly execution: "process" | "in_process" | null;
+  readonly placement: PlacementRequest;
+  readonly minVersion?: string;
+  readonly verifiedPlatforms?: readonly RuntimePlatform[];
+  readonly installation: InstallationSnapshot | undefined;
+  readonly refusedSessionOptions?: Record<string, string>;
+  readonly resumedSessionOptions?: ResumedSessionOptions;
+  readonly mcpToolsListChanged?: McpToolsListChanged;
+  readonly manualCompaction?: ManualCompaction;
+  readonly capabilities?: SessionCapabilityDeclaration;
+  readonly has: {
+    readonly listModels: boolean;
+    readonly authStatus: boolean;
+    readonly install: boolean;
+    readonly login: boolean;
+  };
+}
+
+/** What `git.run` answers: what git said, as it ended. */
+export interface GitRun {
+  readonly code: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  /** More was said than one answer holds: what came is kept, cut. */
+  readonly tooMuch: boolean;
+  readonly missing: boolean;
+  readonly ms: number;
+}
 
 export interface Frame {
   readonly type: number;

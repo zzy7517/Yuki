@@ -32,11 +32,11 @@
  */
 import type {
   BoardTaskView,
-  CommentDelivery,
   TaskDraftData,
   TaskWorkspaceMode,
 } from "@eta/client-contracts";
 import {
+  askedDelivery,
   COMMENT_DELIVERIES,
   INBOX_ITEM_KINDS,
   TASK_STATUSES,
@@ -693,17 +693,13 @@ export function conversationTools(
         const task = taskOf(stringOf(input, "task") ?? "");
         const body = stringOf(input, "body") ?? "";
         if (body.trim() === "") throw new Error("a comment needs some text");
-        const asked = stringOf(input, "delivery") ?? "steer";
-        if (!(COMMENT_DELIVERIES as readonly string[]).includes(asked))
-          throw new Error(
-            `delivery is ${COMMENT_DELIVERIES.join(", ")}, not ${asked}`,
-          );
+        const asked = askedDelivery(stringOf(input, "delivery"));
         const archived = archivedNotice.before(task.id);
         await board.comment(
           task.id,
           body,
           { kind: "agent", agentId: who.agentId },
-          { delivery: asked as CommentDelivery },
+          { delivery: asked },
         );
         return `Commented on #${task.number} in your name${asked === "steer" ? "" : ` (${asked})`}.${archived?.after() ?? ""}`;
       } catch (error) {

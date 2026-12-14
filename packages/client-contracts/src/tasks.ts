@@ -384,10 +384,12 @@ export interface BoardTaskDetail extends BoardTaskView {
 
 /**
  * What happened to a task. `data` by kind: `created` has the `status` it started with (and the
- * `draftId` it was confirmed from); `status` and `title` have `from` and `to`; `conversation` has
- * `from` and `to` (conversation ids or null); `comment` has its text in `body` (and, when files came
- * with it, `attachments`: `AttachmentView[]`; `imagesUnseenBy`: the agents it was handed to whose
- * model takes no images, so they got its pictures as files only); `description` says
+ * `draftId` it was confirmed from); `status` has `from`, `to` and, when the host moved it by
+ * itself, `reason` (`statusEntry`); `title` has `from` and `to` (`titleEntry`); `conversation` has
+ * `from` and `to` (conversation ids or null, `conversationEntry`); `comment` has its text in
+ * `body` (and, when files came with it, `attachments`: `AttachmentView[]`; `imagesUnseenBy`: the
+ * agents it was handed to whose model takes no images, so they got its pictures as files only),
+ * with `delivery`, `mentions` and `clientId` beside it (`commentEntry`); `description` says
  * only that it changed; `artifact` has `artifactId`, `title` and `version`. The `run_*` kinds are a
  * run's life (`runId` names it): `run_started` has the `workspace` it works in, `run_failed` and
  * `run_interrupted` say why in `body`. `dependency` is the graph: `action` (`added`, `removed`,
@@ -578,6 +580,190 @@ export function unarchivedEntry(
         : "manual",
     with: entryRef(data.with),
   };
+}
+
+const entryStatus = (value: unknown): BoardTaskStatus | null =>
+  typeof value === "string" &&
+  (TASK_STATUSES as readonly string[]).includes(value)
+    ? (value as BoardTaskStatus)
+    : null;
+
+/**
+ * What a `status` entry's `data` says: the status the task left and the one it moved to, and, for a
+ * move the host made by itself, why (`dependency_cancelled`, `subtasks`, `all_cancelled`,
+ * `recomputed`).
+ */
+interface TaskStatusEntry {
+  from: BoardTaskStatus | null;
+  to: BoardTaskStatus;
+  reason: string | null;
+}
+
+/** A `status` entry's `data` read, or undefined when it names no status this reader knows. */
+export function statusEntry(
+  data: Record<string, unknown>,
+): TaskStatusEntry | undefined {
+  const to = entryStatus(data.to);
+  if (to === null) return undefined;
+  return {
+    from: entryStatus(data.from),
+    to,
+    reason: typeof data.reason === "string" ? data.reason : null,
+  };
+}
+
+/**
+ * A `status` entry's `data`, as the host writes it. Written here because read here: the task's
+ * timeline, its inbox row and its tools all read the move through `statusEntry`.
+ */
+export function statusData(entry: {
+  from: BoardTaskStatus;
+  to: BoardTaskStatus;
+  reason?: string | undefined;
+}): Record<string, unknown> {
+  return {
+    from: entry.from,
+    to: entry.to,
+    ...(entry.reason === undefined ? {} : { reason: entry.reason }),
+  };
+}
+
+/** What a `title` entry's `data` says: the title the task had, and the one it has. */
+interface TaskTitleEntry {
+  from: string | null;
+  to: string;
+}
+
+/** A `title` entry's `data` read, or undefined when it names no title. */
+export function titleEntry(
+  data: Record<string, unknown>,
+): TaskTitleEntry | undefined {
+  const to = data.to;
+  return typeof to === "string"
+    ? { from: typeof data.from === "string" ? data.from : null, to }
+    : undefined;
+}
+
+/** A `title` entry's `data`, as the host writes it. */
+export function titleData(entry: {
+  from: string;
+  to: string;
+}): Record<string, unknown> {
+  return { from: entry.from, to: entry.to };
+}
+
+/**
+ * What a `conversation` entry's `data` says: the chat the task was linked to, and the one it is
+ * linked to (`null`: none).
+ */
+interface TaskConversationEntry {
+  from: string | null;
+  to: string | null;
+}
+
+/** A `conversation` entry's `data` read, or undefined when it links the task to nothing. */
+export function conversationEntry(
+  data: Record<string, unknown>,
+): TaskConversationEntry | undefined {
+  const from = typeof data.from === "string" ? data.from : null;
+  const to = typeof data.to === "string" ? data.to : null;
+  if (from === null && to === null) return undefined;
+  return { from, to };
+}
+
+/** A `conversation` entry's `data`, as the host writes it. */
+export function conversationData(entry: {
+  from: string | null;
+  to: string | null;
+}): Record<string, unknown> {
+  return { from: entry.from, to: entry.to };
+}
+
+/**
+ * What a `comment` entry's `data` says: how it asks to be handed over (`delivery`, a steer when it
+ * does not say), the agents the user called in (`mentions`), the files it carries, and the id a
+ * retry repeats it under (`clientId`).
+ */
+interface TaskCommentEntry {
+  delivery: CommentDelivery;
+  mentions: string[];
+  files: AttachmentView[];
+  clientId: string | null;
+}
+
+/** A `comment` entry's `data` read. */
+export function commentEntry(data: Record<string, unknown>): TaskCommentEntry {
+  const delivery = data.delivery;
+  const files = data.attachments;
+  return {
+    delivery: (COMMENT_DELIVERIES as readonly unknown[]).includes(delivery)
+      ? (delivery as CommentDelivery)
+      : "steer",
+    mentions: Array.isArray(data.mentions)
+      ? data.mentions.filter((id): id is string => typeof id === "string")
+      : [],
+    files: Array.isArray(files) ? (files as AttachmentView[]) : [],
+    clientId: typeof data.clientId === "string" ? data.clientId : null,
+  };
+}
+
+/** A `comment` entry's `data`, as the host writes it: nothing to say is nothing written. */
+export function commentData(entry: {
+  delivery: CommentDelivery;
+  mentions: readonly string[];
+  files: readonly AttachmentView[];
+  clientId?: string | undefined;
+}): Record<string, unknown> | undefined {
+  const data = {
+    ...(entry.clientId === undefined ? {} : { clientId: entry.clientId }),
+    ...(entry.mentions.length === 0 ? {} : { mentions: [...entry.mentions] }),
+    ...(entry.files.length === 0 ? {} : { attachments: [...entry.files] }),
+    // A steer is what a comment means when it does not say.
+    ...(entry.delivery === "steer" ? {} : { delivery: entry.delivery }),
+  };
+  return Object.keys(data).length === 0 ? undefined : data;
+}
+
+/**
+ * Whether a comment that calls in `mentions` is the executor's own: one that names nobody, or names
+ * the executor among them. One that calls in other agents alone is theirs, and leaves the executor
+ * to what it was doing.
+ */
+export function commentNames(
+  mentions: readonly string[],
+  executorId: string | null,
+): boolean {
+  return (
+    mentions.length === 0 ||
+    (executorId !== null && mentions.includes(executorId))
+  );
+}
+
+/**
+ * Whether the executor is handed this comment as its own — the same reading on which a waiting
+ * question takes it as the answer (`runner.ts`, `questions.ts`). A note (`record`) is handed to
+ * nobody: it is kept on the timeline to be read.
+ */
+export function commentForExecutor(
+  comment: TaskCommentEntry,
+  executorId: string | null,
+): boolean {
+  return (
+    comment.delivery !== "record" && commentNames(comment.mentions, executorId)
+  );
+}
+
+/**
+ * How a comment asks to be handed over, as a call's arguments or a tool's input says it: absent is
+ * a steer, and a word that is not one of `COMMENT_DELIVERIES` is not a way to hand one over.
+ */
+export function askedDelivery(value: unknown): CommentDelivery {
+  if (value === undefined) return "steer";
+  if (!(COMMENT_DELIVERIES as readonly unknown[]).includes(value))
+    throw new TypeError(
+      `delivery is ${COMMENT_DELIVERIES.join(", ")}, not ${String(value)}`,
+    );
+  return value as CommentDelivery;
 }
 
 export interface TaskActivityView {

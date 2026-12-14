@@ -54,7 +54,7 @@ import {
 import { uiText } from "../../i18n";
 import { agentAllowedOnMachine } from "../../services/agent-machine";
 import { workspacesOf } from "../../services/bindings";
-import { relativeTime, useHost } from "../../services/host";
+import { useHost } from "../../services/host";
 import { openCommentFiles } from "./comment-files";
 import { ActorName } from "./creator";
 import { taskMoment } from "./facts";
@@ -67,9 +67,6 @@ import { TaskQuestions } from "./task-questions";
 
 /** The width of a rail row's label; what goes under its value starts there. */
 const railLabelWidth = 88;
-
-/** A field's label column in the fields list. */
-const fieldLabelWidth = 68;
 
 /** The comment box's foot, under the editor: `regular` is the chat composer's (composer.tsx). */
 const footHeight = { compact: 28, regular: 32, phone: 40 } as const;
@@ -620,73 +617,6 @@ function FieldValue(props: { line: FieldLine; style?: TextStyle }) {
     >
       {props.line[1]}
     </Label>
-  );
-}
-
-export function TaskFields(detail: {
-  item: BoardTaskDetail;
-  state: TaskDetailState;
-}) {
-  const host = useHost();
-  const { phone } = detail.state;
-  const item = () => detail.item;
-  const executor = () =>
-    host.agent(item().assigneeAgentId ?? item().createdBy.agentId);
-  const projectOf = (id: string) =>
-    host.projects().find((one) => one.id === id);
-  const fields = () => {
-    const lines: FieldLine[] = [
-      ["Executor", executor()?.name ?? "Unassigned"],
-      [
-        "Belongs to",
-        item().ancestors?.at(-1)
-          ? `#${item().ancestors!.at(-1)!.number} ${
-              item().ancestors!.at(-1)!.title
-            }`
-          : "",
-      ],
-      ...workspaceLines(item(), projectOf),
-      ["Run", latestExecutorRun(item())?.status ?? ""],
-      ["Updated", relativeTime(item().updatedAt)],
-    ];
-    return lines.filter(([, value]) => value);
-  };
-  return (
-    <View style={{ gap: space[8] }}>
-      <View style={{ ...row, gap: space[8], alignItems: "flex-start" }}>
-        <Label
-          variant="caption"
-          tone="muted"
-          style={{ width: fieldLabelWidth }}
-        >
-          {uiText("status")}
-        </Label>
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <StatusSelect item={item()} state={detail.state} />
-        </View>
-      </View>
-      <Each of={fields()} key={(field) => field[0] + field[1]}>
-        {(field) => (
-          <View style={{ ...row, alignItems: "flex-start", gap: space[8] }}>
-            <Label
-              variant="caption"
-              tone="muted"
-              style={{ width: fieldLabelWidth }}
-            >
-              {field()[0]}
-            </Label>
-            <FieldValue line={field()} style={{ flex: 1 }} />
-          </View>
-        )}
-      </Each>
-      <If
-        when={
-          item().status === "in_review" && !item().children?.length && !phone()
-        }
-      >
-        <TaskReviewActions state={detail.state} />
-      </If>
-    </View>
   );
 }
 

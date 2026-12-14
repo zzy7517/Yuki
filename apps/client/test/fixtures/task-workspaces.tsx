@@ -1,14 +1,14 @@
 import type { BoardTaskDetail, ProjectView } from "@eta/client-contracts";
 import { mount, UrlScheme, View } from "nsh";
 import { createTaskDetailState } from "../../src/pages/tasks/task-detail-state";
-import { TaskFields, TaskRail } from "../../src/pages/tasks/task-fields";
+import { TaskRail } from "../../src/pages/tasks/task-fields";
 import { createHost, Host } from "../../src/services/host";
 
-// A task page's fields and its rail, over a task that works in two projects (in the first's
-// worktree and the second's), a line a project with its name in front and the directory it is
-// under it; with "local" in the URL, a task that works in the project's own directory, which
-// says so and where that directory is; with "old" in the URL, a host that predates several
-// projects: the one place it says, drawn as the page always has.
+// A task page's rail, over a task that works in two projects (in the first's worktree and the
+// second's), a line a project with its name in front and the directory it is under it; with
+// "local" in the URL, a task that works in the project's own directory, which says so and where
+// that directory is; with "old" in the URL, a host that predates several projects: the one place
+// it says, drawn as the page always has.
 const now = Date.now();
 const ada = { kind: "agent" as const, agentId: "ada" };
 
@@ -103,7 +103,6 @@ function Page(props: { item: BoardTaskDetail }) {
   const state = createTaskDetailState({ id: "t4", layout: "desktop" });
   return (
     <View style={{ flex: 1, gap: 16 }}>
-      <TaskFields item={props.item} state={state} />
       <TaskRail item={props.item} state={state} onTask={() => {}} />
     </View>
   );

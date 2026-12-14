@@ -10,15 +10,15 @@
  * there is said to be that; eta's one sentence takes it for a project that is no repository.
  *
  * Those rules are `@yuki/reposcan`'s now (`worktree.ts`, `branches.ts` there): the remote
- * program applies the same on a machine reached over ssh, where it had a copy of its own. What is
- * left here is how git is asked on this machine — `execFile`, with the git the host was given, a
- * time for each question, and the environment every git is given (`gitEnv`: nothing that names
- * another repository, no prompt; the host's own may name one, started as it may be from a
- * repository with `GIT_DIR` set) — and the worktrees' place under the host's data directory
+ * program applies the same on a machine reached over ssh, where it had a copy of its own, and the
+ * two machines are asked by one rule (`machine-work.ts`). What is left here is how git is asked on
+ * this machine — `execFile`, with the git the host was given, a time for each question, and the
+ * environment every git is given (`gitEnv`: nothing that names another repository, no prompt; the
+ * host's own may name one, started as it may be from a repository with `GIT_DIR` set) — and the
+ * place of a task's worktree on this machine
  * (`<data dir>/worktrees/<project id>/task-<number>`).
  */
 import { execFile } from "node:child_process";
-import { join } from "node:path";
 import { promisify } from "node:util";
 import {
   type GitReply,
@@ -89,20 +89,15 @@ export const gitHere = (git: string, limitMs = TIMEOUT_MS): GitRunner => ({
 });
 
 /**
- * Make the worktree of a task on this machine, or find the one an earlier run made. `root` is the
- * host's data directory on this machine; `worktreesRoot`, when the host was given one, is where the
- * worktrees go instead of `<data dir>/worktrees` — the flag exists so they can sit on a disk with
- * room, which is also the disk the dependency clones have to share (`tasks/deps.ts`).
+ * Make the worktree of a task on this machine, or find the one an earlier run made. `root` is
+ * where the worktrees go — `<data dir>/worktrees` unless the host was given another place, which is
+ * also the disk the dependency clones have to share (`tasks/deps.ts`, `host.ts`).
  */
 export function prepareWorktree(
   git: string,
   input: WorktreeInput,
-  worktreesRoot?: string,
 ): Promise<Worktree> {
-  return makeWorktree(gitHere(git), {
-    ...input,
-    root: worktreesRoot ?? join(input.root, "worktrees"),
-  });
+  return makeWorktree(gitHere(git), input);
 }
 
 /**

@@ -7,9 +7,12 @@ import type {
   TaskRunView,
 } from "@eta/client-contracts";
 import {
+  conversationEntry,
   dependencyEntry,
   parentEntry,
+  statusEntry,
   subtaskEntry,
+  titleEntry,
 } from "@eta/client-contracts";
 import { signal, Text, View } from "nsh";
 import {
@@ -143,12 +146,15 @@ function taskActivitySentence(entry: TaskActivityView, name?: string): string {
     });
   }
   if (entry.kind === "status") {
-    const from = entry.data.from as BoardTaskStatus;
-    const to = entry.data.to as BoardTaskStatus;
-    if (Object.hasOwn(statusKeys, from) && Object.hasOwn(statusKeys, to))
+    const move = statusEntry(entry.data);
+    if (
+      move !== undefined &&
+      move.from !== null &&
+      Object.hasOwn(statusKeys, move.from)
+    )
       return uiText("activityStatus", {
-        from: statusName(from),
-        to: statusName(to),
+        from: statusName(move.from),
+        to: statusName(move.to),
       });
   }
   if (entry.kind === "dependency") {
@@ -187,14 +193,22 @@ function taskActivitySentence(entry: TaskActivityView, name?: string): string {
         { title: quoted(subtask.task.title || `#${subtask.task.number}`) },
       );
   }
-  if (entry.kind === "title" && typeof entry.data.to === "string")
-    return uiText("activityRenamed", { title: entry.data.to });
+  if (entry.kind === "title") {
+    const retitled = titleEntry(entry.data);
+    if (retitled !== undefined)
+      return uiText("activityRenamed", { title: retitled.to });
+  }
   if (entry.kind === "artifact" && typeof entry.data.title === "string")
     return uiText("activityArtifact", { title: quoted(entry.data.title) });
-  if (entry.kind === "conversation")
-    return uiText(
-      entry.data.to ? "activityConversation" : "activityConversationRemoved",
-    );
+  if (entry.kind === "conversation") {
+    const linked = conversationEntry(entry.data);
+    if (linked !== undefined)
+      return uiText(
+        linked.to === null
+          ? "activityConversationRemoved"
+          : "activityConversation",
+      );
+  }
   if (entry.kind === "created") return uiText("activityCreated");
   if (entry.kind === "comment") return uiText("activityCommented");
   return uiText(activityKeys[entry.kind] ?? "activityChanged");

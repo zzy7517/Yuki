@@ -232,7 +232,7 @@ export class Agents {
         `${agent.name} has no home directory on its machine`,
         { agentId },
       );
-    const home = join(this.#home, agent.id);
+    const home = join(this.home, agent.id);
     mkdirSync(home, { recursive: true });
     return this.#projects.home({
       agentId: agent.id,
@@ -242,9 +242,17 @@ export class Agents {
     });
   }
 
+  /**
+   * Where this machine keeps an agent's own directory: the machine's to make, here or by an SSH
+   * host's own program (`machine-work.ts`, `agentHome`).
+   */
+  get home(): string {
+    return this.#home;
+  }
+
   view(record: AgentRecord, status: AgentStatus = "idle"): AgentView {
     const home = this.#projects.homeOf(record.id);
-    const homePath = home?.path ?? join(this.#home, record.id);
+    const homePath = home?.path ?? join(this.home, record.id);
     return {
       id: record.id,
       name: record.name,
