@@ -1,0 +1,35 @@
+apps/client/src/services/host.ts
+  s_b08f5dd5470eef::t_1b2205b8d98cd0 8-9,61-69,381-393,395,397-402
+apps/host/src/agent-files.ts
+  s_b08f5dd5470eef::t_8e81c052b80598 1-79
+apps/host/src/agents.ts
+  s_b08f5dd5470eef::t_96c69a89c31ce1 235,245-252,255
+apps/host/src/conversations/engine.ts
+  s_b08f5dd5470eef::t_ac33f284777171 44,230-231,261-265,280-294,308,344,490,659,791,793-794,797-798,800,804,917,1000,1069,1072,1078,1142-1143,1284-1292,1507,1524-1525,1560,1577-1578
+apps/host/src/product.ts
+  s_b08f5dd5470eef::t_eac4faa1126c2d 23-25,30-32,41-46,185-316,419-430,438,603-604,606,684-689,746-747,757-759,766-770,794-797,811
+apps/host/src/tasks/runner.ts
+  s_b08f5dd5470eef::t_12f1ea6a03ea15 50,73-74,79,357-361,391-392,475-476,485-489,519,583,771-773,786,793,797-798,817,819,831,1296,1317-1327,1333,1673,1696-1698,1714-1720,1744-1747,1754,1859,1863-1864
+apps/host/test/ssh-remote.test.ts
+  s_b08f5dd5470eef::t_a574462288d340 44,352,385,688-714,862,926,1134,1296,1477,1480-1482
+packages/client-contracts/src/operations.ts
+  s_b08f5dd5470eef::t_d247b4519edf72 1-19,21-53,55-160,162-449,452-522,524-525,527-619
+apps/host/src/machine-work.ts
+  s_b08f5dd5470eef::t_8be58c47e5ef80 1-258
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6abbe9b13d8417cbc92df3a6796760be39a3ad80",
+  "prompts": {},
+  "sessions": {
+    "s_b08f5dd5470eef": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f274e9dd-1458-4500-972b-47335dc608a4",
+        "model": "zhipu/glm-5.3"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
