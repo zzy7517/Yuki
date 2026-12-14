@@ -1,0 +1,76 @@
+apps/host/src/channels/outbound.ts
+  s_4c390d1873b639::t_ca5ea60a643415 1-24
+apps/host/test/channels-format.test.ts
+  s_4c390d1873b639::t_8610b8fbb28642 1-142
+  s_4c390d1873b639::t_ba280250bd5ef1 143-145
+  s_16cc047aae4a5a::t_8066c79a5bcf81 146-198
+apps/host/src/channels/render.ts
+  s_4c390d1873b639::t_c193c26fccb5b7 1-160
+  s_4c390d1873b639::t_c7eb6cf0ae43ba 161-163
+  s_16cc047aae4a5a::t_77418372fddde2 164-166
+apps/host/src/channels/capability.ts
+  s_4c390d1873b639::t_7b9f4cdb033968 1-51
+apps/host/src/channels/markdown.ts
+  s_4c390d1873b639::t_9b4c0d60c6e48d 1-38
+apps/host/src/channels/split.ts
+  s_4c390d1873b639::t_bef605782f5fe4 1-115
+  s_4c390d1873b639::t_9f54b42ebbc8a0 116
+apps/host/src/channels/platforms.ts
+  s_4c390d1873b639::t_ae8eff7b09dbaf 1-91
+apps/host/src/channels/index.ts
+  s_16cc047aae4a5a::t_afb0afd40fd036 10,20-29,40,95-97
+apps/host/src/attachments.ts
+  s_c326de32dee5a9::t_a8982cc66f19fd 334-374
+apps/host/src/channels/dingtalk.ts
+  s_16cc047aae4a5a::t_7ec01d9e228f21 3-5,7-10,12-13,31-33,36,38,40-117,121,123,125-133
+apps/host/src/channels/discord.ts
+  s_16cc047aae4a5a::t_84fbf3f89ced6c 6-7,12-15,17-18,38-119,122,125,132
+apps/host/src/channels/parse.ts
+  s_16cc047aae4a5a::t_93fe225dc2d499 6-14,24-36,61-67,71,73,76-77,81-117,132-139,153-156,162,164-165,177-207,224-225,236-237,249-330,363,371-372,388,390,404-435,454-457,462-463,468,478,480-481
+apps/host/src/channels/service.ts
+  s_16cc047aae4a5a::t_87f4ad2ee21fe3 10-15,19,21-30,38,46,52-60,70-76,87-95,103-104,246-248,254-288,391-406,411,413,417,420,426-479,482,484,486-520,522,530-551,558,561-562
+apps/host/src/channels/slack.ts
+  s_16cc047aae4a5a::t_cb4c4b759ee3fe 4-6,8-11,13-14,29-30,32-133,136-137,139-189,191-193,195-196
+apps/host/src/channels/telegram.ts
+  s_16cc047aae4a5a::t_d4d193b392baf9 2-4,6-9,11-12,57-118,121-122,124-186,189-195
+apps/host/src/conversations/engine.ts
+  s_16cc047aae4a5a::t_4470f148787210 179-184,241-244,277-278,828-831,1130,1435,1462-1469
+apps/host/src/product.ts
+  s_16cc047aae4a5a::t_55e0c08abc6365 379-382,398-399,408-420,423-424
+apps/host/test/channels-session.test.ts
+  s_16cc047aae4a5a::t_57f9554298e262 98-107
+apps/host/test/channels.test.ts
+  s_16cc047aae4a5a::t_83b92606831c1f 14-15,31-48,78,82,92,97,100-108,110-128,135-138,142-144,246-354,451,456-461,464-620,623-645
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "38270f49f1c47aa28a526a88e4de700ad6fb4962",
+  "prompts": {},
+  "sessions": {
+    "s_16cc047aae4a5a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "57c65add-ac55-4c55-92eb-a74b4c283dd9",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_4c390d1873b639": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2d6445d2-95fa-40e9-909f-e0231ffdabf4",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_c326de32dee5a9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bdaf5cd7-c32c-4376-acb8-eb116106ac47",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
