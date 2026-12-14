@@ -24,6 +24,7 @@ import {
 } from "../components/tokens";
 import { classic, classicEdge, Skin } from "../components/window-style";
 import { uiText } from "../i18n";
+import { conversationProjectNames } from "../services/bindings";
 import { relativeTime, useHost } from "../services/host";
 import { formatUnread } from "../services/unread";
 import { UnreadPill } from "../ui";
@@ -85,8 +86,10 @@ export function GroupRow(props: {
   const titleWeight = () =>
     unread() ? weight.strong : phone() ? weight.medium : weight.regular;
   const people = () => props.group.participants.slice(0, 3);
-  const project = () =>
-    host.projects().find((project) => project.id === props.group.projectId);
+  const projectLabel = () => {
+    const names = conversationProjectNames(props.group, host.projects());
+    return names === null ? uiText("generalChatSubtitle") : names;
+  };
   const time = () =>
     relativeTime(
       Math.max(props.group.lastMessageAt ?? 0, props.group.updatedAt),
@@ -270,9 +273,7 @@ export function GroupRow(props: {
         <Label variant="caption" tone="muted" lines={1}>
           {tree()
             ? uiText("explorerLastMessage", { time: time() })
-            : project()?.kind === "agent_home"
-              ? uiText("generalChatSubtitle")
-              : (project()?.display ?? "")}
+            : projectLabel()}
         </Label>
       </If>
     </View>
