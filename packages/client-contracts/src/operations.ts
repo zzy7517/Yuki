@@ -113,7 +113,7 @@ export const OPERATION_ACTIONS = {
   ],
   projects: ["create", "add", "createFresh", "update", "files", "scanNested"],
   pullRequests: ["scan", "scanTask"],
-  skillLibrary: [
+  skills: [
     "add",
     "remove",
     "read",
@@ -226,7 +226,7 @@ export interface OperationResults extends UnknownResults {
     history: SessionHistoryResult;
     image: SessionImage;
   };
-  skillLibrary: SkillLibraryResults;
+  skills: SkillLibraryResults;
   sshHosts: SshHostResults;
   tasks: TaskResults;
   usage: {
@@ -278,7 +278,7 @@ export interface OperationArgs extends UnknownArgs {
   projects: ProjectArgs;
   pullRequests: PullRequestArgs;
   sessions: SessionArgs;
-  skillLibrary: SkillLibraryArgs;
+  skills: SkillLibraryArgs;
   sshHosts: SshHostArgs;
   tasks: TaskArgs;
   usage: UsageArgs;

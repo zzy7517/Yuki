@@ -1,5 +1,5 @@
 /**
- * The `skillLibrary` target: the host's own list of skills, as the settings page sees it.
+ * The `skills` target: the host's own list of skills, as the settings page sees it.
  *
  * A skill is a folder with a `SKILL.md`, kept once on the host (the library). It is ticked for
  * agents, and placed for each runtime those agents run on, in the skills folder that runtime
@@ -8,8 +8,9 @@
  * its own folder. Something of the same name that the host did not put there is never touched:
  * the placement says so, and the user chooses.
  *
- * The target is not named `skills`: the client takes a `skills` target for eta's plugin pages,
- * with their market, which this host does not have.
+ * The target is `skills`. The client's `plugins` flag used to turn on for any `skills.*` op, and
+ * eta's plugin pages with their market came with it; it now follows only a `plugins` target
+ * (`services/features.ts`), so this library brings neither with it.
  */
 
 /** Where a skill came from. A folder is copied into the library; a git address is fetched. */
