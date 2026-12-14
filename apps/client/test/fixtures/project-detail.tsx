@@ -3,7 +3,11 @@ import type {
   BoardTaskView,
   ConversationSummary,
   MemberView,
+  ProjectSkillView,
   ProjectView,
+  SkillPlacementState,
+  SkillPlacementView,
+  SkillView,
 } from "@eta/client-contracts";
 import { WireError } from "@eta/client-contracts/wire";
 import { mount, signal, Storage, Text, View, windowSize } from "nsh";
@@ -20,7 +24,9 @@ import { createHost, Host } from "../../src/services/host";
 //
 // Storage `board: "none"` is a host that has no task board; `restore: "fails"` one whose
 // restoration of a project is refused; `runs: "yes"` one that keeps connections to SSH hosts
-// (the third phase's), with a project on `lab`, where tasks and groups run too.
+// (the third phase's), with a project on `lab`, where tasks and groups run too. Storage
+// `skills: "yes"` is a host with the library of skills: the library has three, and the notes
+// project is given two of them (one linked, one in conflict in the project's folder).
 const now = Date.now();
 
 const project = (
@@ -207,6 +213,81 @@ const labProject = project("p-lab", "Lab site", "/home/lab/site", {
   display: "~/site",
 });
 
+/** The host's library of skills, for a host that has it (`skills`). */
+const library: SkillView[] = [
+  {
+    id: "s-notes",
+    name: "release-notes",
+    description: "Write release notes from the commits",
+    source: { kind: "folder", path: "/home/dev/skills/release-notes" },
+    agents: [],
+    edited: false,
+    missing: false,
+    frontmatter: "ok",
+    update: null,
+    placements: [],
+    projects: ["p-notes"],
+  },
+  {
+    id: "s-deploy",
+    name: "deploy",
+    description: "Ship a service step by step",
+    source: {
+      kind: "git",
+      url: "https://github.com/acme/deploy-skill.git",
+      ref: null,
+      subPath: null,
+    },
+    agents: [],
+    edited: false,
+    missing: false,
+    frontmatter: "ok",
+    update: null,
+    placements: [],
+    projects: ["p-notes"],
+  },
+  {
+    id: "s-tidy",
+    name: "tidy",
+    description: "Tidy a repository before a release",
+    source: { kind: "folder", path: "/home/dev/skills/tidy" },
+    agents: [],
+    edited: false,
+    missing: false,
+    frontmatter: "ok",
+    update: null,
+    placements: [],
+    projects: [],
+  },
+];
+
+/** A skill's folder inside a project. */
+const place = (
+  projectId: string,
+  name: string,
+  state: SkillPlacementState,
+): SkillPlacementView => ({
+  where: `project:${projectId}:claude`,
+  scope: "project",
+  runtime: "claude",
+  directory: `/home/dev/notes/.yuki/skills/${name}`,
+  agents: [],
+  state,
+  conflict: state === "conflict" ? "folder" : null,
+  detail: null,
+});
+
+/** What the projects are given at the start. */
+const givenAtStart = (): Record<string, ProjectSkillView[]> => ({
+  "p-notes": [
+    { skillId: "s-deploy", placements: [place("p-notes", "deploy", "linked")] },
+    {
+      skillId: "s-notes",
+      placements: [place("p-notes", "release-notes", "conflict")],
+    },
+  ],
+});
+
 function Fixture(props: {
   board: "yes" | "none";
   restore: "ok" | "fails";
@@ -214,9 +295,31 @@ function Fixture(props: {
   runs: "yes" | "none";
   /** Whether lab's connection stands ("down": the link to it is not up). */
   lab: "up" | "down";
+  /** Whether the host has the library of skills. */
+  skills: "yes" | "none";
 }) {
   const host = createHost();
   const calls = signal<string[]>([]);
+  /** What the projects are given, by the project's id; a change is kept, as a host would. */
+  let given = givenAtStart();
+  /** The library as the host keeps it, for the page's section to read. */
+  const drawSkills = () =>
+    host.state.update((state) => ({
+      ...state,
+      targets: {
+        ...state.targets,
+        skills: {
+          version: 1,
+          revisions: {},
+          sections: {
+            list: library,
+            // The library is on this computer, and knows no runtime's folder here.
+            roots: { machineId: "m1", runtimes: [] },
+            projects: given,
+          },
+        },
+      },
+    }));
   const newTask = signal(false);
   /** A group opened from the page's Groups tab, and the project a group is made in from it. */
   const openConversation = signal("");
@@ -263,10 +366,26 @@ function Fixture(props: {
         ? []
         : ["conversations.create", "sshHosts.connect"]),
       ...(props.runs === "yes" ? ["sshHosts.add", "sshHosts.connect"] : []),
+      ...(props.skills === "yes"
+        ? ["skills.addToProject", "skills.removeFromProject", "skills.resolve"]
+        : []),
     ],
     targets: {
       ...state.targets,
       ...(props.board === "none" ? {} : board),
+      ...(props.skills === "yes"
+        ? {
+            skills: {
+              version: 1,
+              revisions: {},
+              sections: {
+                list: library,
+                roots: { machineId: "m1", runtimes: [] },
+                projects: given,
+              },
+            },
+          }
+        : {}),
       agents: {
         version: 1,
         revisions: {},
@@ -377,6 +496,58 @@ function Fixture(props: {
         ],
       } as T;
     }
+    if (target === "skills") {
+      const id = input.id as string;
+      const skill = library.find((one) => one.id === id)!;
+      const projectId = input.projectId as string;
+      if (action === "addToProject") {
+        // Its skills are given on the machine it is on, not from here.
+        if (projectId === "p-lab")
+          throw new WireError("server", "that project is on another machine", {
+            code: "remoteProject",
+            params: {},
+          });
+        given = {
+          ...given,
+          [projectId]: [
+            ...(given[projectId] ?? []),
+            {
+              skillId: id,
+              placements: [place(projectId, skill.name, "linked")],
+            },
+          ],
+        };
+      } else if (action === "removeFromProject") {
+        given = {
+          ...given,
+          [projectId]: (given[projectId] ?? []).filter(
+            (one) => one.skillId !== id,
+          ),
+        };
+      } else if (action === "resolve") {
+        const state: SkillPlacementState =
+          input.choice === "library" ? "linked" : "kept";
+        given = Object.fromEntries(
+          Object.entries(given).map(([at, ones]) => [
+            at,
+            ones.map((one) =>
+              one.skillId === id
+                ? {
+                    ...one,
+                    placements: one.placements.map((p) =>
+                      p.where === input.where
+                        ? { ...p, state, conflict: null }
+                        : p,
+                    ),
+                  }
+                : one,
+            ),
+          ]),
+        );
+      }
+      drawSkills();
+      return { skill } as T;
+    }
     return {} as T;
   };
   const layout = () =>
@@ -426,15 +597,18 @@ void Storage.getItem("board").then((board) =>
     Storage.getItem("talks").then((talks) =>
       Storage.getItem("runs").then((runs) =>
         Storage.getItem("lab").then((lab) =>
-          mount(() => (
-            <Fixture
-              board={board === "none" ? "none" : "yes"}
-              restore={restore === "fails" ? "fails" : "ok"}
-              talks={talks === "yes" ? "yes" : "none"}
-              runs={runs === "yes" ? "yes" : "none"}
-              lab={lab === "down" ? "down" : "up"}
-            />
-          )),
+          Storage.getItem("skills").then((skills) =>
+            mount(() => (
+              <Fixture
+                board={board === "none" ? "none" : "yes"}
+                restore={restore === "fails" ? "fails" : "ok"}
+                talks={talks === "yes" ? "yes" : "none"}
+                runs={runs === "yes" ? "yes" : "none"}
+                lab={lab === "down" ? "down" : "up"}
+                skills={skills === "yes" ? "yes" : "none"}
+              />
+            )),
+          ),
         ),
       ),
     ),
