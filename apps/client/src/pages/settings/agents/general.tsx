@@ -4,7 +4,9 @@ import { isExternalRuntime, levelSupport } from "@eta/client-contracts";
 import { View } from "nsh";
 import { ActionItem, ActionMenu, Field, Label, row } from "../../../components";
 import { ModelSelect } from "../../../components/model-select";
-import { space } from "../../../components/tokens";
+import { shownWhile } from "../../../components/pending";
+import { Spinner } from "../../../components/spinner";
+import { icon, space } from "../../../components/tokens";
 import { localizedText, uiText } from "../../../i18n";
 import { RuntimeHints } from "../runtimes/runtime-hints";
 import { reasonText } from "../runtimes/status";
@@ -45,6 +47,7 @@ export function AgentGeneral(props: {
     probing,
     probeError,
     reprobe,
+    modelsLoading,
     model,
     chooseModel,
     thinking,
@@ -55,6 +58,10 @@ export function AgentGeneral(props: {
     noModels,
     avatar,
   } = props.form;
+  const waiting = shownWhile(modelsLoading);
+  const showSpinner = () => modelsLoading() && waiting();
+  const modelInset = () =>
+    showSpinner() ? { paddingRight: space[8] + icon.sm + space[8] } : {};
   const modelWarningLink = (variant: TextVariant, tone: "ink" | "mutedInk") => {
     const label = () =>
       isExternalRuntime(runtime())
@@ -89,7 +96,7 @@ export function AgentGeneral(props: {
   };
   function modelWarning() {
     return (
-      <If when={missingModel() || noModels()}>
+      <If when={!modelsLoading() && (missingModel() || noModels())}>
         <If
           when={!creating}
           else={
@@ -263,12 +270,13 @@ export function AgentGeneral(props: {
                   placeholder={uiText("runtimeDefault")}
                   value={model()}
                   onChange={chooseModel}
-                  style={fieldStyle()}
+                  style={{ ...fieldStyle(), ...modelInset() }}
                 />
               }
             >
               <ActionMenu
                 label={uiText("model")}
+                truncateValue={creating}
                 value={
                   external()?.models.find(
                     (entry) => `${runtime()}:${entry.id}` === model(),
@@ -276,7 +284,7 @@ export function AgentGeneral(props: {
                   model() ||
                   uiText("runtimeDefault")
                 }
-                triggerStyle={selectStyle()}
+                triggerStyle={{ ...selectStyle(), ...modelInset() }}
               >
                 <ActionItem
                   label={uiText("runtimeDefault")}
@@ -299,8 +307,28 @@ export function AgentGeneral(props: {
           <ModelSelect
             value={model()}
             onChange={chooseModel}
-            triggerStyle={selectStyle()}
+            triggerStyle={{ ...selectStyle(), ...modelInset() }}
           />
+        </If>
+        <If when={showSpinner()}>
+          <View
+            role="progressbar"
+            accessibilityLabel={localizedText(
+              "Loading models…",
+              "正在加载模型…",
+            )}
+            accessibilityState={{ busy: true }}
+            style={{
+              position: "absolute",
+              right: space[8],
+              top: 0,
+              bottom: 0,
+              justifyContent: "center",
+              pointerEvents: "none",
+            }}
+          >
+            <Spinner size={icon.sm} tone="mutedInk" />
+          </View>
         </If>
       </EditorRow>
       {/* Thinking only where the model declares levels, or where they are not

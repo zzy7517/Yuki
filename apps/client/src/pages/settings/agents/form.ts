@@ -15,7 +15,7 @@ import {
   isExternalRuntime,
   keptLevel,
 } from "@eta/client-contracts";
-import { cleanup, effect, signal } from "nsh";
+import { cleanup, computed, effect, signal } from "nsh";
 import { colors, textFaces } from "../../../components";
 import { useModels } from "../../../components/model-select";
 import { space } from "../../../components/tokens";
@@ -86,7 +86,7 @@ export function createAgentForm(props: AgentEditorProps) {
   const customPersona = signal(false);
   /** The machine's runtimes: undefined while it answers, null when it could not be asked. */
   const installed = signal<AgentRuntimeInfo[] | null | undefined>(undefined);
-  /** A retry under way, and why the last one failed. */
+  /** The current machine probe (including a retry), and why the last retry failed. */
   const probing = signal(false);
   const probeError = signal<string | undefined>(undefined);
   const models = useModels();
@@ -243,39 +243,55 @@ export function createAgentForm(props: AgentEditorProps) {
               (entry) => `${runtime()}:${entry.id}` === model(),
             ),
         ));
+  // A machine returns all its runtimes at once. Unrelated host patches must not restart
+  // a creator's probe or discard a retry while the user fills in the form.
+  const canProbe = () => host.can("agents.runtimes");
+  const probeAvailable = creating ? computed(canProbe) : canProbe;
+  let probeId = 0;
   effect(() => {
     const machine = machineId();
-    if (!host.can("agents.runtimes")) return;
-    let current = true;
+    if (!probeAvailable()) {
+      probing.set(false);
+      return;
+    }
     installed.set(undefined);
-    probeError.set(undefined);
+    void probe(machine, false);
     cleanup(() => {
-      current = false;
+      // Invalidate retries too, even when the user switches away and back.
+      probeId++;
     });
-    void askRuntimes(host, machine).then(
-      (runtimes) => {
-        if (current) installed.set(runtimes);
-      },
-      () => {
-        if (current) installed.set(null);
-      },
-    );
   });
-  /** Ask the machine's runtimes again, past the host's cache (`agents.runtimes { fresh: true }`). */
-  async function reprobe() {
-    if (probing()) return;
-    const machine = machineId();
+  async function probe(machine: string | null, fresh: boolean) {
+    const id = ++probeId;
     probing.set(true);
     probeError.set(undefined);
     try {
-      const runtimes = await askRuntimes(host, machine, true);
-      if (machineId() === machine) installed.set(runtimes);
+      const runtimes = await askRuntimes(host, machine, fresh);
+      if (id === probeId) installed.set(runtimes);
     } catch (error) {
-      probeError.set(problemText(error, host.names));
+      if (id !== probeId) return;
+      if (fresh) probeError.set(problemText(error, host.names));
+      else installed.set(null);
     } finally {
-      probing.set(false);
+      if (id === probeId) probing.set(false);
     }
   }
+  /** Ask again past the host's cache, keeping the last answer visible. */
+  function reprobe() {
+    if (!probing() && probeAvailable()) return probe(machineId(), true);
+  }
+  const modelsLoading = computed(() => {
+    if (!creating) return false;
+    if (runtime() !== "eta") return probing();
+    // The workspace follows providers and (where offered) llm. An empty snapshot
+    // or a missing target is an answer, and an external probe is unrelated.
+    const { status, targets, missing } = host.state();
+    if (status !== "open" || !host.subscriptionWire()) return false;
+    return (
+      (builtIn() && !targets.providers && !missing.providers) ||
+      (host.can("llm.refresh") && !targets.llm && !missing.llm)
+    );
+  });
   /** The runtime a new agent was started on, where the user has chosen none: it is moved if it cannot run here. */
   let startedOn: AgentRuntime | undefined;
   effect(() => {
@@ -440,6 +456,7 @@ export function createAgentForm(props: AgentEditorProps) {
     probing,
     probeError,
     reprobe,
+    modelsLoading,
     noModels,
     missingModel,
     chooseRuntime,
