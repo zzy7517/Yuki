@@ -274,7 +274,9 @@ export function placementView(
         : standing.state === "conflict" && kept
           ? "kept"
           : standing.state,
-    conflict: standing.state === "conflict" ? standing.conflict : null,
+    // What stands in the way is said only while it is in the way: once the user chose to leave
+    // it, it is theirs and not a conflict.
+    conflict: standing.state === "conflict" && !kept ? standing.conflict : null,
     detail:
       standing.state === "error"
         ? standing.detail

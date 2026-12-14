@@ -454,7 +454,7 @@ class Library {
     return { machineId: this.deps.primary, runtimes: this.roots() };
   }
 
-  /** The skills each project is given, and how they stand in it; only projects that have skills. */
+  /** The skills each project is given, and how each stands in it; only projects that have skills. */
   projectViews(): Record<string, ProjectSkillView[]> {
     const out: Record<string, ProjectSkillView[]> = {};
     const given = this.givenBySkill();
@@ -462,18 +462,23 @@ class Library {
       const folder = this.folderOf(row.id);
       const missing = !this.here(folder);
       const kept = this.#catalog.keptOf(row.id);
+      // One view of the skill for each project it is given to, holding both of its placements.
+      const views = new Map<string, ProjectSkillView>();
       for (const one of this.projectWanted(row, given.get(row.id) ?? [])) {
         const projectId = one.project?.id;
         if (projectId === undefined) continue;
+        const view = views.get(projectId) ?? {
+          skillId: row.id,
+          placements: [],
+        };
+        views.set(projectId, view);
         const standing = missing
           ? ({ state: "error", detail: GONE } as const)
           : standingAt(row.id, folder, one.directory);
         if (standing.state === "absent") this.heal(row.id);
-        (out[projectId] ??= []).push({
-          skillId: row.id,
-          placements: [this.shown(one, standing, kept)],
-        });
+        view.placements.push(this.shown(one, standing, kept));
       }
+      for (const [projectId, view] of views) (out[projectId] ??= []).push(view);
     }
     return out;
   }
