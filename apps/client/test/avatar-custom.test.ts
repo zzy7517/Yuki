@@ -10,11 +10,11 @@ import {
   runtimeSeed,
 } from "../src/components/avatar-custom";
 
-// An agent's avatar as one string: a face's seed as before, or a character, a pattern's number,
-// or a picture as a data URL. Anything else is a face's seed, and what is not known falls back,
-// never to the raw string.
+// An agent's avatar as one string: a character, a pattern's number, a picture as a data URL, or
+// the runtime's mark. Anything else — empty, or a seed from when faces were drawn at random —
+// is the default, and what is not known falls back, never to the raw string.
 
-test("a seed with no marker is a face, as before", () => {
+test("a seed with no marker is the default: the faces once drawn at random are gone", () => {
   for (const seed of [
     "a1b2c3d4-0000-4000-8000-000000000000",
     "a1",
@@ -24,7 +24,7 @@ test("a seed with no marker is a face, as before", () => {
     "char:",
     "char:   ",
   ])
-    expect(avatarOf(seed)).toEqual({ kind: "face" });
+    expect(avatarOf(seed)).toEqual({ kind: "default" });
 });
 
 test("runtime: is the mark of whatever runtime the agent has now", () => {
@@ -60,7 +60,7 @@ test("a picture is a data URL only; an address is not a picture here", () => {
     "image:data:text/plain;base64,AA",
     "image:",
   ])
-    expect(avatarOf(seed)).toEqual({ kind: "face" });
+    expect(avatarOf(seed)).toEqual({ kind: "default" });
 });
 
 test("each pattern is a picture in the fill with its own shape", () => {

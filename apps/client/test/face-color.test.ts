@@ -1,10 +1,10 @@
 import { expect, test } from "nsh/test";
-import { faceColor, readableHue } from "../src/components/face-color";
-import { pixelbotGlow, pixelbotUri } from "../src/components/pixelbot";
+import { faceColor, nameHue, readableHue } from "../src/components/face-color";
 import { palette } from "../src/components/theme";
 
-// A member's name takes the hue of its face, at a lightness that reads on the canvas of either
-// theme (docs/DESIGN.md §17, member names' colour).
+// A member's name takes one hue — the phosphor green the faces once drawn at random all glowed —
+// at a lightness that reads on the canvas of either theme (docs/DESIGN.md §17, member names'
+// colour). Faces are chosen now, and the hue stayed.
 
 type Rgb = [number, number, number];
 const channels = (hex: string): Rgb =>
@@ -74,21 +74,17 @@ test("a name reads on the canvas of either theme", () => {
   }
 });
 
-test("a name keeps the hue of the face the same seed draws", () => {
+test("a name keeps the one hue, at whatever lightness reads", () => {
   for (const seed of seeds) {
-    const body = pixelbotGlow(seed);
     const name = faceColor(seed, light)!;
-    // The walk changes lightness only, so the hue is the face's, give or take rounding.
-    expect(Math.abs(hue(name) - hue(body))).toBeLessThanOrEqual(2);
+    // The walk changes lightness only, so the hue stays, give or take rounding.
+    expect(Math.abs(hue(name) - hue(nameHue))).toBeLessThanOrEqual(2);
   }
 });
 
-test("terminal faces share one glow, so their names share one colour", () => {
+test("every name is one colour, whatever the seed", () => {
   const names = new Set(seeds.map((seed) => faceColor(seed, light)));
   expect(names.size).toBe(1);
-  expect(pixelbotGlow("ada")).toBe(pixelbotGlow("lin"));
-  // The seed still changes the face: eyes and mouth are not part of the preset.
-  expect(pixelbotUri("ada")).not.toBe(pixelbotUri("lin"));
 });
 
 test("a hue is walked toward ink on a light canvas and toward white on a dark one", () => {

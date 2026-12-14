@@ -228,9 +228,6 @@ importers:
       '@botiverse/oar':
         specifier: file:../../../oar/packages/oar
         version: file:../oar/packages/oar(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
-      '@dicebear/core':
-        specifier: 11.2.0
-        version: 11.2.0
       '@eta/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
@@ -601,10 +598,6 @@ packages:
         optional: true
       '@earendil-works/pi-durable':
         optional: true
-
-  '@dicebear/core@11.2.0':
-    resolution: {integrity: sha512-OTZ6eDe+UZy1tK8D2a1vU+f2v4haua6hZ1NexDgBrVxSC6zsd17imnMKM8n05b90E2sXFW9WkqbSKV1Dmyx/aA==}
-    engines: {node: '>=22.0.0'}
 
   '@dprint/android-arm64@0.60.1':
     resolution: {integrity: sha512-bL1jOHienJnG6CRfScBRhDdJ/SA+v4ZTEqWwZhTC6dgikg9BgjdcrWYvgUmPqK0j+cMJ+6x3+eaGL8ieTw/y5Q==}
@@ -2699,8 +2692,6 @@ snapshots:
       - utf-8-validate
       - ws
       - zod
-
-  '@dicebear/core@11.2.0': {}
 
   '@dprint/android-arm64@0.60.1':
     optional: true

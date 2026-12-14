@@ -1,14 +1,15 @@
-import { pixelbotGlow } from "./pixelbot";
-
 /*
  * The colour of a member's name: the hue of its face.
  *
- * A face (agent-face.tsx) is a Terminal Pixelbot. Every face glows the same phosphor
- * green, so every name takes that one hue and a member still reads the same in a row of the
- * transcript as in its avatar (docs/DESIGN.md §17, member names' colour). The glow's own
- * lightness is no good for text, so the name keeps the hue and walks the lightness until it
- * reads on the canvas it is drawn on, in either theme.
+ * Every face glowed the same phosphor green — the Terminal preset the faces were drawn in
+ * pinned it — and a member still reads the same in a row of the transcript as in its avatar
+ * (docs/DESIGN.md §17, member names' colour), so the hue is kept now that faces are chosen,
+ * not drawn. The glow's own lightness is no good for text, so the name keeps the hue and walks
+ * the lightness until it reads on the canvas it is drawn on, in either theme.
  */
+
+/** The one hue a member's name takes. */
+export const nameHue = "#4ade80";
 
 /** The least contrast (WCAG's for text) a name has with the canvas under it. */
 const readable = 4.5;
@@ -100,7 +101,7 @@ export function faceColor(seed: string, canvas: string): string {
   const key = `${seed}\n${canvas}`;
   const known = cache.get(key);
   if (known !== undefined) return known;
-  const color = readableHue(pixelbotGlow(seed), canvas);
+  const color = readableHue(nameHue, canvas);
   // Faces seen in one session are few; a draw adds four.
   if (cache.size > 500) cache.clear();
   cache.set(key, color);

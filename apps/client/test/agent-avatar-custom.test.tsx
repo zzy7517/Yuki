@@ -15,7 +15,7 @@ async function editing(seeds: string[]) {
     reducedMotion: true,
     storage: { seeds: seeds.join(","), save: "ok", phone: "0" },
   });
-  await app.waitFor("label:Draw another face");
+  await app.waitFor("label:Character");
   return app;
 }
 
@@ -26,7 +26,9 @@ test("an agent wearing a character shows it, in the large avatar and in its rece
   const app = await editing(["char:🦊", "a1"]);
   expect(app.count("id:avatar:char:🦊")).toBe(1);
   expect(app.texts()).toContain("🦊");
-  expect(app.count("id:recent:1:a1")).toBe(1);
+  expect(app.count("id:recent:0:char:🦊")).toBe(1);
+  // The bare id is not a face anymore: the row keeps only what was chosen.
+  expect(app.count("id:recent:1:a1")).toBe(0);
 });
 
 test("a pattern is worn from its tile, and a character from the field, each saved", async () => {

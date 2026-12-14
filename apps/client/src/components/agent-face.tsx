@@ -1,4 +1,4 @@
-import { computed, Image, View } from "nsh";
+import { Image, View } from "nsh";
 import { Host } from "../services/host";
 import { tintedLogo } from "../pages/settings/models/logos";
 import { runtimeLogo } from "../pages/settings/runtimes/logos";
@@ -8,9 +8,7 @@ import {
   avatarInitial,
   avatarOf,
   patternSvg,
-  runtimeSeed,
 } from "./avatar-custom";
-import { pixelbotUri } from "./pixelbot";
 import { colors, densityDefaults } from "./theme";
 import type { TextVariant } from "./theme";
 import { radius } from "./tokens";
@@ -29,11 +27,11 @@ function glyphVariant(size: number): TextVariant {
 }
 
 /**
- * The agent's avatar, drawn from its `avatarSeed` (`./avatar-custom`): a Pixelbot
- * drawn from the seed, or from its id when it never drew one, so a rename keeps it; a character;
- * a built-in pattern; or a picture of the user's own. The web and the phone app draw the same
- * seed. `seed` draws that avatar instead: the editor's, while a draw passes over faces or a new
- * one is being saved.
+ * The agent's avatar, drawn from its `avatarSeed` (`./avatar-custom`): a character; a built-in
+ * pattern; a picture of the user's own; the mark of its runtime; or, when it chose none — empty,
+ * or a seed from when faces were drawn at random — the runtime's mark again, or its initial when
+ * the runtime has none. The web and the phone app draw the same seed. `seed` draws that avatar
+ * instead: the editor's, while a new one is being saved.
  */
 export function AgentFace(props: {
   id?: string | null;
@@ -47,12 +45,7 @@ export function AgentFace(props: {
   const size = () => props.size ?? density().avatar;
   const seed = () => {
     if (props.seed !== undefined && props.seed !== "") return props.seed;
-    const agent = host?.agent(props.id);
-    if (agent?.avatarSeed) return agent.avatarSeed;
-    const runtime = agent?.runtime ?? "";
-    if (runtime !== "" && runtimeLogo(runtime, runtime) !== undefined)
-      return runtimeSeed;
-    return props.id ?? "agent";
+    return host?.agent(props.id)?.avatarSeed ?? "";
   };
   const name = () => host?.agent(props.id)?.name ?? props.id ?? "";
   const avatar = () => avatarOf(seed());
@@ -66,7 +59,7 @@ export function AgentFace(props: {
   const text = () => {
     const one = avatar();
     if (one.kind === "char") return one.text;
-    return one.kind === "initial" ? avatarInitial(name()) : "";
+    return one.kind === "image" || one.kind === "pattern" ? "" : avatarInitial(name());
   };
   const pattern = () => {
     const one = avatar();
@@ -77,14 +70,12 @@ export function AgentFace(props: {
     return one.kind === "image" ? one.src : "";
   };
   const runtimeSrc = () => {
-    if (avatar().kind !== "runtime") return "";
+    if (avatar().kind !== "runtime" && avatar().kind !== "default") return "";
     const runtime = host?.agent(props.id)?.runtime ?? "";
     const mark = runtime === "" ? undefined : runtimeLogo(runtime, runtime);
     if (mark === undefined) return "";
     return mark.startsWith("data:") ? mark : tintedLogo(mark, c().ink);
   };
-  // Pixelbot already fills its square. The circle is the avatar's own mask.
-  const src = computed(() => pixelbotUri(seed()));
   const picture = (src: string) => (
     <Image src={src} fadeDuration={0} style={box()} />
   );
@@ -96,30 +87,25 @@ export function AgentFace(props: {
         <If
           when={avatar().kind === "pattern"}
           else={
-            <If
-              when={avatar().kind === "char" || avatar().kind === "initial"}
-              else={picture(src())}
+            <View
+              testID={props.testID}
+              accessibilityElementsHidden
+              style={{
+                ...box(),
+                backgroundColor: fill(),
+                alignItems: "center",
+                justifyContent: "center",
+              }}
             >
-              <View
-                testID={props.testID}
-                accessibilityElementsHidden
-                style={{
-                  ...box(),
-                  backgroundColor: fill(),
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
+              <Label
+                variant={glyphVariant(size())}
+                weight={700}
+                lines={1}
+                style={{ color: avatarInk(fill()) }}
               >
-                <Label
-                  variant={glyphVariant(size())}
-                  weight={700}
-                  lines={1}
-                  style={{ color: avatarInk(fill()) }}
-                >
-                  {text()}
-                </Label>
-              </View>
-            </If>
+                {text()}
+              </Label>
+            </View>
           }
         >
           {picture(

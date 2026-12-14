@@ -2,7 +2,6 @@ import type { AgentResults } from "@eta/client-contracts";
 import type { Easing } from "nsh";
 import {
   AnimatedValue,
-  cleanup,
   effect,
   Picker,
   reduceMotion,
@@ -20,6 +19,7 @@ import {
 } from "../../../components";
 import { AgentFace } from "../../../components/agent-face";
 import {
+  avatarOf,
   charMax,
   charSeed,
   imageSeed,
@@ -56,52 +56,35 @@ const avatarFieldWidth = 300;
 
 /** As many faces as the host keeps. */
 const HISTORY = 8;
-/** Faces the large avatar passes over before it lands. */
-const FLICKS = 3;
 const settleEasing: Easing = [0.2, 0, 0, 1];
-
-/** The one source of faces: passing and landed alike. */
-const drawSeed = () => crypto.randomUUID().slice(0, 8);
 
 /** The seeds worn with `seed` worn now: first, once, the oldest past the last few gone. */
 const wearing = (seeds: readonly string[], seed: string): string[] =>
   [seed, ...seeds.filter((other) => other !== seed)].slice(0, HISTORY);
 
 /**
- * An agent's face and the faces it wore last, as the editor changes them. A draw passes over a few
- * faces and lands on one; the face it lands on, or one taken back from the recent ones, is worn at
- * once and saved behind it (`agents.update` with `avatarSeed`), and a save that fails puts the face
- * that was there back. Taking one back draws nothing new. With reduced motion a draw lands at once.
+ * An agent's avatar and the ones it wore last, as the editor changes them. What is worn — a
+ * character, a pattern, a picture or the runtime's mark — is worn at once and saved behind it
+ * (`agents.update` with `avatarSeed`), and a save that fails puts the avatar that was there
+ * back. Faces are no longer drawn at random: what an agent wears, it chose.
  */
 export function createAvatarDraw(agentId: string) {
   const host = useHost();
-  const saved = () => {
-    const agent = host.agent(agentId);
-    if (agent?.avatarSeed) return agent.avatarSeed;
-    const runtime = agent?.runtime ?? "";
-    if (runtime !== "" && runtimeLogo(runtime, runtime) !== undefined)
-      return runtimeSeed;
-    return agentId;
-  };
-  // An agent that never drew a face wears its id.
-  const history = () => {
-    const seeds = host.agent(agentId)?.avatarSeeds ?? [];
-    return seeds.length > 0 ? seeds : [saved()];
-  };
-  /** The face being saved; null once the host's agent wears it, or could not take it. */
+  const saved = () => host.agent(agentId)?.avatarSeed ?? "";
+  // The avatars worth wearing again: the host also keeps seeds that are the default now — never
+  // chosen, or a face from when they were drawn at random — and those are not faces to take back.
+  const history = () =>
+    (host.agent(agentId)?.avatarSeeds ?? []).filter(
+      (seed) => avatarOf(seed).kind !== "default",
+    );
+  /** The avatar being saved; null once the host's agent wears it, or could not take it. */
   const pending = signal<string | null>(null);
-  /** The last face the host said it saved. */
+  /** The last avatar the host said it saved. */
   const confirmed = signal<string | null>(null);
-  /** The face passing now, null outside the passing frames. */
-  const passing = signal<string | null>(null);
-  /** From the click until the landed face has settled; a draw meanwhile does nothing. */
-  const rolling = signal(false);
   const failure = signal("");
   const scale = new AnimatedValue(1);
   const turn = new AnimatedValue(0);
   const opacity = new AnimatedValue(1);
-  const timers: ReturnType<typeof setTimeout>[] = [];
-  cleanup(() => timers.forEach(clearTimeout));
 
   const worn = () => pending() ?? saved();
   const seeds = () => {
@@ -109,14 +92,14 @@ export function createAvatarDraw(agentId: string) {
     return next === null ? history() : wearing(history(), next);
   };
 
-  // Saved, and the host's agent has it: the host's answer is the face from then on.
+  // Saved, and the host's agent has it: the host's answer is the avatar from then on.
   effect(() => {
     const next = pending();
     if (next !== null && confirmed() === next && saved() === next)
       pending.set(null);
   });
 
-  function enter(motion: "flick" | "settle" | "fade") {
+  function enter(motion: "settle" | "fade") {
     if (reduceMotion()) return;
     if (motion === "fade") {
       opacity.set(0);
@@ -126,19 +109,16 @@ export function createAvatarDraw(agentId: string) {
       });
       return;
     }
-    scale.set(motion === "flick" ? 0.94 : 0.9);
+    scale.set(0.9);
     void scale.timing(1, {
-      duration:
-        motion === "flick" ? appMotion.avatarFlick : appMotion.avatarSettle,
-      easing: motion === "flick" ? "linear" : settleEasing,
+      duration: appMotion.avatarSettle,
+      easing: settleEasing,
     });
-    if (motion === "settle") {
-      turn.set(-6);
-      void turn.timing(0, {
-        duration: appMotion.avatarSettle,
-        easing: settleEasing,
-      });
-    }
+    turn.set(-6);
+    void turn.timing(0, {
+      duration: appMotion.avatarSettle,
+      easing: settleEasing,
+    });
   }
 
   function wear(next: string, motion: "settle" | "fade") {
@@ -154,7 +134,7 @@ export function createAvatarDraw(agentId: string) {
       .then(
         () => confirmed.set(next),
         (problem: unknown) => {
-          // A later face has taken its place: that one's answer settles it.
+          // A later avatar has taken its place: that one's answer settles it.
           if (untracked(pending) !== next) return;
           pending.set(null);
           failure.set(problemText(problem));
@@ -162,45 +142,15 @@ export function createAvatarDraw(agentId: string) {
       );
   }
 
-  function flick() {
-    passing.set(drawSeed());
-    enter("flick");
-  }
-
-  function roll() {
-    if (rolling()) return;
-    if (reduceMotion()) {
-      wear(drawSeed(), "settle");
-      return;
-    }
-    rolling.set(true);
-    const at = (ms: number, step: () => void) =>
-      timers.push(setTimeout(step, ms));
-    flick();
-    for (let frame = 1; frame < FLICKS; frame++)
-      at(frame * appMotion.avatarFlick, flick);
-    at(FLICKS * appMotion.avatarFlick, () => {
-      passing.set(null);
-      wear(drawSeed(), "settle");
-    });
-    at(FLICKS * appMotion.avatarFlick + appMotion.avatarSettle, () => {
-      timers.length = 0;
-      rolling.set(false);
-    });
-  }
-
   return {
     agentId,
-    /** The face worn: the one being saved, else the host's. */
+    /** The avatar worn: the one being saved, else the host's. */
     worn,
-    /** The face the large avatar shows: a passing one while a draw rolls. */
-    shown: () => passing() ?? worn(),
     seeds,
     failure,
     scale,
     turn,
     opacity,
-    roll,
     wear,
   };
 }
@@ -208,8 +158,8 @@ export function createAvatarDraw(agentId: string) {
 type AvatarDraw = ReturnType<typeof createAvatarDraw>;
 
 /**
- * The General tab's avatar row: the large face, the button that draws another, and the faces it
- * wore last, the one worn marked; pressing one wears it again.
+ * The General tab's avatar row: the large avatar and the ones it wore last, the one worn
+ * marked; pressing one wears it again.
  */
 export function AvatarRow(props: {
   draw: AvatarDraw;
@@ -218,7 +168,6 @@ export function AvatarRow(props: {
 }) {
   const c = colors();
   const draw = props.draw;
-  const drawLabel = localizedText("Draw another face", "重新抽一张");
   const characterLabel = localizedText("Character", "字符");
   const pictureLabel = localizedText("Choose a picture", "选一张图片");
   const runtimeLabel = localizedText("Runtime mark", "运行时标志");
@@ -273,7 +222,7 @@ export function AvatarRow(props: {
       <View style={{ gap: space[8] }}>
         <View style={{ ...row, gap: space[8] }}>
           <View
-            testID={`avatar:${draw.shown()}`}
+            testID={`avatar:${draw.worn() || "default"}`}
             style={{
               scale: draw.scale,
               rotate: draw.turn,
@@ -283,19 +232,10 @@ export function AvatarRow(props: {
           >
             <AgentFace
               id={draw.agentId}
-              seed={draw.shown()}
+              seed={draw.worn()}
               size={props.phone ? avatar.xl : avatar.lg}
             />
           </View>
-          <Button
-            label={drawLabel}
-            icon="dice"
-            iconOnly
-            iconSize={icon.md}
-            tone="ghost"
-            size={props.phone ? control.lg : control.sm}
-            onPress={draw.roll}
-          />
           <View
             accessibilityLabel={localizedText("Recent faces", "最近的头像")}
             style={{

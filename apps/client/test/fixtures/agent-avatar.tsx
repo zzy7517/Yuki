@@ -3,21 +3,11 @@ import { mount, signal, Storage, Text, View } from "nsh";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { createHost, Host } from "../../src/services/host";
 
-// The agent editor over one agent, Ada (id `a1`). Storage `seeds` is the faces she wore, newest
-// first, comma-separated (none: she never drew one and wears her id); storage `save` is how the
-// host answers a save: `ok` (it keeps the face as the host's store does: at the front, once, the
-// last 8), `fail`, or `hold` (it never answers). Storage `phone` opens the phone editor. Drawn seeds are `face0001`, `face0002`,
-// ... in order, each listed under "Drawn:" with the milliseconds since the first; what the editor
-// asked the host is listed under "Sent:", the faces the host keeps under "Kept:".
-const drawn = signal<string[]>([]);
-let first = 0;
-crypto.randomUUID = (() => {
-  const seed = `face${String(drawn().length + 1).padStart(4, "0")}`;
-  if (drawn().length === 0) first = Date.now();
-  drawn.set([...drawn(), `${seed}+${Date.now() - first}`]);
-  return `${seed}-0000-4000-8000-000000000000`;
-}) as typeof crypto.randomUUID;
-
+// The agent editor over one agent, Ada (id `a1`). Storage `seeds` is the avatars she wore, newest
+// first, comma-separated (none: she never chose one and wears the default); storage `save` is how
+// the host answers a save: `ok` (it keeps the avatar as the host's store does: at the front, once,
+// the last 8), `fail`, or `hold` (it never answers). Storage `phone` opens the phone editor. What
+// the editor asked the host is listed under "Sent:", the avatars the host keeps under "Kept:".
 function agentWith(seeds: string[], runtime: string): AgentView {
   return {
     id: "a1",
@@ -64,14 +54,13 @@ function Fixture(props: {
     if (props.save === "fail") throw new Error("disk full");
     if (props.save === "hold") return new Promise(() => {});
     const current = agent();
-    const worn = current.avatarSeeds.length ? current.avatarSeeds : ["a1"];
     put({
       ...current,
       avatarSeed: avatarSeed!,
-      avatarSeeds: [avatarSeed!, ...worn.filter((s) => s !== avatarSeed)].slice(
-        0,
-        8,
-      ),
+      avatarSeeds: [
+        avatarSeed!,
+        ...current.avatarSeeds.filter((s) => s !== avatarSeed),
+      ].slice(0, 8),
     });
     return { agent: agent() };
   }) as typeof host.call;
@@ -81,7 +70,6 @@ function Fixture(props: {
       <View style={{ flex: 1 }}>
         <Text>{`Sent: ${sent().join(", ")}`}</Text>
         <Text>{`Kept: ${agent().avatarSeeds.join(" ")}`}</Text>
-        <Text>{`Drawn: ${drawn().join(" ")}`}</Text>
         <AgentEditor
           id="a1"
           phone={props.phone}
