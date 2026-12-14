@@ -17,8 +17,10 @@
  * block does too. So a `SKILL.md` nobody wrote for this host is added, not refused.
  *
  * A name is a folder's name, so every character outside `A-Z a-z 0-9 _ -` becomes `-`. A name
- * that would lose a letter or a digit that way (one in another script, `CTF•密码学`) is not used:
- * the skill goes by its folder's name instead, which is what the user sees it as on the disk.
+ * that would lose a letter or a digit that way (one in another script, `CTF•密码学`), or that
+ * would leave nothing but dashes (`.`), is not used: the skill goes by its folder's name instead,
+ * which is what the user sees it as on the disk. What is refused is only a name that is nothing,
+ * `.`, or `..`, after the folder's was tried too.
  */
 export interface Identity {
   /** The skill's name: its folder's name wherever it is placed. */
@@ -252,27 +254,28 @@ export const asFolderName = (name: string): string =>
 const losesLetterOrDigit = (name: string): boolean =>
   /[\p{L}\p{N}]/u.test(name.replace(/[A-Za-z0-9]/g, ""));
 
+/** Whether a name has in it anything but what a folder's name replaces: a letter, a digit or an underscore. */
+const keepsSomething = (name: string): boolean => /[A-Za-z0-9_]/.test(name);
+
 /**
  * What a skill is called and says of itself, from its `SKILL.md` and its folder's name: the
  * front matter's name, or the folder's when there is none or when the name is in a writing that
- * a folder's name cannot keep. Undefined when neither gives a name a folder can have.
+ * a folder's name cannot keep (one that would lose its letters, or leave nothing but dashes).
+ * Undefined when neither gives a name a folder can have.
  */
 export function identityOf(text: string, folder: string): Identity | undefined {
   const front = readFrontMatter(text);
-  if (!front.readable)
-    return {
-      name: asFolderName(folder),
-      description: "",
-      frontmatter: "unreadable",
-    };
   const asked = front.name?.trim();
-  const kept =
-    asked !== undefined && asked !== "" && !losesLetterOrDigit(asked);
-  const name = asFolderName(kept ? asked! : folder);
+  const named =
+    front.readable &&
+    asked !== undefined &&
+    asked !== "" &&
+    !losesLetterOrDigit(asked) &&
+    keepsSomething(asked);
+  const name = asFolderName(named ? asked! : folder);
+  // Nothing a folder can be called.
   if (name === "" || name === "." || name === "..") return undefined;
-  return {
-    name,
-    description: front.description?.trim() ?? "",
-    frontmatter: "ok",
-  };
+  return front.readable
+    ? { name, description: front.description?.trim() ?? "", frontmatter: "ok" }
+    : { name, description: "", frontmatter: "unreadable" };
 }
