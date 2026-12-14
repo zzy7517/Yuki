@@ -500,19 +500,19 @@ test("can skip project selection in Chinese", async () => {
   });
 });
 
-test("through the error bar's path too: the built-in runtime on an SSH host, said by its name", async () => {
-  const app = await page({ urlScheme: "eta://fixture/refuse-eta" });
-  await app.press("label:Make an eta agent on lab");
+test("through the error bar's path too: an unavailable runtime on an SSH host, said by its name", async () => {
+  const app = await page({
+    urlScheme: "eta://fixture/refuse-runtime-unavailable",
+  });
+  await app.press("label:Make a Codex agent on lab");
   await app.waitUntil(() =>
     app
       .texts()
-      .includes(
-        "eta (built-in) can't run on lab. Choose a CLI installed there.",
-      ),
+      .includes("Codex can't run on lab. Choose a CLI installed there."),
   );
   // The host's own words are the detail, not the sentence.
   expect(
-    app.texts().some((text) => text.includes("eta cannot run on m-lab")),
+    app.texts().some((text) => text.includes("Codex cannot run on m-lab")),
   ).toBe(false);
 });
 
@@ -520,12 +520,12 @@ test("the fourth step's refusals too, through the error bar's path: a runtime th
   const unknown = await page({
     urlScheme: "eta://fixture/refuse-unknown-runtime",
   });
-  await unknown.press("label:Make an eta agent on lab");
+  await unknown.press("label:Make a Codex agent on lab");
   await unknown.waitUntil(() =>
-    unknown.texts().includes("lab has no eta (built-in). Choose one it has."),
+    unknown.texts().includes("lab has no Codex. Choose one it has."),
   );
   const fixed = await page({ urlScheme: "eta://fixture/refuse-fixed" });
-  await fixed.press("label:Make an eta agent on lab");
+  await fixed.press("label:Make a Codex agent on lab");
   await fixed.waitUntil(() =>
     fixed
       .texts()
@@ -537,7 +537,7 @@ test("the fourth step's refusals too, through the error bar's path: a runtime th
     urlScheme: "eta://fixture/refuse-fixed",
     locale: "zh-CN",
   });
-  await zh.press("label:Make an eta agent on lab");
+  await zh.press("label:Make a Codex agent on lab");
   await zh.waitUntil(() =>
     zh
       .texts()

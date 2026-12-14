@@ -5,23 +5,18 @@ import type {
   AgentRuntimeInfo,
   AgentView,
   MachineView,
-  ModelThinking,
   ThinkingLevel,
 } from "@eta/client-contracts";
 import {
   AGENT_RUNTIMES,
   agentThinking,
   isAgentRuntime,
-  isExternalRuntime,
   keptLevel,
 } from "@eta/client-contracts";
 import { cleanup, computed, effect, signal } from "nsh";
 import { colors, textFaces } from "../../../components";
-import { useModels } from "../../../components/model-select";
 import { space } from "../../../components/tokens";
-import { uiText } from "../../../i18n";
 import { useFeatures } from "../../../services/features";
-import { useSshHosts } from "../../../services/ssh-hosts";
 import { follow, useHost } from "../../../services/host";
 import { runtimeName } from "../../../services/machine-refusal";
 import { problemText } from "../../../services/problem-text";
@@ -33,7 +28,6 @@ export interface AgentEditorProps {
   phone: boolean;
   tablet?: boolean;
   onClose: () => void;
-  onModelServices: () => void;
   /** Leave for Settings › Runtimes, where a runtime's sign-in is shown; no link without it. */
   onRuntimes?: () => void;
   /** Start from a template instead (the template gallery); no button without it. */
@@ -47,34 +41,13 @@ export interface AgentEditorProps {
   onCreated?: (agent: AgentView) => void;
 }
 
-/**
- * The levels an agent on this runtime and model can be set to: an eta model's from its
- * declaration, an external runtime's from its machine's list (`agentThinking`). The agent editor
- * and the agents list, which changes a model from its row, both settle a level by it.
- */
-export function thinkingOn(
-  runtime: AgentRuntime,
-  model: string,
-  models: ReturnType<typeof useModels>,
-  runtimes: AgentRuntimeInfo[] | null | undefined,
-): ModelThinking {
-  if (runtime === "eta") {
-    const found = models().find((entry) => entry.id === model.trim());
-    if (found !== undefined) return found.thinking;
-  }
-  return agentThinking(runtime, model, { runtimes });
-}
-
 export function createAgentForm(props: AgentEditorProps) {
   const host = useHost();
   const saved = props.id ? host.agent(props.id) : undefined;
   const name = signal(saved?.name ?? "");
   const instructions = signal(saved?.instructions ?? "");
   const model = signal(saved?.model ?? "");
-  const runtime = signal<AgentRuntime>(saved?.runtime ?? "eta");
-  const persona = signal(
-    saved && !isExternalRuntime(saved.runtime) ? saved.persona : "",
-  );
+  const runtime = signal<AgentRuntime>(saved?.runtime ?? AGENT_RUNTIMES[0]);
   const plugins = signal(saved?.plugins ?? []);
   const machineId = signal<string | null>(
     props.machineId ?? saved?.machineId ?? null,
@@ -83,13 +56,11 @@ export function createAgentForm(props: AgentEditorProps) {
   /** The level the last change of model or runtime cleared, because the new one does not take it. */
   const thinkingCleared = signal<ThinkingLevel | undefined>(undefined);
   const busy = signal(false);
-  const customPersona = signal(false);
   /** The machine's runtimes: undefined while it answers, null when it could not be asked. */
   const installed = signal<AgentRuntimeInfo[] | null | undefined>(undefined);
   /** The current machine probe (including a retry), and why the last retry failed. */
   const probing = signal(false);
   const probeError = signal<string | undefined>(undefined);
-  const models = useModels();
   const creating = !props.id;
   /** An agent's face is drawn and saved apart from the form: it needs no Save. */
   const avatar = props.id ? createAvatarDraw(props.id) : undefined;
@@ -130,28 +101,15 @@ export function createAgentForm(props: AgentEditorProps) {
   });
   const canDelete = () =>
     !!saved && saved.systemRole !== "captain" && host.can("agents.delete");
-  const canSave = () => {
-    if (busy() || !name().trim()) return false;
-    if (isExternalRuntime(runtime()) && machineId() === null) return false;
-    return (
-      runtime() !== "eta" ||
-      Boolean(model().trim()) ||
-      Boolean(saved?.runtime === "eta" && !saved.model)
-    );
-  };
+  const canSave = () => !busy() && !!name().trim() && machineId() !== null;
   follow(() => "machines");
-  // Asked for only where they are: plugins where the host has them, personas for eta's own runtime.
   const features = useFeatures();
-  /** Whether eta's own runtime can be offered: it runs on the host's model services (`llm`, `providers`). */
-  const builtIn = () => features.models();
   follow(() => (features.plugins() ? "plugins" : undefined));
-  follow(() => (runtime() === "eta" ? "personas" : undefined));
   // An SSH host's machine is a choice whenever the host keeps connections (the third phase's
   // host keeps one and puts its program there), connected or not: the row says which it is, and
   // a machine not connected is connected from the form (after orca, whose picker keeps a host
   // that is not up, with its state and Connect). A host that reaches its hosts for a command at
   // a time offers this computer alone, and refuses any other without a word said here.
-  const sshHosts = useSshHosts();
   follow(() => (host.can("sshHosts.connect") ? "sshHosts" : undefined));
   const machines = () =>
     host
@@ -163,20 +121,22 @@ export function createAgentForm(props: AgentEditorProps) {
             item.status === "online" ||
             item.status === "offline",
       );
-  const showRunsOn = () =>
-    isExternalRuntime(runtime()) ||
-    creating ||
-    runtime() === "eta" ||
-    Boolean(machineId()) ||
-    machines().length > 1;
+  // The machine list can arrive after the creator opens. Keep a machine supplied by
+  // the caller or picked in the form, and leave legacy unpinned edits to the user.
+  if (creating)
+    effect(() => {
+      if (machineId() !== null) return;
+      const available = machines();
+      const preferred =
+        available.find((item) => item.kind === "primary") ?? available[0];
+      if (preferred) machineId.set(preferred.id);
+    });
   /**
    * Why a runtime cannot run here, or undefined when it can (or the machine has not said yet).
    * What a machine that has answered leaves out, it has not: an SSH machine says only what is
    * there, where this computer lists every runtime it knows, installed or not.
    */
   const runtimeReasonOf = (id: string) => {
-    // eta's own is not the machine's to have: whether it runs is said by `builtIn`.
-    if (id === "eta") return undefined;
     const list = installed();
     if (list === undefined || list === null) return undefined;
     const info = list.find((item) => item.id === id);
@@ -189,27 +149,20 @@ export function createAgentForm(props: AgentEditorProps) {
    * out, as the contract says; the agent's own runtime stays whatever its id.
    */
   const runtimeList = () => {
-    // eta's own runs on the host's model services: a host with none does not offer it.
     const all = [
-      ...new Set<AgentRuntime>(
-        [
-          ...AGENT_RUNTIMES,
-          ...(installed()
-            ?.filter((item) => isAgentRuntime(item.id))
-            .map((item) => item.id) ?? []),
-          runtime(),
-        ].filter((id) => id !== "eta" || builtIn()),
-      ),
+      ...new Set<AgentRuntime>([
+        ...AGENT_RUNTIMES,
+        ...(installed()
+          ?.filter((item) => isAgentRuntime(item.id))
+          .map((item) => item.id) ?? []),
+        runtime(),
+      ]),
     ];
     return [
       ...all.filter((id) => !runtimeReasonOf(id)),
       ...all.filter((id) => runtimeReasonOf(id)),
     ];
   };
-  /**
-   * The machine has said, and nothing it has can run an agent, as this page can draw one: which
-   * machine, this computer or an SSH host by name.
-   */
   /** The SSH host the agent is to run on, by name; undefined for this computer. */
   const sshMachineName = () => {
     const chosen = machines().find((item) => item.id === machineId());
@@ -226,27 +179,29 @@ export function createAgentForm(props: AgentEditorProps) {
     const name = sshMachineName();
     return name === undefined ? "here" : { name };
   };
-  const external = () => installed()?.find((item) => item.id === runtime());
+  const selectedRuntime = () =>
+    installed()?.find((item) => item.id === runtime());
   const runtimeLabel = (id: AgentRuntime) =>
-    id === "eta"
-      ? uiText("etaBuiltIn")
-      : (installed()?.find((item) => item.id === id)?.label ?? runtimeName(id));
-  const noModels = () => runtime() === "eta" && models().length === 0;
-  const missingModel = () =>
-    Boolean(model().trim()) &&
-    (runtime() === "eta"
-      ? !models().some((entry) => entry.id === model())
-      : external()?.status === "missing" ||
+    installed()?.find((item) => item.id === id)?.label ?? runtimeName(id);
+  const missingModel = () => {
+    const selected = selectedRuntime();
+    return (
+      Boolean(model().trim()) &&
+      (selected?.status === "missing" ||
         Boolean(
-          external()?.models.length &&
-            !external()?.models.some(
+          selected?.models.length &&
+            !selected.models.some(
               (entry) => `${runtime()}:${entry.id}` === model(),
             ),
-        ));
+        ))
+    );
+  };
   // A machine returns all its runtimes at once. Unrelated host patches must not restart
   // a creator's probe or discard a retry while the user fills in the form.
   const canProbe = () => host.can("agents.runtimes");
-  const probeAvailable = creating ? computed(canProbe) : canProbe;
+  const probeAvailable = creating
+    ? computed(() => host.state().status === "open" && canProbe())
+    : canProbe;
   let probeId = 0;
   effect(() => {
     const machine = machineId();
@@ -280,45 +235,20 @@ export function createAgentForm(props: AgentEditorProps) {
   function reprobe() {
     if (!probing() && probeAvailable()) return probe(machineId(), true);
   }
-  const modelsLoading = computed(() => {
-    if (!creating) return false;
-    if (runtime() !== "eta") return probing();
-    // The workspace follows providers and (where offered) llm. An empty snapshot
-    // or a missing target is an answer, and an external probe is unrelated.
-    const { status, targets, missing } = host.state();
-    if (status !== "open" || !host.subscriptionWire()) return false;
-    return (
-      (builtIn() && !targets.providers && !missing.providers) ||
-      (host.can("llm.refresh") && !targets.llm && !missing.llm)
-    );
-  });
-  /** The runtime a new agent was started on, where the user has chosen none: it is moved if it cannot run here. */
-  let startedOn: AgentRuntime | undefined;
+  const modelsLoading = () => creating && probing();
+  // Start with the first known runtime. Only move an automatic choice when the
+  // machine answers and another runtime is available.
+  let automatic = creating;
   effect(() => {
-    // A host without model services of its own has no eta to run an agent on: a new agent starts
-    // on the first runtime the client knows the name of, at once (the machine takes a moment to
-    // say which it has), and moves to the first of those that can run when it has said.
-    if (saved || !creating || builtIn()) return;
-    const current = runtime();
-    if (current !== "eta" && current !== startedOn) return;
-    const list = installed();
-    // The machine has said, and the one chosen can run: it stands.
-    if (current !== "eta" && list !== undefined && !runtimeReasonOf(current))
-      return;
-    const first =
-      list === undefined || list === null
-        ? AGENT_RUNTIMES.find((id) => id !== "eta")
-        : runtimeList().find((id) => id !== "eta" && !runtimeReasonOf(id));
-    if (first === undefined || first === current) return;
-    startedOn = first;
-    chooseRuntime(first);
+    if (!automatic || !runtimeReasonOf(runtime())) return;
+    const first = runtimeList().find((id) => !runtimeReasonOf(id));
+    if (first) setRuntime(first);
   });
   function close() {
     if (!busy()) props.onClose();
   }
-  const thinkingOf = (on: AgentRuntime, chosen: string) =>
-    thinkingOn(on, chosen, models, installed());
-  const levels = () => thinkingOf(runtime(), model());
+  const levels = () =>
+    agentThinking(runtime(), model(), { runtimes: installed() });
   /** Keep the level where the new model takes it (or may); clear it, and say so, where not. */
   function settleThinking() {
     const level = thinking();
@@ -327,17 +257,12 @@ export function createAgentForm(props: AgentEditorProps) {
     thinking.set(kept);
   }
   function chooseRuntime(next: AgentRuntime) {
+    automatic = false;
+    setRuntime(next);
+  }
+  function setRuntime(next: AgentRuntime) {
     if (runtime() === next) return;
     runtime.set(next);
-    if (isExternalRuntime(next)) {
-      persona.set("");
-      if (machineId() === null) {
-        const available = machines();
-        const preferred =
-          available.find((item) => item.kind === "primary") ?? available[0];
-        if (preferred) machineId.set(preferred.id);
-      }
-    }
     model.set("");
     settleThinking();
   }
@@ -353,7 +278,7 @@ export function createAgentForm(props: AgentEditorProps) {
   function runtimeModel() {
     const value = model().trim();
     if (!value) return null;
-    return runtime() !== "eta" && !value.includes(":") && value !== saved?.model
+    return !value.includes(":") && value !== saved?.model
       ? `${runtime()}:${value}`
       : value;
   }
@@ -366,7 +291,7 @@ export function createAgentForm(props: AgentEditorProps) {
       model: runtimeModel(),
       runtime: runtime(),
       plugins: plugins(),
-      persona: isExternalRuntime(runtime()) ? "" : persona(),
+      persona: "",
       machineId: machineId(),
       thinkingLevel: thinking(),
     };
@@ -428,7 +353,6 @@ export function createAgentForm(props: AgentEditorProps) {
     instructions,
     model,
     runtime,
-    persona,
     plugins,
     machineId,
     thinking,
@@ -437,7 +361,6 @@ export function createAgentForm(props: AgentEditorProps) {
     chooseThinking,
     saved,
     avatar,
-    customPersona,
     creating,
     phoneEditor,
     stacked,
@@ -445,19 +368,17 @@ export function createAgentForm(props: AgentEditorProps) {
     selectStyle,
     fieldStyle,
     machines,
-    showRunsOn,
     runtimeList,
     runtimeLabel,
     runtimeReasonOf,
     sshMachineName,
     nothingToRunOn,
-    external,
+    selectedRuntime,
     installed,
     probing,
     probeError,
     reprobe,
     modelsLoading,
-    noModels,
     missingModel,
     chooseRuntime,
     chooseModel,

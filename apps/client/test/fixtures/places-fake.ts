@@ -240,8 +240,8 @@ const projectAt = (path: string, machineId?: string): ProjectView =>
  * "refuse-offline" / "refuse-unknown" (`conversations.create` refused by the third phase's codes:
  * an agent on another machine, a machine not connected, one the lists do not know),
  * "refuse-agent-runtime" (`agents.runtimes` refused: the machine is not connected),
- * "refuse-eta" / "refuse-fixed" / "refuse-unknown-runtime" (`agents.create` refused: the
- * built-in runtime on an SSH host, an agent's machine changed, a runtime the machine has not),
+ * "refuse-runtime-unavailable" / "refuse-fixed" / "refuse-unknown-runtime" (`agents.create` refused: the
+ * unavailable runtime on an SSH host, an agent's machine changed, a runtime the machine has not),
  * "agent-runtimes-none" / "agent-runtimes-odd" / "agent-runtimes-claude" (what the machine
  * says it has: nothing; Claude Code missing and two runtimes of ids the client does not know,
  * one of them the only one that can run; Claude Code and one it does not know),
@@ -298,7 +298,7 @@ export function placesFakeHost(variant: string) {
     // Only the creator asks a machine for its runtimes: where it is refused, or where the URL
     // says what the machine has.
     ...(variant.includes("runtime") ? ["agents.runtimes"] : []),
-    ...(variant.includes("refuse-eta") ||
+    ...(variant.includes("refuse-runtime-unavailable") ||
     variant.includes("refuse-fixed") ||
     variant.includes("refuse-unknown-runtime") ||
     variant.includes("lab-bare")
@@ -545,9 +545,9 @@ export function placesFakeHost(variant: string) {
       variant.includes("refuse-")
     ) {
       log(target, action, args);
-      // The built-in runtime has no directory on an SSH host.
-      if (variant.includes("refuse-eta"))
-        throw new WireError("server", "eta cannot run on m-lab", {
+      // The requested CLI cannot run on this host.
+      if (variant.includes("refuse-runtime-unavailable"))
+        throw new WireError("server", "Codex cannot run on m-lab", {
           code: "runtime_not_on_machine",
           params: { runtime: input.runtime, machineId: input.machineId },
         });

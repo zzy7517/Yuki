@@ -99,19 +99,49 @@ test("a late retry failure cannot overwrite another machine's successful respons
   await app.type(model, "lab-model");
 });
 
-test("built-in model subscriptions and the current external runtime settle independently", async () => {
-  const app = await creator("builtin");
-  await app.clock!.runFor(1100);
+test("switching runtimes uses the current machine request and never spins for cached models", async () => {
+  const app = await creator("switch");
+  await app.clock!.runFor(500);
+  await app.press("label:Runtime");
+  expect(app.shows("label:eta (built-in)")).toBe(false);
+  await app.press("label:Codex");
   expect(app.shows(spinner)).toBe(true);
-  expect(app.texts()).not.toContain("No models available.");
-  await app.clock!.runFor(950);
+  await app.clock!.runFor(2600);
   expect(app.shows(spinner)).toBe(false);
-  expect(app.texts()).toContain("No models available.");
+  await app.press(model);
+  expect(app.shows("label:Opus")).toBe(false);
+  await app.press("label:GPT");
   await app.press("label:Runtime");
   await app.press("label:Claude Code");
   await app.clock!.runFor(500);
-  expect(app.shows(spinner)).toBe(true);
+  expect(app.shows(spinner)).toBe(false);
+  await app.press(model);
+  expect(app.shows("label:Opus")).toBe(true);
+});
+
+test("a new agent defaults to an available runtime and saves its default model", async () => {
+  const app = await creator("codex-only");
+  await app.clock!.runFor(3100);
+  expect(app.texts()).toContain("Codex");
+  expect(app.texts()).toContain("Runtime default");
+  await app.type("label:Name", "Cody");
+  await app.press("label:Next");
+  await app.press("label:Create");
+  expect(app.texts().join(" ")).toContain('"runtime":"codex"');
+  expect(app.texts().join(" ")).toContain('"model":null');
+});
+
+test("returning to the first machine ignores both earlier replies", async () => {
+  const app = await creator("switch");
   await app.clock!.runFor(500);
+  for (const machine of ["Lab", "Studio"]) {
+    await app.press("label:Runs on");
+    await app.press(`label:${machine}`);
+    await app.clock!.runFor(500);
+  }
+  await app.clock!.runFor(1600);
+  expect(app.shows(spinner)).toBe(true);
+  await app.clock!.runFor(1000);
   expect(app.shows(spinner)).toBe(false);
   await app.press(model);
   expect(app.shows("label:Opus")).toBe(true);

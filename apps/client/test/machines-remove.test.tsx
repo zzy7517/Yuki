@@ -20,7 +20,7 @@ for (const [width, height] of [
 
     await app.waitFor("text:Remove machine?");
     await app.waitFor("text:Cody (claude)");
-    expect(app.texts()).toContain("PinnedAda (pinned, built-in)");
+    expect(app.texts()).toContain("PinnedAda (codex)");
     expect(app.texts()).toContain("remote-repo (/srv/repo)");
     expect(app.texts()).toContain("remote-chat");
     expect(app.texts()).toContain("old-chat (archived)");

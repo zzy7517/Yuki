@@ -33,24 +33,13 @@ export interface AgentView {
   name: string;
   /** Standing instructions, added to the base of the system prompt of each of its sessions. */
   instructions: string;
-  /** The persona card it wears, by name. Empty for external runtimes, or the project's default card on `"eta"`. */
+  /** Legacy wire field. Machine runtimes take instructions instead. */
   persona: string;
-  /** What answers for it: eta's own loop, or an external runtime on the machine. */
   runtime: AgentRuntime;
-  /**
-   * `provider:modelId`. On eta's own loop it names a model: the host refuses to save one without,
-   * and one left from before is told to choose when asked to answer. On an external runtime it is
-   * `runtime:modelId` in that runtime's names, and null means the runtime's default.
-   */
+  /** `runtime:modelId` in the runtime's names, or null for its default. */
   model: string | null;
   thinkingLevel: ThinkingLevel | null;
-  /**
-   * The machine it runs on, when it is pinned to one: this computer (the primary), or an SSH
-   * host Yuki keeps a connection to, where the runtime's CLI is installed (the third phase).
-   * Built-in `"eta"` agents may use `null` to follow the project or run across machines when
-   * pinned; external runtimes (`runtime !== "eta"`) are always pinned to one machine and cannot
-   * be used across machines.
-   */
+  /** The machine this agent is pinned to. Older records may omit the binding. */
   machineId: string | null;
   /** The plugins it has enabled, by name. */
   plugins: string[];
@@ -424,13 +413,8 @@ export interface ConversationSections {
 const AGENT_ACTIONS = OPERATION_ACTIONS.agents;
 type AgentAction = (typeof AGENT_ACTIONS)[number];
 
-/**
- * What can answer for an agent. `eta` is eta's own loop on eta's models; the others are agent
- * runtimes installed on the machine (Claude Code, Codex, OpenCode, Pi, Antigravity, Grok Build, Qwen Code, Cursor CLI, Mistral Vibe), each
- * with its own tools, context and models, that the agent's sessions hand their runs to.
- */
+/** Machine runtimes in the order offered by the client. */
 export const AGENT_RUNTIMES = [
-  "eta",
   "claude",
   "codex",
   "opencode",
@@ -441,13 +425,8 @@ export const AGENT_RUNTIMES = [
   "cursor",
   "vibe",
 ] as const;
-/** The built-in runtimes: eta's own loop and the ones reached through oar. */
-type BuiltinAgentRuntime = (typeof AGENT_RUNTIMES)[number];
-/**
- * A runtime id. Beyond the built-in ones, every ACP agent the host's `acp.json` lists is a
- * runtime of its own, `acp.<id>`.
- */
-export type AgentRuntime = BuiltinAgentRuntime | `acp.${string}`;
+/** A standard runtime or an ACP agent the machine offers. */
+export type AgentRuntime = (typeof AGENT_RUNTIMES)[number] | `acp.${string}`;
 
 const ACP_RUNTIME = /^acp\.[a-z0-9][a-z0-9-]*$/;
 
@@ -457,14 +436,6 @@ export function isAgentRuntime(value: string): value is AgentRuntime {
     (AGENT_RUNTIMES as readonly string[]).includes(value) ||
     ACP_RUNTIME.test(value)
   );
-}
-
-/**
- * Whether a runtime runs outside eta's own loop (any built-in OAR runtime or custom ACP runtime).
- * External runtimes never carry a persona card and are strictly bound to one machine.
- */
-export function isExternalRuntime(runtime: AgentRuntime): boolean {
-  return runtime !== "eta";
 }
 
 /** A model an external runtime can run, in its own names. */
@@ -489,7 +460,7 @@ export interface AgentRuntimeModel {
 /** An external runtime, as a machine has it. */
 export interface AgentRuntimeInfo {
   /** `claude`, `codex`, ... or `acp.<id>`. */
-  id: Exclude<AgentRuntime, "eta">;
+  id: AgentRuntime;
   label: string;
   /** Installed and signed in; installed and not signed in; not installed; or asking failed. */
   status: "available" | "unauthenticated" | "missing" | "error";
@@ -542,12 +513,12 @@ export interface AgentFields {
   name: string;
   instructions?: string;
   persona?: string;
-  /** What answers for it; `eta` when omitted on create. */
+  /** What answers for the agent. */
   runtime?: AgentRuntime;
-  /** `provider:modelId` (`runtime:modelId` on an external runtime); null clears it. */
+  /** `runtime:modelId`, or null to use the default. */
   model?: string | null;
   thinkingLevel?: ThinkingLevel | null;
-  /** The machine to run on; null follows the project (allowed only for `"eta"` agents). */
+  /** The machine to run on. Null selects the primary. */
   machineId?: string | null;
   /** The plugins it has enabled. Adding one that cannot be enabled is refused. */
   plugins?: string[];
@@ -561,7 +532,7 @@ export interface AgentFields {
  *   project does. `machineId` is the machine the agent runs on, and `agentId` the agent; the
  *   project's machine is the page's to know, as the page names the project. A task works in a
  *   worktree of its project, on the project's machine, so whoever is to work in a project is to
- *   run there. The built-in `"eta"` runtime has no directory on an SSH host, and is never on one.
+ *   run there.
  * - `project_other_machine` (`{ projectId, machineId }`): the project is on another machine than
  *   the group's first project. `machineId` is the machine that project is on. A group's projects
  *   are all on one machine, since one of its members' sessions has one directory to start in and a
@@ -569,8 +540,6 @@ export interface AgentFields {
  * - `machine_offline` (`{ machineId }`): an SSH host was asked something of (making an agent
  *   there, what it has installed, a message, a task) and it is not connected, or the remote
  *   program is not running on it.
- * - `runtime_not_on_machine` (`{ runtime, machineId }`): the built-in `"eta"` runtime on an SSH
- *   host: the host's own loop has no directory to read there. Only an external runtime is.
  * - `machine_fixed` (`{ agentId, machineId }`): an agent's machine was to be changed. It is not:
  *   its directory, its chats and its sessions are on the machine it was made on. Another agent is
  *   made on the other machine instead.
@@ -589,7 +558,7 @@ export interface AgentFields {
 interface AgentArgs {
   /**
    * Makes the agent, its workspace directory and its home project, on `machineId`'s machine.
-   * Refused with `machine_offline` for an SSH host that is not up, and `runtime_not_on_machine`.
+   * Refused with `machine_offline` for an SSH host that is not up, and `unknown_runtime` for an unavailable runtime.
    */
   create: AgentFields;
   /** `avatarSeed` draws its avatar from that seed and puts it at the front of `avatarSeeds`. */

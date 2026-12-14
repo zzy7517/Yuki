@@ -437,7 +437,6 @@ export const chatMessages = {
   proposalSteward: ["Steward", "主理人"],
   proposalGoal: ["Goal", "目标"],
   proposalPurpose: ["Purpose", "用途"],
-  proposalPersona: ["Persona", "人设"],
   proposalModel: ["Model", "模型"],
   proposalRuntime: ["Runtime", "运行方式"],
   proposalWhen: ["When", "时间"],

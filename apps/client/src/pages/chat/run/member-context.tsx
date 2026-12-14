@@ -82,7 +82,7 @@ function keyed<T extends { name: string }>(items: T[]) {
  * Three states are kept apart: a view still on its way is being read; a session with no `prompt`
  * (or no session yet) has not composed one, which is not a failure; only a session the host
  * cannot open is an error. An agent on an external runtime (Claude Code, Codex, an ACP agent)
- * sends its own prompt and tools: the view's `prompt` and `tools` there are eta's side of it, not
+ * sends its own prompt and tools: the view's `prompt` and `tools` there are the host's side of it, not
  * what the runtime sends, so they are not drawn as if they were.
  */
 export function MemberContext(props: {
@@ -103,8 +103,7 @@ export function MemberContext(props: {
   const copied = signal("");
 
   const agent = () => host.agent(props.agentId);
-  const runtime = () => agent()?.runtime ?? "eta";
-  const external = () => runtime() !== "eta";
+  const runtime = () => agent()?.runtime ?? "";
   follow(() => (runtime().startsWith("acp.") ? "acp" : undefined));
   const arrived = () =>
     Boolean(target()) && host.state().targets[target()] !== undefined;
@@ -161,10 +160,10 @@ export function MemberContext(props: {
       .join(" · ");
   };
   const loadingContext = () =>
-    !external() && !!target() && !failed() && !arrived();
-  /** The state of the read, for an eta session: what to say instead of the lists. */
+    !runtime() && !!target() && !failed() && !arrived();
+  /** The state of the read, for a session without a named runtime: what to say instead of the lists. */
   const notice = () => {
-    if (external())
+    if (runtime())
       return uiText("contextOtherRuntime", {
         name: agent()?.name ?? uiText("agent"),
         runtime: runtimeName(

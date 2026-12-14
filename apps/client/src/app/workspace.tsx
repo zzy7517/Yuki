@@ -1124,11 +1124,6 @@ export function Workspace(props: {
                 newGroup.set(false);
                 newGroupProject.set(undefined);
               }}
-              onModelServices={() => {
-                newGroup.set(false);
-                newGroupProject.set(undefined);
-                showSettings("Model services");
-              }}
             />
           </If>
           <If when={chatCreator()}>
@@ -1138,10 +1133,6 @@ export function Workspace(props: {
                 tablet={props.layout === "tablet"}
                 machineId={pending().machineId}
                 onClose={() => chatCreator.set(undefined)}
-                onModelServices={() => {
-                  chatCreator.set(undefined);
-                  showSettings("Model services");
-                }}
                 onCreated={(agent) => {
                   const projectId = chatCreator()?.projectId;
                   chatCreator.set(undefined);

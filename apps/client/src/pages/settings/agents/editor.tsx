@@ -272,11 +272,7 @@ export function AgentEditor(props: AgentEditorProps) {
             <View style={grow}>
               <SmoothScroll style={grow} scrollbar={false}>
                 <If when={tab() === "general"}>
-                  <AgentGeneral
-                    form={form}
-                    onModelServices={props.onModelServices}
-                    onRuntimes={props.onRuntimes}
-                  />
+                  <AgentGeneral form={form} onRuntimes={props.onRuntimes} />
                   {deleteRow()}
                 </If>
                 <If when={tab() === "instructions"}>
@@ -350,11 +346,7 @@ export function AgentEditor(props: AgentEditorProps) {
           scrollbar={false}
         >
           <If when={step() === 1} else={<AgentInstructions form={form} />}>
-            <AgentGeneral
-              form={form}
-              onModelServices={props.onModelServices}
-              onRuntimes={props.onRuntimes}
-            />
+            <AgentGeneral form={form} onRuntimes={props.onRuntimes} />
           </If>
         </SmoothScroll>
       </If>

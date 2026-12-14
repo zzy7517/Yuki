@@ -1,12 +1,11 @@
 import type {
   AgentResults,
-  AgentRuntimeModel,
   AgentUsage,
   AgentView,
 } from "@eta/client-contracts";
 import type { IconName } from "../../components/icons";
 import type { RuntimeListing } from "./runtimes/listing";
-import { isExternalRuntime, keptLevel } from "@eta/client-contracts";
+import { agentThinking, keptLevel } from "@eta/client-contracts";
 import { signal, View } from "nsh";
 import {
   ActionItem,
@@ -20,7 +19,6 @@ import {
 import { AgentFace } from "../../components/agent-face";
 import { canHover } from "../../components/menu";
 import { hoverFade } from "../../components/motion";
-import { useModels } from "../../components/model-select";
 import { StatusDot } from "../../components/status-dot";
 import { showToast } from "../../components/toast";
 import { avatar, control, icon, space, weight } from "../../components/tokens";
@@ -29,8 +27,7 @@ import { follow, useHost } from "../../services/host";
 import { runtimeName } from "../../services/machine-refusal";
 import { ListRow, settingTriggerStyle } from "../../ui";
 import { ModelSelect } from "../../ui/select";
-import { thinkingOn } from "./agents/form";
-import { EntityRow, leadingBoxWidth, StatusLine, WarningLine } from "./section";
+import { EntityRow, leadingBoxWidth, StatusLine } from "./section";
 
 /** 48,213 → "48k": a token count the way a row's meta line says it. */
 export function tokens(count: number) {
@@ -61,11 +58,6 @@ export function SettingRow(props: {
 /** The model menu's width on an agent's row: as wide as a model's name, and no wider. */
 const rowModelWidth = 160;
 
-/** What a row lets the user choose: the host's models, or the ones the agent's runtime names. */
-type RowChoice =
-  | { own: true }
-  | { own: false; models: readonly AgentRuntimeModel[] };
-
 /**
  * One agent in Settings' list. Where the host says what models the agent's runtime can run, the
  * row offers them: a model menu at the row's end (across the row under the name on a phone),
@@ -86,36 +78,20 @@ export function AgentSetting(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const models = useModels();
   follow(() => "usage");
-  const model = () => models().find((entry) => entry.id === props.agent.model);
-  const missing = () =>
-    props.agent.runtime === "eta" && !!props.agent.model && !model();
   const usage = () =>
     host
       .section<readonly AgentUsage[]>("usage", "agents")
       ?.find((entry) => entry.agentId === props.agent.id)?.windows["7d"].total;
   const brief = () =>
-    (isExternalRuntime(props.agent.runtime) ? "" : props.agent.persona) ||
-    props.agent.instructions.split("\n")[0] ||
-    uiText("agentNoInstructions");
+    props.agent.instructions.split("\n")[0] || uiText("agentNoInstructions");
   /** The agent's machine, and what it has to run the agent on. */
   const machine = () => props.listing?.machineOf(props.agent.machineId);
   const installed = () =>
     machine() ? props.listing?.runtimes(machine()!) : undefined;
   const runtime = () =>
     installed()?.find((item) => item.id === props.agent.runtime);
-  /**
-   * The models the row offers: the host's for eta's own runtime, the machine's list for a
-   * runtime that names its models; none while there is none to choose, and for a runtime whose
-   * model is typed in the editor.
-   */
-  const choice = (): RowChoice | undefined => {
-    if (props.agent.runtime === "eta")
-      return models().length ? { own: true } : undefined;
-    const named = runtime()?.models;
-    return named?.length ? { own: false, models: named } : undefined;
-  };
+  const hasModels = () => Boolean(runtime()?.models.length);
   /** The choice shown while the host keeps one: the row's own until the host's comes. */
   const chosen = signal<string | undefined>(undefined);
   const saving = signal(false);
@@ -125,7 +101,7 @@ export function AgentSetting(props: {
     // The level stays where the new model takes it, and goes back to the model's default where
     // not, as in the editor; said in a toast, the row having no place to warn.
     const level = keptLevel(
-      thinkingOn(agent.runtime, next, models, installed() ?? null),
+      agentThinking(agent.runtime, next, { runtimes: installed() }),
       agent.thinkingLevel,
     );
     chosen.set(next);
@@ -145,17 +121,13 @@ export function AgentSetting(props: {
       });
   }
   /** The menu's choices for a runtime that names its models: its default, then each of them. */
-  const items = () => {
-    const found = choice();
-    if (!found || found.own) return undefined;
-    return [
-      { value: "", title: uiText("runtimeDefault") },
-      ...found.models.map((entry) => ({
-        value: `${props.agent.runtime}:${entry.id}`,
-        title: entry.name,
-      })),
-    ];
-  };
+  const items = () => [
+    { value: "", title: uiText("runtimeDefault") },
+    ...(runtime()?.models ?? []).map((entry) => ({
+      value: `${props.agent.runtime}:${entry.id}`,
+      title: entry.name,
+    })),
+  ];
   const status = () => ({
     label:
       props.agent.status === "idle"
@@ -170,11 +142,9 @@ export function AgentSetting(props: {
    * be on a phone. A row without a menu says its model, as it has no menu to. */
   const meta = () =>
     [
-      choice()
+      hasModels()
         ? (runtime()?.label ?? runtimeName(props.agent.runtime))
-        : (model()?.name ??
-          props.agent.model ??
-          runtimeName(props.agent.runtime)),
+        : (props.agent.model ?? runtimeName(props.agent.runtime)),
       props.phone
         ? brief()
         : usage()
@@ -184,16 +154,9 @@ export function AgentSetting(props: {
       .filter(Boolean)
       .join(" · ");
   const metaLine = () => (
-    <If
-      when={missing()}
-      else={
-        <Label variant="small" tone="muted" lines={1}>
-          {meta()}
-        </Label>
-      }
-    >
-      <WarningLine text={props.agent.model ?? ""} />
-    </If>
+    <Label variant="small" tone="muted" lines={1}>
+      {meta()}
+    </Label>
   );
   /** The row as it was, for an agent whose model is chosen in the editor. */
   const rowAsItWas = () => (
@@ -316,8 +279,8 @@ export function AgentSetting(props: {
   // Which row it is follows what the host has said: a runtime's models may arrive after the list.
   return (
     <>
-      <If when={!choice()}>{rowAsItWas()}</If>
-      <If when={choice()}>{rowWithMenu()}</If>
+      <If when={!hasModels()}>{rowAsItWas()}</If>
+      <If when={hasModels()}>{rowWithMenu()}</If>
     </>
   );
 }

@@ -16,9 +16,11 @@ function Fixture() {
   const open = signal<"" | "new" | "alpha">("");
   // With "agent" in the URL, the agent creator instead of the group dialog.
   const creator = variant.includes("agent");
-  // With "refuse-eta" in the URL, a button asks for what the host refuses, through the host's
+  // With "refuse-runtime-unavailable" in the URL, a button asks for what the host refuses, through the host's
   // `action` (the error bar's path), and the error is written out.
-  const refusing = /refuse-(eta|fixed|unknown-runtime)/.test(variant);
+  const refusing = /refuse-(runtime-unavailable|fixed|unknown-runtime)/.test(
+    variant,
+  );
   const opened = signal<string[]>([]);
   const width = windowSize().width;
   const layout = (): Layout =>
@@ -32,19 +34,10 @@ function Fixture() {
           <Button label="New group" onPress={() => open.set("new")} />
           {/* "edit-lab": the editor of the agent saved on lab (whose link may be down). */}
           <If when={variant.includes("edit-lab")}>
-            <AgentEditor
-              id="a-lab"
-              phone={false}
-              onClose={() => {}}
-              onModelServices={() => {}}
-            />
+            <AgentEditor id="a-lab" phone={false} onClose={() => {}} />
           </If>
           <If when={creator && !variant.includes("edit-lab")}>
-            <AgentEditor
-              phone={false}
-              onClose={() => {}}
-              onModelServices={() => {}}
-            />
+            <AgentEditor phone={false} onClose={() => {}} />
           </If>
           <Button
             label="New group in alpha"
@@ -52,12 +45,12 @@ function Fixture() {
           />
           <If when={refusing}>
             <Button
-              label="Make an eta agent on lab"
+              label="Make a Codex agent on lab"
               onPress={() =>
                 void host.action(() =>
                   host.call("agents", "create", {
-                    name: "Eta on lab",
-                    runtime: "eta",
+                    name: "Codex on lab",
+                    runtime: "codex",
                     machineId: "m-lab",
                   }),
                 )

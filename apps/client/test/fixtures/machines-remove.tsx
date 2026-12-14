@@ -84,8 +84,8 @@ const adaAgent: AgentView = {
   name: "Ada",
   instructions: "",
   persona: "",
-  runtime: "eta",
-  model: "openai:gpt-5",
+  runtime: "codex",
+  model: "codex:gpt-5",
   thinkingLevel: null,
   machineId: null,
   plugins: [],
@@ -111,7 +111,7 @@ const codyAgent: AgentView = {
   homeProjectId: "p-cody",
 };
 
-const pinnedEtaAgent: AgentView = {
+const pinnedCodexAgent: AgentView = {
   ...adaAgent,
   id: "a-pinned",
   name: "PinnedAda",
@@ -161,7 +161,7 @@ const emptyProviders: ProvidersView = {
 function Fixture() {
   const host = createHost();
   let machinesList = [studio, gpuBox];
-  let agentsList = [adaAgent, codyAgent, pinnedEtaAgent];
+  let agentsList = [adaAgent, codyAgent, pinnedCodexAgent];
   let projectsList = [remoteProject, localProject];
   let convsList = [remoteConv, archivedRemoteConv, localConv];
   const calls: { action: string; machineId: string }[] = [];
@@ -264,9 +264,9 @@ function Fixture() {
             runtime: codyAgent.runtime,
           },
           {
-            id: pinnedEtaAgent.id,
-            name: pinnedEtaAgent.name,
-            runtime: pinnedEtaAgent.runtime,
+            id: pinnedCodexAgent.id,
+            name: pinnedCodexAgent.name,
+            runtime: pinnedCodexAgent.runtime,
           },
         ],
         projects: [
@@ -299,7 +299,7 @@ function Fixture() {
       applyRemove(given.machineId);
       return {
         machineId: given.machineId,
-        removedAgents: [codyAgent.id, pinnedEtaAgent.id],
+        removedAgents: [codyAgent.id, pinnedCodexAgent.id],
         removedProjects: [remoteProject.id],
         removedConversations: [remoteConv.id, archivedRemoteConv.id],
       } as T;

@@ -110,7 +110,7 @@ function Fixture() {
               {
                 id: "Ada",
                 name: "Ada",
-                runtime: "eta",
+                runtime: "codex",
                 machineId: null,
                 systemRole: null,
               },

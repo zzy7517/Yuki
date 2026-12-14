@@ -1,9 +1,8 @@
 import type { TextVariant } from "../../../components";
 import type { AgentForm } from "./form";
-import { isExternalRuntime, levelSupport } from "@eta/client-contracts";
+import { levelSupport } from "@eta/client-contracts";
 import { View } from "nsh";
 import { ActionItem, ActionMenu, Field, Label, row } from "../../../components";
-import { ModelSelect } from "../../../components/model-select";
 import { shownWhile } from "../../../components/pending";
 import { Spinner } from "../../../components/spinner";
 import { icon, space } from "../../../components/tokens";
@@ -14,7 +13,6 @@ import { WarningLine } from "../section";
 
 import { AvatarRow } from "./avatar";
 import { EditorRow, focusOnOpen } from "./editor-row";
-import { PersonaField } from "./instructions";
 import { MachineField } from "./machine-field";
 
 /** The name field, and the runtime menu: wide enough for a name and its reason on one line. */
@@ -24,7 +22,6 @@ const runtimeMenuWidth = 260;
 const agentNameLimit = 100;
 export function AgentGeneral(props: {
   form: AgentForm;
-  onModelServices: () => void;
   onRuntimes?: (() => void) | undefined;
 }) {
   const {
@@ -34,7 +31,6 @@ export function AgentGeneral(props: {
     name,
     selectStyle,
     fieldStyle,
-    showRunsOn,
     runtimeLabel,
     runtimeList,
     runtimeReasonOf,
@@ -42,7 +38,7 @@ export function AgentGeneral(props: {
     nothingToRunOn,
     chooseRuntime,
     runtime,
-    external,
+    selectedRuntime,
     installed,
     probing,
     probeError,
@@ -55,28 +51,20 @@ export function AgentGeneral(props: {
     levels,
     chooseThinking,
     missingModel,
-    noModels,
     avatar,
   } = props.form;
   const waiting = shownWhile(modelsLoading);
+  // Use the shared reveal delay, but stop as soon as the current request settles.
   const showSpinner = () => modelsLoading() && waiting();
   const modelInset = () =>
     showSpinner() ? { paddingRight: space[8] + icon.sm + space[8] } : {};
   const modelWarningLink = (variant: TextVariant, tone: "ink" | "mutedInk") => {
-    const label = () =>
-      isExternalRuntime(runtime())
-        ? uiText("runtimeSeeInSettings")
-        : localizedText("Go to model services", "前往模型服务");
     return (
-      <If when={!isExternalRuntime(runtime()) || props.onRuntimes}>
+      <If when={props.onRuntimes}>
         <View
           role="link"
-          accessibilityLabel={label()}
-          onPress={() =>
-            isExternalRuntime(runtime())
-              ? props.onRuntimes?.()
-              : props.onModelServices()
-          }
+          accessibilityLabel={uiText("runtimeSeeInSettings")}
+          onPress={props.onRuntimes}
           style={{ cursor: "pointer" }}
         >
           <Label
@@ -88,7 +76,7 @@ export function AgentGeneral(props: {
                 : undefined
             }
           >
-            {label()}
+            {uiText("runtimeSeeInSettings")}
           </Label>
         </View>
       </If>
@@ -96,41 +84,30 @@ export function AgentGeneral(props: {
   };
   function modelWarning() {
     return (
-      <If when={!modelsLoading() && (missingModel() || noModels())}>
+      <If when={missingModel()}>
         <If
           when={!creating}
           else={
             // The creator's hint is one 10px line: the muted reason, then the link in ink.
             <View style={{ ...row, flexWrap: "wrap", columnGap: space[4] }}>
               <Label variant="caption" tone="muted">
-                {missingModel()
-                  ? localizedText(
-                      "This model is no longer available. Choose another one.",
-                      "该模型已不可用，请选择其他模型。",
-                    )
-                  : localizedText("No models available.", "暂无可用模型。")}
+                {localizedText(
+                  "This model is no longer available. Choose another one.",
+                  "该模型已不可用，请选择其他模型。",
+                )}
               </Label>
               {modelWarningLink("caption", "ink")}
             </View>
           }
         >
           <View style={{ alignItems: "flex-start", gap: space[2] }}>
-            <If
-              when={missingModel()}
-              else={
-                <Label variant="small" tone="muted">
-                  {localizedText("No models available.", "暂无可用模型。")}
-                </Label>
-              }
-            >
-              <WarningLine
-                outline
-                text={localizedText(
-                  "This model is no longer available. Choose another one.",
-                  "该模型已不可用，请选择其他模型。",
-                )}
-              />
-            </If>
+            <WarningLine
+              outline
+              text={localizedText(
+                "This model is no longer available. Choose another one.",
+                "该模型已不可用，请选择其他模型。",
+              )}
+            />
             {modelWarningLink("small", "mutedInk")}
           </View>
         </If>
@@ -152,11 +129,9 @@ export function AgentGeneral(props: {
     const note =
       basis === "unknown"
         ? uiText("thinkingUnknown")
-        : basis === "undeclared"
-          ? uiText("thinkingUndeclared")
-          : basis === "none"
-            ? uiText("thinkingNone")
-            : undefined;
+        : basis === "none"
+          ? uiText("thinkingNone")
+          : undefined;
     return (
       <If
         when={warning}
@@ -212,9 +187,7 @@ export function AgentGeneral(props: {
           style={fieldStyle()}
         />
       </EditorRow>
-      <If when={showRunsOn()}>
-        <MachineField form={props.form} />
-      </If>
+      <MachineField form={props.form} />
       <EditorRow
         label={uiText("runtime")}
         stack={stacked()}
@@ -222,7 +195,7 @@ export function AgentGeneral(props: {
         hint={
           <RuntimeHints
             runtimes={installed()}
-            chosen={external()}
+            chosen={selectedRuntime()}
             probing={probing()}
             error={probeError()}
             onMachine={sshMachineName()}
@@ -260,55 +233,48 @@ export function AgentGeneral(props: {
         hint={modelWarning()}
       >
         <If
-          when={runtime() === "eta"}
+          when={selectedRuntime()?.models.length}
           else={
-            <If
-              when={external()?.models.length}
-              else={
-                <Field
-                  label={uiText("model")}
-                  placeholder={uiText("runtimeDefault")}
-                  value={model()}
-                  onChange={chooseModel}
-                  style={{ ...fieldStyle(), ...modelInset() }}
-                />
-              }
-            >
-              <ActionMenu
-                label={uiText("model")}
-                truncateValue={creating}
-                value={
-                  external()?.models.find(
-                    (entry) => `${runtime()}:${entry.id}` === model(),
-                  )?.name ||
-                  model() ||
-                  uiText("runtimeDefault")
-                }
-                triggerStyle={{ ...selectStyle(), ...modelInset() }}
-              >
-                <ActionItem
-                  label={uiText("runtimeDefault")}
-                  checked={!model()}
-                  onSelect={() => chooseModel("")}
-                />
-                <Each of={external()?.models ?? []} key={(entry) => entry.id}>
-                  {(entry) => (
-                    <ActionItem
-                      label={entry().name}
-                      checked={`${runtime()}:${entry().id}` === model()}
-                      onSelect={() => chooseModel(`${runtime()}:${entry().id}`)}
-                    />
-                  )}
-                </Each>
-              </ActionMenu>
-            </If>
+            <Field
+              label={uiText("model")}
+              placeholder={uiText("runtimeDefault")}
+              value={model()}
+              onChange={chooseModel}
+              style={{ ...fieldStyle(), ...modelInset() }}
+            />
           }
         >
-          <ModelSelect
-            value={model()}
-            onChange={chooseModel}
+          <ActionMenu
+            label={uiText("model")}
+            noCaret={showSpinner()}
+            truncateValue={creating}
+            value={
+              selectedRuntime()?.models.find(
+                (entry) => `${runtime()}:${entry.id}` === model(),
+              )?.name ||
+              model() ||
+              uiText("runtimeDefault")
+            }
             triggerStyle={{ ...selectStyle(), ...modelInset() }}
-          />
+          >
+            <ActionItem
+              label={uiText("runtimeDefault")}
+              checked={!model()}
+              onSelect={() => chooseModel("")}
+            />
+            <Each
+              of={selectedRuntime()?.models ?? []}
+              key={(entry) => entry.id}
+            >
+              {(entry) => (
+                <ActionItem
+                  label={entry().name}
+                  checked={`${runtime()}:${entry().id}` === model()}
+                  onSelect={() => chooseModel(`${runtime()}:${entry().id}`)}
+                />
+              )}
+            </Each>
+          </ActionMenu>
         </If>
         <If when={showSpinner()}>
           <View
@@ -362,9 +328,6 @@ export function AgentGeneral(props: {
             </Each>
           </ActionMenu>
         </EditorRow>
-      </If>
-      <If when={!creating && !isExternalRuntime(runtime())}>
-        <PersonaField form={props.form} />
       </If>
     </View>
   );

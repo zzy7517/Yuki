@@ -447,7 +447,7 @@ export function InviteAgents(props: {
                     {agent().name}
                   </Label>
                   <Label variant="caption" tone="muted">
-                    {note() ?? runtimeName(agent().runtime || "eta")}
+                    {note() ?? runtimeName(agent().runtime || "")}
                   </Label>
                 </CheckControl>
               );

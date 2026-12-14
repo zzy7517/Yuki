@@ -55,7 +55,6 @@ export const commonMessages = {
   download: ["Download", "下载"],
   downloadProgress: ["Download progress", "下载进度"],
   edit: ["Edit", "编辑"],
-  etaBuiltIn: ["eta (built-in)", "eta 内置"],
   failed: ["Failed", "失败"],
   feedback: ["Feedback", "反馈"],
   goal: ["Goal", "目标"],

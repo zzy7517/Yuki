@@ -178,14 +178,10 @@ export function RemoveMachine(props: {
                         <Each of={data().agents} key={(agent) => agent.id}>
                           {(agent) => (
                             <Label variant="small">
-                              {agent().runtime === "eta"
-                                ? uiText("removeMachineAgentPinnedEta", {
-                                    name: agent().name,
-                                  })
-                                : uiText("removeMachineAgentExternal", {
-                                    name: agent().name,
-                                    runtime: agent().runtime,
-                                  })}
+                              {uiText("removeMachineAgentExternal", {
+                                name: agent().name,
+                                runtime: agent().runtime,
+                              })}
                             </Label>
                           )}
                         </Each>

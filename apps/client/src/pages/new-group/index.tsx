@@ -84,8 +84,6 @@ export function NewGroup(props: {
   projectId?: string | undefined;
   onClose: () => void;
   onOpen: (id: string) => void;
-  /** To Settings › Model services, which the agent creator may point to; the dialog is the caller's to close. */
-  onModelServices?: () => void;
 }) {
   const host = useHost();
   const c = colors();
@@ -693,7 +691,6 @@ export function NewGroup(props: {
           // On the machine the chat's projects are on: an agent elsewhere cannot work in it.
           machineId={project()?.machineId || undefined}
           onClose={() => addingAgent.set(false)}
-          onModelServices={props.onModelServices ?? (() => undefined)}
           onCreated={(agent) => {
             addingAgent.set(false);
             // Ticked for the chat, where it is on the machine after all; it was made to be.

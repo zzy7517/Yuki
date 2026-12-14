@@ -71,7 +71,7 @@ export function ConversationMembers(props: {
   const machines = () => host.list<MachineView>("machines");
   const primaryId = () => machines().find((one) => one.kind === "primary")?.id;
   const agentMeta = (agent: AgentView) => {
-    const rt = runtimeName(agent.runtime || "eta");
+    const rt = runtimeName(agent.runtime || "");
     if (props.projects.length > 0 || !agent.machineId) return rt;
     if (agent.machineId === primaryId()) return rt;
     const hostMachine = machines().find((one) => one.id === agent.machineId);

@@ -32,7 +32,7 @@ const agents: AgentView[] = [
     instructions: "",
     persona: "",
     model: null,
-    runtime: "eta",
+    runtime: "codex",
     thinkingLevel: null,
     machineId: null,
     plugins: [],

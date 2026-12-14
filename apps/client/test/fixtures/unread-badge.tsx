@@ -21,7 +21,7 @@ const agent: AgentView = {
   instructions: "",
   persona: "",
   model: "claude-sonnet",
-  runtime: "eta",
+  runtime: "codex",
   thinkingLevel: null,
   machineId: null,
   plugins: [],
