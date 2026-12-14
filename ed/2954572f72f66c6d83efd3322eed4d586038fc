@@ -1,0 +1,48 @@
+apps/client/src/services/island.ts
+  s_041f4bb8369ae7::t_3ad8daf7ba2185 5-6,8-10,12-13,16,21,23,38,49-50,58-59,67-68,75,80-97,99-100,103-124,128-129,132,145-146
+  s_041f4bb8369ae7::t_14ac50d1cf3428 4
+apps/client/src/i18n/messages/island.ts
+  s_041f4bb8369ae7::t_c23fe81e5aefe0 2-10
+apps/client/test/fixtures/island.tsx
+  s_041f4bb8369ae7::t_b22cb6740bf1a9 11-14,16,21,30,40-52,54,59,69-70
+apps/client/test/island.test.ts
+  s_041f4bb8369ae7::t_1d8871b4068ecf 7,10-11,15-19,21-32,34,39,43,61,63,68-71,74,77-78,80-85,88,92-95,98-114,117,120-124,127-128,131,134-136,138-139,142,145-149,157-159
+apps/client/test/island-card.test.tsx
+  s_041f4bb8369ae7::t_89e5393320711f 3-4,8,32-38,41-42,45,50,54-55,57,60,65,69-77,86,109
+apps/client/test/fixtures/chat-card-widths.tsx
+  s_c326de32dee5a9::t_666976c3bc965d 59
+docs/DESIGN.md
+  s_16cc047aae4a5a::t_fbe20ec4192fe9 597
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ed2954572f72f66c6d83efd3322eed4d586038fc",
+  "prompts": {},
+  "sessions": {
+    "s_041f4bb8369ae7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0f849606-1a25-4f2d-9e2a-aec561ba29cb",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_16cc047aae4a5a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "57c65add-ac55-4c55-92eb-a74b4c283dd9",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_c326de32dee5a9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bdaf5cd7-c32c-4376-acb8-eb116106ac47",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
