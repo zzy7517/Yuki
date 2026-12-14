@@ -1,14 +1,17 @@
 import { computed, Image, View } from "nsh";
 import { Host } from "../services/host";
+import { tintedLogo } from "../pages/settings/models/logos";
+import { runtimeLogo } from "../pages/settings/runtimes/logos";
 import {
   avatarFill,
   avatarInk,
   avatarInitial,
   avatarOf,
   patternSvg,
+  runtimeSeed,
 } from "./avatar-custom";
 import { pixelbotUri } from "./pixelbot";
-import { densityDefaults } from "./theme";
+import { colors, densityDefaults } from "./theme";
 import type { TextVariant } from "./theme";
 import { radius } from "./tokens";
 import { Label } from "./text";
@@ -40,9 +43,17 @@ export function AgentFace(props: {
 }) {
   const host = Host();
   const density = densityDefaults();
+  const c = colors();
   const size = () => props.size ?? density().avatar;
-  const seed = () =>
-    props.seed ?? host?.agent(props.id)?.avatarSeed ?? props.id ?? "agent";
+  const seed = () => {
+    if (props.seed !== undefined && props.seed !== "") return props.seed;
+    const agent = host?.agent(props.id);
+    if (agent?.avatarSeed) return agent.avatarSeed;
+    const runtime = agent?.runtime ?? "";
+    if (runtime !== "" && runtimeLogo(runtime, runtime) !== undefined)
+      return runtimeSeed;
+    return props.id ?? "agent";
+  };
   const name = () => host?.agent(props.id)?.name ?? props.id ?? "";
   const avatar = () => avatarOf(seed());
   const box = () => ({
@@ -65,12 +76,20 @@ export function AgentFace(props: {
     const one = avatar();
     return one.kind === "image" ? one.src : "";
   };
+  const runtimeSrc = () => {
+    if (avatar().kind !== "runtime") return "";
+    const runtime = host?.agent(props.id)?.runtime ?? "";
+    const mark = runtime === "" ? undefined : runtimeLogo(runtime, runtime);
+    if (mark === undefined) return "";
+    return mark.startsWith("data:") ? mark : tintedLogo(mark, c().ink);
+  };
   // Pixelbot already fills its square. The circle is the avatar's own mask.
   const src = computed(() => pixelbotUri(seed()));
   const picture = (src: string) => (
     <Image src={src} fadeDuration={0} style={box()} />
   );
-  return (
+  const markSide = () => Math.max(1, Math.round(size() * 0.62));
+  const drawn = (
     <If
       when={avatar().kind === "image"}
       else={
@@ -113,6 +132,26 @@ export function AgentFace(props: {
     >
       <View style={{ ...box(), overflow: "hidden" }}>
         {picture(pictureSrc())}
+      </View>
+    </If>
+  );
+  return (
+    <If when={runtimeSrc() !== ""} else={drawn}>
+      <View
+        accessibilityElementsHidden
+        style={{
+          ...box(),
+          backgroundColor: c().surface,
+          alignItems: "center",
+          justifyContent: "center",
+          overflow: "hidden",
+        }}
+      >
+        <Image
+          src={runtimeSrc()}
+          fadeDuration={0}
+          style={{ width: markSide(), height: markSide() }}
+        />
       </View>
     </If>
   );

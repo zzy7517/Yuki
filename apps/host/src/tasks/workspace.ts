@@ -16,7 +16,7 @@
  * environment every git is given (`gitEnv`: nothing that names another repository, no prompt; the
  * host's own may name one, started as it may be from a repository with `GIT_DIR` set) — and the
  * place of a task's worktree on this machine
- * (`<data dir>/worktrees/<project id>/task-<number>`).
+ * (`<data dir>/worktrees/task-<number>`, or `task-<number>-<mark>` for another project).
  */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";

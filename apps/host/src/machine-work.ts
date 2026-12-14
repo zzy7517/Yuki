@@ -45,6 +45,10 @@ export interface WorktreeWanted {
   readonly base?: string | null | undefined;
   /** The branch an earlier run made, when its worktree is gone: made again on it. */
   readonly known?: string | null | undefined;
+  /** The task's first project. Another project of the same number takes a marked directory. */
+  readonly primary?: boolean | undefined;
+  /** A worktree an earlier run left, used while it is still a checkout. */
+  readonly place?: string | null | undefined;
 }
 
 /** The dependencies a project installs, for a worktree of it. */
@@ -250,6 +254,10 @@ function there(
         ...(wanted.base == null ? {} : { base: wanted.base }),
         // The branch an earlier run made: made again on it, were its worktree gone.
         ...(wanted.known == null ? {} : { known: wanted.known }),
+        ...(wanted.primary === false ? { primary: false } : {}),
+        ...(wanted.place == null || wanted.place === ""
+          ? {}
+          : { place: wanted.place }),
       }),
     // The program makes the worktree and fills it before it answers (`ssh/hosts.ts`,
     // `worktree`), by the same rules and in its own time.

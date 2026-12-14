@@ -1,52 +1,78 @@
 /**
- * The `mcp` target: the MCP servers of every agent on the primary, as the settings page sees them.
+ * The `mcp` target: the host's own catalog of MCP servers, as the settings page sees it.
  *
- * One section, `list`: for each agent and each source its servers come from (the user's
- * a plugin, the user's `~/.eta/mcp.json`, a project's `.mcp.json`), the server's name, how it is reached, whether it is
- * connected, how many tools it has, its last error and, for an OAuth server, whether anyone has
- * signed in. Credentials never leave the host: a sign-in is a URL to open and a redirect URL to
- * hand back.
+ * A server is a command (stdio) or a URL (http or sse), on or off, ticked for the agents whose
+ * new sessions receive it. Header values, environment values and OAuth tokens stay on the host:
+ * a view names the headers and says whether anyone has signed in, and nothing more.
  */
 
-type McpTransport = "stdio" | "http" | "sse";
-type McpLifecycleKind = "lazy" | "keep-alive" | "lazy-keep-alive";
-type McpConnectionState =
-  | "connected"
-  | "cached"
-  | "not-connected"
-  | "failed"
-  | "needs-auth"
-  | "disabled";
-/** `none`: the server needs no sign-in; `needs_login`: it does, and nobody has (or it expired). */
-type McpAuthState = "none" | "signed_in" | "needs_login";
+export type McpTransport = "stdio" | "http" | "sse";
+
+/** `none`: no sign-in. `needs_login`: a URL asked for one and nobody has. `signed_in`: the host has. */
+export type McpAuthState = "none" | "signed_in" | "needs_login";
 
 export interface McpServerView {
-  agentId: string;
-  agentName: string;
-  server: string;
-  /** Where the server is declared: `plugin:<plugin>`, `~/.eta/mcp.json` or `.mcp.json`. */
-  source: string;
+  id: string;
+  name: string;
+  enabled: boolean;
+  /** A command the session starts itself, in its project directory, instead of the shared router. */
+  direct: boolean;
   transport: McpTransport;
-  lifecycle: McpLifecycleKind;
-  state: McpConnectionState;
-  toolCount: number;
-  /** The last error, while there is one. */
-  error: string | null;
+  /** The command, for stdio. Null for a URL. */
+  command: string | null;
+  args: string[];
+  /** Whether a command has environment values saved. The values are not here. */
+  hasEnv: boolean;
+  /** The URL, for http or sse. Null for a command. */
+  url: string | null;
+  /** Header names, not their values. */
+  headerNames: string[];
+  /** Agents this server is ticked for, by id. */
+  agents: string[];
+  /** Tool names the router neither lists nor runs. */
+  disabledTools: string[];
   auth: McpAuthState;
-  /**
-   * Set on a plugin's server that a later source declares again by name: it is replaced whole
-   * (none of its url, headers or auth is used), never connects and has nothing to act on. `source`
-   * is where the server that is used comes from, `name` its name.
-   */
-  overriddenBy: { source: string; name: string } | null;
-  /** On the server that is used instead of a plugin's: that plugin's source, `plugin:<plugin>`. */
-  overrides: string | null;
 }
 
 export interface McpResults {
-  connect: { ok: boolean; message: string | null };
-  reconnect: { ok: boolean; message: string | null };
+  add: { server: McpServerView };
+  update: { server: McpServerView };
+  remove: { id: string };
   login: { pendingId: string; authorizationUrl: string };
   completeLogin: { ok: true };
   logout: Record<string, never>;
+}
+
+export interface McpArgs {
+  add: {
+    name: string;
+    transport: string;
+    command?: string | null;
+    args?: string[];
+    env?: Record<string, string>;
+    url?: string | null;
+    headers?: Record<string, string>;
+    agents?: string[];
+    enabled?: boolean;
+    direct?: boolean;
+    disabledTools?: string[];
+  };
+  update: {
+    id: string;
+    name?: string;
+    transport?: string;
+    command?: string | null;
+    args?: string[];
+    env?: Record<string, string>;
+    url?: string | null;
+    headers?: Record<string, string>;
+    agents?: string[];
+    enabled?: boolean;
+    direct?: boolean;
+    disabledTools?: string[];
+  };
+  remove: { id: string };
+  login: { id: string };
+  completeLogin: { id: string; callback: string };
+  logout: { id: string };
 }

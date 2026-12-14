@@ -68,7 +68,7 @@ function projectWithWorktree(dir: string): { project: string; work: string } {
   writeFileSync(join(project, ".env"), "TOKEN=of-the-checkout\n");
   git(project, "add", ".");
   git(project, "commit", "--quiet", "-m", "First");
-  const work = join(dir, "worktrees", "p1", "task-1");
+  const work = join(dir, "worktrees", "task-1");
   git(project, "worktree", "add", "--quiet", "-b", "yuki/task-1", work);
   return { project, work };
 }
@@ -578,6 +578,7 @@ describe("the worktrees no task claims", () => {
     mkdirSync(join(root, "p1", "task-7"), { recursive: true });
     mkdirSync(join(root, "p2", "task-1"), { recursive: true });
     mkdirSync(join(root, "p2", "notes"), { recursive: true });
+    mkdirSync(join(root, "task-4"), { recursive: true });
     mkdirSync(join(root, "stray.txt"), { recursive: true });
     // A link is not followed: it could lead out of the root.
     symlinkSync(join(dir, "elsewhere"), join(root, "p3"));
@@ -589,6 +590,7 @@ describe("the worktrees no task claims", () => {
     ).toEqual([
       { path: join(root, "p1", "task-7"), projectId: "p1", number: 7 },
       { path: join(root, "p2", "task-1"), projectId: "p2", number: 1 },
+      { path: join(root, "task-4"), projectId: "", number: 4 },
     ]);
     // A root that is not there has none.
     expect(await leftoverWorktrees(join(dir, "no"), [])).toEqual([]);
@@ -651,6 +653,11 @@ describe("the worktrees no task claims", () => {
     expect(existsSync(join(dir, "elsewhere", "task-1"))).toBe(true);
     await removeDeadWorktree(root, work);
     expect(existsSync(work)).toBe(false);
+    expect(readdirSync(root)).not.toContain("task-1");
+    // The older place, under a project's directory, still goes and leaves that directory.
+    const nested = join(root, "p1", "task-2");
+    mkdirSync(nested, { recursive: true });
+    await removeDeadWorktree(root, nested);
     expect(readdirSync(join(root, "p1"))).toEqual([]);
   });
 });

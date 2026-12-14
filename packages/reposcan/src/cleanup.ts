@@ -853,10 +853,16 @@ export async function removeWorktree(
 
 /* -------------------------------------------------------------------- leftovers */
 
+/** `task-<N>` or `task-<N>-<eight marks>`, the names a worktree's directory takes. */
+const WORKTREE_DIR = /^task-(\d+)(?:-[0-9a-f]{8})?$/;
+
 /** A worktree directory under the worktrees' root that no task's path names. */
 export interface Leftover {
   readonly path: string;
-  /** The directory's name: the project's id, as a worktree is made under it. */
+  /**
+   * The project's id, when the directory is the older `<root>/<project id>/task-<N>`.
+   * Empty for `task-<N>` directly under the root: the name does not carry the id.
+   */
   readonly projectId: string;
   /** The task's number, as the directory's name says (`task-<N>`). */
   readonly number: number;
@@ -879,8 +885,9 @@ async function directoriesIn(dir: string): Promise<string[]> {
 }
 
 /**
- * The worktrees under `root` (`<root>/<project id>/task-<N>`) that no path in `claimed` names, as
- * a host names the worktrees its tasks have there. Their tasks are gone, or their projects;
+ * The worktrees under `root` (`<root>/task-<N>`, and the older `<root>/<project id>/task-<N>`)
+ * that no path in `claimed` names, as a host names the worktrees its tasks have there. Their
+ * tasks are gone, or their projects;
  * nothing is done to one until it is read (`inspectWorktree`) and the user asks
  * (`takeAwayWorktree`, `removeDeadWorktree`).
  */
@@ -890,13 +897,20 @@ export async function leftoverWorktrees(
 ): Promise<Leftover[]> {
   const taken = new Set([...claimed].map((one) => resolve(one)));
   const out: Leftover[] = [];
-  for (const project of await directoriesIn(root)) {
-    for (const name of await directoriesIn(join(root, project))) {
-      const number = /^task-(\d+)$/.exec(name)?.[1];
+  for (const name of await directoriesIn(root)) {
+    const flat = WORKTREE_DIR.exec(name);
+    if (flat !== null) {
+      const path = join(root, name);
+      if (!taken.has(resolve(path)))
+        out.push({ path, projectId: "", number: Number(flat[1]) });
+      continue;
+    }
+    for (const child of await directoriesIn(join(root, name))) {
+      const number = /^task-(\d+)$/.exec(child)?.[1];
       if (number === undefined) continue;
-      const path = join(root, project, name);
+      const path = join(root, name, child);
       if (taken.has(resolve(path))) continue;
-      out.push({ path, projectId: project, number: Number(number) });
+      out.push({ path, projectId: name, number: Number(number) });
     }
   }
   return out.sort((left, right) => left.path.localeCompare(right.path));
@@ -904,18 +918,19 @@ export async function leftoverWorktrees(
 
 /**
  * A leftover whose repository is gone, taken away as plain files: git has nothing to say of it,
- * so nothing is checked and everything in it is lost. Only a directory directly under a project's
- * directory of `root`, named as a worktree is, goes this way: it is Yuki's own, made by a run.
+ * so nothing is checked and everything in it is lost. A directory named as a worktree, directly
+ * under `root` or under one project's directory of it, goes this way: it is Yuki's own, made by a run.
  */
 export async function removeDeadWorktree(
   root: string,
   path: string,
 ): Promise<void> {
   const within = resolve(path);
-  if (
-    dirname(dirname(within)) !== resolve(root) ||
-    /^task-\d+$/.test(basename(within)) === false
-  )
-    throw new Error(`not a worktree of ${root}: ${path}`);
+  const base = resolve(root);
+  const name = basename(within);
+  const parent = dirname(within);
+  const flat = parent === base && WORKTREE_DIR.test(name);
+  const nested = dirname(parent) === base && /^task-\d+$/.test(name);
+  if (!flat && !nested) throw new Error(`not a worktree of ${root}: ${path}`);
   await rm(within, { recursive: true, force: true });
 }

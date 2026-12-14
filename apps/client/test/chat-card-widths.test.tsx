@@ -97,6 +97,27 @@ test("draft and task cards stay aligned when chat width changes in Settings", as
   app.dispose();
 });
 
+test("the status line hangs centered under the caption, and its text is not cut", async () => {
+  const app = await open(fixture, {
+    width: 1920,
+    height: 1000,
+    locale: "zh-CN",
+    urlScheme: "eta://fixture?width=standard&theme=light",
+  });
+  await app.waitFor("id:island-capsule");
+  await app.waitFor("text:eta");
+  const bar = app.layout("id:window-caption")!;
+  const status = app.layout("id:island-capsule")!;
+  const mid = status.x + status.width / 2;
+  const windowMid = bar.x + bar.width / 2;
+  // The whole window, not the chat column and not the caption's trailing slot.
+  expect(Math.abs(mid - windowMid)).toBeLessThan(8);
+  expect(status.y).toBeGreaterThanOrEqual(bar.y + bar.height);
+  expect(status.clipped).toBe(false);
+  expect(status.height).toBeGreaterThanOrEqual(18);
+  app.dispose();
+});
+
 test("classic windows change the frame without losing the chat or the settings dialog", async () => {
   const app = await open(fixture, {
     platform: "web",
@@ -133,6 +154,9 @@ test("classic windows change the frame without losing the chat or the settings d
   const status = app.layout("id:island-capsule")!;
   expect(status.y).toBeGreaterThanOrEqual(bar.y);
   expect(status.y + status.height).toBeLessThanOrEqual(bar.y + bar.height);
+  // Still inside the bar, and the 13/18 line is not cut by it.
+  expect(status.clipped).toBe(false);
+  expect(status.height).toBeGreaterThanOrEqual(18);
   const editor = app.layout("id:eta-editor")!;
   await app.type("id:eta-editor", "Keep this draft");
   expect(app.layout("id:eta-editor")).toEqual(editor);
@@ -210,8 +234,8 @@ test("phone keeps draft and task cards full column width", async () => {
     locale: "en-US",
     urlScheme: "eta://fixture?width=standard&theme=light",
   });
-  await app.waitFor("text:eta");
-  await app.press("text:eta");
+  await app.waitFor("id:unread-group");
+  await app.press("id:unread-group");
   await app.waitFor("label:Task draft");
   assertAligned(app, phoneTaskCardLabel, 390);
   app.dispose();

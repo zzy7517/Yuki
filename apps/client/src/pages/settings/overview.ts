@@ -25,6 +25,7 @@ export const sections = [
   ["Machines", "monitor", "machines"],
   ["SSH hosts", "hardDrives", "sshHosts"],
   ["Messaging", "chat", "channels"],
+  ["Chats", "chat", "chats"],
   ["MCP servers", "plug", "mcpServers"],
   ["Plugins", "plugins", "plugins"],
   ["External agents", "terminal", "externalAgents"],
@@ -183,23 +184,22 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
         };
       case "MCP servers": {
         const servers = host.list<McpServerView>("mcp");
-        const needsLogin = new Set(
-          servers
-            .filter((item) => item.auth === "needs_login")
-            .map((item) => item.server),
-        ).size;
+        const needsLogin = servers.filter(
+          (item) => item.auth === "needs_login",
+        ).length;
         return needsLogin
           ? {
               text: uiText("settingsNeedsSignInCount", { count: needsLogin }),
               tone: "warning",
             }
-          : { text: String(new Set(servers.map((item) => item.server)).size) };
+          : { text: String(servers.length) };
       }
       case "Plugins":
         return { text: "" };
       case "External agents":
         return { text: String(externalAgents().length) };
       case "Tasks":
+      case "Chats":
       case "Usage":
         return { text: "" };
       case "Workspaces": {

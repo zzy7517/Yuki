@@ -331,6 +331,47 @@ export class Attachments {
     return view;
   }
 
+  /**
+   * A file that arrived whole, from a chat platform rather than a client's chunks.
+   * It is unsent until a message claims it, the same as the last chunk of an upload.
+   */
+  async save(
+    owner: AttachmentOwner,
+    file: { name: string; contentType?: string | undefined; bytes: Buffer },
+  ): Promise<AttachmentView> {
+    if (file.bytes.byteLength > MAX_ATTACHMENT_BYTES)
+      throw new Refusal(
+        "file_too_large",
+        `a file carried by a message is at most ${fileSize(MAX_ATTACHMENT_BYTES)}`,
+      );
+    const id = newId();
+    const name = storedName(file.name);
+    const contentType = file.contentType ?? "application/octet-stream";
+    const path = this.pathOf(owner, id, name);
+    await mkdir(join(this.#dir, ownerDir(owner)), { recursive: true });
+    await writeFile(path, file.bytes);
+    const view: AttachmentView = {
+      id,
+      name,
+      contentType,
+      size: file.bytes.byteLength,
+    };
+    this.#store.transaction(() => {
+      this.#store.run(
+        "INSERT INTO attachment (id, conversation_id, task_id, name, content_type, size, sha256, sent, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)",
+        id,
+        owner.kind === "conversation" ? owner.id : null,
+        owner.kind === "task" ? owner.id : null,
+        name,
+        contentType,
+        file.bytes.byteLength,
+        createHash("sha256").update(file.bytes).digest("hex"),
+        this.#now(),
+      );
+    });
+    return view;
+  }
+
   /** Takes back a file no message carries yet. False when there is none to take back. */
   async drop(owner: AttachmentOwner, id: string): Promise<boolean> {
     const row = this.#row(id);

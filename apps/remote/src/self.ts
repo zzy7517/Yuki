@@ -29,7 +29,7 @@ export interface Paths {
   readonly runtimes: string;
   readonly run: string;
   readonly logs: string;
-  /** A task's worktrees: `worktrees/<project id>/task-<N>`, as the host's data directory has them. */
+  /** A task's worktrees: `worktrees/task-<N>`, as the host's data directory has them. */
   readonly worktrees: string;
   readonly socket: string;
   readonly pidFile: string;

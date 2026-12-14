@@ -962,11 +962,15 @@ export class RemoteRuntimes {
           ? (error.data as { sessionId?: unknown } | undefined)?.sessionId
           : undefined;
       if (typeof open !== "string") throw error;
-      const served =
-        given.mcpServers?.length === 1
-          ? this.#bridge.served(given.mcpServers[0]!)
-          : null;
-      return (await this.resume(open, served ?? undefined)).session;
+      const named = new Map<
+        string,
+        { url: string; headers: Readonly<Record<string, string>> }
+      >();
+      for (const server of given.mcpServers ?? []) {
+        const one = this.#bridge.served(server);
+        if (one !== null) named.set(server.name, one);
+      }
+      return (await this.resume(open, named.get("yuki"), named)).session;
     }
     // The answer is a new stream, numbered from its first record. Under an id the host kept a
     // stream by already it is one begun again (the CLI on the machine ended, and the conversation
@@ -1040,6 +1044,12 @@ export class RemoteRuntimes {
     served?:
       | { url: string; headers: Readonly<Record<string, string>> }
       | undefined,
+    named?:
+      | ReadonlyMap<
+          string,
+          { url: string; headers: Readonly<Record<string, string>> }
+        >
+      | undefined,
   ): Promise<Taken> {
     const program = this.require();
     // Everything the machine keeps: the stream is derived from the session's start where that
@@ -1068,9 +1078,12 @@ export class RemoteRuntimes {
       sessionId,
       attached.bridges.map(({ bridgeId }) => bridgeId),
     );
-    for (const { bridgeId } of attached.bridges)
-      if (again === null) this.#bridge.forget(bridgeId);
-      else this.#bridge.register(bridgeId, again);
+    for (const bridge of attached.bridges) {
+      const match =
+        named === undefined ? again : (named.get(bridge.name) ?? null);
+      if (match === null) this.#bridge.forget(bridge.bridgeId);
+      else this.#bridge.register(bridge.bridgeId, match);
+    }
     const mirror = this.hold(sessionId);
     await mirror.until(attached.toSeq);
     const session = sealMirror(

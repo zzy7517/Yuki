@@ -338,6 +338,10 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
             ...(params.known === undefined || params.known === null
               ? {}
               : { known: String(params.known) }),
+            ...(params.primary === false ? { primary: false } : {}),
+            ...(typeof params.place === "string" && params.place !== ""
+              ? { place: params.place }
+              : {}),
           });
           // The dependencies the project installs, cloned from what an earlier task of the same
           // lockfile left rather than installed over again (`deps.ts`), kept beside the worktrees

@@ -4,6 +4,7 @@
  * phones, the bottom sheet on a phone); each choice opens its dialog.
  */
 import type { ConversationSummary } from "@eta/client-contracts";
+import { WireError } from "@eta/client-contracts/wire";
 import type { Point } from "nsh";
 import { signal, View } from "nsh";
 import { ActionItem, Button, Label, Modal, row } from "../components";
@@ -38,9 +39,38 @@ export function GroupMenu(props: {
   onResetContext: () => void;
 }) {
   const c = colors();
+  const host = useHost();
   const editable = useGroupsEditable();
   const notes = NotificationPreferences();
   const muted = () => notes.muted(props.group.id);
+  /**
+   * Whether the chat's name can be taken from what was said in it again: a chat of one, where
+   * the host names chats at all. A group is named by its user, and Captain's chat is not here.
+   */
+  const renamable = () =>
+    host.can("conversations.regenerateName") &&
+    props.group.kind === "group" &&
+    props.group.participants.length === 1;
+  /** Takes the chat's name from its content again: the host derives a title and tidies it once. */
+  function regenerate() {
+    props.onClose();
+    void host
+      .call("conversations", "regenerateName", {
+        conversationId: props.group.id,
+      })
+      .catch((problem) => {
+        const code =
+          problem instanceof WireError ? problem.problem?.code : undefined;
+        showToast({
+          title: uiText("regenerateNameFailed"),
+          body:
+            code === "nothing_to_name_by"
+              ? uiText("regenerateNameEmpty")
+              : problemBody(problem),
+          tone: "red",
+        });
+      });
+  }
   // The ellipsis says a dialog follows, which is only so while a reply stands open.
   const archiveLabel = () =>
     uiText(openReplies(props.group) > 0 ? "archiveGroupMenu" : "archive");
@@ -88,6 +118,12 @@ export function GroupMenu(props: {
           disabled={!editable()}
           onSelect={props.onRename}
         />
+        <If when={renamable()}>
+          <ActionItem
+            label={uiText("regenerateNameMenu")}
+            onSelect={regenerate}
+          />
+        </If>
         <ActionItem
           label={uiText("resetContextMenu")}
           disabled={!editable()}

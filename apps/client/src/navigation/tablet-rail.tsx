@@ -121,10 +121,12 @@ export function TabletRail(props: Navigation) {
                     action: {
                       label: uiText("undo"),
                       onPress: () => {
-                        void host.call("inbox", "markRead", {
-                          ids,
-                          unread: true,
-                        });
+                        void host
+                          .call("inbox", "markRead", {
+                            ids,
+                            unread: true,
+                          })
+                          .catch(() => {});
                       },
                     },
                   });

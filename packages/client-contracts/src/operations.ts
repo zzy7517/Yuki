@@ -19,6 +19,7 @@
  */
 import type { CallFrame } from "@eta/client-wire-proto";
 import type { ChannelResults } from "./channels";
+import type { McpArgs, McpResults } from "./mcp";
 import type { InboxResponse, InboxResults } from "./inbox";
 import type {
   AgentResults,
@@ -62,6 +63,9 @@ export const OPERATION_ACTIONS = {
   channels: ["add", "update", "remove", "setEnabled"],
   conversations: [
     "create",
+    "setSettings",
+    "regenerateName",
+    "tryTitle",
     "update",
     "invite",
     "remove",
@@ -93,6 +97,7 @@ export const OPERATION_ACTIONS = {
     "archiveCompleted",
     "archiveAll",
   ],
+  mcp: ["add", "update", "remove", "login", "completeLogin", "logout"],
   places: [
     "capabilities",
     "resolve",
@@ -183,6 +188,7 @@ export interface OperationResults extends UnknownResults {
   channels: ChannelResults;
   conversations: ConversationResults;
   inbox: InboxResults;
+  mcp: McpResults;
   places: PlacesResults;
   projects: ProjectResults;
   pullRequests: {
@@ -253,6 +259,7 @@ export interface OperationArgs extends UnknownArgs {
   channels: ChannelArgs;
   conversations: ConversationArgs;
   inbox: InboxArgs;
+  mcp: McpArgs;
   places: PlaceArgs;
   projects: ProjectArgs;
   pullRequests: PullRequestArgs;

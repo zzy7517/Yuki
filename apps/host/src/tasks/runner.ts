@@ -1722,6 +1722,8 @@ export class TaskRunner implements TaskRuns {
             number: task.number,
             base,
             known: before?.branch ?? null,
+            primary: at === 0,
+            place: before?.path ?? null,
           });
         } catch (error) {
           return {

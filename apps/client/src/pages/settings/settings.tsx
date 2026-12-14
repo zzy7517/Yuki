@@ -39,6 +39,7 @@ import { ProviderDetail } from "./models/provider-detail";
 import { ModelSourceList, useModelSources } from "./models/source-list";
 import { useSourceSummaries } from "./models/source-summaries";
 import { SubscriptionDetail } from "./models/subscription-detail";
+import { ChatSettings } from "./chats";
 import { SettingsNavigation } from "./navigation";
 import { NetworkSettings } from "./network";
 import { NotificationSettings } from "./notifications";
@@ -446,6 +447,9 @@ export function Settings(
               </If>
               <If when={current() === "Tasks"}>
                 <TaskSettings />
+              </If>
+              <If when={current() === "Chats"}>
+                <ChatSettings />
               </If>
               <If when={current() === "Workspaces"}>
                 <WorkspaceSettings phone={phone()} />

@@ -1,15 +1,17 @@
 /**
  * Slack socket mode: an app-level token opens the socket, a bot token posts the reply.
  * Only a direct message is read. The socket acks every envelope so Slack does not resend it.
+ * A reply is mrkdwn, hung on the incoming message as a thread, and a file is uploaded beside it.
+ * Slack's Web API has no typing method, so the visible signal is one eyes reaction, taken off
+ * when the reply is done.
  */
+import { MAX_ATTACHMENT_BYTES } from "@eta/client-contracts";
+import type { ChannelMark } from "./mark";
+import type { Outbound, OutboundFile } from "./outbound";
+import type { InboundFile } from "./parse";
 import type { ChannelRecord } from "./store";
-import { platformFetch } from "./http";
-import {
-  ChannelAuthError,
-  ChannelError,
-  outboundText,
-  slackInbound,
-} from "./parse";
+import { platformBytes, platformFetch } from "./http";
+import { ChannelAuthError, ChannelError, slackInbound } from "./parse";
 import { pushSession } from "./socket";
 import type { ChannelSession } from "./telegram";
 
@@ -24,25 +26,174 @@ export function openSlack(
   );
 }
 
+const API = "https://slack.com/api";
+
 export async function sendSlack(
   channel: ChannelRecord,
-  replyTo: string,
-  text: string,
+  outbound: Outbound,
 ): Promise<void> {
-  refuseSlack(
-    await platformFetch(
-      "https://slack.com/api/chat.postMessage",
-      {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${channel.token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ channel: replyTo, text: outboundText(text) }),
-      },
+  for (const piece of outbound.pieces)
+    await post(channel, "chat.postMessage", {
+      channel: outbound.replyTo,
+      text: piece.body,
+      ...(outbound.quoteId === undefined
+        ? {}
+        : { thread_ts: outbound.quoteId }),
+    });
+  for (const file of outbound.files)
+    await upload(channel, outbound.replyTo, file, outbound.quoteId);
+}
+
+/**
+ * The display name Slack has for a user id. Nothing when the call fails: the
+ * id is still a name the conversation can show.
+ */
+export async function slackSenderName(
+  channel: ChannelRecord,
+  senderId: string,
+): Promise<string | undefined> {
+  try {
+    const body = await platformFetch(
+      `${API}/users.info?user=${encodeURIComponent(senderId)}`,
+      { headers: { authorization: `Bearer ${channel.token}` } },
       channel.token,
-    ),
+    );
+    refuseSlack(body);
+    const user = (
+      body as {
+        user?: {
+          real_name?: unknown;
+          name?: unknown;
+          profile?: { display_name?: unknown; real_name?: unknown };
+        };
+      }
+    ).user;
+    const profile = user?.profile;
+    const name =
+      stringOf(profile?.display_name) ??
+      stringOf(user?.real_name) ??
+      stringOf(profile?.real_name) ??
+      stringOf(user?.name);
+    return name;
+  } catch {
+    return undefined;
+  }
+}
+
+/** One eyes reaction on the message, Slack's stand-in for a typing indicator. */
+export function typeSlack(
+  channel: ChannelRecord,
+  mark: ChannelMark,
+): Promise<void> {
+  return react(channel, "reactions.add", mark);
+}
+
+/** Takes that reaction off once the reply has been sent, or the turn has ended. */
+export function clearSlackTyping(
+  channel: ChannelRecord,
+  mark: ChannelMark,
+): Promise<void> {
+  return react(channel, "reactions.remove", mark);
+}
+
+/** `url_private` needs the bot token. Anything else is not fetched. */
+export async function pullSlack(
+  channel: ChannelRecord,
+  file: InboundFile,
+): Promise<OutboundFile | undefined> {
+  if (!file.ref.startsWith("https://")) return undefined;
+  if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES)
+    return undefined;
+  const bytes = await platformBytes(
+    file.ref,
+    { headers: { authorization: `Bearer ${channel.token}` } },
+    MAX_ATTACHMENT_BYTES,
   );
+  if (bytes === undefined) return undefined;
+  return {
+    name: file.name,
+    contentType: file.contentType ?? "application/octet-stream",
+    bytes,
+  };
+}
+
+async function react(
+  channel: ChannelRecord,
+  method: "reactions.add" | "reactions.remove",
+  mark: ChannelMark,
+): Promise<void> {
+  if (mark.messageId === undefined) return;
+  await post(channel, method, {
+    channel: mark.replyTo,
+    timestamp: mark.messageId,
+    name: "eyes",
+  });
+}
+
+async function upload(
+  channel: ChannelRecord,
+  replyTo: string,
+  file: OutboundFile,
+  quoteId: string | undefined,
+): Promise<void> {
+  const opened = await post(channel, "files.getUploadURLExternal", {
+    filename: file.name,
+    length: file.bytes.byteLength,
+  });
+  const uploadUrl = (opened as { upload_url?: unknown }).upload_url;
+  const fileId = (opened as { file_id?: unknown }).file_id;
+  if (typeof uploadUrl !== "string" || typeof fileId !== "string")
+    throw new ChannelError("Slack did not take the file");
+  await putBytes(uploadUrl, file.bytes, file.contentType);
+  await post(channel, "files.completeUploadExternal", {
+    files: [{ id: fileId, title: file.name }],
+    channel_id: replyTo,
+    ...(quoteId === undefined ? {} : { thread_ts: quoteId }),
+  });
+}
+
+/** The signed upload URL answers without JSON. Its address stays out of the error. */
+async function putBytes(
+  url: string,
+  bytes: Buffer,
+  contentType: string,
+): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": contentType },
+      body: new Uint8Array(bytes),
+    });
+  } catch {
+    throw new ChannelError("Slack did not take the file");
+  }
+  if (!response.ok) throw new ChannelError("Slack did not take the file");
+}
+
+function stringOf(value: unknown): string | undefined {
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+async function post(
+  channel: ChannelRecord,
+  method: string,
+  payload: Record<string, unknown>,
+): Promise<unknown> {
+  const body = await platformFetch(
+    `${API}/${method}`,
+    {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${channel.token}`,
+        "content-type": "application/json; charset=utf-8",
+      },
+      body: JSON.stringify(payload),
+    },
+    channel.token,
+  );
+  refuseSlack(body);
+  return body;
 }
 
 /**

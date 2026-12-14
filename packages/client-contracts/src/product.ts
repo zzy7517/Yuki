@@ -165,6 +165,37 @@ export interface ProjectView {
 type ConversationKind = "group" | "captain";
 
 /**
+ * Where a chat's name came from. `agent` is what a chat was called before it had a name of its
+ * own (the project's name, which for a chat of one is the agent's); `derived` is a title taken
+ * from the first message by rule; `model` is such a title a model tidied once; `user` is a name a
+ * person typed, which nothing writes over.
+ */
+export type ChatNameSource = "agent" | "derived" | "model" | "user";
+
+/** How far a chat is named from what is said in it, as `设置 › 聊天` offers it. */
+export const CHAT_NAMING_MODES = ["off", "derived", "refined"] as const;
+export type ChatNamingMode = (typeof CHAT_NAMING_MODES)[number];
+
+/**
+ * How a chat is named after what is said in it, on `conversations`. A chat that was renamed by
+ * hand keeps that name whatever this says.
+ */
+export interface ChatNamingSettings {
+  /**
+   * `off` leaves every chat with the name it has (its agent's); `derived` takes the title from the
+   * first message, for free; `refined` then has an agent tidy that title once.
+   */
+  mode: ChatNamingMode;
+  /** The agent that tidies the title, when `mode` is `refined`; null when none was chosen. */
+  agentId: string | null;
+  /**
+   * Where a model would be chosen instead of an agent, once the host reaches a model of its own.
+   * Kept and echoed, read by nothing yet: this host names a chat through an agent.
+   */
+  model?: string | null;
+}
+
+/**
  * Whether a conversation is one agent's own chat: a group whose only member is that agent.
  *
  * This is what "talk to this agent" means: a private chat is a group of one. Three things are
@@ -225,6 +256,11 @@ export interface ConversationSummary {
   projectIds?: string[];
   kind: ConversationKind;
   name: string;
+  /**
+   * Where that name came from (`ChatNameSource`): the agent's, a title from what was said in it,
+   * a model's tidying of that title, or the user's. Absent from a host older than this field.
+   */
+  nameSource?: ChatNameSource;
   archived: boolean;
   /**
    * Who takes a user message that names nobody: one of the members, or null for none. Nobody is
@@ -1284,6 +1320,26 @@ export interface ConversationArgs {
     requestId: string;
     answer: ChatAnswer;
   };
+  /**
+   * How chats are named after what is said in them (`ChatNamingSettings` on the `conversations`
+   * list): a title from the first message, and an agent that tidies it once. Left out, a field
+   * keeps what it had; a value the setting does not offer is refused.
+   */
+  setSettings: {
+    mode?: ChatNamingMode;
+    agentId?: string | null;
+    model?: string | null;
+  };
+  /**
+   * Name a chat from what is said in it again, as its row's menu offers: the title is derived
+   * again from its first message, and tidied again once when an agent was chosen for it.
+   */
+  regenerateName: { conversationId: string };
+  /**
+   * What an agent would answer for a sample title, for `试一次` in the settings: the title it
+   * gives and how long it took. Nothing is written, and nothing of a chat is read.
+   */
+  tryTitle: { agentId?: string; text?: string };
   /** Moves the user's read mark forward to `seq` (never back, never past the newest row). */
   read: { conversationId: string; seq: number };
   /** The page of rows before `beforeSeq` (the newest when omitted), oldest first. */
@@ -1344,6 +1400,10 @@ export interface HistoryResult {
 
 export interface ConversationResults {
   create: { conversation: ConversationSummary };
+  setSettings: { settings: ChatNamingSettings };
+  regenerateName: { conversation: ConversationSummary };
+  /** `title` is null when the agent gave no usable title (no `error`) or the turn failed (`error` says why). */
+  tryTitle: { title: string | null; elapsedMs: number; error?: string };
   update: { conversation: ConversationSummary };
   invite: { conversation: ConversationSummary };
   remove: { conversation: ConversationSummary };

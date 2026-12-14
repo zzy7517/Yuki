@@ -1,0 +1,423 @@
+/**
+ * The host's MCP catalog: which agents receive a server, one process for one command, tools past
+ * ten given on demand, and a sign-in that never leaves the host.
+ */
+import type { CallFrame } from "@eta/client-wire-proto";
+import type { McpServer } from "@botiverse/oar";
+import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import {
+  type Clock,
+  type McpChild,
+  type SpawnSpec,
+  type Spawner,
+} from "../src/mcp/backend";
+import { FrameReader, encodeFrame } from "../src/mcp/frame";
+import { IDLE_MS, startMcp } from "../src/mcp";
+import { mergeMcpServers } from "../src/mcp/session";
+import type { RemoteTool } from "../src/mcp/backend";
+import { createWire, type Wire } from "../src/pipe/wire-service";
+import { Store } from "../src/store";
+
+const migrations = fileURLToPath(
+  new URL("../src/migrations/", import.meta.url),
+);
+
+class ManualClock implements Clock {
+  now = 0;
+  readonly #timers: { at: number; fn: () => void; dead: boolean }[] = [];
+
+  wait(ms: number, fn: () => void): { cancel(): void } {
+    const item = { at: this.now + ms, fn, dead: false };
+    this.#timers.push(item);
+    return {
+      cancel: () => {
+        item.dead = true;
+      },
+    };
+  }
+
+  advance(ms: number): void {
+    this.now += ms;
+    const due = this.#timers.filter(
+      (timer) => !timer.dead && timer.at <= this.now,
+    );
+    for (const timer of due) timer.dead = true;
+    for (const timer of due) timer.fn();
+  }
+}
+
+function tools(count: number, prefix = "tool"): RemoteTool[] {
+  return Array.from({ length: count }, (_, index) => ({
+    name: `${prefix}_${index + 1}`,
+    description: `does ${prefix} ${index + 1}`,
+    inputSchema: { type: "object", properties: { n: { type: "number" } } },
+  }));
+}
+
+function scripted(): {
+  spawn: Spawner;
+  spawns: () => number;
+  kills: () => number;
+  set(command: string, list: RemoteTool[]): void;
+} {
+  let spawns = 0;
+  let kills = 0;
+  const byCommand = new Map<string, RemoteTool[]>();
+  const spawn: Spawner = (spec: SpawnSpec): McpChild => {
+    spawns += 1;
+    const listed = byCommand.get(spec.command) ?? [];
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const reader = new FrameReader();
+    stdin.on("data", (chunk: Buffer) => {
+      for (const message of reader.push(chunk)) {
+        const rpc = message as { id?: number; method?: string };
+        if (rpc.id === undefined) continue;
+        const result =
+          rpc.method === "initialize"
+            ? {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                serverInfo: { name: "fake", version: "0" },
+              }
+            : rpc.method === "tools/list"
+              ? { tools: listed }
+              : { content: [{ type: "text", text: "ran" }] };
+        stdout.write(encodeFrame({ jsonrpc: "2.0", id: rpc.id, result }));
+      }
+    });
+    return {
+      stdin,
+      stdout,
+      kill: () => {
+        kills += 1;
+        stdout.end();
+      },
+      onExit: (cb) => {
+        stdout.on("close", () => cb(0));
+      },
+    };
+  };
+  return {
+    spawn,
+    spawns: () => spawns,
+    kills: () => kills,
+    set: (command, list) => byCommand.set(command, list),
+  };
+}
+
+function database(): Store {
+  const db = openDatabase(":memory:");
+  applyMigrations(db, loadMigrations(migrations));
+  return new Store(db);
+}
+
+async function call<T>(wire: Wire, action: string, args: unknown): Promise<T> {
+  const frame: CallFrame = { op: "call", target: "mcp", action, args };
+  const outcome = await wire.registry.dispatch(frame, {
+    reply: () => undefined,
+  });
+  return outcome.result as T;
+}
+
+async function rpc(
+  entry: Extract<McpServer, { type: "http" }>,
+  method: string,
+  params?: unknown,
+): Promise<unknown> {
+  const res = await fetch(entry.url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(entry.headers ?? {}),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  const body = (await res.json()) as {
+    result?: unknown;
+    error?: { message?: string };
+  };
+  if (body.error !== undefined) throw new Error(body.error.message ?? "rpc");
+  return body.result;
+}
+
+const running: { stop: () => Promise<void> }[] = [];
+
+afterEach(async () => {
+  const all = running.splice(0);
+  for (const one of all) await one.stop();
+});
+
+describe("MCP catalog", () => {
+  it("gives a server only to the agents it is ticked for, beside the task tools", async () => {
+    const wire = createWire();
+    const clock = new ManualClock();
+    const fake = scripted();
+    fake.set("echo-mcp", tools(1));
+    const mcp = await startMcp({
+      store: database(),
+      wire,
+      spawn: fake.spawn,
+      clock,
+      idleMs: IDLE_MS,
+    });
+    running.push(mcp);
+    await call(wire, "add", {
+      name: "echo",
+      transport: "stdio",
+      command: "echo-mcp",
+      agents: ["alpha"],
+    });
+    const alpha = mcp.serversFor("alpha", "claude");
+    const beta = mcp.serversFor("beta", "claude");
+    expect(alpha.map((server) => server.name)).toEqual(["yuki-mcp"]);
+    expect(beta).toEqual([]);
+    const yuki: McpServer = {
+      name: "yuki",
+      type: "http",
+      url: "http://127.0.0.1:9/yuki",
+    };
+    expect(mergeMcpServers(yuki, alpha).map((server) => server.name)).toEqual([
+      "yuki",
+      "yuki-mcp",
+    ]);
+    await call(wire, "update", { id: (await ids(wire))[0], agents: [] });
+    expect(mcp.serversFor("alpha", "claude")).toEqual([]);
+    await call(wire, "add", {
+      name: "local",
+      transport: "stdio",
+      command: "local-mcp",
+      args: ["--cwd"],
+      direct: true,
+      agents: ["alpha"],
+    });
+    expect(mcp.serversFor("alpha", "claude")).toEqual([
+      { name: "local", command: "local-mcp", args: ["--cwd"] },
+    ]);
+    expect(fake.spawns()).toBe(0);
+  });
+
+  it("starts one process for one command, and stops it when idle or switched off", async () => {
+    const wire = createWire();
+    const clock = new ManualClock();
+    const fake = scripted();
+    fake.set("echo-mcp", tools(2, "echo"));
+    const mcp = await startMcp({
+      store: database(),
+      wire,
+      spawn: fake.spawn,
+      clock,
+      idleMs: IDLE_MS,
+    });
+    running.push(mcp);
+    await call(wire, "add", {
+      name: "echo",
+      transport: "stdio",
+      command: "echo-mcp",
+      args: ["--once"],
+      agents: ["alpha"],
+    });
+    await call(wire, "add", {
+      name: "echo-again",
+      transport: "stdio",
+      command: "echo-mcp",
+      args: ["--once"],
+      agents: ["beta"],
+    });
+    const first = httpOf(mcp.serversFor("alpha", "claude"));
+    const second = httpOf(mcp.serversFor("beta", "claude"));
+    await rpc(first, "tools/list");
+    await rpc(second, "tools/list");
+    expect(fake.spawns()).toBe(1);
+    clock.advance(IDLE_MS);
+    expect(fake.kills()).toBe(1);
+    await rpc(first, "tools/list");
+    expect(fake.spawns()).toBe(2);
+    const [left, right] = await ids(wire);
+    // The other row still uses the command, so switching one off leaves the process up.
+    await call(wire, "update", { id: left, enabled: false });
+    expect(fake.kills()).toBe(1);
+    await call(wire, "remove", { id: right });
+    expect(fake.kills()).toBe(2);
+    expect(mcp.serversFor("alpha", "claude")).toEqual([]);
+    expect(mcp.serversFor("beta", "claude")).toEqual([]);
+  });
+
+  it("lists every tool up to ten, and find_tools past that unless the runtime searches", async () => {
+    const wire = createWire();
+    const fake = scripted();
+    fake.set("few", tools(10, "few"));
+    fake.set("many", tools(11, "many"));
+    const mcp = await startMcp({
+      store: database(),
+      wire,
+      spawn: fake.spawn,
+      clock: new ManualClock(),
+    });
+    running.push(mcp);
+    await call(wire, "add", {
+      name: "few",
+      transport: "stdio",
+      command: "few",
+      agents: ["alpha"],
+      disabledTools: ["few_10"],
+    });
+    const fewOnly = httpOf(mcp.serversFor("alpha", "claude"));
+    const listedFew = (await rpc(fewOnly, "tools/list")) as {
+      tools: { name: string }[];
+    };
+    expect(listedFew.tools.map((tool) => tool.name)).toEqual(
+      tools(9, "few").map((tool) => `few__${tool.name}`),
+    );
+    await call(wire, "add", {
+      name: "many",
+      transport: "stdio",
+      command: "many",
+      agents: ["alpha"],
+    });
+    const claude = httpOf(mcp.serversFor("alpha", "claude"));
+    const pi = httpOf(mcp.serversFor("alpha", "pi"));
+    expect(claude.url).toContain("search=0");
+    expect(pi.url).toContain("search=1");
+    const onDemand = (await rpc(claude, "tools/list")) as {
+      tools: { name: string }[];
+    };
+    expect(onDemand.tools.map((tool) => tool.name)).toEqual([
+      "find_tools",
+      "call_tool",
+    ]);
+    const searched = (await rpc(pi, "tools/list")) as {
+      tools: { name: string }[];
+    };
+    expect(searched.tools.length).toBeGreaterThan(10);
+    const found = (await rpc(claude, "tools/call", {
+      name: "call_tool",
+      arguments: { name: "many__many_1", arguments: {} },
+    })) as { content?: { text?: string }[]; isError?: boolean };
+    expect(found.isError).toBeUndefined();
+    expect(found.content?.[0]?.text).toBe("ran");
+    const off = (await rpc(claude, "tools/call", {
+      name: "few__few_10",
+      arguments: {},
+    })) as { isError?: boolean };
+    expect(off.isError).toBe(true);
+  });
+
+  it("keeps an OAuth token out of the view and out of the session entry", async () => {
+    const token = "oauth-access-token-secret-value";
+    const header = "header-secret-value-xx";
+    const seen: string[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/upstream") && method === "GET") {
+        return new Response(null, {
+          status: 401,
+          headers: {
+            "www-authenticate":
+              'Bearer resource_metadata="http://127.0.0.1/meta"',
+          },
+        });
+      }
+      if (url.endsWith("/meta")) {
+        return Response.json({
+          authorization_servers: ["http://127.0.0.1/as"],
+        });
+      }
+      if (url.includes("oauth-authorization-server")) {
+        return Response.json({
+          authorization_endpoint: "http://127.0.0.1/authorize",
+          token_endpoint: "http://127.0.0.1/token",
+        });
+      }
+      if (url.endsWith("/token")) {
+        return Response.json({
+          access_token: token,
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      }
+      if (url.endsWith("/upstream") && method === "POST") {
+        seen.push(new Headers(init?.headers).get("authorization") ?? "");
+        const body = JSON.parse(String(init?.body)) as {
+          id?: number;
+          method?: string;
+        };
+        const result =
+          body.method === "tools/list"
+            ? {
+                tools: [
+                  {
+                    name: "ping",
+                    description: "ping",
+                    inputSchema: { type: "object" },
+                  },
+                ],
+              }
+            : {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                serverInfo: { name: "up", version: "0" },
+              };
+        return Response.json({ jsonrpc: "2.0", id: body.id, result });
+      }
+      return new Response("missing", { status: 404 });
+    };
+    const wire = createWire();
+    const mcp = await startMcp({
+      store: database(),
+      wire,
+      fetch: fetchImpl,
+      clock: new ManualClock(),
+    });
+    running.push(mcp);
+    const added = await call<{ server: { id: string } }>(wire, "add", {
+      name: "remote",
+      transport: "http",
+      url: "http://127.0.0.1/upstream",
+      headers: { "X-Api-Key": header },
+      agents: ["alpha"],
+    });
+    const started = await call<{ authorizationUrl: string }>(wire, "login", {
+      id: added.server.id,
+    });
+    const state = new URL(started.authorizationUrl).searchParams.get("state");
+    await call(wire, "completeLogin", {
+      id: added.server.id,
+      callback: `http://127.0.0.1/callback?code=abc&state=${state}`,
+    });
+    const view = JSON.stringify(wire.snapshot("mcp"));
+    expect(view).not.toContain(token);
+    expect(view).not.toContain(header);
+    expect(view).toContain("signed_in");
+    const entry = JSON.stringify(mcp.serversFor("alpha", "claude"));
+    expect(entry).not.toContain(token);
+    expect(entry).not.toContain(header);
+    await rpc(httpOf(mcp.serversFor("alpha", "claude")), "tools/list");
+    expect(seen.some((value) => value === `Bearer ${token}`)).toBe(true);
+    await call(wire, "logout", { id: added.server.id });
+    const after = JSON.stringify(wire.snapshot("mcp"));
+    expect(after).not.toContain(token);
+    expect(after).toContain("needs_login");
+  });
+});
+
+function httpOf(
+  servers: readonly McpServer[],
+): Extract<McpServer, { type: "http" }> {
+  const found = servers.find(
+    (server): server is Extract<McpServer, { type: "http" }> =>
+      "type" in server && server.type === "http",
+  );
+  if (found === undefined) throw new Error("no hub entry");
+  return found;
+}
+
+async function ids(wire: Wire): Promise<string[]> {
+  const snap = wire.snapshot("mcp");
+  const list = snap?.sections.list as { id: string }[];
+  return list.map((item) => item.id);
+}

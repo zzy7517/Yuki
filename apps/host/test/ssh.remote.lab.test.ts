@@ -810,7 +810,7 @@ describe.skipIf(LAB === undefined)(
         expect(
           s
             .direct(
-              `test -d /home/lab/.yuki-remote/worktrees/${project.id}/task-1 && printf yes || true`,
+              `test -d /home/lab/.yuki-remote/worktrees/task-1 && printf yes || true`,
             )
             .trim(),
         ).toBe("yes");
@@ -1179,7 +1179,7 @@ describe.skipIf(LAB === undefined)(
           120_000,
         );
         expect(madeOf(second, task.id)).toEqual({
-          worktree_path: `/home/labnvm/.yuki-remote/worktrees/${project.id}/task-1`,
+          worktree_path: `/home/labnvm/.yuki-remote/worktrees/task-1`,
           worktree_branch: `yuki/task-1-${project.id.replaceAll("-", "").slice(0, 8)}`,
         });
         // The first's is in the repository as it was.

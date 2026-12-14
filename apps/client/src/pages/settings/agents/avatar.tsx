@@ -26,7 +26,9 @@ import {
   patternCount,
   patternSeed,
   pictureDataUrl,
+  runtimeSeed,
 } from "../../../components/avatar-custom";
+import { runtimeLogo } from "../runtimes/logos";
 import { motion as appMotion } from "../../../components/motion";
 import { showToast } from "../../../components/toast";
 import {
@@ -73,7 +75,14 @@ const wearing = (seeds: readonly string[], seed: string): string[] =>
  */
 export function createAvatarDraw(agentId: string) {
   const host = useHost();
-  const saved = () => host.agent(agentId)?.avatarSeed ?? agentId;
+  const saved = () => {
+    const agent = host.agent(agentId);
+    if (agent?.avatarSeed) return agent.avatarSeed;
+    const runtime = agent?.runtime ?? "";
+    if (runtime !== "" && runtimeLogo(runtime, runtime) !== undefined)
+      return runtimeSeed;
+    return agentId;
+  };
   // An agent that never drew a face wears its id.
   const history = () => {
     const seeds = host.agent(agentId)?.avatarSeeds ?? [];
@@ -212,6 +221,12 @@ export function AvatarRow(props: {
   const drawLabel = localizedText("Draw another face", "重新抽一张");
   const characterLabel = localizedText("Character", "字符");
   const pictureLabel = localizedText("Choose a picture", "选一张图片");
+  const runtimeLabel = localizedText("Runtime mark", "运行时标志");
+  const host = useHost();
+  const wearsRuntime = () => {
+    const runtime = host.agent(draw.agentId)?.runtime ?? "";
+    return runtime !== "" && runtimeLogo(runtime, runtime) !== undefined;
+  };
   /** The character being typed; saved as it is submitted. */
   const draft = signal("");
   function saveCharacter() {
@@ -351,6 +366,34 @@ export function AvatarRow(props: {
             size={props.phone ? control.lg : control.sm}
             onPress={() => void choosePicture()}
           />
+          <If when={wearsRuntime()}>
+            <View
+              role="button"
+              testID="runtime-mark"
+              accessibilityLabel={runtimeLabel}
+              accessibilityState={{ selected: draw.worn() === runtimeSeed }}
+              onPress={() => draw.wear(runtimeSeed, "fade")}
+              hoverStyle={{ opacity: 1 }}
+              focusVisibleStyle={focusRing(c())}
+              style={{
+                width: patternTile,
+                height: patternTile,
+                alignItems: "center",
+                justifyContent: "center",
+                borderWidth: 1,
+                borderColor:
+                  draw.worn() === runtimeSeed ? c().ink : "transparent",
+                borderRadius: radius.pill,
+                cursor: "pointer",
+              }}
+            >
+              <AgentFace
+                id={draw.agentId}
+                seed={runtimeSeed}
+                size={avatar.sm}
+              />
+            </View>
+          </If>
           <Each of={Array.from({ length: patternCount }, (_, at) => at + 1)}>
             {(number) => {
               const seed = patternSeed(number());

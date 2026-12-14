@@ -95,12 +95,16 @@ describe("Slack's Web API", () => {
         : "channel_not_found";
       return Response.json({ ok: false, error });
     });
-    await expect(sendSlack(channel("slack"), "D1", "hi")).rejects.toMatchObject(
-      {
-        name: "ChannelError",
-        message: "Slack refused the call: channel_not_found",
-      },
-    );
+    await expect(
+      sendSlack(channel("slack"), {
+        replyTo: "D1",
+        pieces: [{ source: "hi", body: "hi" }],
+        files: [],
+      }),
+    ).rejects.toMatchObject({
+      name: "ChannelError",
+      message: "Slack refused the call: channel_not_found",
+    });
     const controller = new AbortController();
     await expect(
       openSlack(channel("slack"), controller.signal),

@@ -300,7 +300,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         task.id,
       );
       expect(worktree).toBe(
-        join(lab.home, ".yuki-remote", "worktrees", project.id, "task-1"),
+        join(lab.home, ".yuki-remote", "worktrees", "task-1"),
       );
       expect(existsSync(worktree!)).toBe(true);
       await world.follow(`sessions.${run.session_id!}`);
@@ -361,10 +361,17 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       });
       const task = made.tasks[0]!;
       const at = (projectId: string) =>
-        join(lab.home, ".yuki-remote", "worktrees", projectId, "task-1");
+        join(
+          lab.home,
+          ".yuki-remote",
+          "worktrees",
+          projectId === web.id
+            ? "task-1"
+            : `task-1-${projectId.replaceAll("-", "").slice(0, 8)}`,
+        );
       const run = await runIs(world, task.id, "completed");
       expect(run).toMatchObject({ error: null, reported: 1 });
-      // One worktree on the machine a project, each under its own project's id, and the session
+      // One worktree on the machine a project, the first at task-1, and the session
       // is the first project's.
       expect(run.session_id).not.toBeNull();
       expect(
@@ -1402,9 +1409,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         ),
       ).toBe(marked);
       expect(
-        existsSync(
-          join(lab.home, ".yuki-remote", "worktrees", project.id, "task-1"),
-        ),
+        existsSync(join(lab.home, ".yuki-remote", "worktrees", "task-1")),
       ).toBe(true);
       // The other's is left as it was.
       expect(

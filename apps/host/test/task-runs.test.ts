@@ -637,7 +637,7 @@ describe("a task's run", () => {
       const run = await runIs(world, made.id, "running");
 
       // The task, as the board shows it.
-      const path = join(world.dataDir, "worktrees", project.id, "task-1");
+      const path = join(world.dataDir, "worktrees", "task-1");
       expect(heldTask(world, made.id)).toMatchObject({
         status: "in_progress",
         runStatus: "running",
@@ -1101,7 +1101,7 @@ describe("a task's run", () => {
           null,
         "the board to say the third task waits for nothing",
       );
-      const path = join(world.dataDir, "worktrees", project.id, "task-3");
+      const path = join(world.dataDir, "worktrees", "task-3");
       expect(ada.told[2]!.input).toBe(
         `${brief(made[2]!, conversation, path, "yuki/task-3")}\n\n${commentFrom("the user", 3, "Also say goodbye.")}`,
       );
@@ -1914,7 +1914,7 @@ describe("the worktree", () => {
       expect(heldTask(world, second.id)!.workspace.base).toBe("yuki/task-1");
       // The name with the project's mark in it; the worktree where it always is.
       const marked = `yuki/task-1-${project.id.replaceAll("-", "").slice(0, 8)}`;
-      const path = join(world.dataDir, "worktrees", project.id, "task-1");
+      const path = join(world.dataDir, "worktrees", "task-1");
       await runIs(world, first.id, "completed");
       expect(heldTask(world, first.id)!.workspace).toEqual({
         mode: "worktree",
@@ -2282,7 +2282,7 @@ describe("the host's tools", () => {
       });
       await page(world, made.id);
       await runIs(world, made.id, "completed");
-      const path = join(world.dataDir, "worktrees", project.id, "task-1");
+      const path = join(world.dataDir, "worktrees", "task-1");
 
       expect(listed).toEqual([
         "ask_user",
@@ -3473,7 +3473,7 @@ describe("a run that is still starting", () => {
       });
       try {
         const worktree = (made: BoardTaskDetail) =>
-          join(world.dataDir, "worktrees", project.id, `task-${made.number}`);
+          join(world.dataDir, "worktrees", `task-${made.number}`);
 
         // Stopped by the user while git is still at work.
         const early = await task({ title: "Stop me early" });
@@ -4293,8 +4293,12 @@ describe("a task in several projects", { timeout: 30_000 }, () => {
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
 
-      const webAt = join(world.dataDir, "worktrees", web.id, "task-1");
-      const apiAt = join(world.dataDir, "worktrees", api.id, "task-1");
+      const webAt = join(world.dataDir, "worktrees", "task-1");
+      const apiAt = join(
+        world.dataDir,
+        "worktrees",
+        `task-1-${api.id.replaceAll("-", "").slice(0, 8)}`,
+      );
       // One worktree in each repository, on the same branch name, each in its own directory.
       expect(worktrees(web.path)).toEqual([
         { path: web.path, branch: "main" },
@@ -4405,8 +4409,12 @@ describe("a task in several projects", { timeout: 30_000 }, () => {
       const made = await task({ title: "Both" });
       await page(world, made.id);
       await runIs(world, made.id, "completed");
-      const webAt = join(world.dataDir, "worktrees", web.id, "task-1");
-      const apiAt = join(world.dataDir, "worktrees", api.id, "task-1");
+      const webAt = join(world.dataDir, "worktrees", "task-1");
+      const apiAt = join(
+        world.dataDir,
+        "worktrees",
+        `task-1-${api.id.replaceAll("-", "").slice(0, 8)}`,
+      );
       // What the user left in the second project's worktree, and did not commit.
       writeFileSync(join(apiAt, "wip.txt"), "wip\n");
 
@@ -4443,7 +4451,11 @@ describe("a task in several projects", { timeout: 30_000 }, () => {
       const made = await task({ title: "Again" });
       await page(world, made.id);
       await runIs(world, made.id, "completed");
-      const apiAt = join(world.dataDir, "worktrees", api.id, "task-1");
+      const apiAt = join(
+        world.dataDir,
+        "worktrees",
+        `task-1-${api.id.replaceAll("-", "").slice(0, 8)}`,
+      );
       // Work left in the second project's worktree, not committed: the first finish keeps it.
       writeFileSync(join(apiAt, "wip.txt"), "wip\n");
       const finish = () =>
@@ -4562,8 +4574,12 @@ describe("a task in several projects", { timeout: 30_000 }, () => {
       const made = await task({ title: "Both" });
       await page(world, made.id);
       await runIs(world, made.id, "completed");
-      const webAt = join(world.dataDir, "worktrees", web.id, "task-1");
-      const apiAt = join(world.dataDir, "worktrees", api.id, "task-1");
+      const webAt = join(world.dataDir, "worktrees", "task-1");
+      const apiAt = join(
+        world.dataDir,
+        "worktrees",
+        `task-1-${api.id.replaceAll("-", "").slice(0, 8)}`,
+      );
       // The run is over and its worktrees are the user's to review: nothing is taken away yet.
       expect(existsSync(webAt)).toBe(true);
       expect(existsSync(apiAt)).toBe(true);
@@ -4630,8 +4646,12 @@ describe("a task in several projects", { timeout: 30_000 }, () => {
         [
           webDir,
           apiDir,
-          join(world.dataDir, "worktrees", web.id, "task-1"),
-          join(world.dataDir, "worktrees", api.id, "task-1"),
+          join(world.dataDir, "worktrees", "task-1"),
+          join(
+            world.dataDir,
+            "worktrees",
+            `task-1-${api.id.replaceAll("-", "").slice(0, 8)}`,
+          ),
         ].sort(),
       );
     } finally {

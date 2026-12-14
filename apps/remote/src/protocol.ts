@@ -541,6 +541,10 @@ export type WorktreeMaking = {
   readonly base?: string;
   /** The branch an earlier run of the task made its worktree on, where it was there and is gone. */
   readonly known?: string;
+  /** False for a project after the task's first: its directory is `task-<N>-<mark>`. */
+  readonly primary?: boolean;
+  /** A checkout an earlier run left, used while it is still there. */
+  readonly place?: string;
 };
 
 /** What `worktree.remove` takes: which worktree, and how much of it goes. */

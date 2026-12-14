@@ -11,6 +11,7 @@ async function editing(
     save?: "ok" | "fail" | "hold";
     phone?: boolean;
     reducedMotion?: boolean;
+    runtime?: string;
   } = {},
 ) {
   const app = await open(fixture, {
@@ -24,6 +25,7 @@ async function editing(
       seeds: (options.seeds ?? []).join(","),
       save: options.save ?? "ok",
       phone: options.phone ? "1" : "0",
+      runtime: options.runtime ?? "eta",
     },
   });
   await app.waitFor("label:Draw another face");
@@ -60,6 +62,16 @@ for (const phone of [false, true])
     expect(marked(app, "a1")).toBe(true);
     expect(app.shows("label:Current face")).toBe(true);
   });
+
+test("an agent that never chose a face wears its runtime's mark, and can choose one", async () => {
+  const app = await editing({ runtime: "claude" });
+  expect(shows(app, "runtime:")).toBe(true);
+  expect(recent(app, ["runtime:"])).toEqual(["runtime:"]);
+  expect(app.count("id:runtime-mark")).toBe(1);
+  await app.press("label:Draw another face");
+  expect(sent(app)).toBe("Sent: agents.update face0004");
+  expect(shows(app, "face0004")).toBe(true);
+});
 
 for (const phone of [false, true])
   test(`${phone ? "phone" : "desktop"}: a draw passes over three faces, then wears and saves the fourth, once`, async () => {
