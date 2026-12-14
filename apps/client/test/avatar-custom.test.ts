@@ -7,6 +7,7 @@ import {
   patternSeed,
   patternSvg,
   pictureDataUrl,
+  runtimeSeed,
 } from "../src/components/avatar-custom";
 
 // An agent's avatar as one string: a face's seed as before, or a character, a pattern's number,
@@ -24,6 +25,10 @@ test("a seed with no marker is a face, as before", () => {
     "char:   ",
   ])
     expect(avatarOf(seed)).toEqual({ kind: "face" });
+});
+
+test("runtime: is the mark of whatever runtime the agent has now", () => {
+  expect(avatarOf(runtimeSeed)).toEqual({ kind: "runtime" });
 });
 
 test("a character is kept whole, trimmed, and cut to what a tile holds", () => {

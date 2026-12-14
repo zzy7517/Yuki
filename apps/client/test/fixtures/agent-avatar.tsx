@@ -18,13 +18,13 @@ crypto.randomUUID = (() => {
   return `${seed}-0000-4000-8000-000000000000`;
 }) as typeof crypto.randomUUID;
 
-function agentWith(seeds: string[]): AgentView {
+function agentWith(seeds: string[], runtime: string): AgentView {
   return {
     id: "a1",
     name: "Ada",
     instructions: "",
     persona: "",
-    runtime: "eta",
+    runtime,
     model: null,
     thinkingLevel: null,
     machineId: null,
@@ -36,10 +36,15 @@ function agentWith(seeds: string[]): AgentView {
   } as unknown as AgentView;
 }
 
-function Fixture(props: { seeds: string[]; save: string; phone: boolean }) {
+function Fixture(props: {
+  seeds: string[];
+  save: string;
+  phone: boolean;
+  runtime: string;
+}) {
   const host = createHost();
   const sent = signal<string[]>([]);
-  const agent = signal(agentWith(props.seeds));
+  const agent = signal(agentWith(props.seeds, props.runtime));
   const put = (next: AgentView) => {
     agent.set(next);
     host.state.update((state) => ({
@@ -92,12 +97,14 @@ void Promise.all([
   Storage.getItem("seeds"),
   Storage.getItem("save"),
   Storage.getItem("phone"),
-]).then(([seeds, save, phone]) =>
+  Storage.getItem("runtime"),
+]).then(([seeds, save, phone, runtime]) =>
   mount(() => (
     <Fixture
       seeds={seeds ? seeds.split(",") : []}
       save={save ?? "ok"}
       phone={phone === "1"}
+      runtime={runtime ?? "eta"}
     />
   )),
 );

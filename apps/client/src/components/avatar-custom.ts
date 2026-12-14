@@ -1,7 +1,8 @@
 /**
  * An agent's avatar as a string, so the host keeps it as it kept a face's seed (`avatarSeed`) and
  * nothing else changes: a face (the Pixelbot the seed draws), a character, one of a few
- * built-in patterns by number, or a picture of the user's own as a data URL. No address of a
+ * built-in patterns by number, a picture of the user's own as a data URL, or `runtime:` for the
+ * mark of whatever runtime the agent has now. No address of a
  * remote picture: what the avatar is, is in the string. A string that is not one of these is a
  * face's seed, and a pattern number that is not built in draws the agent's initial, never the raw
  * string.
@@ -12,7 +13,9 @@ export type Avatar =
   | { kind: "pattern"; number: number }
   /** A pattern number that is not built in: the agent's initial, never the raw string. */
   | { kind: "initial" }
-  | { kind: "image"; src: string };
+  | { kind: "image"; src: string }
+  /** The mark of the agent's runtime, drawn from the runtime it has now. */
+  | { kind: "runtime" };
 
 /** How many built-in patterns there are; a tile for each in the editor. */
 export const patternCount = 8;
@@ -20,9 +23,13 @@ export const patternCount = 8;
 /** The most a character avatar holds, in code points: an emoji with its modifiers, or two letters. */
 export const charMax = 4;
 
+/** `avatarSeed` for an agent that wears its runtime's mark, whichever runtime that is now. */
+export const runtimeSeed = "runtime:";
+
 /** What `avatarSeed` says, or that it says nothing (a face). */
 export function avatarOf(seed: string | null | undefined): Avatar {
   const value = seed ?? "";
+  if (value === runtimeSeed) return { kind: "runtime" };
   if (value.startsWith("char:")) {
     const text = [...value.slice(5).trim()].slice(0, charMax).join("");
     return text ? { kind: "char", text } : { kind: "face" };
