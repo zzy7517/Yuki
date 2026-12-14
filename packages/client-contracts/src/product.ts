@@ -1315,6 +1315,16 @@ export interface ConversationArgs {
     requestId: string;
     answer: ChatAnswer;
   };
+  /**
+   * How chats are named after what is said in them (`ChatNamingSettings` on the `conversations`
+   * list): a title from the first message, and an agent that tidies it once. Left out, a field
+   * keeps what it had; a value the setting does not offer is refused.
+   */
+  setSettings: {
+    mode?: ChatNamingMode;
+    agentId?: string | null;
+    model?: string | null;
+  };
   /** Moves the user's read mark forward to `seq` (never back, never past the newest row). */
   read: { conversationId: string; seq: number };
   /** The page of rows before `beforeSeq` (the newest when omitted), oldest first. */
@@ -1375,6 +1385,7 @@ export interface HistoryResult {
 
 export interface ConversationResults {
   create: { conversation: ConversationSummary };
+  setSettings: { settings: ChatNamingSettings };
   update: { conversation: ConversationSummary };
   invite: { conversation: ConversationSummary };
   remove: { conversation: ConversationSummary };

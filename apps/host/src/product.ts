@@ -36,7 +36,11 @@ import type { Args } from "./wire";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
 import { slashCatalog } from "./conversations/slash";
 import { RESTART_TEXT } from "./conversations/store";
-import { ChatTitles } from "./conversations/title";
+import {
+  ChatTitles,
+  namingSettings,
+  saveNamingSettings,
+} from "./conversations/title";
 import { Views } from "./conversations/views";
 import { createRepository } from "./git";
 import {
@@ -120,6 +124,8 @@ interface ProductDeps {
   worktreesDir: string;
   /** False leaves tasks where they are: the board alone, for a test of it. */
   taskRuns?: boolean | undefined;
+  /** How long an agent may take to tidy a chat's title; a test hands in a short one. */
+  namingTimeoutMs?: number | undefined;
   taskTools: TaskToolsHook;
   /** The tools a chat's session is opened with, as `taskTools` are a task's. */
   conversationTools: ConversationToolsHook;
@@ -406,15 +412,23 @@ export function registerProduct(deps: ProductDeps): Product {
     conversations: engine.conversations,
     timeline: engine.timeline,
   });
+  // What the host keeps that is not a row of anything (`settings.ts`): the chats' naming here,
+  // and the board's own in `tasks/`.
+  const settings = new Settings(store);
   // A chat of one is named after what is said in it first (`conversations/title.ts`): the title
   // is written after the user's row, and the reply it woke is never held up by it.
   const titles = new ChatTitles({
     conversations: engine.conversations,
     timeline: engine.timeline,
-    settings: new Settings(store),
+    agents,
+    sessions,
+    settings,
     changed: moved,
     warn: deps.warn,
     ...(deps.now === undefined ? {} : { now: deps.now }),
+    ...(deps.namingTimeoutMs === undefined
+      ? {}
+      : { tidyTimeoutMs: deps.namingTimeoutMs }),
   });
   const places = new Places({
     store,
@@ -560,7 +574,12 @@ export function registerProduct(deps: ProductDeps): Product {
     publish(
       wire,
       "conversations",
-      { list: () => views.summaries() },
+      {
+        list: () => views.summaries(),
+        // How chats are named after what is said in them: the settings are the host's own, and
+        // every client reads the same ones whatever machine it is on.
+        settings: () => namingSettings(settings),
+      },
       { eager: true },
     ),
   );
@@ -893,6 +912,15 @@ export function registerProduct(deps: ProductDeps): Product {
       showConversation(record.id);
       listsMoved();
       return { conversation: views.summary(record) };
+    }),
+    op(wire, "conversations", "setSettings", (args) => {
+      const naming = saveNamingSettings(settings, {
+        mode: args.raw("mode"),
+        agentId: args.raw("agentId"),
+        model: args.raw("model"),
+      });
+      wire.pushNow("conversations");
+      return { settings: naming };
     }),
     op(wire, "conversations", "update", (args) => {
       const id = args.string("conversationId");

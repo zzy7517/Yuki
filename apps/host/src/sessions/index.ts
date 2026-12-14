@@ -126,12 +126,22 @@ const NOTHING_TO_STOP: ReadonlySet<string> = new Set([
   "session_released",
 ]);
 
+/**
+ * What a session is for. A `chat` session is a member's side of a conversation; a `task` one is
+ * where a run works, and its `conversationId` is null; a `naming` one is a turn of the host's own
+ * (`oneshot`), over a chat's usage but belonging to none of its sides: what looks a chat's session
+ * up by its conversation never finds one, and clearing a chat's context never takes one away.
+ */
+export type SessionPurpose = "chat" | "task" | "naming";
+
 export interface SessionRecord {
   id: string;
   agentId: string;
   conversationId: string | null;
   /** The task this session works on, when it is a task's: then `conversationId` is null. */
   taskId: string | null;
+  /** What it is for (`SessionPurpose`): a chat's side, a task's run, or one turn of the host's. */
+  purpose: SessionPurpose;
   runtime: string;
   /** What the runtime calls it; null until it opens. */
   nativeId: string | null;
@@ -161,7 +171,7 @@ export interface SessionRecord {
 }
 
 const COLUMNS =
-  "id, agent_id, conversation_id, task_id, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage";
+  "id, agent_id, conversation_id, task_id, purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage";
 
 /** The host's tools of one task session, served over MCP: what a runtime session is opened with, and how to stop serving them. */
 export interface TaskToolServer {
@@ -226,6 +236,7 @@ function recordOf(row: Row): SessionRecord {
     agentId: row.agent_id as string,
     conversationId: (row.conversation_id as string | null) ?? null,
     taskId: (row.task_id as string | null) ?? null,
+    purpose: row.purpose as SessionPurpose,
     runtime: row.runtime as string,
     nativeId: (row.native_id as string | null) ?? null,
     cwd: row.cwd as string,
@@ -1663,6 +1674,7 @@ export class Sessions {
       agentId: agent.id,
       conversationId: null,
       taskId,
+      purpose: "task",
       runtime: agent.runtime,
       nativeId: null,
       cwd,
@@ -1781,7 +1793,7 @@ export class Sessions {
   /** The session that holds an agent's side of a conversation now. */
   of(agentId: string, conversationId: string): SessionRecord | undefined {
     const row = this.#store.get<Row>(
-      `SELECT ${COLUMNS} FROM session WHERE agent_id = ? AND conversation_id = ? AND retired = 0`,
+      `SELECT ${COLUMNS} FROM session WHERE agent_id = ? AND conversation_id = ? AND purpose = 'chat' AND retired = 0`,
       agentId,
       conversationId,
     );
@@ -1802,6 +1814,7 @@ export class Sessions {
       agentId: agent.id,
       conversationId,
       taskId: null,
+      purpose: "chat",
       runtime: agent.runtime,
       nativeId: null,
       cwd,
@@ -1826,6 +1839,89 @@ export class Sessions {
     });
     this.#show(record);
     return record;
+  }
+
+  /**
+   * One turn in a session of the host's own: `prompt` given as it is (verbatim, with no agent's
+   * instructions around it), its answer, and the session retired as soon as it ends.
+   *
+   * This is how a chat's title is tidied (`conversations/title.ts`) without borrowing the chat's
+   * own session: what is asked here never enters the conversation's context. It is no side of any
+   * chat (`purpose: "naming"`), so nothing that reads a chat's sessions finds it; what it spends
+   * is the chat's all the same, since its row names the conversation. A turn that runs past
+   * `timeoutMs` is stopped, and what it had said by then is thrown away.
+   */
+  async oneshot(
+    agent: AgentSnapshot,
+    input: {
+      /** The chat whose spending this is; null for a turn that belongs to no chat. */
+      conversationId: string | null;
+      /** Where it opens: the agent's own directory, so nothing of a project is in reach. */
+      cwd: string;
+      /** What it is asked, word for word. */
+      prompt: string;
+      /** What the session is called while it is open. */
+      name: string;
+      /** How long the one turn may take. */
+      timeoutMs: number;
+    },
+  ): Promise<{ text: string; end: RunEnd; elapsedMs: number }> {
+    const now = this.#now();
+    const record: SessionRecord = {
+      id: newId(),
+      agentId: agent.id,
+      conversationId: input.conversationId,
+      taskId: null,
+      purpose: "naming",
+      runtime: agent.runtime,
+      nativeId: null,
+      cwd: input.cwd,
+      model: modelIdOf(agent.model),
+      retired: false,
+      createdAt: now,
+      updatedAt: now,
+      lastSeq: 0,
+      context: null,
+      remoteSeq: null,
+    };
+    this.#insert(record);
+    const started = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const running = this.run(record, agent, input.prompt, input.name, {
+        verbatim: true,
+      });
+      const late = new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), input.timeoutMs);
+      });
+      const outcome = await Promise.race([running, late]);
+      if (outcome === undefined) {
+        // Asked to stop, and waited for: the turn ends as one that was stopped, not as an answer.
+        await this.stop(record.id).catch(() => undefined);
+        await running.catch(() => undefined);
+        return {
+          text: "",
+          end: { status: "aborted" },
+          elapsedMs: Date.now() - started,
+        };
+      }
+      return {
+        text: answerOf(outcome.rows),
+        end: outcome.end,
+        elapsedMs: Date.now() - started,
+      };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      // Over as soon as it answered: the row says so, and its process is let go now rather than
+      // when it goes idle.
+      this.#store.run(
+        "UPDATE session SET retired = 1, updated_at = ? WHERE id = ?",
+        this.#now(),
+        record.id,
+      );
+      const live = this.#live.get(record.id);
+      if (live !== undefined) void this.#letGo(live);
+    }
   }
 
   /* ---------------------------------------------------------------- running */
@@ -2234,13 +2330,13 @@ export class Sessions {
     await Promise.all(live.map((one) => this.#letGo(one)));
     const records = this.#store
       .all<Row>(
-        `SELECT ${COLUMNS} FROM session WHERE conversation_id = ? AND retired = 0`,
+        `SELECT ${COLUMNS} FROM session WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0`,
         conversationId,
       )
       .map(recordOf);
     this.#store.transaction(() => {
       this.#store.run(
-        "UPDATE session SET retired = 1, updated_at = ? WHERE conversation_id = ? AND retired = 0",
+        "UPDATE session SET retired = 1, updated_at = ? WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0",
         this.#now(),
         conversationId,
       );
@@ -2996,11 +3092,12 @@ export class Sessions {
 
   #insert(record: SessionRecord): void {
     this.#store.run(
-      "INSERT INTO session (id, agent_id, conversation_id, task_id, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO session (id, agent_id, conversation_id, task_id, purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       record.id,
       record.agentId,
       record.conversationId,
       record.taskId,
+      record.purpose,
       record.runtime,
       record.nativeId,
       record.cwd,
@@ -3233,6 +3330,17 @@ export class Sessions {
   #changed(sessionId: string): void {
     this.#wire.push(`sessions.${sessionId}`);
   }
+}
+
+/** What a turn answered: the text of its assistant messages, oldest first. */
+function answerOf(rows: readonly AgentMessage[]): string {
+  const said: string[] = [];
+  for (const row of rows) {
+    if (row.role !== "assistant") continue;
+    for (const block of row.content)
+      if (block.type === "text") said.push(block.text);
+  }
+  return said.join("\n").trim();
 }
 
 function shownTaskStatus(

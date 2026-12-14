@@ -169,6 +169,8 @@ export interface WorldOptions {
   now?: (() => number) | undefined;
   /** False leaves tasks where they are: the board alone, for a test of it. */
   taskRuns?: boolean | undefined;
+  /** How long an agent may take to tidy a chat's title; a test hands in a short one. */
+  namingTimeoutMs?: number | undefined;
   /** How SSH hosts are reached; a test hands in a fake `ssh` and a config directory of its own. */
   ssh?: HostOptions["ssh"];
 }
@@ -208,6 +210,9 @@ export class World {
       ...(options.timer === undefined ? {} : { timer: options.timer }),
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.taskRuns === undefined ? {} : { taskRuns: options.taskRuns }),
+      ...(options.namingTimeoutMs === undefined
+        ? {}
+        : { namingTimeoutMs: options.namingTimeoutMs }),
       ...(options.ssh === undefined ? {} : { ssh: options.ssh }),
     });
     const client = connect(`${host.url.replace("http://", "ws://")}/ws`);
