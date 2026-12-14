@@ -12,6 +12,7 @@ import type {
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import { describe, expect, it } from "vitest";
 import type { Settings } from "../src/settings";
+import { inboundText, type ChannelMark } from "../src/channels/mark";
 import { namingSettings, saveNamingSettings } from "../src/conversations/title";
 import {
   refused,
@@ -924,6 +925,41 @@ describe("a chat named through an agent", () => {
       expect(failed.error).toContain("the model is not signed in");
     } finally {
       await two.stop();
+    }
+  });
+
+  it("names a chat whose first message arrived through a channel, without the platform header", async () => {
+    const agent = claude("Login bug fix");
+    const one = await World.start({ runtimes: registryOf(agent.runtime) });
+    try {
+      const { agent: ada, conversation } = await one.chat();
+      await one.call("conversations", "setSettings", {
+        mode: "refined",
+        agentId: ada.id,
+      });
+      const mark: ChannelMark = {
+        channelId: "ch-1",
+        platform: "telegram",
+        senderId: "42",
+        senderName: "Alice",
+        replyTo: "42",
+      };
+      const sent = await one.host.product.engine.send({
+        conversationId: conversation.id,
+        text: inboundText(mark, "Fix the login bug\non mobile"),
+        channel: mark,
+      });
+      await until(
+        () => nameOf(one, conversation.id) === "Login bug fix",
+        "channel message to name and tidy the chat",
+      );
+      await one.settled(conversation.id, sent.message.id, "done");
+      expect(agent.asked).toHaveLength(1);
+      expect(agent.asked[0]).toContain("Fix the login bug\non mobile");
+      expect(agent.asked[0]).not.toContain("[telegram]");
+      expect(agent.asked[0]).not.toContain("> Fix");
+    } finally {
+      await one.stop();
     }
   });
 });
