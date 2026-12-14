@@ -318,7 +318,6 @@ function Page(props: {
           phone={layout === "phone"}
           tablet={layout === "tablet"}
           onClose={noop}
-          onModelServices={noop}
           onRuntimes={() => props.calls.set(["open Runtimes"])}
         />
       ) : (

@@ -190,7 +190,7 @@ function depsOf(options: {
   const currentConversation = options.conversation ?? conversation;
   const people = [
     ...(options.people ?? [
-      agentOf("ada", "Ada", null, "eta"),
+      agentOf("ada", "Ada", null, "codex"),
       agentOf("lin", "Lin", HERE.id),
       agentOf("bo", "Bo", FAR.id),
     ]),
@@ -343,7 +343,7 @@ describe("the tools of a chat session", () => {
     expect(said.text).toBe(
       [
         "Agents of this host:",
-        "- Ada (ada), eta on This computer, idle: can take work in this chat",
+        "- Ada (ada), codex on This computer, idle: can take work in this chat",
         "- Lin (lin), claude on This computer, idle: can take work in this chat",
         "- Bo (bo), claude on gpu-box, working on something: cannot take it here, gpu-box is where it runs, and this chat works in Notes on This computer",
       ].join("\n"),

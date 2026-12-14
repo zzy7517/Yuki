@@ -505,10 +505,6 @@ export function Settings(
             phone={phone()}
             tablet={props.layout === "tablet"}
             onClose={() => agent.set(undefined)}
-            onModelServices={() => {
-              agent.set(undefined);
-              section.set("Model services");
-            }}
             onRuntimes={() => {
               agent.set(undefined);
               section.set("Runtimes");

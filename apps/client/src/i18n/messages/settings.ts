@@ -201,7 +201,6 @@ export const settingsMessages = {
     "Eta 自有网关：一个密钥即可使用多个模型",
   ],
   finishSignIn: ["Finish sign-in", "完成登录"],
-  followProject: ["Follow the project", "跟随项目"],
   localModels: ["Local models", "本机模型"],
   modelDefault: ["Model default", "跟随模型默认"],
   modelIdsSeparatedByCommas: [
@@ -369,10 +368,6 @@ export const settingsMessages = {
   thinkingUnknown: [
     "This model's levels are not known; the one you pick is sent as it is.",
     "不知道这个模型支持哪些档位，会按你选的原样发送。",
-  ],
-  thinkingUndeclared: [
-    "This model declares no thinking levels, so eta sends none. Refresh its model source to read them.",
-    "这个模型没有声明思考档，eta 不会发送思考参数。可以刷新模型源重新读取。",
   ],
   thinkingNone: [
     "This runtime has no thinking level for this model",

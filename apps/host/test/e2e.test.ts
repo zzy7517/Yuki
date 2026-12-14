@@ -326,7 +326,7 @@ describe("what the host offers", () => {
       // This host has no loop of its own, no plugins, and one machine.
       await refused(
         world.call("agents", "create", { name: "Eta", runtime: "eta" }),
-        "no_loop",
+        "unknown_runtime",
       );
       await refused(
         world.call("agents", "create", { name: "Pi", runtime: "pi" }),

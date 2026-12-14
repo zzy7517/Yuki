@@ -101,7 +101,7 @@ function Fixture(props: {
             {
               id: "agent-lin",
               name: "Lin",
-              runtime: "eta",
+              runtime: "codex",
               status: "online",
             },
           ],

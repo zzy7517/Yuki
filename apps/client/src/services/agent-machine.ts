@@ -1,5 +1,4 @@
 import type { AgentRuntime, MachineView } from "@eta/client-contracts";
-import { isExternalRuntime } from "@eta/client-contracts";
 import { localizedText } from "../i18n";
 
 /** Minimal agent shape accepted by pickers and test fixtures alike. */
@@ -8,21 +7,12 @@ export interface AgentMachineRef {
   machineId?: string | null | undefined;
 }
 
-/** Whether an agent's runtime is external to eta's own loop. */
-function isExternalAgent(agent: AgentMachineRef): boolean {
-  return agent.runtime !== undefined && isExternalRuntime(agent.runtime);
-}
-
-/**
- * Whether `agent` can participate or run in a regular project hosted on `machineId`.
- * Built-in `"eta"` agents (or fixtures omitting `runtime` / `machineId`) are always allowed; when
- * `machineId` is unknown (`undefined`), the check stays permissive for minimal fixtures.
- */
+/** A runtime is bound to one machine. Stay permissive for incomplete rows. */
 export function agentAllowedOnMachine(
   agent: AgentMachineRef,
   machineId: string | undefined,
 ): boolean {
-  if (!isExternalAgent(agent)) return true;
+  if (agent.runtime === undefined) return true;
   if (machineId === undefined) return true;
   return agent.machineId === machineId;
 }
@@ -47,7 +37,7 @@ export function onlyOnMachineNote(
 
 /**
  * The machine an agent is on, as the third phase counts it: the one it is pinned to, and this
- * computer (`primaryId`) for one that says nothing (eta's own runtime, or an older host's row).
+ * computer (`primaryId`) for one that says nothing (an older host's row).
  */
 export function machineOfAgent(
   agent: AgentMachineRef,

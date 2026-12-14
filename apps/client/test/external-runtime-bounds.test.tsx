@@ -15,7 +15,8 @@ function openPage(page: string, locale: "en-US" | "zh-CN" = "en-US") {
 test("agent creator auto-pins primary, hides Follow the project and Persona on external runtime, and creates pinned agent", async () => {
   const app = await openPage("new-agent");
   expect(app.shows("label:Runs on")).toBe(true);
-  expect(app.texts()).toContain("Follow the project");
+  expect(app.texts()).not.toContain("Follow the project");
+  expect(app.texts()).toContain("studio");
   expect(app.shows("label:Persona")).toBe(false);
 
   await app.type("label:Name", "NewCody");
@@ -48,45 +49,6 @@ test("agent creator auto-pins primary, hides Follow the project and Persona on e
   });
 });
 
-test("agent editor keeps the agent's machine, said and no choice; an external runtime is pinned to this computer by the form", async () => {
-  const app = await openPage("edit-eta");
-  expect(app.shows("label:Persona")).toBe(true);
-  // Where it runs is said once, and is no choice: the host refuses a change (`machine_fixed`).
-  expect(app.shows("label:Follow the project")).toBe(true);
-  expect(app.enabled("label:Follow the project")).toBe(false);
-  expect(app.shows("label:studio (primary)")).toBe(false);
-  expect(app.texts()).toContain(
-    "An agent keeps the machine it was made on: its folder, its conversations and its sessions are there. To run on another machine, make another agent.",
-  );
-
-  // An external runtime needs a machine: the form pins it to this computer, where the host
-  // counts this agent anyway, and says so in its place.
-  await app.press("label:Runtime");
-  await app.waitFor("label:Claude Code");
-  await app.press("label:Claude Code");
-  expect(app.shows("label:Persona")).toBe(false);
-  await app.waitFor("label:studio (primary)");
-  expect(app.enabled("label:studio (primary)")).toBe(false);
-  expect(app.shows("label:Follow the project")).toBe(false);
-  await app.press("label:Instructions");
-  expect(app.shows("label:Persona")).toBe(false);
-
-  await app.press("label:Save");
-  await app.waitUntil(() =>
-    app.texts().some((line) => line.startsWith("agents.update ")),
-  );
-  const callLine = app
-    .texts()
-    .find((line) => line.startsWith("agents.update "))!;
-  const args = JSON.parse(callLine.slice("agents.update ".length));
-  expect(args).toMatchObject({
-    agentId: "a-eta",
-    runtime: "claude",
-    machineId: "m-primary",
-    persona: "",
-  });
-});
-
 test("a saved external agent keeps its machine too: the row says which, and nothing else can be picked", async () => {
   const app = await openPage("edit-ext");
   await app.waitFor("label:studio (primary)");
@@ -113,8 +75,6 @@ test("agent setting subtitle and Captain proposal card omit persona for external
   // Phone AgentSetting shows instructions, never legacy persona string.
   expect(texts).not.toContain("legacy-should-hide");
   expect(texts.some((t) => t.includes("Work on studio"))).toBe(true);
-  // eta proposal shows Persona ("Executor"), external proposal hides legacy persona ("legacy-hidden").
-  expect(texts).toContain("Executor");
   expect(texts).not.toContain("legacy-hidden");
 });
 
@@ -198,13 +158,4 @@ test("modelWarning shows See it in Runtimes instead of Go to model services for 
   await ext.press("label:See it in Runtimes");
   await ext.waitFor("text:open Runtimes");
   expect(ext.texts()).not.toContain("open modelServices");
-
-  const eta = await openPage("edit-eta-missing-model");
-  await eta.waitFor(
-    "text:This model is no longer available. Choose another one.",
-  );
-  expect(eta.shows("label:Go to model services")).toBe(true);
-  await eta.press("label:Go to model services");
-  await eta.waitFor("text:open modelServices");
-  expect(eta.texts()).not.toContain("open Runtimes");
 });

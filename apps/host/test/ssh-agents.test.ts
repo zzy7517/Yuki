@@ -1604,7 +1604,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         "agent_other_machine",
       );
       expect(world.members(conversation.id)).toHaveLength(1);
-      // An agent's machine does not change, and the built-in runtime is never on an SSH host.
+      // An agent's machine does not change, and a retired runtime is unknown.
       await refused(
         world.call("agents", "update", { agentId: far.id, machineId: null }),
         "machine_fixed",
@@ -1615,7 +1615,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
           runtime: "eta",
           machineId: host.machineId,
         }),
-        "runtime_not_on_machine",
+        "unknown_runtime",
       );
       // A runtime the machine has not.
       await refused(

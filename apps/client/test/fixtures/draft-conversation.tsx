@@ -91,8 +91,7 @@ function Fixture() {
     sample.agentId = null;
     sample.text = "";
   }
-  // The agents, the project and the chat the draft is in, for the form's pickers: one agent on
-  // this project's machine, one on another, and one of eta's own that runs anywhere.
+  // Ada and Lin run here. Only Bo runs on the machine hosting GPU Repo.
   if (
     scenario === "eta://fixture/pick" ||
     scenario === "eta://fixture/cross-project"
@@ -110,8 +109,8 @@ function Fixture() {
               {
                 id: "Ada",
                 name: "Ada",
-                runtime: "eta",
-                machineId: null,
+                runtime: "codex",
+                machineId: "here",
                 systemRole: null,
               },
               {

@@ -92,9 +92,9 @@ const runtimeLabels: Record<string, string> = {
   vibe: "Mistral Vibe",
 };
 
-/** A runtime's name: eta's own as the interface calls it, a known CLI as its maker does. */
+/** A runtime's name: the CLI's brand where known. */
 export function runtimeName(id: string): string {
-  return id === "eta" ? uiText("etaBuiltIn") : (runtimeLabels[id] ?? id);
+  return runtimeLabels[id] ?? id;
 }
 
 /**
@@ -143,7 +143,9 @@ export function machineRefusalText(
         : uiText("refusalMachineOfflineUnknown");
     }
     case "runtime_not_on_machine": {
-      const runtime = runtimeName(refused.runtime ?? "eta");
+      const runtime = refused.runtime
+        ? runtimeName(refused.runtime)
+        : uiText("runtime");
       const machine = refused.machineId
         ? names.machine?.(refused.machineId)
         : undefined;

@@ -87,21 +87,21 @@ const runtimes: AgentRuntimeInfo[] = [
 
 const agents: AgentView[] = [
   {
-    id: "a-eta",
+    id: "a-ada",
     name: "Ada",
     instructions: "Help everywhere",
-    persona: "Executor",
-    runtime: "eta",
-    model: "anthropic:sonnet",
+    persona: "",
+    runtime: "codex",
+    model: "codex:default",
     thinkingLevel: null,
-    machineId: null,
+    machineId: "m-primary",
     plugins: [],
     skippedPlugins: [],
     systemRole: null,
     avatarSeed: null,
     avatarSeeds: [],
     home: "/agents/ada",
-    homeProjectId: "p-home-eta",
+    homeProjectId: "p-home-ada",
     status: "idle",
     createdAt: now,
     updatedAt: now,
@@ -186,26 +186,6 @@ const agents: AgentView[] = [
     createdAt: now,
     updatedAt: now,
   },
-  {
-    id: "a-eta-missing-model",
-    name: "EtaMissingModel",
-    instructions: "Missing eta model",
-    persona: "",
-    runtime: "eta",
-    model: "anthropic:removed",
-    thinkingLevel: null,
-    machineId: null,
-    plugins: [],
-    skippedPlugins: [],
-    systemRole: null,
-    avatarSeed: null,
-    avatarSeeds: [],
-    home: "/agents/eta-missing",
-    homeProjectId: "p-home-eta-missing",
-    status: "idle",
-    createdAt: now,
-    updatedAt: now,
-  },
 ];
 
 const projects: ProjectView[] = [
@@ -240,7 +220,7 @@ const primaryGroup: ConversationSummary = {
   projectId: "p-primary",
   kind: "group",
   name: "Studio Team",
-  stewardId: "a-eta",
+  stewardId: "a-ada",
   archived: false,
   unread: 0,
   readSeq: 0,
@@ -248,7 +228,7 @@ const primaryGroup: ConversationSummary = {
   preview: "",
   lastMessageAt: null,
   participants: [
-    { agentId: "a-eta", sessionId: null, lastSeq: 0, status: "idle" },
+    { agentId: "a-ada", sessionId: null, lastSeq: 0, status: "idle" },
     { agentId: "a-ext-primary", sessionId: null, lastSeq: 0, status: "idle" },
     { agentId: "a-ext-daemon", sessionId: null, lastSeq: 0, status: "idle" },
   ],
@@ -278,8 +258,8 @@ const primaryTask: BoardTaskDetail = {
   title: "Studio task",
   description: "Check mentions",
   status: "in_review",
-  createdBy: { kind: "agent", agentId: "a-eta" },
-  assigneeAgentId: "a-eta",
+  createdBy: { kind: "agent", agentId: "a-ada" },
+  assigneeAgentId: "a-ada",
   conversationId: "c-primary",
   projectId: "p-primary",
   originConversationId: "c-primary",
@@ -294,25 +274,6 @@ const primaryTask: BoardTaskDetail = {
   ancestors: [],
   artifacts: [],
   comments: 0,
-  createdAt: now,
-  updatedAt: now,
-};
-
-const etaProposal: CaptainOperationView = {
-  id: "op-eta",
-  kind: "create_agent",
-  status: "pending",
-  requiresApproval: true,
-  actorAgentId: "captain",
-  payload: {
-    name: "EtaScout",
-    purpose: "Review code",
-    persona: "Executor",
-    model: "anthropic:sonnet",
-    runtime: "eta",
-  },
-  result: null,
-  error: null,
   createdAt: now,
   updatedAt: now,
 };
@@ -400,13 +361,6 @@ function Fixture() {
         sections: { task: primaryTask, activity: [] },
       },
       providers: { version: 1, revisions: {}, sections: { config: providers } },
-      personas: {
-        version: 1,
-        revisions: {},
-        sections: {
-          cards: [{ id: "Executor", name: "Executor", description: "Exec" }],
-        },
-      },
     },
   }));
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
@@ -444,7 +398,7 @@ function MembersHarness() {
     name: "Studio App",
     projectId: "p-primary",
   });
-  const agentIds = signal<string[]>(["a-eta"]);
+  const agentIds = signal<string[]>(["a-ada"]);
   return (
     <View style={{ gap: 8 }}>
       <Button
@@ -506,48 +460,16 @@ function Page(props: {
     <View style={{ flex: 1 }}>
       <Text>{props.calls().join("\n")}</Text>
       {props.page === "new-agent" ? (
-        <AgentEditor phone={false} onClose={noop} onModelServices={noop} />
-      ) : props.page === "edit-eta" ? (
-        <AgentEditor
-          id="a-eta"
-          phone={false}
-          onClose={noop}
-          onModelServices={noop}
-        />
+        <AgentEditor phone={false} onClose={noop} />
       ) : props.page === "edit-ext" ? (
-        <AgentEditor
-          id="a-ext-primary"
-          phone={false}
-          onClose={noop}
-          onModelServices={noop}
-        />
+        <AgentEditor id="a-ext-primary" phone={false} onClose={noop} />
       ) : props.page === "edit-null-ext" ? (
-        <AgentEditor
-          id="a-ext-null"
-          phone={false}
-          onClose={noop}
-          onModelServices={noop}
-        />
+        <AgentEditor id="a-ext-null" phone={false} onClose={noop} />
       ) : props.page === "edit-ext-missing-model" ? (
         <AgentEditor
           id="a-ext-missing-model"
           phone={false}
           onClose={noop}
-          onModelServices={() =>
-            props.calls.set([...props.calls(), "open modelServices"])
-          }
-          onRuntimes={() =>
-            props.calls.set([...props.calls(), "open Runtimes"])
-          }
-        />
-      ) : props.page === "edit-eta-missing-model" ? (
-        <AgentEditor
-          id="a-eta-missing-model"
-          phone={false}
-          onClose={noop}
-          onModelServices={() =>
-            props.calls.set([...props.calls(), "open modelServices"])
-          }
           onRuntimes={() =>
             props.calls.set([...props.calls(), "open Runtimes"])
           }
@@ -555,7 +477,6 @@ function Page(props: {
       ) : props.page === "list-and-proposals" ? (
         <View style={{ gap: 16 }}>
           <AgentSetting agent={extAgent} phone onPress={noop} />
-          <Proposal operation={etaProposal} />
           <Proposal operation={extProposal} />
         </View>
       ) : props.page === "conv-members" ? (
@@ -567,7 +488,7 @@ function Page(props: {
           conversationId="c-primary"
           members={[
             {
-              agentId: "a-eta",
+              agentId: "a-ada",
               sessionId: null,
               lastSeq: 0,
               status: "idle",

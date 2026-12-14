@@ -65,11 +65,11 @@ test("the runtime's default is a choice, kept as no model", async () => {
 
 test("a level the new model does not take is cleared with the model, and said", async () => {
   const app = await page();
-  // hy is on proxy:hy with the level high; Plain takes none.
+  // hy is on codex:hy with the level high; Plain takes none.
   await app.press(hyMenu);
   await app.press("label:Plain");
   await app.waitFor(
-    'text:Sent: agents.update {"agentId":"hy","model":"proxy:plain","thinkingLevel":null}',
+    'text:Sent: agents.update {"agentId":"hy","model":"codex:plain","thinkingLevel":null}',
   );
   expect(app.texts()).toContain(
     "The new model does not take high; set back to the model's default.",

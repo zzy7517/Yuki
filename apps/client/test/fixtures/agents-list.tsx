@@ -2,7 +2,6 @@ import type {
   AgentRuntimeInfo,
   AgentView,
   MachineView,
-  ProvidersView,
 } from "@eta/client-contracts";
 import { mount, signal, Storage, Text, View } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
@@ -13,7 +12,7 @@ import { createHost, Host } from "../../src/services/host";
 
 // Settings' list of agents over a scripted host (fixtures/thinking.tsx's models and runtimes):
 // - cody runs on Claude Code of the primary, which names sonnet (its default) and opus;
-// - hy runs on eta's own runtime, on proxy:hy with the level high (proxy:plain takes none);
+// - hy runs on Codex with the level high (Plain only takes off);
 // - kai runs on Cursor CLI, which is not signed in and names no models.
 // Every `agents.update` is listed as `agents.update <args>`, newest last; the row pressed opens
 // `opened:<id>`. Storage `phone` draws the phone's rows.
@@ -41,29 +40,24 @@ const machines: MachineView[] = [
   },
 ];
 
-const providers = {
-  providers: [
-    {
-      id: "proxy",
-      name: "Proxy",
-      kind: "openai-compatible",
-      baseUrl: "http://127.0.0.1:3425/v1",
-      hasApiKey: true,
-      models: [
-        {
-          id: "hy",
-          name: "Hy",
-          reasoning: true,
-          reasoningEfforts: ["high"],
-          thinkingMode: "both",
-        },
-        { id: "plain", name: "Plain", reasoning: false },
-      ],
-    },
-  ],
-} as unknown as ProvidersView;
-
 const runtimes: AgentRuntimeInfo[] = [
+  {
+    id: "codex",
+    label: "Codex",
+    status: "available",
+    models: [
+      { id: "flash", name: "Flash", default: true, efforts: ["high", "max"] },
+      { id: "hy", name: "Hy", default: false, efforts: ["none", "high"] },
+      { id: "plain", name: "Plain", default: false, efforts: ["none"] },
+      {
+        id: "thinks",
+        name: "Thinks",
+        default: false,
+        efforts: [],
+        effortsUnknown: true,
+      },
+    ],
+  },
   {
     id: "claude",
     label: "Claude Code",
@@ -110,7 +104,7 @@ const agent = (
 
 const agents = [
   agent("cody", "claude", "claude:sonnet", null, "m-primary"),
-  agent("hy", "eta", "proxy:hy", "high", null),
+  agent("hy", "codex", "codex:hy", "high", "m-primary"),
   agent("kai", "cursor", null, null, "m-primary"),
 ];
 
@@ -156,7 +150,6 @@ function Fixture(props: { phone: boolean }) {
     targets: {
       machines: { version: 1, revisions: {}, sections: { list: machines } },
       agents: { version: 1, revisions: {}, sections: { list: agents } },
-      providers: { version: 1, revisions: {}, sections: { config: providers } },
     },
   }));
   host.call = async <T,>(target: string, action: string, args?: unknown) => {

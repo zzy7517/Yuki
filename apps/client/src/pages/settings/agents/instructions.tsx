@@ -1,9 +1,6 @@
 import type { AgentForm } from "./form";
-import { isExternalRuntime } from "@eta/client-contracts";
 import { View } from "nsh";
 import {
-  ActionItem,
-  ActionMenu,
   colors,
   Field,
   Label,
@@ -14,9 +11,8 @@ import {
 import { space } from "../../../components/tokens";
 import { formatLocale, localizedText, uiText } from "../../../i18n";
 
-import { useHost } from "../../../services/host";
 import { SectionHeader } from "../section";
-import { EditorRow, focusOnOpen } from "./editor-row";
+import { focusOnOpen } from "./editor-row";
 
 /** The instructions field: creating on a phone, creating elsewhere, and editing. */
 const phoneCreateHeight = 248;
@@ -24,76 +20,8 @@ const createHeight = 240;
 const editHeight = 192;
 
 const agentInstructionsLimit = 10_000;
-export function PersonaField(props: { form: AgentForm }) {
-  const {
-    stacked,
-    phoneEditor,
-    customPersona,
-    selectStyle,
-    fieldStyle,
-    persona,
-  } = props.form;
-  const personaDefault = () =>
-    localizedText("Project default", "使用项目默认人设");
-  const host = useHost();
-  const cards = () =>
-    host.list<{ id: string; name: string; description: string }>(
-      "personas",
-      "cards",
-    );
-  return (
-    <EditorRow
-      label={uiText("persona")}
-      stack={stacked()}
-      phone={phoneEditor()}
-    >
-      <If
-        when={customPersona()}
-        else={
-          <ActionMenu
-            label={uiText("persona")}
-            value={
-              cards().find((item) => item.id === persona())?.name ??
-              (persona() || personaDefault())
-            }
-            triggerStyle={selectStyle()}
-          >
-            <ActionItem
-              label={personaDefault()}
-              checked={!persona()}
-              onSelect={() => persona.set("")}
-            />
-            <Each of={cards()} key={(entry) => entry.id}>
-              {(entry) => (
-                <ActionItem
-                  label={entry().name}
-                  checked={persona() === entry().id}
-                  onSelect={() => persona.set(entry().id)}
-                />
-              )}
-            </Each>
-            <ActionItem
-              label={localizedText("Custom name…", "输入自定义名称…")}
-              onSelect={() => customPersona.set(true)}
-            />
-          </ActionMenu>
-        }
-      >
-        <Field
-          label={uiText("persona")}
-          placeholder={personaDefault()}
-          value={persona()}
-          onChange={persona.set}
-          onSubmit={() => customPersona.set(false)}
-          style={fieldStyle()}
-        />
-      </If>
-    </EditorRow>
-  );
-}
-
 export function AgentInstructions(props: { form: AgentForm }) {
-  const { creating, instructions, saved, phoneEditor, runtime } = props.form;
+  const { creating, instructions, saved, phoneEditor } = props.form;
   const c = colors();
   const type = textFaces();
   const limit = () =>
@@ -214,9 +142,6 @@ export function AgentInstructions(props: { form: AgentForm }) {
             {instructionsHelp()}
           </Label>
         </View>
-        <If when={!isExternalRuntime(runtime())}>
-          <PersonaField form={props.form} />
-        </If>
       </View>
     </If>
   );

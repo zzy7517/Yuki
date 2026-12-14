@@ -38,7 +38,7 @@ const agent = (
   name,
   instructions: "",
   persona: "",
-  runtime: "eta",
+  runtime: "codex",
   model: "fake:model",
   thinkingLevel: null,
   machineId: null,

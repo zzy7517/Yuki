@@ -82,12 +82,7 @@ function Fixture(props: {
         <Text>{`Sent: ${sent().join(", ")}`}</Text>
         <Text>{`Kept: ${agent().avatarSeeds.join(" ")}`}</Text>
         <Text>{`Drawn: ${drawn().join(" ")}`}</Text>
-        <AgentEditor
-          id="a1"
-          phone={props.phone}
-          onClose={noop}
-          onModelServices={noop}
-        />
+        <AgentEditor id="a1" phone={props.phone} onClose={noop} />
       </View>
     </Host.Provider>
   );
@@ -104,7 +99,7 @@ void Promise.all([
       seeds={seeds ? seeds.split(",") : []}
       save={save ?? "ok"}
       phone={phone === "1"}
-      runtime={runtime ?? "eta"}
+      runtime={runtime ?? "acp.custom"}
     />
   )),
 );

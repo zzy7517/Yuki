@@ -2,7 +2,6 @@ import { inputFace, corner, Skin } from "../components/window-style";
 import type { LlmModel, ProvidersView } from "@eta/client-contracts";
 import type { TextStyle, ViewStyle } from "nsh";
 import type { SelectItem, SelectProps } from "nsh/base";
-import { etaModelThinking } from "@eta/client-contracts";
 import { safeArea, signal, View } from "nsh";
 import { Select } from "nsh/base";
 import {
@@ -240,10 +239,7 @@ export function LayoutSelect(
   );
 }
 
-/**
- * The models an eta agent can run on, each with the thinking levels it declares
- * (`etaModelThinking`), so a level picker offers what the model takes.
- */
+/** Models available from the host’s configured services. */
 export function useModels() {
   const host = useHost();
   return () => {
@@ -257,7 +253,6 @@ export function useModels() {
           id: `llm:${model.id}`,
           name: model.name,
           provider: "Gateway",
-          thinking: etaModelThinking(model),
         })),
       ...configured
         .filter((provider) => provider.id !== "llm")
@@ -266,7 +261,6 @@ export function useModels() {
             id: `${provider.id}:${model.id}`,
             name: model.name ?? model.id,
             provider: provider.name,
-            thinking: etaModelThinking(model),
           })),
         ),
     ];

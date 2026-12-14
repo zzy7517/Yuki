@@ -125,7 +125,9 @@ test("what the machine says it has is what can be picked: an id this page cannot
   const odd = await runtimeMenu("eta://fixture/agent-runtimes-odd");
   expect(odd.shows("label:Kimi")).toBe(false);
   expect(odd.shows("label:Scripted")).toBe(false);
-  expect(odd.enabled("label:Claude Code")).toBe(false);
+  // The current fallback stays readable. Other missing runtimes cannot be picked.
+  expect(odd.enabled("label:Claude Code")).toBe(true);
+  expect(odd.enabled("label:Codex")).toBe(false);
   expect(odd.texts()).toContain("Not installed");
   expect(odd.texts()).toContain(
     "Nothing that can run an agent is installed on this machine. Install one in a terminal there, then retry.",
@@ -141,7 +143,7 @@ test("what the machine says it has is what can be picked: an id this page cannot
   ).toBe(false);
   // Nothing at all: said so, and the usual names are not offered as if they were there.
   const none = await runtimeMenu("eta://fixture/agent-runtimes-none");
-  expect(none.enabled("label:Claude Code")).toBe(false);
+  expect(none.enabled("label:Codex")).toBe(false);
   expect(none.texts()).toContain(
     "Nothing that can run an agent is installed on this machine. Install one in a terminal there, then retry.",
   );

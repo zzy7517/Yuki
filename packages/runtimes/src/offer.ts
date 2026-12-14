@@ -10,7 +10,7 @@
  * Mistral Vibe is not in `defaultRuntimes`: it is oar's community runtime, added here with
  * `createVibeRuntime()` (vibe-acp, no mid-turn steer). This is still the one place both programs ask.
  *
- * The vocabulary is the client's (`AGENT_RUNTIMES` without `eta`, plus a user's own `acp.*`). This
+ * The vocabulary is the client's (`AGENT_RUNTIMES`, plus a user's own `acp.*`). This
  * is the one place that knows a runtime missing from that list is invisible on purpose, and it says
  * so once rather than leaving a caller to find `undefined`.
  */
@@ -42,8 +42,8 @@ const BUILDS: Readonly<Record<Build, Readonly<Record<string, string>>>> = {
   remote: { pi: "is not in this build of the remote program" },
 };
 
-/** The ids a page can draw, in the order it draws them: the contract's, less eta's own loop. */
-const DRAWN: readonly string[] = AGENT_RUNTIMES.filter((id) => id !== "eta");
+/** The ids a page can draw, in the order it draws them: the contract's. */
+const DRAWN: readonly string[] = AGENT_RUNTIMES;
 
 /** How long an answer to `rows()` stands before the runtimes are asked again. */
 const STANDS_MS = 60_000;
@@ -99,7 +99,12 @@ export function offered(options: OfferOptions = {}): Offering {
     .filter((runtime) => lacks[runtime.id] === undefined);
   const registry: Registry =
     options.registry ??
-    createRuntimeRegistry([...own, cursorRuntime, createVibeRuntime(), ...extra]);
+    createRuntimeRegistry([
+      ...own,
+      cursorRuntime,
+      createVibeRuntime(),
+      ...extra,
+    ]);
   const runtimes =
     options.registry === undefined
       ? registry.list()
