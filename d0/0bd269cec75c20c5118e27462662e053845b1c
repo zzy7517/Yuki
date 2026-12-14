@@ -1,0 +1,56 @@
+apps/host/src/attachments.ts
+  h_7d719833ef4700 334-374
+apps/host/src/channels/capability.ts
+  h_7d719833ef4700 1-51
+apps/host/src/channels/dingtalk.ts
+  h_7d719833ef4700 3-5,7-10,12-13,31-33,36,38,40-117,121,123,125-133
+apps/host/src/channels/discord.ts
+  h_7d719833ef4700 6-7,12-15,17-18,38-119,122,125,132
+apps/host/src/channels/http.ts
+  h_7d719833ef4700 32-68
+apps/host/src/channels/index.ts
+  h_7d719833ef4700 10,20-29,40,95-97
+apps/host/src/channels/mark.ts
+  h_7d719833ef4700 13-14,30-33,38-39,44
+apps/host/src/channels/markdown.ts
+  h_7d719833ef4700 1-38
+apps/host/src/channels/outbound.ts
+  h_7d719833ef4700 1-24
+apps/host/src/channels/parse.ts
+  h_7d719833ef4700 6-14,24-36,61-67,71,73,76-77,81-117,132-139,153-156,162,164-165,177-207,224-225,236-237,249-330,363,371-372,388,390,404-435,454-457,462-463,468,478,480-481
+apps/host/src/channels/platforms.ts
+  h_7d719833ef4700 1-91
+apps/host/src/channels/render.ts
+  h_7d719833ef4700 1-166
+apps/host/src/channels/service.ts
+  h_7d719833ef4700 10-15,19,21-30,38,46,52-60,70-76,87-95,103-104,246-248,254-288,391-406,411,413,417,420,426-479,482,484,486-520,522,530-551,558,561-562
+apps/host/src/channels/slack.ts
+  h_7d719833ef4700 4-6,8-11,13-14,29-30,32-133,136-137,139-189,191-193,195-196
+apps/host/src/channels/split.ts
+  h_7d719833ef4700 1-116
+apps/host/src/channels/telegram.ts
+  h_7d719833ef4700 2-4,6-9,11-12,57-118,121-122,124-186,189-195
+apps/host/src/conversations/engine.ts
+  h_7d719833ef4700 179-184,248-251,287-288,842-845,1144,1449,1476-1483
+apps/host/src/product.ts
+  h_7d719833ef4700 389-392,408-409,420-432,435-436
+apps/host/test/channels-format.test.ts
+  h_7d719833ef4700 1-198
+apps/host/test/channels-session.test.ts
+  h_7d719833ef4700 98-107
+apps/host/test/channels.test.ts
+  h_7d719833ef4700 14-15,31-48,78,82,92,97,100-108,110-128,135-138,142-144,246-354,451,456-461,464-620,623-645
+packages/client-contracts/src/channels.ts
+  h_7d719833ef4700 10-15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d00bd269cec75c20c5118e27462662e053845b1c",
+  "prompts": {},
+  "humans": {
+    "h_7d719833ef4700": {
+      "author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
