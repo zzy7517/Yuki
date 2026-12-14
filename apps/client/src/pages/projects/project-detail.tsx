@@ -41,6 +41,7 @@ import { MachineLinkNote, machineLinkOf } from "../hosts/machine-link";
 import { statusName, TaskGlyph } from "../tasks/status";
 import { TaskWorkspace } from "../tasks/task-workspace";
 import { projectFailure, type ProjectFailure } from "./project-failure";
+import { ProjectSkills } from "./project-skills";
 
 /** The statuses the board always shows a column for; the others are counted only when they have a task. */
 const counted: readonly BoardTaskStatus[] = [
@@ -448,6 +449,14 @@ export function ProjectDetail(props: {
             </If>
           </View>
         </RailSection>
+
+        {/* The skills it is given, from the host's library; on another machine, none from here */}
+        <ProjectSkills
+          project={project()}
+          phone={phone()}
+          folded={isFolded("skills")}
+          onToggle={() => fold("skills")}
+        />
 
         {/* What it is, and where */}
         <RailSection
