@@ -15,7 +15,6 @@ import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { Pending } from "../../src/pages/chat/pending";
 import { createHost, Host } from "../../src/services/host";
 import {
-  inboxKind,
   inboxSectionFolded,
   inboxUnreadOnly,
   inboxView,
@@ -227,7 +226,6 @@ function Fixture() {
   // The inbox's view and switches are kept outside its page: each window starts with the defaults.
   inboxView.set("open");
   inboxUnreadOnly.set(false);
-  inboxKind.set("");
   inboxSectionFolded.set(false);
 
   const page = signal<Page>("pending");

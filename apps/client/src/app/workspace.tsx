@@ -1009,11 +1009,6 @@ export function Workspace(props: {
                     <Pending
                       layout={props.layout}
                       taskId={task()}
-                      beside={
-                        props.layout === "tablet" &&
-                        !!task() &&
-                        features.tasks()
-                      }
                       listInSidebar={props.layout === "desktop" && !collapsed()}
                       onTask={openOnTaskPage}
                       onRoutines={showRoutine}

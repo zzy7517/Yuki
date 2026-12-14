@@ -10,7 +10,6 @@ import { Workspace } from "../../src/app/workspace";
 import { Host, createHost } from "../../src/services/host";
 import { inboxTrail } from "../../src/services/inbox-trail";
 import {
-  inboxKind,
   inboxSectionFolded,
   inboxUnreadOnly,
   inboxView,
@@ -137,7 +136,6 @@ function Fixture() {
   // as new.
   inboxView.set("open");
   inboxUnreadOnly.set(false);
-  inboxKind.set("");
   inboxSectionFolded.set(false);
   inboxTrail.set(null);
 

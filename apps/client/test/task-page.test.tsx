@@ -241,7 +241,7 @@ test("another task opens on its own newest round", async () => {
   }
 });
 
-test("the inbox row of the open task stays marked, and the kind filter stays out of the narrow column", async () => {
+test("the inbox row of the open task stays marked", async () => {
   const app = await open(fixture, {
     width: 1024,
     height: 800,
@@ -256,7 +256,6 @@ test("the inbox row of the open task stays marked, and the kind filter stays out
   expect(app.accessibility("label:#3 Build the other API")?.selected).toBe(
     false,
   );
-  expect(app.shows("text:All kinds")).toBe(false);
 });
 
 test("two quiet runs fold, a failed run stays, and its log can be searched", async () => {

@@ -1,7 +1,7 @@
 import type { BoardTaskStatus, InboxItemView } from "@eta/client-contracts";
-import type { Point } from "nsh";
 import { signal, View } from "nsh";
 import {
+  ActionMenu,
   chosenEdge,
   SmoothScroll,
   colors,
@@ -17,6 +17,7 @@ import { UnreadPill } from "../ui/badge";
 import { DisclosureMark } from "../ui/disclosure";
 import { NavIcon } from "./explorer";
 import { uiText, useText } from "../i18n";
+import { InboxOptionItems } from "./inbox-options";
 import { TaskGlyph } from "../pages/tasks/status";
 import { rowFocus, openFromInbox } from "../services/inbox-trail";
 import { inboxSecondLine } from "../services/inbox/detail";
@@ -32,11 +33,14 @@ const previewCount = 5;
 const rowHeight = space[48];
 /** The section's header, and the row of "show more" under its rows. */
 const headerHeight = space[32];
+const menuWidth = 220;
 
 /**
  * The inbox section in the expanded desktop sidebar: the rows of the open inbox, as the inbox
- * page's switches leave them. A row opens the existing task page; the list stays here. Folded,
- * its rows are the page's list instead (`services/inbox/view`).
+ * page's switches leave them. A row opens the existing task page; the list stays here. The title
+ * folds and unfolds the section — it is not a way to the page, whose list is this section's while
+ * it is open; the "…" beside it is (`navigation/inbox-options.tsx`), and so are the collapsed
+ * sidebar's bell and the palette.
  *
  * The section shares its column with the chat list, and is the one part of the sidebar that
  * gives way on a short window: its rows scroll inside what the column has for them once the chat
@@ -49,7 +53,6 @@ export function InboxSection(props: {
   onNavigate: () => void;
   onOpenTask: (id: string) => void;
   onConversation: (id: string) => void;
-  onContextMenu?: (event: { position: Point }) => void;
 }) {
   const host = useHost();
   const c = colors();
@@ -138,9 +141,8 @@ export function InboxSection(props: {
         <View
           role="button"
           accessibilityLabel={text("pending")}
-          accessibilityState={{ selected: props.selected }}
-          onPress={props.onNavigate}
-          onContextMenu={props.onContextMenu}
+          accessibilityState={{ expanded: !folded() }}
+          onPress={() => inboxSectionFolded.set(!folded())}
           hoverStyle={{ backgroundColor: c().selected }}
           focusVisibleStyle={focusRing(c())}
           style={{
@@ -177,6 +179,15 @@ export function InboxSection(props: {
             </If>
           </If>
         </View>
+        <ActionMenu
+          label={uiText("inboxOptions")}
+          icon="more"
+          iconSize={icon.md}
+          popupWidth={menuWidth}
+          triggerStyle={{ height: headerHeight, minWidth: headerHeight }}
+        >
+          <InboxOptionItems onViewChange={props.onNavigate} />
+        </ActionMenu>
         <View
           role="button"
           accessibilityLabel={uiText(folded() ? "inboxExpand" : "inboxFold")}

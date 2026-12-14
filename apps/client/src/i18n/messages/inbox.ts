@@ -1,7 +1,7 @@
 /** The inbox page, its row actions, and the task-page row that follows one. */
 export const inboxMessages = {
   inboxUnreadOnly: ["Unread only", "只看未读"],
-  inboxAllKinds: ["All kinds", "全部类型"],
+  inboxOptions: ["Inbox options", "收件箱选项"],
   inboxViewOpen: ["Inbox", "收件箱"],
   inboxViewArchived: ["Archived", "已归档"],
   inboxViewSnoozed: ["Snoozed", "已延后"],

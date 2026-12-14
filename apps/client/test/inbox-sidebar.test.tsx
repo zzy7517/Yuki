@@ -2,8 +2,8 @@ import type { App } from "nsh/test";
 import { expect, open, test } from "nsh/test";
 
 // The inbox on a desktop with the sidebar expanded: the rows are the sidebar's section and the
-// page asks which one to open (PR #46). What #46 left out is here too: the other views and a
-// folded section are the page's list, the page's switches reach the sidebar's rows, Captain's
+// page asks which one to open (PR #46). What #46 left out is here too: the other views are the
+// page's list, the "…" beside the section's title reaches the rows in the sidebar, Captain's
 // proposals and the routines' reports stay on the page, and the section leaves the chat list and
 // Settings their room (see fixtures/inbox-sidebar.tsx).
 
@@ -29,6 +29,14 @@ const where = (app: App, selector: string) => {
   if (at === undefined) return "gone";
   return at < sidebarWidth ? "sidebar" : "page";
 };
+/** The section's title folds the section now, and this fixture has no palette: the way back to
+ * the page is the "…" itself, through the archived view and back to the open one. */
+async function comeBack(app: App) {
+  await app.press("label:Inbox options");
+  await app.press("label:Archived");
+  await app.press("label:Inbox options");
+  await app.press("label:Archived");
+}
 
 test("with the rows in the sidebar the page asks which one to open, and a row opens the task page", async () => {
   const app = await window();
@@ -40,14 +48,14 @@ test("with the rows in the sidebar the page asks which one to open, and a row op
 
 test("the archived view is the page's list: the sidebar goes on showing the open rows", async () => {
   const app = await window();
-  // The page's own menu (the second thing called Inbox).
-  await app.press("label:Inbox >> nth=1");
+  // The "…" beside the section's title.
+  await app.press("label:Inbox options");
   await app.press("label:Archived");
   expect(where(app, "label:#488 Filed")).toBe("page");
   expect(where(app, firstRow)).toBe("sidebar");
   expect(app.shows("text:Select a notification")).toBe(false);
   // Back to the open view (the item is the view's switch): the rows are the sidebar's again.
-  await app.press("label:Inbox >> nth=1");
+  await app.press("label:Inbox options");
   await app.press("label:Archived");
   expect(where(app, "label:#488 Filed")).toBe("gone");
   expect(app.shows("text:Select a notification")).toBe(true);
@@ -64,37 +72,43 @@ test("a folded section hands its rows to the page, and unfolding takes them back
   expect(app.shows("text:Select a notification")).toBe(true);
 });
 
-test("Unread-only and the kind picker reach the rows in the sidebar", async () => {
+test("Unread only reaches the rows in the sidebar", async () => {
   const app = await window();
   expect(app.shows("label:#481 Row 2")).toBe(true);
-  await app.press("label:Inbox >> nth=1");
+  await app.press("label:Inbox options");
   await app.press("label:Unread only");
   expect(where(app, firstRow)).toBe("sidebar");
   expect(app.shows("label:#481 Row 2")).toBe(false);
   expect(app.shows("label:#482 Row 3")).toBe(false);
-  await app.press("label:Inbox >> nth=1");
+  await app.press("label:Inbox options");
   await app.press("label:Unread only");
-  // The kind picker is drawn with its items: the first of two is the trigger, the second the
-  // item of that name.
-  await app.press("label:All kinds >> nth=0");
-  await app.press("label:To review");
-  expect(app.shows("label:#481 Row 2")).toBe(false);
-  expect(where(app, firstRow)).toBe("sidebar");
-  await app.press("label:All kinds >> nth=0");
-  await app.press("label:All kinds >> nth=1");
-  expect(app.shows("label:#482 Row 3")).toBe(true);
+  expect(app.shows("label:#481 Row 2")).toBe(true);
 });
 
 test("the view and its switches are as they were when the inbox is come back to", async () => {
   const app = await window();
+  // The page's own menu (the second thing called Inbox).
   await app.press("label:Inbox >> nth=1");
   await app.press("label:Unread only");
   await app.press(firstRow);
   await app.waitFor("text:Tasks page");
-  await app.press("label:Inbox");
+  await comeBack(app);
   await app.waitFor("text:Select a notification");
   expect(where(app, firstRow)).toBe("sidebar");
   expect(app.shows("label:#481 Row 2")).toBe(false);
+});
+
+test("the section's title folds and unfolds it, and is not a way to the page", async () => {
+  const app = await window();
+  // Away from the inbox: the nav's own Chat row.
+  await app.press("label:Chat");
+  await app.waitUntil(() => !app.shows("text:Select a notification"));
+  // The title folds the section: the rows leave, and the page stays where it was.
+  await app.press("id:desktop-sidebar >> label:Inbox");
+  expect(app.shows("text:Select a notification")).toBe(false);
+  expect(where(app, firstRow)).toBe("gone");
+  await app.press("id:desktop-sidebar >> label:Inbox");
+  expect(where(app, firstRow)).toBe("sidebar");
 });
 
 test("Captain's proposals and the routines' reports stay on the page while the rows are in the sidebar", async () => {

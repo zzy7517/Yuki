@@ -1,4 +1,3 @@
-import type { InboxItemKind } from "@eta/client-contracts";
 import { signal } from "nsh";
 import { emptyInboxQuery, type InboxListView, type InboxQuery } from "./order";
 
@@ -10,19 +9,13 @@ import { emptyInboxQuery, type InboxListView, type InboxQuery } from "./order";
  */
 export const inboxView = signal<InboxListView>("open");
 export const inboxUnreadOnly = signal(false);
-export const inboxKind = signal<InboxItemKind | "">("");
 /** The sidebar's inbox section is folded: its header stays, and its rows are the page's list. */
 export const inboxSectionFolded = signal(false);
 
-/** The query the inbox's own switches make: Unread-only and the kind, on the open view alone. */
+/** The query the inbox's own switches make: Unread-only, on the open view alone. */
 export function inboxQuery(): InboxQuery {
-  const picked = inboxKind();
   return {
     ...emptyInboxQuery(),
     unread: inboxView() === "open" && inboxUnreadOnly(),
-    kinds:
-      inboxView() !== "open" || picked === ""
-        ? null
-        : { values: [picked], negate: false },
   };
 }
