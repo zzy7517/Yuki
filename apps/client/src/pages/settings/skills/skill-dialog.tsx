@@ -1,6 +1,5 @@
 import type {
   AgentView,
-  ProjectSkillView,
   ProjectView,
   SkillRootsView,
   SkillView,
@@ -14,7 +13,7 @@ import {
   space,
   weight,
 } from "../../../components/tokens";
-import { uiText } from "../../../i18n";
+import { uiText, useText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import {
   BackButton,
@@ -33,6 +32,7 @@ import { Failure, skillFailure, type SkillFailure } from "./failure";
 import {
   alsoReading,
   commitLike,
+  type Given,
   marksOf,
   sourceParts,
   sourceShort,
@@ -68,6 +68,7 @@ export function SkillDialog(props: {
 }) {
   const host = useHost();
   const c = colors();
+  const text = useText();
   const phone = () => props.phone;
   /** The skill as the last call answered it, until the host's own copy of that answer lands. */
   const answered = signal<SkillView | undefined>(undefined);
@@ -153,15 +154,13 @@ export function SkillDialog(props: {
     props.agents.find((agent) => agent.id === id)?.name ?? id;
   const also = () =>
     alsoReading(props.agents, skill().agents, props.roots, props.primaryId);
-  const marks = () => marksOf(skill());
+  /** The skills given to each project, by the project's id. */
+  const projectSkills = () => host.section<Given>("skills", "projects") ?? {};
+  const marks = () =>
+    // A folder that is gone is said in a line of its own below, with the way on from there.
+    marksOf(skill(), projectSkills()).filter((mark) => mark.key !== "missing");
   const userPlacements = () =>
     skill().placements.filter((one) => one.scope === "user");
-  /** The skills given to each project, by the project's id. */
-  const projectSkills = () =>
-    host.section<Record<string, ProjectSkillView[]>>(
-      "skills",
-      "projects",
-    ) ?? {};
   /** Where it is placed inside each project it is given to, the project named. */
   const inProjects = () =>
     skill().projects.map((projectId) => ({
@@ -278,7 +277,7 @@ export function SkillDialog(props: {
       </View>
 
       {/* Who reads it */}
-      <SettingGroup title={uiText("mcpAgents")}>
+      <SettingGroup title={text("agents")}>
         <SettingCell>
           <View
             style={{
@@ -405,15 +404,17 @@ export function SkillDialog(props: {
         </SettingGroup>
       </If>
 
-      {/* What can be done with it */}
+      {/* What can be done with it; on a phone the file is edited from the page's own header */}
       <SettingGroup title={uiText("libraryActions")}>
-        <SettingRow name={uiText("libraryEditFile")}>
-          <Button
-            label={uiText("edit")}
-            disabled={working() || skill().missing}
-            onPress={props.onEdit}
-          />
-        </SettingRow>
+        <If when={!phone()}>
+          <SettingRow name={uiText("libraryEditFile")}>
+            <Button
+              label={uiText("edit")}
+              disabled={working() || skill().missing}
+              onPress={props.onEdit}
+            />
+          </SettingRow>
+        </If>
         <If when={skill().source.kind === "git"}>
           <SettingCell>
             <View
@@ -482,7 +483,6 @@ export function SkillDialog(props: {
   return (
     <Modal
       title={skill().name}
-      subtitle={sourceShort(skill().source)}
       phone={phone()}
       phonePage={phone()}
       hideHeader={phone()}

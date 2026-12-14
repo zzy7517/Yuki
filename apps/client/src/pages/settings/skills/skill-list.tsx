@@ -26,7 +26,7 @@ import { useLoadState } from "../../../services/load-status";
 import { SettingCell, SettingGroup } from "../../../ui";
 import { emptyStyle, SectionHeader } from "../section";
 import { AddSkillDialog } from "./add-skill-dialog";
-import { marksOf, sourceShort } from "./library";
+import { type Given, marksOf, sourceShort } from "./library";
 import { SkillMarks } from "./marks";
 import { SkillDialog } from "./skill-dialog";
 import { SkillEditor } from "./skill-editor";
@@ -51,6 +51,8 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
   const load = useLoadState({ targets: () => ["skills"] });
   const agents = () => host.people();
   const roots = () => host.section<SkillRootsView>("skills", "roots");
+  /** What the projects are given: a skill's marks count a conflict in a project's folder too. */
+  const given = () => host.section<Given>("skills", "projects");
   const primaryId = () =>
     host.list<MachineView>("machines").find((one) => one.kind === "primary")
       ?.id;
@@ -78,6 +80,7 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
                     <SettingCell>
                       <SkillRow
                         item={item()}
+                        given={given()}
                         agents={agents()}
                         onPress={() => opened.set(item().id)}
                       />
@@ -156,12 +159,14 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
 /** One skill of the list: its name, what it says of itself, where it came from and who is ticked for it, and what asks to be looked at. */
 function SkillRow(props: {
   item: SkillView;
+  /** What the projects are given, for the marks. */
+  given: Given | undefined;
   agents: AgentView[];
   onPress: () => void;
 }) {
   const c = colors();
   const item = () => props.item;
-  const marks = () => marksOf(item());
+  const marks = () => marksOf(item(), props.given);
   const names = () =>
     item()
       .agents.map(

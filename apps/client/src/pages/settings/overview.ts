@@ -19,6 +19,7 @@ import { clientUpdatable } from "../../services/client-update";
 import { useFeatures } from "../../services/features";
 import { follow, useHost } from "../../services/host";
 import { createRuntimeListing } from "./runtimes/listing";
+import { type Given, inConflict } from "./skills/library";
 
 export const sections = [
   ["Agents", "robot", "agents"],
@@ -201,10 +202,12 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           : { text: String(servers.length) };
       }
       case "Skills": {
-        // How many there are, or how many stand somewhere they were not put.
+        // How many there are, or how many stand somewhere they were not put, in an agent's
+        // folder or a project's.
         const skills = host.list<SkillView>("skills");
+        const given = host.section<Given>("skills", "projects");
         const conflicts = skills.filter((skill) =>
-          skill.placements.some((one) => one.state === "conflict"),
+          inConflict(skill, given),
         ).length;
         return conflicts
           ? {

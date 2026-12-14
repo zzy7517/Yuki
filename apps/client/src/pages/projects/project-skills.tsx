@@ -1,8 +1,8 @@
 import type {
-  MachineView,
   ProjectSkillView,
   ProjectView,
   SkillPlacementView,
+  SkillRootsView,
   SkillView,
 } from "@eta/client-contracts";
 import { signal, View, windowSize } from "nsh";
@@ -26,7 +26,6 @@ import {
 import { uiText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import { follow, useHost } from "../../services/host";
-import { sshHostOf, useSshHosts } from "../../services/ssh-hosts";
 import {
   Failure,
   skillFailure,
@@ -55,35 +54,27 @@ export function ProjectSkills(props: {
 }) {
   const host = useHost();
   const features = useFeatures();
-  const c = colors();
-  const sshHosts = useSshHosts();
   const project = () => props.project;
   /** The host has a library (`services/features`); only then is its target followed. */
   const supported = () => features.skills();
   follow(() => (supported() ? "skills" : undefined));
-  /** On another machine than this one: a project's skills are given on the machine it is on. */
+  /**
+   * On another machine than the library's, which is where its skills can be given: a project's
+   * skills are given on the machine it is on. Not known until the library's roots arrive.
+   */
   const elsewhere = () => {
-    const primaryId = host
-      .list<MachineView>("machines")
-      .find((one) => one.kind === "primary")?.id;
-    return (
-      sshHostOf(sshHosts(), project().machineId) !== undefined ||
-      (primaryId !== undefined && project().machineId !== primaryId)
-    );
+    const machine = host.section<SkillRootsView>("skills", "roots")?.machineId;
+    return machine !== undefined && project().machineId !== machine;
   };
   /** The library's state has arrived, or the host said it has none to send. */
   const loaded = () => {
     const state = host.state();
-    return (
-      state.targets.skills !== undefined ||
-      state.missing.skills === true
-    );
+    return state.targets.skills !== undefined || state.missing.skills === true;
   };
   const given = () =>
-    host.section<Record<string, ProjectSkillView[]>>(
-      "skills",
-      "projects",
-    )?.[project().id] ?? [];
+    host.section<Record<string, ProjectSkillView[]>>("skills", "projects")?.[
+      project().id
+    ] ?? [];
   const library = () => host.list<SkillView>("skills");
   const picking = signal(false);
   const at = signal(false);
@@ -271,16 +262,12 @@ function ProjectSkillPicker(props: {
       onClose={props.onClose}
     >
       <SmoothScroll
-        style={
-          props.phone
-            ? undefined
-            : {
-                maxHeight: Math.min(
-                  pickerHeight,
-                  windowSize().height - space[64] * 2,
-                ),
-              }
-        }
+        style={{
+          maxHeight: Math.min(
+            pickerHeight,
+            windowSize().height - space[64] * 2,
+          ),
+        }}
         scrollbar={false}
       >
         <If when={candidates().length === 0}>

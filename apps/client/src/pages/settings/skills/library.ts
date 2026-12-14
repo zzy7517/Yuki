@@ -1,6 +1,8 @@
 import type {
   AgentView,
+  ProjectSkillView,
   SkillConflict,
+  SkillPlacementView,
   SkillPlacementState,
   SkillSource,
   SkillView,
@@ -61,7 +63,10 @@ export function sourceParts(source: SkillSource): string[] {
 /** What in a skill asks to be looked at, as a row's small marks say it. */
 export interface SkillMark {
   key: "missing" | "edited" | "update" | "conflict" | "copy";
-  /** `red` for what failed; `warning` for what waits for the user; `neutral` for what is only a fact. */
+  /**
+   * `red` for what failed; `warning` for what waits for the user (an update, a decision); `neutral`
+   * for what is only a fact (docs/DESIGN.md §9).
+   */
   tone: "red" | "warning" | "neutral";
 }
 
@@ -76,17 +81,45 @@ const markText = {
 export const markLabel = (mark: SkillMark): string =>
   uiText(markText[mark.key]);
 
-export function marksOf(skill: SkillView): SkillMark[] {
+/** What the projects are given, as the library's `projects` section says it: by the project's id. */
+export type Given = Record<string, ProjectSkillView[]>;
+
+/**
+ * Where a skill is placed inside the projects it is given to. The library's `list` carries the
+ * folders of the agents; a project's own folders are in its `projects` section.
+ */
+export function projectPlacementsOf(
+  skillId: string,
+  given: Given | undefined,
+): SkillPlacementView[] {
+  return Object.values(given ?? {}).flatMap((one) =>
+    one
+      .filter((skill) => skill.skillId === skillId)
+      .flatMap((skill) => skill.placements),
+  );
+}
+
+export function marksOf(skill: SkillView, given?: Given): SkillMark[] {
+  const placements = [
+    ...skill.placements,
+    ...projectPlacementsOf(skill.id, given),
+  ];
   const out: SkillMark[] = [];
   if (skill.missing) out.push({ key: "missing", tone: "red" });
-  if (skill.edited) out.push({ key: "edited", tone: "warning" });
+  // A fact, said because it is what an update will ask about first.
+  if (skill.edited) out.push({ key: "edited", tone: "neutral" });
   if (skill.update?.state === "available")
     out.push({ key: "update", tone: "warning" });
-  if (skill.placements.some((one) => one.state === "conflict"))
+  if (placements.some((one) => one.state === "conflict"))
     out.push({ key: "conflict", tone: "warning" });
-  if (skill.placements.some((one) => one.state === "copied"))
+  if (placements.some((one) => one.state === "copied"))
     out.push({ key: "copy", tone: "neutral" });
   return out;
+}
+
+/** Whether something the host did not put stands where this skill should be, for an agent or in a project. */
+export function inConflict(skill: SkillView, given?: Given): boolean {
+  return marksOf(skill, given).some((mark) => mark.key === "conflict");
 }
 
 const stateText = {
