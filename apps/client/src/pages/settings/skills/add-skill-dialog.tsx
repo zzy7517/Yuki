@@ -4,6 +4,7 @@ import { signal, View, windowSize } from "nsh";
 import {
   colors,
   Fonts,
+  grow,
   monoFontFamily,
   row,
   SmoothScroll,
@@ -17,6 +18,7 @@ import {
   Button,
   dialogWidth,
   Field,
+  FormField,
   Label,
   Modal,
   Segmented,
@@ -32,9 +34,10 @@ type Way = "folder" | "git";
 /**
  * Add a skill to the library, from one of two places: a folder on the computer the library is
  * on (typed, or walked to with the folder browser that adds a project), or a git address with
- * the sub-folder and the branch or tag left to the repository when empty. The host fetches it,
- * so the button is busy from the press (docs/DESIGN.md §12); what it refused is said under the
- * form, and the dialog stays.
+ * the sub-folder and the branch or tag left to the repository when empty. Each field says its
+ * name over it (`FormField`). The host fetches it, so the button is busy from the press
+ * (docs/DESIGN.md §12); what it refused is said under the form, and the dialog stays. On a
+ * phone it is a page of its own, as a form with a keyboard is.
  */
 export function AddSkillDialog(props: {
   phone: boolean;
@@ -59,9 +62,12 @@ export function AddSkillDialog(props: {
   const valid = () =>
     way() === "folder" ? path().trim() !== "" : url().trim() !== "";
   /** A path or an address is machine text: the field takes the monospace face. */
-  const monoField = (): TextStyle => ({
+  const field = (): TextStyle => ({
     fontFamily: monoFontFamily(fonts()),
     ...textStyle(type("small")),
+    height: props.phone ? control.touch : control.lg,
+    paddingHorizontal: space[12],
+    borderColor: c().strong,
   });
   async function add() {
     if (saving() || !valid()) return;
@@ -85,51 +91,55 @@ export function AddSkillDialog(props: {
       saving.set(false);
     }
   }
+  /** What is typed clears what was refused; the way out stays where it was. */
   const change = (set: (value: string) => void) => (value: string) => {
     set(value);
     failure.set(undefined);
   };
-  const field = {
-    height: props.phone ? control.touch : control.lg,
-    paddingHorizontal: space[12],
-    borderColor: c().strong,
-  };
   const gitFields = () => (
-    <View style={{ gap: space[8] }}>
-      <Field
-        label={uiText("libraryGitField")}
-        placeholder={uiText("libraryGitPlaceholder")}
-        value={url()}
-        autoFocus
-        onChange={change(url.set)}
-        onSubmit={() => void add()}
-        style={{ ...monoField(), ...field }}
-      />
-      <Field
-        label={uiText("librarySubPathField")}
-        placeholder={uiText("librarySubPathPlaceholder")}
-        value={subPath()}
-        onChange={change(subPath.set)}
-        onSubmit={() => void add()}
-        style={{ ...monoField(), ...field }}
-      />
-      <Field
-        label={uiText("libraryRefField")}
-        placeholder={uiText("libraryRefPlaceholder")}
-        value={ref()}
-        onChange={change(ref.set)}
-        onSubmit={() => void add()}
-        style={{ ...monoField(), ...field }}
-      />
+    <>
+      <FormField label={uiText("libraryGitField")}>
+        <Field
+          label={uiText("libraryGitField")}
+          placeholder={uiText("libraryGitPlaceholder")}
+          value={url()}
+          autoFocus={!props.phone}
+          onChange={change(url.set)}
+          onSubmit={() => void add()}
+          style={field()}
+        />
+      </FormField>
+      <FormField label={uiText("librarySubPathField")}>
+        <Field
+          label={uiText("librarySubPathField")}
+          placeholder={uiText("librarySubPathPlaceholder")}
+          value={subPath()}
+          onChange={change(subPath.set)}
+          onSubmit={() => void add()}
+          style={field()}
+        />
+      </FormField>
+      <FormField label={uiText("libraryRefField")}>
+        <Field
+          label={uiText("libraryRefField")}
+          placeholder={uiText("libraryRefPlaceholder")}
+          value={ref()}
+          onChange={change(ref.set)}
+          onSubmit={() => void add()}
+          style={field()}
+        />
+      </FormField>
+      {/* Of the two fields above it: left empty, the repository decides. */}
       <Label variant="small" tone="muted">
         {uiText("libraryGitOptionalHint")}
       </Label>
-    </View>
+    </>
   );
   const form = () => (
     <>
       <SmoothScroll
-        style={{ maxHeight: props.phone ? undefined : formHeight() }}
+        style={props.phone ? grow : { maxHeight: formHeight() }}
+        scrollbar={false}
       >
         <View style={{ gap: space[12], padding: space[16] }}>
           <Segmented
@@ -144,34 +154,30 @@ export function AddSkillDialog(props: {
             }}
           />
           <If when={way() === "folder"} else={gitFields()}>
-            <View style={{ gap: space[4] }}>
+            <FormField label={uiText("libraryFolderField")}>
               <View style={{ ...row, gap: space[8], alignItems: "center" }}>
                 <Field
                   label={uiText("libraryFolderField")}
                   placeholder={uiText("libraryFolderPlaceholder")}
                   value={path()}
-                  autoFocus
+                  autoFocus={!props.phone}
                   onChange={change(path.set)}
                   onSubmit={() => void add()}
-                  style={{
-                    ...monoField(),
-                    ...field,
-                    flex: 1,
-                    minWidth: 0,
-                  }}
+                  style={{ ...field(), flex: 1, minWidth: 0 }}
                 />
                 <If when={host.can("places.list")}>
                   <IconIconButton
                     icon="folder"
                     label={uiText("apChooseFolder")}
+                    size={props.phone ? control.touch : control.lg}
                     onPress={() => browsing.set(true)}
                   />
                 </If>
               </View>
-              <Label variant="small" tone="muted">
-                {uiText("libraryFolderHint")}
-              </Label>
-            </View>
+            </FormField>
+            <Label variant="small" tone="muted">
+              {uiText("libraryFolderHint")}
+            </Label>
           </If>
           <If when={failure()}>{(why) => <Failure failure={why()} />}</If>
         </View>
@@ -211,8 +217,7 @@ export function AddSkillDialog(props: {
     <Modal
       title={uiText("libraryAdd")}
       phone={props.phone}
-      sheet={props.phone}
-      plainSheetHeader={props.phone}
+      phonePage={props.phone}
       overPhoneNavigation
       dismissible={!saving()}
       onClose={props.onClose}

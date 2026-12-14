@@ -28,6 +28,15 @@ function readable(text: string): boolean {
   return /^\p{L}/u.test(text.trim()) && text.trim().split(/\s+/).length >= 2;
 }
 
+/**
+ * The host's own sentence in a failure, where what it wrote reads as one (git's words under a
+ * refusal); nothing for a code, a stack or a dump.
+ */
+export function hostSentence(problem: unknown): string | undefined {
+  const raw = problemDetail(problem);
+  return raw !== "" && readable(raw) ? raw : undefined;
+}
+
 /** Whether the failure is the connection's: no host to ask, or it went away mid-call. */
 function offlineProblem(problem: unknown): boolean {
   if (problem instanceof WireError && problem.code === "disconnected")

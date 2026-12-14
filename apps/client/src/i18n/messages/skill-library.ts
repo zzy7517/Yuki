@@ -16,7 +16,6 @@ export const skillLibraryMessages = {
   libraryDidNotLoad: ["Skills didn't load", "技能没加载出来"],
   // A row of the list.
   librarySourceFolder: ["Local folder", "本地文件夹"],
-  librarySourceGit: ["Git", "Git"],
   libraryNoAgents: ["No agent ticked", "未勾选智能体"],
   libraryNoDescription: ["No description", "没有描述"],
   // What in a skill asks to be looked at.
@@ -26,7 +25,7 @@ export const skillLibraryMessages = {
   libraryMarkCopy: ["Copy", "副本"],
   libraryMarkMissing: ["Folder gone", "文件夹不见了"],
   // The add dialog.
-  libraryWayFolder: ["Folder", "文件夹"],
+  libraryWayFolder: ["Local folder", "本地文件夹"],
   libraryWayGit: ["Git", "Git"],
   libraryFolderField: ["Folder", "文件夹"],
   libraryFolderPlaceholder: ["~/skills/my-skill", "~/skills/my-skill"],
@@ -36,7 +35,7 @@ export const skillLibraryMessages = {
   ],
   // The same folder browser that adds a project with, saying what it chooses for a skill.
   libraryChosenNote: [
-    "Copied into the library · {{path}}",
+    "Copies into the library · {{path}}",
     "将复制进资源库 · {{path}}",
   ],
   libraryBrowserFile: [
@@ -52,11 +51,11 @@ export const skillLibraryMessages = {
   librarySubPathPlaceholder: ["skills/my-skill", "skills/my-skill"],
   libraryRefField: ["Branch or tag", "分支或标签"],
   libraryRefPlaceholder: ["main", "main"],
+  // Of the two fields above it.
   libraryGitOptionalHint: [
-    "Optional. Left empty, the repository's top folder is taken at its current head",
-    "可不填。留空就取仓库的顶层文件夹和它当前的分支",
+    "Both are optional. Left empty, the repository's top folder is taken at its current head",
+    "两项都可不填。留空就取仓库的顶层文件夹和它当前的分支",
   ],
-  libraryAdding: ["Adding skill…", "正在添加技能…"],
   // The skill dialog.
   libraryAgentsHint: [
     "New sessions of the ticked agents read it. Sessions already open do not",
@@ -143,7 +142,6 @@ export const skillLibraryMessages = {
     "What the skill is called is read again from the file when it is saved",
     "保存时会重新从文件里读技能的名字",
   ],
-  libraryReading: ["Reading SKILL.md…", "正在读取 SKILL.md…"],
   librarySaved: ["SKILL.md saved", "SKILL.md 已保存"],
   // The project page's section.
   libraryProjectEmpty: ["No skills given yet", "还没有给技能"],
@@ -153,7 +151,7 @@ export const skillLibraryMessages = {
   ],
   libraryProjectNoLibrary: [
     "This host has no skill library",
-    "这台主机没有技能资源库",
+    "这台主机没有资源库",
   ],
   libraryProjectPickTitle: [
     "Add a skill to {{project}}",
@@ -171,17 +169,24 @@ export const skillLibraryMessages = {
     "Remove {{name}} from this project",
     "从这个项目移除 {{name}}",
   ],
-  // What the host refuses, by its code (services/skill-refusal.ts).
+  // What the host refuses, by its code (services/skill-refusal.ts). Where the host left out the
+  // name it would have given, the same is said without it.
   skillRefusalNameTaken: [
     "A skill named {{name}} is already in the library",
     "资源库里已经有叫 {{name}} 的技能",
+  ],
+  skillRefusalNameTakenUnnamed: [
+    "A skill of that name is already in the library",
+    "资源库里已经有同名的技能",
   ],
   skillRefusalNameUnusable: [
     "That name cannot be the name of a skill's folder",
     "这个名字不能当技能文件夹的名字",
   ],
   skillRefusalNotAFolder: ["{{path}} is not a folder", "{{path}} 不是文件夹"],
+  skillRefusalNotAFolderUnnamed: ["That is not a folder", "这不是文件夹"],
   skillRefusalNoSkill: ["{{path}} has no SKILL.md", "{{path}} 里没有 SKILL.md"],
+  skillRefusalNoSkillUnnamed: ["It has no SKILL.md", "里面没有 SKILL.md"],
   skillRefusalGitAddress: ["That is not a git address", "这不是一个 git 地址"],
   skillRefusalGitFailed: ["Git could not fetch it", "git 没能取下来"],
   skillRefusalNotFound: [

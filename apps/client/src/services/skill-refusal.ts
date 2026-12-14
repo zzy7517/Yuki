@@ -2,10 +2,10 @@ import { WireError } from "@eta/client-contracts/wire";
 import { uiText } from "../i18n";
 
 /**
- * One of the skill library's refusals, for what is asked of the library (`skills`): the
- * code the host sent, each with the names it sent for it, possibly left out.
+ * One of the skill library's refusals, for what is asked of the library (`skills`): the code
+ * the host sent, each with the names it sent for it, possibly left out.
  */
-type SkillRefusal =
+export type SkillRefusal =
   | { code: "nameTaken"; name?: string }
   | { code: "nameUnusable" }
   | { code: "notAFolder"; path?: string }
@@ -53,30 +53,29 @@ export function skillRefusal(problem: unknown): SkillRefusal | undefined {
   }
 }
 
-/** What the host wrote under its code, when it sent that too: git's own words, the system's. */
-export function skillRefusalDetail(problem: unknown): string | undefined {
-  const refused = problem instanceof WireError ? problem.problem : undefined;
-  if (refused === undefined || !codes.has(refused.code)) return undefined;
-  const detail = refused.params?.detail;
-  return typeof detail === "string" && detail !== "" ? detail : undefined;
-}
-
 /**
  * The sentence for one of the skill library's refusals, in the user's words and with the names
- * the host sent; undefined for any other failure, whose own sentence is shown as it is.
+ * the host sent; undefined for any other failure, whose own sentence is shown as it is. A name
+ * the host left out is said without (`services/machine-refusal.ts` does the same).
  */
 export function skillRefusalText(problem: unknown): string | undefined {
   const refused = skillRefusal(problem);
   if (!refused) return undefined;
   switch (refused.code) {
     case "nameTaken":
-      return uiText("skillRefusalNameTaken", { name: refused.name });
+      return refused.name === undefined
+        ? uiText("skillRefusalNameTakenUnnamed")
+        : uiText("skillRefusalNameTaken", { name: refused.name });
     case "nameUnusable":
       return uiText("skillRefusalNameUnusable");
     case "notAFolder":
-      return uiText("skillRefusalNotAFolder", { path: refused.path });
+      return refused.path === undefined
+        ? uiText("skillRefusalNotAFolderUnnamed")
+        : uiText("skillRefusalNotAFolder", { path: refused.path });
     case "noSkill":
-      return uiText("skillRefusalNoSkill", { path: refused.path });
+      return refused.path === undefined
+        ? uiText("skillRefusalNoSkillUnnamed")
+        : uiText("skillRefusalNoSkill", { path: refused.path });
     case "gitAddress":
       return uiText("skillRefusalGitAddress");
     case "gitFailed":
