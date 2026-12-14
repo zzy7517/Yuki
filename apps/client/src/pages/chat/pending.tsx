@@ -84,8 +84,6 @@ const SNOOZE = [
   ["1w", "inboxSnooze1w"],
 ] as const;
 
-type InboxCall = { ids: string[] };
-
 export function QuestionDialog(props: {
   item: InteractionView;
   phone: boolean;
