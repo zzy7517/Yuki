@@ -36,6 +36,7 @@ import {
   type UsageHook,
   registerProduct,
 } from "./product";
+import { startMcp, type McpService } from "./mcp";
 import { Sessions } from "./sessions";
 import { PriceCatalog } from "./usage/pricing";
 import type { Timings } from "./ssh/connection";
@@ -313,6 +314,17 @@ export async function startHost(options: HostOptions): Promise<Host> {
       warn(`[attachments] could not sweep the drafts: ${messageOf(error)}`),
     );
 
+  // The catalog's router, before the port: a session opened after this is given the servers
+  // ticked for its agent. A failure here is the host not coming up.
+  let mcp: McpService;
+  try {
+    mcp = await startMcp({ store, wire, warn });
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  sessions.useMcp(mcp);
+
   // The port.
   const site = createSite({
     ...(options.webDir === undefined ? {} : { dir: options.webDir }),
@@ -333,6 +345,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       },
     );
   } catch (error) {
+    await mcp.stop().catch(() => undefined);
     db.close();
     throw error;
   }
@@ -366,6 +379,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
         .shutdown()
         .catch((error: unknown) => warn(`[host] ${String(error)}`));
       product.places.cancelAll();
+      await mcp
+        .stop()
+        .catch((error: unknown) => warn(`[mcp] ${String(error)}`));
       await pipe.stop();
       product.dispose();
       wire.dispose();
