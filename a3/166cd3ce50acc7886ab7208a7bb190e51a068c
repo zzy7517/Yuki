@@ -1,0 +1,19 @@
+docs/DESIGN.md
+  s_21891b3abf9eab::t_4a1c4b3d463980 420-421,523-524
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a3166cd3ce50acc7886ab7208a7bb190e51a068c",
+  "prompts": {},
+  "sessions": {
+    "s_21891b3abf9eab": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ffda7380-c072-442b-bbcf-390414668fb6",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}

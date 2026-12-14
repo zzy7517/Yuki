@@ -1,0 +1,88 @@
+apps/client/src/i18n/messages/conversations.ts
+  s_c326de32dee5a9::t_5f788a2682bf04 36-39
+apps/host/test/naming.test.ts
+  s_c326de32dee5a9::t_20297aa5805311 155
+  s_c326de32dee5a9::t_f805cf2d012566 171-173
+  s_c326de32dee5a9::t_b72a8daed44cce 12
+  s_c326de32dee5a9::t_571b89fb696b59 71-74,78-79,85
+  s_c326de32dee5a9::t_52e4a546239e5f 75-77,80-84
+  s_c326de32dee5a9::t_201bbff0edbe12 145,149-154
+  s_c326de32dee5a9::t_d6f15a7a6200c6 142-144,146-148
+apps/host/src/sessions/index.ts
+  s_c326de32dee5a9::t_3dcbd1edd73ab0 1855-1857,1863-1865,1881-1887,1910-1911,1913-1921,1932-1934,1940,1947,1951-1952,1959-1961
+  s_c326de32dee5a9::t_34e6cdfcb10486 2366-2368
+  s_c326de32dee5a9::t_693bb8c3a6e02b 1777-1783
+  s_c326de32dee5a9::t_100b5d49029cf2 1785-1788,1790
+  s_c326de32dee5a9::t_732349e91eddd6 1905,1912,1922-1924,1931,1958
+  s_c326de32dee5a9::t_6db48644c840ba 2888-2890
+  s_c326de32dee5a9::t_cd0cac0bc40cea 2750,2754
+apps/host/src/conversations/engine.ts
+  s_c326de32dee5a9::t_eadae77c63260a 181-187
+  s_c326de32dee5a9::t_3a850010f91162 278
+  s_c326de32dee5a9::t_82aff5d5348981 247-249
+  s_c326de32dee5a9::t_ff53e8fcd996d8 449-451
+apps/host/test/chat-title.test.ts
+  s_c326de32dee5a9::t_67deeb16f6c8df 413-415,420-423
+  s_c326de32dee5a9::t_b480d17e1bd84f 116,133,136-139,152
+  s_c326de32dee5a9::t_04a3d346f71d7b 523-928
+  s_c326de32dee5a9::t_f68948b8b12d18 6
+apps/client/test/fixtures/chats-settings.tsx
+  s_c326de32dee5a9::t_3012ebe41b1f4c 51-57
+  s_c326de32dee5a9::t_df07420a4dd23c 98-108
+apps/client/src/navigation/group-actions.tsx
+  s_c326de32dee5a9::t_827ade4d5d55e3 61-63,66-69,71-72
+  s_c326de32dee5a9::t_0d04a9fac84d1c 7
+apps/client/test/chats-settings.test.tsx
+  s_c326de32dee5a9::t_7deb4bcb53a9e7 70-90
+apps/host/src/conversations/title.ts
+  s_c326de32dee5a9::t_d5c2e904bedc06 375-376,378-380
+  s_c326de32dee5a9::t_8e49cf78e452cb 332,334-335,337
+  s_c326de32dee5a9::t_9a76e58151b081 319,322,328
+  s_c326de32dee5a9::t_bb20f71e8b3eca 122-125,127-129
+  s_c326de32dee5a9::t_258383aa971e30 208-215,217,227-246
+  s_c326de32dee5a9::t_b214bd570883f4 28-33
+  s_c326de32dee5a9::t_20297aa5805311 34
+  s_c326de32dee5a9::t_5c5b936d420bbd 46-51
+  s_c326de32dee5a9::t_fc417e4c586135 265-273
+  s_c326de32dee5a9::t_8249291f2fc113 157-158
+  s_c326de32dee5a9::t_9fc28f527da61f 312-314,320-321,325-327,329-331
+  s_c326de32dee5a9::t_d236f7508a145a 359
+  s_c326de32dee5a9::t_f68e18941589e2 369-373,377,383,392-393
+apps/client/src/pages/settings/chats.tsx
+  s_c326de32dee5a9::t_ab23ae54b39542 98-101,103-120,122-127
+  s_c326de32dee5a9::t_4ea7b3a4bf8ff4 228
+  s_c326de32dee5a9::t_1c8483e55bfcd2 231-236
+  s_c326de32dee5a9::t_7d6e9d090385ac 211
+  s_c326de32dee5a9::t_800a6e7fe237e9 81-82,86-87,121
+packages/client-contracts/src/product.ts
+  s_c326de32dee5a9::t_b0c77d0b10c370 1405
+apps/host/src/conversations/naming.ts
+  s_c326de32dee5a9::t_693bb8c3a6e02b 62-67,121-127,214-215
+  s_c326de32dee5a9::t_b0302d78aa4b4f 158-163,170-173,175
+  s_c326de32dee5a9::t_a60504ca4efc98 68
+  s_c326de32dee5a9::t_cc118d1b67dc18 111-120,128-129,135
+apps/host/src/conversations/store.ts
+  s_c326de32dee5a9::t_72a79cd22df517 408-410,412,414-416
+apps/host/src/product.ts
+  s_c326de32dee5a9::t_5ce63908da16fe 935-936
+  s_c326de32dee5a9::t_50a46cecfad92e 386-388,405-406
+  s_c326de32dee5a9::t_8d128c6e871de2 1025
+  s_c326de32dee5a9::t_fda7416b7eb1fa 438-440
+  s_c326de32dee5a9::t_d62f9b929a995a 933-934,937,939,941
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "5ff41dac3a8754d5afd0e957ecfc2b0818f970a6",
+  "prompts": {},
+  "sessions": {
+    "s_c326de32dee5a9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bdaf5cd7-c32c-4376-acb8-eb116106ac47",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}

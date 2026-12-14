@@ -1,0 +1,47 @@
+apps/host/src/host.ts
+  s_21891b3abf9eab::t_38719e289594f0 79-80,295-297
+apps/host/src/product.ts
+  s_21891b3abf9eab::t_2a64ed9915209a 39-43,127-128,415-417,423-425,429-431,577-582,916-924
+apps/host/test/world.ts
+  s_21891b3abf9eab::t_8cf910f9456bb5 172-173,213-215
+apps/host/src/migrations/0024-session-purpose.sql
+  s_c326de32dee5a9::t_7e372ef95a84b5 1-10
+packages/client-contracts/src/product.ts
+  s_c326de32dee5a9::t_7e372ef95a84b5 1318-1327,1388
+apps/host/src/sessions/index.ts
+  s_c326de32dee5a9::t_4599bd84f47851 3095
+  s_c326de32dee5a9::t_68ef7211a11d18 174
+  s_c326de32dee5a9::t_7e372ef95a84b5 129-136,143-144,239,1677,1796,1817,1844-1926,2333,2339,3100,3335-3343
+apps/host/src/conversations/title.ts
+  s_c326de32dee5a9::t_7e372ef95a84b5 13-18,20,22-24,27-28,34-40,72-115,119-121,123,128-129,135-137,141,146-147,152,158-159,181,189-236,254-328
+packages/client-contracts/src/operations.ts
+  s_c326de32dee5a9::t_6c662a48dde91a 65
+apps/host/test/reading.test.ts
+  s_c326de32dee5a9::t_7e372ef95a84b5 228
+apps/host/test/chat-title.test.ts
+  s_c326de32dee5a9::t_7e372ef95a84b5 1-420
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b61550365eeb512f9d40dcf16060ea44f34ca15d",
+  "prompts": {},
+  "sessions": {
+    "s_21891b3abf9eab": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ffda7380-c072-442b-bbcf-390414668fb6",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_c326de32dee5a9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bdaf5cd7-c32c-4376-acb8-eb116106ac47",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
