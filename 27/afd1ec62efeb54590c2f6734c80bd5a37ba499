@@ -1,0 +1,44 @@
+apps/host/src/machine-work.ts
+  h_7d719833ef4700 48-51,257-260
+apps/host/src/tasks/runner.ts
+  h_7d719833ef4700 1725-1726
+apps/host/src/tasks/workspace.ts
+  h_7d719833ef4700 19
+apps/host/test/ssh-agents.test.ts
+  h_7d719833ef4700 303,364-371,374,1412
+apps/host/test/ssh-remote.test.ts
+  h_7d719833ef4700 750
+apps/host/test/ssh.remote.lab.test.ts
+  h_7d719833ef4700 813,1182
+apps/host/test/task-runs.test.ts
+  h_7d719833ef4700 640,1104,1917,2285,3476,4296-4301,4412-4417,4454-4458,4577-4582,4649-4654
+apps/host/test/worktree.test.ts
+  h_7d719833ef4700 94-95
+apps/remote/src/daemon/services.ts
+  h_7d719833ef4700 341-344
+apps/remote/src/protocol.ts
+  h_7d719833ef4700 544-547
+apps/remote/src/self.ts
+  h_7d719833ef4700 32
+apps/remote/test/daemon.test.ts
+  h_7d719833ef4700 851,927,930,936,951,959,1014-1015
+packages/reposcan/src/cleanup.ts
+  h_7d719833ef4700 856-858,862-865,888-890,900-909,911,913,921-922,929-934
+packages/reposcan/src/worktree.ts
+  h_7d719833ef4700 13-14,37,125,127-136,219-231,295-310
+packages/reposcan/test/cleanup.test.ts
+  h_7d719833ef4700 71,581,593,656-660
+packages/reposcan/test/worktree.test.ts
+  h_7d719833ef4700 152,160,165,204-205,217-222,224-225,424-425
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "27afd1ec62efeb54590c2f6734c80bd5a37ba499",
+  "prompts": {},
+  "humans": {
+    "h_7d719833ef4700": {
+      "author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
