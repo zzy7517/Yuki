@@ -1,0 +1,31 @@
+docs/DESIGN.md
+  s_faba9c4977bd17::t_982fd6b8ceba83 435,593
+apps/client/src/pages/chat/run/member-run.tsx
+  s_2a29bf78368603::t_30d285ecfb8c76 246-249
+apps/client/src/pages/tasks/run-log.tsx
+  s_2a29bf78368603::t_a26e88e3a201b9 16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "75bbcf1da5ab6fff15d8a6186b9c78770bea8767",
+  "prompts": {},
+  "sessions": {
+    "s_2a29bf78368603": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "861b015f-2162-4632-849e-0f893c91ed55",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_faba9c4977bd17": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8be0de3d-2567-4a4d-ad0a-705f553b573a",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
