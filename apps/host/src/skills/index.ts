@@ -802,11 +802,13 @@ class Library {
     }
   }
 
-  /** The head a repository's ref is at: a refusal with git's words when it could not be looked at, and when there is no such ref. */
-  async headOf(address: Address): Promise<string> {
-    let head: string | undefined;
+  /**
+   * The head a repository's ref is at; undefined when the repository has no such ref any more.
+   * A refusal with git's words when it could not be looked at.
+   */
+  async headOf(address: Address): Promise<string | undefined> {
     try {
-      head = await remoteHead(
+      return await remoteHead(
         this.#run,
         fetchEnv(this.deps.env),
         address.url,
@@ -816,13 +818,12 @@ class Library {
     } catch (error) {
       throw this.gitFailed(error);
     }
-    if (head === undefined)
-      throw new Refusal(
-        "gitFailed",
-        `the repository has no ${address.ref ?? "head"} any more`,
-        { detail: `the repository has no ${address.ref ?? "head"} any more` },
-      );
-    return head;
+  }
+
+  /** The sentence for a ref the repository no longer has: what a look notes, and what an update is refused with. */
+  noRef(address: Address): Refusal {
+    const detail = `the repository has no ${address.ref ?? "head"} any more`;
+    return new Refusal("gitFailed", detail, { detail });
   }
 
   /**
@@ -1123,18 +1124,9 @@ class Library {
       const address = this.addressOf(row);
       let update: SkillUpdate;
       try {
-        const head = await remoteHead(
-          this.#run,
-          fetchEnv(this.deps.env),
-          address.url,
-          address.ref,
-          this.#remoteMs,
-        );
+        const head = await this.headOf(address);
         if (head === undefined)
-          update = {
-            state: "gone",
-            note: `the repository has no ${address.ref ?? "head"} any more`,
-          };
+          update = { state: "gone", note: this.noRef(address).message };
         else if (head === row.commit) update = { state: "current", note: null };
         else
           update = await this.fetched(address, async (got) => {
@@ -1191,6 +1183,7 @@ class Library {
         );
       const address = this.addressOf(row);
       const head = await this.headOf(address);
+      if (head === undefined) throw this.noRef(address);
       this.#worn.delete(id);
       // Whether the library's folder was replaced: a copy is written again only then.
       let replaced = false;
