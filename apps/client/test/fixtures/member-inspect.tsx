@@ -6,11 +6,11 @@ import { createHost, Host } from "../../src/services/host";
 
 /**
  * Group "Website redesign", one member per state of a member's Inspect:
- * - Ada (eta): a session with a two-block prompt, two tools and a finished run;
- * - Cody (Claude Code): a session whose view carries eta's side of the prompt and tools;
- * - Dana (eta): a session the host cannot open (`target:missing`);
- * - Eve (eta): a session whose view has no `prompt` and no `tools` yet;
- * - Fay (eta): a session whose view has not arrived (its `resync` never answers).
+ * - Ada: a session with a two-block prompt, two tools and a finished run;
+ * - Cody (Claude Code): a session whose view carries the host's side of the prompt and tools;
+ * - Dana: a session the host cannot open (`target:missing`);
+ * - Eve: a session whose view has no `prompt` and no `tools` yet;
+ * - Fay: a session whose view has not arrived (its `resync` never answers).
  */
 const participant = (agentId: string) => ({
   agentId,
@@ -36,7 +36,7 @@ const summary: ConversationSummary = {
   updatedAt: 0,
 };
 
-const agent = (id: string, name: string, runtime = "eta") =>
+const agent = (id: string, name: string, runtime?: string) =>
   ({ id, name, runtime }) as AgentView;
 
 const state = (sections: Record<string, unknown>) => ({

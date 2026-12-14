@@ -36,7 +36,7 @@ export function openAgent(
     const host = createHost();
     host.state.update((state) => ({ ...state, status: "open" }));
     const plugins = signal<string[]>(options.chosen ?? []);
-    const runtime = signal(options.runtime ?? "eta");
+    const runtime = signal(options.runtime ?? "acp.custom");
     const form = {
       plugins,
       runtime,

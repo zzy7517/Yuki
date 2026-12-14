@@ -1,0 +1,209 @@
+// Settings › Skills: the host's library of skills, each a folder with a `SKILL.md`, ticked for
+// agents and placed in the skills folder each runtime already reads (docs/DESIGN.md §13).
+export const skillLibraryMessages = {
+  // The pane.
+  libraryHint: [
+    "Keep skills in one place and tick the agents whose new sessions read them",
+    "技能放在一处，勾上要用它的智能体，新会话就能读到",
+  ],
+  libraryAdd: ["Add skill", "添加技能"],
+  libraryEmptyTitle: ["No skills in the library yet", "资源库里还没有技能"],
+  libraryEmptyHint: [
+    "Add one from a folder on this computer or from a git address",
+    "从这台电脑的文件夹或 git 地址添加一个",
+  ],
+  libraryLoading: ["Loading skills…", "正在加载技能…"],
+  libraryDidNotLoad: ["Skills didn't load", "技能没加载出来"],
+  // A row of the list.
+  librarySourceFolder: ["Local folder", "本地文件夹"],
+  libraryNoAgents: ["No agent ticked", "未勾选智能体"],
+  libraryNoDescription: ["No description", "没有描述"],
+  // What in a skill asks to be looked at.
+  libraryMarkEdited: ["Changed here", "在这里改过"],
+  libraryMarkUpdate: ["Update ready", "有更新"],
+  libraryMarkConflict: ["Conflict", "冲突"],
+  libraryMarkCopy: ["Copy", "副本"],
+  libraryMarkMissing: ["Folder gone", "文件夹不见了"],
+  // The add dialog.
+  libraryWayFolder: ["Local folder", "本地文件夹"],
+  libraryWayGit: ["Git", "Git"],
+  libraryFolderField: ["Folder", "文件夹"],
+  libraryFolderPlaceholder: ["~/skills/my-skill", "~/skills/my-skill"],
+  libraryFolderHint: [
+    "A folder with a SKILL.md in it, on the computer the library is on",
+    "里面有 SKILL.md 的文件夹，在资源库所在的电脑上",
+  ],
+  // The same folder browser that adds a project with, saying what it chooses for a skill.
+  libraryChosenNote: [
+    "Copies into the library · {{path}}",
+    "将复制进资源库 · {{path}}",
+  ],
+  libraryBrowserFile: [
+    "A file is not a folder of a skill",
+    "文件不是技能的文件夹",
+  ],
+  libraryGitField: ["Git address", "Git 地址"],
+  libraryGitPlaceholder: [
+    "https://github.com/owner/repo.git",
+    "https://github.com/owner/repo.git",
+  ],
+  librarySubPathField: ["Sub-folder in the repository", "仓库里的子文件夹"],
+  librarySubPathPlaceholder: ["skills/my-skill", "skills/my-skill"],
+  libraryRefField: ["Branch or tag", "分支或标签"],
+  libraryRefPlaceholder: ["main", "main"],
+  // Of the two fields above it.
+  libraryGitOptionalHint: [
+    "Both are optional. Left empty, the repository's top folder is taken at its current head",
+    "两项都可不填。留空就取仓库的顶层文件夹和它当前的分支",
+  ],
+  // The skill dialog.
+  libraryAgentsHint: [
+    "New sessions of the ticked agents read it. Sessions already open do not",
+    "勾上的智能体的新会话会读到它，已经打开的会话不会",
+  ],
+  librarySharedFolderNote: [
+    "{{names}} read it too. They share a skills folder with a ticked agent",
+    "{{names}} 也会读到它，它们和已勾选的智能体共用一个技能文件夹",
+  ],
+  libraryAgentOtherMachine: ["On another machine", "在另一台机器上"],
+  libraryAgentNoFolder: [
+    "No skills folder for this runtime",
+    "这种运行方式没有技能文件夹",
+  ],
+  libraryWhere: ["Where it is", "放在哪里"],
+  libraryNotPlaced: [
+    "Not placed for any agent yet",
+    "还没有放进任何智能体的技能文件夹",
+  ],
+  libraryStateLinked: ["Linked", "链接"],
+  libraryStateCopied: ["Copy", "副本"],
+  libraryStateConflict: ["Conflict", "冲突"],
+  libraryStateKept: ["Kept as it was", "留着原来的"],
+  libraryStateError: ["Could not be placed", "出错"],
+  libraryUseLibrary: ["Use the library's", "用资源库的"],
+  libraryKeepThere: ["Keep what's there", "留着原来的"],
+  libraryConflictFolder: [
+    "A folder of that name is already there. Yuki did not put it",
+    "那里已经有一个同名的文件夹，不是 Yuki 放的",
+  ],
+  libraryConflictFile: [
+    "A file of that name is already there. Yuki did not put it",
+    "那里已经有一个同名的文件，不是 Yuki 放的",
+  ],
+  libraryConflictLink: [
+    "A link of that name is already there. Yuki did not put it",
+    "那里已经有一个同名的链接，不是 Yuki 放的",
+  ],
+  libraryKeptNote: [
+    "What stands there was kept. The library's skill is not placed here",
+    "留着的是原来的东西，资源库里的技能没有放进来",
+  ],
+  libraryCopyHint: [
+    "A copy does not follow the library. It is written again when the skill is saved or updated",
+    "副本不会跟着资源库变，技能保存或更新时会重新写一份",
+  ],
+  libraryProjects: ["Projects", "项目"],
+  libraryActions: ["Actions", "操作"],
+  libraryEditFile: ["Edit SKILL.md", "编辑 SKILL.md"],
+  libraryCheckUpdates: ["Check for updates", "检查更新"],
+  libraryCheck: ["Check", "检查"],
+  libraryNotChecked: ["Not checked yet", "还没有检查过"],
+  libraryUpdateCurrent: ["Up to date", "已是最新"],
+  libraryUpdateAvailable: ["An update is ready", "有可用的更新"],
+  libraryUpdateGone: [
+    "It is no longer in the repository",
+    "仓库里已经没有它了",
+  ],
+  libraryUpdateFailed: ["The check failed", "检查失败"],
+  libraryUpdateEditedTitle: [
+    "Replace the copy changed here?",
+    "替换在这里改过的这一份？",
+  ],
+  libraryUpdateEditedBody: [
+    "What was changed in the library goes to the backups first. Then the update takes its place",
+    "资源库里改过的这一份会先放进备份，再换成更新后的",
+  ],
+  libraryRemove: ["Remove skill", "移除技能"],
+  libraryRemoveTitle: ["Remove {{name}}?", "移除 {{name}}？"],
+  libraryRemoveBody: [
+    "It leaves the library and every agent it was placed for. What Yuki did not put there stays",
+    "它会从资源库和放过它的每个智能体那里拿走。不是 Yuki 放的东西不动",
+  ],
+  libraryMissingNote: [
+    "Its folder is gone from the library. Add it again, or remove it here",
+    "它的文件夹已经不在资源库里了。重新添加，或在这里移除",
+  ],
+  libraryUnreadableNote: [
+    "The top of SKILL.md could not be read, so it goes by its folder's name and says nothing of itself",
+    "SKILL.md 开头的部分读不出来，名字取的是文件夹名，也没有描述",
+  ],
+  // The editor.
+  libraryEditorHint: [
+    "What the skill is called is read again from the file when it is saved",
+    "保存时会重新从文件里读技能的名字",
+  ],
+  librarySaved: ["SKILL.md saved", "SKILL.md 已保存"],
+  // The project page's section.
+  libraryProjectEmpty: ["No skills given yet", "还没有给技能"],
+  libraryProjectRemote: [
+    "Skills are given to projects on this computer only",
+    "只能给这台电脑上的项目添加技能",
+  ],
+  libraryProjectNoLibrary: [
+    "This host has no skill library",
+    "这台主机没有资源库",
+  ],
+  libraryProjectPickTitle: [
+    "Add a skill to {{project}}",
+    "给 {{project}} 添加技能",
+  ],
+  libraryProjectPickEmpty: [
+    "Every skill of the library is already given",
+    "资源库里的技能都已经给了这个项目",
+  ],
+  libraryProjectPickNone: [
+    "The library has no skills yet",
+    "资源库里还没有技能",
+  ],
+  libraryRemoveFromProject: [
+    "Remove {{name}} from this project",
+    "从这个项目移除 {{name}}",
+  ],
+  // What the host refuses, by its code (services/skill-refusal.ts). Where the host left out the
+  // name it would have given, the same is said without it.
+  skillRefusalNameTaken: [
+    "A skill named {{name}} is already in the library",
+    "资源库里已经有叫 {{name}} 的技能",
+  ],
+  skillRefusalNameTakenUnnamed: [
+    "A skill of that name is already in the library",
+    "资源库里已经有同名的技能",
+  ],
+  skillRefusalNameUnusable: [
+    "That name cannot be the name of a skill's folder",
+    "这个名字不能当技能文件夹的名字",
+  ],
+  skillRefusalNotAFolder: ["{{path}} is not a folder", "{{path}} 不是文件夹"],
+  skillRefusalNotAFolderUnnamed: ["That is not a folder", "这不是文件夹"],
+  skillRefusalNoSkill: ["{{path}} has no SKILL.md", "{{path}} 里没有 SKILL.md"],
+  skillRefusalNoSkillUnnamed: ["It has no SKILL.md", "里面没有 SKILL.md"],
+  skillRefusalGitAddress: ["That is not a git address", "这不是一个 git 地址"],
+  skillRefusalGitFailed: ["Git could not fetch it", "git 没能取下来"],
+  skillRefusalNotFound: [
+    "It is not in the library any more",
+    "它已经不在资源库里了",
+  ],
+  skillRefusalNotGit: ["It did not come from git", "它不是从 git 来的"],
+  skillRefusalEdited: [
+    "It was changed in the library. Look at it again, then update. The changed copy goes to the backups",
+    "它在资源库里被改过。看过再更新，改过的那份会放进备份",
+  ],
+  skillRefusalRemoteProject: [
+    "That project is on another machine. Its skills are given there",
+    "那个项目在另一台机器上，技能要在那边给",
+  ],
+  skillRefusalMissing: [
+    "The skill's folder is gone from the library",
+    "技能的文件夹已经不在资源库里了",
+  ],
+} as const;

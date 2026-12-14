@@ -1,8 +1,9 @@
 # Vendored and ported code
 
-Yuki stands on three open-source projects, takes the design of a page from a fourth, and ships
-the font of a fifth. This file says what came from where, under which licence, and what was
-changed. It is the record the MIT and OFL licences ask for: keep it with the code.
+Yuki stands on three open-source projects, takes the design of a page from a fourth, ships the
+font of a fifth, and wrote the behaviour of its skill library after a sixth. This file says what
+came from where, under which licence, and what was changed. It is the record the MIT and OFL
+licences ask for: keep it with the code.
 
 ## oar — botiverse/oar, Apache-2.0
 
@@ -64,6 +65,9 @@ project, in a session of its own on a runtime oar starts.
 - `packages/client-contracts` ← eta's `packages/client-contracts`: byte for byte, tests included,
   but for three files: two with fields of Yuki's own (`src/product.ts`, `src/tasks.ts`) and
   `src/places/github.ts`, which takes no remote helper (see “The projects” under the host below).
+  Since then it has targets of Yuki's own, which eta's host does not: `mcp` (`src/mcp.ts`) and
+  `skills` (`src/skill-library.ts`, new), both listed in `src/operations.ts` (see “MCP servers” and
+  “Skills” below).
 - `packages/client-wire-proto` ← `packages/client-wire-proto`: byte for byte.
 - `packages/places` ← `packages/eta-places`: byte for byte, the directory renamed, but for
   `Places.list`, which takes a flag of Yuki's own (`files`, after orca's host browser) and then
@@ -148,16 +152,17 @@ eta host offers; against Yuki's host, what the host does not have leaves no empt
 - `src/pages/chat/{conversation.tsx,conversation-panel.tsx,conversation-info.tsx,composer.tsx}`:
   the Tasks tab and section, and the attach button.
 - `src/pages/settings/{overview.ts,navigation.tsx}`, `src/pages/settings/agents/form.ts`: the
-  settings sections (Model services, Network, MCP servers, Plugins, External agents, Tasks,
-  Update), and an agent's runtime list without eta's own runtime unless the host has it.
+  settings sections (Model services, Network, MCP servers, Skills, Plugins, External agents,
+  Tasks, Update), and an agent's runtime list without eta's own runtime unless the host has it.
 - `src/services/host.ts`, `src/pages/connection/{index.tsx,connection-errors.tsx,phone-form.tsx}`
   and `src/i18n/messages/connection.ts`: the host is called a host ("Connect to a host first."),
   and the first page's words are Yuki's.
 
 **What this host does not serve.** Yuki's host registers `places`, `projects`, `sshHosts`,
-`tasks`, `workspaces`, `inbox`, `agents`, `conversations`, `sessions` and `mcp`, so of the keys in
-`src/services/features.ts` only `projects`, `sshHosts`, `tasks`, `workspaces`, `pending` and `mcp`
-are on. The others stay false against it, and what they leave out is unreachable. It is still in the
+`tasks`, `workspaces`, `inbox`, `agents`, `conversations`, `sessions`, `mcp` and `skills`, so of
+the keys in `src/services/features.ts` only `projects`, `sshHosts`, `tasks`, `workspaces`,
+`pending`, `mcp` and `skills` are on. The others stay false against it, and what they leave out is
+unreachable. It is still in the
 repository (the routines pages are the base for the scheduled work in `todo.md`, and a key turns
 on again when a host serves it), so a search for "task" or "agent" lands in it: this is the list,
 with the key that keeps each part out.
@@ -166,7 +171,7 @@ with the key that keeps each part out.
 | ---------------- | -------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `captain`        | `captain.*`                            | Captain's card and page, its review, its share of Pending                   | `src/navigation/captain.tsx`, `src/navigation/captain-context-ring.tsx`, `src/pages/chat/captain-review.tsx`, parts of `src/pages/chat/{conversation,message,pending}.tsx` |
 | `routines`       | `routines.*`                           | The Routines section and its editor                                         | `src/pages/routines/` (9 files)                                                                                                                                            |
-| `plugins`        | `plugins.*`, `skills.*`                | The Plugins section, the market, the plugin and skill editors               | `src/pages/plugins/` (26 files), `src/pages/settings/plugins.tsx`, `src/pages/settings/agents/plugins.tsx`                                                                 |
+| `plugins`        | `plugins.*`                            | The Plugins section, the market, the plugin and skill editors of eta's      | `src/pages/plugins/` (26 files), `src/pages/settings/plugins.tsx`, `src/pages/settings/agents/plugins.tsx`                                                                 |
 | `models`         | `providers.*`, `llm.*`                 | Model services, model sources, a provider's detail, an agent's model fields | `src/pages/settings/models/` (9 files), `src/i18n/messages/model-sources.ts`                                                                                               |
 | `externalAgents` | `acp.*`                                | External agents (ACP)                                                       | `src/pages/settings/external-agent{,-form,-list}.tsx`                                                                                                                      |
 | `upgrade`        | `upgrade.*`                            | Update, the host's and the app's                                            | `src/pages/settings/updates/` (11 files)                                                                                                                                   |
@@ -182,6 +187,22 @@ session in its project directory, not in the shared process. More than ten tools
 the host cannot tell searches for itself, are `find_tools` and `call_tool`. A URL that needs a
 sign-in is signed in once on the host; sessions call it through the router. Agent config files
 are not read or written.
+
+**Skills.** The host keeps one library (`skills`, `src/pages/settings/skills/`): a skill is a
+folder with a `SKILL.md`, added from a folder on the host's computer (copied in; the folder is not
+read again) or from a git address (fetched). Settings lists them by name, with their description,
+where each came from and the agents it is ticked for; one is opened to edit its `SKILL.md`, to
+tick agents, to see where it is placed, to update or remove it. A ticked agent's runtime gets the
+skill in the skills folder it already reads, as a link to the library's folder, so that a change
+made once is what every runtime reads next; where no link can be made, a marked copy. One runtime
+has one skills folder a computer, shared by every agent of that runtime on it, and the page says
+so. Something of the same name that the host did not put there is never touched: the page shows
+a conflict and the user chooses. A git skill is checked for updates by hand; one changed in the
+library is not replaced without asking, and what was changed goes to the backups first. A
+project's page gives it skills of its own, in `.claude/skills` and `.agents/skills` inside the
+project. There is no market: eta's pages under `src/pages/plugins/` stay behind `plugins`, which
+a `skills` target no longer turns on (until 2026-12-14 it did). The behaviour is Magpie's (see
+Magpie below); none of its code is here.
 
 **Artifacts are gone, not behind a key.** eta's artifacts (versioned pages an agent publishes, with
 a preview, PDF export, ZIP download and a public share) are deleted from this client rather than
@@ -434,6 +455,26 @@ header says which.
 - `packages/client-contracts/src/places/github.ts`: `isCloneable` takes a remote by what git
   reaches itself (`https`, `http`, `ssh`, `git`, `file`) and no remote helper (`ext::…`, `fd::…`),
   which git runs a program for; eta took any protocol git-url-parse read.
+
+**The skills.** Written for Yuki, on the behaviour of Magpie's library (see Magpie below); each
+file's header says what it is for.
+
+- `src/skills/{index,catalog,place,frontmatter,files,git-source,backups,project}.ts` (new) and
+  `src/migrations/0026-skill-library.sql`: the library (`<data dir>/skills/<id>/`), its rows
+  (`skill`, `skill_kept`, `project_skill`) and the target `skills`: the ops `add`, `remove`, `read`,
+  `save`, `setAgents`, `resolve`, `checkUpdate`, `applyUpdate`, `addToProject` and
+  `removeFromProject`, and the sections `list`, `roots` and `projects`. Where a skill is placed is
+  not kept: it is read from the disk each time a view is made. Each runtime's skills folder is
+  named once (`SKILL_ROOTS`, in `place.ts`), checked against oar's readers and the CLI's own. A
+  placement is this host's when it is a link whose text is the library's folder, or a folder
+  holding `.yuki-skill.json`; anything else there is a conflict and is never touched. What is taken
+  away goes to `<data dir>/skill-backups/` first (the newest thirty stay).
+- `src/git.ts`: `runGit` takes an environment of the caller's, for a fetch of an address a user
+  typed (`skills/git-source.ts`: no prompt of any kind, no shell, the address after `--`,
+  `ext::` never allowed, a link checked out as the text it holds).
+- `src/product.ts`: an agent whose runtime changed, and an agent deleted, reconcile the placements
+  again.
+- `src/host.ts`: `startSkills`, beside `startMcp`.
 
 ### Ported to Node
 
@@ -911,3 +952,29 @@ machine), so the board's columns are the machine, how far its tasks are, or its 
 bands the same three; multica draws progress as a ring, here a thin bar; multica sets a due date
 and a start date, here a project has neither. The page is Yuki's own code, over eta's
 components and the host's own ops.
+
+## magpie — yetone/magpie, design only
+
+Not vendored, and no line of its code is here. The task asked for the behaviour of one part of
+its library, the skills (it is under the MIT licence, which would allow more), and that part was
+written again here. What the skill library takes from it (`docs/subsystems/library.md`, the rows
+“Skills”, “Skill updates” and “Projects”):
+
+- a skill is a folder with a `SKILL.md`, called by the `name` of its front matter, made fit for a
+  file name; a name that would lose a letter or a digit that way goes by its folder's name instead;
+- one copy in the library, linked into each agent's skills folder, or a marked copy where a link
+  cannot be made; only what the host itself wrote is ever taken away, and a folder of the user's
+  with a skill's name is never touched;
+- an address a user typed is data: one that starts with `-`, or is one of git's own transports, is
+  refused before git runs; the user name of an http(s) address is left out before anything is
+  fetched or kept; git is asked without a prompt, the address after `--`, with `ext::` never
+  allowed and a link checked out as the text it holds;
+- an update never silently replaces a skill changed here: it is refused until the user says to
+  replace it, and what was replaced goes to the backups;
+- a project is given skills of its own, in the folders inside it that the runtimes read.
+
+Where this host differs is Yuki's own choice: there is no market and nothing is synced between
+computers; a folder on this machine is copied into the library, not linked (Magpie links it, so
+that editing the folder edits the skill); updates are checked by hand, not every twelve hours; an
+edit made in an agent's copy is not taken back into the library; and instructions, hooks,
+subagents, slash commands, RTK and context mode are not here.

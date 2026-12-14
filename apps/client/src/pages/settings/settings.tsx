@@ -50,6 +50,7 @@ import { SshHostsPane } from "./ssh/ssh-hosts";
 import { ChannelsSettings } from "./channels/channels";
 import { emptyStyle, SectionHeader } from "./section";
 import { AgentSetting } from "./setting-row";
+import { SkillSettings } from "./skills/skill-list";
 import { TaskSettings } from "./tasks";
 import { UsageSettings } from "./usage";
 import { WorkspaceSettings } from "./workspaces";
@@ -152,6 +153,7 @@ export function Settings(
     name === "SSH hosts" ||
     name === "Messaging" ||
     name === "MCP servers" ||
+    name === "Skills" ||
     !!showingProvider();
   /** The phone and the tablet page draw the section header's row and buttons 28px tall. */
   const tall = () => phone() || props.layout === "tablet";
@@ -376,6 +378,12 @@ export function Settings(
                   onBack={() => section.set(undefined)}
                 />
               </If>
+              <If when={current() === "Skills"}>
+                <SkillSettings
+                  layout={props.layout}
+                  onBack={() => section.set(undefined)}
+                />
+              </If>
               <If when={current() === "Plugins"}>
                 <PluginSettings phone={phone()} />
               </If>
@@ -497,10 +505,6 @@ export function Settings(
             phone={phone()}
             tablet={props.layout === "tablet"}
             onClose={() => agent.set(undefined)}
-            onModelServices={() => {
-              agent.set(undefined);
-              section.set("Model services");
-            }}
             onRuntimes={() => {
               agent.set(undefined);
               section.set("Runtimes");

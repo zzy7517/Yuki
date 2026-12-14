@@ -71,11 +71,11 @@ test("a machine that is not connected is named, or is that machine; the runtime 
     "That machine isn't connected. Try again once it is.",
   );
   const runtime = refused("runtime_not_on_machine", {
-    runtime: "eta",
+    runtime: "codex",
     machineId: "m-lab",
   });
   expect(machineRefusalText(runtime, names)).toBe(
-    "eta (built-in) can't run on lab. Choose a CLI installed there.",
+    "Codex can't run on lab. Choose a CLI installed there.",
   );
   expect(
     machineRefusalText(

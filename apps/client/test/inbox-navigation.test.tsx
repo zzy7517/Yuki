@@ -1,5 +1,9 @@
 import type { App } from "nsh/test";
+import type { PaletteId } from "../src/components/palettes";
 import { expect, open, test } from "nsh/test";
+import { paletteIds } from "../src/components/palettes";
+import { classic } from "../src/components/window-style";
+import { buttons, onLine } from "./fixtures/inbox-actions";
 
 // A task opened from the inbox is the same task page the list uses. The inbox
 // row stays marked where the list is still on screen. Closing returns to the
@@ -22,8 +26,23 @@ const showing = (app: App, number: number) =>
 /** The phone's tasks page, the list without a task. */
 const taskList = (app: App) => app.shows("text:NEEDS YOU");
 
-async function window(width: number, height: number) {
-  const app = await open(fixture, { width, height, locale: "en-US" });
+async function window(
+  width: number,
+  height: number,
+  skin: PaletteId = "default",
+  platform: "web" | "ios" = "ios",
+  unread = false,
+) {
+  const app = await open(fixture, {
+    platform,
+    width,
+    height,
+    locale: "en-US",
+    storage: {
+      "eta.appearance.palette": skin,
+      ...(unread ? { unread: "true" } : {}),
+    },
+  });
   await app.waitFor("text:Core team");
   return app;
 }
@@ -120,3 +139,90 @@ test("a task the palette opens from the inbox page lands on the tasks page, not 
   expect(onInbox(app)).toBe(false);
   expect(app.shows("label:Accept and archive")).toBe(false);
 });
+
+// The inbox has no "…" menu (#63): none on the page's header, in any skin and layout, and none on
+// the desktop sidebar section's title. Its archived and snoozed lists and its archiving in bulk
+// went with it. "Mark all as read" stays where it was before #57: on the bell's right-click.
+
+/** The inbox page by the palette: the way to it where the sidebar's title only folds. */
+async function inboxByPalette(app: App) {
+  const search = "label:Search or run a command";
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.type(search, "Inbox");
+  await app.submit(search);
+  await app.waitUntil(() => onInbox(app));
+}
+/** The expanded sidebar's width (`sizes.sidebar`) on a desktop. */
+const sidebarWidth = 288;
+
+for (const skin of paletteIds)
+  for (const [layout, width, height] of [
+    ["desktop", 1440, 900],
+    ["tablet", 1024, 800],
+    ["phone", 390, 844],
+  ] as const)
+    test(`the inbox page's header has no "…" (${layout} ${width}px, skin ${skin})`, async () => {
+      // A desktop with its sidebar expanded, and a classic skin's sidebar on a tablet, keep the
+      // section's title for folding, so the page is come to by the palette. Elsewhere the bell
+      // (the rail's, the tab's) goes there.
+      const byPalette =
+        layout === "desktop" || (layout === "tablet" && classic(skin));
+      const app = await window(
+        width,
+        height,
+        skin,
+        byPalette ? "ios" : "web",
+        true,
+      );
+      if (byPalette) await inboxByPalette(app);
+      else {
+        await app.press("label:Inbox");
+        await app.waitUntil(() => onInbox(app));
+      }
+      // Nothing follows the count in the header: the "…" sat at its right end.
+      const count = app.layout("label:1 waiting for you")!;
+      const after = buttons(app).filter(
+        (one) => one.x >= count.x + count.width && onLine(one, count),
+      );
+      expect(after).toEqual([]);
+      // One thing is called Inbox: the way the page was come by. The header's "…" was a second.
+      expect(app.count("label:Inbox")).toBe(1);
+
+      if (layout === "desktop") {
+        const sidebar = app.layout("id:desktop-sidebar")!;
+        const title = app.layout("id:desktop-sidebar >> label:Inbox")!;
+        const fold = app.layout("label:Collapse")!;
+        // The title and its fold are the row's two buttons, next to each other.
+        const row = buttons(app).filter(
+          (one) => one.x < sidebarWidth && onLine(one, title),
+        );
+        expect(row).toHaveLength(2);
+        // A modern skin reads title, then fold; a classic one keeps its tree mark on the left.
+        const [left, right] = classic(skin) ? [fold, title] : [title, fold];
+        expect(right.x - (left.x + left.width)).toBeLessThanOrEqual(4);
+        // The row ends with one of them: past it there is room for the padding alone, not for a
+        // 32-wide "…".
+        expect(
+          sidebar.x + sidebar.width - (right.x + right.width),
+        ).toBeLessThanOrEqual(9);
+      }
+    });
+
+for (const [layout, width, height] of [
+  ["desktop", 1440, 900],
+  ["tablet", 1024, 800],
+] as const)
+  test(`right-clicking the bell still says Mark all as read, with its undo (${layout})`, async () => {
+    const app = await window(width, height, "default", "web", true);
+    // A desktop's bell is its collapsed sidebar's; a tablet's is its rail's.
+    if (layout === "desktop") await app.press("label:Collapse sidebar");
+    await app.press("label:Inbox");
+    await app.waitUntil(() => onInbox(app));
+    await app.rightClick("label:Inbox");
+    await app.waitFor("label:Mark all as read");
+    await app.press("label:Mark all as read");
+    await app.waitFor("label:0 waiting for you");
+    await app.press("id:toast >> label:Undo");
+    await app.waitFor("label:1 waiting for you");
+  });

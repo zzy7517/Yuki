@@ -1,7 +1,6 @@
 import type { BoardTaskStatus, InboxItemView } from "@eta/client-contracts";
 import { signal, View } from "nsh";
 import {
-  ActionMenu,
   chosenEdge,
   SmoothScroll,
   colors,
@@ -17,11 +16,10 @@ import { UnreadPill } from "../ui/badge";
 import { DisclosureMark } from "../ui/disclosure";
 import { NavIcon } from "./explorer";
 import { uiText, useText } from "../i18n";
-import { InboxOptionItems } from "./inbox-options";
 import { TaskGlyph } from "../pages/tasks/status";
 import { rowFocus, openFromInbox } from "../services/inbox-trail";
 import { inboxSecondLine } from "../services/inbox/detail";
-import { selectRows } from "../services/inbox/order";
+import { selectOpenRows } from "../services/inbox/order";
 import { inboxSectionFolded } from "../services/inbox/view";
 import { relativeTime, useHost } from "../services/host";
 import { useLoadState } from "../services/load-status";
@@ -33,13 +31,13 @@ const previewCount = 5;
 const rowHeight = space[48];
 /** The section's header, and the row of "show more" under its rows. */
 const headerHeight = space[32];
-const menuWidth = 220;
 
 /**
- * The inbox section in the expanded desktop sidebar: the rows of the inbox's open view. A row
+ * The inbox section in the expanded desktop sidebar: the rows of the inbox's open list. A row
  * opens the existing task page; the list stays here. The title folds and unfolds the section — it
- * is not a way to the page, whose list is this section's while it is open; the "…" beside it is
- * (`navigation/inbox-options.tsx`), and so are the collapsed sidebar's bell and the palette.
+ * is not a way to the page, which is reached by the palette and the collapsed sidebar's bell.
+ * The title row has no "…", and a row here only opens: archive, snooze and mark read are on the
+ * page's own rows.
  *
  * The section shares its column with the chat list, and is the one part of the sidebar that
  * gives way on a short window: its rows scroll inside what the column has for them once the chat
@@ -49,7 +47,6 @@ const menuWidth = 220;
 export function InboxSection(props: {
   selected: boolean;
   taskId: string;
-  onNavigate: () => void;
   onOpenTask: (id: string) => void;
   onConversation: (id: string) => void;
 }) {
@@ -63,8 +60,8 @@ export function InboxSection(props: {
   const load = useLoadState({ targets: () => ["inbox"] });
   const items = () => host.list<InboxItemView>("inbox", "items");
   const now = () => Date.now();
-  /** The rows of the open view, newest first. The count beside the title is of these. */
-  const rows = () => selectRows({ items: items(), view: "open", now: now() });
+  /** The rows of the open list, newest first. The count beside the title is of these. */
+  const rows = () => selectOpenRows(items(), now());
   const unread = () => rows().filter((item) => item.unread).length;
   const visible = () => {
     const all = rows();
@@ -170,15 +167,6 @@ export function InboxSection(props: {
             </If>
           </If>
         </View>
-        <ActionMenu
-          label={uiText("inboxOptions")}
-          icon="more"
-          iconSize={icon.md}
-          popupWidth={menuWidth}
-          triggerStyle={{ height: headerHeight, minWidth: headerHeight }}
-        >
-          <InboxOptionItems onViewChange={props.onNavigate} />
-        </ActionMenu>
         <View
           role="button"
           accessibilityLabel={uiText(folded() ? "inboxExpand" : "inboxFold")}

@@ -94,6 +94,15 @@ export interface ConversationToolsHook {
   ): Promise<TaskToolServer | undefined>;
 }
 
+/**
+ * Told when an agent's runtime or its machine changed, and when it was deleted: where a skill is
+ * placed for an agent follows those (`skills/index.ts`). That library is made after the product,
+ * so it answers from when it is there; until then nothing is placed, as nothing is ticked.
+ */
+export interface AgentPlacementsHook {
+  changed(agentId: string): void;
+}
+
 /** Notified whenever a session writes a row to `usage`. */
 export interface UsageHook {
   onUsage(record: SessionRecord): void;
@@ -129,6 +138,8 @@ interface ProductDeps {
   taskTools: TaskToolsHook;
   /** The tools a chat's session is opened with, as `taskTools` are a task's. */
   conversationTools: ConversationToolsHook;
+  /** Where a skill is placed for an agent is looked at again when what it follows changes. */
+  placements: AgentPlacementsHook;
   /** Optional hook called by `Sessions` whenever a usage row is recorded. */
   usageHook?: UsageHook | undefined;
   /** Model pricing catalog; defaults to the bundled snapshot. */
@@ -705,6 +716,13 @@ export function registerProduct(deps: ProductDeps): Product {
           },
         );
       const after = agents.update(agentId, fields, avatarSeed);
+      // Where a skill is placed for the agent follows its runtime and its machine, so those are
+      // looked at again (`skills/index.ts`).
+      if (
+        after.runtime !== before.runtime ||
+        (after.machineId ?? primary.id) !== (before.machineId ?? primary.id)
+      )
+        deps.placements.changed(agentId);
       if (after.runtime !== before.runtime) sessions.retireAgent(agentId);
       else if (
         after.model !== before.model ||
@@ -736,6 +754,8 @@ export function registerProduct(deps: ProductDeps): Product {
       await sessions.releaseAgent(agentId);
       await engine.drained(agentId);
       agents.delete(agentId);
+      // It is not ticked for a skill any more: what was placed for it goes, where it was the last.
+      deps.placements.changed(agentId);
       listsMoved();
       wire.pushNow("places");
       return { agentId };

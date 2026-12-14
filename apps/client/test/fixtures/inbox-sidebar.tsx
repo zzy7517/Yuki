@@ -9,17 +9,22 @@ import type {
   RoutineSummary,
 } from "@eta/client-contracts";
 import type { Page } from "../../src/navigation/routes";
-import { mount, signal, UrlScheme, View } from "nsh";
-import { Label, row } from "../../src/components";
+import { colorScheme, mount, signal, Storage, UrlScheme, View } from "nsh";
+import { storedPalette } from "../../src/app/appearance-preferences";
+import { Label, Palette, palette, row } from "../../src/components";
+import { NotificationHost } from "../../src/components/notifications";
+import { WindowTheme } from "../../src/components/window-style";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { Pending } from "../../src/pages/chat/pending";
 import { createHost, Host } from "../../src/services/host";
-import { inboxSectionFolded, inboxView } from "../../src/services/inbox/view";
+import { inboxSectionFolded } from "../../src/services/inbox/view";
+import { answerInbox } from "./inbox-actions";
 
 // A desktop window with the sidebar expanded and the inbox page beside it: the rows are the
 // sidebar's section and the page asks which one to open. Opened on `…/many` the inbox has thirty
-// rows instead of three, to see what the section does to the rest of the sidebar. Nothing here
-// waits for a host: both draw from the state they were given.
+// rows instead of three, to see what the section does to the rest of the sidebar. Storage
+// `eta.appearance.palette` picks the skin (default `default`). Nothing here waits for a host:
+// both draw from the state they were given, and inbox actions update that state in place.
 
 const now = Date.now();
 const many = (UrlScheme.url() ?? "").endsWith("/many");
@@ -33,7 +38,7 @@ const agent = (
   name,
   instructions: "",
   persona: "",
-  runtime: "eta",
+  runtime: "codex",
   model: "fake:model",
   thinkingLevel: null,
   machineId: null,
@@ -196,75 +201,86 @@ const routine: RoutineSummary = {
   runs: [],
 };
 
-function Fixture() {
-  const host = createHost();
-  const target = <T,>(sections: T) => ({
-    sections,
-    revisions: {},
-    version: 0,
-  });
-  host.state.update((state) => ({
-    ...state,
-    status: "open",
-    targets: {
-      ...state.targets,
-      agents: target({ list: agents }),
-      projects: target({ list: projects }),
-      conversations: target({ list: conversations }),
-      tasks: target({ list: tasks }),
-      inbox: target({ items: inbox }),
-      captain: target({ identity: captainIdentity, operations }),
-      routines: target({ list: [routine] }),
-    },
-  }));
-  host.address.set({ origin: "http://example.invalid" });
-  host.call = async <T,>() => undefined as T;
-  // The inbox's view is kept outside its page: each window starts with the defaults.
-  inboxView.set("open");
-  inboxSectionFolded.set(false);
+void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
+  const paletteId = signal(storedPalette(storedSkin));
+  const fonts = signal({ interface: "", mono: "" });
 
-  const page = signal<Page>("pending");
-  const collapsed = signal(false);
-  const task = signal("");
-  return (
-    <Host.Provider value={host}>
-      <View style={{ ...row, flex: 1, alignItems: "stretch" }}>
-        <DesktopSidebar
-          page={page()}
-          onNavigate={page.set}
-          selected=""
-          onConversation={() => {}}
-          onCreate={() => {}}
-          onArchived={() => {}}
-          onPalette={() => {}}
-          collapsed={collapsed()}
-          onToggle={() => collapsed.set(!collapsed())}
-          taskId={task()}
-          onOpenInboxTask={(id) => {
-            task.set(id);
-            page.set("tasks");
-          }}
-        />
-        <View style={{ flex: 1 }}>
-          <If when={page() === "pending"}>
-            <Pending
-              layout="desktop"
-              listInSidebar={!collapsed()}
-              onTask={(id) => {
-                task.set(id);
-                page.set("tasks");
-              }}
-              onRoutines={() => {}}
-              onConversation={() => {}}
-            />
-          </If>
-          <If when={page() === "tasks"}>
-            <Label>Tasks page</Label>
-          </If>
-        </View>
-      </View>
-    </Host.Provider>
-  );
-}
+  function Fixture() {
+    const host = createHost();
+    const target = <T,>(sections: T) => ({
+      sections,
+      revisions: {},
+      version: 0,
+    });
+    host.state.update((state) => ({
+      ...state,
+      status: "open",
+      targets: {
+        ...state.targets,
+        agents: target({ list: agents }),
+        projects: target({ list: projects }),
+        conversations: target({ list: conversations }),
+        tasks: target({ list: tasks }),
+        inbox: target({ items: inbox }),
+        captain: target({ identity: captainIdentity, operations }),
+        routines: target({ list: [routine] }),
+      },
+    }));
+    host.address.set({ origin: "http://example.invalid" });
+    // Archive, snooze, mark read and their undos change the rows, so a row leaves and comes back.
+    answerInbox(host);
+    // The sidebar section's fold state is kept outside its page: each window starts unfolded.
+    inboxSectionFolded.set(false);
 
-mount(Fixture);
+    const page = signal<Page>("pending");
+    const collapsed = signal(false);
+    const task = signal("");
+    const c = () => palette(colorScheme(), paletteId());
+    return (
+      <Palette.Provider value={c}>
+        <WindowTheme paletteId={paletteId} fonts={fonts}>
+          <Host.Provider value={host}>
+            <View style={{ ...row, flex: 1, alignItems: "stretch" }}>
+              <DesktopSidebar
+                page={page()}
+                onNavigate={page.set}
+                selected=""
+                onConversation={() => {}}
+                onCreate={() => {}}
+                onArchived={() => {}}
+                onPalette={() => {}}
+                collapsed={collapsed()}
+                onToggle={() => collapsed.set(!collapsed())}
+                taskId={task()}
+                onOpenInboxTask={(id) => {
+                  task.set(id);
+                  page.set("tasks");
+                }}
+              />
+              <View style={{ flex: 1 }}>
+                <If when={page() === "pending"}>
+                  <Pending
+                    layout="desktop"
+                    listInSidebar={!collapsed()}
+                    onTask={(id) => {
+                      task.set(id);
+                      page.set("tasks");
+                    }}
+                    onRoutines={() => {}}
+                    onConversation={() => {}}
+                  />
+                </If>
+                <If when={page() === "tasks"}>
+                  <Label>Tasks page</Label>
+                </If>
+              </View>
+            </View>
+            <NotificationHost />
+          </Host.Provider>
+        </WindowTheme>
+      </Palette.Provider>
+    );
+  }
+
+  mount(Fixture);
+});

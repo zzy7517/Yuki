@@ -95,10 +95,6 @@ export const machinesMessages = {
     "Pinned agents ({{count}})",
     "绑定的智能体（{{count}}）",
   ],
-  removeMachineAgentPinnedEta: [
-    "{{name}} (pinned, built-in)",
-    "{{name}}（绑定的内置智能体）",
-  ],
   removeMachineAgentExternal: [
     "{{name}} ({{runtime}})",
     "{{name}}（{{runtime}}）",

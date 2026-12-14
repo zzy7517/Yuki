@@ -1,8 +1,5 @@
 import type { InboxItemView } from "@eta/client-contracts";
 
-/** Which list a row belongs to. */
-export type InboxListView = "open" | "archived" | "snoozed";
-
 /** When the row should sort: the host's `surfacedAt`, or `at` on a host that does not send it. */
 export function rowTime(item: InboxItemView): number {
   return typeof item.surfacedAt === "number" ? item.surfacedAt : item.at;
@@ -27,25 +24,19 @@ function isSnoozed(item: InboxItemView, now: number): boolean {
   return item.snoozeUntil !== null && item.snoozeUntil > now;
 }
 
-export function inInboxView(
-  item: InboxItemView,
-  view: InboxListView,
-  now: number,
-): boolean {
-  if (view === "archived") return item.archived;
-  if (view === "snoozed") return !item.archived && isSnoozed(item, now);
+/**
+ * A row of the inbox's open list, the one list the client draws. An archived row is in no list:
+ * it comes back only through the undo of the archive. A snoozed row is out until it is due, and
+ * is back on its own.
+ */
+export function isOpenInboxRow(item: InboxItemView, now: number): boolean {
   return !item.archived && !isSnoozed(item, now);
 }
 
-interface SelectRowsInput {
-  items: readonly InboxItemView[];
-  view: InboxListView;
-  now: number;
-}
-
-/** The rows of one view, newest first. */
-export function selectRows(input: SelectRowsInput): InboxItemView[] {
-  return sortInboxRows(
-    input.items.filter((item) => inInboxView(item, input.view, input.now)),
-  );
+/** The rows of the open list, newest first. */
+export function selectOpenRows(
+  items: readonly InboxItemView[],
+  now: number,
+): InboxItemView[] {
+  return sortInboxRows(items.filter((item) => isOpenInboxRow(item, now)));
 }

@@ -44,13 +44,9 @@ import { hoverFade, reflowSteps } from "../../components/motion";
 import { justCompleted } from "../../services/completed";
 import { uiText } from "../../i18n";
 import { CaptainFace } from "../../navigation/captain";
-import {
-  InboxOptionItems,
-  type InboxCall,
-} from "../../navigation/inbox-options";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { inboxSecondLine } from "../../services/inbox/detail";
-import { selectRows } from "../../services/inbox/order";
+import { selectOpenRows } from "../../services/inbox/order";
 import {
   rowFocus,
   inboxOpenUnread,
@@ -58,10 +54,13 @@ import {
   parseSnoozeTime,
   snoozeUntil,
 } from "../../services/inbox-trail";
-import { inboxSectionFolded, inboxView } from "../../services/inbox/view";
+import { inboxSectionFolded } from "../../services/inbox/view";
 import { useLoadState } from "../../services/load-status";
 import { TaskGlyph } from "../tasks/status";
 import { Proposal, Question } from "./approvals";
+
+/** What an inbox call that moves rows answers: the rows it changed, so the client can undo it. */
+type InboxCall = { ids: string[] };
 
 /** The question dialog, and Captain's proposal as a phone sheet. */
 const questionDialogHeight = 476;
@@ -145,17 +144,12 @@ export function Pending(props: {
   const host = useHost();
   const c = colors();
   const phone = () => props.layout === "phone";
-  // The view is the inbox's, not this page's: the sidebar's section draws by it too, and it is
-  // as it was when the page comes back (`services/inbox/view`).
-  const view = inboxView;
   /**
    * The rows are in the expanded desktop sidebar's section, so the page only asks which one to
-   * open. Not while the section is folded or another view is chosen: those lists are the page's.
+   * open. Not while the section is folded: then the list is the page's.
    */
   const rowsInSidebar = () =>
-    Boolean(props.listInSidebar) &&
-    inboxView() === "open" &&
-    !inboxSectionFolded();
+    Boolean(props.listInSidebar) && !inboxSectionFolded();
   const chosenId = signal("");
   const proposalId = signal("");
   const menu = signal<{ id: string; at: Point } | undefined>(undefined);
@@ -166,9 +160,8 @@ export function Pending(props: {
   const load = useLoadState({ targets: () => ["inbox", "tasks"] });
   const stored = () => host.list<InboxItemView>("inbox", "items");
   const now = () => Date.now();
-  const snoozed = (item: InboxItemView) =>
-    item.snoozeUntil !== null && item.snoozeUntil > now();
-  const rows = () => selectRows({ items: stored(), view: view(), now: now() });
+  /** The rows of the inbox's one list: what is neither archived nor still snoozed, newest first. */
+  const rows = () => selectOpenRows(stored(), now());
   const taskIds = () =>
     rows()
       .map((item) => item.taskId)
@@ -176,17 +169,11 @@ export function Pending(props: {
   const operations = () =>
     host.list<CaptainOperationView>("captain", "operations");
   const proposals = () =>
-    view() === "open"
-      ? operations().filter(
-          (op) => op.requiresApproval && op.status === "pending",
-        )
-      : [];
+    operations().filter((op) => op.requiresApproval && op.status === "pending");
   const proposal = () => operations().find((op) => op.id === proposalId());
   const routines = () => host.list<RoutineSummary>("routines");
   const reports = () =>
-    view() === "open"
-      ? routines().filter((item) => item.unseenReports || item.unseenFailures)
-      : [];
+    routines().filter((item) => item.unseenReports || item.unseenFailures);
   const chosen = () => host.pending().find((entry) => entry.id === chosenId());
   const waiting = () => inboxOpenUnread(stored());
 
@@ -231,8 +218,7 @@ export function Pending(props: {
     undo(uiText("inboxSnoozeToast"), () => back("wake", changed));
   }
   function openRow(item: InboxItemView) {
-    if (item.unread && view() === "open" && !snoozed(item))
-      void mark([item.id], false);
+    if (item.unread) void mark([item.id], false);
     if (item.kind === "draft" && item.conversationId) {
       rowFocus.set(item.messageId);
       props.onConversation?.(item.conversationId);
@@ -259,12 +245,6 @@ export function Pending(props: {
     ).text;
   }
   function Nothing() {
-    const empty =
-      view() === "archived"
-        ? uiText("inboxEmptyArchived")
-        : view() === "snoozed"
-          ? uiText("inboxEmptySnoozed")
-          : uiText("inboxPageEmpty");
     return (
       <EmptyState
         size="page"
@@ -278,7 +258,7 @@ export function Pending(props: {
           retrying: load.retrying(),
         }}
         empty={{
-          title: empty,
+          title: uiText("inboxPageEmpty"),
           description: uiText("nothingIsWaitingForYouDescription"),
         }}
       />
@@ -366,16 +346,6 @@ export function Pending(props: {
               ""}
           </Label>
         </View>
-        <ActionMenu
-          label={uiText("inboxViewOpen")}
-          icon="more"
-          iconSize={icon.md}
-          popupWidth={menuWidth}
-          lifted
-          triggerStyle={{ height: control.touch, minWidth: control.touch }}
-        >
-          <InboxOptionItems />
-        </ActionMenu>
       </Header>
       <If
         when={!rowsInSidebar() && listed() > 0}
@@ -470,18 +440,12 @@ export function Pending(props: {
                       onPress={() => void mark([item().id], !item().unread)}
                     />
                     <Button
-                      label={uiText(
-                        item().archived ? "inboxUnarchive" : "inboxArchive",
-                      )}
+                      label={uiText("inboxArchive")}
                       icon="archive"
                       iconOnly
                       tone="ghost"
                       size={control.touch}
-                      onPress={() =>
-                        void (item().archived
-                          ? call("unarchive", { ids: [item().id] })
-                          : archive([item().id]))
-                      }
+                      onPress={() => void archive([item().id])}
                     />
                     <ActionMenu
                       label={uiText("inboxSnooze")}
@@ -538,14 +502,9 @@ export function Pending(props: {
             onClose={() => menu.set(undefined)}
             onOpen={() => openRow(item())}
             onRead={() => void mark([item().id], !item().unread)}
-            onArchive={() =>
-              void (item().archived
-                ? call("unarchive", { ids: [item().id] })
-                : archive([item().id]))
-            }
+            onArchive={() => void archive([item().id])}
             onSnooze={(choice) => void snooze([item().id], snoozeUntil(choice))}
             onCustom={() => customFor.set(item().id)}
-            onWake={() => void call("wake", { ids: [item().id] })}
           />
         )}
       </If>
@@ -749,7 +708,6 @@ function InboxMenu(props: {
   onArchive: () => void;
   onSnooze: (choice: "1h" | "3h" | "1d" | "3d" | "1w") => void;
   onCustom: () => void;
-  onWake: () => void;
 }) {
   const c = colors();
   const choose = (run: () => void) => () => {
@@ -793,17 +751,9 @@ function InboxMenu(props: {
           onSelect={choose(props.onRead)}
         />
         <ActionItem
-          label={uiText(
-            props.item.archived ? "inboxUnarchive" : "inboxArchive",
-          )}
+          label={uiText("inboxArchive")}
           onSelect={choose(props.onArchive)}
         />
-        <If when={props.item.snoozeUntil}>
-          <ActionItem
-            label={uiText("inboxWakeNow")}
-            onSelect={choose(props.onWake)}
-          />
-        </If>
         <Each of={SNOOZE}>
           {(choice) => (
             <ActionItem

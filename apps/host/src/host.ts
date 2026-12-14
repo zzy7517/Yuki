@@ -30,6 +30,7 @@ import { type PipeServer, servePipe } from "./pipe/serve";
 import { Projects } from "./projects";
 import { offered } from "@yuki/runtimes";
 import {
+  type AgentPlacementsHook,
   type ConversationToolsHook,
   type Product,
   type TaskToolsHook,
@@ -38,6 +39,7 @@ import {
 } from "./product";
 import { startMcp, type McpService } from "./mcp";
 import { Sessions } from "./sessions";
+import { type SkillsService, startSkills } from "./skills";
 import { PriceCatalog } from "./usage/pricing";
 import type { Timings } from "./ssh/connection";
 import { SshHosts, type RemoteHostOptions } from "./ssh/hosts";
@@ -119,6 +121,11 @@ export interface Host {
   readonly product: Product;
   /** The SSH hosts (`ssh/hosts.ts`): their machines, and the remote program on them. */
   readonly ssh: SshHosts;
+  /**
+   * The library of skills (`skills/`). Undefined when it could not be started: the host is up
+   * all the same, and the library's page says the host has none.
+   */
+  readonly skills: SkillsService | undefined;
   /** How many clients are connected. */
   clients(): number;
   /** Stop every reply and every run, let the runtimes go, close the port, and close the database. */
@@ -245,6 +252,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
   const usageHook: UsageHook = {
     onUsage: () => {},
   };
+  // The same stand-in for the library of skills (`skills/index.ts`), which is made after the
+  // product too: where a skill is placed for an agent follows its runtime and its machine, so
+  // the product says here when those change, and the library answers from when it is there. No
+  // skill is placed before it is, as none can be ticked for.
+  const placements: AgentPlacementsHook = { changed: () => undefined };
   const pricing = new PriceCatalog({
     cachePath: join(dataDir, "pricing-cache.json"),
   });
@@ -298,6 +310,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       : { namingTimeoutMs: options.namingTimeoutMs }),
     taskTools,
     conversationTools,
+    placements,
     usageHook,
     pricing,
     ssh,
@@ -325,6 +338,32 @@ export async function startHost(options: HostOptions): Promise<Host> {
   }
   sessions.useMcp(mcp);
 
+  // The library of skills, before the port. Nothing is placed here: that is one look at the
+  // whole library once the port is up (`reconcileAll`), and what it finds it says on the view.
+  // Nor can the library itself keep the host from coming up: without it the host serves, and
+  // the page that lists skills says this host has none.
+  let skills: SkillsService | undefined;
+  try {
+    skills = await startSkills({
+      store,
+      wire,
+      dataDir,
+      warn,
+      agents,
+      projects,
+      primary: primary.id,
+      home: homedir(),
+      env: process.env,
+      ...(options.now === undefined ? {} : { now: options.now }),
+      ...(options.git === undefined ? {} : { git: options.git }),
+    });
+  } catch (error) {
+    warn(
+      `[skills] the library of skills could not be started: ${messageOf(error)}`,
+    );
+  }
+  placements.changed = (agentId) => skills?.agentChanged(agentId);
+
   // The port.
   const site = createSite({
     ...(options.webDir === undefined ? {} : { dir: options.webDir }),
@@ -346,9 +385,16 @@ export async function startHost(options: HostOptions): Promise<Host> {
     );
   } catch (error) {
     await mcp.stop().catch(() => undefined);
+    skills?.stop();
     db.close();
     throw error;
   }
+  // Now that the port is up, the disk is brought to agree with the library of skills: a link
+  // the user took away is made again, a folder they put in its place is said. It is not waited
+  // for, and it cannot fail the start: what could not be placed is on the view.
+  void skills
+    ?.reconcileAll()
+    .catch((error: unknown) => warn(`[skills] ${messageOf(error)}`));
   // A browser on this machine reaches a wildcard bind through loopback.
   const shown =
     hostname === "0.0.0.0" || hostname === "::" ? "127.0.0.1" : hostname;
@@ -363,6 +409,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     store,
     product,
     ssh,
+    skills,
     clients: () => pipe.clients,
     async stop(): Promise<void> {
       // The ssh first, and now: its masters are in sessions of their own (`ssh/run.ts`) and
@@ -382,6 +429,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
       await mcp
         .stop()
         .catch((error: unknown) => warn(`[mcp] ${String(error)}`));
+      // Its calls and its target go before the wire does; a look at the library that is under
+      // way is not waited for, as it only writes what the library wants on the disk.
+      skills?.stop();
       await pipe.stop();
       product.dispose();
       wire.dispose();

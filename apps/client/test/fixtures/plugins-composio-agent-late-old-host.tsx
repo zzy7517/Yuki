@@ -44,7 +44,7 @@ mount(() => {
   let virtuals: ComposioPluginView[] = [];
   const form = {
     plugins: signal<string[]>([]),
-    runtime: signal("eta"),
+    runtime: signal("codex"),
     phoneEditor: () => false,
   } as unknown as AgentForm;
   const stub = Object.assign(host, {

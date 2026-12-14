@@ -100,6 +100,14 @@ export function FolderBrowser(props: {
   onCancel: () => void;
   /** What the button that chooses the folder shown is called. */
   confirmLabel?: string;
+  /**
+   * What the line above the buttons says about the folder shown, which the button would choose.
+   * By default that it opens as a project; another chooser says what it does with a folder
+   * (the skill library copies it in).
+   */
+  chosenNote?: (folder: PlaceListing) => string;
+  /** What the line says for a moment when a file is pressed; by default that a file is no project. */
+  fileNote?: string;
   /** A phone's rows and buttons are taller, for a finger. */
   phone?: boolean;
 }) {
@@ -176,7 +184,7 @@ export function FolderBrowser(props: {
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(noteTimer));
   function pressFile() {
-    note.set(uiText("apBrowserFile"));
+    note.set(props.fileNote ?? uiText("apBrowserFile"));
     clearTimeout(noteTimer);
     noteTimer = setTimeout(() => note.set(undefined), fileNoteTime);
   }
@@ -356,6 +364,16 @@ export function FolderBrowser(props: {
   const shown = () => listing();
   const current = () => shown()?.path ?? "";
   const canChoose = () => shown() !== undefined;
+  /** What the button would choose: said by the chooser, else as a project that opens. */
+  const chosen = (folder: PlaceListing): string =>
+    props.chosenNote?.(folder) ??
+    uiText(props.machineId ? "apOpensHost" : "apOpensHere", {
+      path: folder.display,
+      // The host's own name: "this host" would read as the computer in hand.
+      name:
+        sshHosts().find((entry) => entry.machineId === props.machineId)?.name ??
+        "",
+    });
   const fieldStyle = {
     height: touch(),
     paddingHorizontal: space[12],
@@ -555,17 +573,7 @@ export function FolderBrowser(props: {
         lines={1}
         style={{ paddingHorizontal: space[16], paddingTop: space[8] }}
       >
-        {note() ??
-          (shown()
-            ? uiText(props.machineId ? "apOpensHost" : "apOpensHere", {
-                path: shown()!.display,
-                // The host's own name: "this host" would read as the computer in hand.
-                name:
-                  sshHosts().find(
-                    (entry) => entry.machineId === props.machineId,
-                  )?.name ?? "",
-              })
-            : "")}
+        {note() ?? (shown() ? chosen(shown()!) : "")}
       </Label>
       <View
         style={{

@@ -6,12 +6,15 @@ import {
 } from "../src/pages/chat/start-chat";
 import { taskGroups } from "../src/pages/tasks/task-place";
 
-const local = { machineId: "local" as string | null, runtime: "eta" as const };
+const local = {
+  machineId: "local" as string | null,
+  runtime: "codex" as const,
+};
 const agents = [
   { id: "zoe", name: "Zoe", ...local },
   { id: "ada", name: "Ada", ...local },
   { id: "lin", name: "Lin", machineId: "far", runtime: "claude" as const },
-  { id: "bea", name: "Bea", machineId: null, runtime: "eta" as const },
+  { id: "bea", name: "Bea", machineId: null, runtime: "codex" as const },
 ];
 
 test("the default agent is the one last used to open a chat, else the first by name on this machine", () => {

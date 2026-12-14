@@ -57,14 +57,6 @@ test("a model whose levels are not known offers the five and says so", async () 
   ]);
 });
 
-test("a model that says nothing about thinking offers off and says why", async () => {
-  const app = await editor("silent");
-  expect(app.texts().join("\n")).toContain(
-    "This model declares no thinking levels, so eta sends none.",
-  );
-  expect(await offered(app)).toEqual(["off"]);
-});
-
 test("ultra is offered only where the runtime lists it", async () => {
   const app = await editor("cody");
   await app.waitFor("text:Sonnet");
@@ -102,7 +94,7 @@ test("a new model that does not take the level clears it and says so", async () 
   );
   await app.press("label:Save");
   await app.waitFor(
-    'text:agents.update {"agentId":"hy","model":"proxy:plain","thinkingLevel":null}',
+    'text:agents.update {"agentId":"hy","model":"codex:plain","thinkingLevel":null}',
   );
 });
 

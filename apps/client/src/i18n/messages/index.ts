@@ -12,6 +12,7 @@ import { projectsMessages } from "./projects";
 import { routinesMessages } from "./routines";
 import { settingsMessages } from "./settings";
 import { sshMessages } from "./ssh";
+import { skillLibraryMessages } from "./skill-library";
 import { skillsMessages } from "./skills";
 import { tasksMessages } from "./tasks";
 import { updatesMessages } from "./updates";
@@ -42,6 +43,7 @@ export const messageGroups = [
   routinesMessages,
   settingsMessages,
   sshMessages,
+  skillLibraryMessages,
   skillsMessages,
   tasksMessages,
   updatesMessages,

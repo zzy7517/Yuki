@@ -488,16 +488,6 @@ export class Agents {
       this.#ssh.requireRuntimes(machineId);
     }
     const runtime = had(fields.runtime, current?.runtime ?? "");
-    if (runtime === "eta") {
-      const here = machineId === this.#primary.id;
-      throw new Refusal(
-        here ? "no_loop" : "runtime_not_on_machine",
-        here
-          ? "this host has no agent loop of its own: choose a runtime such as Claude Code or Codex"
-          : "the built-in runtime has no directory to read on an SSH host: choose a runtime that machine has",
-        here ? {} : { runtime, machineId },
-      );
-    }
     if (machineId === this.#primary.id) {
       if (!isAgentRuntime(runtime) || !this.#installed(runtime))
         throw new Refusal(

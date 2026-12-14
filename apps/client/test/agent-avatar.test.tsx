@@ -23,7 +23,7 @@ async function editing(
       seeds: (options.seeds ?? []).join(","),
       save: options.save ?? "ok",
       phone: options.phone ? "1" : "0",
-      runtime: options.runtime ?? "eta",
+      runtime: options.runtime ?? "acp.custom",
     },
   });
   await app.waitFor("label:Character");

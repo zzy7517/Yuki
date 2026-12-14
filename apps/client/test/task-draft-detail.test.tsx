@@ -143,8 +143,7 @@ test("the folded card names who the draft is for, and the form hands it to anoth
   await app.waitFor("label:Executor >> text:Lin");
   await app.press("label:Executor");
   await app.waitFor("label:Ada");
-  // Who can run where the task would: the agent on the project's machine, and eta's own. The one
-  // pinned to another machine is not offered.
+  // Ada and Lin share the project’s machine.
   expect(app.shows("label:Ada")).toBe(true);
   expect(app.shows("label:Bo")).toBe(false);
   await app.press("label:Ada");
@@ -305,10 +304,10 @@ test("a cross-project draft shows its target project, filters executors to that 
   await app.waitFor("label:Executor >> text:Bo");
   expect(app.texts()).toContain("Project");
   expect(app.texts()).toContain("GPU Repo");
-  // Executor picker filters to the target project's machine ("far"): Bo and Ada (eta), not Lin ("here").
+  // Only Bo runs on the target project’s machine.
   await app.press("label:Executor");
-  await app.waitFor("label:Ada");
-  expect(app.shows("label:Bo")).toBe(true);
+  await app.waitFor("label:Bo");
+  expect(app.shows("label:Ada")).toBe(false);
   expect(app.shows("label:Lin")).toBe(false);
   await app.press("label:Bo");
   await app.press("label:Confirm and start");

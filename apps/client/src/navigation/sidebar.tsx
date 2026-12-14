@@ -438,7 +438,6 @@ export function DesktopSidebar(
                   <InboxSection
                     selected={props.page === "pending"}
                     taskId={props.taskId}
-                    onNavigate={() => props.onNavigate("pending")}
                     onOpenTask={props.onOpenInboxTask}
                     onConversation={props.onConversation}
                   />
