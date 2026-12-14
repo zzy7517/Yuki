@@ -72,30 +72,21 @@ test("a folded section hands its rows to the page, and unfolding takes them back
   expect(app.shows("text:Select a notification")).toBe(true);
 });
 
-test("Unread only reaches the rows in the sidebar", async () => {
+test("the open view comes back whole, with no row held back", async () => {
   const app = await window();
-  expect(app.shows("label:#481 Row 2")).toBe(true);
-  await app.press("label:Inbox options");
-  await app.press("label:Unread only");
-  expect(where(app, firstRow)).toBe("sidebar");
-  expect(app.shows("label:#481 Row 2")).toBe(false);
-  expect(app.shows("label:#482 Row 3")).toBe(false);
-  await app.press("label:Inbox options");
-  await app.press("label:Unread only");
-  expect(app.shows("label:#481 Row 2")).toBe(true);
-});
-
-test("the view and its switches are as they were when the inbox is come back to", async () => {
-  const app = await window();
-  // The page's own menu (the second thing called Inbox).
+  // Another view first: Snoozed, its list on the page (the page's own menu, the second thing
+  // called Inbox). The section goes on drawing the open rows.
   await app.press("label:Inbox >> nth=1");
-  await app.press("label:Unread only");
+  await app.press("label:Snoozed");
+  expect(where(app, firstRow)).toBe("sidebar");
+  // A row opens its task; the way back is the section's "…", and the open view is whole again.
   await app.press(firstRow);
   await app.waitFor("text:Tasks page");
   await comeBack(app);
   await app.waitFor("text:Select a notification");
   expect(where(app, firstRow)).toBe("sidebar");
-  expect(app.shows("label:#481 Row 2")).toBe(false);
+  expect(app.shows("label:#481 Row 2")).toBe(true);
+  expect(app.shows("label:#482 Row 3")).toBe(true);
 });
 
 test("the section's title folds and unfolds it, and is not a way to the page", async () => {

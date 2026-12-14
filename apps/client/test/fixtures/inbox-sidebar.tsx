@@ -14,11 +14,7 @@ import { Label, row } from "../../src/components";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { Pending } from "../../src/pages/chat/pending";
 import { createHost, Host } from "../../src/services/host";
-import {
-  inboxSectionFolded,
-  inboxUnreadOnly,
-  inboxView,
-} from "../../src/services/inbox/view";
+import { inboxSectionFolded, inboxView } from "../../src/services/inbox/view";
 
 // A desktop window with the sidebar expanded and the inbox page beside it: the rows are the
 // sidebar's section and the page asks which one to open. Opened on `…/many` the inbox has thirty
@@ -223,9 +219,8 @@ function Fixture() {
   }));
   host.address.set({ origin: "http://example.invalid" });
   host.call = async <T,>() => undefined as T;
-  // The inbox's view and switches are kept outside its page: each window starts with the defaults.
+  // The inbox's view is kept outside its page: each window starts with the defaults.
   inboxView.set("open");
-  inboxUnreadOnly.set(false);
   inboxSectionFolded.set(false);
 
   const page = signal<Page>("pending");
