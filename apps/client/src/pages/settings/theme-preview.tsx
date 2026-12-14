@@ -41,17 +41,17 @@ function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
         ...windowEdge(props.id, c()),
       }}
     >
-      <If when={classic(props.id)}>
-        <View
-          style={{
-            ...row,
-            ...captionStyle(props.id),
-            height: space[12],
-            justifyContent: "flex-end",
-            paddingRight: space[2],
-            gap: space[1],
-          }}
-        >
+      <View
+        style={{
+          ...row,
+          ...captionStyle(props.id, c()),
+          height: space[12],
+          justifyContent: "flex-end",
+          paddingRight: space[2],
+          gap: space[1],
+        }}
+      >
+        <If when={classic(props.id)}>
           <Each of={["minimize", "maximize", "close"]}>
             {(action) => (
               <View
@@ -64,8 +64,8 @@ function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
               />
             )}
           </Each>
-        </View>
-      </If>
+        </If>
+      </View>
       <View style={{ flex: 1, flexDirection: "row" }}>
         <View
           style={{

@@ -139,7 +139,9 @@ test("classic windows change the frame without losing the chat or the settings d
   await app.press("id:window-caption >> label:Appearance");
   await app.waitFor("label:Mono");
   await app.press("label:Mono");
-  await app.waitUntil(() => !app.shows("id:window-caption"));
+  // The caption the app draws stays in every skin (the desktop window is frameless in all of
+  // them); what leaves with the classic skin is the dialog's own caption, so one is left.
+  await app.waitUntil(() => app.count("id:window-caption") === 1);
   expect(app.shows("label:Hide panel")).toBe(true);
   await app.press("label:Close");
   await app.waitFor("label:Task draft");

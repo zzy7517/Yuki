@@ -78,9 +78,25 @@ export function captionHeight(skin: PaletteId) {
   return skin === "win98" ? control.md : control.lg;
 }
 
-export function captionStyle(skin: PaletteId, focused = true) {
+/**
+ * A window caption's ground. The classic windows paint their gradients; every other skin (the
+ * neutral default, a theme of the user's own) draws a quiet bar of its own surface with a
+ * hairline under it, so the app's own chrome reads as the design, not as a borrowed window.
+ */
+export function captionStyle(
+  skin: PaletteId,
+  c: typeof light,
+  focused = true,
+): ViewStyle {
   const xp = skin === "xp";
-  if (!xp && !focused) return { backgroundColor: inactive } satisfies ViewStyle;
+  if (!classic(skin)) {
+    return {
+      backgroundColor: focused ? c.surface : c.canvas,
+      borderBottomWidth: border.hair,
+      borderBottomColor: c.border,
+    };
+  }
+  if (!xp && !focused) return { backgroundColor: inactive };
   return {
     backgroundColor: xp ? luna : navy,
     backgroundImage: xp
@@ -114,8 +130,14 @@ function bevel(base: string, inset: boolean): ViewStyle {
   };
 }
 
+/**
+ * A caption's window buttons. The classic windows draw their own (98's bevelled grey, XP's
+ * gradients); every other skin draws none of a face of its own — the buttons sit quietly on
+ * the caption (the hover and press states are the caller's), like the rest of its chrome.
+ */
 export function captionButton(skin: PaletteId, close: boolean): ViewStyle {
   const face = "#c0c0c0";
+  if (!classic(skin)) return {};
   if (skin === "win98") return { backgroundColor: face, ...bevel(face, false) };
   return {
     borderRadius: radius.sm,
@@ -128,10 +150,12 @@ export function captionButton(skin: PaletteId, close: boolean): ViewStyle {
   };
 }
 
+/** A window's own edge. The classic windows bevel or band it; every other skin takes a
+ * hairline of its own border colour, enough to find the window on a page of the same tone. */
 export function windowEdge(skin: PaletteId, c: typeof light): ViewStyle {
   if (skin === "win98") return bevel(c.canvas, false);
   if (skin === "xp") return { borderWidth: border.thick, borderColor: luna };
-  return {};
+  return { borderWidth: border.hair, borderColor: c.border };
 }
 
 export function buttonFace(

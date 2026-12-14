@@ -1,10 +1,15 @@
 import type { ResizeEdge, WindowRef } from "nsh/desktop";
 import type { ViewStyle } from "nsh";
-import { computed, effect, Image, View } from "nsh";
+import { effect, Image, View } from "nsh";
 import { currentWindow, isAvailable } from "nsh/desktop";
 import { colors, row } from "../components/theme";
 import { border, icon, layer, opacity, space } from "../components/tokens";
-import { captionButton, inputFace, Skin } from "../components/window-style";
+import {
+  captionButton,
+  classic,
+  inputFace,
+  Skin,
+} from "../components/window-style";
 import { useText } from "../i18n";
 import { hint } from "./tooltip";
 
@@ -16,16 +21,17 @@ const symbols = {
     "M1 2h2v1h1v1h1v1h2V4h1V3h1V2h2v2h-1v1H9v1H8v1h1v1h1v1h1v2H9v-1H8V9H7V8H5v1H4v1H3v1H1V9h1V8h1V7h1V6H3V5H2V4H1z",
 };
 
-/** Keep ownership above the caption: changing chats can remount its views
- * without briefly bringing back the system corners and traffic lights. */
-export function useDesktopFrame(framed: () => boolean) {
+/**
+ * The window the desktop app is drawn in. The system frame comes off once, the first time
+ * this runs, and never goes back on: asking AppKit for it back at runtime aborts the process
+ * (2026-12-14), so the app draws its own chrome instead (the caption, `ui/window-caption.tsx`)
+ * whatever skin it is in. Off the desktops (a browser, a phone) there is no window to ask for.
+ */
+export function useDesktopFrame(): WindowRef | undefined {
   if (!isAvailable) return undefined;
   const win = currentWindow();
-  const borderless = computed(framed);
   effect(() => {
-    if (!borderless()) return;
     win.set({ frame: "none" });
-    return () => win.set({ frame: "default" });
   });
   return win;
 }
@@ -65,7 +71,11 @@ export function WindowControls(props: { win: WindowRef }) {
               tooltip={hint(label(), c)}
               hoverStyle={{ backgroundColor: c().selected }}
               activeStyle={
-                xp() ? { opacity: opacity.muted } : inputFace(skin(), c())
+                skin() === "xp"
+                  ? { opacity: opacity.muted }
+                  : classic(skin())
+                    ? inputFace(skin(), c())
+                    : { opacity: opacity.muted }
               }
               style={{
                 ...captionButton(skin(), action() === "close"),

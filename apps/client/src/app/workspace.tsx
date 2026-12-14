@@ -114,8 +114,12 @@ export function Workspace(props: {
   const c = colors();
   const skin = Skin();
   const windowTitle = signal<string>(PRODUCT);
-  const framed = () => props.layout !== "phone" && classic(skin());
-  const win = useDesktopFrame(framed);
+  // The desktop window is the app's own: the system frame comes off once and never goes back
+  // (restoring it at runtime aborts the AppKit process, 2026-12-14), and the caption the app
+  // draws instead (`ui/window-caption.tsx`) is drawn in every skin, not only the classic ones.
+  // A phone draws none of it.
+  const framed = () => props.layout !== "phone";
+  const win = useDesktopFrame();
   const chatCaption = signal<(() => JSX.Element) | undefined>(undefined);
   const start = workspaceLocation();
   const page = signal<Page>(
@@ -133,9 +137,11 @@ export function Workspace(props: {
       : undefined,
   );
   // Classic chat uses one sidebar instead of a rail plus a separate chat
-  // list. Keep the tablet drawer and other pages' tablet navigation.
+  // list: the project tree stays the classic windows' own. Keep the tablet
+  // drawer and other pages' tablet navigation.
   const explorer = () =>
     framed() &&
+    classic(skin()) &&
     (props.layout === "desktop" ||
       ((page() === "chat" || page() === "captain") && !settings()));
   const sidebar = () => props.layout === "desktop" || explorer();

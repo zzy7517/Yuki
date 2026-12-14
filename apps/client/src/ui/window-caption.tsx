@@ -8,6 +8,7 @@ import {
   captionControls,
   captionHeight,
   captionStyle,
+  classic,
   Skin,
   titleInk,
 } from "../components/window-style";
@@ -34,10 +35,15 @@ export function WindowCaption(props: {
   const skin = Skin();
   const c = colors();
   const text = useText();
-  const caption = () => ({ ...c(), ink: titleInk });
+  // The classic captions paint their own grounds, so their title and actions read in white on
+  // them; every other skin's caption is a quiet bar of the palette itself, read in its own ink.
+  const classicBar = () => classic(skin());
+  const caption = () => (classicBar() ? { ...c(), ink: titleInk } : { ...c() });
   const controls = () =>
     props.workspace
-      ? { ...c(), buttonInk: titleInk, ring: titleInk, selected: c().brand }
+      ? classicBar()
+        ? { ...c(), buttonInk: titleInk, ring: titleInk, selected: c().brand }
+        : { ...c() }
       : captionControls(skin(), c(), !!props.onClose);
   const sidebar = () =>
     text(props.collapsed ? "expandSidebar" : "collapseSidebar");
@@ -47,7 +53,7 @@ export function WindowCaption(props: {
       desktop={{ windowDrag: !!props.win }}
       style={{
         ...row,
-        ...captionStyle(skin(), props.win?.state()?.focused ?? true),
+        ...captionStyle(skin(), c(), props.win?.state()?.focused ?? true),
         flexShrink: 0,
         height: captionHeight(skin()),
         paddingLeft: space[8],

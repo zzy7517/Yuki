@@ -59,12 +59,17 @@ function contrast(a: string, b: string) {
 
 test("classic caption focus, hovered icons and their hints keep contrast", () => {
   for (const id of ["xp", "win98"] as const) {
-    const bar = captionStyle(id).backgroundColor;
+    const c = palette("light", id);
+    const bar = String(captionStyle(id, c).backgroundColor);
     for (const close of [false, true]) {
-      const c = captionControls(id, palette("light", id), close);
-      expect(contrast(c.ring, bar)).toBeGreaterThanOrEqual(3);
-      expect(contrast(c.buttonInk, c.selected)).toBeGreaterThanOrEqual(3);
-      expect(contrast(c.canvas, c.ink)).toBeGreaterThanOrEqual(4.5);
+      const controls = captionControls(id, c, close);
+      expect(contrast(controls.ring, bar)).toBeGreaterThanOrEqual(3);
+      expect(
+        contrast(controls.buttonInk, controls.selected),
+      ).toBeGreaterThanOrEqual(3);
+      expect(contrast(controls.canvas, controls.ink)).toBeGreaterThanOrEqual(
+        4.5,
+      );
     }
   }
 });

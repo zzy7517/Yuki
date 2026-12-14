@@ -24,6 +24,7 @@ import { Workspace } from "./src/app/workspace";
 import { showsWorkspace } from "./src/app/workspace-gate";
 import {
   Button,
+  grow,
   Label,
   palette,
   Palette,
@@ -38,6 +39,9 @@ import {
   ElementPicking,
 } from "./src/components/element-picker";
 import { WindowTheme } from "./src/components/window-style";
+import { PRODUCT } from "./src/product";
+import { useDesktopFrame } from "./src/ui/desktop-frame";
+import { WindowCaption } from "./src/ui/window-caption";
 import { NotificationHost } from "./src/components/notifications";
 import { settled } from "./src/components/pending";
 import { scrollbarTheme } from "./src/components/scrollbar";
@@ -241,6 +245,10 @@ function App() {
       );
   });
   const c = computed(() => palette(colorScheme(), paletteId()));
+  // The desktop window's own frame is off for good (see `ui/desktop-frame.tsx`), so the
+  // caption before the workspace (the connection page, the loading skeleton) is the app's
+  // too: a window with nothing to drag or close it by is no window.
+  const win = useDesktopFrame();
   // The scroll bars are the app's own, redrawn in the palette's colours when it changes, and
   // with the corner its skin gives a pill.
   effect(() => Scrollbar.setTheme(scrollbarTheme(c(), paletteId())));
@@ -266,24 +274,33 @@ function App() {
                             settled: workspaceSettled(),
                           })}
                           else={
-                            <If
-                              when={
-                                loadingWebWorkspace() || !workspaceSettled()
-                              }
-                              else={
-                                <Connection
-                                  initial={offeredAddress() ?? host.address()}
-                                  layout={layout()}
-                                  resuming={startingLocal()}
-                                  openingWeb={openingWeb()}
-                                  onConnect={connect}
+                            <View style={grow}>
+                              <If when={layout() !== "phone"}>
+                                <WindowCaption
+                                  workspace
+                                  win={win}
+                                  title={PRODUCT}
                                 />
-                              }
-                            >
-                              <Revealed>
-                                <WorkspaceSkeleton layout={layout()} />
-                              </Revealed>
-                            </If>
+                              </If>
+                              <If
+                                when={
+                                  loadingWebWorkspace() || !workspaceSettled()
+                                }
+                                else={
+                                  <Connection
+                                    initial={offeredAddress() ?? host.address()}
+                                    layout={layout()}
+                                    resuming={startingLocal()}
+                                    openingWeb={openingWeb()}
+                                    onConnect={connect}
+                                  />
+                                }
+                              >
+                                <Revealed>
+                                  <WorkspaceSkeleton layout={layout()} />
+                                </Revealed>
+                              </If>
+                            </View>
                           }
                         >
                           <Workspace
