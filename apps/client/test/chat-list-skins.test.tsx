@@ -117,16 +117,17 @@ test("classic skins still support manual drag reordering, sorting, and section f
     await app.press("label:Chats");
     await app.waitFor("label:Asking");
 
-    // Manual drag works across chats from different projects ("Asking" -> below "Checking").
+    // Manual drag works across projects: "Launch" (primary project p-api) moves up past
+    // "Checking" and "Asking" (both p-site), which project folders used to keep apart.
     await app.press("label:Sort chats");
     await app.press("label:Manual");
-    await app.drag("label:Asking", { y: 80 });
+    await app.drag("label:Launch", { y: -80 });
     expect(renderedOrder(app.texts(), liveChats)).toEqual([
       "Sketch",
       "Busy",
-      "Checking",
-      "Asking",
       "Launch",
+      "Asking",
+      "Checking",
       "Pricing page",
       "Docs",
     ]);
