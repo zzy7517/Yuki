@@ -1,0 +1,19 @@
+apps/client/test/fixtures/task-page.tsx
+  s_2a29bf78368603::t_5eb770762f6ef5 261
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3624e4522059d236f0ed71049a827a1aebd9e1fe",
+  "prompts": {},
+  "sessions": {
+    "s_2a29bf78368603": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "861b015f-2162-4632-849e-0f893c91ed55",
+        "model": "zhipu/glm-5.3"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
