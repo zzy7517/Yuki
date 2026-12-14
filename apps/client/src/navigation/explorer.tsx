@@ -1,4 +1,3 @@
-import type { ConversationSummary, ProjectView } from "@eta/client-contracts";
 import type { IconName } from "../components/icons";
 import { Image, View } from "nsh";
 import { colors, Icon, Label, row, Screen } from "../components";
@@ -47,40 +46,6 @@ export function NavIcon(props: {
       )}
     </If>
   );
-}
-
-/** Place a multi-project chat just once, under its primary project. Agent
- * homes share a single folder; a project still loading must never hide a chat. */
-export function projectFolders(
-  groups: ConversationSummary[],
-  projects: ProjectView[],
-) {
-  const byId = new Map(projects.map((project) => [project.id, project]));
-  const folders = new Map<
-    string,
-    { id: string; label: string; groups: ConversationSummary[] }
-  >();
-  for (const group of groups) {
-    const project = byId.get(group.projectId);
-    const id = project?.kind === "project" ? project.id : "";
-    let folder = folders.get(id);
-    if (!folder) {
-      folder = {
-        id,
-        label:
-          project?.kind === "project"
-            ? project.display
-            : uiText("explorerOther"),
-        groups: [],
-      };
-      folders.set(id, folder);
-    }
-    folder.groups.push(group);
-  }
-  const other = folders.get("");
-  if (!other) return [...folders.values()];
-  folders.delete("");
-  return [...folders.values(), other];
 }
 
 export function ExplorerStatus() {

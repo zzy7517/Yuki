@@ -57,7 +57,7 @@ import {
   shownWhenFolded,
 } from "./group-sections";
 import { RailButton } from "./rail-controls";
-import { ExplorerStatus, NavIcon, projectFolders } from "./explorer";
+import { ExplorerStatus, NavIcon } from "./explorer";
 
 /** A phone's section heading over the list ("Groups"), and a section's own heading there. */
 const sectionHeight = 36;
@@ -265,14 +265,10 @@ export function ChatList(
    */
   const draggable = () =>
     groupsSortMode() === "manual" && canHover && !searchingNow();
-  // A drop sorts the visible siblings. It never transfers a chat between projects.
-  function arrangeSiblings(siblings: () => ConversationSummary[]) {
-    const ids = () => siblings().map((group) => group.id);
-    return groupRowsDrag(ids, (id, to) =>
-      setGroupsOrder(arrangeAfterDrop(groupsOrder(), ids(), id, to)),
-    );
-  }
-  const flatDrag = arrangeSiblings(rest);
+  const restIds = () => rest().map((group) => group.id);
+  const flatDrag = groupRowsDrag(restIds, (id, to) =>
+    setGroupsOrder(arrangeAfterDrop(groupsOrder(), restIds(), id, to)),
+  );
   /** Archives a group its menu named: at once unless a reply of a member stands open, which is
    * asked about first (`ArchiveGroup`), as stopping it cannot be taken back quietly. */
   const archive = (group: ConversationSummary) => {
@@ -329,10 +325,9 @@ export function ChatList(
   const rowOf = (
     group: () => ConversationSummary,
     dragged: boolean,
-    drag = flatDrag,
-    continues?: () => boolean,
+    branch?: { continues: () => boolean },
   ) => {
-    const held = drag.gesture(group().id);
+    const held = flatDrag.gesture(group().id);
     const enabled = () => draggable() && dragged;
     const choose = (then: () => void) => () => {
       menu.set(undefined);
@@ -343,14 +338,15 @@ export function ChatList(
         group={group()}
         layout={props.layout}
         collapsed={explorer() && props.collapsed}
-        continues={continues?.()}
+        branch={Boolean(branch)}
+        continues={branch?.continues()}
         selected={props.selected === group().id}
         onPress={() => props.onConversation(group().id)}
         onMenu={(at) => menu.set({ id: group().id, at })}
         drag={{
-          active: () => drag.active() === group().id,
+          active: () => flatDrag.active() === group().id,
           enabled,
-          register: (view) => drag.register(group().id, view),
+          register: (view) => flatDrag.register(group().id, view),
           gesture: held,
         }}
       >
@@ -371,7 +367,8 @@ export function ChatList(
   };
   /** Working under its heading (a folded one keeps only what is unread and the open group,
    * `shownWhenFolded`), then the other live groups under no heading. The archived groups fold
-   * at the foot unless opened. */
+   * at the foot unless opened. Every skin renders the same list structure and order; skins
+   * only change how the rows and headings look. */
   const sectionsView = () => (
     <>
       <If when={working().length}>
@@ -382,81 +379,15 @@ export function ChatList(
         />
         <Each of={shownWorking()} key={(group) => group.id}>
           {(group, index) =>
-            rowOf(
-              group,
-              false,
-              flatDrag,
-              () => index() + 1 < shownWorking().length,
-            )
+            rowOf(group, false, {
+              continues: () => index() + 1 < shownWorking().length,
+            })
           }
         </Each>
       </If>
-      <If
-        when={explorer()}
-        else={
-          <Each of={rest()} key={(group) => group.id}>
-            {(group) => rowOf(group, true)}
-          </Each>
-        }
-      >
-        <Each
-          of={projectFolders(rest(), host.projects())}
-          key={(folder) => folder.id}
-        >
-          {(folder) => {
-            const drag = arrangeSiblings(() => folder().groups);
-            const open = signal(true);
-            // Following a command-palette result reveals the selected branch.
-            let last = "";
-            effect(() => {
-              const selected = props.selected;
-              if (
-                last !== selected &&
-                folder().groups.some((g) => g.id === selected)
-              )
-                open.set(true);
-              last = selected;
-            });
-            return (
-              <Disclosure.Root open={open} onOpenChange={open.set}>
-                <Disclosure.Trigger
-                  label={`${folder().label} ${folder().groups.length}`}
-                  style={{
-                    height: headingHeight,
-                    paddingHorizontal: space[12],
-                    flexShrink: 0,
-                  }}
-                >
-                  <NavIcon name="folder" size={icon.md} />
-                  <Label
-                    variant="small"
-                    weight={weight.strong}
-                    lines={1}
-                    style={grow}
-                  >
-                    {folder().label}
-                  </Label>
-                  <Label variant="caption" tone="muted">
-                    {folder().groups.length}
-                  </Label>
-                </Disclosure.Trigger>
-                <Disclosure.Content style={{ flexShrink: 0 }}>
-                  <Each of={folder().groups} key={(group) => group.id}>
-                    {(group, index) =>
-                      rowOf(
-                        group,
-                        true,
-                        drag,
-                        () => index() + 1 < folder().groups.length,
-                      )
-                    }
-                  </Each>
-                </Disclosure.Content>
-              </Disclosure.Root>
-            );
-          }}
-        </Each>
-      </If>
+      <Each of={rest()} key={(group) => group.id}>
+        {(group) => rowOf(group, true)}
+      </Each>
       <If when={archived().length}>
         <SectionHeading
           section="archived"
@@ -469,6 +400,7 @@ export function ChatList(
               <GroupRow
                 group={group()}
                 layout={props.layout}
+                branch
                 continues={index() + 1 < archived().length}
                 selected={false}
                 onPress={() => {}}

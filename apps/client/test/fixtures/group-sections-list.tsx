@@ -5,9 +5,12 @@ import type {
   InteractionView,
   ProjectView,
 } from "@eta/client-contracts";
-import { mount, signal, Storage, View } from "nsh";
-import { Screen } from "../../src/components";
+import type { Layout } from "../../src/components";
+import { colorScheme, mount, signal, Storage, View } from "nsh";
+import { storedPalette } from "../../src/app/appearance-preferences";
+import { palette, Palette, Screen } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
+import { WindowTheme } from "../../src/components/window-style";
 import { ChatList } from "../../src/navigation/chat-list";
 import { createHost, Host } from "../../src/services/host";
 import { answerArchives, list } from "./group-sort-groups";
@@ -15,8 +18,9 @@ import { answerArchives, list } from "./group-sort-groups";
 // The sidebar's groups with something said of each: one waits for an answer (a question in the
 // inbox), one for a check (a task in review), two have a member at work, three are quiet, and
 // one is archived. Waiting and a check no longer take a heading of their own. Storage `layout`
-// is `phone` for the phone's list, else the desktop sidebar's. Storage `selected` is the group
-// that is open (none by default), `unread` the groups with unread rows (comma-separated ids).
+// is `phone`, `tablet`, or `desktop` (default `desktop`). Storage `selected` is the group that
+// is open (none by default), `unread` the groups with unread rows (comma-separated ids), and
+// `eta.appearance.palette` picks the skin (default `default`).
 
 const now = 1_700_000_000_000;
 const minutes = (count: number) => now - count * 60_000;
@@ -47,6 +51,18 @@ const projects: ProjectView[] = [
     path: "/workspace/site",
     display: "~/workspace/site",
     name: "site",
+    kind: "project",
+    ownerAgentId: null,
+    archived: false,
+    createdAt: 0,
+    updatedAt: 0,
+  },
+  {
+    id: "p-api",
+    machineId: "m1",
+    path: "/workspace/api",
+    display: "~/workspace/api",
+    name: "api",
     kind: "project",
     ownerAgentId: null,
     archived: false,
@@ -105,6 +121,8 @@ const conversations: ConversationSummary[] = [
     updatedAt: minutes(3),
   }),
   group("launch", "Launch", {
+    projectId: "p-api",
+    projectIds: ["p-api", "p-site"],
     lastMessageAt: minutes(4),
     updatedAt: minutes(4),
   }),
@@ -167,13 +185,20 @@ void Promise.all([
   Storage.getItem("layout"),
   Storage.getItem("selected"),
   Storage.getItem("unread"),
-]).then(([layout, selected, unread]) => {
+  Storage.getItem("eta.appearance.palette"),
+]).then(([storedLayout, selected, unread, storedSkin]) => {
   const withUnread = (items: ConversationSummary[]) =>
     unread
       ? items.map((item) =>
           unread.split(",").includes(item.id) ? { ...item, unread: 2 } : item,
         )
       : items;
+  const resolvedLayout: Layout =
+    storedLayout === "phone" || storedLayout === "tablet"
+      ? storedLayout
+      : "desktop";
+  const paletteId = signal(storedPalette(storedSkin));
+  const fonts = signal({ interface: "", mono: "" });
   function Fixture() {
     const host = createHost();
     host.state.update((state) => ({
@@ -192,24 +217,28 @@ void Promise.all([
     answerArchives(host);
     const chosen = signal(selected ?? "");
     const noop = () => {};
-    const phone = layout === "phone";
+    const c = () => palette(colorScheme(), paletteId());
     return (
-      <Screen.Provider value={() => (phone ? "phone" : "desktop")}>
-        <Host.Provider value={host}>
-          <View style={{ flex: 1 }}>
-            <ChatList
-              layout={phone ? "phone" : "desktop"}
-              selected={chosen()}
-              onConversation={chosen.set}
-              onCreate={noop}
-              onArchived={noop}
-              onPalette={noop}
-            />
-          </View>
-          {/* The toasts an archive or a restore says itself with. */}
-          <NotificationHost />
-        </Host.Provider>
-      </Screen.Provider>
+      <Palette.Provider value={c}>
+        <WindowTheme paletteId={paletteId} fonts={fonts}>
+          <Screen.Provider value={() => resolvedLayout}>
+            <Host.Provider value={host}>
+              <View style={{ flex: 1 }}>
+                <ChatList
+                  layout={resolvedLayout}
+                  selected={chosen()}
+                  onConversation={chosen.set}
+                  onCreate={noop}
+                  onArchived={noop}
+                  onPalette={noop}
+                />
+              </View>
+              {/* The toasts an archive or a restore says itself with. */}
+              <NotificationHost />
+            </Host.Provider>
+          </Screen.Provider>
+        </WindowTheme>
+      </Palette.Provider>
     );
   }
   mount(() => <Fixture />);
