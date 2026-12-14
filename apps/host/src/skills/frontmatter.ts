@@ -120,6 +120,7 @@ function unescaped(inner: string): string | typeof NOT_READ {
     if (next === undefined) return NOT_READ;
     if (next in ESCAPED) {
       out += ESCAPED[next];
+      index += 1;
       continue;
     }
     const width = next === "x" ? 2 : next === "u" ? 4 : next === "U" ? 8 : 0;
@@ -167,6 +168,33 @@ function blockLines(lines: string[], at: Place): string[] | typeof NOT_READ {
   return kept;
 }
 
+/**
+ * A folded block: a break between two lines of text is a space, a blank line is one break, and a
+ * line indented further than the block keeps its break.
+ */
+function folded(lines: readonly string[]): string {
+  let out = "";
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (index === 0) {
+      out += line;
+      continue;
+    }
+    const prev = lines[index - 1]!;
+    if (line === "") {
+      out += "\n";
+      continue;
+    }
+    if (prev === "") {
+      out += line;
+      continue;
+    }
+    const kept = line.startsWith(" ") || prev.startsWith(" ");
+    out += (kept ? "\n" : " ") + line;
+  }
+  return out;
+}
+
 /** The value after a key's colon, and the lines it runs on over (`at` moves past them). */
 function valueOf(
   rest: string,
@@ -186,9 +214,7 @@ function valueOf(
       return NOT_READ;
     const body = blockLines(lines, at);
     if (body === NOT_READ) return NOT_READ;
-    const text = body.join("\n");
-    // Folded: a line break between two lines of text is a space, a blank line a break.
-    return first === "|" ? text : text.replace(/([^\n])\n(?!\n)/g, "$1 ");
+    return first === "|" ? body.join("\n") : folded(body);
   }
   if (first === "'" || first === '"') return quoted(value, first);
   // A flow collection, an anchor, an alias, a tag, a reserved sign: YAML reads more than a scalar there.
@@ -235,7 +261,8 @@ export function readFrontMatter(text: string): FrontMatter {
     // What is looked for is a key at the margin and its value on the same line. An indented
     // line (a tab for indentation among them), a list item, a line with no colon: a block that is
     // not a mapping of scalars.
-    const entry = /^([^\s#][^:]*?)[ \t]*:(?:[ \t]+(.*))?$/.exec(line);
+    // The space after a key's colon is a space. A tab there is one YAML does not take as a space.
+    const entry = /^([^\s#][^:]*?) *:(?: +(.*))?$/.exec(line);
     if (entry === null) return UNREADABLE;
     const [, key, rest = ""] = entry;
     at.line += 1;
