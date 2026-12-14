@@ -1,0 +1,45 @@
+apps/client/test/chat-card-widths.test.tsx
+  s_21891b3abf9eab::t_073a2f0238bb97 172,174-175
+  s_21891b3abf9eab::t_b3d843add8a9a5 156,173
+apps/client/src/navigation/chat-list-rows.tsx
+  s_21891b3abf9eab::t_f9476c143ff1d9 286
+  s_21891b3abf9eab::t_40aadd14b23a72 48
+  s_21891b3abf9eab::t_bb019eea1287b9 87
+  s_21891b3abf9eab::t_ee7a94119045c8 42-47,49
+  s_21891b3abf9eab::t_a9ebaa56757ab1 140
+docs/DESIGN.md
+  s_21891b3abf9eab::t_1a7ca664d6989d 597
+  s_21891b3abf9eab::t_73078e06387734 134
+  s_21891b3abf9eab::t_9e55f43538fb4b 521,525
+apps/client/src/navigation/chat-list.tsx
+  s_21891b3abf9eab::t_7e82187ed5c6d0 268-271
+  s_21891b3abf9eab::t_c4368109c2f9c0 328,330,341-342,347,349,370-371,382-384,388-390,403
+  s_21891b3abf9eab::t_e34b744220b2c5 60
+apps/client/test/sidebar-alignment.test.tsx
+  s_21891b3abf9eab::t_fadc07118b1de7 74-75,97
+apps/client/test/chat-list-skins.test.tsx
+  s_21891b3abf9eab::t_e0e9daeccddc94 1-135,137-163
+  s_21891b3abf9eab::t_9a2024c1a0fb61 136
+apps/client/test/fixtures/group-sections-list.tsx
+  s_21891b3abf9eab::t_8e5ff6b645ca83 21-23
+  s_21891b3abf9eab::t_30670c030814b4 124-125
+  s_21891b3abf9eab::t_7d5a2fff8bd3e6 188-189,196-201,220,222-241
+  s_21891b3abf9eab::t_2c1809a6cbbd80 60-71
+  s_21891b3abf9eab::t_78369dd62819fe 8-11,13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e40c6f815e3e9c1bf8808fd29ac97586e8042d47",
+  "prompts": {},
+  "sessions": {
+    "s_21891b3abf9eab": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ffda7380-c072-442b-bbcf-390414668fb6",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
