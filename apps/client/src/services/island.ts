@@ -1,5 +1,5 @@
 import type { ConversationSummary, InboxItemView } from "@eta/client-contracts";
-import { selectRows } from "./inbox/order";
+import { selectOpenRows } from "./inbox/order";
 
 // The island (docs/DESIGN.md §17): one line for what the person has not read yet. It keeps
 // nothing of its own. Unread tasks are the inbox's open rows that still say unread and point at
@@ -84,7 +84,7 @@ function unreadTasks(
 ): IslandRow[] {
   const seen = new Set<string>();
   const rows: IslandRow[] = [];
-  for (const item of selectRows({ items: inbox, view: "open", now })) {
+  for (const item of selectOpenRows(inbox, now)) {
     if (!item.unread || !item.taskId || seen.has(item.taskId)) continue;
     seen.add(item.taskId);
     rows.push({

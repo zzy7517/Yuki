@@ -2,8 +2,9 @@ import type { InboxItemView } from "@eta/client-contracts";
 import { expect, test } from "nsh/test";
 import {
   compareInboxRows,
+  isOpenInboxRow,
   rowTime,
-  selectRows,
+  selectOpenRows,
 } from "../src/services/inbox/order";
 
 function row(
@@ -41,16 +42,16 @@ test("a row sorts by surfacedAt, and an old host falls back to at", () => {
   ).toEqual(["woken", "fresh", "legacy"]);
 });
 
-test("the three views keep archived and still-snoozed rows apart", () => {
-  const items = [
-    row({ id: "open", at: 3 }),
-    row({ id: "filed", at: 2, archived: true }),
-    row({ id: "later", at: 1, snoozeUntil: now + 1 }),
-    row({ id: "due", at: 4, snoozeUntil: now, woke: "due" }),
-  ];
-  const ids = (view: "open" | "archived" | "snoozed") =>
-    selectRows({ items, view, now }).map((item) => item.id);
-  expect(ids("open")).toEqual(["due", "open"]);
-  expect(ids("archived")).toEqual(["filed"]);
-  expect(ids("snoozed")).toEqual(["later"]);
+test("the open list leaves out archived and still-snoozed rows, and brings due rows back", () => {
+  const open = row({ id: "open", at: 3 });
+  const filed = row({ id: "filed", at: 2, archived: true });
+  const later = row({ id: "later", at: 1, snoozeUntil: now + 1 });
+  const due = row({ id: "due", at: 4, snoozeUntil: now, woke: "due" });
+  expect(isOpenInboxRow(open, now)).toBe(true);
+  expect(isOpenInboxRow(filed, now)).toBe(false);
+  expect(isOpenInboxRow(later, now)).toBe(false);
+  expect(isOpenInboxRow(due, now)).toBe(true);
+  expect(
+    selectOpenRows([open, filed, later, due], now).map((item) => item.id),
+  ).toEqual(["due", "open"]);
 });

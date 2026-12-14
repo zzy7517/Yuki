@@ -4,15 +4,20 @@ import type {
   InboxItemView,
 } from "@eta/client-contracts";
 import type { Layout } from "../../src/components";
-import { mount, windowSize } from "nsh";
+import { colorScheme, mount, signal, Storage, windowSize } from "nsh";
+import { storedPalette } from "../../src/app/appearance-preferences";
 import { Palette, SafeArea, palette } from "../../src/components";
+import { NotificationHost } from "../../src/components/notifications";
+import { WindowTheme } from "../../src/components/window-style";
 import { Workspace } from "../../src/app/workspace";
 import { Host, createHost } from "../../src/services/host";
 import { inboxTrail } from "../../src/services/inbox-trail";
-import { inboxSectionFolded, inboxView } from "../../src/services/inbox/view";
+import { inboxSectionFolded } from "../../src/services/inbox/view";
+import { answerInbox } from "./inbox-actions";
 
 // The whole workspace on a host whose inbox holds two tasks, "Row A" and "Row B", at the layout
-// the window's width picks. Archiving a row archives it, as the host would.
+// the window's width picks. Storage `eta.appearance.palette` picks the skin (default `default`).
+// Inbox actions update the rows in place, as the host would.
 
 const start = Date.now() - 60_000;
 const detail = (id: string, number: number, title: string) =>
@@ -84,83 +89,83 @@ const group: ConversationSummary = {
   updatedAt: start,
 };
 
-function Fixture() {
-  const host = createHost();
-  const target = <T,>(sections: T) => ({
-    sections,
-    revisions: {},
-    version: 0,
-  });
-  const rows = () => host.list<InboxItemView>("inbox", "items");
-  const put = (items: InboxItemView[]) =>
+void Promise.all([
+  Storage.getItem("eta.appearance.palette"),
+  Storage.getItem("unread"),
+]).then(([storedSkin, unread]) => {
+  const paletteId = signal(storedPalette(storedSkin));
+  const fonts = signal({ interface: "", mono: "" });
+  const initialUnread = unread === "true";
+
+  function Fixture() {
+    const host = createHost();
+    const target = <T,>(sections: T) => ({
+      sections,
+      revisions: {},
+      version: 0,
+    });
     host.state.update((state) => ({
       ...state,
-      targets: { ...state.targets, inbox: target({ items }) },
+      status: "open",
+      targets: {
+        ...state.targets,
+        agents: target({ list: [{ id: "ada", name: "Ada" }] }),
+        projects: target({ list: [] }),
+        conversations: target({ list: [group] }),
+        tasks: target({ list: details, archived: [] }),
+        ...Object.fromEntries(
+          details.map((task) => [
+            `tasks.${task.id}`,
+            target({ task, activity: [] }),
+          ]),
+        ),
+        inbox: target({
+          items: details.map((task, index) => ({
+            ...inboxRow(index, task),
+            unread: initialUnread && index === 0,
+          })),
+        }),
+      },
     }));
-  host.state.update((state) => ({
-    ...state,
-    status: "open",
-    targets: {
-      ...state.targets,
-      agents: target({ list: [{ id: "ada", name: "Ada" }] }),
-      projects: target({ list: [] }),
-      conversations: target({ list: [group] }),
-      tasks: target({ list: details, archived: [] }),
-      ...Object.fromEntries(
-        details.map((task) => [
-          `tasks.${task.id}`,
-          target({ task, activity: [] }),
-        ]),
-      ),
-      inbox: target({
-        items: details.map((task, index) => inboxRow(index, task)),
-      }),
-    },
-  }));
-  host.address.set({ origin: "http://example.invalid" });
-  host.call = async <T,>(_target: string, action: string, args?: unknown) => {
-    if (action !== "archive") return undefined as T;
-    const ids = (args as { ids?: string[] } | undefined)?.ids ?? [];
-    put(
-      rows().map((item) =>
-        ids.includes(item.id) ? { ...item, archived: true } : item,
-      ),
+    host.address.set({ origin: "http://example.invalid" });
+    answerInbox(host);
+    // The sidebar section's fold state and trail are kept outside the page: each window starts new.
+    inboxSectionFolded.set(false);
+    inboxTrail.set(null);
+
+    const layout = (): Layout =>
+      windowSize().width < 600
+        ? "phone"
+        : windowSize().width < 1200
+          ? "tablet"
+          : "desktop";
+    const noop = () => {};
+    const c = () => palette(colorScheme(), paletteId());
+    return (
+      <Host.Provider value={host}>
+        <Palette.Provider value={c}>
+          <WindowTheme paletteId={paletteId} fonts={fonts}>
+            <SafeArea style={{ backgroundColor: c().canvas }}>
+              <Workspace
+                layout={layout()}
+                theme="light"
+                onTheme={noop}
+                paletteId={paletteId()}
+                onPalette={noop}
+                chatWidth="wide"
+                onChatWidth={noop}
+                chatRail={false}
+                onChatRail={noop}
+                onFonts={noop}
+                onConnect={noop}
+              />
+              <NotificationHost />
+            </SafeArea>
+          </WindowTheme>
+        </Palette.Provider>
+      </Host.Provider>
     );
-    return { ids } as T;
-  };
-  // The inbox's view and its trail are kept outside its page: each window starts as new.
-  inboxView.set("open");
-  inboxSectionFolded.set(false);
-  inboxTrail.set(null);
+  }
 
-  const layout = (): Layout =>
-    windowSize().width < 600
-      ? "phone"
-      : windowSize().width < 1200
-        ? "tablet"
-        : "desktop";
-  const noop = () => {};
-  return (
-    <Host.Provider value={host}>
-      <Palette.Provider value={() => palette("light")}>
-        <SafeArea style={{ backgroundColor: palette("light").canvas }}>
-          <Workspace
-            layout={layout()}
-            theme="light"
-            onTheme={noop}
-            paletteId="default"
-            onPalette={noop}
-            chatWidth="wide"
-            onChatWidth={noop}
-            chatRail={false}
-            onChatRail={noop}
-            onFonts={noop}
-            onConnect={noop}
-          />
-        </SafeArea>
-      </Palette.Provider>
-    </Host.Provider>
-  );
-}
-
-mount(Fixture);
+  mount(Fixture);
+});
