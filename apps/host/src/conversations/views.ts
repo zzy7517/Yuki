@@ -56,6 +56,7 @@ export class Views {
       projectIds: conversation.projectIds,
       kind: conversation.kind,
       name: conversation.name,
+      nameSource: conversation.nameSource,
       archived: conversation.archived,
       stewardId: conversation.stewardId,
       participants: this.membersOf(conversation.id),

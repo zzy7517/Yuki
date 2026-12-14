@@ -1,0 +1,90 @@
+import { expect, open, test } from "nsh/test";
+
+// Settings › Chats: the three ways a chat is named, the agent that tidies the title, and the
+// try-out that shows what an agent would answer and how long it took.
+
+const fixture = "./fixtures/chats-settings.tsx";
+
+const page = (page: string, locale: "en-US" | "zh-CN" = "en-US") =>
+  open(fixture, {
+    platform: "macos",
+    width: 1024,
+    height: 760,
+    locale,
+    urlScheme: `eta://fixture/${page}`,
+  });
+
+const callsOf = (app: Awaited<ReturnType<typeof open>>) =>
+  app.texts().find((text) => text.startsWith("Calls:")) ?? "";
+
+test("a host that keeps nothing names chats from the first message", async () => {
+  const app = await page("empty");
+  await app.waitFor("label:Name chats automatically");
+  // The default, without anything stored: no error, and no agent chosen.
+  await app.waitFor("text:From the first message");
+  expect(app.shows("text:No agent")).toBe(true);
+  // Nothing to try yet.
+  expect(app.enabled("label:Try it once")).toBe(false);
+});
+
+test("the three ways are offered, and one is kept", async () => {
+  const app = await page("naming");
+  await app.waitFor("text:From the first message");
+  await app.press("label:Name chats automatically");
+  await app.waitFor("label:Off, the agent's name");
+  await app.press("label:Off, the agent's name");
+  await app.waitUntil(() => callsOf(app).includes("conversations.setSettings"));
+  expect(callsOf(app)).toContain('"mode":"off"');
+  await app.waitFor("text:Off, the agent's name");
+});
+
+test("an agent is chosen by name and machine, and tried once", async () => {
+  const app = await page("naming");
+  await app.waitFor("label:Who tidies the title");
+  await app.press("label:Who tidies the title");
+  // The machine an agent runs on is said with its name.
+  await app.waitFor("label:Bob · lab");
+  await app.press("label:Bob · lab");
+  await app.waitUntil(() => callsOf(app).includes("conversations.setSettings"));
+  expect(callsOf(app)).toContain('"agentId":"a-bob"');
+  await app.waitFor("text:Bob · lab");
+
+  await app.press("label:Try it once");
+  await app.waitUntil(() => callsOf(app).includes("conversations.tryTitle"));
+  // What it answered, and how long it took.
+  await app.waitFor("text:It would call it “Fix the login bug” · 1.3 s");
+});
+
+test("says the same in Chinese", async () => {
+  const app = await page("naming", "zh-CN");
+  await app.waitFor("label:自动起名");
+  await app.waitFor("text:只从第一条消息");
+  expect(app.shows("label:用谁取名")).toBe(true);
+});
+
+test("a host that cannot name chats says so instead of drawing the settings", async () => {
+  const app = await page("old");
+  await app.waitFor("text:This host cannot name chats yet");
+  expect(app.shows("label:Name chats automatically")).toBe(false);
+});
+
+test("try-out shows why an agent failed, and distinguishes an empty answer", async () => {
+  const failed = await page("try-fail");
+  await failed.waitFor("label:Try it once");
+  await failed.press("label:Try it once");
+  await failed.waitFor("text:That agent could not answer · 420 ms");
+  await failed.waitFor("text:the model is not signed in");
+
+  const empty = await page("try-empty");
+  await empty.waitFor("label:Try it once");
+  await empty.press("label:Try it once");
+  await empty.waitFor(
+    "text:It answered nothing a title could be made of · 310 ms",
+  );
+});
+
+test("a deleted agent shows as No agent and keeps Try it once disabled", async () => {
+  const app = await page("deleted-agent");
+  await app.waitFor("text:No agent");
+  expect(app.enabled("label:Try it once")).toBe(false);
+});

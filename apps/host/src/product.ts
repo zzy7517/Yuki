@@ -36,6 +36,11 @@ import type { Args } from "./wire";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
 import { slashCatalog } from "./conversations/slash";
 import { RESTART_TEXT } from "./conversations/store";
+import {
+  ChatTitles,
+  namingSettings,
+  saveNamingSettings,
+} from "./conversations/title";
 import { Views } from "./conversations/views";
 import { createRepository } from "./git";
 import {
@@ -119,6 +124,8 @@ interface ProductDeps {
   worktreesDir: string;
   /** False leaves tasks where they are: the board alone, for a test of it. */
   taskRuns?: boolean | undefined;
+  /** How long an agent may take to tidy a chat's title; a test hands in a short one. */
+  namingTimeoutMs?: number | undefined;
   taskTools: TaskToolsHook;
   /** The tools a chat's session is opened with, as `taskTools` are a task's. */
   conversationTools: ConversationToolsHook;
@@ -376,6 +383,9 @@ export function registerProduct(deps: ProductDeps): Product {
         conversation: import("./conversations/store").ConversationRecord,
       ) => void)
     | undefined;
+  let onUserMessage:
+    | ((conversationId: string, messageId: string) => void)
+    | undefined;
   let working: typeof deliver;
   let ended:
     | ((reply: import("./conversations/store").MessageRecord) => void)
@@ -398,6 +408,8 @@ export function registerProduct(deps: ProductDeps): Product {
     onWorking: (reply, conversation) => working?.(reply, conversation),
     onEnd: (reply) => ended?.(reply),
     onAsks: () => wire.pushNow("inbox"),
+    onUserMessage: (conversationId, messageId) =>
+      onUserMessage?.(conversationId, messageId),
   });
   const channels = registerChannels({
     store,
@@ -426,6 +438,27 @@ export function registerProduct(deps: ProductDeps): Product {
     conversations: engine.conversations,
     timeline: engine.timeline,
   });
+  // What the host keeps that is not a row of anything (`settings.ts`): the chats' naming here,
+  // and the board's own in `tasks/`.
+  const settings = new Settings(store);
+  // A chat of one is named after what is said in it first (`conversations/title.ts`): the title
+  // is written after the user's row, and the reply it woke is never held up by it.
+  const titles = new ChatTitles({
+    conversations: engine.conversations,
+    timeline: engine.timeline,
+    agents,
+    sessions,
+    settings,
+    changed: moved,
+    warn: deps.warn,
+    ...(deps.now === undefined ? {} : { now: deps.now }),
+    ...(deps.namingTimeoutMs === undefined
+      ? {}
+      : { tidyTimeoutMs: deps.namingTimeoutMs }),
+  });
+  onUserMessage = (conversationId, messageId) => {
+    void titles.afterUserMessage(conversationId, messageId);
+  };
   const places = new Places({
     store,
     wire,
@@ -570,7 +603,12 @@ export function registerProduct(deps: ProductDeps): Product {
     publish(
       wire,
       "conversations",
-      { list: () => views.summaries() },
+      {
+        list: () => views.summaries(),
+        // How chats are named after what is said in them: the settings are the host's own, and
+        // every client reads the same ones whatever machine it is on.
+        settings: () => namingSettings(settings),
+      },
       { eager: true },
     ),
   );
@@ -904,6 +942,40 @@ export function registerProduct(deps: ProductDeps): Product {
       listsMoved();
       return { conversation: views.summary(record) };
     }),
+    op(wire, "conversations", "setSettings", (args) => {
+      const naming = saveNamingSettings(settings, {
+        mode: args.raw("mode"),
+        agentId: args.raw("agentId"),
+        model: args.raw("model"),
+      });
+      wire.pushNow("conversations");
+      return { settings: naming };
+    }),
+    // A chat's name taken from what is said in it again (the row's menu): the title is written at
+    // once, and tidied again once when an agent was chosen for it, out of this call's way. The
+    // tidy is not waited for: a client's later calls stand behind this one until it is answered,
+    // and a model takes its time.
+    op(wire, "conversations", "regenerateName", (args) => {
+      const id = args.string("conversationId");
+      const record = titles.regenerate(id);
+      moved([id]);
+      return { conversation: views.summary(record) };
+    }),
+    // What an agent would answer for a sample title, for the settings' try-out: nothing is
+    // written, and the answer is the title and how long it took to write it.
+    op(
+      wire,
+      "conversations",
+      "tryTitle",
+      async (args) => {
+        const chosen =
+          args.optionalString("agentId") ?? namingSettings(settings).agentId;
+        if (chosen === null)
+          throw new Refusal("no_agent", "no agent was chosen to name a chat");
+        return await titles.tryWith(chosen, args.optionalString("text"));
+      },
+      { unordered: true },
+    ),
     op(wire, "conversations", "update", (args) => {
       const id = args.string("conversationId");
       const record = engine.conversations.update(id, {

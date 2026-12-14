@@ -11,6 +11,8 @@ const group = (
   id: string,
   name: string,
   projectId = "p-site",
+  /** Who is in it: one member makes it a chat of one, which is the only kind named from content. */
+  participants: ConversationSummary["participants"] = [],
 ): ConversationSummary => ({
   id,
   projectId,
@@ -18,7 +20,7 @@ const group = (
   name,
   archived: false,
   stewardId: null,
-  participants: [],
+  participants,
   lastSeq: 0,
   readSeq: 0,
   unread: 0,
@@ -44,20 +46,34 @@ function Fixture() {
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: ["conversations.update"],
+    ops: ["conversations.update", "conversations.regenerateName"],
     targets: { ...state.targets, agents: list([]), projects: list([]) },
   }));
   set([
     group("launch", "Launch"),
     group("pricing", "Pricing page"),
     group("docs", "Docs", "p-docs"),
+    // A chat of one: the name it has is its agent's, and can be taken from what was said in it.
+    group("solo", "Ada", "p-solo", [
+      { agentId: "a-ada", sessionId: null, lastSeq: 0, status: "idle" },
+    ]),
   ]);
   host.call = (async (
     target: string,
     action: string,
     args: { conversationId: string; name?: string; archived?: boolean },
   ) => {
-    if (target !== "conversations" || action !== "update") return {};
+    if (target !== "conversations" || action === "regenerateName") {
+      if (target !== "conversations") return {};
+      const current = groups().find(
+        (item) =>
+          item.id === (args as { conversationId: string }).conversationId,
+      )!;
+      const next = { ...current, name: "Named from the chat" };
+      set(groups().map((item) => (item.id === current.id ? next : item)));
+      return { conversation: next };
+    }
+    if (action !== "update") return {};
     const current = groups().find((item) => item.id === args.conversationId)!;
     const name = args.name?.trim();
     if (

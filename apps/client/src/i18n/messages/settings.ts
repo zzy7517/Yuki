@@ -560,6 +560,42 @@ export const settingsMessages = {
     "一行写着等你的事和正在跑的事。都没有就不画。",
   ],
   newReply: ["New reply", "新回复"],
+  chatsUnsupported: [
+    "This host cannot name chats yet",
+    "这台主机还没有聊天起名",
+  ],
+  chatNaming: ["Naming a chat", "聊天起名"],
+  chatNamingMode: ["Name chats automatically", "自动起名"],
+  chatNamingModeHint: [
+    "A chat of one takes its name from its first message. Off keeps the agent's name.",
+    "单聊的名字取自它的第一条消息。关掉就还是智能体的名字。",
+  ],
+  chatNamingModeOff: ["Off, the agent's name", "关，用智能体的名字"],
+  chatNamingModeDerived: ["From the first message", "只从第一条消息"],
+  chatNamingModeRefined: [
+    "From the first message, then tidied once",
+    "再加一次精修",
+  ],
+  chatNamingAgent: ["Who tidies the title", "用谁取名"],
+  chatNamingAgentHint: [
+    "The chat's first message is sent to that agent, which may be on another machine or use another provider. Each chat is asked once.",
+    "会把聊天的第一条消息发给这位智能体，它可能在另一台机器上，或用的是另一个模型服务。每个聊天只问一次。",
+  ],
+  chatNamingAgentNone: ["No agent", "不选"],
+  chatNamingTry: ["Try it once", "试一次"],
+  chatNamingTryHint: [
+    "Asks that agent for a title for a sample message, and shows what it answered and how long it took.",
+    "拿一段样本文本让这位智能体起名，显示结果和耗时，方便挑一个便宜的。",
+  ],
+  chatNamingTrying: ["Asking…", "正在问…"],
+  chatNamingTryTitle: ["It would call it “{{title}}”", "它会叫「{{title}}」"],
+  chatNamingTryEmpty: [
+    "It answered nothing a title could be made of",
+    "它没有答出能用的名字",
+  ],
+  chatNamingTookMs: ["{{ms}} ms", "{{ms}} 毫秒"],
+  chatNamingTookSeconds: ["{{seconds}} s", "{{seconds}} 秒"],
+  chatNamingFailed: ["That agent could not answer", "这位智能体没能答出来"],
   mcpEmptyHint: [
     "Add servers to ~/.eta/mcp.json or a project’s .mcp.json",
     "在 ~/.eta/mcp.json 或项目的 .mcp.json 里添加",

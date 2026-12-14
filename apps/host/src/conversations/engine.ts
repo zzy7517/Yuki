@@ -184,6 +184,13 @@ interface EngineDeps {
   onEnd?: ((reply: MessageRecord) => void) | undefined;
   /** The inbox moved: a direct chat is waiting on a runtime question, or no longer is. */
   onAsks?: (() => void) | undefined;
+  /**
+   * The user's row is written (`send`), before anything is said back to it: a chat of one is
+   * named after the first thing said in it (`conversations/title.ts`). Never waited for.
+   */
+  onUserMessage?:
+    | ((conversationId: string, messageId: string) => void)
+    | undefined;
 }
 
 /** Whether a stopped reply produced no text, thinking, tool calls, or process steps. */
@@ -247,6 +254,9 @@ export class Engine {
   /** The reply each lane has under way. */
   readonly #running = new Map<string, Running>();
   readonly #onAsks: (() => void) | undefined;
+  readonly #onUserMessage:
+    | ((conversationId: string, messageId: string) => void)
+    | undefined;
   /** A direct chat's runtime question, by the reply that was running when it was asked. */
   readonly #asks = new Map<
     string,
@@ -277,6 +287,7 @@ export class Engine {
     this.#onWorking = deps.onWorking;
     this.#onEnd = deps.onEnd;
     this.#onAsks = deps.onAsks;
+    this.#onUserMessage = deps.onUserMessage;
   }
 
   get conversations(): Conversations {
@@ -447,6 +458,9 @@ export class Engine {
       else this.#schedule(conversation.id, agentId, reply.id);
     }
     this.#changed([conversation.id]);
+    // After the row is written, whichever way the words came (a client's call, or a chat
+    // platform's): a chat of one is named after the first thing said in it. Never waited for.
+    this.#onUserMessage?.(conversation.id, message.id);
     return this.#sent(this.#timeline.get(message.id) ?? message);
   }
 

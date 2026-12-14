@@ -62,6 +62,9 @@ export const OPERATION_ACTIONS = {
   channels: ["add", "update", "remove", "setEnabled"],
   conversations: [
     "create",
+    "setSettings",
+    "regenerateName",
+    "tryTitle",
     "update",
     "invite",
     "remove",
