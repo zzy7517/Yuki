@@ -43,7 +43,6 @@ test("on a tablet the inbox list stays beside the same task page", async () => {
   expect(app.shows("label:Accept and archive")).toBe(false);
   expect(app.shows("label:Back to tasks")).toBe(false);
   expect(app.shows("label:Back")).toBe(false);
-  expect(app.shows("text:All kinds")).toBe(false);
 });
 
 test("on a desktop with the sidebar expanded a sidebar row opens the task page, which stays", async () => {
@@ -105,11 +104,15 @@ test("on a phone the way back says Tasks, and from the inbox it returns there", 
 
 test("a task the palette opens from the inbox page lands on the tasks page, not over the inbox", async () => {
   const app = await window(1440, 900);
-  await app.press("label:Inbox");
+  // The sidebar section's title folds the section now, so the page is come to by the palette.
+  const search = "label:Search or run a command";
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.type(search, "Inbox");
+  await app.submit(search);
   await app.waitUntil(() => onInbox(app));
   await app.keyboard.press("mod+k");
   await app.waitFor("id:command-palette");
-  const search = "label:Search or run a command";
   await app.type(search, "Row B");
   await app.submit(search);
   await app.waitUntil(() => showing(app, 482));

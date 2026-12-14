@@ -1,7 +1,6 @@
 import type {
   BoardTaskStatus,
   CaptainOperationView,
-  InboxItemKind,
   InboxItemView,
   InteractionView,
   RoutineSummary,
@@ -45,6 +44,7 @@ import { hoverFade, reflowSteps } from "../../components/motion";
 import { justCompleted } from "../../services/completed";
 import { uiText } from "../../i18n";
 import { CaptainFace } from "../../navigation/captain";
+import { InboxOptionItems } from "../../navigation/inbox-options";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { inboxSecondLine } from "../../services/inbox/detail";
 import { selectRows } from "../../services/inbox/order";
@@ -56,7 +56,6 @@ import {
   snoozeUntil,
 } from "../../services/inbox-trail";
 import {
-  inboxKind,
   inboxQuery,
   inboxSectionFolded,
   inboxUnreadOnly,
@@ -75,25 +74,7 @@ const rowHeight = 56;
 const phoneSectionHeight = 32;
 const menuWidth = 220;
 
-const KINDS: readonly InboxItemKind[] = [
-  "question",
-  "draft",
-  "review",
-  "blocked",
-  "failed",
-  "comment",
-  "created",
-];
-
-const KIND_LABEL = {
-  question: "inboxKindQuestion",
-  draft: "inboxKindDraft",
-  review: "inboxKindReview",
-  blocked: "inboxKindBlocked",
-  failed: "inboxKindFailed",
-  comment: "inboxKindComment",
-  created: "inboxKindCreated",
-} as const;
+type InboxCall = { ids: string[] };
 
 const SNOOZE = [
   ["1h", "inboxSnooze1h"],
@@ -166,8 +147,6 @@ export function Pending(props: {
   listInSidebar?: boolean;
   /** The task open beside this list, so its row stays marked. */
   taskId?: string;
-  /** The list is the narrow column beside that task: the kind filter stays out of it. */
-  beside?: boolean;
 }) {
   const host = useHost();
   const c = colors();
@@ -176,7 +155,6 @@ export function Pending(props: {
   // them too, and they are as they were when the page comes back (`services/inbox/view`).
   const view = inboxView;
   const unreadOnly = inboxUnreadOnly;
-  const kind = inboxKind;
   /**
    * The rows are in the expanded desktop sidebar's section, so the page only asks which one to
    * open. Not while the section is folded or another view is chosen: those lists are the page's.
@@ -211,7 +189,7 @@ export function Pending(props: {
   const operations = () =>
     host.list<CaptainOperationView>("captain", "operations");
   const proposals = () =>
-    view() === "open" && !unreadOnly() && kind() === ""
+    view() === "open" && !unreadOnly()
       ? operations().filter(
           (op) => op.requiresApproval && op.status === "pending",
         )
@@ -219,7 +197,7 @@ export function Pending(props: {
   const proposal = () => operations().find((op) => op.id === proposalId());
   const routines = () => host.list<RoutineSummary>("routines");
   const reports = () =>
-    view() === "open" && !unreadOnly() && kind() === ""
+    view() === "open" && !unreadOnly()
       ? routines().filter((item) => item.unseenReports || item.unseenFailures)
       : [];
   const chosen = () => host.pending().find((entry) => entry.id === chosenId());
@@ -409,105 +387,9 @@ export function Pending(props: {
           lifted
           triggerStyle={{ height: control.touch, minWidth: control.touch }}
         >
-          <ActionItem
-            label={uiText("inboxUnreadOnly")}
-            checked={unreadOnly()}
-            onSelect={() => unreadOnly.set(!unreadOnly())}
-          />
-          <ActionItem
-            label={uiText("inboxViewArchived")}
-            checked={view() === "archived"}
-            onSelect={() =>
-              view.set(view() === "archived" ? "open" : "archived")
-            }
-          />
-          <ActionItem
-            label={uiText("inboxViewSnoozed")}
-            checked={view() === "snoozed"}
-            onSelect={() => view.set(view() === "snoozed" ? "open" : "snoozed")}
-          />
-          <ActionItem
-            label={uiText("inboxMarkAllRead")}
-            onSelect={() => {
-              void call("markAllRead", {}).then((ids) => {
-                if (ids.length)
-                  undo(uiText("inboxReadToast"), () => {
-                    void call("markRead", { ids, unread: true });
-                  });
-              });
-            }}
-          />
-          <ActionItem
-            label={uiText("inboxArchiveRead")}
-            onSelect={() => {
-              void call("archiveRead", {}).then((ids) => {
-                if (ids.length)
-                  undo(uiText("inboxArchivedToast"), () =>
-                    back("unarchive", ids),
-                  );
-              });
-            }}
-          />
-          <ActionItem
-            label={uiText("inboxArchiveCompleted")}
-            onSelect={() => {
-              void call("archiveCompleted", {}).then((ids) => {
-                if (ids.length)
-                  undo(uiText("inboxArchivedToast"), () =>
-                    back("unarchive", ids),
-                  );
-              });
-            }}
-          />
-          <ActionItem
-            label={uiText("inboxArchiveAll")}
-            onSelect={() => {
-              void call("archiveAll", {}).then((ids) => {
-                if (ids.length)
-                  undo(uiText("inboxArchivedToast"), () =>
-                    back("unarchive", ids),
-                  );
-              });
-            }}
-          />
+          <InboxOptionItems />
         </ActionMenu>
       </Header>
-      <If when={!props.beside}>
-        <View
-          style={{
-            ...row,
-            gap: space[8],
-            paddingHorizontal: space[12],
-            paddingBottom: space[8],
-          }}
-        >
-          <ActionMenu
-            label={uiText("inboxAllKinds")}
-            value={
-              kind() === ""
-                ? uiText("inboxAllKinds")
-                : uiText(KIND_LABEL[kind() as InboxItemKind])
-            }
-            popupWidth={menuWidth}
-            triggerStyle={{ height: control.touch }}
-          >
-            <ActionItem
-              label={uiText("inboxAllKinds")}
-              checked={kind() === ""}
-              onSelect={() => kind.set("")}
-            />
-            <Each of={KINDS}>
-              {(one) => (
-                <ActionItem
-                  label={uiText(KIND_LABEL[one()])}
-                  checked={kind() === one()}
-                  onSelect={() => kind.set(one())}
-                />
-              )}
-            </Each>
-          </ActionMenu>
-        </View>
-      </If>
       <If
         when={!rowsInSidebar() && listed() > 0}
         else={rowsInSidebar() ? beside : <Nothing />}

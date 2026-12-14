@@ -441,7 +441,6 @@ export function DesktopSidebar(
                     onNavigate={() => props.onNavigate("pending")}
                     onOpenTask={props.onOpenInboxTask}
                     onConversation={props.onConversation}
-                    onContextMenu={(event) => inboxMenu.set(event.position)}
                   />
                 </If>
               }
