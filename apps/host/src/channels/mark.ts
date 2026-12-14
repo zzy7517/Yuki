@@ -10,6 +10,8 @@ export interface ChannelMark {
   senderId: string;
   senderName: string;
   replyTo: string;
+  /** The platform's id for the message, when a reply can hang on it. */
+  messageId?: string | undefined;
 }
 
 export function channelMark(data: unknown): ChannelMark | undefined {
@@ -25,14 +27,19 @@ export function channelMark(data: unknown): ChannelMark | undefined {
     typeof row.replyTo !== "string"
   )
     return undefined;
-  return row as ChannelMark;
+  const found = row as ChannelMark;
+  if (typeof found.messageId !== "string" || found.messageId === "")
+    delete found.messageId;
+  return found;
 }
 
 /** The line the conversation shows: who wrote it, then their words, each quoted. */
 export function inboundText(mark: ChannelMark, text: string): string {
+  const header = `[${mark.platform}] ${mark.senderName} (${mark.senderId})`;
+  if (text.trim() === "") return header;
   const body = text
     .split("\n")
     .map((line) => `> ${line}`)
     .join("\n");
-  return `[${mark.platform}] ${mark.senderName} (${mark.senderId})\n${body}`;
+  return `${header}\n${body}`;
 }

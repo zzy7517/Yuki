@@ -3,19 +3,19 @@
  *
  * One intent, `DIRECT_MESSAGES`. A direct message's content is given without the privileged
  * Message Content intent. A server message (it has `guild_id`) is left out. A close of 4004 is
- * a token the platform refused.
+ * a token the platform refused. A reply is Discord's own markdown, hung on the message it
+ * answers, and a file goes with it when there is one.
  *
  * The shape of the session follows eta's channel adapter (0xfe-project/eta, MIT): a push
  * platform queues, and `poll` waits on the queue.
  */
+import { MAX_ATTACHMENT_BYTES } from "@eta/client-contracts";
+import type { ChannelMark } from "./mark";
+import type { Outbound, OutboundFile } from "./outbound";
+import type { InboundFile } from "./parse";
 import type { ChannelRecord } from "./store";
-import { platformFetch } from "./http";
-import {
-  ChannelAuthError,
-  ChannelError,
-  discordInbound,
-  outboundText,
-} from "./parse";
+import { platformBytes, platformFetch } from "./http";
+import { ChannelAuthError, ChannelError, discordInbound } from "./parse";
 import { pushSession } from "./socket";
 import type { ChannelSession } from "./telegram";
 
@@ -36,18 +36,100 @@ export function openDiscord(
 
 export async function sendDiscord(
   channel: ChannelRecord,
-  replyTo: string,
-  text: string,
+  outbound: Outbound,
+): Promise<void> {
+  for (const piece of outbound.pieces)
+    await post(channel, outbound.replyTo, {
+      content: piece.body,
+      ...reference(outbound.quoteId),
+    });
+  if (outbound.files.length === 0) return;
+  const form = new FormData();
+  form.append(
+    "payload_json",
+    JSON.stringify({
+      ...reference(outbound.quoteId),
+    }),
+  );
+  outbound.files.forEach((file, index) => {
+    form.append(`files[${index}]`, blob(file), file.name);
+  });
+  await platformFetch(
+    messages(outbound.replyTo),
+    {
+      method: "POST",
+      headers: { authorization: `Bot ${channel.token}` },
+      body: form,
+    },
+    channel.token,
+  );
+}
+
+/** `POST /channels/{id}/typing` shows "typing" for a few seconds. One call. */
+export async function typeDiscord(
+  channel: ChannelRecord,
+  mark: ChannelMark,
 ): Promise<void> {
   await platformFetch(
-    `${API}/channels/${encodeURIComponent(replyTo)}/messages`,
+    `${API}/channels/${encodeURIComponent(mark.replyTo)}/typing`,
+    {
+      method: "POST",
+      headers: { authorization: `Bot ${channel.token}` },
+    },
+    channel.token,
+  );
+}
+
+/** A direct message's attachment URL. It has to be https, and not larger than a message's file. */
+export async function pullDiscord(
+  channel: ChannelRecord,
+  file: InboundFile,
+): Promise<OutboundFile | undefined> {
+  if (!file.ref.startsWith("https://")) return undefined;
+  if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES)
+    return undefined;
+  const headers = { authorization: `Bot ${channel.token}` };
+  const bytes =
+    (await platformBytes(file.ref, {}, MAX_ATTACHMENT_BYTES)) ??
+    (await platformBytes(file.ref, { headers }, MAX_ATTACHMENT_BYTES));
+  if (bytes === undefined) return undefined;
+  return {
+    name: file.name,
+    contentType: file.contentType ?? "application/octet-stream",
+    bytes,
+  };
+}
+
+function messages(replyTo: string): string {
+  return `${API}/channels/${encodeURIComponent(replyTo)}/messages`;
+}
+
+function reference(quoteId: string | undefined): {
+  message_reference?: { message_id: string };
+} {
+  return quoteId === undefined
+    ? {}
+    : { message_reference: { message_id: quoteId } };
+}
+
+function blob(file: OutboundFile): Blob {
+  return new Blob([file.bytes], { type: file.contentType });
+}
+
+async function post(
+  channel: ChannelRecord,
+  replyTo: string,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  await platformFetch(
+    messages(replyTo),
     {
       method: "POST",
       headers: {
         authorization: `Bot ${channel.token}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ content: outboundText(text) }),
+      body: JSON.stringify(payload),
     },
     channel.token,
   );

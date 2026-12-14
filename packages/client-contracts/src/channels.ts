@@ -7,8 +7,12 @@
  *
  * Only people on `allowedSenders` are heard. A message from anybody else is dropped and counted.
  * Only a direct chat is read. A message that is let in is written into the conversation as the
- * user, so the steward is woken, and its text names who sent it. While `mirror` is on, an agent's
- * reply in that conversation is sent back to the person who wrote the message it answers.
+ * user, so the steward is woken, and its text names who sent it. A picture or a file comes in as
+ * one of that conversation's attachments, or as a line naming it when the bytes cannot be fetched.
+ * While `mirror` is on, an agent's reply in that conversation is sent back to the person who wrote
+ * the message it answers: split to that platform's limit, in the markup that platform renders, and
+ * hung on the incoming message when the platform can do that. A file on the reply goes back when
+ * the platform can take one.
  */
 
 export const CHANNEL_PLATFORMS = [
