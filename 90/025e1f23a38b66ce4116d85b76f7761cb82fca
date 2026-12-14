@@ -1,0 +1,19 @@
+docs/DESIGN.md
+  s_1b102aa30347b0::t_8502315a5729e3 311,601
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "90025e1f23a38b66ce4116d85b76f7761cb82fca",
+  "prompts": {},
+  "sessions": {
+    "s_1b102aa30347b0": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "55dd9d49-3d9e-4fde-8a9d-8d2fd725edcb",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
