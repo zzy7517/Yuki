@@ -508,7 +508,7 @@ export const settingsMessages = {
     "Its configuration no longer fits: this agent's sessions skip it.",
     "其配置已不适用：此智能体的会话会跳过它。",
   ],
-  sourceApiKey: ["API key", "API key"],
+  sourceApiKey: ["API key", "API 密钥"],
   settingsChange: ["Change", "更改"],
   modelThinking: ["Thinking: {{level}}", "思考：{{level}}"],
   modelThinkingDefault: ["Provider default", "跟随服务商"],

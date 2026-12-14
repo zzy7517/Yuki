@@ -11,18 +11,18 @@ test("a task of several projects names its own worktree in each, a line a projec
   await app.waitFor("text:Notes · yuki/task-4");
   const texts = app.texts();
   expect(texts).toContain("Site · yuki/task-4-site");
-  // Once in the fields and once in the rail, and never the one place beside them.
+  // Once, in the rail, and never the one place beside them.
   expect(texts.filter((text) => text === "Notes · yuki/task-4")).toHaveLength(
-    2,
+    1,
   );
   expect(texts).not.toContain("yuki/task-4");
   // Under each, where that worktree is: under the host's data dir, not in the project.
   expect(
     texts.filter((text) => text === "/home/dev/worktrees/notes-4"),
-  ).toHaveLength(2);
+  ).toHaveLength(1);
   expect(
     texts.filter((text) => text === "/home/dev/worktrees/site-4"),
-  ).toHaveLength(2);
+  ).toHaveLength(1);
   expect(texts).not.toContain("/home/dev/notes");
 });
 
@@ -35,9 +35,9 @@ test("a task that works in the project's directory says which, and where it is",
   });
   await app.waitFor("text:Project directory");
   const texts = app.texts();
-  // The place in a word, and under it the project's own directory: fields and rail, twice each.
-  expect(texts.filter((text) => text === "Project directory")).toHaveLength(2);
-  expect(texts.filter((text) => text === "/home/dev/notes")).toHaveLength(2);
+  // The place in a word, and under it the project's own directory: the rail, once each.
+  expect(texts.filter((text) => text === "Project directory")).toHaveLength(1);
+  expect(texts.filter((text) => text === "/home/dev/notes")).toHaveLength(1);
 });
 
 test("a host older than several projects is drawn as the page always has", async () => {
@@ -50,11 +50,11 @@ test("a host older than several projects is drawn as the page always has", async
   await app.waitFor("text:yuki/task-4");
   const texts = app.texts();
   // Its one worktree, named alone, as a task in one project always was.
-  expect(texts.filter((text) => text === "yuki/task-4")).toHaveLength(2);
+  expect(texts.filter((text) => text === "yuki/task-4")).toHaveLength(1);
   expect(texts.some((text) => text.startsWith("Notes · "))).toBe(false);
   expect(texts.some((text) => text.startsWith("Site · "))).toBe(false);
-  // And the directory that worktree is, twice, as the page says it for one project.
+  // And the directory that worktree is, once, as the page says it for one project.
   expect(
     texts.filter((text) => text === "/home/dev/worktrees/notes-4"),
-  ).toHaveLength(2);
+  ).toHaveLength(1);
 });

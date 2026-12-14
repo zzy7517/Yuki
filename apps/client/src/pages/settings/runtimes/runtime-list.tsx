@@ -213,7 +213,8 @@ function RuntimeDetail(props: {
         borderColor: c().border,
       }}
     >
-      <If when={asksAccount()}>
+      {/* Unasked (no host offers the action), there is no section at all, not a stuck loading. */}
+      <If when={asksAccount() && account()}>
         <If
           when={account()?.state === "ready" ? account() : undefined}
           else={
