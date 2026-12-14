@@ -71,14 +71,14 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   expect(innerRight - rightEdge(newGroupButton)).toBeGreaterThanOrEqual(8);
 
   // Left edge alignment across the wordmark's dot, compact section nav icons, Groups heading,
-  // project name, and Settings (the name beside the dot follows it, 20 along).
+  // and Settings (the name beside the dot follows it, 20 along; group rows no longer show a
+  // second project-path line after PR #58).
   const chatIcon = app.layout("id:sidebar-nav-icon-chat")!;
   const tasksIcon = app.layout("id:sidebar-nav-icon-tasks")!;
   const prIcon = app.layout("id:sidebar-nav-icon-pr")!;
   const routinesIcon = app.layout("id:sidebar-nav-icon-routines")!;
   const pluginsIcon = app.layout("id:sidebar-nav-icon-plugins")!;
   const groupsCaption = app.layout("text:Chats") ?? app.layout("text:CHATS")!;
-  const projectLabel = app.layout("text:eta >> nth=0")!;
   const settingsIcon = app.layout("id:sidebar-nav-icon-settings")!;
 
   for (const box of [
@@ -89,12 +89,12 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
     routinesIcon,
     pluginsIcon,
     groupsCaption,
-    projectLabel,
     settingsIcon,
   ]) {
     expect(box).not.toBeNull();
     expect(Math.abs(box.x - leftGuide)).toBeLessThanOrEqual(1);
   }
+  expect(app.shows("text:eta")).toBe(false);
 
   // Collapsed mode keeps the expand button centered inside the 64px rail.
   await app.press("label:Collapse sidebar");

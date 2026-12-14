@@ -91,7 +91,6 @@ export const commonMessages = {
   explorerMessages: ["Messages: {{count}}", "{{count}} 条消息"],
   explorerProjects: ["Projects: {{count}}", "{{count}} 个项目"],
   explorerChats: ["Chats: {{count}}", "{{count}} 个会话"],
-  explorerOther: ["Other chats", "其他会话"],
   explorerLastMessage: ["Last message: {{time}}", "最后对话：{{time}}"],
   parentDirectory: ["Parent directory", "上级目录"],
   pending: ["Inbox", "收件箱"],

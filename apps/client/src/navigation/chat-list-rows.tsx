@@ -39,7 +39,14 @@ export function GroupRow(props: {
   selected: boolean;
   layout: Layout;
   collapsed?: boolean;
-  /** Continue the tree's vertical guide to another sibling. */
+  /**
+   * The row stands under one of the list's headings (Working, Archived). In the classic skins
+   * only, that is a branch of the tree: it hangs from the heading, indented, with the dotted
+   * guide beside it. A row under no heading is at the tree's root, where it stands in every
+   * skin: flush, with no guide (there is nothing above it to hang from).
+   */
+  branch?: boolean;
+  /** A branch's guide goes on to a sibling under the same heading. */
   continues?: boolean;
   onPress: () => void;
   /**
@@ -77,6 +84,7 @@ export function GroupRow(props: {
   const phone = () => props.layout === "phone";
   const skin = Skin();
   const tree = () => !phone() && classic(skin());
+  const branched = () => tree() && Boolean(props.branch);
   const current = () => props.selected && !archived();
   const archived = () => !!props.restore;
   const unread = () =>
@@ -129,7 +137,7 @@ export function GroupRow(props: {
         ...hoverFade(),
         ...(tree()
           ? {
-              marginLeft: space[32],
+              marginLeft: branched() ? space[32] : space[8],
               marginRight: space[8],
               minHeight: space[40],
               paddingHorizontal: space[8],
@@ -275,7 +283,7 @@ export function GroupRow(props: {
   );
   return (
     <View ref={props.drag?.register} style={{ flexShrink: 0 }}>
-      <If when={tree() && !props.collapsed}>
+      <If when={branched() && !props.collapsed}>
         <View
           accessibilityElementsHidden
           style={{
