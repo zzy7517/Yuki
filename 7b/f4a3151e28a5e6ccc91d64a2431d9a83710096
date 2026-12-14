@@ -1,0 +1,30 @@
+apps/host/test/skills-frontmatter.test.ts
+  s_c125d5989ae9c3::t_77d26ee83ccdb5 1-168
+  s_60cbeef112eb15::t_06e0e0a60899dd 169-212
+apps/host/src/skills/frontmatter.ts
+  s_60cbeef112eb15::t_fa1338ac600367 123,171-197,217,264-265
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7bf4a3151e28a5e6ccc91d64a2431d9a83710096",
+  "prompts": {},
+  "sessions": {
+    "s_60cbeef112eb15": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27540-c2fe-7131-870f-2fe46897b200",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}

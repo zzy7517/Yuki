@@ -1,0 +1,21 @@
+apps/host/src/skills/index.ts
+  s_c125d5989ae9c3::t_86c87717bde5bd 805-809,811,821-826
+  s_c125d5989ae9c3::t_1ece98ec6398fa 1127,1129
+  s_c125d5989ae9c3::t_1faf3a419a8191 1186
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e390801afaf4266e737b579c8ddb6e62693e7fc0",
+  "prompts": {},
+  "sessions": {
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}

@@ -1,0 +1,84 @@
+apps/client/src/pages/settings/skills/add-skill-dialog.tsx
+  s_c125d5989ae9c3::t_626416d0b32fd1 131-133
+  s_dd046668ae0f92::t_633226f83eee10 1-12,14-92,94-130,134-192,194-200,202-239
+  s_dd046668ae0f92::t_9f3dcec1a8fa18 93
+  s_dd046668ae0f92::t_73aa4c731b3a0d 193,201
+  s_dd046668ae0f92::t_8e78666363f8b7 13
+apps/client/src/pages/settings/overview.ts
+  s_dd046668ae0f92::t_12b56f9541f76c 74-75
+  s_dd046668ae0f92::t_f4a00bb45a0e60 31
+  s_dd046668ae0f92::t_5039e1cbed8880 57
+  s_dd046668ae0f92::t_d3dcc85f233211 111
+  s_dd046668ae0f92::t_12129d3ec9d726 203-214
+  s_dd046668ae0f92::t_23d52c0427a355 9
+  s_dd046668ae0f92::t_70bf0df370d112 215
+apps/client/src/pages/settings/skills/library.ts
+  s_c125d5989ae9c3::t_626416d0b32fd1 27-28,38,76-77,105-108,183-184
+  s_dd046668ae0f92::t_98c579d60fd18f 1-26,29-37,39-75,78-104,109-182
+apps/client/src/pages/settings/skills/marks.tsx
+  s_dd046668ae0f92::t_8dbd3ae46b06ea 1,6
+  s_dd046668ae0f92::t_81be43f34fc7af 2-5,7-40
+apps/client/src/pages/settings/skills/skill-list.tsx
+  s_c125d5989ae9c3::t_626416d0b32fd1 53,55-56
+  s_dd046668ae0f92::t_52d55a75cf0800 1-52,54,57-215
+apps/client/src/pages/settings/skills/skill-editor.tsx
+  s_dd046668ae0f92::t_6d7e9741d452e3 137
+  s_c125d5989ae9c3::t_626416d0b32fd1 64-74,82-85,153-157,181
+  s_dd046668ae0f92::t_ee291b70e466b4 1,3-8,10-13,21-22,31-63,75-81,86-136,138-152,158-180,182-187
+  s_dd046668ae0f92::t_8ae993f2036e94 2,9,14-20,23-30
+apps/client/src/pages/settings/skills/placement.tsx
+  s_dd046668ae0f92::t_2632043d86e2f5 1-32,35-49,57-71,75,81,83-87,91-96,105-132
+  s_dd046668ae0f92::t_5e8dd08dbe03ed 72-74,76-80,82
+  s_dd046668ae0f92::t_522e03ed921eaa 97-104
+  s_c125d5989ae9c3::t_626416d0b32fd1 53-55,88-90
+  s_dd046668ae0f92::t_4bf0551b69f731 33-34
+  s_dd046668ae0f92::t_b0f69d55df23cb 50-52,56
+apps/client/src/pages/projects/add/folder-browser.tsx
+  s_dd046668ae0f92::t_262fad7a10f7ba 367-376
+  s_dd046668ae0f92::t_f6164ac799418d 103-110
+  s_dd046668ae0f92::t_1dc989b3d2787b 187
+  s_dd046668ae0f92::t_d46334289feb52 576
+apps/client/src/pages/settings/skills/failure.tsx
+  s_dd046668ae0f92::t_78ca5a24400f10 1-50
+apps/client/src/pages/settings/skills/skill-dialog.tsx
+  s_dd046668ae0f92::t_643563d74ec2d1 176-180
+  s_dd046668ae0f92::t_2eb10e9bc59779 41
+  s_dd046668ae0f92::t_d7c5dd08114804 248
+  s_c125d5989ae9c3::t_626416d0b32fd1 161-164,184-188,190-194,196-200,202-206,208-212,250-254,350,482-483,495-498
+  s_dd046668ae0f92::t_0d52934891e72e 217
+  s_dd046668ae0f92::t_89039f13962cdd 9
+  s_dd046668ae0f92::t_f15ee9452bfc6e 494,499
+  s_dd046668ae0f92::t_f5f9ceb6ea5ef4 269
+  s_dd046668ae0f92::t_a041d6967cc8de 1-8,10-40,42-160,165-175,181-183,189,195,201,207,213-216,218-247,249,255-265,267-268,270-349,351-481,484-493,500-529
+  s_dd046668ae0f92::t_486db636693e5c 266
+apps/client/src/pages/settings/settings.tsx
+  s_dd046668ae0f92::t_7e3ea950648c30 381-382
+  s_dd046668ae0f92::t_036dcc9b2a3ae4 53
+  s_dd046668ae0f92::t_cdfa03cbcccfd0 156
+  s_dd046668ae0f92::t_c1ea53754f94ad 379-380
+  s_dd046668ae0f92::t_4b11b0dfe21a54 383-384
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f1a7223b970e5b7d69242d875f6e320eb8e145f4",
+  "prompts": {},
+  "sessions": {
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_dd046668ae0f92": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c36e6a16-c1cf-400c-9dc2-0c4b6c9496da",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+apps/host/src/migrations/0026-skill-library.sql
+  s_c125d5989ae9c3::t_fc47f0b3ed15ef 14
+apps/host/src/skills/catalog.ts
+  s_c125d5989ae9c3::t_6a0b0fb14aae16 73,94,171,209,247
+  s_c125d5989ae9c3::t_239e8fc6d1e1a6 61-62
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a3dd5e76e72ef59449f114183e2765808e85a14e",
+  "prompts": {},
+  "sessions": {
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}

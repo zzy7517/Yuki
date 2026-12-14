@@ -1,0 +1,35 @@
+apps/client/src/pages/settings/skills/skill-list.tsx
+  s_c125d5989ae9c3::t_d1af3f4bd70515 43,50-51,53,114
+apps/client/src/services/features.ts
+  s_c125d5989ae9c3::t_fbf4c42ee54ce3 29
+  s_c125d5989ae9c3::t_bed995970d3925 71
+  s_c125d5989ae9c3::t_d96e8af2a66573 69-70,72
+apps/client/src/pages/projects/project-skills.tsx
+  s_c125d5989ae9c3::t_4a6ade54b535f0 63,78-79,84,87,108,114,184
+apps/client/src/pages/settings/overview.ts
+  s_c125d5989ae9c3::t_5bb37a8812ecd5 111,205
+apps/client/src/pages/settings/skills/add-skill-dialog.tsx
+  s_c125d5989ae9c3::t_c8f4b9da67014a 80
+apps/client/src/pages/settings/skills/skill-dialog.tsx
+  s_c125d5989ae9c3::t_bba2ea0679dc65 110,114,122,131,147,162
+apps/client/src/pages/settings/skills/skill-editor.tsx
+  s_c125d5989ae9c3::t_ee6da5b4443884 64,82
+apps/client/src/services/skill-refusal.ts
+  s_c125d5989ae9c3::t_e7025a891c880e 5
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "514526bab7c56c85feb8975271414bb8a2ee8530",
+  "prompts": {},
+  "sessions": {
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}

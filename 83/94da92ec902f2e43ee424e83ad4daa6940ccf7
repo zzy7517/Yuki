@@ -1,0 +1,46 @@
+apps/client/src/pages/settings/skills/skill-dialog.tsx
+  s_c125d5989ae9c3::t_d70afff303ebbf 158,161
+  s_c125d5989ae9c3::t_7b0fdd0e163ba6 280
+  s_c125d5989ae9c3::t_12d71d57044ff8 407,409-417
+  s_c125d5989ae9c3::t_49590454f96302 35
+  s_c125d5989ae9c3::t_fb06f066296e50 16
+  s_c125d5989ae9c3::t_7043eb34671d0b 157
+  s_c125d5989ae9c3::t_38dc9161d178e7 71
+  s_c125d5989ae9c3::t_67728fed098314 159-160
+apps/client/src/pages/settings/skills/library.ts
+  s_c125d5989ae9c3::t_1c4211e34e77a3 84-95,99-101,113,115,120,122-123
+  s_c125d5989ae9c3::t_86892dc1570485 3,5
+  s_c125d5989ae9c3::t_7cf5191f38a3a0 66-69,109-110
+  s_c125d5989ae9c3::t_d70afff303ebbf 96-98,102-106,121
+  s_c125d5989ae9c3::t_5ee4c59da103be 124
+apps/client/src/pages/projects/project-skills.tsx
+  s_c125d5989ae9c3::t_e560aa4f34544d 61-64,66-67
+  s_c125d5989ae9c3::t_2e6e48642eaf92 265-270
+  s_c125d5989ae9c3::t_d70afff303ebbf 72,75-77
+  s_c125d5989ae9c3::t_779c9c357e754b 5
+apps/client/src/pages/settings/overview.ts
+  s_c125d5989ae9c3::t_fb30ba40fdea5b 205-206,208
+  s_c125d5989ae9c3::t_d70afff303ebbf 210
+  s_c125d5989ae9c3::t_0c0f0b184f21fa 22
+apps/client/src/pages/settings/skills/skill-list.tsx
+  s_c125d5989ae9c3::t_c7ec9dd2126e77 54-55
+  s_c125d5989ae9c3::t_14aaabe4160415 29
+  s_c125d5989ae9c3::t_0eb389255ea016 162-163,169
+  s_c125d5989ae9c3::t_4e8a1f34fe66d1 83
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "8394da92ec902f2e43ee424e83ad4daa6940ccf7",
+  "prompts": {},
+  "sessions": {
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}

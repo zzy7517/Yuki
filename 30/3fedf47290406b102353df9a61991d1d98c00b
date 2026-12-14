@@ -1,0 +1,30 @@
+VENDORED.md
+  s_c125d5989ae9c3::t_cfcd7b552d17d0 459-478
+  s_c125d5989ae9c3::t_9a6f638ebf8c20 155-156
+  s_c125d5989ae9c3::t_200c18c5b9b014 3-6
+  s_c125d5989ae9c3::t_92015a56a709e0 174
+  s_c125d5989ae9c3::t_7b1517f258b363 191-206
+  s_c125d5989ae9c3::t_88070acb6885fb 68-70
+  s_c125d5989ae9c3::t_ab8fb7ae6e486a 162-165
+  s_c125d5989ae9c3::t_4c08fc538b169c 955-980
+docs/DESIGN.md
+  s_c125d5989ae9c3::t_1a3daa93ea5c4c 451-453
+  s_c125d5989ae9c3::t_b56857fc3a1a6c 509
+  s_c125d5989ae9c3::t_07bdf1d4530768 606
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "303fedf47290406b102353df9a61991d1d98c00b",
+  "prompts": {},
+  "sessions": {
+    "s_c125d5989ae9c3": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b056ce2a-e935-4e6d-a2b2-a05b25a87bd4",
+        "model": "zhipu/glm-5.4:high"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
