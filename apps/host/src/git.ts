@@ -84,18 +84,21 @@ function stop(child: ChildProcess): void {
 
 /**
  * Run git in `cwd`; its stdout when it answers 0, else a `GitError` with what it said. It has
- * `limit` milliseconds: what a question gets, unless a test gives less.
+ * `limit` milliseconds: what a question gets, unless a test gives less. It runs in the host's
+ * own git environment, unless the caller brings one: a fetch of an address a user typed brings
+ * one that cannot ask a person (`skills/git-source.ts`).
  */
 export function runGit(
   git: string,
   args: string[],
   cwd: string,
   limit = ASK_MS,
+  env: NodeJS.ProcessEnv = gitEnvironment(),
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(git, args, {
       cwd,
-      env: gitEnvironment(),
+      env,
       stdio: ["ignore", "pipe", "pipe"],
       // On POSIX its own process group, so that a stop takes what it started too.
       detached: process.platform !== "win32",
