@@ -37,6 +37,7 @@
  * - A finished task's worktree, whose removal was asked while its machine was away, is asked for
  *   again as the machine is linked (`#lookAtWorktrees`): eta's one machine is never away.
  */
+import type { TaskChats } from "./chats";
 import type { TaskLane as Lane } from "../conversations/queue";
 import { commentEntry } from "@eta/client-contracts";
 import type {
@@ -46,7 +47,12 @@ import type {
   MessageView,
   TaskQueueReason,
 } from "@eta/client-contracts";
-import { TaskConversation, type Ended, THE_RUN_FAILED } from "./conversation";
+import {
+  type RunSessions,
+  TaskConversation,
+  type Ended,
+  THE_RUN_FAILED,
+} from "./conversation";
 import { deliverReport, type ReportDelivery, type Submission } from "./report";
 import { TaskBriefing, type Where } from "./briefing";
 import type { RefusedSessionOptions } from "@botiverse/oar";
@@ -126,6 +132,7 @@ const nameOfProject = (project: { name: string; path: string }): string =>
 type Task = TaskRecord;
 
 interface TaskRunnerDeps extends ReportDelivery {
+  chats: Pick<TaskChats, "reserveReply">;
   engine: Engine;
   board: TaskBoard;
   tasks: Pick<TaskStore, "find" | "get">;
@@ -162,7 +169,7 @@ interface TaskRunnerDeps extends ReportDelivery {
       | undefined;
   };
   conversations: { get(id: string): { id: string; name: string } | undefined };
-  sessions: Pick<Sessions, "refusedOf" | "takesImages" | "recoverUsage">;
+  sessions: RunSessions & Pick<Sessions, "refusedOf" | "takesImages">;
   /**
    * The SSH machines tasks work on too (`ssh/hosts.ts`): how each stands, and when one moves. Left
    * out, tasks work on this machine alone.
@@ -315,7 +322,7 @@ export class TaskRunner implements TaskRuns {
     }
     // The sessions on SSH machines are let go of first: their turns settle here as let go, and
     // the runs that worked in them are left going, for the host that starts after.
-    this.#deps.engine.detachRemote();
+    this.#deps.sessions.detachRemote();
     await settlesWithin(Promise.allSettled([...this.#work]), DETACH_GRACE_MS);
   }
 

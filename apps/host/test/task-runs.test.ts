@@ -574,6 +574,96 @@ const chatInput = (task: BoardTaskView, body: string): string =>
 
 /* ---------------------------------------------------------------- starting and reporting */
 
+describe("one execution flow for single-agent conversations", () => {
+  it.each(["direct", "task"])(
+    "steers, stops, and retries without losing history in a %s chat",
+    async (kind) => {
+      const ada = model(
+        holds,
+        fails,
+        kind === "task" ? finishes("Recovered.") : says("Recovered."),
+      );
+      const { world, task, agent, conversation } = await yard({
+        runtimes: [claude(ada.turn)],
+        plain: true,
+      });
+      try {
+        const made =
+          kind === "task" ? await task({ title: "Start" }) : undefined;
+        const conversationId = made
+          ? (await page(world, made.id)).executionConversationId!
+          : conversation.id;
+        await world.follow(`conversations.${conversationId}`);
+        const timeline = () => world.timeline(conversationId);
+        if (!made) await world.send({ conversationId, text: "Start" });
+        await until(
+          () =>
+            ada.told.length === 1 &&
+            timeline().some((row) => row.status === "working"),
+          "a running turn",
+        );
+        const active = timeline().find((row) => row.status === "working")!;
+        const steer = {
+          conversationId,
+          text: "Clarification",
+          clientId: "same-steer",
+        };
+        expect((await world.send(steer)).joined).toEqual([agent.id]);
+        expect((await world.send(steer)).joined).toEqual([agent.id]);
+        await world.send({ conversationId, text: "Do not run", mode: "queue" });
+        await world.call("conversations", "stop", { conversationId });
+        await world.settled(conversationId, active.id, "stopped");
+        if (made) await runIs(world, made.id, "interrupted");
+        await until(() => ada.told[0]!.steered.length === 1, "one steer");
+        expect(ada.told[0]!.steered[0]).toContain("Clarification");
+        const { message } = await world.send({
+          conversationId,
+          text: "Try again",
+        });
+        await until(
+          () =>
+            timeline().some(
+              (row) => row.replyToId === message.id && row.status === "failed",
+            ),
+          "a failed reply",
+        );
+        if (made) await runIs(world, made.id, "failed", 1);
+        const failed = timeline().find(
+          (row) => row.replyToId === message.id && row.status === "failed",
+        )!;
+        const retry = { conversationId, messageId: failed.id };
+        await world.call("conversations", "retry", retry);
+        await world.call("conversations", "retry", retry);
+        await until(
+          () =>
+            timeline().some(
+              (row) => row.replyToId === message.id && row.status === "done",
+            ),
+          "a successful retry",
+        );
+        expect(
+          timeline()
+            .filter((row) => row.replyToId === message.id)
+            .map((row) => row.status),
+        ).toEqual(["failed", "done"]);
+        expect(
+          timeline().filter((row) => row.id === steer.clientId),
+        ).toHaveLength(1);
+        expect(ada.told).toHaveLength(3);
+        expect(
+          ada.told.slice(1).every((turn) => turn.input.includes("Try again")),
+        ).toBe(true);
+        expect(
+          world.host.store.value("SELECT count(*) FROM conversation_input"),
+        ).toBe(0);
+      } finally {
+        await world.stop();
+      }
+    },
+    20000,
+  );
+});
+
 describe("a task's execution chat", () => {
   it("shows one task answer when the runtime repeats its finish_task summary", async () => {
     const close = latch();
@@ -719,6 +809,59 @@ describe("a task's execution chat", () => {
       await end(true);
     }
   }, 30000);
+
+  it.each(["reported", "failed"])(
+    "keeps a %s reminder tied to the original request when another message is queued",
+    async (result) => {
+      const gate = latch();
+      const ada = model(
+        async (turn) => holdsUntil(turn, gate),
+        result === "reported" ? finishes("First.") : says("No report."),
+        finishes("Second."),
+      );
+      const { world, task } = await yard({
+        runtimes: [claude(ada.turn)],
+        plain: true,
+      });
+      try {
+        const made = await task({ title: "First request" });
+        const chat = (await page(world, made.id)).executionConversationId!;
+        await world.follow(`conversations.${chat}`);
+        const first = await runIs(world, made.id, "running");
+        await turnUnderWay(world, first.sessionId!);
+        const request = world.timeline(chat)[0]!;
+        const queued = await world.sendTask(made.id, {
+          text: "Only next",
+          mode: "queue",
+        });
+        gate.open();
+        await runIs(
+          world,
+          made.id,
+          result === "reported" ? "completed" : "failed",
+          0,
+        );
+        const next = await runIs(world, made.id, "completed", 1);
+        const rows = world.timeline(chat);
+        const original = rows.filter((row) => row.data.taskRunId === first.id);
+        expect(ada.told).toHaveLength(3);
+        expect(ada.told[1]!.input).toBe(NUDGE);
+        expect(ada.told[2]!.input).toBe(chatInput(made, "Only next"));
+        expect(original).toHaveLength(result === "reported" ? 2 : 3);
+        for (const row of original)
+          expect(row).toMatchObject({
+            replyToId: request.id,
+            rootMessageId: request.id,
+          });
+        expect(
+          rows.filter((row) => row.replyToId === queued.message.id),
+        ).toMatchObject([{ data: { taskRunId: next.id } }]);
+      } finally {
+        gate.open();
+        await world.stop();
+      }
+    },
+  );
 
   it("keeps queued input out of a later steer and attaches the next reply to the queued message", async () => {
     const gate = latch();
@@ -892,7 +1035,7 @@ describe("a task's execution chat", () => {
 
   it("uses the task's attachment owner for both the first request and chat follow-ups", async () => {
     const ada = model(finishes("Read."), finishes("Read again."));
-    const { world, agent, project } = await yard({
+    const { world, agent, project, conversation } = await yard({
       runtimes: [claude(ada.turn)],
       plain: true,
     });
@@ -922,6 +1065,15 @@ describe("a task's execution chat", () => {
             },
           )
         ).attachment!;
+      const draft = await upload("draft.txt");
+      const remove = (conversationId: string) =>
+        world.call<ConversationResults["unattach"]>(
+          "conversations",
+          "unattach",
+          { conversationId, attachmentId: draft.id },
+        );
+      expect((await remove(conversation.id)).removed).toBe(false);
+      expect((await remove(id)).removed).toBe(true);
       const first = await upload("first.txt");
       await world.call("tasks", "update", {
         taskId: made.id,
@@ -2332,13 +2484,17 @@ describe("the queue", () => {
         dependsOn: [{ task: "#1" }],
       });
       await page(before.world, held.id);
-      await page(before.world, waiting.id);
+      const waitingChat = (await page(before.world, waiting.id))
+        .executionConversationId!;
       await runIs(before.world, held.id, "running");
       await until(
         () => runOf(before.world, waiting.id)?.queueReason === "waiting_deps",
         "the second run to wait for the first task",
       );
 
+      const reserved =
+        before.world.host.product.engine.timeline.active(waitingChat)[0]!;
+      expect(reserved.status).toBe("queued");
       // The process under it goes: its client is cut off, and nothing of it is settled.
       before.world.client.close();
       const after = await yard({
@@ -2370,6 +2526,11 @@ describe("the queue", () => {
           "the waiting run to still wait on the new host",
         );
 
+        const timeline = after.world.host.product.engine.timeline;
+        expect(timeline.active(waitingChat)).toMatchObject([
+          { id: reserved.id, status: "queued" },
+        ]);
+
         // The waited-for task finishing resolves it: the waiting run starts on the new host.
         gate.open();
         await after.world.call("tasks", "rerun", { taskId: held.id });
@@ -2379,6 +2540,10 @@ describe("the queue", () => {
             error: null,
           },
         );
+        expect(timeline.get(reserved.id)).toMatchObject({
+          status: "done",
+          replyToId: reserved.replyToId,
+        });
         // The old run's reminder ("stopped without finish_task") is a turn too, but about no task.
         expect(
           tasksTold(ada)

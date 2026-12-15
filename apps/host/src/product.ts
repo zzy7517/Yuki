@@ -386,12 +386,7 @@ export function registerProduct(deps: ProductDeps): Product {
     | ((reply: import("./conversations/store").MessageRecord) => void)
     | undefined;
   const engine = new EngineClass({
-    taskMessages: {
-      record: (taskId, write) => tasks.recordMessage(taskId, write),
-      pump: () => tasks.pump(),
-      stop: (id, runId) => tasks.stopTurn(id, runId),
-      retry: (id, inputs) => tasks.retry(id, inputs),
-    },
+    scheduleFor: (conversation) => tasks.scheduleFor(conversation),
     store,
     agents,
     projects,
@@ -745,7 +740,7 @@ export function registerProduct(deps: ProductDeps): Product {
       // host's own sentence, not the agent's name: a name is whatever its user wrote, and a page
       // shows a run's end only when it is a sentence.
       tasks.stopAgent(agentId, "The agent was deleted.");
-      engine.stopAgent(agentId);
+      await engine.stopAgent(agentId);
       await sessions.releaseAgent(agentId);
       await engine.drained(agentId);
       agents.delete(agentId);
@@ -1104,8 +1099,8 @@ export function registerProduct(deps: ProductDeps): Product {
       );
       return { conversationId, landed, delivered: landed !== "rejected" };
     }),
-    op(wire, "conversations", "stop", (args) => ({
-      stopped: engine.stop(
+    op(wire, "conversations", "stop", async (args) => ({
+      stopped: await engine.stop(
         args.string("conversationId"),
         args.optionalString("messageId"),
       ),
@@ -1237,12 +1232,10 @@ export function registerProduct(deps: ProductDeps): Product {
      */
     op(wire, "conversations", "attach", async (args) => {
       const conversationId = args.string("conversationId");
-      const { taskId } = engine.conversations.require(conversationId);
+      const conversation = engine.conversations.require(conversationId);
       return {
         attachment: await attachments.put(
-          taskId
-            ? { kind: "task", id: taskId }
-            : { kind: "conversation", id: conversationId },
+          engine.attachmentOwner(conversation),
           {
             uploadId: args.string("uploadId"),
             name: args.string("name"),
@@ -1256,12 +1249,10 @@ export function registerProduct(deps: ProductDeps): Product {
     }),
     op(wire, "conversations", "unattach", async (args) => {
       const conversationId = args.string("conversationId");
-      const { taskId } = engine.conversations.require(conversationId);
+      const conversation = engine.conversations.require(conversationId);
       return {
         removed: await attachments.drop(
-          taskId
-            ? { kind: "task", id: taskId }
-            : { kind: "conversation", id: conversationId },
+          engine.attachmentOwner(conversation),
           args.string("attachmentId"),
         ),
       };

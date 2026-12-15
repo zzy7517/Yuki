@@ -409,54 +409,37 @@ disabled | connecting | connected | needs_reauth | error | target_unavailable
 
 ## 10. 任务聊天（执行会话）
 
+[ADR-0002](adr/0002-task-conversations.md) 约定任务与单聊共用会话执行流程。模型跟踪一个任务、一轮运行和一条后续输入。页面发布与运行调度分别建模，打开页面不会启动运行。
+
 ### 状态
 
-PR #76 把任务的转录搬进一条自己的会话（`tasks/chats.ts`），这件事本身就是一台状态机：任务有没有聊天、聊天是哪一次建的、请求行写没写进去、页面发布过没有，以及运行和它那一行的关系。
+| 名字                | 含义                                                                                      |
+| ------------------- | ----------------------------------------------------------------------------------------- |
+| `task`              | 尚未创建、没有可用项目的任务、有项目的任务                                                |
+| `chats` / `request` | 创建了几条执行会话，以及新建时是否已写入任务请求                                          |
+| `page`              | 主机是否已发布该任务页，重启后可重新发布                                                  |
+| `run` / `reply`     | 首次调度的运行及其回复。运行从排队到真正退出都记为 `queued`，回复已汇报时运行仍可能在收尾 |
+| `reports`           | 首次运行写入汇报的消息数                                                                  |
+| `follow` / `starts` | 一条追问或失败重试的排队状态，以及它实际开始的次数                                        |
 
-| 名字           | 含义                                              | 位置            |
-| -------------- | ------------------------------------------------- | --------------- |
-| `chats`        | 这个任务被给过几条聊天；`ensure` 最多给一条        | chats.ts:29-31  |
-| `request`      | 任务请求那一行写没写进去（`mode === "new"`）      | chats.ts:64-67  |
-| `page`         | `tasks.<id>` 这一页发布过没有（`shown` 表）       | index.ts:1092   |
-| `run`/`reply`  | 运行到哪一步，以及它那一行是什么状态              | chats.ts:188-220 |
-| `reports`      | 当前这一轮运行写进过几行汇报                      | chats.ts:138-160 |
+### 事件与转移
 
-任务的处境不是一个变量，是三个：有项目（能拥有会话）、没有项目（`ensure` 返回 undefined，页面只给 `snapshot()` 的只读转录）、还没有任务。
-
-### 事件与转移（摘要）
-
-| 从                  | 事件                    | 守卫                         | 到                          | 代码                      |
-| ------------------- | ----------------------- | ---------------------------- | --------------------------- | ------------------------- |
-| 没有任务            | 建一个没项目的任务      | —                            | note，永远没有聊天          | chats.ts:38-52            |
-| 没有任务            | 建一个有项目的任务      | —                            | project                     | board.ts `create`         |
-| project，页未发布   | `show(id, "new")`       | `chats = 0`（`shown` 先返回）| 聊天建起来 + 请求行 1 条    | index.ts:1143、chats.ts:64 |
-| project，页未发布   | `show(id, "restore")`   | —                            | 聊天建起来，请求行**不加**  | index.ts:1108-1111        |
-| note，页未发布      | 打开页面                | —                            | `snapshot()`，什么都不写    | chats.ts:125、index.ts:1098 |
-| 页已发布            | 再打开一次              | —                            | 什么都不做                  | index.ts:1093             |
-| 页已发布            | 主机重启                | —                            | 页回到未发布，行都还在      | index.ts:1108-1111        |
-| 有聊天              | `run_queued`            | 有 steward 且有触发那一行    | 运行排上，reply = streaming | chats.ts:195-201          |
-| 有聊天              | `run_queued`            | 没有 steward / 触发行        | 运行排上，**没有那一行**    | chats.ts:196-199          |
-| note                | 排一次运行              | —                            | 运行排上，什么都不写        | chats.ts:189-190          |
-| 运行中              | `finish_task`           | 那一行还在                   | **同一行**写成汇报          | chats.ts:141-160          |
-| 运行中              | 回合失败 / 被打断       | 那一行还在                   | 同一行写成 failed / stopped | chats.ts:200-210          |
-| 运行中              | 失败，但没有那一行      | 最后一行不是 failed          | 补一行 failed               | chats.ts:211-220          |
-| 没有运行            | 汇报先到                | 有聊天                       | 追加一行汇报                | chats.ts:150-152          |
-
-### 门
-
-没有 `tasks.open` 这个 op：任务页由 `publish(wire, "tasks." + id)` 出来，每个任务一页、归档的也有（index.ts:1108-1111）。`chatId ? showChat(chatId) : snapshot`（index.ts:1095-1098）这一句就是「有会话就跟会话，没有就只读」。
+| 事件       | 条件与结果                                                                                           |
+| ---------- | ---------------------------------------------------------------------------------------------------- |
+| 新建或恢复 | 有项目时创建或复用执行会话。仅新建时追加请求，恢复时沿用历史。没有可用项目时只读展示快照。           |
+| 运行排队   | 有执行者和触发消息时预留回复。没有会话就不写消息。                                                   |
+| 汇报或失败 | `finish_task` 将总结写入当前回复。运行失败或中断时结束预留的回复。缺少预留回复但有会话时可补写消息。 |
+| 追问或重试 | 汇报后、运行结束前的追问，以及失败后的重试进入队列。重复投递复用同一条输入，重启保留队列。           |
+| 开始下一轮 | 上一轮已经退出且输入仍在队列中时，开始处理这条输入。                                                 |
 
 ### TLC 结论
 
-`TaskChat.tla`：**40 个可达状态，7 条不变量、1 条性质通过**，没有 0:0 动作。
+`TaskChat.tla` 覆盖 **60 个可达状态，9 条不变量、2 条时序性质通过**。
 
-三条是这次合并真正要证明的：
-
-1. `ChatIsMadeOnce` —— 一个任务最多被给一条聊天。`ensure` 先返回已有的那条（chats.ts:30-31），页面再打开、主机再重启都不加。
-2. `OneReportPerRun` / `AReportIsTheReportedRow` —— 一次运行只有一行汇报，而且就是它正在流的那一行。合并前「模型收尾一次、汇报又显示一次」说的就是这里变成两行。
-3. `SnapshotWritesNothing`、`NoChatWithoutAProject` —— 没有项目的任务只能看，永远不会被给一条会话。
-
-一条被 TLC 打回来又改对的地方：一开始我把「运行一定先有它那一行」写成不变量，`RunQueuedWithoutAChat` 一跑就破 —— `runEvent` 在 `if (!id) return;`（chats.ts:189）就返回了，没有聊天时**根本不会有那一行**，结束时也不会补。代码本来就是这么写的，于是不变量改成 `AChatlessTaskHasNoRunRow`（没聊天 ⇒ 没有行），另外补了 `RunEndedWithNoRow` 走「有聊天、但没有那一行」的那条分支。
+- `ChatIsMadeOnce` 和 `RequestLivesInAChat` 限制会话和初始请求的数量。无项目的任务只读，未建会话时没有回复行。
+- `OneReportPerRun` 和 `AReportIsTheReportedRow` 约束同一轮汇报只写一条消息。模型允许没有预留回复，因此单独检查有会话但没有预留回复的失败路径。
+- `NoOverlap` 和 `OneStartPerInput` 要求追问等到上一轮结束，且同一输入最多启动一次。
+- `AQueuedRunEnds` 和 `InputEventuallyStarts` 假定运行最终能退出、后续输入没有被取消且调度条件最终满足。实际的停止、依赖和 SSH 接续由运行时回归测试覆盖。
 
 ---
 
@@ -504,18 +487,19 @@ PR #76 把任务的转录搬进一条自己的会话（`tasks/chats.ts`），这
 | `HostRestart`                                | `showAll` 1856-1864                                                                  |
 | `PinToAMachine`                              | `#machineNamed` 1824-1831                                                            |
 
-### `TaskChat.tla` → `tasks/chats.ts` + `tasks/index.ts`
+### `TaskChat.tla` → `tasks/` 与 `conversations/`
 
-| TLA+ 动作                                                   | 代码                                     |
-| ----------------------------------------------------------- | ---------------------------------------- |
-| `BornANote` / `BornInAProject`                              | `board.create`、`TaskChats.ensure` 38-52 |
-| `ShowAsNew` / `ShowAsRestore` / `ShowAgain`                 | `index.ts` `show()` 1092-1113、1143      |
-| `ShowTheSnapshot`                                           | `chats.snapshot` 125、`index.ts:1098`    |
-| `Restart`                                                   | `index.ts:1108-1111` 启动时重新 publish  |
-| `RunQueued` / `RunQueuedWithoutAChat`                       | `chats.runEvent` 195-201 / 189-190       |
-| `Reports` / `ReportWithNoRow`                               | `chats.report` 141-160 / 150-152         |
-| `RunEndedWithoutAReport` / `RunEndedWithNoRow` / `RunEndedAfterAReport` | `chats.runEvent` 200-220       |
-| `NoteAdded`                                                 | `chats.append` 164-186                   |
+| TLA+ 动作                                                                                   | 代码                                                             |
+| ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `BornANote` / `BornInAProject`                                                              | `board.create`、`TaskChats.ensure`                               |
+| `ShowAsNew` / `ShowAsRestore` / `ShowAgain` / `Restart`                                     | `Tasks.register` 中的 `show`                                     |
+| `ShowTheSnapshot`                                                                           | `TaskChats.snapshot`                                             |
+| `RunQueued` / `RunOnANote`                                                                  | `TaskChats.runEvent`、`reserveReply`                             |
+| `Reports` / `ReportWithNoRow`                                                               | `TaskChats.report`                                               |
+| `RunEndedWithoutAReport` / `RunEndedWithNoRow` / `RunEndedAfterAReport` / `RunOnANoteEnded` | `TaskChats.runEvent`、`Engine.turn`                              |
+| `NoteAdded`                                                                                 | `TaskChats.append`                                               |
+| `QueueInput` / `Redeliver`                                                                  | `Engine.send`、`Engine.retry`、`Tasks.scheduleFor`               |
+| `StartInput`                                                                                | `TaskRunner.pump`、`TaskConversation.start`、`Engine.inSequence` |
 
 ### `TaskBoard.tla` → `apps/host/src/tasks/`
 
@@ -690,6 +674,8 @@ node tools/tla/run.mjs --only TaskBoard --verbose
 ---
 
 ## 15. 验证
+
+2026-12-15 更新任务聊天模型后，`pnpm tla` 的 10 个模型全部通过。仍有 4 个未触发的动作，分别属于 `OpAnnounce` 和 `TaskBoard`。下表保留首次清理代码时的验证记录。
 
 | 项                                  | 结果                                                                                                                                         |
 | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |

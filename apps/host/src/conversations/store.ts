@@ -790,19 +790,6 @@ export class Timeline {
     };
   }
 
-  /** A steer belongs to the turn it joined. It cannot be the trigger of a
-   * subsequent run even when it arrived after a queued user message. */
-  lastTaskRequest(conversationId: string): MessageRecord | undefined {
-    const row = this.#store.get<Row>(
-      `SELECT ${MESSAGE_COLUMNS} FROM message
-       WHERE conversation_id = ? AND author = 'user'
-         AND coalesce(json_array_length(data, '$.joined'), 0) = 0
-       ORDER BY seq DESC LIMIT 1`,
-      conversationId,
-    );
-    return row === undefined ? undefined : messageOfRow(row);
-  }
-
   /** Write a row at the end of the timeline. */
   append(input: {
     id?: string;
@@ -1181,28 +1168,15 @@ export class Timeline {
    * failures, and saying so is better than a row that says `working` forever. One the user was
    * stopping is what they asked for: it ends as stopped. Returns the conversations that had one.
    */
-  failInterrupted(text: string): string[] {
+  failInterrupted(
+    text: string,
+    recoverable: (row: MessageRecord) => boolean = () => false,
+  ): string[] {
     const now = this.#now();
     const touched = new Set<string>();
     this.#store.transaction(() => {
       for (const row of this.active()) {
-        if (
-          row.status === "queued" &&
-          this.#store.value(
-            "SELECT 1 FROM conversation_input WHERE reply_id=?",
-            row.id,
-          )
-        )
-          continue;
-        // The task scheduler recovers queued work and live remote sessions.
-        if (
-          typeof row.data.taskRunId === "string" &&
-          this.#store.value<number>(
-            "SELECT 1 FROM task_run WHERE id=? AND status IN ('queued','starting','running')",
-            row.data.taskRunId,
-          )
-        )
-          continue;
+        if (recoverable(row)) continue;
         const stopped = row.status === "stopping";
         this.#store.run(
           "UPDATE message SET status = ?, text = ?, data = ?, revision = revision + 1, updated_at = ? WHERE id = ?",

@@ -5,6 +5,7 @@ import type {
   TaskActivityView,
 } from "@eta/client-contracts";
 import type { Agents } from "../agents";
+import { IN_FLIGHT, type MessageRecord } from "../conversations/store";
 import type { Engine } from "../conversations/engine";
 import type { Projects } from "../projects";
 import { newId, type Store } from "../store";
@@ -183,6 +184,65 @@ export class TaskChats {
     });
   }
 
+  /** The last reply survives a restart. A later question can already be
+   * queued while the executor is finishing or being reminded to report. */
+  #lastReply(conversationId: string, runId: string) {
+    const id = this.store.value<string>(
+      `SELECT id FROM message WHERE conversation_id = ? AND author = 'agent'
+       AND json_extract(data, '$.taskRunId') = ? ORDER BY seq DESC LIMIT 1`,
+      conversationId,
+      runId,
+    );
+    return id ? this.engine.timeline.get(id) : undefined;
+  }
+
+  #request(conversationId: string, previous?: MessageRecord) {
+    const timeline = this.engine.timeline;
+    if (previous?.replyToId) {
+      const original = timeline.get(previous.replyToId);
+      if (original?.conversationId === conversationId) return original;
+    }
+    // A steer belongs to the turn it joined, never to the next one.
+    const id = this.store.value<string>(
+      `SELECT id FROM message WHERE conversation_id = ? AND author = 'user'
+       AND coalesce(json_array_length(data, '$.joined'), 0) = 0
+       ORDER BY seq DESC LIMIT 1`,
+      conversationId,
+    );
+    return id ? timeline.get(id) : undefined;
+  }
+
+  /** Reattach to a live reply or start a reminder for the same request. */
+  reserveReply(
+    conversationId: string,
+    agentId: string,
+    runId: string,
+    phase: "queued" | { inputIds: readonly string[] },
+  ) {
+    // At run_queued there is no earlier turn to search for. At turn
+    // start (including SSH reattachment) the reserved row is authoritative.
+    const previous =
+      phase === "queued"
+        ? this.engine.timeline
+            .active(conversationId)
+            .find((row) => row.data.taskRunId === runId)
+        : this.#lastReply(conversationId, runId);
+    const trigger = this.#request(conversationId, previous);
+    if (!trigger) return;
+    const reply =
+      previous && IN_FLIGHT.includes(previous.status)
+        ? previous
+        : this.engine.timeline.reply(conversationId, agentId, trigger);
+    this.engine.timeline.setData(reply.id, {
+      ...reply.data,
+      taskRunId: runId,
+      ...(phase !== "queued" && phase.inputIds.length
+        ? { inputIds: phase.inputIds }
+        : {}),
+    });
+    return { reply, seen: trigger.seq };
+  }
+
   /** Reserve the reply as soon as the scheduler queues the work, before opening
    * the worktree. This also gives a failed start or a cancelled wait a visible end. */
   runEvent(taskId: string, event: TaskActivityView) {
@@ -192,17 +252,13 @@ export class TaskChats {
     const timeline = this.engine.timeline;
     if (event.kind === "run_queued") {
       const agent = this.engine.conversations.require(id).stewardId;
-      const trigger = timeline.lastTaskRequest(id);
-      if (!agent || !trigger) return;
-      const reply = timeline.reply(id, agent, trigger);
-      timeline.setData(reply.id, { taskRunId: event.runId });
+      if (agent) this.reserveReply(id, agent, event.runId, "queued");
     } else if (
       event.kind === "run_failed" ||
       event.kind === "run_interrupted"
     ) {
-      const reply = timeline
-        .active(id)
-        .find((row) => row.data.taskRunId === event.runId);
+      const last = this.#lastReply(id, event.runId);
+      const reply = last && IN_FLIGHT.includes(last.status) ? last : undefined;
       if (reply?.data.taskReport) timeline.finish(reply.id, { status: "done" });
       else if (reply)
         timeline.finish(reply.id, {
@@ -211,13 +267,12 @@ export class TaskChats {
         });
       else if (event.kind === "run_failed" && event.body) {
         // The runtime may have finished successfully without submitting a report.
-        const last = timeline.window(id, 1).messages[0];
         if (last?.status !== "failed") {
-          const request = timeline.lastTaskRequest(id);
+          const request = this.#request(id, last);
           timeline.append({
             conversationId: id,
             replyToId: request?.id ?? null,
-            rootMessageId: request?.id ?? null,
+            rootMessageId: request?.rootMessageId ?? request?.id ?? null,
             kind: "message",
             author: "agent",
             agentId: this.engine.conversations.require(id).stewardId,
@@ -226,9 +281,7 @@ export class TaskChats {
             createdAt: event.createdAt,
             data: {
               taskRunId: event.runId,
-              ...(last?.data.taskRunId === event.runId && last.data.inputIds
-                ? { inputIds: last.data.inputIds }
-                : {}),
+              ...(last?.data.inputIds ? { inputIds: last.data.inputIds } : {}),
             },
           });
         }

@@ -3,7 +3,9 @@ import type { InputImage } from "@botiverse/oar";
 import type { AgentMessage, MessageView } from "@eta/client-contracts";
 import type { AgentSnapshot } from "../agents";
 import type { Engine } from "../conversations/engine";
-import type { TaskExecution } from "../conversations/execution";
+import type { Execution } from "../conversations/execution";
+import type { Live, Sessions } from "../sessions";
+import type { TaskChats } from "./chats";
 import { Unavailable } from "../sessions";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
@@ -49,7 +51,20 @@ function lastSaid(rows: readonly AgentMessage[]): string {
   return "";
 }
 
+export type RunSessions = Pick<
+  Sessions,
+  | "ensure"
+  | "open"
+  | "get"
+  | "resumeTask"
+  | "recoverUsage"
+  | "runOver"
+  | "detachRemote"
+>;
+
 interface Dependencies {
+  chats: Pick<TaskChats, "reserveReply">;
+  sessions: RunSessions;
   engine: Engine;
   board: TaskBoard;
   runs: TaskRunStore;
@@ -63,7 +78,7 @@ type Start = { where: Where[]; started: () => void } | { resume: true };
  * turn and its controls. Here we handle follow-ups, questions and the
  * one reminder when the executor stops without submitting a report. */
 export class TaskConversation {
-  #execution?: TaskExecution;
+  #execution?: Execution;
   inputStarted = false;
   remote = false;
   reported: boolean;
@@ -118,28 +133,18 @@ export class TaskConversation {
           error: "The execution conversation is gone.",
         },
       };
-    const request = {
-      taskId: task.id,
-      runId: run.id,
-      agent,
-      name: `#${task.number} ${task.title}`,
-      conversationId,
-      reviewing,
-      onSession: (sessionId: string, cwd: string) =>
-        runs.setSession(run.id, sessionId, cwd),
-    };
     const previous = run.continuesRunId
       ? (runs.get(run.continuesRunId)?.sessionId ?? null)
       : null;
-    let execution: TaskExecution;
+    let execution: Execution & { live: Live };
     try {
-      const taken = await engine.prepareTask({
-        ...request,
-        source:
-          "resume" in source
-            ? { resume: run.sessionId }
-            : { cwd: source.where[0]!.cwd, existing: previous },
-      });
+      const taken = await this.#open(
+        task,
+        agent,
+        conversationId,
+        source,
+        previous,
+      );
       if ("gone" in taken)
         return {
           ended: {
@@ -159,11 +164,25 @@ export class TaskConversation {
       };
     }
     try {
-      if ("resume" in source) return await this.#turns(execution, "", []);
+      let through: number | undefined;
+      let bound = execution.session.id;
+      execution.onStart = (session) => {
+        if (!this.inputStarted) {
+          this.inputStarted = true;
+          if (through !== undefined)
+            engine.queue.consumed(conversationId, run.agentId, through);
+        }
+        if (session.id !== bound) {
+          bound = session.id;
+          runs.setSession(run.id, session.id, session.cwd);
+        }
+      };
+      if ("resume" in source)
+        return await this.#turns(execution, conversationId, "", [], []);
       if (this.stopped) return { ended: { status: "interrupted" } };
       source.started();
       const inputs = engine.queue.inputs(conversationId, run.agentId);
-      execution.inputIds = inputs.flatMap((input) =>
+      const inputIds = inputs.flatMap((input) =>
         input.message_id ? [input.message_id] : [],
       );
       const words: Said[] = [];
@@ -189,22 +208,66 @@ export class TaskConversation {
         words,
         execution.live.session.answerQuestion !== undefined,
       );
-      const through = inputs.at(-1)?.seq;
-      execution.onInputStarted = () => {
-        this.inputStarted = true;
-        if (through !== undefined)
-          engine.queue.consumed(conversationId, run.agentId, through);
-      };
-      return await this.#turns(execution, prompt, images);
+      through = inputs.at(-1)?.seq;
+      return await this.#turns(
+        execution,
+        conversationId,
+        prompt,
+        images,
+        inputIds,
+      );
     } finally {
-      engine.finishTaskExecution(execution);
+      this.deps.sessions.runOver(execution.session.id);
     }
   }
 
+  /** A fresh brief depends on which session the runtime could actually
+   * open. Never attach a resumed remote run to a different conversation. */
+  async #open(
+    task: TaskRecord,
+    agent: AgentSnapshot,
+    conversationId: string,
+    source: Start,
+    previous: string | null,
+  ): Promise<(Execution & { live: Live }) | { gone: string }> {
+    const { sessions, runs } = this.deps;
+    const { run } = this;
+    const name = `#${task.number} ${task.title}`;
+    if ("resume" in source) {
+      const session = run.sessionId ? sessions.get(run.sessionId) : undefined;
+      if (
+        !session ||
+        session.conversationId !== conversationId ||
+        session.taskId !== task.id ||
+        session.agentId !== agent.id
+      )
+        return { gone: "its session was never opened" };
+      const taken = await sessions.resumeTask(session, agent, run.id);
+      if ("gone" in taken) {
+        await sessions.recoverUsage(session.id, run.id, agent.machineId);
+        return { gone: taken.why };
+      }
+      return { agent, name, session, live: taken.live, resumed: taken.outcome };
+    }
+    const record = sessions.ensure(
+      agent,
+      conversationId,
+      source.where[0]!.cwd,
+      previous,
+    );
+    const live = await sessions.open(record, agent, name, {
+      hostQuestions: run.agentId === null,
+    });
+    runs.setSession(run.id, live.record.id, live.record.cwd);
+    return { agent, name, session: live.record, live };
+  }
+
   async #turns(
-    execution: TaskExecution,
+    execution: Execution & { live: Live },
+    conversationId: string,
     prompt: string,
     images: readonly InputImage[],
+    inputIds: string[],
   ): Promise<{ ended: Ended }> {
     const { board, runs, engine } = this.deps;
     const { agent } = execution;
@@ -217,14 +280,31 @@ export class TaskConversation {
         return { ended: { status: "interrupted" } };
       let outcome;
       try {
-        outcome = await engine.taskTurn(
-          execution,
+        const input = {
           prompt,
           images,
-          () =>
+          options: { taskRunId: run.id, hostQuestions: run.agentId === null },
+          go: () =>
             this.stopped === undefined &&
             (!this.closing() || execution.resumed !== undefined),
-        );
+        };
+        outcome = await engine.inSequence(conversationId, agent.id, () => {
+          if (run.agentId !== null)
+            return engine.turn(execution, input, { privateId: run.id });
+          const reserved = this.deps.chats.reserveReply(
+            conversationId,
+            agent.id,
+            run.id,
+            { inputIds },
+          );
+          if (!reserved)
+            throw new Error("The execution conversation has no request.");
+          return engine.turn(execution, input, {
+            conversation: engine.conversations.require(conversationId),
+            agent,
+            ...reserved,
+          });
+        });
       } catch (error) {
         return {
           ended: this.#couldNotRun(

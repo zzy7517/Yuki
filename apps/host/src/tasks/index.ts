@@ -64,7 +64,8 @@ import type { Attachments } from "../attachments";
 import type { Engine } from "../conversations/engine";
 import { TaskChats } from "./chats";
 import { workable } from "./status";
-import type { Conversations, MessageRecord } from "../conversations/store";
+import type { ConversationRecord, Conversations } from "../conversations/store";
+import type { ConversationSchedule } from "../conversations/execution";
 import type { MachineOf } from "../machine-work";
 import type { MachineRecord } from "../machines";
 import type { Wire } from "../pipe/wire-service";
@@ -110,6 +111,7 @@ import { TaskQuestions } from "./questions";
 import { TaskStore } from "./store";
 import { TaskRunStore, viewOf as runViewOf } from "./runs";
 import { TaskRunner } from "./runner";
+import type { RunSessions } from "./conversation";
 import { gitHere } from "./workspace";
 import { taskTools, TOOLS_SERVER } from "./tools";
 
@@ -375,10 +377,8 @@ interface TasksDeps {
   /** The time the archiver reads; the machine's unless a test sets it. */
   now?: (() => number) | undefined;
   /** The sessions runs work in: the host's, each owned by its task (`sessions/index.ts`). */
-  sessions: Pick<
-    Sessions,
-    "refusedOf" | "forgetTask" | "letGoTask" | "takesImages" | "recoverUsage"
-  >;
+  sessions: RunSessions &
+    Pick<Sessions, "refusedOf" | "forgetTask" | "letGoTask" | "takesImages">;
   runtimeLabel(id: string, machineId?: string | null): string;
   /** This machine, the primary: where a run of a project on it works. */
   primary: MachineRecord;
@@ -435,6 +435,7 @@ export class Tasks {
   readonly #isRepository: (path: string) => Promise<boolean>;
   readonly #archiver: TaskArchiver;
   readonly #runner: TaskRunner;
+  readonly #runs: TaskRunStore;
   /** What a proposal becomes: a draft, or, with the setting on, the task itself (`proposals.ts`). */
   readonly #proposals: TaskProposals;
   readonly #questions: TaskQuestions;
@@ -453,6 +454,7 @@ export class Tasks {
       deps.isRepository ?? ((path) => isRepository(path, git));
     const tasks = new TaskStore(deps.store);
     const runs = new TaskRunStore(deps.store);
+    this.#runs = runs;
     this.#chats = new TaskChats(
       deps.store,
       tasks,
@@ -532,6 +534,7 @@ export class Tasks {
       warn: deps.warn,
     });
     this.#runner = new TaskRunner({
+      chats: this.#chats,
       engine: deps.engine,
       board: this.board,
       tasks,
@@ -1043,22 +1046,62 @@ export class Tasks {
       );
   }
 
-  retry(taskId: string, inputs: MessageRecord[]) {
-    this.#requireExecutor(taskId);
-    this.#runner.rerun(taskId, inputs);
-  }
+  /** Bind board rules to the execution conversation only. The source
+   * chat remains independent even when it dispatches several tasks. */
+  scheduleFor(
+    conversation: ConversationRecord,
+  ): ConversationSchedule | undefined {
+    const { taskId, stewardId, id: conversationId } = conversation;
+    if (!taskId) return;
+    return {
+      owner: { kind: "task", id: taskId },
+      mentions: (requested) => {
+        if (requested.some((id) => id !== stewardId))
+          throw new Refusal(
+            "task_executor_only",
+            "Only the task executor can answer here.",
+          );
+        return [];
+      },
+      record: (write) => {
+        this.#requireExecutor(taskId);
+        return this.board.recordMessage(taskId, USER, write);
+      },
+      pump: () => this.#runner.pump(),
+      stop: (reply) => {
+        const runId = reply.data.taskRunId;
+        if (typeof runId === "string") this.#runner.interrupt(taskId, runId);
+      },
+      reported: (reply) => reply.data.taskReport === true,
+      recovers: (reply) =>
+        typeof reply.data.taskRunId === "string" &&
+        this.#runs.isOpen(taskId, reply.data.taskRunId),
+      retry: (failed, source) => {
+        this.#requireExecutor(taskId);
+        if (typeof failed.data.taskRunId !== "string")
+          throw new Refusal("task_unavailable", "The task is unavailable.");
+        const ids = failed.data.inputIds;
+        const inputs =
+          Array.isArray(ids) && ids.length
+            ? ids.map((id) => {
+                const row =
+                  typeof id === "string" && this.#deps.engine.timeline.get(id);
+                if (
+                  !row ||
+                  row.conversationId !== conversationId ||
+                  row.kind !== "message"
+                )
+                  throw new Refusal(
+                    "unknown_message",
+                    "An input of this turn is missing.",
+                  );
+                return row;
+              })
+            : [source];
 
-  recordMessage(taskId: string, write: () => MessageRecord): MessageRecord {
-    this.#requireExecutor(taskId);
-    return this.board.recordMessage(taskId, USER, write);
-  }
-
-  pump() {
-    this.#runner.pump();
-  }
-
-  stopTurn(taskId: string, runId: string): void {
-    this.#runner.interrupt(taskId, runId);
+        this.#runner.rerun(taskId, inputs);
+      },
+    };
   }
 
   register(): () => void {
