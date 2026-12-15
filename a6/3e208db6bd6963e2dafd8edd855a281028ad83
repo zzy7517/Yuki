@@ -1,0 +1,118 @@
+apps/client/src/pages/chat/workspace-changes.tsx
+  s_cb2f3e40fe64ae::t_62976a0e08b534 11-12,15,41,67-79,94-97,99,101-107
+  s_cb2f3e40fe64ae::t_d8c22ce2c99d5e 9,98,100
+apps/remote/src/daemon/services.ts
+  s_cb2f3e40fe64ae::t_a0b90de2e04266 56
+  s_cb2f3e40fe64ae::t_d8bdee69da55f5 1,98,255
+  s_cb2f3e40fe64ae::t_5f35e35d22e593 256,265
+packages/client-contracts/src/task-workspace.ts
+  s_cb2f3e40fe64ae::t_ad87e4aef0ef8d 19-20,90-92,111-115,117-121,130
+  s_cb2f3e40fe64ae::t_52c6afdd0f4f95 107-108
+apps/remote/src/daemon/daemon.ts
+  s_cb2f3e40fe64ae::t_d8bdee69da55f5 1,1604
+apps/remote/src/protocol.ts
+  s_cb2f3e40fe64ae::t_d8bdee69da55f5 1,213
+  s_cb2f3e40fe64ae::t_b5e3c05b4ca7da 214-216
+apps/client/src/pages/chat/workspace-diff.tsx
+  s_cb2f3e40fe64ae::t_ee62c9599fa495 7-15,17-22,25,81-84,86,106,117-118,132,153-160,162-164,166-177,179-187,190-199,201-214,216-217,219-224,228-232,234-236,238-241,243-254,256-264,266,269-270,272-274,276,294-310,312-329,331-333,335-340,342-345,347-352,354-357,364,370-371,376,378-380,385,389,391-392,396,398-399,401-408,413-419,421-436,438-449,451,465,467-472,480-483,487-489
+  s_cb2f3e40fe64ae::t_a1a87a498b953f 16,23-24,26,33,85,161,165,178,188-189,200,215,225-227,233,237,242,255,268,275,311,330,334,341,346,353,365-369,372-375,377,381-384,386-388,390,393-395,397,400,409-412,420,437,450,452-464,466,473-479,484-486,497-520
+apps/host/src/tasks/task-workspace.ts
+  s_cb2f3e40fe64ae::t_a0b90de2e04266 115,157,361-363,365
+  s_cb2f3e40fe64ae::t_a25fdc2ecea3d1 1-6,30-31,44-45,49-72,74-75,102,105-114,116,124,132-133,148-156,158-159,205,210-247,258,278-280,282,286,288-350,353-357,359-360,364,366-367
+apps/client/test/fixtures/task-workspace.tsx
+  s_cb2f3e40fe64ae::t_0a4a4d6ccab534 9-20,185-189,194-198,201-202,207,210-224,245-254,262-263,272-283,290-291,298-320,327-333,336-368,376-380,393,415-449,454-463
+  s_cb2f3e40fe64ae::t_31224486d71fab 7-8,199-200,464-465
+apps/host/src/ssh/hosts.ts
+  s_cb2f3e40fe64ae::t_52c6afdd0f4f95 803,811
+  s_cb2f3e40fe64ae::t_a0b90de2e04266 816,821
+  s_cb2f3e40fe64ae::t_d8bdee69da55f5 47,769,804,806,809-810
+  s_cb2f3e40fe64ae::t_77f28f6a37f39a 793,805,807-808
+apps/host/test/workspace-edit.test.ts
+  s_cb2f3e40fe64ae::t_52c6afdd0f4f95 13-263
+  s_cb2f3e40fe64ae::t_34c2a0d5769a39 1-12
+apps/client/src/pages/chat/workspace-state.ts
+  s_cb2f3e40fe64ae::t_bb861f6c8e8e1b 2,7,21-29,31-33,46,66,70-78,83-85,87-93,98-110,112,116,121-125,127,130,136,138,140-141,143,146,150-152,156-167,169-180,182-191,193-198,200-201,203,205-226,228-258,260-274,276,279-282,284-290,294-295,299-303,306,308,313,317,359-374
+  s_cb2f3e40fe64ae::t_62976a0e08b534 47-51,55-60,62-64,79,81-82,333
+  s_cb2f3e40fe64ae::t_a0b90de2e04266 296,298
+  s_cb2f3e40fe64ae::t_070d0772e1a4be 52-54,65,80,118-120,168,181,192,202,227,259,275,283,315,334-335,375
+apps/host/src/machine-work.ts
+  s_cb2f3e40fe64ae::t_a0b90de2e04266 30,96,165-168,170,247-248
+  s_cb2f3e40fe64ae::t_d8bdee69da55f5 14-16,18,69,164
+  s_cb2f3e40fe64ae::t_32d54e7b1cbab0 17,169,205-210,246
+apps/client/src/pages/chat/workspace-editor.tsx
+  s_cb2f3e40fe64ae::t_62976a0e08b534 17
+  s_cb2f3e40fe64ae::t_273453ed58aac2 1-16,18-172
+apps/remote/src/workspace-file.ts
+  s_cb2f3e40fe64ae::t_293906e9a2c43d 1-20,22-25,27-33,35-42,44-47,49-69,71-78,80-88,90-93,95-99,101-106,108-123,125,129,140-148,151-159,161-169,171-176,179-227,230-254
+  s_cb2f3e40fe64ae::t_fb85e82619b108 21,26,34,43,48,70,79,89,94,100,107,124,126-128,130-139,149-150,160,170,177-178,228-229
+apps/client/src/pages/chat/conversation.tsx
+  s_cb2f3e40fe64ae::t_f265a192484ed0 54-55,130-133,200-203,272,447-461,501-503,511-514,934-938,940-943
+  s_cb2f3e40fe64ae::t_490f870713b308 939
+apps/client/src/pages/tasks/task-chat-layout.tsx
+  s_cb2f3e40fe64ae::t_f265a192484ed0 4-6,11,32-39,45,80-84,142-145,147-148
+  s_cb2f3e40fe64ae::t_7d1762c6048ad2 146
+apps/host/src/tasks/index.ts
+  s_cb2f3e40fe64ae::t_97e7789193e827 534
+  s_cb2f3e40fe64ae::t_ba0844b0565465 530-533,535-544,1749,1760,1773,1785,1790-1800,1878-1885
+apps/host/test/task-workspace.test.ts
+  s_cb2f3e40fe64ae::t_97e7789193e827 491
+apps/client/src/pages/chat/workspace-files.tsx
+  s_cb2f3e40fe64ae::t_62976a0e08b534 11-12,18-22,36-37,43,105-109,111-113,116-118,120,122
+  s_cb2f3e40fe64ae::t_b507c44f6f01b8 7,114-115,119,121
+apps/remote/package.json
+  s_cb2f3e40fe64ae::t_d8bdee69da55f5 11
+apps/host/src/tasks/workspace-files.ts
+  s_cb2f3e40fe64ae::t_a0b90de2e04266 49
+  s_cb2f3e40fe64ae::t_c2d2e6632b01c7 6-8
+apps/client/src/pages/chat/workspace-list.tsx
+  s_cb2f3e40fe64ae::t_62976a0e08b534 1-18,20-22,24-94
+  s_cb2f3e40fe64ae::t_e330708d9657e7 19,23
+docs/workspace/README.md
+  s_cb2f3e40fe64ae::t_134256327e1d9b 1-10,12,14-27
+  s_cb2f3e40fe64ae::t_c76d831f2f7fca 11,13
+apps/remote/src/project-files.ts
+  s_cb2f3e40fe64ae::t_d8bdee69da55f5 74-79
+  s_cb2f3e40fe64ae::t_a0b90de2e04266 11,54,61,71-73
+  s_cb2f3e40fe64ae::t_de37a6088f6f95 80-81,94
+apps/client/src/pages/chat/workspace-panel.tsx
+  s_cb2f3e40fe64ae::t_f265a192484ed0 1,22,25,47-62,134-136,138-143,145-147,180-182,184-192,198,209-216,227-233
+  s_cb2f3e40fe64ae::t_62976a0e08b534 13-16,18
+  s_cb2f3e40fe64ae::t_b1c7d9d1740bbb 2,17,21,137,144
+apps/client/src/pages/chat/workspace-dock.tsx
+  s_cb2f3e40fe64ae::t_f265a192484ed0 1-9,11-29,31-38,41-63,65-70,72-76,78,80-92,94-97,99-106,125,127,129-131,133
+  s_cb2f3e40fe64ae::t_ed44155d7aee47 10,30,39-40,64,71,77,79,93,98,107-124,126,128,132
+packages/client-contracts/src/operations.ts
+  s_cb2f3e40fe64ae::t_ad87e4aef0ef8d 177
+apps/client/src/i18n/messages/task-workspace.ts
+  s_cb2f3e40fe64ae::t_5a34d18b257438 2-71,78-79
+apps/client/src/pages/chat/workspace-opened.tsx
+  s_cb2f3e40fe64ae::t_7d80de58ea9a17 10-11,19-20,41,50,61,67,78-85
+apps/client/src/pages/chat/workspace-policy.ts
+  s_cb2f3e40fe64ae::t_fea0ca42b1662b 76,102-121
+apps/client/src/pages/chat/workspace-tree.ts
+  s_cb2f3e40fe64ae::t_2c83808265fb66 50,57,62-64,70-72,85-88,95,118
+apps/client/test/task-workspace.test.tsx
+  s_cb2f3e40fe64ae::t_47d9c8a613a335 46,48-52,196,294-463
+apps/host/src/tasks/workspace-git.ts
+  s_cb2f3e40fe64ae::t_2a5dc066e4d553 39-40,59,154-162,186-190,201-202,264-265,384-395,510-512,568,575,608-609
+apps/remote/test/daemon.test.ts
+  s_cb2f3e40fe64ae::t_52c0c8b4ccb865 748-775
+packages/client-contracts/test/operations.test.ts
+  s_cb2f3e40fe64ae::t_677aa3a93c09c7 77-97
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a63e208db6bd6963e2dafd8edd855a281028ad83",
+  "prompts": {},
+  "sessions": {
+    "s_cb2f3e40fe64ae": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279cd-fd11-74b2-9eac-e7222a51831a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
