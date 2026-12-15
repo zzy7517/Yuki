@@ -177,7 +177,7 @@ export const projectWhere = (projectId: string, dir: string): string =>
   `project:${projectId}:${dir}`;
 
 /** The file that says a copied folder is this host's, and of which skill. */
-const MARKER = ".yuki-skill.json";
+export const MARKER = ".yuki-skill.json";
 
 /** What stands where a skill is placed. */
 export type Standing =
