@@ -9,17 +9,22 @@ import type {
 import { computed, effect, lifecycle, signal, untracked } from "nsh";
 import { follow, useHost } from "../../services/host";
 import { shouldMarkRead } from "../../services/unread";
-import { openComposerDraft, placedNow, retryOutgoing } from "./composer-draft";
+import {
+  openComposerDraft,
+  placeOutgoing,
+  retryOutgoing,
+  discardOutgoing,
+} from "./composer-draft";
 import { indexInserts } from "./insert-message";
 import { keptMessages } from "./kept-messages";
-import { deliveries, outgoingRow, waitsForOf } from "./outbox";
+import { deliveries, outgoingRow } from "./outbox";
 
-const IN_FLIGHT_STATUSES = new Set<MessageView["status"]>([
-  "queued",
-  "working",
-  "waiting_for_input",
-  "stopping",
-]);
+import { activeReply } from "./member-status";
+import {
+  lastUnreadReply,
+  conversationCapabilities,
+  type ConversationAccess,
+} from "./conversation-policy";
 
 /** Whether a stopped reply produced no text, thinking, tool calls, or non-steer steps. */
 function isEmptyStoppedReply(message: MessageView): boolean {
@@ -50,16 +55,18 @@ function isEmptyStoppedReply(message: MessageView): boolean {
  * historical note supplies a read-only timeline without a conversation id. */
 export function createConversationState(props: {
   id: string;
-  execution?: { historyTarget?: string | undefined; readOnly: boolean };
+  access?: ConversationAccess;
+  captain?: boolean;
 }) {
   const host = useHost();
-  const canRewrite = () => !props.execution;
   let generation = 0;
   const older = signal<MessageView[]>([]);
   const hasOlder = signal<boolean | undefined>(undefined);
   const paging = signal(false);
   const target = () =>
-    props.execution?.historyTarget ?? `conversations.${props.id}`;
+    props.access?.kind === "snapshot"
+      ? props.access.target
+      : `conversations.${props.id}`;
   follow(target);
   const info = () => host.section<ConversationInfo>(target(), "info");
   const summary = () => host.conversation(props.id);
@@ -70,6 +77,20 @@ export function createConversationState(props: {
   const stewardId = () => (info() ? info()!.stewardId : summary()?.stewardId);
   const timeline = () => host.section<TimelineSection>(target(), "timeline");
   const held = () => timeline()?.held ?? [];
+  const archived = () => Boolean(info()?.archived ?? summary()?.archived);
+  const capabilities = computed(() =>
+    conversationCapabilities({
+      access: props.access,
+      captain: props.captain,
+      kind: info()?.kind ?? summary()?.kind,
+      members: members().length,
+      archived: archived(),
+      connected: host.state().status === "open",
+      retry: host.state().ops.length === 0 || host.can("conversations.retry"),
+      reset:
+        host.state().ops.length === 0 || host.can("conversations.resetContext"),
+    }),
+  );
   /*
    * A message that waits for a lane is not in the conversation yet, and neither is the reply the
    * host queued for it. The host leaves the message out of the window but not the reply rows under
@@ -113,7 +134,7 @@ export function createConversationState(props: {
       seenStatuses.clear();
       handledStopped.clear();
     }
-    if (!canRewrite()) return;
+    if (!capabilities().rewrite || archived()) return;
     const list = timeline()?.messages;
     if (!list) return;
     const newlyStopped: MessageView[] = [];
@@ -121,7 +142,7 @@ export function createConversationState(props: {
       const prev = seenStatuses.get(row.id);
       if (
         prev !== undefined &&
-        IN_FLIGHT_STATUSES.has(prev) &&
+        activeReply(prev) &&
         row.status === "stopped" &&
         isEmptyStoppedReply(row)
       )
@@ -176,32 +197,28 @@ export function createConversationState(props: {
         outgoing: outbox.value().outgoing.map((item) =>
           item.waitsFor
             ? item
-            : placedNow({
-                ...item,
-                at: item.at ?? Date.now(),
-                waitsFor: waitsForOf({
-                  kind,
-                  members: memberViews,
-                  steward: stewardId(),
-                  mentions: item.mentions,
-                  mode: item.mode === "queue" ? "queue" : "steer",
-                }),
+            : placeOutgoing(item, {
+                kind,
+                members: memberViews,
+                steward: stewardId(),
               }),
         ),
       }),
     );
   });
   const deliveryActions = (id: string) => ({
-    onRetry: () =>
-      retryOutgoing(outbox, host, host.address()!.origin, props.id, id),
-    onEdit: () => {
-      const message = outbox.value().outgoing.find((item) => item.id === id);
-      if (message) outbox.editing.set(message);
-    },
-    onDiscard: () =>
-      outbox.edit({
-        outgoing: outbox.value().outgoing.filter((item) => item.id !== id),
-      }),
+    onRetry: capabilities().writable
+      ? () => retryOutgoing(outbox, host, host.address()!.origin, props.id, id)
+      : undefined,
+    onEdit: capabilities().writable
+      ? () => {
+          const message = outbox
+            .value()
+            .outgoing.find((item) => item.id === id);
+          if (message) outbox.editing.set(message);
+        }
+      : undefined,
+    onDiscard: () => discardOutgoing(outbox, host, props.id, id),
   });
   const sending = computed(() =>
     onTheWay().filter((entry) => !entry.waitsFor.length),
@@ -269,21 +286,27 @@ export function createConversationState(props: {
   let markedFor = "";
   effect(() => {
     const id = props.id;
-    if (props.execution?.historyTarget) return;
+    if (!capabilities().history) return;
     if (id !== markedFor) {
       if (markedFor) forgetOlder();
       markedFor = id;
       markedSeq = 0;
       atEnd.set(true);
     }
-    const seq = timeline()?.messages.at(-1)?.seq ?? 0;
+    const list = timeline()?.messages ?? [];
+    const current = summary();
+    const seq = current
+      ? (list.at(-1)?.seq ?? 0)
+      : capabilities().task
+        ? (lastUnreadReply(list, info()?.readSeq ?? 0) ?? 0)
+        : 0;
     if (
       !shouldMarkRead({
         active: lifecycle() === "active",
         atEnd: atEnd(),
         connected: host.state().status === "open",
         seq,
-        unread: summary()?.unread ?? 0,
+        unread: current?.unread ?? (seq > 0 ? 1 : 0),
         markedSeq,
       })
     )
@@ -292,19 +315,16 @@ export function createConversationState(props: {
     void host
       .call("conversations", "read", { conversationId: id, seq })
       .catch(() => {
-        if (markedSeq === seq) markedSeq = 0;
+        if (markedFor === id && markedSeq === seq) markedSeq = 0;
       });
   });
 
-  const archived = () => Boolean(info()?.archived ?? summary()?.archived);
-  const runningReplies = () =>
+  const runningReplies = computed(() =>
     messages().some(
-      (message) =>
-        message.author === "agent" && IN_FLIGHT_STATUSES.has(message.status),
-    );
+      (message) => message.author === "agent" && activeReply(message.status),
+    ),
+  );
 
-  const canCompose = () =>
-    !props.execution || (!props.execution.readOnly && members().length > 0);
   function forgetOlder() {
     generation++;
     older.set([]);
@@ -312,7 +332,7 @@ export function createConversationState(props: {
     paging.set(false);
   }
   async function history() {
-    if (paging() || props.execution?.historyTarget) return;
+    if (paging() || !capabilities().history) return;
     const generationAtStart = generation;
     const conversationId = props.id;
     paging.set(true);
@@ -353,8 +373,7 @@ export function createConversationState(props: {
     paging,
     forgetOlder,
     runningReplies,
-    canRewrite,
-    canCompose,
+    capabilities,
     archived,
   };
 }

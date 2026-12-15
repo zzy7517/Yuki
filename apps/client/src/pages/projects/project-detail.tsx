@@ -619,7 +619,7 @@ export function ProjectDetail(props: {
       <If when={link()}>
         {(one) => <MachineLinkNote link={one()} what="work" />}
       </If>
-      <View style={{ ...row, ...grow, minHeight: 0 }}>
+      <View style={{ ...row, ...grow, alignItems: "stretch" }}>
         <View style={{ flex: 1, minWidth: 0, ...grow }}>
           <If when={tabs().length > 1}>
             <Tabs

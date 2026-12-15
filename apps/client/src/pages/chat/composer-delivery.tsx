@@ -5,8 +5,8 @@ import { uiText } from "../../i18n";
 
 /** What can be done with a message the host did not take. */
 export interface DeliveryActions {
-  onRetry: () => void;
-  onEdit: () => void;
+  onRetry?: (() => void) | undefined;
+  onEdit?: (() => void) | undefined;
   onDiscard: () => void;
 }
 
@@ -71,8 +71,12 @@ export function DeliveryLine(
           <Label variant="caption" tone="red">
             {uiText("sendFailed", { reason: failure() })}
           </Label>
-          {link(uiText("retry"), props.onRetry)}
-          {link(uiText("edit"), props.onEdit)}
+          <If when={props.onRetry}>
+            {(action) => link(uiText("retry"), action())}
+          </If>
+          <If when={props.onEdit}>
+            {(action) => link(uiText("edit"), action())}
+          </If>
           {link(uiText("discard"), props.onDiscard)}
         </View>
       )}

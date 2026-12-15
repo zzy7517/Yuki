@@ -73,7 +73,8 @@ import { problemText } from "../../services/problem-text";
 import {
   drainOutbox,
   openComposerDraft,
-  placedNow,
+  placeOutgoing,
+  discardOutgoing,
   retryOutgoing,
 } from "./composer-draft";
 
@@ -81,7 +82,7 @@ import { ComposerRecipients } from "./composer-recipients";
 import { HeldMessages } from "./held-messages";
 import { activeReply } from "./member-status";
 
-import { deliveries, waitsForOf } from "./outbox";
+import { deliveries } from "./outbox";
 
 interface ComposerProps {
   draft?: ReturnType<typeof openComposerDraft>;
@@ -90,6 +91,7 @@ interface ComposerProps {
   members: MemberView[];
   steward?: string | null;
   group: boolean;
+  commandsEnabled?: boolean;
   /** The conversation's kind (`group` by default, `captain`): who a message goes to follows from it. */
   kind?: string;
   projectId?: string;
@@ -107,7 +109,7 @@ interface ComposerProps {
    * When the composer is editing a prior user message to rewind from: send calls this with the
    * message id and the new wording instead of appending a row.
    */
-  onRewind?: (messageId: string, text: string) => void;
+  onRewind?: ((messageId: string, text: string) => void) | undefined;
   /** Clears the conversation's session context (used by `/clear` and `/new`). */
   onResetContext?: () => Promise<boolean>;
 }
@@ -127,9 +129,9 @@ export function Composer(props: ComposerProps) {
   );
 }
 
-/** The editor's padding: with one line of body text it is 38 tall, as in a task's comment box. */
+/** The editor's padding: with one line of body text it is 38 tall. */
 const editorPad = { top: space[8], bottom: space[8], left: space[12] };
-/** The foot under the editor off phones (attach, Send), as tall as the comment box's. */
+/** The foot under the editor off phones (attach, Send). */
 const footHeight = space[32];
 /** A phone's box is one row, the editor beside its 32px buttons. */
 const phoneRowHeight = space[40];
@@ -193,7 +195,7 @@ function ComposerBody(
   const flush = () => void drainOutbox(store, host, origin, conversationId);
   const { edit } = store;
   const offline = () => props.phone && host.disconnected();
-  const blocked = () => !!props.blocked;
+  const blocked = () => !!props.blocked || offline();
 
   const members = computed(() =>
     props.members.map((member) => ({
@@ -279,7 +281,7 @@ function ComposerBody(
     focused: () => editor.focused(),
   });
   // A chat opened again with a draft in it takes the keyboard, to go on writing.
-  const resume = untracked(() => !isBlankDoc(editor.doc())) && !props.blocked;
+  const resume = untracked(() => !isBlankDoc(editor.doc())) && !blocked();
 
   const text = computed(() => {
     editor.revision();
@@ -289,7 +291,7 @@ function ComposerBody(
     composerTarget({
       text: text(),
       members: members(),
-      sticky: store.value().sticky,
+      sticky: props.group ? store.value().sticky : undefined,
       steward: props.steward
         ? {
             id: props.steward,
@@ -312,7 +314,7 @@ function ComposerBody(
   const joining = () => {
     const targets = routeMessage(props.kind ?? "group", {
       members: props.members.map((member) => member.agentId),
-      mentions: target().mentions,
+      mentions: props.group ? target().mentions : [],
       steward: props.steward ?? null,
     }).targets;
     return members().filter(
@@ -366,7 +368,7 @@ function ComposerBody(
   const state = () => out.state();
   /** A direct chat: `/clear` and `/new` stay here, and every other `/command` goes to the agent. */
   const slashHint = () =>
-    props.members.length === 1 &&
+    (props.commandsEnabled ?? props.members.length === 1) &&
     !text().includes("\n") &&
     text().trim().startsWith("/");
   const commands = signal<
@@ -374,7 +376,12 @@ function ComposerBody(
   >([]);
   let commandsFor = "";
   effect(() => {
-    if (!slashHint() || commandsFor === conversationId) return;
+    if (
+      !slashHint() ||
+      commandsFor === conversationId ||
+      (host.state().ops.length > 0 && !host.can("conversations.commands"))
+    )
+      return;
     commandsFor = conversationId;
     void host
       .call<{
@@ -395,11 +402,10 @@ function ComposerBody(
       .slice(0, 6);
   const sendable = () =>
     !limits.tooLong() &&
-    !offline() &&
     !state().blank &&
     !state().uploading &&
     !state().failed &&
-    !props.blocked &&
+    !blocked() &&
     state().files <= MAX_ATTACHMENTS;
   const outgoing = () => store.value().outgoing;
   /**
@@ -486,22 +492,22 @@ function ComposerBody(
       sticky: props.group ? targetAtSend.sticky : undefined,
       outgoing: [
         ...outgoing(),
-        placedNow({
-          id: crypto.randomUUID(),
-          text: sent.text,
-          blocks: sent.blocks,
-          mentions,
-          attachments: sent.attachments,
-          at: Date.now(),
-          mode: sendMode(),
-          waitsFor: waitsForOf({
+        placeOutgoing(
+          {
+            id: crypto.randomUUID(),
+            text: sent.text,
+            blocks: sent.blocks,
+            mentions,
+            attachments: sent.attachments,
+            at: Date.now(),
+            mode: sendMode(),
+          },
+          {
             kind: props.kind ?? "group",
             members: props.members,
             steward: props.steward,
-            mentions,
-            mode: sendMode(),
-          }),
-        }),
+          },
+        ),
       ],
     });
     editor.clear();
@@ -597,7 +603,6 @@ function ComposerBody(
       : [...selected, id];
     edit({ sticky: next.length ? next : undefined });
   }
-  const attachDisabled = () => !!props.blocked || offline();
   /** Files go with a message where the host takes them (`conversations.attach`). */
   const takesFiles = useFeatures().attachments;
   return (
@@ -665,14 +670,14 @@ function ComposerBody(
         sending={queuing()}
         onRetry={(id) => retryOutgoing(store, host, origin, conversationId, id)}
         onEdit={restore}
-        onDiscard={(id) => edit({ outgoing: removeOutgoing(id) })}
+        onDiscard={(id) => discardOutgoing(store, host, conversationId, id)}
         conversationId={conversationId}
         phone={props.phone}
         onPullBack={prepend}
         onSettled={() => editor.focus()}
       />
       {/* A bot has one agent: there is no one to choose, and no one to share with. */}
-      <If when={props.members.length > 1}>
+      <If when={props.group && props.members.length > 1}>
         <ComposerRecipients
           conversationId={props.id}
           phone={props.phone}
@@ -800,10 +805,9 @@ function ComposerBody(
               <View
                 role="button"
                 accessibilityLabel={uiText("attachFiles")}
-                accessibilityState={{ disabled: attachDisabled() }}
+                accessibilityState={{ disabled: blocked() }}
                 onPress={() => {
-                  if (!attachDisabled())
-                    void host.action(() => files$.pick(editor));
+                  if (!blocked()) void host.action(() => files$.pick(editor));
                 }}
                 hoverStyle={{ opacity: opacity.muted }}
                 focusVisibleStyle={focusRing(c())}
@@ -813,8 +817,8 @@ function ComposerBody(
                   width: props.phone ? control.lg : icon.md,
                   height: props.phone ? control.lg : icon.md,
                   flexShrink: 0,
-                  opacity: attachDisabled() ? opacity.disabled : 1,
-                  cursor: attachDisabled() ? "default" : "pointer",
+                  opacity: blocked() ? opacity.disabled : 1,
+                  cursor: blocked() ? "default" : "pointer",
                 }}
               >
                 <Icon

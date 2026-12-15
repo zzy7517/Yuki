@@ -31,3 +31,48 @@ for (const [name, width, height, urlScheme] of places)
     // Answered, the card goes.
     await app.waitUntil(() => !app.shows("text:Which branch should I cut?"));
   });
+
+test("a native task question uses its reply only and answers the runtime", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    platform: "web",
+    urlScheme: "eta://fixture/native",
+  });
+  await app.waitFor("id:ask-reply");
+  expect(app.shows("id:question-ask:reply")).toBe(false);
+  expect(
+    app.texts().filter((t) => t === "Which branch should I cut?").length,
+  ).toBe(1);
+  await app.press("label:release/0.9");
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.includes('"requestId":"call-1"')),
+  );
+  await app.waitUntil(() => !app.shows("id:ask-reply"));
+});
+
+test("task input does not advertise or load unsupported slash commands", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    platform: "web",
+  });
+  await app.waitFor("id:eta-editor");
+  await app.type("id:eta-editor", "/clear");
+  expect(app.texts().join(" ")).not.toContain("/clear and /new");
+  expect(app.shows("text:Sent commands")).toBe(false);
+});
+
+test("a finished task retains its history and has no composer", async () => {
+  const app = await open(fixture, {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    platform: "web",
+    urlScheme: "eta://fixture/readonly",
+  });
+  await app.waitFor("text:Created the branch.");
+  expect(app.shows("id:conversation-composer")).toBe(false);
+});

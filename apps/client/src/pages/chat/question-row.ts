@@ -34,12 +34,36 @@ export function questionSource(
   return task && { kind: "task", taskId: task.id };
 }
 
-/** The questions among `pending` that one of `runs` asked (a run's session is its question's), oldest first. */
-export function questionsOfRuns<
-  T extends { sessionId: string; createdAt: number },
->(pending: readonly T[], runs: readonly { sessionId: string | null }[]): T[] {
-  const sessions = new Set(runs.map((run) => run.sessionId));
-  return pending
-    .filter((item) => sessions.has(item.sessionId))
-    .sort((a, b) => a.createdAt - b.createdAt);
+/** Native questions already have a reply card. A durable question from
+ * a task run may be addressed to its source chat and has no reply. */
+export function conversationQuestions<
+  T extends {
+    id: string;
+    sessionId: string;
+    replyId: string | null;
+    conversationId: string | null;
+    createdAt: number;
+  },
+>(
+  pending: readonly T[],
+  conversationId: string,
+  runs: readonly { sessionId: string | null }[] = [],
+) {
+  const sessions = new Set(
+    runs.flatMap((run) => (run.sessionId ? [run.sessionId] : [])),
+  );
+  const strip: T[] = [];
+  const standalone: T[] = [];
+  let first: T | undefined;
+  const seen = new Set<string>();
+  for (const item of [...pending].sort((a, b) => a.createdAt - b.createdAt)) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    if (item.replyId === null && sessions.has(item.sessionId))
+      standalone.push(item);
+    else if (item.conversationId === conversationId) strip.push(item);
+    else continue;
+    first ??= item;
+  }
+  return { strip, standalone, first };
 }

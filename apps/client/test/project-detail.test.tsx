@@ -93,11 +93,10 @@ for (const [width, height] of [
   test(`a task opened in a project's page closes when the page is left, at ${width}`, async () => {
     const app = await open(fixture, { width, height, locale: "en-US" });
     const card = (title: string) => `label:${title}`;
-    /** The page's own back, at the start of its header: beside the task's own on a computer, which
-     * stands further right; the leftmost of them. */
+    /** The page's own back, in its header above the task chat's own back button. */
     const pageBack = () => {
       const at = (index: number) => app.layout(`label:Back >> nth=${index}`)!;
-      return app.count("label:Back") > 1 && at(0).x > at(1).x
+      return app.count("label:Back") > 1 && at(0).y > at(1).y
         ? "label:Back >> nth=1"
         : "label:Back >> nth=0";
     };

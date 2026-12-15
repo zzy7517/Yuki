@@ -1,3 +1,4 @@
+import type { ConversationAccess } from "../chat/conversation-policy";
 import { isActiveRunStatus } from "./run-state";
 import type {
   BoardTaskDetail,
@@ -61,6 +62,21 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   const statusError = signal("");
   const executor = () =>
     host.agent(task()?.assigneeAgentId ?? task()?.createdBy.agentId);
+  const access = (): ConversationAccess => {
+    const item = task();
+    if (!item?.executionConversationId)
+      return { kind: "snapshot", target: target() };
+    return {
+      kind: "task",
+      writable:
+        !!executor() &&
+        !item.archivedAt &&
+        !item.children?.length &&
+        item.status !== "done" &&
+        item.status !== "cancelled" &&
+        item.status !== "backlog",
+    };
+  };
   const activeArchiveTargets = () => {
     const current = task();
     if (!current) return [];
@@ -128,6 +144,7 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
     statusError,
     submitting,
     executor,
+    access,
     activeArchiveTargets,
     phone,
     mutate,

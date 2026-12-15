@@ -1,3 +1,4 @@
+import { retryAction, type ConversationAccess } from "./conversation-policy";
 import { corner, Skin } from "../../components/window-style";
 import type {
   BoardTaskDetail,
@@ -9,7 +10,15 @@ import type {
 import type { JSX, Signal, ViewRef } from "nsh";
 import type { Layout } from "../../components";
 import type { PanelTab } from "./conversation-panel";
-import { cleanup, effect, signal, untracked, View, windowSize } from "nsh";
+import {
+  cleanup,
+  computed,
+  effect,
+  signal,
+  untracked,
+  View,
+  windowSize,
+} from "nsh";
 import { useDesktopPanel } from "../../app/desktop-panel";
 import { paneWidth } from "../../app/pane-width";
 import {
@@ -48,7 +57,8 @@ import { problemText } from "../../services/problem-text";
 import { useSshHosts } from "../../services/ssh-hosts";
 import { MachineLinkNote, machineLinkOf } from "../hosts/machine-link";
 import { isActiveRunStatus } from "../tasks/run-state";
-import { flashQuestion, PendingStrip, pendingStripHeight } from "./approvals";
+import { flashQuestion } from "./question-card";
+import { Question, PendingStrip, pendingStripHeight } from "./approvals";
 import { CardKeys, type CardRef } from "./card-keys";
 import { Composer } from "./composer";
 import { PhoneConversationInfo } from "./conversation-info";
@@ -63,7 +73,11 @@ import { InsertMessage } from "./insert-message";
 import { rememberChatAgent } from "./last-chat-agent";
 import { InviteAgents, StewardMenu } from "./members";
 import { QuestionDialog } from "./pending";
-import { questionRowIndex, questionSource } from "./question-row";
+import {
+  conversationQuestions,
+  questionRowIndex,
+  questionSource,
+} from "./question-row";
 import { RemoveMember } from "./remove-member";
 import { MemberInspect } from "./run/member-inspect";
 import { RunPanel } from "./run/run-panel";
@@ -80,14 +94,10 @@ function FollowTask(props: { id: string }) {
 export function Conversation(props: {
   id: string;
   layout: Layout;
-  /** A task owns membership, title and lifetime. It supplies its own compact controls. */
-  execution?: {
-    title: string;
-    header: () => JSX.Element;
-    beforeComposer: () => JSX.Element;
-    readOnly: boolean;
-    historyTarget?: string | undefined;
-  };
+  access?: ConversationAccess;
+  contextTitle?: string;
+  contextHeader?: () => JSX.Element;
+  questionRuns?: readonly { sessionId: string | null }[];
   caption?: Signal<(() => JSX.Element) | undefined>;
   captain?: boolean;
   onBack?: () => void;
@@ -144,19 +154,17 @@ export function Conversation(props: {
     paging,
     forgetOlder,
     runningReplies,
-    canRewrite,
-    canCompose,
+    capabilities,
     archived,
   } = createConversationState(props);
   const clearingContext = signal(false);
   const model = signal("");
   const title = () =>
-    props.execution?.title ??
+    props.contextTitle ??
     info()?.name ??
     summary()?.name ??
     (props.captain ? "Captain" : "Chat");
-  const group = () =>
-    !props.execution && (info()?.kind ?? summary()?.kind) === "group";
+  const group = () => capabilities().group;
   const project = () =>
     host
       .projects()
@@ -172,18 +180,19 @@ export function Conversation(props: {
       .list<CaptainOperationView>("captain", "operations")
       .filter((op) => op.requiresApproval && op.status === "pending");
   let reveal: ((replyId: string | null) => void) | undefined;
-  const asking = () =>
-    host.pending().filter((entry) => entry.conversationId === props.id);
+  const questions = computed(() =>
+    conversationQuestions(host.pending(), props.id, props.questionRuns),
+  );
+  const asking = () => questions().strip;
   /** The question whose dialog is open, when the strip had nowhere else to go. */
   const questionId = signal("");
   /** The first question waiting; the first proposal waiting: a card of the first of them takes
    * the window's keys, one card at most. */
-  const firstAsk = () =>
-    [...asking()].sort((a, b) => a.createdAt - b.createdAt)[0];
+  const firstAsk = () => questions().first;
   const firstProposal = () => waitingProposals(host, props.id)[0];
   /** A desktop's panel, which draws the waiting cards itself; nowhere else has one. */
   const panelOpen = () =>
-    !props.execution && props.layout === "desktop" && desktopPanel.open();
+    capabilities().panel && props.layout === "desktop" && desktopPanel.open();
   // The transcript's card takes the keys, except where the open panel draws that card itself:
   // then the panel's does.
   const keysTaker = (card: CardRef) =>
@@ -226,10 +235,7 @@ export function Conversation(props: {
       : questionRowIndex(indexed().rows, item.replyId) !== undefined;
   };
   // The strip shows one question: the oldest one waiting that is not on screen.
-  const offScreen = () =>
-    [...asking()]
-      .sort((a, b) => a.createdAt - b.createdAt)
-      .find((item) => !onScreen(item));
+  const offScreen = () => asking().find((item) => !onScreen(item));
   // A question no loaded row carries may come from a task: its tasks are followed to find out.
   const stripTasks = () => {
     const item = offScreen();
@@ -255,6 +261,10 @@ export function Conversation(props: {
   const link = () => machineLinkOf(sshHosts(), project()?.machineId);
   const noCachedMessages = () => offline() && !messages().length;
   function openTask(id: string) {
+    if (!capabilities().panel) {
+      (props.onTaskPage ?? props.onTask)(id);
+      return;
+    }
     props.onTask(id);
     if (props.layout === "desktop") desktopPanel.set(true);
     else if (!phone()) drawer.set(true);
@@ -278,7 +288,7 @@ export function Conversation(props: {
     }
     const source = questionSourceOf(item);
     if (source?.kind === "task") {
-      // The task's detail carries the question's card, over its comment box.
+      // The task chat shows the question above its composer.
       openTask(source.taskId);
       flashQuestion(item.id);
       return;
@@ -291,7 +301,12 @@ export function Conversation(props: {
    * with new wording once the composer has it).
    */
   function rewindFrom(message: MessageView, text?: string) {
-    if (message.author !== "user" || message.kind !== "message") return;
+    if (
+      !capabilities().edit ||
+      message.author !== "user" ||
+      message.kind !== "message"
+    )
+      return;
     forgetOlder();
     void host.action(() =>
       host.call("conversations", "rewind", {
@@ -303,56 +318,32 @@ export function Conversation(props: {
   }
   /** Retry the last failed turn in place. Editing and older hosts use rewind only in ordinary chats. */
   function retryFor(reply: MessageView) {
-    if (
-      reply.status !== "failed" ||
-      reply.kind !== "message" ||
-      reply.author !== "agent" ||
-      reply.data.event === "task_result" ||
-      reply.conversationId !== props.id ||
-      host.state().status !== "open"
-    )
-      return undefined;
-    const { byId } = indexed();
-    for (const id of [reply.replyToId, reply.rootMessageId]) {
-      const source = id && byId.get(id);
-      if (
-        source &&
-        source.conversationId === props.id &&
-        source.author === "user" &&
-        source.kind === "message" &&
-        source.seq < reply.seq
-      ) {
-        if (
-          members().length === 1 &&
-          !props.captain &&
-          (host.state().ops.length === 0 || host.can("conversations.retry"))
-        ) {
-          if (
-            id !== reply.replyToId ||
-            indexed().rows.at(-1)?.id !== reply.id ||
-            archived() ||
-            runningReplies() ||
-            !canCompose() ||
-            (props.execution &&
-              (!reply.data.taskRunId || reply.data.taskReport))
-          )
-            return undefined;
-          return () =>
-            void host.action(() =>
-              host.call("conversations", "retry", {
-                conversationId: props.id,
-                messageId: reply.id,
-              }),
-            );
-        }
-        return canRewrite() ? () => rewindFrom(source) : undefined;
-      }
-    }
-    return undefined;
+    if (reply.status !== "failed") return;
+    const action = retryAction(reply, {
+      conversationId: props.id,
+      byId: indexed().byId,
+      latestId: indexed().rows.at(-1)?.id,
+      running: runningReplies(),
+      capabilities: capabilities(),
+    });
+    if (!action) return;
+    if (action.kind === "rewind") return () => rewindFrom(action.source);
+    return () =>
+      void host.action(() =>
+        host.call("conversations", "retry", {
+          conversationId: props.id,
+          messageId: action.messageId,
+        }),
+      );
   }
   /** Put a user message in the composer to edit, then send as a rewind of that row. */
   function editMessage(message: MessageView) {
-    if (message.author !== "user" || message.kind !== "message") return;
+    if (
+      !capabilities().edit ||
+      message.author !== "user" ||
+      message.kind !== "message"
+    )
+      return;
     outbox.rewinding.set(message.id);
     outbox.editing.set({
       id: message.id,
@@ -364,10 +355,7 @@ export function Conversation(props: {
       mentions: message.mentions,
     });
   }
-  const canResetContext = () =>
-    !props.captain &&
-    group() &&
-    (host.state().ops.length === 0 || host.can("conversations.resetContext"));
+  const canResetContext = () => capabilities().reset;
   async function resetContextNow(): Promise<boolean> {
     if (clearingContext() || archived()) return false;
     if (runningReplies()) {
@@ -463,7 +451,7 @@ export function Conversation(props: {
           onPress={() => void resetContextNow()}
         />
       </If>
-      <If when={!props.execution && (!phone() || !props.captain)}>
+      <If when={capabilities().panel && (!phone() || !props.captain)}>
         <View>
           <If
             when={props.layout === "desktop"}
@@ -613,7 +601,7 @@ export function Conversation(props: {
               {tools()}
             </Header>
           </If>
-          {props.execution?.header()}
+          {props.contextHeader?.()}
           <If when={phone() && props.captain && approvals().length}>
             <View
               role="button"
@@ -724,7 +712,7 @@ export function Conversation(props: {
                 }
                 accessible={
                   !host.state().missing[target()] &&
-                  Boolean(summary() || props.execution)
+                  Boolean(summary() || props.access)
                 }
                 onReadDraft={props.onReadDraft}
                 rows={indexed().rows}
@@ -751,6 +739,7 @@ export function Conversation(props: {
                 rail={props.rail}
                 onPending={props.onPending}
                 onPageOlder={() => void history()}
+                writable={capabilities().writable}
                 onInsert={(message) => {
                   lateInsert.set(false);
                   inserting.set({
@@ -784,11 +773,7 @@ export function Conversation(props: {
                   quote.set({ conversationId, text })
                 }
                 retryFor={retryFor}
-                onEditMessage={
-                  canRewrite() && host.state().status === "open"
-                    ? editMessage
-                    : undefined
-                }
+                onEditMessage={capabilities().edit ? editMessage : undefined}
               />
             </View>
             <If when={lateInsert()}>
@@ -824,14 +809,7 @@ export function Conversation(props: {
             </If>
             {/* Before the first message a chat of one can still change who answers. A
                 message on its way counts: the row leaves as the message goes out. */}
-            <If
-              when={
-                !props.execution &&
-                !props.captain &&
-                members().length === 1 &&
-                messages().length === 0
-              }
-            >
+            <If when={capabilities().chooseAgent && messages().length === 0}>
               <View
                 style={{
                   ...row,
@@ -851,8 +829,14 @@ export function Conversation(props: {
                 />
               </View>
             </If>
-            {props.execution?.beforeComposer()}
-            <If when={canCompose()}>
+            <If when={questions().standalone.length}>
+              <View style={{ gap: space[8], flexShrink: 0 }}>
+                <Each of={questions().standalone} key={(entry) => entry.id}>
+                  {(entry) => <Question item={entry()} />}
+                </Each>
+              </View>
+            </If>
+            <If when={capabilities().compose}>
               <Composer
                 draft={outbox}
                 id={props.id}
@@ -860,6 +844,7 @@ export function Conversation(props: {
                 members={members()}
                 steward={stewardId()}
                 group={group()}
+                commandsEnabled={capabilities().commands}
                 projectId={
                   project()?.kind === "agent_home" ? undefined : project()?.id
                 }
@@ -895,22 +880,26 @@ export function Conversation(props: {
                 widgetDraft={widgetDraft()}
                 quote={quote()}
                 onResetContext={canResetContext() ? resetContextNow : undefined}
-                onRewind={(messageId, text) => {
-                  const message = indexed().rows.find(
-                    (row) => row.id === messageId,
-                  );
-                  if (message) rewindFrom(message, text);
-                  else {
-                    forgetOlder();
-                    void host.action(() =>
-                      host.call("conversations", "rewind", {
-                        conversationId: props.id,
-                        messageId,
-                        text,
-                      }),
-                    );
-                  }
-                }}
+                onRewind={
+                  capabilities().rewrite
+                    ? (messageId, text) => {
+                        const message = indexed().rows.find(
+                          (row) => row.id === messageId,
+                        );
+                        if (message) rewindFrom(message, text);
+                        else {
+                          forgetOlder();
+                          void host.action(() =>
+                            host.call("conversations", "rewind", {
+                              conversationId: props.id,
+                              messageId,
+                              text,
+                            }),
+                          );
+                        }
+                      }
+                    : undefined
+                }
               />
             </If>
           </View>

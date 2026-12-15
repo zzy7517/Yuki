@@ -87,6 +87,7 @@ export function ConversationTimeline(props: {
   captain?: boolean;
   rail?: boolean;
   onPageOlder: () => void;
+  writable?: boolean;
   onInsert: (message: MessageView) => void;
   /** The message or card whose insert popover is open. */
   insertingId?: string;
@@ -450,6 +451,7 @@ export function ConversationTimeline(props: {
                   inserts={props.processInserts?.get(message().id) ?? []}
                   canInsert={
                     host.state().status === "open" &&
+                    props.writable !== false &&
                     props.recipients.has(message().id)
                   }
                   onInsert={() => props.onInsert(message())}
@@ -468,6 +470,7 @@ export function ConversationTimeline(props: {
                     props.onWidgetDraft(message().conversationId, text)
                   }
                   onSelectionChange={(event, reply) =>
+                    props.writable !== false &&
                     quoteSelection.select(message(), event, reply)
                   }
                   onRetry={props.retryFor?.(message())}

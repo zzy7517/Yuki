@@ -78,7 +78,49 @@ function Fixture() {
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
   const panel = UrlScheme.url() === "eta://fixture/panel";
+  const native = UrlScheme.url() === "eta://fixture/native";
+  const readOnly = UrlScheme.url() === "eta://fixture/readonly";
   const sent = signal("");
+  const prompt = "Which branch should I cut?";
+  const entry = {
+    ...question("pending"),
+    id: "ask:reply",
+    conversationId: "execution",
+    replyId: "reply",
+  };
+  const reply = {
+    id: "reply",
+    conversationId: "execution",
+    seq: 1,
+    kind: "message",
+    author: "agent",
+    agentId: "ada",
+    status: "waiting_for_input",
+    text: "",
+    thinking: "",
+    createdAt: start,
+    updatedAt: start,
+    revision: 1,
+    rootMessageId: null,
+    replyToId: null,
+    mentions: [],
+    data: {
+      taskRunId: run.id,
+      ask: {
+        requestId: "call-1",
+        questions: [
+          {
+            id: "branch",
+            question: prompt,
+            options: entry.options.map((label) => ({ label })),
+            multiSelect: false,
+            allowOther: false,
+            secret: false,
+          },
+        ],
+      },
+    },
+  };
   const seed = (status: InteractionView["status"]) =>
     host.state.update((state) => ({
       ...state,
@@ -93,7 +135,13 @@ function Fixture() {
         inbox: {
           version: 1,
           revisions: {},
-          sections: { list: [question(status)] },
+          sections: {
+            list: native
+              ? status === "pending"
+                ? [entry]
+                : []
+              : [question(status)],
+          },
         },
         tasks: {
           version: 1,
@@ -114,19 +162,41 @@ function Fixture() {
               projectId: "p-primary",
               projectIds: ["p-primary"],
             },
-            timeline: { messages: [], hasMore: false, held: [] },
+            timeline: {
+              messages: readOnly
+                ? [
+                    {
+                      ...reply,
+                      status: "done",
+                      text: "Created the branch.",
+                      data: { taskRunId: run.id, taskReport: true },
+                    },
+                  ]
+                : native && status === "pending"
+                  ? [reply]
+                  : [],
+              hasMore: false,
+              held: [],
+            },
           },
         },
         "tasks.t1": {
           version: 1,
           revisions: {},
-          sections: { task, activity: [] },
+          sections: {
+            task: readOnly ? { ...task, status: "done" } : task,
+            activity: [],
+          },
         },
       },
     }));
-  seed("pending");
+  seed(readOnly ? "answered" : "pending");
   host.call = async <T,>(target: string, op: string, input?: unknown) => {
-    if (target === "inbox" && op === "answer") {
+    if (target === "conversations" && op === "commands") sent.set("commands");
+    if (
+      (target === "inbox" && op === "answer") ||
+      (target === "conversations" && op === "answerAsk")
+    ) {
       sent.set(JSON.stringify(input));
       seed("answered");
     }

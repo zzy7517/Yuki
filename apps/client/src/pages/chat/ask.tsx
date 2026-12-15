@@ -4,27 +4,20 @@ import type {
   ChatAskQuestion,
 } from "@eta/client-contracts";
 import { effect, signal, View } from "nsh";
-import {
-  colors,
-  Field,
-  focusRing,
-  Label,
-  row,
-  textFaces,
-  textStyle,
-} from "../../components";
-import { shownWhile } from "../../components/pending";
-import { Spinner } from "../../components/spinner";
-import { control, icon, opacity, space } from "../../components/tokens";
+import { Field, Label, row, textFaces, textStyle } from "../../components";
+import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { questionLit } from "./approvals";
+import {
+  QuestionFrame,
+  Choice,
+  answerWidth,
+  questionSubmission,
+} from "./question-card";
 import { bindCardKeys, CardKeys } from "./card-keys";
 
-const answerWidth = 400;
-
 /**
- * A question the runtime asked in a direct chat (`data.ask`). The answer is
+ * A question the runtime asked in a conversation (`data.ask`). The answer is
  * `Session.answerQuestion`: the turn is still the runtime's, and it goes on
  * from here.
  */
@@ -35,14 +28,12 @@ export function AskCard(props: {
   agentId: string | null;
 }) {
   const host = useHost();
-  const c = colors();
   const type = textFaces();
   const picked = signal<Record<string, string[]>>({});
   const texts = signal<Record<string, string>>({});
-  const busy = signal(false);
   const cardId = () => `ask:${props.messageId}`;
   const keyed = () => CardKeys()({ kind: "question", id: cardId() });
-  const name = () => host.agent(props.agentId)?.name ?? uiText("agent");
+  const { busy, submit } = questionSubmission(cardId);
   const instant = () => {
     const question = props.ask.questions[0];
     return (
@@ -82,20 +73,14 @@ export function AskCard(props: {
     return { kind: "answered", answers };
   }
   async function send(given: ChatAnswer) {
-    if (busy()) return;
-    busy.set(true);
-    try {
-      await host.action(() =>
-        host.call("conversations", "answerAsk", {
-          conversationId: props.conversationId,
-          messageId: props.messageId,
-          requestId: props.ask.requestId,
-          answer: given,
-        }),
-      );
-    } finally {
-      busy.set(false);
-    }
+    await submit(given.kind, () =>
+      host.call("conversations", "answerAsk", {
+        conversationId: props.conversationId,
+        messageId: props.messageId,
+        requestId: props.ask.requestId,
+        answer: given,
+      }),
+    );
   }
   function choose(question: ChatAskQuestion, label: string) {
     if (busy()) return;
@@ -134,42 +119,11 @@ export function AskCard(props: {
     });
   });
   return (
-    <View
+    <QuestionFrame
+      id={cardId()}
       testID={`ask-${props.messageId}`}
-      style={{
-        borderWidth: 1,
-        borderColor: c().strong,
-        backgroundColor: questionLit(cardId()) ? c().warningFill : c().canvas,
-      }}
+      agentId={props.agentId}
     >
-      <View
-        style={{
-          ...row,
-          gap: space[8],
-          paddingVertical: space[4],
-          paddingHorizontal: space[12],
-          backgroundColor: c().overlay,
-          borderBottomWidth: 1,
-          borderColor: c().border,
-        }}
-      >
-        <Label
-          tracking="caps"
-          variant="caption"
-          tone="warning"
-          style={{ textTransform: "uppercase" }}
-        >
-          {uiText("confirmationRequestCaption")}
-        </Label>
-        <Label
-          tracking="caps"
-          variant="caption"
-          lines={1}
-          style={{ textTransform: "uppercase" }}
-        >
-          {name()}
-        </Label>
-      </View>
       <Each of={props.ask.questions}>
         {(question) => (
           <View style={{ paddingHorizontal: space[12], paddingTop: space[8] }}>
@@ -257,80 +211,6 @@ export function AskCard(props: {
           onPress={() => void send({ kind: "declined" })}
         />
       </View>
-    </View>
-  );
-}
-
-function Choice(props: {
-  label: string;
-  hint?: string;
-  selected?: boolean;
-  quiet?: boolean;
-  disabled?: boolean;
-  busy?: boolean;
-  onPress: () => void;
-}) {
-  const c = colors();
-  const waiting = shownWhile(() => !!props.busy);
-  const tone = () =>
-    props.selected ? "buttonInk" : props.quiet ? "muted" : "ink";
-  return (
-    <View
-      role="button"
-      accessibilityLabel={
-        props.hint ? `${props.label}. ${props.hint}` : props.label
-      }
-      accessibilityState={{
-        selected: props.selected,
-        disabled: props.disabled ?? false,
-        busy: props.busy ?? false,
-      }}
-      onPress={() => {
-        if (!props.disabled && !props.busy) props.onPress();
-      }}
-      hoverStyle={
-        props.selected ? undefined : { backgroundColor: c().selected }
-      }
-      focusVisibleStyle={focusRing(c())}
-      style={{
-        ...row,
-        justifyContent: "center",
-        height: control.md,
-        paddingHorizontal: space[12],
-        borderWidth: 1,
-        borderColor: props.selected
-          ? c().ink
-          : props.quiet
-            ? c().border
-            : c().strong,
-        backgroundColor: props.selected ? c().ink : "transparent",
-        opacity: props.disabled ? opacity.disabled : 1,
-        cursor: props.disabled ? "default" : "pointer",
-      }}
-    >
-      <Label
-        tracking="caps"
-        variant="caption"
-        tone={tone()}
-        style={{ textTransform: "uppercase", opacity: waiting() ? 0 : 1 }}
-      >
-        {props.label}
-      </Label>
-      <If when={waiting()}>
-        <View
-          style={{
-            position: "absolute",
-            top: 0,
-            bottom: 0,
-            left: 0,
-            right: 0,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Spinner size={icon.sm} tone={tone()} />
-        </View>
-      </If>
-    </View>
+    </QuestionFrame>
   );
 }

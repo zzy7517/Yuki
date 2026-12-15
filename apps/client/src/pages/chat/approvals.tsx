@@ -1,4 +1,10 @@
-import { classic, corner, Skin } from "../../components/window-style";
+import {
+  Choice,
+  QuestionFrame,
+  questionSubmission,
+  answerWidth,
+} from "./question-card";
+import { corner, Skin } from "../../components/window-style";
 import type {
   CaptainOperationView,
   InboxResponse,
@@ -18,24 +24,14 @@ import {
   textFaces,
   textStyle,
 } from "../../components";
-import { shownWhile } from "../../components/pending";
-import { Spinner } from "../../components/spinner";
 import { StatusDot } from "../../components/status-dot";
-import {
-  control,
-  icon,
-  opacity,
-  shadow,
-  space,
-  weight,
-} from "../../components/tokens";
+import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { relativeTime, useHost } from "../../services/host";
 import { Disclosure } from "../../ui";
 import { bindCardKeys, CardKeys } from "./card-keys";
 
 /** A free answer's field; a proposal card's header and its fields' label column. */
-const answerWidth = 400;
 const cardHeaderHeight = 32;
 const fieldLabelWidth = 72;
 
@@ -55,15 +51,16 @@ function SheetQuestion(props: {
   const selected = signal<string[]>([]);
   const reply = signal("");
   /** Which answer is on its way: skipping, or the answer. */
-  const busy = signal<"" | "skip" | "answer">("");
+  const { key: busy, submit: submitAnswer } = questionSubmission(
+    () => props.item.id,
+  );
   const conversation = () => host.conversation(props.item.conversationId);
   async function answer(response: InboxResponse) {
     if (busy()) return;
-    busy.set(response.kind === "none" ? "skip" : "answer");
-    const result = await host.action(() =>
-      host.call("inbox", "answer", { id: props.item.id, response }),
+    const result = await submitAnswer(
+      response.kind === "none" ? "skip" : "answer",
+      () => host.call("inbox", "answer", { id: props.item.id, response }),
     );
-    busy.set("");
     if (result) props.onDone?.();
   }
   function toggle(option: string) {
@@ -457,107 +454,17 @@ export function Question(props: {
   );
 }
 
-function Choice(props: {
-  label: string;
-  selected?: boolean;
-  quiet?: boolean;
-  disabled?: boolean;
-  busy?: boolean;
-  onPress: () => void;
-}) {
-  const skin = Skin();
-  const c = colors();
-  const waiting = shownWhile(() => !!props.busy);
-  const tone = () =>
-    props.selected ? "buttonInk" : props.quiet ? "muted" : "ink";
-  return (
-    <View
-      role="button"
-      accessibilityLabel={props.label}
-      accessibilityState={{
-        selected: props.selected,
-        disabled: props.disabled ?? false,
-        busy: props.busy ?? false,
-      }}
-      onPress={() => {
-        if (!props.disabled && !props.busy) props.onPress();
-      }}
-      hoverStyle={
-        props.selected ? undefined : { backgroundColor: c().selected }
-      }
-      focusVisibleStyle={focusRing(c())}
-      style={{
-        ...row,
-        justifyContent: "center",
-        height: control.md,
-        paddingHorizontal: space[12],
-        borderWidth: 1,
-        borderColor: props.selected
-          ? c().ink
-          : props.quiet
-            ? c().border
-            : c().strong,
-        // A control's box, as a button's (DESIGN §7).
-        borderRadius: corner(skin(), "md"),
-        backgroundColor: props.selected ? c().ink : "transparent",
-        opacity: props.disabled ? opacity.disabled : 1,
-        cursor: props.disabled ? "default" : "pointer",
-      }}
-    >
-      <Label
-        tracking="caps"
-        variant="caption"
-        tone={tone()}
-        style={{ textTransform: "uppercase", opacity: waiting() ? 0 : 1 }}
-      >
-        {props.label}
-      </Label>
-      <If when={waiting()}>
-        <View
-          style={{
-            position: "absolute",
-            top: 0,
-            bottom: 0,
-            left: 0,
-            right: 0,
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Spinner size={icon.sm} tone={tone()} />
-        </View>
-      </If>
-    </View>
-  );
-}
-
-/** The question a jump went to, its card lit up for a moment. */
-const flashing = signal("");
-let flashTimer: ReturnType<typeof setTimeout> | undefined;
-
-/** Lights up the card of question `id` for a moment, after a jump to it. */
-export function flashQuestion(id: string) {
-  clearTimeout(flashTimer);
-  flashing.set(id);
-  flashTimer = setTimeout(() => flashing.set(""), 1200);
-}
-
-/** Whether a jump just lit this question's card. */
-export function questionLit(id: string): boolean {
-  return flashing() === id;
-}
-
 function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
-  const skin = Skin();
   const host = useHost();
-  const c = colors();
   const type = textFaces();
   const selected = signal<string[]>([]);
   const reply = signal("");
-  const busyKey = signal("");
-  const busy = () => !!busyKey();
+  const {
+    busy,
+    key: busyKey,
+    submit,
+  } = questionSubmission(() => props.item.id);
   const freeform = () => !props.item.options.length;
-  const name = () => host.agent(props.item.agentId)?.name ?? uiText("agent");
   /** Whether this card takes the window's keys: said so, or the conversation's one card that does. */
   const keyed = () =>
     props.keys ?? CardKeys()({ kind: "question", id: props.item.id });
@@ -586,11 +493,9 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
   });
   async function answer(response: InboxResponse, key: string) {
     if (busy()) return;
-    busyKey.set(key);
-    await host.action(() =>
+    await submit(key, () =>
       host.call("inbox", "answer", { id: props.item.id, response }),
     );
-    busyKey.set("");
   }
   function choose(option: string) {
     // One choice answers at once; several are sent together.
@@ -605,51 +510,11 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
     );
   }
   return (
-    <View
+    <QuestionFrame
+      id={props.item.id}
       testID={`question-${props.item.id}`}
-      style={{
-        borderWidth: 1,
-        borderColor: c().strong,
-        // A card on the page, as the composer's box under it is (DESIGN §7, §8); its corner
-        // cuts the header band.
-        borderRadius: corner(skin(), "lg"),
-        overflow: "hidden",
-        boxShadow: classic(skin()) ? undefined : shadow().card,
-        // A jump from the strip above the transcript lights the card up for a moment.
-        backgroundColor:
-          flashing() === props.item.id ? c().warningFill : c().canvas,
-        transitionProperty: "backgroundColor",
-        transitionDuration: flashing() === props.item.id ? 0 : 900,
-      }}
+      agentId={props.item.agentId}
     >
-      <View
-        style={{
-          ...row,
-          gap: space[8],
-          paddingVertical: space[4],
-          paddingHorizontal: space[12],
-          backgroundColor: c().overlay,
-          borderBottomWidth: 1,
-          borderColor: c().border,
-        }}
-      >
-        <Label
-          tracking="caps"
-          variant="caption"
-          tone="warning"
-          style={{ textTransform: "uppercase" }}
-        >
-          {uiText("confirmationRequestCaption")}
-        </Label>
-        <Label
-          tracking="caps"
-          variant="caption"
-          lines={1}
-          style={{ textTransform: "uppercase" }}
-        >
-          {name()}
-        </Label>
-      </View>
       <Label
         style={{ paddingVertical: space[8], paddingHorizontal: space[12] }}
       >
@@ -722,7 +587,7 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
           onPress={() => void answer({ kind: "none" }, "none")}
         />
       </View>
-    </View>
+    </QuestionFrame>
   );
 }
 

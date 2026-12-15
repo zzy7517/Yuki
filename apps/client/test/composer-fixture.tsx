@@ -12,6 +12,7 @@ import { Button } from "../src/components";
 import { NotificationHost } from "../src/components/notifications";
 import { Composer } from "../src/pages/chat/composer";
 import {
+  discardOutgoing,
   openComposerDraft,
   resumeComposerOutbox,
   retryOutgoing,
@@ -45,10 +46,7 @@ function SteerTranscript(props: {
       const message = store.value().outgoing.find((item) => item.id === id);
       if (message) store.editing.set(message);
     },
-    onDiscard: () =>
-      store.edit({
-        outgoing: store.value().outgoing.filter((item) => item.id !== id),
-      }),
+    onDiscard: () => discardOutgoing(store, host, props.id, id),
   });
   return (
     <View testID="conversation-messages">
@@ -131,6 +129,10 @@ function Fixture() {
     ],
     async call(_target: string, action: string, args: Record<string, unknown>) {
       if (action === "files") return { files: ["README.md"] };
+      if (action === "unattach")
+        result.set(
+          `removed ${args.conversationId} ${uploadNames.get(String(args.attachmentId))}`,
+        );
       if (action === "attach") {
         if (args.name === "composer.test.tsx")
           await new Promise<void>((resolve) => {
