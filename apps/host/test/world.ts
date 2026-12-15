@@ -296,6 +296,13 @@ export class World {
     return { agent, project, conversation };
   }
 
+  sendTask(taskId: string, input: Omit<Send, "conversationId">) {
+    const conversationId =
+      this.host.product.tasks.board.detail(taskId)?.executionConversationId;
+    if (!conversationId) throw new Error("Missing task conversation");
+    return this.send({ ...input, conversationId });
+  }
+
   send(input: Send): Promise<ConversationResults["send"]> {
     return this.call<ConversationResults["send"]>(
       "conversations",

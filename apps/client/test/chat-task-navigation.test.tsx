@@ -108,14 +108,9 @@ for (const width of [1440, 1024, 390])
   });
 
 async function detail(app: App, number = 83) {
-  await app.waitUntil(() =>
-    app
-      .texts()
-      .some(
-        (text) => text.startsWith(`#${number} `) && text.includes("Created by"),
-      ),
-  );
-  expect(app.shows("id:conversation-messages")).toBe(false);
+  await app.waitFor("id:task-chat");
+  expect(app.texts().some((text) => text.startsWith(`#${number} `))).toBe(true);
+  expect(app.shows("id:conversation-messages")).toBe(true);
 }
 
 for (const skin of paletteIds)
@@ -131,7 +126,7 @@ for (const skin of paletteIds)
       expect(app.shows("label:Retry")).toBe(false);
       await app.press(header);
       await detail(app);
-      const back = width < 600 ? "label:Back to chat" : "label:Back";
+      const back = "label:Back";
       await app.press(back);
       await app.waitFor(header);
       await app.press(`label:${width < 600 ? "Task" : "Task card"} ${title}`);
@@ -202,6 +197,8 @@ test("a stored task id takes precedence and also resolves archived tasks", async
   ]);
   await app.press(header);
   await detail(app, 77);
+  await app.waitFor("text:Keep this history.");
+  expect(app.shows("id:conversation-composer")).toBe(false);
 });
 
 test("retry prefers the direct user trigger, and editing remains separate", async () => {

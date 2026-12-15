@@ -62,7 +62,7 @@ import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 import { useSshHosts } from "../../services/ssh-hosts";
 import { MachineLinkNote, machineLinkOf } from "../hosts/machine-link";
-import { isActiveRunStatus } from "../tasks/run-log";
+import { isActiveRunStatus } from "../tasks/run-state";
 import { flashQuestion, PendingStrip, pendingStripHeight } from "./approvals";
 import { CardKeys, type CardRef } from "./card-keys";
 import { Composer } from "./composer";
@@ -135,6 +135,7 @@ export function Conversation(props: {
     header: () => JSX.Element;
     beforeComposer: () => JSX.Element;
     readOnly: boolean;
+    historyTarget?: string | undefined;
   };
   caption?: Signal<(() => JSX.Element) | undefined>;
   captain?: boolean;
@@ -179,7 +180,8 @@ export function Conversation(props: {
   const paging = signal(false);
   const clearingContext = signal(false);
   const model = signal("");
-  const target = () => `conversations.${props.id}`;
+  const target = () =>
+    props.execution?.historyTarget ?? `conversations.${props.id}`;
   follow(target);
   const info = () => host.section<ConversationInfo>(target(), "info");
   const summary = () => host.conversation(props.id);
@@ -493,6 +495,7 @@ export function Conversation(props: {
   const noCachedMessages = () => offline() && !messages().length;
   effect(() => {
     const id = props.id;
+    if (props.execution?.historyTarget) return;
     if (id !== markedFor) {
       markedFor = id;
       markedSeq = 0;
@@ -1130,7 +1133,12 @@ export function Conversation(props: {
               </View>
             </If>
             {props.execution?.beforeComposer()}
-            <If when={!props.execution?.readOnly}>
+            <If
+              when={
+                !props.execution ||
+                (!props.execution.readOnly && members().length > 0)
+              }
+            >
               <Composer
                 id={props.id}
                 name={title()}

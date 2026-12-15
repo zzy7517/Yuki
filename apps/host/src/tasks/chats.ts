@@ -1,6 +1,10 @@
 import {
   commentEntry,
   type AgentMessage,
+  type TaskActor,
+  type MessageView,
+  type TimelineSection,
+  type CommentDelivery,
   type TaskActivityView,
 } from "@eta/client-contracts";
 import type { Agents, AgentSnapshot } from "../agents";
@@ -10,11 +14,6 @@ import type { Projects } from "../projects";
 import type { RunOutcome } from "../sessions";
 import { newId, type Store } from "../store";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
-
-export interface ChatSubmission {
-  id: string;
-  blocks?: readonly (readonly [number, number])[] | undefined;
-}
 
 /** The board schedules work and owns the working directory. The transcript, including
  * live replies, belongs to a private one-member conversation. Opening it never runs a task. */
@@ -38,45 +37,38 @@ export class TaskChats {
     const existing = this.id(taskId);
     if (existing) return existing;
     const task = this.tasks.get(taskId);
-    if (!task?.projectId) return;
+    if (!task) return;
     const executor = executorOf(task);
-    if (!executor || !this.agents.get(executor)) return;
+
     const projects = task.workspaces
       .map((w) => this.projects.get(w.projectId))
       .filter((p) => p !== undefined);
-    if (
-      !projects.length ||
-      projects.some(
-        (p) => p.kind === "agent_home" && p.ownerAgentId !== executor,
+    if (!projects.length && task.projectId) {
+      const project = this.projects.get(task.projectId);
+      if (project) projects.push(project);
+    }
+    if (!projects.length) return;
+    const member =
+      executor &&
+      this.agents.get(executor) &&
+      projects.every(
+        (p) => p.kind !== "agent_home" || p.ownerAgentId === executor,
       )
-    )
-      return;
+        ? executor
+        : undefined;
     return this.store.transaction(() => {
       const chat = this.engine.conversations.create(
         {
           name: `#${task.number} ${task.title}`,
           projectIds: projects.map((p) => p.id),
-          agentIds: [executor],
+          agentIds: member ? [member] : [],
         },
-        { projects, agentOf: (id) => this.agents.get(id) },
+        { taskId, projects, agentOf: (id) => this.agents.get(id) },
       );
-      this.store.run(
-        "UPDATE conversation SET task_id = ? WHERE id = ?",
-        taskId,
-        chat.id,
-      );
-      const id = newId();
-      this.engine.timeline.append({
-        id,
-        conversationId: chat.id,
-        kind: "message",
-        author: "user",
-        rootMessageId: id,
-        createdAt: task.createdAt,
-        text: task.description.trim() || task.title,
-        data: { woke: [executor], attachments: task.descriptionAttachments },
-      });
-      this.importHistory(taskId, chat.id, executor);
+      const { messages, session } = this.history(task, chat.id);
+      for (const message of messages) this.engine.timeline.append(message);
+      if (session && member)
+        this.engine.conversations.setSession(chat.id, member, session);
       return chat.id;
     });
   }
@@ -101,23 +93,69 @@ export class TaskChats {
   /** Before execution chats existed, user text lived in comments and CLI output in
    * session entries. Import each session once, even across several continuations.
    * Never expose the synthetic prompts or dispatch anything during the import. */
-  private importHistory(
-    taskId: string,
-    conversationId: string,
-    executor: string,
-  ) {
-    const events: { at: number; write: () => void }[] = [];
-    for (const activity of this.tasks.activity(taskId)) {
-      if (activity.kind === "run_failed" || activity.kind === "run_interrupted")
-        events.push({
-          at: activity.createdAt,
-          write: () => this.runEvent(taskId, activity),
-        });
-      if (activity.kind === "comment")
-        events.push({
-          at: activity.createdAt,
-          write: () => this.comment(taskId, activity),
-        });
+  private history(task: TaskRecord, conversationId: string) {
+    const taskId = task.id;
+    const executor = executorOf(task);
+    const messages: MessageView[] = [];
+    const add = (
+      createdAt: number,
+      author: MessageView["author"],
+      agentId: string | null,
+      text: string,
+      data: MessageView["data"],
+      thinking = "",
+      status: MessageView["status"] = "done",
+    ) => {
+      const id =
+        conversationId === taskId ? `${taskId}-${messages.length}` : newId();
+      messages.push({
+        id,
+        conversationId,
+        seq: 0,
+        kind: "message",
+        author,
+        agentId,
+        text,
+        thinking,
+        status,
+        revision: 1,
+        mentions: [],
+        rootMessageId: author === "user" ? id : null,
+        replyToId: null,
+        data,
+        createdAt,
+        updatedAt: createdAt,
+      });
+    };
+    add(task.createdAt, "user", null, task.description.trim() || task.title, {
+      woke: executor ? [executor] : [],
+      attachments: task.descriptionAttachments,
+    });
+    for (const entry of this.tasks.activity(taskId)) {
+      if (entry.kind === "comment" && entry.body !== null) {
+        const { files, delivery } = commentEntry(entry.data);
+        add(
+          entry.createdAt,
+          entry.actor.kind,
+          entry.actor.agentId,
+          entry.body,
+          { attachments: files, delivery },
+        );
+      } else if (
+        entry.actor.kind !== "agent" &&
+        entry.body &&
+        (entry.kind === "run_failed" || entry.kind === "run_interrupted")
+      ) {
+        add(
+          entry.createdAt,
+          "agent",
+          executor,
+          entry.body,
+          { taskRunId: entry.runId },
+          "",
+          entry.kind === "run_failed" ? "failed" : "stopped",
+        );
+      }
     }
     let session: string | undefined;
     let rows: AgentMessage[] = [];
@@ -128,20 +166,7 @@ export class TaskChats {
       const { text, thinking, activity, process } = replyOf(rows);
       rows = [];
       if (!text && !thinking && !process.length && !activity.length) return;
-      events.push({
-        at: time,
-        write: () =>
-          this.engine.timeline.append({
-            conversationId,
-            kind: "message",
-            author: "agent",
-            agentId: executor,
-            text,
-            thinking,
-            createdAt: time,
-            data: { activity, process },
-          }),
-      });
+      add(time, "agent", executor, text, { activity, process }, thinking);
     };
     for (const entry of this.store.all<{
       session_id: string;
@@ -160,40 +185,44 @@ export class TaskChats {
       if (message.role !== "user") rows.push(message);
     }
     flush();
-    for (const event of events.sort((a, b) => a.at - b.at)) event.write();
-    if (session)
-      this.engine.conversations.setSession(conversationId, executor, session);
+    messages.sort((a, b) => a.createdAt - b.createdAt);
+    messages.forEach((row, index) => {
+      row.seq = index + 1;
+    });
+    return { messages, session };
   }
 
-  /** In the same transaction as the board entry so a retried send is a single message. */
-  comment(
+  /** A note left without a project cannot own a persistent conversation.
+   * Serve the same transcript read-only without assigning a different project. */
+  snapshot(taskId: string): TimelineSection {
+    const task = this.tasks.get(taskId);
+    return {
+      messages: task ? this.history(task, task.id).messages : [],
+      hasMore: false,
+      held: [],
+    };
+  }
+
+  /** A host message such as an MCP report or the answer to an outstanding question. */
+  append(
     taskId: string,
-    activity: TaskActivityView,
-    message?: ChatSubmission,
+    text: string,
+    actor: TaskActor,
+    delivery: CommentDelivery,
   ) {
-    const conversationId = this.id(taskId);
-    if (!conversationId || activity.body === null) return;
-    const comment = commentEntry(activity.data);
-    const id = message?.id ?? newId();
-    const agentId = activity.actor.agentId;
-    const joined =
-      comment.delivery === "steer" && activity.actor.kind === "user"
-        ? this.engine.timeline
-            .active(conversationId)
-            .flatMap((r) =>
-              r.status === "working" && r.agentId ? [r.agentId] : [],
-            )
-        : [];
-    this.engine.timeline.append({
+    const conversationId = this.ensure(taskId);
+    if (!conversationId)
+      throw new Error("This task has no execution conversation.");
+    const id = newId();
+    return this.engine.timeline.append({
       id,
       conversationId,
       kind: "message",
-      author: activity.actor.kind,
-      agentId,
-      text: activity.body,
-      createdAt: activity.createdAt,
+      author: actor.kind,
+      agentId: actor.agentId,
+      text,
       rootMessageId: id,
-      data: { attachments: comment.files, blocks: message?.blocks, joined },
+      data: delivery === "steer" ? {} : { delivery },
     });
   }
 

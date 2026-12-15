@@ -14,7 +14,7 @@
  * - A server of its own for each task session, since a call says neither which session nor which
  *   run made it: the tools made for a session speak for that session's agent on that session's
  *   task, and which tools those are is by who the agent is to the task, as in eta (`taskTools`):
- *   the executor's (`runTools`) or a mentioned agent's (`mentionedTools`). (eta serves one per
+ *   the executor's (`runTools`) or a reviewer's (`reviewTools`). (eta serves one per
  *   delegate, for the same reason.) Which run of the task the session is working on is asked at
  *   each call, as in eta: a session outlives its runs, since a comment that arrives later wakes
  *   another one in the same session.
@@ -28,7 +28,7 @@
  *   confirm, the board makes at once (`proposals.ts`). The tools of a session that is an agent in a
  *   conversation are eta's `conversationTools`, and they are `conversation-tools.ts`, which reads a
  *   task with this file's `readingTool`.
- * - `ask_user` is here, and it is the executor's alone: a mentioned agent answers in the thread
+ * - `ask_user` is here, and it is the executor's alone: a reviewer answers in the thread
  *   and asks nothing (`tasks/questions.ts`). Claude Code's own question tool is not given to a
  *   session at all (`sessions/index.ts`, `disallowedToolsFor`).
  * - Nothing is said of published artifacts, in a description or on a timeline: this host has none.
@@ -94,7 +94,7 @@ interface TaskToolDeps extends TaskReadingDeps {
     | "activity"
     | "list"
     | "update"
-    | "comment"
+    | "postMessage"
     | "whereTheyWork"
   >;
   runner: Pick<
@@ -314,7 +314,7 @@ const schema = (
 });
 
 /**
- * The tool that reads one task in full: the executor's, a mentioned agent's and a chat's alike
+ * The tool that reads one task in full: the executor's, a reviewer's and a chat's alike
  * (`conversation-tools.ts` reads the same, so a model reads a task the same way wherever it asks).
  */
 export function readingTool(deps: TaskReadingDeps): HostTool {
@@ -467,9 +467,14 @@ function runTools(
         runner.requireGoing(workingRun(), "the comment was not posted");
         const archived = archivedNotice.before(who.taskId);
         // Your own comment is not sent back to you, and does not wake the task either.
-        await board.comment(task().id, stringOf(input, "body") ?? "", actor, {
-          deliver: false,
-        });
+        await board.postMessage(
+          task().id,
+          stringOf(input, "body") ?? "",
+          actor,
+          {
+            deliver: false,
+          },
+        );
         return `Commented on #${taskOf(who.taskId).number}.${archived?.after() ?? ""}`;
       } catch (error) {
         return failure(error);
@@ -776,8 +781,8 @@ function runTools(
   ];
 }
 
-/** A mentioned agent's tools: read the board, and answer in the task's thread. */
-function mentionedTools(
+/** A reviewer's tools: read the board, and answer in the task's thread. */
+function reviewTools(
   deps: TaskToolDeps,
   who: { agentId: string; taskId: string },
 ): HostTool[] {
@@ -786,10 +791,7 @@ function mentionedTools(
   const archivedNotice = archivedNote(deps.board, nameOf);
   const answer: HostTool = {
     name: "comment_task",
-    description:
-      `Answer in this task's thread, in your name: what you were asked for, said once and in ` +
-      `full. The user and the executor read it there. After it, stop: you are woken again when ` +
-      `you are mentioned again. ${ARCHIVED_RULE}`,
+    description: `Post your review in this task's chat for the user and the executor, then stop. ${ARCHIVED_RULE}`,
     inputSchema: schema({
       body: { type: "string", description: "Your answer" },
     }),
@@ -819,11 +821,10 @@ export function taskTools(
   deps: TaskToolDeps,
   who: { agentId: string; taskId: string },
 ): HostTool[] {
-  // A session of the task that is not its executor's is an agent mentioned on it: the executor is
-  // the assignee when one was named, which is not always the maker.
+  // Only finish_task can start a separate review by the task's creator.
   const task = deps.board.find(who.taskId);
   return task !== undefined && executorOf(task) !== who.agentId
-    ? mentionedTools(deps, who)
+    ? reviewTools(deps, who)
     : runTools(deps, who);
 }
 

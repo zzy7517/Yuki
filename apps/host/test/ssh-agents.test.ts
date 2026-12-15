@@ -1301,9 +1301,8 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         sessionId: runNative,
       });
       await goneFrom(world, host.id, runNative);
-      await world.call("tasks", "comment", {
-        taskId: task.id,
-        body: "Say hi once more, then call finish_task again with a summary.",
+      await world.sendTask(task.id, {
+        text: "Say hi once more, then call finish_task again with a summary.",
       });
       await until(
         () =>

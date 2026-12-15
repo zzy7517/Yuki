@@ -6,10 +6,8 @@ import type { AttachmentView, CommentDelivery } from "../src/index";
 import { describe, expect, it } from "vitest";
 import {
   askedDelivery,
-  commentData,
   commentEntry,
   commentForExecutor,
-  commentNames,
   conversationData,
   conversationEntry,
   statusData,
@@ -77,31 +75,25 @@ describe("a comment entry", () => {
     size: 6,
   } as AttachmentView;
 
-  it("reads back what the host wrote, a steer when it says nothing", () => {
-    // A comment that says nothing writes nothing, which the task's store reads as `{}`.
-    expect(
-      commentEntry(
-        commentData({ delivery: "steer", mentions: [], files: [] }) ?? {},
-      ),
-    ).toEqual({ delivery: "steer", mentions: [], files: [], clientId: null });
-    const written = commentData({
+  it("reads historic attachments and mentions, with steer as the default", () => {
+    expect(commentEntry({})).toEqual({
+      delivery: "steer",
+      mentions: [],
+      files: [],
+      clientId: null,
+    });
+    const written = {
+      delivery: "record",
+      mentions: ["ada"],
+      attachments: [file],
+      clientId: "retry-1",
+    };
+    expect(commentEntry(written)).toEqual({
       delivery: "record",
       mentions: ["ada"],
       files: [file],
       clientId: "retry-1",
     });
-    expect(commentEntry(written!)).toEqual({
-      delivery: "record",
-      mentions: ["ada"],
-      files: [file],
-      clientId: "retry-1",
-    });
-  });
-
-  it("writes nothing for a comment that says nothing", () => {
-    expect(
-      commentData({ delivery: "steer", mentions: [], files: [] }),
-    ).toBeUndefined();
   });
 
   it("takes an entry it does not know as a plain steer", () => {
@@ -116,9 +108,6 @@ describe("a comment entry", () => {
   it("is the executor's own when it names nobody or names the executor", () => {
     const answerable = (delivery: CommentDelivery, mentions: string[]) =>
       commentForExecutor(commentEntry({ delivery, mentions }), "ada");
-    expect(commentNames([], "ada")).toBe(true);
-    expect(commentNames(["grace"], "ada")).toBe(false);
-    expect(commentNames(["grace", "ada"], "ada")).toBe(true);
     expect(answerable("steer", [])).toBe(true);
     expect(answerable("steer", ["grace"])).toBe(false);
     expect(answerable("steer", ["grace", "ada"])).toBe(true);

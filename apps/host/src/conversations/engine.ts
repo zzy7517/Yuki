@@ -128,7 +128,7 @@ interface Running {
   stop: (sessionId: string) => Promise<void>;
 }
 
-export interface SendInput {
+interface SendInput {
   conversationId: string;
   text: string;
   mentions?: readonly string[] | undefined;
@@ -148,7 +148,10 @@ export interface SendInput {
 }
 
 interface EngineDeps {
-  sendTask?: (taskId: string, input: SendInput, id: string) => Promise<void>;
+  sendTask?: (
+    taskId: string,
+    write: () => MessageRecord,
+  ) => Promise<MessageRecord>;
   stopTask?: (taskId: string, runId: string) => void;
   store: Store;
   agents: Agents;
@@ -367,64 +370,22 @@ export class Engine {
       );
 
     const id = input.clientId ?? newId();
-    if (conversation.taskId) {
-      // An inline steer explicitly addresses the current executor.
-      if (
-        !this.#sendTask ||
-        input.mentions?.some((id) => id !== conversation.stewardId)
-      )
-        throw new Refusal(
-          "task_executor_only",
-          "Only the task executor can answer here.",
-        );
-      await this.#sendTask(conversation.taskId, { ...input, text }, id);
-      const message = this.#timeline.get(id);
-      if (!message || message.conversationId !== conversation.id)
-        throw new Refusal(
-          "unavailable",
-          "The task could not receive this message.",
-        );
-      return this.#sent(message);
-    }
-    // A slash command is the runtime's own only as its own turn. Steered into a running
-    // turn it arrives as ordinary text, and OAR will not run it (`conversations/slash.ts`).
-    const command =
-      files.length === 0 && this.#conversations.directChat(conversation.id)
-        ? runtimeSlash(text)
-        : undefined;
     const planned: { agentId: string; join: boolean }[] = [];
-    const replies: MessageRecord[] = [];
-    let message!: MessageRecord;
-    let carried: AttachmentView[] = [];
-    this.#store.transaction(() => {
-      const routing = routeMessage(conversation.kind, {
-        members: this.#conversations
-          .participants(conversation.id)
-          .map((one) => one.agentId),
-        mentions: input.mentions ?? [],
-        steward: conversation.stewardId,
-      });
-      // The files it carries, claimed in this write: a send that fails leaves them unsent, and the
-      // same ids go with the retry.
-      carried = this.#attachments.claim(
-        { kind: "conversation", id: conversation.id },
+    // Both sends claim files and write the user row in the transaction that schedules it.
+    const write = (named: string[]) => {
+      const carried = this.#attachments.claim(
+        conversation.taskId
+          ? { kind: "task", id: conversation.taskId }
+          : { kind: "conversation", id: conversation.id },
         files,
       );
-      for (const agentId of routing.targets)
-        planned.push({
-          agentId,
-          join:
-            command === undefined &&
-            input.mode !== "queue" &&
-            this.#joinable(conversation.id, agentId),
-        });
-      message = this.#timeline.append({
+      return this.#timeline.append({
         id,
         conversationId: conversation.id,
         kind: "message",
         author: "user",
         text,
-        mentions: routing.named,
+        mentions: named,
         // A user's message is the root of whatever branch of replies it starts.
         rootMessageId: id,
         data: {
@@ -439,10 +400,68 @@ export class Engine {
           ...(carried.length === 0 ? {} : { attachments: carried }),
           // Where the sender's folded pastes sit in `text`, kept as sent and never read.
           ...(blocks.length === 0 ? {} : { blocks }),
+          ...(conversation.taskId && input.clientId ? { clientId: id } : {}),
+          ...(conversation.taskId && input.mode === "queue"
+            ? { delivery: "queue" }
+            : {}),
           // Who on a chat platform wrote it, so the reply can be sent back there.
           ...(input.channel === undefined ? {} : { channel: input.channel }),
         },
       });
+    };
+    if (conversation.taskId) {
+      // An inline steer explicitly addresses the current executor.
+      if (
+        !this.#sendTask ||
+        input.mentions?.some((id) => id !== conversation.stewardId)
+      )
+        throw new Refusal(
+          "task_executor_only",
+          "Only the task executor can answer here.",
+        );
+      if (conversation.stewardId)
+        planned.push({
+          agentId: conversation.stewardId,
+          join:
+            input.mode !== "queue" &&
+            this.#timeline
+              .active(conversation.id)
+              .some(
+                (row) =>
+                  row.status === "working" &&
+                  row.agentId === conversation.stewardId,
+              ),
+        });
+      const message = await this.#sendTask(conversation.taskId, () =>
+        write([]),
+      );
+      return this.#sent(message);
+    }
+    // A slash command is the runtime's own only as its own turn. Steered into a running
+    // turn it arrives as ordinary text, and OAR will not run it (`conversations/slash.ts`).
+    const command =
+      files.length === 0 && this.#conversations.directChat(conversation.id)
+        ? runtimeSlash(text)
+        : undefined;
+    const replies: MessageRecord[] = [];
+    let message!: MessageRecord;
+    this.#store.transaction(() => {
+      const routing = routeMessage(conversation.kind, {
+        members: this.#conversations
+          .participants(conversation.id)
+          .map((one) => one.agentId),
+        mentions: input.mentions ?? [],
+        steward: conversation.stewardId,
+      });
+      for (const agentId of routing.targets)
+        planned.push({
+          agentId,
+          join:
+            command === undefined &&
+            input.mode !== "queue" &&
+            this.#joinable(conversation.id, agentId),
+        });
+      message = write(routing.named);
       for (const target of planned)
         if (!target.join)
           replies.push(

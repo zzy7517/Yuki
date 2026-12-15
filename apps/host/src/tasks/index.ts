@@ -45,7 +45,7 @@ import type {
   WorkspacesScanResult,
   WorkspacesSetSettingsResult,
 } from "@eta/client-contracts";
-import { askedDelivery, TASK_ARCHIVED_FILTERS } from "@eta/client-contracts";
+import { TASK_ARCHIVED_FILTERS } from "@eta/client-contracts";
 import {
   DepsTidy,
   depsRoot,
@@ -63,10 +63,10 @@ import { promisify } from "node:util";
 import type { Agents } from "../agents";
 import { onThisHost } from "../agent-files";
 import type { Attachments } from "../attachments";
-import type { Engine, SendInput } from "../conversations/engine";
+import type { Engine } from "../conversations/engine";
 import { TaskChats } from "./chats";
 import { workable } from "./status";
-import type { Conversations } from "../conversations/store";
+import type { Conversations, MessageRecord } from "../conversations/store";
 import type { MachineOf } from "../machine-work";
 import type { MachineRecord } from "../machines";
 import type { Wire } from "../pipe/wire-service";
@@ -1044,25 +1044,25 @@ export class Tasks {
 
   /** The task scheduler owns the worktree and the MCP report. A message must
    * wake that session exactly once, never a second session in the project root. */
-  async send(taskId: string, input: SendInput, id: string): Promise<void> {
+  async send(
+    taskId: string,
+    write: () => MessageRecord,
+  ): Promise<MessageRecord> {
     const task = this.board.detail(taskId);
     if (
       !task ||
       !workable(task.status) ||
       task.archivedAt ||
       task.children?.length ||
-      !this.#deps.engine.conversations.require(input.conversationId).stewardId
+      !task.executionConversationId ||
+      !this.#deps.engine.conversations.require(task.executionConversationId)
+        .stewardId
     )
       throw new Refusal(
         "task_unavailable",
         "This task has no available executor.",
       );
-    await this.board.comment(taskId, input.text, USER, {
-      clientId: id,
-      message: { id, blocks: input.blocks },
-      attachments: input.attachments ?? [],
-      delivery: input.mode ?? "steer",
-    });
+    return this.board.receive(taskId, USER, write);
   }
 
   stopTurn(taskId: string, runId: string): void {
@@ -1125,6 +1125,7 @@ export class Tasks {
       const closeChat = chatId ? this.#deps.showChat(chatId) : undefined;
       const closeTask = publish(wire, `tasks.${id}`, {
         task: () => board.detail(id)!,
+        ...(chatId ? {} : { timeline: () => this.#chats.snapshot(id) }),
         activity: () => board.activity(id),
         usage: () =>
           computeTaskUsage(this.#deps.store, id, true, this.#deps.pricing),
@@ -1422,23 +1423,6 @@ export class Tasks {
         task: board.update(args.string("taskId"), fieldsOf(args), USER),
       })),
 
-      op(
-        wire,
-        "tasks",
-        "comment",
-        async (args): Promise<TaskResults["comment"]> =>
-          await board.comment(
-            args.string("taskId"),
-            args.optionalString("body") ?? "",
-            USER,
-            {
-              clientId: args.optionalString("clientId"),
-              mentions: args.strings("mentions"),
-              attachments: args.strings("attachments"),
-              delivery: askedDelivery(args.optionalString("delivery")),
-            },
-          ),
-      ),
       /*
        * A comment's files arrive a chunk at a time, as a message's do (`attachments.ts`): the task
        * is asked for first, so a file is never uploaded for a task that is not there.

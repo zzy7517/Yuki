@@ -44,3 +44,6 @@ export function runStateText(
 ): string {
   return uiText(own[reading]?.[state] ?? words[state]);
 }
+export function isActiveRunStatus(status: TaskRunStatus): boolean {
+  return status === "queued" || status === "starting" || status === "running";
+}

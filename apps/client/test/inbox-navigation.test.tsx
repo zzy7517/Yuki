@@ -16,13 +16,9 @@ const rowB = "label:#482 Row B";
 /** The inbox page is up: its header says how many rows wait. */
 const onInbox = (app: App) =>
   app.texts().some((text) => text.trim() === "waiting for you");
-/** The task page of task `number` is drawn (its overview line is the page's own). */
 const showing = (app: App, number: number) =>
-  app
-    .texts()
-    .some(
-      (text) => text.startsWith(`#${number} `) && text.includes("Created by"),
-    );
+  app.shows("id:task-chat") &&
+  app.texts().some((text) => text.startsWith(`#${number} `));
 /** The phone's tasks page, the list without a task. */
 const taskList = (app: App) => app.shows("text:NEEDS YOU");
 
@@ -55,13 +51,12 @@ test("on a tablet the inbox list stays beside the same task page", async () => {
   await app.waitUntil(() => showing(app, 481));
   // The list did not leave: its count is still the page's, and the row is marked.
   expect(onInbox(app)).toBe(true);
-  expect(app.accessibility(rowA)?.selected).toBe(true);
+  expect(app.accessibility(`${rowA} >> nth=0`)?.selected).toBe(true);
   expect(app.accessibility(rowB)?.selected).toBe(false);
   expect(app.shows(rowB)).toBe(true);
   // The same page as the list: no inbox bar, and no way back of its own.
   expect(app.shows("label:Accept and archive")).toBe(false);
-  expect(app.shows("label:Back to tasks")).toBe(false);
-  expect(app.shows("label:Back")).toBe(false);
+  expect(app.shows("id:task-chat")).toBe(true);
 });
 
 test("on a desktop with the sidebar expanded a sidebar row opens the task page, which stays", async () => {
@@ -100,25 +95,25 @@ test("on a desktop with the sidebar collapsed, closing the task returns to the i
   expect(showing(app, 481)).toBe(false);
 });
 
-test("on a phone the way back says Tasks, and from the inbox it returns there", async () => {
+test("on a phone Back returns to the inbox or the tasks list", async () => {
   const app = await window(390, 844);
   await app.press("label:Inbox");
   await app.waitUntil(() => onInbox(app));
   await app.press(rowA);
   await app.waitUntil(() => showing(app, 481));
-  expect(app.shows("label:Back to tasks")).toBe(true);
+  expect(app.shows("label:Back")).toBe(true);
   expect(app.shows("label:Back to inbox")).toBe(false);
   expect(app.shows("label:Accept and archive")).toBe(false);
-  await app.press("label:Back to tasks");
+  await app.press("label:Back");
   await app.waitUntil(() => onInbox(app));
   // A task opened from the Tasks tab goes back to that list, as before.
   await app.press("label:Tasks");
   await app.press("text:Row B");
-  await app.waitFor("label:Back to tasks");
+  await app.waitFor("label:Back");
   expect(app.shows("label:Accept and archive")).toBe(false);
-  await app.press("label:Back to tasks");
+  await app.press("label:Back");
   await app.waitUntil(() => taskList(app));
-  expect(app.shows("label:Back to tasks")).toBe(false);
+  expect(app.shows("label:Back")).toBe(false);
 });
 
 test("a task the palette opens from the inbox page lands on the tasks page, not over the inbox", async () => {

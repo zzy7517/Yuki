@@ -142,7 +142,6 @@ describe("what the host offers", () => {
         // again by hand).
         "tasks.create",
         "tasks.update",
-        "tasks.comment",
         "tasks.delete",
         "tasks.link",
         "tasks.setParent",

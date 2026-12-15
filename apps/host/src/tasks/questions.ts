@@ -97,7 +97,7 @@ interface TaskQuestionDeps {
   store: Store;
   board: Pick<
     TaskBoard,
-    "find" | "isParent" | "comment" | "update" | "onChange" | "activity"
+    "find" | "isParent" | "postMessage" | "update" | "onChange" | "activity"
   >;
   runner: Pick<TaskRunner, "asked" | "answered" | "tell" | "workingRunOf">;
   /** Told when a question is asked, answered or cancelled: what the inbox shows moved. */
@@ -293,7 +293,7 @@ export class TaskQuestions {
     try {
       // In the executor's own words on the timeline, and not handed back to it: it is the one
       // that asked. The run that asked is reminded to stop by what the tool tells it.
-      await board.comment(
+      await board.postMessage(
         task.id,
         askedText(prompt, context, options, input.multi === true),
         actor,
@@ -381,7 +381,7 @@ export class TaskQuestions {
     // The task is worked on again before the words arrive, so a run woken by them finds it so.
     if (task.status === "blocked" && !board.isParent(task.id))
       board.update(task.id, { status: "in_progress" }, USER);
-    await board.comment(task.id, text, USER);
+    await board.postMessage(task.id, text, USER);
     return { interaction: viewOf(this.#row(id)!), answered: true };
   }
 
@@ -484,10 +484,7 @@ export class TaskQuestions {
       this.cancelPendingOf(taskId, "the task was archived");
       return;
     }
-    // A comment is the answer when it is one the executor is handed as its own, which is the
-    // reading the runner hands comments over on (`commentForExecutor`): one that names nobody, or
-    // the executor among others, and not a note. One that calls in other agents alone wakes nobody
-    // of the task's, so the question goes on waiting.
+    // Old events can still name a different agent. Only messages for the executor answer a question.
     const executor = executorOf(task);
     const asked = Number(pending.created_at);
     const answered = this.#deps.board

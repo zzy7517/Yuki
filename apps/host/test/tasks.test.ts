@@ -407,10 +407,7 @@ describe("the task board", () => {
       await inOrder(first!, third!, second!);
       // …a word on it…
       await moment();
-      await world.call("tasks", "comment", {
-        taskId: third!.id,
-        body: "Look here.",
-      });
+      await world.sendTask(third!.id, { text: "Look here." });
       await inOrder(third!, first!, second!);
       // …a step under it, which touches the parent with it: both come ahead of the rest. (They
       // are written in one write, so which of the two is first is the clock's.)
@@ -476,9 +473,8 @@ describe("the task board", () => {
       });
       const [first, second] = tasks;
       await Promise.all(tasks.map((task) => page(world, task.id)));
-      await world.call("tasks", "comment", {
-        taskId: first!.id,
-        body: "Look here.",
+      await world.sendTask(first!.id, {
+        text: "Look here.",
         clientId: "c-1",
         mentions: [agent.id],
       });
@@ -616,7 +612,7 @@ describe("the task board", () => {
           ...entry,
           kind: "comment",
           body: "Look here.",
-          data: { clientId: "c-1", mentions: [agent.id] },
+          data: { clientId: "c-1" },
         },
         {
           ...entry,
@@ -1414,10 +1410,16 @@ describe("the task board", () => {
       // …or a comment.
       await archive(world, quiet!.id);
       await putAway(world, 1);
-      await world.call("tasks", "comment", {
-        taskId: quiet!.id,
-        body: "One more thing.",
-      });
+      await world.host.product.tasks.board.postMessage(
+        quiet!.id,
+        "One more thing.",
+        { kind: "user", agentId: null },
+        {},
+      );
+      await until(
+        () => held(world, quiet!.id)?.comments === 1,
+        "the new message to reach the task page",
+      );
       expect(await statusOf(world, quiet!.id, "done")).toMatchObject({
         archivedAt: null,
         comments: 1,
@@ -1968,54 +1970,33 @@ describe("the task board", () => {
       });
       const [first, second, stage, step] = tasks;
       await Promise.all(tasks.map((task) => page(world, task.id)));
-      const comment = (taskId: string, args: Record<string, unknown>) =>
-        world.call<TaskResults["comment"]>("tasks", "comment", {
-          taskId,
-          ...args,
-        });
-
-      // A comment is some text or some files. A mention can name an agent who is not the bot's.
-      await expect(comment(first!.id, { body: "  " })).rejects.toThrow(
-        /a comment needs some text/,
+      await refused(world.sendTask(first!.id, { text: " " }), "empty");
+      await refused(
+        world.sendTask(first!.id, { text: "Look", attachments: ["a-file"] }),
+        "unknown_attachment",
       );
-      // A file nobody uploaded is not one a comment can carry (`attachments.ts`).
-      await expect(
-        comment(first!.id, { body: "Look", attachments: ["a-file"] }),
-      ).rejects.toThrow(/there is no such file to send/);
-      const called = await comment(first!.id, {
-        body: "Grace, anything to add?",
-        mentions: [other.id],
-      });
-      expect(called.activity.data).toMatchObject({ mentions: [other.id] });
-      // A retry with the same client id is the same comment.
-      const said = {
-        body: "Look here.",
-        clientId: "retry-1",
-        mentions: [agent.id],
-      };
-      const { activity: entry, task: commented } = await comment(
-        first!.id,
-        said,
+      await refused(
+        world.sendTask(first!.id, { text: "Grace?", mentions: [other.id] }),
+        "task_executor_only",
       );
-      expect(entry).toMatchObject({
-        kind: "comment",
-        runId: null,
-        actor: { kind: "user", agentId: null },
-        body: "Look here.",
-        data: { clientId: "retry-1", mentions: [agent.id] },
-      });
-      expect(commented).toMatchObject({ comments: 2 });
-      expect((await comment(first!.id, said)).activity.id).toBe(entry.id);
-      expect(held(world, first!.id)?.comments).toBe(2);
-      // Without a client id, each comment is its own.
-      const twice = await comment(first!.id, { body: "And this." });
-      expect(twice.activity.data).toEqual({});
-      expect(twice.task).toMatchObject({ comments: 3 });
-
-      // The board's row counts them.
+      const input = { text: "Look here.", clientId: "retry-1" };
+      const { message } = await world.sendTask(first!.id, input);
+      expect((await world.sendTask(first!.id, input)).message.id).toBe(
+        message.id,
+      );
       expect(
-        (await board(world, 4)).find((task) => task.id === first!.id),
-      ).toMatchObject({ comments: 3 });
+        world.host.store.get(
+          "SELECT body, data, message_id FROM task_activity WHERE task_id=? AND kind='comment'",
+          first!.id,
+        ),
+      ).toEqual({ body: null, data: "{}", message_id: message.id });
+      expect(
+        world.host.product.tasks.board.activity(first!.id).at(-1),
+      ).toMatchObject({ body: input.text, data: { clientId: input.clientId } });
+      await world.sendTask(first!.id, { text: "And this." });
+      expect(
+        (await board(world, 4)).find((t) => t.id === first!.id),
+      ).toMatchObject({ comments: 2 });
 
       // Where it is discussed moves, or is unlinked; where it came from does not.
       await expect(
@@ -2180,10 +2161,12 @@ describe("the task board", () => {
       // parent goes only once everything under it would go with it. Seven days, said now, takes
       // the two that are finished at once: no hour is waited for, and nobody sweeps by hand.
       age(10);
-      await world.call("tasks", "comment", {
-        taskId: step!.id,
-        body: "Still being talked about.",
-      });
+      await world.host.product.tasks.board.postMessage(
+        step!.id,
+        "Still being talked about.",
+        { kind: "user", agentId: null },
+        {},
+      );
       await set(7);
       expect(putAwayRows(world)).toBe(2);
       expect(ids(await putAway(world, 2)).sort()).toEqual(

@@ -4,8 +4,7 @@ import { expect, open, test } from "nsh/test";
 // usage" is on; then the total and main model, "with subtasks" on a parent, "No token data" (never
 // 0) for a task that ran without any, and nothing for one that never ran. A subtask is folded under
 // its parent in the Tasks tab, so its own usage is in the parent's "with subtasks" total, not on a
-// row of its own. The task page's Usage section is there either way, with its runs and the one
-// that reported nothing.
+// row of its own.
 const fixture = "./fixtures/task-usage.tsx";
 
 async function openWith(storage: Record<string, string> = {}) {
@@ -20,16 +19,11 @@ async function openWith(storage: Record<string, string> = {}) {
   return app;
 }
 
-test("off by default: rows say no usage, the task page still does", async () => {
+test("off by default: rows say no usage", async () => {
   const app = await openWith();
   const texts = app.texts();
   expect(texts).not.toContain("2.4M tok · gpt-5.1-codex +1");
   expect(texts).not.toContain("4.8M tok · with subtasks");
-  // The Usage section: total, the runs line, and the run with nothing reported.
-  expect(texts).toContain("Usage");
-  expect(texts).toContain("4 runs · 1 without token data");
-  expect(texts).toContain("2.4M");
-  expect(texts).toContain("No token data");
   expect(texts).not.toContain("0 tok");
 });
 

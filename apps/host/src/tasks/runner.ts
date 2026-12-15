@@ -44,10 +44,10 @@ import type {
   BoardTaskDetail,
   CommentDelivery,
   TaskActor,
-  TaskActivityView,
+  MessageView,
   TaskQueueReason,
 } from "@eta/client-contracts";
-import { commentEntry, commentNames } from "@eta/client-contracts";
+import { commentEntry } from "@eta/client-contracts";
 import type {
   InputImage,
   RefusedSessionOptions,
@@ -129,10 +129,10 @@ interface Submission {
   status: Extract<TaskRecord["status"], "in_review" | "blocked">;
 }
 
-/** Something said to a run: a comment's words. `activityId` is the comment's. */
+/** A message prepared for the runtime. */
 interface Said {
   text: string;
-  activityId?: string | undefined;
+
   /**
    * Images for the turn's first prompt. A steer is text alone (`#hand`): they wait with the
    * words for the next prompt, when the steer could not join the one under way.
@@ -152,7 +152,7 @@ interface Live {
   steering: Promise<void>;
   /** The run has been told what was said on the task; anything said later waits for it or for the next. */
   read: boolean;
-  /** The executor called `finish_task`; a mentioned agent answered in the thread. */
+  /** The executor called `finish_task`; a reviewer answered in the thread. */
   reported: boolean;
   /** The executor asked the user a question: this turn ends the run, and the task waits. */
   asked: boolean;
@@ -162,7 +162,7 @@ interface Live {
   stopped: "interrupt" | "closing" | "failed" | undefined;
   /** The reason given when `stopped` is `"failed"` or `"interrupt"`. */
   stopError?: string | undefined;
-  /** What the session last said, for a mentioned agent that never called `comment_task`. */
+  /** What the session last said, for a reviewer that never called `comment_task`. */
   said: string;
 }
 
@@ -212,7 +212,7 @@ const ROUND_REPORTING =
 const PARK_LIMIT = 20;
 
 /**
- * One line of work on a task: its executor's runs (`agentId` null) or a mentioned agent's. A run
+ * One line of work on a task: its executor's runs (`agentId` null) or a reviewer's. A run
  * waits for the previous run of its own lane, and what was said waits for the next one of it.
  */
 interface Lane {
@@ -228,7 +228,7 @@ const laneOf = (run: Pick<RunRecord, "taskId" | "agentId">): Lane => ({
   agentId: run.agentId,
 });
 
-/** Who a run's events are by: a mentioned agent's are its own; the executor's are the system's. */
+/** Who a run's events are by: a reviewer's are its own; the executor's are the system's. */
 const actorOf = (run: RunRecord): TaskActor | undefined =>
   run.agentId === null ? undefined : { kind: "agent", agentId: run.agentId };
 
@@ -302,7 +302,7 @@ const workingInAll = (where: readonly Where[]): string => {
 };
 
 /**
- * Where the work is, as a mentioned agent is told: the one directory and its branch, or the
+ * Where the work is, as a reviewer is told: the one directory and its branch, or the
  * projects a line each when the task works in several.
  */
 const workIsAt = (where: readonly Where[]): string => {
@@ -317,7 +317,7 @@ const workIsAt = (where: readonly Where[]): string => {
 
 /**
  * What the user wrote about the projects, as the executor's first brief carries it: a section of
- * its own, and only when there is something to carry. A continuation and a mentioned agent read
+ * its own, and only when there is something to carry. A continuation and a reviewer read
  * the projects in the brief above them, or are not there to work on them.
  */
 const aboutProject = (where: readonly Where[]): string | undefined => {
@@ -437,7 +437,7 @@ interface TaskRunnerDeps {
  *   its lane has ended; until then it says which it waits for. `pump` looks at the queue and is
  *   called by everything that can change the answer.
  * - **A run that starts the work waits for the task's dependencies** (its first run, a rerun:
- *   `waitsForDeps`). A comment's wake and a mentioned agent's answer do not.
+ *   `waitsForDeps`). A comment's wake and a reviewer's answer do not.
  * - **A run ends with `finish_task`.** The executor calls it to say what it did: the task moves to
  *   review (or `blocked`), its summary is a comment, and the same words are posted in the
  *   conversation the task came from, as the agent. A run that goes quiet without it is reminded
@@ -452,9 +452,8 @@ interface TaskRunnerDeps {
  *   is a prompt: it wakes the executor with another run, in the session the task already has, so it
  *   carries on from what it did rather than learning the project again. A task that is not worked
  *   on any more (`backlog`, `done`, `cancelled`) only records the comment.
- * - **Mentions.** A user's comment can mention other agents. Each is woken in a run of its own on
- *   the task (its lane: `agentId` on the run), in a session of its own; it reads the task and the
- *   work, answers in the thread and is done — it does not take the task over or move it.
+ * - **Review.** When reactToResults is on, finish_task can ask the task's creator to
+ *   review the result. Chat input only reaches the executor.
  * - **Stopping.** Interrupting a run stops its session; so does moving the task to done or
  *   cancelled. A restart ends the runs it interrupted as failures that say so; queued runs wait.
  * - **The worktree stays.** What a run left in its worktree is the work under review, and the next
@@ -654,7 +653,7 @@ export class TaskRunner implements TaskRuns {
   }
 
   /**
-   * An agent is being deleted: fail all open runs belonging to it (either as a mentioned lane or as
+   * An agent is being deleted: fail all open runs belonging to it (either as a review lane or as
    * the task executor) and clear any parked comments waiting to wake it.
    */
   stopAgent(agentId: string, reason: string): void {
@@ -687,7 +686,7 @@ export class TaskRunner implements TaskRuns {
     project?: string,
   ): Promise<void> {
     const inProject = project === undefined ? "" : `${project}: `;
-    await this.#deps.board.comment(
+    await this.#deps.board.postMessage(
       task.id,
       `${inProject}This run starts from the project's checkout: the base it was to start from, ${base}, is no longer in the repository.`,
       SYSTEM,
@@ -757,96 +756,51 @@ export class TaskRunner implements TaskRuns {
       .some((run) => run.status === "starting" || run.status === "running");
   }
 
-  /**
-   * A comment arrived on the task, and it is read: a run that is going gets it as a user message
-   * and carries on; a task with no run going is woken by it, and the comment is what the run that
-   * wakes it is asked to work on. Nothing is running that could read it and the task is not worked
-   * on any more (`backlog`, `done`, `cancelled`) — then it is a line on the timeline and nothing
-   * more.
-   *
-   * The agents a user's comment mentions are each woken in their own lane to answer it. The
-   * executor is woken only by a comment meant for it: one that mentions it, or nobody; one that
-   * mentions only others it reads if it is working. `wake: false` (a mentioned agent's answer)
-   * wakes nobody at all.
-   */
-  async deliver(
+  /** Only the task executor receives a chat message. Review jobs, if enabled,
+   * start exclusively from finish_task. */
+  async receive(
     taskId: string,
-    activity: TaskActivityView,
-    options: { wake?: boolean } = {},
+    message: MessageView,
+    wake: boolean,
   ): Promise<void> {
-    if (activity.body === null || activity.actor.kind === "system") return;
+    if (message.author === "system") return;
     const task = this.#deps.tasks.get(taskId);
-    if (task === undefined) return;
-    // A note is kept on the timeline and handed to nobody.
-    const comment = commentEntry(activity.data);
-    if (comment.delivery === "record") return;
+    if (!task) return;
+    const { files, delivery } = commentEntry(message.data);
     const who =
-      activity.actor.kind === "user"
+      message.author === "user"
         ? "the user"
-        : (this.#deps.agents.get(activity.actor.agentId ?? "")?.name ??
+        : (this.#deps.agents.get(message.agentId ?? "")?.name ??
           "another agent");
     const executor = this.#executorOf(task);
-    /**
-     * What one lane is told of it: the comment, and the files that came with it — a path it can
-     * open, or that the file stays on this host (`Attachments.tell`). Told per lane, because two
-     * agents of one comment can work on two machines.
-     */
-    const saidFor = async (agentId: string | null): Promise<Said> => {
-      const files = comment.files;
-      const id = agentId ?? executor;
-      const agent = id === null ? undefined : this.#deps.agents.get(id);
-      let lines: string[] = [];
-      let images: readonly InputImage[] = [];
-      if (files.length > 0) {
-        // Unknown, it takes none: a prompt carrying an image the runtime refuses fails the turn.
-        const handed = await this.#files.handedTo(agent);
-        const told = await this.#deps.attachments.tell(
-          { kind: "task", id: task.id },
-          files,
-          handed.onThisMachine,
-          { machineId: agent?.machineId ?? null, images: handed.images },
-        );
-        lines = [
-          "",
-          files.length === 1
-            ? "It carries this file:"
-            : "It carries these files:",
-          ...told.lines,
-        ];
-        images = told.images;
-      }
-      return {
-        text: `A comment from ${who} on task #${task.number}:\n\n${activity.body}${
-          lines.length === 0 ? "" : `\n${lines.join("\n")}`
-        }`,
-        activityId: activity.id,
-        ...(images.length === 0 ? {} : { images }),
-      };
-    };
-    const delivery = comment.delivery;
-    // Only the user calls agents in: agents mentioning each other could wake one another forever.
-    const mentions = activity.actor.kind === "user" ? comment.mentions : [];
-    for (const agentId of mentions) {
-      if (agentId === executor) continue;
-      if (this.#deps.agents.get(agentId) === undefined) {
-        this.#deps.warn(
-          `[tasks] task ${taskId} mentions agent ${agentId}, which is gone`,
-        );
-        continue;
-      }
-      this.#hand({ taskId, agentId }, await saidFor(agentId), true, delivery);
+    const agent = executor ? this.#deps.agents.get(executor) : undefined;
+    let lines: string[] = [];
+    let images: readonly InputImage[] = [];
+    if (files.length > 0) {
+      // Unknown, it takes none: a prompt carrying an image the runtime refuses fails the turn.
+      const handed = await this.#files.handedTo(agent);
+      const told = await this.#deps.attachments.tell(
+        { kind: "task", id: task.id },
+        files,
+        handed.onThisMachine,
+        { machineId: agent?.machineId ?? null, images: handed.images },
+      );
+      lines = [
+        "",
+        files.length === 1
+          ? "It carries this file:"
+          : "It carries these files:",
+        ...told.lines,
+      ];
+      images = told.images;
     }
-    const forExecutor =
-      options.wake !== false && commentNames(mentions, executor);
-    // Words left with a task that will not be worked on again are none of the runner's business,
-    // and a task with subtasks is not worked on itself: a run of it that is going (an executor
-    // above work someone put under it) still reads them, but nothing wakes one.
     this.#hand(
       { taskId, agentId: null },
-      await saidFor(null),
-      forExecutor &&
-        workable(task.status) &&
-        !this.#deps.board.isParent(task.id),
+      {
+        text: `A comment from ${who} on task #${task.number}:\n\n${message.text}${lines.length ? `\n${lines.join("\n")}` : ""}`,
+        ...(images.length ? { images } : {}),
+      },
+      wake && workable(task.status) && !this.#deps.board.isParent(task.id),
       delivery,
     );
   }
@@ -952,7 +906,7 @@ export class TaskRunner implements TaskRuns {
       // A run of the lane is in the queue or going: it will read what is waiting.
       if (this.#openIn(lane).length > 0) continue;
       const task = this.#deps.tasks.get(lane.taskId);
-      // A mentioned agent answers whatever the task's status; the executor works only a workable one.
+      // A reviewer answers whatever the task's status; the executor works only a workable one.
       if (
         task === undefined ||
         (lane.agentId === null && !workable(task.status))
@@ -1046,7 +1000,7 @@ export class TaskRunner implements TaskRuns {
   }
 
   /**
-   * A mentioned agent answers in the thread. The answer is a comment in its name that the
+   * A reviewer answers in the thread. The answer is a comment in its name that the
    * executor reads if it is working, and that wakes nobody. Returns what to tell the model.
    */
   async answer(taskId: string, agentId: string, body: string): Promise<string> {
@@ -1058,7 +1012,7 @@ export class TaskRunner implements TaskRuns {
       );
     this.requireGoing(run, "there is nothing to answer");
     const task = this.#task(taskId);
-    await this.#deps.board.comment(
+    await this.#deps.board.postMessage(
       task.id,
       body,
       { kind: "agent", agentId },
@@ -1103,7 +1057,7 @@ export class TaskRunner implements TaskRuns {
     const summary = submission.summary.trim();
     if (summary === "") throw new Error("finish_task needs a summary");
     // The comment is the executor's own words: the run that wrote it does not read it back.
-    await this.#deps.board.comment(task.id, summary, executor, {
+    await this.#deps.board.postMessage(task.id, summary, executor, {
       deliver: false,
     });
     // A task the executor found subtasks under takes its status from them, not from this run.
@@ -1113,7 +1067,7 @@ export class TaskRunner implements TaskRuns {
     live.reported = true;
     this.#deps.runs.reported(run.id);
     this.#post(task, executorId, summary);
-    // A mentioned agent's run answers in the thread; only the executor's run reports a result.
+    // A reviewer's run answers in the thread; only the executor's run reports a result.
     if (run.agentId === null && !split)
       this.#wakeMaker(task, submission.status, summary);
     return split
@@ -1197,7 +1151,7 @@ export class TaskRunner implements TaskRuns {
     if (agentId !== null) {
       if (agents.get(agentId) === undefined)
         throw new Error(
-          `the agent mentioned on this task (${agentId}) is not registered`,
+          `the reviewer of this task (${agentId}) is not registered`,
         );
     } else {
       const executor = this.#executorOf(task);
@@ -1227,7 +1181,7 @@ export class TaskRunner implements TaskRuns {
         ? undefined
         : this.#deps.agents.get(laneAgentId)?.machineId) ?? project.machineId;
     // The executor's run that starts the work (a first run, a rerun) waits for the task's
-    // dependencies; one woken by a comment carries on work that started, and a mentioned agent
+    // dependencies; one woken by a comment carries on work that started, and a reviewer
     // only answers.
     const run = runs.create(
       task.id,
@@ -1485,15 +1439,15 @@ export class TaskRunner implements TaskRuns {
     const task = tasks.get(run.taskId);
     if (task === undefined)
       return { ended: { status: "failed", error: "The task is gone." } };
-    const mentioned = run.agentId !== null;
+    const reviewing = run.agentId !== null;
     const agentId = run.agentId ?? this.#executorOf(task);
     const agent = agentId === null ? undefined : agents.get(agentId);
     if (agent === undefined)
       return {
         ended: {
           status: "failed",
-          error: mentioned
-            ? `The agent mentioned on this task (${agentId}) is not registered.`
+          error: reviewing
+            ? `The reviewer of this task (${agentId}) is not registered.`
             : `${capitalized(executorGoneText(task))}.`,
         },
       };
@@ -1541,7 +1495,7 @@ export class TaskRunner implements TaskRuns {
     return await this.#turns(run, live, {
       task,
       agent,
-      mentioned,
+      reviewing,
       session: record,
       name: `#${task.number} ${task.title}`,
       prompt: "",
@@ -1627,16 +1581,16 @@ export class TaskRunner implements TaskRuns {
     const task = tasks.get(run.taskId);
     if (task === undefined)
       return { ended: { status: "failed", error: "The task is gone." } };
-    // The executor, or the agent this lane is: a mentioned agent answers, it does not execute.
-    const mentioned = run.agentId !== null;
+    // The executor, or the agent this lane is: a reviewer answers, it does not execute.
+    const reviewing = run.agentId !== null;
     const agentId = run.agentId ?? this.#executorOf(task);
     const agent = agentId === null ? undefined : agents.get(agentId);
     if (agent === undefined)
       return {
         ended: {
           status: "failed",
-          error: mentioned
-            ? `The agent mentioned on this task (${agentId}) is not registered.`
+          error: reviewing
+            ? `The reviewer of this task (${agentId}) is not registered.`
             : `${capitalized(executorGoneText(task))}.`,
         },
       };
@@ -1820,7 +1774,7 @@ export class TaskRunner implements TaskRuns {
     if (live.stopped !== undefined) return { ended: { status: "interrupted" } };
 
     runs.running(run.id);
-    if (!mentioned && task.status !== "in_progress" && !board.isParent(task.id))
+    if (!reviewing && task.status !== "in_progress" && !board.isParent(task.id))
       board.update(task.id, { status: "in_progress" }, SYSTEM);
     board.runEvent(task.id, {
       kind: "run_started",
@@ -1834,9 +1788,9 @@ export class TaskRunner implements TaskRuns {
     // on, anything said is this run's to read or the next one's.
     const words = [...this.#unpark(laneOf(run)), ...live.pending.splice(0)];
     live.read = true;
-    const told = mentioned
+    const told = reviewing
       ? // The work is in the projects, whichever directory this agent answers from.
-        this.#mentionedOf(task, agent.name, where, carriesOn)
+        this.#reviewBrief(task, agent.name, where, carriesOn)
       : carriesOn
         ? this.#carryOnOf(task, where, words.length > 0)
         : this.#promptOf(task, where);
@@ -1861,7 +1815,7 @@ export class TaskRunner implements TaskRuns {
     return await this.#turns(run, live, {
       task,
       agent,
-      mentioned,
+      reviewing,
       session,
       name,
       prompt,
@@ -1906,7 +1860,7 @@ export class TaskRunner implements TaskRuns {
     work: {
       task: Task;
       agent: AgentSnapshot;
-      mentioned: boolean;
+      reviewing: boolean;
       session: SessionRecord;
       name: string;
       prompt: string;
@@ -1915,7 +1869,7 @@ export class TaskRunner implements TaskRuns {
     },
   ): Promise<{ ended: Ended }> {
     const { board, runs } = this.#deps;
-    const { task, agent, mentioned, session, name } = work;
+    const { task, agent, reviewing, session, name } = work;
     let prompt = work.prompt;
     let images = work.images;
     let first = work.first;
@@ -1941,7 +1895,7 @@ export class TaskRunner implements TaskRuns {
         });
       };
       try {
-        outcome = mentioned
+        outcome = reviewing
           ? await turn()
           : await this.#deps.chats.turn(
               task.id,
@@ -2001,10 +1955,10 @@ export class TaskRunner implements TaskRuns {
         images = next.flatMap((item) => item.images ?? []).slice(0, MAX_IMAGES);
         continue;
       }
-      if (mentioned) {
+      if (reviewing) {
         // An answer that never went to the thread goes there now: what it said last is it.
         if (!live.reported && live.said.trim() !== "")
-          await board.comment(
+          await board.postMessage(
             task.id,
             live.said,
             { kind: "agent", agentId: agent.id },
@@ -2111,7 +2065,7 @@ export class TaskRunner implements TaskRuns {
         : `It came from the conversation "${conversation.name}" (id ${conversation.id}); your result is posted there.`,
       aboutProject(where),
       `## Where you work\n\n${workingInAll(where)}`,
-      `## Reporting\n\n${REPORTING}\n- The user may comment on the task while you work; their comments reach you as messages, and a comment left once this run has ended wakes another one, in this session. Other agents the user mentions on the task answer in its thread; their answers reach you while you work.\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.\n- get_task shows the whole task with its timeline.`,
+      `## Reporting\n\n${REPORTING}\n- The user may send you messages while you work. A follow-up after you finish starts another run in this session.\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.\n- get_task shows the whole task with its timeline.`,
     ]
       .filter((part) => part !== undefined)
       .join("\n\n");
@@ -2147,11 +2101,8 @@ export class TaskRunner implements TaskRuns {
     ].join("\n\n");
   }
 
-  /**
-   * What a mentioned agent is told: whose task it is, that it is asked for its view and not to take
-   * the work over, where the work is, and how to answer. The comment that called it in follows.
-   */
-  #mentionedOf(
+  /** The task creator reviews a submitted result if the board's review option is enabled. */
+  #reviewBrief(
     task: Task,
     name: string,
     where: readonly Where[],
@@ -2162,13 +2113,13 @@ export class TaskRunner implements TaskRuns {
       executorId === null ? undefined : this.#deps.agents.get(executorId)?.name;
     return [
       carriesOn
-        ? `You were mentioned on task #${task.number}, "${task.title}", again. This is the session you answered in before: what is above is your own reading and your own answers.`
-        : `You are ${name}, and you were mentioned on task #${task.number}, "${task.title}". ${executor === undefined ? "Another agent" : executor} is its executor and does the work; the user asked for you in the task's thread. You are not taking the task over: read it, look at the work if that helps, and answer.`,
+        ? `Review the latest result of task #${task.number}, "${task.title}". Your previous review is above.`
+        : `You are ${name}. Review the result of task #${task.number}, "${task.title}", which you created. ${executor ?? "Another agent"} executed the task. Read the work and give feedback.`,
       carriesOn
         ? undefined
         : `## The task\n\n${task.description.trim() === "" ? "(no description)" : task.description.trim()}`,
-      `## Where the work is\n\n${workIsAt(where)}. The executor works there too: change nothing unless the comment asks you to.`,
-      `## Answering\n\n- comment_task posts your answer in the task's thread, in your name; the user and the executor read it there. When you have answered, stop: there is nothing to finish, and you are woken again in this session the next time you are mentioned.\n- If you stop without comment_task, what you said last is posted as your answer.\n- get_task shows the whole task with its timeline.`,
+      `## Where the work is\n\n${workIsAt(where)}. The executor works there too. Leave the work unchanged during review.`,
+      `## Answering\n\n- comment_task posts your answer in the task's thread, in your name; the user and the executor read it there. Stop once you have posted your review.\n- If you stop without comment_task, what you said last is posted as your answer.\n- get_task shows the whole task with its timeline.`,
       "What you were asked is below.",
     ]
       .filter((part) => part !== undefined)

@@ -1,37 +1,24 @@
+import { isActiveRunStatus } from "./run-state";
 import type {
-  AttachmentView,
   BoardTaskDetail,
   BoardTaskStatus,
   BoardTaskView,
-  CommentDelivery,
-  TaskActivityView,
-  TaskRunView,
 } from "@eta/client-contracts";
 import type { Layout } from "../../components";
 import { effect, signal } from "nsh";
-import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { problemText } from "../../services/problem-text";
-import { isActiveRunStatus } from "./run-log";
 
 export type TaskDetailState = ReturnType<typeof createTaskDetailState>;
 
-export function createTaskDetailState(props: {
-  id: string;
-  layout: Layout;
-  docked?: boolean;
-}) {
+export function createTaskDetailState(props: { id: string; layout: Layout }) {
   const host = useHost();
-  const retryTick = signal(0);
   const target = () => `tasks.${props.id}`;
-  follow(() => {
-    retryTick();
-    return target();
-  });
+  follow(target);
   const task = () => host.section<BoardTaskDetail>(target(), "task");
-  const missing = () => Boolean(host.state().missing[target()]);
+
   // Opening a task's page asks the host to look for open PRs in its worktrees once.
   const scannedPrs = new Set<string>();
   effect(() => {
@@ -44,10 +31,6 @@ export function createTaskDetailState(props: {
       .call("pullRequests", "scanTask", { taskId: id })
       .catch(() => scannedPrs.delete(id));
   });
-  const retryTask = () => {
-    retryTick.update((count) => count + 1);
-    host.reconnect();
-  };
   const load = useLoadState({
     targets: () => [target()],
     ready: () => task() !== undefined,
@@ -66,36 +49,16 @@ export function createTaskDetailState(props: {
   const gone = () =>
     (seen() && !!host.state().targets.tasks && !listed()) ||
     load.failure() === "missing";
-  const pendingComments = signal<TaskActivityView[]>([]);
-  const activity = () => {
-    const hostItems = host.list<TaskActivityView>(target(), "activity");
-    const pending = pendingComments();
-    if (!pending.length) return hostItems;
-    return [...hostItems, ...pending];
-  };
-  const posting = signal(false);
-  let lastStatusTarget: BoardTaskStatus | undefined;
+
   const archive = signal(false);
-  const editing = signal(false);
-  const panel = signal(false);
-  const plan = signal(false);
-  const editTitle = signal("");
-  const editDescription = signal("");
-  /** The desktop page's title and description, each edited in place on its own. */
-  const renaming = signal(false);
-  const describing = signal(false);
-  const log = signal<TaskRunView | undefined>(undefined);
+  const submitting = signal(false);
+  let lastStatusTarget: BoardTaskStatus | undefined;
+  const phone = () => props.layout === "phone";
   const status = signal(false);
   /** The status a change is on its way to, until the host answers. */
   const changing = signal<BoardTaskStatus | undefined>(undefined);
   /** Why the last status change failed, under the status until the menu opens again. */
   const statusError = signal("");
-  const review = signal<"done" | "todo" | undefined>(undefined);
-  const feedback = signal("");
-  const submitting = signal(false);
-  const replacing = signal(false);
-  const cancelling = signal(false);
-  const search = signal("");
   const executor = () =>
     host.agent(task()?.assigneeAgentId ?? task()?.createdBy.agentId);
   const activeArchiveTargets = () => {
@@ -112,154 +75,11 @@ export function createTaskDetailState(props: {
       return false;
     });
   };
-  /**
-   * Over a parent's comment box, as on the web: a task with subtasks does not run itself, so its
-   * comment starts no run. Not while a run of its executor is going (one splitting the task), since
-   * that run does read it. Every task takes comments, whatever its status (the host's rule).
-   */
-  const parentHint = (item: BoardTaskDetail) =>
-    item.subtasks != null &&
-    !item.runs.some(
-      (run) => run.agentId === null && isActiveRunStatus(run.status),
-    );
-  const cancelledEdges = () =>
-    (task()?.waitingOn ?? []).filter(
-      (edge) => edge.state === "cancelled" && edge.via === null,
-    );
-  let feedbackId: string | undefined;
-  const phone = () => props.layout === "phone";
-  const side = () => props.layout === "desktop" && !props.docked;
-  /** The last comment tried, with its id: a retry of the same words is the same comment. */
-  let attempt: { key: string; id: string } | undefined;
-  /** Posts a comment optimistically (reusing idempotent `clientId` on retry); preserves input on failure. */
-  async function post(
-    text: string,
-    mentions: string[] = [],
-    attachments: readonly AttachmentView[] = [],
-    onSuccess?: () => void,
-    delivery: CommentDelivery = "steer",
-  ): Promise<boolean> {
-    const body = text.trim();
-    if ((!body && !attachments.length) || posting()) return false;
-    posting.set(true);
-    // The same words, the same files, the same delivery: a retry of the same comment.
-    const key = JSON.stringify([
-      body,
-      attachments.map((file) => file.id),
-      delivery,
-    ]);
-    if (attempt?.key !== key) attempt = { key, id: crypto.randomUUID() };
-    const clientId = attempt.id;
-    const optimisticRow: TaskActivityView = {
-      id: `optimistic-${clientId}`,
-      kind: "comment",
-      actor: { kind: "user", agentId: null },
-      body,
-      runId: null,
-      data: attachments.length ? { attachments } : {},
-      createdAt: Date.now(),
-    };
-    pendingComments.update((all) => [
-      ...all.filter((entry) => entry.id !== optimisticRow.id),
-      optimisticRow,
-    ]);
-    try {
-      await host.call("tasks", "comment", {
-        taskId: props.id,
-        body,
-        clientId,
-        mentions: mentions.length ? mentions : undefined,
-        attachments: attachments.length
-          ? attachments.map((file) => file.id)
-          : undefined,
-        ...(delivery === "steer" ? {} : { delivery }),
-      });
-      attempt = undefined;
-      onSuccess?.();
-      return true;
-    } catch (problem) {
-      showToast({
-        title: uiText("saveFailed"),
-        body: problem instanceof Error ? problem.message : String(problem),
-        tone: "red",
-        action: {
-          label: uiText("retry"),
-          onPress: () => void post(text, mentions, attachments, onSuccess),
-        },
-      });
-      return false;
-    } finally {
-      pendingComments.update((all) =>
-        all.filter((entry) => entry.id !== optimisticRow.id),
-      );
-      posting.set(false);
-    }
-  }
   async function mutate(work: () => Promise<void>) {
     if (submitting()) return;
     submitting.set(true);
     await host.action(work);
     submitting.set(false);
-  }
-  function applyTitle(title: string) {
-    void host
-      .optimistic(props.id, { title }, () =>
-        host.call("tasks", "update", { taskId: props.id, title }),
-      )
-      .catch((problem: unknown) => {
-        editTitle.set(title);
-        showToast({
-          title: uiText("saveFailed"),
-          body: problem instanceof Error ? problem.message : String(problem),
-          tone: "red",
-          action: {
-            label: uiText("retry"),
-            onPress: () => applyTitle(title),
-          },
-        });
-      });
-  }
-  /** Saves the title being edited in place optimistically; an empty or unchanged one is dropped. */
-  function saveTitle() {
-    const title = editTitle().trim();
-    if (!renaming()) return;
-    renaming.set(false);
-    if (!title || title === task()?.title) return;
-    applyTitle(title);
-  }
-  function applyDescription(text: string, attachments: AttachmentView[]) {
-    void host
-      .optimistic(
-        props.id,
-        { description: text, descriptionAttachments: attachments },
-        () =>
-          host.call("tasks", "update", {
-            taskId: props.id,
-            description: text,
-            attachments: attachments.map((file) => file.id),
-          }),
-      )
-      .catch((problem: unknown) => {
-        editDescription.set(text);
-        showToast({
-          title: uiText("saveFailed"),
-          body: problem instanceof Error ? problem.message : String(problem),
-          tone: "red",
-          action: {
-            label: uiText("retry"),
-            onPress: () => applyDescription(text, attachments),
-          },
-        });
-      });
-  }
-  /**
-   * Saves `text` (the description editor's Markdown) and its files optimistically; rolls back and
-   * preserves text on error.
-   */
-  function saveDescription(text: string, attachments: AttachmentView[] = []) {
-    editDescription.set(text);
-    describing.set(false);
-    applyDescription(text, attachments);
   }
   function retryStatus() {
     if (lastStatusTarget) change(lastStatusTarget);
@@ -281,8 +101,7 @@ export function createTaskDetailState(props: {
     statusError.set("");
     changing.set(next);
     status.set(false);
-    cancelling.set(false);
-    review.set(undefined);
+
     void host
       .optimistic(props.id, { status: next }, () =>
         host.call("tasks", "update", { taskId: props.id, status: next }),
@@ -298,98 +117,20 @@ export function createTaskDetailState(props: {
         if (changing() === next) changing.set(undefined);
       });
   }
-  function submitReview(next: "done" | "todo") {
-    if (next === "done") {
-      change("done");
-      return;
-    }
-    const body = feedback().trim();
-    if (!body) return;
-    void mutate(async () => {
-      feedbackId ??= crypto.randomUUID();
-      await host.call("tasks", "comment", {
-        taskId: props.id,
-        body,
-        clientId: feedbackId,
-      });
-      feedbackId = undefined;
-      feedback.set("");
-      review.set(undefined);
-    });
-  }
-  function resolveBlock(replacement?: string) {
-    void mutate(async () => {
-      const edges = cancelledEdges();
-      if (replacement)
-        await host.call("tasks", "addDependency", {
-          taskId: props.id,
-          dependsOn: replacement,
-        });
-      for (const edge of edges)
-        await host.call("tasks", "removeDependency", {
-          taskId: props.id,
-          dependsOn: edge.taskId,
-        });
-      replacing.set(false);
-    });
-  }
-  function updateFeedback(value: string) {
-    if (!submitting() && value !== feedback()) {
-      feedbackId = undefined;
-      feedback.set(value);
-    }
-  }
-  function stop(run: TaskRunView) {
-    void mutate(async () => {
-      await host.call("tasks", "interrupt", {
-        taskId: props.id,
-        runId: run.id,
-      });
-    });
-  }
   return {
-    get id() {
-      return props.id;
-    },
-    activity,
     task,
-    missing,
-    retryTask,
     load,
     gone,
-    posting,
     retryStatus,
     archive,
-    editing,
-    panel,
-    plan,
-    editTitle,
-    editDescription,
-    renaming,
-    describing,
-    saveTitle,
-    saveDescription,
-    log,
     status,
     changing,
     statusError,
-    review,
-    feedback,
     submitting,
-    replacing,
-    cancelling,
-    search,
     executor,
     activeArchiveTargets,
-    parentHint,
     phone,
-    side,
-    post,
     mutate,
     change,
-    submitReview,
-    resolveBlock,
-    stop,
-    updateFeedback,
   };
 }
