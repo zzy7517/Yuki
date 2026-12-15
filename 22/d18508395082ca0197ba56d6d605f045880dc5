@@ -1,0 +1,42 @@
+docs/adr/0002-task-conversations.md
+  s_8c6bcc42f9642b::t_031385bd5ab316 25
+  s_8c6bcc42f9642b::t_fd36ab0d7e0449 41-42
+apps/host/src/conversations/engine.ts
+  s_8c6bcc42f9642b::t_66eb5673c7a23c 291,397-400,520-530,534,948,1819,1956
+apps/host/src/conversations/execution.ts
+  s_8c6bcc42f9642b::t_388efb31161346 17
+apps/host/src/conversations/store.ts
+  s_8c6bcc42f9642b::t_b623d79a289592 1171-1174,1179
+apps/host/src/product.ts
+  s_8c6bcc42f9642b::t_3d3d9304760782 1235,1238,1252,1255
+apps/host/src/tasks/chats.ts
+  s_8c6bcc42f9642b::t_beb3bb56afcc69 8,187-245,255,260-261,271,275,284
+apps/host/src/tasks/conversation.ts
+  s_8c6bcc42f9642b::t_b62a13a843e990 8,66,294,298
+apps/host/src/tasks/index.ts
+  s_8c6bcc42f9642b::t_e777f5200f67f5 436,454,524,1063-1065
+apps/host/src/tasks/runner.ts
+  s_8c6bcc42f9642b::t_a4bebe59d95103 40,135
+apps/host/src/tasks/runs.ts
+  s_8c6bcc42f9642b::t_00fd2cbf45432e 167-176
+apps/host/test/task-runs.test.ts
+  s_8c6bcc42f9642b::t_5b54fe5dceaafb 813-865,1038,1068-1076,2487-2488,2495-2497,2529-2533,2543-2546
+todo.md
+  s_8c6bcc42f9642b::t_0d41e44c2ff1ae 159-160
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "22d18508395082ca0197ba56d6d605f045880dc5",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
