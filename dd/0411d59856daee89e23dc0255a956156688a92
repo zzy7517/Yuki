@@ -1,0 +1,126 @@
+apps/host/src/migrations/0029-task-message-events.sql
+  s_8c6bcc42f9642b::t_5a68ce4c5b3497 1-4
+packages/client-contracts/src/tasks.ts
+  s_8c6bcc42f9642b::t_5d3afc2161bd39 179,323,680,706-707,713-715,857-858,954,956,969
+  s_8c6bcc42f9642b::t_bd3be28fa20d23 12-14,16-17,24
+packages/client-contracts/test/task-entries.test.ts
+  s_8c6bcc42f9642b::t_5d3afc2161bd39 78-85,88,90-91
+apps/client/test/fixtures/inbox-navigation.tsx
+  s_8c6bcc42f9642b::t_5d3afc2161bd39 176-199
+  s_8c6bcc42f9642b::t_8cf0e350acf20d 107,109-112,149-169
+apps/client/test/fixtures/task-usage.tsx
+  s_8c6bcc42f9642b::t_5d3afc2161bd39 8
+  s_8c6bcc42f9642b::t_12e1af0d398a62 1
+apps/host/src/tasks/runs.ts
+  s_8c6bcc42f9642b::t_5d3afc2161bd39 15,38,41,131,179,209
+apps/host/src/tasks/index.ts
+  s_8c6bcc42f9642b::t_5a68ce4c5b3497 48
+  s_8c6bcc42f9642b::t_a2daacfc0be2d9 66,69,1047-1050,1057-1059,1065,1128
+apps/host/src/conversations/store.ts
+  s_8c6bcc42f9642b::t_5a68ce4c5b3497 230-231,244,277,297,299
+apps/host/src/tasks/board.ts
+  s_8c6bcc42f9642b::t_5a68ce4c5b3497 23-24,46,119,121,150,666,777-779,781,788,806,809,812,938,1489
+  s_8c6bcc42f9642b::t_5d3afc2161bd39 114
+  s_8c6bcc42f9642b::t_002dfa8c980759 122,789-804,808,811,813
+apps/host/test/task-runs.test.ts
+  s_8c6bcc42f9642b::t_5d3afc2161bd39 625-675,697,1253,1282,5575,5625
+  s_8c6bcc42f9642b::t_6380246ee7ea1a 44,510,544-545,554,556-557,623-624,676,692-696,1082,1160,1189,1224,1248-1252,1277-1281,1347,3272,3400,3436,3858,3895,4158,5379,5552,5576-5581,5589-5590,5596,5620-5624,5666
+apps/client/src/pages/tasks/task-detail-dialogs.tsx
+  s_8c6bcc42f9642b::t_4e4f8b6e1492dc 4-5
+README.md
+  s_8c6bcc42f9642b::t_96bc39047a220e 10,38-39,75,153
+apps/host/src/tasks/runner.ts
+  s_8c6bcc42f9642b::t_5a68ce4c5b3497 47,50,132,135,155,165,215,231,305,320,440,455-456,656,689,759-761,763,766,768-769,771,773,776-795,799-803,909,1003,1015,1060,1070,1154,1184,1442,1449-1450,1498,1584-1585,1592-1593,1777,1791,1793,1818,1863,1872,1898,1958,1961
+  s_8c6bcc42f9642b::t_e81bda3f39f7f1 764,2068,2104-2105,2116-2117,2121-2122
+apps/client/src/pages/chat/conversation.tsx
+  s_8c6bcc42f9642b::t_dccba7e28c4dc5 65
+  s_8c6bcc42f9642b::t_f26fcfb63b4df6 138,183-184,498,1136-1141
+VENDORED.md
+  s_8c6bcc42f9642b::t_1ece31abcbe040 192
+  s_8c6bcc42f9642b::t_96bc39047a220e 125
+apps/client/src/pages/tasks/task-detail-state.ts
+  s_8c6bcc42f9642b::t_4e4f8b6e1492dc 21,52,54-56,104
+  s_8c6bcc42f9642b::t_5d3afc2161bd39 16,19
+  s_8c6bcc42f9642b::t_dccba7e28c4dc5 1
+apps/host/src/tasks/conversation-tools.ts
+  s_8c6bcc42f9642b::t_5a68ce4c5b3497 71,698
+apps/host/src/tasks/questions.ts
+  s_8c6bcc42f9642b::t_5a68ce4c5b3497 100,296,384
+  s_8c6bcc42f9642b::t_86532cf4d0ca31 487
+apps/client/src/pages/tasks/run-state.ts
+  s_8c6bcc42f9642b::t_dccba7e28c4dc5 48-49
+  s_8c6bcc42f9642b::t_f89533a29d73af 47
+apps/host/src/tasks/store.ts
+  s_8c6bcc42f9642b::t_5a68ce4c5b3497 515,777-778,780-781,794,801-802,812
+  s_8c6bcc42f9642b::t_ab815dc7f53f08 779
+apps/host/src/tasks/tools.ts
+  s_8c6bcc42f9642b::t_5a68ce4c5b3497 97,317,470-474
+  s_8c6bcc42f9642b::t_5d3afc2161bd39 794
+  s_8c6bcc42f9642b::t_83fb8fcc9de052 17,31,475-477,784-785,824,827
+todo.md
+  s_8c6bcc42f9642b::t_96bc39047a220e 139-140
+  s_8c6bcc42f9642b::t_a09217492508d2 134-138,141-142
+apps/client/src/pages/tasks/task-detail.tsx
+  s_8c6bcc42f9642b::t_4e4f8b6e1492dc 2-3,34-36,119-129
+  s_8c6bcc42f9642b::t_fcc4cbe297540b 150-154
+apps/host/src/tasks/chats.ts
+  s_8c6bcc42f9642b::t_5a68ce4c5b3497 4,7,40,42,46-55,57-58,64,66,207,209,213-217,221-222
+  s_8c6bcc42f9642b::t_fa9f27eb074af6 5-6,68-71,96-158,169,188-203,206,210-211,223,225
+apps/client/test/task-usage.test.tsx
+  s_8c6bcc42f9642b::t_5d3afc2161bd39 7
+  s_8c6bcc42f9642b::t_886757142f78f9 22
+apps/client/test/chat-task-navigation.test.tsx
+  s_8c6bcc42f9642b::t_b2c7539f7594e4 111-113,129,200-201
+apps/client/test/density.test.tsx
+  s_8c6bcc42f9642b::t_f1f3ac99dd638b 19
+apps/client/test/external-runtime-bounds.test.tsx
+  s_8c6bcc42f9642b::t_21381e22a0422b 141,143-146
+apps/client/test/fixtures/external-runtime-bounds.tsx
+  s_8c6bcc42f9642b::t_02557e35e402dd 256,304,318,360-376
+apps/client/test/fixtures/optimistic-updates.tsx
+  s_8c6bcc42f9642b::t_9f7c4db979d195 10,116
+apps/client/test/fixtures/status-select.tsx
+  s_8c6bcc42f9642b::t_bdeab873b637af 13,54,62-78
+apps/client/test/fixtures/task-question.tsx
+  s_8c6bcc42f9642b::t_b40464b5a943f6 35,103-119
+apps/client/test/fixtures/tool-input.tsx
+  s_8c6bcc42f9642b::t_59a63102b98301 8-9,119-121,123-132
+apps/client/test/inbox-navigation.test.tsx
+  s_8c6bcc42f9642b::t_92fd2c2da25c3a 20-21,54,59,98,104,107,112,114,116
+apps/client/test/status-select.test.tsx
+  s_8c6bcc42f9642b::t_e1cae636500ef7 36,121,149
+apps/host/src/conversations/engine.ts
+  s_8c6bcc42f9642b::t_f1398fd6a47fb5 131,151-154,373-411,422-437,464
+apps/host/src/product.ts
+  s_8c6bcc42f9642b::t_7b57b8406166ca 405
+apps/host/test/attachment-files.test.ts
+  s_8c6bcc42f9642b::t_15ca63605a73e6 312-316,337
+apps/host/test/conversation-tools.test.ts
+  s_8c6bcc42f9642b::t_a13317e5330ec6 239,244
+apps/host/test/ssh-agents.test.ts
+  s_8c6bcc42f9642b::t_60a2c395c024e9 1304-1305
+apps/host/test/tasks.test.ts
+  s_8c6bcc42f9642b::t_1da9ac60b2be22 410,476-477,615,1413-1422,1973-1976,1978-1985,1988-1999,2164-2169
+apps/host/test/workspaces.test.ts
+  s_8c6bcc42f9642b::t_59c8b1d7924749 588
+apps/host/test/world.ts
+  s_8c6bcc42f9642b::t_c69a3a1c27bb23 299-305
+tools/tla/OpAnnounce.cfg
+  s_8c6bcc42f9642b::t_656e39da1a91d7 30
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "dd0411d59856daee89e23dc0255a956156688a92",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
