@@ -1,0 +1,25 @@
+apps/client/src/pages/tasks/facts.ts
+  s_9e1ddc2a7fea3e::t_f61e3402d79e39 3
+docs/state-machines.md
+  s_9e1ddc2a7fea3e::t_88c4f86d2b584f 5,9,15,140,147-148,151-155,159-171,181-188,410-463,495-496,503,507-519,588,591,606,608,628-651,658,660,674,692,699-700
+tools/tla/SessionLifecycle.cfg
+  s_9e1ddc2a7fea3e::t_ab1ad381009991 17-20
+tools/tla/SessionLifecycle.tla
+  s_9e1ddc2a7fea3e::t_c92a0a6a6e58d4 6-17,38,52,54-56,63-70,185,211-219
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1ac011d3d078aaaa0eb891493b4aa306f52244cf",
+  "prompts": {},
+  "sessions": {
+    "s_9e1ddc2a7fea3e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3626c156-2e07-4645-af84-41710a867890",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
