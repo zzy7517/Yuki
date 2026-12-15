@@ -35,7 +35,6 @@ import { Attachments } from "./attachments";
 import type { Args } from "./wire";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
 import { slashCatalog } from "./conversations/slash";
-import { RESTART_TEXT } from "./conversations/store";
 import {
   ChatTitles,
   namingSettings,
@@ -390,8 +389,9 @@ export function registerProduct(deps: ProductDeps): Product {
     taskMessages: {
       record: (taskId, write) => tasks.recordMessage(taskId, write),
       pump: () => tasks.pump(),
+      stop: (id, runId) => tasks.stopTurn(id, runId),
+      retry: (id, inputs) => tasks.retry(id, inputs),
     },
-    stopTask: (taskId, runId) => tasks.stopTurn(taskId, runId),
     store,
     agents,
     projects,
@@ -1186,6 +1186,9 @@ export function registerProduct(deps: ProductDeps): Product {
         answer,
       });
     }),
+    op(wire, "conversations", "retry", (args) =>
+      engine.retry(args.string("conversationId"), args.string("messageId")),
+    ),
     // Edit a user message, drop what came after it, and re-run from there.
     op(wire, "conversations", "rewind", async (args) =>
       engine.rewind({
@@ -1403,9 +1406,7 @@ export function registerProduct(deps: ProductDeps): Product {
     tasks,
     usage,
     recover(): void {
-      const touched = engine.timeline.failInterrupted(RESTART_TEXT);
-      engine.recoverQueued();
-      if (touched.length > 0) moved(touched);
+      engine.recover();
     },
     channels,
     dispose(): void {

@@ -213,15 +213,23 @@ export class TaskChats {
         // The runtime may have finished successfully without submitting a report.
         const last = timeline.window(id, 1).messages[0];
         if (last?.status !== "failed") {
+          const request = timeline.lastTaskRequest(id);
           timeline.append({
             conversationId: id,
+            replyToId: request?.id ?? null,
+            rootMessageId: request?.id ?? null,
             kind: "message",
             author: "agent",
             agentId: this.engine.conversations.require(id).stewardId,
             status: "failed",
             text: event.body,
             createdAt: event.createdAt,
-            data: { taskRunId: event.runId },
+            data: {
+              taskRunId: event.runId,
+              ...(last?.data.taskRunId === event.runId && last.data.inputIds
+                ? { inputIds: last.data.inputIds }
+                : {}),
+            },
           });
         }
       }

@@ -1,15 +1,19 @@
 // A scheduled run's conversation, adapted from eta (MIT, see VENDORED.md).
 import type { InputImage } from "@botiverse/oar";
-import type { AgentMessage } from "@eta/client-contracts";
+import type { AgentMessage, MessageView } from "@eta/client-contracts";
 import type { AgentSnapshot } from "../agents";
-import { MAX_IMAGES } from "../attachments";
 import type { Engine } from "../conversations/engine";
 import type { TaskExecution } from "../conversations/execution";
 import { Unavailable } from "../sessions";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import type { TaskBoard } from "./board";
-import type { TaskBriefing, Said, Where } from "./briefing";
+import {
+  reporting,
+  type TaskBriefing,
+  type Said,
+  type Where,
+} from "./briefing";
 import type { RunFailure, RunRecord, TaskRunStore } from "./runs";
 import type { TaskRecord } from "./store";
 
@@ -20,11 +24,6 @@ export interface Ended {
   error?: string | undefined;
   failure?: RunFailure | undefined;
 }
-
-const NUDGE =
-  "You stopped without calling finish_task. If the task is done, call finish_task now with a " +
-  "summary of where it stands. If you need the user to decide something, call ask_user: it ends " +
-  "this run and the task waits for their answer. Otherwise carry on.";
 
 function failureFromThrown(error: unknown): RunFailure | undefined {
   if (typeof error !== "object" || error === null || !("code" in error))
@@ -65,8 +64,7 @@ type Start = { where: Where[]; started: () => void } | { resume: true };
  * one reminder when the executor stops without submitting a report. */
 export class TaskConversation {
   #execution?: TaskExecution;
-  readonly #pending: Said[] = [];
-  #read = false;
+  inputStarted = false;
   remote = false;
   reported: boolean;
   asked: boolean;
@@ -83,7 +81,7 @@ export class TaskConversation {
     this.reported = run.reported;
     this.asked = run.asked;
     this.remote = resume;
-    this.#read = resume;
+    this.inputStarted = resume;
   }
 
   get nativeId() {
@@ -97,24 +95,11 @@ export class TaskConversation {
     this.stopError ??= error;
     this.#execution?.active?.stop();
   }
-  remaining() {
-    return this.#read && !this.stopped ? this.#pending.splice(0) : undefined;
-  }
-  steer(said: Said) {
-    const active = this.#execution?.active;
-    if (!active) this.#pending.push(said);
-    else
-      void active.steer(said.text, said.images).then(
-        (accepted) => {
-          if (!accepted) this.#pending.push(said);
-        },
-        (error) => {
-          this.deps.warn(
-            `[tasks] could not steer run ${this.run.id}: ${messageOf(error)}`,
-          );
-          this.#pending.push(said);
-        },
-      );
+  trySteer(input: MessageView | { text: string }) {
+    const work = this.#execution;
+    if (!work?.active || this.reported || this.asked || this.stopped)
+      return false;
+    return this.deps.engine.trySteer(work.active, input, work.agent.id);
   }
 
   async start(
@@ -178,6 +163,9 @@ export class TaskConversation {
       if (this.stopped) return { ended: { status: "interrupted" } };
       source.started();
       const inputs = engine.queue.inputs(conversationId, run.agentId);
+      execution.inputIds = inputs.flatMap((input) =>
+        input.message_id ? [input.message_id] : [],
+      );
       const words: Said[] = [];
       for (const input of inputs) {
         if (input.message_id) {
@@ -192,7 +180,6 @@ export class TaskConversation {
             );
         } else if (input.note) words.push({ text: input.note });
       }
-      words.push(...this.#pending.splice(0));
       const { prompt, images } = await this.briefing.initial(
         task,
         agent,
@@ -204,7 +191,7 @@ export class TaskConversation {
       );
       const through = inputs.at(-1)?.seq;
       execution.onInputStarted = () => {
-        this.#read = true;
+        this.inputStarted = true;
         if (through !== undefined)
           engine.queue.consumed(conversationId, run.agentId, through);
       };
@@ -263,13 +250,6 @@ export class TaskConversation {
           },
         };
       }
-      // Comments that came while the turn was ending go in with the next.
-      if (this.#pending.length > 0) {
-        const next = this.#pending.splice(0);
-        prompt = next.map((item) => item.text).join("\n\n");
-        images = next.flatMap((item) => item.images ?? []).slice(0, MAX_IMAGES);
-        continue;
-      }
       if (run.agentId !== null) {
         // An answer that never went to the thread goes there now: what it said last is it.
         if (!this.reported && lastAnswer.trim() !== "")
@@ -291,9 +271,7 @@ export class TaskConversation {
       if (current?.nudged !== true) {
         runs.nudged(run.id);
         board.runEvent(run.taskId, { kind: "run_nudged", runId: run.id });
-        prompt = execution.live.session.answerQuestion
-          ? "Call finish_task with the result when done. If you need a decision, use the built-in question tool. Otherwise carry on."
-          : NUDGE;
+        prompt = reporting(execution.live.session.answerQuestion !== undefined);
         continue;
       }
       return {

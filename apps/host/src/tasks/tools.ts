@@ -49,12 +49,7 @@ import {
   titleEntry,
   unarchivedEntry,
 } from "@eta/client-contracts";
-import { serveMcpTools } from "@botiverse/oar/mcp";
-import type {
-  HostTool,
-  HostToolResult,
-  ServedMcpTools,
-} from "@botiverse/oar/mcp";
+import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import { branchOf } from "@yuki/reposcan";
 import type { TaskBoard } from "./board";
 import { ARCHIVED_RULE, archivedNote, archivedSaid } from "./archived";
@@ -458,10 +453,7 @@ function runTools(
 
   const comment: HostTool = {
     name: "comment_task",
-    description:
-      `Post a progress note on this task, on its timeline. It does not end your run. To have the ` +
-      `user decide something, use ask_user: a question in a comment does not stop you, and ` +
-      `nobody is told to answer it. ${ARCHIVED_RULE}`,
+    description: `Post a progress note without ending this turn. Use the question tool for decisions. ${ARCHIVED_RULE}`,
     inputSchema: schema({
       body: { type: "string", description: "What to say" },
     }),
@@ -646,10 +638,7 @@ function runTools(
   const ask: HostTool = {
     name: "ask_user",
     description:
-      "Ask the user one question and end this run. The question appears in the user's inbox and " +
-      "on the task, the task is blocked until they answer, and their answer starts your next run " +
-      "in this session. Use it only when the answer changes the work and you cannot pick a " +
-      "reasonable default yourself; offer options when there are a few obvious ones.",
+      "Pause this task and end the run. The question stays in the inbox until answered. Prefer the built-in question tool when you can wait in this turn.",
     inputSchema: schema(
       {
         question: {
@@ -726,13 +715,7 @@ function runTools(
   const finish: HostTool = {
     name: "finish_task",
     description:
-      "Say that you are done with this task, or that you cannot go on for a reason that is not a " +
-      "question for the user (something they must do elsewhere, say). The summary is your reply in the task chat " +
-      "and is also posted in the conversation the task came from. Do not repeat it in a " +
-      "separate reply. The task moves to review for the user to accept. Say what you did, the result (the " +
-      "branch, files, anything to look at) and what the user should check. To have the user " +
-      "decide something, use ask_user instead. Call it when you are done: a run that stops " +
-      "without it is reminded once, then fails.",
+      "Submit your final reply once. The summary appears in this chat and the source chat. Do not repeat it in a separate message.",
     inputSchema: schema(
       {
         summary: {
@@ -743,7 +726,7 @@ function runTools(
           type: "string",
           enum: ["in_review", "blocked"],
           description:
-            "in_review (the default) when the work is done; blocked when you cannot go on and you are not asking the user anything (ask_user is for that)",
+            "Use in_review for completed work (default) or blocked for an external obstacle.",
         },
       },
       ["summary"],
@@ -829,12 +812,4 @@ export function taskTools(
   return task !== undefined && executorOf(task) !== who.agentId
     ? reviewTools(deps, who)
     : runTools(deps, who);
-}
-
-/** The tools of one task session, served over MCP: the server a runtime session is opened with. */
-export function serveTaskTools(
-  deps: TaskToolDeps,
-  who: { agentId: string; taskId: string },
-): Promise<ServedMcpTools> {
-  return serveMcpTools({ name: TOOLS_SERVER, tools: taskTools(deps, who) });
 }

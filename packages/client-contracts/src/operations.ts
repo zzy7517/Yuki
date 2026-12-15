@@ -78,6 +78,7 @@ export const OPERATION_ACTIONS = {
     "commands",
     "resetContext",
     "answerAsk",
+    "retry",
     "rewind",
     "read",
     "history",

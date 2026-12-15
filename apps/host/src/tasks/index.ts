@@ -98,7 +98,8 @@ import {
 } from "./archiver";
 import { assigneeScopeFor, resolveAssignee } from "./assignee";
 import { landingStatus, TaskDrafts } from "./drafts";
-import { serveConversationTools } from "./conversation-tools";
+import { serveMcpTools } from "@botiverse/oar/mcp";
+import { conversationTools, DISPATCH_INSTRUCTIONS } from "./conversation-tools";
 import { TaskProposals } from "./proposals";
 import { anyRuleOn, WorkspaceCleanup, type WorkspaceMachine } from "./cleanup";
 import { OpenPullRequests } from "./pull-requests";
@@ -108,7 +109,7 @@ import { TaskStore } from "./store";
 import { TaskRunStore, viewOf as runViewOf } from "./runs";
 import { TaskRunner } from "./runner";
 import { gitHere } from "./workspace";
-import { serveTaskTools } from "./tools";
+import { taskTools, TOOLS_SERVER } from "./tools";
 
 const run = promisify(execFile);
 
@@ -887,67 +888,62 @@ export class Tasks {
     }
   }
 
-  /**
-   * The host's tools for one task session, served over MCP (`tools.ts`): what its runtime session
-   * is opened with. `agentId` is the agent the session is, `taskId` the task it works on; a call
-   * says neither, so each session has a server of its own.
-   */
-  #serveExecutorTools(
-    agentId: string,
-    taskId: string,
-  ): Promise<TaskToolServer> {
-    return serveTaskTools(
-      {
-        board: this.board,
-        runner: this.#runner,
-        agentOf: (id) => this.#deps.agents.get(id),
-        proposals: this.#proposals,
-        questions: this.#questions,
-        agentNamed: (name) => this.#agentNamed(name),
-        assigneeFits: (taskId, agentId, subtask) =>
-          this.#assigneeFits(taskId, agentId, subtask),
-      },
-      { agentId, taskId },
-    );
-  }
-
-  /** Bind tools to the conversation on both open and remote reattachment.
-   * A source chat keeps its dispatch tools even if it created the task. */
+  /** One OAR server per session. The conversation determines tool scope
+   * on both open and reattachment, including private reviewer sessions. */
   serveConversationTools(
     agentId: string,
     conversationId: string,
   ): Promise<TaskToolServer> {
     const conversation = this.#deps.conversations.get(conversationId);
     if (!conversation) throw new Error("The conversation is gone.");
-    if (conversation.taskId)
-      return this.#serveExecutorTools(agentId, conversation.taskId);
-    return serveConversationTools(
-      {
-        board: this.board,
-        agents: this.#deps.agents,
-        projects: this.#deps.projects,
-        conversations: this.#deps.conversations,
-        primary: this.#deps.primary,
-        machineName: (machineId) => this.#machineName(machineId),
-        machineOnline: (machineId) =>
-          this.#onThisHost(machineId) ||
-          this.#deps.ssh?.standing(machineId) === "online",
-        agentOf: (id) => this.#deps.agents.get(id),
-        proposals: this.#proposals,
-        assigneeFits: (conversationId, agentId, parentId, projectId) =>
-          this.#conversationAssigneeFits(
-            conversationId,
-            agentId,
-            parentId,
-            projectId,
-          ),
-        inbox: this.#inbox,
-        ...(this.#deps.turnOf === undefined
-          ? {}
-          : { turnOf: this.#deps.turnOf }),
-      },
-      { agentId, conversationId },
-    );
+    const shared = {
+      board: this.board,
+      agentOf: (id: string) => this.#deps.agents.get(id),
+      proposals: this.#proposals,
+    };
+    const { taskId } = conversation;
+    const tools = taskId
+      ? taskTools(
+          {
+            ...shared,
+            runner: this.#runner,
+            questions: this.#questions,
+            agentNamed: (name) => this.#agentNamed(name),
+            assigneeFits: (id, agent, subtask) =>
+              this.#assigneeFits(id, agent, subtask),
+          },
+          { agentId, taskId },
+        )
+      : conversationTools(
+          {
+            ...shared,
+            agents: this.#deps.agents,
+            projects: this.#deps.projects,
+            conversations: this.#deps.conversations,
+            primary: this.#deps.primary,
+            machineName: (machineId) => this.#machineName(machineId),
+            machineOnline: (machineId) =>
+              this.#onThisHost(machineId) ||
+              this.#deps.ssh?.standing(machineId) === "online",
+            assigneeFits: (conversationId, agentId, parentId, projectId) =>
+              this.#conversationAssigneeFits(
+                conversationId,
+                agentId,
+                parentId,
+                projectId,
+              ),
+            inbox: this.#inbox,
+            ...(this.#deps.turnOf === undefined
+              ? {}
+              : { turnOf: this.#deps.turnOf }),
+          },
+          { agentId, conversationId },
+        );
+    return serveMcpTools({
+      name: TOOLS_SERVER,
+      tools,
+      ...(taskId ? {} : { instructions: DISPATCH_INSTRUCTIONS }),
+    });
   }
 
   /** What a machine is called in a sentence: this one, or the SSH host's own name. */
@@ -1017,7 +1013,7 @@ export class Tasks {
 
   /** The task scheduler owns the worktree and the MCP report. A message must
    * wake that session exactly once, never a second session in the project root. */
-  recordMessage(taskId: string, write: () => MessageRecord): MessageRecord {
+  #requireExecutor(taskId: string) {
     const task = this.board.detail(taskId);
     if (
       !task ||
@@ -1032,6 +1028,15 @@ export class Tasks {
         "task_unavailable",
         "This task has no available executor.",
       );
+  }
+
+  retry(taskId: string, inputs: MessageRecord[]) {
+    this.#requireExecutor(taskId);
+    this.#runner.rerun(taskId, inputs);
+  }
+
+  recordMessage(taskId: string, write: () => MessageRecord): MessageRecord {
+    this.#requireExecutor(taskId);
     return this.board.recordMessage(taskId, USER, write);
   }
 

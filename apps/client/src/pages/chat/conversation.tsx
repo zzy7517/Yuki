@@ -301,10 +301,9 @@ export function Conversation(props: {
       }),
     );
   }
-  /** Rewind deletes later messages. Only offer it for an explicit, loaded user source. */
+  /** Retry the last failed turn in place. Editing and older hosts use rewind only in ordinary chats. */
   function retryFor(reply: MessageView) {
     if (
-      !canRewrite() ||
       reply.status !== "failed" ||
       reply.kind !== "message" ||
       reply.author !== "agent" ||
@@ -322,8 +321,32 @@ export function Conversation(props: {
         source.author === "user" &&
         source.kind === "message" &&
         source.seq < reply.seq
-      )
-        return () => rewindFrom(source);
+      ) {
+        if (
+          members().length === 1 &&
+          !props.captain &&
+          (host.state().ops.length === 0 || host.can("conversations.retry"))
+        ) {
+          if (
+            id !== reply.replyToId ||
+            indexed().rows.at(-1)?.id !== reply.id ||
+            archived() ||
+            runningReplies() ||
+            !canCompose() ||
+            (props.execution &&
+              (!reply.data.taskRunId || reply.data.taskReport))
+          )
+            return undefined;
+          return () =>
+            void host.action(() =>
+              host.call("conversations", "retry", {
+                conversationId: props.id,
+                messageId: reply.id,
+              }),
+            );
+        }
+        return canRewrite() ? () => rewindFrom(source) : undefined;
+      }
     }
     return undefined;
   }

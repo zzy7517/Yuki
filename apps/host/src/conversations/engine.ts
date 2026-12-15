@@ -142,10 +142,11 @@ interface SendInput {
 
 interface EngineDeps {
   taskMessages?: {
+    stop(taskId: string, runId: string): void;
+    retry(taskId: string, inputs: MessageRecord[]): void;
     record(taskId: string, write: () => MessageRecord): MessageRecord;
     pump(): void;
   };
-  stopTask?: (taskId: string, runId: string) => void;
   store: Store;
   agents: Agents;
   projects: Projects;
@@ -224,7 +225,6 @@ const ENDED: ReadonlySet<MessageStatus> = new Set([
 
 export class Engine {
   readonly #taskMessages: EngineDeps["taskMessages"];
-  readonly #stopTask: EngineDeps["stopTask"];
   readonly #store: Store;
   readonly #conversations: Conversations;
   readonly queue: ConversationQueue;
@@ -267,7 +267,6 @@ export class Engine {
 
   constructor(deps: EngineDeps) {
     this.#taskMessages = deps.taskMessages;
-    this.#stopTask = deps.stopTask;
     this.#store = deps.store;
     this.queue = new ConversationQueue(deps.store);
     this.#conversations = new Conversations(deps.store, deps);
@@ -438,9 +437,13 @@ export class Engine {
     // The board records a reference in the same transaction. Its run_queued
     // event reserves the reply once the scheduler has assigned a run ID.
     const direct = !taskId && this.#conversations.directChat(conversation.id);
-    const reserve = (row: MessageRecord, agentId: string) => {
+    const reserve = (
+      row: MessageRecord,
+      agentId: string,
+      queued = input.mode === "queue",
+    ) => {
       const reply = this.#timeline.reply(conversation.id, agentId, row);
-      if (direct && input.mode === "queue") this.queue.add(row, reply);
+      if (direct && queued) this.queue.add(row, reply);
       replies.push(reply);
     };
     const message =
@@ -460,22 +463,10 @@ export class Engine {
     const joined: string[] = [];
     for (const { agentId, join: running } of planned) {
       if (!running) continue;
-      try {
-        const prepared = await this.messageFor(conversation, agentId, message);
-        if (
-          running === this.#joinable(conversation.id, agentId) &&
-          (await running.steer(prepared.text, prepared.images))
-        ) {
-          this.#conversations.setSeen(conversation.id, agentId, prepared.seen);
-          joined.push(agentId);
-          continue;
-        }
-      } catch (error) {
-        this.#warn(
-          `[conversations] could not steer ${agentId}: ${messageOf(error)}`,
-        );
+      if (await this.trySteer(running, message, agentId)) {
+        joined.push(agentId);
+        continue;
       }
-      if (!scheduler) reserve(message, agentId);
     }
     if (joined.length !== planned.filter((target) => target.join).length)
       this.#store.transaction(() => {
@@ -487,6 +478,10 @@ export class Engine {
           joined,
         });
         if (scheduler) this.queue.add(message);
+        else
+          for (const { agentId, join } of planned)
+            if (join && !joined.includes(agentId))
+              reserve(message, agentId, true);
       });
     if (scheduler && !joined.length) scheduler.pump();
     const queueText = command ?? message.text;
@@ -536,9 +531,37 @@ export class Engine {
 
   /** Recover only explicit single-agent queue entries. A group or a reply
    * already handed to a runtime retains the normal interruption semantics. */
-  recoverQueued() {
+  recover() {
+    const touched = this.#timeline.failInterrupted(RESTART_TEXT);
+    if (touched.length) this.#changed(touched);
     for (const row of this.queue.replies())
       this.#schedule(row.conversation_id, row.agent_id, row.id);
+  }
+
+  /** Recheck the same turn after loading files. A report, stop, or new
+   * turn during upload sends the input back to the caller for queueing. */
+  async trySteer(
+    running: Running,
+    input: MessageRecord | { text: string },
+    agentId: string,
+  ) {
+    try {
+      if (!("conversationId" in input)) return await running.steer(input.text);
+      const conversation = this.#conversations.require(input.conversationId);
+      const prepared = await this.messageFor(conversation, agentId, input);
+      if (
+        running !== this.#joinable(conversation.id, agentId) ||
+        !(await running.steer(prepared.text, prepared.images))
+      )
+        return false;
+      this.#conversations.setSeen(conversation.id, agentId, prepared.seen);
+      return true;
+    } catch (error) {
+      this.#warn(
+        `[conversations] could not steer ${agentId}: ${messageOf(error)}`,
+      );
+      return false;
+    }
   }
 
   /** Prepare an incoming message for a live turn or its next scheduled run. */
@@ -689,6 +712,77 @@ export class Engine {
       : { retracted: true, message };
   }
 
+  /** Retry by reply ID. A repeated request for that failure must never
+   * start another turn, even when its replacement has already finished. */
+  retry(conversationId: string, replyId: string): SendResult {
+    const conversation = this.#conversations.require(conversationId);
+    const failed = this.#timeline.get(replyId);
+    const source = failed?.replyToId && this.#timeline.get(failed.replyToId);
+    if (
+      conversation.kind === "captain" ||
+      conversation.archived ||
+      !failed ||
+      failed.conversationId !== conversationId ||
+      failed.status !== "failed" ||
+      failed.author !== "agent" ||
+      !failed.agentId ||
+      failed.data.taskReport ||
+      failed.data.event === "task_result" ||
+      !source ||
+      source.conversationId !== conversationId ||
+      source.kind !== "message" ||
+      source.author !== "user" ||
+      source.seq >= failed.seq ||
+      !this.#conversations.directChat(conversationId) ||
+      !this.#conversations.participant(conversationId, failed.agentId)
+    )
+      throw new Refusal("unknown_message", "This reply cannot be retried.");
+    if (
+      this.#timeline
+        .repliesTo(source.id)
+        .some((reply) => reply.seq > failed.seq)
+    )
+      return this.#sent(source);
+    if (
+      conversation.lastSeq !== failed.seq ||
+      this.#timeline.active(conversationId).length
+    )
+      throw new Refusal("busy", "Only the latest failed reply can be retried.");
+    this.#wakeThere(conversation);
+    if (conversation.taskId) {
+      if (!this.#taskMessages || typeof failed.data.taskRunId !== "string")
+        throw new Refusal("task_unavailable", "The task is unavailable.");
+      const ids = failed.data.inputIds;
+      const inputs =
+        Array.isArray(ids) && ids.length
+          ? ids.map((id) => {
+              const row = typeof id === "string" && this.#timeline.get(id);
+              if (
+                !row ||
+                row.conversationId !== conversationId ||
+                row.kind !== "message"
+              )
+                throw new Refusal(
+                  "unknown_message",
+                  "An input of this turn is missing.",
+                );
+              return row;
+            })
+          : [source];
+      this.#taskMessages.retry(conversation.taskId, inputs);
+    } else {
+      const agentId = failed.agentId;
+      const reply = this.#store.transaction(() => {
+        const row = this.#timeline.reply(conversationId, agentId, source);
+        this.queue.add(source, row);
+        return row;
+      });
+      this.#schedule(conversationId, agentId, reply.id);
+    }
+    this.#changed([conversationId]);
+    return this.#sent(source);
+  }
+
   /**
    * Edit a user message and re-run from there: stop what is in flight, drop every row after it,
    * clear each member's session, and queue new replies to the (possibly edited) prompt. The kept
@@ -799,19 +893,13 @@ export class Engine {
     )
       return [];
     if (row.status === "stopping") return [row];
-    if (typeof row.data.taskRunId === "string") {
-      const taskId = this.#conversations.require(row.conversationId).taskId;
-      if (taskId && this.#stopTask) {
-        this.#stopTask(taskId, row.data.taskRunId);
-        this.#timeline.transition(
-          row.id,
-          ["working", "waiting_for_input"],
-          "stopping",
-        );
-        return [this.#timeline.get(row.id) ?? row];
-      }
-    }
-    if (row.status === "queued") {
+    const runId = row.data.taskRunId;
+    const { taskId } = this.#conversations.require(row.conversationId);
+    // Withdraw scheduled work and mark the run as interrupted. The same
+    // running turn below handles cancellation for either kind of chat.
+    if (taskId && typeof runId === "string" && this.#taskMessages)
+      this.#taskMessages.stop(taskId, runId);
+    else if (row.status === "queued") {
       const sessionId =
         row.agentId === null
           ? undefined
@@ -1285,7 +1373,11 @@ export class Engine {
       const reply =
         this.#timeline.active(id).find((row) => row.data.taskRunId === runId) ??
         this.#timeline.reply(id, agent.id, trigger);
-      this.#timeline.setData(reply.id, { ...reply.data, taskRunId: runId });
+      this.#timeline.setData(reply.id, {
+        ...reply.data,
+        taskRunId: runId,
+        ...(work.inputIds?.length ? { inputIds: work.inputIds } : {}),
+      });
       this.#timeline.transition(reply.id, ["queued"], "working");
       this.#conversations.setSession(id, agent.id, work.session.id);
       this.#conversations.setSeen(id, agent.id, trigger.seq);

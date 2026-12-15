@@ -1232,6 +1232,9 @@ export interface ConversationArgs {
      */
     attachments?: string[];
   };
+  /** Retry the last failed single-agent reply without discarding the transcript.
+   * messageId is the failed reply. Its original user input is reused. */
+  retry: { conversationId: string; messageId: string };
   /**
    * Edit a user message and re-run from it: stop replies in flight, drop every row after it, clear
    * each member's session, optionally replace its `text`, and queue new replies. Refused while a
@@ -1378,6 +1381,7 @@ export interface ConversationResults {
   setSteward: { conversation: ConversationSummary };
   send: SendResult;
   rewind: SendResult;
+  retry: SendResult;
   retract: { retracted: boolean; message?: MessageView };
   resetContext: { cleared: number };
   answerAsk: { answered: boolean };
