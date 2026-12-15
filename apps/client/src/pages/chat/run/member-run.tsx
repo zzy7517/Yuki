@@ -2,7 +2,6 @@ import type {
   LogBlock,
   MessageView,
   SessionViewSections,
-  TaskRunView,
   TranscriptSection,
   ViewCore,
 } from "@eta/client-contracts";
@@ -86,26 +85,6 @@ function savedLog(
     : steps;
 }
 
-/** A finished run's length, "13m 47s"; a running one's clock, "1:04:17". */
-function runLength(ms: number, clockFace: boolean) {
-  const seconds = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = seconds % 60;
-  if (clockFace)
-    return h
-      ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
-      : `${m}:${String(s).padStart(2, "0")}`;
-  if (h) return `${h}h ${m}m`;
-  return m ? `${m}m ${s}s` : `${s}s`;
-}
-
-/**
- * One run read whole: its header (who, when, how it went), its timing strip and every step, then
- * what it said. A task run's log, a member's latest run, or a reply's process: `taskRun` bounds it
- * by the run's times, `reply` by where the reply's run sits in the session, and a finished reply
- * the session no longer holds is read from what its row kept.
- */
 /** The bar of a run's timing, and a row of its legend under it. */
 const timingBarHeight = 8;
 const legendRowHeight = { phone: 16, desktop: 20 } as const;
@@ -116,11 +95,6 @@ export function MemberRun(props: {
   agentId: string;
   phone: boolean;
   reply?: MessageView;
-  taskRun?: TaskRunView;
-  nextRunAt?: number;
-  executorName?: string;
-  /** Replaces the date and thinking level after the name, such as a task run's caption. */
-  meta?: string;
   /** Inserts that cut this reply, in order, for a saved log whose steers keep no words. */
   inserts?: MessageView[];
   /** Tabs drawn in the header row before Expand and Close, off a phone (the member's Inspect). */
@@ -174,19 +148,10 @@ export function MemberRun(props: {
     props.reply !== undefined &&
     replyLive() &&
     runInView(transcript()?.messages ?? [], runFromOf(props.reply.data));
-  /**
-   * Whether the run in flight in the session is the one this panel reads. A reply's only once its
-   * own run is in the view; a task run's only while the task says it runs.
-   */
-  const runIsRead = () =>
-    props.taskRun
-      ? props.taskRun.status === "running"
-      : !props.reply || replyRunInView();
-  const running = () => core()?.running === true && runIsRead();
+  const running = () =>
+    core()?.running === true && (!props.reply || replyRunInView());
   const stream = () =>
-    running() || (!props.taskRun && !props.reply)
-      ? core()?.streaming
-      : undefined;
+    running() || !props.reply ? core()?.streaming : undefined;
   effect(() => {
     if (!running() || !online()) return;
     now.set(Date.now());
@@ -196,11 +161,6 @@ export function MemberRun(props: {
 
   const rows = computed(() => {
     const messages = transcript()?.messages ?? [];
-    if (props.taskRun) {
-      const from = props.taskRun.startedAt ?? props.taskRun.createdAt;
-      const until = props.nextRunAt ?? Infinity;
-      return messages.filter((entry) => entry.at >= from && entry.at < until);
-    }
     if (props.reply)
       return (
         replyRun(
@@ -223,13 +183,10 @@ export function MemberRun(props: {
   const timing = computed(() =>
     transcriptTiming(rows(), stream(), running() ? now() : undefined),
   );
-  const stamp = () =>
-    rows()[0]?.at ?? props.taskRun?.startedAt ?? props.reply?.createdAt;
+  const stamp = () => rows()[0]?.at ?? props.reply?.createdAt;
   const failure = () => {
     if (running() || blocks().some((block) => block.type === "error"))
       return undefined;
-    if (props.taskRun)
-      return props.taskRun.error ? problemText(props.taskRun.error) : undefined;
     const from = rows()[0]?.seq;
     const failed = systems()?.rows.findLast(
       (entry) =>
@@ -249,47 +206,6 @@ export function MemberRun(props: {
     ),
   );
 
-  /** A task run's state: a small mark, its word, and how long it took. */
-  const runState = () => {
-    const run = props.taskRun;
-    if (!run) return undefined;
-    const start = run.startedAt ?? run.createdAt;
-    const active =
-      run.status === "running" ||
-      run.status === "starting" ||
-      run.status === "queued";
-    const color =
-      run.status === "failed"
-        ? c().red
-        : run.status === "completed"
-          ? c().green
-          : active
-            ? c().blue
-            : c().muted;
-    const word = uiText(
-      run.status === "completed"
-        ? "done"
-        : run.status === "interrupted"
-          ? "runStatusStopped"
-          : run.status,
-    );
-    if (run.status === "running")
-      return {
-        color,
-        word: `${word} ${runLength(now() - start, true)}`,
-        took: "",
-      };
-    return {
-      color,
-      word,
-      took:
-        run.finishedAt && run.startedAt
-          ? uiText("runTook", {
-              duration: runLength(run.finishedAt - run.startedAt, false),
-            })
-          : "",
-    };
-  };
   const details = () => [running() ? uiText("running") : "", thinkingText()];
 
   function toggleAll() {
@@ -337,60 +253,34 @@ export function MemberRun(props: {
         >
           <AgentFace id={props.agentId} size={avatar.sm} />
           <Label variant="small" weight={weight.regular} lines={1}>
-            {props.executorName ??
-              host.agent(props.agentId)?.name ??
-              uiText("agent")}
+            {host.agent(props.agentId)?.name ?? uiText("agent")}
           </Label>
-          <If when={runState()}>
-            {(state) => (
-              <View style={{ ...row, flex: 1, minWidth: 0, gap: space[8] }}>
-                <StatusDot color={state().color} />
-                <Label variant="small" lines={1}>
-                  {state().word}
-                </Label>
-                <If when={state().took}>
-                  <Label
-                    variant="small"
-                    tone="muted"
-                    lines={1}
-                    style={{ flex: 1, minWidth: 0 }}
-                  >
-                    {`· ${state().took}`}
-                  </Label>
-                </If>
-              </View>
-            )}
-          </If>
-          <If when={props.phone && !runState()}>
+          <If when={props.phone}>
             <Label
               variant="small"
               tone="muted"
               lines={1}
               style={{ flex: 1, minWidth: 0 }}
             >
-              {props.meta ??
-                [stamp() ? runDate(stamp()!) : "", ...details()]
-                  .filter(Boolean)
-                  .join(" · ")}
+              {[stamp() ? runDate(stamp()!) : "", ...details()]
+                .filter(Boolean)
+                .join(" · ")}
             </Label>
           </If>
           <If when={!props.phone}>
-            <If when={!runState() && !props.meta && stamp()}>
+            <If when={stamp()}>
               <Label variant="caption" tone="muted" lines={1}>
                 {runDate(stamp()!)}
               </Label>
             </If>
-            <If when={!runState()}>
-              <Label
-                variant="small"
-                tone="muted"
-                lines={1}
-                style={{ flex: 1, minWidth: 0 }}
-              >
-                {props.meta ??
-                  (stamp() ? "· " : "") + details().filter(Boolean).join(" · ")}
-              </Label>
-            </If>
+            <Label
+              variant="small"
+              tone="muted"
+              lines={1}
+              style={{ flex: 1, minWidth: 0 }}
+            >
+              {(stamp() ? "· " : "") + details().filter(Boolean).join(" · ")}
+            </Label>
             {props.tabs}
             <View
               role="button"
@@ -541,8 +431,7 @@ export function MemberRun(props: {
           />
         </View>
       </If>
-      {/* A task's execution log shows its bar; a reply's process and a member's inspect do not. */}
-      <SmoothScroll style={grow} scrollbar={!!props.taskRun}>
+      <SmoothScroll style={grow} scrollbar={false}>
         <View style={{ padding: inset }}>
           <Each of={visible()} key={(block) => block.id}>
             {(block, index) => (
@@ -573,42 +462,14 @@ export function MemberRun(props: {
               </View>
             )}
           </Each>
-          {/* A task run says it failed in its header; the reason is the
-              body's last line, in plain ink. */}
-          <If when={!props.taskRun && failure()}>
+          <If when={failure()}>
             {(reason) => (
               <Label variant="small" tone="red" style={{ marginTop: space[8] }}>
                 {`${uiText("runFailed")} · ${reason()}`}
               </Label>
             )}
           </If>
-          <If
-            when={
-              props.taskRun && !visible().length && transcript() && online()
-            }
-          >
-            <Label tone="muted" variant="small">
-              {uiText("noRunRecords")}
-            </Label>
-          </If>
-          <If when={props.taskRun ? failure() : undefined}>
-            {(reason) => (
-              <Label
-                variant="small"
-                tone="mutedInk"
-                style={{ marginTop: visible().length ? space[8] : space[4] }}
-              >
-                {reason()}
-              </Label>
-            )}
-          </If>
-          <If
-            when={
-              !visible().length &&
-              !failure() &&
-              !(props.taskRun && transcript() && online())
-            }
-          >
+          <If when={!visible().length && !failure()}>
             <If
               when={
                 !!target &&

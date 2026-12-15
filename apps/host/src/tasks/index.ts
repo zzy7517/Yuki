@@ -8,11 +8,9 @@
  * the actions do is the board's (`board.ts`), what runs a task is the runner's (`runner.ts`), and
  * this file reads the arguments and publishes. Every action here is the user's.
  *
- * Changed from eta: no cordis, so it is a class that registers (`register()`), on this host's
- * `wire.ts`; the actions of what this host does not have are not registered: usage (`usage`) and
- * files with a comment (`attach`, `unattach`, `attachment`: a comment sent with files is
- * refused); whether a project is a git repository is
- * asked of the host's git in a child process, not over eta's transport; and of
+ * The board registers with this host's wire. Task descriptions use the task attachment
+ * methods. Follow-ups use the execution conversation, with the same task as file owner.
+ * The host checks repositories with git in a child process. Of
  * `workspaceChooser` only the half a user's task meets is here, the choice it makes when nothing
  * was asked for. Its refusal of a worktree where there is no repository meets only an agent's
  * proposal in eta, and comes back with the agents' tools: a user's task is never refused its
@@ -1091,9 +1089,9 @@ export class Tasks {
 
     /** A task's page, from its creation (or the startup) until it is deleted. */
     const shown = new Map<string, () => void>();
-    const show = (id: string): void => {
+    const show = (id: string, mode: "new" | "restore"): void => {
       if (shown.has(id)) return;
-      const chatId = this.#chats.ensure(id);
+      const chatId = this.#chats.ensure(id, mode);
       const closeChat = chatId ? this.#deps.showChat(chatId) : undefined;
       const closeTask = publish(wire, `tasks.${id}`, {
         task: () => board.detail(id)!,
@@ -1108,7 +1106,8 @@ export class Tasks {
       });
     };
     // Every task has its page, archived or not.
-    for (const task of board.list({ archived: "include" })) show(task.id);
+    for (const task of board.list({ archived: "include" }))
+      show(task.id, "restore");
     for (const task of board.list({ archived: "include" }))
       this.#syncInbox(task.id);
     this.#scanDrafts();
@@ -1141,7 +1140,7 @@ export class Tasks {
         { eager: true },
       ),
       board.onChange(({ taskId, kind }) => {
-        if (kind === "created") show(taskId);
+        if (kind === "created") show(taskId, "new");
         if (kind === "removed") {
           shown.get(taskId)?.();
           shown.delete(taskId);

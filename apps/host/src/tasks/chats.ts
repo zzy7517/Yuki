@@ -1,17 +1,14 @@
-import {
-  commentEntry,
-  type AgentMessage,
-  type TaskActor,
-  type MessageView,
-  type TimelineSection,
-  type CommentDelivery,
-  type TaskActivityView,
+import type {
+  TaskActor,
+  TimelineSection,
+  CommentDelivery,
+  TaskActivityView,
 } from "@eta/client-contracts";
 import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
-import { replyOf } from "../conversations/reply";
 import type { Projects } from "../projects";
 import { newId, type Store } from "../store";
+import { legacyHistory, taskRequest } from "./history";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 
 /** The board schedules work and owns the working directory. The transcript, including
@@ -29,7 +26,10 @@ export class TaskChats {
     return this.engine.conversations.taskChatId(taskId);
   }
 
-  ensure(taskId: string): string | undefined {
+  ensure(
+    taskId: string,
+    mode: "new" | "restore" = "restore",
+  ): string | undefined {
     const existing = this.id(taskId);
     if (existing) return existing;
     const task = this.tasks.get(taskId);
@@ -61,8 +61,30 @@ export class TaskChats {
         },
         { taskId, projects, agentOf: (id) => this.agents.get(id) },
       );
-      const { messages, session } = this.history(task, chat.id);
-      for (const message of messages) this.engine.timeline.append(message);
+      const timeline = this.engine.timeline;
+      if (mode === "new") {
+        timeline.append(taskRequest(task, chat.id));
+        return chat.id;
+      }
+      // Creating the chat, copying its transcript and replacing inline comments
+      // with references commit together. A restart sees all of them or none.
+      const { messages, session, comments } = legacyHistory(
+        this.store,
+        this.tasks,
+        task,
+        chat.id,
+      );
+      for (const message of messages) {
+        timeline.append(message);
+        const activityId = comments.get(message.id);
+        if (activityId)
+          this.store.run(
+            "UPDATE task_activity SET message_id = ?, body = NULL, data = '{}' WHERE id = ? AND task_id = ? AND kind = 'comment' AND message_id IS NULL",
+            message.id,
+            activityId,
+            taskId,
+          );
+      }
       if (session && member)
         this.engine.conversations.setSession(chat.id, member, session);
       return chat.id;
@@ -86,114 +108,14 @@ export class TaskChats {
     });
   }
 
-  /** Before execution chats existed, user text lived in comments and CLI output in
-   * session entries. Import each session once, even across several continuations.
-   * Never expose the synthetic prompts or dispatch anything during the import. */
-  private history(task: TaskRecord, conversationId: string) {
-    const taskId = task.id;
-    const executor = executorOf(task);
-    const messages: MessageView[] = [];
-    const add = (
-      createdAt: number,
-      author: MessageView["author"],
-      agentId: string | null,
-      text: string,
-      data: MessageView["data"],
-      thinking = "",
-      status: MessageView["status"] = "done",
-    ) => {
-      const id =
-        conversationId === taskId ? `${taskId}-${messages.length}` : newId();
-      messages.push({
-        id,
-        conversationId,
-        seq: 0,
-        kind: "message",
-        author,
-        agentId,
-        text,
-        thinking,
-        status,
-        revision: 1,
-        mentions: [],
-        rootMessageId: author === "user" ? id : null,
-        replyToId: null,
-        data,
-        createdAt,
-        updatedAt: createdAt,
-      });
-    };
-    add(task.createdAt, "user", null, task.description.trim() || task.title, {
-      woke: executor ? [executor] : [],
-      attachments: task.descriptionAttachments,
-    });
-    for (const entry of this.tasks.activity(taskId)) {
-      if (entry.kind === "comment" && entry.body !== null) {
-        const { files, delivery } = commentEntry(entry.data);
-        add(
-          entry.createdAt,
-          entry.actor.kind,
-          entry.actor.agentId,
-          entry.body,
-          { attachments: files, delivery },
-        );
-      } else if (
-        entry.actor.kind !== "agent" &&
-        entry.body &&
-        (entry.kind === "run_failed" || entry.kind === "run_interrupted")
-      ) {
-        add(
-          entry.createdAt,
-          "agent",
-          executor,
-          entry.body,
-          { taskRunId: entry.runId },
-          "",
-          entry.kind === "run_failed" ? "failed" : "stopped",
-        );
-      }
-    }
-    let session: string | undefined;
-    let rows: AgentMessage[] = [];
-    let at = 0;
-    const flush = () => {
-      if (!rows.length) return;
-      const time = at;
-      const { text, thinking, activity, process } = replyOf(rows);
-      rows = [];
-      if (!text && !thinking && !process.length && !activity.length) return;
-      add(time, "agent", executor, text, { activity, process }, thinking);
-    };
-    for (const entry of this.store.all<{
-      session_id: string;
-      message: string;
-      created_at: number;
-    }>(
-      `SELECT e.session_id,e.message,e.created_at FROM session_entry e JOIN session s ON s.id=e.session_id
-       WHERE s.task_id=? AND s.agent_id=? ORDER BY s.created_at,s.rowid,e.seq`,
-      taskId,
-      executor,
-    )) {
-      const message = JSON.parse(entry.message) as AgentMessage;
-      if (session !== entry.session_id || message.role === "user") flush();
-      if (!rows.length) at = entry.created_at;
-      session = entry.session_id;
-      if (message.role !== "user") rows.push(message);
-    }
-    flush();
-    messages.sort((a, b) => a.createdAt - b.createdAt);
-    messages.forEach((row, index) => {
-      row.seq = index + 1;
-    });
-    return { messages, session };
-  }
-
   /** A note left without a project cannot own a persistent conversation.
    * Serve the same transcript read-only without assigning a different project. */
   snapshot(taskId: string): TimelineSection {
     const task = this.tasks.get(taskId);
     return {
-      messages: task ? this.history(task, task.id).messages : [],
+      messages: task
+        ? legacyHistory(this.store, this.tasks, task).messages
+        : [],
       hasMore: false,
       held: [],
     };
