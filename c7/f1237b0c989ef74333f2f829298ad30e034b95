@@ -1,0 +1,59 @@
+apps/host/test/task-runs.test.ts
+  s_8c6bcc42f9642b::t_eb5216a6a1f7f0 541
+  s_8c6bcc42f9642b::t_185163efb9a01f 47,501,510,515,542,1378-1459,1818-1883
+apps/host/src/tasks/briefing.ts
+  s_8c6bcc42f9642b::t_eb5216a6a1f7f0 23
+  s_8c6bcc42f9642b::t_0287e394e8e3e8 17-22,185,189,192
+todo.md
+  s_8c6bcc42f9642b::t_67c7d0747e847e 152-154
+apps/client/src/pages/chat/conversation.tsx
+  s_8c6bcc42f9642b::t_70ac2b9b2ef4b8 304,324-349
+apps/client/test/chat-task-navigation.test.tsx
+  s_8c6bcc42f9642b::t_8e0fb3ef73830b 16-17,48,69,75,92-129
+apps/client/test/fixtures/inbox-navigation.tsx
+  s_8c6bcc42f9642b::t_5ccd163f488d03 99-100,137-147,231-232
+apps/host/src/conversations/engine.ts
+  s_8c6bcc42f9642b::t_87b33fbc3ed8e5 145-146,440-444,446,466-468,481-484,534-536,541-566,715-785,896-902,1376-1380
+apps/host/src/conversations/execution.ts
+  s_8c6bcc42f9642b::t_694f9085ace82c 57
+apps/host/src/conversations/queue.ts
+  s_8c6bcc42f9642b::t_d517e4fe759ae2 44,51-52
+apps/host/src/product.ts
+  s_8c6bcc42f9642b::t_828cb48d4a2b66 392-393,1189-1191,1409
+apps/host/src/tasks/chats.ts
+  s_8c6bcc42f9642b::t_9791d88c909571 216,219-220,227-232
+apps/host/src/tasks/conversation-tools.ts
+  s_8c6bcc42f9642b::t_883623c72bf0ab 44,60,105
+apps/host/src/tasks/conversation.ts
+  s_8c6bcc42f9642b::t_f2bc45c9863d00 3,11-16,67,84,98-102,166-168,194,274
+apps/host/src/tasks/index.ts
+  s_8c6bcc42f9642b::t_4a7a77423213df 101-102,112,891-892,899-946,1016,1031-1039
+apps/host/src/tasks/questions.ts
+  s_8c6bcc42f9642b::t_3a4ed4cf62b9b5 350
+apps/host/src/tasks/runner.ts
+  s_8c6bcc42f9642b::t_57917d1a7180cc 51,363-368,372,517,519,525-527,529,532,542-544,548-552,636-637,712,736-740,766,768,788-791,1044
+apps/host/src/tasks/tools.ts
+  s_8c6bcc42f9642b::t_279ac6fa6800ef 52,456,641,718,729
+apps/host/test/direct-chat.test.ts
+  s_8c6bcc42f9642b::t_2306a6d249db9a 14-17,362-396
+packages/client-contracts/src/operations.ts
+  s_8c6bcc42f9642b::t_ce05e7f1593bed 81
+packages/client-contracts/src/product.ts
+  s_8c6bcc42f9642b::t_de794a73cf682e 1235-1237,1384
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c7f1237b0c989ef74333f2f829298ad30e034b95",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
