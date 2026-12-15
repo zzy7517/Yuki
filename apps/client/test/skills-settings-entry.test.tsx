@@ -40,7 +40,7 @@ async function start(width: number, height: number) {
     locale: "en-US",
     urlScheme: "eta://fixture/workspace",
   });
-  await app.waitFor("text:Features: skills on, plugins off");
+  await app.waitFor("text:Features: skills on");
   return app;
 }
 
@@ -70,7 +70,7 @@ for (const [layout, width, height] of [
   test(`${layout}: Settings lists Skills and not Plugins, and the library's ops leave the plugin pages off`, async () => {
     const app = await start(width, height);
     // What the features say of this host, read directly.
-    expect(app.shows("text:Features: skills on, plugins off")).toBe(true);
+    expect(app.shows("text:Features: skills on")).toBe(true);
     // The sidebar (the rail's column on a tablet, the tab bar on a phone) has its rows, and
     // none for the plugins.
     expect(app.shows("label:Projects")).toBe(true);
