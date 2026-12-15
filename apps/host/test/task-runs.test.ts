@@ -621,11 +621,13 @@ const commentFrom = (who: string, number: number, body: string): string =>
 
 describe("a task's execution chat", () => {
   it("shows one task answer when the runtime repeats its finish_task summary", async () => {
+    const close = latch();
     const ada = model(async (turn, tools) => {
       await turn.tool("inspect", "{}", () => "already set");
       await served(tools).call("finish_task", {
         summary: "No configuration is needed.",
       });
+      await holdsUntil(turn, close);
       turn.say("You can skip the configuration.");
     });
     const { world, task, conversation } = await yard({
@@ -635,8 +637,20 @@ describe("a task's execution chat", () => {
     try {
       const made = await task({ title: "Check the configuration" });
       const chat = (await page(world, made.id)).executionConversationId!;
-      const run = await runIs(world, made.id, "completed");
+      await taskIs(world, made.id, "in_review");
       await world.follow(`conversations.${chat}`);
+      const active = world
+        .timeline(chat)
+        .filter((row) => row.author === "agent");
+      expect(active).toMatchObject([
+        {
+          status: "working",
+          text: "No configuration is needed.",
+          data: { taskReport: true },
+        },
+      ]);
+      close.open();
+      const run = await runIs(world, made.id, "completed");
       const replies = world
         .timeline(chat)
         .filter((row) => row.author === "agent");
@@ -645,6 +659,7 @@ describe("a task's execution chat", () => {
       ]);
       expect(ada.told).toHaveLength(1);
       expect(replies[0]).toMatchObject({
+        id: active[0]!.id,
         status: "done",
         data: { taskRunId: run.id, activity: [{ name: "inspect" }] },
       });
@@ -666,6 +681,7 @@ describe("a task's execution chat", () => {
         },
       ]);
     } finally {
+      close.open();
       await world.stop();
     }
   });

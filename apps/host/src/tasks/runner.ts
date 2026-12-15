@@ -15,15 +15,12 @@
  *   host stops), and the host that starts after takes it up again (`#execute`) or, where the
  *   machine cannot be reached, ends it as interrupted.
  * - Left out, with what they belong to: the hooks of the features around a run (`beforeRun`,
- *   `afterRun`), usage by run, files with a comment (`#told` has no files to hand), the
+ *   `afterRun`), usage by run, the
  *   multi-machine kinds of failure (`LinkError`), and the watching of a session's activity
  *   (`#watchActivity`), which eta's Captain reads to catch a hung run and nothing here reads. A
  *   run's `lastEventAt` moves when the run itself moves, not with every entry of its transcript.
- * - The one sentence added to the prompt is under "Where you work" (`workingIn`): a worktree is a
- *   new checkout, without the files the project ignores. Yuki's own is "The project", a
- *   section of the first brief alone (`aboutProject`): what the user wrote about the project, for
- *   the agents that take its tasks. And what wakes a task's maker
- *   (`#wakeMaker`) says nothing of drafting tasks, which no tool here does.
+ * - TaskBriefing prepares the project and worktree instructions and files.
+ *   TaskConversation handles one scheduled run, including its follow-up turns.
  * - A failure that says "the server" in eta says "the host" here (`RUN_RESTART_TEXT`), as every
  *   sentence of this host's does.
  * - Every sentence a run ends with is one a page shows (the client's `services/problem-text.ts`):
@@ -47,24 +44,23 @@ import type {
   MessageView,
   TaskQueueReason,
 } from "@eta/client-contracts";
-import { commentEntry } from "@eta/client-contracts";
-import type { InputImage, RefusedSessionOptions } from "@botiverse/oar";
+import { TaskConversation, type Ended, THE_RUN_FAILED } from "./conversation";
+import { TaskBriefing, type Said, type Where } from "./briefing";
+import type { RefusedSessionOptions } from "@botiverse/oar";
 import { basename } from "node:path";
 import type { AgentSnapshot } from "../agents";
-import { MAX_IMAGES, type Attachments } from "../attachments";
+import type { Attachments } from "../attachments";
 import type { MachineRecord } from "../machines";
-import type { AgentMessage } from "@eta/client-contracts";
-import type { TaskExecution } from "../conversations/execution";
 import { settlesWithin, type Engine } from "../conversations/engine";
-import { type Sessions, Unavailable } from "../sessions";
+import type { Sessions } from "../sessions";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
-import { AgentFiles, onThisHost } from "../agent-files";
+import { onThisHost } from "../agent-files";
 import type { MachineOf } from "../machine-work";
 import { workable } from "./status";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 import type { TaskBoard, TaskRuns } from "./board";
-import { type RunFailure, type RunRecord, type TaskRunStore } from "./runs";
+import type { RunRecord, TaskRunStore } from "./runs";
 import { type Worktree, WorktreeFailure } from "./workspace";
 import type { WorkspaceCleanup } from "./cleanup";
 
@@ -98,8 +94,6 @@ const DETACH_GRACE_MS = 15_000;
  * carry out (not a sentence anyone wrote), and a turn that was stopped by nothing that stops a
  * run (neither the user nor the host), which says so there.
  */
-const THE_RUN_FAILED =
-  "The run could not be carried out. Its own words are in the host's log.";
 const STOPPED_OUTSIDE =
   "The run was stopped before it finished. Why is in the host's log.";
 
@@ -114,73 +108,8 @@ interface Submission {
   status: Extract<TaskRecord["status"], "in_review" | "blocked">;
 }
 
-/** A message prepared for the runtime. */
-interface Said {
-  text: string;
-
-  /** Travel with the words whether steered or held for the next prompt. */
-  images?: readonly InputImage[] | undefined;
-}
-
-/** A run that is going, as far as this process knows. */
-interface Live {
-  execution?: TaskExecution;
-  /** Comments that arrived when no turn was in flight; they go in with the next. */
-  pending: Said[];
-  /** The run has been told what was said on the task; anything said later waits for it or for the next. */
-  read: boolean;
-  /** The executor called `finish_task`; a reviewer answered in the thread. */
-  reported: boolean;
-  /** The executor asked the user a question: this turn ends the run, and the task waits. */
-  asked: boolean;
-  /** The session is an SSH machine's: as the host stops, the run is left going there, not ended. */
-  remote: boolean;
-  /** Why the session was stopped from outside, if it was. */
-  stopped: "interrupt" | "closing" | "failed" | undefined;
-  /** The reason given when `stopped` is `"failed"` or `"interrupt"`. */
-  stopError?: string | undefined;
-  /** What the session last said, for a reviewer that never called `comment_task`. */
-  said: string;
-}
-
-interface Ended {
-  status: "completed" | "failed" | "interrupted";
-  error?: string | undefined;
-  failure?: RunFailure | undefined;
-}
-
-const NUDGE =
-  "You stopped without calling finish_task. If the task is done, call finish_task now with a " +
-  "summary of where it stands. If you need the user to decide something, call ask_user: it ends " +
-  "this run and the task waits for their answer. Otherwise carry on.";
-
 /** What a run that asked the user a question says of its end, next to the task's `blocked`. */
 const ASKED_ENDED_TEXT = "The run asked the user a question and ended.";
-
-/**
- * How an executor reports, told in its first brief: three tools, and which is for what. `ask_user`
- * is the one that ends the run without the work being done, so it is the one a model reaches for
- * last, and only when the answer changes the work.
- */
-const REPORTING =
-  "- comment_task posts a progress note on the task.\n" +
-  "- To have the user decide something, call ask_user with the question: this run ends, the task " +
-  "waits blocked until they answer, and their answer starts your next run in this session. Ask " +
-  "only when the answer changes the work, and you cannot pick a reasonable default yourself.\n" +
-  "- When the work is done, or you cannot go on for a reason other than a question, call " +
-  "finish_task with a summary: what you did, the result, and what the user should check. It moves " +
-  "the task to review and posts the summary in the conversation. A run that stops without calling " +
-  "it is reminded once, then fails.";
-
-/** The same, for a run that carries the task on: this round, in the session it already has. */
-const ROUND_REPORTING =
-  "- comment_task posts a progress note on the task.\n" +
-  "- To have the user decide something, call ask_user with the question: this run ends, the task " +
-  "waits blocked until they answer, and their answer starts your next run in this session.\n" +
-  "- When this round is done, or you cannot go on for a reason other than a question, call " +
-  "finish_task with a summary: what you did, the result, and what the user should check. It moves " +
-  "the task to review and posts the summary in the conversation. A run that stops without calling " +
-  "it is reminded once, then fails.";
 
 /**
  * How many comments wait for a run that has not started. A comment is a turn of the task, not a
@@ -211,105 +140,9 @@ const actorOf = (run: RunRecord): TaskActor | undefined =>
 
 const SYSTEM: TaskActor = { kind: "system", agentId: null };
 
-function failureFromThrown(error: unknown): RunFailure | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error))
-    return undefined;
-  const code = error.code;
-  if (typeof code !== "string") return undefined;
-  if (code === "ENOENT")
-    return { code: "configuration_missing", retryable: false };
-  if (code === "EACCES" || code === "EPERM")
-    return { code: "permission", retryable: false };
-  return undefined;
-}
-
-/** What the session said last, for a run that did not say it on the task: the words of its last message. */
-function lastSaid(rows: readonly AgentMessage[]): string {
-  for (let at = rows.length - 1; at >= 0; at--) {
-    const row = rows[at];
-    if (row === undefined || row.role !== "assistant") continue;
-    return row.content
-      .map((block) => (block.type === "text" ? block.text : ""))
-      .join("");
-  }
-  return "";
-}
-
-/** One of the projects a task works in, as a run is told of it. */
-interface Where {
-  projectId: string;
-  /** The project's name, or the last of its path when it has none. */
-  name: string;
-  /** What the user wrote about the project for the agents that work there. */
-  description?: string | undefined;
-  /** The directory the work is in: the project's, or its worktree's once a run has made one. */
-  cwd: string;
-  /** The worktree's branch; null in `local`. */
-  branch: string | null;
-}
-
 /** The name a project goes by in a sentence: its own, or the last of its path. */
 const nameOfProject = (project: { name: string; path: string }): string =>
   project.name === "" ? basename(project.path) : project.name;
-
-/**
- * Where a run works, in the words it is told.
- */
-const workingIn = (cwd: string, branch: string | null): string =>
-  branch === null
-    ? `You work in the project's directory, ${cwd}, itself: your changes are made in place.`
-    : `You work in ${cwd}, a git worktree of the project on the branch ${branch}. Commit your work there; the worktree stays after you finish, for the user to review. The worktree is a new checkout: files the project ignores (node_modules, .env) are not in it, so install whatever the task needs.`;
-
-/**
- * Where a run works when its task works in several projects: a sentence, and then what
- * `workingIn` says of each, a line each. One project keeps the sentence it has always had.
- */
-const workingInAll = (where: readonly Where[]): string => {
-  const first = where[0];
-  if (first === undefined) return "";
-  if (where.length === 1) return workingIn(first.cwd, first.branch);
-  const each =
-    first.branch === null
-      ? "each in a directory of its own"
-      : "each in a git worktree of its own";
-  const lines = where.map(
-    (one) => `- ${one.name} — ${workingIn(one.cwd, one.branch)}`,
-  );
-  return `This task works in ${where.length} projects, ${each}. Your session starts in the first; go into the others by these paths.\n\n${lines.join("\n")}`;
-};
-
-/**
- * Where the work is, as a reviewer is told: the one directory and its branch, or the
- * projects a line each when the task works in several.
- */
-const workIsAt = (where: readonly Where[]): string => {
-  const first = where[0];
-  if (first === undefined) return "";
-  const line = (one: Where) =>
-    `${one.cwd}${one.branch === null ? "" : ` (the branch ${one.branch})`}`;
-  if (where.length === 1) return line(first);
-  const paths = where.map((one) => `- ${one.name} — ${line(one)}`).join("\n");
-  return `This task works in ${where.length} projects. Your session starts in the first; the others are reached by their paths.\n\n${paths}`;
-};
-
-/**
- * What the user wrote about the projects, as the executor's first brief carries it: a section of
- * its own, and only when there is something to carry. A continuation and a reviewer read
- * the projects in the brief above them, or are not there to work on them.
- */
-const aboutProject = (where: readonly Where[]): string | undefined => {
-  const told = where.filter(
-    (one) => one.description !== undefined && one.description.trim() !== "",
-  );
-  if (told.length === 0) return undefined;
-  const one = told[0]!;
-  if (told.length === 1 && where.length === 1)
-    return `## The project\n\nThe user's own description of the project you are working in, written for the agents that take its tasks:\n\n${one.description!.trim()}`;
-  const each = told.map(
-    (project) => `### ${project.name}\n\n${project.description!.trim()}`,
-  );
-  return `## The project\n\nThe user's own description of each project this task works in, written for the agents that take their tasks:\n\n${each.join("\n\n")}`;
-};
 
 /** What a task is, to the runner: every field it reads. */
 type Task = TaskRecord;
@@ -413,7 +246,7 @@ interface TaskRunnerDeps {
  */
 export class TaskRunner implements TaskRuns {
   readonly #deps: TaskRunnerDeps;
-  readonly #live = new Map<string, Live>();
+  readonly #live = new Map<string, TaskConversation>();
   /**
    * The runs that went on on SSH machines while no host read them (the host started again), by
    * id: each is taken up as its machine is linked, or ended where the machine is down.
@@ -426,8 +259,7 @@ export class TaskRunner implements TaskRuns {
     { lane: Lane; texts: Said[]; fresh?: boolean }
   >();
   readonly #work = new Set<Promise<void>>();
-  /** Whether a run's files are on this host, and what its runtime makes of them (`agent-files.ts`). */
-  readonly #files: AgentFiles;
+  readonly #briefing: TaskBriefing;
   #attached = false;
   #closing = false;
   /** `pump` is going; a call from inside it (a run ended, a task was blocked) asks for one more pass. */
@@ -436,11 +268,7 @@ export class TaskRunner implements TaskRuns {
 
   constructor(deps: TaskRunnerDeps) {
     this.#deps = deps;
-    this.#files = new AgentFiles({
-      primary: () => deps.machine().id,
-      takesImages: (runtimeId, machineId) =>
-        deps.sessions.takesImages(runtimeId, machineId),
-    });
+    this.#briefing = new TaskBriefing(deps);
     deps.board.attach(this);
   }
 
@@ -518,8 +346,7 @@ export class TaskRunner implements TaskRuns {
     this.#offSsh = undefined;
     for (const live of this.#live.values()) {
       if (live.remote) continue;
-      live.stopped = "closing";
-      live.execution?.active?.stop();
+      live.stop("closing");
     }
     // The sessions on SSH machines are let go of first: their turns settle here as let go, and
     // the runs that worked in them are left going, for the host that starts after.
@@ -615,7 +442,7 @@ export class TaskRunner implements TaskRuns {
       }
       if (lane.agentId === null) {
         const task = this.#deps.tasks.get(lane.taskId);
-        if (task !== undefined && this.#executorOf(task) === agentId)
+        if (task !== undefined && executorOf(task) === agentId)
           this.#waiting.delete(key);
       }
     }
@@ -717,40 +544,10 @@ export class TaskRunner implements TaskRuns {
     if (message.author === "system") return;
     const task = this.#deps.tasks.get(taskId);
     if (!task) return;
-    const { files, delivery } = commentEntry(message.data);
-    const who =
-      message.author === "user"
-        ? "the user"
-        : (this.#deps.agents.get(message.agentId ?? "")?.name ??
-          "another agent");
-    const executor = this.#executorOf(task);
-    const agent = executor ? this.#deps.agents.get(executor) : undefined;
-    let lines: string[] = [];
-    let images: readonly InputImage[] = [];
-    if (files.length > 0) {
-      // Unknown, it takes none: a prompt carrying an image the runtime refuses fails the turn.
-      const handed = await this.#files.handedTo(agent);
-      const told = await this.#deps.attachments.tell(
-        { kind: "task", id: task.id },
-        files,
-        handed.onThisMachine,
-        { machineId: agent?.machineId ?? null, images: handed.images },
-      );
-      lines = [
-        "",
-        files.length === 1
-          ? "It carries this file:"
-          : "It carries these files:",
-        ...told.lines,
-      ];
-      images = told.images;
-    }
+    const { said, delivery } = await this.#briefing.message(task, message);
     this.#hand(
       { taskId, agentId: null },
-      {
-        text: `A comment from ${who} on task #${task.number}:\n\n${message.text}${lines.length ? `\n${lines.join("\n")}` : ""}`,
-        ...(images.length ? { images } : {}),
-      },
+      said,
       wake && workable(task.status) && !this.#deps.board.isParent(task.id),
       delivery,
     );
@@ -798,20 +595,7 @@ export class TaskRunner implements TaskRuns {
     );
     const live = going === undefined ? undefined : this.#live.get(going.id);
     if (going !== undefined && live !== undefined) {
-      const active = live.execution?.active;
-      if (!active) live.pending.push(said);
-      else
-        void active.steer(said.text, said.images).then(
-          (accepted) => {
-            if (!accepted) live.pending.push(said);
-          },
-          (error) => {
-            this.#deps.warn(
-              `[tasks] could not steer run ${going.id}: ${messageOf(error)}`,
-            );
-            live.pending.push(said);
-          },
-        );
+      live.steer(said);
       return;
     }
     if (!wake) return;
@@ -995,7 +779,7 @@ export class TaskRunner implements TaskRuns {
       throw new Error("this run has already finished the task");
     this.requireGoing(run, "there is nothing to report");
     const task = this.#task(run.taskId);
-    const executorId = this.#executorOf(task);
+    const executorId = executorOf(task);
     if (executorId === null)
       throw new Error("this task has no executor to finish it");
     const executor: TaskActor = { kind: "agent", agentId: executorId };
@@ -1048,11 +832,11 @@ export class TaskRunner implements TaskRuns {
       this.#deps.reactToResults() !== true ||
       task.originConversationId === null ||
       makerId === null ||
-      makerId === this.#executorOf(task)
+      makerId === executorOf(task)
     )
       return;
     if (this.#deps.agents.get(makerId) === undefined) return;
-    const executor = this.#deps.agents.get(this.#executorOf(task) ?? "")?.name;
+    const executor = this.#deps.agents.get(executorOf(task) ?? "")?.name;
     this.#hand(
       { taskId: task.id, agentId: makerId },
       {
@@ -1074,11 +858,6 @@ export class TaskRunner implements TaskRuns {
     return task;
   }
 
-  /** The agent that executes a task: the assignee when one was named, else the maker. */
-  #executorOf(task: Task): string | null {
-    return executorOf(task);
-  }
-
   /**
    * Queue a run of a task, or say why it cannot have one. A run that continues the task carries on
    * in the session of the newest run that made one; a rerun and a task's first run open their own.
@@ -1096,7 +875,7 @@ export class TaskRunner implements TaskRuns {
           `the reviewer of this task (${agentId}) is not registered`,
         );
     } else {
-      const executor = this.#executorOf(task);
+      const executor = executorOf(task);
       // A task the user made runs too, once it names its executor (`TaskBoard.make`).
       if (executor === null)
         throw new Error("this task has no executor: only an agent's task runs");
@@ -1117,7 +896,7 @@ export class TaskRunner implements TaskRuns {
         : undefined;
     // Where it works: its agent's machine (every agent of this host's is on one), else the
     // project's.
-    const laneAgentId = agentId ?? this.#executorOf(task);
+    const laneAgentId = agentId ?? executorOf(task);
     const machineId =
       (laneAgentId === null
         ? undefined
@@ -1262,9 +1041,7 @@ export class TaskRunner implements TaskRuns {
       }
       return;
     }
-    live.stopped ??= "interrupt";
-    live.stopError ??= why;
-    live.execution?.active?.stop();
+    live.stop("interrupt", why);
   }
 
   /**
@@ -1273,7 +1050,7 @@ export class TaskRunner implements TaskRuns {
    */
   sessionEnded(nativeId: string): void {
     for (const [runId, live] of this.#live) {
-      if (live.execution?.session.nativeId !== nativeId) continue;
+      if (live.nativeId !== nativeId) continue;
       const run = this.#deps.runs.get(runId);
       if (run !== undefined)
         this.#stop(run, "The session was ended from the SSH host's page.");
@@ -1288,9 +1065,7 @@ export class TaskRunner implements TaskRuns {
     this.#waiting.delete(laneKey(laneOf(run)));
     const live = this.#live.get(run.id);
     if (live !== undefined) {
-      live.stopped ??= "failed";
-      live.stopError ??= reason;
-      live.execution?.active?.stop();
+      live.stop("failed", reason);
     }
     if (this.#deps.runs.finish(run.id, "failed", reason) !== undefined) {
       this.#deps.board.runEvent(run.taskId, {
@@ -1306,15 +1081,13 @@ export class TaskRunner implements TaskRuns {
 
   /** Fresh and resumed work share one lifetime. Only fresh work prepares a checkout. */
   async #execute(run: RunRecord, resume = false): Promise<void> {
-    const live: Live = {
-      pending: [],
-      read: resume,
-      reported: run.reported,
-      asked: run.asked,
-      stopped: undefined,
-      said: "",
-      remote: resume,
-    };
+    const live = new TaskConversation(
+      this.#deps,
+      run,
+      this.#briefing,
+      () => this.#closing,
+      resume,
+    );
     this.#live.set(run.id, live);
     let ended: Ended;
     try {
@@ -1324,17 +1097,19 @@ export class TaskRunner implements TaskRuns {
         `[tasks] run ${run.id} of task ${run.taskId} could not be carried out: ${messageOf(error)}`,
       );
       ended = { status: "failed", error: THE_RUN_FAILED };
-    } finally {
-      if (live.execution) this.#deps.engine.finishTaskExecution(live.execution);
     }
     await this.#end(run, live, ended);
   }
 
   /** A run's end, as both a run that started here and one taken up again come to it. */
-  async #end(run: RunRecord, live: Live, ended: Ended): Promise<void> {
+  async #end(
+    run: RunRecord,
+    live: TaskConversation,
+    ended: Ended,
+  ): Promise<void> {
     if (
       live.remote &&
-      live.execution !== undefined &&
+      live.opened &&
       ended.status === "interrupted" &&
       live.stopped === undefined &&
       this.#closing
@@ -1394,8 +1169,8 @@ export class TaskRunner implements TaskRuns {
     // ends here is the one it stopped, and the next one is what reads it. Anything else a stop
     // left parked goes with the run.
     const fresh = this.#waiting.get(laneKey(lane))?.fresh === true;
-    if (live.stopped === undefined && live.read)
-      this.#parkAll(lane, live.pending.splice(0));
+    const remaining = live.remaining();
+    if (remaining) this.#parkAll(lane, remaining);
     else if (!fresh) this.#waiting.delete(laneKey(lane));
     // A comment left unread, a run that has now ended, a task still being worked on: that is a run.
     this.pump();
@@ -1404,7 +1179,7 @@ export class TaskRunner implements TaskRuns {
   /** Everything between "the run may start" and "the first words are given". */
   async #drive(
     run: RunRecord,
-    live: Live,
+    live: TaskConversation,
     resume: boolean,
   ): Promise<{ ended: Ended }> {
     const { board, runs, tasks, agents, projects } = this.#deps;
@@ -1413,7 +1188,7 @@ export class TaskRunner implements TaskRuns {
       return { ended: { status: "failed", error: "The task is gone." } };
     // The executor, or the agent this lane is: a reviewer answers, it does not execute.
     const reviewing = run.agentId !== null;
-    const agentId = run.agentId ?? this.#executorOf(task);
+    const agentId = run.agentId ?? executorOf(task);
     const agent = agentId === null ? undefined : agents.get(agentId);
     if (agent === undefined)
       return {
@@ -1430,39 +1205,7 @@ export class TaskRunner implements TaskRuns {
       return {
         ended: { status: "failed", error: "The task's project is gone." },
       };
-    const conversationId = this.#deps.engine.conversations.taskChatId(task.id);
-    if (conversationId === undefined)
-      return {
-        ended: {
-          status: "failed",
-          error: "The execution conversation is gone.",
-        },
-      };
-    const request = {
-      taskId: task.id,
-      runId: run.id,
-      agent,
-      name: `#${task.number} ${task.title}`,
-      conversationId,
-      reviewing,
-      onSession: (sessionId: string, cwd: string) =>
-        runs.setSession(run.id, sessionId, cwd),
-    };
-    if (resume) {
-      const taken = await this.#deps.engine.prepareTask({
-        ...request,
-        source: { resume: run.sessionId },
-      });
-      if ("gone" in taken)
-        return {
-          ended: {
-            status: "interrupted",
-            error: `The host was restarted, and the run could not be read on from its machine (${taken.gone.replace(/[{}[\]<>]/g, "").slice(0, 120)}), so it is interrupted.`,
-          },
-        };
-      live.execution = taken;
-      return this.#turns(run, live, taken, "", []);
-    }
+    if (resume) return live.start(task, agent, { resume: true });
 
     // Every project it works in, the first first: each has to be there, and on the machine this
     // run works on, since one session has one machine under it. Built here, and filled with the
@@ -1597,222 +1340,27 @@ export class TaskRunner implements TaskRuns {
         });
       }
     }
-    // What the session is opened on: the first project's, where its own directory is.
-    const place = where[0]!;
-    const cwd = place.cwd;
+    return live.start(task, agent, {
+      where,
+      started: () => {
+        const cwd = where[0]!.cwd;
+        runs.running(run.id);
+        if (
+          !reviewing &&
+          task.status !== "in_progress" &&
+          !board.isParent(task.id)
+        )
+          board.update(task.id, { status: "in_progress" }, SYSTEM);
+        board.runEvent(task.id, {
+          kind: "run_started",
+          runId: run.id,
+          data: { workspace: cwd },
+          ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
+        });
 
-    // The session: the one this run continues, or a new one of the agent — none of what it said in
-    // the conversation. A continuation is the session of the run before; a session whose
-    // runtime side is gone comes back as a new one, and the run is told the whole brief again.
-    const continued =
-      run.continuesRunId === null ? undefined : runs.get(run.continuesRunId);
-    const reused = continued?.sessionId == null ? undefined : continued;
-    let execution: TaskExecution;
-    try {
-      const opened = await this.#deps.engine.prepareTask({
-        ...request,
-        source: { cwd, existing: reused?.sessionId ?? null },
-      });
-      if ("gone" in opened) throw new Error(opened.gone);
-      execution = opened;
-      live.execution = execution;
-    } catch (error) {
-      return {
-        ended: this.#couldNotRun(
-          error,
-          run,
-          this.#deps.runtimeLabel(agent.runtime, agent.machineId),
-        ),
-      };
-    }
-    const carriesOn = execution.session.id === reused?.sessionId;
-    if (live.stopped !== undefined) return { ended: { status: "interrupted" } };
-
-    runs.running(run.id);
-    if (!reviewing && task.status !== "in_progress" && !board.isParent(task.id))
-      board.update(task.id, { status: "in_progress" }, SYSTEM);
-    board.runEvent(task.id, {
-      kind: "run_started",
-      runId: run.id,
-      data: { workspace: cwd },
-      ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
+        return this.#unpark(laneOf(run));
+      },
     });
-
-    // What was said on the task: while the session was being made, and (for a run woken by a
-    // comment, or queued while comments arrived) whatever waited for this run to start. From here
-    // on, anything said is this run's to read or the next one's.
-    const words = [...this.#unpark(laneOf(run)), ...live.pending.splice(0)];
-    live.read = true;
-    const told = reviewing
-      ? // The work is in the projects, whichever directory this agent answers from.
-        this.#reviewBrief(task, agent.name, where, carriesOn)
-      : carriesOn
-        ? this.#carryOnOf(task, where, words.length > 0)
-        : this.#promptOf(task, where);
-    let prompt = told;
-    // The description's files go with the first brief (and a first mention), as a comment's do
-    // with the comment: a path to open, and pictures as images when the runtime takes them.
-    let images: InputImage[] = [];
-    if (!carriesOn && task.descriptionAttachments.length > 0) {
-      const files = await this.#descriptionFiles(task, agent);
-      if (files.lines.length > 0)
-        prompt = `${prompt}\n\n${files.lines.join("\n")}`;
-      images = [...files.images];
-    }
-    if (words.length > 0)
-      prompt = `${prompt}\n\n${words.map((item) => item.text).join("\n\n")}`;
-    // The first prompt of the turn. A comment that joins a turn already going is text (`#hand`).
-    images = [...images, ...words.flatMap((item) => item.images ?? [])].slice(
-      0,
-      MAX_IMAGES,
-    );
-
-    return this.#turns(run, live, execution, prompt, images);
-  }
-
-  /** What the description's files say to one agent: paths it can open, and images for the model. */
-  async #descriptionFiles(
-    task: Task,
-    agent: AgentSnapshot,
-  ): Promise<{ lines: string[]; images: readonly InputImage[] }> {
-    const files = task.descriptionAttachments;
-    if (files.length === 0) return { lines: [], images: [] };
-    const handed = await this.#files.handedTo(agent);
-    const told = await this.#deps.attachments.tell(
-      { kind: "task", id: task.id },
-      files,
-      handed.onThisMachine,
-      { machineId: agent.machineId, images: handed.images },
-    );
-    return {
-      lines: [
-        files.length === 1
-          ? "The description carries this file:"
-          : "The description carries these files:",
-        ...told.lines,
-      ],
-      images: told.images,
-    };
-  }
-
-  /**
-   * The turns of a run, from its first words to the session's quiet for good: a comment read,
-   * a reminder, a report. The engine also supplies a resumed turn's outcome.
-   */
-  async #turns(
-    run: RunRecord,
-    live: Live,
-    execution: TaskExecution,
-    prompt: string,
-    images: readonly InputImage[],
-  ): Promise<{ ended: Ended }> {
-    const { board, runs, engine } = this.#deps;
-    const { agent } = execution;
-    for (;;) {
-      // A remote turn may have been taken up while a stop was arriving.
-      // Let the engine stop and drain it before the run ends here.
-      if (live.stopped !== undefined && !execution.resumed)
-        return { ended: { status: "interrupted" } };
-      let outcome;
-      try {
-        outcome = await engine.taskTurn(
-          execution,
-          prompt,
-          images,
-          () =>
-            live.stopped === undefined &&
-            (!this.#closing || execution.resumed !== undefined),
-        );
-      } catch (error) {
-        return {
-          ended: this.#couldNotRun(
-            error,
-            run,
-            this.#deps.runtimeLabel(agent.runtime, agent.machineId),
-          ),
-        };
-      }
-      const said = lastSaid(outcome.rows);
-      if (said.trim() !== "") live.said = said;
-      if (live.stopped !== undefined || outcome.end.status === "aborted")
-        return { ended: { status: "interrupted" } };
-      if (outcome.end.status === "failed") {
-        return {
-          ended: {
-            status: "failed",
-            error: outcome.failureText ?? THE_RUN_FAILED,
-            failure: {
-              code: outcome.end.failure ?? "unknown",
-              retryable: false,
-            },
-          },
-        };
-      }
-      // Comments that came while the turn was ending go in with the next.
-      if (live.pending.length > 0) {
-        const next = live.pending.splice(0);
-        prompt = next.map((item) => item.text).join("\n\n");
-        images = next.flatMap((item) => item.images ?? []).slice(0, MAX_IMAGES);
-        continue;
-      }
-      if (run.agentId !== null) {
-        // An answer that never went to the thread goes there now: what it said last is it.
-        if (!live.reported && live.said.trim() !== "")
-          await board.postMessage(
-            run.taskId,
-            live.said,
-            { kind: "agent", agentId: agent.id },
-            {
-              wake: false,
-            },
-          );
-        return { ended: { status: "completed" } };
-      }
-      if (live.reported) return { ended: { status: "completed" } };
-      // It asked the user and the turn ended: the run is done, and the task waits for them
-      // (`questions.ts` put it in `blocked`). Nothing is reminded, and nothing failed.
-      if (live.asked) return { ended: { status: "completed" } };
-      const current = runs.get(run.id);
-      if (current?.nudged !== true) {
-        runs.nudged(run.id);
-        board.runEvent(run.taskId, { kind: "run_nudged", runId: run.id });
-        prompt = NUDGE;
-        continue;
-      }
-      return {
-        ended: {
-          status: "failed",
-          error: "The run ended without calling finish_task.",
-        },
-      };
-    }
-  }
-
-  /**
-   * A run whose session could not be opened, or whose turn could not be given, as the timeline
-   * reads it. What the sessions say of a runtime that is not there is a sentence of the host's
-   * own already; what they say of one that would not open a session carries the runtime's words,
-   * which are for the host's log (`Unavailable`).
-   */
-  #couldNotRun(error: unknown, run: RunRecord, label: string): Ended {
-    // A refusal of the host's own (`machine_offline`) is a sentence already.
-    const said =
-      (error instanceof Unavailable && error.cause === undefined) ||
-      error instanceof Refusal;
-    if (!said)
-      this.#deps.warn(
-        `[tasks] run ${run.id} of task ${run.taskId} could not run: ${error instanceof Error ? error.message : messageOf(error)}`,
-      );
-    return {
-      status: "failed",
-      error: said
-        ? messageOf(error)
-        : `${label} could not open the session this run works in. Its own words are in the host's log.`,
-      // Sorted as the runtime's failure is (not installed, not allowed), where it can be.
-      failure: failureFromThrown(
-        error instanceof Unavailable ? (error.cause ?? error) : error,
-      ),
-    };
   }
 
   /**
@@ -1849,80 +1397,5 @@ export class TaskRunner implements TaskRuns {
         ? failure.message
         : `The worktree could not be made: ${why}. Git's own words are in the ${machineId === null ? "host's log" : "SSH host's Details"}.`;
     return `${inProject}${words}`;
-  }
-
-  /** What the executor is told first: the task, its projects, where it works, and how it reports. */
-  #promptOf(task: Task, where: readonly Where[]): string {
-    const conversation =
-      task.originConversationId === null
-        ? undefined
-        : this.#deps.conversations.get(task.originConversationId);
-    return [
-      `You are the executor of task #${task.number}, "${task.title}". This is a session of its own: you have no memory of the conversation the task came from, and everything you need is here.`,
-      `## The task\n\n${task.description.trim() === "" ? "(no description)" : task.description.trim()}`,
-      conversation === undefined
-        ? undefined
-        : `It came from the conversation "${conversation.name}" (id ${conversation.id}); your result is posted there.`,
-      aboutProject(where),
-      `## Where you work\n\n${workingInAll(where)}`,
-      `## Reporting\n\n${REPORTING}\n- The user may send you messages while you work. A follow-up after you finish starts another run in this session.\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.\n- get_task shows the whole task with its timeline.`,
-    ]
-      .filter((part) => part !== undefined)
-      .join("\n\n");
-  }
-
-  /**
-   * What a run that continues the task's session is told instead of the brief: the task and the
-   * project are already above it, so it is told where the task stands now, that what was said on it
-   * follows below, and how to report again. Repeating the brief would only bury the comment it is
-   * here for. Nothing below it happens when the host was restarted between the comment and this
-   * run — what is left to read is on the task, and it is told to look.
-   */
-  #carryOnOf(task: Task, where: readonly Where[], hasWords: boolean): string {
-    const standing: Record<string, string> = {
-      in_review:
-        "It is in review: you reported it, and what follows is the user's answer to that — a change " +
-        "they want on top of what you did, or the thing you asked them for.",
-      blocked:
-        "You stopped because you needed the user. What follows is what they said, which may be the " +
-        "answer you were waiting for.",
-    };
-    return [
-      `You are the executor of task #${task.number}, "${task.title}", again. This is the session your earlier run worked in: what you read, changed and reported above is your own work, and the task came back to you because something was said on it.`,
-      `## Where the task stands\n\n${
-        standing[task.status] ??
-        `It is [${task.status}] and being worked on: what follows is what people on the task want of it now.`
-      }\n\nRead what is above before you read the project again, and do not redo what you already did. get_task shows the whole task with its timeline, including anything changed since you were first briefed.`,
-      `## Where you work\n\n${workingInAll(where)}`,
-      `## Reporting\n\n${ROUND_REPORTING}\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.`,
-      hasWords
-        ? "What was said on the task is below."
-        : "Nothing was left for you to read below it: open get_task, and answer what its timeline last asked of the task.",
-    ].join("\n\n");
-  }
-
-  /** The task creator reviews a submitted result if the board's review option is enabled. */
-  #reviewBrief(
-    task: Task,
-    name: string,
-    where: readonly Where[],
-    carriesOn: boolean,
-  ): string {
-    const executorId = this.#executorOf(task);
-    const executor =
-      executorId === null ? undefined : this.#deps.agents.get(executorId)?.name;
-    return [
-      carriesOn
-        ? `Review the latest result of task #${task.number}, "${task.title}". Your previous review is above.`
-        : `You are ${name}. Review the result of task #${task.number}, "${task.title}", which you created. ${executor ?? "Another agent"} executed the task. Read the work and give feedback.`,
-      carriesOn
-        ? undefined
-        : `## The task\n\n${task.description.trim() === "" ? "(no description)" : task.description.trim()}`,
-      `## Where the work is\n\n${workIsAt(where)}. The executor works there too. Leave the work unchanged during review.`,
-      `## Answering\n\n- comment_task posts your answer in the task's thread, in your name; the user and the executor read it there. Stop once you have posted your review.\n- If you stop without comment_task, what you said last is posted as your answer.\n- get_task shows the whole task with its timeline.`,
-      "What you were asked is below.",
-    ]
-      .filter((part) => part !== undefined)
-      .join("\n\n");
   }
 }

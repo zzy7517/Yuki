@@ -724,9 +724,9 @@ function runTools(
     name: "finish_task",
     description:
       "Say that you are done with this task, or that you cannot go on for a reason that is not a " +
-      "question for the user (something they must do elsewhere, say). The summary becomes a " +
-      "comment on the task and is posted in the conversation the task came from, in your name, " +
-      "and the task moves to review for the user to accept. Say what you did, the result (the " +
+      "question for the user (something they must do elsewhere, say). The summary is your reply in the task chat " +
+      "and is also posted in the conversation the task came from. Do not repeat it in a " +
+      "separate reply. The task moves to review for the user to accept. Say what you did, the result (the " +
       "branch, files, anything to look at) and what the user should check. To have the user " +
       "decide something, use ask_user instead. Call it when you are done: a run that stops " +
       "without it is reminded once, then fails.",
