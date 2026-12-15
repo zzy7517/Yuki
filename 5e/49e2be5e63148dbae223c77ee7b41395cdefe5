@@ -1,0 +1,35 @@
+apps/host/src/conversations/engine.ts
+  s_8c6bcc42f9642b::t_0df11df1b3c8c3 1199-1200,1212,1219-1224,1235,1237,1262
+apps/host/src/conversations/execution.ts
+  s_8c6bcc42f9642b::t_b4448f07095771 54-55
+apps/host/src/migrations/0031-session-conversations.sql
+  s_8c6bcc42f9642b::t_ae40131e39a664 1-10
+apps/host/src/sessions/index.ts
+  s_8c6bcc42f9642b::t_b47712b651f66d 18-20,131-132,140,172-175,1811-1812,1819-1820,1823,1825,1828-1832,1837,1839,1841,1856-1861,1876,1878,3209
+apps/host/src/tasks/chats.ts
+  s_8c6bcc42f9642b::t_48070e0150d333 88-99
+apps/host/src/tasks/runner.ts
+  s_8c6bcc42f9642b::t_c4ef87fdd8a968 6,1433,1447
+apps/host/test/request-usage.test.ts
+  s_8c6bcc42f9642b::t_48c265e3673844 141-148
+apps/host/test/task-history.test.ts
+  s_8c6bcc42f9642b::t_23a990127028cc 108-112,228-278
+apps/host/test/task-runs.test.ts
+  s_8c6bcc42f9642b::t_37b69f5a6baa38 762-766,1042-1047,2073
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "5e49e2be5e63148dbae223c77ee7b41395cdefe5",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
