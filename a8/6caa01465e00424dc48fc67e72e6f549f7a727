@@ -1,0 +1,49 @@
+apps/client/src/i18n/messages/settings.ts
+  s_f3bcecdc6af612::t_9fedf33a3a2907 266
+  s_f3bcecdc6af612::t_7c4d7516f4ed46 267
+docs/DESIGN.md
+  s_f3bcecdc6af612::t_80ec3b18ec8f3b 453
+  s_f3bcecdc6af612::t_9b7e980f1ccb2e 497
+  s_f3bcecdc6af612::t_43f2038fabe026 511
+docs/state-machines.md
+  s_f3bcecdc6af612::t_f2dcfe1d45ab95 104-109
+  s_f3bcecdc6af612::t_7e2e55bb5bc1ce 15,98,102,113,115,120
+apps/client/src/pages/chat/run/member-context.tsx
+  s_f3bcecdc6af612::t_9fedf33a3a2907 21-22,144-146
+apps/client/src/pages/settings/runtimes/runtime-list.tsx
+  s_f3bcecdc6af612::t_9fedf33a3a2907 391
+apps/client/src/pages/settings/settings.tsx
+  s_f3bcecdc6af612::t_9fedf33a3a2907 1,95,106,108,338
+README.md
+  s_f3bcecdc6af612::t_f2dcfe1d45ab95 24-29
+  s_f3bcecdc6af612::t_70eef5562ae439 132
+VENDORED.md
+  s_f3bcecdc6af612::t_f2dcfe1d45ab95 185-192
+  s_f3bcecdc6af612::t_c756003fd20f10 158-160,170
+apps/client/src/pages/settings/overview.ts
+  s_f3bcecdc6af612::t_9fedf33a3a2907 251
+apps/client/test/runtimes.test.tsx
+  s_f3bcecdc6af612::t_27f7de2e4cb1e1 136,140-150
+docs/oar-coverage.md
+  s_f3bcecdc6af612::t_061f04171272a1 33
+todo.md
+  s_f3bcecdc6af612::t_b9dab434894bdc 124
+tools/tla/OpAnnounce.tla
+  s_f3bcecdc6af612::t_f3e39a50eb6d20 43,55,69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a86caa01465e00424dc48fc67e72e6f549f7a727",
+  "prompts": {},
+  "sessions": {
+    "s_f3bcecdc6af612": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e9-c5c4-7a43-9a42-28a4eaeece7a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
