@@ -1,0 +1,61 @@
+apps/host/src/conversations/naming.ts
+  s_dd2c869441dbd5::t_09a40ea247e5d3 146-147,152-155
+  s_dd2c869441dbd5::t_510d3fd49406d3 148-151
+apps/host/test/session-title.test.ts
+  s_dd2c869441dbd5::t_63e4532dc44cca 118-123,188-210
+  s_dd2c869441dbd5::t_de83a9950744aa 140-187,211-215
+  s_dd2c869441dbd5::t_510d3fd49406d3 1-117,124-139,216-242
+apps/host/src/conversations/store.ts
+  s_dd2c869441dbd5::t_09a40ea247e5d3 387,394-399,405-408,420,436
+  s_dd2c869441dbd5::t_63e4532dc44cca 41
+  s_dd2c869441dbd5::t_510d3fd49406d3 388-393,400-404
+packages/client-contracts/src/product.ts
+  s_dd2c869441dbd5::t_63e4532dc44cca 157-159,178-180,254,1299
+  s_dd2c869441dbd5::t_510d3fd49406d3 164-169
+  s_dd2c869441dbd5::t_09a40ea247e5d3 161
+apps/client/test/chats-settings.test.tsx
+  s_dd2c869441dbd5::t_de83a9950744aa 24,35-38
+  s_dd2c869441dbd5::t_4e94fb14249534 3,20,30,34
+apps/client/src/pages/settings/chats.tsx
+  s_dd2c869441dbd5::t_09a40ea247e5d3 40,64-65
+apps/host/src/sessions/index.ts
+  s_dd2c869441dbd5::t_510d3fd49406d3 738-741,756-760,2976-2979
+  s_dd2c869441dbd5::t_de83a9950744aa 742-746,768
+  s_dd2c869441dbd5::t_5a8e772f96717a 85,137-141,666,748,754-755,761-762,1702-1707,2221,2898,2975
+apps/host/src/sessions/title.ts
+  s_dd2c869441dbd5::t_09a40ea247e5d3 1-13,19-29,36-45
+  s_dd2c869441dbd5::t_510d3fd49406d3 14-18,30-35
+apps/host/src/conversations/title.ts
+  s_dd2c869441dbd5::t_09a40ea247e5d3 20,26,34,50,52,178-179,187,191-199,204-206,225-226,236
+  s_dd2c869441dbd5::t_510d3fd49406d3 180-186,188,190,200-203,227-235
+  s_dd2c869441dbd5::t_63e4532dc44cca 218-219,221,237
+  s_dd2c869441dbd5::t_de83a9950744aa 4-6,170-177,189,258
+apps/host/test/db.test.ts
+  s_dd2c869441dbd5::t_de83a9950744aa 224-240
+docs/DESIGN.md
+  s_dd2c869441dbd5::t_de83a9950744aa 533-534
+apps/host/src/migrations/0033-session-title.sql
+  s_dd2c869441dbd5::t_09a40ea247e5d3 1-6
+apps/client/src/i18n/messages/settings.ts
+  s_dd2c869441dbd5::t_09a40ea247e5d3 600-601,604
+apps/host/src/product.ts
+  s_dd2c869441dbd5::t_970e6c437a9617 455
+apps/host/test/chat-title.test.ts
+  s_dd2c869441dbd5::t_1029fc5b50c0c6 69,71,77,79
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d4e7689a1c901b03906f947f7594cf413d1fb412",
+  "prompts": {},
+  "sessions": {
+    "s_dd2c869441dbd5": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e8-e443-7962-a28f-86f0ba6bed90",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
