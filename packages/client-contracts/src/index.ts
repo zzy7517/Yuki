@@ -35,6 +35,7 @@ export * from "./skill-files";
 export * from "./skill-library";
 export * from "./system-notice";
 export * from "./task-order";
+export * from "./task-workspace";
 export * from "./tasks";
 export * from "./thinking";
 export * from "./workspaces";

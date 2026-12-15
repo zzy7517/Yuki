@@ -15,6 +15,7 @@ import { sshMessages } from "./ssh";
 import { skillLibraryMessages } from "./skill-library";
 import { skillsMessages } from "./skills";
 import { tasksMessages } from "./tasks";
+import { taskWorkspaceMessages } from "./task-workspace";
 import { updatesMessages } from "./updates";
 import { workspacesMessages } from "./workspaces";
 import { pullRequestsMessages } from "./pull-requests";
@@ -46,6 +47,7 @@ export const messageGroups = [
   skillLibraryMessages,
   skillsMessages,
   tasksMessages,
+  taskWorkspaceMessages,
   updatesMessages,
   workspacesMessages,
   pullRequestsMessages,
