@@ -147,6 +147,58 @@ test("returning to the first machine ignores both earlier replies", async () => 
   expect(app.shows("label:Opus")).toBe(true);
 });
 
+test("a runtime that has answered can be chosen while another is still listing", async () => {
+  const app = await creator("partial");
+  await app.clock!.runFor(500);
+  await app.press(model);
+  expect(app.shows("label:Opus")).toBe(true);
+  await app.press("label:Opus");
+  await app.press("label:Runtime");
+  await app.press("label:Codex");
+  await app.clock!.runFor(500);
+  expect(app.shows(spinner)).toBe(true);
+  const value = app.layout("text:Runtime default")!;
+  expect(value.x + value.width).toBeLessThan(app.layout(spinner)!.x);
+  await app.press(model);
+  expect(app.shows("label:Runtime default")).toBe(true);
+  expect(app.shows("label:Opus")).toBe(false);
+  expect(app.shows("label:GPT")).toBe(false);
+  await app.press("label:Runtime default");
+  await app.press("label:Runtime");
+  await app.press("label:Claude Code");
+  await app.clock!.runFor(500);
+  expect(app.shows(spinner)).toBe(false);
+  await app.press(model);
+  expect(app.shows("label:Opus")).toBe(true);
+  expect(app.shows("label:GPT")).toBe(false);
+  await app.press("label:Opus");
+  await app.clock!.runFor(10_000);
+  await app.press(model);
+  expect(app.shows("label:Opus")).toBe(true);
+  expect(app.shows("label:GPT")).toBe(false);
+});
+
+test("the spinner on a runtime still listing stays off the value", async () => {
+  for (const skin of ["default", "win98", "xp"]) {
+    for (const width of [1200, 320]) {
+      const app = await creator(`partial-${skin}`, width);
+      await app.clock!.runFor(500);
+      await app.press("label:Runtime");
+      await app.press("label:Codex");
+      await app.clock!.runFor(500);
+      const field = app.layout(model)!;
+      const busy = app.layout(spinner)!;
+      const value = app.layout("text:Runtime default")!;
+      expect(value.x + value.width).toBeLessThan(busy.x);
+      expect(busy.x).toBeGreaterThan(field.x + field.width - 32);
+      expect(busy.x + busy.width).toBeLessThanOrEqual(field.x + field.width);
+      expect(busy.y).toBeGreaterThanOrEqual(field.y);
+      expect(busy.y + busy.height).toBeLessThanOrEqual(field.y + field.height);
+      app.dispose();
+    }
+  }
+});
+
 test("neither absent probes nor editing an existing agent spin the model field", async () => {
   for (const variant of ["idle", "edit"]) {
     const app = await creator(variant);

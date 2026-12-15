@@ -44,6 +44,7 @@ export function AgentGeneral(props: {
     probeError,
     reprobe,
     modelsLoading,
+    hasSelectableModels,
     model,
     chooseModel,
     thinking,
@@ -54,8 +55,17 @@ export function AgentGeneral(props: {
     avatar,
   } = props.form;
   const waiting = shownWhile(modelsLoading);
-  // Use the shared reveal delay, but stop as soon as the current request settles.
+  // Use the shared reveal delay, but stop as soon as this runtime's ask settles.
   const showSpinner = () => modelsLoading() && waiting();
+  /**
+   * A menu when this runtime has models, or when it has not answered yet and another
+   * runtime already has a list: switching to the one still being asked spins this
+   * box and does not turn that list into the free-text field.
+   */
+  const arrived = () => selectedRuntime()?.models;
+  const showMenu = () =>
+    (arrived()?.length ?? 0) > 0 ||
+    (modelsLoading() && arrived() === undefined && hasSelectableModels());
   const modelInset = () =>
     showSpinner() ? { paddingRight: space[8] + icon.sm + space[8] } : {};
   const modelWarningLink = (variant: TextVariant, tone: "ink" | "mutedInk") => {
@@ -233,7 +243,7 @@ export function AgentGeneral(props: {
         hint={modelWarning()}
       >
         <If
-          when={selectedRuntime()?.models.length}
+          when={showMenu()}
           else={
             <Field
               label={uiText("model")}

@@ -13,14 +13,14 @@ import {
   isAgentRuntime,
   keptLevel,
 } from "@eta/client-contracts";
-import { cleanup, computed, effect, signal } from "nsh";
+import { cleanup, computed, effect, signal, untracked } from "nsh";
 import { colors, textFaces } from "../../../components";
 import { space } from "../../../components/tokens";
 import { useFeatures } from "../../../services/features";
 import { follow, useHost } from "../../../services/host";
 import { runtimeName } from "../../../services/machine-refusal";
 import { problemText } from "../../../services/problem-text";
-import { askRuntimes, runtimeReason } from "../runtimes/status";
+import { askRuntime, askRuntimeIds, runtimeReason } from "../runtimes/status";
 import { createAvatarDraw } from "./avatar";
 
 export interface AgentEditorProps {
@@ -41,6 +41,17 @@ export interface AgentEditorProps {
   onCreated?: (agent: AgentView) => void;
 }
 
+/**
+ * One runtime's answer. `loading` is that runtime's own probe. `info` stays while
+ * a retry is in flight, so a list already on screen is not cleared. `failed` is a
+ * probe that threw and left no row.
+ */
+interface RuntimeSlot {
+  loading: boolean;
+  failed: boolean;
+  info?: AgentRuntimeInfo;
+}
+
 export function createAgentForm(props: AgentEditorProps) {
   const host = useHost();
   const saved = props.id ? host.agent(props.id) : undefined;
@@ -56,10 +67,10 @@ export function createAgentForm(props: AgentEditorProps) {
   /** The level the last change of model or runtime cleared, because the new one does not take it. */
   const thinkingCleared = signal<ThinkingLevel | undefined>(undefined);
   const busy = signal(false);
-  /** The machine's runtimes: undefined while it answers, null when it could not be asked. */
-  const installed = signal<AgentRuntimeInfo[] | null | undefined>(undefined);
-  /** The current machine probe (including a retry), and why the last retry failed. */
-  const probing = signal(false);
+  /** Whether this machine has been asked. False until the first probe starts. */
+  const asked = signal(false);
+  const slots = signal<Record<string, RuntimeSlot>>({});
+  /** Why the last retry of the runtime on screen failed. */
   const probeError = signal<string | undefined>(undefined);
   const creating = !props.id;
   /** An agent's face is drawn and saved apart from the form: it needs no Save. */
@@ -132,15 +143,48 @@ export function createAgentForm(props: AgentEditorProps) {
       if (preferred) machineId.set(preferred.id);
     });
   /**
-   * Why a runtime cannot run here, or undefined when it can (or the machine has not said yet).
-   * What a machine that has answered leaves out, it has not: an SSH machine says only what is
-   * there, where this computer lists every runtime it knows, installed or not.
+   * The rows in hand. Undefined while this machine has not answered a usable runtime
+   * and something is still being asked. Null when every ask failed. A runtime still
+   * being asked is left out, so it is not treated as missing.
+   */
+  const installed = (): AgentRuntimeInfo[] | null | undefined => {
+    if (!asked()) return undefined;
+    const all = Object.values(slots());
+    if (all.length === 0) return undefined;
+    const infos = all.flatMap((slot) => (slot.info ? [slot.info] : []));
+    const loading = all.some((slot) => slot.loading);
+    const failed = all.some((slot) => slot.failed && slot.info === undefined);
+    if (infos.length === 0 && failed && !loading) return null;
+    if (infos.length === 0) return undefined;
+    if (
+      loading &&
+      !infos.some((item) => isAgentRuntime(item.id) && !runtimeReason(item))
+    )
+      return undefined;
+    return infos;
+  };
+  /** True only while the runtime on screen is still being asked. */
+  const probing = () => {
+    if (!asked()) return false;
+    const slot = slots()[runtime()];
+    if (slot === undefined) return true;
+    return slot.loading;
+  };
+  const modelsLoading = () => creating && probing();
+  /** Some runtime on this machine already has a model list to choose from. */
+  const hasSelectableModels = () =>
+    Object.values(slots()).some((slot) => (slot.info?.models.length ?? 0) > 0);
+  /**
+   * Why a runtime cannot run here, or undefined when it can (or this one has not
+   * said yet). A runtime still being asked is not missing: its row has not arrived.
+   * What a machine that has answered leaves out, it has not.
    */
   const runtimeReasonOf = (id: string) => {
-    const list = installed();
-    if (list === undefined || list === null) return undefined;
-    const info = list.find((item) => item.id === id);
-    return info ? runtimeReason(info) : "missing";
+    const slot = slots()[id];
+    if (slot === undefined) return undefined;
+    if (slot.info) return runtimeReason(slot.info);
+    if (slot.loading || !slot.failed) return undefined;
+    return "failed";
   };
   /**
    * Every runtime to offer, the ones that can run here first and the rest after them: a runtime
@@ -179,10 +223,9 @@ export function createAgentForm(props: AgentEditorProps) {
     const name = sshMachineName();
     return name === undefined ? "here" : { name };
   };
-  const selectedRuntime = () =>
-    installed()?.find((item) => item.id === runtime());
+  const selectedRuntime = () => slots()[runtime()]?.info;
   const runtimeLabel = (id: AgentRuntime) =>
-    installed()?.find((item) => item.id === id)?.label ?? runtimeName(id);
+    slots()[id]?.info?.label ?? runtimeName(id);
   const missingModel = () => {
     const selected = selectedRuntime();
     return (
@@ -196,8 +239,8 @@ export function createAgentForm(props: AgentEditorProps) {
         ))
     );
   };
-  // A machine returns all its runtimes at once. Unrelated host patches must not restart
-  // a creator's probe or discard a retry while the user fills in the form.
+  // Each runtime is asked on its own. Unrelated host patches must not restart a
+  // creator's probe or discard a retry while the user fills in the form.
   const canProbe = () => host.can("agents.runtimes");
   const probeAvailable = creating
     ? computed(() => host.state().status === "open" && canProbe())
@@ -205,43 +248,110 @@ export function createAgentForm(props: AgentEditorProps) {
   let probeId = 0;
   effect(() => {
     const machine = machineId();
-    if (!probeAvailable()) {
-      probing.set(false);
+    const available = probeAvailable();
+    // The asks write `slots` as each runtime answers. Reading or writing that
+    // here would subscribe this effect and start the asks again on every reply.
+    if (!available) {
+      untracked(() => {
+        const current = slots();
+        if (Object.values(current).some((slot) => slot.loading))
+          slots.set(
+            Object.fromEntries(
+              Object.entries(current).map(([id, slot]) => [
+                id,
+                { ...slot, loading: false },
+              ]),
+            ),
+          );
+      });
       return;
     }
-    installed.set(undefined);
-    void probe(machine, false);
+    untracked(() => {
+      slots.set({});
+      probeError.set(undefined);
+      asked.set(true);
+      void probe(machine, false);
+    });
     cleanup(() => {
       // Invalidate retries too, even when the user switches away and back.
       probeId++;
     });
   });
-  async function probe(machine: string | null, fresh: boolean) {
-    const id = ++probeId;
-    probing.set(true);
-    probeError.set(undefined);
+  const still = (gen: number, machine: string | null) =>
+    gen === probeId && machineId() === machine;
+  async function askOne(
+    gen: number,
+    machine: string | null,
+    id: string,
+    fresh: boolean,
+  ) {
+    const previous = slots()[id];
+    slots.set({
+      ...slots(),
+      [id]: {
+        loading: true,
+        failed: false,
+        ...(previous?.info ? { info: previous.info } : {}),
+      },
+    });
     try {
-      const runtimes = await askRuntimes(host, machine, fresh);
-      if (id === probeId) installed.set(runtimes);
+      const info = await askRuntime(host, machine, id, fresh);
+      if (!still(gen, machine)) return;
+      slots.set({
+        ...slots(),
+        [id]: { loading: false, failed: false, info },
+      });
     } catch (error) {
-      if (id !== probeId) return;
-      if (fresh) probeError.set(problemText(error, host.names));
-      else installed.set(null);
-    } finally {
-      if (id === probeId) probing.set(false);
+      if (!still(gen, machine)) return;
+      const kept = slots()[id]?.info;
+      slots.set({
+        ...slots(),
+        [id]: {
+          loading: false,
+          failed: kept === undefined,
+          ...(kept ? { info: kept } : {}),
+        },
+      });
+      // A retry's failure is said for the runtime on screen. Another runtime's
+      // failure, or a reply for a machine the user has left, is not.
+      if (fresh && id === runtime())
+        probeError.set(problemText(error, host.names));
     }
+  }
+  async function probe(machine: string | null, fresh: boolean) {
+    const gen = ++probeId;
+    if (fresh) probeError.set(undefined);
+    const known = new Set<string>([runtime(), ...AGENT_RUNTIMES]);
+    const jobs: Promise<unknown>[] = [...known].map((id) =>
+      askOne(gen, machine, id, fresh),
+    );
+    jobs.push(
+      askRuntimeIds(host, machine)
+        .then((extra) => {
+          if (!still(gen, machine)) return;
+          for (const id of extra) {
+            if (!isAgentRuntime(id) || known.has(id)) continue;
+            known.add(id);
+            void askOne(gen, machine, id, fresh);
+          }
+        })
+        .catch(() => undefined),
+    );
+    await Promise.allSettled(jobs);
   }
   /** Ask again past the host's cache, keeping the last answer visible. */
   function reprobe() {
     if (!probing() && probeAvailable()) return probe(machineId(), true);
   }
-  const modelsLoading = () => creating && probing();
   // Start with the first known runtime. Only move an automatic choice when the
-  // machine answers and another runtime is available.
+  // machine has said another runtime can run.
   let automatic = creating;
   effect(() => {
     if (!automatic || !runtimeReasonOf(runtime())) return;
-    const first = runtimeList().find((id) => !runtimeReasonOf(id));
+    const first = runtimeList().find((id) => {
+      const info = slots()[id]?.info;
+      return info !== undefined && !runtimeReason(info);
+    });
     if (first) setRuntime(first);
   });
   function close() {
@@ -379,6 +489,7 @@ export function createAgentForm(props: AgentEditorProps) {
     probeError,
     reprobe,
     modelsLoading,
+    hasSelectableModels,
     missingModel,
     chooseRuntime,
     chooseModel,
