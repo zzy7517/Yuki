@@ -1,5 +1,5 @@
 // The runtimes' own marks, one colour (`currentColor`), from Lobe Icons
-// (@lobehub/icons-static-svg 1.104.0, MIT, Copyright (c) 2023 LobeHub; see THIRD_PARTY_NOTICES.md).
+// (@lobehub/icons-static-svg 1.104.0, MIT, Copyright (c) 2023 LobeHub; see VENDORED.md).
 // Kept in the client rather than asked of the host: runtimes are a short fixed list and an
 // external agent is matched to one by its id or name. Antigravity and Grok Build draw the marks
 // oar ships for them (`@botiverse/oar/brands`; see its assets/brands/NOTICE.md).
@@ -41,6 +41,8 @@ const LOGOS: Readonly<Record<string, string>> = {
   roocode:
     '<svg fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M20.113 5.5l-.442 1.557a.157.157 0 01-.196.106l-7.414-2.157a.16.16 0 00-.143.028l-7.342 5.74a.159.159 0 01-.074.032l-4.37.656a.154.154 0 00-.132.162l.02.245c.005.078.071.14.152.141l5.074.128.058.002 3.75-1.953a.16.16 0 01.164.01l2.657 1.847a.152.152 0 01.066.125l-.023 2.45c0 .032.01.063.028.089l3.737 5.227c.03.04.077.065.129.065h1.182a.153.153 0 00.14-.224l-2.664-4.919a.15.15 0 01.005-.152l1.389-2.169a.156.156 0 01.062-.055l4.965-2.456a.16.16 0 01.158.01l1.418.921a.16.16 0 00.087.026h1.289c.125 0 .2-.136.13-.237l-3.578-5.29c-.074-.109-.246-.082-.282.044z"></path></svg>',
   trae: '<svg fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M24 20.541H3.428v-3.426H0V3.4h24V20.54zM3.428 17.115h17.144V6.827H3.428v10.288zm8.573-5.196l-2.425 2.424-2.424-2.424 2.424-2.424 2.425 2.424zm6.857-.001l-2.424 2.423-2.425-2.423 2.425-2.425 2.424 2.425z"></path></svg>',
+  // Mistral Vibe from oar's assets/brands/vibe.svg (Lobe Icons, MIT, see VENDORED.md).
+  vibe: '<svg fill="currentColor" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path clip-rule="evenodd" d="M3.428 3.4h3.429v3.428h3.429v3.429h-.002 3.431V6.828h3.427V3.4h3.43v13.714H24v3.429H13.714v-3.428h-3.428v-3.429h-3.43v3.428h3.43v3.429H0v-3.429h3.428V3.4zm10.286 13.715h3.428v-3.429h-3.427v3.429z"></path></svg>',
   // One colour (`currentColor`), drawn in the text colour like the rest.
   grok: markupOf(runtimeBrands.grok.icon),
   // In its own colours: a data URI, drawn as it is.
@@ -75,9 +77,9 @@ const MATCHES: readonly (readonly [RegExp, string])[] = [
 
 /**
  * A runtime's mark: a built-in runtime by its id (`claude`, `codex`, `opencode`, `pi`,
- * `antigravity`, `grok`, `qwen`, `cursor`), an external agent (`acp.<id>`) by a known name in its id or
- * label; undefined draws its letter. A mark is SVG markup drawn in the text colour, or a data URI
- * (a mark in its own colours) drawn as it is.
+ * `antigravity`, `grok`, `qwen`, `cursor`, `vibe`), an external agent (`acp.<id>`) by a known name
+ * in its id or label. An unknown runtime falls back to its letter. SVG markup takes the text
+ * colour and a data URI keeps its own colours.
  */
 export function runtimeLogo(id: string, label: string): string | undefined {
   if (id === "claude") return LOGOS.claudecode;

@@ -1,10 +1,8 @@
 import { expect, test } from "nsh/test";
 import {
   avatarOf,
-  charSeed,
   imageSeed,
   patternCount,
-  patternSeed,
   patternSvg,
   pictureDataUrl,
   runtimeSeed,
@@ -31,16 +29,16 @@ test("runtime: is the mark of whatever runtime the agent has now", () => {
   expect(avatarOf(runtimeSeed)).toEqual({ kind: "runtime" });
 });
 
-test("a character is kept whole, trimmed, and cut to what a tile holds", () => {
-  expect(avatarOf(charSeed(" 🦊 "))).toEqual({ kind: "char", text: "🦊" });
-  // An emoji with its modifiers is several code points: kept, up to the most a tile holds.
-  expect(avatarOf(charSeed("👨‍💻"))).toEqual({ kind: "char", text: "👨‍💻" });
-  expect(avatarOf(charSeed("abcde"))).toEqual({ kind: "char", text: "abcd" });
+test("legacy characters are trimmed and limited to four code points", () => {
+  expect(avatarOf("char: 🦊 ")).toEqual({ kind: "char", text: "🦊" });
+  // An emoji with its modifiers is several code points: kept together.
+  expect(avatarOf("char:👨‍💻")).toEqual({ kind: "char", text: "👨‍💻" });
+  expect(avatarOf("char:abcde")).toEqual({ kind: "char", text: "abcd" });
 });
 
 test("a pattern is one of the built-in numbers; any other draws the initial", () => {
   for (let number = 1; number <= patternCount; number++)
-    expect(avatarOf(patternSeed(number))).toEqual({ kind: "pattern", number });
+    expect(avatarOf(`pattern:${number}`)).toEqual({ kind: "pattern", number });
   for (const seed of [
     "pattern:0",
     `pattern:${patternCount + 1}`,

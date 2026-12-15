@@ -22,6 +22,15 @@ The file carries, in itself, the licence text of every package in it — oar's a
 BlueOak-1.0 — and `node yuki-remote.cjs licenses` prints them. Pi's SDK is left out of the build: its `pi` runtime is
 reported as not available rather than failing a session later.
 
+## Runtime logos — LobeHub/lobe-icons, MIT
+
+The Mistral Vibe mark in `apps/client/src/pages/settings/runtimes/logos.ts` comes from
+`@botiverse/oar/assets/brands/vibe.svg`. Its `NOTICE.md` identifies the source as
+[Lobe Icons’ mistral.svg](https://github.com/lobehub/lobe-icons/blob/a94750e3f5f8fc33757b839d85030e742284e43a/packages/static-svg/icons/mistral.svg).
+The client omits the title, dimensions and inline layout style and tints the original path
+with the theme’s text colour. Brand marks belong to their respective owners.
+See the [LobeHub MIT licence](scripts/vendor/lobehub-LICENSE).
+
 ## nsh — longbridge/nsh, Apache-2.0
 
 Not vendored either: the client is an nsh application, built with the nsh CLI (`0.9.0`, the

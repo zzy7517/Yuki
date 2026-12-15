@@ -230,6 +230,15 @@ test("an agent's own runtime stays in the field and in the menu when it cannot r
   expect(app.enabled("label:Gemini CLI")).toBe(false);
 });
 
+test("Vibe uses a tintable mark and unknown runtimes have none", () => {
+  const mark = runtimeLogo("vibe", "Mistral Vibe");
+  expect(mark).toContain('fill="currentColor"');
+  expect(mark).toContain("<path");
+  expect(runtimeLogo("vibe", "vibe")).toBe(mark);
+  expect(runtimeLogo("claude", "Claude Code")).not.toBe(mark);
+  expect(runtimeLogo("acp.custom", "Unknown")).toBe(undefined);
+});
+
 test("Antigravity uses agy acp --login and its data-URI brand mark", async () => {
   expect(LOGIN_COMMANDS.antigravity).toBe("agy acp --login");
   const logo = runtimeLogo("antigravity", "Antigravity");

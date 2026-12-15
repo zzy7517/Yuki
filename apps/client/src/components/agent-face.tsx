@@ -124,10 +124,10 @@ export function AgentFace(props: {
   return (
     <If when={runtimeSrc() !== ""} else={drawn}>
       <View
+        testID={props.testID}
         accessibilityElementsHidden
         style={{
           ...box(),
-          backgroundColor: c().surface,
           alignItems: "center",
           justifyContent: "center",
           overflow: "hidden",

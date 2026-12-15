@@ -1,5 +1,4 @@
 import type { AgentResults } from "@eta/client-contracts";
-import type { Easing } from "nsh";
 import {
   AnimatedValue,
   effect,
@@ -9,89 +8,40 @@ import {
   untracked,
   View,
 } from "nsh";
-import {
-  Button,
-  colors,
-  Field,
-  focusRing,
-  Label,
-  row,
-} from "../../../components";
+import { Button, Label, row } from "../../../components";
 import { AgentFace } from "../../../components/agent-face";
 import {
   avatarOf,
-  charMax,
-  charSeed,
   imageSeed,
-  patternCount,
-  patternSeed,
   pictureDataUrl,
   runtimeSeed,
 } from "../../../components/avatar-custom";
-import { runtimeLogo } from "../runtimes/logos";
-import { motion as appMotion } from "../../../components/motion";
+import { motion } from "../../../components/motion";
 import { showToast } from "../../../components/toast";
-import {
-  avatar,
-  control,
-  icon,
-  opacity,
-  radius,
-  space,
-} from "../../../components/tokens";
+import { avatar, control, space } from "../../../components/tokens";
 import { localizedText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { EditorRow } from "./editor-row";
 
-/** The character field's width: a letter or an emoji, with room to type it. */
-const characterFieldWidth = 120;
-/** A pattern tile's box, a little larger than the face in it. */
-const patternTile = 28;
 /** The side a picture is scaled down to: four times the largest avatar, for a sharp circle. */
 const pictureSide = 160;
 
 /** The avatar row's picker beside its label. */
 const avatarFieldWidth = 300;
 
-/** As many faces as the host keeps. */
-const HISTORY = 8;
-const settleEasing: Easing = [0.2, 0, 0, 1];
-
-/** The seeds worn with `seed` worn now: first, once, the oldest past the last few gone. */
-const wearing = (seeds: readonly string[], seed: string): string[] =>
-  [seed, ...seeds.filter((other) => other !== seed)].slice(0, HISTORY);
-
-/**
- * An agent's avatar and the ones it wore last, as the editor changes them. What is worn — a
- * character, a pattern, a picture or the runtime's mark — is worn at once and saved behind it
- * (`agents.update` with `avatarSeed`), and a save that fails puts the avatar that was there
- * back. Faces are no longer drawn at random: what an agent wears, it chose.
- */
+/** Preview an explicit change immediately. The host keeps the saved avatar and its history. */
 export function createAvatarDraw(agentId: string) {
   const host = useHost();
   const saved = () => host.agent(agentId)?.avatarSeed ?? "";
-  // The avatars worth wearing again: the host also keeps seeds that are the default now — never
-  // chosen, or a face from when they were drawn at random — and those are not faces to take back.
-  const history = () =>
-    (host.agent(agentId)?.avatarSeeds ?? []).filter(
-      (seed) => avatarOf(seed).kind !== "default",
-    );
   /** The avatar being saved; null once the host's agent wears it, or could not take it. */
   const pending = signal<string | null>(null);
   /** The last avatar the host said it saved. */
   const confirmed = signal<string | null>(null);
   const failure = signal("");
-  const scale = new AnimatedValue(1);
-  const turn = new AnimatedValue(0);
   const opacity = new AnimatedValue(1);
 
   const worn = () => pending() ?? saved();
-  const seeds = () => {
-    const next = pending();
-    return next === null ? history() : wearing(history(), next);
-  };
-
   // Saved, and the host's agent has it: the host's answer is the avatar from then on.
   effect(() => {
     const next = pending();
@@ -99,33 +49,17 @@ export function createAvatarDraw(agentId: string) {
       pending.set(null);
   });
 
-  function enter(motion: "settle" | "fade") {
-    if (reduceMotion()) return;
-    if (motion === "fade") {
-      opacity.set(0);
-      void opacity.timing(1, {
-        duration: appMotion.avatarFade,
-        easing: "linear",
-      });
-      return;
-    }
-    scale.set(0.9);
-    void scale.timing(1, {
-      duration: appMotion.avatarSettle,
-      easing: settleEasing,
-    });
-    turn.set(-6);
-    void turn.timing(0, {
-      duration: appMotion.avatarSettle,
-      easing: settleEasing,
-    });
-  }
-
-  function wear(next: string, motion: "settle" | "fade") {
+  function wear(next: string) {
     if (next === worn()) return;
     failure.set("");
     pending.set(next);
-    enter(motion);
+    if (!reduceMotion()) {
+      opacity.set(0);
+      void opacity.timing(1, {
+        duration: motion.avatarFade,
+        easing: motion.open,
+      });
+    }
     host
       .call<AgentResults["update"]>("agents", "update", {
         agentId,
@@ -142,61 +76,42 @@ export function createAvatarDraw(agentId: string) {
       );
   }
 
-  return {
-    agentId,
-    /** The avatar worn: the one being saved, else the host's. */
-    worn,
-    seeds,
-    failure,
-    scale,
-    turn,
-    opacity,
-    wear,
-  };
+  return { agentId, worn, failure, opacity, wear };
 }
 
 type AvatarDraw = ReturnType<typeof createAvatarDraw>;
 
-/**
- * The General tab's avatar row: the large avatar and the ones it wore last, the one worn
- * marked; pressing one wears it again.
- */
 export function AvatarRow(props: {
   draw: AvatarDraw;
   stacked: boolean;
   phone: boolean;
 }) {
-  const c = colors();
   const draw = props.draw;
-  const characterLabel = localizedText("Character", "字符");
-  const pictureLabel = localizedText("Choose a picture", "选一张图片");
-  const runtimeLabel = localizedText("Runtime mark", "运行时标志");
-  const host = useHost();
-  const wearsRuntime = () => {
-    const runtime = host.agent(draw.agentId)?.runtime ?? "";
-    return runtime !== "" && runtimeLogo(runtime, runtime) !== undefined;
-  };
-  /** The character being typed; saved as it is submitted. */
-  const draft = signal("");
-  function saveCharacter() {
-    const text = draft().trim();
-    if (text) draw.wear(charSeed(text), "fade");
-  }
+  const kind = () => avatarOf(draw.worn()).kind;
+  const buttonSize = props.phone ? control.touch : control.sm;
+
   /** A picture of the user's own, scaled down by the picker to what an avatar needs. */
   async function choosePicture() {
+    const unreadable = localizedText(
+      "The picture could not be read",
+      "没能读取这张图片",
+    );
     try {
       const picked = await Picker.pickImages({
         maxDimension: pictureSide,
         quality: 0.85,
       });
-      const file = picked[0]?.file;
-      if (file) draw.wear(imageSeed(await pictureDataUrl(file)), "fade");
+      const image = picked[0];
+      if (!image) return;
+      // The web picker can return undecodable bytes with zero dimensions.
+      if (!image.size.width || !image.size.height) {
+        showToast({ title: unreadable, tone: "red" });
+        return;
+      }
+      draw.wear(imageSeed(await pictureDataUrl(image.file)));
     } catch (problem) {
       showToast({
-        title: localizedText(
-          "The picture could not be read",
-          "没能读取这张图片",
-        ),
+        title: unreadable,
         body: problemText(problem),
         tone: "red",
       });
@@ -212,160 +127,40 @@ export function AvatarRow(props: {
         <If when={draw.failure()}>
           <Label variant="small" tone="red">
             {localizedText(
-              `The face was not saved: ${draw.failure()}`,
+              `The avatar was not saved: ${draw.failure()}`,
               `头像未保存：${draw.failure()}`,
             )}
           </Label>
         </If>
       }
     >
-      <View style={{ gap: space[8] }}>
-        <View style={{ ...row, gap: space[8] }}>
-          <View
-            testID={`avatar:${draw.worn() || "default"}`}
-            style={{
-              scale: draw.scale,
-              rotate: draw.turn,
-              opacity: draw.opacity,
-              flexShrink: 0,
-            }}
-          >
-            <AgentFace
-              id={draw.agentId}
-              seed={draw.worn()}
-              size={props.phone ? avatar.xl : avatar.lg}
-            />
-          </View>
-          <View
-            accessibilityLabel={localizedText("Recent faces", "最近的头像")}
-            style={{
-              ...row,
-              flex: 1,
-              minWidth: 0,
-              flexWrap: "wrap",
-              gap: space[4],
-            }}
-          >
-            <Each of={draw.seeds()} key={(face) => face}>
-              {(face, index) => (
-                <View
-                  role="button"
-                  testID={`recent:${index()}:${face()}`}
-                  accessibilityLabel={
-                    face() === draw.worn()
-                      ? localizedText("Current face", "当前头像")
-                      : localizedText("Wear this face again", "换回这张头像")
-                  }
-                  accessibilityState={{ selected: face() === draw.worn() }}
-                  onPress={() => draw.wear(face(), "fade")}
-                  hoverStyle={{ opacity: 1 }}
-                  focusVisibleStyle={focusRing(c())}
-                  style={{
-                    width: space[24],
-                    height: space[24],
-                    alignItems: "center",
-                    justifyContent: "center",
-                    borderWidth: 1,
-                    borderColor:
-                      face() === draw.worn() ? c().ink : "transparent",
-                    opacity: face() === draw.worn() ? 1 : opacity.muted,
-                    cursor: "pointer",
-                  }}
-                >
-                  <AgentFace id={draw.agentId} seed={face()} size={avatar.sm} />
-                </View>
-              )}
-            </Each>
-          </View>
-        </View>
-        {/* What the avatar can be besides a face: a character, a picture of the user's own, or one
-          of the built-in patterns. Each is worn and saved as a face is. */}
+      <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
         <View
-          style={{
-            ...row,
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: space[8],
-          }}
+          testID={`avatar:${kind()}`}
+          style={{ opacity: draw.opacity, flexShrink: 0 }}
         >
-          <Field
-            label={characterLabel}
-            placeholder={localizedText("A letter or emoji", "一个字或表情")}
-            value={draft()}
-            maxLength={charMax}
-            onChange={draft.set}
-            onSubmit={saveCharacter}
-            style={{ width: characterFieldWidth }}
+          <AgentFace
+            id={draw.agentId}
+            seed={draw.worn()}
+            size={props.phone ? avatar.xl : avatar.lg}
           />
-          <Button
-            label={pictureLabel}
-            icon="plus"
-            iconOnly
-            iconSize={icon.md}
-            tone="ghost"
-            size={props.phone ? control.lg : control.sm}
-            onPress={() => void choosePicture()}
-          />
-          <If when={wearsRuntime()}>
-            <View
-              role="button"
-              testID="runtime-mark"
-              accessibilityLabel={runtimeLabel}
-              accessibilityState={{ selected: draw.worn() === runtimeSeed }}
-              onPress={() => draw.wear(runtimeSeed, "fade")}
-              hoverStyle={{ opacity: 1 }}
-              focusVisibleStyle={focusRing(c())}
-              style={{
-                width: patternTile,
-                height: patternTile,
-                alignItems: "center",
-                justifyContent: "center",
-                borderWidth: 1,
-                borderColor:
-                  draw.worn() === runtimeSeed ? c().ink : "transparent",
-                borderRadius: radius.pill,
-                cursor: "pointer",
-              }}
-            >
-              <AgentFace
-                id={draw.agentId}
-                seed={runtimeSeed}
-                size={avatar.sm}
-              />
-            </View>
-          </If>
-          <Each of={Array.from({ length: patternCount }, (_, at) => at + 1)}>
-            {(number) => {
-              const seed = patternSeed(number());
-              return (
-                <View
-                  role="button"
-                  testID={`pattern:${number()}`}
-                  accessibilityLabel={localizedText(
-                    `Pattern ${number()}`,
-                    `图案 ${number()}`,
-                  )}
-                  accessibilityState={{ selected: draw.worn() === seed }}
-                  onPress={() => draw.wear(seed, "fade")}
-                  hoverStyle={{ opacity: 1 }}
-                  focusVisibleStyle={focusRing(c())}
-                  style={{
-                    width: patternTile,
-                    height: patternTile,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    borderWidth: 1,
-                    borderColor: draw.worn() === seed ? c().ink : "transparent",
-                    borderRadius: radius.pill,
-                    cursor: "pointer",
-                  }}
-                >
-                  <AgentFace id={draw.agentId} seed={seed} size={avatar.sm} />
-                </View>
-              );
-            }}
-          </Each>
         </View>
+        <Button
+          label={
+            kind() === "image"
+              ? localizedText("Change picture", "更换图片")
+              : localizedText("Choose picture", "选择图片")
+          }
+          size={buttonSize}
+          onPress={() => void choosePicture()}
+        />
+        <Button
+          label={localizedText("Restore default", "恢复默认头像")}
+          tone="ghost"
+          size={buttonSize}
+          disabled={kind() === "default" || kind() === "runtime"}
+          onPress={() => draw.wear(runtimeSeed)}
+        />
       </View>
     </EditorRow>
   );
