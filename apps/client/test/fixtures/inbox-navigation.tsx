@@ -95,7 +95,8 @@ void Promise.all([
   Storage.getItem("eta.appearance.palette"),
   Storage.getItem("unread"),
   Storage.getItem("messages"),
-]).then(([storedSkin, unread, transcript]) => {
+  Storage.getItem("execution"),
+]).then(([storedSkin, unread, transcript, execution]) => {
   const messages: MessageView[] = JSON.parse(transcript || "[]");
   const board = transcript
     ? [
@@ -103,6 +104,7 @@ void Promise.all([
         detail("other", 68, "Other task"),
       ]
     : details;
+  if (execution) board[0]!.executionConversationId = "execution";
   const archived = transcript ? [detail("archived", 77, "Past task")] : [];
   const paletteId = signal(storedPalette(storedSkin));
   const fonts = signal({ interface: "", mono: "" });
@@ -140,6 +142,19 @@ void Promise.all([
               }),
             }
           : {}),
+        ...(execution
+          ? {
+              "conversations.execution": target({
+                info: { ...group, id: "execution", name: "#83 Change avatars" },
+                members: group.participants,
+                timeline: {
+                  messages: JSON.parse(execution),
+                  hasMore: false,
+                  held: [],
+                },
+              }),
+            }
+          : {}),
         tasks: target({ list: board, archived }),
         ...Object.fromEntries(
           [...board, ...archived]
@@ -166,6 +181,15 @@ void Promise.all([
         action: string,
         args?: unknown,
       ) => {
+        if (_target === "conversations" && action === "send") {
+          await Storage.setItem("sent", JSON.stringify(args));
+          const { clientId, text } = args as { clientId: string; text: string };
+          return {
+            message: { id: clientId, text, data: {} },
+            joined: [],
+            replies: [],
+          } as T;
+        }
         if (action === "rewind")
           await Storage.setItem("rewind", JSON.stringify(args));
         return undefined as T;

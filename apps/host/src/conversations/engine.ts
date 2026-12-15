@@ -128,7 +128,7 @@ interface Running {
   stop: (sessionId: string) => Promise<void>;
 }
 
-interface SendInput {
+export interface SendInput {
   conversationId: string;
   text: string;
   mentions?: readonly string[] | undefined;
@@ -148,6 +148,8 @@ interface SendInput {
 }
 
 interface EngineDeps {
+  sendTask?: (taskId: string, input: SendInput, id: string) => Promise<void>;
+  stopTask?: (taskId: string, runId: string) => void;
   store: Store;
   agents: Agents;
   projects: Projects;
@@ -225,6 +227,8 @@ const ENDED: ReadonlySet<MessageStatus> = new Set([
 ]);
 
 export class Engine {
+  readonly #sendTask: EngineDeps["sendTask"];
+  readonly #stopTask: EngineDeps["stopTask"];
   readonly #store: Store;
   readonly #conversations: Conversations;
   readonly #timeline: Timeline;
@@ -265,6 +269,8 @@ export class Engine {
   #closing = false;
 
   constructor(deps: EngineDeps) {
+    this.#sendTask = deps.sendTask;
+    this.#stopTask = deps.stopTask;
     this.#store = deps.store;
     this.#conversations = new Conversations(deps.store, deps);
     this.#timeline = new Timeline(deps.store, deps);
@@ -361,6 +367,25 @@ export class Engine {
       );
 
     const id = input.clientId ?? newId();
+    if (conversation.taskId) {
+      // An inline steer explicitly addresses the current executor.
+      if (
+        !this.#sendTask ||
+        input.mentions?.some((id) => id !== conversation.stewardId)
+      )
+        throw new Refusal(
+          "task_executor_only",
+          "Only the task executor can answer here.",
+        );
+      await this.#sendTask(conversation.taskId, { ...input, text }, id);
+      const message = this.#timeline.get(id);
+      if (!message || message.conversationId !== conversation.id)
+        throw new Refusal(
+          "unavailable",
+          "The task could not receive this message.",
+        );
+      return this.#sent(message);
+    }
     // A slash command is the runtime's own only as its own turn. Steered into a running
     // turn it arrives as ordinary text, and OAR will not run it (`conversations/slash.ts`).
     const command =
@@ -564,7 +589,7 @@ export class Engine {
   stopAgent(agentId: string): void {
     const touched = new Set<string>();
     for (const row of this.#timeline.active()) {
-      if (row.agentId !== agentId) continue;
+      if (row.agentId !== agentId || row.data.taskRunId) continue;
       if (this.#stopRow(row).length > 0) touched.add(row.conversationId);
     }
     if (touched.size > 0) this.#changed([...touched]);
@@ -769,6 +794,18 @@ export class Engine {
     )
       return [];
     if (row.status === "stopping") return [row];
+    if (typeof row.data.taskRunId === "string") {
+      const taskId = this.#conversations.require(row.conversationId).taskId;
+      if (taskId && this.#stopTask) {
+        this.#stopTask(taskId, row.data.taskRunId);
+        this.#timeline.transition(
+          row.id,
+          ["working", "waiting_for_input"],
+          "stopping",
+        );
+        return [this.#timeline.get(row.id) ?? row];
+      }
+    }
     if (row.status === "queued") {
       const sessionId =
         row.agentId === null
@@ -1140,52 +1177,68 @@ export class Engine {
       this.#running.delete(key);
       return;
     }
-    this.#changed([conversationId]);
-    this.#onWorking?.(this.#timeline.get(replyId) ?? reply, conversation);
     try {
-      const snapshot = this.#snapshot(agent, conversation);
-      const name = `${agent.name} · ${conversation.name}`;
-      this.#conversations.setSeen(conversation.id, agent.id, told.seen);
-      const prompt = verbatim
-        ? told.text
-        : `${this.#projectsNote(conversation)}${told.text}`;
-      const hooks = {
-        go: () => this.#timeline.get(replyId)?.status === "working",
-        // The row says where the run starts in the session. The page cannot tell from the
-        // session: its view is sent on a pace of its own, so for a moment after this push the
-        // newest things the view holds are still the last run's. Until then the row has said
-        // only that it is working, and the page draws nothing of the session as the reply's.
-        onStart: ({
-          runFrom,
-          sessionId,
-        }: {
-          runFrom: number;
-          sessionId: string;
-        }) => {
-          running.sessionId = sessionId;
-          const row = this.#timeline.get(replyId);
-          if (row === undefined) return;
-          this.#timeline.setData(replyId, { ...row.data, runFrom });
-          this.#changed([conversationId]);
-        },
-        images: told.images,
-        verbatim,
-        ...(direct ? { origin: USER_ORIGIN } : {}),
-        hostQuestions: direct,
-        additionalDirectories: this.#extraDirectories(conversation),
-        onAsk: (ask: ChatAsk | null) =>
-          this.#asked(conversationId, replyId, ask),
-      };
-      const outcome =
-        verbatim && command !== undefined && bareCompact(command)
-          ? await this.#sessions.compact(session, snapshot, prompt, name, hooks)
-          : await this.#sessions.run(session, snapshot, prompt, name, hooks);
-      this.#settle(reply, outcome, agent, conversation);
-    } catch (error) {
-      this.#failed(reply, error);
+      await this.runReply(conversation, reply, agent, async (onStart) => {
+        const snapshot = this.#snapshot(agent, conversation);
+        const name = `${agent.name} · ${conversation.name}`;
+        this.#conversations.setSeen(conversation.id, agent.id, told.seen);
+        const prompt = verbatim
+          ? told.text
+          : `${this.#projectsNote(conversation)}${told.text}`;
+        const hooks = {
+          go: () => this.#timeline.get(replyId)?.status === "working",
+          onStart: (start: { sessionId: string; runFrom: number }) => {
+            running.sessionId = start.sessionId;
+            onStart(start);
+          },
+          images: told.images,
+          verbatim,
+          ...(direct ? { origin: USER_ORIGIN } : {}),
+          hostQuestions: direct,
+          additionalDirectories: this.#extraDirectories(conversation),
+          onAsk: (ask: ChatAsk | null) =>
+            this.#asked(conversationId, replyId, ask),
+        };
+        return verbatim && command !== undefined && bareCompact(command)
+          ? this.#sessions.compact(session, snapshot, prompt, name, hooks)
+          : this.#sessions.run(session, snapshot, prompt, name, hooks);
+      });
+    } catch {
+      // runReply has already recorded the failure on the message.
     } finally {
       this.#running.delete(key);
-      this.#changed([conversationId]);
+    }
+  }
+
+  /** Shared by ordinary chats and the task scheduler. The runtime transcript can
+   * lag the message, so advertise its exact starting cursor before drawing a turn. */
+  async runReply<T extends RunOutcome>(
+    conversation: ConversationRecord,
+    reply: MessageRecord,
+    agent: AgentSnapshot,
+    run: (
+      onStart: (start: { sessionId: string; runFrom: number }) => void,
+    ) => Promise<T>,
+  ): Promise<T> {
+    const id = conversation.id;
+    this.#changed([id]);
+    if (!conversation.taskId)
+      this.#onWorking?.(this.#timeline.get(reply.id) ?? reply, conversation);
+    try {
+      const outcome = await run(({ runFrom, sessionId }) => {
+        const row = this.#timeline.get(reply.id);
+        if (!row) return;
+        this.#conversations.setSession(id, agent.id, sessionId);
+        this.#timeline.setData(reply.id, { ...row.data, runFrom });
+        this.#changed([id]);
+      });
+      this.#settle(reply, outcome, agent, conversation);
+      return outcome;
+    } catch (error) {
+      this.#failed(reply, error);
+      throw error;
+    } finally {
+      this.#changed([id]);
     }
   }
 
@@ -1440,7 +1493,7 @@ export class Engine {
         thinking: kept.thinking,
         data: { ...base, ...activity },
       });
-      if (outcome.end.status === "completed") {
+      if (!conversation.taskId && outcome.end.status === "completed") {
         const finished = this.#timeline.get(reply.id) ?? reply;
         this.#wake(finished, agent, conversation);
         this.#onReply?.(finished, conversation);
@@ -1688,7 +1741,7 @@ export class Engine {
     for (const row of this.#timeline.active()) {
       // One still waiting for its turn is left for its lane, which ends it as interrupted by the
       // restart: then the user can send it again from the row.
-      if (row.status === "queued") continue;
+      if (row.status === "queued" || row.data.taskRunId) continue;
       if (this.#stopRow(row).length > 0) touched.add(row.conversationId);
     }
     const drained = Promise.all([...this.#chains.values()]);

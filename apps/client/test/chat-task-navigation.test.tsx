@@ -13,6 +13,7 @@ async function chat(
   rows: Partial<MessageView>[],
   width = 1440,
   skin = "default",
+  execution = false,
 ) {
   const messages = rows.map(
     (row, index): MessageView => ({
@@ -43,6 +44,34 @@ async function chat(
     storage: {
       "eta.appearance.palette": skin,
       messages: JSON.stringify(messages),
+      ...(execution
+        ? {
+            execution: JSON.stringify([
+              {
+                ...messages[0],
+                id: "first",
+                kind: "message",
+                author: "user",
+                agentId: null,
+                text: "Make all avatars round",
+                conversationId: "execution",
+                data: {},
+              },
+              {
+                ...messages[0],
+                id: "reply",
+                seq: 2,
+                kind: "message",
+                author: "agent",
+                agentId: "ada",
+                text: "Updated all avatars",
+                conversationId: "execution",
+                replyToId: "first",
+                data: {},
+              },
+            ]),
+          }
+        : {}),
     },
   });
   await app.waitFor("text:Core team");
@@ -50,6 +79,33 @@ async function chat(
   await app.waitFor("id:conversation-messages");
   return app;
 }
+
+for (const width of [1440, 1024, 390])
+  test(`task card opens its own single-agent chat and returns to the source (${width}px)`, async () => {
+    const app = await chat(
+      [card, { text: report, data: result }],
+      width,
+      "default",
+      true,
+    );
+    await app.waitFor(header);
+    await app.press(header);
+    await app.waitFor("id:task-chat");
+    await app.waitFor("text:Make all avatars round");
+    await app.waitFor("text:Updated all avatars");
+    expect(app.shows("id:conversation-composer")).toBe(true);
+    expect(app.shows("label:Steward")).toBe(false);
+    expect(app.shows("id:task-page")).toBe(false);
+    await app.type("id:eta-editor", "Also update thumbnails");
+    await app.press("label:Send");
+    await app.waitUntil(() => !!app.storage().sent);
+    const sent = JSON.parse(app.storage().sent!);
+    expect(sent.conversationId).toBe("execution");
+    expect(sent.text).toBe("Also update thumbnails");
+    expect(sent.mentions).toBe(undefined);
+    await app.press("label:Back");
+    await app.waitFor(header);
+  });
 
 async function detail(app: App, number = 83) {
   await app.waitUntil(() =>

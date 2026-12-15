@@ -353,6 +353,8 @@ export interface TaskRunView {
 
 /** A task with what only its own page needs. */
 export interface BoardTaskDetail extends BoardTaskView {
+  /** Private execution chat, separate from the conversation that requested the work. */
+  executionConversationId?: string;
   description: string;
   /**
    * The files its description carries (`tasks.attach`), as a comment's `data.attachments` does.

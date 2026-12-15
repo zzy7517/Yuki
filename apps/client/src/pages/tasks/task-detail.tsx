@@ -12,10 +12,14 @@ import {
   Modal,
   row,
 } from "../../components";
+import { AgentFace } from "../../components/agent-face";
 import { settled } from "../../components/pending";
 import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { Conversation } from "../chat/conversation";
+import { StatusSelect } from "./status-select";
+import { TaskQuestions } from "./task-questions";
 import { DockedOverview } from "./docked-overview";
 import { TaskMenu, TaskMenuItem } from "./menu";
 import { TaskPlan } from "./plan";
@@ -33,12 +37,7 @@ import { TaskTopBar } from "./top-bar";
 const menuWidth = 172;
 const menuRowHeight = 32;
 
-/**
- * A task's page: one module owning the state and the parts, its layout the only seam. A screen of
- * its own arranges them one of three ways (`TaskOverview`); opened in the chat's side panel it is
- * `docked`, and the panel's own arrangement takes over.
- */
-export function TaskDetail(props: {
+interface TaskDetailProps {
   id: string;
   layout: Layout;
   onClose: () => void;
@@ -47,8 +46,139 @@ export function TaskDetail(props: {
   onTask: (id: string) => void;
   /** In the chat's side panel: under its tabs, its own top bar, a way back to the tabs. */
   docked?: boolean;
-}) {
+}
+
+/** Use the same page from the board, a report, the inbox or a docked task.
+ * The conversation owns a draft and a history cursor, both keyed to its id. */
+export function TaskDetail(props: TaskDetailProps) {
   const state = createTaskDetailState(props);
+  const host = useHost();
+  const c = colors();
+  const chat = () =>
+    !state.gone() ? state.task()?.executionConversationId : undefined;
+  const workspace = () => {
+    const item = state.task();
+    if (!item) return "";
+    const project = host.projects().find((p) => p.id === item.projectId);
+    return (
+      item.workspace.branch ??
+      (item.workspace.mode === "worktree"
+        ? uiText("draftWorktree")
+        : project?.name || project?.path || "")
+    );
+  };
+  const readOnly = () => {
+    const item = state.task();
+    return (
+      !item ||
+      !!item.archivedAt ||
+      !!item.children?.length ||
+      !state.executor() ||
+      item.status === "done" ||
+      item.status === "cancelled" ||
+      item.status === "backlog"
+    );
+  };
+  const header = () => (
+    <View
+      testID="task-chat-context"
+      style={{
+        ...row,
+        gap: space[8],
+        paddingHorizontal: space[16],
+        paddingVertical: space[8],
+        borderBottomWidth: 1,
+        borderColor: c().border,
+      }}
+    >
+      <If when={state.executor()}>
+        {(agent) => <AgentFace id={agent().id} size={icon.md} />}
+      </If>
+      <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
+        {state.executor()?.name}
+      </Label>
+      <Label
+        variant="caption"
+        tone="muted"
+        lines={1}
+        style={{ flex: 1, minWidth: 0 }}
+      >
+        {workspace()}
+      </Label>
+      <If when={state.task()}>
+        {(item) => (
+          <If
+            when={item().archivedAt}
+            else={
+              <>
+                <StatusSelect item={item()} state={state} compact align="end" />
+                <Button
+                  label={uiText("archive")}
+                  icon="archive"
+                  iconOnly
+                  tone="ghost"
+                  size={control.md}
+                  onPress={() => state.archive.set(true)}
+                />
+              </>
+            }
+          >
+            <Button
+              label={uiText("unarchive")}
+              size={control.md}
+              onPress={() =>
+                void host.action(() =>
+                  host.call("tasks", "unarchive", { taskId: props.id }),
+                )
+              }
+            />
+          </If>
+        )}
+      </If>
+    </View>
+  );
+  return (
+    <If when={chat()} else={<LegacyTaskPage {...props} state={state} />}>
+      {(chatId) => (
+        <Each of={[chatId()]} key={(id) => id}>
+          {(id) => (
+            <View
+              testID="task-chat"
+              style={{ ...grow, backgroundColor: c().canvas }}
+            >
+              <Conversation
+                id={id()}
+                layout={props.layout}
+                onBack={props.onClose}
+                onTask={props.onTask}
+                onTaskPage={props.onTask}
+                onRelatedTask={props.onTask}
+                onAccessLost={props.onClose}
+                onCloseTask={props.onClose}
+                execution={{
+                  title: `#${state.task()?.number} ${state.task()?.title}`,
+                  header,
+                  beforeComposer: () => <TaskQuestions state={state} />,
+                  readOnly: readOnly(),
+                }}
+              />
+              <TaskDetailDialogs
+                id={props.id}
+                layout={props.layout}
+                onClose={props.onClose}
+                state={state}
+              />
+            </View>
+          )}
+        </Each>
+      )}
+    </If>
+  );
+}
+
+/** Older hosts and notes without an executor have no execution conversation. */
+function LegacyTaskPage(props: TaskDetailProps & { state: TaskDetailState }) {
+  const state = props.state;
   return (
     <If
       when={!props.docked}

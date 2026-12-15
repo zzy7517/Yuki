@@ -20,6 +20,7 @@
  *   parent's page that was open grew stale as its subtasks moved, and so did the page of a task
  *   whose dependency was retitled. An announcement that changes nothing sends no frame.
  */
+import type { TaskChats, ChatSubmission } from "./chats";
 import type {
   AttachmentView,
   BoardTaskDetail,
@@ -149,6 +150,7 @@ interface Fields {
 }
 
 interface TaskBoardDeps {
+  chats?: Pick<TaskChats, "comment" | "runEvent" | "id" | "updateRequest">;
   /** The transaction the rows are written in: a task and the activity it leaves are one write. */
   store: Pick<Store, "transaction">;
   usageBrief?:
@@ -659,7 +661,12 @@ export class TaskBoard {
             before.descriptionAttachments.map((file) => file.id),
           );
         }
-        this.#deps.tasks.update(id, fields, actor);
+        const updated = this.#deps.tasks.update(id, fields, actor);
+        if (
+          updated &&
+          (fields.description !== undefined || fields.title !== undefined)
+        )
+          this.#deps.chats?.updateRequest(updated);
       },
       [before.parentId],
     );
@@ -784,6 +791,7 @@ export class TaskBoard {
     actor: TaskActor,
     options: {
       clientId?: string | undefined;
+      message?: ChatSubmission;
       /** Hand it to the runs that should read it (the runner's `deliver`). */
       deliver?: boolean;
       /** With no run going, let it wake one. */
@@ -822,6 +830,7 @@ export class TaskBoard {
         body,
         data: commentData({ delivery, mentions, files: carried, clientId }),
       })!;
+      this.#deps.chats?.comment(id, activity, options.message);
     });
     if (options.deliver !== false)
       await this.#runs?.deliver(id, activity, { wake: options.wake !== false });
@@ -940,7 +949,7 @@ export class TaskBoard {
     if (this.#deps.tasks.get(taskId) === undefined) return;
     this.#commit(taskId, "changed", () => {
       if (event === undefined) return;
-      this.#deps.tasks.record(
+      const activity = this.#deps.tasks.record(
         taskId,
         event.kind,
         event.actor ?? { kind: "system", agentId: null },
@@ -950,6 +959,7 @@ export class TaskBoard {
           ...(event.data === undefined ? {} : { data: event.data }),
         },
       );
+      if (activity) this.#deps.chats?.runEvent(taskId, activity);
     });
   }
 
@@ -1500,8 +1510,10 @@ export class TaskBoard {
       at === projectId && baseBranch !== null
         ? baseBranch
         : this.baseFor(task, at).base;
+    const executionConversationId = this.#deps.chats?.id(task.id);
     return {
       ...viewOf(task, graph),
+      ...(executionConversationId ? { executionConversationId } : {}),
       description,
       ...(descriptionAttachments.length === 0
         ? {}

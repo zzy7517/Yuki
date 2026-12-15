@@ -402,6 +402,8 @@ export function registerProduct(deps: ProductDeps): Product {
     | ((reply: import("./conversations/store").MessageRecord) => void)
     | undefined;
   const engine = new EngineClass({
+    sendTask: (taskId, input, id) => tasks.send(taskId, input, id),
+    stopTask: (taskId, runId) => tasks.stopTurn(taskId, runId),
     store,
     agents,
     projects,
@@ -495,7 +497,15 @@ export function registerProduct(deps: ProductDeps): Product {
   const machineOf: MachineOf = (machineId) => machineAt(machineId, machineDeps);
 
   const pricing = deps.pricing ?? new PriceCatalog();
-  const tasks = new Tasks({
+  const tasks: Tasks = new Tasks({
+    engine,
+    showChat: (id) => {
+      showConversation(id);
+      return () => {
+        shown.get(id)?.();
+        shown.delete(id);
+      };
+    },
     store,
     wire,
     agents,
@@ -585,6 +595,15 @@ export function registerProduct(deps: ProductDeps): Product {
     return agents
       .list()
       .map((agent) => agents.view(agent, statuses.get(agent.id) ?? "idle"));
+  };
+  // Membership, title and history of an execution chat belong to its task.
+  const editableChat = (id: string) => {
+    if (engine.conversations.get(id)?.taskId)
+      throw new Refusal(
+        "task_chat",
+        "This conversation is managed by its task.",
+      );
+    return id;
   };
   const conversationNow = (id: string) =>
     views.summary(engine.conversations.require(id));
@@ -989,7 +1008,7 @@ export function registerProduct(deps: ProductDeps): Product {
     // tidy is not waited for: a client's later calls stand behind this one until it is answered,
     // and a model takes its time.
     op(wire, "conversations", "regenerateName", (args) => {
-      const id = args.string("conversationId");
+      const id = editableChat(args.string("conversationId"));
       const record = titles.regenerate(id);
       moved([id]);
       return { conversation: views.summary(record) };
@@ -1010,7 +1029,7 @@ export function registerProduct(deps: ProductDeps): Product {
       { unordered: true },
     ),
     op(wire, "conversations", "update", (args) => {
-      const id = args.string("conversationId");
+      const id = editableChat(args.string("conversationId"));
       const record = engine.conversations.update(id, {
         name: args.optionalString("name"),
         goal: args.optionalString("goal"),
@@ -1021,7 +1040,7 @@ export function registerProduct(deps: ProductDeps): Product {
       return { conversation: views.summary(record) };
     }),
     op(wire, "conversations", "invite", (args) => {
-      const id = args.string("conversationId");
+      const id = editableChat(args.string("conversationId"));
       const one = args.optionalString("agentId");
       const project = projects.require(
         engine.conversations.require(id).projectId,
@@ -1037,13 +1056,13 @@ export function registerProduct(deps: ProductDeps): Product {
       return { conversation: conversationNow(id) };
     }),
     op(wire, "conversations", "remove", async (args) => {
-      const id = args.string("conversationId");
+      const id = editableChat(args.string("conversationId"));
       await engine.part(id, args.string("agentId"));
       moved([id]);
       return { conversation: conversationNow(id) };
     }),
     op(wire, "conversations", "setSteward", async (args) => {
-      const id = args.string("conversationId");
+      const id = editableChat(args.string("conversationId"));
       const agentId = args.nullableString("agentId") ?? null;
       let createdHome = false;
       // Same machine check as an invite, before the seat changes hands.
@@ -1115,7 +1134,7 @@ export function registerProduct(deps: ProductDeps): Product {
     // Retract a tail user message whose reply was stopped before producing any output.
     op(wire, "conversations", "retract", (args) =>
       engine.retract({
-        conversationId: args.string("conversationId"),
+        conversationId: editableChat(args.string("conversationId")),
         messageId: args.string("messageId"),
         keepMessage: args.optionalBoolean("keepMessage"),
       }),
@@ -1168,7 +1187,9 @@ export function registerProduct(deps: ProductDeps): Product {
       { unordered: true },
     ),
     op(wire, "conversations", "resetContext", async (args) => ({
-      cleared: await engine.resetContext(args.string("conversationId")),
+      cleared: await engine.resetContext(
+        editableChat(args.string("conversationId")),
+      ),
     })),
     // A direct chat's runtime asked the person (`data.ask`). The answer goes to the runtime
     // through `Session.answerQuestion`, and the turn goes on.
@@ -1189,7 +1210,7 @@ export function registerProduct(deps: ProductDeps): Product {
     // Edit a user message, drop what came after it, and re-run from there.
     op(wire, "conversations", "rewind", async (args) =>
       engine.rewind({
-        conversationId: args.string("conversationId"),
+        conversationId: editableChat(args.string("conversationId")),
         messageId: args.string("messageId"),
         text: args.optionalString("text"),
       }),
@@ -1234,10 +1255,12 @@ export function registerProduct(deps: ProductDeps): Product {
      */
     op(wire, "conversations", "attach", async (args) => {
       const conversationId = args.string("conversationId");
-      engine.conversations.require(conversationId);
+      const { taskId } = engine.conversations.require(conversationId);
       return {
         attachment: await attachments.put(
-          { kind: "conversation", id: conversationId },
+          taskId
+            ? { kind: "task", id: taskId }
+            : { kind: "conversation", id: conversationId },
           {
             uploadId: args.string("uploadId"),
             name: args.string("name"),
@@ -1251,10 +1274,12 @@ export function registerProduct(deps: ProductDeps): Product {
     }),
     op(wire, "conversations", "unattach", async (args) => {
       const conversationId = args.string("conversationId");
-      engine.conversations.require(conversationId);
+      const { taskId } = engine.conversations.require(conversationId);
       return {
         removed: await attachments.drop(
-          { kind: "conversation", id: conversationId },
+          taskId
+            ? { kind: "task", id: taskId }
+            : { kind: "conversation", id: conversationId },
           args.string("attachmentId"),
         ),
       };

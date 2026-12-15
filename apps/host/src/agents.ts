@@ -201,7 +201,7 @@ export class Agents {
   #replies(): Map<string, AgentStatus> {
     const statuses = new Map<string, AgentStatus>();
     for (const row of this.#store.all<Row>(
-      "SELECT agent_id, status FROM message WHERE agent_id IS NOT NULL AND status IN ('queued', 'working', 'waiting_for_input', 'stopping')",
+      "SELECT agent_id, status FROM message WHERE agent_id IS NOT NULL AND json_extract(data, '$.taskRunId') IS NULL AND status IN ('queued', 'working', 'waiting_for_input', 'stopping')",
     )) {
       const agentId = row.agent_id as string;
       const status: AgentStatus =

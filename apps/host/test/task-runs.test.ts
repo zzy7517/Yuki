@@ -618,6 +618,217 @@ const commentFrom = (who: string, number: number, body: string): string =>
 
 /* ---------------------------------------------------------------- starting and reporting */
 
+describe("a task's execution chat", () => {
+  it("imports an existing session once and reopens the same chat without running the task", async () => {
+    const ada = model(finishes("Finished the work."));
+    const runtimes = registryOf(claude(ada.turn));
+    const { world, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    let next: World | undefined;
+    try {
+      const made = await task({
+        title: "Restore history",
+        description: "Keep the first request.",
+      });
+      const detail = await page(world, made.id);
+      const run = await runIs(world, made.id, "completed");
+      // Simulate a database with the pre-chat task, its comments and its CLI transcript.
+      world.host.store.run(
+        "DELETE FROM conversation WHERE id=?",
+        detail.executionConversationId!,
+      );
+      await world.halt();
+      next = await World.start({ dataDir: world.dataDir, runtimes });
+      const chat = (await page(next, made.id)).executionConversationId!;
+      await next.follow(`conversations.${chat}`);
+      const history = next.timeline(chat);
+      expect(history[0]?.text).toBe("Keep the first request.");
+      expect(history.map((row) => row.text)).toContain("Finished the work.");
+      expect(
+        history.some((row) => row.text.includes("You are the executor")),
+      ).toBe(false);
+      expect(history.some((row) => row.text.includes("posted"))).toBe(true);
+      expect(next.members(chat)[0]?.sessionId).toBe(run.sessionId);
+      await next.halt();
+      next = await World.start({ dataDir: world.dataDir, runtimes });
+      expect((await page(next, made.id)).executionConversationId).toBe(chat);
+      await next.follow(`conversations.${chat}`);
+      expect(next.timeline(chat)).toEqual(history);
+      expect(ada.told).toHaveLength(1);
+    } finally {
+      await next?.halt();
+      await world.stop();
+    }
+  });
+
+  it("uses the task's attachment owner for both the first request and chat follow-ups", async () => {
+    const ada = model(finishes("Read."), finishes("Read again."));
+    const { world, agent, project } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          projectId: project.id,
+          status: "backlog",
+          tasks: [{ title: "Files", assignee: agent.id }],
+        })
+      ).tasks[0]!;
+      const id = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${id}`);
+      const upload = async (name: string) =>
+        (
+          await world.call<ConversationResults["attach"]>(
+            "conversations",
+            "attach",
+            {
+              conversationId: id,
+              uploadId: crypto.randomUUID(),
+              name,
+              contentType: "text/plain",
+              index: 0,
+              last: true,
+              data: Buffer.from("payload").toString("base64"),
+            },
+          )
+        ).attachment!;
+      const first = await upload("first.txt");
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        title: "Read files",
+        description: "Read this file.",
+        attachments: [first.id],
+        status: "todo",
+      });
+      await runIs(world, made.id, "completed");
+      expect(world.timeline(id)[0]).toMatchObject({
+        text: "Read this file.",
+        data: { attachments: [first] },
+      });
+      const second = await upload("second.txt");
+      const sent = await world.send({
+        conversationId: id,
+        text: "Another.",
+        attachments: [second.id],
+      });
+      await runIs(world, made.id, "completed", 1);
+      expect(sent.message.data.attachments).toEqual([second]);
+      expect(ada.told[0]?.input).toContain("first.txt");
+      expect(ada.told[1]?.input).toContain("second.txt");
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("keeps the executor, streaming turn and follow-ups separate from the chat receiving the MCP report", async () => {
+    const ada = model(
+      async (turn, tools) => {
+        turn.say("Working.");
+        await see(
+          turn,
+          () => turn.steered.length > 0,
+          "a message from the task chat",
+        );
+        await finishes("First pass.")(turn, tools);
+      },
+      holds,
+      finishes("Third pass."),
+    );
+    const { world, agent, conversation, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({ title: "Greet", description: "Say hello." });
+      const detail = await page(world, made.id);
+      const id = detail.executionConversationId!;
+      expect(id).toBeTruthy();
+      expect(id).not.toBe(conversation.id);
+      expect(detail.originConversationId).toBe(conversation.id);
+      await world.follow(`conversations.${id}`);
+      const first = await runIs(world, made.id, "running");
+      await turnUnderWay(world, first.sessionId!);
+      expect(world.conversations().map((c) => c.id)).toEqual([conversation.id]);
+      expect(world.members(id)).toMatchObject([
+        { agentId: agent.id, sessionId: first.sessionId, status: "working" },
+      ]);
+      expect(world.timeline(id)).toMatchObject([
+        { author: "user", text: "Say hello." },
+        {
+          author: "agent",
+          status: "working",
+          data: { taskRunId: first.id, runFrom: 0 },
+        },
+      ]);
+      await expect(
+        world.send({
+          conversationId: id,
+          text: "ask someone",
+          mentions: ["other"],
+        }),
+      ).rejects.toMatchObject({ problem: { code: "task_executor_only" } });
+      await expect(
+        world.call("conversations", "invite", {
+          conversationId: id,
+          agentId: agent.id,
+        }),
+      ).rejects.toMatchObject({ problem: { code: "task_chat" } });
+      const input = {
+        conversationId: id,
+        text: "Make it two lines.",
+        clientId: "task-steer",
+        mentions: [agent.id],
+      };
+      const steered = await world.send(input);
+      expect(steered.joined).toEqual([agent.id]);
+      await world.send(input);
+      await runIs(world, made.id, "completed");
+      await until(
+        () =>
+          world
+            .timeline(conversation.id)
+            .some((m) => m.data.event === "task_result"),
+        "the MCP report",
+      );
+      expect(world.timeline(conversation.id).map((m) => m.text)).toEqual([
+        "#1 Greet\n\nFirst pass.",
+      ]);
+      expect(
+        world.timeline(id).filter((m) => m.id === input.clientId),
+      ).toHaveLength(1);
+      expect(ada.told[0]!.steered).toEqual([
+        commentFrom("the user", 1, input.text),
+      ]);
+      expect(world.timeline(id)[1]?.status).toBe("done");
+      await world.send({ conversationId: id, text: "Keep working." });
+      const next = await runIs(world, made.id, "running", 1);
+      expect(next.sessionId).toBe(first.sessionId);
+      await turnUnderWay(world, next.sessionId!);
+      await world.call("conversations", "stop", { conversationId: id });
+      await runIs(world, made.id, "interrupted", 1);
+      await until(
+        () => world.timeline(id).at(-1)?.status === "stopped",
+        "stopped on the transcript",
+      );
+      await world.send({ conversationId: id, text: "Continue." });
+      const resumed = await runIs(world, made.id, "completed", 2);
+      expect(resumed.sessionId).toBe(first.sessionId);
+      expect(ada.told).toHaveLength(3);
+      expect(
+        world
+          .timeline(id)
+          .filter((m) => m.author === "user")
+          .map((m) => m.text),
+      ).toEqual(["Say hello.", input.text, "Keep working.", "Continue."]);
+    } finally {
+      await world.stop();
+    }
+  });
+});
+
 describe("a task's run", () => {
   it("starts in a worktree of the project, and the task is in progress", async () => {
     const looked = latch();
@@ -1278,10 +1489,11 @@ describe("what a run reports back to the chat", () => {
       expect(after).not.toBe(null);
       expect(after).not.toBe(chat);
       const told = ada.told.at(-1)!.input;
-      expect(told).toContain("The conversation so far:");
+      // A fresh direct chat receives the full handoff, including its task report.
+      expect(told).toContain("Every message of this conversation is below");
       expect(told).toContain("say hello when you can");
-      expect(told).toContain("- you (Ada): Here, and ready.");
-      expect(told).toContain("- you (Ada, task result): #1 Greet");
+      expect(told).toContain("Ada:\nHere, and ready.");
+      expect(told).toContain("Ada:\n#1 Greet\n\nAdded hello.txt.");
       expect(told).toContain("how did the task go?");
     } finally {
       held.open();
