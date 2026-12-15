@@ -24,3 +24,4 @@ export {
   type WithheldReason,
 } from "./offer";
 export { nativeUsage, type NativeUsage } from "./native-usage";
+export { dictate, validRecording } from "./dictation";

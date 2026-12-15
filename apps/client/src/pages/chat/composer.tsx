@@ -78,6 +78,7 @@ import {
   retryOutgoing,
 } from "./composer-draft";
 
+import { Dictation } from "./dictation";
 import { ComposerRecipients } from "./composer-recipients";
 import { HeldMessages } from "./held-messages";
 import { activeReply } from "./member-status";
@@ -743,6 +744,32 @@ function ComposerBody(
         <Label tone="warning" variant="small">
           {uiText("composerTooLong")}
         </Label>
+      </If>
+      <If
+        when={
+          props.commandsEnabled &&
+          !blocked() &&
+          props.members.length === 1 &&
+          host.agent(props.members[0]!.agentId)?.runtime === "dsh" &&
+          host.can("conversations.dictation")
+            ? props.members[0]?.agentId
+            : undefined
+        }
+      >
+        {(id) => (
+          <Dictation
+            agentId={id()}
+            conversationId={conversationId}
+            insert={(value) => {
+              editor.insert(
+                blocksOf(
+                  chatText.read({ text: value, mentions: mentionRefs() }),
+                ),
+              );
+              editor.focus();
+            }}
+          />
+        )}
       </If>
       <If when={slashHint()}>
         <Label variant="small" tone="muted">

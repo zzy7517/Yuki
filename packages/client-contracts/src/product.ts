@@ -1293,6 +1293,13 @@ export interface ConversationArgs {
   resetContext: { conversationId: string };
   /** Slash names for a one-seat chat: the agent's commands, plus skills a person can run. A group gets none. */
   commands: { conversationId: string };
+  dictation: {
+    conversationId: string;
+    agentId: string;
+    location?: import("./runtime-inventory").SpeechLocation;
+    id?: string;
+    data?: string;
+  };
   inventory: {
     agentId: string;
     projectId: string;
@@ -1407,6 +1414,7 @@ export interface ConversationResults {
     landed: "steered" | "prompted" | "queued" | "rejected";
   };
   commands: import("./runtime-inventory").SlashList;
+  dictation: import("./runtime-inventory").DictationReply;
   inventory: import("./runtime-inventory").RuntimeList;
   stop: { stopped: MessageView[] };
   read: { conversation: ConversationSummary };

@@ -1465,6 +1465,20 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           params.cwd,
         ),
       ),
+    "runtime.dictation": async (client, id, params) => {
+      const runtime = services.registry.get(text(params, "runtimeId"));
+      if (!runtime) throw badRequest("Unknown runtime");
+      const { dictate } = await import("@yuki/runtimes");
+      respond(
+        client,
+        id,
+        await dictate(
+          runtime,
+          text(params, "cwd"),
+          params.input as import("@eta/client-contracts").DictationInput,
+        ),
+      );
+    },
     "runtime.tools": async (client, id, params) =>
       respond(
         client,

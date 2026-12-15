@@ -161,6 +161,15 @@ export interface Methods {
     InventoryResult<McpServerEntry>,
     typeof ErrorCode.unknown_runtime
   >;
+  readonly "runtime.dictation": Method<
+    {
+      runtimeId: string;
+      cwd: string;
+      input: import("@eta/client-contracts").DictationInput;
+    },
+    import("@eta/client-contracts").DictationReply,
+    typeof ErrorCode.unknown_runtime
+  >;
   readonly "runtime.tools": Method<
     {
       readonly runtimeId: string;

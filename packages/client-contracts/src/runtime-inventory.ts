@@ -37,3 +37,25 @@ export interface SlashList {
   }[];
   status?: "ok" | "partial" | "unavailable" | "unsupported";
 }
+
+// Leaves room for the RPC envelope after base64 encoding in a 4 MiB frame.
+export const MAX_DICTATION_BYTES = 2_950_000;
+export type SpeechLocation = "cloud" | "host-local" | "unknown";
+export type DictationInput =
+  | { kind: "sources" }
+  | { kind: "transcribe"; location: SpeechLocation; id: string; data: string };
+export type DictationReply =
+  | {
+      kind: "ok";
+      sources: readonly {
+        id: string;
+        location: SpeechLocation;
+        displayName: string;
+        state: string;
+      }[];
+      maxAudioBytes: number;
+      maxDurationSeconds: number;
+    }
+  | { kind: "ok"; text: string }
+  | { kind: "unsupported"; reason: string }
+  | { kind: "unavailable"; code: string };

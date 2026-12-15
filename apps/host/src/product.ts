@@ -34,6 +34,9 @@ import { Agents, type AgentSnapshot } from "./agents";
 import { Attachments } from "./attachments";
 import type { Args } from "./wire";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
+import { dictate, validRecording } from "@yuki/runtimes";
+import { ThinRuntime } from "./ssh/runtimes";
+import type { DictationInput } from "@eta/client-contracts";
 import { readList, readSlash } from "./conversations/inventory";
 import {
   ChatTitles,
@@ -1127,6 +1130,57 @@ export function registerProduct(deps: ProductDeps): Product {
         messageId: args.string("messageId"),
         keepMessage: args.optionalBoolean("keepMessage"),
       }),
+    ),
+    op(
+      wire,
+      "conversations",
+      "dictation",
+      async (args) => {
+        const conversation = engine.conversations.require(
+          args.string("conversationId"),
+        );
+        const agentId = args.string("agentId");
+        const participants = engine.conversations.participants(conversation.id);
+        if (
+          conversation.archived ||
+          conversation.taskId !== undefined ||
+          participants.length !== 1 ||
+          participants[0]?.agentId !== agentId
+        )
+          throw new Refusal(
+            "wrong_agent",
+            "Choose the current agent in a direct chat",
+          );
+        const { runtime, cwd } = workspaceRuntime(
+          agentId,
+          conversation.projectId,
+        );
+        const data = args.optionalString("data");
+        let input: DictationInput = { kind: "sources" };
+        if (data !== undefined) {
+          const location = args.string("location");
+          if (
+            location !== "cloud" &&
+            location !== "host-local" &&
+            location !== "unknown"
+          )
+            throw new Refusal(
+              "invalid_location",
+              "Select the recognizer location",
+            );
+          if (!validRecording(data))
+            return { kind: "unavailable" as const, code: "invalid_audio" };
+          input = { kind: "transcribe", id: args.string("id"), location, data };
+        }
+        if (runtime instanceof ThinRuntime)
+          return runtime.runtimes.rpc(
+            "runtime.dictation",
+            { runtimeId: runtime.id, cwd, input },
+            90000,
+          );
+        return dictate(runtime, cwd, input);
+      },
+      { unordered: true },
     ),
     op(
       wire,
