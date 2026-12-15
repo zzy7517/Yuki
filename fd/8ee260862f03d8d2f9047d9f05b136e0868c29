@@ -1,0 +1,40 @@
+apps/host/test/dictation.test.ts
+  s_f3bcecdc6af612::t_dba7c7d402c1c5 1-72
+apps/host/src/product.ts
+  s_f3bcecdc6af612::t_dba7c7d402c1c5 1172
+  s_f3bcecdc6af612::t_db8b64460663fe 37-39,1134-1171,1173-1184
+apps/client/src/pages/chat/composer.tsx
+  s_f3bcecdc6af612::t_ef350ad7567a51 81,748-773
+apps/client/src/pages/chat/dictation.tsx
+  s_f3bcecdc6af612::t_244df51d51df49 1-160
+apps/remote/src/daemon/daemon.ts
+  s_f3bcecdc6af612::t_4c90fdda3dac36 1468-1481
+apps/remote/src/protocol.ts
+  s_f3bcecdc6af612::t_3a4078646bafcf 164-172
+packages/client-contracts/src/operations.ts
+  s_f3bcecdc6af612::t_8da4eb12d7f614 80
+packages/client-contracts/src/product.ts
+  s_f3bcecdc6af612::t_15fa2ccb05fe90 1296-1302,1417
+packages/client-contracts/src/runtime-inventory.ts
+  s_f3bcecdc6af612::t_6c1c3bba9524aa 40-61
+packages/runtimes/src/dictation.ts
+  s_f3bcecdc6af612::t_91f7f1d9a4df9f 1-48
+packages/runtimes/src/index.ts
+  s_f3bcecdc6af612::t_4312800f47c32c 27
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fd8ee260862f03d8d2f9047d9f05b136e0868c29",
+  "prompts": {},
+  "sessions": {
+    "s_f3bcecdc6af612": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e9-c5c4-7a43-9a42-28a4eaeece7a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
