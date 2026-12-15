@@ -1,0 +1,21 @@
+tools/tla/TaskChat.cfg
+  s_9e1ddc2a7fea3e::t_298c2d83bfbfe8 1-14
+tools/tla/TaskChat.tla
+  s_9e1ddc2a7fea3e::t_4a008ecb43f8cb 1-226
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ca7a28aed71eb9d6dd9c97765395a50a7f24e28f",
+  "prompts": {},
+  "sessions": {
+    "s_9e1ddc2a7fea3e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3626c156-2e07-4645-af84-41710a867890",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
