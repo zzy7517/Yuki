@@ -428,6 +428,14 @@ export const AGENT_RUNTIMES = [
   "qwen",
   "cursor",
   "vibe",
+  "bottega",
+  "codebuddy",
+  "devin",
+  "dsh",
+  "factory",
+  "kimi",
+  "muse",
+  "qoder",
 ] as const;
 /** A standard runtime or an ACP agent the machine offers. */
 export type AgentRuntime = (typeof AGENT_RUNTIMES)[number] | `acp.${string}`;

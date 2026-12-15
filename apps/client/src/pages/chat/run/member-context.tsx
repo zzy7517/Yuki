@@ -37,6 +37,14 @@ const RUNTIME_NAMES: Record<string, string> = {
   qwen: "Qwen Code",
   cursor: "Cursor CLI",
   vibe: "Mistral Vibe",
+  bottega: "Bottega",
+  codebuddy: "CodeBuddy Code",
+  devin: "Devin",
+  dsh: "DeepSeek Harness",
+  factory: "Factory Droid",
+  kimi: "Kimi Code",
+  muse: "Muse Code",
+  qoder: "Qoder",
 };
 
 /** A runtime's name: the settings screen's for the built-in ones, the label the user gave an ACP

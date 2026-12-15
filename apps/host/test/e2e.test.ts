@@ -223,6 +223,14 @@ describe("what the host offers", () => {
         qwen: ["missing", "qwen"],
         cursor: ["missing", "cursor"],
         vibe: ["missing", "vibe"],
+        bottega: ["missing", "bottega"],
+        codebuddy: ["missing", "codebuddy"],
+        devin: ["missing", "devin"],
+        dsh: ["missing", "dsh"],
+        factory: ["missing", "factory"],
+        kimi: ["missing", "kimi"],
+        muse: ["missing", "muse"],
+        qoder: ["missing", "qoder"],
       });
 
       // An unknown call is an error naming it, not a hang.

@@ -68,6 +68,14 @@ describe("what a process offers", () => {
       "qwen",
       "cursor",
       "vibe",
+      "bottega",
+      "codebuddy",
+      "devin",
+      "dsh",
+      "factory",
+      "kimi",
+      "muse",
+      "qoder",
     ]);
     expect(host.seats.get("cursor")?.label).toBe("Cursor CLI");
     expect(host.seats.get("vibe")?.label).toBe("Mistral Vibe");
@@ -98,12 +106,12 @@ describe("what a process offers", () => {
 
   // oar lists runtimes no page can draw; they are not offered, and are not silently gone either.
   it("withholds the runtimes no client can draw, and says so", () => {
-    const host = offered();
-    expect(host.seats.has("kimi")).toBe(false);
-    expect(host.registry.get("kimi")).toBeDefined();
-    expect(host.withheld.get("kimi")).toEqual({
+    const host = offered({ extra: [runtime("unknown")] });
+    expect(host.seats.has("unknown")).toBe(false);
+    expect(host.registry.get("unknown")).toBeDefined();
+    expect(host.withheld.get("unknown")).toEqual({
       why: "no client can draw it",
-      say: "kimi is on this machine, but no client can draw it",
+      say: "unknown is on this machine, but no client can draw it",
     });
   });
 
@@ -167,6 +175,14 @@ describe("what a process offers", () => {
       ["qwen", "missing"],
       ["cursor", "missing"],
       ["vibe", "missing"],
+      ["bottega", "missing"],
+      ["codebuddy", "missing"],
+      ["devin", "missing"],
+      ["dsh", "missing"],
+      ["factory", "missing"],
+      ["kimi", "missing"],
+      ["muse", "missing"],
+      ["qoder", "missing"],
     ]);
     expect(first.at(0)).toEqual({
       id: "claude",
