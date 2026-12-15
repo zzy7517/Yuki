@@ -146,8 +146,8 @@ test("an open runtime shows its sign-in, plan usage, models and token usage", as
   await app.press("label:Claude Code, Available >> nth=0");
   await app.waitFor("text:Signed in · ada@example.com · max · claude.ai");
   const texts = app.texts();
-  expect(texts).toContain("5h · 42% used");
-  expect(texts).toContain("7d · 18% used");
+  expect(texts).toContain("5h · 42% used · Remaining 58%");
+  expect(texts).toContain("7d · 18% used · Remaining 82%");
   expect(texts).toContain(
     "Sonnet · sonnet · default · Thinking: low / medium / high",
   );
@@ -209,6 +209,22 @@ test("a runtime that cannot run here is offered after the ones that can", async 
     "Cursor CLI",
     "Not installed",
     "Mistral Vibe",
+    "Not installed",
+    "Bottega",
+    "Not installed",
+    "CodeBuddy Code",
+    "Not installed",
+    "Devin",
+    "Not installed",
+    "DeepSeek Harness",
+    "Not installed",
+    "Factory Droid",
+    "Not installed",
+    "Kimi Code",
+    "Not installed",
+    "Muse Code",
+    "Not installed",
+    "Qoder",
     "Not installed",
     "Gemini CLI",
     "Probe failed",
@@ -312,4 +328,35 @@ test("Antigravity uses agy acp --login and its bundled mark", async () => {
   await settings.waitFor(
     "text:Not signed in. Run agy acp --login in a terminal on studio to sign in.",
   );
+});
+
+test("previewing an installation makes no change until confirmed", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.press("label:Pi, Not installed");
+  await app.waitFor("label:Preview install");
+  await app.press("label:Preview install");
+  await app.waitFor("text:Install on this machine");
+  expect(app.texts()[0]).not.toContain('"action":"install"');
+  await app.press("label:Confirm");
+  expect(app.texts()[0]).toContain('"action":"install","confirmed":true');
+});
+
+test("the selected machine owns its login and cancellation", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.press("label:Codex, Not signed in");
+  await app.waitFor("label:Sign in");
+  await app.press("label:Sign in");
+  await app.waitFor("text:Sign in · codex · studio");
+  await app.press("label:Confirm");
+  await app.waitFor("text:Enter the login code");
+  await app.press("label:Cancel");
+  expect(app.texts()[0]).toContain('"action":"cancel","ticket":"id"');
 });

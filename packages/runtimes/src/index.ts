@@ -25,3 +25,5 @@ export {
 } from "./offer";
 export { nativeUsage, type NativeUsage } from "./native-usage";
 export { dictate, validRecording } from "./dictation";
+
+export { RuntimeAdmin, adminRequest } from "./admin";

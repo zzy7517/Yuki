@@ -189,6 +189,16 @@ export interface Methods {
     ListModelsResult,
     typeof ErrorCode.unknown_runtime
   >;
+  readonly "runtime.admin": Method<
+    {
+      readonly runtimeId: string;
+      readonly request:
+        | import("@eta/client-contracts").RuntimeAdminRequest
+        | { action: "account" };
+    },
+    import("@eta/client-contracts").RuntimeAdminResult,
+    typeof ErrorCode.unknown_runtime
+  >;
   readonly "runtime.authStatus": Method<
     {
       readonly runtimeId: string;

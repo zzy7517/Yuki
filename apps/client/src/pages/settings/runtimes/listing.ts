@@ -9,17 +9,13 @@ import { follow, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { askRuntimes, RUNTIMES_TIMEOUT_MS } from "./status";
 
-/** The primary and every daemon: the primary first, then by name. */
+/** Include SSH runtimes alongside local ones. Keep the primary first. */
 function runtimeMachines(machines: readonly MachineView[]) {
-  return machines
-    .filter(
-      (machine) => machine.kind === "primary" || machine.kind === "daemon",
-    )
-    .sort(
-      (a, b) =>
-        Number(b.kind === "primary") - Number(a.kind === "primary") ||
-        a.name.localeCompare(b.name),
-    );
+  return [...machines].sort(
+    (a, b) =>
+      Number(b.kind === "primary") - Number(a.kind === "primary") ||
+      a.name.localeCompare(b.name),
+  );
 }
 
 /** A machine that can be asked: the primary always, a daemon while it is online. */
@@ -50,6 +46,7 @@ export function createRuntimeListing() {
   const probing = signal<Record<string, boolean>>({});
   const errors = signal<Record<string, string | undefined>>({});
   const accounts = signal<Record<string, Account>>({});
+  const pendingAccounts = new Map<string, symbol>();
   const asked = new Set<string>();
   const machines = () =>
     runtimeMachines(host.list<MachineView>("machines") ?? []);
@@ -94,15 +91,22 @@ export function createRuntimeListing() {
   const accountKey = (machine: MachineView, runtime: string) =>
     `${machine.id}\n${runtime}`;
   /**
-   * A built-in runtime's sign-in and plan usage, asked the first time its row opens. Only a host
-   * that offers the action is asked (`hello.ops`); none registers it yet, so its row opens with
-   * no account section instead of a call that can only fail.
+   * A built-in runtime's sign-in and plan usage, asked when its row opens. Only a host
+   * that offers the action is asked (`hello.ops`).
    */
-  function loadAccount(machine: MachineView, runtime: string) {
+  function loadAccount(machine: MachineView, runtime: string, fresh = false) {
     if (!host.can("agents.runtimeAccount")) return;
     const key = accountKey(machine, runtime);
-    if (accounts()[key]) return;
-    set<Account>(accounts, key, { state: "loading" });
+    if (!fresh && pendingAccounts.has(key)) return;
+    const token = Symbol();
+    pendingAccounts.set(key, token);
+    const finish = (value: Account) => {
+      if (pendingAccounts.get(key) !== token) return;
+      pendingAccounts.delete(key);
+      set<Account>(accounts, key, value);
+    };
+    if (accounts()[key]?.state !== "ready")
+      set<Account>(accounts, key, { state: "loading" });
     const machineId = askedId(machine);
     void host
       .call<AgentResults["runtimeAccount"]>(
@@ -113,12 +117,12 @@ export function createRuntimeListing() {
       )
       .then(
         (result) =>
-          set<Account>(accounts, key, {
+          finish({
             state: "ready",
             account: result.account,
           }),
         (error: unknown) =>
-          set<Account>(accounts, key, {
+          finish({
             state: "error",
             message: messageOf(host, error),
           }),
@@ -134,8 +138,7 @@ export function createRuntimeListing() {
   /**
    * A machine by the id an agent is pinned to (none: the primary), whatever its kind: an SSH
    * host's as well as this computer. Asked for its runtimes the first time it is asked for, as
-   * the machines above are; its list is not the Runtimes page's, which lists this computer and
-   * the daemons alone.
+   * the machines above are.
    */
   function machineOf(id: string | null | undefined) {
     const all = host.list<MachineView>("machines") ?? [];

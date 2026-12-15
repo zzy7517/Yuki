@@ -60,7 +60,12 @@ import {
   type Projects,
   projectOtherMachine,
 } from "./projects";
-import { RUNTIME_UNNAMED, type Offering } from "@yuki/runtimes";
+import {
+  RUNTIME_UNNAMED,
+  RuntimeAdmin,
+  adminRequest,
+  type Offering,
+} from "@yuki/runtimes";
 import { type SessionRecord, Sessions, type TaskToolServer } from "./sessions";
 import { machineInSentence } from "./sessions/failure";
 import { structuredRequest } from "./sessions/structured";
@@ -604,6 +609,25 @@ export function registerProduct(deps: ProductDeps): Product {
   /* ---------------------------------------------------------------- targets */
 
   const offs: (() => void)[] = [];
+  const admin = new RuntimeAdmin();
+  offs.push(() => admin.dispose());
+  const manage = async (
+    runtimeId: string,
+    machineId: string | undefined,
+    raw: unknown,
+  ) => {
+    const request = adminRequest(raw);
+    if (machineId !== undefined && machineId !== primary.id) {
+      const remote = ssh.requireRuntimes(machineId);
+      if (!remote.get(runtimeId))
+        throw new Refusal("unknown_runtime", "Unknown machine runtime");
+      return remote.rpc("runtime.admin", { runtimeId, request }, 660_000);
+    }
+    const runtime = runtimes.seats.get(runtimeId)?.runtime;
+    if (!runtime)
+      throw new Refusal("unknown_runtime", "Unknown machine runtime");
+    return admin.run(runtime, request);
+  };
   offs.push(
     usage.register(wire, { timer: deps.timer }),
     publish(wire, "agents", { list: agentViews }, { eager: true }),
@@ -771,6 +795,37 @@ export function registerProduct(deps: ProductDeps): Product {
     }),
     // The primary's, or an SSH machine's, asked there through its remote program: each CLI's own
     // `--version` runs on that machine, never on this one (`machine_offline` when it is not linked).
+    op(
+      wire,
+      "agents",
+      "runtimeAccount",
+      async (args) => {
+        const result = await manage(
+          args.string("runtime"),
+          args.optionalString("machineId"),
+          { action: "account" },
+        );
+        if (result.kind !== "account")
+          throw new Refusal(
+            "account_unavailable",
+            "Runtime account unavailable",
+          );
+        return { account: result.account };
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "agents",
+      "runtimeAdmin",
+      async (args) =>
+        manage(
+          args.string("runtime"),
+          args.optionalString("machineId"),
+          args.raw("request"),
+        ),
+      { unordered: true },
+    ),
     op(
       wire,
       "agents",

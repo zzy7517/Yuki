@@ -58,7 +58,7 @@ import {
   walkProjectFiles,
 } from "../project-files";
 import { runProgram } from "../run";
-import { offered, type Registry } from "@yuki/runtimes";
+import { offered, RuntimeAdmin, type Registry } from "@yuki/runtimes";
 import type { Paths } from "../self";
 import { badRequest, Refused } from "./errors";
 import { ErrorCode } from "../protocol";
@@ -133,6 +133,8 @@ interface Services {
     cwd: unknown,
   ): Promise<unknown>;
   models(runtimeId: string, installation: unknown): Promise<ListModelsResult>;
+  admin(runtimeId: string, request: unknown): Promise<unknown>;
+  closeAdmin(): void;
   authStatus(runtimeId: string, installation: unknown): Promise<unknown>;
   /** What the daemon has under way for `daemon.status`. */
   placesRunning(): string[];
@@ -191,6 +193,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
   // whatever the host handed in (`--with-runtimes`).
   const offer = offered({ build: "remote", extra });
   const registry = offer.registry;
+  const admin = new RuntimeAdmin();
   const machine = new Places({ home: homedir(), os: process.platform });
   const running = new Map<string, AbortController>();
 
@@ -498,6 +501,8 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
         {},
       )) as ListModelsResult;
     },
+    admin: (runtimeId, request) => admin.run(runtimeOf(runtimeId), request),
+    closeAdmin: () => admin.dispose(),
     async authStatus(runtimeId, installation) {
       const runtime = runtimeOf(runtimeId);
       if (runtime.authStatus === undefined)

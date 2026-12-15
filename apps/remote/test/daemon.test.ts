@@ -407,6 +407,18 @@ describe("the daemon", { timeout: 90_000 }, () => {
       status: "fallback",
       problem: "not asked",
     });
+    expect(
+      await client.ask("runtime.admin", {
+        runtimeId: "scripted",
+        request: { action: "account" },
+      }),
+    ).toEqual({ kind: "account", account: { actions: [] } });
+    expect(
+      await client.ask("runtime.admin", {
+        runtimeId: "scripted",
+        request: { action: "check" },
+      }),
+    ).toEqual({ kind: "failed", reason: "unsupported" });
     // pi is not in the build: said so, with what is.
     for (const kind of ["tools", "mcpServers"]) {
       const read = await client.ask("runtime." + kind, {

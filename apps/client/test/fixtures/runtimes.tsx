@@ -156,7 +156,9 @@ const accounts: Record<string, AgentRuntimeAccount> = {
       ],
     },
   },
+  pi: { actions: ["plan"] },
   codex: {
+    actions: ["login", "check", "upgrade"],
     auth: { kind: "logged_out" },
     usage: { kind: "reauth_required", reason: "not_logged_in" },
   },
@@ -254,7 +256,12 @@ function Fixture() {
   host.state.update((prev) => ({
     ...prev,
     status: "open",
-    ops: ["agents.runtimes", "agents.runtimeAccount", "agents.update"],
+    ops: [
+      "agents.runtimes",
+      "agents.runtimeAccount",
+      "agents.runtimeAdmin",
+      "agents.update",
+    ],
     targets: {
       machines: { version: 1, revisions: {}, sections: { list: machines } },
       agents: {
@@ -284,6 +291,31 @@ function Fixture() {
           ? rows.filter((row) => row.id === given.runtime)
           : rows,
       } as T;
+    }
+    if (action === "runtimeAdmin") {
+      const request = (
+        args as { request: { action: string; confirmed?: boolean } }
+      ).request;
+      if (request.action === "plan")
+        return {
+          kind: "plan",
+          steps: ["Install on this machine"],
+          source: "fixture",
+        } as T;
+      if (request.action === "login")
+        return {
+          kind: "pending",
+          ticket: "id",
+          url: "https://example.invalid",
+          prompt: {
+            kind: "manual_code",
+            message: "Enter the login code",
+            id: "q",
+          },
+        } as T;
+      if (request.action === "cancel")
+        return { kind: "done", status: "cancelled" } as T;
+      return { kind: "done", status: "installed" } as T;
     }
     if (action === "runtimeAccount")
       return { account: accounts[given.runtime ?? ""] ?? {} } as T;

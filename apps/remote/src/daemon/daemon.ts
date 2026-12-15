@@ -1495,6 +1495,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         id,
         await services.models(text(params, "runtimeId"), params.installation),
       ),
+    "runtime.admin": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.admin(text(params, "runtimeId"), params.request),
+      ),
     "runtime.authStatus": async (client, id, params) =>
       respond(
         client,
@@ -1906,6 +1912,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       sessions: entries.size,
       live: liveSessions().length,
     });
+    services.closeAdmin();
     // Every session is the daemon's: oar's dispose ends the CLI's process group.
     await Promise.allSettled(
       liveSessions().map((entry) => entry.session.dispose()),

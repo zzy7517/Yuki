@@ -23,6 +23,7 @@ import type { McpArgs, McpResults } from "./mcp";
 import type { InboxResponse, InboxResults } from "./inbox";
 import type {
   AgentResults,
+  RuntimeAdminArgs,
   ConversationArgs,
   ConversationResults,
   ProjectArgs,
@@ -60,7 +61,14 @@ import type {
  * this is what this host has.
  */
 export const OPERATION_ACTIONS = {
-  agents: ["create", "update", "delete", "runtimes"],
+  agents: [
+    "create",
+    "update",
+    "delete",
+    "runtimes",
+    "runtimeAccount",
+    "runtimeAdmin",
+  ],
   channels: ["add", "update", "remove", "setEnabled"],
   conversations: [
     "create",
@@ -456,6 +464,8 @@ export interface UsageArgs {
  * the machine offers; `machineId` is the machine it runs on, absent being this host's.
  */
 export interface AgentArgs {
+  runtimeAccount: { runtime: string; machineId?: string };
+  runtimeAdmin: RuntimeAdminArgs;
   /** `name` is required by the host, which refuses a blank one (`name_required`). */
   create: {
     name?: string;

@@ -12,7 +12,8 @@ import { EmptyState } from "../../../components/empty-state";
 import { ListSkeleton } from "../../../components/loading-skeleton";
 import { StatusDot } from "../../../components/status-dot";
 import { control, icon, space, weight } from "../../../components/tokens";
-import { uiText } from "../../../i18n";
+import { uiText, localizedText as tr } from "../../../i18n";
+import { RuntimeAdminPanel } from "./admin";
 import { follow, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { problemText } from "../../../services/problem-text";
@@ -155,7 +156,23 @@ function AccountParts(props: {
                           .join(" · ")}
                       </Label>
                     </If>
-                    <Each of={plan.windows} key={(window) => window.label}>
+                    <If when={plan.resetsAvailable !== undefined}>
+                      <Label variant="small" tone="muted">
+                        {tr("Limit resets available", "可用额度重置次数") +
+                          " · " +
+                          plan.resetsAvailable}
+                      </Label>
+                    </If>
+                    <If when={plan.credits?.available}>
+                      <Label variant="small" tone="muted">
+                        {tr("Credits", "剩余额度") +
+                          " · " +
+                          (plan.credits?.unlimited
+                            ? tr("Unlimited", "无限制")
+                            : (plan.credits?.balance ?? "—"))}
+                      </Label>
+                    </If>
+                    <Each of={plan.windows}>
                       {(window) => (
                         <Label variant="small" tone="muted">
                           {[
@@ -163,6 +180,11 @@ function AccountParts(props: {
                             uiText("modelQuotaUsed", {
                               percent: percentText(window().usedRatio * 100),
                             }),
+                            tr("Remaining", "剩余") +
+                              " " +
+                              percentText(
+                                Math.max(0, 1 - window().usedRatio) * 100,
+                              ),
                             window().resetsAt
                               ? uiText("modelQuotaResetsAt", {
                                   time: localTime(window().resetsAt),
@@ -195,9 +217,8 @@ function RuntimeDetail(props: {
   onExternalAgent: (machineId: string, id: string) => void;
 }) {
   const c = colors();
-  // An external agent has no account to ask about, and a runtime that is not there has none either.
-  const asksAccount = () =>
-    !custom(props.runtime) && props.runtime.status !== "missing";
+  // A missing installation can still offer an installation plan.
+  const asksAccount = () => !custom(props.runtime);
   const account = () => props.listing.account(props.machine, props.runtime.id);
   return (
     <View
@@ -233,6 +254,16 @@ function RuntimeDetail(props: {
             />
           )}
         </If>
+      </If>
+      <If when={account()?.state === "ready" ? account() : undefined}>
+        {(ready) => (
+          <RuntimeAdminPanel
+            listing={props.listing}
+            machine={props.machine}
+            runtime={props.runtime.id}
+            account={(ready() as { account: AgentRuntimeAccount }).account}
+          />
+        )}
       </If>
       <If when={props.weekTokens}>
         {(total) => (
@@ -345,11 +376,7 @@ function RuntimeRow(props: {
         onPress={() => {
           const next = !open();
           open.set(next);
-          if (
-            next &&
-            !custom(props.runtime) &&
-            props.runtime.status !== "missing"
-          )
+          if (next && !custom(props.runtime))
             props.listing.loadAccount(props.machine, props.runtime.id);
         }}
       />
@@ -487,8 +514,7 @@ function MachineRuntimes(props: {
 
 /**
  * Settings › Runtimes: what each machine has to run an agent on, grouped by machine, the primary
- * first; a machine that is offline keeps its group and says so. Read only: signing a runtime in,
- * installing or upgrading it is done in a terminal on its machine.
+ * first. An offline machine keeps its group. Management runs on the selected machine.
  */
 export function RuntimeList(props: {
   listing: RuntimeListing;

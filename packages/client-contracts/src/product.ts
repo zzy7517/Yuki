@@ -487,6 +487,9 @@ export interface AgentRuntimeInfo {
  * say it (OpenCode and Pi have neither).
  */
 export interface AgentRuntimeAccount {
+  actions?: RuntimeAction[];
+  lines?: { line: string; description: string }[];
+
   /** From the runtime's own status query, which may refresh its stored sign-in. */
   auth?:
     | {
@@ -506,6 +509,8 @@ export interface AgentRuntimeAccount {
         plan?: string;
         email?: string;
         rateLimited: boolean;
+        resetsAvailable?: number;
+        credits?: { available: boolean; unlimited?: boolean; balance?: string };
         windows: {
           label: string;
           /** From 0 to 1. */
@@ -521,6 +526,57 @@ export interface AgentRuntimeAccount {
     | { kind: "error"; detail: string };
 }
 
+export type RuntimeAction =
+  | "plan"
+  | "install"
+  | "check"
+  | "upgrade"
+  | "login"
+  | "logout"
+  | "providers";
+export interface RuntimeAdminRequest {
+  action: RuntimeAction | "poll" | "answer" | "cancel";
+  line?: string;
+  provider?: string;
+  method?: "api_key" | "oauth";
+  ticket?: string;
+  promptId?: string;
+  answer?: string;
+  confirmed?: boolean;
+}
+export interface RuntimeProvider {
+  id: string;
+  name: string;
+  configured?: boolean;
+  methods: ("api_key" | "oauth")[];
+  canLogout: boolean;
+}
+export interface RuntimeAdminPrompt {
+  id: string;
+  kind: "secret" | "manual_code" | "select" | "text";
+  message: string;
+  options?: { id: string; label: string }[];
+}
+export type RuntimeAdminResult =
+  | { kind: "account"; account: AgentRuntimeAccount }
+  | { kind: "plan"; steps: string[]; source: string; line?: string }
+  | { kind: "update"; installed: string; latest: string; available: boolean }
+  | { kind: "providers"; providers: RuntimeProvider[] }
+  | {
+      kind: "pending";
+      ticket: string;
+      url?: string;
+      instructions?: string;
+      code?: string;
+      prompt?: RuntimeAdminPrompt;
+    }
+  | { kind: "done"; status: string }
+  | { kind: "failed"; reason: string };
+export interface RuntimeAdminArgs {
+  runtime: string;
+  machineId?: string;
+  request: RuntimeAdminRequest;
+}
 export interface AgentFields {
   name: string;
   instructions?: string;
@@ -593,6 +649,7 @@ interface AgentArgs {
   };
   /** A built-in runtime's sign-in and plan usage on the primary or `machineId` (online). */
   runtimeAccount: { runtime: string; machineId?: string };
+  runtimeAdmin: RuntimeAdminArgs;
 }
 export interface AgentResults {
   create: { agent: AgentView };
@@ -611,6 +668,7 @@ export interface AgentResults {
    */
   runtimes: { runtimes: AgentRuntimeInfo[]; ids?: string[] };
   runtimeAccount: { account: AgentRuntimeAccount };
+  runtimeAdmin: RuntimeAdminResult;
 }
 export type AgentCall = {
   [A in AgentAction]: Omit<CallFrame, "target" | "action" | "args"> & {
