@@ -37,11 +37,6 @@ export function machineLinkOf(
 /** What is said of the link, by what waits on it: a task's run under way, one that has not begun, or a conversation's agents. */
 type MachineLinkWhat = "run" | "wait" | "talk" | "work" | "form";
 
-/** A run's word for the link: one that has not begun waits for it; one under way goes on behind it. */
-export function machineLinkWhat(run: { status: string }): MachineLinkWhat {
-  return run.status === "queued" ? "wait" : "run";
-}
-
 /** What is said of the link, by what goes on there: a task's run, one waiting to begin, or a conversation's agents. */
 function machineLinkText(link: MachineLink, what: MachineLinkWhat): string {
   const machine = link.host.name;

@@ -290,8 +290,6 @@ export type WorktreeMethod = Extract<MethodName, `worktree.${string}`>;
 export type ParamsOf<M extends MethodName> = Methods[M]["params"];
 /** What a method answers. */
 export type ReplyOf<M extends MethodName> = Methods[M]["reply"];
-/** The codes a method is refused with, beyond the protocol's own. */
-export type ErrorsOf<M extends MethodName> = Methods[M]["errors"];
 
 /**
  * The notifications the host sends the daemon, which nothing answers. The daemon's own

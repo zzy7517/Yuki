@@ -1,26 +1,7 @@
 import type { BoardTaskView } from "@eta/client-contracts";
 import { uiText } from "../../i18n";
-import { taskProjectsOf } from "../../services/bindings";
-import { clock, type createHost } from "../../services/host";
+import type { createHost } from "../../services/host";
 import { runStateText } from "./run-state";
-
-/**
- * Where a task's runs work, in a line: the one worktree or directory, as a page has always said
- * it, and how many projects it has one in when it works in several.
- */
-export function workspaceText(
-  task: Pick<BoardTaskView, "projectId" | "projectIds" | "workspaceMode"> & {
-    workspace?: { mode: string } | undefined;
-  },
-): string {
-  const mode = task.workspaceMode ?? task.workspace?.mode;
-  const projects = taskProjectsOf(task).length;
-  if (mode === "worktree")
-    return projects > 1
-      ? uiText("taskOwnWorktrees", { count: projects })
-      : uiText("taskOwnWorktree");
-  return uiText("taskProjectDirectory");
-}
 
 /** When a task last moved, said in full: "6 minutes ago", or the day (11-17) once a day has passed or it is over. */
 export function taskTime(task: BoardTaskView) {
@@ -307,27 +288,4 @@ export function taskHint(task: BoardTaskView, tasks: BoardTaskView[]) {
     return runningFor(task);
   if (task.status === "cancelled") return uiText("taskDropped");
   return undefined;
-}
-
-/** An exact moment: "Today 11:55 PM", or "11-17 9:02 AM" on another day. */
-export function taskMoment(at: number) {
-  const date = new Date(at);
-  return date.toDateString() === new Date().toDateString()
-    ? uiText("taskToday", { time: clock(at) })
-    : `${taskDay(at)} ${clock(at)}`;
-}
-
-/** When something happened, on a phone task page: "26 minutes ago" within the hour, then "Today 10:20 PM", "Yesterday 11:55 PM" or the day. */
-export function taskWhen(at: number) {
-  const minutes = Math.floor(Math.max(0, Date.now() - at) / 60_000);
-  if (minutes < 1) return uiText("taskJustNow");
-  if (minutes < 60)
-    return uiText(minutes === 1 ? "taskMinuteAgo" : "taskMinutesAgo", {
-      count: minutes,
-    });
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  return new Date(at).toDateString() === yesterday.toDateString()
-    ? uiText("taskYesterday", { time: clock(at) })
-    : taskMoment(at);
 }

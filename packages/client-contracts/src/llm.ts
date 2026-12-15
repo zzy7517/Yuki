@@ -11,9 +11,6 @@
 
 import type { ModelCapabilities } from "./types";
 
-/** The provider id the gateway's models go under: `llm:gpt-5`. */
-export const LLM_PROVIDER_ID = "llm";
-
 /** How the gateway treats an account right now. */
 type LlmConnectionState =
   | "active"
