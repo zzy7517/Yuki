@@ -15,7 +15,7 @@ import { createHost, Host } from "../../src/services/host";
 
 /*
  * A group with a past and a question waiting, for its panel (docs/DESIGN.md §2): the state line,
- * the Activity tab, and the question answered where it waits. Picked by the opening URL:
+ * the Context tab, and the question answered where it waits. Picked by the opening URL:
  * eta://fixture/single a question with one answer (the default);
  * eta://fixture/multi  a question several options may answer;
  * eta://fixture/quiet  no question, no task to check: the line says who is working;

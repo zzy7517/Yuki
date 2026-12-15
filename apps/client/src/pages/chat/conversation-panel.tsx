@@ -2,7 +2,6 @@ import type {
   CaptainOperationView,
   ConversationInfo,
   MemberView,
-  MessageView,
 } from "@eta/client-contracts";
 import type { Signal, ViewRef } from "nsh";
 import type { Layout } from "../../components";
@@ -29,15 +28,14 @@ import { useFeatures } from "../../services/features";
 import { TaskGlyph, taskNeedsAttention } from "../tasks/status";
 import { Proposal, Question } from "./approvals";
 import { ConversationMembers } from "./member-list";
-import { ActivityTab, GroupStatus } from "./panel-activity";
+import { GroupStatus } from "./panel-status";
 import { PanelTask } from "./panel-task";
 import { ContextTasks, TasksTab } from "./panel-tasks";
 import { SectionHeading } from "./section-heading";
 
-export type PanelTab = "Activity" | "Context" | "Tasks";
+export type PanelTab = "Context" | "Tasks";
 
 const panelTabs = [
-  ["Activity", "lines", "chatActivity"],
   ["Context", "context", "chatContext"],
   ["Tasks", "tasks", "tasks2"],
 ] as const;
@@ -75,9 +73,9 @@ export function panelAttention(host: ReturnType<typeof useHost>, id: string) {
 
 /**
  * The conversation's panel (docs/DESIGN.md §2, the conversation page): the group's state in one
- * line on top; a tabbed middle (what happened, the context and its members, the tasks); what
- * waits for the user at the bottom, a question with its options where it is answered. A task
- * opened from here takes the middle's place.
+ * line on top; a tabbed middle (the context and its members, the tasks); what waits for the user
+ * at the bottom, a question with its options where it is answered. A task opened from here takes
+ * the middle's place.
  */
 export function ConversationPanel(props: {
   id: string;
@@ -91,16 +89,12 @@ export function ConversationPanel(props: {
   members: MemberView[];
   group: boolean;
   memberSteps: string;
-  /** The conversation's rows, for the activity. */
-  rows: MessageView[];
   onToggleSteps: (session: string) => void;
   onInspect: (value: { id: string; session: string }) => void;
   onInvite: () => void;
   onRemove: (agentId: string) => void;
   onTask: (id: string) => void;
   onRelatedTask: (id: string) => void;
-  /** Takes the reader to a reply in the transcript. */
-  onReply: (replyId: string) => void;
   onCloseTask: () => void;
   onCloseDrawer: () => void;
 }) {
@@ -241,14 +235,6 @@ export function ConversationPanel(props: {
           </If>
           <If when={!props.taskId}>
             <SmoothScroll style={grow} scrollbar={false}>
-              <If when={panel() === "Activity"}>
-                <ActivityTab
-                  conversationId={props.id}
-                  rows={props.rows}
-                  onTask={props.onTask}
-                  onReply={props.onReply}
-                />
-              </If>
               <If when={props.captain && panel() === "Context"}>
                 <View
                   style={{
