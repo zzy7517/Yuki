@@ -143,6 +143,16 @@ export function deriveFromMessage(message: {
   return deriveFromFiles(files);
 }
 
+/** A runtime name is already a title. Keep its punctuation and strip control characters. */
+export function cleanSessionTitle(raw: string): string | undefined {
+  const title = raw
+    .replace(/\p{Cc}/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (!HAS_WORD.test(title)) return;
+  return capped(title, REFINED_TITLE_MAX) || undefined;
+}
+
 /**
  * What a model answered, as a title: one line, without the label, quotes or brackets a model
  * likes to wrap it in, without a full stop at the end, cut to `REFINED_TITLE_MAX` code points.

@@ -452,6 +452,7 @@ export function registerProduct(deps: ProductDeps): Product {
       ? {}
       : { tidyTimeoutMs: deps.namingTimeoutMs }),
   });
+  sessions.useChatTitles(titles);
   onUserMessage = (conversationId, messageId) => {
     void titles.afterUserMessage(conversationId, messageId);
   };

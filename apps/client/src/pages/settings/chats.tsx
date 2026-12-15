@@ -37,7 +37,7 @@ export function ChatSettings() {
   const supported = () => host.can("conversations.setSettings");
   const naming = (): ChatNamingSettings =>
     host.section<ChatNamingSettings>("conversations", "settings") ?? {
-      mode: "derived",
+      mode: "session",
       agentId: null,
       model: null,
     };
@@ -61,6 +61,8 @@ export function ChatSettings() {
     switch (value) {
       case "off":
         return uiText("chatNamingModeOff");
+      case "session":
+        return uiText("chatNamingModeSession");
       case "derived":
         return uiText("chatNamingModeDerived");
       case "refined":

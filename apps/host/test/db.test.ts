@@ -221,6 +221,23 @@ describe("migrations", () => {
     expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 
+  it("keeps existing name ownership when adding session titles", () => {
+    const db = openDatabase(":memory:");
+    applyMigrations(db, shipped.slice(0, at("0033-session-title")));
+    db.exec(`INSERT INTO machine (id, kind, name, created_at) VALUES ('m', 'primary', 'here', 0);
+      INSERT INTO project (id, machine_id, path, name, created_at, updated_at) VALUES ('p', 'm', '/project', 'Project', 0, 0);`);
+    const sources = ["agent", "derived", "model", "user"];
+    for (const source of sources)
+      db.prepare(
+        "INSERT INTO conversation (id, project_id, kind, name, name_source, created_at, updated_at) VALUES (?, 'p', 'group', 'Title', ?, 0, 0)",
+      ).run(source, source);
+    applyMigrations(db, shipped);
+    expect(
+      db.prepare("SELECT id, name_source FROM conversation ORDER BY id").all(),
+    ).toEqual(sources.map((id) => ({ id, name_source: id })));
+    db.close();
+  });
+
   it("leaves a conversation one agent: its steward, or else the earliest", () => {
     const db = openDatabase(":memory:");
     applyMigrations(db, shipped.slice(0, at("0017-one-agent")));

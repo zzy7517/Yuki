@@ -66,17 +66,17 @@ function rows<T extends Record<string, unknown>>(
 }
 
 describe("the naming settings", () => {
-  it("are derived titles when the host was never told otherwise", () => {
+  it("follow the session when the host was never told otherwise", () => {
     expect(namingSettings({ get: () => undefined })).toEqual({
-      mode: "derived",
+      mode: "session",
       agentId: null,
       model: null,
     });
     // What was kept is not what the settings offer: the default stands.
     expect(namingSettings({ get: () => ({ mode: "shout" }) }).mode).toBe(
-      "derived",
+      "session",
     );
-    expect(namingSettings({ get: () => 7 }).mode).toBe("derived");
+    expect(namingSettings({ get: () => 7 }).mode).toBe("session");
   });
 
   it("keep what a caller asked for, and refuse what they do not offer", () => {

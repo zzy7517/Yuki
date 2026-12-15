@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 
-// Settings › Chats: the three ways a chat is named, the agent that tidies the title, and the
+// Settings › Chats: the four ways a chat is named, the agent that tidies the title, and the
 // try-out that shows what an agent would answer and how long it took.
 
 const fixture = "./fixtures/chats-settings.tsx";
@@ -17,19 +17,24 @@ const page = (page: string, locale: "en-US" | "zh-CN" = "en-US") =>
 const callsOf = (app: Awaited<ReturnType<typeof open>>) =>
   app.texts().find((text) => text.startsWith("Calls:")) ?? "";
 
-test("a host that keeps nothing names chats from the first message", async () => {
+test("a host that keeps nothing follows the session title", async () => {
   const app = await page("empty");
   await app.waitFor("label:Name chats automatically");
   // The default, without anything stored: no error, and no agent chosen.
-  await app.waitFor("text:From the first message");
+  await app.waitFor("text:Follow the session title");
   expect(app.shows("text:No agent")).toBe(true);
   // Nothing to try yet.
   expect(app.enabled("label:Try it once")).toBe(false);
 });
 
-test("the three ways are offered, and one is kept", async () => {
+test("the four ways are offered, and one is kept", async () => {
   const app = await page("naming");
   await app.waitFor("text:From the first message");
+  await app.press("label:Name chats automatically");
+  await app.waitFor("label:Follow the session title");
+  await app.press("label:Follow the session title");
+  await app.waitFor("text:Follow the session title");
+  expect(callsOf(app)).toContain('"mode":"session"');
   await app.press("label:Name chats automatically");
   await app.waitFor("label:Off, the agent's name");
   await app.press("label:Off, the agent's name");

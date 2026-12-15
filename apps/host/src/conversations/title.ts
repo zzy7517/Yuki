@@ -1,12 +1,9 @@
 /*
  * Naming a chat after what was said in it.
  *
- * A chat of one member used to be called after its agent, and two chats with two agents of the
- * same name read the same in the sidebar. So the first thing the user says names the chat
- * (`deriveFromMessage`, for free), and — once an agent was chosen in `设置 › 聊天` — that agent
- * tidies the title once (`namingPrompt`, `tidyTitle`). Both steps are Multica's behaviour, not its
- * code (`server/internal/handler/chat_title.go`): the derived title is written at once and the
- * tidy runs after it, out of the way of the reply the message started.
+ * A single-member chat takes a fallback title immediately from its first message. By default
+ * it follows the current runtime session's title when one is reported. Explicit first-message
+ * and refinement modes keep the host in charge. Refinement runs independently of the reply.
  *
  * Nothing here is in the way of a chat: a failure leaves the title it had, says so in the log, and
  * never reaches the timeline. A name the user typed is never written over (`name_source`), and
@@ -20,12 +17,13 @@
 import type { ChatNamingMode, ChatNamingSettings } from "@eta/client-contracts";
 import { CHAT_NAMING_MODES } from "@eta/client-contracts";
 import type { AgentSnapshot, Agents } from "../agents";
-import type { Sessions } from "../sessions";
+import type { SessionRecord, Sessions } from "../sessions";
 import type { RunEnd } from "../sessions/fold";
 import type { Settings } from "../settings";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import {
+  cleanSessionTitle,
   deriveFromMessage,
   messageWords,
   namingPrompt,
@@ -33,7 +31,7 @@ import {
 } from "./naming";
 import type { ConversationRecord, Conversations, Timeline } from "./store";
 
-/** The setting's key: `ChatNamingSettings`; a host that never set it derives titles. */
+/** The setting's key: `ChatNamingSettings`; the default follows the native session. */
 const NAMING_SETTING = "conversation.naming";
 
 /** How long one tidy may take before the title it would fix is left as it is (Multica's 20 s). */
@@ -49,9 +47,9 @@ function outOfTime(timeoutMs: number): string {
   return `it did not answer within ${seconds < 1 ? "under 1" : Math.round(seconds)} s`;
 }
 
-/** What a host that was never told otherwise does: a title from the first message, no tidy. */
+/** What a host that was never told otherwise does: the first message until a native title arrives. */
 const DEFAULT_NAMING: ChatNamingSettings = {
-  mode: "derived",
+  mode: "session",
   agentId: null,
   model: null,
 };
@@ -169,6 +167,43 @@ export class ChatTitles {
     this.#tidyTimeoutMs = deps.tidyTimeoutMs ?? TIDY_TIMEOUT_MS;
   }
 
+  #canName(chat: ConversationRecord): boolean {
+    return (
+      chat.kind === "group" &&
+      chat.taskId === undefined &&
+      this.#conversations.directChat(chat.id)
+    );
+  }
+
+  /** Leave the runtime free to name a single-member chat when following it. */
+  followsSession(record: SessionRecord): boolean {
+    if (
+      record.purpose !== "chat" ||
+      record.taskId !== null ||
+      record.conversationId === null ||
+      namingSettings(this.#settings).mode !== "session"
+    )
+      return false;
+    const chat = this.#conversations.get(record.conversationId);
+    return (
+      chat !== undefined && chat.nameSource !== "user" && this.#canName(chat)
+    );
+  }
+
+  fromSession(record: SessionRecord, raw: string): void {
+    const id = record.conversationId;
+    if (id === null || !this.followsSession(record)) return;
+    // Older hosts gave sessions "Agent · Chat" labels. Resuming can replay that label.
+    const agent = this.#agents.get(record.agentId);
+    if (agent && raw.trim().startsWith(`${agent.name} · `)) return;
+    const title = cleanSessionTitle(raw);
+    if (
+      title &&
+      this.#conversations.setSessionTitle(id, record.id, title, this.#now())
+    )
+      this.#changed([id]);
+  }
+
   /**
    * A user message landed, after the row is written and before the reply it started says
    * anything: when it is the first thing said in a chat of one, and nothing has named that chat
@@ -180,22 +215,26 @@ export class ChatTitles {
     messageId: string,
   ): Promise<void> {
     try {
-      if (namingSettings(this.#settings).mode === "off") return;
+      const mode = namingSettings(this.#settings).mode;
+      if (mode === "off") return;
       const conversation = this.#conversations.get(conversationId);
-      if (conversation === undefined) return;
-      // Only a chat of one is named: a group is named by its user, and Captain's chat is not a
-      // row of the sidebar at all.
-      if (
-        conversation.kind !== "group" ||
-        this.#conversations.participants(conversationId).length !== 1
-      )
+      if (conversation?.nameSource !== "agent" || !this.#canName(conversation))
         return;
-      // A name that came from the content already is not taken again on the next message.
-      if (conversation.nameSource !== "agent") return;
       const first = this.#timeline.firstUserMessage(conversationId);
       if (first === undefined || first.id !== messageId) return;
-      this.#derive(conversationId);
-      await this.#refine(conversationId);
+      const title = deriveFromMessage(first);
+      if (title === undefined) return;
+      if (
+        !this.#conversations.setDerivedTitle(
+          conversationId,
+          conversation.name,
+          title,
+          this.#now(),
+        )
+      )
+        return;
+      this.#changed([conversationId]);
+      if (mode === "refined") await this.#refine(conversationId);
     } catch (error) {
       this.#warn(
         `[naming] naming a chat after its first message failed: ${messageOf(error)}`,
@@ -216,10 +255,7 @@ export class ChatTitles {
    */
   regenerate(conversationId: string): ConversationRecord {
     const conversation = this.#conversations.require(conversationId);
-    if (
-      conversation.kind !== "group" ||
-      this.#conversations.participants(conversationId).length !== 1
-    )
+    if (!this.#canName(conversation))
       throw new Refusal(
         "not_a_chat",
         "only a chat of one is named after what is said in it",
@@ -271,25 +307,6 @@ export class ChatTitles {
       elapsedMs: tried.elapsedMs,
       error: tried.why,
     };
-  }
-
-  /** The title the first thing said in a chat gives it: written once, and never over a rename. */
-  #derive(conversationId: string): boolean {
-    const conversation = this.#conversations.get(conversationId);
-    if (conversation === undefined) return false;
-    const first = this.#timeline.firstUserMessage(conversationId);
-    if (first === undefined) return false;
-    const title = deriveFromMessage(first);
-    // Nothing to take: pictures alone, or space. The chat keeps the name it has.
-    if (title === undefined) return false;
-    const written = this.#conversations.setDerivedTitle(
-      conversationId,
-      conversation.name,
-      title,
-      this.#now(),
-    );
-    if (written) this.#changed([conversationId]);
-    return written;
   }
 
   /**

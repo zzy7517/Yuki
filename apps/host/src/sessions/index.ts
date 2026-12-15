@@ -82,6 +82,7 @@ import { messageOf, newId, type Row, type Store } from "../store";
 import { publish } from "../wire";
 import { aggregateSessionUsage } from "../usage/aggregate";
 import { PriceCatalog } from "../usage/pricing";
+import { sessionTitle } from "./title";
 import { restored, SessionContext, type ContextSaved } from "./context";
 import {
   type ChargedBaseline,
@@ -132,6 +133,11 @@ const NOTHING_TO_STOP: ReadonlySet<string> = new Set([
  * pre-chat history without a project can still have the old task purpose.
  */
 export type SessionPurpose = "chat" | "task" | "naming";
+
+interface SessionTitles {
+  followsSession(record: SessionRecord): boolean;
+  fromSession(record: SessionRecord, title: string): void;
+}
 
 export interface SessionRecord {
   id: string;
@@ -657,6 +663,7 @@ export class Live {
     onSpan?: (thread: string, span: string, run: string) => void;
     onIdle: (live: Live) => void;
     onContext: (live: Live, saved: ContextSaved) => void;
+    onTitle?: ((record: SessionRecord, title: string) => void) | undefined;
     tools?: TaskToolServer | undefined;
     /** The machine's record the transcript stood at, for a session of an SSH machine taken up again. */
     skipBefore?: number | undefined;
@@ -728,20 +735,37 @@ export class Live {
       this.#rejoined = this.#outcome(this.#begin(options.taskRunId ?? null));
     // Claude Code's reading is in its turn's result frame: its frames are read, and before the
     // events oar read out of them (observers hear a record in the order they came).
+    const onTitle =
+      record.purpose === "chat" && record.taskId === null
+        ? options.onTitle
+        : undefined;
+    // An open/resume reply may be the only frame with a title. With no cursor oar
+    // only delivers future frames. Keep the separate event stream at its existing position.
+    const frameCursor =
+      cursor ??
+      (onTitle ? { sessionId: options.session.id, afterSeq: -1 } : undefined);
     this.#offFrames =
-      record.runtime === "claude"
+      record.runtime === "claude" || onTitle !== undefined
         ? options.session.rawEvents((record) => {
             // As below: a reader must not be taken down by what it told.
             try {
               if (this.#skipBefore !== null && record.seq <= this.#skipBefore)
                 return;
-              this.#context.frame(record);
+              if (this.record.runtime === "claude") this.#context.frame(record);
+              if (onTitle) {
+                const title = sessionTitle(
+                  this.record.runtime,
+                  this.session.id,
+                  record,
+                );
+                if (title !== undefined) onTitle(this.record, title);
+              }
             } catch (error) {
               options.warn(
                 `[sessions] reading a frame failed: ${messageOf(error)}`,
               );
             }
-          }, cursor)
+          }, frameCursor)
         : undefined;
     this.#off = options.session.events(
       (event) => {
@@ -1675,6 +1699,12 @@ export class Sessions {
     this.#conversationTools = options.conversationTools;
   }
 
+  #titles: SessionTitles | undefined;
+
+  useChatTitles(titles: SessionTitles): void {
+    this.#titles = titles;
+  }
+
   #mcp: SessionMcp | undefined;
 
   /**
@@ -2188,6 +2218,7 @@ export class Sessions {
       onChange: (open) => this.#changed(open.record.id),
       onIdle: (open) => void this.#letGo(open),
       onContext: (open, saved) => this.#saveContext(open.record, saved),
+      onTitle: this.#titles?.fromSession.bind(this.#titles),
       skipBefore: record.remoteSeq ?? -1,
       // The turn is begun before the replay, as one still going there is, so that what it said
       // from where the transcript stood is folded into it and not passed over.
@@ -2864,6 +2895,7 @@ export class Sessions {
       onChange: (open) => this.#changed(open.record.id),
       onIdle: (open) => void this.#letGo(open),
       onContext: (open, saved) => this.#saveContext(open.record, saved),
+      onTitle: this.#titles?.fromSession.bind(this.#titles),
       tools,
       remote: remote !== null,
       images: options.images,
@@ -2940,7 +2972,11 @@ export class Sessions {
       instructions !== "" &&
       refused.appendSystemPrompt === undefined &&
       (record.nativeId === null || !keeps);
-    const label = refused.name === undefined ? sessionName(name) : undefined;
+    // Supplying a name can suppress automatic titles or echo our own label on resume.
+    const label =
+      refused.name === undefined && !this.#titles?.followsSession(record)
+        ? sessionName(name)
+        : undefined;
     return {
       instructed,
       images: declaredImages(runtime, installation),

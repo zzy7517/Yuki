@@ -597,10 +597,11 @@ export const settingsMessages = {
   chatNaming: ["Naming a chat", "聊天起名"],
   chatNamingMode: ["Name chats automatically", "自动起名"],
   chatNamingModeHint: [
-    "A chat of one takes its name from its first message. Off keeps the agent's name.",
-    "单聊的名字取自它的第一条消息。关掉就还是智能体的名字。",
+    "By default, a chat uses its first message until the agent reports a session title. Manual names always take priority.",
+    "默认先用第一条消息，智能体返回会话名称后，单聊会跟着更新。手动改名后不再同步。",
   ],
   chatNamingModeOff: ["Off, the agent's name", "关，用智能体的名字"],
+  chatNamingModeSession: ["Follow the session title", "跟随会话名称"],
   chatNamingModeDerived: ["From the first message", "只从第一条消息"],
   chatNamingModeRefined: [
     "From the first message, then tidied once",

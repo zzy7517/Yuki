@@ -154,15 +154,19 @@ export interface ProjectView {
 type ConversationKind = "group" | "captain";
 
 /**
- * Where a chat's name came from. `agent` is what a chat was called before it had a name of its
- * own (the project's name, which for a chat of one is the agent's); `derived` is a title taken
- * from the first message by rule; `model` is such a title a model tidied once; `user` is a name a
- * person typed, which nothing writes over.
+ * An initial name comes from the agent or project. A chat can then take its name from
+ * the first message (derived), the active session (session), or a naming agent (model).
+ * A manual name (user) takes priority over all automatic updates.
  */
-export type ChatNameSource = "agent" | "derived" | "model" | "user";
+export type ChatNameSource = "agent" | "derived" | "session" | "model" | "user";
 
 /** How far a chat is named from what is said in it, as `设置 › 聊天` offers it. */
-export const CHAT_NAMING_MODES = ["off", "derived", "refined"] as const;
+export const CHAT_NAMING_MODES = [
+  "off",
+  "session",
+  "derived",
+  "refined",
+] as const;
 export type ChatNamingMode = (typeof CHAT_NAMING_MODES)[number];
 
 /**
@@ -171,8 +175,9 @@ export type ChatNamingMode = (typeof CHAT_NAMING_MODES)[number];
  */
 export interface ChatNamingSettings {
   /**
-   * `off` leaves every chat with the name it has (its agent's); `derived` takes the title from the
-   * first message, for free; `refined` then has an agent tidy that title once.
+   * `off` keeps the original name. `derived` uses the first message. The default
+   * `session` uses that fallback until the runtime supplies a title. `refined`
+   * asks a separate agent to tidy the first-message title once.
    */
   mode: ChatNamingMode;
   /** The agent that tidies the title, when `mode` is `refined`; null when none was chosen. */
@@ -246,8 +251,7 @@ export interface ConversationSummary {
   kind: ConversationKind;
   name: string;
   /**
-   * Where that name came from (`ChatNameSource`): the agent's, a title from what was said in it,
-   * a model's tidying of that title, or the user's. Absent from a host older than this field.
+   * Where the name came from. Absent from a host older than this field.
    */
   nameSource?: ChatNameSource;
   archived: boolean;
@@ -1292,9 +1296,7 @@ export interface ConversationArgs {
     answer: ChatAnswer;
   };
   /**
-   * How chats are named after what is said in them (`ChatNamingSettings` on the `conversations`
-   * list): a title from the first message, and an agent that tidies it once. Left out, a field
-   * keeps what it had; a value the setting does not offer is refused.
+   * Change how single-member chats are named. Omitted fields keep their existing values.
    */
   setSettings: {
     mode?: ChatNamingMode;

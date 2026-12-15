@@ -38,7 +38,7 @@ export interface ConversationRecord {
   projectIds: string[];
   kind: "group" | "captain";
   name: string;
-  /** Where that name came from: an agent's, a title from the content, or the user's (`naming.ts`). */
+  /** Where the name came from. Automatic changes preserve a manual name. */
   nameSource: ChatNameSource;
   /** When a model was last asked to tidy the title, whatever it answered; 0 is never asked. */
   nameGeneratedAt: number;
@@ -384,6 +384,28 @@ export class Conversations {
     return changes > 0;
   }
 
+  /** Ignore duplicate notifications and titles from sessions replaced since opening. */
+  setSessionTitle(
+    id: string,
+    sessionId: string,
+    title: string,
+    at: number,
+  ): boolean {
+    const { changes } = this.#store.run(
+      `UPDATE conversation SET name = ?, name_source = 'session', updated_at = ?
+       WHERE id = ? AND kind = 'group' AND task_id IS NULL AND name_source != 'user'
+         AND (name_source != 'session' OR name != ?)
+         AND EXISTS (SELECT 1 FROM participant p JOIN session s ON p.session_id = s.id
+                     WHERE p.conversation_id = conversation.id AND s.id = ? AND s.retired = 0)`,
+      title,
+      at,
+      id,
+      title,
+      sessionId,
+    );
+    return changes > 0;
+  }
+
   /**
    * Put the title a model tidied in place of the derived one, when the chat still reads as it was
    * when the model was asked: a name the user typed meanwhile is theirs, and the answer is dropped.
@@ -395,7 +417,7 @@ export class Conversations {
     at: number,
   ): boolean {
     const { changes } = this.#store.run(
-      "UPDATE conversation SET name = ?, name_source = 'model', name_generated_at = ?, updated_at = ? WHERE id = ? AND name_source != 'user' AND name = ?",
+      "UPDATE conversation SET name = ?, name_source = 'model', name_generated_at = ?, updated_at = ? WHERE id = ? AND name_source = 'derived' AND name = ?",
       title,
       at,
       at,
@@ -411,7 +433,7 @@ export class Conversations {
    */
   markTitleTried(id: string, at: number): boolean {
     const { changes } = this.#store.run(
-      "UPDATE conversation SET name_generated_at = ? WHERE id = ? AND name_source != 'user' AND name_generated_at = 0",
+      "UPDATE conversation SET name_generated_at = ? WHERE id = ? AND name_source = 'derived' AND name_generated_at = 0",
       at,
       id,
     );
