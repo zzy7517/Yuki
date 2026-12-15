@@ -10,34 +10,16 @@
 
 type DesktopHostPlatform = "linux" | "macos" | "windows";
 
-/** Exact commands granted by `capabilities.process.execute` in `nsh.json`. */
-export const desktopHostProcessGrants = [
-  "eta-host",
-  "eta-host.exe",
-  "env",
-  "cmd.exe",
-] as const;
-
 export interface DesktopHostCommand {
   command: string;
   args: string[];
 }
-
-const launcherNames: Record<DesktopHostPlatform, string> = {
-  linux: "eta-bootstrap",
-  macos: "eta-bootstrap",
-  windows: "eta-bootstrap.exe",
-};
 
 const launcherPaths: Record<DesktopHostPlatform, string> = {
   linux: "./eta-bootstrap",
   macos: "./eta-bootstrap",
   windows: "../eta-bootstrap.exe",
 };
-
-export function desktopHostLauncherName(platform: DesktopHostPlatform): string {
-  return launcherNames[platform];
-}
 
 export function desktopHostLauncherURL(
   platform: DesktopHostPlatform,

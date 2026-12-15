@@ -5,11 +5,3 @@ import { desktopHostLauncherPath } from "@eta/client-contracts/host-launcher";
 export function packagedHostBootstrap(): string | undefined {
   return desktopHostLauncherPath(platform.os, import.meta.url);
 }
-
-/** Exported for the test: the rule without the bundle URL. */
-export function launcherPath(
-  bundleUrl: string,
-  os: string,
-): string | undefined {
-  return desktopHostLauncherPath(os, bundleUrl);
-}

@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  isCustomKind,
-  keyMissing,
-  providerLabel,
-  signsIn,
-} from "../src/providers";
+import { keyMissing, modelSource, providerLabel } from "../src/providers";
 
 describe("what a provider is called", () => {
   it("prefers its own name, then its kind's, then its id", () => {
@@ -22,13 +17,6 @@ describe("what a provider is called", () => {
 });
 
 describe("kinds", () => {
-  it("knows which kinds bring their own endpoint", () => {
-    expect(isCustomKind(undefined)).toBe(true);
-    expect(isCustomKind("openai-compatible")).toBe(true);
-    expect(isCustomKind("openai-responses")).toBe(true);
-    expect(isCustomKind("deepseek")).toBe(false);
-  });
-
   it("needs a key for the kinds that cannot run without one, and none for Codex or custom endpoints", () => {
     for (const kind of [
       "eta",
@@ -49,12 +37,15 @@ describe("kinds", () => {
       "openai-responses",
     ] as const)
       expect(keyMissing({ kind, hasApiKey: false }), kind).toBe(false);
-    expect(signsIn({ kind: "openai-codex" })).toBe(true);
-    expect(signsIn({ kind: "deepseek" })).toBe(false);
+    expect(modelSource("openai-codex")?.auth).toBe("sign-in");
+    expect(modelSource("deepseek")?.auth).not.toBe("sign-in");
   });
 
   it("reads nothing off the object prototype for a kind it does not know", () => {
     expect(providerLabel({ id: "x", kind: "constructor" as never })).toBe("x");
-    expect(isCustomKind("toString" as never)).toBe(false);
+    expect(modelSource("toString")).toBeUndefined();
+    expect(keyMissing({ kind: "toString" as never, hasApiKey: false })).toBe(
+      true,
+    );
   });
 });

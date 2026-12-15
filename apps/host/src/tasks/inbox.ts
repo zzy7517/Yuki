@@ -62,27 +62,6 @@ type InboxDecision =
   | { type: "archive" }
   | { type: "note"; note: InboxNote };
 
-const HOUR = 60 * 60 * 1000;
-
-/** A day-long snooze that lands between 22:00 and 06:00 comes back at 09:00. */
-export function snoozeDeadline(
-  now: number,
-  choice: "1h" | "3h" | "1d" | "3d" | "1w" | number,
-): number {
-  if (typeof choice === "number") return choice;
-  const hours = { "1h": 1, "3h": 3, "1d": 24, "3d": 72, "1w": 24 * 7 }[choice];
-  const until = now + hours * HOUR;
-  if (choice === "1h" || choice === "3h") return until;
-  const date = new Date(until);
-  const hour = date.getHours();
-  if (hour >= 22 || hour < 6) {
-    if (hour >= 22) date.setDate(date.getDate() + 1);
-    date.setHours(9, 0, 0, 0);
-    return date.getTime();
-  }
-  return until;
-}
-
 const askPrefix = "Question for the user:";
 
 /**

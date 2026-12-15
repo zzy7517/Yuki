@@ -11,14 +11,12 @@ import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Store } from "../src/store";
 import {
   applyPullRequestStatus,
-  collectOpenPullRequests,
   githubRepoFromRemote,
   OpenPullRequests,
   openPullRequestsOnly,
   parseGhPrListJson,
   parseGhPrViewJson,
   pruneClosedPullRequests,
-  pullRequestId,
   type CommandRunner,
 } from "../src/tasks/pull-requests";
 import type { TaskRecord } from "../src/tasks/store";
@@ -94,37 +92,6 @@ describe("parseGhPrViewJson", () => {
       body: null,
       url: "https://github.com/acme/app/pull/18",
     });
-  });
-});
-
-describe("collectOpenPullRequests", () => {
-  it("is idempotent for the same owner/repo#number", () => {
-    const found = [
-      {
-        repo: "acme/app",
-        number: 18,
-        title: "Open PRs",
-        body: "first",
-        url: "https://github.com/acme/app/pull/18",
-        state: "OPEN" as const,
-      },
-    ];
-    const first = collectOpenPullRequests([], found, 1_000);
-    expect(first.discovered).toBe(1);
-    expect(first.next).toHaveLength(1);
-    expect(first.next[0]!.id).toBe(pullRequestId("acme/app", 18));
-
-    const again = collectOpenPullRequests(
-      first.next,
-      [{ ...found[0]!, title: "Open PRs updated", body: "second" }],
-      2_000,
-    );
-    expect(again.discovered).toBe(0);
-    expect(again.next).toHaveLength(1);
-    expect(again.next[0]!.title).toBe("Open PRs updated");
-    expect(again.next[0]!.body).toBe("second");
-    expect(again.next[0]!.discoveredAt).toBe(1_000);
-    expect(again.next[0]!.checkedAt).toBe(2_000);
   });
 });
 

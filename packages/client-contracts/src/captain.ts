@@ -171,21 +171,6 @@ export function captainOutcomeOperationId(
   return LEGACY_GROUP_OUTCOME.exec(message.text)?.[1];
 }
 
-/** Whether a row is a Supervisor `<captain-review>` prompt row. */
-export function isCaptainReview(
-  message: Pick<MessageView, "author" | "kind" | "text" | "data">,
-): boolean {
-  if (message.author !== "system" || message.kind !== "message") return false;
-  if (
-    typeof message.data.captainReview === "object" &&
-    message.data.captainReview !== null
-  )
-    return true;
-  const open = message.text.indexOf("<captain-review>");
-  const close = message.text.lastIndexOf("</captain-review>");
-  return open >= 0 && close > open;
-}
-
 interface CaptainPromptVersionView {
   id: string;
   subjectId: string;

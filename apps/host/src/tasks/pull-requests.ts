@@ -158,46 +158,6 @@ export function parseGhPrViewJson(stdout: string): PullRequestStatus | null {
 }
 
 /**
- * Merge newly discovered open PRs into the set already held: same `owner/repo#number` updates
- * title/body/url and refreshes `checkedAt`, without changing `discoveredAt`. Returns how many
- * were new.
- */
-export function collectOpenPullRequests(
-  existing: readonly OpenPullRequestView[],
-  found: readonly DiscoveredPullRequest[],
-  now: number,
-): { next: OpenPullRequestView[]; discovered: number } {
-  const byId = new Map(existing.map((one) => [one.id, { ...one }]));
-  let discovered = 0;
-  for (const one of found) {
-    if (one.state !== "OPEN") continue;
-    const id = pullRequestId(one.repo, one.number);
-    const held = byId.get(id);
-    if (held === undefined) {
-      byId.set(id, {
-        id,
-        repo: one.repo,
-        number: one.number,
-        title: one.title,
-        body: one.body,
-        url: one.url,
-        state: "OPEN",
-        discoveredAt: now,
-        checkedAt: now,
-      });
-      discovered += 1;
-      continue;
-    }
-    held.title = one.title;
-    held.body = one.body;
-    held.url = one.url;
-    held.state = "OPEN";
-    held.checkedAt = now;
-  }
-  return { next: [...byId.values()], discovered };
-}
-
-/**
  * Apply a status look to one tracked PR. Merged/closed leave the open list; the row may stay
  * with the new state for a short history.
  */

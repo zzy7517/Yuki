@@ -1,13 +1,6 @@
 import type { ToolBlock } from "../src/run";
 import { describe, expect, it } from "vitest";
-import {
-  childrenOf,
-  exitCodeOf,
-  fullOutputOf,
-  patchCounts,
-  shapeOf,
-  withoutAnsi,
-} from "../src/tool-shape";
+import { childrenOf, fullOutputOf, shapeOf } from "../src/tool-shape";
 
 const block = (name: string, input: unknown, details?: unknown): ToolBlock => ({
   type: "tool",
@@ -43,7 +36,6 @@ describe("what a tool call was", () => {
     expect(shape.files[0]?.patch).toContain("-const b = 2;");
     expect(shape.files[0]?.patch).toContain("+const b = 3;");
     expect(shape.files[0]?.patch.startsWith("@@")).toBe(true);
-    expect(patchCounts(shape.files)).toEqual({ added: 1, removed: 1 });
   });
 
   it("is the patch eta's own edit kept", () => {
@@ -58,8 +50,6 @@ describe("what a tool call was", () => {
       ),
     );
     expect(shape).toEqual({ kind: "patch", files: [{ path: "f", patch }] });
-    if (shape.kind === "patch")
-      expect(patchCounts(shape.files)).toEqual({ added: 2, removed: 1 });
   });
 
   it("is each file a Codex change touched", () => {
@@ -126,10 +116,7 @@ describe("what a tool call was", () => {
 });
 
 describe("what a result says beyond its text", () => {
-  it("reads the exit code, and where a cut output went", () => {
-    expect(exitCodeOf(block("Bash", {}, { exitCode: 2 }))).toBe(2);
-    expect(exitCodeOf(block("Bash", {}, { exitCode: null }))).toBeNull();
-    expect(exitCodeOf(block("Bash", {}))).toBeUndefined();
+  it("reads where a cut output went", () => {
     expect(
       fullOutputOf(
         block(
@@ -165,11 +152,5 @@ describe("what a result says beyond its text", () => {
       { kind: "tool", id: "s1", name: "Read", status: "completed" },
       { kind: "text", text: "found it" },
     ]);
-  });
-
-  it("drops a terminal's colour codes", () => {
-    expect(
-      withoutAnsi("\u001B[31mred\u001B[0m and \u001B[1;32mgreen\u001B[m"),
-    ).toBe("red and green");
   });
 });

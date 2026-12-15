@@ -1,6 +1,6 @@
 /*
  * The framing of the host's connection to the remote program: a 13-byte header and a payload,
- * read as it comes; the sentinel the relay prints first; and lines of text as MCP uses them.
+ * read as it comes, and the sentinel the relay prints first.
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -17,7 +17,6 @@ import {
   SENTINEL,
   SentinelReader,
   type JsonRpcMessage,
-  LineReader,
 } from "../src/protocol";
 
 const frame = (type: number, id: number, ack: number, text: string): Buffer =>
@@ -171,20 +170,5 @@ describe("the sentinel", () => {
     expect(
       lines.feed(Buffer.from(`${"line\n".repeat(MAX_PREAMBLE / 5 + 1)}`)),
     ).toMatchObject({ kind: "refused" });
-  });
-});
-
-describe("lines", () => {
-  it("are cut at the newline, a carriage return with it, and nothing is lost across chunks", () => {
-    const lines: string[] = [];
-    const reader = new LineReader((line) => lines.push(line));
-    const text = Buffer.from(
-      '{"jsonrpc":"2.0","id":1}\r\n\n{"id":2}\n{"id":3}\n',
-    );
-    // Cut between the carriage return and the newline, and inside the third line.
-    reader.write(text.subarray(0, 25));
-    reader.write(text.subarray(25, 40));
-    reader.write(text.subarray(40));
-    expect(lines).toEqual(['{"jsonrpc":"2.0","id":1}', '{"id":2}', '{"id":3}']);
   });
 });

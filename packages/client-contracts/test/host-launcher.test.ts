@@ -3,20 +3,12 @@ import { describe, expect, it } from "vitest";
 import {
   bootstrapExitKind,
   desktopHostLauncherCommand,
-  desktopHostLauncherName,
   desktopHostLauncherPath,
   desktopHostLauncherURL,
-  desktopHostProcessGrants,
   fileURLToPath,
 } from "../src/host-launcher";
 
 describe("desktop host launcher", () => {
-  it("names the launcher for each desktop package", () => {
-    expect(desktopHostLauncherName("macos")).toBe("eta-bootstrap");
-    expect(desktopHostLauncherName("linux")).toBe("eta-bootstrap");
-    expect(desktopHostLauncherName("windows")).toBe("eta-bootstrap.exe");
-  });
-
   it("finds the launcher around the packaged nsh bundle", () => {
     expect(
       desktopHostLauncherURL(
@@ -129,7 +121,8 @@ describe("desktop host launcher", () => {
       capabilities: { process: { execute: string[] } };
     };
     const granted = manifest.capabilities.process.execute;
-    expect(granted).toHaveLength(desktopHostProcessGrants.length);
-    expect([...granted].sort()).toEqual([...desktopHostProcessGrants].sort());
+    expect([...granted].sort()).toEqual(
+      ["cmd.exe", "env", "eta-host", "eta-host.exe"].sort(),
+    );
   });
 });

@@ -7,7 +7,6 @@
  * (npm's own) reads GitHub shorthands and turns them into HTTPS or SSH remotes, and
  * `git-url-parse` reads any other remote git can clone.
  */
-import type { RepoChoice } from "./types";
 import gitUrlParse from "git-url-parse";
 import hostedGitInfo from "hosted-git-info";
 
@@ -58,38 +57,6 @@ export function repoName(remote: string): string {
     parsedRemote(remote)?.name ??
     remote.trim()
   );
-}
-
-export function manualRepoChoices(query: string): RepoChoice[] {
-  const typed = query.trim();
-  if (typed === "") return [];
-  const shorthand = githubShorthand(typed);
-  if (shorthand !== undefined) {
-    const nameWithOwner = `${shorthand.user}/${shorthand.project}`;
-    return (["https", "ssh"] as const).map((protocol) => ({
-      id: `manual:${protocol}:${nameWithOwner}`,
-      nameWithOwner,
-      cloneUrl: nameWithOwner,
-      protocol,
-      description: null,
-      updatedAt: null,
-    }));
-  }
-  const remote = parsedRemote(typed);
-  if (remote === undefined) return [];
-  const github = hostedGitInfo.fromUrl(typed);
-  return [
-    {
-      id: `manual:${typed}`,
-      nameWithOwner:
-        github?.type === "github"
-          ? `${github.user}/${github.project}`
-          : remote.name,
-      cloneUrl: typed,
-      description: null,
-      updatedAt: null,
-    },
-  ];
 }
 
 /** The URL git is given for a choice: a shorthand by the protocol chosen, a URL as it is. */
