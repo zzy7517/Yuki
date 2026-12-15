@@ -288,7 +288,7 @@ export class Engine {
     this.#onUserMessage = deps.onUserMessage;
   }
 
-  #owner(conversation: ConversationRecord) {
+  attachmentOwner(conversation: ConversationRecord) {
     return (
       this.#scheduleFor(conversation)?.owner ?? {
         kind: "conversation" as const,
@@ -394,7 +394,10 @@ export class Engine {
           : undefined,
     }));
     const write = () => {
-      const carried = this.#attachments.claim(this.#owner(conversation), files);
+      const carried = this.#attachments.claim(
+        this.attachmentOwner(conversation),
+        files,
+      );
       return this.#timeline.append({
         id,
         conversationId: conversation.id,
@@ -514,10 +517,21 @@ export class Engine {
       return running;
   }
 
+  /** A queued input or a scheduler may still own the reply. Apply the
+   * same recovery rule on graceful shutdown and after an abrupt exit. */
+  #failInterrupted() {
+    return this.#timeline.failInterrupted(
+      RESTART_TEXT,
+      (row) =>
+        (row.status === "queued" && this.queue.pending(row.id)) ||
+        (this.#scheduleOf(row)?.recovers(row) ?? false),
+    );
+  }
+
   /** Recover only explicit single-agent queue entries. A group or a reply
    * already handed to a runtime retains the normal interruption semantics. */
   recover() {
-    const touched = this.#timeline.failInterrupted(RESTART_TEXT);
+    const touched = this.#failInterrupted();
     if (touched.length) this.#changed(touched);
     for (const row of this.queue.replies())
       this.#schedule(row.conversation_id, row.agent_id, row.id);
@@ -931,7 +945,7 @@ export class Engine {
       const files = filesOfRow(trigger);
       if (handing.images && files.length > 0) {
         const told = await this.#attachments.tell(
-          this.#owner(conversation),
+          this.attachmentOwner(conversation),
           files,
           handing.onThisMachine,
           { machineId: agent.machineId, images: handing.images },
@@ -1802,7 +1816,7 @@ export class Engine {
       handed.set(
         row.id,
         await this.#attachments.tell(
-          this.#owner(conversation),
+          this.attachmentOwner(conversation),
           files,
           handing.onThisMachine,
           { machineId: me.machineId, images: handing.images },
@@ -1939,8 +1953,7 @@ export class Engine {
     }
     const drained = Promise.all([...this.#chains.values()]);
     await settlesWithin(drained, this.#stopGraceMs);
-    for (const id of this.#timeline.failInterrupted(RESTART_TEXT))
-      touched.add(id);
+    for (const id of this.#failInterrupted()) touched.add(id);
     if (touched.size > 0) this.#changed([...touched]);
     await this.#sessions.closeAll();
   }

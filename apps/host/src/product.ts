@@ -1232,12 +1232,10 @@ export function registerProduct(deps: ProductDeps): Product {
      */
     op(wire, "conversations", "attach", async (args) => {
       const conversationId = args.string("conversationId");
-      const { taskId } = engine.conversations.require(conversationId);
+      const conversation = engine.conversations.require(conversationId);
       return {
         attachment: await attachments.put(
-          taskId
-            ? { kind: "task", id: taskId }
-            : { kind: "conversation", id: conversationId },
+          engine.attachmentOwner(conversation),
           {
             uploadId: args.string("uploadId"),
             name: args.string("name"),
@@ -1251,12 +1249,10 @@ export function registerProduct(deps: ProductDeps): Product {
     }),
     op(wire, "conversations", "unattach", async (args) => {
       const conversationId = args.string("conversationId");
-      const { taskId } = engine.conversations.require(conversationId);
+      const conversation = engine.conversations.require(conversationId);
       return {
         removed: await attachments.drop(
-          taskId
-            ? { kind: "task", id: taskId }
-            : { kind: "conversation", id: conversationId },
+          engine.attachmentOwner(conversation),
           args.string("attachmentId"),
         ),
       };

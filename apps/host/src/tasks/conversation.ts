@@ -5,7 +5,7 @@ import type { AgentSnapshot } from "../agents";
 import type { Engine } from "../conversations/engine";
 import type { Execution } from "../conversations/execution";
 import type { Live, Sessions } from "../sessions";
-import { reserveReply } from "./chats";
+import type { TaskChats } from "./chats";
 import { Unavailable } from "../sessions";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
@@ -63,6 +63,7 @@ export type RunSessions = Pick<
 >;
 
 interface Dependencies {
+  chats: Pick<TaskChats, "reserveReply">;
   sessions: RunSessions;
   engine: Engine;
   board: TaskBoard;
@@ -290,12 +291,11 @@ export class TaskConversation {
         outcome = await engine.inSequence(conversationId, agent.id, () => {
           if (run.agentId !== null)
             return engine.turn(execution, input, { privateId: run.id });
-          const reserved = reserveReply(
-            engine.timeline,
+          const reserved = this.deps.chats.reserveReply(
             conversationId,
             agent.id,
             run.id,
-            inputIds,
+            { inputIds },
           );
           if (!reserved)
             throw new Error("The execution conversation has no request.");

@@ -164,6 +164,16 @@ export class TaskRunStore {
     return row === undefined ? undefined : recordOf(row);
   }
 
+  /** Only an open run of this task can reclaim its reply after a restart. */
+  isOpen(taskId: string, runId: string): boolean {
+    const status = this.#store.value<string>(
+      "SELECT status FROM task_run WHERE task_id=? AND id=?",
+      taskId,
+      runId,
+    );
+    return status !== undefined && open(status);
+  }
+
   /** A task's runs, oldest first. */
   ofTask(taskId: string): RunRecord[] {
     return this.#store

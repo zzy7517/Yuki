@@ -37,6 +37,7 @@
  * - A finished task's worktree, whose removal was asked while its machine was away, is asked for
  *   again as the machine is linked (`#lookAtWorktrees`): eta's one machine is never away.
  */
+import type { TaskChats } from "./chats";
 import type { TaskLane as Lane } from "../conversations/queue";
 import { commentEntry } from "@eta/client-contracts";
 import type {
@@ -131,6 +132,7 @@ const nameOfProject = (project: { name: string; path: string }): string =>
 type Task = TaskRecord;
 
 interface TaskRunnerDeps extends ReportDelivery {
+  chats: Pick<TaskChats, "reserveReply">;
   engine: Engine;
   board: TaskBoard;
   tasks: Pick<TaskStore, "find" | "get">;

@@ -433,6 +433,7 @@ export class Tasks {
   readonly #isRepository: (path: string) => Promise<boolean>;
   readonly #archiver: TaskArchiver;
   readonly #runner: TaskRunner;
+  readonly #runs: TaskRunStore;
   /** What a proposal becomes: a draft, or, with the setting on, the task itself (`proposals.ts`). */
   readonly #proposals: TaskProposals;
   readonly #questions: TaskQuestions;
@@ -450,6 +451,7 @@ export class Tasks {
       deps.isRepository ?? ((path) => isRepository(path, git));
     const tasks = new TaskStore(deps.store);
     const runs = new TaskRunStore(deps.store);
+    this.#runs = runs;
     this.#chats = new TaskChats(
       deps.store,
       tasks,
@@ -519,6 +521,7 @@ export class Tasks {
       ...(deps.now === undefined ? {} : { now: deps.now }),
     });
     this.#runner = new TaskRunner({
+      chats: this.#chats,
       engine: deps.engine,
       board: this.board,
       tasks,
@@ -1057,6 +1060,9 @@ export class Tasks {
         if (typeof runId === "string") this.#runner.interrupt(taskId, runId);
       },
       reported: (reply) => reply.data.taskReport === true,
+      recovers: (reply) =>
+        typeof reply.data.taskRunId === "string" &&
+        this.#runs.isOpen(taskId, reply.data.taskRunId),
       retry: (failed, source) => {
         this.#requireExecutor(taskId);
         if (typeof failed.data.taskRunId !== "string")

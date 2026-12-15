@@ -14,6 +14,7 @@ export interface ConversationSchedule {
   stop(reply: MessageRecord): void;
   retry(failed: MessageRecord, source: MessageRecord): void;
   reported(reply: MessageRecord): boolean;
+  recovers(reply: MessageRecord): boolean;
 }
 
 /** A turn owns its controls. A late steer or stop must never reach a later turn
