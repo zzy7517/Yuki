@@ -1,0 +1,52 @@
+apps/client/test/chat-task-navigation.test.tsx
+  s_01bc54d279b4ad::t_32331b3e04c492 137
+  s_01bc54d279b4ad::t_3f06366a22244b 12-72,96,100,117,125,144-146,152,156
+  s_01bc54d279b4ad::t_ef3a73ce427c84 1-11,73-95,97-99,101-116,118-124,126-136,138-143,147-151,153-155,157-161
+apps/client/src/pages/chat/conversation-timeline.tsx
+  s_01bc54d279b4ad::t_d41d81e516a6f3 106-107,473
+apps/client/src/pages/tasks/task-detail-missing.tsx
+  s_01bc54d279b4ad::t_3f06366a22244b 15,38-40
+apps/client/test/live-reply.test.tsx
+  s_01bc54d279b4ad::t_00316b07700aec 17,37,46,137,147-148,153,299
+apps/client/src/pages/chat/conversation.tsx
+  s_01bc54d279b4ad::t_d41d81e516a6f3 139-140,579-602,1041,1048
+apps/client/test/fixtures/inbox-navigation.tsx
+  s_01bc54d279b4ad::t_3f06366a22244b 101-106,121,127-143,145-150,153-158,163-170
+  s_01bc54d279b4ad::t_6318ddae03e25e 5,21-22,97-100,171-173
+apps/client/src/pages/chat/insert-message.tsx
+  s_01bc54d279b4ad::t_d41d81e516a6f3 228
+apps/client/test/fixtures/live-reply.tsx
+  s_01bc54d279b4ad::t_00316b07700aec 446-447
+apps/client/src/pages/chat/message.tsx
+  s_01bc54d279b4ad::t_d41d81e516a6f3 3,28,619,665,784-790,792-799,803-808,810-811,816-818,1525-1532,1538-1544
+  s_01bc54d279b4ad::t_3f06366a22244b 800-802,812-815,1533-1537,1546-1549
+  s_01bc54d279b4ad::t_1920a86c988bc6 791,809
+apps/client/test/reveal-actions.test.tsx
+  s_01bc54d279b4ad::t_00316b07700aec 7,46,67,79,91,97-98,100-101,105
+apps/client/src/app/workspace.tsx
+  s_01bc54d279b4ad::t_03f90db5a93f6c 219-220,250-260,262,291-294,531,813,967
+apps/client/src/i18n/messages/tasks.ts
+  s_01bc54d279b4ad::t_f23c43b724a96a 417,584
+apps/client/src/pages/tasks/task-detail.tsx
+  s_01bc54d279b4ad::t_cf446faf0ddea6 45,65,79,221,275-279,291
+apps/client/src/pages/tasks/task-workspace.tsx
+  s_01bc54d279b4ad::t_9a5eea644cdfca 14,56
+apps/client/test/conversation-layout.test.tsx
+  s_01bc54d279b4ad::t_a13466fb39f637 45-49
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e641515b22943d719309caea1ffa236fbb0f5962",
+  "prompts": {},
+  "sessions": {
+    "s_01bc54d279b4ad": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2772e-1279-7f60-b302-ac9dbf39dee3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
