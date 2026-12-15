@@ -34,7 +34,7 @@ import { Agents, type AgentSnapshot } from "./agents";
 import { Attachments } from "./attachments";
 import type { Args } from "./wire";
 import { type Engine, Engine as EngineClass } from "./conversations/engine";
-import { slashCatalog } from "./conversations/slash";
+import { readList, readSlash } from "./conversations/inventory";
 import {
   ChatTitles,
   namingSettings,
@@ -319,6 +319,20 @@ async function freshProject(
 export function registerProduct(deps: ProductDeps): Product {
   const { store, wire, agents, projects, sessions, runtimes, primary, ssh } =
     deps;
+  function workspaceRuntime(agentId: string, projectId: string) {
+    const agent = agents.get(agentId);
+    if (!agent) throw new Refusal("unknown_agent", "Unknown agent");
+    const project = projects.require(projectId);
+    const machineId = agent.machineId ?? primary.id;
+    if (project.machineId !== machineId)
+      throw agentOtherMachine(agent, project.machineId);
+    const runtime =
+      machineId === primary.id
+        ? runtimes.seats.get(agent.runtime)?.runtime
+        : ssh.requireRuntimes(machineId).get(agent.runtime);
+    if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
+    return { runtime, cwd: project.path };
+  }
   const agentOf = (agentId: string): AgentSnapshot | undefined =>
     agents.get(agentId);
 
@@ -1114,7 +1128,27 @@ export function registerProduct(deps: ProductDeps): Product {
         keepMessage: args.optionalBoolean("keepMessage"),
       }),
     ),
-    // Every member starts over with an empty context: a new session on its runtime at its next wake.
+    op(
+      wire,
+      "conversations",
+      "inventory",
+      async (args) => {
+        const kind = args.string("kind");
+        if (
+          kind !== "commands" &&
+          kind !== "skills" &&
+          kind !== "mcpServers" &&
+          kind !== "tools"
+        )
+          throw new Refusal("bad_inventory", "Unknown inventory");
+        const { runtime, cwd } = workspaceRuntime(
+          args.string("agentId"),
+          args.string("projectId"),
+        );
+        return readList(runtime, cwd, kind);
+      },
+      { unordered: true },
+    ),
     op(
       wire,
       "conversations",
@@ -1123,41 +1157,12 @@ export function registerProduct(deps: ProductDeps): Product {
         const id = args.string("conversationId");
         const conversation = engine.conversations.require(id);
         const members = engine.conversations.participants(id);
-        // The slash list is the one person's agent. A group does not get it.
-        if (members.length !== 1) return { commands: [] };
-        const agentId =
-          conversation.stewardId !== null &&
-          members.some((member) => member.agentId === conversation.stewardId)
-            ? conversation.stewardId
-            : members[0]?.agentId;
-        const agent = agentId === undefined ? undefined : agents.get(agentId);
-        const project = projects.get(conversation.projectId);
-        const runtime =
-          agent === undefined
-            ? undefined
-            : agent.machineId !== null &&
-                ssh.byMachine(agent.machineId) !== undefined
-              ? ssh.runtimes(agent.machineId).get(agent.runtime)
-              : runtimes.seats.get(agent.runtime)?.runtime;
-        if (runtime === undefined || project === undefined)
-          return { commands: [] };
-        try {
-          const found = await runtime.installation?.();
-          if (found?.kind !== "available") return { commands: [] };
-          const scope = { cwd: project.path };
-          const [listed, skills] = await Promise.all([
-            runtime.commands(found, scope),
-            runtime.skills(found, scope),
-          ]);
-          return {
-            commands: slashCatalog(
-              listed.kind === "ok" ? listed.items : [],
-              skills.kind === "ok" ? skills.items : [],
-            ),
-          };
-        } catch {
-          return { commands: [] };
-        }
+        if (members.length !== 1 || !members[0]) return { commands: [] };
+        const { runtime, cwd } = workspaceRuntime(
+          members[0].agentId,
+          conversation.projectId,
+        );
+        return readSlash(runtime, cwd);
       },
       { unordered: true },
     ),

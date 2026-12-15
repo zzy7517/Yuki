@@ -1293,6 +1293,11 @@ export interface ConversationArgs {
   resetContext: { conversationId: string };
   /** Slash names for a one-seat chat: the agent's commands, plus skills a person can run. A group gets none. */
   commands: { conversationId: string };
+  inventory: {
+    agentId: string;
+    projectId: string;
+    kind: import("./runtime-inventory").InventoryKind;
+  };
   /**
    * Answer a question the runtime asked during a direct chat's turn (`data.ask` on the reply).
    * False when that question is no longer waiting.
@@ -1401,9 +1406,8 @@ export interface ConversationResults {
     delivered: boolean;
     landed: "steered" | "prompted" | "queued" | "rejected";
   };
-  commands: {
-    commands: { name: string; description?: string; argumentHint?: string }[];
-  };
+  commands: import("./runtime-inventory").SlashList;
+  inventory: import("./runtime-inventory").RuntimeList;
   stop: { stopped: MessageView[] };
   read: { conversation: ConversationSummary };
   history: HistoryResult;

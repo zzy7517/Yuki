@@ -1,7 +1,7 @@
 /*
  * A slash command the person typed, as the runtime should see it.
  *
- * OAR does not keep a menu of commands. A runtime's own commands (Claude's
+ * OAR discovers commands independently of execution. Native commands (Claude's
  * `/compact`, a skill invoked as `/name`) run when the prompt is that text and
  * nothing else. Wrapping it in a briefing would make the model read it as a
  * sentence. `/clear` and `/new` are this host's: the client starts a new
@@ -23,7 +23,9 @@ const HOST_COMMANDS = new Set(["clear", "new"]);
 export function runtimeSlash(text: string): string | undefined {
   const line = text.trim();
   if (line.includes("\n")) return undefined;
-  const match = /^\/([A-Za-z][\w-]*)(?:\s+(\S.*))?$/.exec(line);
+  const match = /^\/([\p{L}\p{N}_][\p{L}\p{N}_.:-]*)(?:\s+(\S.*))?$/u.exec(
+    line,
+  );
   if (match === null) return undefined;
   const name = match[1]!.toLowerCase();
   if (HOST_COMMANDS.has(name)) return undefined;
@@ -40,6 +42,7 @@ export interface SlashEntry {
   name: string;
   description?: string;
   argumentHint?: string;
+  uncertain?: boolean;
 }
 
 /**
@@ -52,11 +55,13 @@ export function slashCatalog(
     name: string;
     description?: string;
     argumentHint?: string;
+    aliases?: readonly string[];
   }[],
   skills: readonly {
     name: string;
     description?: string;
     userInvocable?: boolean;
+    enabled?: boolean;
   }[],
 ): SlashEntry[] {
   const listed: SlashEntry[] = [];
@@ -64,10 +69,11 @@ export function slashCatalog(
   const add = (entry: SlashEntry): void => {
     const name = entry.name.trim().replace(/^\/+/, "");
     const key = name.toLowerCase();
-    if (name === "" || names.has(key)) return;
+    if (!runtimeSlash("/" + name) || /\s/.test(name) || names.has(key)) return;
     names.add(key);
     listed.push({
       name,
+      ...(entry.uncertain ? { uncertain: true } : {}),
       ...(entry.description === undefined
         ? {}
         : { description: entry.description }),
@@ -77,10 +83,13 @@ export function slashCatalog(
     });
   };
   for (const command of commands) add(command);
+  for (const command of commands)
+    for (const alias of command.aliases ?? []) add({ ...command, name: alias });
   for (const skill of skills) {
-    if (skill.userInvocable === false) continue;
+    if (skill.enabled === false || skill.userInvocable === false) continue;
     add({
       name: skill.name,
+      ...(skill.userInvocable === undefined ? { uncertain: true } : {}),
       ...(skill.description === undefined
         ? {}
         : { description: skill.description }),

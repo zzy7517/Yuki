@@ -1455,6 +1455,26 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           params.cwd,
         ),
       ),
+    "runtime.mcpServers": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.mcpServers(
+          text(params, "runtimeId"),
+          params.installation,
+          params.cwd,
+        ),
+      ),
+    "runtime.tools": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.tools(
+          text(params, "runtimeId"),
+          params.installation,
+          params.cwd,
+        ),
+      ),
     "runtime.models": async (client, id, params) =>
       respond(
         client,

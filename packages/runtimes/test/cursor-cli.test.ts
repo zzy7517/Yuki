@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   mkdtempSync,
+  mkdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -515,3 +516,22 @@ function until(done: () => boolean): Promise<void> {
     }, 2000);
   });
 }
+it("discovers workspace skills without starting Cursor or loading an SDK", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "cursor-workspace-"));
+  homes.push(cwd);
+  const folder = join(cwd, ".cursor", "skills", "ship");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(
+    join(folder, "SKILL.md"),
+    "---\ndescription: Ship it\n---\nprivate body",
+  );
+  const read = await cursorRuntime.skills(
+    { kind: "available", via: "executable", command: "missing" },
+    { cwd, env: { HOME: cwd } },
+  );
+  expect(read).toMatchObject({
+    kind: "ok",
+    items: [{ name: "ship", description: "Ship it" }],
+  });
+  expect(JSON.stringify(read)).not.toContain("private body");
+});

@@ -36,6 +36,7 @@ import {
 } from "../../usage";
 import { useHost } from "../../services/host";
 import { activeReply, memberStatus } from "./member-status";
+import { RuntimeInventory } from "./runtime-inventory";
 import { MemberStepsLedger, MemberStepsToggle } from "./member-steps";
 
 function formatRss(bytes: number): string {
@@ -217,6 +218,14 @@ export function ConversationMembers(props: {
                     {(session) => <MemberRate session={session()} />}
                   </If>
                 </View>
+                <If when={props.info?.projectId}>
+                  {(project) => (
+                    <RuntimeInventory
+                      agentId={entry().agentId}
+                      projectId={project()}
+                    />
+                  )}
+                </If>
                 <If
                   when={entry().sessionId}
                   else={

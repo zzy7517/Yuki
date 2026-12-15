@@ -77,6 +77,7 @@ export const OPERATION_ACTIONS = {
     "stop",
     "retract",
     "commands",
+    "inventory",
     "resetContext",
     "answerAsk",
     "retry",

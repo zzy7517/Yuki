@@ -27,6 +27,7 @@ import {
 
 import { localizedText, uiText } from "../../../i18n";
 import { createAgentForm } from "./form";
+import { RuntimeInventory } from "../../chat/runtime-inventory";
 import { AgentGeneral } from "./general";
 import { AgentInstructions } from "./instructions";
 import { AgentPlugins } from "./plugins";
@@ -273,6 +274,22 @@ export function AgentEditor(props: AgentEditorProps) {
               <SmoothScroll style={grow} scrollbar={false}>
                 <If when={tab() === "general"}>
                   <AgentGeneral form={form} onRuntimes={props.onRuntimes} />
+                  <If
+                    when={
+                      saved && form.runtime() === saved.runtime
+                        ? saved
+                        : undefined
+                    }
+                  >
+                    {(agent) => (
+                      <View style={{ paddingHorizontal: space[16] }}>
+                        <RuntimeInventory
+                          agentId={agent().id}
+                          projectId={agent().homeProjectId}
+                        />
+                      </View>
+                    )}
+                  </If>
                   {deleteRow()}
                 </If>
                 <If when={tab() === "instructions"}>

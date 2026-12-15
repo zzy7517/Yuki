@@ -85,6 +85,7 @@ function Fixture() {
         "conversations.send",
         "conversations.stop",
         "conversations.resetContext",
+        "conversations.commands",
         "conversations.retract",
         "conversations.update",
       ],
@@ -133,6 +134,14 @@ function Fixture() {
       ...list,
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
+    if (action === "commands")
+      return {
+        commands: Array.from({ length: 7 }, (_, i) => ({
+          name: "ship" + i,
+          argumentHint: "<project>",
+        })),
+        status: "partial",
+      } as T;
     if (target === "conversations" && action === "resetContext") {
       messages.update((list) => [
         ...list,

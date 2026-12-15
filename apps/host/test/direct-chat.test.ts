@@ -59,8 +59,22 @@ describe("a slash command", () => {
     ).toEqual([
       { name: "compact", description: "Shrink", argumentHint: "[n]" },
       { name: "ship", description: "Ship it" },
-      { name: "maybe" },
+      { name: "maybe", uncertain: true },
     ]);
+  });
+
+  it("keeps native names and aliases, excludes disabled skills and host resets", () => {
+    expect(runtimeSlash("/plugin:review 提交")).toBe("/plugin:review 提交");
+    expect(
+      slashCatalog(
+        [{ name: "plugin:review", aliases: ["/Review", "review", "clear"] }],
+        [
+          { name: "broken", enabled: false },
+          { name: "new" },
+          { name: "bad name" },
+        ],
+      ),
+    ).toEqual([{ name: "plugin:review" }, { name: "Review" }]);
   });
 
   it("keeps Claude's question tool only when the host will answer it", () => {
@@ -592,6 +606,15 @@ describe("a direct chat", () => {
       ...inner,
       commands: async () =>
         listed([{ name: "compact", description: "Shrink" }]),
+      tools: async () => ({
+        ...listed([
+          { name: "write", active: false, inputSchema: { private: "hidden" } },
+        ]),
+        partial: true,
+      }),
+      mcpServers: async () => {
+        throw new Error("private detail");
+      },
       skills: async () =>
         listed([
           { name: "ship", description: "Ship it", userInvocable: true },
@@ -601,6 +624,27 @@ describe("a direct chat", () => {
     const world = await World.start({ runtimes: registryOf(runtime) });
     try {
       const { agent, project, conversation } = await world.chat();
+      const query = (kind: string) =>
+        world.call("conversations", "inventory", {
+          projectId: project.project.id,
+          agentId: agent.id,
+          kind,
+        });
+      expect(await query("tools")).toMatchObject({
+        kind: "ok",
+        partial: true,
+        items: [{ name: "write", active: false }],
+      });
+      expect(JSON.stringify(await query("tools"))).not.toContain("private");
+      expect(await query("mcpServers")).toEqual({
+        kind: "unavailable",
+        code: "query_failed",
+      });
+      expect(await query("skills")).toMatchObject({
+        kind: "ok",
+        items: [{ name: "ship" }, { userInvocable: false }],
+      });
+      await expect(query("session")).rejects.toThrow();
       const direct = await world.call<{ commands: { name: string }[] }>(
         "conversations",
         "commands",

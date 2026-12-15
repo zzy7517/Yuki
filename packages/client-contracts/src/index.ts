@@ -25,6 +25,7 @@ export * from "./product";
 export * from "./providers";
 export * from "./routines";
 export * from "./run";
+export * from "./runtime-inventory";
 export * from "./skill-files";
 export * from "./skill-library";
 export * from "./system-notice";

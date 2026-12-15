@@ -10,6 +10,7 @@
  */
 import {
   defineRuntime,
+  createCursorRuntime,
   UnsupportedOptionError,
   type AdapterSession,
   type AvailableInstallation,
@@ -109,6 +110,12 @@ export const cursorRuntime = defineRuntime(
         ? { steer: true }
         : {}),
     }),
+    // OAR's directory reader needs no SDK. The CLI may expose a different subset,
+    // so these discoveries carry no claim of direct invocation.
+    skills: createCursorRuntime({
+      execution: "subprocess",
+      sdkModule: "@cursor/sdk",
+    }).skills,
     installation,
     listModels,
     session: openSession,

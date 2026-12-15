@@ -57,6 +57,8 @@ import {
   type InventoryReader,
   type InventoryResult,
   type SkillEntry,
+  type ToolEntry,
+  type McpServerEntry,
   type InstallationProbeOptions,
   type InstallationSnapshot,
   type InventoryOptions,
@@ -169,13 +171,6 @@ function rebuildRemoteError(error: RemoteRefusal): Error {
 
 /** How long an answer of the machine's about its runtimes stands before it is asked again. */
 const STANDS_MS = 60_000;
-
-const unsupported = async <T>(): Promise<InventoryResult<T>> => ({
-  kind: "unsupported",
-  code: "transport_unavailable",
-  reason:
-    "The runtime runs on another machine; this inventory is not carried over there.",
-});
 
 /** One session's stream as the host holds it: the machine's records, in a kernel of the host's own. */
 export class Mirror {
@@ -517,6 +512,30 @@ export class ThinRuntime implements Runtime {
         120_000,
       ),
   );
+  readonly mcpServers: InventoryReader<McpServerEntry> = this.#catalog(
+    async (installation, options) =>
+      await this.runtimes.rpc(
+        "runtime.mcpServers",
+        {
+          runtimeId: this.id,
+          installation,
+          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+        },
+        120_000,
+      ),
+  );
+  readonly tools: InventoryReader<ToolEntry> = this.#catalog(
+    async (installation, options) =>
+      await this.runtimes.rpc(
+        "runtime.tools",
+        {
+          runtimeId: this.id,
+          installation,
+          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+        },
+        120_000,
+      ),
+  );
   readonly commands: InventoryReader<CommandEntry> = this.#catalog(
     async (installation, options) =>
       await this.runtimes.rpc(
@@ -529,8 +548,6 @@ export class ThinRuntime implements Runtime {
         120_000,
       ),
   );
-  readonly mcpServers: InventoryReader<never> = unsupported;
-  readonly tools: InventoryReader<never> = unsupported;
 
   constructor(
     readonly runtimes: RemoteRuntimes,

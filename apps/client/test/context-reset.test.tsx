@@ -156,3 +156,21 @@ test("stopping a reply that already produced partial output keeps it and does no
   expect(app.shows("id:conversation-messages >> text:First prompt")).toBe(true);
   expect(app.shows("id:eta-editor >> text:First prompt")).toBe(false);
 });
+test("slash offers argument hints, paging and refresh without sending", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 844,
+    locale: "en-US",
+    urlScheme: "eta://fixture/idle",
+  });
+  await app.waitFor("id:eta-editor");
+  await app.type("id:eta-editor", "/");
+  await app.waitFor("label:/ship0");
+  expect(app.texts()).toContain("/ship0 <project>");
+  await app.press("label:Next");
+  await app.waitFor("label:/ship6");
+  await app.press("label:Refresh");
+  await app.waitFor("label:/ship0");
+  await app.press("label:/ship0");
+  expect(callsOf(app, "conversations.send")).toHaveLength(0);
+});

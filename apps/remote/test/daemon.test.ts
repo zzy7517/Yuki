@@ -408,6 +408,17 @@ describe("the daemon", { timeout: 90_000 }, () => {
       problem: "not asked",
     });
     // pi is not in the build: said so, with what is.
+    for (const kind of ["tools", "mcpServers"]) {
+      const read = await client.ask("runtime." + kind, {
+        runtimeId: "vibe",
+        installation: {
+          kind: "available",
+          via: "executable",
+          command: "vibe-acp",
+        },
+      });
+      expect(read).toMatchObject({ kind: "unsupported" });
+    }
     const pi = await client.refuse("runtime.inventory", { runtimeId: "pi" });
     expect(pi.code).toBe(ErrorCode.unknown_runtime);
     expect(pi.message).toBe("pi is not in this build of the remote program");

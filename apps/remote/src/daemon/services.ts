@@ -122,6 +122,16 @@ interface Services {
     installation: unknown,
     cwd: unknown,
   ): Promise<unknown>;
+  mcpServers(
+    runtimeId: string,
+    installation: unknown,
+    cwd: unknown,
+  ): Promise<unknown>;
+  tools(
+    runtimeId: string,
+    installation: unknown,
+    cwd: unknown,
+  ): Promise<unknown>;
   models(runtimeId: string, installation: unknown): Promise<ListModelsResult>;
   authStatus(runtimeId: string, installation: unknown): Promise<unknown>;
   /** What the daemon has under way for `daemon.status`. */
@@ -229,7 +239,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
 
   const readInventory = async (
     runtimeId: string,
-    kind: "commands" | "skills",
+    kind: "commands" | "skills" | "tools" | "mcpServers",
     installation: unknown,
     cwd: unknown,
   ): Promise<unknown> => {
@@ -469,6 +479,12 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     },
     async skills(runtimeId, installation, cwd) {
       return await readInventory(runtimeId, "skills", installation, cwd);
+    },
+    async mcpServers(runtimeId, installation, cwd) {
+      return await readInventory(runtimeId, "mcpServers", installation, cwd);
+    },
+    async tools(runtimeId, installation, cwd) {
+      return await readInventory(runtimeId, "tools", installation, cwd);
     },
     async models(runtimeId, installation) {
       const runtime = runtimeOf(runtimeId);

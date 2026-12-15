@@ -66,7 +66,7 @@ import {
   space,
   weight,
 } from "../../components/tokens";
-import { uiText } from "../../i18n";
+import { localizedText as t, uiText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
@@ -371,35 +371,73 @@ function ComposerBody(
     (props.commandsEnabled ?? props.members.length === 1) &&
     !text().includes("\n") &&
     text().trim().startsWith("/");
-  const commands = signal<
-    { name: string; description?: string; argumentHint?: string }[]
-  >([]);
-  let commandsFor = "";
+  const menu = signal<ConversationResults["commands"] | undefined>(undefined);
+  const page = signal(0);
+  const reload = signal(0);
+  let sequence = 0;
+  let previous = "";
   effect(() => {
-    if (
-      !slashHint() ||
-      commandsFor === conversationId ||
-      (host.state().ops.length > 0 && !host.can("conversations.commands"))
-    )
-      return;
-    commandsFor = conversationId;
+    const id = props.members[0]?.agentId;
+    const agent = id ? host.agent(id) : undefined;
+    const enabled =
+      slashHint() &&
+      (!host.state().ops.length || host.can("conversations.commands"));
+    const key = enabled
+      ? JSON.stringify([
+          conversationId,
+          props.projectId,
+          id,
+          agent?.runtime,
+          agent?.machineId,
+          reload(),
+        ])
+      : "";
+    if (key === previous) return;
+    previous = key;
+    const token = ++sequence;
+    page.set(0);
+    menu.set(undefined);
+    if (!enabled) return;
     void host
-      .call<{
-        commands: {
-          name: string;
-          description?: string;
-          argumentHint?: string;
-        }[];
-      }>("conversations", "commands", { conversationId })
-      .then((result) => commands.set(result?.commands ?? []))
-      .catch(() => commands.set([]));
+      .call<ConversationResults["commands"]>(
+        "conversations",
+        "commands",
+        { conversationId },
+        { timeoutMs: 125000 },
+      )
+      .then((value) => {
+        if (sequence === token) menu.set(value);
+      })
+      .catch(() => {
+        if (sequence === token)
+          menu.set({ commands: [], status: "unavailable" });
+      });
   });
+  const statusLabel = () => {
+    const value = menu();
+    if (!value) return t("Reading commands…", "读取命令中…");
+    if (value.status === "unavailable")
+      return t("Command lookup failed", "命令查询失败");
+    if (value.status === "unsupported")
+      return t("Command discovery unavailable", "不支持命令查询");
+    if (value.status === "partial")
+      return t("Incomplete results", "结果不完整");
+    return value.commands.length === 0
+      ? t("No commands found", "没有发现命令")
+      : "";
+  };
   const slashName = () =>
     text().trim().slice(1).split(/\s/, 1)[0]?.toLowerCase() ?? "";
-  const commandMatches = () =>
-    commands()
-      .filter((command) => command.name.toLowerCase().startsWith(slashName()))
-      .slice(0, 6);
+  effect(() => {
+    slashName();
+    page.set(0);
+  });
+  const filtered = computed(() =>
+    (menu()?.commands ?? []).filter((command) =>
+      command.name.toLowerCase().startsWith(slashName()),
+    ),
+  );
+  const commandMatches = () => filtered().slice(page(), page() + 6);
   const sendable = () =>
     !limits.tooLong() &&
     !state().blank &&
@@ -710,6 +748,35 @@ function ComposerBody(
         <Label variant="small" tone="muted">
           {uiText("slashHint")}
         </Label>
+        <If when={host.can("conversations.commands")}>
+          <View style={{ ...row, gap: space[4] }}>
+            <Label variant="caption" tone="muted" style={{ flex: 1 }}>
+              {statusLabel()}
+            </Label>
+            <If when={page() > 0}>
+              <Button
+                tone="ghost"
+                size={control.sm}
+                label={t("Previous", "上一页")}
+                onPress={() => page.set(page() - 6)}
+              />
+            </If>
+            <If when={filtered().length > page() + 6}>
+              <Button
+                tone="ghost"
+                size={control.sm}
+                label={t("Next", "下一页")}
+                onPress={() => page.set(page() + 6)}
+              />
+            </If>
+            <Button
+              tone="ghost"
+              size={control.sm}
+              label={t("Refresh", "刷新")}
+              onPress={() => reload.set(reload() + 1)}
+            />
+          </View>
+        </If>
       </If>
       <If when={slashHint() && commandMatches().length > 0}>
         <View style={{ gap: space[2] }}>
@@ -736,7 +803,17 @@ function ComposerBody(
                   paddingVertical: space[4],
                 }}
               >
-                <Label variant="small">{`/${command().name}`}</Label>
+                <Label variant="small">
+                  {[
+                    "/" + command().name,
+                    command().argumentHint,
+                    command().uncertain
+                      ? t("Manual invocation unknown", "手动调用权限未知")
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                </Label>
                 <If when={command().description}>
                   {(description) => (
                     <Label variant="caption" tone="muted" lines={1}>

@@ -43,6 +43,8 @@ import type {
   SessionOptions,
   SessionResources,
   SkillEntry,
+  ToolEntry,
+  McpServerEntry,
 } from "@botiverse/oar";
 import type {
   MachinePlaceOp,
@@ -148,6 +150,24 @@ export interface Methods {
       readonly cwd?: string;
     },
     InventoryResult<SkillEntry>,
+    typeof ErrorCode.unknown_runtime
+  >;
+  readonly "runtime.mcpServers": Method<
+    {
+      readonly runtimeId: string;
+      readonly installation: unknown;
+      readonly cwd?: string;
+    },
+    InventoryResult<McpServerEntry>,
+    typeof ErrorCode.unknown_runtime
+  >;
+  readonly "runtime.tools": Method<
+    {
+      readonly runtimeId: string;
+      readonly installation: unknown;
+      readonly cwd?: string;
+    },
+    InventoryResult<ToolEntry>,
     typeof ErrorCode.unknown_runtime
   >;
   /** `options` is carried and not read there: the runtime's own lists take none yet. */
