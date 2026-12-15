@@ -5,7 +5,12 @@
  * (oar's `scriptedRuntime`) that calls those tools the way a real one does — over the MCP server
  * its session was opened with — and the repository, its worktrees and its branches are real.
  */
-import { SessionNotFoundError, type Runtime } from "@botiverse/oar";
+import { SHIP, hostQuestions } from "./fixtures/user-question";
+import {
+  SessionNotFoundError,
+  type Runtime,
+  type UserQuestionAnswer,
+} from "@botiverse/oar";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import { scriptedRuntime } from "@botiverse/oar/testing";
 import type {
@@ -677,6 +682,55 @@ describe("a task's execution chat", () => {
       await world.stop();
     }
   });
+
+  it("recovers queued follow-ups once after shutdown, including more than twenty messages", async () => {
+    const gate = latch();
+    const ada = model(async (turn, tools) => {
+      await finishes("First.")(turn, tools);
+      await holdsUntil(turn, gate);
+    }, finishes("Second."));
+    const runtimes = [claude(ada.turn)];
+    const before = await yard({ runtimes, plain: true });
+    const end = endOf(before.world);
+    try {
+      const made = await before.task({ title: "Greet" });
+      await page(before.world, made.id);
+      await taskIs(before.world, made.id, "in_review");
+      const inputs = Array.from({ length: 21 }, (_, index) => ({
+        text: `Next [${index}]`,
+        mode: "queue" as const,
+        clientId: `retry-${index}`,
+      }));
+      for (const input of inputs) await before.world.sendTask(made.id, input);
+      expect(
+        before.world.host.store.value(
+          "SELECT count(*) FROM conversation_input",
+        ),
+      ).toBe(21);
+      await end();
+      const world = await World.start({
+        runtimes: registryOf(...runtimes),
+        dataDir: before.world.dataDir,
+      });
+      try {
+        await page(world, made.id);
+        await runIs(world, made.id, "completed", 1);
+        await world.sendTask(made.id, inputs[0]!);
+        expect(ada.told).toHaveLength(2);
+        expect(ada.told[1]!.input).toBe(
+          inputs.map((input) => chatInput(made, input.text)).join("\n\n"),
+        );
+        expect(
+          world.host.store.value("SELECT count(*) FROM conversation_input"),
+        ).toBe(0);
+      } finally {
+        await world.halt();
+      }
+    } finally {
+      gate.open();
+      await end(true);
+    }
+  }, 30000);
 
   it("keeps queued input out of a later steer and attaches the next reply to the queued message", async () => {
     const gate = latch();
@@ -5041,6 +5095,66 @@ const answer = (
   world.call<InboxResults["answer"]>("inbox", "answer", { id, response });
 
 describe("a task's question to the user", () => {
+  it("answers a native question from the shared inbox without ending the task run", async () => {
+    let ask: ReturnType<typeof hostQuestions>["ask"];
+    let heard: UserQuestionAnswer | undefined;
+    let host: string | undefined;
+    const ada = model(async (turn, tools) => {
+      host = turn.options.userQuestions;
+      heard = await ask(SHIP);
+      await finishes("Shipped.")(turn, tools);
+    });
+    const base = claude(ada.turn);
+    const { userQuestions: _questions, ...refused } =
+      base.refusedSessionOptions ?? {};
+    const runtime: Runtime = {
+      ...base,
+      refusedSessionOptions: refused,
+      session: async (installation, options, context) => {
+        const wrapped = hostQuestions(
+          await base.session(installation, options, context),
+        );
+        ask = wrapped.ask;
+        return wrapped.session;
+      },
+    };
+    const { world, task } = await yard({ runtimes: [runtime], plain: true });
+    try {
+      await world.follow("inbox");
+      const made = await task({ title: "Greet" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      await until(
+        () =>
+          world
+            .timeline(chat)
+            .some((row) => row.status === "waiting_for_input"),
+        "native question",
+      );
+      const pending = pendingIn(world);
+      expect(pending.conversationId).toBe(chat);
+      expect(host).toBe("host");
+      expect(ada.told[0]!.disallowed).toBeUndefined();
+      expect(ada.told[0]!.input).toContain("built-in question tool");
+      expect(questionsOf(world, made.id)).toEqual([]);
+      await answer(world, pending.id, {
+        kind: "selection",
+        selections: ["Yes"],
+      });
+      await runsAre(world, made.id, 1, "completed");
+      expect(heard).toEqual({
+        kind: "answered",
+        answers: { "Ship it?": { selected: ["Yes"] } },
+      });
+      expect(ada.told).toHaveLength(1);
+      expect(
+        inboxOf(world).filter((item) => item.status === "pending"),
+      ).toHaveLength(0);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("puts it on the task and in the inbox, ends the run, and the task waits for the answer", async () => {
     const ada = model(
       asks("Which name should the file have?", {

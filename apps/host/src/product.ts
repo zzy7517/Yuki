@@ -389,7 +389,7 @@ export function registerProduct(deps: ProductDeps): Product {
   const engine = new EngineClass({
     taskMessages: {
       record: (taskId, write) => tasks.recordMessage(taskId, write),
-      enqueue: (taskId, input) => tasks.enqueueMessage(taskId, input),
+      pump: () => tasks.pump(),
     },
     stopTask: (taskId, runId) => tasks.stopTurn(taskId, runId),
     store,
@@ -1404,6 +1404,7 @@ export function registerProduct(deps: ProductDeps): Product {
     usage,
     recover(): void {
       const touched = engine.timeline.failInterrupted(RESTART_TEXT);
+      engine.recoverQueued();
       if (touched.length > 0) moved(touched);
     },
     channels,

@@ -41,8 +41,12 @@ import {
   INBOX_ITEM_KINDS,
   TASK_STATUSES,
 } from "@eta/client-contracts";
-import { serveMcpTools } from "@botiverse/oar";
-import type { HostTool, HostToolResult, ServedMcpTools } from "@botiverse/oar";
+import { serveMcpTools } from "@botiverse/oar/mcp";
+import type {
+  HostTool,
+  HostToolResult,
+  ServedMcpTools,
+} from "@botiverse/oar/mcp";
 import type { Agents } from "../agents";
 import type { Conversations } from "../conversations/store";
 import type { ProjectRecord } from "../projects";
