@@ -138,12 +138,7 @@ function setup() {
     wire.dispose();
     db.close();
   });
-  const record = sessions.forTask({
-    agent,
-    taskId: "t",
-    cwd: dir,
-    existing: null,
-  });
+  const record = sessions.ensure(agent, { taskId: "t", existing: null }, dir);
   store.run(
     "INSERT INTO task_run(id,task_id,status,session_id,created_at,started_at) VALUES('r','t','running',?,?,?)",
     record.id,

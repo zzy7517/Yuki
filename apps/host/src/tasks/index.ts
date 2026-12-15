@@ -22,7 +22,6 @@
  * `projectId` on `create`: a task made from a project's page works in that project with no
  * conversation above it, and `create` says where it works as it does for a conversation's.
  */
-import type { Runtime } from "@botiverse/oar";
 import type {
   InboxResponse,
   InboxResults,
@@ -377,28 +376,9 @@ interface TasksDeps {
   /** The sessions runs work in: the host's, each owned by its task (`sessions/index.ts`). */
   sessions: Pick<
     Sessions,
-    | "forTask"
-    | "get"
-    | "open"
-    | "run"
-    | "steer"
-    | "stop"
-    | "refusedOf"
-    | "runOver"
-    | "rejoin"
-    | "detachRemote"
-    | "forgetTask"
-    | "letGoTask"
-    | "takesImages"
-  > &
-    Partial<Pick<Sessions, "recoverUsage">>;
-  /** What a runtime is, by id: what a run's session is opened on, and what it is called in a sentence. */
-  runtimes: {
-    get(id: string): Runtime | undefined;
-  } & {
-    label(id: string, machineId?: string | null): string;
-    elsewhere?(machineId?: string | null): string | null;
-  };
+    "refusedOf" | "forgetTask" | "letGoTask" | "takesImages" | "recoverUsage"
+  >;
+  runtimeLabel(id: string, machineId?: string | null): string;
   /** This machine, the primary: where a run of a project on it works. */
   primary: MachineRecord;
   /**
@@ -425,13 +405,6 @@ interface TasksDeps {
         | "probe"
         | "list"
       >
-    | undefined;
-  /**
-   * The host's tools for a session a host that started again takes up (`runner.ts`): served to
-   * the session as a session is opened with them.
-   */
-  toolsFor?:
-    | ((agentId: string, taskId: string) => Promise<TaskToolServer | undefined>)
     | undefined;
   /** The host's data directory. */
   dataDir: string;
@@ -547,7 +520,7 @@ export class Tasks {
       ...(deps.now === undefined ? {} : { now: deps.now }),
     });
     this.#runner = new TaskRunner({
-      chats: this.#chats,
+      engine: deps.engine,
       board: this.board,
       tasks,
       // Handed the worktrees' cleanup as it is built: a finished task's worktree is the rules'
@@ -561,7 +534,7 @@ export class Tasks {
       projects: deps.projects,
       conversations: deps.conversations,
       sessions: deps.sessions,
-      runtimes: deps.runtimes,
+      runtimeLabel: deps.runtimeLabel,
       post: deps.post,
       warn: deps.warn,
       reactToResults: () => boardSettings(deps.settings).reactToResults,
@@ -580,7 +553,6 @@ export class Tasks {
               note: (machineId, line) => ssh.noteMachine(machineId, line),
             },
           }),
-      ...(deps.toolsFor === undefined ? {} : { tools: deps.toolsFor }),
     });
     // The questions tasks ask their user (`questions.ts`): the table, the rules that keep one
     // waiting, and what a page reads.

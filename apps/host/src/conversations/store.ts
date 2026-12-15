@@ -192,6 +192,13 @@ export class Conversations {
     return record;
   }
 
+  taskChatId(taskId: string): string | undefined {
+    return this.#store.value<string>(
+      "SELECT id FROM conversation WHERE task_id = ?",
+      taskId,
+    );
+  }
+
   /** Execution conversations are opened only through their task. */
   list(): ConversationRecord[] {
     // The links of every conversation in one read: `list` is asked often, and a read for each

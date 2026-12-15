@@ -7,11 +7,10 @@ import {
   type CommentDelivery,
   type TaskActivityView,
 } from "@eta/client-contracts";
-import type { Agents, AgentSnapshot } from "../agents";
+import type { Agents } from "../agents";
 import type { Engine } from "../conversations/engine";
 import { replyOf } from "../conversations/reply";
 import type { Projects } from "../projects";
-import type { RunOutcome } from "../sessions";
 import { newId, type Store } from "../store";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
 
@@ -27,10 +26,7 @@ export class TaskChats {
   ) {}
 
   id(taskId: string) {
-    return this.store.value<string>(
-      "SELECT id FROM conversation WHERE task_id = ?",
-      taskId,
-    );
+    return this.engine.conversations.taskChatId(taskId);
   }
 
   ensure(taskId: string): string | undefined {
@@ -268,32 +264,5 @@ export class TaskChats {
         }
       }
     }
-  }
-
-  /** Run in the scheduler's session (including a resumed SSH session), using the
-   * same streaming cursor, reply folding and durable timeline as a direct chat. */
-  async turn<T extends RunOutcome>(
-    taskId: string,
-    runId: string,
-    agent: AgentSnapshot,
-    sessionId: string,
-    run: (
-      onStart: (start: { sessionId: string; runFrom: number }) => void,
-    ) => Promise<T>,
-  ): Promise<T> {
-    const id = this.ensure(taskId);
-    if (!id) return run(() => {});
-    const conversation = this.engine.conversations.require(id);
-    const trigger = this.engine.timeline.lastUser(id)!;
-    this.engine.conversations.setSession(id, agent.id, sessionId);
-    this.engine.conversations.setSeen(id, agent.id, trigger.seq);
-    const reply =
-      this.engine.timeline
-        .active(id)
-        .find((row) => row.data.taskRunId === runId) ??
-      this.engine.timeline.reply(id, agent.id, trigger);
-    this.engine.timeline.setData(reply.id, { ...reply.data, taskRunId: runId });
-    this.engine.timeline.transition(reply.id, ["queued"], "working");
-    return this.engine.runReply(conversation, reply, agent, run);
   }
 }

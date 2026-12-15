@@ -521,6 +521,11 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       // user asked for is brought up again, the run is taken up from where the transcript stood,
       // and it ends as the run it was.
       const before = pieces(world, sessionId);
+      const chat = world.host.product.tasks.board.detail(task.id)!
+        .executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      const reply = world.timeline(chat).find((row) => row.data.taskRunId)!;
+      expect(reply.status).toBe("working");
       await world.halt();
       next = await lab.again();
       await standing(next, host.id, "connected");
@@ -540,6 +545,26 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       const read = pieces(next, sessionId);
       expect(read).toEqual(Array.from({ length: 100 }, (_value, at) => at + 1));
       expect(read.slice(0, before.length)).toEqual(before);
+      await next.follow(`conversations.${chat}`);
+      const replies = next
+        .timeline(chat)
+        .filter((row) => row.data.taskRunId === reply.data.taskRunId);
+      expect(replies).toHaveLength(1);
+      expect(replies[0]).toMatchObject({
+        id: reply.id,
+        status: "done",
+        data: { runFrom: reply.data.runFrom },
+      });
+      const transcript = JSON.stringify([
+        replies[0]!.data.process,
+        replies[0]!.text,
+      ]);
+      expect(
+        [...transcript.matchAll(/piece (\d+)\/100/g)].map((match) =>
+          Number(match[1]),
+        ),
+      ).toEqual(read);
+
       await until(
         () =>
           next!.host.store.value<string>(

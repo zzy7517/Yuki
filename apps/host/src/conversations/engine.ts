@@ -54,8 +54,7 @@ import { briefing, type Briefing, filesOfRow } from "./briefing";
 import { messageHandoff } from "./handoff";
 import { bareCompact, runtimeSlash } from "./slash";
 
-/** A person typed this. Only a one-seat chat says so (`InputOrigin`). */
-const USER_ORIGIN: InputOrigin = { kind: "user" };
+import { Running, type Execution, type TaskExecution } from "./execution";
 import { replyOf } from "./reply";
 import {
   type ConversationRecord,
@@ -66,6 +65,9 @@ import {
   Timeline,
   WAKE_BUDGET,
 } from "./store";
+
+/** A person typed this. Only a one-seat chat says so (`InputOrigin`). */
+const USER_ORIGIN: InputOrigin = { kind: "user" };
 
 /** What an agent's mention may do, given how many its user message has started. */
 type BudgetVerdict = "wake" | "wake_last" | "capped";
@@ -110,22 +112,6 @@ function names(text: string, name: string): boolean {
   if (!text.toLowerCase().startsWith(name.toLowerCase())) return false;
   const after = text.charAt(name.length);
   return after === "" || !/[\p{L}\p{N}_]/u.test(after);
-}
-
-/** A reply under way in a lane, and what can be done to it while it is. */
-interface Running {
-  replyId: string;
-  /** The session the turn runs in; it may have moved by the time the turn starts. */
-  sessionId: string;
-  /** Words into the turn; false when the runtime took none. */
-  steer: (
-    sessionId: string,
-    text: string,
-    images?: readonly InputImage[],
-    origin?: InputOrigin,
-  ) => Promise<boolean>;
-  /** Stop the turn. */
-  stop: (sessionId: string) => Promise<void>;
 }
 
 interface SendInput {
@@ -424,13 +410,7 @@ export class Engine {
           agentId: conversation.stewardId,
           join:
             input.mode !== "queue" &&
-            this.#timeline
-              .active(conversation.id)
-              .some(
-                (row) =>
-                  row.status === "working" &&
-                  row.agentId === conversation.stewardId,
-              ),
+            this.#joinable(conversation.id, conversation.stewardId),
         });
       const message = await this.#sendTask(conversation.taskId, () =>
         write([]),
@@ -557,15 +537,7 @@ export class Engine {
       // `lastSeq` was reset to 0 mid-turn (for example after `#replace`).
       true,
     );
-    const direct = this.#conversations.directChat(conversation.id);
-    if (
-      !(await running.steer(
-        participant.sessionId,
-        told.text,
-        told.images,
-        direct ? USER_ORIGIN : undefined,
-      ))
-    )
+    if (!(await running.steer(told.text, told.images)))
       throw new Error("the runtime would not take the words");
     this.#conversations.setSeen(conversation.id, agentId, told.seen);
   }
@@ -842,8 +814,7 @@ export class Engine {
       "stopping",
     );
     const running = this.#running.get(laneKey(row.conversationId, row.agentId));
-    if (running !== undefined && running.replyId === row.id)
-      void running.stop(running.sessionId);
+    if (running !== undefined && running.replyId === row.id) running.stop();
     return [this.#timeline.get(row.id) ?? row];
   }
 
@@ -899,13 +870,10 @@ export class Engine {
             this.#timeline.get(reply.id) ?? reply,
             conversation,
           );
-          this.#running.set(laneKey(conversation.id, agentId), {
-            replyId: reply.id,
-            sessionId,
-            steer: (id, words, images) =>
-              this.#sessions.steer(id, words, images),
-            stop: (id) => this.#sessions.stop(id),
-          });
+          this.#running.set(
+            laneKey(conversation.id, agentId),
+            new Running(this.#sessions, reply.id, sessionId),
+          );
           this.#changed([conversation.id]);
         },
         onAsk: (ask) => this.#asked(conversation.id, reply.id, ask),
@@ -921,8 +889,8 @@ export class Engine {
     replyId: string,
   ): void {
     const key = laneKey(conversationId, agentId);
-    const next = (this.#chains.get(key) ?? Promise.resolve())
-      .then(async () => {
+    void this.#serial(conversationId, agentId, async () => {
+      try {
         const sessionId = this.#conversations.participant(
           conversationId,
           agentId,
@@ -940,20 +908,18 @@ export class Engine {
         const conversation = this.#conversations.get(conversationId);
         if (agent === undefined || conversation === undefined) return;
         this.#settle(row, outcome, agent, conversation);
-      })
-      .catch((error: unknown) => {
+      } catch (error) {
         this.#warn(
           `[conversations] a queued turn could not be kept: ${messageOf(error)}`,
         );
-      })
-      .finally(() => {
-        if (this.#running.get(key)?.replyId === replyId)
+      } finally {
+        const running = this.#running.get(key);
+        if (running?.replyId === replyId) {
           this.#running.delete(key);
+          await running.finish();
+        }
         this.#changed([conversationId]);
-      });
-    this.#chains.set(key, next);
-    void next.finally(() => {
-      if (this.#chains.get(key) === next) this.#chains.delete(key);
+      }
     });
   }
 
@@ -1046,19 +1012,31 @@ export class Engine {
 
   /** Queue a reply behind whatever its member's lane is doing. */
   #schedule(conversationId: string, agentId: string, replyId: string): void {
+    void this.#serial(conversationId, agentId, () =>
+      this.#execute(replyId),
+    ).catch((error: unknown) =>
+      this.#warn(`[conversations] a reply could not run: ${messageOf(error)}`),
+    );
+  }
+
+  /** Queue work behind this member's previous turn. A failure belongs to that
+   * turn alone and never prevents the next one from starting. */
+  #serial<T>(
+    conversationId: string,
+    agentId: string,
+    work: () => Promise<T>,
+  ): Promise<T> {
     const key = laneKey(conversationId, agentId);
-    const next = (this.#chains.get(key) ?? Promise.resolve())
-      .then(() => this.#execute(replyId))
-      .catch((error: unknown) => {
-        this.#warn(
-          `[conversations] a reply could not run: ${messageOf(error)}`,
-        );
-      });
-    this.#chains.set(key, next);
-    // A lane with nothing left holds no promise behind.
-    void next.finally(() => {
-      if (this.#chains.get(key) === next) this.#chains.delete(key);
+    const next = (this.#chains.get(key) ?? Promise.resolve()).then(work);
+    const drained = next.then(
+      () => {},
+      () => {},
+    );
+    this.#chains.set(key, drained);
+    void drained.then(() => {
+      if (this.#chains.get(key) === drained) this.#chains.delete(key);
     });
+    return next;
   }
 
   /** Take a member out of a conversation: what it has in flight there is stopped first. */
@@ -1182,82 +1160,238 @@ export class Engine {
     if (participant.sessionId === null)
       this.#conversations.setSession(conversation.id, agent.id, session.id);
 
-    const key = laneKey(conversationId, agent.id);
-    const running: Running = {
-      replyId,
-      sessionId: session.id,
-      steer: (sessionId, text, images) =>
-        this.#sessions.steer(sessionId, text, images),
-      stop: (sessionId) => this.#sessions.stop(sessionId),
-    };
-    this.#running.set(key, running);
-    // A stop that arrived while the lane was waiting for its turn.
-    if (!this.#timeline.transition(replyId, ["queued"], "working")) {
-      this.#running.delete(key);
-      return;
-    }
+    // A stop may have arrived while the briefing was being prepared.
+    if (!this.#timeline.transition(replyId, ["queued"], "working")) return;
+    this.#conversations.setSeen(conversation.id, agent.id, told.seen);
     try {
-      await this.runReply(conversation, reply, agent, async (onStart) => {
-        const snapshot = this.#snapshot(agent, conversation);
-        const name = `${agent.name} · ${conversation.name}`;
-        this.#conversations.setSeen(conversation.id, agent.id, told.seen);
-        const prompt = verbatim
-          ? told.text
-          : `${this.#projectsNote(conversation)}${told.text}`;
-        const hooks = {
-          go: () => this.#timeline.get(replyId)?.status === "working",
-          onStart: (start: { sessionId: string; runFrom: number }) => {
-            running.sessionId = start.sessionId;
-            onStart(start);
-          },
+      await this.#runTurn(
+        {
+          session,
+          agent: this.#snapshot(agent, conversation),
+          name: `${agent.name} · ${conversation.name}`,
+        },
+        {
+          prompt: verbatim
+            ? told.text
+            : `${this.#projectsNote(conversation)}${told.text}`,
           images: told.images,
+          go: () => this.#timeline.get(replyId)?.status === "working",
+          direct,
           verbatim,
-          ...(direct ? { origin: USER_ORIGIN } : {}),
-          hostQuestions: direct,
+          compact: verbatim && command !== undefined && bareCompact(command),
           additionalDirectories: this.#extraDirectories(conversation),
-          onAsk: (ask: ChatAsk | null) =>
-            this.#asked(conversationId, replyId, ask),
-        };
-        return verbatim && command !== undefined && bareCompact(command)
-          ? this.#sessions.compact(session, snapshot, prompt, name, hooks)
-          : this.#sessions.run(session, snapshot, prompt, name, hooks);
-      });
+          onAsk: (ask) => this.#asked(conversationId, replyId, ask),
+        },
+        { conversation, reply, agent },
+      );
     } catch {
-      // runReply has already recorded the failure on the message.
-    } finally {
-      this.#running.delete(key);
+      // The failure is already recorded on the reply.
     }
   }
 
-  /** Shared by ordinary chats and the task scheduler. The runtime transcript can
-   * lag the message, so advertise its exact starting cursor before drawing a turn. */
-  async runReply<T extends RunOutcome>(
-    conversation: ConversationRecord,
-    reply: MessageRecord,
-    agent: AgentSnapshot,
-    run: (
-      onStart: (start: { sessionId: string; runFrom: number }) => void,
-    ) => Promise<T>,
-  ): Promise<T> {
-    const id = conversation.id;
-    this.#changed([id]);
-    if (!conversation.taskId)
-      this.#onWorking?.(this.#timeline.get(reply.id) ?? reply, conversation);
+  /** A task can prepare its first brief only after the runtime has confirmed
+   * whether it could keep the previous session. Reviews have no chat reply. */
+  async prepareTask(input: {
+    taskId: string;
+    runId: string;
+    agent: AgentSnapshot;
+    name: string;
+    conversationId: string | null;
+    onSession: TaskExecution["onSession"];
+    source:
+      | { cwd: string; existing: string | null }
+      | { resume: string | null };
+  }): Promise<TaskExecution | { gone: string }> {
+    const { taskId, runId, agent, name, source, conversationId } = input;
+    const work = {
+      runId,
+      agent,
+      name,
+      conversationId,
+      onSession: input.onSession,
+    };
+    if ("resume" in source) {
+      const session = source.resume
+        ? this.#sessions.get(source.resume)
+        : undefined;
+      if (!session || session.taskId !== taskId || session.agentId !== agent.id)
+        return { gone: "its session was never opened" };
+      const taken = await this.#sessions.resumeTask(session, agent, runId);
+      if ("gone" in taken) {
+        await this.#sessions.recoverUsage(session.id, runId, agent.machineId);
+        return { gone: taken.why };
+      }
+      return { ...work, session, live: taken.live, resumed: taken.outcome };
+    }
+    const record = this.#sessions.ensure(
+      agent,
+      { taskId, existing: source.existing },
+      source.cwd,
+    );
+    const live = await this.#sessions.open(record, agent, name);
+    work.onSession(live.record.id, live.record.cwd);
+    return { ...work, live, session: live.record };
+  }
+
+  finishTaskExecution(work: TaskExecution): void {
+    this.#sessions.runOver(work.session.id);
+  }
+
+  detachRemote(): void {
+    this.#sessions.detachRemote();
+  }
+
+  /** Worktree and dependency gates have been satisfied. Use the same per-member
+   * queue and turn as a chat, with the task's session and MCP tools. */
+  async taskTurn(
+    work: TaskExecution,
+    prompt: string,
+    images: readonly InputImage[],
+    go: () => boolean,
+  ) {
+    const { conversationId: id, runId, agent } = work;
+    const request = { prompt, images, go };
+    if (!id) return this.#runTurn(work, request);
+    return this.#serial(id, agent.id, async () => {
+      const conversation = this.#conversations.require(id);
+      const trigger = this.#timeline.lastUser(id)!;
+      const reply =
+        this.#timeline.active(id).find((row) => row.data.taskRunId === runId) ??
+        this.#timeline.reply(id, agent.id, trigger);
+      this.#timeline.setData(reply.id, { ...reply.data, taskRunId: runId });
+      this.#timeline.transition(reply.id, ["queued"], "working");
+      this.#conversations.setSession(id, agent.id, work.session.id);
+      this.#conversations.setSeen(id, agent.id, trigger.seq);
+      return this.#runTurn(work, request, { conversation, reply, agent });
+    });
+  }
+
+  /** One lifecycle for an ordinary reply, an executor turn and a resumed turn. */
+  async #runTurn(
+    work: Execution | TaskExecution,
+    input: {
+      prompt: string;
+      images: readonly InputImage[];
+      go: () => boolean;
+      direct?: boolean;
+      verbatim?: boolean;
+      compact?: boolean;
+      additionalDirectories?: string[];
+      onAsk?: (ask: ChatAsk | null) => void;
+    },
+    target?: {
+      conversation: ConversationRecord;
+      reply: MessageRecord;
+      agent: AgentSnapshot;
+    },
+  ): Promise<RunOutcome & { failureText?: string }> {
+    const { session, agent, name } = work;
+    const task = "runId" in work ? work : undefined;
+    const replyId = target?.reply.id ?? task?.runId;
+    if (!replyId) throw new Error("Missing turn identity");
+    const running = new Running(this.#sessions, replyId, session.id);
+    work.active = running;
+    const key = target && laneKey(target.conversation.id, agent.id);
+    if (target && key) {
+      this.#running.set(key, running);
+      this.#changed([target.conversation.id]);
+      if (!task)
+        this.#onWorking?.(
+          this.#timeline.get(running.replyId) ?? target.reply,
+          target.conversation,
+        );
+    }
     try {
-      const outcome = await run(({ runFrom, sessionId }) => {
-        const row = this.#timeline.get(reply.id);
-        if (!row) return;
-        this.#conversations.setSession(id, agent.id, sessionId);
-        this.#timeline.setData(reply.id, { ...row.data, runFrom });
-        this.#changed([id]);
-      });
-      this.#settle(reply, outcome, agent, conversation);
-      return outcome;
+      const hooks = {
+        go: input.go,
+        onStart: ({
+          sessionId,
+          runFrom,
+        }: {
+          sessionId: string;
+          runFrom: number;
+        }) => {
+          running.sessionId = sessionId;
+          if (task) {
+            // A runtime can disappear between turns. Follow a reopened or
+            // replacement session for cancellation, SSH recovery and usage.
+            const opened = this.#sessions.live(sessionId);
+            if (opened) {
+              task.live = opened;
+              if (task.session.id !== sessionId) {
+                task.session = opened.record;
+                task.onSession(sessionId, opened.record.cwd);
+              }
+            }
+          }
+          if (!target) return;
+          const row = this.#timeline.get(running.replyId);
+          if (!row) return;
+          this.#conversations.setSession(
+            row.conversationId,
+            agent.id,
+            sessionId,
+          );
+          this.#timeline.setData(row.id, { ...row.data, runFrom });
+          this.#changed([row.conversationId]);
+        },
+        images: input.images,
+        ...(task
+          ? { taskRunId: task.runId }
+          : {
+              verbatim: !!input.verbatim,
+              hostQuestions: !!input.direct,
+              ...(input.direct ? { origin: USER_ORIGIN } : {}),
+              additionalDirectories: input.additionalDirectories ?? [],
+              ...(input.onAsk ? { onAsk: input.onAsk } : {}),
+            }),
+      };
+      let outcome: RunOutcome;
+      if (task && task.resumed !== undefined) {
+        const resumed = task.resumed;
+        if (resumed && !input.go()) running.stop();
+        task.resumed = undefined;
+        outcome = resumed
+          ? await resumed
+          : { end: { status: "completed" }, rows: [] };
+        // The remote stream starts at the last persisted event. Rebuild the
+        // entire reply, including steps written before the host restarted.
+        const from = target?.reply.data.runFrom;
+        if (typeof from === "number")
+          outcome = {
+            ...outcome,
+            rows: this.#sessions.turnRows(session.id, from),
+          };
+      } else {
+        const result = await (input.compact
+          ? this.#sessions.compact(session, agent, input.prompt, name, hooks)
+          : this.#sessions.run(session, agent, input.prompt, name, hooks));
+        work.session = result.record;
+        outcome = result;
+      }
+      if (task?.live.detached && outcome.end.status === "aborted")
+        return outcome;
+      const failure =
+        outcome.end.status === "failed"
+          ? this.#failure(outcome.end, agent)
+          : undefined;
+      if (target)
+        this.#settle(
+          target.reply,
+          outcome,
+          target.agent,
+          target.conversation,
+          failure,
+        );
+      return failure ? { ...outcome, failureText: failure.text } : outcome;
     } catch (error) {
-      this.#failed(reply, error);
+      if (target) this.#failed(target.reply, error);
       throw error;
     } finally {
-      this.#changed([id]);
+      work.active = undefined;
+      if (key && this.#running.get(key) === running) this.#running.delete(key);
+      await running.finish();
+      if (target) this.#changed([target.conversation.id]);
     }
   }
 
@@ -1455,12 +1589,25 @@ export class Engine {
     return `[projects in this conversation: ${projects.length}. Your session starts in the first; the others are reached by their paths.]\n${lines.join("\n")}\n\n`;
   }
 
+  #failure(end: Parameters<typeof explain>[0], agent: AgentSnapshot) {
+    const said = explain(
+      end,
+      this.#label(agent.runtime, agent.machineId),
+      this.#elsewhere(agent.machineId),
+    );
+    this.#warn(
+      `[conversations] ${agent.name} on ${agent.runtime} failed: ${said.detail}`,
+    );
+    return said;
+  }
+
   /** The turn ended: the reply's row gets its words, and what it keeps of the run. */
   #settle(
     reply: MessageRecord,
     outcome: RunOutcome,
     agent: AgentSnapshot,
     conversation: ConversationRecord,
+    failure?: ReturnType<typeof explain>,
   ): void {
     const current = this.#timeline.get(reply.id);
     this.#dropAsk(reply.id);
@@ -1485,15 +1632,7 @@ export class Engine {
     } else if (outcome.end.status === "failed") {
       // The row says why in a sentence a person reads; what the runtime said itself goes to
       // the log and the row's data (`sessions/failure.ts`).
-      const runtime = this.#label(agent.runtime, agent.machineId);
-      const said = explain(
-        outcome.end,
-        runtime,
-        this.#elsewhere(agent.machineId),
-      );
-      this.#warn(
-        `[conversations] ${agent.name} on ${agent.runtime} failed: ${said.detail}`,
-      );
+      const said = failure ?? this.#failure(outcome.end, agent);
       this.#timeline.finish(reply.id, {
         status: "failed",
         text: said.text,
