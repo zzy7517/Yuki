@@ -1,0 +1,69 @@
+apps/host/src/migrations/0032-conversation-input.sql
+  s_8c6bcc42f9642b::t_94f1f79babf28e 4
+  s_8c6bcc42f9642b::t_50d27c4ac4f347 1-3,5-20
+todo.md
+  s_8c6bcc42f9642b::t_9a7161862bf8d6 149-151
+apps/host/test/fixtures/user-question.ts
+  s_8c6bcc42f9642b::t_bb70a59d86cec7 1
+  s_8c6bcc42f9642b::t_0ee174993b6eb4 2-116
+apps/host/src/tasks/conversation.ts
+  s_8c6bcc42f9642b::t_94f1f79babf28e 206-208,210
+  s_8c6bcc42f9642b::t_bb70a59d86cec7 180-193,209,295-296
+  s_8c6bcc42f9642b::t_9f2c00a5a08095 61,179,194-195,203,205,294
+apps/host/test/task-runs.test.ts
+  s_8c6bcc42f9642b::t_bb70a59d86cec7 9-13,686-734,5098-5155
+  s_8c6bcc42f9642b::t_a21ef993cb7cd5 8,5156-5157
+apps/host/src/conversations/queue.ts
+  s_8c6bcc42f9642b::t_50d27c4ac4f347 1-17,21-24,29-31,37,40-41,47-49,55-58,64-66,69-70,76-77,86-87,94,99-100,108-109
+  s_8c6bcc42f9642b::t_bb70a59d86cec7 18-20,25-28,32-36,38-39,42-46,50-54,59-63,67-68,71-75,78-85,88-93,95-98,101-107
+apps/host/src/conversations/execution.ts
+  s_8c6bcc42f9642b::t_94f1f79babf28e 57
+apps/host/src/conversations/store.ts
+  s_8c6bcc42f9642b::t_bb70a59d86cec7 1189-1196
+apps/host/src/conversations/engine.ts
+  s_8c6bcc42f9642b::t_bb70a59d86cec7 442-445,448-452,456,461-462,464,478,481-489,491,537-543,917,1126-1129,1256-1258,1370
+  s_8c6bcc42f9642b::t_94f1f79babf28e 1342-1343,1367-1369,1372
+  s_8c6bcc42f9642b::t_98fba3a1067398 57,146,230,272,440-441,1371,1373,1431,1943
+apps/host/test/direct-chat.test.ts
+  s_8c6bcc42f9642b::t_561c56224dabb5 390-393
+  s_8c6bcc42f9642b::t_bb70a59d86cec7 28,359-389,394-401
+  s_8c6bcc42f9642b::t_f426160b1b324e 5,402-404
+apps/host/src/sessions/index.ts
+  s_8c6bcc42f9642b::t_94f1f79babf28e 424-425,2948-2949,2952
+  s_8c6bcc42f9642b::t_bb70a59d86cec7 2974-2977
+apps/host/src/tasks/briefing.ts
+  s_8c6bcc42f9642b::t_bb70a59d86cec7 21-31,187
+  s_8c6bcc42f9642b::t_94f1f79babf28e 18-20,32,131,138,200
+  s_8c6bcc42f9642b::t_42e90a32eb9495 11
+apps/host/src/tasks/runner.ts
+  s_8c6bcc42f9642b::t_bb70a59d86cec7 524,545-547,579,719,1041
+  s_8c6bcc42f9642b::t_94f1f79babf28e 540,542-544,548-551,554
+  s_8c6bcc42f9642b::t_9fd507c61e3ddd 40,50,128,199-200,224,235,394,403,405,411,555,572,582,586,588,592,707-718,902,937,1035-1036,1039-1040,1042
+apps/host/src/tasks/tools.ts
+  s_8c6bcc42f9642b::t_94f1f79babf28e 31-32
+  s_8c6bcc42f9642b::t_dc47bb5c82fb88 52-57
+apps/host/src/product.ts
+  s_8c6bcc42f9642b::t_b8c599a35bd553 392,1407
+apps/host/src/tasks/conversation-tools.ts
+  s_8c6bcc42f9642b::t_a8754891bb7ee6 44-49
+apps/host/src/tasks/index.ts
+  s_8c6bcc42f9642b::t_be7e3d2f63aeaf 1038-1039
+apps/host/src/tasks/report.ts
+  s_8c6bcc42f9642b::t_9010cbb19c8c83 1-68
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f8ca240efc299797ec3491b621385a921cd4ad8c",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
