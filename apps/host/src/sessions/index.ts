@@ -3251,7 +3251,6 @@ export class Sessions {
   }
 
   #accounting(record: SessionRecord, remote: RemoteRuntimes | null) {
-    const stream = newId();
     return {
       onCommit: (
         open: Live,
@@ -3260,7 +3259,7 @@ export class Sessions {
         seq: number | null,
         requests: readonly UsageDelta[],
         runId: string | null,
-      ) => this.#append(open.record, rows, fold, seq, requests, runId, stream),
+      ) => this.#append(open.record, rows, fold, seq, requests, runId),
       onSpan: (thread: string, span: string, run: string) => {
         this.#store.run(
           "INSERT OR IGNORE INTO usage_turn(session_id,thread_id,turn_id,task_run_id) VALUES(?,?,?,?)",
@@ -3277,7 +3276,7 @@ export class Sessions {
             end.status === "failed" ? "error" : "aborted",
             end.status === "failed" ? end.error : null,
             record.id,
-            stream + ":" + turn.fold.id + ":%",
+            turn.fold.id + ":%",
           );
         }
         await this.reconcile(record, turn.taskRunId, remote, live.session);
@@ -3348,10 +3347,9 @@ export class Sessions {
     record: SessionRecord,
     rows: readonly AgentMessage[],
     fold: Fold,
-    remoteSeq: number | null = null,
+    remoteSeq: number | null,
     requests: readonly UsageDelta[],
     taskRunId: string | null,
-    stream: string,
   ): void {
     const now = this.#now();
     let usageWritten = false;
@@ -3372,8 +3370,8 @@ export class Sessions {
         usageWritten =
           charge(this.#store, this.#pricing, record, {
             ...delta,
-            source: "live",
-            key: [stream, fold.id, delta.seq, i].join(":"),
+            source: delta.aggregate ? "delta" : "live",
+            key: [fold.id, delta.seq, i].join(":"),
             runId: taskRunId,
           }) > 0 || usageWritten;
       }

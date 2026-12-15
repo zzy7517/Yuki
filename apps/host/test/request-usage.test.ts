@@ -165,7 +165,18 @@ function setup() {
       index.prepare("INSERT INTO thread_spawn_edges VALUES(?,?)").run(root, id);
   }
   index.close();
-  return { p, store, pricing, record, sessions, run, task, replay, file };
+  return {
+    p,
+    store,
+    pricing,
+    record,
+    sessions,
+    run,
+    task,
+    replay,
+    file,
+    agent,
+  };
 }
 
 it("reconciles #79 through live accounting, interrupted native replay, SQLite and every rollup", async () => {
@@ -413,4 +424,108 @@ it("keeps reset deltas, ignores restored snapshots and rejects unrelated thread 
     ["last", 210],
   ]);
   expect(await nativeUsage("claude", root)).toEqual([]);
+});
+
+it("splits a missed live interval and keeps the original run when a response arrives after resuming", async () => {
+  const { p, record, sessions, file, run, store, task, replay, agent } =
+    setup();
+  const a = tokens(183332, 4);
+  const b = tokens(183808, 6);
+  writeFileSync(
+    file(root),
+    context(root) +
+      entry("token_usage_record", response("a", a)) +
+      entry("token_usage_record", response("b", b)) +
+      count(tokens(367140, 10)),
+  );
+  p.play((emit) => {
+    emit({
+      kind: "usage",
+      spanId: "turn",
+      usage: { tokens: { input: 367140, output: 10 } },
+    });
+    emit({
+      kind: "turn_ended",
+      spanId: "turn",
+      outcome: { kind: "completed" },
+    });
+  });
+  await run();
+  expect(task().totals.tokens).toMatchObject({
+    requests: 2,
+    total: 367150,
+    cost: expect.closeTo((367140 * 8 + 10 * 40) / 1e6, 9),
+  });
+  await sessions.releaseAgent("a");
+  store.run(
+    "UPDATE task_run SET status='completed',finished_at=? WHERE id='r'",
+    now + 5,
+  );
+  store.run(
+    "INSERT INTO task_run(id,task_id,status,session_id,created_at,started_at) VALUES('next','t','running',?,?,?)",
+    record.id,
+    now + 10,
+    now + 10,
+  );
+  appendFileSync(
+    file(root),
+    entry("token_usage_record", response("late", tokens(20, 2)), 20),
+  );
+  p.play((emit) => {
+    emit({
+      kind: "usage",
+      spanId: "next-turn",
+      usage: { tokens: { input: 400000, output: 20 } },
+    });
+    emit({
+      kind: "turn_ended",
+      spanId: "next-turn",
+      outcome: { kind: "completed" },
+    });
+  });
+  await sessions.run(sessions.get(record.id)!, agent, "go", "test", {
+    taskRunId: "next",
+  });
+  await replay();
+  expect(task().runs.map((r) => r.tokens?.total)).toEqual([367172, 400020]);
+});
+
+it("upgrades a cumulative-only checkpoint as detail arrives and keeps real provider charges", async () => {
+  const { p, run, task, replay, file, store } = setup();
+  writeFileSync(file(root), context(root) + count(tokens(310000, 10)));
+  p.play((emit) =>
+    emit({ kind: "turn_ended", outcome: { kind: "completed" } }),
+  );
+  await run();
+  expect(task().totals.tokens).toMatchObject({
+    total: 310010,
+    estimatedRequests: 1,
+    cost: expect.closeTo(2.4804, 9),
+  });
+  appendFileSync(
+    file(root),
+    entry("token_usage_record", response("a", tokens(160000, 5))),
+  );
+  await replay();
+  expect(task().totals.tokens).toMatchObject({
+    total: 310010,
+    estimatedRequests: 1,
+    requests: 2,
+  });
+  appendFileSync(
+    file(root),
+    entry("token_usage_record", response("b", tokens(150000, 5))),
+  );
+  await replay();
+  await replay();
+  expect(task().totals.tokens).toMatchObject({
+    total: 310010,
+    estimatedRequests: 0,
+    requests: 2,
+  });
+  store.run(
+    "UPDATE usage SET provider_cost=0.25 WHERE request_key='response:a'",
+  );
+  await replay();
+  expect(task().totals.tokens?.cost).toBeCloseTo(1.4502, 9);
 });

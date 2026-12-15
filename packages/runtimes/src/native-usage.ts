@@ -95,6 +95,7 @@ export async function codexRequests(
   let previous: TokenTotals | undefined;
   let epoch = 0;
   let owned = false;
+  let sessionId = thread;
   const lines = createInterface({
     input: createReadStream(file),
     crlfDelay: Infinity,
@@ -126,6 +127,7 @@ export async function codexRequests(
       const spawn = fields(fields(fields(p.source).subagent).thread_spawn);
       const declared = name(spawn.parent_thread_id) ?? name(p.parent_thread_id);
       if (parent && declared && declared !== parent) return [];
+      sessionId = name(p.session_id) ?? thread;
       owned = true;
       continue;
     }
@@ -136,7 +138,7 @@ export async function codexRequests(
         (p.type === "task_started" || p.type === "thread_settings_applied"))
     ) {
       turn = name(p.turn_id) ?? turn;
-      model = name(p.model) ?? model;
+      model = name(p.model) ?? name(fields(p.settings).model) ?? model;
       if (turn && model) models.set(turn, model);
       continue;
     }
@@ -151,7 +153,9 @@ export async function codexRequests(
         !tokens ||
         !response ||
         (record.thread_id && record.thread_id !== thread) ||
-        (!record.thread_id && record.session_id && record.session_id !== thread)
+        (!record.thread_id &&
+          record.session_id &&
+          record.session_id !== sessionId)
       )
         continue;
       if (row.type === "compacted") {
@@ -216,6 +220,28 @@ export async function codexRequests(
         continue;
       request.checkpoint = key;
       checkpoints.delete(key);
+      break;
+    }
+  }
+  // A checkpoint with no last value can cover several named responses.
+  // Keep just its residual. Explicit compactions use a separate counter.
+  for (const [response, request] of responses) {
+    if (request.checkpoint || compacted.has(response)) continue;
+    for (const [key, count] of checkpoints) {
+      if (count.source !== "delta" || request.turn !== count.turn) continue;
+      const a = count.tokens,
+        b = request.tokens;
+      if (
+        a.input < b.input ||
+        a.output < b.output ||
+        (a.cacheRead ?? 0) < (b.cacheRead ?? 0) ||
+        (a.cacheWrite ?? 0) < (b.cacheWrite ?? 0)
+      )
+        continue;
+      const rest = difference(a, b);
+      if ((rest.cacheRead ?? 0) + (rest.cacheWrite ?? 0) > rest.input) continue;
+      if (!rest.input && !rest.output) checkpoints.delete(key);
+      else count.tokens = rest;
       break;
     }
   }

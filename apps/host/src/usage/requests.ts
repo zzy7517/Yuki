@@ -104,7 +104,8 @@ export function reconcileRequests(
         .map((r) => [identity(r.thread!, r.requestKey!), r]),
     );
     const fallback = rows.filter(
-      (r) => r.source === "legacy" || r.source === "live",
+      (r) =>
+        r.source === "legacy" || r.source === "live" || r.source === "delta",
     );
     const owners = new Map(
       store
@@ -122,25 +123,42 @@ export function reconcileRequests(
       record.id,
     );
     let added = 0;
-    for (const request of batch) {
-      const { key, thread, turn, parent, tokens, at, source } = request;
-      const id = identity(thread, key);
-      if (known.has(id)) continue;
-      const usage = usageBetween(undefined, tokens)!;
-      const checkpoint =
-        request.checkpoint && known.get(identity(thread, request.checkpoint));
-      const candidates = fallback.filter(
+    // Reserve exact matches first so a missing response can never eat a
+    // larger live observation belonging to another request in the same turn.
+    const eligible = (request: NativeUsage) =>
+      fallback.filter(
         (r) =>
-          (r.thread ?? record.nativeId) === thread &&
-          (!turn || !r.turn || turn === r.turn),
+          (r.thread ?? record.nativeId) === request.thread &&
+          (!request.turn || !r.turn || request.turn === r.turn),
       );
-      const exact = candidates.find((r) => sameTokens(r, usage));
-      const match =
+    const fresh = batch.filter((r) => !known.has(identity(r.thread, r.key)));
+    const exactMatches = new Map<NativeUsage, (typeof rows)[number]>();
+    const reserved = new Set<number>();
+    for (const request of fresh) {
+      const checkpoint =
+        request.checkpoint &&
+        known.get(identity(request.thread, request.checkpoint));
+      const usage = usageBetween(undefined, request.tokens)!;
+      const exact =
         checkpoint ||
-        exact ||
+        eligible(request).find(
+          (r) => !reserved.has(r.id) && sameTokens(r, usage),
+        );
+      if (exact) {
+        exactMatches.set(request, exact);
+        reserved.add(exact.id);
+      }
+    }
+    for (const request of fresh) {
+      const { key, thread, turn, parent, tokens, at, source } = request;
+      const usage = usageBetween(undefined, tokens)!;
+      const candidates = eligible(request).filter((r) => !reserved.has(r.id));
+      const match =
+        exactMatches.get(request) ??
+        candidates.find((r) => sameTokens(r, usage)) ??
         candidates.find(
           (r) =>
-            r.source === "legacy" &&
+            (r.source !== "live" || (turn && turn === r.turn)) &&
             r.providerCost === null &&
             r.total > usage.totalTokens &&
             r.input >= usage.input &&
@@ -157,8 +175,8 @@ export function reconcileRequests(
       )
         continue;
       const owner =
-        match?.taskRunId ??
         (turn && owners.get(identity(thread, turn))) ??
+        match?.taskRunId ??
         runs.find(
           (r) =>
             Number(r.start) <= at &&
