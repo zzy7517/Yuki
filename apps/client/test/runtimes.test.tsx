@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { logoSource } from "../src/pages/settings/models/logos";
 import { runtimeLogo } from "../src/pages/settings/runtimes/logos";
 import { LOGIN_COMMANDS } from "../src/pages/settings/runtimes/status";
 
@@ -230,19 +231,44 @@ test("an agent's own runtime stays in the field and in the menu when it cannot r
   expect(app.enabled("label:Gemini CLI")).toBe(false);
 });
 
-test("Vibe uses a tintable mark and unknown runtimes have none", () => {
-  const mark = runtimeLogo("vibe", "Mistral Vibe");
-  expect(mark).toContain('fill="currentColor"');
-  expect(mark).toContain("<path");
-  expect(runtimeLogo("vibe", "vibe")).toBe(mark);
-  expect(runtimeLogo("claude", "Claude Code")).not.toBe(mark);
+test("Orca runtime logos keep their own colours or take the theme ink", () => {
+  const claude = runtimeLogo("claude", "Claude Code")!;
+  expect(decodeURIComponent(String(logoSource(claude, "#ffffff")))).toContain(
+    'fill="#D97757"',
+  );
+  for (const id of ["codex", "pi", "opencode", "grok"]) {
+    const mark = runtimeLogo(id, id)!;
+    for (const ink of ["#ffffff", "#000000"])
+      expect(decodeURIComponent(String(logoSource(mark, ink)))).toContain(
+        `fill="${ink}"`,
+      );
+  }
+  for (const id of [
+    "vibe",
+    "qwen",
+    "cursor",
+    "antigravity",
+    "acp.amp",
+    "acp.kimi",
+  ]) {
+    const mark = runtimeLogo(id, id);
+    if (!mark || typeof mark === "string")
+      throw new Error(`Missing asset for ${id}`);
+    expect(mark.size.width).toBe(mark.size.height);
+    expect(mark.size.width).toBeGreaterThan(0);
+    expect(logoSource(mark, "#ffffff")).toBe(mark);
+  }
+  expect(runtimeLogo("acp.mistral-vibe", "Mistral Vibe")).toBe(
+    runtimeLogo("vibe", "vibe"),
+  );
+  expect(runtimeLogo("acp.aider", "Aider")).toContain("<svg");
+  expect(runtimeLogo("acp.droid", "Droid")).toContain("<svg");
   expect(runtimeLogo("acp.custom", "Unknown")).toBe(undefined);
 });
 
-test("Antigravity uses agy acp --login and its data-URI brand mark", async () => {
+test("Antigravity uses agy acp --login and its bundled mark", async () => {
   expect(LOGIN_COMMANDS.antigravity).toBe("agy acp --login");
   const logo = runtimeLogo("antigravity", "Antigravity");
-  expect(logo?.startsWith("data:image/svg+xml,")).toBe(true);
   expect(runtimeLogo("acp.antigravity", "Antigravity")).toBe(logo);
   expect(runtimeLogo("acp.custom", "agy")).toBe(logo);
 

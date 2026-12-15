@@ -22,14 +22,21 @@ The file carries, in itself, the licence text of every package in it — oar's a
 BlueOak-1.0 — and `node yuki-remote.cjs licenses` prints them. Pi's SDK is left out of the build: its `pi` runtime is
 reported as not available rather than failing a session later.
 
-## Runtime logos — LobeHub/lobe-icons, MIT
+## Runtime logos
 
-The Mistral Vibe mark in `apps/client/src/pages/settings/runtimes/logos.ts` comes from
-`@botiverse/oar/assets/brands/vibe.svg`. Its `NOTICE.md` identifies the source as
-[Lobe Icons’ mistral.svg](https://github.com/lobehub/lobe-icons/blob/a94750e3f5f8fc33757b839d85030e742284e43a/packages/static-svg/icons/mistral.svg).
-The client omits the title, dimensions and inline layout style and tints the original path
-with the theme’s text colour. Brand marks belong to their respective owners.
-See the [LobeHub MIT licence](scripts/vendor/lobehub-LICENSE).
+The client bundles icons from [Orca at `9ff042859`](https://github.com/stablyai/orca/tree/9ff042859e51331ecff03ad44590e49d060aace2)
+([MIT licence](scripts/vendor/orca-LICENSE), copyright 2026 Lovecast Inc.).
+This revision applies to the icons only. Brand names and marks belong to their respective owners.
+
+- `apps/client/assets/agent-icons/` contains unmodified PNGs from Orca's
+  `src/shared/agent-icons/` for Amp, Antigravity, Cursor, Kimi, Mistral Vibe and Qwen Code.
+- `apps/client/src/pages/settings/runtimes/logos.ts` uses SVG paths from Orca's
+  `src/renderer/src/components/status-bar/accounts/provider-icons.tsx` (Claude, OpenAI for Codex,
+  Droid) and `src/renderer/src/components/agent/icons/agent-icon-glyphs.tsx` (Pi, OpenCode, Grok,
+  Aider). JSX attributes were converted to SVG, React sizing and class props were removed, and
+  the Claude mark uses Orca's default orange. The client tints `currentColor` with the theme ink.
+- The other external agent marks in that file come from `@lobehub/icons-static-svg` 1.104.0
+  ([MIT licence](scripts/vendor/lobehub-LICENSE), copyright 2023 LobeHub).
 
 ## nsh — longbridge/nsh, Apache-2.0
 

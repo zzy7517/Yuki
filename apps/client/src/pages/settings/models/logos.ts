@@ -6,7 +6,7 @@ import type {
   ProvidersView,
 } from "@eta/client-contracts";
 import { MODEL_SOURCES, modelSource } from "@eta/client-contracts";
-import { effect, signal, untracked } from "nsh";
+import { effect, type ImageAsset, signal, untracked } from "nsh";
 import { useHost } from "../../../services/host";
 
 // Model source logos, as models.dev draws them. The host finds each source's models.dev entry (by
@@ -115,12 +115,13 @@ export function useSourceLogos(): (key: string) => string | undefined {
   };
 }
 
-/**
- * A one-colour models.dev logo as an image drawn in `color`: its `currentColor` and its default
- * fill both become the colour, so it follows the theme like the letter it replaces.
- */
-export function tintedLogo(svg: string, color: string): string {
-  const drawn = svg
+/** Keep bundled images and data URLs intact. Inline SVGs inherit the theme's ink. */
+export function logoSource(
+  logo: string | ImageAsset,
+  color: string,
+): string | ImageAsset {
+  if (typeof logo !== "string" || logo.startsWith("data:")) return logo;
+  const drawn = logo
     .replaceAll("currentColor", color)
     .replace(/<svg\b([^>]*)>/, (tag, attributes: string) =>
       /\sfill\s*=/.test(attributes)

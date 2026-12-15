@@ -1,6 +1,6 @@
 import { Image, View } from "nsh";
 import { Host } from "../services/host";
-import { tintedLogo } from "../pages/settings/models/logos";
+import { logoSource } from "../pages/settings/models/logos";
 import { runtimeLogo } from "../pages/settings/runtimes/logos";
 import {
   avatarFill,
@@ -74,12 +74,13 @@ export function AgentFace(props: {
     const runtime = host?.agent(props.id)?.runtime ?? "";
     const mark = runtime === "" ? undefined : runtimeLogo(runtime, runtime);
     if (mark === undefined) return "";
-    return mark.startsWith("data:") ? mark : tintedLogo(mark, c().ink);
+    return logoSource(mark, c().ink);
   };
   const picture = (src: string) => (
     <Image src={src} fadeDuration={0} style={box()} />
   );
-  const markSide = () => Math.max(1, Math.round(size() * 0.62));
+  // Match Orca's 14px glyph in a 16px chat avatar. Square marks keep their corners.
+  const markSide = () => Math.max(1, Math.round(size() * 0.875));
   const drawn = (
     <If
       when={avatar().kind === "image"}
@@ -130,7 +131,6 @@ export function AgentFace(props: {
           ...box(),
           alignItems: "center",
           justifyContent: "center",
-          overflow: "hidden",
         }}
       >
         <Image
