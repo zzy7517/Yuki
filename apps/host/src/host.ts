@@ -33,7 +33,6 @@ import {
   type AgentPlacementsHook,
   type ConversationToolsHook,
   type Product,
-  type TaskToolsHook,
   type UsageHook,
   registerProduct,
 } from "./product";
@@ -238,14 +237,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       requireRuntimes: (machineId) => ssh.requireRuntimes(machineId),
     },
   });
-  // A bootstrap stand-in, and nothing more. The sessions are made before the task board, and the
-  // board is made with the product, which is made with the sessions: so the sessions are given
-  // this hook to call (`taskTools`), and `registerProduct` puts the board's answer in it before
-  // the product answers anything. Until then it says no session has tools, which nothing asks:
-  // no task runs before the board is registered.
-  const taskTools: TaskToolsHook = { serve: async () => undefined };
-  // The same stand-in for a chat's session (`conversationTools`), which the board answers from the
-  // same `registerProduct`: no chat is opened before the product is registered either.
+  // The product registers its MCP provider after the sessions are constructed.
   const conversationTools: ConversationToolsHook = {
     serve: async () => undefined,
   };
@@ -270,7 +262,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
     warn,
     pricing,
     onUsage: (record) => usageHook.onUsage(record),
-    taskTools: (agentId, taskId) => taskTools.serve(agentId, taskId),
     conversationTools: (agentId, conversationId) =>
       conversationTools.serve(agentId, conversationId),
   });
@@ -308,7 +299,6 @@ export async function startHost(options: HostOptions): Promise<Host> {
     ...(options.namingTimeoutMs === undefined
       ? {}
       : { namingTimeoutMs: options.namingTimeoutMs }),
-    taskTools,
     conversationTools,
     placements,
     usageHook,

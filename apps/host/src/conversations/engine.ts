@@ -66,6 +66,12 @@ import {
   WAKE_BUDGET,
 } from "./store";
 
+function attachmentOwner(conversation: ConversationRecord) {
+  return conversation.taskId
+    ? { kind: "task" as const, id: conversation.taskId }
+    : { kind: "conversation" as const, id: conversation.id };
+}
+
 /** A person typed this. Only a one-seat chat says so (`InputOrigin`). */
 const USER_ORIGIN: InputOrigin = { kind: "user" };
 
@@ -134,10 +140,13 @@ interface SendInput {
 }
 
 interface EngineDeps {
-  sendTask?: (
-    taskId: string,
-    write: () => MessageRecord,
-  ) => Promise<MessageRecord>;
+  taskMessages?: {
+    record(taskId: string, write: () => MessageRecord): MessageRecord;
+    enqueue(
+      taskId: string,
+      input: { text: string; images: readonly InputImage[] },
+    ): void;
+  };
   stopTask?: (taskId: string, runId: string) => void;
   store: Store;
   agents: Agents;
@@ -216,7 +225,7 @@ const ENDED: ReadonlySet<MessageStatus> = new Set([
 ]);
 
 export class Engine {
-  readonly #sendTask: EngineDeps["sendTask"];
+  readonly #taskMessages: EngineDeps["taskMessages"];
   readonly #stopTask: EngineDeps["stopTask"];
   readonly #store: Store;
   readonly #conversations: Conversations;
@@ -258,7 +267,7 @@ export class Engine {
   #closing = false;
 
   constructor(deps: EngineDeps) {
-    this.#sendTask = deps.sendTask;
+    this.#taskMessages = deps.taskMessages;
     this.#stopTask = deps.stopTask;
     this.#store = deps.store;
     this.#conversations = new Conversations(deps.store, deps);
@@ -356,13 +365,43 @@ export class Engine {
       );
 
     const id = input.clientId ?? newId();
-    const planned: { agentId: string; join: boolean }[] = [];
-    // Both sends claim files and write the user row in the transaction that schedules it.
-    const write = (named: string[]) => {
+    const { taskId, stewardId } = conversation;
+    const scheduler = taskId ? this.#taskMessages : undefined;
+    if (
+      taskId &&
+      (!scheduler || input.mentions?.some((id) => id !== stewardId))
+    )
+      throw new Refusal(
+        "task_executor_only",
+        "Only the task executor can answer here.",
+      );
+
+    // Inline steering may name the executor. It never invites another member.
+    const routing = routeMessage(conversation.kind, {
+      members: this.#conversations
+        .participants(conversation.id)
+        .map((one) => one.agentId),
+      mentions: taskId ? [] : (input.mentions ?? []),
+      steward: stewardId,
+    });
+    // Runtime commands run in their own turn. An execution chat must complete
+    // its scheduled run and report through MCP instead.
+    const command =
+      !taskId &&
+      files.length === 0 &&
+      this.#conversations.directChat(conversation.id)
+        ? runtimeSlash(text)
+        : undefined;
+    const planned = routing.targets.map((agentId) => ({
+      agentId,
+      join:
+        command === undefined && input.mode !== "queue"
+          ? this.#joinable(conversation.id, agentId)
+          : undefined,
+    }));
+    const write = () => {
       const carried = this.#attachments.claim(
-        conversation.taskId
-          ? { kind: "task", id: conversation.taskId }
-          : { kind: "conversation", id: conversation.id },
+        attachmentOwner(conversation),
         files,
       );
       return this.#timeline.append({
@@ -371,7 +410,7 @@ export class Engine {
         kind: "message",
         author: "user",
         text,
-        mentions: named,
+        mentions: routing.named,
         // A user's message is the root of whatever branch of replies it starts.
         rootMessageId: id,
         data: {
@@ -395,83 +434,66 @@ export class Engine {
         },
       });
     };
-    if (conversation.taskId) {
-      // An inline steer explicitly addresses the current executor.
-      if (
-        !this.#sendTask ||
-        input.mentions?.some((id) => id !== conversation.stewardId)
-      )
-        throw new Refusal(
-          "task_executor_only",
-          "Only the task executor can answer here.",
-        );
-      if (conversation.stewardId)
-        planned.push({
-          agentId: conversation.stewardId,
-          join:
-            input.mode !== "queue" &&
-            this.#joinable(conversation.id, conversation.stewardId),
-        });
-      const message = await this.#sendTask(conversation.taskId, () =>
-        write([]),
-      );
-      return this.#sent(message);
-    }
-    // A slash command is the runtime's own only as its own turn. Steered into a running
-    // turn it arrives as ordinary text, and OAR will not run it (`conversations/slash.ts`).
-    const command =
-      files.length === 0 && this.#conversations.directChat(conversation.id)
-        ? runtimeSlash(text)
-        : undefined;
     const replies: MessageRecord[] = [];
-    let message!: MessageRecord;
-    this.#store.transaction(() => {
-      const routing = routeMessage(conversation.kind, {
-        members: this.#conversations
-          .participants(conversation.id)
-          .map((one) => one.agentId),
-        mentions: input.mentions ?? [],
-        steward: conversation.stewardId,
-      });
-      for (const agentId of routing.targets)
-        planned.push({
-          agentId,
-          join:
-            command === undefined &&
-            input.mode !== "queue" &&
-            this.#joinable(conversation.id, agentId),
-        });
-      message = write(routing.named);
-      for (const target of planned)
-        if (!target.join)
-          replies.push(
-            this.#timeline.reply(conversation.id, target.agentId, message),
-          );
-    });
+    // The board records a reference in the same transaction. Its run_queued
+    // event reserves the reply once the scheduler has assigned a run ID.
+    const message =
+      taskId && scheduler
+        ? scheduler.record(taskId, write)
+        : this.#store.transaction(() => {
+            const row = write();
+            for (const target of planned)
+              if (!target.join)
+                replies.push(
+                  this.#timeline.reply(conversation.id, target.agentId, row),
+                );
+            return row;
+          });
 
     const joined: string[] = [];
+    let queuedTask;
     for (const target of planned) {
-      if (!target.join) continue;
+      if (!target.join && !scheduler) continue;
+      const { agentId, join: running } = target;
+      let prepared;
       try {
-        await this.#join(conversation, target.agentId, message);
-        joined.push(target.agentId);
+        prepared = await this.messageFor(conversation, agentId, message);
+        // A report may have landed while a file was being uploaded. Never
+        // deliver a steer to the next run that happens to own this lane.
+        if (
+          running &&
+          running === this.#joinable(conversation.id, agentId) &&
+          (await running.steer(prepared.text, prepared.images))
+        ) {
+          this.#conversations.setSeen(conversation.id, agentId, prepared.seen);
+          joined.push(agentId);
+          continue;
+        }
       } catch (error) {
-        // It could not join (the turn ended under it, the session would not take it): answer it as
-        // a reply of its own instead, so the words are not lost.
+        if (scheduler && !prepared) throw error;
         this.#warn(
-          `[conversations] could not steer ${target.agentId}: ${messageOf(error)}`,
-        );
-        replies.push(
-          this.#timeline.reply(conversation.id, target.agentId, message),
+          `[conversations] could not steer ${agentId}: ${messageOf(error)}`,
         );
       }
+      // A failed steer follows the same scheduling path as an explicit queue.
+      // Task work has to pass the board's dependency and worktree checks before
+      // it can enter the runtime queue.
+      if (scheduler && prepared) queuedTask = prepared;
+      else
+        replies.push(this.#timeline.reply(conversation.id, agentId, message));
     }
     if (joined.length !== planned.filter((target) => target.join).length)
       this.#timeline.setData(message.id, {
         ...message.data,
-        woke: replies.map((reply) => reply.agentId),
+        woke: planned
+          .filter((target) => !joined.includes(target.agentId))
+          .map((target) => target.agentId),
         joined,
       });
+    // A rejected steer must be recorded as a wake before the run selects
+    // the user message its reply belongs to.
+    if (taskId && scheduler && queuedTask)
+      scheduler.enqueue(taskId, queuedTask);
     const queueText = command ?? message.text;
     for (const reply of replies) {
       const agentId = reply.agentId ?? "";
@@ -484,7 +506,7 @@ export class Engine {
     this.#changed([conversation.id]);
     // After the row is written, whichever way the words came (a client's call, or a chat
     // platform's): a chat of one is named after the first thing said in it. Never waited for.
-    this.#onUserMessage?.(conversation.id, message.id);
+    if (!taskId) this.#onUserMessage?.(conversation.id, message.id);
     return this.#sent(this.#timeline.get(message.id) ?? message);
   }
 
@@ -498,48 +520,38 @@ export class Engine {
       message,
       replies,
       joined,
-      nobody: replies.length === 0 && joined.length === 0,
+      // A task can be waiting for an earlier run to finish before it
+      // reserves its reply. Its executor was already selected at send time.
+      nobody:
+        replies.length === 0 &&
+        joined.length === 0 &&
+        !(Array.isArray(message.data.woke) && message.data.woke.length),
     };
   }
 
-  /** Whether there is a turn to steer: the member's reply is running, and is not being stopped. */
-  #joinable(conversationId: string, agentId: string): boolean {
+  /** A submitted report closes the turn to new input, even while the
+   * runtime is finishing its last output. */
+  #joinable(conversationId: string, agentId: string): Running | undefined {
     const running = this.#running.get(laneKey(conversationId, agentId));
-    return (
-      running !== undefined &&
-      this.#timeline.get(running.replyId)?.status !== "stopping"
-    );
+    if (!running) return;
+    const reply = this.#timeline.get(running.replyId);
+    if (reply && reply.status !== "stopping" && !reply.data.taskReport)
+      return running;
   }
 
-  /**
-   * Put a message into the turn an agent is already running. It is told what it has not seen, like
-   * any wake, and the words arrive at the turn's next boundary.
-   */
-  async #join(
+  /** Prepare an incoming message for a live turn or its next scheduled run. */
+  messageFor(
     conversation: ConversationRecord,
     agentId: string,
     message: MessageRecord,
-  ): Promise<void> {
+  ) {
     const agent = this.#agents.require(agentId);
     const participant = this.#conversations.participant(
       conversation.id,
       agentId,
     );
-    const running = this.#running.get(laneKey(conversation.id, agentId));
-    if (participant?.sessionId == null || running === undefined)
-      throw new Error("there is no turn to join");
-    const told = await this.#briefingFor(
-      conversation,
-      participant,
-      message,
-      agent,
-      // A steer joins a session that is already running; never frame it as a fresh session even if
-      // `lastSeq` was reset to 0 mid-turn (for example after `#replace`).
-      true,
-    );
-    if (!(await running.steer(told.text, told.images)))
-      throw new Error("the runtime would not take the words");
-    this.#conversations.setSeen(conversation.id, agentId, told.seen);
+    if (!participant) throw new Error("The agent left this conversation.");
+    return this.#briefingFor(conversation, participant, message, agent, true);
   }
 
   /* ---------------------------------------------------------------- stop */
@@ -845,7 +857,7 @@ export class Engine {
       const files = filesOfRow(trigger);
       if (handing.images && files.length > 0) {
         const told = await this.#attachments.tell(
-          { kind: "conversation", id: conversation.id },
+          attachmentOwner(conversation),
           files,
           handing.onThisMachine,
           { machineId: agent.machineId, images: handing.images },
@@ -1262,7 +1274,7 @@ export class Engine {
     if (work.reviewing) return this.#runTurn(work, request);
     return this.#serial(id, agent.id, async () => {
       const conversation = this.#conversations.require(id);
-      const trigger = this.#timeline.lastUser(id)!;
+      const trigger = this.#timeline.lastTaskRequest(id)!;
       const reply =
         this.#timeline.active(id).find((row) => row.data.taskRunId === runId) ??
         this.#timeline.reply(id, agent.id, trigger);
@@ -1767,6 +1779,33 @@ export class Engine {
 
   /* ---------------------------------------------------------------- what an agent is told */
 
+  async #filesFor(
+    conversation: ConversationRecord,
+    shown: readonly MessageRecord[],
+    me: AgentSnapshot,
+  ) {
+    const handed = new Map<
+      string,
+      { lines: readonly string[]; images: readonly InputImage[] }
+    >();
+    let handing;
+    for (const row of shown) {
+      const files = filesOfRow(row);
+      if (files.length === 0) continue;
+      handing ??= await this.#files.handedTo(me);
+      handed.set(
+        row.id,
+        await this.#attachments.tell(
+          attachmentOwner(conversation),
+          files,
+          handing.onThisMachine,
+          { machineId: me.machineId, images: handing.images },
+        ),
+      );
+    }
+    return handed;
+  }
+
   /**
    * Every message, for a direct chat whose session is new and the conversation is not. Undefined
    * when there is nothing before the message that woke it.
@@ -1776,28 +1815,13 @@ export class Engine {
     trigger: MessageRecord,
     me: AgentSnapshot,
   ): Promise<(Briefing & { images: readonly InputImage[] }) | undefined> {
-    const handing = await this.#files.handedTo(me);
-    const rows = this.#timeline.after(conversation.id, 0);
-    const shown = rows.some((row) => row.id === trigger.id)
-      ? rows
-      : [...rows, trigger];
-    const handed = new Map<
-      string,
-      { lines: readonly string[]; images: readonly InputImage[] }
-    >();
-    for (const row of shown) {
-      const files = filesOfRow(row);
-      if (files.length === 0) continue;
-      handed.set(
-        row.id,
-        await this.#attachments.tell(
-          { kind: "conversation", id: conversation.id },
-          files,
-          handing.onThisMachine,
-          { machineId: me.machineId, images: handing.images },
-        ),
-      );
-    }
+    // The reserved reply and later queued messages are not prior history.
+    const history = this.#timeline
+      .after(conversation.id, 0)
+      .filter((row) => row.seq < trigger.seq);
+    if (!history.length) return undefined;
+    const shown = [...history, trigger];
+    const handed = await this.#filesFor(conversation, shown, me);
     const transferred = messageHandoff({
       meName: me.name,
       rows: shown,
@@ -1827,30 +1851,15 @@ export class Engine {
     me: AgentSnapshot,
     joining = false,
   ): Promise<Briefing & { images: readonly InputImage[] }> {
-    // Placed before `briefing` is called: `filesOf` stays synchronous, and a push onto another
-    // machine is the only thing here that waits.
-    const handing = await this.#files.handedTo(me);
-    const rows = this.#timeline.after(conversation.id, participant.lastSeq);
+    // The task scheduler delivers each pending message explicitly. Replaying
+    // unseen rows here would leak queued messages into an earlier steer.
+    const rows = conversation.taskId
+      ? [trigger]
+      : this.#timeline.after(conversation.id, participant.lastSeq);
     const shown = rows.some((row) => row.id === trigger.id)
       ? rows
       : [...rows, trigger];
-    const handed = new Map<
-      string,
-      { lines: readonly string[]; images: readonly InputImage[] }
-    >();
-    for (const row of shown) {
-      const files = filesOfRow(row);
-      if (files.length === 0) continue;
-      handed.set(
-        row.id,
-        await this.#attachments.tell(
-          { kind: "conversation", id: conversation.id },
-          files,
-          handing.onThisMachine,
-          { machineId: me.machineId, images: handing.images },
-        ),
-      );
-    }
+    const handed = await this.#filesFor(conversation, shown, me);
     return {
       ...briefing({
         conversation: conversation.name,

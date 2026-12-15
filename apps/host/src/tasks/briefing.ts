@@ -1,6 +1,5 @@
 // Task instructions and attachments, adapted from eta (MIT, see VENDORED.md).
 import type { InputImage } from "@botiverse/oar";
-import { commentEntry, type MessageView } from "@eta/client-contracts";
 import type { AgentSnapshot } from "../agents";
 import { AgentFiles } from "../agent-files";
 import { MAX_IMAGES, type Attachments } from "../attachments";
@@ -26,16 +25,6 @@ const REPORTING =
   "waits blocked until they answer, and their answer starts your next run in this session. Ask " +
   "only when the answer changes the work, and you cannot pick a reasonable default yourself.\n" +
   "- When the work is done, or you cannot go on for a reason other than a question, call " +
-  "finish_task with a summary: what you did, the result, and what the user should check. It moves " +
-  "the task to review and posts the summary in the conversation. A run that stops without calling " +
-  "it is reminded once, then fails.";
-
-/** The same, for a run that carries the task on: this round, in the session it already has. */
-const ROUND_REPORTING =
-  "- comment_task posts a progress note on the task.\n" +
-  "- To have the user decide something, call ask_user with the question: this run ends, the task " +
-  "waits blocked until they answer, and their answer starts your next run in this session.\n" +
-  "- When this round is done, or you cannot go on for a reason other than a question, call " +
   "finish_task with a summary: what you did, the result, and what the user should check. It moves " +
   "the task to review and posts the summary in the conversation. A run that stops without calling " +
   "it is reminded once, then fails.";
@@ -130,42 +119,6 @@ export class TaskBriefing {
     });
   }
 
-  async message(task: Task, message: MessageView) {
-    const { files, delivery } = commentEntry(message.data);
-    const who =
-      message.author === "user"
-        ? "the user"
-        : (this.deps.agents.get(message.agentId ?? "")?.name ??
-          "another agent");
-    const executor = executorOf(task);
-    const agent = executor ? this.deps.agents.get(executor) : undefined;
-    let lines: string[] = [];
-    let images: readonly InputImage[] = [];
-    if (files.length > 0) {
-      // Unknown, it takes none: a prompt carrying an image the runtime refuses fails the turn.
-      const handed = await this.#files.handedTo(agent);
-      const told = await this.deps.attachments.tell(
-        { kind: "task", id: task.id },
-        files,
-        handed.onThisMachine,
-        { machineId: agent?.machineId ?? null, images: handed.images },
-      );
-      lines = [
-        "",
-        files.length === 1
-          ? "It carries this file:"
-          : "It carries these files:",
-        ...told.lines,
-      ];
-      images = told.images;
-    }
-    const said: Said = {
-      text: `A comment from ${who} on task #${task.number}:\n\n${message.text}${lines.length ? `\n${lines.join("\n")}` : ""}`,
-      ...(images.length ? { images } : {}),
-    };
-    return { said, delivery };
-  }
-
   async initial(
     task: Task,
     agent: AgentSnapshot,
@@ -174,15 +127,16 @@ export class TaskBriefing {
     carriesOn: boolean,
     words: readonly Said[],
   ) {
-    const told = reviewing
-      ? // The work is in the projects, whichever directory this agent answers from.
-        this.#reviewBrief(task, agent.name, where, carriesOn)
-      : carriesOn
-        ? this.#carryOnOf(task, where, words.length > 0)
-        : this.#promptOf(task, where);
-    let prompt = told;
-    // The description's files go with the first brief (and a first mention), as a comment's do
-    // with the comment: a path to open, and pictures as images when the runtime takes them.
+    // A continuing session already has its task and worktree instructions.
+    // After a restart the queue can outlive the in-memory message list.
+    let prompt = "";
+    if (reviewing)
+      prompt = this.#reviewBrief(task, agent.name, where, carriesOn);
+    else if (!carriesOn) prompt = this.#promptOf(task, where);
+    else if (!words.length)
+      prompt =
+        "Open get_task and answer the latest request on the task timeline.";
+
     let images: InputImage[] = [];
     if (!carriesOn && task.descriptionAttachments.length > 0) {
       const files = await this.#descriptionFiles(task, agent);
@@ -190,8 +144,9 @@ export class TaskBriefing {
         prompt = `${prompt}\n\n${files.lines.join("\n")}`;
       images = [...files.images];
     }
-    if (words.length > 0)
-      prompt = `${prompt}\n\n${words.map((item) => item.text).join("\n\n")}`;
+    prompt = [prompt, ...words.map((item) => item.text)]
+      .filter(Boolean)
+      .join("\n\n");
     images = [...images, ...words.flatMap((item) => item.images ?? [])].slice(
       0,
       MAX_IMAGES,
@@ -243,36 +198,6 @@ export class TaskBriefing {
     ]
       .filter((part) => part !== undefined)
       .join("\n\n");
-  }
-
-  /**
-   * What a run that continues the task's session is told instead of the brief: the task and the
-   * project are already above it, so it is told where the task stands now, that what was said on it
-   * follows below, and how to report again. Repeating the brief would only bury the comment it is
-   * here for. Nothing below it happens when the host was restarted between the comment and this
-   * run — what is left to read is on the task, and it is told to look.
-   */
-  #carryOnOf(task: Task, where: readonly Where[], hasWords: boolean): string {
-    const standing: Record<string, string> = {
-      in_review:
-        "It is in review: you reported it, and what follows is the user's answer to that — a change " +
-        "they want on top of what you did, or the thing you asked them for.",
-      blocked:
-        "You stopped because you needed the user. What follows is what they said, which may be the " +
-        "answer you were waiting for.",
-    };
-    return [
-      `You are the executor of task #${task.number}, "${task.title}", again. This is the session your earlier run worked in: what you read, changed and reported above is your own work, and the task came back to you because something was said on it.`,
-      `## Where the task stands\n\n${
-        standing[task.status] ??
-        `It is [${task.status}] and being worked on: what follows is what people on the task want of it now.`
-      }\n\nRead what is above before you read the project again, and do not redo what you already did. get_task shows the whole task with its timeline, including anything changed since you were first briefed.`,
-      `## Where you work\n\n${workingInAll(where)}`,
-      `## Reporting\n\n${ROUND_REPORTING}\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.`,
-      hasWords
-        ? "What was said on the task is below."
-        : "Nothing was left for you to read below it: open get_task, and answer what its timeline last asked of the task.",
-    ].join("\n\n");
   }
 
   /** The task creator reviews a submitted result if the board's review option is enabled. */

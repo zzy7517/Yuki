@@ -128,7 +128,7 @@ function setup() {
     },
     warn: () => {},
     now: () => now,
-    taskTools: async () => ({
+    conversationTools: async () => ({
       server: { type: "http", name: "tools", url: "http://localhost" },
       close: async () => {},
     }),
