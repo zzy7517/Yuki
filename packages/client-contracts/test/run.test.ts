@@ -1,7 +1,6 @@
 import type { AgentMessage, ViewMessageRow } from "../src/index";
 import { describe, expect, it } from "vitest";
 import {
-  groupBlocks,
   logBlocks,
   runBlocks,
   savedSteps,
@@ -608,54 +607,5 @@ describe("a run's log", () => {
       undefined,
     );
     expect(blocks).toEqual([]);
-  });
-});
-
-describe("folding a log", () => {
-  const done = (id: string, name: string, input: object = { path: id }) => ({
-    type: "tool" as const,
-    id,
-    name,
-    input,
-    status: "completed" as const,
-  });
-
-  it("folds three calls to one tool in a row into a group", () => {
-    const items = groupBlocks([
-      done("a", "Read"),
-      done("b", "Read"),
-      done("c", "Read"),
-      done("d", "Write"),
-    ]);
-    expect(items.map((item) => item.type)).toEqual(["group", "tool"]);
-    expect(items[0]).toMatchObject({
-      name: "Read",
-      tools: [{ id: "a" }, { id: "b" }, { id: "c" }],
-    });
-  });
-
-  it("leaves two in a row, commands and calls still at work as they are", () => {
-    const items = groupBlocks([
-      done("a", "Read"),
-      done("b", "Read"),
-      { type: "text", id: "t", text: "hm" },
-      done("c", "Bash", { command: "ls" }),
-      done("d", "Bash", { command: "ls" }),
-      done("e", "Bash", { command: "ls" }),
-      { ...done("f", "Read"), status: "running" },
-      done("g", "Read"),
-      done("h", "Read"),
-    ]);
-    expect(items.map((item) => item.id)).toEqual([
-      "a",
-      "b",
-      "t",
-      "c",
-      "d",
-      "e",
-      "f",
-      "g",
-      "h",
-    ]);
   });
 });

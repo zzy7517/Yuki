@@ -8,7 +8,6 @@ import type {
 } from "../src/index";
 import { encodeFrame } from "@eta/client-wire-proto";
 import { describe, expect, it } from "vitest";
-import { stateSection } from "../src/index";
 
 const sections = {
   core: { session: "s1", cwd: "/work", running: false },
@@ -135,14 +134,11 @@ describe("existing business JSON on the generic pipe", () => {
       },
     };
     expect(JSON.parse(encodeFrame(hello))).toEqual(hello);
+    expect(sections.transcript?.messages[0]?.message.role).toBe("user");
+    expect(sections.core?.session).toBe("s1");
     expect(
-      stateSection(snapshot, "transcript")?.messages[0]?.message.role,
-    ).toBe("user");
-    expect(stateSection(snapshot, "core")?.session).toBe("s1");
-    expect(
-      stateSection(snapshot, "systems")?.rows.find(
-        (row) => row.kind === "run_failed",
-      )?.args.error,
+      sections.systems?.rows.find((row) => row.kind === "run_failed")?.args
+        .error,
     ).toBe("model_unavailable: acme/fast");
     // A history page from a server that predates system rows still reads.
     const older: SessionHistoryResult = {
@@ -150,7 +146,6 @@ describe("existing business JSON on the generic pipe", () => {
       rows: sections.transcript.messages,
     };
     expect(older.systems ?? []).toEqual([]);
-    expect(stateSection(snapshot, "prompt")).toBeUndefined();
   });
   it("preserves operation names and request payloads", () => {
     const call: OperationCall<"tasks"> = {

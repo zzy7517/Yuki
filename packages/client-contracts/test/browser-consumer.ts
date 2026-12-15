@@ -7,7 +7,7 @@ import type {
   SessionViewSubagent,
 } from "@eta/client-contracts";
 import type { CallFrame } from "@eta/client-wire-proto";
-import { OPERATION_ACTIONS, stateSection } from "@eta/client-contracts";
+import { OPERATION_ACTIONS } from "@eta/client-contracts";
 import { encodeFrame, stateDiff } from "@eta/client-wire-proto";
 
 const create: OperationCall<"tasks"> = {
@@ -38,7 +38,7 @@ const state = {
   sections: { core: { session: "s1", running: false } },
   revisions: { core: "1" },
 };
-stateSection(state, "core")?.session satisfies string | undefined;
+state.sections.core.session satisfies string;
 stateDiff(undefined, state);
 const btw: SessionViewBtwThread = {
   id: "t",

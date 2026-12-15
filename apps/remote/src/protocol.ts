@@ -54,7 +54,6 @@ import type {
   WorktreeFacts,
   WorktreeRemoval,
 } from "@yuki/reposcan";
-import { StringDecoder } from "node:string_decoder";
 import type { ProjectFilesOp } from "./project-files";
 
 /** The protocol's major version: a daemon of another one is not spoken to. */
@@ -826,23 +825,6 @@ export class SentinelReader {
           preamble: `${this.preamble}(no sentinel within ${MAX_PREAMBLE} bytes)\n`,
         };
       }
-    }
-  }
-}
-
-/** Reads newline-delimited text: the framing MCP uses between a CLI and its server. */
-export class LineReader {
-  #buffer = "";
-  #decoder = new StringDecoder("utf8");
-  constructor(private readonly onLine: (line: string) => void) {}
-  write(chunk: Buffer): void {
-    this.#buffer += this.#decoder.write(chunk);
-    for (;;) {
-      const cut = this.#buffer.indexOf("\n");
-      if (cut === -1) break;
-      const line = this.#buffer.slice(0, cut).replace(/\r$/, "");
-      this.#buffer = this.#buffer.slice(cut + 1);
-      if (line.trim() !== "") this.onLine(line);
     }
   }
 }

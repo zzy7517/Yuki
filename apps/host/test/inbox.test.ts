@@ -11,7 +11,6 @@ import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Store } from "../src/store";
 import {
   eventFromTask,
-  snoozeDeadline,
   TaskInbox,
   type InboxActivity,
   type InboxTaskFacts,
@@ -215,14 +214,6 @@ describe("what opens an inbox row", () => {
     expect(
       eventFromTask(task({ archived: true, activities: [failed] })),
     ).toEqual({ type: "archive" });
-  });
-
-  it("moves a day-long snooze that lands overnight to 09:00, and leaves an hour alone", () => {
-    const night = new Date(2026, 11, 9, 23, 0, 0, 0).getTime();
-    const landed = new Date(snoozeDeadline(night, "1d"));
-    expect(landed.getHours()).toBe(9);
-    expect(landed.getDate()).toBe(11);
-    expect(snoozeDeadline(night, "1h") - night).toBe(60 * 60 * 1000);
   });
 });
 

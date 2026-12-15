@@ -1,11 +1,6 @@
 import type { TaskActor } from "@eta/client-contracts";
-import { View } from "nsh";
-import { Label, row } from "../../components";
-import { AgentFace, UserFace } from "../../components/agent-face";
-import { space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { PRODUCT } from "../../product";
-import { useHost } from "../../services/host";
 
 type AgentLookup = (
   id: string | null | undefined,
@@ -32,26 +27,4 @@ export function ownerLine(
   const assignee = task.assigneeAgentId;
   if (!assignee || assignee === task.createdBy.agentId) return creator;
   return `${actorLabel({ kind: "agent", agentId: assignee }, agent)} · ${creator}`;
-}
-
-/** An actor as a face and a name: its own face for an agent, the user's for anyone else. */
-export function ActorName(props: { actor: TaskActor; size: number }) {
-  const host = useHost();
-  return (
-    <View style={{ ...row, gap: space[4], flex: 1, minWidth: 0 }}>
-      {props.actor.kind === "agent" ? (
-        <AgentFace id={props.actor.agentId} size={props.size} />
-      ) : (
-        <UserFace size={props.size} />
-      )}
-      <Label
-        variant="small"
-        weight={weight.strong}
-        lines={1}
-        style={{ flexShrink: 1 }}
-      >
-        {actorLabel(props.actor, host.agent)}
-      </Label>
-    </View>
-  );
 }

@@ -174,29 +174,6 @@ function planItems(input: Fields, details: Fields): PlanItem[] {
   return one === undefined ? [] : [one];
 }
 
-/** How many lines a patch adds and removes. */
-export function patchCounts(files: readonly FilePatch[]): {
-  added: number;
-  removed: number;
-} {
-  let added = 0;
-  let removed = 0;
-  for (const file of files)
-    for (const line of file.patch.split("\n")) {
-      if (line.startsWith("+++") || line.startsWith("---")) continue;
-      if (line.startsWith("+")) added += 1;
-      else if (line.startsWith("-")) removed += 1;
-    }
-  return { added, removed };
-}
-
-/** The exit code a command reported, when it reported one. */
-export function exitCodeOf(block: ToolBlock): number | null | undefined {
-  if (!isRecord(block.details)) return undefined;
-  const code = block.details.exitCode;
-  return typeof code === "number" || code === null ? code : undefined;
-}
-
 /** Where a command's whole output went when what it printed was cut. */
 export function fullOutputOf(block: ToolBlock): string | undefined {
   if (!isRecord(block.details)) return undefined;
@@ -215,15 +192,6 @@ export function childrenOf(block: ToolBlock): ChildStep[] {
       ((child.kind === "tool" && typeof child.name === "string") ||
         (child.kind === "text" && typeof child.text === "string")),
   );
-}
-
-/** A terminal's colour and cursor codes, which read as noise outside one. */
-const ANSI =
-  // eslint-disable-next-line no-control-regex
-  /\u001B\[[\d;?]*[\u0020-\u002F]*[\u0040-\u007E]|\u001B\][^\u0007]*\u0007/g;
-
-export function withoutAnsi(text: string): string {
-  return text.replace(ANSI, "");
 }
 
 /**

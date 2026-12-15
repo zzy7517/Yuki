@@ -4,7 +4,6 @@ import {
   captainOutcomeOperationId,
   captainProposalOf,
   isCaptainOutcome,
-  isCaptainReview,
 } from "../src/index";
 
 const OPERATION = "6f1c2a3b-0d4e-4f5a-8b6c-7d8e9f0a1b2c";
@@ -99,45 +98,6 @@ describe("the message that tells Captain how a proposal ended", () => {
     expect(
       captainOutcomeOperationId(message({ text: "hello" })),
     ).toBeUndefined();
-  });
-});
-
-describe("a Captain review prompt row", () => {
-  it("matches structured data.captainReview or <captain-review> tags on system messages only", () => {
-    expect(
-      isCaptainReview(
-        message({ data: { captainReview: { reviewIds: ["r1"] } } }),
-      ),
-    ).toBe(true);
-    expect(
-      isCaptainReview(
-        message({
-          text: "<captain-review>\n1. [task_stalled] stalled\n</captain-review>",
-        }),
-      ),
-    ).toBe(true);
-    expect(
-      isCaptainReview(
-        message({
-          author: "user",
-          data: { captainReview: { reviewIds: ["r1"] } },
-        }),
-      ),
-    ).toBe(false);
-    expect(
-      isCaptainReview(
-        message({
-          kind: "system",
-          text: "<captain-review>\n1. [task_stalled] stalled\n</captain-review>",
-        }),
-      ),
-    ).toBe(false);
-    expect(
-      isCaptainReview(message({ text: "unclosed <captain-review>" })),
-    ).toBe(false);
-    expect(isCaptainReview(message({ text: "plain system message" }))).toBe(
-      false,
-    );
   });
 });
 
