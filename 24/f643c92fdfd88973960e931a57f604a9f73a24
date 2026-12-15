@@ -1,0 +1,27 @@
+apps/client/src/services/machine-refusal.ts
+  s_f3bcecdc6af612::t_6a60185f6d3bb4 93-100
+apps/client/src/pages/chat/run/member-context.tsx
+  s_f3bcecdc6af612::t_6a60185f6d3bb4 40-47
+apps/host/test/e2e.test.ts
+  s_f3bcecdc6af612::t_6a60185f6d3bb4 226-233
+packages/client-contracts/src/product.ts
+  s_f3bcecdc6af612::t_6a60185f6d3bb4 431-438
+packages/runtimes/test/offer.test.ts
+  s_f3bcecdc6af612::t_6a60185f6d3bb4 71-78,109-112,114,178-185
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "24f643c92fdfd88973960e931a57f604a9f73a24",
+  "prompts": {},
+  "sessions": {
+    "s_f3bcecdc6af612": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e9-c5c4-7a43-9a42-28a4eaeece7a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
