@@ -129,6 +129,10 @@ export const OPERATION_ACTIONS = {
     "removeFromProject",
   ],
   sessions: [
+    "nativeActions",
+    "fork",
+    "sideQuestion",
+    "structuredOutput",
     "setGoal",
     "clearGoal",
     "resources",
@@ -212,6 +216,14 @@ export interface OperationResults extends UnknownResults {
     scanTask: PullRequestsScanTaskResult;
   };
   sessions: {
+    nativeActions: {
+      fork: boolean;
+      sideQuestion: boolean;
+      structuredOutput: boolean;
+    };
+    fork: { conversationId: string; name: string };
+    sideQuestion: { answer: string; usage?: { input: number; output: number } };
+    structuredOutput: { json: string };
     /** Whether the session took the goal: the runtime's own answer, and false when it has none. */
     setGoal: { set: boolean };
     clearGoal: { cleared: boolean };
@@ -497,6 +509,10 @@ export interface PullRequestArgs {
  * session is working to, and `tokenBudget` caps what it spends on it.
  */
 export interface SessionArgs {
+  nativeActions: { session: string };
+  fork: { session: string; name: string };
+  sideQuestion: { session: string; question: string };
+  structuredOutput: { session: string; prompt: string; schema: string };
   setGoal: {
     session: string;
     objective: string;

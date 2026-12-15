@@ -63,6 +63,7 @@ import {
 import { RUNTIME_UNNAMED, type Offering } from "@yuki/runtimes";
 import { type SessionRecord, Sessions, type TaskToolServer } from "./sessions";
 import { machineInSentence } from "./sessions/failure";
+import { structuredRequest } from "./sessions/structured";
 import { Settings } from "./settings";
 import type { SshHosts } from "./ssh/hosts";
 import { shellQuote } from "./ssh/run";
@@ -1339,7 +1340,124 @@ export function registerProduct(deps: ProductDeps): Product {
 
   const sessionOf = (args: Args): SessionRecord =>
     sessions.require(args.string("session"));
+  const sourceOf = (args: Args) => {
+    const source = sessionOf(args);
+    if (
+      source.retired ||
+      source.purpose !== "chat" ||
+      !source.conversationId ||
+      source.taskId !== null
+    )
+      throw new Refusal("inactive_session", "Choose an active chat session");
+    const chat = engine.conversations.require(source.conversationId);
+    const member = engine.conversations.participant(chat.id, source.agentId);
+    const agent = agents.require(source.agentId);
+    if (
+      chat.archived ||
+      member?.sessionId !== source.id ||
+      agent.runtime !== source.runtime
+    )
+      throw new Refusal("inactive_session", "The chat session has changed");
+    const bound = chat.projectIds.map((id) => projects.require(id));
+    membersOn(bound, [agent.id]);
+    return { source, chat, agent, bound };
+  };
   offs.push(
+    op(
+      wire,
+      "sessions",
+      "nativeActions",
+      async (args) => {
+        const { source, agent } = sourceOf(args);
+        return (await sessions.nativeActions(source, agent)).available;
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "sessions",
+      "sideQuestion",
+      async (args) => {
+        const { source, agent } = sourceOf(args);
+        const question = args.string("question");
+        if (question.length > 64_000)
+          throw new Refusal("question_too_long", "Question too long");
+        const actions = await sessions.nativeActions(source, agent);
+        return actions.ask(question);
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "sessions",
+      "structuredOutput",
+      async (args) => {
+        const { source, agent } = sourceOf(args);
+        const request = structuredRequest(args.string("schema"));
+        const prompt = args.string("prompt");
+        if (prompt.length > 64_000)
+          throw new Refusal("question_too_long", "Prompt too long");
+        const result = await sessions.oneshot(agent, {
+          conversationId: source.conversationId,
+          cwd: source.cwd,
+          prompt,
+          outputSchema: request.schema,
+          name: "JSON",
+          timeoutMs: 120_000,
+        });
+        if (result.end.status !== "completed")
+          throw new Refusal(
+            "structured_failed",
+            result.timedOut
+              ? "The JSON request timed out"
+              : "The JSON request failed",
+          );
+        return {
+          json: request.result(
+            result.structuredOutput,
+            source.runtime === "codex" ? result.text : undefined,
+          ),
+        };
+      },
+      { unordered: true },
+    ),
+    op(wire, "sessions", "fork", async (args) => {
+      const { source, chat, agent, bound } = sourceOf(args);
+      const name = args.string("name").trim();
+      if (name.length > 160 || name.includes("\0"))
+        throw new Refusal("invalid_name", "Use a name of up to 160 characters");
+      if (!source.nativeId || sessions.live(source.id)?.running)
+        throw new Refusal(
+          "session_busy",
+          "Wait for the current reply to finish",
+        );
+      // The child needs its own id and scoped MCP tools before the CLI starts.
+      // Only publish the new conversation after the runtime has accepted the fork.
+      const child = engine.conversations.create(
+        { name, agentIds: [agent.id], projectIds: chat.projectIds },
+        { projects: bound, agentOf },
+      );
+      try {
+        const record = sessions.ensure(agent, child.id, source.cwd);
+        await sessions.open(record, agent, name, {
+          forkFrom: source.nativeId,
+          hostQuestions: true,
+          additionalDirectories: bound.slice(1).map((project) => project.path),
+        });
+      } catch (error) {
+        await sessions.clearConversation(child.id);
+        store.run(
+          "DELETE FROM conversation WHERE id = ? AND last_seq = 0",
+          child.id,
+        );
+        // A concurrent list refresh may have seen the provisional row.
+        listsMoved();
+        throw error;
+      }
+      showConversation(child.id);
+      listsMoved();
+      return { conversationId: child.id, name };
+    }),
     op(wire, "sessions", "setGoal", async (args) => {
       const budget = args.optionalInteger("tokenBudget");
       return {

@@ -1,3 +1,4 @@
+import { NativeActions } from "./native-actions";
 import type {
   ConversationInfo,
   ConversationMemberUsage,
@@ -237,6 +238,13 @@ export function ConversationMembers(props: {
                   {(session) => (
                     <>
                       <NativeGoal session={session()} />
+                      <If when={!props.info?.archived}>
+                        <NativeActions
+                          session={session()}
+                          busy={activeReply(entry().status)}
+                          title={props.info?.name ?? ""}
+                        />
+                      </If>
                       <MemberStats
                         session={session()}
                         model={host.agent(entry().agentId)?.model}

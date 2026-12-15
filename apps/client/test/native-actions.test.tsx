@@ -1,0 +1,24 @@
+import { expect, open, test } from "nsh/test";
+test("a member can fork, ask aside, or request JSON without sending a chat message", async () => {
+  const app = await open("./fixtures/native-actions.tsx", {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+  });
+  await app.waitFor("label:Session actions");
+  expect(app.texts().join(" ")).not.toContain("sessions.nativeActions");
+  await app.press("label:Session actions");
+  await app.waitFor("label:Fork");
+  await app.press("label:Fork");
+  await app.press("label:Create chat");
+  await app.waitFor("text:Open “Plan · fork” in your chat list to continue.");
+  await app.press("label:Ask aside");
+  await app.type("label:Question", "What?");
+  await app.press("label:Send request");
+  await app.waitFor("text:Aside What?");
+  await app.press("label:JSON");
+  await app.type("label:JSON prompt", "Value");
+  await app.press("label:Send request");
+  await app.waitFor('text:{"answer":"Value"}');
+  expect(app.texts().join(" ")).toContain("sessions.structuredOutput first");
+});

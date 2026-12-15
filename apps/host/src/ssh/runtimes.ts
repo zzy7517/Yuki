@@ -637,6 +637,22 @@ export class ThinRuntime implements Runtime {
     });
   }
 
+  readonly sideQuestion: NonNullable<Runtime["sideQuestion"]> = async (
+    _installation,
+    options,
+  ) =>
+    this.runtimes.rpc(
+      "session.sideQuestion",
+      {
+        runtimeId: this.id,
+        cwd: options.cwd,
+        sessionId: options.sessionId,
+        question: options.question,
+        ...(options.model === undefined ? {} : { model: options.model }),
+      },
+      90_000,
+    );
+
   /** Open a session on the machine for whoever asks by name; the host opens through `RemoteRuntimes.open`. */
   readonly session = async (
     installation: AvailableInstallation,

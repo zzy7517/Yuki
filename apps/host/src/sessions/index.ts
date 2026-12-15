@@ -210,11 +210,13 @@ class Gone extends Error {
 
 /** How a turn went, and everything the session gained while it was under way. */
 export interface RunOutcome {
+  structuredOutput?: unknown;
   end: RunEnd;
   rows: AgentMessage[];
 }
 
 interface Turn {
+  structuredOutput?: unknown;
   /** The run's own id, for as long as it runs. */
   id: string;
   fold: Fold;
@@ -536,6 +538,10 @@ const HELD_KINDS = new Set([
 
 /** What one turn of a conversation asks of the session it opens. */
 export interface TurnOpen {
+  /** Present only on the first open of a new chat copied from a native session. */
+  forkFrom?: string;
+  /** Structured requests run in their own short-lived session. */
+  outputSchema?: SessionOptions["outputSchema"];
   /** A one-seat chat: open with `userQuestions: "host"` when the runtime accepts it. */
   hostQuestions?: boolean;
   /** A question the runtime asked during the turn, or null when it took the question back. */
@@ -1384,6 +1390,8 @@ export class Live {
         event.receivedAt,
         event.outcome.kind === "completed",
       );
+      if (event.outcome.kind === "completed")
+        turn.structuredOutput = event.outcome.structuredOutput;
       this.#finish(turn, endOf(event.outcome));
       return;
     }
@@ -1550,7 +1558,13 @@ export class Live {
 
   async #outcome(turn: Turn): Promise<RunOutcome> {
     const end = await turn.done;
-    return { end, rows: turn.rows };
+    return {
+      end,
+      rows: turn.rows,
+      ...(turn.structuredOutput === undefined
+        ? {}
+        : { structuredOutput: turn.structuredOutput }),
+    };
   }
 
   /** The generation in flight: an estimate of its rate, once it has written for a moment. */
@@ -1921,8 +1935,9 @@ export class Sessions {
     input: {
       /** The chat whose spending this is; null for a turn that belongs to no chat. */
       conversationId: string | null;
-      /** Where it opens: the agent's own directory, so nothing of a project is in reach. */
+      /** Title requests use the agent's own directory. Structured output uses the selected project. */
       cwd: string;
+      outputSchema?: SessionOptions["outputSchema"];
       /** What it is asked, word for word. */
       prompt: string;
       /** What the session is called while it is open. */
@@ -1932,6 +1947,7 @@ export class Sessions {
     },
   ): Promise<{
     text: string;
+    structuredOutput?: unknown;
     end: RunEnd;
     elapsedMs: number;
     /** The turn ran out of time: it was stopped, and `text` is nothing. */
@@ -1964,6 +1980,7 @@ export class Sessions {
     let timedOut = false;
     const running = this.run(record, agent, input.prompt, input.name, {
       verbatim: true,
+      outputSchema: input.outputSchema,
       // Asked once the runtime session is open and before it is given the words: a turn whose time
       // ran out while its session was still being opened asks nothing of it.
       go: () => !timedOut,
@@ -1993,7 +2010,17 @@ export class Sessions {
         };
       }
       return {
-        text: answerOf(outcome.rows),
+        text:
+          input.outputSchema && record.runtime === "codex"
+            ? answerOf(
+                outcome.rows
+                  .filter((row) => row.role === "assistant")
+                  .slice(-1),
+              )
+            : answerOf(outcome.rows),
+        ...(outcome.structuredOutput === undefined
+          ? {}
+          : { structuredOutput: outcome.structuredOutput }),
         end: outcome.end,
         elapsedMs: Date.now() - started,
         timedOut: false,
@@ -2049,6 +2076,7 @@ export class Sessions {
       turn?.hostQuestions === true,
       turn?.onAsk,
       turn?.additionalDirectories ?? [],
+      turn,
     ).finally(() => this.#opening.delete(record.id));
     this.#opening.set(record.id, started);
     const live = await started;
@@ -2335,6 +2363,49 @@ export class Sessions {
     return (
       (await this.#live.get(recordId)?.steer(text, images, origin)) ?? false
     );
+  }
+
+  /** Read against the installed version, on the session's own machine. */
+  async nativeActions(record: SessionRecord, agent: AgentSnapshot) {
+    const machine = this.#machineNamed(agent.machineId);
+    const runtime = this.#runtimeOf(record.runtime, machine);
+    if (!runtime) throw new Unavailable("The runtime is not available");
+    const installation = await this.#installed(runtime, record, machine);
+    const refused = refusalsOf(runtime, installation);
+    const nativeId = record.nativeId;
+    const sideQuestion =
+      runtime.sideQuestion !== undefined &&
+      runtime.sessionCapabilities?.(installation).sideQuestion === true;
+    return {
+      available: {
+        fork: nativeId !== null && refused.fork === undefined,
+        sideQuestion: nativeId !== null && sideQuestion,
+        structuredOutput: refused.outputSchema === undefined,
+      },
+      ask: async (question: string) => {
+        if (!sideQuestion || !runtime.sideQuestion || nativeId === null)
+          throw new Unavailable("This session does not support side questions");
+        const result = await runtime.sideQuestion(installation, {
+          sessionId: nativeId,
+          cwd: record.cwd,
+          question,
+          timeoutMs: 60_000,
+          ...(record.model === null ? {} : { model: record.model }),
+        });
+        if (result.kind !== "ok") throw new Unavailable(result.reason);
+        return {
+          answer: result.answer,
+          ...(result.usage
+            ? {
+                usage: {
+                  input: result.usage.input,
+                  output: result.usage.output,
+                },
+              }
+            : {}),
+        };
+      },
+    };
   }
 
   /** Set the runtime's native goal. False when this session has none. */
@@ -2800,6 +2871,7 @@ export class Sessions {
     hostQuestions: boolean,
     onAsk: ((ask: ChatAsk | null) => void) | undefined,
     directories: readonly string[],
+    request?: TurnOpen,
   ): Promise<Live> {
     // A process being let go still holds the conversation: the next one waits for it to be gone.
     await this.#lettingGo.get(first.id);
@@ -2816,6 +2888,16 @@ export class Sessions {
           : `${first.runtime} is not a runtime that SSH host has`,
       );
     const installation = await this.#installed(runtime, first, machineId);
+    if (request?.forkFrom !== undefined && first.nativeId !== null)
+      throw new Unavailable("A fork requires a fresh session");
+    const refused = refusalsOf(runtime, installation);
+    if (request?.forkFrom !== undefined && refused.fork !== undefined)
+      throw new Unavailable(refused.fork);
+    if (
+      request?.outputSchema !== undefined &&
+      refused.outputSchema !== undefined
+    )
+      throw new Unavailable(refused.outputSchema);
     // A level nobody asked for needs no list from the runtime (which can be slow to give one).
     const askEffort =
       agent.thinkingLevel === null
@@ -2838,6 +2920,7 @@ export class Sessions {
       tools,
       hostQuestions,
       directories,
+      request,
     );
     let record = first;
     let started: { session: Session; instructed: boolean };
@@ -2883,6 +2966,13 @@ export class Sessions {
       throw error;
     }
     const { session } = started;
+    if (request?.forkFrom !== undefined && session.id === request.forkFrom) {
+      // Never dispose a live source if a broken adapter handed us the same object.
+      if (![...this.#live.values()].some((live) => live.session === session))
+        await session.dispose().catch(() => undefined);
+      await tools?.close().catch(() => undefined);
+      throw new Unavailable("The runtime did not create a separate session");
+    }
     record.usageSeq = null;
     if (record.runtime === "codex") record.chargedUsage = null;
     const live = new Live({
@@ -2949,6 +3039,7 @@ export class Sessions {
     tools: TaskToolServer | undefined,
     hostQuestions: boolean,
     directories: readonly string[],
+    request?: TurnOpen,
   ): {
     build: (kept: Kept) => SessionOptions;
     instructed: boolean;
@@ -2999,6 +3090,12 @@ export class Sessions {
           ...(model === null ? {} : { model }),
           ...(kept.effort && effort !== undefined ? { effort } : {}),
           ...(record.nativeId === null ? {} : { resume: record.nativeId }),
+          ...(request?.forkFrom === undefined
+            ? {}
+            : { resume: request.forkFrom, fork: {} }),
+          ...(request?.outputSchema === undefined
+            ? {}
+            : { outputSchema: request.outputSchema }),
           // Told on every open, continued or not: a continued conversation that is not told keeps
           // the words only until its next compaction, and then forgets them — unless the runtime
           // declares the saved ones stay (`keeps`), or answered that it would not take them.

@@ -198,6 +198,17 @@ export interface Methods {
     AuthStatus,
     typeof ErrorCode.unknown_runtime
   >;
+  readonly "session.sideQuestion": Method<
+    {
+      runtimeId: string;
+      sessionId: string;
+      cwd: string;
+      question: string;
+      model?: string;
+    },
+    import("@botiverse/oar").SideQuestionResult,
+    typeof ErrorCode.unknown_runtime | typeof ErrorCode.runtime_error
+  >;
   /** Open a session on the machine; its first records come before the answer (the host's `ssh/runtimes.ts`). */
   readonly "session.start": Method<
     SessionOpening,
