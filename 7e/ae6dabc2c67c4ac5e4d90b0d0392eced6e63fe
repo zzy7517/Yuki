@@ -1,0 +1,49 @@
+apps/remote/src/daemon/daemon.ts
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 1507-1509,1515,1529
+  s_f3bcecdc6af612::t_5de0c21fd703f3 1510-1514,1516-1528
+apps/remote/test/side-question.test.ts
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 1-60
+apps/host/src/sessions/index.ts
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 213,219,541-544,1393-1394,1561-1567,1938,1940,1950,1983,2013-2023,2079,2368-2410,2874,2891-2900,2923,2969-2975,3042,3093-3098
+apps/remote/src/protocol.ts
+  s_f3bcecdc6af612::t_5de0c21fd703f3 202-208
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 201,209-211
+apps/host/src/ssh/runtimes.ts
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 640-655
+apps/client/test/native-actions.test.tsx
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 1-24
+apps/host/src/product.ts
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 66,1343-1344,1351-1354,1360,1362-1364,1425-1429,1434-1442,1446-1448,1453-1460
+  s_f3bcecdc6af612::t_5de0c21fd703f3 1345-1350,1355-1359,1361,1366-1424,1430-1433,1443-1445,1449-1452
+apps/client/src/pages/chat/member-list.tsx
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 1,241-247
+apps/client/src/pages/chat/native-actions.tsx
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 1-276
+packages/client-contracts/src/operations.ts
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 132-135,224-226,512-515
+  s_f3bcecdc6af612::t_5de0c21fd703f3 219-223
+apps/client/test/fixtures/native-actions.tsx
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 1-53
+apps/host/src/sessions/structured.ts
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 1-120
+apps/client/src/i18n/messages/conversations.ts
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 95-125
+apps/host/test/native-actions.test.ts
+  s_f3bcecdc6af612::t_2e9b0cebf3e62c 1-218
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7eae6dabc2c67c4ac5e4d90b0d0392eced6e63fe",
+  "prompts": {},
+  "sessions": {
+    "s_f3bcecdc6af612": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e9-c5c4-7a43-9a42-28a4eaeece7a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
