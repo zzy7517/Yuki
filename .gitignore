@@ -2,6 +2,7 @@ node_modules/
 .tools/
 .nsh/
 dist/
+/apps/client/dist-macos/
 out/
 *.tsbuildinfo
 *.log
