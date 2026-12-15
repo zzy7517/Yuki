@@ -1,0 +1,19 @@
+apps/client/test/runtimes.test.tsx
+  s_f899f1db3a7c94::t_294505e3ab1a44 269-280
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ba8cacd54eff8c3bbed0a9eae3814b0dc0afbc28",
+  "prompts": {},
+  "sessions": {
+    "s_f899f1db3a7c94": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27709-32c9-7df0-8cf0-44953fdf5b1e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
