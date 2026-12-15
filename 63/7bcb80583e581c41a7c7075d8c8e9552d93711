@@ -1,0 +1,81 @@
+apps/host/test/fixtures/request-counts.json
+  s_c415a6e8a618fe::t_145a0a8fb7f567 1-155
+apps/host/test/world.ts
+  s_c415a6e8a618fe::t_2302e7758a9215 115,125-129
+scripts/bundle-prices.mjs
+  s_c415a6e8a618fe::t_3d1a58010d92d5 2-11,16,18-19
+  s_c415a6e8a618fe::t_2302e7758a9215 12-15,17,20-23
+  s_c415a6e8a618fe::t_cdd8b5fbea5a43 1
+apps/host/src/usage/aggregate.ts
+  s_c415a6e8a618fe::t_2302e7758a9215 49-53,101-106,226-231,233,235,321-327
+  s_c415a6e8a618fe::t_807b16b2f858a1 30,166,200-204,232,234,236-237
+apps/host/src/sessions/index.ts
+  s_c415a6e8a618fe::t_2302e7758a9215 78-85,95,179,183,259,327,572,576-579,657,661-662,696-701,710-713,1284-1305,1309,1381-1388,1392,1404,1415,1513-1519,1525,2219-2220,2228,2903-2904,2911,2927,2934,3253-3346,3352-3354,3369,3371-3386,3409,3412
+apps/host/src/migrations/0027-request-usage.sql
+  s_c415a6e8a618fe::t_3d1a58010d92d5 1-8
+  s_c415a6e8a618fe::t_807b16b2f858a1 9-17
+apps/client/test/task-usage-cost.test.tsx
+  s_c415a6e8a618fe::t_2302e7758a9215 22-24
+packages/client-contracts/src/tasks.ts
+  s_c415a6e8a618fe::t_807b16b2f858a1 936-943
+apps/host/src/sessions/fold.ts
+  s_c415a6e8a618fe::t_cedaeab8effe1c 96,113-124,329-330,332-335,458-459,490,565-566,576-577,596-600,607,612-630,633,640
+  s_c415a6e8a618fe::t_2302e7758a9215 164-172,175,304,331,360-361,387-391,395-397,456-457,567-575,601-606,608-611,631-632,634-637
+packages/runtimes/src/index.ts
+  s_c415a6e8a618fe::t_2302e7758a9215 26
+packages/runtimes/src/native-usage.ts
+  s_c415a6e8a618fe::t_3d1a58010d92d5 1-22,24,28-30,56-59,69-71,79-83,89-97,102-103,117,123-132,138-139,141-145,148-149,157-162,173-179,187-189,191-193,211,213,217-221,225-226,228-230,241,244-247,250-251,255-256,261-262,268,270,274,280,287-290
+  s_c415a6e8a618fe::t_2302e7758a9215 23,25-27,31-55,60-68,72-78,84-88,98-101,104-116,118-122,133-137,140,146-147,150-156,163-172,180-186,190,194-210,212,214-216,222-224,227,231-240,242-243,248-249,252-254,257-260,263-267,269,271-273,275-279,281-286
+apps/remote/src/daemon/daemon.ts
+  s_c415a6e8a618fe::t_2302e7758a9215 1580-1587
+  s_c415a6e8a618fe::t_432bdfb679e55b 44,1588
+apps/host/src/usage/pricing.ts
+  s_c415a6e8a618fe::t_807b16b2f858a1 893,895-896
+  s_c415a6e8a618fe::t_2302e7758a9215 897-898
+apps/remote/src/protocol.ts
+  s_c415a6e8a618fe::t_2302e7758a9215 194
+  s_c415a6e8a618fe::t_450197bf925dc7 192-193,195-197
+apps/remote/test/daemon.test.ts
+  s_c415a6e8a618fe::t_2302e7758a9215 308-354
+  s_c415a6e8a618fe::t_068a0c87e55900 28,355-356
+apps/client/src/usage/model.ts
+  s_c415a6e8a618fe::t_2302e7758a9215 64-72
+apps/host/src/usage/requests.ts
+  s_c415a6e8a618fe::t_807b16b2f858a1 1-3,5-8,16-17,24,36-39,68-69,77-81,89,125,128,151,186-188,193,230-234
+  s_c415a6e8a618fe::t_2302e7758a9215 4,9-15,18-23,25-35,40-67,70-76,82-88,90-124,126-127,129-150,152-185,189-192,194-229
+apps/host/src/tasks/index.ts
+  s_c415a6e8a618fe::t_2302e7758a9215 388-389,1140-1155,1159-1183
+  s_c415a6e8a618fe::t_62b15926724f19 85
+apps/client/src/pages/tasks/usage-section.tsx
+  s_c415a6e8a618fe::t_2302e7758a9215 153-183,345-347,1042
+apps/host/src/tasks/runner.ts
+  s_c415a6e8a618fe::t_2302e7758a9215 389-390,586-591,1530-1534
+apps/client/test/fixtures/task-usage-cost.tsx
+  s_c415a6e8a618fe::t_2302e7758a9215 20-23,38-39,54
+apps/host/test/request-usage.test.ts
+  s_c415a6e8a618fe::t_2302e7758a9215 1-416
+apps/client/src/pages/tasks/usage.tsx
+  s_c415a6e8a618fe::t_2302e7758a9215 73-79
+apps/client/src/i18n/messages/usage.ts
+  s_c415a6e8a618fe::t_a0aef6fb2ceb5f 25-36
+apps/client/test/fixtures/usage-settings.tsx
+  s_c415a6e8a618fe::t_8d6601df7446f8 51
+apps/client/test/usage-format.test.tsx
+  s_c415a6e8a618fe::t_c06d78c12554a5 63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "637bcb80583e581c41a7c7075d8c8e9552d93711",
+  "prompts": {},
+  "sessions": {
+    "s_c415a6e8a618fe": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27711-db37-7352-a147-818d130bded2",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
