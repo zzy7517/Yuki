@@ -1,0 +1,21 @@
+docs/DESIGN.md
+  s_7b23c8a4f772d8::t_f034904d7a1e91 531
+apps/client/test/fixtures/skill-library.tsx
+  s_7b23c8a4f772d8::t_69cf0ca5a24674 1043
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8efd29615f8ba2c576d20f91fed7ed53faf2d0c8",
+  "prompts": {},
+  "sessions": {
+    "s_7b23c8a4f772d8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "92603883-1545-4089-8ca4-9f8d598da0da",
+        "model": "zhipu/glm-5.4"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
