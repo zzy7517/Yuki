@@ -3,7 +3,6 @@ import type {
   ChannelView,
   MachineView,
   McpServerView,
-  ProvidersView,
   SshHostView,
   SkillView,
   WorkspaceSections,
@@ -12,7 +11,6 @@ import type { IconName } from "../../components/icons";
 import type { Message } from "../../i18n";
 import type { Features } from "../../services/features";
 import type { AppearanceProps } from "./appearance";
-import { effect } from "nsh";
 import { uiText, useText } from "../../i18n";
 import { clientUpdatable } from "../../services/client-update";
 import { useFeatures } from "../../services/features";
@@ -22,19 +20,16 @@ import { type Given, inConflict } from "./skills/library";
 
 export const sections = [
   ["Agents", "robot", "agents"],
-  ["Model services", "plugsConnected", "modelServices"],
   ["Machines", "monitor", "machines"],
   ["SSH hosts", "hardDrives", "sshHosts"],
   ["Messaging", "chat", "channels"],
   ["Chats", "chat", "chats"],
   ["MCP servers", "plug", "mcpServers"],
   ["Skills", "book", "skills"],
-  ["Plugins", "plugins", "plugins"],
   ["Tasks", "tasks", "tasks"],
   ["Usage", "cpu", "usage"],
   ["Workspaces", "folder", "workspaces"],
   ["Runtimes", "cpu", "runtimes"],
-  ["Network", "globe", "network"],
   ["Archived", "archive", "archived"],
   ["Notifications", "bell", "notifications"],
   ["Appearance", "palette", "appearance"],
@@ -51,28 +46,20 @@ export type SettingsSection = (typeof sections)[number][0];
 export const settingSectionsOf = (
   features: Pick<
     Features,
-    | "models"
     | "mcp"
     | "skills"
-    | "plugins"
     | "tasks"
     | "workspaces"
-    | "upgrade"
     | "sshHosts"
     | "channels"
   >,
 ): (typeof sections)[number][] =>
   sections.filter(([name]) => {
     switch (name) {
-      case "Model services":
-      case "Network":
-        return features.models();
       case "MCP servers":
         return features.mcp();
       case "Skills":
         return features.skills();
-      case "Plugins":
-        return features.plugins();
       case "Tasks":
         return features.tasks();
       // The worktrees' cleanup is tasks' own doing: a host without the board has none to tidy.
@@ -83,7 +70,7 @@ export const settingSectionsOf = (
       case "Messaging":
         return features.channels();
       case "Update":
-        return features.upgrade() || clientUpdatable;
+        return clientUpdatable;
       default:
         return true;
     }
@@ -93,7 +80,6 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const host = useHost();
   const text = useText();
   const features = useFeatures();
-  const providers = () => host.section<ProvidersView>("providers", "config");
   const machines = () => host.list<MachineView>("machines");
   follow(() => "machines");
   // Asked for only where the host has them: a target it lacks is answered missing.
@@ -102,38 +88,12 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   // Eager in hello, but pushes (a scan, a new worktree, a run) only reach subscribers.
   follow(() => (features.workspaces() ? "workspaces" : undefined));
   const runtimes = createRuntimeListing();
-  // The Update row says which build runs, so read it once the host allows
-  // it rather than waiting for the Update pane to be opened.
-  let checking = false;
-  effect(() => {
-    if (
-      checking ||
-      host.upgradeCheck() ||
-      host.state().status !== "open" ||
-      !host.can("upgrade.check")
-    )
-      return;
-    checking = true;
-    void host.checkUpgrade().catch(() => {
-      checking = false;
-    });
-  });
   const summary = (
     name: SettingsSection,
   ): { text: string; tone?: "warning" | "red" } => {
     switch (name) {
       case "Agents":
         return { text: String(host.people().length) };
-      case "Model services": {
-        const sources = providers()?.providers ?? [];
-        const count = sources.filter((source) => !source.models.length).length;
-        return count
-          ? {
-              text: uiText("settingsNeedsAttentionCount", { count }),
-              tone: "warning",
-            }
-          : { text: String(sources.length) };
-      }
       case "Machines":
         return {
           text: uiText("machinesOnlineCount", {
@@ -186,8 +146,6 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
             }
           : { text: String(skills.length) };
       }
-      case "Plugins":
-        return { text: "" };
       case "Tasks":
       case "Chats":
       case "Usage":
@@ -204,21 +162,6 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
             count: runtimes.available(),
           }),
         };
-      case "Network": {
-        const open = providers()?.privateNetwork;
-        const invalid = open?.invalid.length ?? 0;
-        if (invalid)
-          return {
-            text: uiText("settingsNeedsAttentionCount", { count: invalid }),
-            tone: "warning",
-          };
-        return {
-          text: [
-            String(open?.allow.length ?? 0),
-            ...(open?.loopback ? ["localhost"] : []),
-          ].join(" · "),
-        };
-      }
       case "Archived":
         return {
           text: String(
@@ -248,5 +191,5 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     }
   };
 
-  return { providers, machines, runtimes, summary };
+  return { machines, runtimes, summary };
 }

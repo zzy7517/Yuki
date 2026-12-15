@@ -9,7 +9,6 @@ import {
 } from "../../src/components/progress-notification";
 import { space } from "../../src/components/tokens";
 import { uiText } from "../../src/i18n";
-import { HostRestartScreen } from "../../src/pages/connection/host-restart";
 import { createHost, Host } from "../../src/services/host";
 
 function Fixture(props: { mode: string }) {
@@ -115,7 +114,6 @@ function Fixture(props: { mode: string }) {
           <Label>{`Opened: ${opened()}`}</Label>
           <Label>{`Sent: ${sent().join(",")}`}</Label>
           <Label>{`ETA sample: ${formatRemaining(90_000)}`}</Label>
-          <HostRestartScreen onConnect={() => {}} />
         </If>
 
         <If when={props.mode === "chip"}>

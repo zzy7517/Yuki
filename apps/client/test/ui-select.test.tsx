@@ -74,30 +74,6 @@ test("phone sheet does not double-pad when safeArea.bottom is 0", async () => {
 });
 
 for (const platform of ["ios", "android"] as const) {
-  test(`SkillSelect renders 52pt phone sheet rows with header on ${platform}`, async () => {
-    const app = await open(fixture, {
-      width: 393,
-      height: 852,
-      safeArea: { top: 59, bottom: 34 },
-      locale: "en-US",
-      platform,
-    });
-
-    await app.press("label:Phone skill");
-    await app.waitFor("label:Linux Box");
-    expect(app.shows("id:menu-grabber")).toBe(true);
-    expect(app.shows("id:select-sheet-header")).toBe(true);
-
-    const row = app.layout("label:Linux Box");
-    expect(row).not.toBeNull();
-    expect(row!.height).toBeGreaterThanOrEqual(52);
-    expect(row!.y + row!.height).toBe(852 - 34 - 8);
-
-    await app.press("label:Linux Box");
-    await app.waitFor("text:skill:linux-box");
-    await app.waitUntil(() => !app.shows("id:menu-grabber"));
-  });
-
   test(`ModelSelect renders styled phone sheet with safe-area padding and search on ${platform}`, async () => {
     const app = await open(fixture, {
       width: 393,

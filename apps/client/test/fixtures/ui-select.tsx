@@ -1,7 +1,6 @@
 import type { LlmModel } from "@eta/client-contracts";
 import { mount, signal, Text, View } from "nsh";
 import { Screen } from "../../src/components/theme";
-import { SkillSelect } from "../../src/pages/plugins/skills/select";
 import { createHost, Host } from "../../src/services/host";
 import { Label, LayoutSelect, ModelSelect } from "../../src/ui";
 
@@ -76,13 +75,6 @@ function App() {
             value={phoneValue()}
             onChange={({ value }) => phoneValue.set(value ?? "alpha")}
             trigger={<Label>{phoneValue()}</Label>}
-          />
-          <SkillSelect
-            label="Phone skill"
-            items={skillChoices}
-            value={skillValue()}
-            placeholder="Select device"
-            onChange={skillValue.set}
           />
           <View testID="phone-model">
             <ModelSelect value={phoneModel()} onChange={phoneModel.set} />

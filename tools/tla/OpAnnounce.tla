@@ -38,11 +38,7 @@ CONSTANTS
 Things == {
   (* Served today. *)
   "projectsPage", "sshHostsPage", "channelsPage", "tasksBoard", "inboxPending",
-  "workspacesPage", "pullRequestsPage", "mcpPage", "skillsSettings", "attachmentsButton",
-  (* Not served today: nothing answers the gate (docs/state-machines.md §2). *)
-  "modelsSettings", "pluginsPage", "updatesSettings",
-  "captainEntry", "routinesPage", "addMachine", "phonePairing", "machineRename",
-  "machineUpgrade", "installOverSsh" }
+  "workspacesPage", "pullRequestsPage", "mcpPage", "skillsSettings", "attachmentsButton" }
 
 \* The exact ops a `host.can(...)` asks about.
 NeedsOp ==
@@ -50,13 +46,7 @@ NeedsOp ==
     channelsPage |-> {"channels.add"}, tasksBoard |-> {"tasks.list"},
     inboxPending |-> {"inbox.markRead"}, workspacesPage |-> {"workspaces.setSettings"},
     pullRequestsPage |-> {"pullRequests.scan"}, mcpPage |-> {"mcp.add"},
-    skillsSettings |-> {"skills.read"}, attachmentsButton |-> {"conversations.attach"},
-    modelsSettings |-> {"providers.logos", "llm.refresh"},
-    pluginsPage |-> {"plugins.setLevel"},
-    updatesSettings |-> {"upgrade.check"}, captainEntry |-> {"captain.direct"},
-    routinesPage |-> {"routines.create"}, addMachine |-> {"machines.enroll"},
-    phonePairing |-> {"machines.phoneLink"}, machineRename |-> {"machines.rename"},
-    machineUpgrade |-> {"machines.upgrade"}, installOverSsh |-> {"machines.install"} ]
+    skillsSettings |-> {"skills.read"}, attachmentsButton |-> {"conversations.attach"} ]
 
 \* The targets a `served(...)` (or `has()`) asks about. Empty where the code asks `can` alone.
 NeedsTarget ==
@@ -64,16 +54,7 @@ NeedsTarget ==
     channelsPage |-> {"channels"}, tasksBoard |-> {"tasks"},
     inboxPending |-> {"inbox"}, workspacesPage |-> {"workspaces"},
     pullRequestsPage |-> {"pullRequests"}, mcpPage |-> {"mcp"},
-    skillsSettings |-> {"skills"}, attachmentsButton |-> {"conversations"},
-    modelsSettings |-> {"providers", "llm"}, pluginsPage |-> {"plugins"},
-    updatesSettings |-> {"upgrade"},
-    captainEntry |-> {"captain"}, routinesPage |-> {"routines"},
-    (* The machines settings are the one group gated on `can` alone: `has("machines")` is true
-       (the target publishes state) and would say yes, so the gate is the action and nothing else
-       — machines.tsx:362-402, add-machine.tsx:419,443. *)
-    addMachine |-> {}, phonePairing |-> {},
-    machineRename |-> {}, machineUpgrade |-> {},
-    installOverSsh |-> {} ]
+    skillsSettings |-> {"skills"}, attachmentsButton |-> {"conversations"} ]
 
 \* `host.can(op)`: this exact name, from `hello.ops`. host.ts:528.
 Can(op) == op \in Registered
@@ -186,12 +167,8 @@ UpgradeNeverShown == "machineUpgrade" \notin shown
 NoSshInstall == step = "none"
 DialogNeverOpens == form = "closed"
 
-\* 2. A page each for a target the host does not have.
-PluginsNeverShown == "pluginsPage" \notin shown
-ModelsNeverShown == "modelsSettings" \notin shown
-UpdatesNeverShown == "updatesSettings" \notin shown
-CaptainNeverShown == "captainEntry" \notin shown
-RoutinesNeverShown == "routinesPage" \notin shown
+\* The pages for targets this host does not have (plugins, models, routines, Captain,
+\* host upgrade) are gone from the client, so they are not in `Things`.
 
 (* --------------------------------------------------------------------------------------------
  * TEMPORAL: the gate is not a snapshot. What is not served never comes back after hello, and
@@ -205,7 +182,7 @@ ServedStays ==
 \* one never does. Without this a spec where nothing is ever drawn would pass everything above.
 ServedCanBeDrawn == helloed ~> ("tasksBoard" \in shown)
 
-ShutNeverOpens == []("modelsSettings" \notin shown)
+ShutNeverOpens == []("modelsSettings" \notin shown) \* page removed from the client
 
 UnservedStaysGone ==
   [](helloed => \A thing \in Things: ~Enabled(thing) => thing \notin shown)

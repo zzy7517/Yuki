@@ -7,10 +7,7 @@ export type Page =
   | "projects"
   | "tasks"
   | "pr"
-  | "routines"
-  | "plugins"
   | "settings"
-  | "captain"
   | "pending"
   | "more"
   | "onboard";
@@ -23,8 +20,6 @@ export const sections: Destination[] = [
   ["pending", "pending", "bell"],
   ["tasks", "tasks", "tasks"],
   ["pr", "pr", "gitBranch"],
-  ["routines", "routines", "routines"],
-  ["plugins", "plugins", "plugins"],
 ];
 
 /**
@@ -34,7 +29,7 @@ export const sections: Destination[] = [
 export const sectionsOf = (
   features: Pick<
     Features,
-    "projects" | "pending" | "tasks" | "pullRequests" | "routines" | "plugins"
+    "projects" | "pending" | "tasks" | "pullRequests"
   >,
 ): Destination[] =>
   sections.filter(
@@ -43,9 +38,7 @@ export const sectionsOf = (
       (page === "projects" && features.projects()) ||
       (page === "pending" && features.pending()) ||
       (page === "tasks" && features.tasks()) ||
-      (page === "pr" && features.pullRequests()) ||
-      (page === "routines" && features.routines()) ||
-      (page === "plugins" && features.plugins()),
+      (page === "pr" && features.pullRequests()),
   );
 
 export interface Navigation {

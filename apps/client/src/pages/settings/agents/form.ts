@@ -16,7 +16,6 @@ import {
 import { cleanup, computed, effect, signal, untracked } from "nsh";
 import { colors, textFaces } from "../../../components";
 import { space } from "../../../components/tokens";
-import { useFeatures } from "../../../services/features";
 import { follow, useHost } from "../../../services/host";
 import { runtimeName } from "../../../services/machine-refusal";
 import { problemText } from "../../../services/problem-text";
@@ -114,8 +113,6 @@ export function createAgentForm(props: AgentEditorProps) {
     !!saved && saved.systemRole !== "captain" && host.can("agents.delete");
   const canSave = () => !busy() && !!name().trim() && machineId() !== null;
   follow(() => "machines");
-  const features = useFeatures();
-  follow(() => (features.plugins() ? "plugins" : undefined));
   // An SSH host's machine is a choice whenever the host keeps connections (the third phase's
   // host keeps one and puts its program there), connected or not: the row says which it is, and
   // a machine not connected is connected from the form (after orca, whose picker keeps a host

@@ -121,6 +121,9 @@ export const conversationsMessages = {
     "已在主机保存 {{count}} 条记录",
   ],
   clearGoal: ["Clear goal", "清除目标"],
+  pause: ["Pause", "暂停"],
+  paused: ["Paused", "已暂停"],
+  resume: ["Resume", "恢复"],
   sendNow: ["Send now", "现在送出"],
   sendNowFailed: ["Could not send it now", "现在送不出去"],
   sendNowHeld: [

@@ -43,7 +43,6 @@ import {
 import { hoverFade, reflowSteps } from "../../components/motion";
 import { justCompleted } from "../../services/completed";
 import { uiText } from "../../i18n";
-import { CaptainFace } from "../../navigation/captain";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { inboxSecondLine } from "../../services/inbox/detail";
 import { selectOpenRows } from "../../services/inbox/order";
@@ -610,7 +609,6 @@ export function Pending(props: {
                 flexShrink: 0,
               }}
             >
-              <CaptainFace size={avatar.md} />
               <Label weight={weight.strong} style={{ flex: 1 }}>
                 {uiText("proposalFromCaptain")}
               </Label>

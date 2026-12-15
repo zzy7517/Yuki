@@ -45,27 +45,6 @@ test("progress notification reveals after 300ms, survives page navigation, shows
   expect(app.shows("id:progress-notification-export-pdf")).toBe(false);
 });
 
-test("host update download mirrors into ProgressNotification with cancel and clears when restart screen takes over", async () => {
-  const app = await openMode("cross-page");
-  await app.press("label:Start host download");
-  await app.clock!.runFor(350);
-  expect(app.shows("id:progress-notification-host-update")).toBe(true);
-  expect(app.texts().some((t) => t.includes("50%"))).toBe(true);
-
-  // Cancel button invokes upgrade.cancel.
-  await app.press("label:Cancel");
-  expect(app.texts()).toContain("Sent: upgrade.cancel");
-  expect(app.shows("id:progress-notification-host-update")).toBe(false);
-
-  // Restarting phase dismisses the top-right progress card so only the restart screen is shown.
-  await app.press("label:Start host download");
-  await app.clock!.runFor(350);
-  expect(app.shows("id:progress-notification-host-update")).toBe(true);
-  await app.press("label:Host restarting");
-  expect(app.shows("id:progress-notification-host-update")).toBe(false);
-  expect(app.shows("label:Host update in progress")).toBe(true);
-});
-
 test("attachment chip renders inline progress bar without changing chip height", async () => {
   const app = await openMode("chip");
   const idleBox = app.layout("id:chip-wrap");

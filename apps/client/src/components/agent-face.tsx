@@ -1,6 +1,6 @@
 import { Image, View } from "nsh";
 import { Host } from "../services/host";
-import { logoSource } from "../pages/settings/models/logos";
+import { logoSource } from "../pages/settings/logo";
 import { runtimeLogo } from "../pages/settings/runtimes/logos";
 import {
   avatarFill,

@@ -1,12 +1,4 @@
-import { cleanup, signal } from "nsh";
-import { formatLocale } from "../../../i18n";
-
-export function billingClock() {
-  const now = signal(Date.now());
-  const ticker = setInterval(() => now.set(Date.now()), 1000);
-  cleanup(() => clearInterval(ticker));
-  return now;
-}
+import { formatLocale } from "../../i18n";
 
 export function percentText(used: number) {
   if (used > 0 && used < 0.1) return "<0.1%";

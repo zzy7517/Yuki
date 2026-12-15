@@ -27,13 +27,6 @@ export function More(props: {
           onPress={() => props.onNavigate("pr")}
         />
       </If>
-      <If when={features.plugins()}>
-        <MoreRow
-          title={text("plugins")}
-          icon="plugins"
-          onPress={() => props.onNavigate("plugins")}
-        />
-      </If>
       <MoreRow
         title={text("settings")}
         icon="settings"

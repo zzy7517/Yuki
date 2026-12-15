@@ -21,8 +21,6 @@ import { startProgress } from "../../src/components/progress-notification";
 import { showToast } from "../../src/components/toast";
 import { space } from "../../src/components/tokens";
 import { InviteAgents } from "../../src/pages/chat/members";
-import { HostRestartScreen } from "../../src/pages/connection/host-restart";
-import { ConfigurePlugin } from "../../src/pages/plugins/configure";
 import { createHost, Host } from "../../src/services/host";
 
 const tinyPng =
@@ -297,31 +295,12 @@ function Fixture(props: {
                         onPress={() => focusedModalOpen.set(true)}
                       />
                       <Button
-                        label="Open ConfigurePlugin"
-                        onPress={() => configureOpen.set(true)}
-                      />
-                      <Button
                         label="Open InviteAgents"
                         onPress={() => membersOpen.set(true)}
                       />
                       <Button
                         label="Open Lightbox"
                         onPress={() => lightboxIndex.set(0)}
-                      />
-                      <Button
-                        label="Open HostRestartScreen"
-                        onPress={() => {
-                          const status: UpgradeStatusView = {
-                            id: "u-restart",
-                            state: "running",
-                            phase: "restarting",
-                            from: "0.9.0",
-                            to: "0.9.1",
-                            startedAt: Date.now(),
-                            log: [],
-                          };
-                          host.upgrade.set(status);
-                        }}
                       />
                       <Button
                         label="Schedule notifications"
@@ -461,18 +440,6 @@ function Fixture(props: {
                 </Modal>
               </If>
 
-              <If when={configureOpen()}>
-                <ConfigurePlugin
-                  item={samplePlugin}
-                  phone={false}
-                  tablet={props.tabletConfigure}
-                  onClose={() => {
-                    configureOpen.set(false);
-                    configureClosed.update((n) => n + 1);
-                  }}
-                />
-              </If>
-
               <If when={membersOpen()}>
                 <InviteAgents
                   conversationId="group-1"
@@ -496,7 +463,6 @@ function Fixture(props: {
                 }}
               />
 
-              <HostRestartScreen onConnect={() => {}} />
             </SafeArea>
             <NotificationHost />
           </Screen.Provider>

@@ -17,7 +17,7 @@ import { RuntimeAdminPanel } from "./admin";
 import { follow, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { problemText } from "../../../services/problem-text";
-import { localTime, percentText } from "../models/quota";
+import { localTime, percentText } from "../quota";
 import {
   emptyStyle,
   EntityRow,

@@ -50,7 +50,6 @@ import {
   weight,
 } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
-import { CaptainFace } from "../../navigation/captain";
 import { RailButton } from "../../navigation/rail-controls";
 import { WorkspaceDock } from "./workspace-dock";
 import { conversationProjects, projectsOf } from "../../services/bindings";
@@ -624,8 +623,6 @@ export function Conversation(props: {
                     attach={props.attachExpandList}
                     onPress={() => props.onExpandList?.()}
                   />
-                ) : phone() && props.captain ? (
-                  <CaptainFace size={avatar.md} />
                 ) : undefined
               }
             >

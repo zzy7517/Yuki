@@ -753,7 +753,7 @@ function FeatureLine() {
   const features = useFeatures();
   return (
     <Text>
-      {`Features: skills ${features.skills() ? "on" : "off"}, plugins ${features.plugins() ? "on" : "off"}`}
+      {`Features: skills ${features.skills() ? "on" : "off"}`}
     </Text>
   );
 }

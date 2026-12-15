@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { logoSource } from "../src/pages/settings/models/logos";
+import { logoSource } from "../src/pages/settings/logo";
 import { runtimeLogo } from "../src/pages/settings/runtimes/logos";
 import { LOGIN_COMMANDS } from "../src/pages/settings/runtimes/status";
 

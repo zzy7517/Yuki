@@ -5,11 +5,8 @@ import { commonMessages } from "./common";
 import { connectionMessages } from "./connection";
 import { conversationsMessages } from "./conversations";
 import { machinesMessages } from "./machines";
-import { modelSourcesMessages } from "./model-sources";
 import { onboardingMessages } from "./onboarding";
-import { pluginsMessages } from "./plugins";
 import { projectsMessages } from "./projects";
-import { routinesMessages } from "./routines";
 import { settingsMessages } from "./settings";
 import { sshMessages } from "./ssh";
 import { skillLibraryMessages } from "./skill-library";
@@ -37,11 +34,8 @@ export const messageGroups = [
   connectionMessages,
   conversationsMessages,
   machinesMessages,
-  modelSourcesMessages,
   onboardingMessages,
-  pluginsMessages,
   projectsMessages,
-  routinesMessages,
   settingsMessages,
   sshMessages,
   skillLibraryMessages,

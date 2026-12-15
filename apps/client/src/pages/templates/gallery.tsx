@@ -46,7 +46,6 @@ interface TemplateGalleryProps {
   onClose: () => void;
   /** The agent made from a template. */
   onCreated: (agent: AgentView) => void;
-  onModelServices: () => void;
 }
 
 const categoryName = (category: string) =>
@@ -351,16 +350,10 @@ export function TemplateGallery(props: TemplateGalleryProps) {
               <View style={{ ...row, gap: space[8] }}>
                 <Label variant="small" tone="muted" style={{ flex: 1 }}>
                   {localizedText(
-                    "Add a model service first.",
-                    "先添加一个模型服务。",
+                    "No model is available on this machine.",
+                    "这台机器上没有可用的模型。",
                   )}
                 </Label>
-                <Button
-                  label={localizedText("Model services", "模型服务")}
-                  size={control.md}
-                  style={{ paddingHorizontal: space[12] }}
-                  onPress={props.onModelServices}
-                />
               </View>
             }
           >
