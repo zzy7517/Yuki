@@ -37,3 +37,18 @@ test("subagent results appear without sending them to the parent", async () => {
   expect(app.shows("label:Send report to chat")).toBe(true);
   expect(app.texts().join(" ")).not.toContain("conversations.send");
 });
+
+test("saving a voyage requires a separate confirmation and displays the path on the host", async () => {
+  const app = await open("./fixtures/native-actions.tsx", {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+  });
+  await app.waitFor("label:Session actions");
+  await app.press("label:Session actions");
+  await app.waitFor("label:Export OAR records");
+  await app.press("label:Export OAR records");
+  expect(app.texts().join(" ")).not.toContain("sessions.exportVoyage");
+  await app.press("label:Save on host");
+  await app.waitFor("text:Saved 3 records on the host\n/host/session.jsonl");
+});

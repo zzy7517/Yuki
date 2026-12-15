@@ -119,6 +119,16 @@ export const conversationsMessages = {
   ],
   askSeparately: ["Send request", "发送请求"],
   sessionActionBusy: ["Working…", "处理中…"],
+  exportVoyage: ["Export OAR records", "导出 OAR 记录"],
+  voyageHint: [
+    "Save the records still held by this session to the host. They can contain private prompts, replies and tool data.",
+    "将当前会话仍保留的记录保存到主机。文件可能包含敏感的提示词、回复和工具数据。",
+  ],
+  confirmVoyage: ["Save on host", "确认保存到主机"],
+  voyageSaved: [
+    "Saved {{count}} records on the host",
+    "已在主机保存 {{count}} 条记录",
+  ],
   noSessionActions: [
     "This runtime offers no additional actions.",
     "该运行时未提供其他操作。",

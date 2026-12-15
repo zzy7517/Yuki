@@ -138,6 +138,7 @@ export const OPERATION_ACTIONS = {
   ],
   sessions: [
     "subagent",
+    "exportVoyage",
     "nativeActions",
     "fork",
     "sideQuestion",
@@ -226,6 +227,7 @@ export interface OperationResults extends UnknownResults {
   };
   sessions: {
     subagent: { id: string };
+    exportVoyage: { path: string; count: number };
     nativeActions: {
       fork: boolean;
       sideQuestion: boolean;
@@ -529,6 +531,7 @@ export interface SessionArgs {
     turn?: number;
     runtime?: string;
   };
+  exportVoyage: { session: string; confirmed: boolean };
   nativeActions: { session: string };
   fork: { session: string; name: string };
   sideQuestion: { session: string; question: string };

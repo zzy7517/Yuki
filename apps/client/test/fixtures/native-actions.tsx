@@ -23,6 +23,7 @@ function Fixture() {
     ops: [
       "sessions.subagent",
       "sessions.nativeActions",
+      "sessions.exportVoyage",
       "sessions.fork",
       "sessions.sideQuestion",
       "sessions.structuredOutput",
@@ -73,6 +74,11 @@ function Fixture() {
         }));
       return { id: "child" } as T;
     }
+    if (
+      action === "exportVoyage" &&
+      (input as { confirmed: boolean }).confirmed
+    )
+      return { path: "/host/session.jsonl", count: 3 } as T;
     if (action === "nativeActions")
       return { fork: true, sideQuestion: true, structuredOutput: true } as T;
     if (action === "fork")

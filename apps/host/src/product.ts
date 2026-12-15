@@ -68,6 +68,7 @@ import {
 } from "@yuki/runtimes";
 import { type SessionRecord, Sessions, type TaskToolServer } from "./sessions";
 import { machineInSentence } from "./sessions/failure";
+import { exportVoyage } from "./sessions/voyage";
 import { structuredRequest } from "./sessions/structured";
 import { Settings } from "./settings";
 import type { SshHosts } from "./ssh/hosts";
@@ -1466,6 +1467,27 @@ export function registerProduct(deps: ProductDeps): Product {
           },
         );
         return { id };
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "sessions",
+      "exportVoyage",
+      async (args) => {
+        const { source } = sourceOf(args);
+        if (args.optionalBoolean("confirmed") !== true)
+          throw new Refusal(
+            "confirmation_required",
+            "Confirm the export first",
+          );
+        const live = sessions.live(source.id);
+        if (!live || live.gone)
+          throw new Refusal(
+            "inactive_session",
+            "Send a message to reopen the chat first",
+          );
+        return exportVoyage(deps.dataDir, source, live.session);
       },
       { unordered: true },
     ),

@@ -31,6 +31,10 @@ export function NativeActions(props: {
   const expanded = signal(false);
   const available = signal<Actions | undefined>(undefined);
   const mode = signal<Mode | undefined>(undefined);
+  const confirming = signal(false);
+  const canExport = () =>
+    host.can("sessions.exportVoyage") &&
+    !!host.section("sessions." + props.session, "liveFacts");
   const working = signal(false);
   const branch = signal("");
   const question = signal("");
@@ -43,6 +47,7 @@ export function NativeActions(props: {
     const session = props.session;
     generation++;
     expanded.set(false);
+    confirming.set(false);
     available.set(undefined);
     mode.set(undefined);
     working.set(false);
@@ -75,6 +80,7 @@ export function NativeActions(props: {
   }
 
   function toggle() {
+    confirming.set(false);
     expanded.set(!expanded());
     if (!expanded() || working() || available()) return;
     const session = props.session;
@@ -92,6 +98,7 @@ export function NativeActions(props: {
   }
 
   function choose(next: Mode) {
+    confirming.set(false);
     mode.set(next);
     answer.set("");
     failed.set("");
@@ -155,6 +162,32 @@ export function NativeActions(props: {
     });
   }
 
+  function save() {
+    if (working()) return;
+    if (!confirming()) {
+      mode.set(undefined);
+      answer.set("");
+      failed.set("");
+      confirming.set(true);
+      return;
+    }
+    confirming.set(false);
+    const session = props.session;
+    run(async () => {
+      const result = await host.call(
+        "sessions",
+        "exportVoyage",
+        { session, confirmed: true },
+        { timeoutMs: 120_000 },
+      );
+      return (
+        uiText("voyageSaved", { count: String(result.count) }) +
+        "\n" +
+        result.path
+      );
+    });
+  }
+
   const names = {
     fork: "branchChat",
     sideQuestion: "sideQuestion",
@@ -186,7 +219,7 @@ export function NativeActions(props: {
                 )}
               </Each>
             </View>
-            <If when={!modes.some((key) => available()?.[key])}>
+            <If when={!canExport() && !modes.some((key) => available()?.[key])}>
               <Label tone="muted" variant="caption">
                 {uiText("noSessionActions")}
               </Label>
@@ -251,6 +284,20 @@ export function NativeActions(props: {
                 />
               </View>
             )}
+          </If>
+          <If when={canExport()}>
+            <If when={confirming()}>
+              <Label variant="caption" tone="warning">
+                {uiText("voyageHint")}
+              </Label>
+            </If>
+            <Button
+              size={control.sm}
+              tone="ghost"
+              disabled={working()}
+              label={uiText(confirming() ? "confirmVoyage" : "exportVoyage")}
+              onPress={save}
+            />
           </If>
           <If when={working()}>
             <Label variant="caption" tone="muted">

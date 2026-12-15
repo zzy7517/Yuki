@@ -1,3 +1,5 @@
+import { readFileSync, statSync, existsSync } from "node:fs";
+import { join } from "node:path";
 import type { Runtime, SessionOptions } from "@botiverse/oar";
 import { describe, expect, it } from "vitest";
 import { structuredRequest } from "../src/sessions/structured";
@@ -215,4 +217,46 @@ describe("native actions on a chat member", () => {
     ).toThrow();
     expect(() => structuredRequest("not json")).toThrow();
   });
+});
+
+it("saves a private, opt-in snapshot of retained OAR records under the host directory", async () => {
+  const { world, session } = await runningChat(
+    runtimeOf("claude", (turn) => turn.say("done")),
+  );
+  try {
+    const dir = join(world.dataDir, "voyages");
+    await expect(
+      world.call("sessions", "exportVoyage", { session }),
+    ).rejects.toThrow();
+    expect(existsSync(dir)).toBe(false);
+    const save = () =>
+      world.call<{ path: string; count: number }>("sessions", "exportVoyage", {
+        session,
+        confirmed: true,
+        path: "/ignored",
+      });
+    const { path, count } = await save();
+    expect(path.startsWith(join(dir, "capture-"))).toBe(true);
+    if (process.platform !== "win32")
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    const lines = readFileSync(path, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(lines[0]).toMatchObject({
+      kind: "header",
+      format: "oar-voyage/3",
+      runtime: "claude",
+      sessionId: world.host.product.sessions.live(session)!.session.id,
+    });
+    expect(count).toBeGreaterThan(0);
+    expect(lines).toHaveLength(count + 2);
+    expect(lines.slice(1, -1).every((item) => item.kind === "record")).toBe(
+      true,
+    );
+    expect(lines.at(-1)).toMatchObject({ kind: "end", reason: "snapshot" });
+    expect((await save()).path).not.toBe(path);
+  } finally {
+    await world.stop();
+  }
 });
