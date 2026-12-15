@@ -4,7 +4,7 @@ import { palette } from "../src/components/theme";
 import { weight } from "../src/components/tokens";
 import { revealed } from "../src/pages/chat/reveal";
 
-// A reply's actions (copy, retry, insert) show on hover where the pointer can hover, always on a
+// A reply's actions (copy, insert) show on hover where the pointer can hover, always on a
 // touch screen and in a narrow layout, and whenever the keyboard focus is inside the row
 // (docs/DESIGN.md §12). How that looks is shown in the PR with a real browser.
 
@@ -43,6 +43,7 @@ test("with a mouse the actions stay out of sight until the pointer rests on the 
 
   await app.hover("text:The baseUrl is missing /v1.");
   expect(opacity(app, actions)).toBe(1);
+  expect(app.shows("label:Retry")).toBe(false);
   expect(opacity(app, insert)).toBe(0);
 
   await app.hover("text:Why does the model return 401?");
@@ -63,6 +64,7 @@ test("a touch screen, which cannot hover, shows the actions always", async () =>
     locale: "en-US",
   });
   expect(opacity(app, actions)).toBe(1);
+  expect(app.shows("label:Retry")).toBe(false);
   expect(opacity(app, insert)).toBe(1);
 });
 
@@ -74,6 +76,7 @@ test("a narrow layout shows the actions always, with a mouse too", async () => {
     locale: "en-US",
   });
   expect(opacity(app, actions)).toBe(1);
+  expect(app.shows("label:Retry")).toBe(false);
   expect(opacity(app, insert)).toBe(1);
 });
 
@@ -85,19 +88,21 @@ test("the keyboard reaches the actions, and the focus inside the row shows them"
     locale: "en-US",
   });
   // Tab walks the rows as a pointer never rested on them: the user's Insert, then inside the
-  // reply Copy, Retry and its folded steps. Each is a stop, and the focus shows the row's actions.
+  // reply Copy and its folded steps. Each is a stop, and the focus shows the row's actions.
   await app.keyboard.press("tab");
   expect(opacity(app, insert)).toBe(1);
   expect(opacity(app, actions)).toBe(0);
   await app.keyboard.press("tab");
-  await app.keyboard.press("tab");
   expect(opacity(app, actions)).toBe(1);
-  // Return takes the Retry that has the focus.
+  expect(app.shows("label:Retry")).toBe(false);
+  // Return copies the reply.
   await app.keyboard.press("enter");
-  expect(app.texts()).toContain("Retried: 1");
+  expect(app.clipboard()).toBe("The baseUrl is missing /v1.");
+  expect(app.texts()).toContain("Retried: 0");
   // On to the folded steps' line, still inside the row: still shown.
   await app.keyboard.press("tab");
   expect(opacity(app, actions)).toBe(1);
+  expect(app.shows("label:Retry")).toBe(false);
   // The focus leaves the row for the control after it, and the pointer is off it.
   await app.keyboard.press("tab");
   expect(opacity(app, actions)).toBe(0);

@@ -42,6 +42,11 @@ for (const [name, width, height] of sizes)
       expect(app.shows(`${messages} >> ${skeleton}`)).toBe(
         scenario === "loading",
       );
+      if (scenario === "short") {
+        expect(app.shows(`${messages} >> label:Retry`)).toBe(false);
+        expect(app.shows(`${messages} >> label:Copy`)).toBe(true);
+        expect(app.shows(`${messages} >> label:Edit`)).toBe(true);
+      }
       // The empty chat's heading is the name, in the strong weight, in every layout.
       if (scenario === "empty") {
         const title = app.spanStyle(`${messages} >> ${content}`);

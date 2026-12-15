@@ -14,6 +14,7 @@ for (const width of [1440, 390]) {
     expect(app.shows("id:process-window")).toBe(true);
     expect(app.shows("Process · 3 steps")).toBe(true);
     expect(app.enabled("Stop")).toBe(true);
+    expect(app.shows("label:Retry")).toBe(false);
     expect(app.count("label:Note")).toBe(1);
     expect(app.shows(note)).toBe(true);
     expect(app.shows("label:Thinking")).toBe(true);
@@ -33,8 +34,7 @@ for (const width of [1440, 390]) {
     expect(app.enabled("Stop")).toBe(true);
 
     await app.press("Finish");
-    // Over: the window folds to one gray line of what the turn did, caret disappears, Copy &
-    // Retry appear.
+    // Over: the window folds to one gray line of what the turn did, caret disappears, Copy appears.
     expect(app.shows("id:process-window")).toBe(false);
     expect(app.shows("id:streaming-caret")).toBe(false);
     expect(app.shows("label:What this turn did")).toBe(true);
@@ -43,7 +43,7 @@ for (const width of [1440, 390]) {
     expect(app.shows(answer)).toBe(true);
     expect(app.shows(note)).toBe(false);
     expect(app.shows("label:Copy")).toBe(true);
-    expect(app.shows("label:Retry")).toBe(true);
+    expect(app.shows("label:Retry")).toBe(false);
     const finished = app.texts();
 
     // Afresh from the saved row, it reads the same.
@@ -134,7 +134,7 @@ for (const width of [1440, 390]) {
   });
 }
 
-test("Copy and Retry actions work on completed and failed replies", async () => {
+test("Copy works on completed replies and only failures offer Retry", async () => {
   const app = await open("./fixtures/live-reply.tsx", {
     width: 1440,
     height: 900,
@@ -144,13 +144,13 @@ test("Copy and Retry actions work on completed and failed replies", async () => 
   expect(app.shows("id:toast")).toBe(true);
   expect(app.texts()).toContain("Copied");
 
-  await app.press("label:Retry");
-  expect(app.texts()).toContain("Retried: 1");
+  expect(app.clipboard()).toBe(answer);
+  expect(app.shows("label:Retry")).toBe(false);
 
   await app.press("End failed");
   expect(app.shows("label:Retry")).toBe(true);
   await app.press("label:Retry");
-  expect(app.texts()).toContain("Retried: 2");
+  expect(app.texts()).toContain("Retried: 1");
 });
 
 for (const width of [1440, 390]) {
@@ -296,6 +296,7 @@ for (const [ending, status] of [
       height: 900,
     });
     await app.press(ending);
+    expect(app.shows("label:Retry")).toBe(ending === "End failed");
     expect(app.shows("id:process-window")).toBe(false);
     expect(app.shows("label:What this turn did")).toBe(true);
     expect(app.shows("text:Read config.json")).toBe(true);

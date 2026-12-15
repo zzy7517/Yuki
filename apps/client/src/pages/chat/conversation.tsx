@@ -136,6 +136,8 @@ export function Conversation(props: {
   onExpandList?: () => void;
   attachExpandList?: (node: ViewRef | null) => void;
   onTask: (id: string) => void;
+  /** A task linked in the transcript opens on the board, independently of the panel. */
+  onTaskPage?: (id: string) => void;
   onRelatedTask: (id: string) => void;
   onReadDraft?: () => void;
   onAccessLost: () => void;
@@ -574,20 +576,30 @@ export function Conversation(props: {
       }),
     );
   }
-  function retryReply(reply: MessageView) {
-    const rows = indexed().rows;
-    const replyIndex = rows.findIndex((entry) => entry.id === reply.id);
-    const source =
-      rows.find(
-        (entry) =>
-          entry.author === "user" &&
-          (entry.id === reply.replyToId || entry.id === reply.rootMessageId),
-      ) ??
-      rows
-        .slice(0, replyIndex >= 0 ? replyIndex : rows.length)
-        .findLast((entry) => entry.author === "user");
-    if (!source) return;
-    rewindFrom(source);
+  /** Rewind deletes later messages. Only offer it for an explicit, loaded user source. */
+  function retryFor(reply: MessageView) {
+    if (
+      reply.status !== "failed" ||
+      reply.kind !== "message" ||
+      reply.author !== "agent" ||
+      reply.data.event === "task_result" ||
+      reply.conversationId !== props.id ||
+      host.state().status !== "open"
+    )
+      return undefined;
+    const { byId } = indexed();
+    for (const id of [reply.replyToId, reply.rootMessageId]) {
+      const source = id && byId.get(id);
+      if (
+        source &&
+        source.conversationId === props.id &&
+        source.author === "user" &&
+        source.kind === "message" &&
+        source.seq < reply.seq
+      )
+        return () => rewindFrom(source);
+    }
+    return undefined;
   }
   /** Put a user message in the composer to edit, then send as a rewind of that row. */
   function editMessage(message: MessageView) {
@@ -1026,16 +1038,14 @@ export function Conversation(props: {
                     )}
                   </If>
                 )}
-                onTask={openTask}
+                onTask={props.onTaskPage ?? openTask}
                 onWidgetDraft={(conversationId, text) =>
                   widgetDraft.set({ conversationId, text })
                 }
                 onQuote={(conversationId, text) =>
                   quote.set({ conversationId, text })
                 }
-                onRetryReply={
-                  host.state().status === "open" ? retryReply : undefined
-                }
+                retryFor={retryFor}
                 onEditMessage={
                   host.state().status === "open" ? editMessage : undefined
                 }

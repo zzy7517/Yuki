@@ -42,6 +42,7 @@ export function TaskDetail(props: {
   id: string;
   layout: Layout;
   onClose: () => void;
+  fromChat?: boolean;
   /** Opens a task related to this one: over it, with a way back to it. */
   onTask: (id: string) => void;
   /** In the chat's side panel: under its tabs, its own top bar, a way back to the tabs. */
@@ -61,6 +62,7 @@ export function TaskDetail(props: {
       }
     >
       <ScreenPage
+        fromChat={props.fromChat}
         layout={props.layout}
         onClose={props.onClose}
         onTask={props.onTask}
@@ -74,6 +76,7 @@ export function TaskDetail(props: {
 function ScreenPage(props: {
   layout: Layout;
   onClose: () => void;
+  fromChat?: boolean;
   onTask: (id: string) => void;
   state: TaskDetailState;
 }) {
@@ -215,7 +218,7 @@ function ScreenPage(props: {
           <Header
             title={task()?.title ?? "Task"}
             layout={props.layout}
-            onBack={paned() ? undefined : props.onClose}
+            onBack={paned() && !props.fromChat ? undefined : props.onClose}
             inset={paned() ? space[16] : undefined}
             end={paned() ? space[12] : undefined}
             titleVariant={props.layout === "desktop" ? "small" : undefined}
@@ -269,6 +272,11 @@ function ScreenPage(props: {
           inset={space[16]}
           touch
           background="canvas"
+          back={
+            props.fromChat
+              ? { label: uiText("conversation"), hint: uiText("backToChat") }
+              : undefined
+          }
           onBack={props.onClose}
         >
           <If when={task()}>
@@ -280,6 +288,7 @@ function ScreenPage(props: {
         when={state.gone() || !shown() ? undefined : task()}
         else={
           <TaskDetailMissing
+            fromChat={props.fromChat}
             state={state}
             skeleton={<TaskDetailSkeleton label={uiText("loadingTask")} />}
             onBack={props.onClose}

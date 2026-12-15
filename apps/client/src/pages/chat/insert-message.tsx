@@ -225,7 +225,7 @@ export function indexInserts(messages: MessageView[]) {
       recipients.set(anchorId, ids);
     }
   }
-  return { rows, additions: bubble, processInserts, recipients };
+  return { rows, byId, additions: bubble, processInserts, recipients };
 }
 
 function stringList(value: unknown): string[] {
