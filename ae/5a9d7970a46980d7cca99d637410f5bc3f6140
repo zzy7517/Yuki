@@ -1,0 +1,81 @@
+apps/client/src/pages/settings/updates/release-row.tsx
+  s_8a706a42e28c7a::t_004fd991ae7459 1-28
+apps/client/src/pages/settings/quota.ts
+  s_8a706a42e28c7a::t_3d39b75b415417 1-18
+apps/client/src/pages/settings/updates/update.tsx
+  s_8a706a42e28c7a::t_01580990402be4 3,6,10,14,22,24-28,32
+apps/client/src/pages/settings/logo.ts
+  s_8a706a42e28c7a::t_cad47b980c34b4 1-17
+apps/client/src/app/workspace.tsx
+  s_ff690f1faf585d::t_5adce194f2fdeb 146,512,624,672,716,721-726,735,794,849,851,874-875
+apps/client/src/components/agent-face.tsx
+  s_ff690f1faf585d::t_cb7beee5ecf8d7 3
+apps/client/src/i18n/messages/conversations.ts
+  s_ff690f1faf585d::t_f4e9093c108162 124-126
+apps/client/src/navigation/phone-tabs.tsx
+  s_ff690f1faf585d::t_3307814a345c41 8,40,70-74,134
+apps/client/src/pages/onboarding/index.tsx
+  s_7b23c8a4f772d8::t_7c21f3285cc53c 396
+apps/client/src/pages/settings/agents/editor.tsx
+  s_ff690f1faf585d::t_055da8ebe8043f 43
+apps/client/src/pages/settings/overview.ts
+  s_ff690f1faf585d::t_b27e26e675d016 73,194
+apps/client/src/pages/settings/runtimes/runtime-list.tsx
+  s_7b23c8a4f772d8::t_5e517594e361ef 20
+apps/client/src/pages/settings/section.tsx
+  s_ff690f1faf585d::t_606411c95c6854 17
+apps/client/src/pages/settings/settings.tsx
+  s_ff690f1faf585d::t_f1deb5d1fc7e93 76,85,257
+apps/client/src/pages/settings/updates/client-app.tsx
+  s_ff690f1faf585d::t_ecf3fd6f2b3f1b 6,28
+apps/client/src/pages/templates/gallery.tsx
+  s_ff690f1faf585d::t_83ef1aefcba753 353-354
+apps/client/src/services/features.ts
+  s_ff690f1faf585d::t_fdf2686669bc1b 58
+apps/client/test/fixtures/skill-library.tsx
+  s_7b23c8a4f772d8::t_7a2b81a5ab7fc3 756
+apps/client/test/notifications.test.tsx
+  s_ff690f1faf585d::t_3cdc918357a34a 135-136
+apps/client/test/runtimes.test.tsx
+  s_ff690f1faf585d::t_dfd9a3ef521775 2
+apps/client/src/navigation/routes.ts
+  s_ff690f1faf585d::t_53d84edee626dc 32,41
+apps/client/src/navigation/tablet-rail.tsx
+  s_ff690f1faf585d::t_3779bbae2b8f3e 5,7-8
+apps/client/src/pages/settings/machines/machines.tsx
+  s_7b23c8a4f772d8::t_003d9d6f856aa6 28,31,48,67,73,83
+docs/DESIGN.md
+  s_ff690f1faf585d::t_e49087aacdbc75 527-528
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ae5a9d7970a46980d7cca99d637410f5bc3f6140",
+  "prompts": {},
+  "sessions": {
+    "s_7b23c8a4f772d8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "92603883-1545-4089-8ca4-9f8d598da0da",
+        "model": "zhipu/glm-5.4"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_8a706a42e28c7a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "24d7bfaa-3776-4953-b26f-86faaa28fda7",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_ff690f1faf585d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a64-c9ca-7450-80e1-118637bb9530",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
