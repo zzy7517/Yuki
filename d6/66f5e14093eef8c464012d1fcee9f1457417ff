@@ -1,0 +1,29 @@
+apps/client/src/pages/chat/runtime-inventory.tsx
+  s_f3bcecdc6af612::t_93bcb91fa9fdba 149
+  s_f3bcecdc6af612::t_431744dca9cb18 75,145-148,150-160,163-164,167-176,180-181,183-234,236-238
+apps/client/test/fixtures/member-inspect.tsx
+  s_f3bcecdc6af612::t_b44bdc8a3b35fe 114
+  s_f3bcecdc6af612::t_9efe94392039e8 91,122-135
+apps/client/test/agent-avatar.test.tsx
+  s_f3bcecdc6af612::t_1e3887c493a618 183-193
+apps/client/test/fixtures/agent-avatar.tsx
+  s_f3bcecdc6af612::t_fd206a484f1848 40
+apps/client/test/member-inspect.test.tsx
+  s_f3bcecdc6af612::t_4b212dd1a55ee5 133-148
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d666f5e14093eef8c464012d1fcee9f1457417ff",
+  "prompts": {},
+  "sessions": {
+    "s_f3bcecdc6af612": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e9-c5c4-7a43-9a42-28a4eaeece7a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
