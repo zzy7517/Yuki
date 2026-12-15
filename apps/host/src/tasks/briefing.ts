@@ -8,26 +8,28 @@ import { executorOf, type TaskRecord as Task } from "./store";
 
 /** A message prepared for the runtime. */
 export interface Said {
+  messageId?: string;
   text: string;
 
   /** Travel with the words whether steered or held for the next prompt. */
   images?: readonly InputImage[] | undefined;
 }
 
-/**
- * How an executor reports, told in its first brief: three tools, and which is for what. `ask_user`
- * is the one that ends the run without the work being done, so it is the one a model reaches for
- * last, and only when the answer changes the work.
- */
-const REPORTING =
-  "- comment_task posts a progress note on the task.\n" +
-  "- To have the user decide something, call ask_user with the question: this run ends, the task " +
-  "waits blocked until they answer, and their answer starts your next run in this session. Ask " +
-  "only when the answer changes the work, and you cannot pick a reasonable default yourself.\n" +
-  "- When the work is done, or you cannot go on for a reason other than a question, call " +
-  "finish_task with a summary: what you did, the result, and what the user should check. It moves " +
-  "the task to review and posts the summary in the conversation. A run that stops without calling " +
-  "it is reminded once, then fails.";
+function reporting(native: boolean) {
+  const question = native
+    ? "- For a decision that changes the work, prefer the built-in question tool. The answer resumes this turn. Use ask_user only to end the run and wait for a later answer. Never ask the same question through both.\n"
+    : "- To have the user decide something, call ask_user with the question: this run ends, the task " +
+      "waits blocked until they answer, and their answer starts your next run in this session. Ask " +
+      "only when the answer changes the work, and you cannot pick a reasonable default yourself.\n";
+  return (
+    "- comment_task posts a progress note on the task.\n" +
+    question +
+    "- When the work is done, or you cannot go on for a reason other than a question, call " +
+    "finish_task with a summary: what you did, the result, and what the user should check. It moves " +
+    "the task to review and posts the summary in the conversation. A run that stops without calling " +
+    "it is reminded once, then fails."
+  );
+}
 
 /** One of the projects a task works in, as a run is told of it. */
 export interface Where {
@@ -126,13 +128,14 @@ export class TaskBriefing {
     reviewing: boolean,
     carriesOn: boolean,
     words: readonly Said[],
+    native: boolean,
   ) {
     // A continuing session already has its task and worktree instructions.
     // After a restart the queue can outlive the in-memory message list.
     let prompt = "";
     if (reviewing)
       prompt = this.#reviewBrief(task, agent.name, where, carriesOn);
-    else if (!carriesOn) prompt = this.#promptOf(task, where);
+    else if (!carriesOn) prompt = this.#promptOf(task, where, native);
     else if (!words.length)
       prompt =
         "Open get_task and answer the latest request on the task timeline.";
@@ -181,7 +184,7 @@ export class TaskBriefing {
   }
 
   /** What the executor is told first: the task, its projects, where it works, and how it reports. */
-  #promptOf(task: Task, where: readonly Where[]): string {
+  #promptOf(task: Task, where: readonly Where[], native: boolean): string {
     const conversation =
       task.originConversationId === null
         ? undefined
@@ -194,7 +197,7 @@ export class TaskBriefing {
         : `It came from the conversation "${conversation.name}" (id ${conversation.id}); your result is posted there.`,
       aboutProject(where),
       `## Where you work\n\n${workingInAll(where)}`,
-      `## Reporting\n\n${REPORTING}\n- The user may send you messages while you work. A follow-up after you finish starts another run in this session.\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.\n- get_task shows the whole task with its timeline.`,
+      `## Reporting\n\n${reporting(native)}\n- The user may send you messages while you work. A follow-up after you finish starts another run in this session.\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.\n- get_task shows the whole task with its timeline.`,
     ]
       .filter((part) => part !== undefined)
       .join("\n\n");

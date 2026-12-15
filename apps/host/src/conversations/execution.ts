@@ -54,6 +54,7 @@ export interface TaskExecution extends Execution {
   conversationId: string;
   reviewing: boolean;
   live: Live;
+  onInputStarted?: (() => void) | undefined;
   onSession: (sessionId: string, cwd: string) => void;
   resumed?: Promise<RunOutcome> | null | undefined;
 }

@@ -54,6 +54,7 @@ import { briefing, type Briefing, filesOfRow } from "./briefing";
 import { messageHandoff } from "./handoff";
 import { bareCompact, runtimeSlash } from "./slash";
 
+import { ConversationQueue } from "./queue";
 import { Running, type Execution, type TaskExecution } from "./execution";
 import { replyOf } from "./reply";
 import {
@@ -142,10 +143,7 @@ interface SendInput {
 interface EngineDeps {
   taskMessages?: {
     record(taskId: string, write: () => MessageRecord): MessageRecord;
-    enqueue(
-      taskId: string,
-      input: { text: string; images: readonly InputImage[] },
-    ): void;
+    pump(): void;
   };
   stopTask?: (taskId: string, runId: string) => void;
   store: Store;
@@ -229,6 +227,7 @@ export class Engine {
   readonly #stopTask: EngineDeps["stopTask"];
   readonly #store: Store;
   readonly #conversations: Conversations;
+  readonly queue: ConversationQueue;
   readonly #timeline: Timeline;
   readonly #agents: Agents;
   readonly #projects: Projects;
@@ -270,6 +269,7 @@ export class Engine {
     this.#taskMessages = deps.taskMessages;
     this.#stopTask = deps.stopTask;
     this.#store = deps.store;
+    this.queue = new ConversationQueue(deps.store);
     this.#conversations = new Conversations(deps.store, deps);
     this.#timeline = new Timeline(deps.store, deps);
     this.#agents = deps.agents;
@@ -437,31 +437,32 @@ export class Engine {
     const replies: MessageRecord[] = [];
     // The board records a reference in the same transaction. Its run_queued
     // event reserves the reply once the scheduler has assigned a run ID.
+    const direct = !taskId && this.#conversations.directChat(conversation.id);
+    const reserve = (row: MessageRecord, agentId: string) => {
+      const reply = this.#timeline.reply(conversation.id, agentId, row);
+      if (direct && input.mode === "queue") this.queue.add(row, reply);
+      replies.push(reply);
+    };
     const message =
       taskId && scheduler
-        ? scheduler.record(taskId, write)
+        ? scheduler.record(taskId, () => {
+            const row = write();
+            if (!planned.some((target) => target.join)) this.queue.add(row);
+            return row;
+          })
         : this.#store.transaction(() => {
             const row = write();
             for (const target of planned)
-              if (!target.join)
-                replies.push(
-                  this.#timeline.reply(conversation.id, target.agentId, row),
-                );
+              if (!target.join) reserve(row, target.agentId);
             return row;
           });
 
     const joined: string[] = [];
-    let queuedTask;
-    for (const target of planned) {
-      if (!target.join && !scheduler) continue;
-      const { agentId, join: running } = target;
-      let prepared;
+    for (const { agentId, join: running } of planned) {
+      if (!running) continue;
       try {
-        prepared = await this.messageFor(conversation, agentId, message);
-        // A report may have landed while a file was being uploaded. Never
-        // deliver a steer to the next run that happens to own this lane.
+        const prepared = await this.messageFor(conversation, agentId, message);
         if (
-          running &&
           running === this.#joinable(conversation.id, agentId) &&
           (await running.steer(prepared.text, prepared.images))
         ) {
@@ -470,30 +471,24 @@ export class Engine {
           continue;
         }
       } catch (error) {
-        if (scheduler && !prepared) throw error;
         this.#warn(
           `[conversations] could not steer ${agentId}: ${messageOf(error)}`,
         );
       }
-      // A failed steer follows the same scheduling path as an explicit queue.
-      // Task work has to pass the board's dependency and worktree checks before
-      // it can enter the runtime queue.
-      if (scheduler && prepared) queuedTask = prepared;
-      else
-        replies.push(this.#timeline.reply(conversation.id, agentId, message));
+      if (!scheduler) reserve(message, agentId);
     }
     if (joined.length !== planned.filter((target) => target.join).length)
-      this.#timeline.setData(message.id, {
-        ...message.data,
-        woke: planned
-          .filter((target) => !joined.includes(target.agentId))
-          .map((target) => target.agentId),
-        joined,
+      this.#store.transaction(() => {
+        this.#timeline.setData(message.id, {
+          ...message.data,
+          woke: planned
+            .filter((target) => !joined.includes(target.agentId))
+            .map((target) => target.agentId),
+          joined,
+        });
+        if (scheduler) this.queue.add(message);
       });
-    // A rejected steer must be recorded as a wake before the run selects
-    // the user message its reply belongs to.
-    if (taskId && scheduler && queuedTask)
-      scheduler.enqueue(taskId, queuedTask);
+    if (scheduler && !joined.length) scheduler.pump();
     const queueText = command ?? message.text;
     for (const reply of replies) {
       const agentId = reply.agentId ?? "";
@@ -537,6 +532,13 @@ export class Engine {
     const reply = this.#timeline.get(running.replyId);
     if (reply && reply.status !== "stopping" && !reply.data.taskReport)
       return running;
+  }
+
+  /** Recover only explicit single-agent queue entries. A group or a reply
+   * already handed to a runtime retains the normal interruption semantics. */
+  recoverQueued() {
+    for (const row of this.queue.replies())
+      this.#schedule(row.conversation_id, row.agent_id, row.id);
   }
 
   /** Prepare an incoming message for a live turn or its next scheduled run. */
@@ -912,6 +914,7 @@ export class Engine {
         const row = this.#timeline.get(replyId);
         if (row === undefined || ENDED.has(row.status) || outcome === undefined)
           return;
+        if (this.#closing && this.queue.pending(replyId)) return;
         if (outcome.end.status === "aborted" && outcome.rows.length === 0) {
           this.#timeline.transition(replyId, ["queued", "working"], "stopped");
           return;
@@ -1120,7 +1123,10 @@ export class Engine {
         data: { ...reply.data, code },
       });
     };
-    if (this.#closing) return fail("restart", RESTART_TEXT);
+    if (this.#closing) {
+      if (this.queue.pending(replyId)) return;
+      return fail("restart", RESTART_TEXT);
+    }
 
     const conversation = this.#conversations.get(conversationId);
     const agent =
@@ -1192,7 +1198,6 @@ export class Engine {
           verbatim,
           compact: verbatim && command !== undefined && bareCompact(command),
           additionalDirectories: this.#extraDirectories(conversation),
-          onAsk: (ask) => this.#asked(conversationId, replyId, ask),
         },
         { conversation, reply, agent },
       );
@@ -1248,7 +1253,9 @@ export class Engine {
       source.cwd,
       source.existing,
     );
-    const live = await this.#sessions.open(record, agent, name);
+    const live = await this.#sessions.open(record, agent, name, {
+      hostQuestions: !input.reviewing,
+    });
     work.onSession(live.record.id, live.record.cwd);
     return { ...work, live, session: live.record };
   }
@@ -1297,7 +1304,6 @@ export class Engine {
       verbatim?: boolean;
       compact?: boolean;
       additionalDirectories?: string[];
-      onAsk?: (ask: ChatAsk | null) => void;
     },
     target?: {
       conversation: ConversationRecord;
@@ -1333,6 +1339,8 @@ export class Engine {
         }) => {
           running.sessionId = sessionId;
           if (task) {
+            task.onInputStarted?.();
+            task.onInputStarted = undefined;
             // A runtime can disappear between turns. Follow a reopened or
             // replacement session for cancellation, SSH recovery and usage.
             const opened = this.#sessions.live(sessionId);
@@ -1356,14 +1364,19 @@ export class Engine {
           this.#changed([row.conversationId]);
         },
         images: input.images,
+        hostQuestions: task ? !task.reviewing : !!input.direct,
+        ...(target
+          ? {
+              onAsk: (ask: ChatAsk | null) =>
+                this.#asked(target.conversation.id, running.replyId, ask),
+            }
+          : {}),
         ...(task
           ? { taskRunId: task.runId }
           : {
               verbatim: !!input.verbatim,
-              hostQuestions: !!input.direct,
               ...(input.direct ? { origin: USER_ORIGIN } : {}),
               additionalDirectories: input.additionalDirectories ?? [],
-              ...(input.onAsk ? { onAsk: input.onAsk } : {}),
             }),
       };
       let outcome: RunOutcome;
@@ -1415,7 +1428,7 @@ export class Engine {
     }
   }
 
-  /** Questions a direct chat is waiting on. The inbox shows them with a task's (`tasks`). */
+  /** Native questions waiting in a direct or task chat, alongside durable task questions. */
   pendingAsks(): InteractionView[] {
     return [...this.#asks.values()].map((one) => one.view);
   }
@@ -1927,8 +1940,7 @@ export class Engine {
     this.#closing = true;
     const touched = new Set<string>();
     for (const row of this.#timeline.active()) {
-      // One still waiting for its turn is left for its lane, which ends it as interrupted by the
-      // restart: then the user can send it again from the row.
+      // Queued inputs belong to their lane. Task runs stop through the scheduler.
       if (row.status === "queued" || row.data.taskRunId) continue;
       if (this.#stopRow(row).length > 0) touched.add(row.conversationId);
     }

@@ -37,6 +37,7 @@
  * - A finished task's worktree, whose removal was asked while its machine was away, is asked for
  *   again as the machine is linked (`#lookAtWorktrees`): eta's one machine is never away.
  */
+import type { TaskLane as Lane } from "../conversations/queue";
 import { commentEntry } from "@eta/client-contracts";
 import type {
   BoardTaskDetail,
@@ -46,6 +47,7 @@ import type {
   TaskQueueReason,
 } from "@eta/client-contracts";
 import { TaskConversation, type Ended, THE_RUN_FAILED } from "./conversation";
+import { deliverReport, type ReportDelivery, type Submission } from "./report";
 import { TaskBriefing, type Said, type Where } from "./briefing";
 import type { RefusedSessionOptions } from "@botiverse/oar";
 import { basename } from "node:path";
@@ -102,33 +104,8 @@ const STOPPED_OUTSIDE =
 const stopped = (undone: string): string =>
   `this run was stopped, so ${undone}`;
 
-/** What `finish_task` is told. */
-interface Submission {
-  summary: string;
-  /** Where the task goes: to review (the work is done) or `blocked` (the user must act). */
-  status: Extract<TaskRecord["status"], "in_review" | "blocked">;
-}
-
 /** What a run that asked the user a question says of its end, next to the task's `blocked`. */
 const ASKED_ENDED_TEXT = "The run asked the user a question and ended.";
-
-/**
- * How many comments wait for a run that has not started. A comment is a turn of the task, not a
- * queue with no end: what a run that finally starts is told is what people said lately.
- */
-const PARK_LIMIT = 20;
-
-/**
- * One line of work on a task: its executor's runs (`agentId` null) or a reviewer's. A run
- * waits for the previous run of its own lane, and what was said waits for the next one of it.
- */
-interface Lane {
-  taskId: string;
-  agentId: string | null;
-}
-
-const laneKey = (lane: Lane): string =>
-  lane.agentId === null ? lane.taskId : `${lane.taskId}:${lane.agentId}`;
 
 const laneOf = (run: Pick<RunRecord, "taskId" | "agentId">): Lane => ({
   taskId: run.taskId,
@@ -148,7 +125,7 @@ const nameOfProject = (project: { name: string; path: string }): string =>
 /** What a task is, to the runner: every field it reads. */
 type Task = TaskRecord;
 
-interface TaskRunnerDeps {
+interface TaskRunnerDeps extends ReportDelivery {
   engine: Engine;
   board: TaskBoard;
   tasks: Pick<TaskStore, "find" | "get">;
@@ -203,16 +180,6 @@ interface TaskRunnerDeps {
       }
     | undefined;
   runtimeLabel(id: string, machineId?: string | null): string;
-  /** The result goes where the task came from, in the executor's name. */
-  post: (input: {
-    conversationId: string;
-    agentId: string;
-    taskId: string;
-    text: string;
-  }) => void;
-  warn: (message: string) => void;
-  /** Whether a finished task wakes its maker (`tasks.reactToResults`); asked at each `finish_task`. */
-  reactToResults: () => boolean;
 }
 
 /**
@@ -229,8 +196,8 @@ interface TaskRunnerDeps {
  *   conversation the task came from, as the agent. A run that goes quiet without it is reminded
  *   once, then fails. A failure and an interruption move the task's status not at all.
  * - **A run can ask the user** (`tasks/questions.ts`). `ask_user` puts the task in `blocked` and
- *   ends the run as a completed one, with no reminder; the answer comes back as a comment of the
- *   user's, into that run if it is still going, else into a run of the same session. The run's
+ *   ends the run as a completed one. Native questions wait in the running turn.
+ *   The answer to a durable question is delivered in the same session. The run's
  *   row says it asked (`asked`), and the words for an answer nobody gave (`tell`) go to the agent
  *   alone, on no timeline.
  * - **A comment is always read.** A run that is going gets it as a user message and carries on;
@@ -254,11 +221,7 @@ export class TaskRunner implements TaskRuns {
    */
   readonly #away = new Set<string>();
   #offSsh: (() => void) | undefined;
-  /** Comments waiting for the next run of a lane to read, oldest first, by `laneKey`. */
-  readonly #waiting = new Map<
-    string,
-    { lane: Lane; texts: Said[]; fresh?: boolean }
-  >();
+  readonly #inputs;
   readonly #work = new Set<Promise<void>>();
   readonly #briefing: TaskBriefing;
   #attached = false;
@@ -269,6 +232,7 @@ export class TaskRunner implements TaskRuns {
 
   constructor(deps: TaskRunnerDeps) {
     this.#deps = deps;
+    this.#inputs = deps.engine.queue;
     this.#briefing = new TaskBriefing(deps);
     deps.board.attach(this);
   }
@@ -427,7 +391,7 @@ export class TaskRunner implements TaskRuns {
 
   /** The task is done or cancelled: its runs stop, and so does anything waiting to wake one. */
   stop(taskId: string, why: string): void {
-    this.#forget(taskId);
+    this.#inputs.forget(taskId);
     for (const run of this.#deps.runs.openOf(taskId)) this.#stop(run, why);
   }
 
@@ -436,15 +400,15 @@ export class TaskRunner implements TaskRuns {
    * the task executor) and clear any parked comments waiting to wake it.
    */
   stopAgent(agentId: string, reason: string): void {
-    for (const [key, { lane }] of this.#waiting) {
+    for (const lane of this.#inputs.lanes()) {
       if (lane.agentId === agentId) {
-        this.#waiting.delete(key);
+        this.#inputs.clear(lane);
         continue;
       }
       if (lane.agentId === null) {
         const task = this.#deps.tasks.get(lane.taskId);
         if (task !== undefined && executorOf(task) === agentId)
-          this.#waiting.delete(key);
+          this.#inputs.clear(lane);
       }
     }
     const open = this.#deps.runs.openOfAgent(agentId);
@@ -535,19 +499,6 @@ export class TaskRunner implements TaskRuns {
       .some((run) => run.status === "starting" || run.status === "running");
   }
 
-  /** Only work that could not join a live reply needs another scheduled run. */
-  enqueueMessage(taskId: string, input: Said): void {
-    const task = this.#deps.tasks.get(taskId);
-    if (
-      !task ||
-      task.archivedAt ||
-      !workable(task.status) ||
-      this.#deps.board.isParent(taskId)
-    )
-      return;
-    this.#hand({ taskId, agentId: null }, input, true, "queue");
-  }
-
   /** Board-originated notes and answers have the same message format as chat input. */
   async receive(
     taskId: string,
@@ -570,7 +521,7 @@ export class TaskRunner implements TaskRuns {
     );
     this.#hand(
       { taskId, agentId: null },
-      said,
+      { ...said, messageId: message.id },
       wake && workable(task.status) && !this.#deps.board.isParent(task.id),
       delivery,
     );
@@ -586,48 +537,22 @@ export class TaskRunner implements TaskRuns {
     wake: boolean,
     delivery: CommentDelivery = "steer",
   ): void {
+    const open = this.#openIn(lane);
     if (delivery === "restart") {
-      // Stop first: a run that never started clears whatever was parked for it, and this comment
-      // is parked after that, so the next run is the one that reads it.
-      for (const run of this.#openIn(lane))
-        if (
-          run.status === "queued" ||
-          run.status === "starting" ||
-          run.status === "running"
-        )
-          this.#stop(run, "Stopped so a comment can start this work again.");
-      if (!wake) return;
-      this.#park(lane, said, true);
-      this.pump();
-      return;
-    }
-    if (delivery === "queue") {
-      // Never join the turn in flight. A run that is open reads this when it ends; none does, and
-      // the comment may wake one, so it asks for the next run now.
-      if (this.#openIn(lane).length === 0) {
-        if (!wake) return;
-        this.#park(lane, said);
-        this.pump();
-      } else {
-        this.#park(lane, said);
+      for (const run of open)
+        this.#stop(run, "Stopped so a comment can start this work again.");
+    } else if (delivery === "steer") {
+      const going = open.find(
+        (run) => run.status === "starting" || run.status === "running",
+      );
+      const live = going && this.#live.get(going.id);
+      if (live && !live.reported && !live.asked && !live.stopped) {
+        live.steer(said);
+        return;
       }
-      return;
     }
-    const going = this.#openIn(lane).find(
-      (run) => run.status === "starting" || run.status === "running",
-    );
-    const live = going === undefined ? undefined : this.#live.get(going.id);
-    if (going !== undefined && live !== undefined) {
-      live.steer(said);
-      return;
-    }
-    if (!wake) return;
-    // Nobody is reading it now. Leave it with the lane and let the queue decide who reads it: the
-    // run already waiting there, or one this comment has to ask for. For the executor that is a
-    // continuation, not a restart: the task's session holds what it did, and the comment usually
-    // reads as an answer to it. It waits its turn like any run and the comment waits with it.
-    // `pump` is where a parked comment turns into a run.
-    this.#park(lane, said);
+    if (!wake && !(delivery === "queue" && open.length)) return;
+    this.#inputs.leave(lane, said, delivery === "restart");
     this.pump();
   }
 
@@ -638,74 +563,38 @@ export class TaskRunner implements TaskRuns {
       .filter((run) => run.agentId === lane.agentId);
   }
 
-  /** Everything left to read on a task, in every lane of it, goes. */
-  #forget(taskId: string): void {
-    for (const [key, { lane }] of this.#waiting)
-      if (lane.taskId === taskId) this.#waiting.delete(key);
-  }
-
   /**
    * Ask for a run of each task whose comments found nobody to read them. Part of `pump` because
    * that is where the answer to "should something run?" is worked out, and because there are
    * moments other than a comment that change it: a run ending.
    */
   #wakeWaiting(): void {
-    for (const [key, { lane, texts, fresh }] of [...this.#waiting]) {
-      if (texts.length === 0) {
-        this.#waiting.delete(key);
-        continue;
-      }
+    for (const lane of this.#inputs.lanes()) {
       // A run of the lane is in the queue or going: it will read what is waiting.
       if (this.#openIn(lane).length > 0) continue;
       const task = this.#deps.tasks.get(lane.taskId);
       // A reviewer answers whatever the task's status; the executor works only a workable one.
       if (
         task === undefined ||
+        task.archivedAt !== null ||
         (lane.agentId === null && !workable(task.status))
       ) {
-        this.#waiting.delete(key);
+        this.#inputs.clear(lane);
         continue;
       }
       try {
-        // The words stay parked for that run to be told, so a wake that got as far as queueing has
-        // its answer in the table and survives a restart; only a refusal empties the park.
+        // Keep the input until the runtime starts the turn, even across restarts.
         this.#queue(lane.taskId, {
-          continues: fresh !== true,
+          continues: !lane.fresh,
           agentId: lane.agentId,
         });
       } catch (error) {
-        this.#waiting.delete(key);
+        this.#inputs.clear(lane);
         this.#deps.warn(
           `[tasks] task ${lane.taskId} was not woken by a comment: ${messageOf(error)}`,
         );
       }
     }
-  }
-
-  /** Leave a comment for the next run of the lane to be told. */
-  #park(lane: Lane, said: Said, fresh = false): void {
-    const key = laneKey(lane);
-    const earlier = this.#waiting.get(key);
-    const waiting = [...(earlier?.texts ?? []), said];
-    this.#waiting.set(key, {
-      lane,
-      texts: waiting.slice(-PARK_LIMIT),
-      fresh: earlier?.fresh === true || fresh,
-    });
-  }
-
-  /** Leave several, in order, for the next run of the lane to be told. Nothing to tell is nothing to leave. */
-  #parkAll(lane: Lane, texts: Said[]): void {
-    if (texts.length === 0) return;
-    for (const said of texts) this.#park(lane, said);
-  }
-
-  /** The comments a run takes over as it starts. */
-  #unpark(lane: Lane): Said[] {
-    const key = laneKey(lane);
-    const waiting = this.#waiting.get(key);
-    this.#waiting.delete(key);
-    return waiting?.texts ?? [];
   }
 
   /* ---------------------------------------------------------------- the executor's tools */
@@ -815,62 +704,22 @@ export class TaskRunner implements TaskRuns {
       this.#deps.board.update(task.id, { status: submission.status }, executor);
     live.reported = true;
     this.#deps.runs.reported(run.id);
-    this.#post(task, executorId, summary);
-    // A reviewer's run answers in the thread; only the executor's run reports a result.
-    if (run.agentId === null && !split)
-      this.#wakeMaker(task, submission.status, summary);
+    const review = deliverReport(
+      this.#deps,
+      task,
+      executorId,
+      { ...submission, summary },
+      run.agentId === null && !split,
+    );
+    if (review)
+      this.#hand(
+        { taskId: task.id, agentId: review.agentId },
+        { text: review.text },
+        true,
+      );
     return split
       ? `Your summary is posted. Task #${task.number} has subtasks, so its status comes from them: it is [${this.#task(task.id).status}].`
       : `Task #${task.number} is now [${submission.status}] and your summary is posted.`;
-  }
-
-  /** The result goes where the task came from, in the executor's name. */
-  #post(task: Task, executorId: string, summary: string): void {
-    const conversationId = task.originConversationId;
-    if (conversationId === null) return;
-    try {
-      this.#deps.post({
-        conversationId,
-        agentId: executorId,
-        taskId: task.id,
-        text: `#${task.number} ${task.title}\n\n${summary}`,
-      });
-    } catch (error) {
-      // A conversation that is gone is not the run's to mourn; the summary is on the task.
-      this.#deps.warn(
-        `[tasks] task ${task.id} could not post its result: ${messageOf(error)}`,
-      );
-    }
-  }
-
-  /**
-   * With `tasks.reactToResults` on, the agent that made the task is woken once, in its lane, to
-   * review the result. Nothing it says wakes anyone: its lane's answers are comments that wake nobody,
-   * and only an executor's run reaches here. The user's tasks, the executor's own and tasks with no
-   * conversation to come back to are left as they are.
-   */
-  #wakeMaker(task: Task, status: Submission["status"], summary: string): void {
-    const makerId = task.createdBy.agentId;
-    if (
-      this.#deps.reactToResults() !== true ||
-      task.originConversationId === null ||
-      makerId === null ||
-      makerId === executorOf(task)
-    )
-      return;
-    if (this.#deps.agents.get(makerId) === undefined) return;
-    const executor = this.#deps.agents.get(executorOf(task) ?? "")?.name;
-    this.#hand(
-      { taskId: task.id, agentId: makerId },
-      {
-        text: [
-          `This is not a comment from the user. ${executor ?? "The executor"} finished its work on task #${task.number}, "${task.title}", and you made the task, so the result comes to you first. The user is often away: follow it up yourself.`,
-          `## Result (status: ${status === "blocked" ? "blocked: the user must act" : "in review"})\n\n${summary}`,
-          `## What to do\n\n- Read the work (get_task shows the task and its timeline) and check it against what the task asked.\n- If it is good, say so in the thread; mark the task done if you may.\n- If it is not, comment on the task what is missing: that carries the executor on.\n- Tell the user only what needs their decision.`,
-        ].join("\n\n"),
-      },
-      true,
-    );
   }
 
   /* ---------------------------------------------------------------- the queue */
@@ -1050,7 +899,7 @@ export class TaskRunner implements TaskRuns {
     if (live === undefined) {
       // It never started: it never will. Nothing is going to read what was left for it, and the
       // user asked for the task to stop, so the words stay on the timeline and the queue is clear.
-      this.#waiting.delete(laneKey(laneOf(run)));
+      this.#inputs.clear(laneOf(run));
       if (
         this.#deps.runs.finish(run.id, "interrupted", why ?? null) !== undefined
       ) {
@@ -1085,7 +934,7 @@ export class TaskRunner implements TaskRuns {
    * recording the failure synchronously so nothing remains queued/starting/running.
    */
   #failOpen(run: RunRecord, reason: string): void {
-    this.#waiting.delete(laneKey(laneOf(run)));
+    this.#inputs.clear(laneOf(run));
     const live = this.#live.get(run.id);
     if (live !== undefined) {
       live.stop("failed", reason);
@@ -1183,18 +1032,14 @@ export class TaskRunner implements TaskRuns {
             : { body: ended.error }),
       });
     }
-    // What was said on the task and this run never told to anyone. A stop is a full stop, and a run
-    // that died before it was briefed is not asked again by the same comment — a task that cannot
-    // start would else wake itself forever. The words are on the task's timeline either way, and a
-    // comment that arrives later asks again.
+    // Closing preserves undelivered messages. An explicit stop or failed
+    // startup drops the old request so it cannot wake the same run forever.
     const lane = laneOf(run);
-    // A comment that stopped this run to start again is parked as fresh, and stays: the run that
-    // ends here is the one it stopped, and the next one is what reads it. Anything else a stop
-    // left parked goes with the run.
-    const fresh = this.#waiting.get(laneKey(lane))?.fresh === true;
     const remaining = live.remaining();
-    if (remaining) this.#parkAll(lane, remaining);
-    else if (!fresh) this.#waiting.delete(laneKey(lane));
+    if (remaining) {
+      for (const input of remaining) this.#inputs.leave(lane, input);
+    } else if (live.stopped !== "closing")
+      this.#inputs.clear(lane, live.stopped === "interrupt");
     // A comment left unread, a run that has now ended, a task still being worked on: that is a run.
     this.pump();
   }
@@ -1380,8 +1225,6 @@ export class TaskRunner implements TaskRuns {
           data: { workspace: cwd },
           ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
         });
-
-        return this.#unpark(laneOf(run));
       },
     });
   }

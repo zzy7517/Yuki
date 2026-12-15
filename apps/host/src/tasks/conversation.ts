@@ -58,7 +58,7 @@ interface Dependencies {
   warn(message: string): void;
 }
 
-type Start = { where: Where[]; started: () => Said[] } | { resume: true };
+type Start = { where: Where[]; started: () => void } | { resume: true };
 
 /** One scheduled run can need multiple turns. The chat engine owns each
  * turn and its controls. Here we handle follow-ups, questions and the
@@ -176,8 +176,23 @@ export class TaskConversation {
     try {
       if ("resume" in source) return await this.#turns(execution, "", []);
       if (this.stopped) return { ended: { status: "interrupted" } };
-      const words = [...source.started(), ...this.#pending.splice(0)];
-      this.#read = true;
+      source.started();
+      const inputs = engine.queue.inputs(conversationId, run.agentId);
+      const words: Said[] = [];
+      for (const input of inputs) {
+        if (input.message_id) {
+          const message = engine.timeline.get(input.message_id);
+          if (message && message.conversationId === conversationId)
+            words.push(
+              await engine.messageFor(
+                engine.conversations.require(conversationId),
+                agent.id,
+                message,
+              ),
+            );
+        } else if (input.note) words.push({ text: input.note });
+      }
+      words.push(...this.#pending.splice(0));
       const { prompt, images } = await this.briefing.initial(
         task,
         agent,
@@ -185,7 +200,14 @@ export class TaskConversation {
         reviewing,
         execution.session.id === previous,
         words,
+        execution.live.session.answerQuestion !== undefined,
       );
+      const through = inputs.at(-1)?.seq;
+      execution.onInputStarted = () => {
+        this.#read = true;
+        if (through !== undefined)
+          engine.queue.consumed(conversationId, run.agentId, through);
+      };
       return await this.#turns(execution, prompt, images);
     } finally {
       engine.finishTaskExecution(execution);
@@ -269,7 +291,9 @@ export class TaskConversation {
       if (current?.nudged !== true) {
         runs.nudged(run.id);
         board.runEvent(run.taskId, { kind: "run_nudged", runId: run.id });
-        prompt = NUDGE;
+        prompt = execution.live.session.answerQuestion
+          ? "Call finish_task with the result when done. If you need a decision, use the built-in question tool. Otherwise carry on."
+          : NUDGE;
         continue;
       }
       return {

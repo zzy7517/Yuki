@@ -421,14 +421,8 @@ function declaredImages(
   }
 }
 
-/**
- * The tools a session is not given. A task's executor asks the user its own way (`ask_user`,
- * `tasks/questions.ts`), and so does a group: Claude Code's own question tool would end a turn
- * with nothing to answer it. A direct chat that the runtime will let the host answer
- * (`hostQuestions`, and the runtime does not refuse `userQuestions`) keeps the tool, and the
- * question waits on `Session.answerQuestion`. A runtime that declares it refuses `disallowedTools`
- * is given none of this: what it does with its own question tool is its own.
- */
+/** Claude's question tool requires an active host answer path. Groups,
+ * reviewers and runtimes without that option keep their existing tools. */
 export function disallowedToolsFor(
   runtime: string,
   refused: RefusedSessionOptions,
@@ -2951,10 +2945,11 @@ export class Sessions {
       images: declaredImages(runtime, installation),
       build: (kept) => {
         const model = modelForLaunch(record.model, agent.model);
-        // A direct chat answers the runtime's own questions. A runtime that refuses the option
-        // keeps Claude's question tool disabled, so a question cannot hang with nobody to answer it.
+        // SSH tasks can be reattached after a restart. Keep their questions
+        // on the durable task path until pending native requests can reattach too.
         const asks =
           hostQuestions &&
+          (record.taskId === null || !(runtime instanceof ThinRuntime)) &&
           kept.userQuestions &&
           refused.userQuestions === undefined;
         const disallowed = disallowedToolsFor(record.runtime, refused, asks);
@@ -2976,7 +2971,10 @@ export class Sessions {
           ...(label === undefined ? {} : { name: label }),
           ...(mcpServers.length === 0 ? {} : { mcpServers }),
           ...(asks ? { userQuestions: "host" as const } : {}),
-          ...(hostQuestions && kept.goals && refused.goals === undefined
+          ...(record.taskId === null &&
+          hostQuestions &&
+          kept.goals &&
+          refused.goals === undefined
             ? { goals: true as const }
             : {}),
           ...(kept.endTurnProcessesOnAbort &&
