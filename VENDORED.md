@@ -200,7 +200,13 @@ one process, stopped after ten minutes with no call. A command marked direct is 
 session in its project directory, not in the shared process. More than ten tools, for a runtime
 the host cannot tell searches for itself, are `find_tools` and `call_tool`. A URL that needs a
 sign-in is signed in once on the host; sessions call it through the router. Agent config files
-are not read or written.
+are read, never written: since 2026-12-15 the page is a library in Magpie's shape (see Magpie
+below). Each server is asked for its tools and its row says how that went (`src/mcp/check.ts`),
+with the tools and a switch for each under its status; agents are ticked on the row; the servers
+the runtimes keep in their own configuration files are listed (`src/mcp/found.ts`) and brought in
+as copies; the official MCP Registry is searched (`src/mcp/market.ts`) beside a few the host
+names itself; the editor takes a `.mcp.json`; and the sign-in waits for the browser on a loopback
+address of its own. A saved value is never sent to the page: a line left empty keeps it.
 
 **Skills.** The host keeps one library (`skills`, `src/pages/settings/skills/`): a skill is a
 folder with a `SKILL.md`, added from a folder on the host's computer (copied in; the folder is not
@@ -214,8 +220,13 @@ so. Something of the same name that the host did not put there is never touched:
 a conflict and the user chooses. A git skill is checked for updates by hand; one changed in the
 library is not replaced without asking, and what was changed goes to the backups first. A
 project's page gives it skills of its own, in `.claude/skills` and `.agents/skills` inside the
-project. There is no market: eta's pages under `src/pages/plugins/` stay behind `plugins`, which
-a `skills` target no longer turns on (until 2026-12-14 it did). The behaviour is Magpie's (see
+project. Since 2026-12-15 the list is a library in Magpie's shape too: agents are ticked on the
+row; skills are looked for in a folder or a repository and chosen from what is found
+(`src/skills/more.ts`); those in the agents' own skills folders are listed and brought in, the
+original kept under `skill-origins` and a link left where it was; a new skill is made from its
+name and a line; every repository is looked at and updated at once; and skills.sh is searched
+(`src/skills/market.ts`). eta's pages under `src/pages/plugins/` stay behind `plugins`, which a
+`skills` target no longer turns on (until 2026-12-14 it did). The behaviour is Magpie's (see
 Magpie below); none of its code is here.
 
 **Artifacts are gone, not behind a key.** eta's artifacts (versioned pages an agent publishes, with
@@ -971,8 +982,9 @@ components and the host's own ops.
 
 Not vendored, and no line of its code is here. The task asked for the behaviour of one part of
 its library, the skills (it is under the MIT licence, which would allow more), and that part was
-written again here. What the skill library takes from it (`docs/subsystems/library.md`, the rows
-“Skills”, “Skill updates” and “Projects”):
+written again here; on 2026-12-15 the user asked for the MCP servers and the skills to be done
+over against it (“参考magpie进行优化”), and the same was taken again. What the skill library takes
+from it (`docs/subsystems/library.md`, the rows “Skills”, “Skill updates” and “Projects”):
 
 - a skill is a folder with a `SKILL.md`, called by the `name` of its front matter, made fit for a
   file name; a name that would lose a letter or a digit that way goes by its folder's name instead;
@@ -987,8 +999,24 @@ written again here. What the skill library takes from it (`docs/subsystems/libra
   replace it, and what was replaced goes to the backups;
 - a project is given skills of its own, in the folders inside it that the runtimes read.
 
-Where this host differs is Yuki's own choice: there is no market and nothing is synced between
-computers; a folder on this machine is copied into the library, not linked (Magpie links it, so
-that editing the folder edits the skill); updates are checked by hand, not every twelve hours; an
-edit made in an agent's copy is not taken back into the library; and instructions, hooks,
-subagents, slash commands, RTK and context mode are not here.
+And from 2026-12-15 (`library.md` the rows “MCP”, “Discover” and “In your agents”;
+`mcp-router.md`):
+
+- each row of the library shows, on the row, which agents a skill or a server is given to, as
+  chips ticked in place, and what asks to be looked at beside the name;
+- a server's row says how asking it for its tools went, and opens the list of them with a switch
+  for each; a tool switched off is neither listed nor run;
+- “In your agents”: what the agents already keep in their own configuration and skills folders
+  is listed, and brought in;
+- “Discover”: the official MCP Registry and skills.sh, with the most installed shown first;
+- one box finds skills in a folder or a repository and lists them to be chosen from; a server
+  is written as JSON or in a form, and a `.mcp.json` pasted in is read.
+
+Where this host differs is Yuki's own choice: nothing is synced between computers; a folder on
+this machine is copied into the library, not linked (Magpie links it, so that editing the folder
+edits the skill); a skill brought in from an agent's folder is copied as it is, and the original
+kept, where Magpie's router owns the folder; updates are checked by hand or all at once from the
+list, not every twelve hours; an edit made in an agent's copy is not taken back into the library;
+bringing in an MCP server does not write the agents' configuration files; the most installed
+skills are read out of skills.sh's front page, as it has no API for them; and the per-agent
+matrix, the skill router, security scans, code mode and the usage ledger are not here.
