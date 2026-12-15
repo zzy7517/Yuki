@@ -30,6 +30,7 @@ export const WAKE_BUDGET = 5;
 export const RESTART_TEXT = "The host restarted before this reply finished.";
 
 export interface ConversationRecord {
+  taskId?: string;
   id: string;
   /** The first of `projectIds`: where its members' sessions start. */
   projectId: string;
@@ -66,7 +67,7 @@ interface ParticipantRecord {
 export type MessageRecord = MessageView;
 
 const CONVERSATION_COLUMNS =
-  "id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, archived, read_seq, last_seq, created_at, updated_at";
+  "id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, archived, read_seq, last_seq, created_at, updated_at";
 
 const MESSAGE_COLUMNS =
   "id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at";
@@ -88,6 +89,7 @@ function conversationOf(
   const first = row.project_id as string;
   return {
     id: row.id as string,
+    ...(typeof row.task_id === "string" ? { taskId: row.task_id } : {}),
     projectId: first,
     // A conversation always works in one project at least; one written before the links were kept
     // has no row, and is the one its own column names.
@@ -190,13 +192,14 @@ export class Conversations {
     return record;
   }
 
+  /** Execution conversations are opened only through their task. */
   list(): ConversationRecord[] {
     // The links of every conversation in one read: `list` is asked often, and a read for each
     // conversation would be a query for each row of the list.
     const links = this.#projectsOf();
     return this.#store
       .all<Row>(
-        `SELECT ${CONVERSATION_COLUMNS} FROM conversation ORDER BY created_at`,
+        `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE task_id IS NULL ORDER BY created_at`,
       )
       .map((row) => conversationOf(row, links.get(row.id as string) ?? []));
   }
@@ -205,7 +208,7 @@ export class Conversations {
   #projectsOf(): Map<string, string[]> {
     const out = new Map<string, string[]>();
     for (const link of this.#store.all<Row>(
-      "SELECT conversation_id, project_id FROM conversation_project ORDER BY conversation_id, position",
+      "SELECT conversation_id, project_id FROM conversation_project WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id IS NULL) ORDER BY conversation_id, position",
     )) {
       const id = link.conversation_id as string;
       const projectId = link.project_id as string;
@@ -776,9 +779,18 @@ export class Timeline {
     };
   }
 
+  lastUser(conversationId: string): MessageRecord | undefined {
+    const row = this.#store.get<Row>(
+      `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ? AND author = 'user' ORDER BY seq DESC LIMIT 1`,
+      conversationId,
+    );
+    return row === undefined ? undefined : messageOfRow(row);
+  }
+
   /** Write a row at the end of the timeline. */
   append(input: {
     id?: string;
+    createdAt?: number;
     conversationId: string;
     kind: MessageKind;
     author: MessageView["author"];
@@ -792,7 +804,7 @@ export class Timeline {
     replyToId?: string | null;
     data?: Record<string, unknown>;
   }): MessageRecord {
-    const now = this.#now();
+    const now = input.createdAt ?? this.#now();
     const record: MessageRecord = {
       id: input.id ?? newId(),
       conversationId: input.conversationId,
@@ -1158,6 +1170,15 @@ export class Timeline {
     const touched = new Set<string>();
     this.#store.transaction(() => {
       for (const row of this.active()) {
+        // The task scheduler recovers queued work and live remote sessions.
+        if (
+          typeof row.data.taskRunId === "string" &&
+          this.#store.value<number>(
+            "SELECT 1 FROM task_run WHERE id=? AND status IN ('queued','starting','running')",
+            row.data.taskRunId,
+          )
+        )
+          continue;
         const stopped = row.status === "stopping";
         this.#store.run(
           "UPDATE message SET status = ?, text = ?, data = ?, revision = revision + 1, updated_at = ? WHERE id = ?",

@@ -63,6 +63,9 @@ import { promisify } from "node:util";
 import type { Agents } from "../agents";
 import { onThisHost } from "../agent-files";
 import type { Attachments } from "../attachments";
+import type { Engine, SendInput } from "../conversations/engine";
+import { TaskChats } from "./chats";
+import { workable } from "./status";
 import type { Conversations } from "../conversations/store";
 import type { MachineOf } from "../machine-work";
 import type { MachineRecord } from "../machines";
@@ -329,6 +332,8 @@ function indexesOf(value: unknown, what: string): number[] | undefined {
 }
 
 interface TasksDeps {
+  engine: Engine;
+  showChat: (id: string) => () => void;
   store: Store;
   wire: Wire;
   agents: Agents;
@@ -451,6 +456,7 @@ interface TasksDeps {
 
 export class Tasks {
   readonly board: TaskBoard;
+  readonly #chats: TaskChats;
   readonly #deps: TasksDeps;
   readonly #isRepository: (path: string) => Promise<boolean>;
   readonly #archiver: TaskArchiver;
@@ -472,10 +478,18 @@ export class Tasks {
       deps.isRepository ?? ((path) => isRepository(path, git));
     const tasks = new TaskStore(deps.store);
     const runs = new TaskRunStore(deps.store);
+    this.#chats = new TaskChats(
+      deps.store,
+      tasks,
+      deps.engine,
+      deps.agents,
+      deps.projects,
+    );
     const ssh = deps.ssh;
     // A session ended from the SSH host's page stops the run that works in it, as the user stopped it.
     ssh?.onStopSession((sessionId) => this.#runner.sessionEnded(sessionId));
     this.board = new TaskBoard({
+      chats: this.#chats,
       store: deps.store,
       usageBrief: (taskId, includeSubtasks) =>
         computeTaskUsageBrief(
@@ -533,6 +547,7 @@ export class Tasks {
       ...(deps.now === undefined ? {} : { now: deps.now }),
     });
     this.#runner = new TaskRunner({
+      chats: this.#chats,
       board: this.board,
       tasks,
       // Handed the worktrees' cleanup as it is built: a finished task's worktree is the rules'
@@ -1027,6 +1042,33 @@ export class Tasks {
     wire.push("tasks");
   }
 
+  /** The task scheduler owns the worktree and the MCP report. A message must
+   * wake that session exactly once, never a second session in the project root. */
+  async send(taskId: string, input: SendInput, id: string): Promise<void> {
+    const task = this.board.detail(taskId);
+    if (
+      !task ||
+      !workable(task.status) ||
+      task.archivedAt ||
+      task.children?.length ||
+      !this.#deps.engine.conversations.require(input.conversationId).stewardId
+    )
+      throw new Refusal(
+        "task_unavailable",
+        "This task has no available executor.",
+      );
+    await this.board.comment(taskId, input.text, USER, {
+      clientId: id,
+      message: { id, blocks: input.blocks },
+      attachments: input.attachments ?? [],
+      delivery: input.mode ?? "steer",
+    });
+  }
+
+  stopTurn(taskId: string, runId: string): void {
+    this.#runner.interrupt(taskId, runId);
+  }
+
   register(): () => void {
     const { wire } = this.#deps;
     const board = this.board;
@@ -1079,15 +1121,18 @@ export class Tasks {
     const shown = new Map<string, () => void>();
     const show = (id: string): void => {
       if (shown.has(id)) return;
-      shown.set(
-        id,
-        publish(wire, `tasks.${id}`, {
-          task: () => board.detail(id)!,
-          activity: () => board.activity(id),
-          usage: () =>
-            computeTaskUsage(this.#deps.store, id, true, this.#deps.pricing),
-        }),
-      );
+      const chatId = this.#chats.ensure(id);
+      const closeChat = chatId ? this.#deps.showChat(chatId) : undefined;
+      const closeTask = publish(wire, `tasks.${id}`, {
+        task: () => board.detail(id)!,
+        activity: () => board.activity(id),
+        usage: () =>
+          computeTaskUsage(this.#deps.store, id, true, this.#deps.pricing),
+      });
+      shown.set(id, () => {
+        closeTask();
+        closeChat?.();
+      });
     };
     // Every task has its page, archived or not.
     for (const task of board.list({ archived: "include" })) show(task.id);
@@ -1130,7 +1175,11 @@ export class Tasks {
           this.#inbox.archive([taskId]);
         } else this.#syncInbox(taskId);
         wire.pushNow("tasks");
-        if (kind !== "removed") wire.pushNow(`tasks.${taskId}`);
+        if (kind !== "removed") {
+          wire.pushNow(`tasks.${taskId}`);
+          const id = this.#chats.id(taskId);
+          if (id) wire.pushNow(`conversations.${id}`);
+        }
       }),
       () => {
         for (const off of shown.values()) off();

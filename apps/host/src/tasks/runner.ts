@@ -58,6 +58,7 @@ import type { AgentSnapshot } from "../agents";
 import { MAX_IMAGES, type Attachments } from "../attachments";
 import type { MachineRecord } from "../machines";
 import type { AgentMessage } from "@eta/client-contracts";
+import type { TaskChats } from "./chats";
 import { settlesWithin } from "../conversations/engine";
 import {
   type Live as OpenSession,
@@ -337,6 +338,7 @@ const aboutProject = (where: readonly Where[]): string | undefined => {
 type Task = TaskRecord;
 
 interface TaskRunnerDeps {
+  chats: TaskChats;
   board: TaskBoard;
   tasks: Pick<TaskStore, "find" | "get">;
   /**
@@ -1923,35 +1925,33 @@ export class TaskRunner implements TaskRuns {
       live.inFlight = true;
       let outcome!: RunOutcome & { record: SessionRecord };
       let notRun: unknown;
-      if (first !== undefined) {
-        // A turn that went on on the machine while no host read it: its end is the run's to read
-        // now. Where none was under way, the run goes on from where the one before it ended.
-        const underWay = first;
-        first = undefined;
-        try {
-          outcome = {
-            ...(await (underWay ?? NOTHING_ENDED)),
-            record: session,
-          };
-        } catch (error) {
-          notRun = error;
+      const turn = async (
+        onStart?: (start: { sessionId: string; runFrom: number }) => void,
+      ) => {
+        if (first !== undefined) {
+          const underWay = first;
+          first = undefined;
+          return { ...(await (underWay ?? NOTHING_ENDED)), record: session };
         }
-      } else {
-        try {
-          outcome = await this.#deps.sessions.run(
-            session,
-            agent,
-            prompt,
-            name,
-            {
-              go: () => !this.#closing && live.stopped === undefined,
-              images,
-              taskRunId: run.id,
-            },
-          );
-        } catch (error) {
-          notRun = error;
-        }
+        return this.#deps.sessions.run(session, agent, prompt, name, {
+          go: () => !this.#closing && live.stopped === undefined,
+          images,
+          taskRunId: run.id,
+          ...(onStart ? { onStart } : {}),
+        });
+      };
+      try {
+        outcome = mentioned
+          ? await turn()
+          : await this.#deps.chats.turn(
+              task.id,
+              run.id,
+              agent,
+              session.id,
+              turn,
+            );
+      } catch (error) {
+        notRun = error;
       }
       // No turn is under way now, whether it ended or could not run: a steer still being put
       // together lands in `pending`, for the next turn, or, when there is none, for the next run.

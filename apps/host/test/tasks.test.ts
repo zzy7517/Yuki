@@ -562,6 +562,7 @@ describe("the task board", () => {
 
       // A task's page is its row and what only a page shows. A task that is put away keeps its page.
       const only = {
+        executionConversationId: expect.any(String),
         projectId: project.id,
         originConversationId: conversation.id,
         workspace: { mode: "local", base: null, path: null, branch: null },
