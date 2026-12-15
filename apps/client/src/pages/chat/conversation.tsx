@@ -114,7 +114,7 @@ export function Conversation(props: {
   const c = colors();
   const desktopPanel = useDesktopPanel();
   const inCaption = () => !!props.caption;
-  const panel = signal<PanelTab>("Activity");
+  const panel = signal<PanelTab>("Context");
   const drawer = signal(false);
   const invite = signal(false);
   const removing = signal<string | undefined>(undefined);
@@ -401,11 +401,6 @@ export function Conversation(props: {
         onRelatedTask={props.onRelatedTask}
         onCloseTask={props.onCloseTask}
         onCloseDrawer={() => drawer.set(false)}
-        rows={messages()}
-        onReply={(replyId) => {
-          if (drawer()) drawer.set(false);
-          reveal?.(replyId);
-        }}
       />
     );
   }

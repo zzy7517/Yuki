@@ -1,13 +1,11 @@
 import { expect, open, test } from "nsh/test";
-import { faceColor } from "../src/components/face-color";
-import { palette } from "../src/components/theme";
 
 // A conversation's panel (docs/DESIGN.md §2, the conversation page): the group's state on top,
-// the Activity tab in the middle, a waiting question answered at the bottom; and the window's keys
+// the Context tab in the middle, a waiting question answered at the bottom; and the window's keys
 // of a card that stands in for the composer (§12). How the panel looks is in the screenshots the
 // progress file names, taken in a real browser.
 
-const fixture = "./fixtures/panel-activity.tsx";
+const fixture = "./fixtures/conversation-panel.tsx";
 const question = "id:question-q1";
 
 const openAt = (scenario: string, width = 1440, locale = "en-US") =>
@@ -19,35 +17,19 @@ const openAt = (scenario: string, width = 1440, locale = "en-US") =>
     urlScheme: `eta://fixture/${scenario}`,
   });
 
-/** What happened in the group, newest first, as its lines read. */
-const lines = [
-  "Ada started a turn",
-  "Grace failed",
-  "Grace started a turn",
-  "You created task #13 Write the docs",
-  "#12 Implement the login API In review",
-  // Lin's turn began at 2m and took 2m 3s: it ended just after the task's run did.
-  "Lin finished a turn · took 2m 3s",
-  "#12 Implement the login API finished its run",
-  "Lin started a turn",
-  "Lin created task #12 Implement the login API",
-  "#12 Implement the login API started running",
-];
-
-test("the panel opens on Activity: the group's state on top, no Pending tab, what waits at the bottom", async () => {
+test("the panel opens on Context: the group's state on top, no Pending tab, what waits at the bottom", async () => {
   const app = await openAt("single");
-  await app.waitFor("label:Activity");
-  expect(app.shows("label:Context")).toBe(true);
+  await app.waitFor("label:Context");
   expect(app.shows("label:Tasks")).toBe(true);
   expect(app.count("label:Pending")).toBe(0);
+  // The group's state is read instead of a run of lines: there is no Activity tab to open.
+  expect(app.count("label:Activity")).toBe(0);
   const status = app.layout("id:group-status")!;
-  const tabs = app.layout("label:Activity")!;
-  const activity = app.layout("id:panel-activity")!;
+  const tabs = app.layout("label:Context")!;
   const waiting = app.layout("id:panel-waiting")!;
   expect(status.y).toBeLessThan(tabs.y);
-  expect(tabs.y).toBeLessThan(activity.y);
-  // The activity scrolls in the middle; what waits holds the panel's bottom, whole on screen.
-  expect(activity.y).toBeLessThan(waiting.y);
+  // The middle keeps its room above the bottom, which stays whole on screen.
+  expect(tabs.y + tabs.height).toBeLessThan(waiting.y);
   expect(waiting.y + waiting.height).toBeLessThanOrEqual(1000);
   // A question and a task to check.
   expect(app.texts()).toContain("2 waiting for you");
@@ -56,64 +38,23 @@ test("the panel opens on Activity: the group's state on top, no Pending tab, wha
   expect(app.count("label:Jump to question")).toBe(0);
 });
 
-test("the Activity tab says what happened, newest first, a member's name in the colour of its face", async () => {
-  const app = await openAt("single");
-  await app.waitFor("label:Activity");
-  // The newest line is the first of Ada's many; the others are the group's own, each once.
-  const y = (line: string, nth = 0) =>
-    app.layout(`id:panel-activity >> label:${line} >> nth=${nth}`)!.y;
-  const rows = lines.map((line) => y(line));
-  for (let i = 1; i < rows.length; i++)
-    expect(rows[i - 1]).toBeLessThan(rows[i]);
-  // The time each line happened is said at its right end.
-  expect(app.texts()).toContain("18m");
-  const name = app.spanStyle("id:panel-activity >> text:Lin >> nth=0");
-  expect(name.color).toBe(`${faceColor("lin", palette("light").canvas)}ff`);
-});
-
-test("in Chinese the lines read in Chinese", async () => {
+test("in Chinese the panel's tabs read in Chinese, and its line says who is running", async () => {
   const app = await openAt("quiet", 1440, "zh-CN");
-  await app.waitFor("label:动态");
-  const texts = app.texts();
+  await app.waitFor("label:上下文");
+  expect(app.count("label:动态")).toBe(0);
+  expect(app.count("label:Activity")).toBe(0);
   // Nothing waits: who is working. Ada is; Grace waits for input, which is still a turn.
-  expect(texts).toContain("Ada 和 Grace 在跑");
-  for (const line of [
-    "Ada 开始了一轮",
-    "Grace 这一轮失败了",
-    "你建了任务 #13 Write the docs",
-    "Lin 做完了一轮 · 用时 2 分 3 秒",
-    "Lin 开始了一轮",
-    "#12 Implement the login API 开始运行",
-    "Lin 建了任务 #12 Implement the login API",
-  ])
-    expect(texts).toContain(line);
+  expect(app.texts()).toContain("Ada 和 Grace 在跑");
   expect(app.shows("id:panel-waiting")).toBe(false);
 });
 
-test("a line takes the reader to where it happened: a task to its page, a turn to its reply", async () => {
-  const app = await openAt("single");
-  await app.waitFor("label:Activity");
-  await app.press("label:Lin created task #12 Implement the login API");
-  await app.waitFor("text:Opened task t12");
-  // The task takes the panel's place; what waits is not drawn beside its own card.
-  expect(app.shows("id:panel-waiting")).toBe(false);
-
-  const other = await openAt("single");
-  await other.waitFor("label:Activity");
-  expect(other.shows("text:Login API done, see auth.md.")).toBe(false);
-  await other.press("label:Lin finished a turn · took 2m 3s");
-  await other.waitFor("text:Login API done, see auth.md.");
-});
-
-test("the tablet's drawer shows the same panel, and a turn's line closes it on the way to the reply", async () => {
+test("the tablet's drawer shows the same panel, and its close button puts it away", async () => {
   const app = await openAt("single", 834);
   await app.press("label:Panel");
-  await app.waitFor("label:Activity");
+  await app.waitFor(question);
   expect(app.shows("id:group-status")).toBe(true);
-  expect(app.shows(question)).toBe(true);
-  await app.press("label:Lin finished a turn · took 2m 3s");
-  await app.waitFor("text:Login API done, see auth.md.");
-  expect(app.shows("label:Activity")).toBe(false);
+  await app.press("label:Close");
+  await app.waitUntil(() => !app.shows(question));
 });
 
 test("a waiting question is answered in the panel, from its options, and goes", async () => {
@@ -285,12 +226,12 @@ test("however much waits, the bottom of the panel takes no more than half of it"
   expect(app.texts()).toContain("Tasks to check 6");
   const waiting = app.layout("id:panel-waiting")!;
   const status = app.layout("id:group-status")!;
-  const activity = app.layout("id:panel-activity")!;
   // The panel runs from its status line to the bottom of the window.
   expect(waiting.height).toBeLessThanOrEqual((1000 - status.y) / 2 + 1);
   expect(waiting.y + waiting.height).toBeLessThanOrEqual(1000);
   // The middle keeps the rest, and the first question is whole inside the bottom.
-  expect(activity.y).toBeLessThan(waiting.y);
+  const tabs = app.layout("label:Context")!;
+  expect(tabs.y + tabs.height).toBeLessThan(waiting.y);
   const first = app.layout("id:panel-waiting >> id:question-q1")!;
   expect(first.y).toBeGreaterThanOrEqual(waiting.y);
   expect(first.y + first.height).toBeLessThanOrEqual(
