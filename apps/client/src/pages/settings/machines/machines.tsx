@@ -1,5 +1,4 @@
 import type { MachineView } from "@eta/client-contracts";
-import type { ViewRef } from "nsh";
 import type { Layout } from "../../../components";
 import { signal, View } from "nsh";
 import {
@@ -25,11 +24,9 @@ import { relativeTime, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { problemText } from "../../../services/problem-text";
 import { emptyStyle, SectionHeader } from "../section";
-import { AddMachine } from "./add-machine";
 import { MachineDetail, machineSystem } from "./machine-detail";
 import { RemoveMachine, RenameMachine } from "./machine-dialogs";
 import { useMachineUpdate } from "./machine-update";
-import { PhonePairing } from "./phone-pairing";
 
 /** A machine's status column: wider while it updates, for the progress. */
 const statusWidth = { updating: 160, idle: 100 } as const;
@@ -329,9 +326,6 @@ export function Machines(props: {
 }) {
   const host = useHost();
   const text = useText();
-  const adding = signal(false);
-  const pairing = signal(false);
-  let pairingAnchor: ViewRef | undefined;
   const machineId = signal("");
   const phone = () => props.layout === "phone";
   const visible = () => props.machines;
@@ -339,99 +333,49 @@ export function Machines(props: {
   const load = useLoadState({ targets: () => ["machines"] });
   return (
     <>
-      <If when={!adding() || phone()}>
-        <If when={phone()}>
-          <Header
-            title={text("settings")}
-            layout="phone"
-            onBack={props.onBack}
-            backIconSize={icon.md}
-          />
-        </If>
-        <SectionHeader
-          title={text("machines")}
-          count={visible().length}
-          phone={phone()}
-        >
-          <View
-            ref={(node: ViewRef) => {
-              pairingAnchor = node;
-            }}
-            style={{ ...row, gap: space[8] }}
-          >
-            <If when={host.can("machines.phoneLink")}>
-              <Button
-                label={uiText("connectPhone")}
-                size={phone() ? control.md : undefined}
-                style={phone() ? { paddingHorizontal: space[12] } : undefined}
-                onPress={() => pairing.set(true)}
-              />
-            </If>
-            <If when={host.can("machines.enroll")}>
-              <Button
-                label={uiText("addMachine")}
-                icon="plus"
-                size={phone() ? control.md : undefined}
-                style={
-                  phone()
-                    ? { paddingHorizontal: space[12], gap: space[4] }
-                    : undefined
-                }
-                onPress={() => adding.set(true)}
-              />
-            </If>
-          </View>
-        </SectionHeader>
-        <SmoothScroll style={grow} scrollbar={false}>
-          <If when={!visible().length}>
-            <EmptyState
-              size="page"
-              width="narrow"
-              style={emptyStyle}
-              status={load.shown()}
-              loading={<ListSkeleton label={uiText("loadingMachines")} />}
-              error={{
-                title: uiText("machinesDidNotLoad"),
-                description: load.why(),
-                retry: load.retry,
-                retrying: load.retrying(),
-              }}
-              empty={{
-                title: uiText("noMachinesYet"),
-                description: uiText("noMachinesYetHint"),
-                actions: host.can("machines.enroll")
-                  ? [
-                      {
-                        label: uiText("addMachine"),
-                        icon: "plus",
-                        onPress: () => adding.set(true),
-                      },
-                    ]
-                  : undefined,
-              }}
-            />
-          </If>
-          <Each of={visible()} key={(item) => item.id}>
-            {(item) => (
-              <MachineRow
-                item={item()}
-                phone={phone()}
-                open={() => machineId.set(item().id)}
-              />
-            )}
-          </Each>
-        </SmoothScroll>
-      </If>
-      <If when={pairing()}>
-        <PhonePairing
-          phone={phone()}
-          anchor={pairingAnchor}
-          onClose={() => pairing.set(false)}
+      <If when={phone()}>
+        <Header
+          title={text("settings")}
+          layout="phone"
+          onBack={props.onBack}
+          backIconSize={icon.md}
         />
       </If>
-      <If when={adding()}>
-        <AddMachine phone={phone()} onClose={() => adding.set(false)} />
-      </If>
+      <SectionHeader
+        title={text("machines")}
+        count={visible().length}
+        phone={phone()}
+      />
+      <SmoothScroll style={grow} scrollbar={false}>
+        <If when={!visible().length}>
+          <EmptyState
+            size="page"
+            width="narrow"
+            style={emptyStyle}
+            status={load.shown()}
+            loading={<ListSkeleton label={uiText("loadingMachines")} />}
+            error={{
+              title: uiText("machinesDidNotLoad"),
+              description: load.why(),
+              retry: load.retry,
+              retrying: load.retrying(),
+            }}
+            empty={{
+              title: uiText("noMachinesYet"),
+              description: uiText("noMachinesYetHint"),
+            }}
+          />
+        </If>
+        <Each of={visible()} key={(item) => item.id}>
+          {(item) => (
+            <MachineRow
+              item={item()}
+              phone={phone()}
+              open={() => machineId.set(item().id)}
+            />
+          )}
+        </Each>
+      </SmoothScroll>
       <If when={machine()}>
         {(item) => (
           <MachineDetail

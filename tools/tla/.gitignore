@@ -1,0 +1,2 @@
+# TLC writes a trace artifact here when it finds a counter-example; none of these are sources.
+*_TTrace_*

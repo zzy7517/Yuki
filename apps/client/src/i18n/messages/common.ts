@@ -44,10 +44,6 @@ export const commonMessages = {
   delete: ["Delete", "删除"],
   directory: ["Directory", "目录"],
   discard: ["Discard", "丢弃"],
-  dismissCompatibilityWarning: [
-    "Dismiss compatibility warning",
-    "关闭兼容性提示",
-  ],
   dismissError: ["Dismiss error", "关闭错误提示"],
   done: ["Done", "完成"],
   // The onboarding's last button, which closes it: `done` is a state's name too, and stays bare.
@@ -129,10 +125,6 @@ export const commonMessages = {
   task: ["Task #{{number}}", "任务 #{{number}}"],
   tasks: ["Tasks  {{length}}", "任务  {{length}}"],
   tasks2: ["Tasks", "任务"],
-  thisHostNeedsTheEtaDesktop: [
-    "This host needs the eta desktop app {{MIN_DESKTOP}} or later; this one is {{applicationVersion}}. Some things may not work until you update the app.",
-    "此主机需要 Eta 桌面应用 {{MIN_DESKTOP}} 或更高版本；当前版本为 {{applicationVersion}}。更新应用前，部分功能可能无法使用。",
-  ],
   title: ["Title", "标题"],
   token: ["Token", "令牌"],
   unarchive: ["Unarchive", "取消归档"],

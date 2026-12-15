@@ -1,7 +1,4 @@
-import type {
-  MachineInstallView,
-  UpgradeStatusView,
-} from "@eta/client-contracts";
+import type { UpgradeStatusView } from "@eta/client-contracts";
 import { mount, signal, Storage, View } from "nsh";
 import { Button, colors, Label, row } from "../../src/components";
 import { Chip } from "../../src/components/eta-editor/chip";
@@ -13,7 +10,6 @@ import {
 import { space } from "../../src/components/tokens";
 import { uiText } from "../../src/i18n";
 import { HostRestartScreen } from "../../src/pages/connection/host-restart";
-import { AddMachine } from "../../src/pages/settings/machines/add-machine";
 import { createHost, Host } from "../../src/services/host";
 
 function Fixture(props: { mode: string }) {
@@ -23,33 +19,15 @@ function Fixture(props: { mode: string }) {
   const cancelled = signal(0);
   const opened = signal(0);
   const chipProgress = signal<number | undefined>(undefined);
-  const installs = signal<MachineInstallView[]>([]);
   const sent = signal<string[]>([]);
 
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: ["upgrade.cancel", "machines.install"],
+    ops: ["upgrade.cancel"],
   }));
-  host.list = ((target: string, section?: string) => {
-    if (target === "machines" && section === "installs") return installs();
-    return [];
-  }) as typeof host.list;
   host.call = (async (target: string, action: string) => {
     sent.update((all) => [...all, `${target}.${action}`]);
-    if (target === "machines" && action === "install") {
-      installs.set([
-        {
-          id: "inst-1",
-          host: "dev@gpu-box",
-          step: "connect",
-          error: null,
-          machineId: null,
-          startedAt: Date.now(),
-        },
-      ]);
-      return { installId: "inst-1" };
-    }
     return {};
   }) as typeof host.call;
 
@@ -159,29 +137,6 @@ function Fixture(props: { mode: string }) {
               progress={chipProgress()}
               accessibilityLabel="design-spec.pdf"
             />
-          </View>
-        </If>
-
-        <If when={props.mode === "ssh"}>
-          <View style={{ ...row, gap: space[8] }}>
-            <Button
-              label="Finish install"
-              onPress={() =>
-                installs.set([
-                  {
-                    id: "inst-1",
-                    host: "dev@gpu-box",
-                    step: "done",
-                    error: null,
-                    machineId: "m-1",
-                    startedAt: Date.now(),
-                  },
-                ])
-              }
-            />
-          </View>
-          <View style={{ flex: 1 }}>
-            <AddMachine phone={false} onClose={() => {}} />
           </View>
         </If>
 

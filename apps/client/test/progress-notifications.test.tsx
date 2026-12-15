@@ -83,23 +83,3 @@ test("attachment chip renders inline progress bar without changing chip height",
   expect(app.shows("role:progressbar")).toBe(false);
   expect(app.layout("id:chip-wrap")?.height).toBe(idleBox?.height);
 });
-
-test("SSH install shows 'Taking longer than usual…' after 10s and clears on finish", async () => {
-  const app = await openMode("ssh");
-  await app.press("label:Method");
-  await app.press("label:Install over SSH");
-  await app.type("label:Target", "dev@gpu-box");
-  await app.press(
-    "label:Logs in without a password (SSH key or Tailscale SSH)",
-  );
-  await app.press("label:Install");
-
-  await app.clock!.runFor(9_000);
-  expect(app.texts()).not.toContain("Taking longer than usual…");
-
-  await app.clock!.runFor(1_500);
-  expect(app.texts()).toContain("Taking longer than usual…");
-
-  await app.press("label:Finish install");
-  expect(app.texts()).not.toContain("Taking longer than usual…");
-});

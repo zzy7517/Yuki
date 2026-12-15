@@ -484,7 +484,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - `blur(3px)` 2 处：`ui/dialog.tsx`、`pages/connection/workspace-skeleton.tsx`。
 - 样式值里的算式 10 处（`ui/header.tsx` 的 `marginLeft: 6 - …` 这类）；`ui/selection-controls.tsx` 开关的圆钮 10 和 14 不在网格上；`ui/dialogs.tsx` 的 50 毫秒延迟。
 
-**直角的对话框**：`Modal` 的抽屉和手机整页不带角是设计（§7）；自己画的三个对话框没走 `Modal`，是直角：`pages/chat/members.tsx`（约 434 行，居中的）、`pages/settings/machines/phone-pairing.tsx`（约 194 行）、`pages/plugins/configure.tsx`（约 602 行，这台主机到不了）。
+**直角的对话框**：`Modal` 的抽屉和手机整页不带角是设计（§7）；自己画的三个对话框没走 `Modal`，是直角：`pages/chat/members.tsx`（约 434 行，居中的）、`pages/plugins/configure.tsx`（约 602 行，这台主机到不了）。
 
 **红色在确认之外**：`tone="danger"` 27 处。确认框里的主按钮 10 处（`ssh-details-dialog`、`task-detail-dialogs`、`workspace-remove-dialog`、`machine-dialogs`、`delete-routine`、`remove-member`，和 `navigation/group-actions.tsx` 里归档、重置上下文的确认）。页面上的错误提示 6 处（`Callout tone="danger"`：`pages/projects/project-detail.tsx` 2、`pages/projects/add/add-project-dialog.tsx` 2、`create-step.tsx`、`pages/new-group/index.tsx`）：错误是状态，红色留给它（§9），不算偏差。设置页里那 6 处 2026-12-02 核过：都是错误提示或确认框里的主按钮。页面上的删除入口 2026-12-02 起都不红：项目详情菜单里的「移除项目」、SSH 主机行菜单里的「移除…」（和别的一项一个颜色，只用一条线和上面隔开）、定时任务行菜单里的「删除定时任务」两处（`pages/routines/`，到不了）、「归档群组」（`navigation/group-actions.tsx`，可撤销）。红在确认之外只剩 `pages/chat/captain-review.tsx` 的 5 处（到不了，A 线的）。
 

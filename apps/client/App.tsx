@@ -1,7 +1,6 @@
 import type { Layout } from "./src/components";
 import type { HostAddress } from "./src/services/host";
 import { parseConnectLink } from "@eta/client-contracts/connect-link";
-import { desktopTooOld, MIN_DESKTOP } from "@eta/client-contracts/desktop";
 import {
   appInfo,
   cleanup,
@@ -143,7 +142,6 @@ function App() {
   const workspaceSettled = settled(() => !loadingWebWorkspace());
   const startingLocal = signal(false);
   const offeredAddress = signal<HostAddress | undefined>(openedWith);
-  const dismissCompatibility = signal(false);
   const applicationVersion = appInfo().version ?? undefined;
   cleanup(() => host.start(null));
   clientUpdate.start();
@@ -327,45 +325,6 @@ function App() {
                               host.start(null);
                             }}
                           />
-                        </If>
-                        <If
-                          when={
-                            isDesktopPlatform &&
-                            host.hasConnected() &&
-                            !dismissCompatibility() &&
-                            desktopTooOld(applicationVersion)
-                          }
-                        >
-                          <View
-                            role="alert"
-                            style={{
-                              ...row,
-                              flexShrink: 0,
-                              minHeight: space[40],
-                              paddingLeft: space[16],
-                              paddingRight: space[4],
-                              borderTopWidth: 1,
-                              borderColor: c().border,
-                              backgroundColor: c().canvas,
-                              gap: space[8],
-                            }}
-                          >
-                            <Label style={{ flex: 1 }}>
-                              {uiText("thisHostNeedsTheEtaDesktop", {
-                                MIN_DESKTOP,
-                                applicationVersion,
-                              })}
-                            </Label>
-                            <Button
-                              label={uiText("dismissCompatibilityWarning")}
-                              icon="close"
-                              iconOnly
-                              size={control.lg}
-                              iconSize={icon.md}
-                              tone="ghost"
-                              onPress={() => dismissCompatibility.set(true)}
-                            />
-                          </View>
                         </If>
                         <ClientUpdateNotice />
                         {/* Over whatever is open: the word ssh is waiting for, while an SSH

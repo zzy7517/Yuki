@@ -1,0 +1,614 @@
+# 隐式状态机：枚举、穷举、以及据此删掉的代码
+
+这份文档做三件事，顺序即依赖顺序：
+
+1. 把项目里**没有写成显式状态机、但行为上就是状态机**的九处逐台列清：状态集合、事件集合、每条转移与它的守卫、对应代码位置、以及它今天受哪道门控制。
+2. 给每台机器写一个 TLA+ 规格（`tools/tla/`），用 TLC 穷举可达状态。TLC 证明了什么、哪些动作一次都没被触发，都记在下面 —— 这是删代码的数学依据。
+3. 只有在「模型说走不到」**且**「删完之后全仓 grep 为空」两条同时成立时才删。删了哪些、依据是什么、复核后决定不删哪些、模型报了但代码其实是对的哪些，都在后面。
+
+复现全部结论只需要一条命令：`pnpm tla`（见 §11）。
+
+---
+
+## 0. 一句话结论
+
+九台机器里只有两台真正受门控，其余七台在**任何一台连上的主机上都会发生**。真正决定「画不画、出不出现」的那道门是主机在 `hello.ops` 里报的 op 名单：`apps/host/src` 里一共注册了 **14 个 target、137 个 op**，没有 `machines.*`、`providers.*`、`llm.*`、`acp.*`、`plugins.*`、`upgrade.*`、`captain.*`、`routines.*`。于是这些家族的客户端界面一条都到不了 —— 这是本次删除的全部依据。
+
+一个必须写下来的更正：任务描述里说「只有 12 个 target」，把 `pullRequests` 和 `workspaces` 数漏了。它们真的注册了（`pullRequests.scan/scanTask`、`workspaces.scan/remove/runNow/setSettings`），所以 `features().pullRequests` 和 `features().workspaces` 是 **true**，那两页是活的，不能删。
+
+---
+
+## 1. 连接生命周期（客户端 ↔ 一台主机）
+
+### 状态
+
+`packages/client-contracts/src/wire.ts:66` 声明了唯一一个状态并集：
+
+```ts
+type WireStatus = "connecting" | "open" | "reconnecting";
+```
+
+代码里还有四个布尔与它并列，合起来才是这台机器的状态（`apps/client/src/services/host.ts:194-330`）：
+
+| 名字            | 含义                                         | 位置            |
+| --------------- | -------------------------------------------- | --------------- |
+| `status`        | 上面三个值；`paused` 时留在 `"reconnecting"` | wire.ts:66      |
+| `failures`      | 连续几次尝试没拿到 hello                     | host.ts:315-330 |
+| `everConnected` | 本次运行连上过至少一次                       | host.ts:203     |
+| `paused`        | 连续失败 ≥5 且曾经连上 ⇒ 放弃（`givenUp`）   | host.ts:319-328 |
+| `disconnected`  | 掉线超过 2 s 宽限后给用户看的提示            | host.ts:213-228 |
+
+`tools/tla/Connection.tla` 把 `paused` 抽象成第五个状态 `givenUp`，因为一个放弃了的 wire 没有任何别的动作能做 —— 它是状态，不是状态上的一个开关。
+
+### 事件与转移
+
+| 从                          | 事件                    | 守卫                      | 到                                | 代码              |
+| --------------------------- | ----------------------- | ------------------------- | --------------------------------- | ----------------- |
+| 任意                        | `start(address)`        | —                         | `connecting`，计数清零            | host.ts:269-330   |
+| `connecting`/`reconnecting` | `hello`                 | 收到第一帧                | `open`，`attempts=0`，`ever=TRUE` | host.ts:307-314   |
+| `connecting`/`reconnecting` | `lost()` 且从未 hello   | 计数 +1；≥5 **且** `ever` | `givenUp`，否则 `reconnecting`    | host.ts:315-330   |
+| `open`                      | `lost()`                | —                         | `reconnecting`                    | wire.ts `dropped` |
+| `reconnecting`              | `retryNow` / 退避计时器 | 有 socket 时不可重入      | `connecting`                      | wire.ts:283-291   |
+| `givenUp`                   | 60 s revive 计时器      | 地址仍在                  | `connecting`                      | host.ts:246-262   |
+| `reconnecting`              | 2 s 宽限到期            | —                         | 显示「已断开」                    | host.ts:220-228   |
+| 任意                        | `close()`               | —                         | `closed`，等待中的调用全部拒绝    | wire.ts:296-306   |
+
+### 门
+
+与 op 注册无关，与 feature 无关。受**平台**影响一处：`wiggle` 的唤醒只有浏览器页面才有（`wakeOnPageEvents`，wire.ts:186-205 绑 `visibilitychange`/`online`），桌面窗口靠 60 s revive。
+
+### TLC 结论
+
+`Connection.tla`：36 个可达状态，6 条不变量、2 条时序性质全部通过。**没有任何动作是 0:0** —— 这台机器的每条转移在某个真实行为里都会发生。
+
+被证明的性质里有一条值得单独记：`GivenUpIsNotFinal` 只能证明到「放弃之后还会再试一次」，不能证明「放弃之后会连上」。TLC 一开始就把更强的版本打回来了：主机一直不回来时，客户端会永远「放弃 → 重试 5 次 → 放弃」，那是代码本来的样子，不该被不变量说成别的。
+
+---
+
+## 2. 主机 op 通告：`hello.ops` → `can()` / `served()` → 画不画（**总闸**）
+
+### 状态
+
+| 名字            | 含义                                | 位置                                      |
+| --------------- | ----------------------------------- | ----------------------------------------- |
+| `ops`           | `hello.ops`，`target.action` 的名单 | wire.ts:70；`registry.ts` `descriptors()` |
+| `targets`       | 有 state 的 target                  | wire.ts:74；`publish(...)`                |
+| `everConnected` | 是否已经收到过 hello                | host.ts:203                               |
+
+### 三个读数（读法不一样，结论就不一样）
+
+| 读法                 | 实现                             | 什么时候为真         | 位置              |
+| -------------------- | -------------------------------- | -------------------- | ----------------- |
+| `can(op)`            | `state().ops.includes(op)`       | 名字**逐字**在名单里 | host.ts:528       |
+| `has(target)`        | 该 target 有 op，或有 state      | target 存在即可      | features.ts:41-49 |
+| `served(...targets)` | `!everConnected() \|\| has(...)` | **没连过主机时为真** | features.ts:50-52 |
+
+`served()` 在冷启动时返回 true 这一条很容易骗人，但它**决定不了任何东西**：`showsWorkspace`（`apps/client/src/app/workspace-gate.ts:21-24`）要求 `connected || everConnected`，所以第一帧 hello 之前根本没有工作区可画。`OpAnnounce.tla` 把这条写成了不变量 `NothingBeforeHello`。
+
+### 注册表实测（`apps/host/src` 里全部 `op(...)` 调用）
+
+14 个 target：
+
+```
+agents(4)       channels(4)     conversations(22)  inbox(10)     mcp(6)
+places(10)      projects(6)     pullRequests(2)    sessions(9)   skills(10)
+sshHosts(13)    tasks(21)       usage(3)           workspaces(4)
+```
+
+没有的：`machines`、`providers`、`llm`、`acp`、`plugins`、`upgrade`、`captain`、`routines`。
+
+### 门：客户端点名的 op 与结果
+
+客户端里 `host.can("…")` / `served("…")` 一共点名 **37 个未注册的 op/ target**（脚本比对 `apps/host/src` 与 `apps/client/src` 得到）。按后果分四组：
+
+| 组       | 点名的 op                                                                                                                                                                                          | 关掉的界面                                                                                                                                    |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| 机器     | `machines.enroll`、`machines.install`、`machines.rename`、`machines.phoneLink`、`machines.upgrade`                                                                                                 | AddMachine 整个对话框、PhonePairing、重命名、升级入口（machines.tsx:114/192/255/362/370/402，add-machine.tsx:419/443）                        |
+| 页面     | `plugins.setLevel`、`providers.logos`、`providers.setPrivateNetwork`、`llm.refresh`、`acp.save/delete/deletePreview/refresh/test`、`upgrade.check/cancel/start/setToken/setUpstream/setPrerelease` | 插件页（含 Skills/Market 两个 tab）、模型页、外部智能体页、更新页（`routes.ts:48`、`overview.ts:78/120/143`、`settings.tsx:183/412/437/545`） |
+| 智能体   | `captain.direct`、`captain.setSetting`、`routines.create`、`routines.delete`、`skills.list`、`billing.startSourceSummaries`、`agents.runtimeAccount`                                               | Captain 入口、定时任务页、插件页里的技能库                                                                                                    |
+| 机器目标 | `served("machines")` 为 **true**（machines 有 state，见 product.ts:599-606）                                                                                                                       | 这一条很重要：`has("machines")` 说「有」，`can("machines.*")` 说「没有」，所以机器设置页本身在、按钮不在                                      |
+
+### TLC 结论
+
+`OpAnnounce.tla`：**1025 个可达状态，15 条不变量、4 条时序性质全部通过**。
+
+其中 12 条不变量是「这些东西永远不在屏幕上」（通过 = 不可达）：
+
+```
+AddMachineNeverShown  PhonePairingNeverShown  RenameNeverShown  UpgradeNeverShown
+NoSshInstall          DialogNeverOpens
+PluginsNeverShown     ModelsNeverShown         ExternalAgentsNeverShown
+UpdatesNeverShown     CaptainNeverShown        RoutinesNeverShown
+```
+
+**动作级证据**（TLC coverage 报 0:0 —— 一次都没被触发过）：
+
+```
+OpAnnounce.OpenDialog      ← 对话框从来没打开过
+OpAnnounce.OpenSshForm     ← 里面的 SSH 表单从来没出现过
+OpAnnounce.Install         ← 五个安装阶段一条都没走过
+```
+
+三条合起来就是「`add-machine.tsx` 整个文件走不到」的机械证明。
+
+---
+
+## 3. 会话（session）生命周期
+
+### 状态
+
+代码里**没有** `SessionState` 并集；状态是若干独立字段的元组（`apps/host/src/sessions/index.ts`）：`SessionRecord.nativeId`（156）、`SessionRecord.retired`（163）、`Live#turn`（605）、`Live#gone`（611）、`Live#detached`（599）。抽象成七相：
+
+`absent → row → open → running → gone / detached → retired`
+
+两个**真的**写进代码的并集：
+
+```ts
+export type SessionPurpose = "chat" | "task" | "naming";        // index.ts:143
+type RunEnd = {status:"completed"} | {status:"aborted"} | {status:"failed"; …}; // fold.ts:75-79
+```
+
+`naming` 是那个 oneshot：给会话起标题用一条临时会话，跑完在自己的 `finally` 里 retire（index.ts:2025），永远不 resume、永远不 publish。
+
+### 事件与转移（摘要）
+
+| 从             | 事件                       | 守卫                            | 到                  | 代码                      |
+| -------------- | -------------------------- | ------------------------------- | ------------------- | ------------------------- |
+| —              | `ensure`（聊天）           | 没有未 retire 的 chat 会话      | row                 | index.ts:1886             |
+| —              | `forTask`（任务）          | 没有可复用的                    | row                 | index.ts:1715             |
+| —              | `oneshot`（起名）          | —                               | row（naming）       | index.ts:1939             |
+| row            | `open`                     | `nativeId !== null` 且非 naming | open（resumed）     | index.ts:2908/3012        |
+| row            | `open`                     | `nativeId === null`             | open                | index.ts:3046             |
+| open           | `prompt`                   | `#turn === undefined`           | running             | index.ts:1010             |
+| running        | 回合结束 / stop / 进程退出 | —                               | open / open / gone  | index.ts:1361, 2418, 1324 |
+| open/running   | 10 min 空闲                | 没有回合在跑                    | row（放掉进程）     | index.ts:1584, 3214       |
+| running        | `detachRemote`             | **SSH 机器上**的 agent          | detached            | index.ts:2256             |
+| 任意非 retired | 主机重启                   | `retired=0 ∧ purpose≠naming`    | row（重新 publish） | index.ts:1856-1864        |
+| row            | 重启后下一次 `open`        | —                               | open（resumed）     | index.ts:3012             |
+
+### 门
+
+- **没有 `sessions.start` / `sessions.stop`**：9 个 `sessions.*` op 全是读与目标管理。进 `running` 只能从 `conversations.send` / `tasks.interrupt` / SSH 页面的 stop 进来。
+- 客户端**没有** session 的 feature flag；客户端无条件 `followSession`。
+- **平台分支**：`#machineNamed`（index.ts:1824-1831）只有 agent 被绑到非 primary 机器时才返回名字，所以 `detached`/`rejoin` 那一半只在 SSH agent 上存在。
+
+### TLC 结论
+
+`SessionLifecycle.tla`：50 个可达状态，7 条不变量、2 条性质通过，无 0:0 动作。
+
+---
+
+## 4. 任务看板
+
+### 状态
+
+七个，不是五个（`apps/host/src/tasks/status.ts:20-26`，契约 `packages/client-contracts/src/tasks.ts:31-40`，DB CHECK `migrations/0002-tasks.sql:15-16`）：
+
+| 状态          | `workable` | `finished` | 说明                                          |
+| ------------- | ---------- | ---------- | --------------------------------------------- |
+| `backlog`     | ✗          | ✗          | 不收评论触发的运行                            |
+| `todo`        | ✓          | ✗          | 可被领取                                      |
+| `in_progress` | ✓          | ✗          | 有 run 在跑                                   |
+| `in_review`   | ✓          | ✗          | 等用户看                                      |
+| `done`        | ✓          | ✓          |                                               |
+| `blocked`     | ✓          | ✗          | 等人；**仍 workable**，所以评论能唤醒一次运行 |
+| `cancelled`   | ✗          | ✓          | 只有用户能置                                  |
+
+正交互斥项：`archivedAt`、`statusReason`(`dependency_cancelled|recomputed|subtasks|all_cancelled`)、是否是父任务（父任务状态由子任务推导）、依赖 gate(`resolved|waiting|broken`)、`ask_user` 的问题(`pending|answered|canceled`)。
+
+### 门
+
+`tasks.register()` 对每台主机无条件注册（product.ts:1372），所有 `tasks.*` op 在里面；`features().tasks` 在连上之后恒为 true。**这台机器在当前主机上永远可达**，除非 `taskRuns === false`（product.ts:135/526），此时 `in_progress`/`in_review`/`blocked`-by-run 到不了。
+
+### TLC 结论
+
+`TaskBoard.tla`：18084 个可达状态，8 条不变量、2 条性质通过。
+
+被证明**不成立**的三条「故事里的规则」（这是模型与故事的第一次分歧，已按代码的实际强度重写）：
+
+1. 「review 只能从 doing 进」—— 对**用户的移动**不成立。`board.ts:1373` 只校验名字，菜单给七个状态。只有**主机自己**的移动受约束（`runner.ts:1109-1110`），所以不变量写成 `ReviewFromARunStartsFromWork`。
+2. 「blocked 一定写了原因」—— 用户手移到 `blocked` 不写原因。只有主机置的 `blocked` 才有 `statusReason`，所以是 `BlockedByTheHostSaysWhy`。
+3. 「blocked 一定会自己解开」—— 不成立：依赖可以被再次取消。真正的规则是「gate 好了就解开」（`board.ts:1369-1379`），不是「迟早解开」。
+
+`AnswerArchivedQuestion` 是唯一 0:0 的动作：任务归档时会取消在等的问题（`board.ts:985-1002`），所以「给归档任务上的问题作答」这条路走不到。
+
+---
+
+## 5. 收件箱
+
+### 状态
+
+一行一任务/草稿/问题。三个视图不是三个状态，是同一个状态的三种过滤：
+
+| 状态       | 条件                                | 位置               |
+| ---------- | ----------------------------------- | ------------------ |
+| `open`     | `archived=0`，没有未来时间的 snooze | tasks/inbox.ts:604 |
+| `snoozed`  | `archived=0`，`snooze_until > now`  | inbox.ts:529       |
+| `archived` | `archived=1`，snooze 被清           | inbox.ts:478       |
+
+旁路字段：`unread`、`held`（睡着期间折进来的事件数）、`woke`、问题状态 `pending|answered|canceled`（`packages/client-contracts/src/inbox.ts:19`）。
+
+### 事件与转移（摘要）
+
+| 从           | 事件                       | 守卫            | 到                    | 代码                     |
+| ------------ | -------------------------- | --------------- | --------------------- | ------------------------ |
+| 任意非归档   | 新事件                     | 事件 id 变了    | open/unread           | inbox.ts:329-361         |
+| 归档         | 新事件                     | —               | **回到** open/unread  | inbox.ts:361             |
+| snoozed      | `failed`/`question` 类事件 | —               | 立刻浮出，snooze 清空 | inbox.ts:339             |
+| snoozed      | 其它事件                   | —               | 仍 snoozed，`held+1`  | inbox.ts:351             |
+| snoozed      | 30 s 时钟                  | 到点            | 浮出，`woke='due'`    | inbox.ts:265-277         |
+| open         | `markRead`                 | 未归档未 snooze | open/read             | inbox.ts:435             |
+| open         | `snooze`                   | 未来时间        | snoozed               | inbox.ts:529             |
+| 任意         | `archive*`                 | 未归档          | archived，snooze 清空 | inbox.ts:474-523         |
+| archived     | `unarchive`                | —               | open（读标记保留）    | inbox.ts:490             |
+| pending 问题 | `answer`                   | 仍 pending      | answered / canceled   | questions.ts:328/383/419 |
+
+**未读数**两处各算一次，规则相同：`archived=0 ∧ unread=1 ∧ (snooze_until IS NULL OR ≤ now)`（主机 inbox.ts:277；客户端 `inbox-trail.ts:56`、`inbox/order.ts:36`）。
+
+### 门
+
+`inbox.*` 十个 op 无条件注册（tasks/index.ts:1659-1705），`inbox` 目标 eager。客户端 `pending: served("inbox","captain")` 在连上之后为 true。**布局分支**只有一处：行数上限 `classic(skin()) ? 3 : 5`（`inbox-section.tsx:56`）。
+
+### TLC 结论
+
+`Inbox.tla`：125 个可达状态，7 条不变量、2 条性质通过。
+
+一条实测出来的细节：snooze 到点的那一行**仍然计数**（主机是 `snooze_until <= now`，不是「不 snooze」），所以不变量是 `UnreadExcludesNotYet` 而不是「snooze 的都不算」。
+
+---
+
+## 6. worktree 清理
+
+### 状态
+
+判定是一个纯函数（`apps/host/src/tasks/cleanup.ts:114-194`），删除不是：
+
+| 状态           | 含义                                                                                                                                   | 位置                                 |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| `unjudged`     | 还没看过，页面上 `verdict: null`                                                                                                       | cleanup.ts:515                       |
+| `keep` + cause | 10 种原因之一（`machine-offline`/`run-going`/`rules-off`/`missing`/`unreadable`/`leftover`/`waiting`/`uncommitted`/`ignored-files`/…） | client-contracts/workspaces.ts:39-59 |
+| `waiting`      | 规则命中但天数没到                                                                                                                     | cleanup.ts:119                       |
+| `remove`       | 该删                                                                                                                                   | cleanup.ts:194                       |
+| `taking`       | 正在交给 git                                                                                                                           | cleanup.ts:939                       |
+| 结果           | `removed` / `kept` / `failed` + 分支子状态 `deleted`/`kept`/`none`                                                                     | workspaces.ts:173-181                |
+
+### 三条代码自己写下的规则
+
+1. 没有 `remove` 判定就不删（cleanup.ts:1055 拒绝未判定的用户删除）。
+2. `kept` 一定什么都没删（cleanup.ts:1174）。
+3. **分支在目录之后才删**：`reposcan/src/cleanup.ts:783-826`，`-d` 在 `rm -rf` 之后。
+
+被忽略文件只按用户的话处理（`keepIgnoredFiles`）；未提交改动要 `discardChanges`（cleanup.ts:957, 1068, 1074）。
+
+### 门
+
+`workspaces.*` 四个 op 无条件注册；客户端 `features().workspaces` true，但页面正文还要 `host.can("workspaces.setSettings")`（`pages/settings/workspaces.tsx:141`）。
+
+### TLC 结论
+
+`WorktreeCleanup.tla`：172 个可达状态，4 条不变量、1 条性质通过。这里刻意**不把**「在目录还在时删分支」「没有判定就删目录」写进 `Next` —— 模型能触发的坏形状什么也证明不了；证明它们不可达的是不变量 `BranchGoesAfterTheDirectory`、`NotDeletedWhileUnjudged`。
+
+---
+
+## 7. 智能体的模型加载（任务 #85 之后的样子）
+
+### 状态
+
+每个 runtime 各自一格（`apps/client/src/pages/settings/agents/form.ts:71-72`）：
+
+`unasked → loading → answered | failed`，重试时 `answered → loading`（旧答案**留在屏幕上**，form.ts:288-296）。一格的答案形状是四选一 + 模型列表（client-contracts/product.ts:461-466）：`available | unauthenticated | missing | error`。
+
+### 转移与守卫
+
+| 从               | 事件                   | 守卫                          | 到               | 代码                 |
+| ---------------- | ---------------------- | ----------------------------- | ---------------- | -------------------- |
+| unasked/failed   | `askOne(id)`           | `host.can("agents.runtimes")` | loading          | form.ts:288-296, 244 |
+| loading          | 该 runtime 回答        | 代数/机器没变                 | answered         | form.ts:299-303      |
+| loading          | 抛错                   | 同上                          | failed           | form.ts:305-312      |
+| loading          | 过时代答               | 代数/机器变了                 | 丢弃，不写       | form.ts:281          |
+| answered         | Retry（`fresh: true`） | 不在探测中                    | loading          | form.ts:343-345      |
+| 任一 answered 空 | 自动选                 | 当前 runtime 不可用           | 换到第一个可用的 | form.ts:348-357      |
+
+### 门
+
+`agents.runtimes` 已注册（product.ts:765-796），所以这页是活的。SSH 机器上是 `machine_offline` 拒绝。
+
+### TLC 结论
+
+`ModelLoading.tla`：182 个可达状态，3 条不变量、1 条性质通过。核心不变量 `ShownOnlyWhenAnswered` 就是 0b7624a 修的那个 bug：「某个 runtime 名下的模型必须来自**它自己**的回答」。
+
+「回落到第一个有模型的 runtime」这条规则写进了 `ChooseAnother` 的**守卫**而不是不变量 —— 因为它作为不变量是假的（之后一次 Retry 可以把那个答案清空，代码允许，而且是对的）。
+
+---
+
+## 8. 消息投递
+
+### 状态
+
+一个 (会话, 成员) 一条 lane（`apps/host/src/conversations/engine.ts:253-255`），前面一个队列。行状态并集（client-contracts/product.ts:309-316）：
+
+```
+queued | working | waiting_for_input | done | failed | stopping | stopped
+```
+
+在飞集合：`queued, working, waiting_for_input, stopping`（conversations/store.ts:75-80）。
+
+### 转移与守卫（摘要）
+
+| 从           | 事件        | 守卫                 | 到                                 | 代码                |
+| ------------ | ----------- | -------------------- | ---------------------------------- | ------------------- |
+| —            | `send`      | 有文字或文件         | 用户行 done + 回复行 queued        | engine.ts:330-459   |
+| —            | `send`      | 该成员有回合在跑     | 并入那一回合，不建行               | engine.ts:430-441   |
+| queued       | lane 取队头 | 会话/成员/触发者都在 | working                            | engine.ts:992-1006  |
+| working      | 运行时提问  | 单聊                 | waiting_for_input                  | engine.ts:1277      |
+| working/等答 | 回合结束    | `failed` / 其余      | failed / done                      | engine.ts:1413-1442 |
+| 任意在飞     | `stop`      | —                    | stopping → stopped（**队列不动**） | engine.ts:764-793   |
+| queued       | `recall`    | 全部还是 queued      | 行删除                             | engine.ts:908-937   |
+
+### TLC 结论
+
+`MessageDelivery.tla`：164 个可达状态，4 条不变量、1 条性质通过。四条都是队列的承诺：一次只有一个在飞、队列有序、在飞的比身后所有都老、完成顺序递增。
+
+一条被 TLC 打回来又改对的地方：liveness「排队的回复迟早会跑」在「运行时可以无限次反问」的模型下不成立 —— 于是模型里给每个回合的反问次数加了上限（这正是代码的事实：一个回合会结束）。
+
+---
+
+## 9. 外部聊天（钉钉 / Discord / Telegram / Slack）
+
+### 状态
+
+账户（`apps/host/src/channels/service.ts:329-359`，词表 `store.ts:50-57`）：
+
+```
+disabled | connecting | connected | needs_reauth | error | target_unavailable
+```
+
+一条入站消息：`ignored → parsed → accepted | dropped | deferred`。
+一条出站回复：`not-mirrored → split → sent | failed`。
+
+### 按平台的能力（`channels/capability.ts:31-50`，读法 `has()`）
+
+|          | 上限（渲染后字符） | 引用回复 | 出站附件 | 入站附件 | 正在输入         |
+| -------- | ------------------ | -------- | -------- | -------- | ---------------- |
+| telegram | 4096               | ✓        | ✓        | ✓        | ✓                |
+| discord  | 2000               | ✓        | ✓        | ✓        | ✓                |
+| dingtalk | 5000               | ✗        | ✗        | ✓        | ✗                |
+| slack    | 40000              | ✓        | ✓        | ✓        | ✓（`eyes` 表情） |
+
+钉钉的 bitfield 字面量就是 `0`（capability.ts:45）。
+
+### 拆条与排版
+
+一份拆分器（`channels/split.ts`），参数按平台：
+
+- 按**渲染后**的长度量（`split.ts:18`），所以 Telegram 算的是 HTML；
+- 先按行切（72-92），单行过长按码点二分切（56-70, 96-99），不会切在代理对中间；
+- 开着的代码围栏在片尾关、下片头用同样的 info string 重开（33, 74-78）；只由开栏组成的一片被跳过（38-39）；
+- 渲染器：Telegram HTML 转义、Discord/DingTalk 原样 + CRLF 归一、Slack mrkdwn。
+
+### 门
+
+四个 `channels.*` op 无条件注册，`channels` 目标 eager；客户端 `features().channels = can("channels.add")`，真。只收私聊（`parse.ts:131/215/266/458-461`），`mirror` 开关决定回不回复（service.ts:253）。
+
+### TLC 结论
+
+`ExternalChat.tla`：85 个可达状态，6 条不变量、2 条性质通过。其中 `NoFilesWhereThePlatformTakesNone` 一次覆盖四个平台：附件只去有 `attachment` 位的地方 —— 钉钉那条分支由常量 `capabilities: 0` 决定，不是另一段代码。
+
+---
+
+## 10. 「模型里的动作 ↔ 代码里的函数」对照表
+
+防的是模型和实现各说各话。每个规格头注释里也写了同一份对应关系。
+
+### `Connection.tla` → 客户端连接
+
+| TLA+ 动作                                | 代码                                                 |
+| ---------------------------------------- | ---------------------------------------------------- |
+| `StartAt`                                | `host.ts` `start()` 269-330                          |
+| `Hello`                                  | `Wire` 收到 hello → `observer.hello` host.ts:307-314 |
+| `AttemptFailed`                          | `observer.attemptFailed` host.ts:315-330             |
+| `Dropped`                                | `observer.dropped` wire.ts                           |
+| `Retry`                                  | `Wire.retryNow` / 退避计时器                         |
+| `Revive`                                 | host.ts:246-262 的 60 s 计时器                       |
+| `ShowDisconnected` / `ClearDisconnected` | host.ts:212-228 的 `disconnected` effect             |
+| `Close`                                  | `Wire.close`                                         |
+
+### `OpAnnounce.tla` → op 注册表与 feature 门
+
+| TLA+ 动作                                      | 代码                                                              |
+| ---------------------------------------------- | ----------------------------------------------------------------- |
+| `DrawEarly`（已移除，见 `NothingBeforeHello`） | `features.ts` `served()` 的 `!everConnected()` 分支               |
+| `SaysHello`                                    | `host.ts` `observer.hello` + `workspace-gate.ts` `showsWorkspace` |
+| `Draw(thing)`                                  | 各页 `follow(...)` 与 `host.can(...)` 判断处（见 §2 表格）        |
+| `OpenDialog`                                   | `machines.tsx:370,402` → `add-machine.tsx`                        |
+| `OpenSshForm`                                  | `add-machine.tsx:419,443`                                         |
+| `Install(what)`                                | `add-machine.tsx` `stages` + `installSlow` 10 s 计时              |
+
+### `SessionLifecycle.tla` → `apps/host/src/sessions/index.ts`
+
+| TLA+ 动作                                    | 代码                                                                                 |
+| -------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `EnsureChat` / `EnsureTask` / `EnsureNaming` | `ensure` 1886 / `forTask` 1715 / `oneshot` 1939                                      |
+| `FirstOpen` / `OpenResumed`                  | `open` 2045 → `#openRuntime` 2806 → `#startSession` 3046                             |
+| `StartTurn` / `TurnEnded`                    | `Live.prompt` 1010 / 1361-1369                                                       |
+| `Stopped`                                    | `Sessions.stop` 2418                                                                 |
+| `Exited`                                     | 1324-1329                                                                            |
+| `IdleRelease`                                | `#letGo` 3214                                                                        |
+| `DetachRemote` / `MachineEnded`              | 2256 / 1208-1213                                                                     |
+| `Retire` / `RetireNaming`                    | `#retire` 2624、`retireAgent` 2493、`clearConversation` 2454、oneshot `finally` 2025 |
+| `HostRestart`                                | `showAll` 1856-1864                                                                  |
+| `PinToAMachine`                              | `#machineNamed` 1824-1831                                                            |
+
+### `TaskBoard.tla` → `apps/host/src/tasks/`
+
+| TLA+ 动作                                   | 代码                                             |
+| ------------------------------------------- | ------------------------------------------------ |
+| `Create`                                    | `board.ts:503-505`                               |
+| `Move`                                      | `board.ts:1373`（校验 1564，父任务拒绝 625-635） |
+| `RunStarts`                                 | `runner.ts:1822`（队列决定 1272-1316）           |
+| `Finishes`                                  | `runner.ts:1109-1110`                            |
+| `AskUser` / `Answered` / `CancelQuestion`   | `questions.ts:302` / `328,383` / `419`           |
+| `BlockOnCancelled` / `UnblockWhenGateHeals` | `board.ts:915` / `1369-1379`                     |
+| `GateMoves`                                 | `graph.ts:272-285`                               |
+| `Derive` / `BecomesParent`                  | `board.ts:1303-1325` / `tasks.setParent`         |
+| `Archive` / `Unarchive` / `ArchiveStale`    | `board.ts:985-1002` / `1048-1050` / `1081-1108`  |
+| `AppendRow`                                 | `store.ts:745-768`                               |
+
+### `Inbox.tla` → `apps/host/src/tasks/inbox.ts`
+
+| TLA+ 动作                                          | 代码                                   |
+| -------------------------------------------------- | -------------------------------------- |
+| `FreshNote` / `FreshNoteOnArchived`                | `note` 329-361、`sync` 370-381         |
+| `NoteUrgentWhileSnoozed` / `NoteQuietWhileSnoozed` | 339 / 351                              |
+| `MarkRead` / `MarkAllRead`                         | 435-437 / 458                          |
+| `Snooze` / `Wake` / `WakeDueClock`                 | 529 / 553 / 265-277                    |
+| `Archive` / `Unarchive`                            | 474-523 / 490                          |
+| `Asked` / `Answered` / `CancelQuestion`            | `questions.ts:277` / `328,383` / `419` |
+
+### `WorktreeCleanup.tla` → `tasks/cleanup.ts` + `packages/reposcan/src/cleanup.ts`
+
+| TLA+ 动作                                                              | 代码                                    |
+| ---------------------------------------------------------------------- | --------------------------------------- |
+| `Judge` / `JudgeTooEarly` / `KeepUnread`                               | `verdictOf` 114-194 / 119 / 909-919     |
+| `BeginTake` / `TakeAway` / `TakeRefusesUncommitted` / `TakeDiscarding` | `takeAwayWorktree` 939-990 + `take` 770 |
+| `UserRemoves`                                                          | 1055-1074                               |
+| `DeleteBranch` / `BranchKeptByGit`                                     | `take` 783-826                          |
+| `Allow`                                                                | `workspaces.remove` 的 `discardChanges` |
+
+### `ModelLoading.tla` → 客户端设置页
+
+| TLA+ 动作                                      | 代码                                                                              |
+| ---------------------------------------------- | --------------------------------------------------------------------------------- |
+| `Ask` / `Retry`                                | `form.ts:288-296` / `343-345`                                                     |
+| `AnswersWithModels` / `AnswersEmpty` / `Fails` | `form.ts:299-303` / 同 / `305-312`                                                |
+| `ChooseAnother`                                | `form.ts:348-357`                                                                 |
+| —                                              | host 侧：`product.ts:765-796`、`runtimes/src/offer.ts`、`ssh/runtimes.ts:694-697` |
+
+### `MessageDelivery.tla` → `conversations/engine.ts`
+
+| TLA+ 动作                | 代码                  |
+| ------------------------ | --------------------- |
+| `Sends` / `JoinsTheTurn` | 323-459 / 430-441     |
+| `LaneTakes`              | 992-1006              |
+| `Asks` / `Answered`      | 1277 / 1349           |
+| `Finished` / `Failed`    | 1437-1442 / 1413-1434 |
+| `Stop` / `Stops`         | 764-793               |
+| `Recall`                 | 908-937               |
+
+### `ExternalChat.tla` → `channels/`
+
+| TLA+ 动作                                                              | 代码                                                  |
+| ---------------------------------------------------------------------- | ----------------------------------------------------- |
+| `Enable` / `Disable`                                                   | `service.ts:190-235`                                  |
+| `Connects` / `AuthRefused` / `OtherFailure` / `Backoff` / `TargetGone` | 358-359 / 329-333 / 345-347 / 349-356 / 337-343       |
+| `Receives` / `Drops` / `Accepts` / `Defers`                            | `parse.ts` / `service.ts:383-386` / 407-421 / 388-390 |
+| `Splits` / `Attaches` / `Sends` / `SendingFails`                       | 487-492 / 494-511 / 512-522 / 523-527                 |
+| `PartCount`                                                            | `split.ts:18`                                         |
+
+---
+
+## 11. 怎么跑
+
+```bash
+pnpm tla            # 九个规格全跑
+node tools/tla/run.mjs --only TaskBoard --verbose
+```
+
+本机没有 JVM，所以 `tools/tla/run.mjs` 自己把工具链取回来，钉死版本 + sha256 + 字节数，校验通过才用：
+
+| 件              | 版本                  | sha256                             |
+| --------------- | --------------------- | ---------------------------------- |
+| `tla2tools.jar` | v1.8.0                | `23fd7a13…d091d`（4,514,955 字节） |
+| Temurin JDK     | 21.0.13.1+2 linux x64 | `bb8a93f9…222e`                    |
+
+两者落在 `.tools/tla/`（已被 `.gitignore` 的 `.tools/` 覆盖），不解包到系统目录、不需要 root、jar 不进仓库。第二次跑直接复用；摘要不符就重取并再校验一次。
+
+---
+
+## 12. 删除清单（每条带依据）
+
+删除前：**1586 个受版本控制的文件、735,682 行**。删除后见 §14。
+
+| #  | 位置                                                                                                                                                                                                                   | 为什么走不到                                                                                                                                                                      | 依据                                                                                                                                      |
+| -- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 1  | `apps/client/src/pages/settings/machines/add-machine.tsx`（459 行，整文件）                                                                                                                                            | 唯一挂载点 `machines.tsx:433` 在 `adding()` 之下，`adding` 只在 `host.can("machines.enroll")` 为真时置 true；主机从不注册                                                         | TLC `AddMachineNeverShown`、`DialogNeverOpens`；coverage `OpenDialog`/`OpenSshForm`/`Install` 全 0:0；`op(...)` 注册表里没有 `machines.*` |
+| 2  | 同上的五个 stage 文案、`installSlow` 10 s 计时、错误面板、`enroll`/`install` 两条分支                                                                                                                                  | 同上（都在 1 里）                                                                                                                                                                 | 同上                                                                                                                                      |
+| 3  | `apps/client/src/pages/settings/machines/phone-pairing.tsx`（207 行，整文件）                                                                                                                                          | 唯一挂载点 `machines.tsx:426` 在 `host.can("machines.phoneLink")` 之下                                                                                                            | TLC `PhonePairingNeverShown`；grep `machines.phoneLink` 只在客户端出现                                                                    |
+| 4  | `machines.tsx` 里的「添加机器」按钮与空态动作                                                                                                                                                                          | `host.can("machines.enroll")` 恒 false                                                                                                                                            | TLC `AddMachineNeverShown`                                                                                                                |
+| 5  | `machines.tsx` 里的「连接手机」按钮                                                                                                                                                                                    | 同上（`phoneLink`）                                                                                                                                                               | TLC `PhonePairingNeverShown`                                                                                                              |
+| 6  | `apps/host/src/product.ts` 的 `installs: () => []`                                                                                                                                                                     | 唯一的读者是 1 里的对话框                                                                                                                                                         | 删 1 之后 grep `installs` 在 host 端只剩无关注释                                                                                          |
+| 7  | `apps/host/src/access.ts` 的 `x-eta-token` 请求头                                                                                                                                                                      | 客户端从不发这个头                                                                                                                                                                | grep `x-eta-token` 全仓为 0（连同删掉断言它的那条测试）                                                                                   |
+| 8  | `App.tsx` 的「需要 Eta 桌面应用」横幅 + `dismissCompatibility`                                                                                                                                                         | `desktopTooOld(applicationVersion)` 当 `MIN_DESKTOP = "0.1.0"` 恒 false：`compareVersions(v, "0.1.0") < 0` 要求 v < 0.1.0，而发布版本不低于 0.1.0；`dev`/无版本时该函数返回 false | `packages/client-contracts/src/desktop.ts:13,55-61`                                                                                       |
+| 9  | i18n `thisHostNeedsTheEtaDesktop`、`dismissCompatibilityWarning`                                                                                                                                                       | 只被 8 使用                                                                                                                                                                       | grep 为空                                                                                                                                 |
+| 10 | i18n `machines.ts` 里 36 条只被 1/3 使用的文案（`addMachine`、`connectPhone`、`machineInstall*`×6、`machineGenerateCommand`、`sshTarget`、`sshPasswordPromise`、`copyInstallCommand`、`thisOneTimeCommandIsValid` 等） | 读者随 1/3 一起删掉                                                                                                                                                               | grep 每条 key 在 `apps/client/src` 为 0                                                                                                   |
+| 11 | `apps/client/dmg.json`                                                                                                                                                                                                 | macOS 打包配置，全仓无引用；`nsh.json` 的图标已指向 `Yuki-Logo.png` 与 `.nsh/icons/macos.png`                                                                                     | grep `dmg.json` 为 0                                                                                                                      |
+| 12 | `apps/client/icon.iconset/`（10 个 png）                                                                                                                                                                               | 同上，无引用                                                                                                                                                                      | grep `icon.iconset` 为 0                                                                                                                  |
+| 13 | `scripts/vendor/client-icons.ts`                                                                                                                                                                                       | 读 `apps/client/assets/Eta-Logo.png`，该文件已不存在，跑必然 ENOENT；唯一引用者是 14                                                                                              | grep `writeClientIcons` 为 0；`ls apps/client/assets` 无 `Eta-Logo.png`                                                                   |
+| 14 | `scripts/vendor/nsh-client.ts`                                                                                                                                                                                         | 从已不存在的 `../apps/eta/scripts/notices` 导入，无任何调用者；它的功能已由 `scripts/client-assets.mjs` 与 `scripts/nsh.mjs` 接管                                                 | grep `nsh-client` 只剩 `client-assets.mjs` 的一行来源注释                                                                                 |
+| 15 | `apps/client/test/fixtures/progress-notifications.tsx` 的 `ssh` 分支 + `test/progress-notifications.test.tsx` 里那条 10 s 断言                                                                                         | 该用例整条都在测 2 的十秒计时                                                                                                                                                     | 同 1                                                                                                                                      |
+
+删除后每条符号的全仓 grep 结果：`AddMachine` 0、`add-machine` 0、`PhonePairing` 0、`connectPhone` 0、`machineInstallConnecting` 0、`copyInstallCommand` 0、`writeClientIcons` 0、`icon.iconset` 0、`dmg.json` 0、`x-eta-token` 0、`thisHostNeedsTheEtaDesktop` 0。
+
+（`phone-pairing` 与 `client-icons` 各剩 1 处，都是散文：`docs/DESIGN.md` 的一处列表里已删掉该文件名残留的逗号，`scripts/client-assets.mjs:5` 是讲「从 eta 的 `scripts/client-icons.ts` 移植过来」的 MIT 出处说明，按 VENDORED 要求保留。）
+
+---
+
+## 13. 复核后决定不删的（以及模型报了但代码其实是对的）
+
+### 13.1 不删，理由
+
+| 项                                                                                                           | 任务里的说法                     | 复核结论                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------ | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `apps/client/src/pages/settings/machines/machine-dialogs.tsx` 的**重命名**、`machine-update.ts` 的**升级**   | 「主机重命名与升级入口都走不到」 | 走不到**在这台主机上**，但它们由 `host.can("machines.rename")` / 「kind==="daemon"」决定，而 client 是给任意符合 pipe 协议的主机用的通用客户端；`apps/client/test/fixtures/machines-remove.tsx` 与 `host-update.test.tsx:391` 会提供这两个 op 并驱动它们，删了要连带删掉**通过中**的测试。留，并在此记录这是「本产品的主机不提供」而不是「代码不可能运行」。 |
+| `nsh.json` 的 `eta-camera.invalid`、`eta-export.invalid`                                                     | 「没有任何代码读」               | **错**。`apps/client/src/pages/connection/scanner.tsx:7` 用 `https://eta-camera.invalid/` 当相机扫码 webview 的 baseUrl，`apps/client/src/services/file-saver.tsx:129` 用 `https://eta-export.invalid/` 当导出用 webview 的 baseUrl。这两条是 webview 的**允许来源名单**，删掉扫码和图片导出就废了。                                                         |
+| `nsh.json` 的 `ETA_RELEASES_URL`、`process.execute` 的 `eta-host`/`eta-host.exe`                             | 「只有桌面启动那条路会用」       | `eta-host` 由 `apps/client/src/pages/connection/local-host.ts:83` 通过 nsh 的 `run()` 直接执行（网页端也走这条），`env`/`cmd.exe` 给启动器用；`packages/client-contracts/src/host-launcher.ts:14-19` 的 `desktopHostProcessGrants` 就是这份名单的影子，删了会出现「代码允许、权限不允许」。留。                                                              |
+| `@eta/client-contracts` / `@eta/client-wire-proto` / `@eta/places` 三个包名，`components/eta-editor/` 目录名 | 不删                             | 同意：真在编译，是代码本体。改名是另一条任务。                                                                                                                                                                                                                                                                                                               |
+| 26 个 `eta.*` 存储键                                                                                         | 不删                             | 同意：真在读写，改名要迁移。                                                                                                                                                                                                                                                                                                                                 |
+| `nsh.json` 的 `schemes: ["eta"]`、`eta://` 解析（`connect-link.ts`、`templates/link.ts`）                    | 不删                             | 同意：模板画廊从设置能打开，`workspace.tsx:1131` 有入口 —— 这一条是本轮**改正**的，上一轮曾误报为死代码。                                                                                                                                                                                                                                                    |
+| `VENDORED.md` / `README` / `DESIGN.md` 的移植出处                                                            | 不删                             | 同意：MIT 要求署名。                                                                                                                                                                                                                                                                                                                                         |
+| `packages/client-contracts/src/desktop.ts`（`MIN_DESKTOP`、`compareVersions`、`desktopTooOld`）              | —                                | 只剩测试在用它（`test/desktop.test.ts`）。它是「主机与桌面应用互相承诺的版本」这份契约本身，删 8 之后仍导出；本轮保留，记在这里以免下次又被当成漏删。                                                                                                                                                                                                        |
+| `packages/client-contracts/src/inbox.ts` 的 `InteractionStatus: "expired"`                                   | —                                | 没有写入者（`questions.ts` 只写 `answered`/`canceled`，其头注释明说超时不在范围内）。但它是**协议值**，客户端不读它。留，记在这里。理由是删一个跨端协议里的枚举值会改契约。                                                                                                                                                                                  |
+
+### 13.2 模型报了、但代码其实是对的（分歧）
+
+写出来是为了以后不要照着模型去「修」这些。
+
+1. **「review 只能从 doing 进」不成立，而且不该成立。** `board.ts:1373` 对用户的移动只校验状态名，菜单给七个状态。TLC 第一次就找到了 `todo → in_review` 这一步。代码的本意是「用户想怎么摆就怎么摆，只有主机自己的移动必须有依据」。不变量因此改写成 `ReviewFromARunStartsFromWork`。
+
+2. **「放弃之后会重新连上」不成立。** 主机一直不回来时，客户端会「放弃 → 60 s 后重试 → 再放弃 5 次 → 放弃」永远循环。TLC 把这个循环当反例打回来，那是**代码的设计**（`host.ts:246-262`），不是 bug。`GivenUpIsNotFinal` 只承诺「还会再试」。
+
+3. **「排队的回复一定会跑完」在「运行时无限反问」下不成立。** 一个回合里运行时可以一直提问，队列就一直排着。给它加上每回合反问次数上限之后性质才成立 —— 那个上限正是代码的事实（回合会结束）。
+
+4. **`served()` 在冷启动返回 true，但它什么也决定不了。** `features.ts` 的注释读起来像「没连上时什么都要画」，实际上 `showsWorkspace` 在第一帧 hello 之前根本不画工作区。`OpAnnounce.tla` 里把「hello 之前什么都不画」写成了不变量，`DrawEarly` 那条动作因此被删掉 —— 它描述的是一条走不到的路径。
+
+5. **「一个 snooze 到点的行不算未读」不成立。** 主机的条件是 `snooze_until IS NULL OR snooze_until <= now`，到点的行**算**未读。不变量从「snooze 的都不算」改成 `UnreadExcludesNotYet`。
+
+6. **「任务被 block 一定会自己解开」不成立。** 依赖可以被再次取消，于是任务合法地一直 blocked。真正的规则是「gate 好了就解开」，不是「迟早解开」；性质只能写成 `QuestionIsNotLeftHanging`（问题一定会被作答或取消）。
+
+---
+
+## 14. 验证
+
+| 项                                  | 结果                                                                                                                                         |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pnpm tla`                          | **9/9 全部通过**，共 20,000+ 可达状态；不可达动作 4 个（§2、§4）                                                                             |
+| `pnpm check`                        | 通过（host typecheck + client check + design lint 6/6）                                                                                      |
+| `pnpm test`（host/remote/packages） | 11 失败 / 1034 通过；**改动前基线是 12 条同名失败**（`attachment-files`×2、`e2e`×6、`ssh-agents`×2、`task-runs`×1、`nested`×1 抖动），无新增 |
+| `pnpm test:client`                  | 49 失败 / 1437 通过（1486 条，比改动前少 1 条 —— 删掉的是 §12 第 15 项那条只测十秒计时的用例）；**49 条失败逐条同名**，无新增                |
+| 删除后 grep                         | §12 每条符号为 0（两处散文例外已说明）                                                                                                       |
+
+计数（`git ls-files`）：
+
+|        | 文件数   | 受控行数    |
+| ------ | -------- | ----------- |
+| 改动前 | 1586     | 735,682     |
+| 改动后 | **1592** | **733,709** |
+| 差     | +6       | −1,973      |
+
+删掉 15 个文件：`add-machine.tsx`、`phone-pairing.tsx`、`dmg.json`、`scripts/vendor/client-icons.ts`、`scripts/vendor/nsh-client.ts`、`icon.iconset/` 里 10 个 png。新增 21 个：`tools/tla/` 下 9 个 `.tla` + 9 个 `.cfg` + `run.mjs` + `.gitignore`，加上这份文档。
+
+### 没有做到的一项
+
+**没有截图。** 要求是「群聊、任务、收件箱、外部聊天四条主路径在默认 / Win98 / XP 与桌面 / 平板 / 手机下各留截图」，本环境里没有可驱动的浏览器（`java` 与 Chrome 都不在，nsh 通过容器跑但没有截图接口），我没有伪造这一项。
+
+已经有的替代证据：`pnpm test:client` 在 390 / 1024 / 1440 三个宽度、三套皮肤下真实渲染了两百多个界面并逐条断言内容（`chat-list-skins`、`board-columns`、`inbox`、`channels-settings`、`density`、`appearance` 等），删掉的四类界面（AddMachine、PhonePairing、安装阶段、桌面版本横幅）在其中没有任何用例依赖 —— 这正是「没删到在用的东西」的可执行证据，只是不是图片。

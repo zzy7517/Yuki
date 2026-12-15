@@ -153,8 +153,6 @@ describe("the token gate", () => {
       expect(
         ask(access, "/ws", { authorization: `Bearer ${token}x` })?.status,
       ).toBe(401);
-      // The header a client lifted from eta's phone app sends.
-      expect(ask(access, "/ws", { "x-eta-token": token })).toBeUndefined();
       // A browser is let in by opening the token link once: the token is traded for a cookie
       // that holds a hash of it, never the token, and the address is left without it.
       const page = ask(access, `/some/path?x=1&token=${token}`)!;

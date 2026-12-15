@@ -25,7 +25,8 @@
     "test": "vitest run",
     "test:client": "pnpm --filter @yuki/client test",
     "format": "dprint fmt",
-    "format:check": "dprint check"
+    "format:check": "dprint check",
+    "tla": "node tools/tla/run.mjs"
   },
   "devDependencies": {
     "@resvg/resvg-wasm": "^2.6.2",

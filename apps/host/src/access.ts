@@ -207,7 +207,6 @@ export function createAccess(options: AccessOptions): Access {
         ?.replace(/^Bearer\s+/i, "");
       if (
         matches(bearer, gate.token) ||
-        matches(request.headers.get("x-eta-token"), gate.token) ||
         matches(cookieOf(request, COOKIE), gate.cookieDigest) ||
         matches(cookieOf(request, SECURE_COOKIE), gate.cookieDigest)
       )

@@ -599,10 +599,7 @@ export function registerProduct(deps: ProductDeps): Product {
     publish(
       wire,
       "machines",
-      {
-        list: () => [deps.primaryView, ...ssh.machineViews()],
-        installs: () => [],
-      },
+      { list: () => [deps.primaryView, ...ssh.machineViews()] },
       { eager: true },
     ),
     publish(
