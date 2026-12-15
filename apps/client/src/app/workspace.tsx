@@ -216,6 +216,8 @@ export function Workspace(props: {
    * takes its place. On a page that owns its tasks the page itself does the same. */
   const taskLayer = () => phone() && !ownTasks();
   const taskBackStack: string[] = [];
+  /** The chat to return to after the task and any related tasks are closed. */
+  const taskChat = signal("");
   /** Whether the inbox's own list is on the page: every layout but a desktop sidebar that is
    * expanded, whose section keeps the rows in view wherever the page has gone. A tablet keeps
    * that list beside the open task, so it counts too. */
@@ -245,7 +247,19 @@ export function Workspace(props: {
     } else if (features.tasks()) showTasksPage();
     openTask(id);
   }
+  /** A transcript link uses the task list's page on every layout, including tablet. */
+  function openChatTask(id: string) {
+    if (!features.tasks() || host.state().missing[`tasks.${id}`]) {
+      showToast({ title: uiText("taskUnavailable"), tone: "red" });
+      return;
+    }
+    const from = conversation();
+    showTasksPage();
+    openTask(id);
+    taskChat.set(from);
+  }
   function openTask(id: string) {
+    taskChat.set("");
     // A task opened while the inbox page is up goes to the task page, whatever opened it (one of
     // its rows, the palette, a banner): the page the task list uses, not a layer over the inbox.
     // A tablet is the exception: the list stays beside the task.
@@ -274,6 +288,10 @@ export function Workspace(props: {
   function closeTask() {
     const was = task();
     const next = taskBackStack.pop() ?? "";
+    if (!next && taskChat()) {
+      open(taskChat());
+      return;
+    }
     // A task opened from the inbox, closed on the page that keeps its own tasks, goes back to the
     // inbox when the inbox's list is the page's, as closing one did when it opened over the list.
     // A tablet never left that list: closing just clears the task beside it.
@@ -510,6 +528,7 @@ export function Workspace(props: {
     cleanup(
       UrlScheme.on("change", () => {
         const next = workspaceLocation();
+        if (taskChat() && next.page !== "tasks") openTask("");
         page.set(
           next.page === "settings" || next.page === "onboard"
             ? "chat"
@@ -791,6 +810,7 @@ export function Workspace(props: {
             attachExpandList={attachListToggle}
             onPending={() => navigate("pending")}
             onTask={openTask}
+            onTaskPage={page() === "chat" ? openChatTask : undefined}
             onAccessLost={leaveUnavailableChat}
             onRelatedTask={openRelatedTask}
             contentWidth={conversationWidth()}
@@ -944,6 +964,7 @@ export function Workspace(props: {
               <If when={page() === "tasks"}>
                 <TaskWorkspace
                   layout={props.layout}
+                  fromChat={!!taskChat()}
                   taskId={task()}
                   onOpen={openTask}
                   onRelatedTask={openRelatedTask}

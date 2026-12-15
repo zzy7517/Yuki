@@ -414,6 +414,7 @@ export const tasksMessages = {
     "Each step appears here once the agent starts",
     "智能体开始工作后，每一步都会记在这里",
   ],
+  taskUnavailable: ["This task is unavailable", "任务不存在或无权访问"],
   taskGone: ["This task no longer exists", "这个任务已不存在"],
   taskGoneHint: [
     "It may have been deleted, or it isn't on this host",
@@ -580,6 +581,7 @@ export const tasksMessages = {
   subtasksNeedYou: ["{{count}} needs you", "{{count}} 个待你处理"],
   thisGroup: ["This bot", "这个 bot"],
   allGroups: ["All bots", "所有 bot"],
+  backToChat: ["Back to chat", "返回对话"],
   backToTasks: ["Back to tasks", "返回任务"],
   backToInbox: ["Back to inbox", "返回收件箱"],
   tasksBefore: ["Before · {{count}}", "前置 · {{count}}"],

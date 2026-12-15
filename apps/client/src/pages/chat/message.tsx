@@ -1,5 +1,6 @@
 import type {
   AttachmentView,
+  BoardTaskView,
   CaptainOperationView,
   MemberView,
   MessageView,
@@ -24,6 +25,7 @@ import { mentionLabel } from "@eta/client-contracts/composer-target";
 import {
   cleanup,
   Clipboard,
+  computed,
   createMotion,
   effect,
   reduceMotion,
@@ -614,7 +616,7 @@ export function Message(props: {
   onMember?: (agentId: string) => void;
   onTask: (id: string) => void;
   onPending?: () => void;
-  /** Re-run from the user message that triggered a completed or failed reply. */
+  /** Re-run from the user message that triggered a failed reply. */
   onRetry?: () => void;
   /** Edit this user message and re-run from it (rewind). */
   onEdit?: () => void;
@@ -660,7 +662,7 @@ export function Message(props: {
     previousId = id;
   });
   const active = () => activeReply(item().status);
-  /** The row's actions (insert, copy, retry) show on hover, on focus inside, and always where
+  /** The row's actions (insert, copy) show on hover, on focus inside, and always where
    * the pointer cannot hover or the layout is narrow (reveal.ts). */
   const reveal = createReveal({ narrow: () => props.phone });
   const actionsShown = () => reveal.shown() || !!props.inserting;
@@ -779,14 +781,41 @@ export function Message(props: {
           .find((op) => op.id === proposal.operationId)
       : undefined;
   };
-  const task = () =>
-    [
-      ...host.tasks(),
-      ...host.list<import("@eta/client-contracts").BoardTaskView>(
-        "tasks",
-        "archived",
-      ),
-    ].find((entry) => entry.id === item().data.taskId);
+  const tasks = () => [
+    ...host.tasks(),
+    ...host.list<BoardTaskView>("tasks", "archived"),
+  ];
+  const task = () => tasks().find((entry) => entry.id === item().data.taskId);
+  // The runner prefixes a task_result with "#N title". Only that first line is a link.
+  // Keep answer() intact for Copy and leave the rest to the selectable Markdown view.
+  const report = computed(() => {
+    const message = item();
+    if (
+      message.kind !== "message" ||
+      message.author !== "agent" ||
+      message.data.event !== "task_result" ||
+      active()
+    )
+      return undefined;
+    const header = /^(#([1-9]\d*)[ \t]+[^\r\n]+)(?:\r?\n){0,2}/.exec(
+      message.text,
+    );
+    if (!header) return undefined;
+    return {
+      title: header[1]!,
+      number: Number(header[2]),
+      body: message.text.slice(header[0].length),
+    };
+  });
+  function openReport(number: number) {
+    // Older reports may lack an id. Never substitute a number for an unavailable id.
+    const target =
+      item().data.taskId == null
+        ? tasks().find((entry) => entry.number === number)
+        : task();
+    if (target) props.onTask(target.id);
+    else showToast({ title: uiText("taskUnavailable"), tone: "red" });
+  }
   const draftDescription = () =>
     typeof item().data.description === "string"
       ? (item().data.description as string)
@@ -1373,26 +1402,6 @@ export function Message(props: {
                 }
               />
             </If>
-            <If
-              when={
-                !review() &&
-                !active() &&
-                props.onRetry &&
-                item().status !== "failed"
-              }
-            >
-              <Button
-                label={uiText("retry")}
-                icon="refresh"
-                tone="ghost"
-                size={control.sm}
-                iconSize={icon.sm}
-                labelVariant="caption"
-                labelTone="muted"
-                style={{ gap: space[4], paddingHorizontal: space[4] }}
-                onPress={() => props.onRetry?.()}
-              />
-            </If>
           </View>
         </View>
         <If
@@ -1513,8 +1522,31 @@ export function Message(props: {
                         : undefined,
                   }}
                 >
+                  <If when={report()}>
+                    {(header) => (
+                      <View
+                        role="link"
+                        accessibilityLabel={header().title}
+                        onPress={() => openReport(header().number)}
+                        focusVisibleStyle={focusRing(c())}
+                        hoverStyle={{ backgroundColor: c().selectedSoft }}
+                        style={{
+                          cursor: "pointer",
+                          alignSelf: "flex-start",
+                          maxWidth: "100%",
+                        }}
+                      >
+                        <Label tone="blue" weight={weight.medium}>
+                          {header().title}
+                        </Label>
+                      </View>
+                    )}
+                  </If>
                   <chatText.View
-                    text={{ text: text(), mentions: mentionRefs() }}
+                    text={{
+                      text: report()?.body ?? text(),
+                      mentions: mentionRefs(),
+                    }}
                     plugins={shown}
                     streaming={active()}
                     label={uiText("replyOf", {

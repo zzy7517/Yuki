@@ -103,8 +103,8 @@ export function ConversationTimeline(props: {
   onAtEnd?: (atEnd: boolean) => void;
   /** Quote what the reader selected in a reply into the composer. */
   onQuote: (conversationId: string, text: string) => void;
-  /** Re-run from the user message that triggered a completed or failed reply. */
-  onRetryReply?: (reply: MessageView) => void;
+  /** Only a failed reply with a known user source has a retry action. */
+  retryFor?: (reply: MessageView) => (() => void) | undefined;
   /** Edit a user message and re-run from it (rewind). */
   onEditMessage?: (message: MessageView) => void;
   /** A mention's press in a message: its member, by agent id. */
@@ -470,11 +470,7 @@ export function ConversationTimeline(props: {
                   onSelectionChange={(event, reply) =>
                     quoteSelection.select(message(), event, reply)
                   }
-                  onRetry={
-                    props.onRetryReply
-                      ? () => props.onRetryReply?.(message())
-                      : undefined
-                  }
+                  onRetry={props.retryFor?.(message())}
                   onEdit={
                     props.onEditMessage &&
                     message().author === "user" &&

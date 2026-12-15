@@ -2,6 +2,7 @@ import type {
   BoardTaskDetail,
   ConversationSummary,
   InboxItemView,
+  MessageView,
 } from "@eta/client-contracts";
 import type { Layout } from "../../src/components";
 import { colorScheme, mount, signal, Storage, windowSize } from "nsh";
@@ -17,7 +18,8 @@ import { answerInbox } from "./inbox-actions";
 
 // The whole workspace on a host whose inbox holds two tasks, "Row A" and "Row B", at the layout
 // the window's width picks. Storage `eta.appearance.palette` picks the skin (default `default`).
-// Inbox actions update the rows in place, as the host would.
+// Inbox actions update the rows in place, as the host would. With a stored transcript the
+// fixture instead models a group chat with a current task, an inaccessible one and an archived one.
 
 const start = Date.now() - 60_000;
 const detail = (id: string, number: number, title: string) =>
@@ -92,7 +94,16 @@ const group: ConversationSummary = {
 void Promise.all([
   Storage.getItem("eta.appearance.palette"),
   Storage.getItem("unread"),
-]).then(([storedSkin, unread]) => {
+  Storage.getItem("messages"),
+]).then(([storedSkin, unread, transcript]) => {
+  const messages: MessageView[] = JSON.parse(transcript || "[]");
+  const board = transcript
+    ? [
+        detail("avatars", 83, "Change avatars"),
+        detail("other", 68, "Other task"),
+      ]
+    : details;
+  const archived = transcript ? [detail("archived", 77, "Past task")] : [];
   const paletteId = signal(storedPalette(storedSkin));
   const fonts = signal({ interface: "", mono: "" });
   const initialUnread = unread === "true";
@@ -107,28 +118,59 @@ void Promise.all([
     host.state.update((state) => ({
       ...state,
       status: "open",
+      missing: transcript ? { "tasks.other": true } : state.missing,
       targets: {
         ...state.targets,
         agents: target({ list: [{ id: "ada", name: "Ada" }] }),
         projects: target({ list: [] }),
         conversations: target({ list: [group] }),
-        tasks: target({ list: details, archived: [] }),
+        ...(transcript
+          ? {
+              "conversations.group": target({
+                members: [
+                  ...group.participants,
+                  {
+                    agentId: "ben",
+                    sessionId: null,
+                    lastSeq: 1,
+                    status: "idle",
+                  },
+                ],
+                timeline: { messages, hasMore: false, held: [] },
+              }),
+            }
+          : {}),
+        tasks: target({ list: board, archived }),
         ...Object.fromEntries(
-          details.map((task) => [
-            `tasks.${task.id}`,
-            target({ task, activity: [] }),
-          ]),
+          [...board, ...archived]
+            .filter((task) => task.id !== "other")
+            .map((task) => [
+              `tasks.${task.id}`,
+              target({ task, activity: [] }),
+            ]),
         ),
         inbox: target({
-          items: details.map((task, index) => ({
-            ...inboxRow(index, task),
-            unread: initialUnread && index === 0,
-          })),
+          items: transcript
+            ? []
+            : details.map((task, index) => ({
+                ...inboxRow(index, task),
+                unread: initialUnread && index === 0,
+              })),
         }),
       },
     }));
     host.address.set({ origin: "http://example.invalid" });
-    answerInbox(host);
+    if (transcript) {
+      host.call = async <T,>(
+        _target: string,
+        action: string,
+        args?: unknown,
+      ) => {
+        if (action === "rewind")
+          await Storage.setItem("rewind", JSON.stringify(args));
+        return undefined as T;
+      };
+    } else answerInbox(host);
     // The sidebar section's fold state and trail are kept outside the page: each window starts new.
     inboxSectionFolded.set(false);
     inboxTrail.set(null);

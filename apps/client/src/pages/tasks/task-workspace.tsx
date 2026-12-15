@@ -11,6 +11,7 @@ export const taskPaneListWidth = 300;
 export function TaskWorkspace(props: {
   layout: Layout;
   taskId: string;
+  fromChat?: boolean;
   /** Only the tasks of this project, when the list is a project's. */
   projectId?: string;
   onOpen: (id: string) => void;
@@ -52,6 +53,7 @@ export function TaskWorkspace(props: {
     <TaskDetail
       id={id}
       layout={props.layout}
+      fromChat={props.fromChat}
       onClose={close}
       onTask={related}
     />
