@@ -1,0 +1,49 @@
+apps/host/test/e2e.test.ts
+  s_8c6bcc42f9642b::t_fcae78d7841d2d 549,772-773,891-893,962-963,965,1094-1095
+  s_8c6bcc42f9642b::t_284089ebc48199 964
+apps/host/src/conversations/engine.ts
+  s_8c6bcc42f9642b::t_fb0731a49634ee 523-528
+  s_8c6bcc42f9642b::t_af3cbc0bd5560a 69-74,143-149,228,270,368-402,404,413,438-451,454,456-458,460-471,473,475,478-483,488-490,493-496,509,532-534,536-539,542-543,547,553-554,860,1277,1782,1784,1786,1791,1795,1799,1806-1824,1854-1858,1862
+apps/host/test/task-runs.test.ts
+  s_8c6bcc42f9642b::t_c991e65f541949 681-688,690-698,700-708,711-717
+  s_8c6bcc42f9642b::t_fcae78d7841d2d 651-658,660-680
+  s_8c6bcc42f9642b::t_5f022e8866691d 578-580,659,689,699,709-710,987,1196,1225,1286,1291,1321,1330,1373,1401,1503,3589,4008,4041,5184,5186,5262,5522
+todo.md
+  s_8c6bcc42f9642b::t_049479d6f4e4d8 147-148
+apps/host/src/conversations/store.ts
+  s_8c6bcc42f9642b::t_6cdb64cce3854e 793-795,797-800
+apps/host/src/host.ts
+  s_8c6bcc42f9642b::t_f19056d60c046e 240
+apps/host/src/product.ts
+  s_8c6bcc42f9642b::t_07fdb4f6904d01 76,390-393
+apps/host/src/sessions/index.ts
+  s_8c6bcc42f9642b::t_2d24050d26db5d 1632,2105-2109,2125,2803
+apps/host/src/tasks/board.ts
+  s_8c6bcc42f9642b::t_4b7e3b1db2848d 800-801,803-804,807,811
+apps/host/src/tasks/briefing.ts
+  s_8c6bcc42f9642b::t_1deaea44b829bf 130-139,147-149
+apps/host/src/tasks/chats.ts
+  s_8c6bcc42f9642b::t_2a4da5e9459725 195
+apps/host/src/tasks/index.ts
+  s_8c6bcc42f9642b::t_efee901d049949 110,896-899,915-916,921-924,1021,1036-1040
+apps/host/src/tasks/runner.ts
+  s_8c6bcc42f9642b::t_9d148abc7b4cab 40,538-551,560-570
+apps/host/test/request-usage.test.ts
+  s_8c6bcc42f9642b::t_fd6c89c8b86bda 131
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "4fa63a0535192a84e7f4dd38340443fbba971356",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
