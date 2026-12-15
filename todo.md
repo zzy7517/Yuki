@@ -1,5 +1,7 @@
 # 待办
 
+任务聊天接下来从[第四十二步](#七任务聊天后续工作)开始。
+
 第三期（远端机器上跑智能体、群组绑定项目、照 orca 添加项目和 SSH 主机）收尾时剩下的，按优先级排。每条写问题、位置、改法、怎么验。
 
 原先的 1–8、10–15 条已经做完并进了 main（2026-12-01）。剩下的两条重新编了号：第 1 条是原来的第 9 条，第 2 条是原来的第 16 条。第 3 条是 2026-12-01 新记下的想法，不急着做。第 4 条是同一天向用户提问（PR #10）合并时记下的。第 6、7 条是 2026-12-11 评审 PR #46–#48 以后记下的。第 8 条是 2026-12-14 会话快照超限事故（见三、毛边里的连线）修完以后记下的后半截。
@@ -12,11 +14,9 @@
 
 - 怎么验：真机上，远端智能体所在的群组闲置十分钟（或者重启主机），再发一句。应该正常回复。如果回复是 “Claude Code did not take the prompt (busy): busy”，就是推断错了，要回头查 oar 的适配器和 CLI 之间的这一段。
 
-### 4. 向用户提问（`ask_user`）在真的 Claude Code 和 SSH 机器上
+### 4. 在本机和 SSH 上验证提问
 
-PR #10 把提问做出来了：任务里的智能体调 `ask_user`，这一轮结束并记作完成，任务「已阻塞」，「待处理」里有卡片；用户回答（或者点「不回答」）以后，同一个会话里起一轮新的接着做。这些只在脚本化的模型上验过。最脆弱的两条假设还没在真机上看过：Claude Code 会不会照工具返回的话结束这一轮；禁了它自带的 `AskUserQuestion` 以后，会不会改用 `ask_user`。SSH 那条线也没有端到端的用例：在远端机器上提问，主机停一阵再回来，问题还在、还能答。主机测试里只有本机重启的一条，盖着运行上 `asked` 的恢复（`test/task-runs.test.ts` 的「keeps the question across a restart」）；补 SSH 那条可以照 `test/ssh-remote.test.ts` 的搭法。
-
-- 怎么验：真机上建一个必须二选一的任务，描述里写「拿不准就问用户」。应该看到它调 `mcp__yuki__ask_user`，「待处理」有卡片和角标，任务「已阻塞」。点一个选项，新的一轮带着这个选择接着做，时间线上有你的回答。让它列出能用的工具：没有 `AskUserQuestion`。把开发机当 SSH 机器重来一遍，提问以后把主机关掉一阵，回来时卡片还在。
+本地运行时支持原生提问时优先走 OAR，跨轮等待、SSH 和不支持原生提问的运行时保留 MCP `ask_user`。两条路径的验收见[第四十三、四十四步](#七任务聊天后续工作)。本机重启的已有用例见 `apps/host/test/task-runs.test.ts`。
 
 ### 5. 工作区清理在真机上走一遍
 
@@ -69,13 +69,11 @@ PR #48 把客户端升到 nsh 0.9；0.8.0 的发布说明里有这一条（#3719
 - **做之前要定的**：到点跑的时候没人看着，做完的东西怎么让人看到、要不要人确认（eta 是每次必须交一份报告，或者说一句没什么新情况）；时钟放在哪，主机停着的时候定时的活还跑不跑（eta 的时钟只在它自己的进程里，停了就错过；orca 给一个宽限期，错过的补跑一次）。
 - **怎么判断好不好用**：先只做定时任务，挑一件自己每周都要重复的事试两周，再决定要不要做工作流。
 
-### 8. 运行日志和任务动态接分页（12-14 快照超限的后半截）
+### 8. 限制长任务的订阅数据量
 
-12-14 修了会话消息那一路：host 给 `conversations.<id>` 的 `timeline` 段加了 2 MiB 字节预算（超了置 `hasMore`，客户端走已有的 `conversations.history` 分页；`apps/host/src/conversations/views.ts`）。运行日志和任务动态两路还是只进不出的：`sessions.<id>` 的 `transcript` 段按行数开窗（200 行）但不限字节，当天实测一个 session 的状态帧已经 2 MiB；`tasks.<id>` 的 `activity` 段连行数窗口都没有。目前靠客户端 runner 的 32 MiB 兜底（`917a5bd`）顶着，任务跑得越长越接近上限。
+12 月 14 日会话快照超限后，`conversations.<id>.timeline` 已按 2 MiB 开窗，旧消息通过 `conversations.history` 读取。`sessions.<id>.transcript` 仍按 200 行开窗，`tasks.<id>.activity` 仍返回全部动态。旧任务日志页和动态页已经移除，后续先核对实际订阅者，再决定哪些数据需要分页。见[第四十九、五十步](#七任务聊天后续工作)。
 
-- 问题：客户端这两处都是一把读全量，没有「加载更早」的入口——运行日志是 `apps/client/src/pages/tasks/run-blocks.tsx`（`transcript().messages` 按时间段过滤），任务动态是 `apps/client/src/pages/tasks/activity.tsx`。host 单方面截断会让旧日志无声缺一段，所以顺序必须是先接客户端分页、host 再开窗。
-- 改法：运行日志这半边接口现成——host 已有 `sessions.history`（`beforeSeq`+`limit`，`apps/host/src/sessions/index.ts` 的 `history()`），transcript 段也带 `messagesBefore`；给 run-log 视图照 `conversation.tsx` 的 `history()`/`older()` 加游标翻页，然后 host 的 `transcript()` 加和 timeline 一样的字节预算。任务动态那半边要两头动：host 给 `board.activity(id)`（`apps/host/src/tasks/index.ts:1084` 一带）开窗并加一条 history 查询，客户端 `activity()` 同样接游标。
-- 怎么验：副本库上起 scratch host（`sqlite3 -readonly ~/.yuki/yuki.sqlite ".backup /tmp/x/yuki.sqlite"`，`node --import tsx src/main.ts --port 8799 --data-dir /tmp/x`），探针订阅长任务用过的 `sessions.<id>` 和 `tasks.<id>`：状态帧落在 2 MiB 上下，`messagesBefore`/`hasMore` 和截掉的行数对得上；真窗口里往回翻能拉到旧日志、翻到底不缺行。清场时按 `/tmp/x` 路径杀（它会照副本配置连 SSH），别按进程名。
+运行日志已有 `sessions.history`，支持 `beforeSeq` 和 `limit`，见 `apps/host/src/sessions/index.ts`。任务动态由 `apps/host/src/tasks/index.ts` 调用 `board.activity(id)` 返回。验证时用隔离的测试库，分别核对每页的消息 ID、顺序和首屏字节数。
 
 ## 三、已知毛边（可改可不改）
 
@@ -164,3 +162,27 @@ PR #48 把客户端升到 nsh 0.9；0.8.0 的发布说明里有这一条（#3719
 - [x] 第三十三步至第三十四步，原生和跨轮提问共用卡片控件和提交保护，按回复和 Session 分流，去掉任务页重复的问题卡片。
 - [x] 第三十五步至第三十八步，统一从项目、看板、来源聊天和收件箱打开任务的方式。执行会话独立更新已读，旧任务只读时间线。拆出工作区布局，验证桌面、平板、手机和聊天侧栏。
 - [x] 第三十九步至第四十一步，移除旧任务提问组件及过期说明，补充单聊和任务聊天的共同回归，更新 [ADR-0002](docs/adr/0002-task-conversations.md) 和设计记录。
+
+## 七、任务聊天后续工作
+
+[PR #82](https://github.com/zzy7517/Yuki/pull/82) 和 [PR #84](https://github.com/zzy7517/Yuki/pull/84) 已合入。沿用 [ADR-0002](docs/adr/0002-task-conversations.md) 的约定，保留看板、任务状态、工作区和 MCP 汇报。群聊、任务里 @ 其他智能体和多智能体协作留待单独设计。
+
+### 优先验证真实运行时
+
+每项可以单独验收。记录运行时和版本、任务 ID、会话 ID、运行 ID 及实际结果。遇到异常，先把复现步骤补进对应的自动化测试。
+
+- [ ] 第四十二步，复验汇报后立刻追问。从单聊发起任务，让执行者调用 `finish_task` 后继续输出几秒，在此期间连续发两条追问。任务里原轮只有一份完整答复，来源单聊只收到该轮一次汇报。两条追问依次处理，沿用可恢复的 Session，重发相同 `clientId` 不重复执行。
+- [ ] 第四十三步，验证本地 OAR 原生提问。让支持原生提问的执行者连续问两次，分别从任务聊天和收件箱回答。每个问题在任务页只有一张可答卡片，第二次不保留上次的选择。回答后两处待答状态同步消失，当前轮继续。
+- [ ] 第四十四步，验证跨轮提问和 SSH 恢复。用 MCP `ask_user` 提问，等待任务阻塞，重启主机并重连 SSH。原问题仍可回答，回答或选择「不回答」后只续跑一次。参照 `apps/host/test/ssh-remote.test.ts` 补断线回归，覆盖重复提交同一答案。
+
+### 减少聊天页对任务数据的依赖
+
+- [ ] 第四十五步，让持久化问题明确指向任务。给 `packages/client-contracts/src/inbox.ts` 的 `InteractionView` 增加可选的 `taskId`，由 `apps/host/src/tasks/questions.ts` 从已有的 `task_id` 填充。验证同一来源聊天下两个任务同时提问时，各自返回正确的任务 ID，普通原生提问仍可按回复定位。
+- [ ] 第四十六步，接上第四十五步的定位信息。修改 `chat/conversation.tsx` 和 `chat/question-row.ts`，有任务 ID 时直接打开对应任务，不再为了一个问题订阅所有候选任务详情。旧主机缺少该字段时保留 Session 匹配。验证从来源聊天、收件箱和侧栏进入都能定位同一个问题，原生问题仍优先跳到回复行。
+- [ ] 第四十七步，核对客户端与主机的可写规则。对照 `tasks/task-detail-state.ts`、`chat/conversation-policy.ts` 和主机的 `scheduleFor`、`#requireExecutor` 和 `recordMessage`，用同一组任务状态检查发送和重试。区分「不能发」和「能发但要等依赖或工作区」，确保只读时能看历史，等待时能看到排队消息。
+- [ ] 第四十八步，补跨窗口操作回归。两个客户端同时打开同一任务，一个停在历史消息，另一个停止、重试或归档。确认历史阅读位置和未发草稿保留，过期操作不会再次执行，重新连接后两个窗口的任务状态一致。
+
+### 长任务与旧数据
+
+- [ ] 第四十九步，测量长任务实际传输了什么。用含多轮运行、工具输出和附件的测试库，分别从看板、来源聊天和收件箱打开任务。记录首屏订阅、各段字节数和加载更早消息时的请求，查清 `activity`、`runs` 和 `transcript` 的使用方，作为第 8 条的优化依据。
+- [ ] 第五十步，按第四十九步的结果缩小快照。对没有使用方的数据避免默认订阅，对仍需完整历史的内容先提供分页再限制首屏大小。对照优化前后的同一测试库，验证首屏数据量下降，翻到最早一条无重复或缺失，旧任务快照、附件和汇报仍可读。
