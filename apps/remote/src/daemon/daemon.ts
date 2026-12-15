@@ -1,3 +1,4 @@
+import type { WorkspaceOp } from "../workspace-file";
 /*
  * The daemon: one for each Unix user, listening on a Unix socket under the user's home
  * (`self.ts`, `paths()`), started by the host detached from the SSH session that started it, so
@@ -1600,7 +1601,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       const callId = text(params, "callId");
       const reply = await services.places(
         callId,
-        params.op as MachinePlaceOp | ProjectFilesOp,
+        params.op as MachinePlaceOp | ProjectFilesOp | WorkspaceOp,
         {
           emit: (event) => notify(client, "places.event", { callId, event }),
         },

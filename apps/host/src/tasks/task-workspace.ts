@@ -1,19 +1,9 @@
-/*
- * A task's workspace as its panel asks of it — the five calls `tasks/index.ts` wires to
- * `taskWorkspace`: which directory on which machine is the workspace of a task, and what is
- * asked of it, in the words the panel reads (`client-contracts`'s `task-workspace.ts`).
- *
- * What is asked is two things, kept apart as they are there: what git says of the directory
- * (`workspace-git.ts`) — whether it is a repository, the files that changed, one file's diff, a
- * commit — and its files (`workspace-files.ts`), which need no git and read the same in a plain
- * folder. The two meet once, here: a file new to git has no diff to read, and reads as all of
- * it, added.
- *
- * Where the workspace is: a worktree a run made (one a project, for a task that works in
- * several), or, for a task that works in `local`, the project's own directory. A task whose runs
- * have not made a worktree yet has no directory to ask of, and is refused (`no_workspace`) rather
- * than read somewhere it does not work.
- */
+/** One panel for task checkouts and the directories of ordinary conversations.
+ * Resolve the binding on every call. The wire never supplies a machine or a root. */
+import {
+  validWorkspacePath,
+  type WorkspaceReply,
+} from "@yuki/remote/workspace-file";
 import type {
   TaskWorkspaceCommitResult,
   TaskWorkspaceTreeResult,
@@ -37,6 +27,8 @@ import {
 /** A task as this module reads it: where it works, nothing else of it. */
 interface TaskWithWorkspaces {
   id: string;
+  assigneeAgentId?: string | null;
+  createdBy?: { agentId: string | null };
   projectId: string | null;
   workspaceMode: "worktree" | "local";
   workspaces: readonly {
@@ -49,10 +41,38 @@ interface TaskWithWorkspaces {
 interface ProjectOnMachine {
   id: string;
   machineId: string;
+  kind?: string;
+  ownerAgentId?: string | null;
   path: string;
 }
 
+type Owner = string | { conversationId: string };
+
+interface Chat {
+  kind: string;
+  taskId?: string;
+  projectId: string;
+  projectIds: string[];
+  members: string[];
+}
+
+function insidePath(path: string): void {
+  if (!validWorkspacePath(path))
+    throw new Refusal("bad_path", "Invalid workspace path");
+}
+
+function checked(reply: WorkspaceReply) {
+  if ("error" in reply)
+    throw new Refusal(
+      reply.error,
+      "Workspace operation failed: " + reply.error,
+    );
+  return reply;
+}
+
 export interface TaskWorkspaceDeps {
+  chat?: (id: string) => Chat | undefined;
+  machineForAgent?: (id: string) => string | undefined;
   tasks: () => TaskWithWorkspaces[];
   projects: () => ProjectOnMachine[];
   /** The machine a workspace is on, as every rule asks of it. */
@@ -79,10 +99,21 @@ export class TaskWorkspace {
    * branch, and every file that changed with its counts. A plain folder is said so.
    */
   async status(
-    taskId: string,
+    taskId: Owner,
     projectId?: string,
   ): Promise<WorkspaceStatusView> {
-    return readCheckoutStatus(await this.#where(taskId, projectId));
+    const where = await this.#where(taskId, projectId);
+    if (where.repository === false)
+      return {
+        path: where.path,
+        isGit: false,
+        branch: null,
+        changes: [],
+        plus: 0,
+        minus: 0,
+        truncated: false,
+      };
+    return readCheckoutStatus(where);
   }
 
   /**
@@ -90,7 +121,7 @@ export class TaskWorkspace {
    * reads as all of it, added.
    */
   async diff(
-    taskId: string,
+    taskId: Owner,
     path: string,
     from?: string,
     projectId?: string,
@@ -98,6 +129,8 @@ export class TaskWorkspace {
     insidePath(path);
     if (from !== undefined) insidePath(from);
     const where = await this.#where(taskId, projectId);
+    if (where.repository === false)
+      throw new Refusal("not_a_repository", "No repository here");
     const head = await readCheckoutDiff(where, path, from);
     if (head !== undefined) return head;
     // Nothing against HEAD: either the file is new to git, or nothing changed. The one path's
@@ -112,7 +145,18 @@ export class TaskWorkspace {
         { path },
       );
     }
-    const read = await readWorkspaceFile(where, path);
+    // Partial staging can leave changes in the index but none between HEAD and disk.
+    if (entry.change !== "added" && entry.change !== "untracked") {
+      return {
+        ...entry,
+        binary: false,
+        truncated: false,
+        hunks: [],
+        plus: 0,
+        minus: 0,
+      };
+    }
+    const read = await this.#file(where, path);
     if (read.kind === "missing")
       throw new Refusal(
         "no_such_change",
@@ -158,15 +202,49 @@ export class TaskWorkspace {
 
   /** One file of the workspace, read to be read. */
   async file(
-    taskId: string,
+    taskId: Owner,
     path: string,
     projectId?: string,
   ): Promise<WorkspaceFileView> {
     insidePath(path);
-    const read = await readWorkspaceFile(
-      await this.#where(taskId, projectId),
-      path,
-    );
+    return this.#file(await this.#where(taskId, projectId), path);
+  }
+
+  async save(
+    owner: Owner,
+    path: string,
+    version: string,
+    text: string,
+    projectId?: string,
+  ): Promise<WorkspaceFileView> {
+    insidePath(path);
+    return this.#file(await this.#where(owner, projectId), path, {
+      version,
+      text,
+    });
+  }
+
+  async #file(
+    where: Checkout,
+    path: string,
+    save?: { version: string; text: string },
+  ): Promise<WorkspaceFileView> {
+    if (where.machine.workspace) {
+      const answer = checked(
+        await where.machine.workspace({
+          op: "workspace",
+          root: where.path,
+          scope: where.scope!,
+          path,
+          ...(save ? { save } : {}),
+        }),
+      );
+      if ("file" in answer) return answer.file;
+      throw new Refusal("file_io", "No file returned");
+    }
+    if (save)
+      throw new Refusal("read_only", "Upgrade the remote program to save");
+    const read = await readWorkspaceFile(where, path);
     return {
       path,
       kind: read.kind,
@@ -177,7 +255,7 @@ export class TaskWorkspace {
 
   /** The workspace's files, relative to it, as its machine walks them. */
   async tree(
-    taskId: string,
+    taskId: Owner,
     projectId?: string,
   ): Promise<TaskWorkspaceTreeResult> {
     return listFiles(await this.#where(taskId, projectId));
@@ -197,91 +275,95 @@ export class TaskWorkspace {
         "message_too_long",
         "that commit message is too long to send",
       );
+    const where = await this.#where(taskId, projectId);
+    if (where.repository === false)
+      throw new Refusal("not_a_repository", "No repository here");
     return {
-      commit: await commitAll(await this.#where(taskId, projectId), words),
+      commit: await commitAll(where, words),
     };
   }
 
-  /* ---------------------------------------------------------------- where */
-
-  /**
-   * The workspace a call asks of: the one of the project named, else the task's first that a
-   * run has made. A worktree that no run has made, or that the cleanup took away, is refused
-   * (`no_workspace`) — the project's own directory is never read in its place. A task that works
-   * in `local` is the other way round: it has no worktree to find, and where it works is the
-   * project's own directory, which no run has to make.
-   */
-  async #where(taskId: string, projectId?: string): Promise<Checkout> {
-    const task = this.#deps.tasks().find((one) => one.id === taskId);
-    if (task === undefined)
-      throw new Refusal("no_task", "there is no such task", { taskId });
+  async #where(owner: Owner, projectId?: string): Promise<Checkout> {
     const projects = this.#deps.projects();
-    const projectAt = (id: string | undefined) =>
-      id === undefined ? undefined : projects.find((one) => one.id === id);
-    const of = (project: ProjectOnMachine): Checkout => ({
-      path: project.path,
-      machine: this.#deps.machineOf(project.machineId),
+    const find = (id: string | null) => projects.find((one) => one.id === id);
+    const unavailable = () =>
+      new Refusal("no_workspace", "This workspace is unavailable");
+    let project: ProjectOnMachine;
+    let path: string;
+    let agents: string[];
+    if (typeof owner === "string") {
+      const task = this.#deps.tasks().find((one) => one.id === owner);
+      if (!task) throw new Refusal("no_task", "No such task");
+      const id = projectId ?? task.projectId;
+      const bound = task.workspaces.find((one) => one.projectId === id);
+      const selected = find(id);
+      if (
+        !selected ||
+        (!bound && id !== task.projectId) ||
+        selected.machineId !== find(task.projectId)?.machineId
+      )
+        throw unavailable();
+      project = selected;
+      const agent = task.assigneeAgentId ?? task.createdBy?.agentId;
+      agents = agent ? [agent] : [];
+      if (task.workspaceMode === "local") {
+        if (bound?.path && bound.path !== project.path) throw unavailable();
+        path = project.path;
+      } else {
+        if (!bound?.path) throw unavailable();
+        path = bound.path;
+      }
+    } else {
+      const chat = this.#deps.chat?.(owner.conversationId);
+      if (
+        !chat ||
+        chat.taskId ||
+        chat.kind !== "group" ||
+        chat.members.length === 0
+      )
+        throw unavailable();
+      const id = projectId ?? chat.projectId;
+      const bound = find(id);
+      if (
+        !bound ||
+        !chat.projectIds.includes(id) ||
+        bound.machineId !== find(chat.projectId)?.machineId
+      )
+        throw unavailable();
+      project = bound;
+      agents = chat.members;
+      path = project.path;
+    }
+    if (
+      project.kind === "agent_home" &&
+      (agents.length !== 1 || agents[0] !== project.ownerAgentId)
+    )
+      throw unavailable();
+    const machineFor = this.#deps.machineForAgent;
+    if (machineFor && agents.some((id) => machineFor(id) !== project.machineId))
+      throw unavailable();
+    const machine = this.#deps.machineOf(project.machineId);
+    const scope = JSON.stringify([owner, project.id, project.machineId]);
+    const where: Checkout = {
+      scope,
+      path,
+      machine,
       local: project.machineId === this.#deps.primaryId,
       warn: this.#warn,
-      ...(this.#deps.read === undefined ? {} : { read: this.#deps.read }),
-    });
-    const inLocal =
-      task.workspaceMode === "local" &&
-      (projectId === undefined || projectId === task.projectId);
-    if (inLocal) {
-      const project = projectAt(task.projectId ?? undefined);
-      if (project === undefined)
-        throw new Refusal("no_workspace", "the task's project is gone", {
-          taskId,
-        });
-      // A run that wrote its directory down names it; it is the project's own either way.
-      const written = task.workspaces.find(
-        (one) => one.projectId === task.projectId,
-      )?.path;
-      const checkout = of(project);
-      return written === undefined || written === null
-        ? checkout
-        : { ...checkout, path: written };
-    }
-    const made =
-      projectId === undefined
-        ? task.workspaces.find((one) => one.path !== null)
-        : task.workspaces.find((one) => one.projectId === projectId);
-    if (made === undefined || made.path === null)
-      throw new Refusal(
-        "no_workspace",
-        "the task has no workspace to read: a run makes one when it starts",
-        { taskId },
+      ...(this.#deps.read ? { read: this.#deps.read } : {}),
+    };
+    if (machine.workspace) {
+      const reply = checked(
+        await machine.workspace({ op: "workspace", root: path, scope }),
       );
-    const project = projectAt(made.projectId);
-    if (project === undefined)
-      throw new Refusal("no_workspace", "the task's project is gone", {
-        taskId,
-      });
-    return { ...of(project), path: made.path };
+      if (!("root" in reply)) throw unavailable();
+      where.repository = reply.git;
+      where.machine = {
+        ...machine,
+        git: (args, cwd, what) =>
+          machine.git(["--literal-pathspecs", ...args], cwd, what),
+      };
+    }
+    return where;
   }
-}
-
-/**
- * A path a call names, as it must be to be asked of: relative to the workspace, inside it, and
- * git's own `--` after it keeps it a path whatever it starts with. Anything else is refused
- * (`bad_path`) rather than read.
- */
-function insidePath(path: string): void {
-  const bad =
-    path === "" ||
-    path.length > 4096 ||
-    path.includes("\0") ||
-    path.startsWith("/") ||
-    path.startsWith("\\") ||
-    /^[a-zA-Z]:/.test(path);
-  if (bad)
-    throw new Refusal("bad_path", "that is not a path in the workspace", {
-      path,
-    });
-  for (const part of path.split(/[\\/]+/))
-    if (part === "" || part === "." || part === "..")
-      throw new Refusal("bad_path", "that is not a path in the workspace", {
-        path,
-      });
 }

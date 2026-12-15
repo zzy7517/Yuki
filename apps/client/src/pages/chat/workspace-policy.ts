@@ -73,7 +73,7 @@ export function commitShown(status: WorkspaceStatusView | undefined): boolean {
 }
 
 /** The code a failure was refused with, where the host gave one. */
-function codeOf(problem: unknown): string | undefined {
+export function codeOf(problem: unknown): string | undefined {
   return problem instanceof WireError ? problem.problem?.code : undefined;
 }
 
@@ -99,5 +99,24 @@ export function commitFailure(problem: unknown): string {
 export function openedFailure(problem: unknown): string {
   return codeOf(problem) === "no_such_change"
     ? uiText("workspaceNoChange")
-    : problemText(problem);
+    : workspaceProblem(problem);
+}
+
+export function workspaceProblem(problem: unknown) {
+  switch (codeOf(problem)) {
+    case "file_changed":
+      return uiText("workspaceChanged");
+    case "read_only":
+      return uiText("workspaceReadOnly");
+    case "too_large":
+      return uiText("workspaceLarge");
+    case "file_io":
+      return uiText("workspaceIo");
+    case "no_workspace":
+      return uiText("workspaceUnavailable");
+    case "bad_path":
+      return uiText("workspaceBadPath");
+    default:
+      return problemText(problem);
+  }
 }

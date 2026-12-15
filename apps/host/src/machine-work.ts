@@ -11,6 +11,11 @@
  * dependencies a worktree is given. The SSH adapter delegates to `ssh/hosts.ts` (and through it
  * `ssh/remote.ts`); this machine answers with its own place ops and its own git, run here.
  */
+import {
+  workspaceFile,
+  type WorkspaceOp,
+  type WorkspaceReply,
+} from "@yuki/remote/workspace-file";
 import type { MachinePlaceOp } from "@eta/client-contracts";
 import type { PathRules } from "@eta/places";
 import type { NestedScan } from "@eta/client-contracts";
@@ -22,6 +27,7 @@ import {
 } from "@yuki/reposcan";
 import {
   nodeProjectFilesFs,
+  workspaceFilesFs,
   walkProjectFiles,
 } from "@yuki/remote/project-files";
 import { mkdir, rm } from "node:fs/promises";
@@ -60,6 +66,7 @@ export interface DepsWanted {
 
 /** One machine, as the rules that work on it ask of it. */
 export interface Machine {
+  workspace?(op: WorkspaceOp): Promise<WorkspaceReply>;
   /** Its rules for its paths and its folders' names (`~`, a drive). */
   rules(): Promise<PathRules>;
   /**
@@ -86,6 +93,7 @@ export interface Machine {
   files(
     path: string,
     limit?: number,
+    confined?: boolean,
   ): Promise<{ files: string[]; truncated: boolean }>;
   /** The repositories inside one of its directories, for adding several projects at once. */
   scanNested(path: string): Promise<NestedScan>;
@@ -153,7 +161,13 @@ function here(deps: MachineDeps): Machine {
         path: await deps.places.directory(input.path),
         ...(input.name === undefined ? {} : { name: input.name }),
       }),
-    files: (path, limit) => walkProjectFiles(nodeProjectFilesFs, path, limit),
+    workspace: workspaceFile,
+    files: (path, limit, confined) =>
+      walkProjectFiles(
+        confined ? workspaceFilesFs : nodeProjectFilesFs,
+        path,
+        limit,
+      ),
     scanNested: async (path) =>
       await scanNested(await deps.places.directory(path)),
     agentHome: async (id) => {
@@ -188,6 +202,12 @@ function there(
     place: (op) => deps.places.place(machineId, op),
     git: async (args, cwd, what) => {
       const answer = await ssh.git(machineId, args, cwd);
+      if (answer.tooMuch)
+        return {
+          ok: false,
+          why: "refused",
+          said: what + ": Git output exceeds the remote limit",
+        };
       if (answer.missing)
         return {
           ok: false,
@@ -223,7 +243,9 @@ function there(
         ...(input.name === undefined ? {} : { name: input.name }),
       });
     },
-    files: (path, limit) => ssh.files(machineId, path, limit),
+    workspace: (op) => ssh.workspace(machineId, op),
+    files: (path, limit, confined) =>
+      ssh.files(machineId, path, limit, confined),
     // Asked of the machine's program, which asks nothing of ssh when none is joined, and refuses
     // a path that is not a directory of the host before anything is scanned there.
     scanNested: async (path) => {

@@ -6,82 +6,16 @@
  */
 import type { WorkspaceChangeView } from "@eta/client-contracts";
 import { View } from "nsh";
-import {
-  colors,
-  focusRing,
-  grow,
-  Icon,
-  Label,
-  row,
-  SmoothScroll,
-} from "../../components";
+import { colors, focusRing, grow, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { icon, space, weight } from "../../components/tokens";
+import { WorkspaceList } from "./workspace-list";
+import { space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import type { WorkspaceState } from "./workspace-state";
-import {
-  baseName,
-  changeLetter,
-  changeTone,
-  countsOf,
-  type FolderNode,
-  isFolder,
-  treeOf,
-} from "./workspace-tree";
+import { baseName, changeLetter, changeTone, countsOf } from "./workspace-tree";
 
 /** What opens a file: its path, and where a rename moved it from. */
 type Open = (path: string, from: string | null) => void;
-
-/** One folder of changed files: its row, and what it holds under it. */
-function FolderRow(props: { node: FolderNode; depth: number; onOpen: Open }) {
-  return (
-    <View>
-      <View
-        accessibilityElementsHidden
-        style={{
-          ...row,
-          alignItems: "center",
-          minHeight: space[32],
-          gap: space[8],
-          paddingLeft: space[8] + props.depth * space[12],
-          paddingRight: space[12],
-        }}
-      >
-        <Icon name="folder" size={icon.md} tone="muted" />
-        <Label
-          variant="small"
-          weight={weight.strong}
-          lines={1}
-          style={{ flex: 1, minWidth: 0 }}
-        >
-          {props.node.name}
-        </Label>
-        {/* How many changed files it holds, in the column where a file has its lines counted. */}
-        <Label variant="caption" tone="muted" style={{ width: space[32] }}>
-          {props.node.count}
-        </Label>
-      </View>
-      <Each of={props.node.children}>
-        {(child) => {
-          const one = child();
-          return isFolder(one) ? (
-            <FolderRow
-              node={one}
-              depth={props.depth + 1}
-              onOpen={props.onOpen}
-            />
-          ) : (
-            <ChangeRow
-              change={one}
-              depth={props.depth + 1}
-              onOpen={props.onOpen}
-            />
-          );
-        }}
-      </Each>
-    </View>
-  );
-}
 
 /** One changed file: git's letter for what happened to it, its name, and its lines. */
 function ChangeRow(props: {
@@ -104,7 +38,7 @@ function ChangeRow(props: {
         alignItems: "center",
         minHeight: space[32],
         gap: space[8],
-        paddingLeft: space[8] + props.depth * space[12],
+        paddingLeft: space[8] + Math.min(props.depth, 8) * space[16],
         paddingRight: space[12],
         cursor: "pointer",
       }}
@@ -130,6 +64,19 @@ function ChangeRow(props: {
       <Label variant="caption" mono tone="muted" lines={1} style={{ flex: 1 }}>
         {change.from === null ? "" : `← ${change.from}`}
       </Label>
+      <Label variant="caption" tone="muted">
+        {uiText(
+          change.change === "conflicted"
+            ? "workspaceConflict"
+            : change.change === "untracked"
+              ? "workspaceNew"
+              : change.staged
+                ? change.unstaged
+                  ? "workspaceBoth"
+                  : "workspaceStaged"
+                : "workspaceUnstaged",
+        )}
+      </Label>
       <Label variant="caption" mono tone="green" style={{ width: space[32] }}>
         {`+${counts.plus}`}
       </Label>
@@ -144,25 +91,20 @@ function ChangeRow(props: {
 function ChangedFiles(props: { state: WorkspaceState }) {
   const state = props.state;
   return (
-    <SmoothScroll style={{ ...grow, minHeight: 0 }} scrollbar={false}>
-      <View style={{ paddingBottom: space[8] }}>
-        <Each of={treeOf(state.changes())}>
-          {(node) => {
-            const one = node();
-            return isFolder(one) ? (
-              <FolderRow node={one} depth={0} onOpen={state.open} />
-            ) : (
-              <ChangeRow change={one} depth={0} onOpen={state.open} />
-            );
-          }}
-        </Each>
-        <If when={state.status()?.truncated}>
-          <Label variant="caption" tone="muted" style={{ padding: space[8] }}>
-            {uiText("workspaceMoreChanges")}
-          </Label>
-        </If>
-      </View>
-    </SmoothScroll>
+    <WorkspaceList
+      state={state}
+      tab="changes"
+      items={state.changes()}
+      render={(change, depth) => (
+        <ChangeRow change={change} depth={depth} onOpen={state.open} />
+      )}
+    >
+      <If when={state.status()?.truncated}>
+        <Label variant="caption" tone="muted" style={{ padding: space[8] }}>
+          {uiText("workspaceMoreChanges")}
+        </Label>
+      </If>
+    </WorkspaceList>
   );
 }
 

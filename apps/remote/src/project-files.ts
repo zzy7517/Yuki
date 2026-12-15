@@ -8,7 +8,7 @@
  * repository; the directories a project holds without being it are left out (`SKIPPED`). What
  * cannot be read is skipped, as a walk of this machine's always skipped it.
  */
-import { readdir, stat } from "node:fs/promises";
+import { readdir, lstat, stat } from "node:fs/promises";
 import { join, sep } from "node:path";
 
 /** The most files a walk lists, whatever was asked for. */
@@ -51,13 +51,14 @@ export interface ProjectFilesOp {
   /** The directory, absolute. */
   path: string;
   limit?: number;
+  confined?: boolean;
 }
 
 /** What a walk needs of a filesystem; what cannot be read is skipped. */
 interface ProjectFilesFs {
   /** The names in a directory. */
   readdir(path: string): Promise<string[]>;
-  /** Whether a path is a directory (a link to one is, as `stat` follows it). */
+  /** Whether a path is a directory (the caller decides how links are treated). */
   isDirectory(path: string): Promise<boolean>;
 }
 
@@ -65,6 +66,17 @@ interface ProjectFilesFs {
 export const nodeProjectFilesFs: ProjectFilesFs = {
   readdir: (path) => readdir(path),
   isDirectory: async (path) => (await stat(path)).isDirectory(),
+};
+
+/** The workspace can open and save files, so its walk must stay under the bound directory. */
+export const workspaceFilesFs: ProjectFilesFs = {
+  readdir: nodeProjectFilesFs.readdir,
+  isDirectory: async (path) => {
+    const entry = await lstat(path);
+    if (!entry.isFile() && !entry.isDirectory())
+      throw new Error("not a regular file");
+    return entry.isDirectory();
+  },
 };
 
 /**
@@ -79,7 +91,7 @@ export async function walkProjectFiles(
 ): Promise<{ files: string[]; truncated: boolean }> {
   const max = Math.min(Math.max(limit ?? 2000, 1), MAX_FILES);
   const files: string[] = [];
-  const separator = sep === "/" ? "/" : "\\";
+  const separator = fs === workspaceFilesFs ? "/" : sep;
   let level: string[] = [""];
   let looked = 0;
   let truncated = false;

@@ -1,12 +1,3 @@
-/*
- * A task's workspace, as its chat's panel reads it. Two things are asked of it, as of two
- * different things: Git — the files that changed and how each one did, one file's diff, and a
- * commit made of what there is — and the files themselves, one file's words among them, which
- * need no Git and read the same where the workspace is a plain folder. All of it is asked on the
- * machine the workspace is on, so it is the same over SSH as it is here; a task whose runs have
- * not started yet has no directory to ask of, which every answer here says.
- */
-
 /** How one file changed in a task's workspace. */
 export type WorkspaceChangeKind =
   | "modified"
@@ -25,6 +16,8 @@ export interface WorkspaceChangeView {
   change: WorkspaceChangeKind;
   /** Whether the change is staged in the index (git's first letter). */
   staged: boolean;
+  /** Also changed since staging. */
+  unstaged?: boolean;
   /** Lines added and taken away, as git counts them; -1 where it does not (a binary file). */
   plus: number;
   minus: number;
@@ -94,6 +87,9 @@ export interface WorkspaceFileView {
   /** `text` is lines to read, `binary` a file of bytes, `missing` none at the path. */
   kind: "text" | "binary" | "missing";
   lines: string[];
+  /** Present only for a complete, writable, round-trippable UTF-8 file.
+   * Join lines with LF and append one LF iff finalNewline. Disk format stays on the machine. */
+  edit?: { version: string; finalNewline: boolean };
   /** The file is longer than the limit; there is more than is shown. */
   truncated: boolean;
 }
@@ -108,16 +104,21 @@ export type TaskWorkspaceTreeResult = {
 export type TaskWorkspaceCommitResult = { commit: string };
 
 /**
- * What the `taskWorkspace` calls read. `projectId` names which of a task's workspaces is asked
- * of; absent is the first one, which is where its runs start. A task whose runs have not made a
+ * Each request names one task or conversation. The first bound project is the default.
+ * The host resolves its machine and directory. A task whose runs have not made a
  * workspace yet is refused (`no_workspace`), as is a workspace that has been taken away.
  */
+export type WorkspaceTarget = (
+  | { taskId: string; conversationId?: never }
+  | { conversationId: string; taskId?: never }
+) & { projectId?: string };
+
 export interface TaskWorkspaceArgs {
-  status: { taskId: string; projectId?: string };
-  /** `from` names where a rename moved the file from, as the status said: its taking-away is read with its adding. */
-  diff: { taskId: string; path: string; from?: string; projectId?: string };
-  file: { taskId: string; path: string; projectId?: string };
-  tree: { taskId: string; projectId?: string };
+  status: WorkspaceTarget;
+  diff: WorkspaceTarget & { path: string; from?: string };
+  file: WorkspaceTarget & { path: string };
+  tree: WorkspaceTarget;
+  save: WorkspaceTarget & { path: string; version: string; text: string };
   commit: { taskId: string; message: string; projectId?: string };
 }
 
@@ -126,6 +127,7 @@ export interface TaskWorkspaceResults {
   status: WorkspaceStatusView;
   diff: WorkspaceDiffView;
   file: WorkspaceFileView;
+  save: WorkspaceFileView;
   tree: TaskWorkspaceTreeResult;
   commit: TaskWorkspaceCommitResult;
 }

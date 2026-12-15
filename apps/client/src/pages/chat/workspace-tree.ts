@@ -47,25 +47,29 @@ export function changeTone(
 }
 
 /** A folder in the tree. A file is one of the `WorkspaceChangeView`s the status listed. */
-export interface FolderNode {
+export interface FolderNode<T extends { path: string } = WorkspaceChangeView> {
   kind: "folder";
   /** The last part of its path: `auth` of `src/auth`. */
   name: string;
   /** Its path from the workspace's root: `src/auth`. */
   path: string;
   /** Folders first, then files; each in a person's reading order. */
-  children: TreeNode[];
+  children: TreeNode<T>[];
   /** How many changed files it holds, at any depth. */
   count: number;
 }
 
-export type TreeNode = FolderNode | WorkspaceChangeView;
+export type TreeNode<T extends { path: string } = WorkspaceChangeView> =
+  | FolderNode<T>
+  | T;
 
 /**
  * Whether a node of the tree is one of its folders. A changed file has no mark of its own that
  * says it is one, so the folder is told by what it alone has: what it holds.
  */
-export function isFolder(node: TreeNode): node is FolderNode {
+export function isFolder<T extends { path: string }>(
+  node: TreeNode<T>,
+): node is FolderNode<T> {
   return "children" in node;
 }
 
@@ -78,15 +82,17 @@ const partsOf = (path: string): string[] =>
  * `src/auth/login.ts` is under `src`, under `auth`. Folders come before files and each is sorted
  * without regard to case, so the order is the same whatever the machine's locale is.
  */
-export function treeOf(changes: readonly WorkspaceChangeView[]): TreeNode[] {
-  const root: FolderNode = {
+export function treeOf<T extends { path: string }>(
+  changes: readonly T[],
+): TreeNode<T>[] {
+  const root: FolderNode<T> = {
     kind: "folder",
     name: "",
     path: "",
     children: [],
     count: 0,
   };
-  const folders = new Map<string, FolderNode>([["", root]]);
+  const folders = new Map<string, FolderNode<T>>([["", root]]);
   for (const change of changes) {
     const parts = partsOf(change.path);
     if (parts.length === 0) continue;
@@ -109,7 +115,7 @@ export function treeOf(changes: readonly WorkspaceChangeView[]): TreeNode[] {
     }
     at.children.push(change);
   }
-  const finish = (node: FolderNode): number => {
+  const finish = (node: FolderNode<T>): number => {
     node.children.sort(
       (a, b) =>
         // A folder before a file (so a folder, which `isFolder` says yes to, sorts lower).

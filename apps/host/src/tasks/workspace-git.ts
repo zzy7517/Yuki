@@ -36,6 +36,8 @@ import { Refusal } from "../wire";
  * run made it or a project keeps it (`task-workspace.ts` says which it is).
  */
 export interface Checkout {
+  scope?: string;
+  repository?: boolean;
   /** The directory, as its machine writes it. */
   path: string;
   /** The machine it is on. */
@@ -54,6 +56,7 @@ export interface StatusEntry {
   from: string | null;
   change: WorkspaceChangeKind;
   staged: boolean;
+  unstaged?: boolean;
 }
 
 /** The most changes one status answers with; past it the rest are not listed. */
@@ -148,7 +151,15 @@ export async function readCheckoutStatus(
   try {
     asked = await askGit(
       checkout,
-      ["status", "--porcelain=v1", "-z", "--branch"],
+      [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--branch",
+        "--untracked-files=all",
+        "--",
+        ".",
+      ],
       "reading what changed",
     );
   } catch (problem) {
@@ -172,7 +183,11 @@ export async function readCheckoutStatus(
   }
   const { branch, entries } = readStatus(asked);
   const counted = await countedChanges(checkout);
-  const untracked = entries.filter((one) => one.change === "untracked");
+  // Before the first commit even a staged addition has no HEAD to count against.
+  const newFile = (one: StatusEntry) =>
+    one.change === "untracked" ||
+    (one.change === "added" && !counted.has(one.path));
+  const untracked = entries.filter(newFile);
   const newLines = await newLinesOf(
     checkout,
     untracked.slice(0, UNCOUNTED_MAX).map((one) => one.path),
@@ -183,7 +198,8 @@ export async function readCheckoutStatus(
       from: one.from,
       change: one.change,
       staged: one.staged,
-      ...(one.change === "untracked"
+      ...(one.unstaged ? { unstaged: true } : {}),
+      ...(newFile(one)
         ? (newLines.counts.get(one.path) ?? { plus: 0, minus: 0 })
         : one.change === "renamed"
           ? {
@@ -245,6 +261,8 @@ async function countedChanges(
       "core.quotePath=false",
       "diff",
       "--numstat",
+      "--no-ext-diff",
+      "--no-textconv",
       "--no-renames",
       "--no-color",
       "HEAD",
@@ -363,7 +381,18 @@ export async function readCheckoutDiff(
     ],
     "reading the file's diff",
   );
-  return out === undefined ? undefined : readDiff(path, out);
+  if (out !== undefined) return readDiff(path, out);
+  // An unborn branch has no HEAD. On a populated checkout, a failed diff is
+  // an error, never evidence that all lines are new.
+  if (
+    await askedGit(
+      checkout,
+      ["rev-parse", "--verify", "HEAD"],
+      "checking the diff base",
+    )
+  )
+    throw new Refusal("git_failed", "Could not read this diff");
+  return undefined;
 }
 
 /** Whether the status lists anything, as it does once all there is has been staged. */
@@ -478,6 +507,9 @@ function readStatus(out: string): {
       from,
       change: changeOf(letters),
       staged: letters[0] !== " " && letters[0] !== "?",
+      ...(letters[0] !== " " && letters[0] !== "?" && letters[1] !== " "
+        ? { unstaged: true }
+        : {}),
     });
   }
   return { branch, entries };
@@ -533,14 +565,14 @@ function readDiff(path: string, out: string): WorkspaceDiffView | undefined {
       binary = true;
       continue;
     }
-    if (line.startsWith("--- ")) {
+    if (!hunk && line.startsWith("--- ")) {
       const named = line.slice(4);
       if (named === "/dev/null") fresh = true;
       else if (named.startsWith("a/") && named.slice(2) !== path)
         from = named.slice(2);
       continue;
     }
-    if (line.startsWith("+++ ")) {
+    if (!hunk && line.startsWith("+++ ")) {
       if (line.slice(4) === "/dev/null") gone = true;
       continue;
     }
@@ -573,7 +605,8 @@ function readDiff(path: string, out: string): WorkspaceDiffView | undefined {
       continue;
     }
     shown += 1;
-    const text = line.slice(1);
+    const text = line.slice(1).replace(/\r$/, "");
+    if (text.length > LINE_CHARS_MAX) truncated = true;
     if (kind === "add") plus += 1;
     else if (kind === "del") minus += 1;
     hunk.lines.push({

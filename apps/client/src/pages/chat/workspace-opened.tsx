@@ -7,7 +7,8 @@ import { Button, grow, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { DiffCounts, WorkspaceDiff, WorkspaceFile } from "./workspace-diff";
+import { WorkspaceEditor } from "./workspace-editor";
+import { DiffCounts, WorkspaceDiff } from "./workspace-diff";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { openedFailure } from "./workspace-policy";
 import type { WorkspaceState } from "./workspace-state";
@@ -15,8 +16,8 @@ import { baseName } from "./workspace-tree";
 
 export function OpenedFile(props: { state: WorkspaceState }) {
   const state = props.state;
-  const at = state.opened();
-  const problem = state.openedFailure();
+  const at = state.opened;
+  const problem = state.openedFailure;
   return (
     <View style={{ ...grow, minHeight: 0 }}>
       <View
@@ -37,7 +38,7 @@ export function OpenedFile(props: { state: WorkspaceState }) {
           size={control.md}
           iconSize={icon.md}
           iconTestID="workspace-back"
-          onPress={() => state.opened.set(undefined)}
+          onPress={() => state.back()}
         />
         <Label
           variant="small"
@@ -46,7 +47,7 @@ export function OpenedFile(props: { state: WorkspaceState }) {
           lines={1}
           style={{ flex: 1, minWidth: 0 }}
         >
-          {baseName(at?.path ?? "")}
+          {baseName(at()?.path ?? "")}
         </Label>
         <If when={state.diff()}>{(one) => <DiffCounts view={one()} />}</If>
       </View>
@@ -57,13 +58,13 @@ export function OpenedFile(props: { state: WorkspaceState }) {
         lines={1}
         style={{ paddingHorizontal: space[12], paddingBottom: space[4] }}
       >
-        {at?.path}
+        {at()?.path}
       </Label>
       <If
         when={
           state.diff() === undefined &&
           state.file() === undefined &&
-          problem === undefined
+          problem() === undefined
         }
       >
         <EmptyState
@@ -74,11 +75,15 @@ export function OpenedFile(props: { state: WorkspaceState }) {
           empty={{ title: failedWords() }}
         />
       </If>
-      <If when={problem !== undefined}>
-        <FailureLine text={openedFailure(problem)} />
+      <If when={problem() !== undefined}>
+        <FailureLine text={openedFailure(problem())} />
       </If>
-      <If when={state.diff()}>{(one) => <WorkspaceDiff view={one()} />}</If>
-      <If when={state.file()}>{(one) => <WorkspaceFile file={one()} />}</If>
+      <If when={state.diff()}>
+        {(one) => <WorkspaceDiff view={one()} state={state} />}
+      </If>
+      <If when={state.file()}>
+        <WorkspaceEditor state={state} />
+      </If>
     </View>
   );
 }

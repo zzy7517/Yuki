@@ -1,3 +1,4 @@
+import type { WorkspaceOp } from "./workspace-file";
 /*
  * The wire protocol between the Yuki host and its remote program (`apps/remote`): what a
  * connection carries, framed for `ssh`'s stdio.
@@ -209,7 +210,10 @@ export interface Methods {
   >;
   /** One of a machine's place ops (`@eta/places`, and the host's own `files`), answered there. */
   readonly "places.serve": Method<
-    { readonly callId: string; readonly op: MachinePlaceOp | ProjectFilesOp },
+    {
+      readonly callId: string;
+      readonly op: MachinePlaceOp | ProjectFilesOp | WorkspaceOp;
+    },
     MachinePlaceReply
   >;
   /** Stop a place op that is running there (`places.cancel`). */

@@ -4,8 +4,20 @@ import type {
   WorkspaceStatusView,
 } from "@eta/client-contracts";
 import { WireError } from "@eta/client-contracts/wire";
-import type { Layout } from "../../src/components";
-import { mount, signal, Storage, Text, View, windowSize } from "nsh";
+import { Conversation } from "../../src/pages/chat/conversation";
+import { Skin } from "../../src/components/window-style";
+import type { PaletteId } from "../../src/components/palettes";
+import { Screen, Palette, palette, type Layout } from "../../src/components";
+import {
+  mount,
+  colorScheme,
+  UrlScheme,
+  signal,
+  Storage,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
 import { createHost, Host } from "../../src/services/host";
 
@@ -170,17 +182,46 @@ function layoutOf(width: number): Layout {
   return width >= 1200 ? "desktop" : width >= 700 ? "tablet" : "phone";
 }
 
-function Fixture(props: { scenario: string }) {
+function Fixture(props: {
+  scenario: string;
+  skin: PaletteId;
+  capture: boolean;
+}) {
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
   const scenario = props.scenario || "changes";
   const task = taskOf(scenario);
+  const group = scenario === "group";
+  const chat = group || scenario === "home" || scenario === "old";
+  const modern =
+    chat ||
+    scenario === "edit" ||
+    scenario === "offline" ||
+    scenario === "conflict";
+  let saved = "";
+  let conflict = false;
   const sent = signal<string[]>([]);
   host.state.update((state) => ({
     ...state,
     status: "open",
+    ops: modern && scenario !== "old" ? ["taskWorkspace.save"] : [],
     targets: {
       ...state.targets,
+      projects: {
+        version: 1,
+        revisions: {},
+        sections: {
+          list: [
+            {
+              id: "p1",
+              name: "Portal",
+              path: "/project",
+              kind: scenario === "home" ? "agent_home" : "project",
+            },
+            { id: "p2", name: "Server", path: "/server", kind: "project" },
+          ],
+        },
+      },
       agents: {
         version: 1,
         revisions: {},
@@ -201,6 +242,16 @@ function Fixture(props: { scenario: string }) {
         revisions: {},
         sections: {
           members: [
+            ...(group
+              ? [
+                  {
+                    agentId: "ben",
+                    status: "idle",
+                    sessionId: null,
+                    lastSeq: 0,
+                  },
+                ]
+              : []),
             { agentId: "ada", status: "idle", sessionId: null, lastSeq: 0 },
           ],
           info: {
@@ -208,7 +259,8 @@ function Fixture(props: { scenario: string }) {
             kind: "group",
             stewardId: "ada",
             projectId: "p1",
-            projectIds: ["p1"],
+            name: group ? "Web team" : "Ada",
+            projectIds: group ? ["p1", "p2"] : ["p1"],
           },
           timeline: { messages: [], hasMore: false, held: [] },
         },
@@ -217,31 +269,113 @@ function Fixture(props: { scenario: string }) {
   }));
   host.call = (async (target: string, action: string, args: unknown) => {
     const call = args as { path?: string; from?: string; message?: string };
+    const scope = args as {
+      taskId?: string;
+      conversationId?: string;
+      projectId?: string;
+      text?: string;
+    };
+    if (
+      target === "taskWorkspace" &&
+      chat &&
+      (scope.taskId || scope.conversationId !== "execution" || !scope.projectId)
+    )
+      throw new Error("Wrong workspace");
     sent.set([
       ...sent(),
       `${target}.${action} ${call.path ?? call.message ?? ""}`.trim(),
     ]);
     if (target !== "taskWorkspace") return undefined;
     if (action === "status") {
+      if (scope.projectId === "p2")
+        return { ...status, path: "/server", branch: "server" };
       if (scenario === "failed") throw new Error("the host is busy");
       if (scenario === "plain") return plainStatus;
       return scenario === "clean"
         ? { ...status, changes: [], plus: 0, minus: 0 }
         : status;
     }
+    if ((scenario === "long" || scenario === "longEdit") && action === "diff")
+      return {
+        ...loginDiff,
+        hunks: [
+          {
+            ...loginDiff.hunks[0],
+            lines: Array.from({ length: 180 }, (_, i) => ({
+              kind: i === 0 || i === 179 ? "add" : "context",
+              text: "diff row " + i,
+            })),
+          },
+        ],
+      };
+    if ((scenario === "long" || scenario === "longEdit") && action === "file")
+      return {
+        path: call.path,
+        kind: "text",
+        lines: Array.from({ length: 180 }, (_, i) => "file line " + i),
+        ...(scenario === "longEdit"
+          ? { edit: { version: "v", finalNewline: false } }
+          : {}),
+        truncated: false,
+      };
     if (action === "diff") {
       // Nothing has a change to read where there is no repository.
       if (scenario === "plain")
         throw new WireError("server", "not_a_repository", {
           code: "not_a_repository",
         });
+      if (saved)
+        return {
+          ...loginDiff,
+          hunks: [
+            { ...loginDiff.hunks[0], lines: [{ kind: "add", text: saved }] },
+          ],
+        };
       return call.path === "src/policy.ts" ? policyDiff : loginDiff;
     }
+    if (
+      scenario === "offline" &&
+      (action === "save" || (conflict && action === "file"))
+    ) {
+      conflict = true;
+      throw new Error("No connection");
+    }
+    if (action === "save") {
+      if (scenario === "conflict") {
+        conflict = true;
+        throw new WireError("server", "file_changed", { code: "file_changed" });
+      }
+      saved = scope.text ?? "";
+      return {
+        path: call.path,
+        kind: "text",
+        lines: [saved],
+        truncated: false,
+        edit: { version: "v2", finalNewline: false },
+      };
+    }
+    if (modern && action === "file")
+      return {
+        path: call.path,
+        kind: "text",
+        lines: conflict
+          ? ["Changed by agent"]
+          : scope.projectId === "p2"
+            ? ["Server file"]
+            : ["export function login() {", "  return true;", "}"],
+        truncated: false,
+        edit: { version: conflict ? "new" : "v1", finalNewline: false },
+      };
     if (action === "file")
       return {
         path: call.path,
         kind: "text",
         lines: ["// the file, as it is on disk", "export const read = true;"],
+        truncated: false,
+      };
+    if (action === "tree" && scenario === "list")
+      return {
+        files: Array.from({ length: 80 }, (_, i) => "src/file-" + i),
         truncated: false,
       };
     if (action === "tree")
@@ -256,6 +390,7 @@ function Fixture(props: { scenario: string }) {
                 "src/policy.ts",
                 "src/new.ts",
                 "src/util.ts",
+                "src/lib/nested.ts",
               ],
         truncated: false,
       };
@@ -277,16 +412,54 @@ function Fixture(props: { scenario: string }) {
   const layout = () => layoutOf(windowSize().width);
   return (
     <Host.Provider value={host}>
-      <View style={{ flex: 1 }}>
-        <View style={{ flexDirection: "row", gap: 8, padding: 4 }}>
-          <Text style={{ flex: 1 }}>{`Sent: ${sent().join(", ")}`}</Text>
-        </View>
-        <TaskDetail id="t2" layout={layout()} onClose={noop} onTask={noop} />
-      </View>
+      <Screen.Provider value={layout}>
+        <Palette.Provider value={() => palette(colorScheme(), props.skin)}>
+          <Skin.Provider value={() => props.skin}>
+            <View style={{ flex: 1 }}>
+              <If when={!props.capture}>
+                <View style={{ flexDirection: "row", gap: 8, padding: 4 }}>
+                  <Text
+                    style={{ flex: 1 }}
+                  >{`Sent: ${sent().join(", ")}`}</Text>
+                </View>
+              </If>
+              <If
+                when={chat}
+                else={
+                  <TaskDetail
+                    id="t2"
+                    layout={layout()}
+                    onClose={noop}
+                    onTask={noop}
+                  />
+                }
+              >
+                <Conversation
+                  id="execution"
+                  layout={layout()}
+                  onTask={noop}
+                  onRelatedTask={noop}
+                  onAccessLost={noop}
+                  onCloseTask={noop}
+                />
+              </If>
+            </View>
+          </Skin.Provider>
+        </Palette.Provider>
+      </Screen.Provider>
     </Host.Provider>
   );
 }
 
-void Storage.getItem("scenario").then((scenario) =>
-  mount(() => <Fixture scenario={scenario ?? "changes"} />),
-);
+async function startFixture() {
+  const url = new URLSearchParams(UrlScheme.url()?.split("?")[1] ?? "");
+  const scenario =
+    url.get("scenario") ?? (await Storage.getItem("scenario")) ?? "changes";
+  const skin = (url.get("skin") ??
+    (await Storage.getItem("skin")) ??
+    "default") as PaletteId;
+  mount(() => (
+    <Fixture scenario={scenario} skin={skin} capture={url.has("capture")} />
+  ));
+}
+void startFixture();

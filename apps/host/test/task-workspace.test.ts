@@ -488,7 +488,7 @@ describe("a folder that is no repository", () => {
     // The status could not be read, and git was asked once whether there is a repository to
     // read: that it is not one is an answer, not a failure.
     expect(askedFor).toEqual([
-      "status --porcelain=v1 -z --branch",
+      "status --porcelain=v1 -z --branch --untracked-files=all -- .",
       "rev-parse --is-inside-work-tree",
     ]);
   });

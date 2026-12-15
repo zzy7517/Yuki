@@ -74,3 +74,24 @@ describe("the operation catalog", () => {
     );
   });
 });
+
+it("addresses either workspace for saving, keeping project commits task-only", () => {
+  type Args = import("../src/index").TaskWorkspaceArgs;
+  const save: Args["save"] = {
+    conversationId: "c",
+    projectId: "p",
+    path: "file",
+    version: "v",
+    text: "",
+  };
+  const legacy: Args["status"] = { taskId: "task" };
+  expect(OPERATION_ACTIONS.taskWorkspace).toContain("save");
+  expect(save.text).toBe("");
+  expect(legacy.taskId).toBe("task");
+  // @ts-expect-error A conversation cannot commit a whole checkout.
+  const commit: Args["commit"] = { conversationId: "c", message: "all" };
+  // @ts-expect-error A scope cannot name both kinds of owner.
+  const both: Args["status"] = { taskId: "t", conversationId: "c" };
+  expect(commit).not.toHaveProperty("taskId");
+  expect(both).toHaveProperty("conversationId");
+});

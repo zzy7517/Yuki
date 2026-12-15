@@ -51,7 +51,8 @@ import {
 import { uiText, useText } from "../../i18n";
 import { CaptainFace } from "../../navigation/captain";
 import { RailButton } from "../../navigation/rail-controls";
-import { conversationProjects } from "../../services/bindings";
+import { WorkspaceDock } from "./workspace-dock";
+import { conversationProjects, projectsOf } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 import { useSshHosts } from "../../services/ssh-hosts";
@@ -126,6 +127,10 @@ export function Conversation(props: {
   const inCaption = () => !!props.caption;
   const panel = signal<PanelTab>("Context");
   const drawer = signal(false);
+  const workspace = signal(false);
+  const canBrowse = () =>
+    !props.contextHeader && !props.captain && host.can("taskWorkspace.save");
+  const browsing = () => canBrowse() && workspace();
   const invite = signal(false);
   const removing = signal<string | undefined>(undefined);
   const member = signal<{ id: string; session: string }>();
@@ -192,7 +197,10 @@ export function Conversation(props: {
   const firstProposal = () => waitingProposals(host, props.id)[0];
   /** A desktop's panel, which draws the waiting cards itself; nowhere else has one. */
   const panelOpen = () =>
-    capabilities().panel && props.layout === "desktop" && desktopPanel.open();
+    !browsing() &&
+    capabilities().panel &&
+    props.layout === "desktop" &&
+    desktopPanel.open();
   // The transcript's card takes the keys, except where the open panel draws that card itself:
   // then the panel's does.
   const keysTaker = (card: CardRef) =>
@@ -261,6 +269,7 @@ export function Conversation(props: {
   const link = () => machineLinkOf(sshHosts(), project()?.machineId);
   const noCachedMessages = () => offline() && !messages().length;
   function openTask(id: string) {
+    workspace.set(false);
     if (!capabilities().panel) {
       (props.onTaskPage ?? props.onTask)(id);
       return;
@@ -435,6 +444,21 @@ export function Conversation(props: {
       <If when={!phone() && !inCaption()}>
         <View style={{ flex: 1 }} />
       </If>
+      <If when={canBrowse()}>
+        <Button
+          label={uiText("workspacePanel")}
+          tooltip={uiText("workspacePanel")}
+          icon="folder"
+          iconOnly
+          iconTestID="chat-workspace-toggle"
+          expanded={browsing()}
+          tone="ghost"
+          labelTone={inCaption() ? "buttonInk" : "muted"}
+          size={phone() ? control.touch : inCaption() ? control.sm : control.md}
+          iconSize={icon.md}
+          onPress={() => workspace.set(!workspace())}
+        />
+      </If>
       <If when={canResetContext()}>
         <Button
           label={uiText("clearContextAction")}
@@ -474,9 +498,9 @@ export function Conversation(props: {
             }
           >
             <Button
-              label={uiText(desktopPanel.open() ? "hidePanel" : "showPanel")}
-              tooltip={uiText(desktopPanel.open() ? "hidePanel" : "showPanel")}
-              expanded={desktopPanel.open()}
+              label={uiText(panelOpen() ? "hidePanel" : "showPanel")}
+              tooltip={uiText(panelOpen() ? "hidePanel" : "showPanel")}
+              expanded={panelOpen()}
               icon="sidebar"
               iconOnly
               tone="ghost"
@@ -484,7 +508,10 @@ export function Conversation(props: {
               hoverTone="ink"
               size={inCaption() ? control.sm : control.md}
               iconSize={icon.md}
-              onPress={() => desktopPanel.set(!desktopPanel.open())}
+              onPress={() => {
+                desktopPanel.set(!panelOpen());
+                workspace.set(false);
+              }}
             />
           </If>
           <If
@@ -904,6 +931,16 @@ export function Conversation(props: {
             </If>
           </View>
         </View>
+        <If when={browsing()}>
+          <WorkspaceDock
+            layout={props.layout}
+            owner={{ conversationId: props.id }}
+            ids={projectsOf(
+              info() ?? summary() ?? { projectId: "", projectIds: [] },
+            )}
+            close={() => workspace.set(false)}
+          />
+        </If>
         <If when={panelOpen()}>
           <View
             style={{

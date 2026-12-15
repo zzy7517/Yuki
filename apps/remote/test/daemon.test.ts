@@ -745,6 +745,34 @@ describe("the daemon", { timeout: 90_000 }, () => {
     client.end();
   });
 
+  it("reads and conditionally saves workspace text over the SSH daemon protocol", async () => {
+    const one = await daemon();
+    const client = await Client.open(one.paths.socket);
+    const root = join(one.dir, "checkout");
+    mkdirSync(root);
+    writeFileSync(join(root, "note"), "hello\r\n");
+    symlinkSync(one.dir, join(root, "outside"));
+    const ask = (path: string, save?: { version: string; text: string }) =>
+      client.ask<{
+        value: import("../src/workspace-file").WorkspaceReply;
+      }>("places.serve", {
+        callId: "edit",
+        op: { op: "workspace", root, scope: "chat", path, save },
+      });
+    const { value } = await ask("note");
+    if (!("file" in value)) throw new Error("Missing remote file");
+    const version = value.file.edit!.version;
+    expect(value.file.edit?.finalNewline).toBe(true);
+    const save = { version, text: "saved\n" };
+    expect((await ask("note", save)).value).toMatchObject({
+      file: { lines: ["saved"] },
+    });
+    expect(readFileSync(join(root, "note"), "utf8")).toBe("saved\r\n");
+    expect((await ask("note", save)).value).toEqual({ error: "file_changed" });
+    expect((await ask("outside/other")).value).toEqual({ error: "bad_path" });
+    client.end();
+  });
+
   it("walks a directory's files for the host as the host walks its own: shallow ones first, what a project holds without being it left out, a link to a folder followed, and one past the cap saying so", async () => {
     const one = await daemon();
     const client = await Client.open(one.paths.socket);

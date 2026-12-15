@@ -43,9 +43,13 @@ test("on a desktop the workspace is beside the chat: its branch, and the files t
     "src/new.ts",
   ])
     expect(app.shows(`label:${path}`)).toBe(true);
-  // Files are under the folder they are in; the folder is drawn, and is not something to open.
+  // Folding a directory leaves its siblings in place.
   expect(app.texts()).toContain("src");
-  expect(app.shows("label:src")).toBe(false);
+  await app.press("label:src/");
+  await app.waitUntil(() => !app.shows("label:src/login.ts"));
+  expect(app.shows("label:README.md")).toBe(true);
+  await app.press("label:src/");
+  await app.waitFor("label:src/login.ts");
   // On the right of the chat, not under it: the chat's own bar ends where the panel starts.
   const chatBar = app.layout("id:task-chat-context")!;
   const at = app.layout(panel)!;
@@ -189,7 +193,7 @@ test("a workspace where nothing changed says so, and offers no commit", async ()
   const app = await openAt("clean");
   await app.waitFor("text:No changes yet");
   // What will come here, since there is nothing to do yet.
-  expect(app.texts()).toContain("Files this task changes appear here");
+  expect(app.texts()).toContain("Files changed in this workspace appear here");
   expect(app.shows("label:Commit message")).toBe(false);
 });
 
@@ -287,3 +291,173 @@ for (const [layout, width] of [
     expect(commit.y + commit.height).toBeLessThanOrEqual(at.y + at.height);
   });
 }
+
+for (const scenario of ["home", "group"]) {
+  test(`${scenario} opens the bound workspace without task commit and keeps a dirty file across closing`, async () => {
+    const app = await openAt(scenario);
+    await app.waitFor("id:chat-workspace-toggle");
+    await app.press("id:chat-workspace-toggle");
+    await app.waitFor("label:src/login.ts");
+    expect(app.shows("label:Commit message")).toBe(false);
+    expect(app.texts()).toContain(
+      scenario === "home" ? "Agent directory" : "Portal",
+    );
+    await app.press("label:src/login.ts");
+    await app.waitFor("id:workspace-edit");
+    await app.press("id:workspace-edit");
+    await app.waitFor("label:File contents");
+    await app.type("label:File contents", "my draft");
+    await app.waitFor("text:Unsaved");
+    await app.press("id:chat-workspace-toggle");
+    await app.press("id:chat-workspace-toggle");
+    await app.waitFor("label:Unsaved · src/login.ts");
+    await app.press("label:Unsaved · src/login.ts");
+    await app.waitFor("text:Unsaved");
+    await app.keyboard.press("mod+s");
+    await app.waitFor("id:workspace-diff");
+    expect(sent(app)).toContain(
+      "taskWorkspace.save src/login.ts, taskWorkspace.status, taskWorkspace.diff src/login.ts",
+    );
+  });
+}
+test("old hosts omit the chat action", async () => {
+  const app = await openAt("old");
+  await app.waitFor("id:conversation-messages");
+  expect(app.shows("id:chat-workspace-toggle")).toBe(false);
+});
+test("a conflict keeps the draft and offers a disk comparison", async () => {
+  const app = await openAt("conflict", 390);
+  await app.waitFor("id:task-workspace-toggle");
+  await app.press("id:task-workspace-toggle");
+  await app.waitFor("label:src/login.ts");
+  await app.press("label:src/login.ts");
+  await app.waitFor("id:workspace-edit");
+  await app.press("id:workspace-edit");
+  await app.waitFor("label:File contents");
+  await app.type("label:File contents", "unsaved draft");
+  await app.press("label:Save");
+  await app.waitFor("label:Compare with disk");
+  await app.press("label:Compare with disk");
+  await app.waitFor("text:Changed by agent");
+  expect(app.shows("text:Unsaved")).toBe(true);
+});
+
+test("folder expansion survives filtering, with matching subfolders revealed", async () => {
+  const app = await openAt("changes");
+  await app.waitFor("label:Files");
+  await app.press("label:Files");
+  await app.waitFor("label:src/lib/nested.ts");
+  await app.press("label:src/");
+  await app.waitUntil(() => !app.shows("label:src/lib/nested.ts"));
+  await app.type("label:Filter files", "lib/nest");
+  await app.waitFor("label:src/lib/nested.ts");
+  expect(app.shows("label:src/util.ts")).toBe(false);
+  await app.keyboard.press("mod+a");
+  await app.keyboard.press("backspace");
+  await app.waitFor("label:README.md");
+  expect(app.shows("label:src/lib/nested.ts")).toBe(false);
+});
+
+for (const kind of ["diff", "file"])
+  test(`scroll all the way down a long ${kind}`, async () => {
+    const app = await openAt("long", 390);
+    await app.waitFor("id:task-workspace-toggle");
+    await app.press("id:task-workspace-toggle");
+    await app.waitFor("label:Files");
+    if (kind === "file") await app.press("label:Files");
+    const path = kind === "file" ? "src/util.ts" : "src/login.ts";
+    await app.waitFor("label:" + path);
+    await app.press("label:" + path);
+    const prefix =
+      kind === "file" ? "id:workspace-file-line-" : "id:workspace-line-";
+    await app.waitFor(prefix + "0");
+    await app.waitUntil(() => app.layout(prefix + "179")!.y > 900);
+    await app.scroll(prefix + "0", 10000);
+    await app.waitUntil(() => app.layout(prefix + "179")!.y < 900);
+    expect(app.layout(prefix + "0")!.y).toBeLessThan(0);
+  });
+
+test("switching projects keeps unsaved copies of identical paths separate", async () => {
+  const app = await openAt("group", 1024);
+  await app.waitFor("id:chat-workspace-toggle");
+  await app.press("id:chat-workspace-toggle");
+  await app.waitFor("label:src/login.ts");
+  await app.press("label:src/login.ts");
+  await app.waitFor("id:workspace-edit");
+  await app.press("id:workspace-edit");
+  await app.waitFor("label:File contents");
+  await app.type("label:File contents", "first draft");
+  await app.waitFor("text:Unsaved");
+  await app.press("text:Portal");
+  await app.waitFor("text:Server");
+  await app.press("text:Server");
+  await app.waitFor("text:server");
+  expect(app.shows("label:Unsaved · src/login.ts")).toBe(false);
+  await app.press("label:src/login.ts");
+  await app.waitFor("id:workspace-edit");
+  await app.press("id:workspace-edit");
+  await app.waitFor("label:File contents");
+  expect(app.shows("text:Unsaved")).toBe(false);
+  await app.press("text:Server");
+  await app.waitFor("text:Portal");
+  await app.press("text:Portal");
+  await app.waitFor("label:Unsaved · src/login.ts");
+});
+
+test("move between changes, jump to the last line and return to that change", async () => {
+  const app = await openAt("longEdit", 1024);
+  await app.waitFor("id:task-workspace-toggle");
+  await app.press("id:task-workspace-toggle");
+  await app.waitFor("label:src/login.ts");
+  await app.press("label:src/login.ts");
+  await app.waitFor("text:1/2");
+  await app.keyboard.press("f7");
+  await app.waitFor("text:2/2");
+  await app.waitUntil(() => app.layout("id:workspace-line-179")!.y < 900);
+  await app.press("id:workspace-edit");
+  await app.waitFor("label:File contents");
+  await app.press("label:Diff");
+  await app.waitFor("text:2/2");
+  await app.waitUntil(() => app.layout("id:workspace-line-179")!.y < 900);
+  await app.keyboard.press("shift+f7");
+  await app.waitFor("text:1/2");
+  await app.waitUntil(() => app.layout("id:workspace-line-0")!.y > 0);
+});
+
+test("returning from a file keeps the directory and the list position", async () => {
+  const app = await openAt("list");
+  await app.waitFor("label:Files");
+  await app.press("label:Files");
+  await app.waitFor("label:src/file-0");
+  await app.scroll("label:src/file-0", 10000);
+  await app.waitUntil(() => app.layout("label:src/file-79")!.y < 900);
+  await app.press("label:src/file-79");
+  await app.waitFor("id:workspace-file");
+  await app.press("id:workspace-back");
+  await app.waitFor("label:src/file-79");
+  await app.waitUntil(() => app.layout("label:src/file-79")!.y < 900);
+  expect(app.layout("label:src/file-0")!.y).toBeLessThan(0);
+});
+
+test("a failed write and offline reread keep the draft when opening another file", async () => {
+  const app = await openAt("offline");
+  await app.waitFor("label:src/login.ts");
+  await app.press("label:src/login.ts");
+  await app.waitFor("id:workspace-edit");
+  await app.press("id:workspace-edit");
+  await app.waitFor("label:File contents");
+  await app.type("label:File contents", "still here");
+  await app.press("label:Save");
+  await app.waitUntil(() =>
+    app.texts().some((value) => value.includes("Draft kept.")),
+  );
+  await app.press("id:workspace-back");
+  await app.waitFor("label:src/policy.ts");
+  await app.press("label:src/policy.ts");
+  await app.waitFor("id:workspace-diff");
+  await app.press("id:workspace-back");
+  await app.waitFor("label:Unsaved · src/login.ts");
+  await app.press("label:Unsaved · src/login.ts");
+  await app.waitFor("text:Unsaved");
+  expect(app.shows("label:File contents")).toBe(true);
+});
