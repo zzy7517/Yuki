@@ -120,27 +120,19 @@ async function runtimeMenu(
 }
 
 test("what the machine says it has is what can be picked: an id this page cannot draw is left out, and what it leaves out is not installed", async () => {
-  // Claude Code missing, and two runtimes by ids of the machine's own, one of them the only one
-  // there that can run: neither is offered, and the page says nothing can run an agent.
+  // Kimi is now a supported runtime. An unregistered id stays hidden.
   const odd = await runtimeMenu("eta://fixture/agent-runtimes-odd");
-  expect(odd.shows("label:Kimi")).toBe(false);
+  expect(odd.enabled("label:Kimi")).toBe(true);
   expect(odd.shows("label:Scripted")).toBe(false);
-  // The current fallback stays readable. Other missing runtimes cannot be picked.
-  expect(odd.enabled("label:Claude Code")).toBe(true);
+  expect(odd.enabled("label:Claude Code")).toBe(false);
   expect(odd.enabled("label:Codex")).toBe(false);
   expect(odd.texts()).toContain("Not installed");
-  expect(odd.texts()).toContain(
-    "Nothing that can run an agent is installed on this machine. Install one in a terminal there, then retry.",
-  );
-  // With Claude Code there it can be picked, and the runtime of an unknown id is still left out.
+  expect(
+    odd.texts().some((text) => text.startsWith("Nothing that can run")),
+  ).toBe(false);
   const claude = await runtimeMenu("eta://fixture/agent-runtimes-claude");
   expect(claude.enabled("label:Claude Code")).toBe(true);
-  expect(claude.shows("label:Kimi")).toBe(false);
-  expect(
-    claude
-      .texts()
-      .some((text) => (text ?? "").startsWith("Nothing that can run")),
-  ).toBe(false);
+  expect(claude.enabled("label:Kimi")).toBe(true);
   // Nothing at all: said so, and the usual names are not offered as if they were there.
   const none = await runtimeMenu("eta://fixture/agent-runtimes-none");
   expect(none.enabled("label:Codex")).toBe(false);
