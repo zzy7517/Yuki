@@ -18,12 +18,8 @@ import { Button } from "./button";
 import { Icon, Label } from "./text";
 import { WindowControls } from "./desktop-frame";
 
-/** The workspace owns the desktop frame. Dialog captions only close their dialog. */
-export function WindowCaption(props: {
-  title: string;
-  children?: JSX.Element;
-  workspace?: boolean;
-  win?: WindowRef;
+/** Search, appearance, and the sidebar toggle. One cluster, so the quiet bar can park it at the end. */
+function CaptionActions(props: {
   collapsed?: boolean;
   onToggleSidebar?: () => void;
   createLabel?: string;
@@ -33,20 +29,115 @@ export function WindowCaption(props: {
   onAppearance?: () => void;
 }) {
   const skin = Skin();
-  const c = colors();
   const text = useText();
+  const sidebar = () =>
+    text(props.collapsed ? "expandSidebar" : "collapseSidebar");
+  return (
+    <View style={{ ...row, flexShrink: 0, gap: space[4] }}>
+      <If when={props.onToggleSidebar}>
+        <Button
+          label={sidebar()}
+          tooltip={sidebar()}
+          labelTone="buttonInk"
+          icon="sidebar"
+          iconOnly
+          tone="ghost"
+          expanded={!props.collapsed}
+          size={control.sm}
+          onPress={() => props.onToggleSidebar?.()}
+        />
+      </If>
+      <If when={props.onSearch}>
+        <Button
+          label={text("search")}
+          tooltip={text("search")}
+          labelTone="buttonInk"
+          icon="search"
+          iconOnly
+          tone="ghost"
+          size={control.sm}
+          onPress={() => props.onSearch?.()}
+        />
+      </If>
+      <If when={props.onCreate}>
+        <Button
+          label={props.createLabel ?? text("newGroup")}
+          tooltip={props.createLabel}
+          labelTone="buttonInk"
+          icon="pencil"
+          iconOnly
+          tone="ghost"
+          size={control.sm}
+          onPress={() => props.onCreate?.()}
+        />
+      </If>
+      <If when={props.onAppearance}>
+        <Button
+          label={text("appearance")}
+          tooltip={text("appearance")}
+          labelTone="buttonInk"
+          icon="palette"
+          iconOnly
+          tone="ghost"
+          size={control.sm}
+          onPress={() => props.onAppearance?.()}
+        />
+      </If>
+      <If when={props.onClose}>
+        <Button
+          label={text("close")}
+          tooltip={text("close")}
+          labelTone="buttonInk"
+          icon="close"
+          iconOnly
+          tone="ghost"
+          exit
+          size={control.sm}
+          style={captionButton(skin(), true)}
+          onPress={() => props.onClose?.()}
+        />
+      </If>
+    </View>
+  );
+}
+
+/** The workspace owns the desktop frame. Dialog captions only close their dialog. */
+export function WindowCaption(props: {
+  title: string;
+  children?: JSX.Element;
+  workspace?: boolean;
+  win?: WindowRef;
+  collapsed?: boolean;
+  /**
+   * The portrait and the name. Off when the sidebar already shows them, so the
+   * corner is not two faces and two "Yuki"s.
+   */
+  wordmark?: boolean;
+  onToggleSidebar?: () => void;
+  createLabel?: string;
+  onCreate?: () => void;
+  onClose?: () => void;
+  onSearch?: () => void;
+  onAppearance?: () => void;
+}) {
+  const skin = Skin();
+  const c = colors();
   // The classic captions paint their own grounds, so their title and actions read in white on
   // them; every other skin's caption is a quiet bar of the palette itself, read in its own ink.
   const classicBar = () => classic(skin());
+  const showWordmark = () => props.wordmark !== false;
+  // The sidebar wordmark owns the corner. Actions go to the end of the bar instead of
+  // sitting where that portrait was.
+  const quiet = () => !!props.workspace && !classicBar();
   const caption = () => (classicBar() ? { ...c(), ink: titleInk } : { ...c() });
+  // A filled button's ink is the wrong color for a ghost on this bar: in the dark theme it is
+  // black, so the icons disappeared into the black caption.
   const controls = () =>
     props.workspace
       ? classicBar()
         ? { ...c(), buttonInk: titleInk, ring: titleInk, selected: c().brand }
-        : { ...c() }
+        : { ...c(), buttonInk: c().ink }
       : captionControls(skin(), c(), !!props.onClose);
-  const sidebar = () =>
-    text(props.collapsed ? "expandSidebar" : "collapseSidebar");
   return (
     <View
       testID="window-caption"
@@ -61,101 +152,51 @@ export function WindowCaption(props: {
         gap: space[4],
       }}
     >
-      <Palette.Provider value={caption}>
-        <If
-          when={props.workspace}
-          else={<Icon name="appWindow" size={icon.md} />}
-        >
-          <Image
-            src={logo}
-            fadeDuration={0}
-            accessibilityElementsHidden
-            style={{ width: icon.md, height: icon.md }}
+      <If when={showWordmark()}>
+        <Palette.Provider value={caption}>
+          <If
+            when={props.workspace}
+            else={<Icon name="appWindow" size={icon.md} />}
+          >
+            <Image
+              src={logo}
+              fadeDuration={0}
+              accessibilityElementsHidden
+              style={{ width: icon.md, height: icon.md }}
+            />
+          </If>
+          <Label
+            variant="small"
+            lines={1}
+            weight={weight.strong}
+            style={
+              props.workspace
+                ? {
+                    marginRight:
+                      windowSize().width >= sizes.wideListAt
+                        ? space[16]
+                        : space[4],
+                  }
+                : { flex: 1 }
+            }
+          >
+            {props.title}
+          </Label>
+        </Palette.Provider>
+      </If>
+      <If when={!quiet()}>
+        <Palette.Provider value={controls}>
+          <CaptionActions
+            collapsed={props.collapsed}
+            onToggleSidebar={props.onToggleSidebar}
+            createLabel={props.createLabel}
+            onCreate={props.onCreate}
+            onClose={props.onClose}
+            onSearch={props.onSearch}
+            onAppearance={props.onAppearance}
           />
-        </If>
-        <Label
-          variant="small"
-          lines={1}
-          weight={weight.strong}
-          style={
-            props.workspace
-              ? {
-                  marginRight:
-                    windowSize().width >= sizes.wideListAt
-                      ? space[16]
-                      : space[4],
-                }
-              : { flex: 1 }
-          }
-        >
-          {props.title}
-        </Label>
-      </Palette.Provider>
-      <Palette.Provider value={controls}>
-        <If when={props.onToggleSidebar}>
-          <Button
-            label={sidebar()}
-            tooltip={sidebar()}
-            labelTone="buttonInk"
-            icon="sidebar"
-            iconOnly
-            tone="ghost"
-            expanded={!props.collapsed}
-            size={control.sm}
-            onPress={() => props.onToggleSidebar?.()}
-          />
-        </If>
-        <If when={props.onSearch}>
-          <Button
-            label={text("search")}
-            tooltip={text("search")}
-            labelTone="buttonInk"
-            icon="search"
-            iconOnly
-            tone="ghost"
-            size={control.sm}
-            onPress={() => props.onSearch?.()}
-          />
-        </If>
-        <If when={props.onCreate}>
-          <Button
-            label={props.createLabel ?? text("newGroup")}
-            tooltip={props.createLabel}
-            labelTone="buttonInk"
-            icon="pencil"
-            iconOnly
-            tone="ghost"
-            size={control.sm}
-            onPress={() => props.onCreate?.()}
-          />
-        </If>
-        <If when={props.onAppearance}>
-          <Button
-            label={text("appearance")}
-            tooltip={text("appearance")}
-            labelTone="buttonInk"
-            icon="palette"
-            iconOnly
-            tone="ghost"
-            size={control.sm}
-            onPress={() => props.onAppearance?.()}
-          />
-        </If>
-        <If when={props.onClose}>
-          <Button
-            label={text("close")}
-            tooltip={text("close")}
-            labelTone="buttonInk"
-            icon="close"
-            iconOnly
-            tone="ghost"
-            exit
-            size={control.sm}
-            style={captionButton(skin(), true)}
-            onPress={() => props.onClose?.()}
-          />
-        </If>
-      </Palette.Provider>
+        </Palette.Provider>
+      </If>
       <If when={props.workspace}>
         <View
           style={{
@@ -164,10 +205,23 @@ export function WindowCaption(props: {
             minWidth: 0,
             justifyContent: "flex-end",
             gap: space[8],
-            marginHorizontal: space[8],
+            marginHorizontal: showWordmark() ? space[8] : 0,
           }}
         >
           {props.children}
+          <If when={quiet()}>
+            <Palette.Provider value={controls}>
+              <CaptionActions
+                collapsed={props.collapsed}
+                onToggleSidebar={props.onToggleSidebar}
+                createLabel={props.createLabel}
+                onCreate={props.onCreate}
+                onClose={props.onClose}
+                onSearch={props.onSearch}
+                onAppearance={props.onAppearance}
+              />
+            </Palette.Provider>
+          </If>
         </View>
         <If when={props.win}>
           {(native) => <WindowControls win={native()} />}

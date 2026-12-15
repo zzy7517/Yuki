@@ -844,6 +844,8 @@ export function Workspace(props: {
               workspace
               win={win}
               title={windowTitle()}
+              // The expanded sidebar already draws the portrait and the name.
+              wordmark={classic(skin()) || !sidebar() || desktopRail()}
               collapsed={desktopRail()}
               onToggleSidebar={explorer() ? toggleSidebar : undefined}
               createLabel={text(

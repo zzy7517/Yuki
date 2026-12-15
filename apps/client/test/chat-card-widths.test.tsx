@@ -227,6 +227,32 @@ for (const [id, platform] of [
   });
 }
 
+test("the caption does not repeat the sidebar's portrait and name", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "eta://fixture?width=standard&theme=light",
+  });
+  await app.waitFor("id:sidebar-mark");
+  const bar = app.layout("id:window-caption")!;
+  const mark = app.layout("id:sidebar-mark")!;
+  const name = app.layout("id:desktop-sidebar >> text:Yuki")!;
+  const search = app.layout("id:window-caption >> label:Search")!;
+  expect(app.shows("id:window-caption >> text:Yuki")).toBe(false);
+  expect(name.x).toBeGreaterThan(mark.x);
+  expect(mark.y).toBeGreaterThanOrEqual(bar.y + bar.height - 1);
+  expect(search.x + search.width).toBeGreaterThan(bar.x + bar.width / 2);
+  expect(search.y).toBeGreaterThanOrEqual(bar.y);
+  expect(search.y + search.height).toBeLessThanOrEqual(bar.y + bar.height + 1);
+  // Folded, the sidebar drops its wordmark, so the caption names the window again.
+  await app.press("label:Collapse sidebar");
+  await app.waitFor("id:window-caption >> text:Yuki");
+  expect(app.shows("id:sidebar-mark")).toBe(false);
+  app.dispose();
+});
+
 test("phone keeps draft and task cards full column width", async () => {
   const app = await open(fixture, {
     width: 390,
