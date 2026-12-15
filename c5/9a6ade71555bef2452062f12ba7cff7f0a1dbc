@@ -1,0 +1,20 @@
+apps/client/src/app/workspace.tsx
+  h_7d719833ef4700 847-848
+apps/client/src/ui/window-caption.tsx
+  h_7d719833ef4700 21-103,111-115,128-131,133-134,139,155-196,198-199,208,212-224
+apps/client/test/chat-card-widths.test.tsx
+  h_7d719833ef4700 230-255
+docs/DESIGN.md
+  h_7d719833ef4700 527-528
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c59a6ade71555bef2452062f12ba7cff7f0a1dbc",
+  "prompts": {},
+  "humans": {
+    "h_7d719833ef4700": {
+      "author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
