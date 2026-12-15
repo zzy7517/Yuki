@@ -1,0 +1,97 @@
+apps/client/test/task-question.test.tsx
+  s_8c6bcc42f9642b::t_dc255940760961 34-78
+todo.md
+  s_8c6bcc42f9642b::t_6a6e2fa4ad32a3 161-166
+apps/client/src/pages/chat/conversation-state.ts
+  s_8c6bcc42f9642b::t_ce8ac0e966989f 12,22-27,58-59,67-69,80-93,137,145,200-203,210-221,289,296-302,309,318,322,324-326,335,376
+  s_8c6bcc42f9642b::t_c48ed548a231d6 13-17,20
+docs/adr/0002-task-conversations.md
+  s_8c6bcc42f9642b::t_59112884fc0243 44
+  s_8c6bcc42f9642b::t_6a6e2fa4ad32a3 32-43,45-49
+apps/client/src/pages/tasks/task-detail.tsx
+  s_8c6bcc42f9642b::t_0bf8527fc4e70d 4,44-48,50-74
+apps/client/src/components/eta-editor/doc-draft.ts
+  s_8c6bcc42f9642b::t_a64d89a7837571 34
+apps/client/src/components/eta-editor/plugins/submit-keys.ts
+  s_8c6bcc42f9642b::t_a64d89a7837571 101
+apps/client/src/components/eta-editor/editor.tsx
+  s_8c6bcc42f9642b::t_a64d89a7837571 31,41
+apps/client/src/pages/tasks/task-detail-state.ts
+  s_8c6bcc42f9642b::t_0bf8527fc4e70d 1,65-79,147
+apps/client/src/pages/chat/conversation-timeline.tsx
+  s_8c6bcc42f9642b::t_ce8ac0e966989f 90,454,473
+apps/client/src/pages/chat/conversation-policy.ts
+  s_8c6bcc42f9642b::t_ce8ac0e966989f 1-124
+apps/client/test/project-detail.test.tsx
+  s_8c6bcc42f9642b::t_eeef6fac3e08d0 96,99
+apps/client/src/pages/tasks/task-chat-layout.tsx
+  s_8c6bcc42f9642b::t_0bf8527fc4e70d 1-187
+apps/client/src/pages/chat/question-row.ts
+  s_8c6bcc42f9642b::t_eeef6fac3e08d0 57,65-66
+  s_8c6bcc42f9642b::t_0bf8527fc4e70d 37-56,58-64,67
+  s_8c6bcc42f9642b::t_32c016a3cd42ed 68
+apps/client/src/services/upload-queue.ts
+  s_8c6bcc42f9642b::t_a64d89a7837571 42,87
+apps/client/src/components/eta-editor/systems.ts
+  s_8c6bcc42f9642b::t_a64d89a7837571 11
+apps/client/src/pages/chat/conversation.tsx
+  s_8c6bcc42f9642b::t_ce8ac0e966989f 1,97-100,157,163,167,195,264-267,291,304-309,321-337,341-346,358,454,604,715,742,776,812,839,847,883-902
+  s_8c6bcc42f9642b::t_0bf8527fc4e70d 13-21,60-61,76-80,183-186,191,238,832-836
+  s_8c6bcc42f9642b::t_f848e43b8f264b 837-838
+docs/DESIGN.md
+  s_8c6bcc42f9642b::t_6a6e2fa4ad32a3 527-528
+apps/client/src/pages/chat/message.tsx
+  s_8c6bcc42f9642b::t_ce8ac0e966989f 81,736
+  s_8c6bcc42f9642b::t_e605567c35ff19 1594-1603
+apps/client/test/fixtures/task-question.tsx
+  s_8c6bcc42f9642b::t_dc255940760961 81-82,84-123,138-144,165-180,186-189,193,195-199
+apps/client/src/pages/chat/composer.tsx
+  s_8c6bcc42f9642b::t_ce8ac0e966989f 94,112,132,134,198,284,294,317,371,379-384,408,495-505,509-510,673,680
+  s_8c6bcc42f9642b::t_cf987966e17a71 76-77,85,808,810,820-821
+apps/client/src/pages/projects/project-detail.tsx
+  s_8c6bcc42f9642b::t_eeef6fac3e08d0 622
+apps/client/src/pages/chat/approvals.tsx
+  s_8c6bcc42f9642b::t_fc5b13787898cf 1-7,28,54-56,60-62,462-466,496,513-514,516,590
+apps/client/src/pages/chat/ask.tsx
+  s_8c6bcc42f9642b::t_cbd589ead74b6d 7-8,11-16,20,36,76-83,122-123,125,214
+apps/client/src/pages/chat/composer-delivery.tsx
+  s_8c6bcc42f9642b::t_5981ab92450666 8-9,74-79
+apps/client/src/pages/chat/composer-draft.ts
+  s_8c6bcc42f9642b::t_8842193908942c 4,14-15,235-243,245-253,371-398
+apps/client/src/pages/chat/question-card.tsx
+  s_8c6bcc42f9642b::t_2bcdc47bb48d49 1-187
+apps/client/src/pages/tasks/usage.tsx
+  s_8c6bcc42f9642b::t_c52051a26400c9 31
+apps/client/test/chat-task-navigation.test.tsx
+  s_8c6bcc42f9642b::t_a3e65091d45c68 146-150
+apps/client/test/composer-fixture.tsx
+  s_8c6bcc42f9642b::t_2d4d8beb5c9e59 15,49,132-135
+apps/client/test/composer.test.tsx
+  s_8c6bcc42f9642b::t_21714178fa5ed1 441-453
+apps/client/test/conversation-policy.test.ts
+  s_8c6bcc42f9642b::t_8c9b54eb6c3162 1-204
+apps/client/test/disclosure-folds.test.tsx
+  s_8c6bcc42f9642b::t_40ac888805df07 18,20,25-26
+apps/client/test/fixtures/inbox-navigation.tsx
+  s_8c6bcc42f9642b::t_a529db3f629ff2 231-232
+apps/client/test/fixtures/project-detail.tsx
+  s_8c6bcc42f9642b::t_4c0367fc66a519 131-164,174,179,332
+apps/client/test/task-usage.test.tsx
+  s_8c6bcc42f9642b::t_c5a44bf2a87136 47-58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "eae41445a87a5ce771ede4db6ec6bd6f1a4a861c",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
