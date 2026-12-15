@@ -1,0 +1,62 @@
+tools/tla/TaskComment.cfg
+  s_ac57d29fb22fb2::t_63ee710a18e923 1-13
+tools/tla/SshLink.cfg
+  s_ac57d29fb22fb2::t_cb365ed01dc65e 1-13
+tools/tla/SlashDelivery.cfg
+  s_ac57d29fb22fb2::t_c6491db597bf71 1-13
+tools/tla/SlashDelivery.tla
+  s_ac57d29fb22fb2::t_5860371052d4ca 1-156
+packages/client-contracts/src/plugin-fields.ts
+  s_ac57d29fb22fb2::t_9acb91549c4eab 2,4-5
+apps/client/test/reading-column.test.ts
+  s_ac57d29fb22fb2::t_01c65c383e47b5 2,4-8,11-13
+packages/client-contracts/test/places.test.ts
+  s_ac57d29fb22fb2::t_3683cf11a4ad51 50,66
+tools/tla/TaskComment.tla
+  s_ac57d29fb22fb2::t_3cbd03e797c1d1 1-110
+tools/tla/SshLink.tla
+  s_ac57d29fb22fb2::t_a4913546e5977d 1-183
+  s_ac57d29fb22fb2::t_0d0186d1f50d88 184-185
+packages/client-contracts/test/browser-consumer.ts
+  s_7b23c8a4f772d8::t_3b8dd59868e911 10,41
+apps/client/test/inbox-trail.test.ts
+  s_7b23c8a4f772d8::t_546646575d098e 3
+docs/state-machines.md
+  s_7b23c8a4f772d8::t_c787875d7e1232 159-171,476-488,575,621-630,634,650,655,685,703-749
+packages/client-contracts/package.json
+  s_ac57d29fb22fb2::t_d861be460e98ba 35
+packages/client-contracts/src/index.ts
+  s_7b23c8a4f772d8::t_0b3bef797f6d73 6
+packages/client-contracts/test/host-launcher.test.ts
+  s_7b23c8a4f772d8::t_893addaec4b5f8 124-126
+packages/client-contracts/test/llm.test.ts
+  s_7b23c8a4f772d8::t_096a3411477a02 2
+packages/client-contracts/test/providers.test.ts
+  s_7b23c8a4f772d8::t_f4633469503218 2,40-41,46-49
+packages/client-contracts/test/tool-shape.test.ts
+  s_7b23c8a4f772d8::t_86901907342413 3,119
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "abe766e782444ae9387e6351d9c499f6478d7034",
+  "prompts": {},
+  "sessions": {
+    "s_7b23c8a4f772d8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "92603883-1545-4089-8ca4-9f8d598da0da",
+        "model": "zhipu/glm-5.4"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_ac57d29fb22fb2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8ae7785b-9379-458d-a5e5-36b2056aacf5",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
