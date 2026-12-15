@@ -1,0 +1,37 @@
+packages/client-contracts/src/operations.ts
+  s_f3bcecdc6af612::t_6ae0ddaee70b38 141,230,534
+apps/client/src/pages/chat/native-actions.tsx
+  s_f3bcecdc6af612::t_6ae0ddaee70b38 34-37,50,83,101,165-180,182,184-186,188-190,222,288-300
+  s_f3bcecdc6af612::t_6ac8da025d05cc 181,183,187,301
+apps/host/src/product.ts
+  s_f3bcecdc6af612::t_6ae0ddaee70b38 71,1473-1481,1483-1487,1489-1490
+  s_f3bcecdc6af612::t_217aa409086e61 1482,1488,1491-1493
+apps/client/src/i18n/messages/conversations.ts
+  s_f3bcecdc6af612::t_6ae0ddaee70b38 122-128,131
+  s_f3bcecdc6af612::t_b19420fb7def7b 129-130
+apps/host/src/sessions/voyage.ts
+  s_f3bcecdc6af612::t_6ae0ddaee70b38 1-11,13-43
+  s_f3bcecdc6af612::t_e2b9a48d0bc113 12
+apps/client/test/fixtures/native-actions.tsx
+  s_f3bcecdc6af612::t_89c25d99845535 26,77-81
+apps/client/test/native-actions.test.tsx
+  s_f3bcecdc6af612::t_4b9bd1f40dac64 40-54
+apps/host/test/native-actions.test.ts
+  s_f3bcecdc6af612::t_177ba702eecc36 1-2,221-262
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dc7f9057b36c24ae061d1a229f8fa38b0118cc35",
+  "prompts": {},
+  "sessions": {
+    "s_f3bcecdc6af612": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e9-c5c4-7a43-9a42-28a4eaeece7a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
