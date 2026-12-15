@@ -259,6 +259,50 @@ describe("a direct chat", () => {
     }
   });
 
+  it("hands chat messages to a different runtime in a fresh session", async () => {
+    const inputs: string[] = [];
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => turn.say("Implementation ready")),
+        runtimeOf("codex", (turn) => {
+          inputs.push(turn.input);
+          turn.say("Reviewed");
+        }),
+      ),
+    });
+    try {
+      const { conversation, agent } = await world.chat("Writer", "claude");
+      const reviewer = await world.agent("Reviewer", "codex");
+      const conversationId = conversation.id;
+      const first = await world.send({
+        conversationId,
+        text: "Implement feature A",
+      });
+      await world.settled(conversationId, first.replies[0]!.id, "done");
+      const original = await world.session(conversationId, agent.id);
+      await world.call("conversations", "setSteward", {
+        conversationId,
+        agentId: reviewer.id,
+      });
+      const second = await world.send({
+        conversationId,
+        text: "Review feature A",
+      });
+      await world.settled(conversationId, second.replies[0]!.id, "done");
+      const current = await world.session(conversationId, reviewer.id);
+      expect(current).not.toBe(original);
+      expect(world.host.product.sessions.require(current).runtime).toBe(
+        "codex",
+      );
+      expect(inputs).toHaveLength(1);
+      expect(inputs[0]).toContain("Implement feature A");
+      expect(inputs[0]).toContain("Implementation ready");
+      expect(inputs[0]).toContain("Review feature A");
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("lets the person answer a question the runtime asks", async () => {
     let heard: UserQuestionAnswer | undefined;
     const { runtime, opened } = questioning({
