@@ -7,7 +7,7 @@ licences ask for: keep it with the code.
 
 ## oar — botiverse/oar, Apache-2.0
 
-Not vendored: a dependency (`@botiverse/oar`, pinned to `0.136.0`, the version eta pins). Every
+Yuki uses the npm package `@botiverse/oar`, pinned to `0.155.0`. Every
 agent runs through it — it starts the coding CLI (Claude Code, Codex, Pi, …), feeds it the
 conversation and reports what it did as events. Yuki's host has no agent loop of its own.
 

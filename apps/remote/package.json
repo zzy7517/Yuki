@@ -17,7 +17,7 @@
     "test": "vitest --run"
   },
   "dependencies": {
-    "@botiverse/oar": "file:../../../oar/packages/oar",
+    "@botiverse/oar": "0.155.0",
     "@eta/client-contracts": "*",
     "@eta/places": "*",
     "@yuki/reposcan": "*",

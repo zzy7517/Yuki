@@ -226,8 +226,8 @@ importers:
   apps/client:
     dependencies:
       '@botiverse/oar':
-        specifier: file:../../../oar/packages/oar
-        version: file:../oar/packages/oar(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        specifier: 0.155.0
+        version: 0.155.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@eta/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
@@ -251,8 +251,8 @@ importers:
   apps/host:
     dependencies:
       '@botiverse/oar':
-        specifier: file:../../../oar/packages/oar
-        version: file:../oar/packages/oar(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        specifier: 0.155.0
+        version: 0.155.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@eta/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
@@ -285,8 +285,8 @@ importers:
   apps/remote:
     dependencies:
       '@botiverse/oar':
-        specifier: file:../../../oar/packages/oar
-        version: file:../oar/packages/oar(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        specifier: 0.155.0
+        version: 0.155.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@eta/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
@@ -400,8 +400,8 @@ importers:
   packages/runtimes:
     dependencies:
       '@botiverse/oar':
-        specifier: file:../../../oar/packages/oar
-        version: file:../oar/packages/oar(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        specifier: 0.155.0
+        version: 0.155.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@eta/client-contracts':
         specifier: '*'
         version: link:../client-contracts
@@ -584,8 +584,8 @@ packages:
     engines: {node: '>=24'}
     hasBin: true
 
-  '@botiverse/oar@file:../oar/packages/oar':
-    resolution: {directory: ../oar/packages/oar, type: directory}
+  '@botiverse/oar@0.155.0':
+    resolution: {integrity: sha512-t4xmwpYN79ae8Hfvz9lGsOqoEw4gAyvAWKtnuU57yW8kZ6BttNvhrN/ecwJ6Ujem1RDziKN+0p0l5nlaqYahJQ==}
     engines: {node: '>=24.0.0'}
     peerDependencies:
       '@cursor/sdk': 1.5.3
@@ -2665,7 +2665,7 @@ snapshots:
       - zod
     optional: true
 
-  '@botiverse/oar@file:../oar/packages/oar(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)':
+  '@botiverse/oar@0.155.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)':
     dependencies:
       '@agentclientprotocol/sdk': 1.9.0(zod@4.6.7)
       cross-spawn: 7.1.2
