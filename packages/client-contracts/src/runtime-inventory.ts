@@ -59,3 +59,12 @@ export type DictationReply =
   | { kind: "ok"; text: string }
   | { kind: "unsupported"; reason: string }
   | { kind: "unavailable"; code: string };
+
+/** A transient OAR subagent owned by a live chat session. */
+export interface ChildView {
+  id: string;
+  runtime: string;
+  task: string;
+  state: "opening" | "running" | "idle" | "closed";
+  report?: { turn: number; text: string; outcome: string; shared: boolean };
+}

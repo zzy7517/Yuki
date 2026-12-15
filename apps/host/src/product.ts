@@ -1421,6 +1421,57 @@ export function registerProduct(deps: ProductDeps): Product {
     op(
       wire,
       "sessions",
+      "subagent",
+      async (args) => {
+        const { source, chat, agent } = sourceOf(args);
+        const live = sessions.live(source.id);
+        if (!live || live.gone)
+          throw new Refusal(
+            "inactive_session",
+            "Send a message to reopen the chat first",
+          );
+        const action = args.string("action");
+        if (action === "spawn") {
+          const task = args.string("text").trim();
+          if (task.length > 64000)
+            throw new Refusal("task_too_long", "Task too long");
+          const machine = agent.machineId ?? primary.id;
+          const runtimeId = args.optionalString("runtime") ?? source.runtime;
+          const runtime =
+            machine === primary.id
+              ? runtimes.seats.get(runtimeId)?.runtime
+              : ssh.requireRuntimes(machine).get(runtimeId);
+          if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
+          const id = await live.children.spawn(
+            runtime,
+            source.cwd,
+            runtimeId === source.runtime ? source.model : null,
+            task,
+          );
+          return { id };
+        }
+        const id = args.string("id");
+        await live.children.control(
+          id,
+          action,
+          args.optionalString("text"),
+          args.optionalInteger("turn"),
+          async (report) => {
+            await engine.send({
+              conversationId: chat.id,
+              text: report,
+              mentions: [agent.id],
+              mode: "queue",
+            });
+          },
+        );
+        return { id };
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "sessions",
       "nativeActions",
       async (args) => {
         const { source, agent } = sourceOf(args);

@@ -1,3 +1,4 @@
+import { ChildSessions } from "./children";
 import { NativeActions } from "./native-actions";
 import type {
   ConversationInfo,
@@ -239,6 +240,10 @@ export function ConversationMembers(props: {
                     <>
                       <NativeGoal session={session()} />
                       <If when={!props.info?.archived}>
+                        <ChildSessions
+                          session={session()}
+                          agentId={entry().agentId}
+                        />
                         <NativeActions
                           session={session()}
                           busy={activeReply(entry().status)}

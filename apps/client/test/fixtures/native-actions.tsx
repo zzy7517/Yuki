@@ -1,5 +1,6 @@
 import { mount, signal, Text, View } from "nsh";
 import { createHost, Host } from "../../src/services/host";
+import { ChildSessions } from "../../src/pages/chat/children";
 import { NativeActions } from "../../src/pages/chat/native-actions";
 
 function Fixture() {
@@ -7,7 +8,20 @@ function Fixture() {
   host.state.update((state) => ({
     ...state,
     status: "open",
+    targets: {
+      "sessions.first": {
+        version: 1,
+        revisions: {},
+        sections: { liveFacts: { goals: false }, subagents: [] },
+      },
+      agents: {
+        version: 1,
+        revisions: {},
+        sections: { list: [{ id: "ada", runtime: "claude" }] },
+      },
+    },
     ops: [
+      "sessions.subagent",
       "sessions.nativeActions",
       "sessions.fork",
       "sessions.sideQuestion",
@@ -27,6 +41,38 @@ function Fixture() {
       ...list,
       target + "." + action + " " + args.session,
     ]);
+    if (action === "subagent") {
+      const request = input as { action: string; text: string };
+      if (request.action === "spawn")
+        host.state.update((s) => ({
+          ...s,
+          targets: {
+            ...s.targets,
+            "sessions.first": {
+              version: 2,
+              revisions: {},
+              sections: {
+                liveFacts: { goals: false },
+                subagents: [
+                  {
+                    id: "child",
+                    task: request.text,
+                    state: "idle",
+                    runtime: "claude",
+                    report: {
+                      text: "Test result",
+                      turn: 1,
+                      outcome: "completed",
+                      shared: false,
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        }));
+      return { id: "child" } as T;
+    }
     if (action === "nativeActions")
       return { fork: true, sideQuestion: true, structuredOutput: true } as T;
     if (action === "fork")
@@ -44,6 +90,7 @@ function Fixture() {
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
+        <ChildSessions session="first" agentId="ada" />
         <NativeActions session="first" title="Plan" busy={false} />
         <Text>{calls().join("\n")}</Text>
       </View>

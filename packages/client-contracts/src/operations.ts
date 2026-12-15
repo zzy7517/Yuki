@@ -137,6 +137,7 @@ export const OPERATION_ACTIONS = {
     "removeFromProject",
   ],
   sessions: [
+    "subagent",
     "nativeActions",
     "fork",
     "sideQuestion",
@@ -224,6 +225,7 @@ export interface OperationResults extends UnknownResults {
     scanTask: PullRequestsScanTaskResult;
   };
   sessions: {
+    subagent: { id: string };
     nativeActions: {
       fork: boolean;
       sideQuestion: boolean;
@@ -519,6 +521,14 @@ export interface PullRequestArgs {
  * session is working to, and `tokenBudget` caps what it spends on it.
  */
 export interface SessionArgs {
+  subagent: {
+    session: string;
+    action: "spawn" | "send" | "stop" | "close" | "share";
+    id?: string;
+    text?: string;
+    turn?: number;
+    runtime?: string;
+  };
   nativeActions: { session: string };
   fork: { session: string; name: string };
   sideQuestion: { session: string; question: string };

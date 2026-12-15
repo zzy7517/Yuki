@@ -22,3 +22,18 @@ test("a member can fork, ask aside, or request JSON without sending a chat messa
   await app.waitFor('text:{"answer":"Value"}');
   expect(app.texts().join(" ")).toContain("sessions.structuredOutput first");
 });
+
+test("subagent results appear without sending them to the parent", async () => {
+  const app = await open("./fixtures/native-actions.tsx", {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+  });
+  await app.waitFor("label:Subagents · 0/2");
+  await app.press("label:Subagents · 0/2");
+  await app.type("label:Task or follow-up", "Read the tests");
+  await app.press("label:Start subagent");
+  await app.waitFor("text:Test result");
+  expect(app.shows("label:Send report to chat")).toBe(true);
+  expect(app.texts().join(" ")).not.toContain("conversations.send");
+});

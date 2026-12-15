@@ -82,6 +82,7 @@ import { messageOf, newId, type Row, type Store } from "../store";
 import { publish } from "../wire";
 import { aggregateSessionUsage } from "../usage/aggregate";
 import { PriceCatalog } from "../usage/pricing";
+import { Children } from "./children";
 import { sessionTitle } from "./title";
 import { restored, SessionContext, type ContextSaved } from "./context";
 import {
@@ -564,6 +565,10 @@ export interface TurnOptions extends Omit<TurnOpen, "onAsk"> {
  * as it arrives and handed to `onCommit`; the turn's end is what `prompt` waits for.
  */
 export class Live {
+  readonly children = new Children(() => {
+    this.#onChange(this);
+    this.#armIdle();
+  });
   readonly record: SessionRecord;
   readonly session: Session;
   /** The conversation was continued, not begun. */
@@ -1231,6 +1236,7 @@ export class Live {
    * stopped, with the session gone under it, failed.
    */
   closed(reason: string): void {
+    void this.children.close();
     this.#gone = true;
     if (this.#turn !== undefined)
       this.#finish(this.#turn, {
@@ -1246,6 +1252,7 @@ export class Live {
    * it knows better than to take that for its end (`#detached`).
    */
   detach(): void {
+    void this.children.close();
     const turn = this.#turn;
     this.#detached = true;
     this.#disarmIdle();
@@ -1288,6 +1295,7 @@ export class Live {
 
   /** Let the runtime's process go, after the turn under way (if any) is stopped, and its tools stop being served. */
   async release(): Promise<void> {
+    await this.children.close();
     const turn = this.#turn;
     if (turn !== undefined) {
       await this.abort();
@@ -1619,7 +1627,8 @@ export class Live {
     if (this.#gone) return;
     this.#idle = setTimeout(() => {
       this.#idle = undefined;
-      if (!this.running) this.#onIdle(this);
+      if (this.children.busy) this.#armIdle();
+      else if (!this.running) this.#onIdle(this);
     }, IDLE_MS);
     this.#idle.unref();
   }
@@ -3557,6 +3566,7 @@ export class Sessions {
         // How fast the model writes, while a runtime session is open to be asked.
         rate: () => this.#live.get(record.id)?.rate() ?? null,
         tasks: () => this.#live.get(record.id)?.tasks() ?? [],
+        subagents: () => this.#live.get(record.id)?.children.view() ?? [],
         nativeGoal: () => this.#live.get(record.id)?.nativeGoal() ?? null,
         ledger: () => this.#live.get(record.id)?.ledger() ?? null,
         liveFacts: () => {
