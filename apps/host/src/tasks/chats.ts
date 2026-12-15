@@ -121,7 +121,34 @@ export class TaskChats {
     };
   }
 
-  /** A host message such as an MCP report or the answer to an outstanding question. */
+  /** finish_task supplies the answer of the reply already streaming. Its
+   * comment event points to that same row, even if the host restarts. */
+  report(
+    taskId: string,
+    runId: string,
+    summary: string,
+    actor: TaskActor,
+  ): string {
+    const chat = this.id(taskId);
+    const timeline = this.engine.timeline;
+    const reply =
+      chat &&
+      timeline
+        .active(chat)
+        .find(
+          (row) =>
+            row.data.taskRunId === runId && row.agentId === actor.agentId,
+        );
+    if (!reply) return this.append(taskId, summary, actor, "steer").id;
+    timeline.finish(reply.id, {
+      status: reply.status,
+      text: summary,
+      data: { ...reply.data, taskReport: true },
+    });
+    return reply.id;
+  }
+
+  /** A progress note or the answer to an outstanding question. */
   append(
     taskId: string,
     text: string,
@@ -164,7 +191,8 @@ export class TaskChats {
       const reply = timeline
         .active(id)
         .find((row) => row.data.taskRunId === event.runId);
-      if (reply)
+      if (reply?.data.taskReport) timeline.finish(reply.id, { status: "done" });
+      else if (reply)
         timeline.finish(reply.id, {
           status: event.kind === "run_failed" ? "failed" : "stopped",
           text: event.body ?? "",

@@ -734,7 +734,8 @@ export function Message(props: {
   /** The answer text: streams live as it arrives, or shows the final saved reply text. */
   const answer = () => {
     if (item().status === "failed") return undefined;
-    if (active()) return streamingBlock()?.text;
+    if (active() && item().data.taskReport !== true)
+      return streamingBlock()?.text;
     return item().text || undefined;
   };
   const attached = () =>

@@ -620,6 +620,56 @@ const commentFrom = (who: string, number: number, body: string): string =>
 /* ---------------------------------------------------------------- starting and reporting */
 
 describe("a task's execution chat", () => {
+  it("shows one task answer when the runtime repeats its finish_task summary", async () => {
+    const ada = model(async (turn, tools) => {
+      await turn.tool("inspect", "{}", () => "already set");
+      await served(tools).call("finish_task", {
+        summary: "No configuration is needed.",
+      });
+      turn.say("You can skip the configuration.");
+    });
+    const { world, task, conversation } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({ title: "Check the configuration" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      const run = await runIs(world, made.id, "completed");
+      await world.follow(`conversations.${chat}`);
+      const replies = world
+        .timeline(chat)
+        .filter((row) => row.author === "agent");
+      expect(replies.map((row) => row.text)).toEqual([
+        "No configuration is needed.",
+      ]);
+      expect(ada.told).toHaveLength(1);
+      expect(replies[0]).toMatchObject({
+        status: "done",
+        data: { taskRunId: run.id, activity: [{ name: "inspect" }] },
+      });
+      expect(
+        world.host.store.value(
+          "SELECT message_id FROM task_activity WHERE task_id=? AND kind='comment'",
+          made.id,
+        ),
+      ).toBe(replies[0]!.id);
+      expect(
+        world.host.product.tasks.board
+          .activity(made.id)
+          .filter((e) => e.kind === "comment"),
+      ).toMatchObject([{ body: "No configuration is needed.", data: {} }]);
+      expect(world.timeline(conversation.id)).toMatchObject([
+        {
+          text: "#1 Check the configuration\n\nNo configuration is needed.",
+          data: { event: "task_result", taskId: made.id },
+        },
+      ]);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("opens projectless notes and tasks whose executor was deleted read-only", async () => {
     const ada = model(finishes("Should never run."));
     const { world, project } = await yard({

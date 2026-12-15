@@ -1001,10 +1001,7 @@ export class TaskRunner implements TaskRuns {
     const executor: TaskActor = { kind: "agent", agentId: executorId };
     const summary = submission.summary.trim();
     if (summary === "") throw new Error("finish_task needs a summary");
-    // The comment is the executor's own words: the run that wrote it does not read it back.
-    await this.#deps.board.postMessage(task.id, summary, executor, {
-      deliver: false,
-    });
+    this.#deps.board.report(task.id, run.id, summary, executor);
     // A task the executor found subtasks under takes its status from them, not from this run.
     const split = this.#deps.board.isParent(task.id);
     if (!split)

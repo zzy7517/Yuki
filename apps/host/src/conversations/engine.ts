@@ -1618,11 +1618,22 @@ export class Engine {
     // What the run did with tools, and the order of its steps, stay on the row, so the page draws
     // it after the run as it did during it.
     const kept = replyOf(outcome.rows);
+    const reported = current.data.taskReport === true;
+    // The executor may add a closing sentence after finish_task. Keep it
+    // in the process along with the calls, never as another chat answer.
+    if (reported && kept.text && kept.text !== current.text)
+      kept.process.push({ type: "text", text: kept.text });
     const activity = {
       ...(kept.activity.length === 0 ? {} : { activity: kept.activity }),
       ...(kept.process.length === 0 ? {} : { process: kept.process }),
     };
-    if (this.#closing && outcome.end.status === "aborted") {
+    if (reported) {
+      this.#timeline.finish(reply.id, {
+        status: "done",
+        thinking: kept.thinking,
+        data: { ...base, ...activity },
+      });
+    } else if (this.#closing && outcome.end.status === "aborted") {
       this.#timeline.finish(reply.id, {
         status: "failed",
         text: kept.text || RESTART_TEXT,
@@ -1668,7 +1679,9 @@ export class Engine {
     const base = { ...current.data };
     delete base.ask;
     const said = messageOf(error);
-    if (error instanceof Unavailable)
+    if (current.data.taskReport === true)
+      this.#timeline.finish(reply.id, { status: "done" });
+    else if (error instanceof Unavailable)
       this.#timeline.finish(reply.id, {
         status: "failed",
         text: said,
