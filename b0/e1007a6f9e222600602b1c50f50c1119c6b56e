@@ -1,0 +1,27 @@
+apps/client/test/runtimes.test.tsx
+  s_8c6bcc42f9642b::t_eeef6fac3e08d0 76-77,79-80,82-83,85-86
+  s_8c6bcc42f9642b::t_f6429fb07053bf 78,81,87-88
+apps/client/src/pages/settings/runtimes/status.ts
+  s_8c6bcc42f9642b::t_eeef6fac3e08d0 2,99
+apps/client/test/fixtures/runtimes.tsx
+  s_8c6bcc42f9642b::t_eeef6fac3e08d0 273,278-281,283-284,287
+  s_8c6bcc42f9642b::t_6899e9371c7b62 285
+apps/client/src/pages/settings/navigation.tsx
+  s_8c6bcc42f9642b::t_689c7b9662b725 55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b0e1007a6f9e222600602b1c50f50c1119c6b56e",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
