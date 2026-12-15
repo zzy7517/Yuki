@@ -1,0 +1,47 @@
+apps/host/test/runtime-models.test.ts
+  s_2a6cd855e0e4ec::t_646ff5fdaaa5a9 1-77
+apps/client/src/pages/settings/agents/general.tsx
+  s_01bc54d279b4ad::t_f4aeb8c4f583b4 47,58,60-68,246
+apps/client/src/pages/settings/agents/form.ts
+  s_01bc54d279b4ad::t_f76c370070126e 16,23,44-54,70-73,146-180,183-187,226,228,242-243,251-266,269-274,280-296,298-303,305-318,321-341,347,351-354,492
+apps/client/src/pages/settings/runtimes/status.ts
+  s_01bc54d279b4ad::t_204252400655cd 73-119
+apps/client/test/agent-models.test.tsx
+  s_01bc54d279b4ad::t_0318b1316df668 150-201
+apps/client/test/fixtures/agent-models.tsx
+  s_01bc54d279b4ad::t_a4c4056b3b21cc 50-55,61-99,103-105
+apps/host/src/product.ts
+  s_01bc54d279b4ad::t_9ca8fa77645dfe 771-772,774-788,790-792
+apps/host/src/ssh/runtimes.ts
+  s_01bc54d279b4ad::t_f040c78afbb06c 693-697,867-900,902-907,911-921,939-941
+packages/client-contracts/src/operations.ts
+  s_01bc54d279b4ad::t_f5f0d0c710b99a 478-488
+packages/client-contracts/src/product.ts
+  s_01bc54d279b4ad::t_0c95489962dce6 570-573,576-581,596-600
+packages/runtimes/test/offer.test.ts
+  s_01bc54d279b4ad::t_a56a21975104c2 29-57,183-216
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0307f5d22b80251a99c86e8613b741d9f6659c45",
+  "prompts": {},
+  "sessions": {
+    "s_01bc54d279b4ad": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2772e-1279-7f60-b302-ac9dbf39dee3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    },
+    "s_2a6cd855e0e4ec": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3296db9e-f91f-4991-aa5b-dee481941f07",
+        "model": "unknown"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
