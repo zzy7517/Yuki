@@ -68,3 +68,14 @@ export interface ChildView {
   state: "opening" | "running" | "idle" | "closed";
   report?: { turn: number; text: string; outcome: string; shared: boolean };
 }
+
+/** A task reported by the runtime itself, independent of host-created subagents. */
+export interface NativeChildView {
+  id: string;
+  name: string;
+  status: "pending" | "running" | "paused" | "completed" | "failed" | "stopped";
+  background?: boolean;
+  model?: string;
+  output?: string;
+  summary?: string;
+}

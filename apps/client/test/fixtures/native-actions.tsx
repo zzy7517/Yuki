@@ -12,7 +12,20 @@ function Fixture() {
       "sessions.first": {
         version: 1,
         revisions: {},
-        sections: { liveFacts: { goals: false }, subagents: [] },
+        sections: {
+          liveFacts: { goals: false },
+          subagents: [],
+          nativeChildren: [
+            {
+              id: "x",
+              name: "Review",
+              model: "mini",
+              status: "completed",
+              background: true,
+              output: "Native reply",
+            },
+          ],
+        },
       },
       agents: {
         version: 1,

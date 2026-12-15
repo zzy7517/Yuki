@@ -82,6 +82,7 @@ import { messageOf, newId, type Row, type Store } from "../store";
 import { publish } from "../wire";
 import { aggregateSessionUsage } from "../usage/aggregate";
 import { PriceCatalog } from "../usage/pricing";
+import { NativeChildren } from "./native-children";
 import { Children } from "./children";
 import { sessionTitle } from "./title";
 import { restored, SessionContext, type ContextSaved } from "./context";
@@ -565,6 +566,7 @@ export interface TurnOptions extends Omit<TurnOpen, "onAsk"> {
  * as it arrives and handed to `onCommit`; the turn's end is what `prompt` waits for.
  */
 export class Live {
+  readonly nativeChildren = new NativeChildren();
   readonly children = new Children(() => {
     this.#onChange(this);
     this.#armIdle();
@@ -1316,6 +1318,7 @@ export class Live {
     this.#remoteSeq = event.seq;
     if (event.kind === "usage" && event.seq <= this.#replayedUsage) return;
     const active = this.#turn;
+    if (this.nativeChildren.see(event, this.session.id)) this.#onChange(this);
     if (this.record.runtime === "codex") {
       if (event.sessionId !== this.session.id) {
         if (!active || (event.kind !== "model" && event.kind !== "usage"))
@@ -3566,6 +3569,8 @@ export class Sessions {
         // How fast the model writes, while a runtime session is open to be asked.
         rate: () => this.#live.get(record.id)?.rate() ?? null,
         tasks: () => this.#live.get(record.id)?.tasks() ?? [],
+        nativeChildren: () =>
+          this.#live.get(record.id)?.nativeChildren.view() ?? [],
         subagents: () => this.#live.get(record.id)?.children.view() ?? [],
         nativeGoal: () => this.#live.get(record.id)?.nativeGoal() ?? null,
         ledger: () => this.#live.get(record.id)?.ledger() ?? null,
@@ -3576,6 +3581,7 @@ export class Sessions {
             effort: live.session.effort().value,
             serviceTier: live.session.serviceTier().value,
             goals: live.session.goal !== undefined,
+            attribution: live.session.capabilities.attribution,
           };
         },
       }),

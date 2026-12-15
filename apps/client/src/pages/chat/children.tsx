@@ -1,5 +1,6 @@
 import type {
   ChildView,
+  NativeChildView,
   SessionArgs,
   AgentResults,
 } from "@eta/client-contracts";
@@ -15,6 +16,18 @@ export function ChildSessions(props: { session: string; agentId: string }) {
   const host = useHost();
   const target = () => "sessions." + props.session;
   const children = () => host.section<ChildView[]>(target(), "subagents") ?? [];
+  const native = () =>
+    host.section<NativeChildView[]>(target(), "nativeChildren") ?? [];
+  const attribution = () =>
+    host.section<{ attribution?: string }>(target(), "liveFacts")?.attribution;
+  const nativeStatus = () => ({
+    running: t("Running", "运行中"),
+    pending: t("Waiting", "等待中"),
+    paused: t("Paused", "已暂停"),
+    completed: t("Completed", "已完成"),
+    failed: t("Failed", "失败"),
+    stopped: t("Stopped", "已停止"),
+  });
   const open = signal(false);
   const selected = signal("");
   const task = signal("");
@@ -87,10 +100,59 @@ export function ChildSessions(props: { session: string; agentId: string }) {
         <Button
           tone="ghost"
           size={control.sm}
-          label={t("Subagents", "子智能体") + " · " + children().length + "/2"}
+          label={
+            t("Subagents", "子智能体") +
+            " · " +
+            (native().length + children().length)
+          }
           onPress={() => open.set(!open())}
         />
         <If when={open()}>
+          <If when={native().length > 0}>
+            <Label variant="small">
+              {t("Recent runtime tasks", "最近的原生子任务")}
+            </Label>
+            <Each of={native()} key={(item) => item.id}>
+              {(item) => (
+                <View style={{ gap: space[2] }}>
+                  <Label variant="small">{item().name}</Label>
+                  <Label variant="caption" tone="muted">
+                    {[
+                      nativeStatus()[item().status],
+                      item().background ? t("Background", "后台") : "",
+                      item().model,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </Label>
+                  <If when={item().summary}>
+                    {(summary) => <Label variant="caption">{summary()}</Label>}
+                  </If>
+                  <If when={item().output}>
+                    {(output) => (
+                      <View selectable>
+                        <Label variant="caption">{output()}</Label>
+                      </View>
+                    )}
+                  </If>
+                </View>
+              )}
+            </Each>
+          </If>
+          <If when={attribution() === "opaque"}>
+            <Label variant="caption" tone="muted">
+              {t(
+                "This runtime only identifies the parent in its event stream.",
+                "该运行时的事件流仅标识主智能体。",
+              )}
+            </Label>
+          </If>
+          <Label variant="small">
+            {t("Manually started", "手动派发") +
+              " · " +
+              children().length +
+              "/2"}
+          </Label>
           <Label variant="caption" tone="muted">
             {t(
               "Children work independently in the same folder. Only shared reports enter this chat. Closing the session releases its children.",

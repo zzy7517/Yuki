@@ -29,8 +29,12 @@ test("subagent results appear without sending them to the parent", async () => {
     height: 844,
     locale: "en-US",
   });
-  await app.waitFor("label:Subagents · 0/2");
-  await app.press("label:Subagents · 0/2");
+  await app.waitFor("label:Subagents · 1");
+  await app.press("label:Subagents · 1");
+  await app.waitFor("text:Native reply");
+  expect(app.texts()).toContain("Completed · Background · mini");
+  expect(app.texts()).toContain("Manually started · 0/2");
+  expect(app.shows("label:Send report to chat")).toBe(false);
   await app.type("label:Task or follow-up", "Read the tests");
   await app.press("label:Start subagent");
   await app.waitFor("text:Test result");
