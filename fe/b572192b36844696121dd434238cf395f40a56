@@ -1,0 +1,25 @@
+apps/host/src/ssh/hosts.ts
+  s_8c6bcc42f9642b::t_d13fb1a3d3acb6 974-976,987-988
+apps/host/src/ssh/run.ts
+  s_8c6bcc42f9642b::t_f7fcb59882e649 591-596
+apps/host/test/ssh-agents.test.ts
+  s_8c6bcc42f9642b::t_64733e2c3787e1 1559
+apps/host/test/ssh-connection.test.ts
+  s_8c6bcc42f9642b::t_55d5d9ed4f8feb 26,863-866,881-885,889
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "feb572192b36844696121dd434238cf395f40a56",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
