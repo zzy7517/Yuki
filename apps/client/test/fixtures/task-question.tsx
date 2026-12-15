@@ -32,6 +32,7 @@ const run: TaskRunView = {
 };
 
 const task = {
+  executionConversationId: "execution",
   id: "t1",
   number: 1,
   title: "Cut the release branch",
@@ -98,6 +99,23 @@ function Fixture() {
           version: 1,
           revisions: {},
           sections: { list: [task], archived: [] },
+        },
+        "conversations.execution": {
+          version: 1,
+          revisions: {},
+          sections: {
+            members: [
+              { agentId: "ada", status: "idle", sessionId: null, lastSeq: 0 },
+            ],
+            info: {
+              id: "execution",
+              kind: "group",
+              stewardId: "ada",
+              projectId: "p-primary",
+              projectIds: ["p-primary"],
+            },
+            timeline: { messages: [], hasMore: false, held: [] },
+          },
         },
         "tasks.t1": {
           version: 1,

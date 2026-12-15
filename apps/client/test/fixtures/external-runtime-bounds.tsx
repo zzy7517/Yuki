@@ -253,6 +253,7 @@ const run: TaskRunView = {
 };
 
 const primaryTask: BoardTaskDetail = {
+  executionConversationId: "execution",
   id: "t-primary",
   number: 1,
   title: "Studio task",
@@ -300,6 +301,7 @@ const extProposal: CaptainOperationView = {
 
 function Fixture() {
   const host = createHost();
+  host.address.set({ origin: "http://example.invalid" });
   const calls = signal<string[]>([]);
   const log: string[] = [];
   const page = UrlScheme.url()?.split("/").at(-1) ?? "new-agent";
@@ -313,7 +315,7 @@ function Fixture() {
       "conversations.create",
       "conversations.invite",
       "tasks.create",
-      "tasks.comment",
+      "conversations.send",
       "places.resolve",
       "places.search",
       "places.list",
@@ -354,6 +356,23 @@ function Fixture() {
         version: 1,
         revisions: {},
         sections: { list: [primaryTask] },
+      },
+      "conversations.execution": {
+        version: 1,
+        revisions: {},
+        sections: {
+          members: [
+            { agentId: "a-ada", status: "idle", sessionId: null, lastSeq: 0 },
+          ],
+          info: {
+            id: "execution",
+            kind: "group",
+            stewardId: "a-ada",
+            projectId: "p-primary",
+            projectIds: ["p-primary"],
+          },
+          timeline: { messages: [], hasMore: false, held: [] },
+        },
       },
       "tasks.t-primary": {
         version: 1,

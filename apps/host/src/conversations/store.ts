@@ -227,6 +227,8 @@ export class Conversations {
   create(
     input: NewConversation,
     deps: {
+      /** A historical task can outlive its executor and remains readable without a member. */
+      taskId?: string;
       projects: readonly ProjectRecord[];
       agentOf: (agentId: string) => AgentSnapshot | undefined;
     },
@@ -239,7 +241,7 @@ export class Conversations {
       if (deps.agentOf(id) === undefined)
         throw new Refusal("unknown_agent", `no agent is ${id}`, { id });
     // A conversation nobody is in would be an empty room.
-    if (known.length === 0)
+    if (known.length === 0 && !deps.taskId)
       throw new Refusal(
         "no_members",
         "a conversation needs at least one member",
@@ -272,6 +274,7 @@ export class Conversations {
     const now = this.#now();
     const record: ConversationRecord = {
       id: newId(),
+      ...(deps.taskId ? { taskId: deps.taskId } : {}),
       projectId: project.id,
       projectIds: [project.id, ...others.map((one) => one.id)],
       kind: "group",
@@ -291,8 +294,9 @@ export class Conversations {
     };
     this.#store.transaction(() => {
       this.#store.run(
-        "INSERT INTO conversation (id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, 'group', ?, ?, 0, '', '', ?, 0, 0, 0, ?, ?)",
+        "INSERT INTO conversation (id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, ?, 'group', ?, ?, 0, '', '', ?, 0, 0, 0, ?, ?)",
         record.id,
+        record.taskId ?? null,
         record.projectId,
         record.name,
         record.nameSource,

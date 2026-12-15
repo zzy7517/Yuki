@@ -31,33 +31,13 @@ for (const [surface, width] of surfaces) {
     expect(app.texts()).toContain("In progress");
     const before = app.layout(trigger)!;
     expect(before).not.toBeNull();
-    // On its page at 1440 a task that comes into review gets the review card above its properties:
-    // the trigger steps down once with the choice, and from there stays where it is, as everywhere.
-    const reviewCard = surface === "page" && width === 1440;
-    const homeY: { at: number | null } = { at: reviewCard ? null : before.y };
-    const beforeExecutor = reviewCard
-      ? app.layout("text:Executor")!.y - before.y
-      : null;
-    const beforeDescription =
-      surface === "page" && width === 1024
-        ? app.layout("text:Add POST /api/login.")
-        : null;
     const checkStable = () => {
       const current = app.layout(trigger)!;
-      homeY.at ??= current.y;
-      expect(current.y).toBe(homeY.at);
+      expect(current.y).toBe(before.y);
       expect(current.height).toBe(before.height);
       expect(app.shows("id:optimistic-status")).toBe(false);
       expect(app.texts()).not.toContain("Saving…");
       expect(app.texts()).not.toContain("Saved");
-      if (beforeExecutor !== null) {
-        expect(app.layout("text:Executor")!.y - current.y).toBe(beforeExecutor);
-      }
-      if (beforeDescription) {
-        expect(app.layout("text:Add POST /api/login.")?.y).toBe(
-          beforeDescription.y,
-        );
-      }
     };
 
     await app.press(trigger);
@@ -138,7 +118,7 @@ for (const [surface, width] of surfaces) {
 
 test("panel at 390px: the status opens the phone's sheet, the same seven, and a choice is sent", async () => {
   const app = await openOn("panel", 390);
-  const actionsSelector = "label:Task actions";
+  const actionsSelector = "id:task-chat-context";
   const before = app.layout(trigger)!;
   const beforeActions = app.layout(actionsSelector)!;
   expect(before).not.toBeNull();
@@ -166,7 +146,7 @@ test("panel at 390px: the status opens the phone's sheet, the same seven, and a 
   const checkPhoneStable = () => {
     const current = app.layout(trigger)!;
     const currentActions = app.layout(actionsSelector)!;
-    // Measure offset within TaskTopBar because the fixture's "Sent:" line wraps at 390px.
+    // Measure offset within the chat header because the fixture's "Sent:" line wraps at 390px.
     expect(current.y - currentActions.y).toBe(beforeOffset);
     expect(current.height).toBe(before.height);
     expect(app.shows("id:optimistic-status")).toBe(false);

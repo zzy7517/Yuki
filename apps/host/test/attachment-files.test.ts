@@ -309,12 +309,11 @@ describe("a comment with a file", () => {
         })
       ).tasks[0]!;
       const file = await attach(world, "tasks", made.id, "upload-5", PICTURE);
-      const { activity } = await world.call<TaskResults["comment"]>(
-        "tasks",
-        "comment",
-        { taskId: made.id, body: "", attachments: [file.id] },
-      );
-      expect(activity.data.attachments).toEqual([file]);
+      const { message } = await world.sendTask(made.id, {
+        text: "",
+        attachments: [file.id],
+      });
+      expect(message.data.attachments).toEqual([file]);
       // The comment reaches the executor — as words of the run it woke, or into the turn that is
       // going — and what it carries is a path the agent can open.
       await until(
@@ -335,11 +334,7 @@ describe("a comment with a file", () => {
         })
       ).tasks[0]!;
       await refused(
-        world.call("tasks", "comment", {
-          taskId: other.id,
-          body: "here",
-          attachments: [file.id],
-        }),
+        world.sendTask(other.id, { text: "here", attachments: [file.id] }),
         "unknown_attachment",
       );
       // The picture is read back as the port serves it, by both doors.

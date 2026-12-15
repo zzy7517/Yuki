@@ -402,7 +402,7 @@ export function registerProduct(deps: ProductDeps): Product {
     | ((reply: import("./conversations/store").MessageRecord) => void)
     | undefined;
   const engine = new EngineClass({
-    sendTask: (taskId, input, id) => tasks.send(taskId, input, id),
+    sendTask: (taskId, write) => tasks.send(taskId, write),
     stopTask: (taskId, runId) => tasks.stopTurn(taskId, runId),
     store,
     agents,

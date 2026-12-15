@@ -5,10 +5,9 @@ import type {
   PluginView,
   RoutineInfo,
   RoutineSummary,
-  TaskActivityView,
 } from "@eta/client-contracts";
 import { mount, signal, Storage, View } from "nsh";
-import { Button, colors, Label, row, SmoothScroll } from "../../src/components";
+import { Button, colors, Label, row } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { space } from "../../src/components/tokens";
 import { StewardMenu } from "../../src/pages/chat/members";
@@ -17,13 +16,6 @@ import { PluginEnabled } from "../../src/pages/plugins/plugin-name";
 import { Routines } from "../../src/pages/routines/routines";
 import { ArchiveSettings } from "../../src/pages/settings/archive";
 import { ModelSourceList } from "../../src/pages/settings/models/source-list";
-import { TaskActivity } from "../../src/pages/tasks/activity";
-import {
-  createTaskDetailState,
-  type TaskDetailState,
-} from "../../src/pages/tasks/task-detail-state";
-import { TaskCommentBox } from "../../src/pages/tasks/task-fields";
-import { TaskOverview } from "../../src/pages/tasks/task-overview";
 import { createHost, Host } from "../../src/services/host";
 
 const now = Date.UTC(2026, 10, 24, 12, 0);
@@ -121,12 +113,7 @@ function Fixture(props: { mode: string }) {
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: [
-      "routines.update",
-      "tasks.comment",
-      "tasks.update",
-      "tasks.unarchive",
-    ],
+    ops: ["routines.update", "tasks.unarchive"],
     targets: {
       agents: {
         version: 1,
@@ -345,78 +332,6 @@ function Fixture(props: { mode: string }) {
                 },
               };
             });
-          } else if (target === "tasks" && action === "update") {
-            const payload = args as {
-              taskId: string;
-              title?: string;
-              description?: string;
-            };
-            host.state.update((state) => {
-              const currentTask = state.targets["tasks.t1"]?.sections
-                .task as BoardTaskDetail;
-              const currentList = state.targets.tasks?.sections
-                .list as BoardTaskDetail[];
-              const patch = {
-                ...(payload.title !== undefined
-                  ? { title: payload.title }
-                  : {}),
-                ...(payload.description !== undefined
-                  ? { description: payload.description }
-                  : {}),
-              };
-              return {
-                ...state,
-                targets: {
-                  ...state.targets,
-                  tasks: {
-                    ...state.targets.tasks!,
-                    sections: {
-                      ...state.targets.tasks!.sections,
-                      list: currentList.map((item) =>
-                        item.id === payload.taskId
-                          ? { ...item, ...patch }
-                          : item,
-                      ),
-                    },
-                  },
-                  "tasks.t1": {
-                    ...state.targets["tasks.t1"]!,
-                    sections: {
-                      ...state.targets["tasks.t1"]!.sections,
-                      task: { ...currentTask, ...patch },
-                    },
-                  },
-                },
-              };
-            });
-          } else if (target === "tasks" && action === "comment") {
-            const payload = args as { body: string; clientId?: string };
-            host.state.update((state) => {
-              const currentActivity = state.targets["tasks.t1"]?.sections
-                .activity as TaskActivityView[];
-              const rowItem: TaskActivityView = {
-                id: payload.clientId ?? `comment-${currentActivity.length + 1}`,
-                kind: "comment",
-                actor: { kind: "user", agentId: null },
-                body: payload.body,
-                runId: null,
-                data: {},
-                createdAt: now,
-              };
-              return {
-                ...state,
-                targets: {
-                  ...state.targets,
-                  "tasks.t1": {
-                    ...state.targets["tasks.t1"]!,
-                    sections: {
-                      ...state.targets["tasks.t1"]!.sections,
-                      activity: [...currentActivity, rowItem],
-                    },
-                  },
-                },
-              };
-            });
           }
           resolve({} as never);
         });
@@ -449,9 +364,6 @@ function Fixture(props: { mode: string }) {
           <Button label="Resolve" onPress={flushOk} />
           <Button label="Reject" onPress={flushFail} />
           <Label>{`Calls: ${calls().length}`}</Label>
-          <If when={props.mode === "task-comment"}>
-            <Label>{`Last call: ${calls().at(-1) ?? ""}`}</Label>
-          </If>
         </View>
 
         <If when={props.mode === "plugin"}>
@@ -513,70 +425,9 @@ function Fixture(props: { mode: string }) {
           />
         </If>
 
-        <If when={props.mode === "task"}>
-          <TaskOverviewHarness mode="overview" />
-        </If>
-
-        <If when={props.mode === "task-comment"}>
-          <TaskOverviewHarness mode="comment" />
-        </If>
-
         <NotificationHost />
       </View>
     </Host.Provider>
-  );
-}
-
-function TaskOverviewHarness(props: { mode: "overview" | "comment" }) {
-  const state: TaskDetailState = createTaskDetailState({
-    id: "t1",
-    layout: "desktop",
-  });
-  return (
-    <If
-      when={props.mode === "overview"}
-      else={
-        <View style={{ flex: 1, gap: space[8] }}>
-          <SmoothScroll style={{ flex: 1 }}>
-            <Label>{`Activity count: ${state.activity().length}`}</Label>
-            <TaskActivity
-              heading="desktop"
-              entries={state.activity()}
-              runs={[]}
-              createdBy={state.task()!.createdBy}
-              onLog={() => {}}
-              onTask={() => {}}
-            />
-          </SmoothScroll>
-          <TaskCommentBox state={state} />
-        </View>
-      }
-    >
-      <View style={{ flex: 1, gap: space[8] }}>
-        <View style={{ ...row, gap: space[8] }}>
-          <Button
-            label="Rename task"
-            onPress={() => {
-              state.editTitle.set("Updated title");
-              state.renaming.set(true);
-              state.saveTitle();
-            }}
-          />
-          <Button
-            label="Save description"
-            onPress={() => state.saveDescription("Updated description")}
-          />
-        </View>
-        <View style={{ flex: 1 }}>
-          <TaskOverview
-            item={state.task()!}
-            layout="desktop"
-            onTask={() => {}}
-            state={state}
-          />
-        </View>
-      </View>
-    </If>
   );
 }
 

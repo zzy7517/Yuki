@@ -1,6 +1,5 @@
 import { mount, Storage, View } from "nsh";
 import { Compact, Label, Markdown, Modal } from "../../src/components";
-import { TaskTopBar } from "../../src/pages/tasks/top-bar";
 
 // One part of the app (storage `region`): "compact" as a side panel declares it, "regular" as the
 // main area is, or "off" (a `Compact when={false}`, a list that is the page on a phone). Inside
@@ -23,7 +22,6 @@ const markdown = [
 function Part(props: { dialog: boolean }) {
   return (
     <View style={{ gap: 8, padding: 8 }}>
-      <TaskTopBar number={7} inset={12} onBack={() => {}} />
       <Label>Plain label</Label>
       <Markdown value={markdown} />
       <If when={props.dialog}>

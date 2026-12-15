@@ -138,13 +138,12 @@ test("NewTask excludes cross-machine external agents from Executor choices", asy
   expect(app.shows("label:DaemonAcp")).toBe(false);
 });
 
-test("task comment @ mentions exclude cross-machine external agents", async () => {
+test("task chat does not offer any agent mentions", async () => {
   const app = await openPage("task-detail");
-  await app.waitFor("label:Comment");
-  await app.type("label:Comment", "@");
-  await app.waitFor("label:Mention Ada");
-  expect(app.shows("label:Mention Ada")).toBe(true);
-  expect(app.shows("label:Mention PrimaryClaude")).toBe(true);
+  await app.waitFor("id:conversation-composer");
+  await app.type("id:eta-editor", "@");
+  expect(app.shows("label:Mention Ada")).toBe(false);
+  expect(app.shows("label:Mention PrimaryClaude")).toBe(false);
   expect(app.shows("label:Mention DaemonAcp")).toBe(false);
 });
 

@@ -5,7 +5,8 @@ import type {
 } from "@eta/client-contracts";
 import { mount, signal, View, windowSize } from "nsh";
 import { Button } from "../../src/components";
-import { TaskRunLog } from "../../src/pages/tasks/run-log";
+import { MemberRun } from "../../src/pages/chat/run/member-run";
+import { RunPanel } from "../../src/pages/chat/run/run-panel";
 import { createHost, Host } from "../../src/services/host";
 
 const at = Date.UTC(2026, 10, 21, 9, 30);
@@ -115,16 +116,20 @@ function Fixture() {
       <View>
         <Button label="View process" onPress={() => open.set(true)} />
         <If when={open()}>
-          <TaskRunLog
-            run={run}
-            runs={[run]}
-            executor="Bo"
-            agentId="bo"
-            layout={layout()}
-            stopping={false}
-            onStop={() => {}}
+          <RunPanel
+            title="Bo"
+            phone={layout() === "phone"}
             onClose={() => open.set(false)}
-          />
+          >
+            <MemberRun
+              session="s-task"
+              agentId="bo"
+              executorName="Bo"
+              taskRun={run}
+              phone={layout() === "phone"}
+              onClose={() => open.set(false)}
+            />
+          </RunPanel>
         </If>
       </View>
     </Host.Provider>

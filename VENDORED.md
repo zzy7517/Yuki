@@ -122,7 +122,7 @@ eta's MIT licence.
   `assets/Eta-Logo.{ico,png,svg}` were removed.
 - The word "Eta" as the name of the app in the user's hand, in the message catalogs:
   `src/i18n/index.ts`, `src/i18n/messages/{chat,connection,onboarding,machines,updates}.ts`,
-  and where the client said it in code: `src/pages/tasks/{creator,activity}.tsx`, where what the
+  and where the client said it in code: `src/pages/tasks/creator.tsx`, where what the
   host writes on a task's timeline by itself (a status it gave a parent, an archive, a block) is
   the app's doing, under its own name. What names eta's own host software, its files and its
   services (`eta-host`, the daemon a machine installs, `~/.eta/…`, the token plan, the gateway) is
@@ -189,7 +189,7 @@ with the key that keeps each part out.
 | `models`         | `providers.*`, `llm.*`                 | Model services, model sources, a provider's detail, an agent's model fields | `src/pages/settings/models/` (9 files), `src/i18n/messages/model-sources.ts`                                                                                               |
 | `externalAgents` | `acp.*`                                | External agents (ACP)                                                       | `src/pages/settings/external-agent{,-form,-list}.tsx`                                                                                                                      |
 | `upgrade`        | `upgrade.*`                            | Update, the host's and the app's                                            | `src/pages/settings/updates/` (11 files)                                                                                                                                   |
-| `attachments`    | `conversations.attach`, `tasks.attach` | The attach button of the composer, and of a task's comment box              | parts of `src/pages/chat/composer.tsx`, `src/pages/tasks/comment-files.ts`                                                                                                 |
+| `attachments`    | `conversations.attach`, `tasks.attach` | The shared composer and the task description editor                         | parts of `src/pages/chat/composer.tsx`, `src/pages/tasks/description-box.tsx`                                                                                              |
 
 **MCP servers.** The host keeps one catalog (`mcp`, `src/pages/settings/mcp/`): a name, a stdio
 command or an http/sse URL, whether it is on, and which agents receive it. The page adds, edits,

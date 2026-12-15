@@ -41,6 +41,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { disallowedToolsFor } from "../src/sessions";
+import { TaskStore } from "../src/tasks/store";
 import { section, until } from "./client";
 import { reads } from "./sentence";
 import {
@@ -506,7 +507,7 @@ function brief(
       ? undefined
       : `## The project\n\nThe user's own description of the project you are working in, written for the agents that take its tasks:\n\n${project}`,
     `## Where you work\n\n${workingIn(cwd, branch)}`,
-    `## Reporting\n\n${REPORTING}\n- The user may comment on the task while you work; their comments reach you as messages, and a comment left once this run has ended wakes another one, in this session. Other agents the user mentions on the task answer in its thread; their answers reach you while you work.\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.\n- get_task shows the whole task with its timeline.`,
+    `## Reporting\n\n${REPORTING}\n- The user may send you messages while you work. A follow-up after you finish starts another run in this session.\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.\n- get_task shows the whole task with its timeline.`,
   ]
     .filter((part) => part !== undefined)
     .join("\n\n");
@@ -540,8 +541,8 @@ function carryOn(
   ].join("\n\n");
 }
 
-/** What an agent mentioned on a task is told, before the comment that called it. */
-function mentioned(
+/** The task creator receives the result for review. */
+function reviewBrief(
   task: BoardTaskView,
   name: string,
   executor: string | undefined,
@@ -550,10 +551,10 @@ function mentioned(
   description: string,
 ): string {
   return [
-    `You are ${name}, and you were mentioned on task #${task.number}, "${task.title}". ${executor === undefined ? "Another agent" : executor} is its executor and does the work; the user asked for you in the task's thread. You are not taking the task over: read it, look at the work if that helps, and answer.`,
+    `You are ${name}. Review the result of task #${task.number}, "${task.title}", which you created. ${executor ?? "Another agent"} executed the task. Read the work and give feedback.`,
     `## The task\n\n${description.trim() === "" ? "(no description)" : description.trim()}`,
-    `## Where the work is\n\n${cwd}${branch === null ? "" : ` (the branch ${branch})`}. The executor works there too: change nothing unless the comment asks you to.`,
-    `## Answering\n\n- comment_task posts your answer in the task's thread, in your name; the user and the executor read it there. When you have answered, stop: there is nothing to finish, and you are woken again in this session the next time you are mentioned.\n- If you stop without comment_task, what you said last is posted as your answer.\n- get_task shows the whole task with its timeline.`,
+    `## Where the work is\n\n${cwd}${branch === null ? "" : ` (the branch ${branch})`}. The executor works there too. Leave the work unchanged during review.`,
+    `## Answering\n\n- comment_task posts your answer in the task's thread, in your name; the user and the executor read it there. Stop once you have posted your review.\n- If you stop without comment_task, what you said last is posted as your answer.\n- get_task shows the whole task with its timeline.`,
     "What you were asked is below.",
   ].join("\n\n");
 }
@@ -619,6 +620,60 @@ const commentFrom = (who: string, number: number, body: string): string =>
 /* ---------------------------------------------------------------- starting and reporting */
 
 describe("a task's execution chat", () => {
+  it("opens projectless notes and tasks whose executor was deleted read-only", async () => {
+    const ada = model(finishes("Should never run."));
+    const { world, project } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    let next: World | undefined;
+    try {
+      const store = new TaskStore(world.host.store);
+      const note = store.create({ title: "Old note", status: "done" });
+      const task = store.create({
+        title: "Missing executor",
+        projectId: project.id,
+        assigneeAgent: "gone",
+        status: "in_review",
+      });
+      for (const item of [note, task])
+        store.record(
+          item.id,
+          "comment",
+          { kind: "user", agentId: null },
+          { body: "Keep this history." },
+        );
+      await world.halt();
+      next = await World.start({
+        dataDir: world.dataDir,
+        runtimes: registryOf(claude(ada.turn)),
+      });
+      const id = (await page(next, task.id)).executionConversationId!;
+      await next.follow(`conversations.${id}`);
+      expect(next.members(id)).toEqual([]);
+      expect(next.timeline(id).map((m) => m.text)).toEqual([
+        "Missing executor",
+        "Keep this history.",
+      ]);
+      await expect(
+        next.sendTask(task.id, { text: "hello" }),
+      ).rejects.toMatchObject({ problem: { code: "task_unavailable" } });
+      await page(next, note.id);
+      const history = section<import("@eta/client-contracts").TimelineSection>(
+        next.client,
+        `tasks.${note.id}`,
+        "timeline",
+      );
+      expect(history?.messages.map((m) => m.text)).toEqual([
+        "Old note",
+        "Keep this history.",
+      ]);
+      expect(ada.told).toHaveLength(0);
+    } finally {
+      await next?.halt();
+      await world.stop();
+    }
+  });
   it("imports an existing session once and reopens the same chat without running the task", async () => {
     const ada = model(finishes("Finished the work."));
     const runtimes = registryOf(claude(ada.turn));
@@ -634,7 +689,12 @@ describe("a task's execution chat", () => {
       });
       const detail = await page(world, made.id);
       const run = await runIs(world, made.id, "completed");
-      // Simulate a database with the pre-chat task, its comments and its CLI transcript.
+      // Simulate a pre-chat task with the original inline activity bodies and CLI transcript.
+      world.host.store.run(
+        `UPDATE task_activity SET body = (SELECT text FROM message WHERE id=message_id), message_id=NULL
+         WHERE task_id=? AND message_id IS NOT NULL`,
+        made.id,
+      );
       world.host.store.run(
         "DELETE FROM conversation WHERE id=?",
         detail.executionConversationId!,
@@ -1019,10 +1079,7 @@ describe("a task's run", () => {
       const first = await runIs(world, made.id, "completed");
       await taskIs(world, made.id, "in_review");
 
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Please add a goodbye too.",
-      });
+      await world.sendTask(made.id, { text: "Please add a goodbye too." });
       // Back at work: the status follows the run that starts, not the comment.
       const second = await runIs(world, made.id, "running", 1);
       expect(await taskIs(world, made.id, "in_progress")).toMatchObject({
@@ -1100,10 +1157,7 @@ describe("a task's run", () => {
 
       // A run that carries the task on is told where the task stands: the project is above it
       // already, and is not said again.
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Add a goodbye too.",
-      });
+      await world.sendTask(made.id, { text: "Add a goodbye too." });
       const second = await runIs(world, made.id, "completed", 1);
       expect(second).toMatchObject({ continuesRunId: first.id });
       expect(ada.told).toHaveLength(2);
@@ -1132,10 +1186,7 @@ describe("a task's run", () => {
       const run = await runIs(world, made.id, "running");
       await turnUnderWay(world, run.sessionId!);
 
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Make it two lines.",
-      });
+      await world.sendTask(made.id, { text: "Make it two lines." });
       await runIs(world, made.id, "completed");
 
       // One run: the comment joined the turn that was working.
@@ -1170,11 +1221,7 @@ describe("a task's run", () => {
       const run = await runIs(world, made.id, "running");
       await turnUnderWay(world, run.sessionId!);
 
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Add a goodbye.",
-        delivery: "queue",
-      });
+      await world.sendTask(made.id, { text: "Add a goodbye.", mode: "queue" });
       expect(ada.told[0]!.steered).toEqual([]);
       gate.open();
 
@@ -1198,11 +1245,12 @@ describe("a task's run", () => {
       const run = await runIs(world, made.id, "running");
       await turnUnderWay(world, run.sessionId!);
 
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Start from the new brief.",
-        delivery: "restart",
-      });
+      await world.host.product.tasks.board.postMessage(
+        made.id,
+        "Start from the new brief.",
+        { kind: "user", agentId: null },
+        { delivery: "restart" },
+      );
       expect(await runIs(world, made.id, "interrupted", 0)).toMatchObject({
         id: run.id,
       });
@@ -1226,11 +1274,12 @@ describe("a task's run", () => {
       const run = await runIs(world, made.id, "running");
       await turnUnderWay(world, run.sessionId!);
 
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Just a note.",
-        delivery: "record",
-      });
+      await world.host.product.tasks.board.postMessage(
+        made.id,
+        "Just a note.",
+        { kind: "user", agentId: null },
+        { delivery: "record" },
+      );
       await until(
         () =>
           logOf(world, made.id).some(
@@ -1295,10 +1344,7 @@ describe("a task's run", () => {
       expect(tasksTold(ada).toSorted()).toEqual([1, 2]);
 
       // Said while nothing can read it: it waits with the run, and does not ask for another.
-      await world.call("tasks", "comment", {
-        taskId: made[2]!.id,
-        body: "Also say goodbye.",
-      });
+      await world.sendTask(made[2]!.id, { text: "Also say goodbye." });
       expect(tasksTold(ada).toSorted()).toEqual([1, 2]);
       expect(runsOf(world, made[2]!.id)).toHaveLength(1);
 
@@ -3183,78 +3229,6 @@ describe("the host's tools", () => {
     }
   }, 20_000);
 
-  it("wake an agent the user mentions in a session of its own, and carry its answer to the executor", async () => {
-    const ada = model(async (turn, tools) => {
-      turn.say("Working.");
-      await see(
-        turn,
-        () => turn.steered.some((words) => words.includes("from Grace")),
-        "Grace's answer to reach the executor",
-      );
-      await finishes("Done, with Grace's note.")(turn, tools);
-    });
-    let listed: string[] = [];
-    const grace = model(async (turn, tools) => {
-      const host = served(tools);
-      listed = await host.names();
-      turn.say(
-        (await host.call("comment_task", { body: "In Spanish too." })).text,
-      );
-    });
-    const { world, agent, others, task } = await yard({
-      runtimes: [claude(ada.turn), codex(grace.turn)],
-      others: [{ name: "Grace", runtime: "codex" }],
-    });
-    try {
-      const mention = others[0]!;
-      const made = await task({ title: "Greet", description: "Say hello." });
-      await page(world, made.id);
-      const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
-
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Grace, anything to add?",
-        mentions: [mention.id],
-      });
-      // A run of Grace's own, in a session of its own, in the same worktree.
-      const answer = await runIs(world, made.id, "completed", 1);
-      expect(answer).toMatchObject({
-        agentId: mention.id,
-        continuesRunId: null,
-        workspace: run.workspace,
-      });
-      expect(answer.sessionId).not.toBe(run.sessionId);
-      expect(listed).toEqual(["comment_task", "get_task"]);
-      expect(grace.told).toHaveLength(1);
-      expect(grace.told[0]).toMatchObject({ cwd: run.workspace, served: true });
-      expect(grace.told[0]!.input).toBe(
-        `${mentioned(made, "Grace", "Ada", run.workspace!, "yuki/task-1", "Say hello.")}\n\n${commentFrom("the user", 1, "Grace, anything to add?")}`,
-      );
-      expect(logOf(world, made.id)).toContainEqual(
-        expect.objectContaining({
-          kind: "comment",
-          body: "In Spanish too.",
-          actor: { kind: "agent", agentId: mention.id },
-        }),
-      );
-
-      // The executor heard it in its turn; the task stays the executor's to move.
-      await runIs(world, made.id, "completed", 0);
-      // A run that is working reads all that is said on the task, and carries on.
-      expect(ada.told[0]!.steered).toEqual([
-        commentFrom("the user", 1, "Grace, anything to add?"),
-        commentFrom("Grace", 1, "In Spanish too."),
-      ]);
-      expect(await taskIs(world, made.id, "in_review")).toMatchObject({
-        runStatus: "completed",
-      });
-      expect(agent.id).not.toBe(mention.id);
-    } finally {
-      await world.stop();
-    }
-  });
-
   it("wakes the agent that made a task to look at the result, when the board is set to react to results", async () => {
     const ada = model(finishes("All said."));
     const grace = model(async (turn, tools) => {
@@ -3295,7 +3269,7 @@ describe("the host's tools", () => {
       expect(review.sessionId).not.toBe(run.sessionId);
       expect(grace.told).toHaveLength(1);
       expect(grace.told[0]!.input).toBe(
-        `${mentioned(again, "Grace", "Ada", run.workspace!, "yuki/task-2", "Wave goodbye.")}\n\nThis is not a comment from the user. Ada finished its work on task #2, "Wave", and you made the task, so the result comes to you first. The user is often away: follow it up yourself.\n\n## Result (status: in review)\n\nAll said.\n\n## What to do\n\n- Read the work (get_task shows the task and its timeline) and check it against what the task asked.\n- If it is good, say so in the thread; mark the task done if you may.\n- If it is not, comment on the task what is missing: that carries the executor on.\n- Tell the user only what needs their decision.`,
+        `${reviewBrief(again, "Grace", "Ada", run.workspace!, "yuki/task-2", "Wave goodbye.")}\n\nThis is not a comment from the user. Ada finished its work on task #2, "Wave", and you made the task, so the result comes to you first. The user is often away: follow it up yourself.\n\n## Result (status: in review)\n\nAll said.\n\n## What to do\n\n- Read the work (get_task shows the task and its timeline) and check it against what the task asked.\n- If it is good, say so in the thread; mark the task done if you may.\n- If it is not, comment on the task what is missing: that carries the executor on.\n- Tell the user only what needs their decision.`,
       );
       expect(logOf(world, again.id)).toContainEqual(
         expect.objectContaining({
@@ -3423,10 +3397,7 @@ describe("the agent at work", () => {
 
       // The run over, the session is let go: the task's next run opens it again, where it left
       // off and on the model.
-      await world.call("tasks", "comment", {
-        taskId: greet.id,
-        body: "Greet in Spanish too.",
-      });
+      await world.sendTask(greet.id, { text: "Greet in Spanish too." });
       const second = await runIs(world, greet.id, "completed", 1);
       expect(second.sessionId).toBe(first.sessionId);
       expect(opened).toEqual([
@@ -3462,10 +3433,7 @@ describe("the agent at work", () => {
           waveRun.sessionId,
         ),
       ).toBe(1);
-      await world.call("tasks", "comment", {
-        taskId: wave.id,
-        body: "Wave in Spanish too.",
-      });
+      await world.sendTask(wave.id, { text: "Wave in Spanish too." });
       const again = await runIs(world, wave.id, "completed", 1);
       expect(again).toMatchObject({
         continuesRunId: waveRun.id,
@@ -3887,10 +3855,7 @@ describe("a task carried on", () => {
       // no longer has the conversation.
       firstTurn!.exit(1);
       lost = true;
-      await before.world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Greet in Spanish too.",
-      });
+      await before.world.sendTask(made.id, { text: "Greet in Spanish too." });
       const second = await runIs(before.world, made.id, "completed", 1);
       expect(second).toMatchObject({
         continuesRunId: first.id,
@@ -3927,10 +3892,7 @@ describe("a task carried on", () => {
       });
       try {
         await page(after.world, made.id);
-        await after.world.call("tasks", "comment", {
-          taskId: made.id,
-          body: "And in French.",
-        });
+        await after.world.sendTask(made.id, { text: "And in French." });
         const third = await runIs(after.world, made.id, "completed", 2);
         expect(third).toMatchObject({
           continuesRunId: second.id,
@@ -3944,93 +3906,6 @@ describe("a task carried on", () => {
       }
     } finally {
       await end(true);
-    }
-  });
-});
-
-/* ---------------------------------------------------------------- a mentioned agent */
-
-describe("an agent mentioned on a task", () => {
-  it("has what it said last posted as its answer when it stops without comment_task, and nothing when it said nothing", async () => {
-    const ada = model(async (turn) => {
-      turn.say("Working.");
-      await see(
-        turn,
-        () => turn.steered.some((words) => words.includes("from Grace")),
-        "Grace's answer to reach the executor",
-      );
-      await new Promise<void>((resolve) =>
-        turn.signal.addEventListener("abort", () => resolve(), { once: true }),
-      );
-    });
-    const grace = model(
-      async (turn) => {
-        turn.say("Say hola, and adiós too.");
-      },
-      async () => undefined,
-    );
-    const { world, others, task } = await yard({
-      runtimes: [claude(ada.turn), codex(grace.turn)],
-      others: [{ name: "Grace", runtime: "codex" }],
-    });
-    try {
-      const mention = others[0]!;
-      const made = await task({ title: "Greet", description: "Say hello." });
-      await page(world, made.id);
-      const run = await runIs(world, made.id, "running");
-      await turnUnderWay(world, run.sessionId!);
-
-      // Asked once: it answers in the thread without the tool, and its run is over.
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Grace, anything to add?",
-        mentions: [mention.id],
-      });
-      const answer = await runIs(world, made.id, "completed", 1);
-      expect(answer).toMatchObject({ agentId: mention.id, error: null });
-      expect(grace.told).toHaveLength(1);
-      expect(
-        logOf(world, made.id)
-          .filter((entry) => entry.kind === "comment")
-          .map((entry) => [entry.body, entry.actor.kind]),
-      ).toEqual([
-        ["Grace, anything to add?", "user"],
-        ["Say hola, and adiós too.", "agent"],
-      ]);
-
-      // Asked again, in the same session, it says nothing: nothing is posted for it.
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Grace, and in French?",
-        mentions: [mention.id],
-      });
-      const again = await runIs(world, made.id, "completed", 2);
-      expect(again).toMatchObject({
-        agentId: mention.id,
-        continuesRunId: answer.id,
-        sessionId: answer.sessionId,
-        error: null,
-      });
-      expect(grace.told).toHaveLength(2);
-      expect(grace.told[1]!.input).toContain(", again.");
-      expect(
-        logOf(world, made.id).filter((entry) => entry.kind === "comment"),
-      ).toHaveLength(3);
-
-      // The task stays the executor's to move.
-      await world.call("tasks", "interrupt", {
-        taskId: made.id,
-        runId: run.id,
-      });
-      expect(await taskIs(world, made.id, "in_progress")).toMatchObject({
-        runStatus: "interrupted",
-      });
-      // The executor heard the answer where it works.
-      expect(ada.told[0]!.steered).toContain(
-        commentFrom("Grace", 1, "Say hola, and adiós too."),
-      );
-    } finally {
-      await world.stop();
     }
   });
 });
@@ -4280,10 +4155,7 @@ describe("deleting a task", () => {
       );
 
       // A run that only waits does not. It goes with the task, and what was said for it too.
-      await world.call("tasks", "comment", {
-        taskId: waiting.id,
-        body: "Take your time.",
-      });
+      await world.sendTask(waiting.id, { text: "Take your time." });
       await world.call("tasks", "delete", { taskId: waiting.id });
       expect(world.host.product.tasks.board.detail(waiting.id)).toBeUndefined();
       expect(
@@ -5504,10 +5376,7 @@ describe("a task's question to the user", () => {
 
       // The user answers in the comment box instead of on the card: the card is over, and the
       // comment wakes the executor as any comment does.
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Use greeting.txt.",
-      });
+      await world.sendTask(made.id, { text: "Use greeting.txt." });
       expect(questionsOf(world, made.id).map((one) => one.status)).toEqual([
         "canceled",
       ]);
@@ -5680,7 +5549,7 @@ describe("a task's question to the user", () => {
     }
   });
 
-  it("keeps the question waiting when a comment calls in another agent alone, since that wakes nobody of the task's", async () => {
+  it("refuses a mention without answering the pending question", async () => {
     const ada = model(
       asks("Which name should the file have?"),
       finishes("Went with greeting.txt."),
@@ -5703,27 +5572,13 @@ describe("a task's question to the user", () => {
       await world.follow("inbox");
       const card = pendingIn(world);
 
-      // The user calls Grace in instead of answering. A comment that names others alone is read
-      // by the executor only if it is working, and wakes it never (`deliver`): it is no answer,
-      // so the card stays and the task keeps waiting.
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Grace, anything to add?",
-        mentions: [mention.id],
-      });
-      await until(
-        () =>
-          logOf(world, made.id).some(
-            (entry) =>
-              entry.kind === "comment" &&
-              entry.actor.kind === "agent" &&
-              entry.actor.agentId === mention.id,
-          ),
-        "Grace's answer",
-      );
-      expect(questionsOf(world, made.id).map((one) => one.status)).toEqual([
-        "pending",
-      ]);
+      await expect(
+        world.sendTask(made.id, {
+          text: "Grace, anything to add?",
+          mentions: [mention.id],
+        }),
+      ).rejects.toMatchObject({ problem: { code: "task_executor_only" } });
+      expect(grace.told).toHaveLength(0);
       expect(pendingIn(world).id).toBe(card.id);
       expect(ada.told).toHaveLength(1);
       expect(await taskIs(world, made.id, "blocked")).toMatchObject({
@@ -5731,15 +5586,14 @@ describe("a task's question to the user", () => {
       });
 
       // One that names the executor, alone or among others, is the answer as any comment is.
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Use greeting.txt.",
+      await world.sendTask(made.id, {
+        text: "Use greeting.txt.",
         mentions: [agent.id],
       });
       expect(questionsOf(world, made.id).map((one) => one.status)).toEqual([
         "canceled",
       ]);
-      const woken = await runsAre(world, made.id, 3, "completed");
+      const woken = await runsAre(world, made.id, 2, "completed");
       expect(woken).toMatchObject({
         agentId: null,
         continuesRunId: first.id,
@@ -5763,11 +5617,12 @@ describe("a task's question to the user", () => {
 
       // A note (`record`) is kept on the timeline and handed to nobody, the executor included
       // (`runner.ts`, `deliver`): it is no answer, so the card stays and the task keeps waiting.
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Just a note.",
-        delivery: "record",
-      });
+      await world.host.product.tasks.board.postMessage(
+        made.id,
+        "Just a note.",
+        { kind: "user", agentId: null },
+        { delivery: "record" },
+      );
       await until(
         () =>
           logOf(world, made.id).some(
@@ -5808,10 +5663,7 @@ describe("a task's question to the user", () => {
       await page(world, made.id);
       await runIs(world, made.id, "running");
       await until(() => asked, "the question to be asked");
-      await world.call("tasks", "comment", {
-        taskId: made.id,
-        body: "Use greeting.txt.",
-      });
+      await world.sendTask(made.id, { text: "Use greeting.txt." });
       await until(
         () =>
           (under!.steered ?? []).some((words) =>

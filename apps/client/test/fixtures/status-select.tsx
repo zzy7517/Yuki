@@ -10,6 +10,7 @@ import { createHost, Host } from "../../src/services/host";
 const start = Date.UTC(2026, 10, 21, 9, 0);
 
 const task = {
+  executionConversationId: "execution",
   id: "t2",
   number: 2,
   title: "Build the login API",
@@ -50,6 +51,7 @@ function layoutOf(width: number): Layout {
 
 function Fixture(props: { surface: string }) {
   const host = createHost();
+  host.address.set({ origin: "http://example.invalid" });
   const sent = signal<string[]>([]);
   let answer: ((ok: boolean) => void) | undefined;
   const setStatus = (status: BoardTaskStatus) =>
@@ -57,6 +59,23 @@ function Fixture(props: { surface: string }) {
       ...state,
       targets: {
         ...state.targets,
+        "conversations.execution": {
+          version: 1,
+          revisions: {},
+          sections: {
+            members: [
+              { agentId: "ada", status: "idle", sessionId: null, lastSeq: 0 },
+            ],
+            info: {
+              id: "execution",
+              kind: "group",
+              stewardId: "ada",
+              projectId: "p-primary",
+              projectIds: ["p-primary"],
+            },
+            timeline: { messages: [], hasMore: false, held: [] },
+          },
+        },
         "tasks.t2": {
           ...state.targets["tasks.t2"]!,
           sections: {

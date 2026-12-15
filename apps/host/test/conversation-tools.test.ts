@@ -9,7 +9,6 @@ import type {
   BoardTaskDetail,
   BoardTaskView,
   TaskDraftData,
-  TaskResults,
 } from "@eta/client-contracts";
 import type { HostTool } from "@botiverse/oar";
 import { describe, expect, it } from "vitest";
@@ -237,18 +236,13 @@ function depsOf(options: {
       },
       activity: () => [],
       list: () => tasks,
-      comment: (async (
+      postMessage: (async (
         taskId: string,
         body: string,
         actor: unknown,
         opts: unknown,
-      ): Promise<TaskResults["comment"]> => {
+      ): Promise<void> => {
         comments.push({ taskId, body, actor, options: opts });
-        const task = look(taskId)!;
-        return {
-          task: detailOf(task, ""),
-          activity: {} as never,
-        };
       }) as never,
       make: (() => [] as BoardTaskDetail[]) as never,
       whereTheyWork: (input) => {

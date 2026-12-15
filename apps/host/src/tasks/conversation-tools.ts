@@ -68,7 +68,7 @@ export interface ConversationToolDeps {
     | "detail"
     | "activity"
     | "list"
-    | "comment"
+    | "postMessage"
     | "make"
     | "whereTheyWork"
   >;
@@ -695,7 +695,7 @@ export function conversationTools(
         if (body.trim() === "") throw new Error("a comment needs some text");
         const asked = askedDelivery(stringOf(input, "delivery"));
         const archived = archivedNotice.before(task.id);
-        await board.comment(
+        await board.postMessage(
           task.id,
           body,
           { kind: "agent", agentId: who.agentId },

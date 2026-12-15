@@ -12,7 +12,7 @@ import type {
 /**
  * The runs of tasks: the rows, and nothing that decides.
  *
- * A run is one attempt of a task's executor, or the turn of an agent mentioned on the task (its
+ * A run is one attempt of a task's executor, or the turn of the reviewer (its
  * `agentId`; null is the executor). Each is a lane of the task: a run waits for the previous run of
  * its own lane. The table is also the queue: a `queued` row waits until the runner starts it. The
  * runner (`runner.ts`) decides when; this file only keeps what it is told and answers the questions
@@ -35,10 +35,10 @@ export interface RunRecord extends TaskRunView {
   lastEventAt: number | null;
   /**
    * It starts the work (a task's first run, a rerun), so it waits for the task's dependencies. A
-   * comment's wake and a mentioned agent's answer do not.
+   * comment's wake and a reviewer's answer do not.
    */
   waitsForDeps: boolean;
-  /** It reported on its task (`finish_task`, or a mentioned agent's answer): kept, as a run on an SSH machine outlives the host that reads it. */
+  /** It reported on its task (`finish_task`, or a reviewer's answer): kept, as a run on an SSH machine outlives the host that reads it. */
   reported: boolean;
   /**
    * It asked the user a question (`ask_user`), and the run ends as one that waits for them: also
@@ -128,7 +128,7 @@ export class TaskRunStore {
    * A run, queued, on the machine it works on: its agent's, when the agent is pinned to one; else
    * the project's. A run that continues another one works in the session the other one made, and
    * says so with `continuesRunId` (`tasks.rerun` leaves it null: a rerun starts afresh and
-   * remembers nothing). `agentId` is a mentioned agent's lane. `waitsForDeps` marks a run that
+   * remembers nothing). `agentId` is a reviewer's lane. `waitsForDeps` marks a run that
    * starts the work, which waits for the task's dependencies.
    */
   create(
@@ -176,7 +176,7 @@ export class TaskRunStore {
 
   /**
    * The run whose session a continuation carries on: the newest session of this lane of the task
-   * (the executor's, or a mentioned agent's), if it has one.
+   * (the executor's, or a reviewer's), if it has one.
    */
   lastSessionOf(
     taskId: string,
@@ -206,7 +206,7 @@ export class TaskRunStore {
     return this.ofTask(taskId).filter((run) => open(run.status));
   }
 
-  /** Open runs belonging to an agent (either as a mentioned lane or as the task's executor). */
+  /** Open runs belonging to an agent (either as a review lane or as the task's executor). */
   openOfAgent(agentId: string): RunRecord[] {
     return this.#store
       .all<RunRow>(

@@ -20,7 +20,8 @@
  *   parent's page that was open grew stale as its subtasks moved, and so did the page of a task
  *   whose dependency was retitled. An announcement that changes nothing sends no frame.
  */
-import type { TaskChats, ChatSubmission } from "./chats";
+import type { MessageRecord } from "../conversations/store";
+import type { TaskChats } from "./chats";
 import type {
   AttachmentView,
   BoardTaskDetail,
@@ -42,7 +43,7 @@ import type { Agents } from "../agents";
 import type { Attachments } from "../attachments";
 import type { Conversations } from "../conversations/store";
 import type { Store } from "../store";
-import { commentData, statusEntry, TASK_STATUSES } from "@eta/client-contracts";
+import { statusEntry, TASK_STATUSES } from "@eta/client-contracts";
 import { branchOf, taskNumberIn } from "@yuki/reposcan";
 import { assigneeScopeFor, resolveAssignee } from "./assignee";
 import { branchKnown, nameOf, TaskGraph } from "./graph";
@@ -110,19 +111,15 @@ export interface TaskRuns {
    * of their own, since the board's entry next to them says why. `start` (the default) takes only
    * the ones that would start the task's work (its first run, a rerun); `executor` takes every one,
    * the comment wakes too, for a task that will not run itself any more. Runs already going, and
-   * mentioned agents' runs, are left alone.
+   * review runs, are left alone.
    */
   withdraw: (taskId: string, which?: "start" | "executor") => void;
   /** Something that decides whether a queued run may start has changed: look at the queue again. */
   pump: () => void;
-  /**
-   * A comment on the task, for whoever should read it: the executor's run, and the agents it
-   * mentions. `wake: false` only hands it to a run that is going (a mentioned agent's answer).
-   */
-  deliver: (
+  receive: (
     taskId: string,
-    activity: TaskActivityView,
-    options?: { wake?: boolean },
+    message: MessageRecord,
+    wake: boolean,
   ) => Promise<void>;
 }
 
@@ -150,7 +147,7 @@ interface Fields {
 }
 
 interface TaskBoardDeps {
-  chats?: Pick<TaskChats, "comment" | "runEvent" | "id" | "updateRequest">;
+  chats: Pick<TaskChats, "append" | "runEvent" | "id" | "updateRequest">;
   /** The transaction the rows are written in: a task and the activity it leaves are one write. */
   store: Pick<Store, "transaction">;
   usageBrief?:
@@ -666,7 +663,7 @@ export class TaskBoard {
           updated &&
           (fields.description !== undefined || fields.title !== undefined)
         )
-          this.#deps.chats?.updateRequest(updated);
+          this.#deps.chats.updateRequest(updated);
       },
       [before.parentId],
     );
@@ -777,64 +774,43 @@ export class TaskBoard {
     return this.#detailOf(this.#existing(task.id));
   }
 
-  /**
-   * Comment on a task. A retry with the same client id is the same comment. The agents it
-   * `mentions` (ids, kept in its data) must be able to be called into the thread.
-   *
-   * A comment that is not the executor's own words (a run's tools say so with `deliver: false`)
-   * is also handed to the run that is going, which carries on with it, and to the agents it
-   * `mentions`. `wake: false` hands it only to a run that is going.
-   */
-  async comment(
+  /** Client sends, MCP reports and answers all live on the conversation timeline.
+   * The board retains an ordered reference for inbox, archive and get_task. */
+  async postMessage(
     id: string,
-    body: string,
+    text: string,
     actor: TaskActor,
     options: {
-      clientId?: string | undefined;
-      message?: ChatSubmission;
-      /** Hand it to the runs that should read it (the runner's `deliver`). */
       deliver?: boolean;
-      /** With no run going, let it wake one. */
       wake?: boolean;
-      mentions?: readonly string[];
-      /** The files it carries (`tasks.attach`), by id: claimed in the write that records it. */
-      attachments?: readonly string[];
-      /**
-       * How a run that is going reads it. Absent is a steer. `record` is kept and handed to no one.
-       */
       delivery?: CommentDelivery;
     } = {},
-  ): Promise<{ task: BoardTaskDetail; activity: TaskActivityView }> {
-    const { clientId } = options;
-    const mentions = [...new Set(options.mentions ?? [])];
-    const delivery = options.delivery ?? "steer";
+  ): Promise<void> {
+    if (!text.trim()) throw new Error("a comment needs some text");
+    await this.receive(
+      id,
+      actor,
+      () =>
+        this.#deps.chats.append(id, text, actor, options.delivery ?? "steer"),
+      options,
+    );
+  }
+
+  async receive(
+    id: string,
+    actor: TaskActor,
+    write: () => MessageRecord,
+    options: { deliver?: boolean; wake?: boolean } = {},
+  ): Promise<MessageRecord> {
     this.#existing(id);
-    const files = options.attachments ?? [];
-    // Files alone are a comment too: a screenshot with no words says something.
-    if (body.trim() === "" && files.length === 0)
-      throw new Error("a comment needs some text");
-    // A mention calls that agent in. It does not have to be the bot's own agent.
-    // A retry with the same client id is the same comment: hand back the one already there.
-    const earlier =
-      clientId === undefined
-        ? undefined
-        : this.#deps.tasks.commentByClientId(id, clientId);
-    if (earlier !== undefined)
-      return { task: this.#detailOf(this.#existing(id)), activity: earlier };
-    let activity!: TaskActivityView;
+    let message!: MessageRecord;
     this.#commit(id, "changed", () => {
-      // The files it carries, claimed in this write: a comment that fails leaves them unsent, and
-      // the same ids go with the retry.
-      const carried = this.#deps.attachments.claim({ kind: "task", id }, files);
-      activity = this.#deps.tasks.record(id, "comment", actor, {
-        body,
-        data: commentData({ delivery, mentions, files: carried, clientId }),
-      })!;
-      this.#deps.chats?.comment(id, activity, options.message);
+      message = write();
+      this.#deps.tasks.record(id, "comment", actor, { messageId: message.id });
     });
-    if (options.deliver !== false)
-      await this.#runs?.deliver(id, activity, { wake: options.wake !== false });
-    return { task: this.#detailOf(this.#existing(id)), activity };
+    if (options.deliver !== false && message.data.delivery !== "record")
+      await this.#runs?.receive(id, message, options.wake !== false);
+    return message;
   }
 
   /** Link the task to a conversation, or (null) take the link away. */
@@ -959,7 +935,7 @@ export class TaskBoard {
           ...(event.data === undefined ? {} : { data: event.data }),
         },
       );
-      if (activity) this.#deps.chats?.runEvent(taskId, activity);
+      if (activity) this.#deps.chats.runEvent(taskId, activity);
     });
   }
 
@@ -1510,7 +1486,7 @@ export class TaskBoard {
       at === projectId && baseBranch !== null
         ? baseBranch
         : this.baseFor(task, at).base;
-    const executionConversationId = this.#deps.chats?.id(task.id);
+    const executionConversationId = this.#deps.chats.id(task.id);
     return {
       ...viewOf(task, graph),
       ...(executionConversationId ? { executionConversationId } : {}),

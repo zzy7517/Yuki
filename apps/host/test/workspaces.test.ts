@@ -585,10 +585,7 @@ exec git "$@"
         taskId: one.id,
         status: "in_progress",
       });
-      await world.call("tasks", "comment", {
-        taskId: one.id,
-        body: "Once more, with the other file.",
-      });
+      await world.sendTask(one.id, { text: "Once more, with the other file." });
       await until(
         () => runs().some((run) => run.status === "queued"),
         "a run to be queued",

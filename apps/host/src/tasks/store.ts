@@ -512,6 +512,7 @@ export class TaskStore {
     detail: {
       body?: string;
       data?: Record<string, unknown>;
+      messageId?: string;
       runId?: string;
     } = {},
   ): TaskActivityView | undefined {
@@ -524,20 +525,6 @@ export class TaskStore {
       );
       return this.#log(taskId, kind, actor, detail);
     });
-  }
-
-  /** The comment a client already sent under `clientId` on this task, if any (a retry's twin). */
-  commentByClientId(
-    taskId: string,
-    clientId: string,
-  ): TaskActivityView | undefined {
-    const row = this.#store.get<ActivityRow>(
-      `SELECT * FROM task_activity
-        WHERE task_id = ? AND kind = 'comment' AND json_extract(data, '$.clientId') = ?`,
-      taskId,
-      clientId,
-    );
-    return row === undefined ? undefined : activityOf(row);
   }
 
   /* ---------------------------------------------------------------- the graph's rows */
@@ -787,7 +774,11 @@ export class TaskStore {
   activity(taskId: string): TaskActivityView[] {
     return this.#store
       .all<ActivityRow>(
-        "SELECT * FROM task_activity WHERE task_id = ? ORDER BY rowid",
+        `SELECT a.id, a.task_id, a.run_id, a.kind, a.actor, a.actor_agent, a.created_at,
+          COALESCE(m.text, a.body) AS body,
+          COALESCE(json_remove(m.data, '$.joined', '$.blocks', '$.woke'), a.data) AS data
+         FROM task_activity a LEFT JOIN message m ON m.id = a.message_id
+         WHERE a.task_id = ? ORDER BY a.rowid`,
         taskId,
       )
       .map(activityOf);
@@ -800,14 +791,15 @@ export class TaskStore {
     detail: {
       body?: string | undefined;
       data?: Record<string, unknown>;
+      messageId?: string;
       runId?: string | undefined;
     },
   ): TaskActivityView {
     const id = newId();
     this.#revive(taskId, kind, detail.runId);
     this.#store.run(
-      `INSERT INTO task_activity (id, task_id, run_id, kind, actor, actor_agent, body, data, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO task_activity (id, task_id, run_id, kind, actor, actor_agent, body, data, created_at, message_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       taskId,
       detail.runId ?? null,
@@ -817,6 +809,7 @@ export class TaskStore {
       detail.body ?? null,
       JSON.stringify(detail.data ?? {}),
       Date.now(),
+      detail.messageId ?? null,
     );
     return activityOf(
       this.#store.get<ActivityRow>(

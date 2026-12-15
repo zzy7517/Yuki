@@ -104,8 +104,12 @@ void Promise.all([
         detail("other", 68, "Other task"),
       ]
     : details;
-  if (execution) board[0]!.executionConversationId = "execution";
+
   const archived = transcript ? [detail("archived", 77, "Past task")] : [];
+  for (const task of board)
+    task.executionConversationId =
+      task.id === "avatars" ? "execution" : "chat-" + task.id;
+  if (archived[0]) archived[0].archivedAt = start;
   const paletteId = signal(storedPalette(storedSkin));
   const fonts = signal({ interface: "", mono: "" });
   const initialUnread = unread === "true";
@@ -142,26 +146,57 @@ void Promise.all([
               }),
             }
           : {}),
-        ...(execution
-          ? {
-              "conversations.execution": target({
-                info: { ...group, id: "execution", name: "#83 Change avatars" },
-                members: group.participants,
-                timeline: {
-                  messages: JSON.parse(execution),
-                  hasMore: false,
-                  held: [],
-                },
-              }),
-            }
-          : {}),
+        ...Object.fromEntries(
+          board.map((task) => [
+            `conversations.${task.executionConversationId}`,
+            target({
+              info: {
+                ...group,
+                id: task.executionConversationId,
+                name: `#${task.number} ${task.title}`,
+              },
+              members: group.participants,
+              timeline: {
+                messages:
+                  task.id === "avatars" && execution
+                    ? JSON.parse(execution)
+                    : [],
+                hasMore: false,
+                held: [],
+              },
+            }),
+          ]),
+        ),
         tasks: target({ list: board, archived }),
         ...Object.fromEntries(
           [...board, ...archived]
             .filter((task) => task.id !== "other")
             .map((task) => [
               `tasks.${task.id}`,
-              target({ task, activity: [] }),
+              target({
+                task,
+                activity: [],
+                ...(task.executionConversationId
+                  ? {}
+                  : {
+                      timeline: {
+                        messages: [
+                          {
+                            ...messages[0],
+                            id: "old-note",
+                            conversationId: task.id,
+                            author: "user",
+                            agentId: null,
+                            kind: "message",
+                            data: {},
+                            text: "Keep this history.",
+                          },
+                        ],
+                        held: [],
+                        hasMore: false,
+                      },
+                    }),
+              }),
             ]),
         ),
         inbox: target({

@@ -9,22 +9,19 @@
  * Tasks are created by agents (`draft_task`, `create_task`, `create_subtask`) with an optional
  * `assignee`, or by the user via `tasks.create` with an explicit `assignee`. A task's executor is
  * `assigneeAgentId ?? createdBy.agentId`, fixed at creation time: every run is a session of that
- * agent in a workspace of the task's project (`TaskWorkspace`). The user confirms the draft that
- * starts it, moves it between statuses, comments (a comment reaches the executor: it steers the run
- * that is going, or wakes the task into another run in the same session when none is), interrupts a
- * run, and reruns the task from scratch.
+ * agent in the task's workspace. The user sends messages through `conversations.send` on
+ * `executionConversationId`. Only the executor receives them. The task timeline keeps events
+ * for the board, the inbox and MCP tools.
  *
- * `tasks` is eager and publishes the whole board as one `list`. Every task is a target of its own
- * (`tasks.<id>`) with its `task` and its `activity`, so a comment moves one section of one target
- * and not the list. A run's log is its session's transcript: `sessions.<run.sessionId>`. A task
- * and a conversation meet in two places: a task may be linked to one (`conversationId`), and a
+ * `tasks` publishes the board. Each `tasks.<id>` target carries the task's details.
+ * The source chat receives the result through `originConversationId`. A
  * draft an agent proposes is a row of that conversation's timeline (`task_draft`) that becomes
  * the task's card (`task_card`) when the user confirms it.
  *
  * Times are epoch milliseconds. Names carry a `Board`/`Task` prefix because `Task` and
  * `TaskStatus` already mean the session's todo items.
  */
-import type { AttachmentView, MessageView } from "./product";
+import type { AttachmentView, MessageView, TimelineSection } from "./product";
 
 /* ------------------------------------------------------------------ views */
 
@@ -179,7 +176,7 @@ export interface BoardTaskView {
   queueReason?: TaskQueueReason | null;
   /**
    * When its executor's newest run started (or was queued, before it starts); null before the
-   * first. A mentioned agent's run is not counted: it is not the task running. Absent from an older
+   * first. Review runs are counted separately. Absent from an older
    * host.
    */
   runStartedAt?: number | null;
@@ -323,10 +320,7 @@ export type ProjectWorkspace = { projectId: string } & TaskWorkspace;
 /** One attempt of the executor at the task, in the task's session; its transcript is its log. */
 export interface TaskRunView {
   id: string;
-  /**
-   * Who works in the run: null for the task's executor; an agent's id for one that was mentioned on
-   * the task and answers in its thread, in a session of its own, without taking the work over.
-   */
+  /** Null for the executor. A separate review or historical mention keeps its agent id. */
   agentId: string | null;
   status: TaskRunStatus;
   /** Why it waits, while it is `queued`. */
@@ -683,7 +677,7 @@ export function conversationData(entry: {
 
 /**
  * What a `comment` entry's `data` says: how it asks to be handed over (`delivery`, a steer when it
- * does not say), the agents the user called in (`mentions`), the files it carries, and the id a
+ * does not say), historical recipients (`mentions`), the files it carries, and the id a
  * retry repeats it under (`clientId`).
  */
 interface TaskCommentEntry {
@@ -709,49 +703,16 @@ export function commentEntry(data: Record<string, unknown>): TaskCommentEntry {
   };
 }
 
-/** A `comment` entry's `data`, as the host writes it: nothing to say is nothing written. */
-export function commentData(entry: {
-  delivery: CommentDelivery;
-  mentions: readonly string[];
-  files: readonly AttachmentView[];
-  clientId?: string | undefined;
-}): Record<string, unknown> | undefined {
-  const data = {
-    ...(entry.clientId === undefined ? {} : { clientId: entry.clientId }),
-    ...(entry.mentions.length === 0 ? {} : { mentions: [...entry.mentions] }),
-    ...(entry.files.length === 0 ? {} : { attachments: [...entry.files] }),
-    // A steer is what a comment means when it does not say.
-    ...(entry.delivery === "steer" ? {} : { delivery: entry.delivery }),
-  };
-  return Object.keys(data).length === 0 ? undefined : data;
-}
-
-/**
- * Whether a comment that calls in `mentions` is the executor's own: one that names nobody, or names
- * the executor among them. One that calls in other agents alone is theirs, and leaves the executor
- * to what it was doing.
- */
-export function commentNames(
-  mentions: readonly string[],
-  executorId: string | null,
-): boolean {
-  return (
-    mentions.length === 0 ||
-    (executorId !== null && mentions.includes(executorId))
-  );
-}
-
-/**
- * Whether the executor is handed this comment as its own — the same reading on which a waiting
- * question takes it as the answer (`runner.ts`, `questions.ts`). A note (`record`) is handed to
- * nobody: it is kept on the timeline to be read.
- */
+/** Pending questions can predate execution chats. Ignore notes and historical
+ * messages that were addressed solely to another agent. */
 export function commentForExecutor(
   comment: TaskCommentEntry,
   executorId: string | null,
 ): boolean {
   return (
-    comment.delivery !== "record" && commentNames(comment.mentions, executorId)
+    comment.delivery !== "record" &&
+    (comment.mentions.length === 0 ||
+      (executorId !== null && comment.mentions.includes(executorId)))
   );
 }
 
@@ -893,6 +854,8 @@ export interface TaskListSections {
 }
 /** `tasks.<id>`: registered for every task, from startup or from its creation, until it is deleted. */
 export interface TaskDetailSections {
+  /** Read-only transcript for historic tasks with no project to host a conversation. */
+  timeline?: TimelineSection;
   task: BoardTaskDetail;
   /** Oldest first. */
   activity: TaskActivityView[];
@@ -988,9 +951,9 @@ export interface TaskModelUsage extends TaskUsageGroup {
 export interface TaskRunUsage {
   runId: string;
   taskId: string;
-  /** The agent that worked in it: the task's executor, or the agent mentioned in this lane. */
+  /** The agent that worked in it: the task's executor, or the reviewer. */
   agentId: string | null;
-  /** It was a mentioned agent's answer, not the executor's work. */
+  /** A review or a historical mention. */
   mentioned: boolean;
   status: TaskRunStatus;
   startedAt: number | null;
@@ -1003,7 +966,7 @@ export interface TaskRunUsage {
 
 /**
  * `tasks.usage`: what a task's runs used, in tokens. Every run of the task is counted (the
- * executor's and those of agents mentioned on it), and with `includesSubtasks` those of every task
+ * executor's and any separate reviews), and with `includesSubtasks` those of every task
  * under it, at any depth. Each run belongs to exactly one task, so the sums are of distinct runs and
  * nothing is counted twice; `taskIds` says which tasks went in.
  */
@@ -1052,7 +1015,6 @@ export interface TaskDraftEdits extends TaskFields {
 export interface TaskResults {
   create: { tasks: BoardTaskDetail[] };
   update: { task: BoardTaskDetail };
-  comment: { task: BoardTaskDetail; activity: TaskActivityView };
   delete: { taskId: string };
   link: { task: BoardTaskDetail };
   confirmDraft: { task: BoardTaskDetail; message: MessageView };

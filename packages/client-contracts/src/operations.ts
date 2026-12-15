@@ -37,7 +37,6 @@ import type {
 } from "./pull-requests";
 import type {
   BoardTaskStatus,
-  CommentDelivery,
   TaskArchivedFilter,
   TaskBoardSettings,
   TaskDraftEdits,
@@ -157,7 +156,6 @@ export const OPERATION_ACTIONS = {
     "confirmDraft",
     "discardDraft",
     "update",
-    "comment",
     "attach",
     "unattach",
     "attachment",
@@ -355,15 +353,6 @@ export interface TaskArgs {
   };
   discardDraft: { conversationId: string; messageId: string };
   update: { taskId: string } & TaskFields;
-  /** `clientId` tells a retried comment from a second one; `delivery` says how it reaches a run. */
-  comment: {
-    taskId: string;
-    body?: string;
-    clientId?: string;
-    mentions?: string[];
-    attachments?: string[];
-    delivery?: CommentDelivery;
-  };
   /**
    * One chunk of a file on its way to the task, in the order of `index`: the protocol a
    * conversation's attachments take (`ConversationArgs["attach"]`).

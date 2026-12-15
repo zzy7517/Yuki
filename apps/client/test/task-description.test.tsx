@@ -45,30 +45,3 @@ test("the Create button takes the description too", async () => {
 
 // Multica-style: a pasted picture becomes inline Markdown (`![…](/attachments/<id>)`), Save
 // claims it for the executor, and the page shows it in the description prose.
-test("a pasted picture goes into the description as Markdown and shows after save", async () => {
-  const app = await open("./fixtures/task-description-edit.tsx", {
-    width: 1440,
-    height: 900,
-    locale: "en-US",
-    platform: "web",
-  });
-  await app.waitFor("text:Say what is on the screenshot.");
-  await app.press("label:Edit description");
-  await app.waitFor("label:Edit description");
-  await app.paste("label:Edit description", { files: ["assets/onboard.jpg"] });
-  await app.waitUntil(() =>
-    app.texts().some((text) => text.includes("![onboard.jpg](/attachments/")),
-  );
-  await app.press("label:Save");
-  await app.waitUntil(() =>
-    app
-      .texts()
-      .some(
-        (text) =>
-          text.includes("files=onboard.jpg") &&
-          text.includes("![onboard.jpg](/attachments/"),
-      ),
-  );
-  // Shown: pictures() draws the inline Markdown image (compact chip uses the alt name).
-  await app.waitFor("text:onboard.jpg");
-});
