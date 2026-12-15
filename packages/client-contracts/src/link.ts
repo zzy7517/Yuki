@@ -54,20 +54,6 @@ export interface DaemonServiceParams {
   /** One of this machine's runtimes' sign-in and plan usage, as it reports them. */
   runtimeAccount: { runtime: string };
   /**
-   * The ACP agents in this machine's own `~/.eta/acp.json`, as the settings page shows them: as
-   * known now, or (`settled`) once every look under way has finished. A file that cannot be read
-   * whole is an error saying so.
-   */
-  acpList: { settled?: boolean };
-  /**
-   * Add (no `previousId`), change or rename an ACP agent in this machine's file. Whether an agent
-   * still runs on the old id is the primary's to check first; the daemon does not know agents.
-   */
-  acpSave: { agent: unknown; previousId?: string };
-  acpDelete: { id: string };
-  /** Start a configuration here, saved or not, and shake hands. */
-  acpTest: { agent: unknown };
-  /**
    * Answer a question about this machine's directories with `@eta/places`, the code the primary
    * runs for its own. A clone streams its progress as events and stops when the call is cancelled.
    */

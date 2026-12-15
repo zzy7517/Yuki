@@ -12,7 +12,7 @@
 
 ## 0. 一句话结论
 
-十台机器里只有两台真正受门控，其余八台在**任何一台连上的主机上都会发生**。真正决定「画不画、出不出现」的那道门是主机在 `hello.ops` 里报的 op 名单：`apps/host/src` 里一共注册了 **14 个 target、137 个 op**，没有 `machines.*`、`providers.*`、`llm.*`、`acp.*`、`plugins.*`、`upgrade.*`、`captain.*`、`routines.*`。于是这些家族的客户端界面一条都到不了 —— 这是本次删除的全部依据。
+十台机器里只有两台真正受门控，其余八台在**任何一台连上的主机上都会发生**。真正决定「画不画、出不出现」的那道门是主机在 `hello.ops` 里报的 op 名单：`apps/host/src` 里一共注册了 **14 个 target、137 个 op**，没有 `machines.*`、`providers.*`、`llm.*`、`plugins.*`、`upgrade.*`、`captain.*`、`routines.*`。于是这些家族的客户端界面一条都到不了 —— 这是本次删除的全部依据。
 
 一个必须写下来的更正：任务描述里说「只有 12 个 target」，把 `pullRequests` 和 `workspaces` 数漏了。它们真的注册了（`pullRequests.scan/scanTask`、`workspaces.scan/remove/runNow/setSettings`），所以 `features().pullRequests` 和 `features().workspaces` 是 **true**，那两页是活的，不能删。
 
@@ -95,29 +95,29 @@ places(10)      projects(6)     pullRequests(2)    sessions(9)   skills(10)
 sshHosts(13)    tasks(21)       usage(3)           workspaces(4)
 ```
 
-没有的：`machines`、`providers`、`llm`、`acp`、`plugins`、`upgrade`、`captain`、`routines`。
+没有的：`machines`、`providers`、`llm`、`plugins`、`upgrade`、`captain`、`routines`。
 
 ### 门：客户端点名的 op 与结果
 
-客户端里 `host.can("…")` / `served("…")` 一共点名 **37 个未注册的 op/ target**（脚本比对 `apps/host/src` 与 `apps/client/src` 得到）。按后果分四组：
+客户端里 `host.can("…")` / `served("…")` 引用的未注册操作和目标按影响分为四组。
 
-| 组       | 点名的 op                                                                                                                                                                                          | 关掉的界面                                                                                                                                    |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| 机器     | `machines.enroll`、`machines.install`、`machines.rename`、`machines.phoneLink`、`machines.upgrade`                                                                                                 | AddMachine 整个对话框、PhonePairing、重命名、升级入口（machines.tsx:114/192/255/362/370/402，add-machine.tsx:419/443）                        |
-| 页面     | `plugins.setLevel`、`providers.logos`、`providers.setPrivateNetwork`、`llm.refresh`、`acp.save/delete/deletePreview/refresh/test`、`upgrade.check/cancel/start/setToken/setUpstream/setPrerelease` | 插件页（含 Skills/Market 两个 tab）、模型页、外部智能体页、更新页（`routes.ts:48`、`overview.ts:78/120/143`、`settings.tsx:183/412/437/545`） |
-| 智能体   | `captain.direct`、`captain.setSetting`、`routines.create`、`routines.delete`、`skills.list`、`billing.startSourceSummaries`、`agents.runtimeAccount`                                               | Captain 入口、定时任务页、插件页里的技能库                                                                                                    |
-| 机器目标 | `served("machines")` 为 **true**（machines 有 state，见 product.ts:599-606）                                                                                                                       | 这一条很重要：`has("machines")` 说「有」，`can("machines.*")` 说「没有」，所以机器设置页本身在、按钮不在                                      |
+| 组       | 点名的 op                                                                                                                                            | 关掉的界面                                                                                                             |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| 机器     | `machines.enroll`、`machines.install`、`machines.rename`、`machines.phoneLink`、`machines.upgrade`                                                   | AddMachine 整个对话框、PhonePairing、重命名、升级入口（machines.tsx:114/192/255/362/370/402，add-machine.tsx:419/443） |
+| 页面     | `plugins.setLevel`、`providers.logos`、`providers.setPrivateNetwork`、`llm.refresh`、`upgrade.check/cancel/start/setToken/setUpstream/setPrerelease` | 插件页（含 Skills/Market 两个 tab）、模型页、更新页（`routes.ts`、`overview.ts`）                                      |
+| 智能体   | `captain.direct`、`captain.setSetting`、`routines.create`、`routines.delete`、`skills.list`、`billing.startSourceSummaries`、`agents.runtimeAccount` | Captain 入口、定时任务页、插件页里的技能库                                                                             |
+| 机器目标 | `served("machines")` 为 **true**（machines 有 state，见 product.ts:599-606）                                                                         | 这一条很重要：`has("machines")` 说「有」，`can("machines.*")` 说「没有」，所以机器设置页本身在、按钮不在               |
 
 ### TLC 结论
 
-`OpAnnounce.tla`：**1025 个可达状态，15 条不变量、4 条时序性质全部通过**。
+`OpAnnounce.tla`：**1025 个可达状态，14 条不变量、4 条时序性质全部通过**。
 
-其中 12 条不变量是「这些东西永远不在屏幕上」（通过 = 不可达）：
+其中 11 条不变量是「这些东西永远不在屏幕上」（通过 = 不可达）：
 
 ```
 AddMachineNeverShown  PhonePairingNeverShown  RenameNeverShown  UpgradeNeverShown
 NoSshInstall          DialogNeverOpens
-PluginsNeverShown     ModelsNeverShown         ExternalAgentsNeverShown
+PluginsNeverShown     ModelsNeverShown
 UpdatesNeverShown     CaptainNeverShown        RoutinesNeverShown
 ```
 

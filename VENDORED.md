@@ -155,8 +155,9 @@ after them for what those faces have not.
 - `test/font.test.ts` (new): the stack begins with the shipped face, and Appearance's placeholder
   is that face's name.
 
-**Shown only what the host serves.** A client that talks to an eta host still draws everything an
-eta host offers; against Yuki's host, what the host does not have leaves no empty place.
+**Settings availability.** The client uses the host's advertised operations to select the
+settings it displays. Yuki omits eta's ACP configuration editor. A machine can still offer
+custom runtimes under `acp.<id>` through the regular runtime list.
 
 - `src/services/features.ts` (new): what the host serves, read from its `hello`. The inbox
   ("Pending") follows its own calls (`inbox.*`), not `tasks.*`: a host may serve a task board that
@@ -166,7 +167,7 @@ eta host offers; against Yuki's host, what the host does not have leaves no empt
 - `src/pages/chat/{conversation.tsx,conversation-panel.tsx,conversation-info.tsx,composer.tsx}`:
   the Tasks tab and section, and the attach button.
 - `src/pages/settings/{overview.ts,navigation.tsx}`, `src/pages/settings/agents/form.ts`: the
-  settings sections (Model services, Network, MCP servers, Skills, Plugins, External agents,
+  settings sections (Model services, Network, MCP servers, Skills, Plugins,
   Tasks, Update), and an agent's runtime list without eta's own runtime unless the host has it.
 - `src/services/host.ts`, `src/pages/connection/{index.tsx,connection-errors.tsx,phone-form.tsx}`
   and `src/i18n/messages/connection.ts`: the host is called a host ("Connect to a host first."),
@@ -181,15 +182,14 @@ repository (the routines pages are the base for the scheduled work in `todo.md`,
 on again when a host serves it), so a search for "task" or "agent" lands in it: this is the list,
 with the key that keeps each part out.
 
-| Key              | What a host would have to serve        | What is left out                                                            | Where it is                                                                                                                                                                |
-| ---------------- | -------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `captain`        | `captain.*`                            | Captain's card and page, its review, its share of Pending                   | `src/navigation/captain.tsx`, `src/navigation/captain-context-ring.tsx`, `src/pages/chat/captain-review.tsx`, parts of `src/pages/chat/{conversation,message,pending}.tsx` |
-| `routines`       | `routines.*`                           | The Routines section and its editor                                         | `src/pages/routines/` (9 files)                                                                                                                                            |
-| `plugins`        | `plugins.*`                            | The Plugins section, the market, the plugin and skill editors of eta's      | `src/pages/plugins/` (26 files), `src/pages/settings/plugins.tsx`, `src/pages/settings/agents/plugins.tsx`                                                                 |
-| `models`         | `providers.*`, `llm.*`                 | Model services, model sources, a provider's detail, an agent's model fields | `src/pages/settings/models/` (9 files), `src/i18n/messages/model-sources.ts`                                                                                               |
-| `externalAgents` | `acp.*`                                | External agents (ACP)                                                       | `src/pages/settings/external-agent{,-form,-list}.tsx`                                                                                                                      |
-| `upgrade`        | `upgrade.*`                            | Update, the host's and the app's                                            | `src/pages/settings/updates/` (11 files)                                                                                                                                   |
-| `attachments`    | `conversations.attach`, `tasks.attach` | The shared composer and the task description editor                         | parts of `src/pages/chat/composer.tsx`, `src/pages/tasks/description-box.tsx`                                                                                              |
+| Key           | What a host would have to serve        | What is left out                                                            | Where it is                                                                                                                                                                |
+| ------------- | -------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `captain`     | `captain.*`                            | Captain's card and page, its review, its share of Pending                   | `src/navigation/captain.tsx`, `src/navigation/captain-context-ring.tsx`, `src/pages/chat/captain-review.tsx`, parts of `src/pages/chat/{conversation,message,pending}.tsx` |
+| `routines`    | `routines.*`                           | The Routines section and its editor                                         | `src/pages/routines/` (9 files)                                                                                                                                            |
+| `plugins`     | `plugins.*`                            | The Plugins section, the market, the plugin and skill editors of eta's      | `src/pages/plugins/` (26 files), `src/pages/settings/plugins.tsx`, `src/pages/settings/agents/plugins.tsx`                                                                 |
+| `models`      | `providers.*`, `llm.*`                 | Model services, model sources, a provider's detail, an agent's model fields | `src/pages/settings/models/` (9 files), `src/i18n/messages/model-sources.ts`                                                                                               |
+| `upgrade`     | `upgrade.*`                            | Update, the host's and the app's                                            | `src/pages/settings/updates/` (11 files)                                                                                                                                   |
+| `attachments` | `conversations.attach`, `tasks.attach` | The shared composer and the task description editor                         | parts of `src/pages/chat/composer.tsx`, `src/pages/tasks/description-box.tsx`                                                                                              |
 
 **MCP servers.** The host keeps one catalog (`mcp`, `src/pages/settings/mcp/`): a name, a stdio
 command or an http/sse URL, whether it is on, and which agents receive it. The page adds, edits,

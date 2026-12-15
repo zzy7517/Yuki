@@ -40,7 +40,7 @@ Things == {
   "projectsPage", "sshHostsPage", "channelsPage", "tasksBoard", "inboxPending",
   "workspacesPage", "pullRequestsPage", "mcpPage", "skillsSettings", "attachmentsButton",
   (* Not served today: nothing answers the gate (docs/state-machines.md §2). *)
-  "modelsSettings", "pluginsPage", "externalAgentsSettings", "updatesSettings",
+  "modelsSettings", "pluginsPage", "updatesSettings",
   "captainEntry", "routinesPage", "addMachine", "phonePairing", "machineRename",
   "machineUpgrade", "installOverSsh" }
 
@@ -52,7 +52,7 @@ NeedsOp ==
     pullRequestsPage |-> {"pullRequests.scan"}, mcpPage |-> {"mcp.add"},
     skillsSettings |-> {"skills.read"}, attachmentsButton |-> {"conversations.attach"},
     modelsSettings |-> {"providers.logos", "llm.refresh"},
-    pluginsPage |-> {"plugins.setLevel"}, externalAgentsSettings |-> {"acp.save"},
+    pluginsPage |-> {"plugins.setLevel"},
     updatesSettings |-> {"upgrade.check"}, captainEntry |-> {"captain.direct"},
     routinesPage |-> {"routines.create"}, addMachine |-> {"machines.enroll"},
     phonePairing |-> {"machines.phoneLink"}, machineRename |-> {"machines.rename"},
@@ -66,7 +66,7 @@ NeedsTarget ==
     pullRequestsPage |-> {"pullRequests"}, mcpPage |-> {"mcp"},
     skillsSettings |-> {"skills"}, attachmentsButton |-> {"conversations"},
     modelsSettings |-> {"providers", "llm"}, pluginsPage |-> {"plugins"},
-    externalAgentsSettings |-> {"acp"}, updatesSettings |-> {"upgrade"},
+    updatesSettings |-> {"upgrade"},
     captainEntry |-> {"captain"}, routinesPage |-> {"routines"},
     (* The machines settings are the one group gated on `can` alone: `has("machines")` is true
        (the target publishes state) and would say yes, so the gate is the action and nothing else
@@ -189,7 +189,6 @@ DialogNeverOpens == form = "closed"
 \* 2. A page each for a target the host does not have.
 PluginsNeverShown == "pluginsPage" \notin shown
 ModelsNeverShown == "modelsSettings" \notin shown
-ExternalAgentsNeverShown == "externalAgentsSettings" \notin shown
 UpdatesNeverShown == "updatesSettings" \notin shown
 CaptainNeverShown == "captainEntry" \notin shown
 RoutinesNeverShown == "routinesPage" \notin shown

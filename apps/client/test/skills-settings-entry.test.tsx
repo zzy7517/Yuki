@@ -21,7 +21,6 @@ const sectionNames = new Set([
   "MCP servers",
   "Skills",
   "Plugins",
-  "External agents",
   "Tasks",
   "Usage",
   "Workspaces",

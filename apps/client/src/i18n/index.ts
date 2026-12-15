@@ -17,7 +17,6 @@ const messages = {
   chats: ["Chats", "聊天"],
   mcpServers: ["MCP servers", "MCP 服务器"],
   skills: ["Skills", "技能"],
-  externalAgents: ["External agents", "外部智能体"],
   runtimes: ["Runtimes", "运行方式"],
   archived: ["Archived", "已归档"],
   notifications: ["Notifications", "通知"],

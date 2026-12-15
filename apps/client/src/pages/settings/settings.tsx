@@ -1,4 +1,4 @@
-import type { AcpMachineList, ProviderSummary } from "@eta/client-contracts";
+import type { ProviderSummary } from "@eta/client-contracts";
 import type { ViewRef } from "nsh";
 import type { Layout } from "../../components";
 import type { AppearanceProps } from "./appearance";
@@ -25,13 +25,6 @@ import { useLoadState } from "../../services/load-status";
 import { AgentEditor } from "./agents/editor";
 import { Appearance } from "./appearance";
 import { ArchiveSettings } from "./archive";
-import { ExternalAgentDetail } from "./external-agent";
-import {
-  acpMachines,
-  acpWritable,
-  ExternalAgentForm,
-} from "./external-agent-form";
-import { ExternalAgentList } from "./external-agent-list";
 import { Machines } from "./machines/machines";
 import { McpSettings } from "./mcp/server-list";
 import { AddSource } from "./models/add-source";
@@ -93,60 +86,26 @@ export function Settings(
     returnTo = undefined;
     queueMicrotask(() => node.focus());
   }
-  const acpAgent = signal<{ machineId: string; id: string } | undefined>(
-    undefined,
-  );
-  /** The external-agent form: adding (no `agentId`) or editing that agent on `machineId`. */
-  const acpForm = signal<{ machineId: string; agentId?: string } | undefined>(
-    undefined,
-  );
   const phone = () => props.layout === "phone";
   const showingProvider = () =>
     section() === "Model services" && (connector() || provider());
   const summaries = useSourceSummaries(
     () => section() === "Model services" && !showingProvider(),
   );
-  const { machines, externalAgents, runtimes, summary } = useSettingsOverview(
+  const { machines, runtimes, summary } = useSettingsOverview(
     () => onlyMode(props.paletteId) ?? props.theme,
   );
-  const selectedAcp = () => {
-    const selected = acpAgent();
-    return externalAgents().find(
-      (item) =>
-        item.machineId === selected?.machineId && item.agent.id === selected.id,
-    );
-  };
   const agentsLoad = useLoadState({ targets: () => ["agents"] });
   const sourcesLoad = useLoadState({ targets: () => ["providers", "llm"] });
-  const acpLoad = useLoadState({ targets: () => ["acp"] });
   const { count: sourceCount } = useModelSources();
-  const acpLists = () =>
-    host.section<Record<string, AcpMachineList>>("acp", "machines") ?? {};
-  /** Where a new external agent goes unless another is chosen: the first machine that can take one. */
-  const acpTarget = () =>
-    acpMachines(machines()).find((item) => acpWritable(item, acpLists()));
-  const editAcp = (machineId: string, agentId: string) =>
-    acpForm.set({ machineId, agentId });
-  // An SSH host is a machine to the host too (it runs agents), but it has its own page: the
-  // Machines page is this computer and the daemons, as it was.
-  const offlineMachines = () =>
-    machines().filter(
-      (item) => item.kind !== "ssh" && item.status === "offline",
-    );
   const sectionCount = (name: SettingsSection) =>
     (name === "Agents"
       ? host.people().length
       : name === "Model services"
         ? sourceCount()
-        : name === "External agents"
-          ? externalAgents().length
-          : undefined) || undefined;
+        : undefined) || undefined;
   const sectionHint = (name: SettingsSection) =>
-    name === "External agents"
-      ? uiText("externalAgentsHint")
-      : name === "Runtimes"
-        ? uiText("runtimesHint")
-        : undefined;
+    name === "Runtimes" ? uiText("runtimesHint") : undefined;
   /** Panes that draw their own header instead of the section header. */
   const ownHeader = (name: SettingsSection) =>
     name === "Machines" ||
@@ -178,19 +137,6 @@ export function Settings(
           style={actionStyle()}
           icon="plus"
           onPress={() => sources.set(true)}
-        />
-      </If>
-      <If when={name === "External agents" && host.can("acp.save")}>
-        <Button
-          label={uiText("acpAddAgent")}
-          size={actionSize()}
-          style={actionStyle()}
-          icon="plus"
-          disabled={!acpTarget()}
-          onPress={() => {
-            const target = acpTarget();
-            if (target) acpForm.set({ machineId: target.id });
-          }}
         />
       </If>
     </>
@@ -387,70 +333,9 @@ export function Settings(
               <If when={current() === "Plugins"}>
                 <PluginSettings phone={phone()} />
               </If>
-              <If when={current() === "External agents"}>
-                <If
-                  when={externalAgents().length || offlineMachines().length}
-                  else={
-                    <EmptyState
-                      size="page"
-                      width="narrow"
-                      style={emptyStyle}
-                      status={acpLoad.shown()}
-                      loading={
-                        <ListSkeleton label={uiText("loadingExternalAgents")} />
-                      }
-                      error={{
-                        title: uiText("externalAgentsDidNotLoad"),
-                        description: acpLoad.why(),
-                        retry: acpLoad.retry,
-                        retrying: acpLoad.retrying(),
-                      }}
-                      empty={{
-                        title: uiText("settingsNoExternalAgents"),
-                        description: uiText("settingsNoExternalAgentsHint"),
-                        actions:
-                          host.can("acp.save") && acpTarget()
-                            ? [
-                                {
-                                  label: uiText("acpAddAgent"),
-                                  icon: "plus",
-                                  onPress: () => {
-                                    const target = acpTarget();
-                                    if (target)
-                                      acpForm.set({ machineId: target.id });
-                                  },
-                                },
-                              ]
-                            : undefined,
-                      }}
-                    />
-                  }
-                >
-                  <SmoothScroll style={grow} scrollbar={false}>
-                    <ExternalAgentList
-                      lists={acpLists()}
-                      machines={machines()}
-                      onAgent={(machineId, item) =>
-                        acpAgent.set({ machineId, id: item.id })
-                      }
-                      onEdit={
-                        host.can("acp.save")
-                          ? (machineId, item) => editAcp(machineId, item.id)
-                          : undefined
-                      }
-                    />
-                  </SmoothScroll>
-                </If>
-              </If>
               <If when={current() === "Runtimes"}>
                 <SmoothScroll style={grow} scrollbar={false}>
-                  <RuntimeList
-                    listing={runtimes}
-                    phone={phone()}
-                    onExternalAgent={(machineId, id) =>
-                      acpAgent.set({ machineId, id })
-                    }
-                  />
+                  <RuntimeList listing={runtimes} phone={phone()} />
                 </SmoothScroll>
               </If>
               <If when={current() === "Tasks"}>
@@ -525,58 +410,6 @@ export function Settings(
             phone={phone()}
             initialPreset={adding() === true ? undefined : String(adding())}
             onClose={() => sources.set(false)}
-          />
-        )}
-      </If>
-      <If when={selectedAcp()}>
-        {(item) => (
-          <ExternalAgentDetail
-            agent={item().agent}
-            machineId={item().machineId}
-            machine={machines().find(
-              (machine) => machine.id === item().machineId,
-            )}
-            phone={phone()}
-            writable={acpWritable(
-              machines().find((machine) => machine.id === item().machineId),
-              acpLists(),
-            )}
-            onEdit={
-              host.can("acp.save")
-                ? () => editAcp(item().machineId, item().agent.id)
-                : undefined
-            }
-            onClose={() => acpAgent.set(undefined)}
-          />
-        )}
-      </If>
-      <If when={acpForm()}>
-        {(form) => (
-          <ExternalAgentForm
-            machines={machines()}
-            lists={acpLists()}
-            machineId={form().machineId}
-            agent={
-              form().agentId === undefined
-                ? undefined
-                : acpLists()[form().machineId]?.agents?.find(
-                    (agent) => agent.id === form().agentId,
-                  )
-            }
-            phone={phone()}
-            onSaved={(machineId, id) => {
-              const edited = form().agentId;
-              const open = acpAgent();
-              // The open detail follows its agent to the id it was saved as.
-              if (
-                edited !== undefined &&
-                open?.machineId === machineId &&
-                open.id === edited
-              )
-                acpAgent.set({ machineId, id });
-              acpForm.set(undefined);
-            }}
-            onClose={() => acpForm.set(undefined)}
           />
         )}
       </If>

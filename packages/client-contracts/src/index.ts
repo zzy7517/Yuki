@@ -5,9 +5,7 @@ import type {
 } from "@eta/client-wire-proto";
 import type { MountedPlugin, ViewDiagnostics } from "./types";
 
-export * from "./acp";
 export * from "./ask";
-export * from "./acp-form";
 export * from "./captain";
 export * from "./channels";
 export * from "./context-usage";

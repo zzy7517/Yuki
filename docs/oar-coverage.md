@@ -30,7 +30,7 @@
 
 ## 运行时管理
 
-[可选运行时](../packages/runtimes/src/offer.ts)包括 OAR 默认注册的 15 个运行时、项目维护的 Cursor CLI 和社区版 Mistral Vibe。本机共 17 个，SSH 远端构建未打包 Pi SDK，共 16 个。自定义 ACP 运行时另计。Cursor CLI 的技能查询复用 OAR 的目录发现逻辑。
+[可选运行时](../packages/runtimes/src/offer.ts)包括 OAR 默认注册的 15 个运行时、项目维护的 Cursor CLI 和社区版 Mistral Vibe。本机共 17 个，SSH 远端构建未打包 Pi SDK，共 16 个。机器通过 OAR 注册的自定义运行时（`acp.<id>`）另计。客户端可列出和选择这些运行时，配置由运行时所在机器管理。Cursor CLI 的技能查询复用 OAR 的目录发现逻辑。
 
 「设置」中的运行时页面按目标机器查询安装状态、版本、模型、账号、供应商授权、剩余额度和重置时间。各适配器只提供其中一部分。安装、升级、登录和退出登录均须明确确认。会话 token 用量与账号剩余额度分别统计。
 

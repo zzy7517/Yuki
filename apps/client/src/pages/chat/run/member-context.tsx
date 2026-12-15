@@ -1,5 +1,4 @@
 import type {
-  AcpMachineList,
   SessionViewSections,
   ViewDiagnostics,
 } from "@eta/client-contracts";
@@ -19,44 +18,13 @@ import {
 import { useContextUsage } from "../../../components/context-ring";
 import { control, icon, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
-import { follow, followSession, useHost } from "../../../services/host";
+import { runtimeName } from "../../../services/machine-refusal";
+import { followSession, useHost } from "../../../services/host";
 import { Disclosure } from "../../../ui";
 import { ToolOutput } from "./tool-code";
 
 /** A prompt block's or a tool's row, folded. */
 const foldRowHeight = { phone: 40, desktop: 32 } as const;
-
-/** The names the settings screen gives the external runtimes; an ACP agent goes by its id. */
-const RUNTIME_NAMES: Record<string, string> = {
-  claude: "Claude Code",
-  codex: "Codex",
-  opencode: "OpenCode",
-  pi: "Pi",
-  antigravity: "Antigravity",
-  grok: "Grok Build",
-  qwen: "Qwen Code",
-  cursor: "Cursor CLI",
-  vibe: "Mistral Vibe",
-  bottega: "Bottega",
-  codebuddy: "CodeBuddy Code",
-  devin: "Devin",
-  dsh: "DeepSeek Harness",
-  factory: "Factory Droid",
-  kimi: "Kimi Code",
-  muse: "Muse Code",
-  qoder: "Qoder",
-};
-
-/** A runtime's name: the settings screen's for the built-in ones, the label the user gave an ACP
- * agent (from the `acp` target), else its id. */
-function runtimeName(id: string, acp: Record<string, AcpMachineList>) {
-  if (RUNTIME_NAMES[id]) return RUNTIME_NAMES[id];
-  if (!id.startsWith("acp.")) return id;
-  const label = Object.values(acp)
-    .flatMap((list) => list.agents ?? [])
-    .find((agent) => agent.runtime === id)?.label;
-  return label ?? id.slice(4);
-}
 
 /** One fold: a block of the prompt, or a tool. */
 interface FoldItem {
@@ -112,7 +80,6 @@ export function MemberContext(props: {
 
   const agent = () => host.agent(props.agentId);
   const runtime = () => agent()?.runtime ?? "";
-  follow(() => (runtime().startsWith("acp.") ? "acp" : undefined));
   const arrived = () =>
     Boolean(target()) && host.state().targets[target()] !== undefined;
   const failed = () =>
@@ -174,10 +141,9 @@ export function MemberContext(props: {
     if (runtime())
       return uiText("contextOtherRuntime", {
         name: agent()?.name ?? uiText("agent"),
-        runtime: runtimeName(
-          runtime(),
-          host.section<Record<string, AcpMachineList>>("acp", "machines") ?? {},
-        ),
+        runtime: runtime().startsWith("acp.")
+          ? runtime().slice(4)
+          : runtimeName(runtime()),
       });
     if (!target()) return uiText("contextNoPrompt");
     if (failed()) return uiText("contextReadFailed");

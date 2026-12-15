@@ -31,7 +31,6 @@ export interface Features {
   /** Model providers of the host's own (`providers`, `llm`): eta's built-in runtime has them; a host of external runtimes has none. */
   models: () => boolean;
   mcp: () => boolean;
-  externalAgents: () => boolean;
   /** The host can be upgraded from the app (`upgrade.*`). */
   upgrade: () => boolean;
   /** A message can carry files (`conversations.attach`). */
@@ -72,7 +71,6 @@ export function useFeatures(): Features {
     skills: served("skills"),
     models: served("providers", "llm"),
     mcp: served("mcp"),
-    externalAgents: served("acp"),
     upgrade: served("upgrade"),
     attachments: () =>
       !host.everConnected() || host.can("conversations.attach"),

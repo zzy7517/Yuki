@@ -133,9 +133,20 @@ for (const [width, height] of sizes) {
       "The runtimes on attic are listed here once it's back online.",
     );
     expect(texts).toContain("Built-in · v2.1.311");
-    expect(texts).toContain("External agent");
+    expect(texts).toContain("Custom");
   });
 }
+
+test("a custom runtime keeps its diagnostics without linking to a separate editor", async () => {
+  const app = await open("./fixtures/runtimes.tsx", {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.press("label:Gemini CLI, Probe failed");
+  await app.waitFor("text:spawn gemini --experimental-acp: exited with code 1");
+  expect(app.shows("label:Edit in External agents")).toBe(false);
+});
 
 test("an open runtime shows its sign-in, plan usage, models and token usage", async () => {
   const app = await open("./fixtures/runtimes.tsx", {

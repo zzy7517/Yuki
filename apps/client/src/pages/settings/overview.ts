@@ -1,5 +1,4 @@
 import type {
-  AcpMachineList,
   BoardTaskView,
   ChannelView,
   MachineView,
@@ -31,7 +30,6 @@ export const sections = [
   ["MCP servers", "plug", "mcpServers"],
   ["Skills", "book", "skills"],
   ["Plugins", "plugins", "plugins"],
-  ["External agents", "terminal", "externalAgents"],
   ["Tasks", "tasks", "tasks"],
   ["Usage", "cpu", "usage"],
   ["Workspaces", "folder", "workspaces"],
@@ -57,7 +55,6 @@ export const settingSectionsOf = (
     | "mcp"
     | "skills"
     | "plugins"
-    | "externalAgents"
     | "tasks"
     | "workspaces"
     | "upgrade"
@@ -76,8 +73,6 @@ export const settingSectionsOf = (
         return features.skills();
       case "Plugins":
         return features.plugins();
-      case "External agents":
-        return features.externalAgents();
       case "Tasks":
         return features.tasks();
       // The worktrees' cleanup is tasks' own doing: a host without the board has none to tidy.
@@ -100,37 +95,12 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const features = useFeatures();
   const providers = () => host.section<ProvidersView>("providers", "config");
   const machines = () => host.list<MachineView>("machines");
-  const acp = () =>
-    host.section<Record<string, AcpMachineList>>("acp", "machines") ?? {};
-  const externalAgents = () =>
-    Object.entries(acp()).flatMap(([machineId, value]) =>
-      (value.agents ?? []).map((agent) => ({ machineId, agent })),
-    );
   follow(() => "machines");
   // Asked for only where the host has them: a target it lacks is answered missing.
   follow(() => (features.mcp() ? "mcp" : undefined));
   follow(() => (features.skills() ? "skills" : undefined));
-  follow(() => (features.externalAgents() ? "acp" : undefined));
   // Eager in hello, but pushes (a scan, a new worktree, a run) only reach subscribers.
   follow(() => (features.workspaces() ? "workspaces" : undefined));
-  // A daemon's external agents are in the `acp` section only once it was asked while online:
-  // ask each online daemon once, and again after it was offline.
-  const askedAcp = new Set<string>();
-  effect(() => {
-    if (host.state().status !== "open" || !host.can("acp.refresh")) return;
-    for (const machine of machines()) {
-      if (machine.kind !== "daemon") continue;
-      if (machine.status !== "online") {
-        askedAcp.delete(machine.id);
-        continue;
-      }
-      if (askedAcp.has(machine.id)) continue;
-      askedAcp.add(machine.id);
-      void host
-        .call("acp", "refresh", { machineId: machine.id })
-        .catch(() => askedAcp.delete(machine.id));
-    }
-  });
   const runtimes = createRuntimeListing();
   // The Update row says which build runs, so read it once the host allows
   // it rather than waiting for the Update pane to be opened.
@@ -218,8 +188,6 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
       }
       case "Plugins":
         return { text: "" };
-      case "External agents":
-        return { text: String(externalAgents().length) };
       case "Tasks":
       case "Chats":
       case "Usage":
@@ -280,5 +248,5 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     }
   };
 
-  return { providers, machines, externalAgents, runtimes, summary };
+  return { providers, machines, runtimes, summary };
 }

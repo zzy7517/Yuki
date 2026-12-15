@@ -214,7 +214,6 @@ function RuntimeDetail(props: {
   runtime: AgentRuntimeInfo;
   weekTokens: number | undefined;
   phone: boolean;
-  onExternalAgent: (machineId: string, id: string) => void;
 }) {
   const c = colors();
   // A missing installation can still offer an installation plan.
@@ -310,23 +309,6 @@ function RuntimeDetail(props: {
           </Part>
         )}
       </If>
-      <If when={custom(props.runtime)}>
-        <View style={{ ...row }}>
-          <Button
-            label={uiText("runtimeOpenExternalAgent")}
-            tone="ghost"
-            size={control.sm}
-            labelTone="mutedInk"
-            style={{ paddingHorizontal: 0 }}
-            onPress={() =>
-              props.onExternalAgent(
-                props.machine.id,
-                props.runtime.id.slice("acp.".length),
-              )
-            }
-          />
-        </View>
-      </If>
     </View>
   );
 }
@@ -337,7 +319,6 @@ function RuntimeRow(props: {
   runtime: AgentRuntimeInfo;
   weekTokens: number | undefined;
   phone: boolean;
-  onExternalAgent: (machineId: string, id: string) => void;
 }) {
   const c = colors();
   const open = signal(false);
@@ -387,7 +368,6 @@ function RuntimeRow(props: {
           runtime={props.runtime}
           weekTokens={props.weekTokens}
           phone={props.phone}
-          onExternalAgent={props.onExternalAgent}
         />
       </If>
     </View>
@@ -400,7 +380,6 @@ function MachineRuntimes(props: {
   machine: MachineView;
   usage: ReadonlyMap<string, ProviderUsage> | undefined;
   phone: boolean;
-  onExternalAgent: (machineId: string, id: string) => void;
 }) {
   const c = colors();
   const host = useHost();
@@ -409,7 +388,7 @@ function MachineRuntimes(props: {
   const count = () => {
     const list = runtimes();
     return [
-      props.machine.kind === "primary" ? uiText("externalAgentPrimary") : "",
+      props.machine.kind === "primary" ? uiText("runtimePrimary") : "",
       list
         ? uiText(list.length === 1 ? "runtimeOne" : "runtimeCount", {
             count: list.length,
@@ -500,7 +479,6 @@ function MachineRuntimes(props: {
                       props.usage?.get(item().id)?.windows["7d"].total
                     }
                     phone={props.phone}
-                    onExternalAgent={props.onExternalAgent}
                   />
                 )}
               </Each>
@@ -519,7 +497,6 @@ function MachineRuntimes(props: {
 export function RuntimeList(props: {
   listing: RuntimeListing;
   phone: boolean;
-  onExternalAgent: (machineId: string, id: string) => void;
 }) {
   const host = useHost();
   follow(() => "usage");
@@ -566,7 +543,6 @@ export function RuntimeList(props: {
             machine={machine()}
             usage={usage()}
             phone={props.phone}
-            onExternalAgent={props.onExternalAgent}
           />
         )}
       </Each>
