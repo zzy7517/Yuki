@@ -1,0 +1,20 @@
+todo.md
+  s_8c6bcc42f9642b::t_a95725801aeb1b 3-4,17,19,72,74,76,165-186
+  s_8c6bcc42f9642b::t_99552020aa8470 187-188
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "051420b1490bf1f7748c9a85bc50aa267130d101",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
