@@ -1,0 +1,34 @@
+apps/client/src/pages/settings/runtimes/logos.ts
+  s_f899f1db3a7c94::t_c8fa2f3e3adb7b 18,20,22-24,26,28,74,77,81-86
+  s_f899f1db3a7c94::t_e1071d6ecda65f 1-7,9-17,25,27,29,54,75-76,80
+apps/client/test/runtimes.test.tsx
+  s_f899f1db3a7c94::t_c8fa2f3e3adb7b 2,234-256,259-265,269
+  s_f899f1db3a7c94::t_54ff511ea4f547 257-258
+apps/client/src/components/agent-face.tsx
+  s_f899f1db3a7c94::t_c8fa2f3e3adb7b 3,77
+  s_f899f1db3a7c94::t_ac15b1f32fd2d2 82-83
+apps/client/src/pages/settings/models/logos.ts
+  s_f899f1db3a7c94::t_c8fa2f3e3adb7b 9,118-124
+apps/client/src/pages/settings/section.tsx
+  s_f899f1db3a7c94::t_c8fa2f3e3adb7b 1,17,283,287,313
+VENDORED.md
+  s_f899f1db3a7c94::t_7d77fffb084cf7 25-39
+docs/DESIGN.md
+  s_f899f1db3a7c94::t_88830a996d881f 228,609
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "7503243f140198a604761397d07c54ac2814dbf0",
+  "prompts": {},
+  "sessions": {
+    "s_f899f1db3a7c94": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27709-32c9-7df0-8cf0-44953fdf5b1e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
