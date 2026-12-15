@@ -1221,12 +1221,29 @@ describe("a task's run", () => {
       const run = await runIs(world, made.id, "running");
       await turnUnderWay(world, run.sessionId!);
 
-      await world.sendTask(made.id, { text: "Add a goodbye.", mode: "queue" });
+      const { message } = await world.sendTask(made.id, {
+        text: "Add a goodbye.",
+        mode: "queue",
+      });
       expect(ada.told[0]!.steered).toEqual([]);
       gate.open();
 
       const second = await runIs(world, made.id, "completed", 1);
       expect(second.continuesRunId).toBe(run.id);
+      expect(second.sessionId).toBe(run.sessionId);
+      const chat = world.host.product.tasks.board.detail(made.id)!
+        .executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      expect(
+        world.timeline(chat).filter((row) => row.data.taskRunId),
+      ).toMatchObject([
+        { status: "done", data: { taskRunId: run.id } },
+        {
+          status: "done",
+          replyToId: message.id,
+          data: { taskRunId: second.id },
+        },
+      ]);
       expect(ada.told[0]!.steered).toEqual([]);
       expect(ada.told[1]!.input).toContain(
         commentFrom("the user", 1, "Add a goodbye."),

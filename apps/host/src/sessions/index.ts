@@ -1706,65 +1706,6 @@ export class Sessions {
   }
 
   /**
-   * The session a run of a task works in. `existing` names the session the run carries on in: it
-   * is that one, brought to the directory this run works in, unless it is gone (deleted, or moved
-   * to another runtime with its agent) — then, and when nothing is named, a new one is made, which
-   * is how a rerun starts afresh. The directory is the runner's to say: a run may work in a
-   * worktree that was made again since the session's last turn.
-   */
-  forTask(input: {
-    agent: AgentSnapshot;
-    taskId: string;
-    cwd: string;
-    existing: string | null;
-  }): SessionRecord {
-    const { agent, taskId, cwd } = input;
-    const earlier =
-      input.existing === null ? undefined : this.get(input.existing);
-    const kept =
-      earlier !== undefined &&
-      !earlier.retired &&
-      earlier.taskId === taskId &&
-      earlier.agentId === agent.id &&
-      // An agent that changed runtime under a run of the task: the session is the old runtime's
-      // until the run is over (`retireAgent`), and the next one opens the agent's.
-      earlier.runtime === agent.runtime;
-    if (kept) {
-      if (earlier.cwd !== cwd) {
-        earlier.cwd = cwd;
-        this.#store.run(
-          "UPDATE session SET cwd = ? WHERE id = ?",
-          cwd,
-          earlier.id,
-        );
-      }
-      return earlier;
-    }
-    const now = this.#now();
-    const record: SessionRecord = {
-      id: newId(),
-      agentId: agent.id,
-      conversationId: null,
-      taskId,
-      purpose: "task",
-      runtime: agent.runtime,
-      nativeId: null,
-      cwd,
-      model: modelIdOf(agent.model),
-      retired: false,
-      createdAt: now,
-      updatedAt: now,
-      lastSeq: 0,
-      context: null,
-      remoteSeq: null,
-      chargedUsage: null,
-    };
-    this.#insert(record);
-    this.#show(record);
-    return record;
-  }
-
-  /**
    * Whether a turn on this runtime may carry images. False when it declares none, or when it
    * cannot be asked: the briefing then names each image with why, and the prompt is not given
    * one it would refuse.
@@ -1882,21 +1823,46 @@ export class Sessions {
     return row === undefined ? undefined : recordOf(row);
   }
 
-  /** That session, made on the agent's first wake in the conversation. */
+  /** Resolve one session for a chat or its task. A task may explicitly start over,
+   * or carry on in its previous session after the scheduler prepares the worktree. */
   ensure(
     agent: AgentSnapshot,
-    conversationId: string,
+    owner: string | { taskId: string; existing: string | null },
     cwd: string,
   ): SessionRecord {
-    const existing = this.of(agent.id, conversationId);
-    if (existing !== undefined) return existing;
+    const conversationId = typeof owner === "string" ? owner : null;
+    const taskId = typeof owner === "string" ? null : owner.taskId;
+    const existing =
+      typeof owner === "string"
+        ? this.of(agent.id, owner)
+        : owner.existing
+          ? this.get(owner.existing)
+          : undefined;
+    if (
+      existing &&
+      !existing.retired &&
+      existing.agentId === agent.id &&
+      existing.taskId === taskId &&
+      existing.conversationId === conversationId &&
+      (taskId === null || existing.runtime === agent.runtime)
+    ) {
+      if (taskId !== null && existing.cwd !== cwd) {
+        this.#store.run(
+          "UPDATE session SET cwd = ? WHERE id = ?",
+          cwd,
+          existing.id,
+        );
+        existing.cwd = cwd;
+      }
+      return existing;
+    }
     const now = this.#now();
     const record: SessionRecord = {
       id: newId(),
       agentId: agent.id,
       conversationId,
-      taskId: null,
-      purpose: "chat",
+      taskId,
+      purpose: taskId === null ? "chat" : "task",
       runtime: agent.runtime,
       nativeId: null,
       cwd,
@@ -1911,6 +1877,7 @@ export class Sessions {
     };
     this.#store.transaction(() => {
       this.#insert(record);
+      if (conversationId === null) return;
       // A conversation whose side went with its session (its runtime's was gone) points here again.
       this.#store.run(
         "UPDATE participant SET session_id = ? WHERE conversation_id = ? AND agent_id = ? AND session_id IS NULL",
@@ -2169,7 +2136,21 @@ export class Sessions {
    * (a session with nothing under way is let go there when no host is connected). Nothing runs in
    * that session again: the next turn opens the conversation where it stood.
    */
-  async rejoin(
+  async resumeTask(record: SessionRecord, agent: AgentSnapshot, runId: string) {
+    const tools = record.taskId
+      ? await this.#taskTools?.(agent.id, record.taskId)
+      : undefined;
+    let attached = false;
+    try {
+      const taken = await this.#rejoin(record, agent, tools, runId);
+      attached = !("gone" in taken);
+      return taken;
+    } finally {
+      if (!attached) await tools?.close().catch(() => undefined);
+    }
+  }
+
+  async #rejoin(
     record: SessionRecord,
     agent: AgentSnapshot,
     tools?: TaskToolServer | undefined,
@@ -3419,6 +3400,17 @@ export class Sessions {
         record.id,
       );
     }
+  }
+
+  /** All saved entries for the in-flight turn, including its pre-restart prefix. */
+  turnRows(sessionId: string, runFrom: number): AgentMessage[] {
+    return this.#store
+      .all<{ message: string }>(
+        "SELECT message FROM session_entry WHERE session_id = ? AND seq > ? ORDER BY seq",
+        sessionId,
+        runFrom,
+      )
+      .map((row) => JSON.parse(row.message) as AgentMessage);
   }
 
   #rows(

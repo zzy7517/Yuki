@@ -520,11 +520,7 @@ export function registerProduct(deps: ProductDeps): Product {
     ),
     settings: new Settings(store),
     sessions,
-    runtimes: {
-      get: (id) => runtimes.seats.get(id)?.runtime,
-      label: labelOf,
-      elsewhere: machineNamed,
-    },
+    runtimeLabel: labelOf,
     primary,
     warn: deps.warn,
     ...(deps.git === undefined ? {} : { git: deps.git }),
@@ -538,8 +534,6 @@ export function registerProduct(deps: ProductDeps): Product {
     dataDir: deps.dataDir,
     worktreesDir: deps.worktreesDir,
     ssh,
-    // The host's tools for a session taken up again by a host that started again (`tasks/runner.ts`).
-    toolsFor: (agentId, taskId) => deps.taskTools.serve(agentId, taskId),
     // The turn an agent of a conversation is writing, which a proposal it makes hangs its row on.
     turnOf: (agentId, conversationId) =>
       engine.timeline
