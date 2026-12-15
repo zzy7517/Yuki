@@ -1,0 +1,32 @@
+apps/host/test/task-runs.test.ts
+  s_8c6bcc42f9642b::t_440c3b8c9bbf6f 623-628,630,632,634-646,652,654
+  s_8c6bcc42f9642b::t_0583e23ac8ed86 629,631,633,647-651,653,655-672
+apps/client/src/pages/chat/message.tsx
+  s_8c6bcc42f9642b::t_88dc4d381696d7 737-738
+apps/host/src/conversations/engine.ts
+  s_8c6bcc42f9642b::t_f571482bdce254 1621-1625,1630-1636,1682-1684
+apps/host/src/tasks/board.ts
+  s_8c6bcc42f9642b::t_a9c2e840515c84 150-153,780-787
+apps/host/src/tasks/chats.ts
+  s_8c6bcc42f9642b::t_e7764889e4ae89 124-151,194-195
+apps/host/src/tasks/runner.ts
+  s_8c6bcc42f9642b::t_97458cf5e8555e 1004
+apps/host/src/tasks/store.ts
+  s_8c6bcc42f9642b::t_e1a4c4b16c62b0 779-780
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d9acf936c101ab7e31f980677d0a0f0aa0767ffa",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
