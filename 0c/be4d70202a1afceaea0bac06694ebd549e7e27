@@ -1,0 +1,25 @@
+apps/client/src/pages/chat/composer.tsx
+  s_8c6bcc42f9642b::t_4955f87e217ea5 87,122
+apps/client/src/pages/chat/conversation.tsx
+  s_8c6bcc42f9642b::t_4955f87e217ea5 12,61-62,129-150,269,307,535,728,770,837,839,849,856
+apps/client/src/pages/chat/conversation-state.ts
+  s_8c6bcc42f9642b::t_4955f87e217ea5 1-360
+apps/client/test/chat-task-navigation.test.tsx
+  s_8c6bcc42f9642b::t_3388883ce7803d 70-76,102
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "0cbe4d70202a1afceaea0bac06694ebd549e7e27",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
