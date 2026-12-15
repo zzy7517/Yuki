@@ -890,8 +890,12 @@ export class PriceCatalog {
     model: string,
     tokens: TokenCounts,
     reportedCost?: number | undefined,
+    requestBoundary = true,
   ): PricedResult {
-    const modelPrice = this.lookup(provider, model);
+    const found = this.lookup(provider, model);
+    // A legacy message or cumulative gap cannot prove a long-context call.
+    const modelPrice =
+      found && !requestBoundary ? { ...found, tiers: undefined } : found;
     const cacheSavings =
       modelPrice === undefined ? 0 : computeCacheSavings(modelPrice, tokens);
 

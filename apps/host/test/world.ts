@@ -112,7 +112,7 @@ export function puppet(runtime = "pi") {
   });
   /** One event oar read out of a frame. */
   const emit = (event: Say, record?: number) =>
-    observer({ ...event, ...envelope(record) } as unknown as Event);
+    observer({ ...envelope(record), ...event } as unknown as Event);
   /** One of the runtime's own frames, with the events oar read out of it. */
   const frame = (native: Say, events: Say[] = [], record?: number) =>
     watcher({
@@ -122,6 +122,11 @@ export function puppet(runtime = "pi") {
     } as unknown as RawEvent);
   const session = {
     id: "native-1",
+    usage: () => ({ value: { total: null }, seq }),
+    contextUsage: () => ({ value: null, seq }),
+    effort: () => ({ value: null, seq }),
+    serviceTier: () => ({ value: null, seq }),
+    graph: () => ({ nodes: [{ id: "native-1" }], edges: [] }),
     // The host asks for the frames first: observers hear a record in the order they came.
     rawEvents: (next: RawEventObserver) => {
       watcher = next;

@@ -93,6 +93,7 @@ export type RunEnd =
 export interface ChargedBaseline {
   readonly root?: TokenTotals | undefined;
   readonly total?: TokenTotals | undefined;
+  readonly children?: Record<string, TokenTotals>;
 }
 
 /**
@@ -107,6 +108,18 @@ export interface CommittedUsage {
   readonly status: "ok" | "error" | "aborted";
   readonly error?: string | undefined;
   readonly at: number;
+}
+
+export interface UsageDelta {
+  model: string;
+  usage: Usage;
+  cacheReported: boolean;
+  cacheWrite1h: number | null;
+  thread: string;
+  parent: string | null;
+  turn: string | null;
+  seq: number;
+  at: number;
 }
 
 interface BilledAccumulator {
@@ -148,9 +161,18 @@ export function parseChargedBaseline(raw: unknown): ChargedBaseline | null {
     const rec = parsed as Record<string, unknown>;
     const root = isTokenTotals(rec.root) ? rec.root : undefined;
     const total = isTokenTotals(rec.total) ? rec.total : undefined;
-    if (root === undefined && total === undefined) return null;
+    const children = Object.fromEntries(
+      Object.entries(rec.children ?? {}).filter(([, v]) => isTokenTotals(v)),
+    ) as Record<string, TokenTotals>;
+    if (
+      root === undefined &&
+      total === undefined &&
+      !Object.keys(children).length
+    )
+      return null;
     return {
       ...(root === undefined ? {} : { root }),
+      ...(Object.keys(children).length ? { children } : {}),
       ...(total === undefined ? {} : { total }),
     };
   } catch {
@@ -279,6 +301,7 @@ interface ReportedMeta {
  * still being written is `streaming()`.
  */
 export class Fold {
+  readonly id = crypto.randomUUID();
   readonly #runtime: string;
   #model: string;
   /** The running root total the last message was charged up to. */
@@ -303,6 +326,13 @@ export class Fold {
   readonly #pending = new Map<string, PendingCall>();
   #rows: AgentMessage[] = [];
   #extraUsage: CommittedUsage[] = [];
+  #requests: UsageDelta[] = [];
+  #messageUsage: UsageDelta[] = [];
+  readonly #childModels = new Map<string, string>();
+
+  takeRequests(): UsageDelta[] {
+    return this.#requests.splice(0);
+  }
   /**
    * The assistant messages that committed with a usage report, whether that report told the
    * cache counters apart from the rest of the input, and any 1h cache-write split.
@@ -327,6 +357,8 @@ export class Fold {
       } else {
         this.#chargedRoot = charged.root;
         this.#chargedTotal = charged.total;
+        for (const [path, tokens] of Object.entries(charged.children ?? {}))
+          this.#chargedChildren.set(path, tokens);
       }
     }
     // If prior turns only reported root `tokens` (never session `total`), remember that those
@@ -352,10 +384,17 @@ export class Fold {
 
   /** Full persisted baseline (root + session total) for the next turn or after a restart. */
   get chargedBaseline(): ChargedBaseline | undefined {
-    if (this.#chargedRoot === undefined && this.#chargedTotal === undefined)
+    if (
+      this.#chargedRoot === undefined &&
+      this.#chargedTotal === undefined &&
+      !this.#chargedChildren.size
+    )
       return undefined;
     return {
       ...(this.#chargedRoot === undefined ? {} : { root: this.#chargedRoot }),
+      ...(this.#chargedChildren.size
+        ? { children: Object.fromEntries(this.#chargedChildren) }
+        : {}),
       ...(this.#chargedTotal === undefined
         ? {}
         : { total: this.#chargedTotal }),
@@ -414,8 +453,10 @@ export class Fold {
 
   see(event: Event): void {
     if (event.agentPath.length > 0) {
-      if (event.kind === "usage") {
-        this.#recordUsageEvent(event.agentPath, event.usage);
+      if (event.kind === "model")
+        this.#childModels.set(JSON.stringify(event.agentPath), event.model);
+      else if (event.kind === "usage") {
+        this.#recordUsageEvent(event);
       } else {
         this.#seeChild(event);
       }
@@ -446,7 +487,7 @@ export class Fold {
         );
         break;
       case "usage":
-        this.#recordUsageEvent(event.agentPath, event.usage);
+        this.#recordUsageEvent(event);
         break;
       case "model":
         this.#model = event.model;
@@ -521,7 +562,19 @@ export class Fold {
     return this.#clock;
   }
 
-  #recordUsageEvent(agentPath: readonly string[], report: UsageReport): void {
+  /** Derived Codex sessions have their own counters and turn lifecycle. */
+  child(event: Event, parent: string): void {
+    if (event.kind === "model")
+      this.#childModels.set(event.sessionId, event.model);
+    if (event.kind === "usage") this.#recordUsageEvent(event, parent);
+  }
+
+  #recordUsageEvent(
+    event: Extract<Event, { kind: "usage" }>,
+    parent?: string,
+  ): void {
+    const report = event.usage;
+    const agentPath = parent ? [event.sessionId] : event.agentPath;
     if (report.tokens !== undefined) {
       if (agentPath.length === 0) {
         this.#reportedRoot = report.tokens;
@@ -540,9 +593,51 @@ export class Fold {
           : 0;
       this.#reportedCache1h = (this.#reportedCache1h ?? 0) + add;
     }
+    const part = this.#delta();
+    if (!part) return;
+    const childKey = JSON.stringify(agentPath);
+    const child = agentPath.length > 0;
+    const delta: UsageDelta = {
+      model:
+        this.#childModels.get(parent ? event.sessionId : childKey) ??
+        this.#model,
+      usage: part.usage,
+      cacheReported: part.cache,
+      cacheWrite1h: part.cacheWrite1h,
+      thread: parent || !child ? event.sessionId : childKey,
+      parent: parent ?? (child ? event.sessionId : null),
+      turn: event.spanId ?? null,
+      seq: event.seq,
+      at: event.receivedAt,
+    };
+    this.#messageUsage.push(delta);
+    if (delta.usage.totalTokens > 0) this.#requests.push(delta);
   }
 
-  #takeUsage():
+  // The transcript can span many observations. Only the transcript consumes
+  // this sum. The ledger takes each delta with its original model and path.
+  #takeUsage() {
+    if (!this.#messageUsage.length) return;
+    const usage = emptyUsage();
+    let cache = false;
+    let cacheWrite1h: number | null = null;
+    for (const part of this.#messageUsage.splice(0)) {
+      const u = part.usage;
+      usage.input += u.input;
+      usage.output += u.output;
+      usage.cacheRead += u.cacheRead;
+      usage.cacheWrite += u.cacheWrite;
+      usage.totalTokens += u.totalTokens;
+      if (u.reasoning !== undefined)
+        usage.reasoning = (usage.reasoning ?? 0) + u.reasoning;
+      cache ||= part.cacheReported;
+      if (part.cacheWrite1h !== null)
+        cacheWrite1h = (cacheWrite1h ?? 0) + part.cacheWrite1h;
+    }
+    return { usage, cache, cacheWrite1h };
+  }
+
+  #delta():
     | { usage: Usage; cache: boolean; cacheWrite1h: number | null }
     | undefined {
     const hasRoot = this.#reportedRoot !== undefined;

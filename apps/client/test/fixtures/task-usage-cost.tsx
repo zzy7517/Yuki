@@ -17,6 +17,10 @@ import { createHost, Host } from "../../src/services/host";
 const now = Date.now();
 
 const r1Tokens: TaskTokenTotals = {
+  requests: 4,
+  childTokens: 20500,
+  childCost: 0.05,
+  childRequests: 2,
   input: 20_000,
   output: 4_000,
   cacheRead: 80_000,
@@ -31,6 +35,8 @@ const r1Tokens: TaskTokenTotals = {
 };
 
 const r2Tokens: TaskTokenTotals = {
+  requests: 1,
+  estimatedRequests: 1,
   input: 16_000,
   output: 4_000,
   cacheRead: 0,
@@ -45,6 +51,7 @@ const r2Tokens: TaskTokenTotals = {
 };
 
 const r3Tokens: TaskTokenTotals = {
+  requests: 1,
   input: 5_000,
   output: 1_000,
   cacheRead: 0,

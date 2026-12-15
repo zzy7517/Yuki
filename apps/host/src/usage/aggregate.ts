@@ -27,6 +27,7 @@ export const RAW_USAGE_COLUMNS = `
   conversation_id,
   task_id,
   task_run_id,
+  thread_id, parent_thread_id, turn_id, request_key, usage_source,
   provider,
   model,
   COALESCE(input, 0) AS input,
@@ -45,6 +46,11 @@ export const RAW_USAGE_COLUMNS = `
 `;
 
 export interface RawUsageRow {
+  readonly thread: string | null;
+  readonly parent: string | null;
+  readonly turn: string | null;
+  readonly requestKey: string | null;
+  readonly source: string;
   readonly id: number;
   readonly at: number;
   readonly sessionId: string | null;
@@ -92,6 +98,12 @@ export function parseRawUsageRow(row: Row): RawUsageRow {
         ? "aborted"
         : "ok";
   return {
+    thread: typeof row.thread_id === "string" ? row.thread_id : null,
+    parent:
+      typeof row.parent_thread_id === "string" ? row.parent_thread_id : null,
+    turn: typeof row.turn_id === "string" ? row.turn_id : null,
+    requestKey: typeof row.request_key === "string" ? row.request_key : null,
+    source: String(row.usage_source ?? "legacy"),
     id: Number(row.id ?? 0),
     at: Number(row.at ?? 0),
     sessionId: typeof row.session_id === "string" ? row.session_id : null,
@@ -151,6 +163,7 @@ export function evaluateUsageRow(
       reasoning: row.reasoning ?? undefined,
     },
     authoritative,
+    row.source !== "legacy" && row.source !== "delta",
   );
   return {
     cost: priced.cost,
@@ -184,6 +197,11 @@ export function emptyUsageTotals(): UsageTotals {
 
 export class UsageAccumulator {
   requests = 0;
+  estimated = 0;
+  childTokens = 0;
+  childCost = 0;
+  childRequests = 0;
+  childUnpriced = 0;
   failed = 0;
   input = 0;
   output = 0;
@@ -205,6 +223,18 @@ export class UsageAccumulator {
 
   add(row: RawUsageRow, evaluated: EvaluatedUsage): void {
     this.requests += 1;
+    if (
+      row.source === "legacy" ||
+      row.source === "delta" ||
+      row.source === "live"
+    )
+      this.estimated++;
+    if (row.parent) {
+      this.childTokens += row.total;
+      this.childRequests++;
+      if (evaluated.priceKnown) this.childCost += evaluated.cost;
+      else this.childUnpriced++;
+    }
     if (row.status === "error") this.failed += 1;
     this.input += row.input;
     this.output += row.output;
@@ -288,6 +318,13 @@ export class UsageAccumulator {
   toTaskTokenTotals(): TaskTokenTotals | null {
     if (this.requests === 0) return null;
     return {
+      requests: this.requests,
+      estimatedRequests: this.estimated,
+      childRequests: this.childRequests,
+      childTokens: this.childTokens,
+      childCost:
+        this.childRequests > this.childUnpriced ? this.childCost : null,
+      childUnpriced: this.childUnpriced,
       input: this.input,
       output: this.output,
       cacheRead: this.cacheRead,

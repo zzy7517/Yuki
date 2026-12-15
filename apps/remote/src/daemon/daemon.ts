@@ -41,6 +41,7 @@
  * one a turn speaks to), and a server that ends takes no bridge with it. What the CLI starts next
  * asks for the same id and is served on it, until the session's end closes it for good.
  */
+import { nativeUsage } from "@yuki/runtimes";
 import { execFile } from "node:child_process";
 import {
   appendFile,
@@ -1575,6 +1576,15 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         const targetSeq = outcome.targetSeq;
         respondAfter(client, id, outcome.reply(), outcome.sessionId, targetSeq);
       } else respond(client, id, outcome.result);
+    },
+    "session.nativeUsage": async (client, id, params) => {
+      const root = text(params, "sessionId");
+      const entry = entries.get(root);
+      respond(
+        client,
+        id,
+        await nativeUsage(entry?.runtimeId ?? "codex", root, entry?.session),
+      );
     },
     "session.members": async (client, id, params) =>
       respond(client, id, await members(requireEntry(params))),

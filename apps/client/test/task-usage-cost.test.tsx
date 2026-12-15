@@ -19,6 +19,9 @@ test("multi-round non-parent task preserves cost, unpriced +, and cache hit rate
   expect(dTexts).toContain("$0.2400");
   expect(dTexts).toContain("$0.1800");
   expect(dTexts).toContain("Unpriced");
+  expect(dTexts.join(" ")).toContain(
+    "6 req · Subagents included · 20,500 tok · $0.0500",
+  );
 
   // Tablet
   const tablet = await open(fixture, {

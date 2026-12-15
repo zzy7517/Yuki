@@ -23,3 +23,4 @@ export {
   type Withheld,
   type WithheldReason,
 } from "./offer";
+export { nativeUsage, type NativeUsage } from "./native-usage";

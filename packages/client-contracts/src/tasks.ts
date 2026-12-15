@@ -933,6 +933,14 @@ export interface TaskStepView {
  * no money here, only tokens.
  */
 export interface TaskTokenTotals {
+  /** Deltas and legacy rows can each cover more than one request. */
+  requests?: number;
+  estimatedRequests?: number;
+  /** Included in the total. These are runtime subagents, separate from subtasks. */
+  childRequests?: number;
+  childTokens?: number;
+  childCost?: number | null;
+  childUnpriced?: number;
   input: number;
   output: number;
   cacheRead: number;

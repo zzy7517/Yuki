@@ -150,6 +150,37 @@ const modelOf = (run: TaskRunUsage) => {
   return more > 0 ? `${first.model} +${more}` : first.model;
 };
 
+function RequestDetails(props: { totals: TaskTokenTotals }) {
+  const sum = () => props.totals;
+  const childCost = () =>
+    sum().childCost == null
+      ? uiText("usageUnpricedShort")
+      : formatCost(sum().childCost!, sum().childUnpriced ?? 0, formatLocale());
+  return (
+    <If when={sum().requests}>
+      <View style={{ gap: space[4] }}>
+        <Label variant="small" tone="muted">
+          {uiText("usageRequests", { count: String(sum().requests) })}
+          {(sum().childRequests ?? 0) > 0
+            ? " · " +
+              uiText("usageSubagents", {
+                tokens: exactTokens(sum().childTokens ?? 0, formatLocale()),
+                cost: childCost(),
+              })
+            : ""}
+        </Label>
+        <If when={sum().estimatedRequests}>
+          <Label variant="caption" tone="muted">
+            {uiText("usageEstimates", {
+              count: String(sum().estimatedRequests),
+            })}
+          </Label>
+        </If>
+      </View>
+    </If>
+  );
+}
+
 export function TaskUsageSection(props: {
   item: BoardTaskDetail;
   layout: Layout;
@@ -311,6 +342,9 @@ function WideUsage(props: {
         </View>
         <Disclosure.Content>
           <View style={{ gap: space[16], paddingLeft: space[20] }}>
+            <If when={totals()}>
+              {(sum) => <RequestDetails totals={sum()} />}
+            </If>
             <If
               when={totals()}
               else={
@@ -1005,6 +1039,7 @@ function PhoneUsage(props: {
                 )}
               </If>
             </View>
+            <RequestDetails totals={sum()} />
             <If when={exact()}>
               <View style={{ alignSelf: "flex-start" }}>
                 <HintBox

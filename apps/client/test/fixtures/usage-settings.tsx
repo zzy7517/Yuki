@@ -48,7 +48,7 @@ function bucket(
 
 const initialHourly: UsageHourBucket[] = [
   // Today: Ada on claude-opus-5 (110k total, 35k without cache reads, $0.35)
-  bucket(1, {}),
+  bucket(0, {}),
   // 2 days ago: Bo on glm-5.4 + an unpriced custom model
   bucket(48, {
     agentId: "bo",
