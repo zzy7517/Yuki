@@ -731,6 +731,7 @@ function buildCustomIndex(list: readonly CustomModelPrice[]): CustomIndex {
  */
 export class PriceCatalog {
   #catalog: ParsedCatalog;
+  #bundledFallback?: PriceCatalog;
   #updatedAt: number | null = null;
   #customList: CustomModelPrice[] = [];
   #customIndex: CustomIndex = buildCustomIndex([]);
@@ -757,6 +758,8 @@ export class PriceCatalog {
         };
         const parsed = parseModelsDevApi(saved.data ?? saved);
         if (parsed.count > 0) {
+          // An older manual refresh may predate models shipped in this build.
+          this.#bundledFallback = new PriceCatalog({ catalog: this.#catalog });
           this.#catalog = parsed;
           this.#updatedAt =
             typeof saved.updatedAt === "number" ? saved.updatedAt : null;
@@ -810,7 +813,9 @@ export class PriceCatalog {
     if (this.#lookupCache.has(cacheKey)) {
       return this.#lookupCache.get(cacheKey);
     }
-    const found = this.#lookupUncached(provider, model);
+    const found =
+      this.#lookupUncached(provider, model) ??
+      this.#bundledFallback?.lookup(provider, model);
     this.#lookupCache.set(cacheKey, found);
     return found;
   }
@@ -890,8 +895,12 @@ export class PriceCatalog {
     model: string,
     tokens: TokenCounts,
     reportedCost?: number | undefined,
+    requestBoundary = true,
   ): PricedResult {
-    const modelPrice = this.lookup(provider, model);
+    const found = this.lookup(provider, model);
+    // A legacy message or cumulative gap cannot prove a long-context call.
+    const modelPrice =
+      found && !requestBoundary ? { ...found, tiers: undefined } : found;
     const cacheSavings =
       modelPrice === undefined ? 0 : computeCacheSavings(modelPrice, tokens);
 

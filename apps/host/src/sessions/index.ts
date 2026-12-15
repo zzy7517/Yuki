@@ -75,7 +75,14 @@ import type {
 } from "@eta/client-contracts";
 import type { AgentSnapshot } from "../agents";
 import type { Wire } from "../pipe/wire-service";
-import { effortFor, effortsFor, type Offering } from "@yuki/runtimes";
+import { charge, reconcileRequests } from "../usage/requests";
+import { RETENTION_MS } from "../usage";
+import {
+  nativeUsage,
+  effortFor,
+  effortsFor,
+  type Offering,
+} from "@yuki/runtimes";
 import { modelAskedFor } from "./model-id";
 import { type RemoteRuntimes, type Taken, ThinRuntime } from "../ssh/runtimes";
 import { messageOf, newId, type Row, type Store } from "../store";
@@ -85,7 +92,7 @@ import { PriceCatalog } from "../usage/pricing";
 import { restored, SessionContext, type ContextSaved } from "./context";
 import {
   type ChargedBaseline,
-  type CommittedUsage,
+  type UsageDelta,
   emptyUsage,
   Fold,
   parseChargedBaseline,
@@ -169,10 +176,11 @@ export interface SessionRecord {
    * release or host restart does not re-bill historical turns.
    */
   chargedUsage?: ChargedBaseline | null;
+  usageSeq?: number | null;
 }
 
 const COLUMNS =
-  "id, agent_id, conversation_id, task_id, purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage";
+  "id, agent_id, conversation_id, task_id, purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage, usage_seq";
 
 /** The host's tools of one task session, served over MCP: what a runtime session is opened with, and how to stop serving them. */
 export interface TaskToolServer {
@@ -248,6 +256,7 @@ function recordOf(row: Row): SessionRecord {
     lastSeq: Number(row.last_seq),
     remoteSeq: (row.remote_seq as number | null | undefined) ?? null,
     chargedUsage: parseChargedBaseline(row.charged_usage),
+    usageSeq: typeof row.usage_seq === "number" ? row.usage_seq : null,
     context:
       row.context_observed_at === null || row.context_observed_at === undefined
         ? null
@@ -315,7 +324,7 @@ function turnEndedIn(session: Session, seq: number | null): boolean {
   let ended = false;
   const off = session.events(
     (event) => {
-      if (event.agentPath.length > 0) return;
+      if (event.agentPath.length > 0 || event.sessionId !== session.id) return;
       if (event.kind === "turn_ended") ended = true;
     },
     // What the machine keeps after that record: replayed at the subscribing, and synchronous.
@@ -560,10 +569,14 @@ export class Live {
     rows: AgentMessage[],
     fold: Fold,
     remoteSeq: number | null,
-    extraUsage: readonly CommittedUsage[],
+    requests: readonly UsageDelta[],
     taskRunId: string | null,
   ) => void;
   readonly #onChange: (live: Live) => void;
+  readonly #onEnd?: (live: Live, turn: Turn, end: RunEnd) => Promise<void>;
+  readonly #onSpan?: (thread: string, span: string, run: string) => void;
+  readonly #replayedUsage: number;
+  readonly #spans = new Set<string>();
   readonly #onIdle: (live: Live) => void;
   readonly #off: () => void;
   readonly #offFrames: (() => void) | undefined;
@@ -641,10 +654,12 @@ export class Live {
       rows: AgentMessage[],
       fold: Fold,
       remoteSeq: number | null,
-      extraUsage: readonly CommittedUsage[],
+      requests: readonly UsageDelta[],
       taskRunId: string | null,
     ) => void;
     onChange: (live: Live) => void;
+    onEnd?: (live: Live, turn: Turn, end: RunEnd) => Promise<void>;
+    onSpan?: (thread: string, span: string, run: string) => void;
     onIdle: (live: Live) => void;
     onContext: (live: Live, saved: ContextSaved) => void;
     tools?: TaskToolServer | undefined;
@@ -678,7 +693,12 @@ export class Live {
     this.#onAsk = options.onAsk;
     // Restore persisted baseline so resumed/reopened runtimes that report cumulative totals
     // across turns do not re-bill historical usage.
-    this.#charged = options.record.chargedUsage ?? undefined;
+    // oar rebases Codex at session open. Reattaching to an existing SSH
+    // process, in contrast, continues the same counter and sequence.
+    this.#charged =
+      options.record.runtime === "codex" && options.skipBefore === undefined
+        ? undefined
+        : (options.record.chargedUsage ?? undefined);
     // The machine tells of every session of its that is over, by the machine's id of it: of this
     // one's alone is something made. (Told of any one's, as this was, every session of the machine
     // took the first to end for its own end, and ended its turn as failed.)
@@ -687,6 +707,10 @@ export class Live {
     });
     this.#warn = options.warn;
     this.#onCommit = options.onCommit;
+    this.#onSpan = options.onSpan;
+    this.#onEnd = options.onEnd;
+    this.#replayedUsage =
+      options.skipBefore === undefined ? -1 : (options.record.usageSeq ?? -1);
     this.#onChange = options.onChange;
     this.#onIdle = options.onIdle;
     const record = options.record;
@@ -1257,9 +1281,32 @@ export class Live {
     if (this.#skipBefore !== null && event.seq <= this.#skipBefore) return;
     const before = this.#remoteSeq;
     this.#remoteSeq = event.seq;
+    if (event.kind === "usage" && event.seq <= this.#replayedUsage) return;
+    const active = this.#turn;
+    if (this.record.runtime === "codex") {
+      if (event.sessionId !== this.session.id) {
+        if (!active || (event.kind !== "model" && event.kind !== "usage"))
+          return;
+        const edges = this.session.graph().edges;
+        const parents = new Map(edges.map((edge) => [edge.child, edge.parent]));
+        const seen = new Set<string>();
+        let root = event.sessionId;
+        while (parents.has(root) && !seen.has(root)) {
+          seen.add(root);
+          root = parents.get(root)!;
+        }
+        if (root !== this.session.id) return;
+        this.#span(active, event);
+        active.fold.child(event, parents.get(event.sessionId)!);
+        this.#commit(active);
+        return;
+      }
+      if (active) this.#span(active, event);
+    }
     // Only the root agent is the transcript; a subagent's steps ride on the call they work in.
     if (event.agentPath.length > 0) {
       this.#turn?.fold.see(event);
+      if (active && event.kind === "usage") this.#commit(active);
       return;
     }
     this.#notice(event);
@@ -1331,10 +1378,18 @@ export class Live {
     this.#onChange(this);
   }
 
+  #span(turn: Turn, event: Event): void {
+    if (!turn.taskRunId || !event.spanId) return;
+    const key = JSON.stringify([event.sessionId, event.spanId]);
+    if (this.#spans.has(key)) return;
+    this.#onSpan?.(event.sessionId, event.spanId, turn.taskRunId);
+    this.#spans.add(key);
+  }
+
   /** Hand what the fold committed since last time to the store, in order, with where the machine's stream stands. */
   #commit(turn: Turn): void {
     const rows = turn.fold.take();
-    const extraUsage = turn.fold.takeExtraUsage();
+    const requests = turn.fold.takeRequests();
     // A message that committed is over: how fast it was written is a fact now, not an estimate.
     for (const row of rows)
       if (row.role === "assistant" && row === this.#measuring)
@@ -1346,7 +1401,7 @@ export class Live {
       this.#measuring = open;
       if (open !== undefined) this.#restart();
     }
-    if (rows.length === 0 && extraUsage.length === 0) return;
+    if (rows.length === 0 && requests.length === 0) return;
     turn.rows.push(...rows);
     // Where the transcript stands for the store: through the record just folded when no message
     // is being written, and before the one being written otherwise. What went into that one is in
@@ -1357,7 +1412,7 @@ export class Live {
       rows,
       turn.fold,
       turn.fold.open === undefined ? this.#remoteSeq : this.#beforeOpen,
-      extraUsage,
+      requests,
       turn.taskRunId,
     );
   }
@@ -1455,13 +1510,19 @@ export class Live {
     this.#charged = turn.fold.chargedBaseline;
     this.#context.end();
     this.#restart();
-    turn.settle(end);
+    const accounting = this.#onEnd?.(this, turn, end);
+    if (accounting)
+      void accounting.then(
+        () => turn.settle(end),
+        () => turn.settle(end),
+      );
+    else turn.settle(end);
     if (this.#holdTurn === turn) {
       const hold = this.#holds[0];
       if (hold !== undefined && hold.turn === turn) {
         this.#holds.shift();
         this.#holdTurn = undefined;
-        hold.settle({ end, rows: turn.rows });
+        void turn.done.then(() => hold.settle({ end, rows: turn.rows }));
       }
     }
     this.#onChange(this);
@@ -2155,6 +2216,8 @@ export class Sessions {
     }
     const over = taken.reason ?? "the session is over on the machine";
     const ended = turnEndedIn(taken.session, record.remoteSeq);
+    if (!ended && !taken.underWay)
+      await this.reconcile(record, taskRunId ?? null, remote, taken.session);
     if (taken.dead && !ended) return { gone: true, why: over };
     const live = new Live({
       record,
@@ -2162,8 +2225,7 @@ export class Sessions {
       resumed: true,
       instructed: true,
       warn: this.#warn,
-      onCommit: (open, rows, fold, seq, extraUsage, runId) =>
-        this.#append(open.record, rows, fold, seq, extraUsage, runId),
+      ...this.#accounting(record, remote),
       onChange: (open) => this.#changed(open.record.id),
       onIdle: (open) => void this.#letGo(open),
       onContext: (open, saved) => this.#saveContext(open.record, saved),
@@ -2838,14 +2900,15 @@ export class Sessions {
       throw error;
     }
     const { session } = started;
+    record.usageSeq = null;
+    if (record.runtime === "codex") record.chargedUsage = null;
     const live = new Live({
       record,
       session,
       resumed: record.nativeId !== null,
       instructed: started.instructed,
       warn: this.#warn,
-      onCommit: (open, rows, fold, seq, extraUsage, runId) =>
-        this.#append(open.record, rows, fold, seq, extraUsage, runId),
+      ...this.#accounting(record, remote),
       onChange: (open) => this.#changed(open.record.id),
       onIdle: (open) => void this.#letGo(open),
       onContext: (open, saved) => this.#saveContext(open.record, saved),
@@ -2861,13 +2924,14 @@ export class Sessions {
     record.nativeId = session.id;
     record.updatedAt = this.#now();
     this.#store.run(
-      "UPDATE session SET native_id = ?, updated_at = ? WHERE id = ?",
+      "UPDATE session SET native_id = ?, updated_at = ?, usage_seq=NULL, charged_usage=CASE WHEN runtime='codex' THEN NULL ELSE charged_usage END WHERE id = ?",
       session.id,
       record.updatedAt,
       record.id,
     );
     this.#live.set(record.id, live);
     this.#changed(record.id);
+    if (live.resumed) await this.reconcile(record, null, remote, session);
     // A resumed session may already have a goal. The report arrives as `goal_changed`.
     if (session.goal !== undefined)
       void session.goal.read().catch(() => undefined);
@@ -3186,14 +3250,106 @@ export class Sessions {
     );
   }
 
-  /** Write what a turn committed, in order; usage rides with each assistant message that reported it, plus any trailing turn-end usage. */
+  #accounting(record: SessionRecord, remote: RemoteRuntimes | null) {
+    return {
+      onCommit: (
+        open: Live,
+        rows: AgentMessage[],
+        fold: Fold,
+        seq: number | null,
+        requests: readonly UsageDelta[],
+        runId: string | null,
+      ) => this.#append(open.record, rows, fold, seq, requests, runId),
+      onSpan: (thread: string, span: string, run: string) => {
+        this.#store.run(
+          "INSERT OR IGNORE INTO usage_turn(session_id,thread_id,turn_id,task_run_id) VALUES(?,?,?,?)",
+          record.id,
+          thread,
+          span,
+          run,
+        );
+      },
+      onEnd: async (live: Live, turn: Turn, end: RunEnd) => {
+        if (end.status !== "completed") {
+          this.#store.run(
+            "UPDATE usage SET status=?,error=? WHERE id=(SELECT max(id) FROM usage WHERE session_id=? AND request_key LIKE ?)",
+            end.status === "failed" ? "error" : "aborted",
+            end.status === "failed" ? end.error : null,
+            record.id,
+            turn.fold.id + ":%",
+          );
+        }
+        await this.reconcile(record, turn.taskRunId, remote, live.session);
+      },
+    };
+  }
+
+  /** Idempotent on replay, including recovery when the process is gone. */
+  async reconcile(
+    record: SessionRecord,
+    runId: string | null,
+    remote: RemoteRuntimes | null,
+    session?: Session,
+  ): Promise<void> {
+    const root = record.nativeId;
+    if (record.runtime !== "codex" || !root) return;
+    try {
+      const requests = remote
+        ? await remote.rpc("session.nativeUsage", { sessionId: root }, 10_000)
+        : await nativeUsage(record.runtime, root, session);
+      if (
+        record.nativeId !== root ||
+        !requests.length ||
+        this.get(record.id)?.nativeId !== root
+      )
+        return;
+      const cutoff = this.#now() - RETENTION_MS;
+      if (
+        reconcileRequests(
+          this.#store,
+          this.#pricing,
+          record,
+          requests.filter((r) => r.at >= cutoff),
+          runId,
+        )
+      ) {
+        this.#onUsage?.(record);
+        this.#changed(record.id);
+      }
+    } catch {
+      // Old daemons and missing or rotated logs leave the live ledger usable.
+      this.#warn("[sessions] native usage unavailable, keeping live counts");
+    }
+  }
+
+  async recoverUsage(
+    sessionId: string,
+    runId: string | null,
+    machineId: string | null,
+  ) {
+    const record = this.get(sessionId);
+    if (
+      !record ||
+      record.runtime !== "codex" ||
+      this.#live.get(sessionId)?.running
+    )
+      return;
+    const machine = this.#machineNamed(machineId);
+    await this.reconcile(
+      record,
+      runId,
+      machine === null ? null : this.#remote(machine),
+    );
+  }
+
+  /** Commit the transcript and the independently drained request deltas atomically. */
   #append(
     record: SessionRecord,
     rows: readonly AgentMessage[],
     fold: Fold,
-    remoteSeq: number | null = null,
-    extraUsage: readonly CommittedUsage[] = [],
-    taskRunId: string | null = null,
+    remoteSeq: number | null,
+    requests: readonly UsageDelta[],
+    taskRunId: string | null,
   ): void {
     const now = this.#now();
     let usageWritten = false;
@@ -3208,24 +3364,24 @@ export class Sessions {
           JSON.stringify(row),
           row.timestamp,
         );
-        if (row.role === "assistant") {
-          if (this.#noteUsage(record, row, fold, now, taskRunId)) {
-            usageWritten = true;
-          }
-        }
+        if (row.role === "assistant") this.#noteModel(record, row);
       }
-      for (const extra of extraUsage) {
-        this.#insertUsageRow(record, {
-          at: now,
-          model: extra.model,
-          usage: extra.usage,
-          cacheReported: extra.cacheReported,
-          cacheWrite1h: extra.cacheWrite1h,
-          status: extra.status,
-          error: extra.error ?? null,
-          taskRunId,
-        });
-        usageWritten = true;
+      for (const [i, delta] of requests.entries()) {
+        usageWritten =
+          charge(this.#store, this.#pricing, record, {
+            ...delta,
+            source: delta.aggregate ? "delta" : "live",
+            key: [fold.id, delta.seq, i].join(":"),
+            runId: taskRunId,
+          }) > 0 || usageWritten;
+      }
+      if (requests.length) {
+        record.usageSeq = requests.at(-1)!.seq;
+        this.#store.run(
+          "UPDATE session SET usage_seq=? WHERE id=?",
+          record.usageSeq,
+          record.id,
+        );
       }
       const nextBaseline = fold.chargedBaseline ?? null;
       const serializedBaseline =
@@ -3248,13 +3404,10 @@ export class Sessions {
     if (usageWritten) this.#onUsage?.(record);
   }
 
-  #noteUsage(
+  #noteModel(
     record: SessionRecord,
     message: Extract<AgentMessage, { role: "assistant" }>,
-    fold: Fold,
-    at: number,
-    taskRunId: string | null,
-  ): boolean {
+  ): void {
     const reported = modelAskedFor(message.model);
     if (reported !== null && record.model !== reported) {
       // An id the CLI named, kept for the next launch. A display name is not:
@@ -3266,81 +3419,6 @@ export class Sessions {
         record.id,
       );
     }
-    // A runtime that reported no total said nothing: that is no row, never a zero.
-    if (!fold.reported(message)) return false;
-    this.#insertUsageRow(record, {
-      at,
-      model: message.model,
-      usage: message.usage,
-      cacheReported: fold.reportedCache(message),
-      cacheWrite1h: fold.cacheWrite1h(message),
-      status:
-        message.stopReason === "error"
-          ? "error"
-          : message.stopReason === "aborted"
-            ? "aborted"
-            : "ok",
-      error: message.errorMessage ?? null,
-      taskRunId,
-    });
-    return true;
-  }
-
-  #insertUsageRow(
-    record: SessionRecord,
-    entry: {
-      at: number;
-      model: string;
-      usage: Usage;
-      cacheReported: boolean;
-      cacheWrite1h: number | null;
-      status: "ok" | "error" | "aborted";
-      error: string | null;
-      taskRunId: string | null;
-    },
-  ): void {
-    const { usage } = entry;
-    const providerCost =
-      Number.isFinite(usage.cost.total) && usage.cost.total > 0
-        ? usage.cost.total
-        : null;
-    const priced = this.#pricing.price(
-      record.runtime,
-      entry.model,
-      {
-        input: usage.input,
-        output: usage.output,
-        cacheRead: usage.cacheRead,
-        cacheWrite: usage.cacheWrite,
-        cacheWrite1h: entry.cacheWrite1h ?? undefined,
-        reasoning: usage.reasoning,
-      },
-      providerCost ?? undefined,
-    );
-    this.#store.run(
-      "INSERT INTO usage (at, session_id, agent_id, conversation_id, task_id, task_run_id, provider, model, input, output, cache_read, cache_write, cache_write_1h, reasoning, total, cache_reported, cost, price_known, provider_cost, status, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      entry.at,
-      record.id,
-      record.agentId,
-      record.conversationId,
-      record.taskId,
-      entry.taskRunId,
-      record.runtime,
-      entry.model,
-      usage.input,
-      usage.output,
-      usage.cacheRead,
-      usage.cacheWrite,
-      entry.cacheWrite1h,
-      usage.reasoning ?? null,
-      usage.totalTokens,
-      entry.cacheReported ? 1 : 0,
-      priced.cost,
-      priced.priceKnown ? 1 : 0,
-      providerCost,
-      entry.status,
-      entry.error,
-    );
   }
 
   #rows(

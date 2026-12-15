@@ -61,6 +61,15 @@ export function addTaskTokenTotals(
     (a.cacheReportedRead ?? 0) + (b.cacheReportedRead ?? 0);
   const cacheSavings = (a.cacheSavings ?? 0) + (b.cacheSavings ?? 0);
   return {
+    requests: (a.requests ?? 0) + (b.requests ?? 0),
+    estimatedRequests: (a.estimatedRequests ?? 0) + (b.estimatedRequests ?? 0),
+    childTokens: (a.childTokens ?? 0) + (b.childTokens ?? 0),
+    childRequests: (a.childRequests ?? 0) + (b.childRequests ?? 0),
+    childUnpriced: (a.childUnpriced ?? 0) + (b.childUnpriced ?? 0),
+    childCost:
+      a.childCost == null && b.childCost == null
+        ? null
+        : (a.childCost ?? 0) + (b.childCost ?? 0),
     input: a.input + b.input,
     output: a.output + b.output,
     cacheRead: a.cacheRead + b.cacheRead,

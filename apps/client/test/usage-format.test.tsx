@@ -60,6 +60,7 @@ describe("usage formatting and additive contract", () => {
     expect(formatUsd(1.2346)).toBe("$1.235");
     expect(formatUsd(1.2346, { partial: true })).toBe("$1.235+");
     expect(formatUsd(12.346)).toBe("$12.35");
+    expect(formatCost(10.88756, 0)).toBe("$10.89");
     expect(formatCost(12.346, 2)).toBe("$12.35+");
     expect(formatCost(null, 2)).toBe("—");
   });

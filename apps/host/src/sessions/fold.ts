@@ -93,6 +93,7 @@ export type RunEnd =
 export interface ChargedBaseline {
   readonly root?: TokenTotals | undefined;
   readonly total?: TokenTotals | undefined;
+  readonly children?: Record<string, TokenTotals>;
 }
 
 /**
@@ -107,6 +108,19 @@ export interface CommittedUsage {
   readonly status: "ok" | "error" | "aborted";
   readonly error?: string | undefined;
   readonly at: number;
+}
+
+export interface UsageDelta {
+  aggregate?: boolean;
+  model: string;
+  usage: Usage;
+  cacheReported: boolean;
+  cacheWrite1h: number | null;
+  thread: string;
+  parent: string | null;
+  turn: string | null;
+  seq: number;
+  at: number;
 }
 
 interface BilledAccumulator {
@@ -148,9 +162,18 @@ export function parseChargedBaseline(raw: unknown): ChargedBaseline | null {
     const rec = parsed as Record<string, unknown>;
     const root = isTokenTotals(rec.root) ? rec.root : undefined;
     const total = isTokenTotals(rec.total) ? rec.total : undefined;
-    if (root === undefined && total === undefined) return null;
+    const children = Object.fromEntries(
+      Object.entries(rec.children ?? {}).filter(([, v]) => isTokenTotals(v)),
+    ) as Record<string, TokenTotals>;
+    if (
+      root === undefined &&
+      total === undefined &&
+      !Object.keys(children).length
+    )
+      return null;
     return {
       ...(root === undefined ? {} : { root }),
+      ...(Object.keys(children).length ? { children } : {}),
       ...(total === undefined ? {} : { total }),
     };
   } catch {
@@ -279,6 +302,7 @@ interface ReportedMeta {
  * still being written is `streaming()`.
  */
 export class Fold {
+  readonly id = crypto.randomUUID();
   readonly #runtime: string;
   #model: string;
   /** The running root total the last message was charged up to. */
@@ -287,14 +311,6 @@ export class Fold {
   #chargedTotal: TokenTotals | undefined;
   /** Per-subagent-path running totals charged within this turn. */
   readonly #chargedChildren = new Map<string, TokenTotals>();
-  /** Latest root `UsageReport.tokens` awaiting commit. */
-  #reportedRoot: TokenTotals | undefined;
-  /** Latest session-wide `UsageReport.total` awaiting commit. */
-  #reportedTotal: TokenTotals | undefined;
-  /** Latest child-path `UsageReport.tokens` awaiting commit. */
-  readonly #reportedChildren = new Map<string, TokenTotals>();
-  /** Non-cumulative 1h prompt-cache write tokens reported since the last usage drain. */
-  #reportedCache1h: number | null = null;
   /** Tokens already billed via root/child paths since the last `UsageReport.total` reconciliation. */
   #billedSinceTotal: BilledAccumulator = zeroBilled();
   /** Whether at least one usage commit already happened in this turn. */
@@ -303,6 +319,13 @@ export class Fold {
   readonly #pending = new Map<string, PendingCall>();
   #rows: AgentMessage[] = [];
   #extraUsage: CommittedUsage[] = [];
+  #requests: UsageDelta[] = [];
+  #messageUsage: UsageDelta[] = [];
+  readonly #childModels = new Map<string, string>();
+
+  takeRequests(): UsageDelta[] {
+    return this.#requests.splice(0);
+  }
   /**
    * The assistant messages that committed with a usage report, whether that report told the
    * cache counters apart from the rest of the input, and any 1h cache-write split.
@@ -327,11 +350,15 @@ export class Fold {
       } else {
         this.#chargedRoot = charged.root;
         this.#chargedTotal = charged.total;
+        for (const [path, tokens] of Object.entries(charged.children ?? {}))
+          this.#chargedChildren.set(path, tokens);
       }
     }
     // If prior turns only reported root `tokens` (never session `total`), remember that those
     // root tokens were already billed so a later `total` frame only adds the unattributed excess.
-    if (this.#chargedRoot !== undefined && this.#chargedTotal === undefined) {
+    if (this.#chargedTotal === undefined) {
+      for (const child of this.#chargedChildren.values())
+        addBilled(this.#billedSinceTotal, usageBetween(undefined, child)!);
       const prior = usageBetween(undefined, this.#chargedRoot);
       if (prior !== undefined) addBilled(this.#billedSinceTotal, prior);
     }
@@ -352,10 +379,17 @@ export class Fold {
 
   /** Full persisted baseline (root + session total) for the next turn or after a restart. */
   get chargedBaseline(): ChargedBaseline | undefined {
-    if (this.#chargedRoot === undefined && this.#chargedTotal === undefined)
+    if (
+      this.#chargedRoot === undefined &&
+      this.#chargedTotal === undefined &&
+      !this.#chargedChildren.size
+    )
       return undefined;
     return {
       ...(this.#chargedRoot === undefined ? {} : { root: this.#chargedRoot }),
+      ...(this.#chargedChildren.size
+        ? { children: Object.fromEntries(this.#chargedChildren) }
+        : {}),
       ...(this.#chargedTotal === undefined
         ? {}
         : { total: this.#chargedTotal }),
@@ -414,8 +448,10 @@ export class Fold {
 
   see(event: Event): void {
     if (event.agentPath.length > 0) {
-      if (event.kind === "usage") {
-        this.#recordUsageEvent(event.agentPath, event.usage);
+      if (event.kind === "model")
+        this.#childModels.set(JSON.stringify(event.agentPath), event.model);
+      else if (event.kind === "usage") {
+        this.#recordUsageEvent(event);
       } else {
         this.#seeChild(event);
       }
@@ -446,7 +482,7 @@ export class Fold {
         );
         break;
       case "usage":
-        this.#recordUsageEvent(event.agentPath, event.usage);
+        this.#recordUsageEvent(event);
         break;
       case "model":
         this.#model = event.model;
@@ -521,151 +557,107 @@ export class Fold {
     return this.#clock;
   }
 
-  #recordUsageEvent(agentPath: readonly string[], report: UsageReport): void {
-    if (report.tokens !== undefined) {
-      if (agentPath.length === 0) {
-        this.#reportedRoot = report.tokens;
-      } else {
-        this.#reportedChildren.set(JSON.stringify(agentPath), report.tokens);
+  /** Derived Codex sessions have their own counters and turn lifecycle. */
+  child(event: Event, parent: string): void {
+    if (event.kind === "model")
+      this.#childModels.set(event.sessionId, event.model);
+    if (event.kind === "usage") this.#recordUsageEvent(event, parent);
+  }
+
+  #recordUsageEvent(
+    event: Extract<Event, { kind: "usage" }>,
+    parent?: string,
+  ): void {
+    const report = event.usage;
+    const agentPath = parent ? [event.sessionId] : event.agentPath;
+    const childKey = JSON.stringify(agentPath);
+    const child = agentPath.length > 0;
+    let oneHour = report.cacheWriteByTtl?.["1h"];
+    const record = (usage: Usage, tokens: TokenTotals, aggregate = false) => {
+      const cacheWrite1h =
+        oneHour === undefined
+          ? null
+          : Math.min(usage.cacheWrite, Math.max(0, oneHour));
+      if (oneHour !== undefined) oneHour -= cacheWrite1h ?? 0;
+      const delta: UsageDelta = {
+        model:
+          this.#childModels.get(parent ? event.sessionId : childKey) ??
+          this.#model,
+        usage,
+        cacheReported:
+          tokens.cacheRead !== undefined || tokens.cacheWrite !== undefined,
+        cacheWrite1h,
+        aggregate,
+        thread: parent || !child ? event.sessionId : childKey,
+        parent: parent ?? (child ? event.sessionId : null),
+        turn: event.spanId ?? null,
+        seq: event.seq,
+        at: event.receivedAt,
+      };
+      this.#messageUsage.push(delta);
+      if (usage.totalTokens > 0) this.#requests.push(delta);
+    };
+
+    if (report.tokens) {
+      const tokens = report.tokens;
+      const previous = child
+        ? this.#chargedChildren.get(childKey)
+        : this.#chargedRoot;
+      const reset = isCounterReset(previous, tokens);
+      if (reset && !child && !this.#chargedTotal)
+        this.#billedSinceTotal = zeroBilled();
+      const next = reset ? tokens : { ...previous, ...tokens };
+      if (child) this.#chargedChildren.set(childKey, next);
+      else this.#chargedRoot = next;
+      const usage = usageBetween(previous, tokens)!;
+      addBilled(this.#billedSinceTotal, usage);
+      record(usage, tokens);
+    }
+    // A session total can include earlier requests on other paths. Only
+    // the unaccounted portion is extra, and it cannot establish a price tier.
+    if (report.total) {
+      const total = report.total;
+      const usage = usageBetween(this.#chargedTotal, total)!;
+      this.#chargedTotal = isCounterReset(this.#chargedTotal, total)
+        ? total
+        : { ...this.#chargedTotal, ...total };
+      for (const key of [
+        "input",
+        "output",
+        "cacheRead",
+        "cacheWrite",
+        "reasoning",
+      ] as const) {
+        if (usage[key] !== undefined)
+          usage[key] = Math.max(0, usage[key]! - this.#billedSinceTotal[key]);
       }
-    }
-    if (report.total !== undefined) {
-      this.#reportedTotal = report.total;
-    }
-    if (report.cacheWriteByTtl !== undefined) {
-      const oneHour = report.cacheWriteByTtl["1h"];
-      const add =
-        typeof oneHour === "number" && Number.isFinite(oneHour) && oneHour > 0
-          ? oneHour
-          : 0;
-      this.#reportedCache1h = (this.#reportedCache1h ?? 0) + add;
+      usage.totalTokens =
+        usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+      this.#billedSinceTotal = zeroBilled();
+      record(usage, total, true);
     }
   }
 
-  #takeUsage():
-    | { usage: Usage; cache: boolean; cacheWrite1h: number | null }
-    | undefined {
-    const hasRoot = this.#reportedRoot !== undefined;
-    const hasTotal = this.#reportedTotal !== undefined;
-    const hasChildren = this.#reportedChildren.size > 0;
-    if (!hasRoot && !hasTotal && !hasChildren) {
-      this.#reportedCache1h = null;
-      return undefined;
-    }
-
-    let input = 0;
-    let output = 0;
-    let cacheRead = 0;
-    let cacheWrite = 0;
-    let reasoning = 0;
-    let hasReasoning = false;
+  // The transcript can span many observations. Only the transcript consumes
+  // this sum. The ledger takes each delta with its original model and path.
+  #takeUsage() {
+    if (!this.#messageUsage.length) return;
+    const usage = emptyUsage();
     let cache = false;
-
-    const addPart = (delta: Usage): void => {
-      input += delta.input;
-      output += delta.output;
-      cacheRead += delta.cacheRead;
-      cacheWrite += delta.cacheWrite;
-      if (delta.reasoning !== undefined) {
-        reasoning += delta.reasoning;
-        hasReasoning = true;
-      }
-    };
-
-    // 1. Root agent running total delta.
-    if (this.#reportedRoot !== undefined) {
-      const report = this.#reportedRoot;
-      this.#reportedRoot = undefined;
-      if (report.cacheRead !== undefined || report.cacheWrite !== undefined)
-        cache = true;
-      const reset = isCounterReset(this.#chargedRoot, report);
-      if (reset && this.#chargedTotal === undefined) {
-        this.#billedSinceTotal = zeroBilled();
-      }
-      const delta = usageBetween(this.#chargedRoot, report)!;
-      this.#chargedRoot = reset
-        ? { ...report }
-        : { ...this.#chargedRoot, ...report };
-      addPart(delta);
-      addBilled(this.#billedSinceTotal, delta);
+    let cacheWrite1h: number | null = null;
+    for (const part of this.#messageUsage.splice(0)) {
+      const u = part.usage;
+      usage.input += u.input;
+      usage.output += u.output;
+      usage.cacheRead += u.cacheRead;
+      usage.cacheWrite += u.cacheWrite;
+      usage.totalTokens += u.totalTokens;
+      if (u.reasoning !== undefined)
+        usage.reasoning = (usage.reasoning ?? 0) + u.reasoning;
+      cache ||= part.cacheReported;
+      if (part.cacheWrite1h !== null)
+        cacheWrite1h = (cacheWrite1h ?? 0) + part.cacheWrite1h;
     }
-
-    // 2. Child agent-path running total deltas (subagents reporting their own tokens).
-    if (this.#reportedChildren.size > 0) {
-      for (const [pathKey, report] of this.#reportedChildren) {
-        if (report.cacheRead !== undefined || report.cacheWrite !== undefined)
-          cache = true;
-        const prev = this.#chargedChildren.get(pathKey);
-        const reset = isCounterReset(prev, report);
-        const delta = usageBetween(prev, report)!;
-        this.#chargedChildren.set(
-          pathKey,
-          reset ? { ...report } : { ...prev, ...report },
-        );
-        addPart(delta);
-        addBilled(this.#billedSinceTotal, delta);
-      }
-      this.#reportedChildren.clear();
-    }
-
-    // 3. Session-wide `UsageReport.total` reconciliation: add only the unattributed excess
-    // beyond what root + child paths already billed since the last `total` baseline.
-    if (this.#reportedTotal !== undefined) {
-      const report = this.#reportedTotal;
-      this.#reportedTotal = undefined;
-      if (report.cacheRead !== undefined || report.cacheWrite !== undefined)
-        cache = true;
-      const reset = isCounterReset(this.#chargedTotal, report);
-      const totalDelta = usageBetween(this.#chargedTotal, report)!;
-      this.#chargedTotal = reset
-        ? { ...report }
-        : { ...this.#chargedTotal, ...report };
-
-      const excessInput = Math.max(
-        0,
-        totalDelta.input - this.#billedSinceTotal.input,
-      );
-      const excessOutput = Math.max(
-        0,
-        totalDelta.output - this.#billedSinceTotal.output,
-      );
-      const excessCacheRead = Math.max(
-        0,
-        totalDelta.cacheRead - this.#billedSinceTotal.cacheRead,
-      );
-      const excessCacheWrite = Math.max(
-        0,
-        totalDelta.cacheWrite - this.#billedSinceTotal.cacheWrite,
-      );
-      input += excessInput;
-      output += excessOutput;
-      cacheRead += excessCacheRead;
-      cacheWrite += excessCacheWrite;
-      if (totalDelta.reasoning !== undefined) {
-        const excessReasoning = Math.max(
-          0,
-          totalDelta.reasoning - this.#billedSinceTotal.reasoning,
-        );
-        reasoning += excessReasoning;
-        hasReasoning = true;
-      }
-      this.#billedSinceTotal = zeroBilled();
-    }
-
-    const raw1h = this.#reportedCache1h;
-    this.#reportedCache1h = null;
-    const cacheWrite1h =
-      raw1h === null ? null : Math.min(Math.max(0, raw1h), cacheWrite);
-
-    const usage: Usage = {
-      ...emptyUsage(),
-      input,
-      output,
-      cacheRead,
-      cacheWrite,
-      ...(hasReasoning ? { reasoning } : {}),
-      totalTokens: input + output + cacheRead + cacheWrite,
-    };
     return { usage, cache, cacheWrite1h };
   }
 

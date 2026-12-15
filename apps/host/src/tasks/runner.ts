@@ -386,7 +386,8 @@ interface TaskRunnerDeps {
     | "rejoin"
     | "detachRemote"
     | "takesImages"
-  >;
+  > &
+    Partial<Pick<Sessions, "recoverUsage">>;
   /**
    * The SSH machines tasks work on too (`ssh/hosts.ts`): how each stands, and when one moves. Left
    * out, tasks work on this machine alone.
@@ -582,6 +583,12 @@ export class TaskRunner implements TaskRuns {
   recover(): void {
     const goesOn = (run: RunRecord): boolean => this.#elsewhere(run.machineId);
     for (const run of this.#deps.runs.recover(RUN_RESTART_TEXT, goesOn)) {
+      if (run.sessionId)
+        void this.#deps.sessions.recoverUsage?.(
+          run.sessionId,
+          run.id,
+          run.machineId,
+        );
       this.#deps.board.runEvent(run.taskId, {
         kind: "run_failed",
         runId: run.id,
@@ -1520,6 +1527,11 @@ export class TaskRunner implements TaskRuns {
       run.id,
     );
     if ("gone" in taken) {
+      await this.#deps.sessions.recoverUsage?.(
+        record.id,
+        run.id,
+        run.machineId,
+      );
       await tools?.close().catch(() => undefined);
       return gone(taken.why);
     }

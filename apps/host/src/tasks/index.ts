@@ -82,6 +82,7 @@ import {
   computeTaskUsage,
   computeTaskUsageBrief,
   taskAncestorIds,
+  taskTreeIds,
 } from "./usage";
 import {
   TaskBoard,
@@ -384,7 +385,8 @@ interface TasksDeps {
     | "forgetTask"
     | "letGoTask"
     | "takesImages"
-  >;
+  > &
+    Partial<Pick<Sessions, "recoverUsage">>;
   /** What a runtime is, by id: what a run's session is opened on, and what it is called in a sentence. */
   runtimes: {
     get(id: string): Runtime | undefined;
@@ -1135,24 +1137,50 @@ export class Tasks {
         shown.clear();
       },
 
-      op(wire, "tasks", "usage", (args): TaskResults["usage"] => {
-        const taskId = args.string("taskId");
-        const includeSubtasks =
-          args.optionalBoolean("includeSubtasks") ?? false;
-        if (board.detail(taskId) === undefined) {
-          throw new Refusal("unknown_task", `no task is ${taskId}`, {
-            id: taskId,
-          });
-        }
-        return {
-          usage: computeTaskUsage(
+      op(
+        wire,
+        "tasks",
+        "usage",
+        async (args): Promise<TaskResults["usage"]> => {
+          const taskId = args.string("taskId");
+          const includeSubtasks =
+            args.optionalBoolean("includeSubtasks") ?? false;
+          if (board.detail(taskId) === undefined) {
+            throw new Refusal("unknown_task", `no task is ${taskId}`, {
+              id: taskId,
+            });
+          }
+          // Explicit history requests may recover late native records. The board's
+          // reactive reads remain synchronous and never initiate filesystem I/O.
+          for (const id of taskTreeIds(
             this.#deps.store,
             taskId,
             includeSubtasks,
-            this.#deps.pricing,
-          ),
-        };
-      }),
+          )) {
+            const sessions = this.#deps.store.all<{
+              session_id: string;
+              machine_id: string | null;
+            }>(
+              "SELECT DISTINCT session_id,machine_id FROM task_run WHERE task_id=? AND session_id IS NOT NULL",
+              id,
+            );
+            for (const run of sessions)
+              await this.#deps.sessions.recoverUsage?.(
+                run.session_id,
+                null,
+                run.machine_id,
+              );
+          }
+          return {
+            usage: computeTaskUsage(
+              this.#deps.store,
+              taskId,
+              includeSubtasks,
+              this.#deps.pricing,
+            ),
+          };
+        },
+      ),
 
       op(
         wire,

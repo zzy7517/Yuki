@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
@@ -25,6 +25,31 @@ describe("model pricing catalog", () => {
     expect(opus!.cacheWrite).toBeGreaterThan(0);
     // Anthropic 1-hour cache write defaults to 2× input.
     expect(opus!.cacheWrite1h).toBeCloseTo(2 * opus!.input, 9);
+  });
+
+  it("retains models added to the bundled catalog after a cached refresh", () => {
+    const dir = mkdtempSync(join(tmpdir(), "yuki-catalog-"));
+    try {
+      const cachePath = join(dir, "prices.json");
+      writeFileSync(
+        cachePath,
+        JSON.stringify({
+          data: {
+            custom: { models: { private: { cost: { input: 2, output: 9 } } } },
+          },
+        }),
+      );
+      const catalog = new PriceCatalog({ cachePath });
+      expect(catalog.lookup("custom", "private")?.input).toBe(2);
+      expect(catalog.lookup("codex", "gpt-6.3-astra")?.tiers?.[0]?.above).toBe(
+        272000,
+      );
+      expect(catalog.lookup("claude", "zhipu/glm-5.4:high[1m]")).toEqual(
+        catalog.lookup("zhipuai", "glm-5.4"),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("matches normalized model IDs across date suffixes, variant/window tags, dot-dash, and routing/Bedrock prefixes", () => {

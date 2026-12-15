@@ -70,6 +70,13 @@ export function breakdown(totals: TaskTokenTotals, exact = false): string {
   const locale = formatLocale();
   const say = (count: number) =>
     exact ? exactTokens(count, locale) : tokens(count);
+  if (exact)
+    return uiText("usageExactSplit", {
+      input: say(totals.input),
+      read: say(totals.cacheRead),
+      write: say(totals.cacheWrite),
+      output: say(totals.output),
+    });
   return uiText("usageBreakdown", {
     input: say(totals.input),
     output: say(totals.output),

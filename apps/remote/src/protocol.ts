@@ -189,6 +189,12 @@ export interface Methods {
     ControlAnswers[ControlOp],
     typeof ErrorCode.runtime_error | typeof ErrorCode.unknown_session
   >;
+  /** The execution machine extracts accounting fields. No paths or raw logs cross SSH. */
+  readonly "session.nativeUsage": Method<
+    { readonly sessionId: string },
+    readonly import("@yuki/runtimes").NativeUsage[],
+    typeof ErrorCode.unknown_session
+  >;
   /** Which of the optional members the session has, and what it holds now. */
   readonly "session.members": Method<
     { readonly sessionId: string },

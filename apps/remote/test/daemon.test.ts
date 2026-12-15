@@ -25,6 +25,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -304,6 +305,55 @@ const saidOf = (one: Daemon, sessionId: string, words: string): string[] =>
     );
 
 describe("the daemon", { timeout: 90_000 }, () => {
+  it("projects native usage on the SSH machine even after the session is gone", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "native-usage-"));
+    dirs.push(dir);
+    const db = new DatabaseSync(join(dir, "state_5.sqlite"));
+    db.exec("CREATE TABLE threads(id TEXT,rollout_path TEXT)");
+    const path = join(dir, "local.jsonl");
+    db.prepare("INSERT INTO threads VALUES(?,?)").run("root", path);
+    db.close();
+    writeFileSync(
+      path,
+      [
+        { type: "session_meta", payload: { id: "root", cwd: "private" } },
+        { type: "response_item", payload: { content: "private" } },
+        {
+          type: "token_usage_record",
+          timestamp: "2026-01-01T00:00:00Z",
+          payload: {
+            thread_id: "root",
+            response_id: "r",
+            usage: { input_tokens: 40, output_tokens: 9, other: "private" },
+          },
+        },
+      ]
+        .map((line) => JSON.stringify(line))
+        .join("\n"),
+    );
+    const one = await daemon({ env: { CODEX_HOME: dir } });
+    const client = await Client.open(one.paths.socket);
+    await client.ask("hello");
+    const batch = await client.ask("session.nativeUsage", {
+      sessionId: "root",
+    });
+    expect(batch).toEqual([
+      {
+        thread: "root",
+        parent: null,
+        turn: null,
+        key: "response:r",
+        source: "response",
+        model: null,
+        at: Date.UTC(2026, 0, 1),
+        tokens: { input: 40, output: 9 },
+      },
+    ]);
+    expect(
+      await client.ask("session.nativeUsage", { sessionId: "missing" }),
+    ).toEqual([]);
+    client.end();
+  });
   it("says what it is, with the hash of its own file, and keeps its socket and pid file to itself", async () => {
     const bundle = await built();
     const one = await daemon();

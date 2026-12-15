@@ -22,6 +22,18 @@ export const usageMessages = {
     "in {{input}} · out {{output}} · cache {{cache}}",
     "输入 {{input}} · 输出 {{output}} · 缓存 {{cache}}",
   ],
+  usageExactSplit: [
+    "Uncached input {{input}} · Cache read {{read}} · Cache write {{write}} · Output {{output}}",
+    "未缓存输入 {{input}} · 缓存读 {{read}} · 缓存写 {{write}} · 输出 {{output}}",
+  ],
+  usageSubagents: [
+    "Subagents included · {{tokens}} tok · {{cost}}",
+    "其中子智能体 {{tokens}} token · {{cost}}",
+  ],
+  usageEstimates: [
+    "{{count}} entries use totals or deltas. Request count and price tiers are estimates.",
+    "{{count}} 条来自累计值或差分，请求数与价格档位为估算。",
+  ],
   usageRun: ["1 run", "1 次运行"],
   usageRuns: ["{{count}} runs", "{{count}} 次运行"],
   usageRunsWithout: [
