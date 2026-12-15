@@ -1,0 +1,37 @@
+apps/client/test/native-actions.test.tsx
+  s_f3bcecdc6af612::t_3b2ac4720f5603 25-39
+apps/client/test/fixtures/native-actions.tsx
+  s_f3bcecdc6af612::t_3b2ac4720f5603 3,11-22,24,44-75,93
+apps/client/src/pages/chat/children.tsx
+  s_f3bcecdc6af612::t_989bdcf78a725c 1-237
+apps/client/src/pages/chat/member-list.tsx
+  s_f3bcecdc6af612::t_e0e507ec3ec3cc 1,243-246
+apps/host/src/product.ts
+  s_f3bcecdc6af612::t_dd3cf369880d02 1421-1471
+apps/host/src/sessions/children.ts
+  s_f3bcecdc6af612::t_6ae104f8710026 1-166
+apps/host/src/sessions/index.ts
+  s_f3bcecdc6af612::t_413b8285f3b3a8 85,568-571,1239,1255,1298,1630-1631,3569
+apps/host/test/children.test.ts
+  s_f3bcecdc6af612::t_31d70b78bbe399 1-63
+packages/client-contracts/src/operations.ts
+  s_f3bcecdc6af612::t_36da09e2fbdd72 140,228,524-531
+packages/client-contracts/src/runtime-inventory.ts
+  s_f3bcecdc6af612::t_2ca7b31d616d69 62-70
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e761d83234aa3a19b260920d7fc0d610a488d240",
+  "prompts": {},
+  "sessions": {
+    "s_f3bcecdc6af612": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e9-c5c4-7a43-9a42-28a4eaeece7a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
