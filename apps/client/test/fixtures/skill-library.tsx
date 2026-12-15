@@ -1040,9 +1040,5 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
 /** What `useFeatures` makes of this host, as a line a test holds on to. */
 function FeatureLine() {
   const features = useFeatures();
-  return (
-    <Text>
-      {`Features: skills ${features.skills() ? "on" : "off"}`}
-    </Text>
-  );
+  return <Text>{`Features: skills ${features.skills() ? "on" : "off"}`}</Text>;
 }
