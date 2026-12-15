@@ -1,0 +1,39 @@
+apps/host/src/migrations/0030-link-task-comments.sql
+  s_8c6bcc42f9642b::t_6c041969d28920 1-4,6-18,21-28,30-35,37-38,40-46
+  s_8c6bcc42f9642b::t_e007854cda7ac9 5,19-20,29,36,39
+apps/host/test/task-history.test.ts
+  s_8c6bcc42f9642b::t_c91673dc6d9103 1-169,171-173,176-180,183-215,217-222
+  s_8c6bcc42f9642b::t_d60b1568d807ab 170,174-175,181-182,216
+todo.md
+  s_8c6bcc42f9642b::t_7ab5c899e31bd6 142
+apps/client/src/pages/chat/run/member-run.tsx
+  s_8c6bcc42f9642b::t_6b642d4cf9ad24 151-152,154,186,256,258,265-267,271,276-283,434,465,472
+apps/client/src/pages/chat/run/run-panel.tsx
+  s_8c6bcc42f9642b::t_f88bc577fcf4ed 6
+apps/client/test/fixtures/tool-input.tsx
+  s_8c6bcc42f9642b::t_9ee7c75f0bac1a 3,69-83,85,130
+apps/host/src/tasks/chats.ts
+  s_8c6bcc42f9642b::t_6597d3e7103ddb 1-5,11,29-32,64-87,116-118
+apps/host/src/tasks/history.ts
+  s_8c6bcc42f9642b::t_082ddf2709a981 1-146
+apps/host/src/tasks/index.ts
+  s_8c6bcc42f9642b::t_93fb8ec2ed68e7 11-13,1092,1094,1109-1110,1143
+apps/host/test/task-runs.test.ts
+  s_8c6bcc42f9642b::t_1d9425be7d6b41 677,680,692-705,720-721,724-731,741-742
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9095dc29e2f9fa2fb809517c922ae8ed06ce4319",
+  "prompts": {},
+  "sessions": {
+    "s_8c6bcc42f9642b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2780b-4b9a-7ed1-9a71-89e3b5428f7d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
