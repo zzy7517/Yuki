@@ -1,0 +1,64 @@
+apps/client/src/pages/settings/machines/machines.tsx
+  h_7d719833ef4700 336-366,369-374,376-378
+apps/client/test/fixtures/progress-notifications.tsx
+  h_7d719833ef4700 1,27
+apps/host/src/product.ts
+  h_7d719833ef4700 602
+docs/DESIGN.md
+  h_7d719833ef4700 487
+docs/state-machines.md
+  h_7d719833ef4700 1-606
+package.json
+  h_7d719833ef4700 28-29
+tools/tla/.gitignore
+  h_7d719833ef4700 1-2
+tools/tla/Connection.cfg
+  h_7d719833ef4700 1-21
+tools/tla/Connection.tla
+  h_7d719833ef4700 1-203
+tools/tla/ExternalChat.cfg
+  h_7d719833ef4700 1-19
+tools/tla/ExternalChat.tla
+  h_7d719833ef4700 1-243
+tools/tla/Inbox.cfg
+  h_7d719833ef4700 1-17
+tools/tla/Inbox.tla
+  h_7d719833ef4700 1-232
+tools/tla/MessageDelivery.cfg
+  h_7d719833ef4700 1-13
+tools/tla/MessageDelivery.tla
+  h_7d719833ef4700 1-170
+tools/tla/ModelLoading.cfg
+  h_7d719833ef4700 1-11
+tools/tla/ModelLoading.tla
+  h_7d719833ef4700 1-163
+tools/tla/OpAnnounce.cfg
+  h_7d719833ef4700 1-72
+tools/tla/OpAnnounce.tla
+  h_7d719833ef4700 1-214
+tools/tla/SessionLifecycle.cfg
+  h_7d719833ef4700 1-19
+tools/tla/SessionLifecycle.tla
+  h_7d719833ef4700 1-225
+tools/tla/TaskBoard.cfg
+  h_7d719833ef4700 1-20
+tools/tla/TaskBoard.tla
+  h_7d719833ef4700 1-333
+tools/tla/WorktreeCleanup.cfg
+  h_7d719833ef4700 1-14
+tools/tla/WorktreeCleanup.tla
+  h_7d719833ef4700 1-196
+tools/tla/run.mjs
+  h_7d719833ef4700 1-292
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fe9388d5e5f7480612d7b8247a1e1fb4b4436770",
+  "prompts": {},
+  "humans": {
+    "h_7d719833ef4700": {
+      "author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
