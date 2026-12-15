@@ -228,6 +228,8 @@ void Promise.all([
             replies: [],
           } as T;
         }
+        if (_target === "conversations" && action === "read")
+          await Storage.setItem("readChat", JSON.stringify(args));
         if (action === "retry")
           await Storage.setItem("retry", JSON.stringify(args));
         if (action === "rewind")

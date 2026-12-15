@@ -52,7 +52,7 @@ export function SettingsNavigation(props: {
       <View
         style={{
           padding: props.phone ? 0 : space[8],
-          gap: props.phone ? 0 : space[2],
+          gap: props.phone || classic(skin()) ? 0 : space[2],
         }}
       >
         <Each of={settingSectionsOf(features)}>

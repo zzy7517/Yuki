@@ -28,7 +28,7 @@ export { HintBox } from "../../usage/hint-box";
 /**
  * A task's token usage where tasks are listed (#669): the board's cards, the list's rows, the
  * chat's task cards and the panel's Tasks rows. One setting, off by default, shows it in all of
- * them; the task's own page shows its Usage section either way.
+ * them.
  */
 
 const shownKey = "eta.tasks.usage";

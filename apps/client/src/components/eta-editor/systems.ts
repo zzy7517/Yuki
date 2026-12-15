@@ -8,7 +8,7 @@ import { createTextSystem } from "./text-system";
  * The text of a chat: formatted (Markdown as you type), long pastes folded, code from an editor
  * as a code block; shown, its pictures as Settings › Appearance says. Each place adds its own:
  * mentions and files in the composer, neither in the insert popover; a sent message its mentions
- * (`shownMentions`) and files (`shownFiles`); `@` for the task's agents in a task's comment box.
+ * (`shownMentions`) and files (`shownFiles`).
  */
 export const chatText = createTextSystem([
   richText(),

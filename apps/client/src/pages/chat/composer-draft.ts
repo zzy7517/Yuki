@@ -1,6 +1,7 @@
 import type {
   AttachmentView,
   ConversationResults,
+  MemberView,
 } from "@eta/client-contracts";
 import type { DocNode, UploadState } from "@eta/client-contracts/composer-doc";
 import type { PasteRange } from "@eta/client-contracts/composer-draft";
@@ -10,6 +11,8 @@ import type { useHost } from "../../services/host";
 import { legacyDraftToDoc } from "@eta/client-contracts/composer-doc";
 import { WireError } from "@eta/client-contracts/wire";
 import { cleanup, computed, effect, signal, Storage } from "nsh";
+import { waitsForOf } from "./outbox";
+import { forgetPicture } from "../../services/pictures";
 import { problemText } from "../../services/problem-text";
 import {
   conversationUploads,
@@ -229,10 +232,25 @@ const LANDED_FOR_MS = 15_000;
 
 /** Messages sent in this run of the app: they keep the place they were given as they went. */
 const sentThisRun = new Set<string>();
-/** Remembers a message as sent in this run, so a chat opened again shows it where it was. */
-export function placedNow(message: Outgoing): Outgoing {
+/** New and restored messages use the same queue placement. */
+export function placeOutgoing(
+  message: Outgoing,
+  chat: {
+    kind: string;
+    members: readonly MemberView[];
+    steward: string | null | undefined;
+  },
+): Outgoing {
   sentThisRun.add(message.id);
-  return message;
+  return {
+    ...message,
+    at: message.at ?? Date.now(),
+    waitsFor: waitsForOf({
+      ...chat,
+      mentions: message.mentions,
+      mode: message.mode ?? "steer",
+    }),
+  };
 }
 /**
  * A message read back from storage. One from an earlier run of the app is placed again (`waitsFor`)
@@ -347,6 +365,34 @@ export async function drainOutbox(
   } finally {
     busy.set(false);
     store.release();
+  }
+}
+
+/** Discarding a failed send releases only its own unattached files. Editing
+ * or retrying keeps the original references, including across reconnects. */
+export function discardOutgoing(
+  store: ReturnType<typeof openComposerDraft>,
+  host: Host,
+  conversationId: string,
+  id: string,
+) {
+  const draft = store.value();
+  const message = draft.outgoing.find((item) => item.id === id);
+  if (!message?.failure) return;
+  const remaining = draft.outgoing.filter((item) => item.id !== id);
+  store.edit({ outgoing: remaining });
+  const origin = host.address()?.origin;
+  const uploads = conversationUploads(host, conversationId);
+  for (const file of message.attachments) {
+    if (
+      draft.uploads[file.id] ||
+      remaining.some((entry) =>
+        entry.attachments.some((other) => other.id === file.id),
+      )
+    )
+      continue;
+    void uploads.unattach(file.id).catch(() => {});
+    if (origin) forgetPicture(origin, file.id);
   }
 }
 

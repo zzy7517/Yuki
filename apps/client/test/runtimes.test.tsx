@@ -73,10 +73,19 @@ test("Retry asks the machine again with fresh: true", async () => {
     locale: "en-US",
     urlScheme: "eta://fixture/editor",
   });
-  expect(app.texts()[0]).toBe('agents.runtimes {"machineId":"m-primary"}');
+  const calls = () => app.texts()[0]!.split("\n");
+  expect(calls()).toContain(
+    'agents.runtimes {"runtime":"opencode","machineId":"m-primary"}',
+  );
+  expect(calls()).toContain(
+    'agents.runtimes {"ids":true,"machineId":"m-primary"}',
+  );
+  expect(calls().some((line) => line.includes('"fresh":true'))).toBe(false);
   await app.press("label:Retry");
-  await app.waitFor(
-    'text:agents.runtimes {"machineId":"m-primary"}\nagents.runtimes {"fresh":true,"machineId":"m-primary"}',
+  await app.waitUntil(() =>
+    calls().includes(
+      'agents.runtimes {"runtime":"opencode","fresh":true,"machineId":"m-primary"}',
+    ),
   );
   // The fresh answer replaces the list: OpenCode answered this time.
   await app.press("label:Runtime");

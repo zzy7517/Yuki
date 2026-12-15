@@ -28,7 +28,7 @@ import { selectionMade, shownSelection } from "./shown-selection";
 
 // The composer's editor: nsh's RichEditor (a ProseMirror state in Rust, edited natively — typing,
 // selection, input methods, undo) with the app's plugins on it. Each place that writes something
-// (a chat, a task's comment box, the insert popover) makes one with the plugins it needs: its
+// (a chat, a task description, the insert popover) makes one with the plugins it needs: its
 // profile. The plugins are in ./plugins, one file each; this file only puts them together and
 // routes the two things more than one plugin has a say in — a paste, and files.
 
@@ -38,7 +38,7 @@ interface EtaEditorProfile {
   doc?: DocNode | null;
 }
 
-/** The editor the composer, the comment box and the popover hold: the session and its signals. */
+/** The editor the composer, description field and popover hold: the session and its signals. */
 export interface EtaEditorHandle {
   session: RichEditorSession;
   /** Moves with every change of the document. */

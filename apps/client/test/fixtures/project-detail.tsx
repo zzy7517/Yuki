@@ -128,7 +128,40 @@ const detail = (number: number, note: string): BoardTaskDetail =>
     runs: [],
   }) as unknown as BoardTaskDetail;
 
-/** The board, and what the host says of the tasks the tests open. */
+/** A task without an execution conversation exposes its description as the first timeline row. */
+function taskSections(number: number, note: string) {
+  const task = detail(number, note);
+  const id = task.id + "-0";
+  return {
+    task,
+    activity: [],
+    timeline: {
+      messages: [
+        {
+          id,
+          conversationId: task.id,
+          seq: 1,
+          author: "user",
+          kind: "message",
+          text: note,
+          status: "done",
+          revision: 1,
+          thinking: "",
+          agentId: null,
+          mentions: [],
+          rootMessageId: id,
+          replyToId: null,
+          data: {},
+          createdAt: task.createdAt,
+          updatedAt: task.updatedAt,
+        },
+      ],
+      held: [],
+      hasMore: false,
+    },
+  };
+}
+
 const board = {
   tasks: {
     version: 1,
@@ -138,15 +171,12 @@ const board = {
   "tasks.t1": {
     version: 1,
     revisions: {},
-    sections: {
-      task: detail(1, "Every evening, a line a page."),
-      activity: [],
-    },
+    sections: taskSections(1, "Every evening, a line a page."),
   },
   "tasks.t3": {
     version: 1,
     revisions: {},
-    sections: { task: detail(3, "The hero, then the pricing."), activity: [] },
+    sections: taskSections(3, "The hero, then the pricing."),
   },
 };
 
@@ -299,6 +329,7 @@ function Fixture(props: {
   skills: "yes" | "none";
 }) {
   const host = createHost();
+  host.address.set({ origin: "http://example.invalid" });
   const calls = signal<string[]>([]);
   /** What the projects are given, by the project's id; a change is kept, as a host would. */
   let given = givenAtStart();

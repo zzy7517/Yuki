@@ -143,6 +143,11 @@ for (const width of [1440, 1024, 390])
     expect(app.shows("text:The avatars have been updated.")).toBe(false);
     expect(app.shows("id:conversation-composer")).toBe(true);
     expect(app.shows("label:Steward")).toBe(false);
+    await app.waitUntil(() => !!app.storage().readChat);
+    expect(JSON.parse(app.storage().readChat!)).toEqual({
+      conversationId: "execution",
+      seq: 2,
+    });
     expect(app.shows("id:task-page")).toBe(false);
     await app.type("id:eta-editor", "Also update thumbnails");
     await app.press("label:Send");

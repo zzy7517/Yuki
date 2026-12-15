@@ -1,4 +1,5 @@
 import type { AgentResults, AgentRuntimeInfo } from "@eta/client-contracts";
+import { runtimeName } from "../../../services/machine-refusal";
 import type { useHost } from "../../../services/host";
 
 /** Why a runtime cannot be picked, in a few words. */
@@ -95,7 +96,7 @@ export async function askRuntime(
   if (info !== undefined) return info;
   return {
     id: runtime as AgentRuntimeInfo["id"],
-    label: runtime,
+    label: runtimeName(runtime),
     status: "missing",
     models: [],
   };

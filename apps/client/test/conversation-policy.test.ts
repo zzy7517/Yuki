@@ -1,0 +1,204 @@
+import type { MessageView } from "@eta/client-contracts";
+import { expect, test } from "nsh/test";
+import {
+  conversationCapabilities,
+  lastUnreadReply,
+  replyAnswer,
+  retryAction,
+} from "../src/pages/chat/conversation-policy";
+import { conversationQuestions } from "../src/pages/chat/question-row";
+import { placeOutgoing } from "../src/pages/chat/composer-draft";
+
+const direct = {
+  kind: "group",
+  members: 1,
+  archived: false,
+  connected: true,
+  retry: true,
+  reset: true,
+};
+const user: MessageView = {
+  id: "u",
+  conversationId: "c",
+  author: "user",
+  kind: "message",
+  agentId: null,
+  text: "do it",
+  seq: 1,
+  status: "done",
+  revision: 1,
+  thinking: "",
+  mentions: [],
+  replyToId: null,
+  rootMessageId: "u",
+  data: {},
+  createdAt: 1,
+  updatedAt: 1,
+};
+const failed: MessageView = {
+  ...user,
+  id: "a",
+  author: "agent",
+  seq: 2,
+  status: "failed",
+  agentId: "ada",
+  replyToId: "u",
+};
+const ctx = {
+  conversationId: "c",
+  byId: new Map([[user.id, user]]),
+  latestId: "a",
+  running: false,
+};
+const task = { kind: "task", writable: true } as const;
+
+for (const which of ["single", "task"] as const) {
+  const access = which === "task" ? task : undefined;
+  const capabilities = conversationCapabilities({ ...direct, access });
+  const reply = access ? { ...failed, data: { taskRunId: "r" } } : failed;
+  const context = { ...ctx, capabilities };
+  test(`${which}: retry only the latest failed turn, with its own input`, () => {
+    expect(capabilities.writable).toBe(true);
+    expect(retryAction(reply, context)).toEqual({
+      kind: "turn",
+      messageId: "a",
+    });
+    expect(retryAction(reply, { ...context, running: true })).toBeUndefined();
+    expect(
+      retryAction(reply, { ...context, latestId: "later" }),
+    ).toBeUndefined();
+    expect(retryAction({ ...reply, replyToId: null }, context)).toBeUndefined();
+    expect(
+      retryAction(
+        { ...reply, data: { ...reply.data, event: "task_result" } },
+        context,
+      ),
+    ).toBeUndefined();
+    for (const state of [
+      { connected: false },
+      { archived: true },
+      { members: 0 },
+    ]) {
+      expect(
+        retryAction(reply, {
+          ...ctx,
+          capabilities: conversationCapabilities({
+            ...direct,
+            ...state,
+            access,
+          }),
+        }),
+      ).toBeUndefined();
+    }
+  });
+  test(`${which}: an unstarted queued message waits, a steer appears now`, () => {
+    const chat = {
+      kind: direct.kind,
+      steward: "ada",
+      members: [
+        {
+          agentId: "ada",
+          status: "working" as const,
+          lastSeq: 0,
+          sessionId: null,
+        },
+      ],
+    };
+    const input = { id: which, text: "input", attachments: [], at: 42 };
+    expect(placeOutgoing(input, chat).waitsFor).toEqual([]);
+    expect(placeOutgoing({ ...input, mode: "queue" }, chat).waitsFor).toEqual([
+      "ada",
+    ]);
+  });
+  test(`${which}: stream text only while active and show the saved answer after stopping`, () => {
+    const live = { ...reply, status: "working" as const, text: "saved" };
+    expect(replyAnswer(live, "stream")).toBe("stream");
+    expect(replyAnswer({ ...live, status: "stopped" }, "stream")).toBe("saved");
+    expect(replyAnswer(reply, "stream")).toBeUndefined();
+    expect(lastUnreadReply([user, reply, { ...live, seq: 3 }], 1)).toBe(2);
+    expect(
+      lastUnreadReply([user, reply, { ...live, seq: 3 }], 2),
+    ).toBeUndefined();
+  });
+}
+test("only ordinary conversations can fall back to rewind and change context", () => {
+  const plain = conversationCapabilities({ ...direct, retry: false });
+  expect(retryAction(failed, { ...ctx, capabilities: plain })?.kind).toBe(
+    "rewind",
+  );
+  expect(plain.commands).toBe(true);
+  const managed = conversationCapabilities({
+    ...direct,
+    retry: false,
+    access: task,
+  });
+  expect(managed.retry).toBe("none");
+  expect(managed.reset).toBe(false);
+  expect(managed.commands).toBe(false);
+  expect(managed.rewrite).toBe(false);
+  expect(managed.group).toBe(false);
+  expect(managed.panel).toBe(false);
+  expect(conversationCapabilities({ ...direct, members: 2 }).commands).toBe(
+    false,
+  );
+});
+test("reported answers stay visible while closing and cannot be retried", () => {
+  const reported = {
+    ...failed,
+    data: { taskRunId: "run", taskReport: true },
+    text: "summary",
+  };
+  expect(replyAnswer({ ...reported, status: "working" }, "closing")).toBe(
+    "summary",
+  );
+  const capabilities = conversationCapabilities({ ...direct, access: task });
+  expect(retryAction(reported, { ...ctx, capabilities })).toBeUndefined();
+  expect(retryAction(failed, { ...ctx, capabilities })).toBeUndefined();
+});
+test("read-only tasks retain pagination, legacy snapshots never call chat history", () => {
+  const locked = conversationCapabilities({
+    ...direct,
+    access: { kind: "task", writable: false },
+  });
+  const snapshot = conversationCapabilities({
+    ...direct,
+    access: { kind: "snapshot", target: "tasks.t" },
+  });
+  expect(locked.history).toBe(true);
+  expect(snapshot.history).toBe(false);
+  for (const cap of [locked, snapshot]) {
+    expect(cap.compose).toBe(false);
+    expect(cap.retry).toBe("none");
+    expect(cap.rewrite).toBe(false);
+  }
+});
+test("route questions once per id and preserve the oldest question for shortcuts", () => {
+  const pending = {
+    id: "d",
+    replyId: null,
+    conversationId: "source",
+    sessionId: "s",
+    createdAt: 1,
+  };
+  const native = {
+    ...pending,
+    id: "n",
+    replyId: "a",
+    conversationId: "c",
+    createdAt: 2,
+  };
+  const selected = conversationQuestions(
+    [
+      native,
+      pending,
+      native,
+      { ...pending, id: "other", sessionId: "outside" },
+    ],
+    "c",
+    [{ sessionId: "s" }],
+  );
+  expect(selected.strip).toEqual([native]);
+  expect(selected.standalone).toEqual([pending]);
+  expect(selected.first).toEqual(pending);
+  expect(conversationQuestions([pending], "source").strip).toEqual([pending]);
+});

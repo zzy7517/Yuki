@@ -78,6 +78,7 @@ import { Proposal, Question } from "./approvals";
 import { CaptainReview, reviewItemsOf } from "./captain-review";
 import { cardOpen, setCardOpen } from "./card-folds";
 import { DeliveryLine } from "./composer-delivery";
+import { replyAnswer } from "./conversation-policy";
 import { activeReply } from "./member-status";
 import { messageTime } from "./message-time";
 import { processPieces } from "./process-segments";
@@ -732,12 +733,7 @@ export function Message(props: {
           ? uiText("waitingForInput")
           : uiText("working");
   /** The answer text: streams live as it arrives, or shows the final saved reply text. */
-  const answer = () => {
-    if (item().status === "failed") return undefined;
-    if (active() && item().data.taskReport !== true)
-      return streamingBlock()?.text;
-    return item().text || undefined;
-  };
+  const answer = () => replyAnswer(item(), streamingBlock()?.text);
   const attached = () =>
     Array.isArray(item().data.attachments)
       ? (item().data.attachments as AttachmentView[])
@@ -1595,12 +1591,16 @@ export function Message(props: {
         </Each>
         <If when={asked()}>
           {(ask) => (
-            <AskCard
-              ask={ask()}
-              conversationId={item().conversationId}
-              messageId={item().id}
-              agentId={item().agentId}
-            />
+            <Each of={[ask()]} key={(request) => request.requestId}>
+              {(request) => (
+                <AskCard
+                  ask={request()}
+                  conversationId={item().conversationId}
+                  messageId={item().id}
+                  agentId={item().agentId}
+                />
+              )}
+            </Each>
           )}
         </If>
         <If when={question()}>{(entry) => <Question item={entry()} />}</If>

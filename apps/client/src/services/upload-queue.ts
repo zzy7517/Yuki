@@ -39,7 +39,7 @@ export const conversationUploads = (
     host.call("conversations", "unattach", { conversationId, attachmentId }),
 });
 
-/** A task's comment's files: `tasks.attach`. */
+/** Task description files use `tasks.attach`. Task chat files belong to the conversation. */
 export const taskUploads = (host: Host, taskId: string): UploadTarget => ({
   attach: (chunk) => host.call("tasks", "attach", { taskId, ...chunk }),
   unattach: (attachmentId) =>
@@ -84,7 +84,7 @@ export async function uploadTaskFiles(
 /**
  * A draft's uploads: each file's state by its block id (uploading, failed, done), the files in
  * chunks one after another, a picture's thumbnail from its own bytes while the app has them. The
- * chat's composer and a task's comment box each keep one per draft; `onDone` is where a draft keeps
+ * composer keeps one queue per draft. `onDone` is where a draft keeps
  * the finished ones, `onIdle` tells it the last upload ended.
  */
 export function createUploadQueue(

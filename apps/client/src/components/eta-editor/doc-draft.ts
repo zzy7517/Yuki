@@ -31,7 +31,7 @@ function createDocDraft(key: string) {
 }
 
 /**
- * A draft that is only a document (a task's comment, a popover's words), kept in `Storage` under
+ * A draft that is only a document (the insert popover's words), kept in `Storage` under
  * `key` so it outlives the view and the app. The chat's composer has its own store, which also
  * holds its uploads and outbox.
  */

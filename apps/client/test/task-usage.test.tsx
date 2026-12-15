@@ -44,3 +44,15 @@ test("the setting is kept: on from storage, the rows say their usage", async () 
   await app.waitFor("text:4.8M tok · with subtasks");
   expect(app.texts()).toContain("No token data");
 });
+
+test("hiding usage removes both totals and missing-data notices, keeping the tasks", async () => {
+  const app = await openWith({ "eta.tasks.usage": "true" });
+  await app.waitFor("text:4.8M tok · with subtasks");
+  await app.waitFor("text:No token data");
+  await app.press("label:View");
+  await app.press("label:Show token usage");
+  await app.waitUntil(() => !app.shows("text:4.8M tok · with subtasks"));
+  expect(app.texts()).not.toContain("No token data");
+  expect(app.texts()).toContain("Release v1.0");
+  expect(app.texts()).toContain("Design the login flow");
+});

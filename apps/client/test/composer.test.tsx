@@ -438,3 +438,16 @@ test("Markdown pasted is formatted, and code from an editor is a code block", as
     ]),
   );
 });
+
+test("discarding a failed message releases its attachment and preserves a newer draft", async () => {
+  const app = await fixture();
+  await app.type(input, "retry");
+  await app.paste(input, { files: ["test/composer-fixture.tsx"] });
+  await app.waitFor("label:File composer-fixture.tsx");
+  await app.keyboard.press("enter");
+  await app.waitFor("label:Discard");
+  await app.type(input, "keep this");
+  await app.press("label:Discard");
+  await app.waitFor("text:removed alpha composer-fixture.tsx");
+  expect(screen(app)).toContain("keep this");
+});
