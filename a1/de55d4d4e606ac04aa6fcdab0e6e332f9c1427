@@ -1,0 +1,19 @@
+apps/host/test/direct-chat.test.ts
+  s_f3bcecdc6af612::t_0d235ffd849f7e 262-305
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a1de55d4d4e606ac04aa6fcdab0e6e332f9c1427",
+  "prompts": {},
+  "sessions": {
+    "s_f3bcecdc6af612": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e9-c5c4-7a43-9a42-28a4eaeece7a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
