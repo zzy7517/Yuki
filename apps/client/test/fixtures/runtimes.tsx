@@ -270,14 +270,21 @@ function Fixture() {
     log.push(`${target}.${action} ${JSON.stringify(args ?? {})}`);
     calls.set([...log]);
     const given = (args ?? {}) as {
+      ids?: boolean;
       fresh?: boolean;
       machineId?: string;
       runtime?: string;
     };
-    if (action === "runtimes")
+    if (action === "runtimes") {
+      const rows = given.machineId === "m-gpu" ? gpu : primary(!!given.fresh);
+      if (given.ids)
+        return { runtimes: [], ids: rows.map((row) => row.id) } as T;
       return {
-        runtimes: given.machineId === "m-gpu" ? gpu : primary(!!given.fresh),
+        runtimes: given.runtime
+          ? rows.filter((row) => row.id === given.runtime)
+          : rows,
       } as T;
+    }
     if (action === "runtimeAccount")
       return { account: accounts[given.runtime ?? ""] ?? {} } as T;
     return {} as T;
