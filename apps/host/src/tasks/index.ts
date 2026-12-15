@@ -107,7 +107,6 @@ import { TaskQuestions } from "./questions";
 import { TaskStore } from "./store";
 import { TaskRunStore, viewOf as runViewOf } from "./runs";
 import { TaskRunner } from "./runner";
-import type { Said } from "./briefing";
 import { gitHere } from "./workspace";
 import { serveTaskTools } from "./tools";
 
@@ -1036,8 +1035,8 @@ export class Tasks {
     return this.board.recordMessage(taskId, USER, write);
   }
 
-  enqueueMessage(taskId: string, input: Said) {
-    this.#runner.enqueueMessage(taskId, input);
+  pump() {
+    this.#runner.pump();
   }
 
   stopTurn(taskId: string, runId: string): void {

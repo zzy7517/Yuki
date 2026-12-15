@@ -1186,6 +1186,14 @@ export class Timeline {
     const touched = new Set<string>();
     this.#store.transaction(() => {
       for (const row of this.active()) {
+        if (
+          row.status === "queued" &&
+          this.#store.value(
+            "SELECT 1 FROM conversation_input WHERE reply_id=?",
+            row.id,
+          )
+        )
+          continue;
         // The task scheduler recovers queued work and live remote sessions.
         if (
           typeof row.data.taskRunId === "string" &&

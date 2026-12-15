@@ -2,8 +2,8 @@
  * A direct chat: a slash command reaches the runtime as itself, switching agents hands the new
  * one every message, and a runtime that can ask the person does so through `userQuestions`.
  */
+import { SHIP, hostQuestions } from "./fixtures/user-question";
 import type {
-  Event,
   PromptOptions,
   Runtime,
   Session,
@@ -25,6 +25,7 @@ import {
   section,
   until,
   type Turn,
+  WAITING,
   World,
 } from "./world";
 
@@ -355,6 +356,52 @@ describe("a direct chat", () => {
     }
   });
 
+  it("resumes only the unstarted direct reply after a restart", async () => {
+    const inputs: string[] = [];
+    const runtime = runtimeOf("claude", async (turn) => {
+      inputs.push(turn.input);
+      if (inputs.length === 1) return WAITING(turn);
+      turn.say("done");
+    });
+    const before = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const { conversation } = await before.chat();
+      const conversationId = conversation.id;
+      const first = await before.send({ conversationId, text: "hello" });
+      await before.settled(conversationId, first.replies[0]!.id, "working");
+      await until(() => inputs.length === 1, "the first prompt");
+      const input = {
+        conversationId,
+        text: "later please",
+        mode: "queue" as const,
+        clientId: "later",
+      };
+      const queued = await before.send(input);
+      await before.halt();
+      const after = await World.start({
+        runtimes: registryOf(runtime),
+        dataDir: before.dataDir,
+      });
+      try {
+        await after.follow(`conversations.${conversationId}`);
+        await after.settled(conversationId, queued.replies[0]!.id, "done");
+        const retry = await after.send(input);
+        expect(retry.replies[0]!.id).toBe(queued.replies[0]!.id);
+        expect(inputs).toEqual([
+          expect.stringContaining("hello"),
+          "later please",
+        ]);
+        expect(
+          after.host.store.value("SELECT count(*) FROM conversation_input"),
+        ).toBe(0);
+      } finally {
+        await after.halt();
+      }
+    } finally {
+      await before.stop();
+    }
+  });
+
   it("delivers a queued line into the turn under way, and a group cannot", async () => {
     let steered = "";
     let release!: () => void;
@@ -542,22 +589,6 @@ describe("a direct chat", () => {
   });
 });
 
-const SHIP = {
-  request: {
-    tool_name: "AskUserQuestion",
-    input: {
-      questions: [
-        {
-          question: "Ship it?",
-          header: "Ship",
-          options: [{ label: "Yes" }, { label: "No" }],
-          multiSelect: false,
-        },
-      ],
-    },
-  },
-};
-
 /**
  * A Claude that accepts `userQuestions: "host"` and, on its first turn, asks one question
  * through the same event OAR would record. Later turns just answer.
@@ -604,103 +635,4 @@ function questioning(hooks: { ask: (answer: UserQuestionAnswer) => void }): {
     },
   };
   return { runtime, opened };
-}
-
-/** The session, plus a way for its script to ask the host one question. */
-function hostQuestions(session: Session): {
-  session: Session;
-  ask: (body: unknown) => Promise<UserQuestionAnswer>;
-} {
-  const observers = new Set<(event: Event) => void>();
-  let pending: {
-    requestId: string;
-    body: unknown;
-    resolve: (answer: UserQuestionAnswer) => void;
-  } | null = null;
-  const wrapped = new Proxy(session, {
-    get(target, prop, receiver) {
-      if (prop === "answerQuestion")
-        return async (requestId: string, answer: UserQuestionAnswer) => {
-          if (pending?.requestId !== requestId)
-            return {
-              kind: "rejected" as const,
-              requestId,
-              code: "unknown_request" as const,
-              reason: "no question is waiting",
-            };
-          const resolve = pending.resolve;
-          pending = null;
-          resolve(answer);
-          return {
-            kind: "answered" as const,
-            requestId,
-            seq: 1,
-            response: {
-              kind: "response" as const,
-              requestId,
-              sessionId: target.id,
-              agentPath: [] as string[],
-              seq: 1,
-              receivedAt: Date.now(),
-              body: { kind: "answered" as const },
-            },
-          };
-        };
-      if (prop === "records")
-        return () => {
-          const rows = target.records();
-          if (pending === null) return rows;
-          return [
-            ...rows,
-            {
-              kind: "request" as const,
-              id: pending.requestId,
-              direction: "toApp" as const,
-              sessionId: target.id,
-              agentPath: [] as string[],
-              seq: 1,
-              receivedAt: Date.now(),
-              body: {
-                kind: "native" as const,
-                type: "can_use_tool",
-                native: pending.body,
-              },
-            },
-          ];
-        };
-      if (prop === "events")
-        return (
-          observer: (event: Event) => void,
-          options?: Parameters<Session["events"]>[1],
-        ) => {
-          observers.add(observer);
-          const off = target.events(observer, options);
-          return () => {
-            observers.delete(observer);
-            off();
-          };
-        };
-      const value = Reflect.get(target, prop, receiver);
-      return typeof value === "function"
-        ? (value as (...args: unknown[]) => unknown).bind(target)
-        : value;
-    },
-  });
-  return {
-    session: wrapped,
-    ask: (body) =>
-      new Promise((resolve) => {
-        pending = { requestId: "q-1", body, resolve };
-        const event = {
-          kind: "app_request",
-          requestId: "q-1",
-          type: "can_use_tool",
-          sessionId: session.id,
-          agentPath: [],
-          seq: 1,
-          receivedAt: Date.now(),
-        } as Event;
-        for (const observer of observers) observer(event);
-      }),
-  };
 }

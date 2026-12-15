@@ -28,9 +28,8 @@
  *   confirm, the board makes at once (`proposals.ts`). The tools of a session that is an agent in a
  *   conversation are eta's `conversationTools`, and they are `conversation-tools.ts`, which reads a
  *   task with this file's `readingTool`.
- * - `ask_user` is here, and it is the executor's alone: a reviewer answers in the thread
- *   and asks nothing (`tasks/questions.ts`). Claude Code's own question tool is not given to a
- *   session at all (`sessions/index.ts`, `disallowedToolsFor`).
+ * - `ask_user` ends the run and stores a durable question. An executor can also ask
+ *   through a supported runtime and continue the same turn. Reviewers cannot ask.
  * - Nothing is said of published artifacts, in a description or on a timeline: this host has none.
  */
 import type {
@@ -50,8 +49,12 @@ import {
   titleEntry,
   unarchivedEntry,
 } from "@eta/client-contracts";
-import { serveMcpTools } from "@botiverse/oar";
-import type { HostTool, HostToolResult, ServedMcpTools } from "@botiverse/oar";
+import { serveMcpTools } from "@botiverse/oar/mcp";
+import type {
+  HostTool,
+  HostToolResult,
+  ServedMcpTools,
+} from "@botiverse/oar/mcp";
 import { branchOf } from "@yuki/reposcan";
 import type { TaskBoard } from "./board";
 import { ARCHIVED_RULE, archivedNote, archivedSaid } from "./archived";
