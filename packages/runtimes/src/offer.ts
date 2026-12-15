@@ -70,7 +70,14 @@ export interface Offering {
   readonly seats: ReadonlyMap<string, Seat>;
   /** The registry's runtimes that are not offered, and why: a refusal and an inventory read this. */
   readonly withheld: ReadonlyMap<string, Withheld>;
-  /** One row per seat, probed and kept for `STANDS_MS`; `fresh` asks the runtimes again. */
+  /** The ids a page can draw, in draw order, without asking whether each is installed. */
+  listed(): readonly string[];
+  /**
+   * One seat. It resolves when that runtime has answered, even while another seat's
+   * `listModels` is still going, and is kept for `STANDS_MS`. `fresh` asks it again.
+   */
+  row(id: string, fresh?: boolean): Promise<AgentRuntimeInfo>;
+  /** One row per seat. `fresh` asks every runtime again. */
   rows(fresh?: boolean): Promise<readonly AgentRuntimeInfo[]>;
 }
 
@@ -147,31 +154,46 @@ export function offered(options: OfferOptions = {}): Offering {
   ].filter((entry) => withheld.has(entry.id) === false);
 
   const now = options.now ?? Date.now;
-  let cached: { at: number; rows: readonly AgentRuntimeInfo[] } | undefined;
-  let probing: Promise<readonly AgentRuntimeInfo[]> | undefined;
-  const rows = (fresh = false): Promise<readonly AgentRuntimeInfo[]> => {
-    if (!fresh && cached !== undefined && now() - cached.at < STANDS_MS)
-      return Promise.resolve(cached.rows);
-    // Two pages asking at once start one round of probes, not two.
-    probing ??= (async () => {
-      try {
-        const probed: AgentRuntimeInfo[] = [];
-        for (const entry of drawn)
-          probed.push(
-            entry.runtime === undefined
-              ? missing(entry.id, entry.id)
-              : await rowOf(entry.runtime, warn),
-          );
-        cached = { at: now(), rows: probed };
-        return probed;
-      } finally {
-        probing = undefined;
-      }
-    })();
-    return probing;
+  const cache = new Map<string, { at: number; row: AgentRuntimeInfo }>();
+  /** A `fresh` ask bumps this so an older probe cannot write over the new one. */
+  const tokens = new Map<string, number>();
+  // Two pages asking for one runtime at once share that probe, not the others.
+  const inflight = new Map<string, Promise<AgentRuntimeInfo>>();
+  const row = (id: string, fresh = false): Promise<AgentRuntimeInfo> => {
+    if (!fresh) {
+      const hit = cache.get(id);
+      if (hit !== undefined && now() - hit.at < STANDS_MS)
+        return Promise.resolve(hit.row);
+      const going = inflight.get(id);
+      if (going !== undefined) return going;
+    } else {
+      tokens.set(id, (tokens.get(id) ?? 0) + 1);
+      cache.delete(id);
+    }
+    const token = tokens.get(id) ?? 0;
+    const entry = drawn.find((item) => item.id === id);
+    let pending!: Promise<AgentRuntimeInfo>;
+    pending = (
+      entry?.runtime === undefined
+        ? Promise.resolve(missing(id, id))
+        : rowOf(entry.runtime, warn)
+    )
+      .then((info) => {
+        if ((tokens.get(id) ?? 0) === token)
+          cache.set(id, { at: now(), row: info });
+        return info;
+      })
+      .finally(() => {
+        if (inflight.get(id) === pending) inflight.delete(id);
+      });
+    inflight.set(id, pending);
+    return pending;
   };
+  const rows = (fresh = false): Promise<readonly AgentRuntimeInfo[]> =>
+    Promise.all(drawn.map((entry) => row(entry.id, fresh)));
+  const listed = (): readonly string[] => drawn.map((entry) => entry.id);
 
-  return { build, registry, seats, withheld, rows };
+  return { build, registry, seats, withheld, listed, row, rows };
 }
 
 /**
@@ -203,9 +225,9 @@ export async function effortsFor(
   model: string | null,
 ): Promise<readonly string[] | undefined> {
   if (model === null) return undefined;
-  const listed = (await offering.rows())
-    .find((info) => info.id === runtimeId)
-    ?.models.find((entry) => entry.id === model);
+  const listed = (await offering.row(runtimeId)).models.find(
+    (entry) => entry.id === model,
+  );
   return listed === undefined || listed.effortsUnknown === true
     ? undefined
     : listed.efforts;

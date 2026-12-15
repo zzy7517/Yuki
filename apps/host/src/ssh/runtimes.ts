@@ -690,7 +690,11 @@ export class RemoteRuntimes {
   readonly #warn: (message: string) => void;
   /** Told when the machine says a session is over there. */
   readonly #closed = new Set<(sessionId: string, reason: string) => void>();
-  #infos: { at: number; infos: AgentRuntimeInfo[] } | undefined;
+  /** One runtime's row, kept a minute. A page reads one without waiting for the rest. */
+  readonly #rows = new Map<string, { at: number; info: AgentRuntimeInfo }>();
+  /** A `fresh` ask bumps this so an older probe cannot write over the new one. */
+  readonly #tokens = new Map<string, number>();
+  readonly #pending = new Map<string, Promise<AgentRuntimeInfo>>();
 
   constructor(
     readonly machineId: string,
@@ -860,28 +864,61 @@ export class RemoteRuntimes {
     return this.#inventories.get(runtimeId)?.inventory;
   }
 
-  /** The machine's runtimes as `agents.runtimes` shows them (`runtimes.ts`), each asked there and kept a minute. */
-  async infos(fresh = false): Promise<AgentRuntimeInfo[]> {
-    if (
-      !fresh &&
-      this.#infos !== undefined &&
-      this.#now() - this.#infos.at < STANDS_MS
+  /** The ids the machine declared, before any of them is asked for its models. */
+  listed(): readonly string[] {
+    return this.ids;
+  }
+
+  /**
+   * One runtime as `agents.runtimes` shows it (`runtimes.ts`). It resolves when that
+   * runtime has answered on the machine, even while another's model list is still
+   * being asked for, and is kept a minute unless `fresh`.
+   */
+  info(id: string, fresh = false): Promise<AgentRuntimeInfo> {
+    if (!fresh) {
+      const hit = this.#rows.get(id);
+      if (hit !== undefined && this.#now() - hit.at < STANDS_MS)
+        return Promise.resolve(hit.info);
+      const going = this.#pending.get(id);
+      if (going !== undefined) return going;
+    } else {
+      this.#tokens.set(id, (this.#tokens.get(id) ?? 0) + 1);
+      this.#rows.delete(id);
+      this.#inventories.delete(id);
+    }
+    const token = this.#tokens.get(id) ?? 0;
+    const runtime = this.get(id);
+    let pending!: Promise<AgentRuntimeInfo>;
+    pending = (
+      runtime === undefined
+        ? Promise.resolve<AgentRuntimeInfo>({
+            id: id as AgentRuntimeInfo["id"],
+            label: id,
+            status: "missing",
+            models: [],
+          })
+        : rowOf(runtime, this.#warn)
     )
-      return this.#infos.infos;
-    if (fresh) this.#inventories.clear();
-    const infos: AgentRuntimeInfo[] = [];
-    for (const id of this.ids) {
-      // Each CLI's own `--version` and model list are asked for on the machine, through the thin runtime.
-      try {
-        infos.push(await rowOf(this.get(id)!, this.#warn));
-      } catch (error) {
+      .then((info) => {
+        if ((this.#tokens.get(id) ?? 0) === token)
+          this.#rows.set(id, { at: this.#now(), info });
+        return info;
+      })
+      .catch((error: unknown) => {
         if (error instanceof RemoteRefusal && error.remoteCode === -1)
           throw offline(this.machineId);
         throw error;
-      }
-    }
-    this.#infos = { at: this.#now(), infos };
-    return infos;
+      })
+      .finally(() => {
+        if (this.#pending.get(id) === pending) this.#pending.delete(id);
+      });
+    this.#pending.set(id, pending);
+    return pending;
+  }
+
+  /** Every runtime as `agents.runtimes` shows them, each asked on its own and kept a minute. */
+  async infos(fresh = false): Promise<AgentRuntimeInfo[]> {
+    return await Promise.all(this.ids.map((id) => this.info(id, fresh)));
   }
 
   /** What a runtime is called in a sentence: by what its machine declared, when that is a name and not the id repeated. */
@@ -899,9 +936,9 @@ export class RemoteRuntimes {
     model: string | null,
   ): Promise<readonly string[] | undefined> {
     if (model === null) return undefined;
-    const listed = (await this.infos())
-      .find((info) => info.id === runtimeId)
-      ?.models.find((entry) => entry.id === model);
+    const listed = (await this.info(runtimeId)).models.find(
+      (entry) => entry.id === model,
+    );
     return listed === undefined || listed.effortsUnknown === true
       ? undefined
       : listed.efforts;

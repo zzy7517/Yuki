@@ -26,6 +26,35 @@ function runtime(
   } as unknown as Runtime;
 }
 
+/** A runtime whose model list can be held open, so one seat can finish first. */
+function listedRuntime(
+  id: string,
+  models: readonly string[],
+  wait?: Promise<void>,
+): Runtime {
+  return {
+    id,
+    brand: { name: id, icon: null },
+    execution: "process",
+    installation: async () => ({
+      kind: "available" as const,
+      via: "executable" as const,
+      command: id,
+    }),
+    listModels: async () => {
+      if (wait !== undefined) await wait;
+      return {
+        kind: "ok" as const,
+        models: models.map((model) => ({
+          id: model,
+          displayName: model,
+          default: true,
+        })),
+      };
+    },
+  } as unknown as Runtime;
+}
+
 describe("what a process offers", () => {
   it("offers oar's runtimes, Cursor CLI and Mistral Vibe, in the order a page draws them", () => {
     const host = offered();
@@ -150,5 +179,39 @@ describe("what a process offers", () => {
     expect(asked).toBe(1);
     await host.rows(true);
     expect(asked).toBe(2);
+  });
+
+  it("answers one runtime while another's listModels is still going", async () => {
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const claude = listedRuntime("claude", ["opus"]);
+    const codex = listedRuntime("codex", ["gpt"], gate);
+    const host = offered({
+      registry: {
+        get: (id) =>
+          id === "claude" ? claude : id === "codex" ? codex : undefined,
+        list: () => [claude, codex],
+      },
+    });
+    let rowsDone = false;
+    const all = host.rows().then(() => {
+      rowsDone = true;
+    });
+    const fast = await host.row("claude");
+    expect(fast.models.map((model) => model.id)).toEqual(["opus"]);
+    await Promise.resolve();
+    expect(rowsDone).toBe(false);
+    let slowDone = false;
+    void host.row("codex").then(() => {
+      slowDone = true;
+    });
+    await Promise.resolve();
+    expect(slowDone).toBe(false);
+    release();
+    await all;
+    expect(rowsDone).toBe(true);
+    expect(slowDone).toBe(true);
   });
 });

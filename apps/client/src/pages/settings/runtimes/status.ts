@@ -70,3 +70,50 @@ export async function askRuntimes(
   );
   return result.runtimes;
 }
+
+/**
+ * One runtime, including its models. A form asks the runtime it is showing and
+ * does not wait for the others on the machine.
+ */
+export async function askRuntime(
+  host: ReturnType<typeof useHost>,
+  machineId: string | null | undefined,
+  runtime: string,
+  fresh = false,
+): Promise<AgentRuntimeInfo> {
+  const result = await host.call<AgentResults["runtimes"]>(
+    "agents",
+    "runtimes",
+    {
+      runtime,
+      ...(fresh ? { fresh: true } : {}),
+      ...(machineId ? { machineId } : {}),
+    },
+    { timeoutMs: RUNTIMES_TIMEOUT_MS },
+  );
+  const info = result.runtimes.find((item) => item.id === runtime);
+  if (info !== undefined) return info;
+  return {
+    id: runtime as AgentRuntimeInfo["id"],
+    label: runtime,
+    status: "missing",
+    models: [],
+  };
+}
+
+/** The ids a machine can draw, without listing any runtime's models. */
+export async function askRuntimeIds(
+  host: ReturnType<typeof useHost>,
+  machineId: string | null | undefined,
+): Promise<readonly string[]> {
+  const result = await host.call<AgentResults["runtimes"]>(
+    "agents",
+    "runtimes",
+    {
+      ids: true,
+      ...(machineId ? { machineId } : {}),
+    },
+    { timeoutMs: RUNTIMES_TIMEOUT_MS },
+  );
+  return result.ids ?? [];
+}

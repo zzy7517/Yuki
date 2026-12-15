@@ -567,11 +567,18 @@ interface AgentArgs {
   delete: { agentId: string };
   /**
    * The external runtimes a machine has, with their models: the primary's, or `machineId`'s (which
-   * has to be online to be asked). `fresh` asks the runtimes again. An SSH host is asked through
-   * the remote program there (each CLI's own `--version` runs on that computer, not on this one):
+   * has to be online to be asked). `fresh` asks the runtimes again. `runtime` asks only that
+   * one, so a page can show its models while another runtime is still listing. `ids` names
+   * what the machine can draw and does not list models. An SSH host is asked through the
+   * remote program there (each CLI's own `--version` runs on that computer, not on this one):
    * `machine_offline` when it is not up.
    */
-  runtimes: { fresh?: boolean; machineId?: string };
+  runtimes: {
+    fresh?: boolean;
+    machineId?: string;
+    runtime?: string;
+    ids?: boolean;
+  };
   /** A built-in runtime's sign-in and plan usage on the primary or `machineId` (online). */
   runtimeAccount: { runtime: string; machineId?: string };
 }
@@ -586,7 +593,11 @@ export interface AgentResults {
     thinkingCleared?: ThinkingLevel | undefined;
   };
   delete: { agentId: string };
-  runtimes: { runtimes: AgentRuntimeInfo[] };
+  /**
+   * `runtimes` is what was asked for: every runtime, or the one named by `runtime`.
+   * `ids` is set only for an `ids` ask: the names, with `runtimes` empty.
+   */
+  runtimes: { runtimes: AgentRuntimeInfo[]; ids?: string[] };
   runtimeAccount: { account: AgentRuntimeAccount };
 }
 export type AgentCall = {

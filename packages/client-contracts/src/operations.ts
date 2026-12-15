@@ -475,8 +475,17 @@ export interface AgentArgs {
     avatarSeed?: string;
   };
   delete: { agentId: string };
-  /** What the machine runs, in its inventory's order: `fresh` asks it again instead of reading what it kept. */
-  runtimes: { machineId?: string | null; fresh?: boolean };
+  /**
+   * What the machine runs. `fresh` asks again instead of reading what it kept.
+   * `runtime` asks only that one, so its models can arrive while another is still
+   * listing. `ids` names what can be drawn and asks nothing.
+   */
+  runtimes: {
+    machineId?: string | null;
+    fresh?: boolean;
+    runtime?: string;
+    ids?: boolean;
+  };
 }
 
 /* ------------------------------------------------------------------ pull requests */

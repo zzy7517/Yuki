@@ -768,12 +768,28 @@ export function registerProduct(deps: ProductDeps): Product {
       "runtimes",
       async (args) => {
         const fresh = args.optionalBoolean("fresh") === true;
+        const runtimeId = args.optionalString("runtime");
+        const idsOnly = args.optionalBoolean("ids") === true;
         const machineId = args.nullableString("machineId") ?? primary.id;
+        const there = machineId !== primary.id;
+        // Names only: a form learns which runtimes to ask, then asks the one it is
+        // showing without waiting for the others to list their models.
+        if (idsOnly) {
+          const ids = there
+            ? ssh.requireRuntimes(machineId).listed()
+            : runtimes.listed();
+          return { runtimes: [], ids: [...ids] };
+        }
+        if (runtimeId !== undefined) {
+          const row = there
+            ? await ssh.requireRuntimes(machineId).info(runtimeId, fresh)
+            : await runtimes.row(runtimeId, fresh);
+          return { runtimes: [row] };
+        }
         // The primary's rows are the inventory's own, read-only: the wire sends a list.
-        const rows =
-          machineId === primary.id
-            ? await runtimes.rows(fresh)
-            : await ssh.requireRuntimes(machineId).infos(fresh);
+        const rows = there
+          ? await ssh.requireRuntimes(machineId).infos(fresh)
+          : await runtimes.rows(fresh);
         return { runtimes: [...rows] };
       },
       { unordered: true },

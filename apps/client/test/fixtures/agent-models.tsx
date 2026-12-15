@@ -47,31 +47,62 @@ function Fixture() {
       ]),
     },
   }));
+  const codex = {
+    id: "codex",
+    label: "Codex",
+    status: "available",
+    models: [{ id: "gpt", name: "GPT", default: true, efforts: [] }],
+  };
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
     if (action === "create") {
       saved.set(JSON.stringify(args));
       return {} as T;
     }
-    const { machineId, fresh } = args as { machineId: string; fresh?: boolean };
+    const { machineId, fresh, runtime, ids } = (args ?? {}) as {
+      machineId?: string;
+      fresh?: boolean;
+      runtime?: string;
+      ids?: boolean;
+    };
+    // Names only: the form asks each runtime on its own after this.
+    if (ids) return { runtimes: [], ids: ["claude", "codex"] } as T;
+    const pack = () => {
+      if (machineId === "lab" || variant.includes("empty"))
+        return [{ ...claude, models: [] }];
+      if (variant.includes("retry") && !fresh)
+        return [{ ...claude, status: "error" }];
+      return [...(variant.includes("codex-only") ? [] : [claude]), codex];
+    };
+    const oneOf = (list: { id: string }[]) => {
+      if (!runtime) return { runtimes: list };
+      const one = list.find((item) => item.id === runtime);
+      return {
+        runtimes: [
+          one ?? {
+            id: runtime,
+            label: runtime,
+            status: "missing",
+            models: [],
+          },
+        ],
+      };
+    };
+    // Codex's models stay out until long after Claude's, unless the caller
+    // still asks for the whole machine at once (that call waits for both).
+    if (variant.includes("partial")) {
+      if (runtime === "codex") {
+        await new Promise((done) => setTimeout(done, 10_000));
+        return { runtimes: [codex] } as T;
+      }
+      await new Promise((done) => setTimeout(done, runtime ? 200 : 10_000));
+      return oneOf([claude, codex]) as T;
+    }
     await new Promise((done) =>
       setTimeout(done, machineId === "lab" ? 1000 : 3000),
     );
-    if (machineId === "lab" || variant.includes("empty"))
-      return { runtimes: [{ ...claude, models: [] }] } as T;
-    if (variant.includes("fail")) throw new Error("Probe failed");
-    if (variant.includes("retry") && !fresh)
-      return { runtimes: [{ ...claude, status: "error" }] } as T;
-    return {
-      runtimes: [
-        ...(variant.includes("codex-only") ? [] : [claude]),
-        {
-          id: "codex",
-          label: "Codex",
-          status: "available",
-          models: [{ id: "gpt", name: "GPT", default: true, efforts: [] }],
-        },
-      ],
-    } as T;
+    if (variant.includes("fail") && machineId !== "lab")
+      throw new Error("Probe failed");
+    return oneOf(pack()) as T;
   };
   return (
     <Host.Provider value={host}>
