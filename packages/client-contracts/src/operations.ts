@@ -35,6 +35,7 @@ import type {
   PullRequestsScanResult,
   PullRequestsScanTaskResult,
 } from "./pull-requests";
+import type { TaskWorkspaceArgs, TaskWorkspaceResults } from "./task-workspace";
 import type {
   BoardTaskStatus,
   TaskArchivedFilter,
@@ -173,6 +174,7 @@ export const OPERATION_ACTIONS = {
     "setSettings",
     "workspaceFor",
   ],
+  taskWorkspace: ["status", "diff", "file", "tree", "commit"],
   usage: ["refreshPricing", "setCustomPrice", "deleteCustomPrice"],
   workspaces: ["scan", "setSettings", "runNow", "remove"],
 } as const;
@@ -226,6 +228,7 @@ export interface OperationResults extends UnknownResults {
   skills: SkillLibraryResults;
   sshHosts: SshHostResults;
   tasks: TaskResults;
+  taskWorkspace: TaskWorkspaceResults;
   usage: {
     /** Not written down either: the host's own `RefreshResult` (`usage/pricing.ts`). */
     refreshPricing: unknown;
@@ -278,6 +281,7 @@ export interface OperationArgs extends UnknownArgs {
   skills: SkillLibraryArgs;
   sshHosts: SshHostArgs;
   tasks: TaskArgs;
+  taskWorkspace: TaskWorkspaceArgs;
   usage: UsageArgs;
   workspaces: WorkspaceArgs;
 }
