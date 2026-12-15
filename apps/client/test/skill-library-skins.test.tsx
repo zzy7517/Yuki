@@ -1,16 +1,20 @@
 import { expect, open, test } from "nsh/test";
 import { paletteIds } from "../src/components/palettes";
+import { addedTexts, saidInDialog } from "./dialog-said";
 
 // A skin changes how the Skills pane looks, never what it says (docs/DESIGN.md §3): every
-// built-in skin lists the same skills with the same marks, and opens a skill's dialog with the
-// same words and the same choices to press. Every skin in `paletteIds` is exercised, so another
-// one is checked the day it is added.
+// built-in skin lists the same skills with the same marks, opens a skill's dialog with the
+// same words and the same choices to press, shows the same under the pointer, and opens the
+// two dialogs that add with the same in them. Every skin in `paletteIds` is exercised, so
+// another one is checked the day it is added.
 
 const fixture = "./fixtures/skill-library.tsx";
 
-test("every built-in skin lists the same skills, and says the same of one that is opened", async () => {
+test("every built-in skin lists the same skills, says the same of one that is opened, and the same of the two that add", async () => {
   const lists: Record<string, string[]> = {};
   const dialogs: Record<string, string[]> = {};
+  const hovered: Record<string, unknown> = {};
+  const adders: Record<string, string[]> = {};
   for (const skin of paletteIds) {
     const app = await open(fixture, {
       platform: "linux",
@@ -35,13 +39,34 @@ test("every built-in skin lists the same skills, and says the same of one that i
     // the one for what was kept in the project's folder.
     expect(app.count("label:Use the library's")).toBe(2);
     expect(app.enabled("label:Keep what's there")).toBe(true);
-    expect(app.enabled("label:Ada")).toBe(true);
-    expect(app.enabled("label:Rex")).toBe(false);
+    // The agents are ticked in the dialog, and on the row behind it too: the dialog's are the
+    // ones asked for.
+    expect(app.enabled("role:dialog >> label:Ada")).toBe(true);
+    expect(app.enabled("role:dialog >> label:Rex")).toBe(false);
+    await app.press("label:Close");
+    await app.waitUntil(() => app.count("role:dialog") === 0);
+    // Under the pointer, a row offers the same two.
+    await app.hover("label:deploy");
+    await app.waitFor("id:skill-row-actions");
+    hovered[skin] = app.accessibility("id:skill-row-actions");
+    // The two dialogs that add. The pointer stays on the row, so the page behind is the same
+    // one in each skin.
+    const page = app.texts();
+    await app.press("label:Add skill");
+    await app.waitFor("label:Where to look");
+    adders[skin] = [...addedTexts(app, page)];
+    await app.press("label:Cancel");
+    await app.waitUntil(() => app.count("role:dialog") === 0);
+    await app.press("label:New skill");
+    await app.waitFor("label:Make skill");
+    adders[skin].push(...saidInDialog(app, page));
     app.dispose();
   }
   const first = paletteIds[0];
   for (const skin of paletteIds) {
     expect(lists[skin]).toEqual(lists[first]);
     expect(dialogs[skin]).toEqual(dialogs[first]);
+    expect(hovered[skin]).toEqual(hovered[first]);
+    expect(adders[skin]).toEqual(adders[first]);
   }
 });

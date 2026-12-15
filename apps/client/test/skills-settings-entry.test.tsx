@@ -85,15 +85,19 @@ for (const [layout, width, height] of [
     expect(names[names.indexOf("Skills") + 1]).toBe("Usage");
   });
 
-  test(`${layout}: the Skills section opens the library's pane, with its list and one way to add`, async () => {
+  test(`${layout}: the Skills section opens the library's pane, with its list and its ways of adding`, async () => {
     const app = await start(width, height);
     await openSettings(app, phone);
     await app.press("label:Skills");
     await app.waitFor("label:release-notes");
     for (const text of [
       "Write release notes from the commits",
-      "Local folder · Ada",
-      "acme/deploy-skill · Ada, Bob",
+      "Local folder",
+      "acme/deploy-skill",
+      // Who is ticked is on the row, as chips.
+      "All",
+      "Ada",
+      "Bob",
       "Changed here",
       "Update ready",
       "Conflict",

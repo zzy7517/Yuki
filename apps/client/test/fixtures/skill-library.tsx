@@ -5,7 +5,10 @@ import type {
   PlaceListing,
   ProjectSkillView,
   ProjectView,
+  SkillFoundView,
   SkillLibraryArgs,
+  SkillMarketView,
+  SkillSource,
   SkillPlacementState,
   SkillPlacementView,
   SkillRootsView,
@@ -308,6 +311,25 @@ const initialProjects = (
         ],
       };
 
+/** Skills in the agents' own skills folders, which the library does not have. */
+const foundSkills: SkillFoundView[] = [
+  {
+    key: "/home/dev/.claude/skills/pdf",
+    name: "pdf",
+    description: "Read PDFs and answer questions about them",
+    in: [
+      { where: "claude", path: "/home/dev/.claude/skills/pdf" },
+      { where: "codex", path: "/home/dev/.codex/skills/pdf" },
+    ],
+  },
+  {
+    key: "/home/dev/.agents/skills/lint",
+    name: "lint",
+    description: "",
+    in: [{ where: "agents", path: "/home/dev/.agents/skills/lint" }],
+  },
+];
+
 /** `SKILL.md` as the library keeps it, by skill. */
 const initialFiles = (): Record<string, string> => ({
   "s-notes":
@@ -425,6 +447,21 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
         "skills.applyUpdate",
         "skills.addToProject",
         "skills.removeFromProject",
+        // Finding skills, bringing them in, and every repository at once.
+        ...(variant === "bare"
+          ? []
+          : [
+              "skills.probe",
+              "skills.install",
+              "skills.found",
+              "skills.importSkill",
+              "skills.create",
+              "skills.files",
+              "skills.readFile",
+              "skills.checkUpdates",
+              "skills.updateAll",
+              "skills.market",
+            ]),
         // The neighbours Settings lists around the library: MCP servers (which the Skills
         // section follows), and the projects page of the sidebar.
         "mcp.list",
@@ -689,6 +726,258 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
             ...one(),
             projects: one().projects.filter((item) => item !== projectId),
           });
+        }
+        case "probe": {
+          const where = String(input.where ?? "").trim();
+          if (where === "")
+            refuse("noSkill", "write where to look for skills", {
+              detail: "a folder on this computer, or a repository's address",
+            });
+          const path = where.replace(/^~(?=\/|$)/, "/home/dev");
+          // A repository's address.
+          if (!path.startsWith("/")) {
+            if (path === "not-an-address")
+              refuse("gitAddress", "not-an-address is not an address", {
+                detail: "not-an-address is not an address",
+              });
+            if (path.includes("fails"))
+              refuse(
+                "gitFailed",
+                "git did not fetch it: fatal: repository not found",
+                { detail: "fatal: repository not found" },
+              );
+            const name =
+              path
+                .replace(/\.git$/, "")
+                .split("/")
+                .pop() || "skill";
+            // `…/kit.git` keeps its skill in a folder of its name; a bare one in its top.
+            const key = name === "kit" ? "kit" : "";
+            return {
+              from: { kind: "git", url: path, ref: null },
+              candidates: [
+                {
+                  key,
+                  name,
+                  description: "",
+                  inLibrary: skills.some((item) => item.name === name),
+                },
+              ],
+            } as T;
+          }
+          const name = path.split("/").filter(Boolean).pop() ?? "";
+          if (name.startsWith("not-a-folder"))
+            refuse("notAFolder", `${where} is not a folder`, { path: where });
+          if (name.startsWith("no-skill"))
+            refuse("noSkill", `no SKILL.md in ${where}`, { path: where });
+          // A skill's own folder is one skill; the folder that holds them lists them.
+          if (name === "skills")
+            return {
+              from: { kind: "folder", path },
+              candidates: [
+                {
+                  key: "release-notes",
+                  name: "release-notes",
+                  description: "Write release notes",
+                  inLibrary: skills.some(
+                    (item) => item.name === "release-notes",
+                  ),
+                },
+              ],
+            } as T;
+          return {
+            from: { kind: "folder", path },
+            candidates: [
+              {
+                key: "",
+                name,
+                description: "",
+                inLibrary: skills.some((item) => item.name === name),
+              },
+            ],
+          } as T;
+        }
+        case "install": {
+          const from = input.from as {
+            kind: string;
+            path?: string;
+            url?: string;
+            ref?: string | null;
+          };
+          const made: SkillView[] = [];
+          const missed: { key: string; why: string }[] = [];
+          for (const key of (input.keys as string[]) ?? []) {
+            const source: SkillSource =
+              from.kind === "folder"
+                ? {
+                    kind: "folder",
+                    path:
+                      key === "" ? (from.path ?? "") : `${from.path}/${key}`,
+                  }
+                : {
+                    kind: "git",
+                    url: from.url ?? "",
+                    ref: from.ref ?? null,
+                    subPath: key === "" ? null : key,
+                  };
+            const name =
+              (source.kind === "folder"
+                ? source.path.split("/").pop()
+                : key.split("/").pop() ||
+                  source.url
+                    .replace(/\.git$/, "")
+                    .split("/")
+                    .pop()) || "skill";
+            if (skills.some((item) => item.name === name)) {
+              missed.push({
+                key,
+                why: `a skill named ${name} is already in the library`,
+              });
+              continue;
+            }
+            const newSkill = skill(`s-${name}`, name, "", source);
+            skills = [...skills, newSkill];
+            made.push(newSkill);
+          }
+          draw();
+          return { skills: made, failed: missed } as T;
+        }
+        case "found":
+          return {
+            skills: foundSkills.filter(
+              (one) => !skills.some((item) => item.name === one.name),
+            ),
+          } as T;
+        case "importSkill": {
+          const one = foundSkills.find((it) => it.key === input.key);
+          if (!one)
+            return refuse(
+              "notFound",
+              "that skill is not in the agents' folders now",
+            );
+          const made = skill(
+            `s-${one.name}`,
+            one.name,
+            one.description,
+            {
+              kind: "folder",
+              path: one.key,
+            },
+            { agents: ["ada", "bob"] },
+          );
+          skills = [...skills, made];
+          draw();
+          return { skill: made } as T;
+        }
+        case "create": {
+          const name = String(input.name ?? "");
+          if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name))
+            refuse("nameUnusable", "that name cannot be a folder's name");
+          if (skills.some((item) => item.name === name))
+            refuse(
+              "nameTaken",
+              `a skill named ${name} is already in the library`,
+              { name },
+            );
+          const made = skill(
+            `s-${name}`,
+            name,
+            String(input.description ?? ""),
+            {
+              kind: "folder",
+              path: "",
+            },
+          );
+          skills = [...skills, made];
+          draw();
+          return { skill: made } as T;
+        }
+        case "files":
+          one();
+          return {
+            files:
+              id === "s-notes"
+                ? [
+                    { path: "SKILL.md", size: 120 },
+                    { path: "reference/notes.md", size: 24 },
+                  ]
+                : [{ path: "SKILL.md", size: 90 }],
+          } as T;
+        case "readFile": {
+          one();
+          const path = String(input.path ?? "");
+          if (id !== "s-notes" || path !== "reference/notes.md")
+            refuse("notAFile", `${path} is not a file of the skill`, { path });
+          return { path, text: "# Notes\n\n- one\n" } as T;
+        }
+        case "checkUpdates": {
+          for (const item of skills)
+            if (item.source.kind === "git" && item.update === null)
+              skills = skills.map((it) =>
+                it.id === item.id
+                  ? { ...it, update: checkResult(variant) }
+                  : it,
+              );
+          draw();
+          return { skills } as T;
+        }
+        case "updateAll": {
+          const missed: { id: string; why: string }[] = [];
+          const replaceEdited = input.replaceEdited === true;
+          for (const item of skills) {
+            if (item.update?.state !== "available") continue;
+            if (item.edited && !replaceEdited) {
+              missed.push({
+                id: item.id,
+                why: "it was changed in the library since it was fetched",
+              });
+              continue;
+            }
+            skills = skills.map((it) =>
+              it.id === item.id
+                ? {
+                    ...it,
+                    edited: false,
+                    update: { state: "current", note: null },
+                  }
+                : it,
+            );
+          }
+          draw();
+          return { skills, failed: missed } as T;
+        }
+        case "market": {
+          const words = String(input.query ?? "").trim();
+          if (words === "broken")
+            return {
+              skills: [],
+              error: "skills.sh could not be reached",
+            } as T;
+          const listed: SkillMarketView[] = [
+            {
+              id: "anthropics/skills/pdf",
+              name: "pdf",
+              by: "anthropics/skills",
+              installs: 251956,
+              have: skills.some((item) => item.name === "pdf") ? "pdf" : null,
+              featured: true,
+            },
+            {
+              id: "vercel-labs/agent-browser/agent-browser",
+              name: "agent-browser",
+              by: "vercel-labs/agent-browser",
+              installs: 2061707,
+              have: null,
+              featured: true,
+            },
+          ];
+          return {
+            skills:
+              words === ""
+                ? listed
+                : listed.filter((it) => it.name.includes(words)),
+            error: null,
+          } as T;
         }
       }
       return {} as T;

@@ -45,9 +45,12 @@ export function shortGit(address: string): string {
 
 /** Where a skill came from, as a list row says it: a local folder, or `owner/repo`. */
 export function sourceShort(source: SkillSource): string {
-  return source.kind === "folder"
-    ? uiText("librarySourceFolder")
-    : shortGit(source.url);
+  // A skill made in the library came from no folder.
+  if (source.kind === "folder")
+    return source.path === ""
+      ? uiText("librarySourceNew")
+      : uiText("librarySourceFolder");
+  return shortGit(source.url);
 }
 
 /** Where a skill came from, as its dialog says it: the folder, or the address and what was read of the repository. */

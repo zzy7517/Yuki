@@ -55,57 +55,127 @@ async function openSkill(app: App, name: string, where = "Where it is") {
 /** The add dialog's primary button: the list's own "Add skill" is still under it, and the dialog itself is named for its title, which is the same words. */
 const add = "role:dialog >> label:Add skill";
 
+/** Whether a chip on a row is lit, as assistive technologies have it. */
+const lit = (app: App, selector: string): boolean =>
+  app.accessibility(selector)?.selected === true;
+
 test("the list says what each skill is, where it came from and who is ticked, and marks what asks to be looked at", async () => {
   const app = await page();
   const texts = app.texts();
-  // Four, as the header counts them.
-  expect(texts.slice(0, 4)).toEqual([
-    "Features: skills on, plugins off",
-    "",
-    "Skills",
-    "4",
-  ]);
+  // Four, as the header counts them, with the two ways of adding beside it.
+  expect(texts.slice(2, 5)).toEqual(["Skills", "4", "New skill"]);
   expect(texts).toContain(
     "Keep skills in one place and tick the agents whose new sessions read them",
   );
-  /** One row's texts, from its name to the next row's (or the button's). */
+  /** One row's texts, from its name to the next row's (whose tile's letter is a text of its own), or to what follows the list. */
   const row = (name: string, next?: string) =>
     texts.slice(
       texts.indexOf(name),
-      next === undefined ? texts.indexOf("Add skill") : texts.indexOf(next),
+      next === undefined
+        ? texts.indexOf("In your agents")
+        : texts.indexOf(next) - 1,
     );
-  // Where a git skill came from is shortened to owner/repo.
   expect(row("release-notes", "deploy")).toEqual([
     "release-notes",
-    "Write release notes from the commits",
-    "Local folder · Ada",
     // A conflict in a project's folder counts, though the project's placements are not in the list's own.
     "Conflict",
+    "Write release notes from the commits",
+    "Local folder",
+    "All",
+    "Ada",
+    "Lin",
+    "Bob",
+    "Rex",
+    "Zoe",
   ]);
   expect(row("deploy", "tidy")).toEqual([
     "deploy",
-    "Ship a service step by step",
-    "acme/deploy-skill · Ada, Bob",
     "Changed here",
     "Update ready",
     "Conflict",
     "Copy",
+    "Ship a service step by step",
+    "acme/deploy-skill",
+    "All",
+    "Ada",
+    "Lin",
+    "Bob",
+    "Rex",
+    "Zoe",
   ]);
   // One that is fine says nothing beyond what it is.
   expect(row("tidy", "old-notes")).toEqual([
     "tidy",
     "Tidy a repository before a release",
-    "acme/tidy · No agent ticked",
+    "acme/tidy",
+    "All",
+    "Ada",
+    "Lin",
+    "Bob",
+    "Rex",
+    "Zoe",
   ]);
   expect(row("old-notes")).toEqual([
     "old-notes",
-    "No description",
-    "Local folder · No agent ticked",
     "Folder gone",
+    "No description",
+    "Local folder",
+    "All",
+    "Ada",
+    "Lin",
+    "Bob",
+    "Rex",
+    "Zoe",
   ]);
-  // Each row opens its skill, and the pane has one primary button.
+  // Who is ticked is each chip's own light; two that cannot be are dimmed, with why.
+  expect(lit(app, "id:skill-chip-s-notes-ada")).toBe(true);
+  expect(lit(app, "id:skill-chip-s-notes-bob")).toBe(false);
+  expect(app.accessibility("id:skill-chip-s-notes-rex")?.disabled).toBe(true);
+  expect(lit(app, "id:skill-chip-s-notes-all")).toBe(false);
+  expect(lit(app, "id:skill-chip-s-deploy-all")).toBe(false);
+  // The pane has one primary button.
   expect(app.count("label:Add skill")).toBe(1);
-  expect(app.count("role:button")).toBe(5);
+  expect(app.count("label:New skill")).toBe(1);
+});
+
+test("a chip on a row ticks that agent for that skill, there on the row; one that cannot be takes no press; All gives it to those that can", async () => {
+  const app = await page();
+  await app.press("id:skill-chip-s-notes-bob");
+  await app.waitUntil(() =>
+    called(app, 'skills.setAgents {"id":"s-notes","agents":["ada","bob"]}'),
+  );
+  // Shown at once, and still once the list says it. Lin is not: All is not lit.
+  await app.waitUntil(() => lit(app, "id:skill-chip-s-notes-bob"));
+  expect(lit(app, "id:skill-chip-s-notes-lin")).toBe(false);
+  expect(lit(app, "id:skill-chip-s-notes-all")).toBe(false);
+  // A runtime the host has no skills folder for.
+  await expect(app.press("id:skill-chip-s-notes-rex")).rejects.toMatchObject({
+    code: "ERR_NSH_TEST_DISABLED",
+  });
+  expect(count(app, "skills.setAgents")).toBe(1);
+  // All gives it to the three that can be ticked, and not to the two that cannot; lit then.
+  await app.press("id:skill-chip-s-notes-all");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'skills.setAgents {"id":"s-notes","agents":["ada","lin","bob"]}',
+    ),
+  );
+  await app.waitUntil(() => lit(app, "id:skill-chip-s-notes-all"));
+  // Pressed again, it takes it from all of them.
+  await app.press("id:skill-chip-s-notes-all");
+  await app.waitUntil(() =>
+    called(app, 'skills.setAgents {"id":"s-notes","agents":[]}'),
+  );
+  await app.waitUntil(() => !lit(app, "id:skill-chip-s-notes-ada"));
+  // A skill given to nobody.
+  await app.press("id:skill-chip-s-tidy-all");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'skills.setAgents {"id":"s-tidy","agents":["ada","lin","bob"]}',
+    ),
+  );
 });
 
 test("a skill's dialog ticks the agents and saves the whole list, says why one cannot be ticked, and who reads it all the same", async () => {
@@ -114,18 +184,30 @@ test("a skill's dialog ticks the agents and saves the whole list, says why one c
   // What it is, and where it came from.
   expect(app.texts()).toContain("Write release notes from the commits");
   expect(app.texts()).toContain("/home/dev/skills/release-notes");
-  const tick = (name: string) => app.accessibility(`label:${name}`);
+  const tick = (name: string) =>
+    app.accessibility(`role:dialog >> label:${name}`);
   expect(tick("Ada")).toMatchObject({ checked: "true", disabled: false });
   expect(tick("Lin")).toMatchObject({ checked: "false", disabled: false });
   expect(tick("Bob")).toMatchObject({ checked: "false", disabled: false });
   // Two that cannot be ticked, each with its reason right under it.
   expect(tick("Rex")).toMatchObject({ checked: "false", disabled: true });
   expect(tick("Zoe")).toMatchObject({ checked: "false", disabled: true });
+  // Each box is beside the name it is ticked for, on a row of its own: not over it.
+  const beside = (name: string) => {
+    const box = app.layout(`role:dialog >> label:${name}`)!;
+    // The first of its name in the dialog: the one in the list of agents.
+    const said = app.layout(`role:dialog >> text:${name} >> nth=0`)!;
+    return Math.abs(box.y + box.height / 2 - (said.y + said.height / 2));
+  };
+  for (const name of ["Ada", "Lin", "Bob", "Rex", "Zoe"])
+    expect(beside(name)).toBeLessThan(4);
   const texts = app.texts();
-  expect(texts.indexOf("No skills folder for this runtime")).toBe(
-    texts.indexOf("Rex") + 1,
+  expect(texts.lastIndexOf("No skills folder for this runtime")).toBe(
+    texts.lastIndexOf("Rex") + 1,
   );
-  expect(texts.indexOf("On another machine")).toBe(texts.indexOf("Zoe") + 1);
+  expect(texts.lastIndexOf("On another machine")).toBe(
+    texts.lastIndexOf("Zoe") + 1,
+  );
   // Lin is not ticked, but reads it all the same: one skills folder for the runtime on this machine.
   expect(texts).toContain(
     "Lin read it too. They share a skills folder with a ticked agent",
@@ -134,35 +216,34 @@ test("a skill's dialog ticks the agents and saves the whole list, says why one c
     "New sessions of the ticked agents read it. Sessions already open do not",
   );
   // One that cannot be ticked takes no press, and makes no call.
-  await expect(app.press("label:Rex")).rejects.toMatchObject({
+  await expect(app.press("role:dialog >> label:Rex")).rejects.toMatchObject({
     code: "ERR_NSH_TEST_DISABLED",
   });
   expect(count(app, "skills.setAgents")).toBe(0);
-
-  // A tick sends the whole list as it stands after it.
-  await app.press("label:Bob");
+  await app.press("role:dialog >> label:Bob");
   await app.waitUntil(() =>
     called(app, 'skills.setAgents {"id":"s-notes","agents":["ada","bob"]}'),
   );
   await app.waitUntil(() => tick("Bob")?.checked === "true");
   // The controls stand still while the list is saved, then take the next.
-  await app.waitUntil(() => app.enabled("label:Ada"));
-  await app.press("label:Ada");
+  await app.waitUntil(() => app.enabled("role:dialog >> label:Ada"));
+  await app.press("role:dialog >> label:Ada");
   await app.waitUntil(() =>
     called(app, 'skills.setAgents {"id":"s-notes","agents":["bob"]}'),
   );
   await app.waitUntil(() => tick("Ada")?.checked === "false");
-  // Nothing else was said to read it now.
+  // Nothing else is said to read it now.
   await app.waitUntil(
     () =>
       !app.shows(
         "text:Lin read it too. They share a skills folder with a ticked agent",
       ),
   );
-  // Closed, the list's row says who is ticked now.
+  // Closed, the row's chips say who is ticked now.
   await app.press("label:Close");
   await app.waitUntil(() => app.count("role:dialog") === 0);
-  expect(app.texts()).toContain("Local folder · Bob");
+  await app.waitUntil(() => lit(app, "id:skill-chip-s-notes-bob"));
+  expect(lit(app, "id:skill-chip-s-notes-ada")).toBe(false);
 });
 
 test("the dialog says where a skill is placed and how it stands, and a conflict has the two ways out", async () => {
@@ -260,13 +341,12 @@ test("a skill placed for nobody says so, and one whose folder is gone says what 
   expect(gone.enabled("label:Remove")).toBe(true);
 });
 
-test("a skill is added from a folder on the library's computer, typed or walked to, and the new skill opens", async () => {
+test("skills are found where pointed at, on the library's computer, chosen from what was found and brought in; one new skill opens", async () => {
   const app = await page();
   await app.press("label:Add skill");
-  await app.waitFor(
-    "text:A folder with a SKILL.md in it, on the computer the library is on",
-  );
-  // Nothing to add until a folder is named.
+  const where = "label:Where to look";
+  await app.waitFor(where);
+  // Nothing to add until somewhere was looked at.
   expect(app.enabled(add)).toBe(false);
   // Walked to with the browser that adds a project, which here says what it chooses for a skill.
   await app.press("label:Choose folder");
@@ -275,21 +355,32 @@ test("a skill is added from a folder on the library's computer, typed or walked 
   await app.press("label:skills");
   await app.wait(300);
   await app.waitFor("label:release-notes");
-  expect(app.texts()).toContain("Copies into the library · ~/skills");
   // A file is no folder of a skill, and chooses nothing.
   await app.press("label:notes.md");
   await app.waitFor("text:A file is not a folder of a skill");
   await app.press("label:Choose folder");
-  await app.waitUntil(() => app.value("label:Folder") === "/home/dev/skills");
+  await app.waitUntil(() => app.value(where) === "/home/dev/skills");
+  await app.press("label:Find");
+  await app.waitUntil(() =>
+    called(app, 'skills.probe {"where":"/home/dev/skills"}'),
+  );
+  // The library already has the one skill in it: said so, and not chosen.
+  await app.waitFor("text:Already in the library");
+  expect(app.enabled(add)).toBe(false);
+  // Typed over instead: a skill's own folder is one skill, chosen when so few are found.
+  await app.clear(where);
+  await app.type(where, "/home/dev/skills/new-one");
+  await app.press("label:Find");
+  await app.waitUntil(() =>
+    called(app, 'skills.probe {"where":"/home/dev/skills/new-one"}'),
+  );
+  await app.waitFor("text:1 found in /home/dev/skills/new-one");
   expect(app.enabled(add)).toBe(true);
-  // Typed over instead.
-  await app.clear("label:Folder");
-  await app.type("label:Folder", "/home/dev/skills/new-one");
   await app.press(add);
   await app.waitUntil(() =>
     called(
       app,
-      'skills.add {"source":"folder","path":"/home/dev/skills/new-one"}',
+      'skills.install {"from":{"kind":"folder","path":"/home/dev/skills/new-one"},"keys":[""]}',
     ),
   );
   // The add dialog closes on the new skill's own, which says where it came from.
@@ -301,45 +392,42 @@ test("a skill is added from a folder on the library's computer, typed or walked 
   await app.waitUntil(() => app.count("role:dialog") === 0);
   expect(app.count("label:release-notes")).toBe(1);
   // And it is one more in the list.
-  expect(app.texts().slice(0, 4)).toContain("5");
+  expect(app.texts().slice(0, 5)).toContain("5");
 });
 
-test("a skill is added from a git address, with the sub-folder and the branch sent only when given", async () => {
+test("a repository is looked in, and a skill is brought in from where it is in it", async () => {
   const app = await page();
   await app.press("label:Add skill");
-  await app.press("label:Git");
-  await app.waitFor("text:Branch or tag");
-  expect(app.texts()).toContain(
-    "Both are optional. Left empty, the repository's top folder is taken at its current head",
+  const where = "label:Where to look";
+  await app.type(where, "https://github.com/acme/kit.git");
+  await app.press("label:Find");
+  await app.waitUntil(() =>
+    called(app, 'skills.probe {"where":"https://github.com/acme/kit.git"}'),
   );
-  expect(app.enabled(add)).toBe(false);
-  await app.type("label:Git address", "https://github.com/acme/kit.git");
-  await app.type("label:Sub-folder in the repository", "skills/kit");
-  await app.type("label:Branch or tag", "main");
+  await app.waitFor("text:1 found in acme/kit");
   await app.press(add);
   await app.waitUntil(() =>
     called(
       app,
-      'skills.add {"source":"git","url":"https://github.com/acme/kit.git","ref":"main","subPath":"skills/kit"}',
+      'skills.install {"from":{"kind":"git","url":"https://github.com/acme/kit.git","ref":null},"keys":["kit"]}',
     ),
   );
   await app.waitFor("text:Edit SKILL.md");
   expect(app.texts()).toContain("kit");
-  expect(app.texts()).toContain(
-    "https://github.com/acme/kit.git · main · skills/kit",
-  );
+  expect(app.texts()).toContain("https://github.com/acme/kit.git · kit");
   await app.press("label:Close");
   await app.waitUntil(() => app.count("role:dialog") === 0);
 
-  // Left empty, the two are not sent at all: the repository decides.
+  // A bare repository: its top folder is the skill.
   await app.press("label:Add skill");
-  await app.press("label:Git");
-  await app.type("label:Git address", "https://github.com/acme/bare");
+  await app.type(where, "https://github.com/acme/bare");
+  await app.press("label:Find");
+  await app.waitFor("text:1 found in acme/bare");
   await app.press(add);
   await app.waitUntil(() =>
     called(
       app,
-      'skills.add {"source":"git","url":"https://github.com/acme/bare"}',
+      'skills.install {"from":{"kind":"git","url":"https://github.com/acme/bare","ref":null},"keys":[""]}',
     ),
   );
 });
@@ -347,58 +435,48 @@ test("a skill is added from a git address, with the sub-folder and the branch se
 test("where the folders cannot be walked there is no folder browser, and a path can still be typed", async () => {
   const app = await page({ variant: "no-places" });
   await app.press("label:Add skill");
-  await app.waitFor(
-    "text:A folder with a SKILL.md in it, on the computer the library is on",
-  );
+  await app.waitFor("label:Where to look");
   expect(app.shows("label:Choose folder")).toBe(false);
-  await app.type("label:Folder", "/home/dev/skills/new-one");
+  await app.type("label:Where to look", "/home/dev/skills/new-one");
+  await app.press("label:Find");
+  await app.waitFor("text:1 found in /home/dev/skills/new-one");
   await app.press(add);
   await app.waitUntil(() =>
     called(
       app,
-      'skills.add {"source":"folder","path":"/home/dev/skills/new-one"}',
+      'skills.install {"from":{"kind":"folder","path":"/home/dev/skills/new-one"},"keys":[""]}',
     ),
   );
 });
 
-test("what the library refuses is said under the form, with the host's own words where they are the reason, and the dialog stays", async () => {
+test("what the library refuses is said where it was looked, with the host's own words where they are the reason, and the dialog stays", async () => {
   const app = await page();
   await app.press("label:Add skill");
-  // A name the library already has.
-  await app.type("label:Folder", "/home/dev/skills/deploy");
-  await app.press(add);
-  await app.waitFor("text:A skill named deploy is already in the library");
-  // The dialog stays, with what was typed.
-  expect(app.value("label:Folder")).toBe("/home/dev/skills/deploy");
-  expect(count(app, "skills.add")).toBe(1);
-  // Typed over, what was refused goes with it.
-  await app.clear("label:Folder");
-  await app.type("label:Folder", "/home/dev/skills/no-skill");
-  await app.waitUntil(
-    () => !app.shows("text:A skill named deploy is already in the library"),
-  );
-  await app.press(add);
+  const where = "label:Where to look";
+  await app.type(where, "/home/dev/skills/no-skill");
+  await app.press("label:Find");
   await app.waitUntil(() =>
     app.texts().includes("/home/dev/skills/no-skill has no SKILL.md"),
   );
   // Git: why an address is not one is the host's to say, under the sentence.
-  await app.press("label:Git");
-  await app.type("label:Git address", "not-an-address");
-  await app.press(add);
+  await app.clear(where);
+  await app.type(where, "not-an-address");
+  await app.press("label:Find");
   await app.waitFor("text:That is not a git address");
   expect(app.texts()).toContain("not-an-address is not an address");
-  await app.clear("label:Git address");
-  await app.type("label:Git address", "https://github.com/acme/fails");
-  await app.press(add);
+  await app.clear(where);
+  await app.type(where, "https://github.com/acme/fails");
+  await app.press("label:Find");
   await app.waitFor("text:Git could not fetch it");
   expect(app.texts()).toContain(
-    "git could not fetch it: fatal: repository not found",
+    "git did not fetch it: fatal: repository not found",
   );
   expect(app.count("role:dialog")).toBe(1);
   // Cancel is the way out, and adds nothing.
   await app.press("label:Cancel");
   await app.waitUntil(() => app.count("role:dialog") === 0);
-  expect(count(app, "skills.add")).toBe(4);
+  expect(count(app, "skills.probe")).toBe(3);
+  expect(count(app, "skills.install")).toBe(0);
 });
 
 test("SKILL.md is read into the editor and saved from it, by the button or Ctrl+S; a save the library refuses is said there", async () => {
@@ -410,6 +488,10 @@ test("SKILL.md is read into the editor and saved from it, by the button or Ctrl+
     "---\nname: release-notes\ndescription: Write release notes\n---\n\n# Release notes\n\nList the commits.";
   const editor = "label:Edit SKILL.md";
   expect(app.value(editor)).toBe(file);
+  // The dialog stands as tall as its text. (The skill's dialog behind lists the same file
+  // under the same name: the editor's field is the second.)
+  expect(app.layout(`${editor} >> nth=1`)!.height).toBeGreaterThanOrEqual(200);
+  expect(app.layout("label:Save")!.y).toBeLessThan(900);
   // Nothing to save until something changed.
   expect(app.enabled("label:Save")).toBe(false);
   await app.type(editor, " Thanks.");
@@ -453,8 +535,9 @@ test("SKILL.md is read into the editor and saved from it, by the button or Ctrl+
   await app.press("label:Close");
   await app.waitUntil(() => app.count("role:dialog") === 0);
   const texts = app.texts();
+  // Its mark stands right beside its name.
   expect(texts.indexOf("Changed here")).toBe(
-    texts.indexOf("release-notes") + 3,
+    texts.indexOf("release-notes") + 1,
   );
 });
 
@@ -563,9 +646,10 @@ test("an empty library says so and has the one button; one that did not load say
   const empty = await page({ variant: "empty" });
   expect(empty.texts()).toContain("No skills in the library yet");
   expect(empty.texts()).toContain(
-    "Add one from a folder on this computer or from a git address",
+    "Add one from a folder or a repository, bring in one your agents already have, make a new one, or take one from Discover below",
   );
   expect(empty.enabled("label:Add skill")).toBe(true);
+  expect(empty.count("label:Bring in")).toBe(2);
   // The host names the library's calls but has nothing under it.
   const missing = await page({ variant: "missing" });
   await missing.waitFor("text:Skills didn't load");
@@ -596,15 +680,203 @@ test("on a phone a skill's dialog is a page of its own, with the way back and th
   await app.press("label:Back >> nth=1");
   await app.waitUntil(() => app.count("label:Back") === 1);
   expect(app.texts().slice(0, 4)).toContain("4");
+  // Another file of a folder is read on a page of its own over the skill's page: from the top
+  // of the screen to its edges, with the way back in its header.
+  await app.press("label:release-notes");
+  await app.waitFor("text:Where it is");
+  await app.waitUntil(
+    () => app.count("id:skill-file-reference/notes.md") === 1,
+  );
+  await app.press("id:skill-file-reference/notes.md");
+  await app.waitUntil(
+    () => app.value("label:reference/notes.md") === "# Notes\n\n- one\n",
+  );
+  // As wide as the screen, and down to its bottom edge: laid as the editor's page is, over the
+  // skill's, not inside it where the list of files stands.
+  const reader = app.layout("label:reference/notes.md >> nth=0")!;
+  expect(reader.x).toBe(0);
+  expect(reader.width).toBe(390);
+  expect(reader.y + reader.height).toBe(844);
+  expect(reader.y).toBeLessThan(140);
+  const wayBack = app.layout("label:Back >> nth=2")!;
+  expect(wayBack.y).toBeGreaterThanOrEqual(reader.y);
+  expect(wayBack.y).toBeLessThan(reader.y + 48);
+  await app.press("label:Done");
+  await app.waitUntil(() => app.count("label:Done") === 0);
+  // Back returns to the list again.
+  await app.press("label:Back >> nth=1");
+  await app.waitUntil(() => app.count("label:Back") === 1);
+  expect(app.texts().slice(0, 4)).toContain("4");
   // Adding is a page too, with the way back in its header.
   await app.press("label:Add skill");
-  await app.waitFor(
-    "text:A folder with a SKILL.md in it, on the computer the library is on",
-  );
+  await app.waitFor("label:Where to look");
   expect(app.count("label:Back")).toBe(2);
   expect(app.enabled(add)).toBe(false);
   // A phone's fields are for a finger.
-  expect(app.layout("label:Folder")!.height).toBe(44);
+  expect(app.layout("label:Where to look")!.height).toBe(44);
+});
+
+test("what the agents have of their own is listed under the library and brought in, one at a time or all at once", async () => {
+  const app = await page();
+  const texts = app.texts();
+  expect(
+    texts.slice(texts.indexOf("In your agents"), texts.indexOf("Discover")),
+  ).toEqual([
+    "In your agents",
+    "2",
+    "Bring all in",
+    "Skills in the agents' own skills folders. Brought in, the library keeps it and a link stands where it was",
+    "P",
+    "pdf",
+    "Read PDFs and answer questions about them",
+    "In Claude Code, Codex",
+    "/home/dev/.claude/skills/pdf",
+    "Bring in",
+    "L",
+    "lint",
+    "In ~/.agents/skills",
+    "/home/dev/.agents/skills/lint",
+    "Bring in",
+  ]);
+  await app.press("label:Bring in >> nth=1");
+  await app.waitUntil(() =>
+    called(app, 'skills.importSkill {"key":"/home/dev/.agents/skills/lint"}'),
+  );
+  // In the library now, and out from under it.
+  await app.waitUntil(() => app.count("label:Bring in") === 1);
+  await app.press("label:Bring all in");
+  await app.waitUntil(() =>
+    called(app, 'skills.importSkill {"key":"/home/dev/.claude/skills/pdf"}'),
+  );
+  await app.waitUntil(() => app.count("label:Bring all in") === 0);
+  // The agents that read it are ticked, on its row.
+  await app.waitUntil(() => lit(app, "id:skill-chip-s-pdf-bob"));
+  expect(app.texts().slice(0, 5)).toContain("6");
+});
+
+test("a new skill is made from its name and what it is for, and opens in the editor; a name taken is refused there", async () => {
+  const app = await page();
+  await app.press("label:New skill");
+  await app.waitFor("role:dialog");
+  await app.type("label:Name", "release-notes");
+  await app.press("label:Make skill");
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .some(
+        (text) =>
+          text.includes("release-notes") &&
+          text.includes("already in the library"),
+      ),
+  );
+  // Refused by the host, and said there.
+  expect(count(app, "skills.create")).toBe(1);
+  await app.clear("label:Name");
+  await app.type("label:Name", "deploy-notes");
+  await app.type("label:What it is for", "Write deploy notes");
+  await app.press("label:Make skill");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'skills.create {"name":"deploy-notes","description":"Write deploy notes"}',
+    ),
+  );
+  // The editor opens on its file.
+  await app.waitUntil(() => called(app, 'skills.read {"id":"s-deploy-notes"}'));
+  await app.press("label:Cancel");
+  await app.waitUntil(() => app.count("role:dialog") === 0);
+  // Its row says it was made here.
+  const texts = app.texts();
+  const made = texts.indexOf("Made here");
+  expect(texts.slice(made - 2, made + 1)).toEqual([
+    "deploy-notes",
+    "Write deploy notes",
+    "Made here",
+  ]);
+});
+
+test("the skill's folder lists its other files, read as they are; its own file opens in the editor", async () => {
+  const app = await page();
+  await openSkill(app, "release-notes");
+  await app.waitUntil(
+    () => app.count("id:skill-file-reference/notes.md") === 1,
+  );
+  await app.press("id:skill-file-SKILL.md");
+  await app.waitUntil(() => called(app, 'skills.read {"id":"s-notes"}'));
+  await app.press("label:Cancel");
+  await app.waitUntil(() => app.count("role:dialog") === 1);
+  await app.press("id:skill-file-reference/notes.md");
+  await app.waitUntil(() =>
+    called(app, 'skills.readFile {"id":"s-notes","path":"reference/notes.md"}'),
+  );
+  await app.waitUntil(
+    () => app.value("label:reference/notes.md") === "# Notes\n\n- one\n",
+  );
+  // As tall as its text, to be read in. (The dialog's title says the path too.)
+  expect(
+    app.layout("label:reference/notes.md >> nth=1")!.height,
+  ).toBeGreaterThanOrEqual(200);
+  expect(app.texts()).toContain(
+    "Read only: the skill's own file is the one that is edited",
+  );
+  await app.press("label:Done");
+  await app.waitUntil(() => app.count("role:dialog") === 1);
+});
+
+test("every repository is looked at at once, and every waiting update brought in; one changed here waits, and is said", async () => {
+  const app = await page();
+  // An update waits for `deploy` from the start.
+  await app.waitFor("text:1 with an update ready");
+  await app.press("label:Check for updates");
+  await app.waitUntil(() => called(app, "skills.checkUpdates {}"));
+  await app.press("label:Update 1");
+  await app.waitUntil(() => called(app, "skills.updateAll {}"));
+  await app.waitFor(
+    "text:deploy: it was changed in the library since it was fetched",
+  );
+  await app.waitFor(
+    "text:Each of these is opened by pressing it, and updated from there",
+  );
+  // The update still waits, and its mark with it.
+  expect(app.count("text:Update ready")).toBe(1);
+});
+
+test("Discover adds a skill skills.sh lists, and says of one the library already has", async () => {
+  const app = await page();
+  await app.waitUntil(() => app.count("label:Add") === 2);
+  expect(app.texts()).toContain("251956 installs");
+  await app.press("label:Add >> nth=1");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'skills.install {"from":{"kind":"git","url":"vercel-labs/agent-browser","ref":null},"keys":["agent-browser"]}',
+    ),
+  );
+  // In the library now: Discover says so instead of Add, and its row is there.
+  await app.waitUntil(() => app.count("label:Added") === 1);
+  await app.waitFor("label:agent-browser");
+  await app.type("label:Search skills.sh", "pdf");
+  await app.waitUntil(() => app.count("label:Add") === 1);
+  expect(app.shows("label:agent-browser")).toBe(true);
+});
+
+test("under the pointer a row can be updated or removed without being opened", async () => {
+  const app = await page();
+  expect(app.count("id:skill-row-actions")).toBe(0);
+  await app.hover("label:tidy");
+  await app.waitFor("id:skill-row-actions");
+  await app.press("id:skill-row-actions >> label:Remove skill");
+  await app.waitFor("text:Remove tidy?");
+  await app.press("label:Cancel");
+  await app.waitUntil(() => app.count("role:dialog") === 0);
+  expect(count(app, "skills.remove")).toBe(0);
+  // Changed here: updating opens the skill, where it asks before anything is replaced.
+  await app.hover("label:deploy");
+  await app.waitFor("id:skill-row-actions");
+  await app.press("id:skill-row-actions >> label:Update");
+  await app.waitFor("text:Check for updates");
+  expect(app.count("role:dialog")).toBe(1);
+  expect(count(app, "skills.applyUpdate")).toBe(0);
 });
 
 test("says the same in Chinese", async () => {
@@ -612,19 +884,27 @@ test("says the same in Chinese", async () => {
   for (const text of [
     "技能",
     "技能放在一处，勾上要用它的智能体，新会话就能读到",
-    "本地文件夹 · Ada",
-    "acme/deploy-skill · Ada, Bob",
-    "acme/tidy · 未勾选智能体",
-    "本地文件夹 · 未勾选智能体",
+    "本地文件夹",
+    "acme/deploy-skill",
+    "acme/tidy",
+    "全部",
     "在这里改过",
     "有更新",
     "冲突",
     "副本",
     "文件夹不见了",
     "没有描述",
+    "新建技能",
     "添加技能",
+    "智能体自己就有的",
+    "全部带进来",
+    "发现",
+    "添加",
   ])
     expect(app.texts()).toContain(text);
+  // Who is ticked is the chips' own light here too.
+  expect(lit(app, "id:skill-chip-s-deploy-ada")).toBe(true);
+  expect(lit(app, "id:skill-chip-s-deploy-bob")).toBe(true);
   await openSkill(app, "deploy", "放在哪里");
   for (const text of [
     // How each placement stands, and the choices.

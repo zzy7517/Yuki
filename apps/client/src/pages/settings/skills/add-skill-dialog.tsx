@@ -1,4 +1,4 @@
-import type { SkillLibraryArgs, SkillView } from "@eta/client-contracts";
+import type { SkillProbeView, SkillView } from "@eta/client-contracts";
 import type { TextStyle } from "nsh";
 import { signal, View, windowSize } from "nsh";
 import {
@@ -11,17 +11,16 @@ import {
   textFaces,
   textStyle,
 } from "../../../components";
-import { control, space } from "../../../components/tokens";
+import { control, icon, space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import {
   Button,
+  CheckControl,
   dialogWidth,
   Field,
-  FormField,
   Label,
   Modal,
-  Segmented,
 } from "../../../ui";
 import {
   FolderBrowser,
@@ -29,111 +28,122 @@ import {
 } from "../../projects/add/folder-browser";
 import { Failure, skillFailure, type SkillFailure } from "./failure";
 
-type Way = "folder" | "git";
+/** Up to this many new skills are all chosen when they are found. */
+const ALL_CHOSEN = 3;
 
 /**
- * Add a skill to the library, from one of two places: a folder on the computer the library is
- * on (typed, or walked to with the folder browser that adds a project), or a git address with
- * the sub-folder and the branch or tag left to the repository when empty. Each field says its
- * name over it (`FormField`). The host fetches it, so the button is busy from the press
- * (docs/DESIGN.md §12); what it refused is said under the form, and the dialog stays. On a
- * phone it is a page of its own, as a form with a keyboard is.
+ * Add skills to the library from wherever they are: one box takes a folder on this computer
+ * (typed, or walked to with the folder browser), `owner/repo`, or any address a repository is
+ * fetched from. What is found there is listed to be chosen from, each with what it says of
+ * itself; where three or fewer are new, all are chosen. Those the library already has are said
+ * so and left out (docs/DESIGN.md §17).
  */
 export function AddSkillDialog(props: {
   phone: boolean;
-  onAdded: (skill: SkillView) => void;
+  /** The skill to open once it is added, when one was. */
+  onAdded: (skills: SkillView[]) => void;
   onClose: () => void;
 }) {
   const host = useHost();
   const c = colors();
   const type = textFaces();
   const fonts = Fonts();
-  const way = signal<Way>("folder");
-  const path = signal("");
-  const url = signal("");
-  const subPath = signal("");
-  const ref = signal("");
-  const saving = signal(false);
+  const where = signal("");
+  const looking = signal(false);
+  const found = signal<SkillProbeView | undefined>(undefined);
+  const chosen = signal<string[]>([]);
+  const adding = signal(false);
   const failure = signal<SkillFailure | undefined>(undefined);
   /** The folder browser stands in for the form while a folder is walked to. */
   const browsing = signal(false);
   const formHeight = () =>
     Math.min(dialogWidth.lg, windowSize().height - space[64] * 2);
-  const valid = () =>
-    way() === "folder" ? path().trim() !== "" : url().trim() !== "";
   /** A path or an address is machine text: the field takes the monospace face. */
   const field = (): TextStyle => ({
     fontFamily: monoFontFamily(fonts()),
     ...textStyle(type("small")),
-    height: props.phone ? control.touch : control.lg,
+    height: props.phone ? control.touch : space[32],
     paddingHorizontal: space[12],
     borderColor: c().strong,
   });
-  async function add() {
-    if (saving() || !valid()) return;
-    saving.set(true);
+  const candidates = () => found()?.candidates ?? [];
+  const fresh = () => candidates().filter((one) => !one.inLibrary);
+  const busy = () => looking() || adding();
+
+  async function look(): Promise<void> {
+    const text = where().trim();
+    if (text === "" || busy()) return;
+    looking.set(true);
     failure.set(undefined);
-    const args: SkillLibraryArgs["add"] =
-      way() === "folder"
-        ? { source: "folder", path: path().trim() }
-        : {
-            source: "git",
-            url: url().trim(),
-            ...(ref().trim() === "" ? {} : { ref: ref().trim() }),
-            ...(subPath().trim() === "" ? {} : { subPath: subPath().trim() }),
-          };
     try {
-      const result = await host.call("skills", "add", args);
-      props.onAdded(result.skill);
+      const result = await host.call("skills", "probe", { where: text });
+      const keys = result.candidates
+        .filter((one) => !one.inLibrary)
+        .map((one) => one.key);
+      found.set(result);
+      chosen.set(keys.length <= ALL_CHOSEN ? keys : []);
     } catch (problem) {
       failure.set(skillFailure(problem));
     } finally {
-      saving.set(false);
+      looking.set(false);
     }
   }
-  /** What is typed clears what was refused; the way out stays where it was. */
-  const change = (set: (value: string) => void) => (value: string) => {
-    set(value);
+
+  async function add(): Promise<void> {
+    const probe = found();
+    if (busy() || probe === undefined || chosen().length === 0) return;
+    adding.set(true);
     failure.set(undefined);
+    try {
+      const result = await host.call("skills", "install", {
+        from: probe.from,
+        keys: chosen(),
+      });
+      if (result.skills.length === 0)
+        failure.set({
+          text: result.failed.map((one) => one.why).join("; "),
+        });
+      else props.onAdded(result.skills);
+    } catch (problem) {
+      failure.set(skillFailure(problem));
+    } finally {
+      adding.set(false);
+    }
+  }
+
+  const toggle = (key: string, on: boolean): void => {
+    chosen.set(on ? [...chosen(), key] : chosen().filter((one) => one !== key));
   };
-  const gitFields = () => (
-    <>
-      <FormField label={uiText("libraryGitField")}>
-        <Field
-          label={uiText("libraryGitField")}
-          placeholder={uiText("libraryGitPlaceholder")}
-          value={url()}
-          autoFocus={!props.phone}
-          onChange={change(url.set)}
-          onSubmit={() => void add()}
-          style={field()}
-        />
-      </FormField>
-      <FormField label={uiText("librarySubPathField")}>
-        <Field
-          label={uiText("librarySubPathField")}
-          placeholder={uiText("librarySubPathPlaceholder")}
-          value={subPath()}
-          onChange={change(subPath.set)}
-          onSubmit={() => void add()}
-          style={field()}
-        />
-      </FormField>
-      <FormField label={uiText("libraryRefField")}>
-        <Field
-          label={uiText("libraryRefField")}
-          placeholder={uiText("libraryRefPlaceholder")}
-          value={ref()}
-          onChange={change(ref.set)}
-          onSubmit={() => void add()}
-          style={field()}
-        />
-      </FormField>
-      {/* Of the two fields above it: left empty, the repository decides. */}
-      <Label variant="small" tone="muted">
-        {uiText("libraryGitOptionalHint")}
-      </Label>
-    </>
+  const actions = (
+    <View
+      style={{
+        padding: space[16],
+        paddingTop: space[8],
+        gap: space[8],
+        ...(props.phone
+          ? { flexDirection: "column-reverse" }
+          : { ...row, justifyContent: "flex-end" }),
+      }}
+    >
+      <Button
+        label={uiText("cancel")}
+        exit
+        tone="ghost"
+        disabled={busy()}
+        onPress={props.onClose}
+      />
+      <Button
+        label={
+          chosen().length > 1
+            ? uiText("libraryAddCount", { count: chosen().length })
+            : uiText("libraryAdd")
+        }
+        tone="primary"
+        busy={adding()}
+        disabled={chosen().length === 0}
+        onPress={() => void add()}
+      />
+    </View>
   );
   const form = () => (
     <>
@@ -142,75 +152,89 @@ export function AddSkillDialog(props: {
         scrollbar={false}
       >
         <View style={{ gap: space[12], padding: space[16] }}>
-          <Segmented
-            options={[
-              { value: "folder", label: uiText("libraryWayFolder") },
-              { value: "git", label: uiText("libraryWayGit") },
-            ]}
-            value={way()}
-            onChange={(next) => {
-              way.set(next);
-              failure.set(undefined);
-            }}
-          />
-          <If when={way() === "folder"} else={gitFields()}>
-            <FormField label={uiText("libraryFolderField")}>
-              <View style={{ ...row, gap: space[8], alignItems: "center" }}>
-                <Field
-                  label={uiText("libraryFolderField")}
-                  placeholder={uiText("libraryFolderPlaceholder")}
-                  value={path()}
-                  autoFocus={!props.phone}
-                  onChange={change(path.set)}
-                  onSubmit={() => void add()}
-                  style={{ ...field(), flex: 1, minWidth: 0 }}
-                />
-                <If when={host.can("places.list")}>
-                  <IconIconButton
-                    icon="folder"
-                    label={uiText("apChooseFolder")}
-                    size={props.phone ? control.touch : control.lg}
-                    onPress={() => browsing.set(true)}
-                  />
-                </If>
-              </View>
-            </FormField>
-            <Label variant="small" tone="muted">
-              {uiText("libraryFolderHint")}
-            </Label>
-          </If>
+          <View style={{ ...row, gap: space[8], alignItems: "center" }}>
+            <Field
+              label={uiText("libraryWhereField")}
+              placeholder={uiText("libraryWherePlaceholder")}
+              value={where()}
+              autoFocus={!props.phone}
+              onChange={(value) => {
+                where.set(value);
+                failure.set(undefined);
+              }}
+              onSubmit={() => void look()}
+              style={{ ...field(), flex: 1, minWidth: 0 }}
+            />
+            <If when={host.can("places.list")}>
+              <IconIconButton
+                icon="folder"
+                label={uiText("apChooseFolder")}
+                size={props.phone ? space[48] : space[32]}
+                onPress={() => browsing.set(true)}
+              />
+            </If>
+            <Button
+              label={uiText("libraryFind")}
+              tone="primary"
+              busy={looking()}
+              disabled={where().trim() === "" || adding()}
+              onPress={() => void look()}
+            />
+          </View>
           <If when={failure()}>{(why) => <Failure failure={why()} />}</If>
+          <If when={found()}>
+            {(probe) => (
+              <View style={{ gap: space[8] }}>
+                <Label variant="small" tone="muted">
+                  {uiText("libraryFoundIn", {
+                    count: probe().candidates.length,
+                    where: shortWhere(probe().from),
+                  })}
+                </Label>
+                <Each of={probe().candidates} key={(one) => one.key}>
+                  {(one) => (
+                    <CheckControl
+                      label={one().name}
+                      checked={chosen().includes(one().key)}
+                      disabled={one().inLibrary || adding()}
+                      size={icon.md}
+                      style={{ minHeight: space[32], gap: space[8] }}
+                      onChange={(on) => toggle(one().key, on)}
+                    >
+                      <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+                        <Label
+                          mono
+                          weight={weight.medium}
+                          tone={one().inLibrary ? "muted" : "ink"}
+                          lines={1}
+                        >
+                          {one().name}
+                        </Label>
+                        <If when={one().inLibrary}>
+                          <Label variant="small" tone="muted" lines={1}>
+                            {uiText("libraryAlreadyIn")}
+                          </Label>
+                        </If>
+                        <If when={one().description !== ""}>
+                          <Label variant="small" tone="mutedInk" lines={2}>
+                            {one().description}
+                          </Label>
+                        </If>
+                        <If when={one().key !== ""}>
+                          <Label variant="caption" tone="muted" mono lines={1}>
+                            {one().key}
+                          </Label>
+                        </If>
+                      </View>
+                    </CheckControl>
+                  )}
+                </Each>
+              </View>
+            )}
+          </If>
         </View>
       </SmoothScroll>
-      <View
-        style={{
-          padding: space[16],
-          paddingTop: space[8],
-          gap: space[8],
-          ...(props.phone
-            ? { flexDirection: "column-reverse" }
-            : { ...row, justifyContent: "flex-end" }),
-        }}
-      >
-        <Button
-          label={uiText("cancel")}
-          exit
-          tone="ghost"
-          size={props.phone ? control.touch : undefined}
-          style={props.phone ? { justifyContent: "center" } : undefined}
-          disabled={saving()}
-          onPress={props.onClose}
-        />
-        <Button
-          label={uiText("libraryAdd")}
-          tone="primary"
-          size={props.phone ? control.touch : undefined}
-          style={props.phone ? { justifyContent: "center" } : undefined}
-          busy={saving()}
-          disabled={!valid()}
-          onPress={() => void add()}
-        />
-      </View>
+      {actions}
     </>
   );
   return (
@@ -219,21 +243,21 @@ export function AddSkillDialog(props: {
       phone={props.phone}
       phonePage={props.phone}
       overPhoneNavigation
-      dismissible={!saving()}
+      dismissible={!busy()}
       onClose={props.onClose}
     >
       <If when={browsing()} else={form()}>
         <FolderBrowser
           machineId={undefined}
           phone={props.phone}
-          start={path().trim() === "" ? undefined : path().trim()}
+          start={where().trim() === "" ? undefined : where().trim()}
           confirmLabel={uiText("apChooseFolder")}
           chosenNote={(folder) =>
             uiText("libraryChosenNote", { path: folder.display })
           }
           fileNote={uiText("libraryBrowserFile")}
           onPick={(folder) => {
-            path.set(folder.path);
+            where.set(folder.path);
             browsing.set(false);
           }}
           onCancel={() => browsing.set(false)}
@@ -241,4 +265,16 @@ export function AddSkillDialog(props: {
       </If>
     </Modal>
   );
+}
+
+/** Where the skills were found, shortly: the folder, or the repository's `owner/repo`. */
+function shortWhere(from: SkillProbeView["from"]): string {
+  return from.kind === "folder"
+    ? from.path
+    : from.url
+        .replace(/[?#].*$/, "")
+        .replace(/\.git$/i, "")
+        .split("/")
+        .slice(-2)
+        .join("/") || from.url;
 }

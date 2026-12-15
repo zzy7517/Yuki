@@ -160,7 +160,16 @@ export function SkillEditor(props: {
           </Label>
         </View>
       </If>
-      <SmoothScroll style={grow} scrollbar={false}>
+      {/* Off a phone the dialog is as tall as what is in it: a share of a height it does not
+          have would be nothing, and the dialog would close to its title. */}
+      <SmoothScroll
+        style={
+          props.phone
+            ? grow
+            : { maxHeight: windowSize().height - space[64] * 2 }
+        }
+        scrollbar={false}
+      >
         <View style={{ gap: space[8], padding: space[16] }}>
           <Label variant="small" tone="muted">
             {uiText("libraryEditorHint")}
