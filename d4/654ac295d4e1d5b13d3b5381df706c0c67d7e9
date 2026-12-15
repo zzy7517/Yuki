@@ -1,0 +1,32 @@
+apps/host/src/sessions/index.ts
+  s_f3bcecdc6af612::t_420a0035c8ccd6 85,569,1321,3572-3573,3584
+apps/host/src/sessions/native-children.ts
+  s_f3bcecdc6af612::t_420a0035c8ccd6 1-25,27-37,39-44,46-64,66-98,100-112,115,117-128
+  s_f3bcecdc6af612::t_aabc12890b32ef 26,38,45,65,99,113-114,116
+packages/client-contracts/src/runtime-inventory.ts
+  s_f3bcecdc6af612::t_420a0035c8ccd6 71-81
+apps/client/src/pages/chat/children.tsx
+  s_f3bcecdc6af612::t_6ba08e043498a8 3,19-30,103-107,111-155
+apps/client/test/fixtures/native-actions.tsx
+  s_f3bcecdc6af612::t_4a8ed252751db7 15-28
+apps/client/test/native-actions.test.tsx
+  s_f3bcecdc6af612::t_a9d00bce247636 32-37
+apps/host/test/native-children.test.ts
+  s_f3bcecdc6af612::t_19b622fde3f966 1-82
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d4654ac295d4e1d5b13d3b5381df706c0c67d7e9",
+  "prompts": {},
+  "sessions": {
+    "s_f3bcecdc6af612": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e9-c5c4-7a43-9a42-28a4eaeece7a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
