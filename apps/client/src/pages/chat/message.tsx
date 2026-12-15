@@ -1,3 +1,4 @@
+import { ForkReply } from "./native-actions";
 import type {
   AttachmentView,
   BoardTaskView,
@@ -1329,7 +1330,7 @@ export function Message(props: {
           !operation()
         }
       >
-        {/* Who said it and when, and what can be done with it: one light row. The actions
+        {/* Who said it and when. Copy and fork follow the reply. The actions
          * show on hover, always on touch and in a narrow layout, and the keyboard reaches
          * them (reveal.ts); a failed reply has its own retry under why it failed. */}
         <View
@@ -1367,39 +1368,6 @@ export function Message(props: {
               />
             </View>
           </If>
-          <View
-            testID="reply-actions"
-            style={{
-              ...row,
-              gap: space[4],
-              ...hiddenUntilRevealed(actionsShown()),
-            }}
-          >
-            <If
-              when={
-                !review() && !active() && answer() && item().status !== "failed"
-              }
-            >
-              <Button
-                label={uiText("copy")}
-                icon="copy"
-                tone="ghost"
-                size={control.sm}
-                iconSize={icon.sm}
-                labelVariant="caption"
-                labelTone="muted"
-                style={{ gap: space[4], paddingHorizontal: space[4] }}
-                onPress={() =>
-                  void host.action(async () => {
-                    const value = answer();
-                    if (!value) return;
-                    await Clipboard.writeText(value);
-                    showToast({ title: uiText("copied") });
-                  })
-                }
-              />
-            </If>
-          </View>
         </View>
         <If
           when={active()}
@@ -1579,6 +1547,69 @@ export function Message(props: {
             </View>
           )}
         </If>
+        <View
+          testID="reply-actions"
+          style={{
+            ...row,
+            gap: space[4],
+            ...hiddenUntilRevealed(actionsShown()),
+          }}
+        >
+          <If
+            when={
+              !review() && !active() && answer() && item().status !== "failed"
+            }
+          >
+            <Button
+              label={uiText("copy")}
+              icon="copy"
+              iconOnly
+              tooltip={uiText("copy")}
+              tone="ghost"
+              size={control.sm}
+              iconSize={icon.sm}
+              labelVariant="caption"
+              labelTone="muted"
+              style={{ gap: space[4], paddingHorizontal: space[4] }}
+              onPress={() =>
+                void host.action(async () => {
+                  const value = answer();
+                  if (!value) return;
+                  await Clipboard.writeText(value);
+                  showToast({ title: uiText("copied") });
+                })
+              }
+            />
+          </If>
+          <If
+            when={
+              item().author === "agent" &&
+              item().status === "done" &&
+              item().data.forkSession === memberSession() &&
+              item().data.forkAnchor &&
+              host.can("sessions.fork") &&
+              !host.conversation(item().conversationId)?.archived
+                ? memberSession()
+                : undefined
+            }
+          >
+            {(session) => (
+              <ForkReply
+                session={session()}
+                messageId={item().id}
+                title={
+                  host.conversation(item().conversationId)?.name ??
+                  host.agent(item().agentId)?.name ??
+                  uiText("agent")
+                }
+                phone={props.phone}
+                busy={props.members.some(
+                  (m) => m.sessionId === session() && activeReply(m.status),
+                )}
+              />
+            )}
+          </If>
+        </View>
         <If when={item().status === "stopped"}>
           <Label variant="small" tone="muted">
             {uiText("replyStopped")}

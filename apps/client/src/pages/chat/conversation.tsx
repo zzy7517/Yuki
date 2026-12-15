@@ -1,3 +1,4 @@
+import { SessionMenu } from "./native-actions";
 import { retryAction, type ConversationAccess } from "./conversation-policy";
 import { corner, Skin } from "../../components/window-style";
 import type {
@@ -414,7 +415,6 @@ export function Conversation(props: {
         onToggleSteps={(session) =>
           memberSteps.set(memberSteps() === session ? "" : session)
         }
-        onInspect={member.set}
         onInvite={() => invite.set(true)}
         onRemove={removing.set}
         onTask={props.onTask}
@@ -474,6 +474,17 @@ export function Conversation(props: {
           disabled={clearingContext() || archived()}
           onPress={() => void resetContextNow()}
         />
+      </If>
+      <If
+        when={
+          group() &&
+          !props.captain &&
+          !archived() &&
+          host.can("sessions.exportVoyage") &&
+          members().some((m) => !!m.sessionId)
+        }
+      >
+        <SessionMenu kind="exportVoyage" members={members()} phone={phone()} />
       </If>
       <If when={capabilities().panel && (!phone() || !props.captain)}>
         <View>

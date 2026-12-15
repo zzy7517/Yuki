@@ -1254,10 +1254,8 @@ export class Engine {
       (command !== undefined
         ? {
             text: command,
-            seen:
-              participant.sessionId !== null && participant.lastSeq > 0
-                ? trigger.seq
-                : participant.lastSeq,
+            // The command itself was delivered, even when it opened the session.
+            seen: trigger.seq,
             images: [] as readonly InputImage[],
           }
         : await this.#briefingFor(conversation, participant, trigger, agent));
@@ -1654,10 +1652,15 @@ export class Engine {
     if (current === undefined || ENDED.has(current.status)) return;
     const base = { ...current.data };
     delete base.ask;
+    const scheduler = this.#scheduleFor(conversation);
+    if (!scheduler && outcome.forkPoint) {
+      base.forkSession = outcome.forkPoint.session;
+      base.forkAnchor = outcome.forkPoint.anchor;
+    }
     // What the run did with tools, and the order of its steps, stay on the row, so the page draws
     // it after the run as it did during it.
     const kept = replyOf(outcome.rows);
-    const scheduler = this.#scheduleFor(conversation);
+    if (outcome.controlText !== undefined) kept.text = outcome.controlText;
     const reported = scheduler?.reported(current);
     // The executor may add a closing sentence after finish_task. Keep it
     // in the process along with the calls, never as another chat answer.

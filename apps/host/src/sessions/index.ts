@@ -212,12 +212,16 @@ class Gone extends Error {
 
 /** How a turn went, and everything the session gained while it was under way. */
 export interface RunOutcome {
+  /** A local command result, with no generated assistant turn. */
+  controlText?: string;
+  forkPoint?: { session: string; anchor: string };
   structuredOutput?: unknown;
   end: RunEnd;
   rows: AgentMessage[];
 }
 
 interface Turn {
+  forkPoint?: RunOutcome["forkPoint"];
   structuredOutput?: unknown;
   /** The run's own id, for as long as it runs. */
   id: string;
@@ -542,6 +546,7 @@ const HELD_KINDS = new Set([
 export interface TurnOpen {
   /** Present only on the first open of a new chat copied from a native session. */
   forkFrom?: string;
+  forkThrough?: string;
   /** Structured requests run in their own short-lived session. */
   outputSchema?: SessionOptions["outputSchema"];
   /** A one-seat chat: open with `userQuestions: "host"` when the runtime accepts it. */
@@ -808,6 +813,63 @@ export class Live {
     tokenBudget?: number | null;
   } | null {
     return this.#goal;
+  }
+
+  async goalCommand(
+    argument: string,
+  ): Promise<{ objective: string } | { controlText: string }> {
+    const goal = this.session.goal;
+    if (!goal)
+      throw new Unavailable("This session does not support native goals");
+    function check(outcome: ControlOutcome) {
+      if (outcome.kind !== "accepted") throw new Unavailable(outcome.reason);
+    }
+    const command = argument.toLowerCase();
+    if (command === "clear") {
+      check(await goal.clear());
+      return { controlText: "Goal cleared" };
+    }
+    if (!command || command === "pause" || command === "resume") {
+      check(await goal.read());
+      const current = this.nativeGoal();
+      if (!current) return { controlText: "No goal set" };
+      let status = current.status;
+      if (command) {
+        status = command === "pause" ? "paused" : "active";
+        check(
+          await goal.set({
+            objective: current.objective,
+            status,
+            ...(current.tokenBudget
+              ? { tokenBudget: current.tokenBudget }
+              : {}),
+          }),
+        );
+      }
+      const budget = current.tokenBudget
+        ? " · " + current.tokenBudget + " tokens"
+        : "";
+      return { controlText: current.objective + " · " + status + budget };
+    }
+    const budget = /^--tokens\s+(\d+)\s+(.+)$/i.exec(argument);
+    if (
+      /^--tokens(?:\s|$)/i.test(argument) &&
+      (!budget ||
+        !Number.isSafeInteger(Number(budget[1])) ||
+        Number(budget[1]) < 1)
+    )
+      throw new Unavailable(
+        "Use /goal --tokens <positive integer> <objective>",
+      );
+    const objective = budget?.[2] ?? argument;
+    check(
+      await goal.set({
+        objective,
+        status: "active",
+        ...(budget ? { tokenBudget: Number(budget[1]) } : {}),
+      }),
+    );
+    return { objective };
   }
 
   /** The runtime's own usage, context and session graph, while this process holds the session. */
@@ -1401,8 +1463,14 @@ export class Live {
         event.receivedAt,
         event.outcome.kind === "completed",
       );
-      if (event.outcome.kind === "completed")
+      if (event.outcome.kind === "completed") {
         turn.structuredOutput = event.outcome.structuredOutput;
+        if (event.forkAnchor)
+          turn.forkPoint = {
+            session: this.record.id,
+            anchor: event.forkAnchor,
+          };
+      }
       this.#finish(turn, endOf(event.outcome));
       return;
     }
@@ -1560,7 +1628,7 @@ export class Live {
       if (hold !== undefined && hold.turn === turn) {
         this.#holds.shift();
         this.#holdTurn = undefined;
-        void turn.done.then(() => hold.settle({ end, rows: turn.rows }));
+        void this.#outcome(turn).then(hold.settle);
       }
     }
     this.#onChange(this);
@@ -1572,6 +1640,7 @@ export class Live {
     return {
       end,
       rows: turn.rows,
+      ...(turn.forkPoint ? { forkPoint: turn.forkPoint } : {}),
       ...(turn.structuredOutput === undefined
         ? {}
         : { structuredOutput: turn.structuredOutput }),
@@ -2122,10 +2191,40 @@ export class Sessions {
       if (hooks.go !== undefined && !hooks.go())
         return { end: { status: "aborted" }, rows: [], record: first.record };
       try {
+        // Prompt commands (including Claude /goal and /loop) stay verbatim.
+        // Structured goals use the runtime's control channel and an ordinary
+        // first prompt, so the initiating turn is tracked like any other.
+        const goal =
+          hooks.verbatim &&
+          hooks.hostQuestions &&
+          !record.taskId &&
+          (first.session.goal ||
+            record.runtime === "codex" ||
+            record.runtime === "dsh")
+            ? /^\/goal(?:\s+(.+))?$/i.exec(text)
+            : null;
+        let prompt = text;
+        if (goal) {
+          const result = await first.goalCommand(goal[1] ?? "");
+          if ("controlText" in result)
+            return {
+              end: { status: "completed" },
+              rows: [],
+              record: first.record,
+              controlText: result.controlText,
+            };
+          if (hooks.go && !hooks.go())
+            return {
+              end: { status: "aborted" },
+              rows: [],
+              record: first.record,
+            };
+          prompt = result.objective;
+        }
         const words =
           hooks.verbatim === true || first.instructed || first.resumed
-            ? text
-            : withInstructions(text, agent);
+            ? prompt
+            : withInstructions(prompt, agent);
         return {
           ...(await first.prompt(
             words,
@@ -3104,7 +3203,12 @@ export class Sessions {
           ...(record.nativeId === null ? {} : { resume: record.nativeId }),
           ...(request?.forkFrom === undefined
             ? {}
-            : { resume: request.forkFrom, fork: {} }),
+            : {
+                resume: request.forkFrom,
+                fork: request.forkThrough
+                  ? { through: request.forkThrough }
+                  : {},
+              }),
           ...(request?.outputSchema === undefined
             ? {}
             : { outputSchema: request.outputSchema }),

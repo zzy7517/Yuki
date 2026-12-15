@@ -533,7 +533,7 @@ export interface SessionArgs {
   };
   exportVoyage: { session: string; confirmed: boolean };
   nativeActions: { session: string };
-  fork: { session: string; name: string };
+  fork: { session: string; name: string; messageId?: string };
   sideQuestion: { session: string; question: string };
   structuredOutput: { session: string; prompt: string; schema: string };
   setGoal: {

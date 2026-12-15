@@ -52,7 +52,6 @@ function Fixture() {
               group={false}
               expandedSession=""
               onToggleSteps={noop}
-              onInspect={noop}
               onInvite={noop}
               onRemove={noop}
             />

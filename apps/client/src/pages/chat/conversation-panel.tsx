@@ -90,7 +90,6 @@ export function ConversationPanel(props: {
   group: boolean;
   memberSteps: string;
   onToggleSteps: (session: string) => void;
-  onInspect: (value: { id: string; session: string }) => void;
   onInvite: () => void;
   onRemove: (agentId: string) => void;
   onTask: (id: string) => void;
@@ -297,7 +296,6 @@ export function ConversationPanel(props: {
                   info={props.info}
                   expandedSession={props.memberSteps}
                   onToggleSteps={props.onToggleSteps}
-                  onInspect={props.onInspect}
                   onInvite={props.onInvite}
                   onRemove={props.onRemove}
                 />

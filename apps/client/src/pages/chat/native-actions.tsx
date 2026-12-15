@@ -1,323 +1,262 @@
-import type { OperationResults } from "@eta/client-contracts";
-import { effect, signal, View } from "nsh";
-import { Button, Field, Label, row } from "../../components";
-import { control, space } from "../../components/tokens";
-import { uiText } from "../../i18n";
+import type { MemberView } from "@eta/client-contracts";
+import { signal, View } from "nsh";
+import {
+  ActionItem,
+  ActionMenu,
+  Button,
+  Field,
+  Label,
+  Modal,
+  SmoothScroll,
+} from "../../components";
+import { control, icon, space } from "../../components/tokens";
+import { localizedText as t, uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 
-type Actions = OperationResults["sessions"]["nativeActions"];
-type Mode = keyof Actions;
+type Action =
+  | { kind: "fork"; messageId: string; title: string }
+  | { kind: "sideQuestion" | "exportVoyage" };
 
-const example = JSON.stringify(
-  {
-    type: "object",
-    properties: { answer: { type: "string" } },
-    required: ["answer"],
-    additionalProperties: false,
-  },
-  null,
-  2,
-);
-const schemaHeight = 144;
+function title(action: Action["kind"]) {
+  return uiText(action === "fork" ? "branchChat" : action);
+}
 
-/** Every operation is explicit. Reading the member list alone never starts a CLI. */
-export function NativeActions(props: {
-  session: string;
-  busy: boolean;
-  title: string;
+/** Commands that act on one member, even when opened from the whole chat. */
+export function SessionMenu(props: {
+  kind: "sideQuestion" | "exportVoyage";
+  members: MemberView[];
+  phone: boolean;
+  disabled?: boolean;
+  attach?: () => void;
 }) {
   const host = useHost();
-  const expanded = signal(false);
-  const available = signal<Actions | undefined>(undefined);
-  const mode = signal<Mode | undefined>(undefined);
-  const confirming = signal(false);
-  const canExport = () =>
-    host.can("sessions.exportVoyage") &&
-    !!host.section("sessions." + props.session, "liveFacts");
+  const selected = signal<string>();
+  const composer = () => props.kind === "sideQuestion";
+  const label = () =>
+    composer() ? t("Add to chat", "添加到对话") : t("Chat actions", "对话操作");
+  const targets = () => props.members.filter((m) => !!m.sessionId);
+  return (
+    <>
+      <ActionMenu
+        label={label()}
+        icon={composer() ? "plus" : undefined}
+        iconSize={icon.md}
+        disabled={props.disabled}
+        sheetTitle={label()}
+        triggerStyle={{
+          minWidth: props.phone ? control.lg : control.md,
+          height: props.phone ? control.lg : control.md,
+          paddingHorizontal: 0,
+        }}
+      >
+        <If when={props.attach}>
+          <ActionItem
+            label={uiText("attachFiles")}
+            onSelect={() => props.attach?.()}
+          />
+        </If>
+        <Each of={targets()} key={(entry) => entry.sessionId!}>
+          {(member) => (
+            <ActionItem
+              label={title(props.kind)}
+              detail={
+                props.members.length > 1
+                  ? (host.agent(member().agentId)?.name ?? member().agentId)
+                  : undefined
+              }
+              onSelect={() => selected.set(member().sessionId!)}
+            />
+          )}
+        </Each>
+      </ActionMenu>
+      <If
+        when={
+          selected() && targets().some((m) => m.sessionId === selected())
+            ? selected()
+            : undefined
+        }
+      >
+        {(session) => (
+          <SessionDialog
+            action={{ kind: props.kind }}
+            session={session()}
+            phone={props.phone}
+            onClose={() => selected.set(undefined)}
+          />
+        )}
+      </If>
+    </>
+  );
+}
+
+export function ForkReply(props: {
+  session: string;
+  messageId: string;
+  title: string;
+  phone: boolean;
+  busy: boolean;
+}) {
+  const open = signal(false);
+  return (
+    <>
+      <Button
+        label={uiText("branchChat")}
+        tooltip={uiText("branchChat")}
+        icon="gitBranch"
+        iconOnly
+        tone="ghost"
+        size={control.sm}
+        iconSize={icon.sm}
+        labelTone="muted"
+        disabled={props.busy}
+        onPress={() => open.set(true)}
+      />
+      <If when={open()}>
+        <SessionDialog
+          action={{
+            kind: "fork",
+            messageId: props.messageId,
+            title: props.title,
+          }}
+          session={props.session}
+          phone={props.phone}
+          onClose={() => open.set(false)}
+        />
+      </If>
+    </>
+  );
+}
+
+function SessionDialog(props: {
+  action: Action;
+  session: string;
+  phone: boolean;
+  onClose: () => void;
+}) {
+  const host = useHost();
+  const session = props.session;
+  const action = props.action;
+  const exporting = action.kind === "exportVoyage";
+  const fork = action.kind === "fork";
+  const value = signal(
+    fork ? uiText("branchChatName", { name: action.title }).slice(0, 160) : "",
+  );
   const working = signal(false);
-  const branch = signal("");
-  const question = signal("");
-  const prompt = signal("");
-  const schema = signal(example);
   const answer = signal("");
-  const failed = signal("");
-  let generation = 0;
-  effect(() => {
-    const session = props.session;
-    generation++;
-    expanded.set(false);
-    confirming.set(false);
-    available.set(undefined);
-    mode.set(undefined);
-    working.set(false);
-    branch.set("");
-    question.set("");
-    prompt.set("");
-    schema.set(example);
-    answer.set("");
-    failed.set("");
-    return () => {
-      if (session === props.session) generation++;
-    };
-  });
-
-  function run(task: () => Promise<string>) {
-    const token = generation;
+  const error = signal("");
+  const unavailable = signal(false);
+  if (action.kind === "sideQuestion" && host.can("sessions.nativeActions")) {
     working.set(true);
-    failed.set("");
-    answer.set("");
-    void task()
-      .then((text) => {
-        if (generation === token) answer.set(text);
-      })
-      .catch((error) => {
-        if (generation === token) failed.set(problemText(error));
-      })
-      .finally(() => {
-        if (generation === token) working.set(false);
-      });
+    void host
+      .call("sessions", "nativeActions", { session }, { timeoutMs: 60000 })
+      .then((result) => unavailable.set(!result.sideQuestion))
+      .catch((cause) => error.set(problemText(cause)))
+      .finally(() => working.set(false));
   }
-
-  function toggle() {
-    confirming.set(false);
-    expanded.set(!expanded());
-    if (!expanded() || working() || available()) return;
-    const session = props.session;
-    const token = generation;
-    run(async () => {
-      const reply = await host.call(
-        "sessions",
-        "nativeActions",
-        { session },
-        { timeoutMs: 60_000 },
-      );
-      if (generation === token) available.set(reply);
-      return "";
-    });
-  }
-
-  function choose(next: Mode) {
-    confirming.set(false);
-    mode.set(next);
-    answer.set("");
-    failed.set("");
-    if (next === "fork" && !branch())
-      branch.set(uiText("branchChatName", { name: props.title }).slice(0, 160));
-  }
-  const value = () =>
-    mode() === "fork"
-      ? branch()
-      : mode() === "sideQuestion"
-        ? question()
-        : prompt();
   const locked = () =>
-    working() ||
-    !value().trim() ||
-    (mode() === "structuredOutput" && !schema().trim()) ||
-    (mode() === "fork" && props.busy);
-  function submit() {
-    const session = props.session;
+    working() || unavailable() || (!exporting && !value().trim());
+  async function submit() {
     if (locked()) return;
-    run(async () => {
-      if (mode() === "fork") {
-        const fork = await host.call(
+    working.set(true);
+    error.set("");
+    try {
+      if (action.kind === "fork") {
+        const result = await host.call(
           "sessions",
           "fork",
-          { session, name: branch() },
-          { timeoutMs: 240_000 },
+          { session, name: value().trim(), messageId: action.messageId },
+          { timeoutMs: 240000 },
         );
-        return uiText("branchCreated", { name: fork.name });
-      }
-      if (mode() === "sideQuestion") {
+        answer.set(uiText("branchCreated", { name: result.name }));
+      } else if (action.kind === "sideQuestion") {
         const result = await host.call(
           "sessions",
           "sideQuestion",
-          { session, question: question() },
-          { timeoutMs: 120_000 },
+          { session, question: value().trim() },
+          { timeoutMs: 120000 },
         );
-        const usage = result.usage;
-        return (
-          result.answer +
-          (usage
-            ? "\n" +
-              uiText("runtimeUsage", {
-                input: String(usage.input),
-                output: String(usage.output),
-              })
-            : "")
+        answer.set(result.answer);
+      } else {
+        const result = await host.call(
+          "sessions",
+          "exportVoyage",
+          { session, confirmed: true },
+          { timeoutMs: 120000 },
+        );
+        answer.set(
+          uiText("voyageSaved", { count: String(result.count) }) +
+            "\n" +
+            result.path,
         );
       }
-      const result = await host.call(
-        "sessions",
-        "structuredOutput",
-        {
-          session,
-          prompt: prompt(),
-          schema: schema(),
-        },
-        { timeoutMs: 150_000 },
-      );
-      return result.json;
-    });
-  }
-
-  function save() {
-    if (working()) return;
-    if (!confirming()) {
-      mode.set(undefined);
-      answer.set("");
-      failed.set("");
-      confirming.set(true);
-      return;
+    } catch (cause) {
+      error.set(problemText(cause));
+    } finally {
+      working.set(false);
     }
-    confirming.set(false);
-    const session = props.session;
-    run(async () => {
-      const result = await host.call(
-        "sessions",
-        "exportVoyage",
-        { session, confirmed: true },
-        { timeoutMs: 120_000 },
-      );
-      return (
-        uiText("voyageSaved", { count: String(result.count) }) +
-        "\n" +
-        result.path
-      );
-    });
   }
-
-  const names = {
-    fork: "branchChat",
-    sideQuestion: "sideQuestion",
-    structuredOutput: "structuredOutput",
-  } as const;
-  const modes: Mode[] = ["fork", "sideQuestion", "structuredOutput"];
   return (
-    <If when={host.can("sessions.nativeActions")}>
-      <View style={{ gap: space[4] }}>
-        <Button
-          label={uiText("sessionActions")}
-          size={control.sm}
-          tone="ghost"
-          labelVariant="caption"
-          onPress={toggle}
-        />
-        <If when={expanded()}>
-          <If when={available()}>
-            <View style={{ ...row, flexWrap: "wrap", gap: space[4] }}>
-              <Each of={modes.filter((key) => available()?.[key])}>
-                {(item) => (
-                  <Button
-                    label={uiText(names[item()])}
-                    size={control.sm}
-                    tone={mode() === item() ? "primary" : "ghost"}
-                    disabled={working()}
-                    onPress={() => choose(item())}
-                  />
-                )}
-              </Each>
-            </View>
-            <If when={!canExport() && !modes.some((key) => available()?.[key])}>
-              <Label tone="muted" variant="caption">
-                {uiText("noSessionActions")}
-              </Label>
-            </If>
-          </If>
-          <If when={mode()}>
-            {(current) => (
-              <View style={{ gap: space[4] }}>
-                <Label tone="muted" variant="caption">
-                  {uiText(
-                    current() === "fork"
-                      ? "branchHint"
-                      : current() === "sideQuestion"
-                        ? "sideHint"
-                        : "structuredHint",
-                  )}
-                </Label>
-                <Field
-                  label={uiText(
-                    current() === "fork"
-                      ? "branchNameField"
-                      : current() === "sideQuestion"
-                        ? "sideQuestionField"
-                        : "jsonPromptField",
-                  )}
-                  value={value()}
-                  multiline={current() !== "fork"}
-                  maxLength={current() === "fork" ? 160 : 64_000}
-                  readonly={working()}
-                  onChange={(text) =>
-                    current() === "fork"
-                      ? branch.set(text)
-                      : current() === "sideQuestion"
-                        ? question.set(text)
-                        : prompt.set(text)
-                  }
-                  style={{
-                    height: current() === "fork" ? control.lg : space[64],
-                  }}
-                />
-                <If when={current() === "structuredOutput"}>
-                  <Label variant="caption" tone="muted">
-                    JSON Schema
-                  </Label>
-                  <Field
-                    label="JSON Schema"
-                    multiline
-                    readonly={working()}
-                    value={schema()}
-                    maxLength={16_384}
-                    onChange={schema.set}
-                    style={{ height: schemaHeight }}
-                  />
-                </If>
-                <Button
-                  label={uiText(
-                    current() === "fork" ? "createBranchChat" : "askSeparately",
-                  )}
-                  size={control.md}
-                  disabled={locked()}
-                  onPress={submit}
-                />
-              </View>
+    <Modal
+      title={title(action.kind)}
+      phone={props.phone}
+      overPhoneNavigation
+      modalFocus
+      onClose={props.onClose}
+    >
+      <View style={{ padding: space[16], gap: space[12], flexShrink: 1 }}>
+        <If when={unavailable()}>
+          <Label tone="muted">
+            {t(
+              "This session does not support side questions.",
+              "当前会话不支持临时提问。",
             )}
-          </If>
-          <If when={canExport()}>
-            <If when={confirming()}>
-              <Label variant="caption" tone="warning">
-                {uiText("voyageHint")}
-              </Label>
-            </If>
-            <Button
-              size={control.sm}
-              tone="ghost"
-              disabled={working()}
-              label={uiText(confirming() ? "confirmVoyage" : "exportVoyage")}
-              onPress={save}
+          </Label>
+        </If>
+        <If
+          when={!unavailable() && (!answer() || action.kind === "sideQuestion")}
+        >
+          <Label variant="small" tone="muted">
+            {uiText(
+              exporting ? "voyageHint" : fork ? "branchHint" : "sideHint",
+            )}
+          </Label>
+          <If when={!exporting}>
+            <Field
+              label={uiText(fork ? "branchNameField" : "sideQuestionField")}
+              value={value()}
+              maxLength={fork ? 160 : 64000}
+              onChange={value.set}
+              onSubmit={() => void submit()}
             />
           </If>
-          <If when={working()}>
-            <Label variant="caption" tone="muted">
-              {uiText("sessionActionBusy")}
-            </Label>
-          </If>
-          <If when={failed()}>
-            <Label variant="caption" tone="warning">
-              {failed()}
-            </Label>
-          </If>
-          <If when={answer()}>
-            <View selectable>
-              <Label variant="small" mono={mode() === "structuredOutput"}>
-                {answer()}
-              </Label>
-            </View>
-          </If>
+          <Button
+            label={uiText(
+              exporting
+                ? "confirmVoyage"
+                : fork
+                  ? "createBranchChat"
+                  : "askSeparately",
+            )}
+            tone="primary"
+            disabled={locked()}
+            busy={working()}
+            onPress={() => void submit()}
+          />
+        </If>
+        <If when={error()}>
+          {(message) => <Label tone="warning">{message()}</Label>}
+        </If>
+        <If when={answer()}>
+          {(text) => (
+            <SmoothScroll style={{ flexShrink: 1 }}>
+              <View selectable>
+                <Label variant="small">{text()}</Label>
+              </View>
+            </SmoothScroll>
+          )}
         </If>
       </View>
-    </If>
+    </Modal>
   );
 }

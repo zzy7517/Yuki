@@ -23,7 +23,13 @@ async function runningChat(runtime: Runtime) {
     });
     await world.settled(conversation.id, first.replies[0]!.id, "done");
     const session = await world.session(conversation.id, agent.id);
-    return { world, session, conversation, agent };
+    return {
+      world,
+      session,
+      conversation,
+      agent,
+      firstId: first.replies[0]!.id,
+    };
   } catch (error) {
     await world.stop();
     throw error;
@@ -60,6 +66,45 @@ describe("native actions on a chat member", () => {
       expect(world.host.product.sessions.require(session).lastSeq).toBe(
         source.lastSeq,
       );
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("forks through the selected reply and refuses a missing reply instead of copying later turns", async () => {
+    const branch = runtimeOf("codex", (t) => t.say("ok"));
+    const source = puppet("codex");
+    let turn = 0;
+    source.play((emit) =>
+      emit({
+        kind: "turn_ended",
+        outcome: { kind: "completed" },
+        forkAnchor: "t-" + ++turn,
+      }),
+    );
+    const opened: SessionOptions[] = [];
+    const { world, session, conversation, firstId } = await runningChat({
+      ...source.runtime,
+      refusedSessionOptions: {},
+      session: async (installation, options, context) => {
+        if (!options.fork) return source.session;
+        opened.push(options);
+        const { fork, resume, ...fresh } = options;
+        return branch.session(installation, fresh, context);
+      },
+    });
+    try {
+      const next = await world.send({
+        conversationId: conversation.id,
+        text: "Second",
+      });
+      await world.settled(conversation.id, next.replies[0]!.id, "done");
+      const fork = (messageId: string) =>
+        world.call("sessions", "fork", { session, name: "Branch", messageId });
+      await fork(firstId);
+      expect(opened[0]?.fork).toEqual({ through: "t-1" });
+      await expect(fork("missing")).rejects.toThrow();
+      expect(opened).toHaveLength(1);
     } finally {
       await world.stop();
     }

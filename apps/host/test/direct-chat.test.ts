@@ -4,6 +4,8 @@
  */
 import { SHIP, hostQuestions } from "./fixtures/user-question";
 import type {
+  GoalSetOptions,
+  ControlOutcome,
   PromptOptions,
   Runtime,
   Session,
@@ -186,6 +188,114 @@ describe("a direct chat", () => {
       // This runtime refuses host questions, so the tool stays off and the option is not sent.
       expect(opened[0]?.userQuestions).toBeUndefined();
       expect(opened[0]?.disallowedTools).toEqual(["AskUserQuestion"]);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("starts a native goal, applies its optional budget and handles controls without prompting the model", async () => {
+    const inputs: string[] = [];
+    const changes: GoalSetOptions[] = [];
+    let current: GoalSetOptions | null = null;
+    const plain = runtimeOf("codex", (turn) => {
+      inputs.push(turn.input);
+      turn.say("ok");
+    });
+    const runtime: Runtime = {
+      ...plain,
+      refusedSessionOptions: {},
+      session: async (installation, options, context) => {
+        const session = await plain.session(installation, options, context);
+        const events = session.events.bind(session);
+        let emit = () => {};
+        session.events = (observer) => {
+          emit = () =>
+            observer({
+              kind: "goal_changed",
+              goal: current
+                ? { ...current, status: current.status ?? "active" }
+                : null,
+              sessionId: session.id,
+              seq: 1,
+              receivedAt: Date.now(),
+              agentPath: [],
+            });
+          return events(observer);
+        };
+        const accepted = () => {
+          emit();
+          return { kind: "accepted" } as ControlOutcome;
+        };
+        return Object.assign(session, {
+          goal: {
+            read: async () => accepted(),
+            set: async (options: GoalSetOptions) => {
+              current = options;
+              changes.push(options);
+              return accepted();
+            },
+            clear: async () => {
+              current = null;
+              return accepted();
+            },
+          },
+        });
+      },
+    };
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const { conversation } = await world.chat("Ada", "codex");
+      const send = async (text: string) => {
+        const result = await world.send({
+          conversationId: conversation.id,
+          text,
+        });
+        return world.settled(conversation.id, result.replies[0]!.id, "done");
+      };
+      await send("/goal --tokens 5000 Fix flaky tests");
+      expect(changes[0]).toEqual({
+        objective: "Fix flaky tests",
+        status: "active",
+        tokenBudget: 5000,
+      });
+      expect(inputs).toEqual(["Fix flaky tests"]);
+      expect((await send("/goal")).text).toContain("Fix flaky tests");
+      await send("/goal pause");
+      await send("/goal resume");
+      expect(changes.map((change) => change.status)).toEqual([
+        "active",
+        "paused",
+        "active",
+      ]);
+      await send("/goal clear");
+      expect(current).toBe(null);
+      expect(inputs).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("forwards prompt-based goal and loop commands unchanged", async () => {
+    const inputs: string[] = [];
+    const world = await World.start({
+      runtimes: registryOf(
+        runtimeOf("claude", (turn) => {
+          inputs.push(turn.input);
+          turn.say("ok");
+        }),
+      ),
+    });
+    try {
+      const { conversation } = await world.chat();
+      const commands = ["/goal Fix the tests", "/loop 5m Check CI"];
+      for (const text of commands) {
+        const sent = await world.send({
+          conversationId: conversation.id,
+          text,
+        });
+        await world.settled(conversation.id, sent.replies[0]!.id, "done");
+      }
+      expect(inputs).toEqual(commands);
     } finally {
       await world.stop();
     }

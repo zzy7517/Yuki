@@ -1,118 +1,129 @@
-import { mount, signal, Text, View } from "nsh";
+import { mount, signal, Text, View, windowSize } from "nsh";
 import { createHost, Host } from "../../src/services/host";
-import { ChildSessions } from "../../src/pages/chat/children";
-import { NativeActions } from "../../src/pages/chat/native-actions";
+import { Screen, type Layout } from "../../src/components";
+import { Conversation } from "../../src/pages/chat/conversation";
 
 function Fixture() {
   const host = createHost();
-  host.state.update((state) => ({
-    ...state,
+  const state = (sections: Record<string, unknown>) => ({
+    version: 1,
+    revisions: {},
+    sections,
+  });
+  const member = {
+    agentId: "ada",
+    sessionId: "first",
+    lastSeq: 2,
+    status: "idle",
+  };
+  const summary = {
+    id: "plan",
+    name: "Plan",
+    kind: "group",
+    projectId: "p",
+    stewardId: "ada",
+    participants: [member],
+    archived: false,
+    lastSeq: 2,
+    readSeq: 2,
+  };
+  const reply = {
+    id: "reply",
+    conversationId: "plan",
+    seq: 2,
+    kind: "message",
+    author: "agent",
+    agentId: "ada",
+    text: "The result",
+    status: "done",
+    thinking: "",
+    mentions: [],
+    createdAt: 12,
+    data: { forkSession: "first", forkAnchor: "turn1" },
+  };
+  host.state.update((s) => ({
+    ...s,
     status: "open",
     targets: {
-      "sessions.first": {
-        version: 1,
-        revisions: {},
-        sections: {
-          liveFacts: { goals: false },
-          subagents: [],
-          nativeChildren: [
-            {
-              id: "x",
-              name: "Review",
-              model: "mini",
-              status: "completed",
-              background: true,
-              output: "Native reply",
-            },
-          ],
-        },
-      },
-      agents: {
-        version: 1,
-        revisions: {},
-        sections: { list: [{ id: "ada", runtime: "claude" }] },
-      },
+      ...s.targets,
+      conversations: state({ list: [summary] }),
+      "conversations.plan": state({
+        info: summary,
+        members: [member],
+        timeline: { messages: [reply], hasMore: false, held: [] },
+      }),
+      "sessions.first": state({
+        liveFacts: { goals: true },
+        nativeGoal: { objective: "Ship", status: "active" },
+        nativeChildren: [
+          {
+            id: "x",
+            name: "Review",
+            model: "mini",
+            status: "completed",
+            background: true,
+            output: "Native reply",
+          },
+        ],
+      }),
+      agents: state({ list: [{ id: "ada", name: "Ada", runtime: "codex" }] }),
     },
     ops: [
-      "sessions.subagent",
       "sessions.nativeActions",
-      "sessions.exportVoyage",
-      "sessions.fork",
       "sessions.sideQuestion",
-      "sessions.structuredOutput",
+      "sessions.fork",
+      "sessions.exportVoyage",
+      "sessions.setGoal",
+      "sessions.clearGoal",
+      "conversations.attach",
+      "conversations.resetContext",
+      "conversations.commands",
     ],
   }));
+  host.address.set({ origin: "http://example.invalid" });
   const calls = signal<string[]>([]);
-  host.call = async <T,>(target: string, action: string, input?: unknown) => {
+  host.call = (async (target: string, action: string, input: unknown) => {
     const args = input as {
-      session: string;
+      session?: string;
       question?: string;
       name?: string;
-      prompt?: string;
-      schema?: string;
+      messageId?: string;
+      confirmed?: boolean;
+      status?: string;
     };
     calls.update((list) => [
       ...list,
-      target + "." + action + " " + args.session,
+      [target + "." + action, args?.session, args?.messageId, args?.status]
+        .filter(Boolean)
+        .join(" "),
     ]);
-    if (action === "subagent") {
-      const request = input as { action: string; text: string };
-      if (request.action === "spawn")
-        host.state.update((s) => ({
-          ...s,
-          targets: {
-            ...s.targets,
-            "sessions.first": {
-              version: 2,
-              revisions: {},
-              sections: {
-                liveFacts: { goals: false },
-                subagents: [
-                  {
-                    id: "child",
-                    task: request.text,
-                    state: "idle",
-                    runtime: "claude",
-                    report: {
-                      text: "Test result",
-                      turn: 1,
-                      outcome: "completed",
-                      shared: false,
-                    },
-                  },
-                ],
-              },
-            },
-          },
-        }));
-      return { id: "child" } as T;
-    }
-    if (
-      action === "exportVoyage" &&
-      (input as { confirmed: boolean }).confirmed
-    )
-      return { path: "/host/session.jsonl", count: 3 } as T;
+    if (action === "exportVoyage" && args.confirmed)
+      return { path: "/host/session.jsonl", count: 3 };
     if (action === "nativeActions")
-      return { fork: true, sideQuestion: true, structuredOutput: true } as T;
-    if (action === "fork")
-      return { conversationId: "copy", name: args.name } as T;
-    if (action === "sideQuestion")
-      return { answer: "Aside " + args.question } as T;
-    if (action === "structuredOutput")
-      return {
-        json: JSON.stringify({
-          [JSON.parse(args.schema!).required[0]]: args.prompt,
-        }),
-      } as T;
-    throw new Error("Unexpected action");
-  };
+      return { fork: true, sideQuestion: true, structuredOutput: true };
+    if (action === "fork") return { conversationId: "copy", name: args.name };
+    if (action === "sideQuestion") return { answer: "Aside " + args.question };
+    if (action === "setGoal") return { set: true };
+    if (action === "commands") return { commands: [], status: "ok" };
+    return undefined;
+  }) as typeof host.call;
+  const layout = (): Layout => (windowSize().width < 600 ? "phone" : "desktop");
+  const noop = () => {};
   return (
     <Host.Provider value={host}>
-      <View style={{ flex: 1 }}>
-        <ChildSessions session="first" agentId="ada" />
-        <NativeActions session="first" title="Plan" busy={false} />
-        <Text>{calls().join("\n")}</Text>
-      </View>
+      <Screen.Provider value={layout}>
+        <View style={{ flex: 1 }}>
+          <Conversation
+            id="plan"
+            layout={layout()}
+            onTask={noop}
+            onRelatedTask={noop}
+            onAccessLost={noop}
+            onCloseTask={noop}
+          />
+          <Text>{calls().join("\n")}</Text>
+        </View>
+      </Screen.Provider>
     </Host.Provider>
   );
 }

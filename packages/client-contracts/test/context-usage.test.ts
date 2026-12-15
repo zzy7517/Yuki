@@ -53,6 +53,7 @@ it("labels a last observation with its original time and requires a run id for l
     "a",
     "zh",
   );
+  expect(restored.shortLabel).toBe("15%");
   expect(restored.label).toBe("15% · 上次查询");
   expect(restored.detail).toContain(
     new Date(sample.observedAt).toLocaleString("zh-CN"),
