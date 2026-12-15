@@ -1,11 +1,24 @@
 import type { Layout } from "../../components";
-import { View } from "nsh";
-import { Button, colors, grow, Label, row } from "../../components";
+import { signal, View, windowSize } from "nsh";
+import { paneWidth } from "../../app/pane-width";
+import {
+  Button,
+  colors,
+  Compact,
+  dialogWidth,
+  grow,
+  Label,
+  Modal,
+  PaneHandle,
+  row,
+} from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { Conversation } from "../chat/conversation";
+import { WorkspacePanel } from "../chat/workspace-panel";
+import { workspaceOf } from "../chat/workspace-policy";
 import { StatusSelect } from "./status-select";
 import { TaskQuestions } from "./task-questions";
 import { TaskDetailSkeleton } from "./skeleton";
@@ -34,6 +47,32 @@ export function TaskDetail(props: TaskDetailProps) {
     !state.gone()
       ? (state.task()?.executionConversationId ?? state.task()?.id)
       : undefined;
+  /** Whether the workspace is shown, once the reader has said so with the button in the chat's bar. */
+  const workspaceChosen = signal<boolean | undefined>(undefined);
+  /**
+   * The task's workspace beside its chat: open from the start on a desktop, where there is room
+   * for it on the right; on a phone and a tablet it opens by hand, over the chat, as there is
+   * not. Never in the chat's own side panel (`docked`), which is that narrow already. A task
+   * with no workspace to read (`workspaceOf`) has neither the panel nor its button, until a
+   * run makes one.
+   */
+  const workspaceOpen = () => workspaceChosen() ?? props.layout === "desktop";
+  const phone = () => props.layout === "phone";
+  /** The task's workspace there is to read, as its page says of it; undefined while there is none. */
+  const workspaceToRead = () => {
+    const item = state.task();
+    return item === undefined ? undefined : workspaceOf(item);
+  };
+  const workspaceShown = () =>
+    workspaceOpen() && !props.docked && workspaceToRead() !== undefined;
+  const workspacePanel = () => (
+    <Compact>
+      <WorkspacePanel
+        taskId={props.id}
+        projectId={workspaceToRead()?.projectId}
+      />
+    </Compact>
+  );
   const workspace = () => {
     const item = state.task();
     if (!item) return "";
@@ -89,6 +128,19 @@ export function TaskDetail(props: TaskDetailProps) {
             when={item().archivedAt}
             else={
               <>
+                <If when={!props.docked && workspaceToRead() !== undefined}>
+                  <Button
+                    label={uiText("workspacePanel")}
+                    icon="sidebar"
+                    iconOnly
+                    tone="ghost"
+                    size={control.md}
+                    iconSize={icon.md}
+                    iconTestID="task-workspace-toggle"
+                    expanded={workspaceOpen()}
+                    onPress={() => workspaceChosen.set(!workspaceOpen())}
+                  />
+                </If>
                 <StatusSelect item={item()} state={state} compact align="end" />
                 <Button
                   label={uiText("archive")}
@@ -132,34 +184,75 @@ export function TaskDetail(props: TaskDetailProps) {
           {(id) => (
             <View
               testID="task-chat"
-              style={{ ...grow, backgroundColor: c().canvas }}
+              style={{
+                ...row,
+                ...grow,
+                // As tall as the row: left to `row`'s own centring, the chat would be only as
+                // tall as its content, and the transcript would have no room of its own.
+                alignItems: "stretch",
+                backgroundColor: c().canvas,
+              }}
             >
-              <Conversation
-                id={id()}
-                layout={props.layout}
-                onBack={props.onClose}
-                onTask={props.onTask}
-                onTaskPage={props.onTask}
-                onRelatedTask={props.onTask}
-                onAccessLost={props.onClose}
-                onCloseTask={props.onClose}
-                execution={{
-                  title: `#${state.task()?.number} ${state.task()?.title}`,
-                  header,
-                  beforeComposer: () => <TaskQuestions state={state} />,
-                  readOnly:
-                    !state.task()?.executionConversationId || readOnly(),
-                  historyTarget: state.task()?.executionConversationId
-                    ? undefined
-                    : `tasks.${props.id}`,
-                }}
-              />
+              {/* The chat takes the room the workspace panel leaves it. */}
+              <View style={grow}>
+                <Conversation
+                  id={id()}
+                  layout={props.layout}
+                  onBack={props.onClose}
+                  onTask={props.onTask}
+                  onTaskPage={props.onTask}
+                  onRelatedTask={props.onTask}
+                  onAccessLost={props.onClose}
+                  onCloseTask={props.onClose}
+                  execution={{
+                    title: `#${state.task()?.number} ${state.task()?.title}`,
+                    header,
+                    beforeComposer: () => <TaskQuestions state={state} />,
+                    readOnly:
+                      !state.task()?.executionConversationId || readOnly(),
+                    historyTarget: state.task()?.executionConversationId
+                      ? undefined
+                      : `tasks.${props.id}`,
+                  }}
+                />
+              </View>
+              <If when={props.layout === "desktop" && workspaceShown()}>
+                <View
+                  style={{
+                    width: paneWidth("panel"),
+                    borderLeftWidth: 1,
+                    borderColor: c().border,
+                    flexShrink: 0,
+                  }}
+                >
+                  {workspacePanel()}
+                  <PaneHandle pane="panel" />
+                </View>
+              </If>
               <TaskDetailDialogs
                 id={props.id}
                 layout={props.layout}
                 onClose={props.onClose}
                 state={state}
               />
+              <If when={props.layout !== "desktop" && workspaceShown()}>
+                <Modal
+                  title={uiText("workspacePanel")}
+                  width={dialogWidth.sm}
+                  side={!phone()}
+                  sheet={phone()}
+                  phone={phone()}
+                  // A sheet is as tall as what it holds, and the list of changes is only as tall
+                  // as the room the panel leaves it: given no height, the sheet leaves it none,
+                  // and the list is not drawn. So the sheet is given one, as the chat's drawer is.
+                  height={
+                    phone() ? Math.max(0, windowSize().height - 104) : "100%"
+                  }
+                  onClose={() => workspaceChosen.set(false)}
+                >
+                  {workspacePanel()}
+                </Modal>
+              </If>
             </View>
           )}
         </Each>

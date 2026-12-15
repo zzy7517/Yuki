@@ -1,0 +1,292 @@
+import type {
+  BoardTaskDetail,
+  WorkspaceChangeView,
+  WorkspaceDiffHunk,
+  WorkspaceStatusView,
+} from "@eta/client-contracts";
+import { WireError } from "@eta/client-contracts/wire";
+import { expect, test } from "nsh/test";
+import { hunkHeading, rowsOfHunk } from "../src/pages/chat/workspace-diff";
+import {
+  branchWords,
+  commitFailure,
+  commitShown,
+  notGit,
+  opensOnDiff,
+  workspaceOf,
+} from "../src/pages/chat/workspace-policy";
+import {
+  baseName,
+  changeLetter,
+  changeTone,
+  countsOf,
+  filterFiles,
+  type FolderNode,
+  isFolder,
+  treeOf,
+  type TreeNode,
+} from "../src/pages/chat/workspace-tree";
+
+// What the workspace panel works out on the device: the marks it gives a change, the tree it
+// folds the changed files into, the line numbers of a diff, and whether a task has a workspace
+// to read at all. How the panel looks is in `task-workspace.test.tsx`.
+
+const change = (
+  path: string,
+  over: Partial<WorkspaceChangeView> = {},
+): WorkspaceChangeView => ({
+  path,
+  from: null,
+  change: "modified",
+  staged: false,
+  plus: 1,
+  minus: 0,
+  ...over,
+});
+
+const folder = (node: unknown): FolderNode => node as FolderNode;
+
+/** What each node of one level is called: a folder by its name, a file by its path. */
+const names = (nodes: readonly TreeNode[]): string[] =>
+  nodes.map((one) => (isFolder(one) ? one.name : one.path));
+
+test("a change has git's own letter and a colour of its own", () => {
+  const kinds = [
+    "modified",
+    "added",
+    "deleted",
+    "renamed",
+    "untracked",
+    "conflicted",
+  ] as const;
+  expect(kinds.map(changeLetter)).toEqual(["M", "A", "D", "R", "?", "U"]);
+  // What arrived is green, what left is red, a rename blue, the rest amber.
+  expect(kinds.map(changeTone)).toEqual([
+    "warning",
+    "green",
+    "red",
+    "blue",
+    "green",
+    "warning",
+  ]);
+});
+
+test("the changed files are folded into the folders they are in, folders first", () => {
+  const tree = treeOf([
+    change("README.md"),
+    change("src/auth/login.ts"),
+    change("src/util.ts"),
+    change("src/auth/session.ts"),
+  ]);
+  expect(names(tree)).toEqual(["src", "README.md"]);
+  const src = folder(tree[0]);
+  expect(src.count).toBe(3);
+  expect(src.path).toBe("src");
+  expect(names(src.children)).toEqual(["auth", "src/util.ts"]);
+  const auth = folder(src.children[0]);
+  expect(auth.count).toBe(2);
+  expect(names(auth.children)).toEqual([
+    "src/auth/login.ts",
+    "src/auth/session.ts",
+  ]);
+  // Nothing changed is no tree.
+  expect(treeOf([])).toEqual([]);
+});
+
+test("the files of one folder are in the same order whatever the machine's locale", () => {
+  const tree = treeOf([
+    change("zeta.ts"),
+    change("Alpha.ts"),
+    change("beta.ts"),
+  ]);
+  expect(names(tree)).toEqual(["Alpha.ts", "beta.ts", "zeta.ts"]);
+});
+
+test("a name is a path's last part, and a count git did not make is a dash", () => {
+  expect(baseName("src/lib/c.ts")).toBe("c.ts");
+  expect(baseName("c.ts")).toBe("c.ts");
+  expect(countsOf({ plus: -1, minus: -1 })).toEqual({ plus: "-", minus: "-" });
+  expect(countsOf({ plus: 12, minus: 3 })).toEqual({ plus: "12", minus: "3" });
+});
+
+test("the files are narrowed by what was typed, either way round in case", () => {
+  const files = ["README.md", "src/Login.ts", "src/util.ts"];
+  expect(filterFiles(files, "")).toEqual(files);
+  expect(filterFiles(files, "  ")).toEqual(files);
+  expect(filterFiles(files, "login")).toEqual(["src/Login.ts"]);
+  expect(filterFiles(files, "SRC/")).toEqual(["src/Login.ts", "src/util.ts"]);
+  expect(filterFiles(files, "nope")).toEqual([]);
+});
+
+test("a hunk's rows are numbered as they are in the old and the new file", () => {
+  const hunk: WorkspaceDiffHunk = {
+    oldStart: 10,
+    oldLines: 4,
+    newStart: 10,
+    newLines: 5,
+    heading: "the first lines",
+    lines: [
+      { kind: "context", text: "keep" },
+      { kind: "del", text: "old" },
+      { kind: "add", text: "new a" },
+      { kind: "add", text: "new b" },
+      { kind: "context", text: "keep too" },
+    ],
+  };
+  expect(rowsOfHunk(hunk)).toEqual([
+    { old: 10, new: 10, sign: "", text: "keep" },
+    { old: 11, new: null, sign: "-", text: "old" },
+    { old: null, new: 11, sign: "+", text: "new a" },
+    { old: null, new: 12, sign: "+", text: "new b" },
+    { old: 12, new: 13, sign: "", text: "keep too" },
+  ]);
+  expect(hunkHeading(hunk)).toBe("@@ -10,4 +10,5 @@ the first lines");
+});
+
+test("a hunk of a file that just arrived numbers its rows from the first", () => {
+  const rows = rowsOfHunk({
+    oldStart: 0,
+    oldLines: 0,
+    newStart: 1,
+    newLines: 2,
+    heading: "",
+    lines: [
+      { kind: "add", text: "one" },
+      { kind: "add", text: "two" },
+    ],
+  });
+  expect(rows.map((one) => one.new)).toEqual([1, 2]);
+  expect(rows.every((one) => one.old === null)).toBe(true);
+});
+
+test("a task has a workspace to read once a run made its worktree", () => {
+  const place = (mode: "worktree" | "local", path: string | null) => ({
+    mode,
+    base: null,
+    path,
+    branch: null,
+  });
+  const at = (
+    mode: "worktree" | "local",
+    path: string | null,
+    projectId: string | null = "p1",
+  ): Pick<BoardTaskDetail, "projectId" | "workspace" | "workspaces"> => ({
+    projectId,
+    workspace: place(mode, path),
+    // A note is in no project, so in none of their workspaces.
+    workspaces: projectId === null ? [] : [{ projectId, ...place(mode, path) }],
+  });
+  // A worktree that a run has made.
+  expect(workspaceOf(at("worktree", "/w/task-2"))).toEqual({ projectId: "p1" });
+  // Not yet: the task has not started, or the cleanup took the worktree away.
+  expect(workspaceOf(at("worktree", null))).toBeUndefined();
+  // In `local` there is no worktree: the project's directory is the workspace.
+  expect(workspaceOf(at("local", null))).toEqual({ projectId: "p1" });
+  // A task with no project (a note) has none.
+  expect(workspaceOf(at("local", null, null))).toBeUndefined();
+  // A host older than `workspaces` tells of the one there is.
+  const single = at("worktree", "/w/task-2");
+  expect(workspaceOf({ ...single, workspaces: undefined })).toEqual({
+    projectId: "p1",
+  });
+  expect(
+    workspaceOf({ ...at("worktree", null), workspaces: undefined }),
+  ).toBeUndefined();
+});
+
+test("a task that works in several projects reads the first worktree a run made", () => {
+  const one = (projectId: string, path: string | null) => ({
+    projectId,
+    mode: "worktree" as const,
+    base: null,
+    path,
+    branch: null,
+  });
+  const task = {
+    projectId: "p1",
+    workspace: one("p1", null),
+    workspaces: [one("p1", null), one("p2", "/w/task-3-p2")],
+  };
+  expect(workspaceOf(task)).toEqual({ projectId: "p2" });
+  // A host older than `workspaces` is read as the one workspace.
+  expect(workspaceOf({ ...task, workspaces: undefined })).toBeUndefined();
+});
+
+// What follows from what the host says of a workspace (`workspace-policy.ts`).
+
+const changed: WorkspaceChangeView = {
+  path: "a.ts",
+  from: null,
+  change: "modified",
+  staged: false,
+  plus: 1,
+  minus: 0,
+};
+const statusOf = (
+  over: Partial<WorkspaceStatusView> = {},
+): WorkspaceStatusView =>
+  ({
+    isGit: true,
+    branch: "main",
+    path: "/w",
+    changes: [],
+    plus: 0,
+    minus: 0,
+    truncated: false,
+    ...over,
+  }) as WorkspaceStatusView;
+
+test("a plain folder is told by its status, and a host that says nothing of it is taken at that", () => {
+  expect(notGit(undefined)).toBe(false);
+  expect(notGit(statusOf())).toBe(false);
+  expect(notGit(statusOf({ isGit: false, branch: null }))).toBe(true);
+  // A host older than `isGit` answers without it.
+  const { isGit: _unsaid, ...older } = statusOf();
+  expect(notGit(older as WorkspaceStatusView)).toBe(false);
+});
+
+test("where the branch is named: the branch, or that there is no repository, or that it has no name", () => {
+  expect(branchWords(undefined)).toBe("");
+  expect(branchWords(statusOf())).toBe("main");
+  expect(branchWords(statusOf({ isGit: false, branch: null }))).toBe(
+    "Not a Git repository",
+  );
+  // A detached HEAD.
+  expect(branchWords(statusOf({ branch: null }))).toBe("Unknown");
+});
+
+test("a file opens on its diff only where git lists it as changed", () => {
+  const listed = statusOf({ changes: [changed] });
+  expect(opensOnDiff(listed, "a.ts")).toBe(true);
+  expect(opensOnDiff(listed, "b.ts")).toBe(false);
+  expect(opensOnDiff(statusOf(), "a.ts")).toBe(false);
+  // Were a plain folder's status to list anything, it would still open on its words.
+  expect(
+    opensOnDiff(statusOf({ isGit: false, changes: [changed] }), "a.ts"),
+  ).toBe(false);
+});
+
+test("the commit is offered where there is a repository with something in it to commit", () => {
+  const dirty = statusOf({ changes: [changed] });
+  expect(commitShown(undefined)).toBe(false);
+  expect(commitShown(statusOf())).toBe(false);
+  expect(commitShown(dirty)).toBe(true);
+  expect(commitShown({ ...dirty, isGit: false })).toBe(false);
+});
+
+test("why a commit was not made: the host's own reason in the panel's words, else what went wrong", () => {
+  const refused = (code: string) =>
+    new WireError("server", "git would not", { code });
+  expect(commitFailure(refused("nothing_to_commit"))).toBe(
+    "The commit was not made. There is nothing to commit in the workspace",
+  );
+  expect(commitFailure(refused("git_identity_missing"))).toBe(
+    "The commit was not made. Git has no author on that machine, so set user.name and user.email there",
+  );
+  expect(commitFailure(refused("not_a_repository"))).toBe(
+    "The commit was not made. The workspace is not a Git repository",
+  );
+  expect(commitFailure(new Error("the host is busy"))).toContain(
+    "the host is busy",
+  );
+});

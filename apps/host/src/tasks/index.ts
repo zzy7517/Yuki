@@ -35,6 +35,7 @@ import type {
   TaskFields,
   TaskResults,
   TaskWorkspaceMode,
+  TaskWorkspaceResults,
   WorkspaceCleanupSettings,
   WorkspaceSections,
   WorkspacesRemoveResult,
@@ -104,6 +105,7 @@ import { conversationTools, DISPATCH_INSTRUCTIONS } from "./conversation-tools";
 import { TaskProposals } from "./proposals";
 import { anyRuleOn, WorkspaceCleanup, type WorkspaceMachine } from "./cleanup";
 import { OpenPullRequests } from "./pull-requests";
+import { TaskWorkspace } from "./task-workspace";
 import { TaskInbox } from "./inbox";
 import { TaskQuestions } from "./questions";
 import { TaskStore } from "./store";
@@ -440,6 +442,7 @@ export class Tasks {
   readonly #inbox: TaskInbox;
   readonly #cleanup: WorkspaceCleanup;
   readonly #pullRequests: OpenPullRequests;
+  readonly #workspacePanel: TaskWorkspace;
   /** The files a comment carries, as the board and the runner see them. */
   readonly #attachments: Attachments;
 
@@ -519,6 +522,16 @@ export class Tasks {
       warn: deps.warn,
       onChange: () => deps.wire.pushNow("pullRequests"),
       ...(deps.now === undefined ? {} : { now: deps.now }),
+    });
+    // A task's workspace as its chat's panel reads it (`task-workspace.ts`): what git says of
+    // the directory its runs work in, asked of the machine that directory is on. Nothing of it
+    // is kept: every answer is read as it is asked for.
+    this.#workspacePanel = new TaskWorkspace({
+      tasks: () => tasks.list(),
+      projects: () => deps.projects.list(),
+      machineOf: deps.machineOf,
+      primaryId: deps.primary.id,
+      warn: deps.warn,
     });
     this.#runner = new TaskRunner({
       chats: this.#chats,
@@ -1708,6 +1721,67 @@ export class Tasks {
         "scanTask",
         (args): Promise<PullRequestsScanTaskResult> =>
           this.#pullRequests.scanTask(args.string("taskId")),
+      ),
+
+      // A task's workspace as its chat's panel reads it (`task-workspace.ts`): the branch and
+      // the changes, one file's diff, one file's words, the files walked, and a commit.
+      op(
+        wire,
+        "taskWorkspace",
+        "status",
+        (args): Promise<TaskWorkspaceResults["status"]> =>
+          this.#workspacePanel.status(
+            args.string("taskId"),
+            args.optionalString("projectId"),
+          ),
+      ),
+
+      op(
+        wire,
+        "taskWorkspace",
+        "diff",
+        (args): Promise<TaskWorkspaceResults["diff"]> =>
+          this.#workspacePanel.diff(
+            args.string("taskId"),
+            args.string("path"),
+            args.optionalString("from"),
+            args.optionalString("projectId"),
+          ),
+      ),
+
+      op(
+        wire,
+        "taskWorkspace",
+        "file",
+        (args): Promise<TaskWorkspaceResults["file"]> =>
+          this.#workspacePanel.file(
+            args.string("taskId"),
+            args.string("path"),
+            args.optionalString("projectId"),
+          ),
+      ),
+
+      op(
+        wire,
+        "taskWorkspace",
+        "tree",
+        (args): Promise<TaskWorkspaceResults["tree"]> =>
+          this.#workspacePanel.tree(
+            args.string("taskId"),
+            args.optionalString("projectId"),
+          ),
+      ),
+
+      op(
+        wire,
+        "taskWorkspace",
+        "commit",
+        (args): Promise<TaskWorkspaceResults["commit"]> =>
+          this.#workspacePanel.commit(
+            args.string("taskId"),
+            args.string("message"),
+            args.optionalString("projectId"),
+          ),
       ),
 
       // The user answers a question a task's executor asked. What it means for the task and for

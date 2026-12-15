@@ -290,8 +290,8 @@ async function mainCheckoutOf(
 
 /* ---------------------------------------------------------------- making one */
 
-/** What git says when it has no author to commit as. */
-const NO_AUTHOR =
+/** What git says when it has no author to commit as: read where a commit is made of a user's message too (`tasks/task-workspace.ts`). */
+export const NO_AUTHOR =
   /Please tell me who you are|user\.name|user\.email|auto-detect email/i;
 
 /**
