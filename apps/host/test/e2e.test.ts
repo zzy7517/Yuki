@@ -546,7 +546,7 @@ describe("a conversation", () => {
       // The row says where the run starts in the session: before the briefing it began with.
       expect(row.data.runFrom).toBe(0);
       expect((transcript[0]!.message as { content: unknown }).content).toBe(
-        `[conversation: ${conversation.name}]\nthe user says:\nhello`,
+        "[conversation: hello]\nthe user says:\nhello",
       );
       const call = transcript[1]!.message as {
         content: { type: string }[];
@@ -769,9 +769,8 @@ describe("a conversation", () => {
       const promptText = String(
         (briefing?.message as { content?: unknown }).content,
       );
-      expect(promptText).toContain("again");
-      expect(promptText).not.toContain("hello");
-      expect(promptText).not.toContain("The conversation so far:");
+      // Clearing the context leaves the title derived from the first message.
+      expect(promptText).toBe("[conversation: hello]\nthe user says:\nagain");
       expect(
         world.transcript(second).map((entry) => entry.message.role),
       ).toEqual(["user", "assistant"]);
@@ -889,8 +888,9 @@ describe("a conversation", () => {
       expect(after).not.toBe(before);
       const told = inputs.at(-1)!;
       expect(told).toContain("first prompt");
-      expect(told).toContain("- you (Ada): Working done.");
-      expect(told).toContain("The conversation so far:");
+      expect(told).toContain("Ada:\nWorking done.");
+      expect(told).toContain("Every message of this conversation is below");
+      expect(told).not.toContain("Ada is still writing a reply.");
       expect(told).toContain("second prompt, again");
     } finally {
       await world.stop();
@@ -959,8 +959,10 @@ describe("a conversation", () => {
       expect(first.runtime).toBe("claude");
       expect(first.input).toContain("what is this project?");
       expect(first.input).toContain("and where are its tests?");
-      expect(first.input).toContain("- you (Ada): Answered on Cursor.");
-      expect(first.input).toContain("The conversation so far:");
+      expect(first.input).toContain("Ada:\nAnswered on Cursor.");
+      expect(first.input).toContain(
+        "Every message of this conversation is below",
+      );
       expect(first.input).toContain("carry on from there");
     } finally {
       await world.stop();
@@ -1089,9 +1091,8 @@ describe("a conversation", () => {
       ]);
       // The second turn was told only what it had not seen: its own first reply is not news.
       expect(inputs).toHaveLength(2);
-      expect(inputs[1]).toBe(
-        `[conversation: ${conversation.name}]\nthe user says:\nsecond`,
-      );
+      // The runtime accepted this queued message directly.
+      expect(inputs[1]).toBe("second");
     } finally {
       await world.stop();
     }

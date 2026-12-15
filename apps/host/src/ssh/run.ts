@@ -588,6 +588,12 @@ function sshEnvironment(asking: AskpassEnv | undefined): NodeJS.ProcessEnv {
     env.SSH_ASKPASS_REQUIRE = "force";
     if (env.DISPLAY === undefined || env.DISPLAY === "") env.DISPLAY = ":0";
     env.YUKI_SSH_ASKPASS = asking.socket;
+  } else {
+    // Batch commands have no prompt channel. A launcher may have set
+    // askpass for its own use, outside this host.
+    delete env.SSH_ASKPASS;
+    delete env.SSH_ASKPASS_REQUIRE;
+    delete env.YUKI_SSH_ASKPASS;
   }
   return env;
 }

@@ -192,7 +192,7 @@ export class TaskChats {
     const timeline = this.engine.timeline;
     if (event.kind === "run_queued") {
       const agent = this.engine.conversations.require(id).stewardId;
-      const trigger = timeline.lastUser(id);
+      const trigger = timeline.lastTaskRequest(id);
       if (!agent || !trigger) return;
       const reply = timeline.reply(id, agent, trigger);
       timeline.setData(reply.id, { taskRunId: event.runId });

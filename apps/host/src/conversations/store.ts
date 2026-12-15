@@ -790,9 +790,14 @@ export class Timeline {
     };
   }
 
-  lastUser(conversationId: string): MessageRecord | undefined {
+  /** A steer belongs to the turn it joined. It cannot be the trigger of a
+   * subsequent run even when it arrived after a queued user message. */
+  lastTaskRequest(conversationId: string): MessageRecord | undefined {
     const row = this.#store.get<Row>(
-      `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ? AND author = 'user' ORDER BY seq DESC LIMIT 1`,
+      `SELECT ${MESSAGE_COLUMNS} FROM message
+       WHERE conversation_id = ? AND author = 'user'
+         AND coalesce(json_array_length(data, '$.joined'), 0) = 0
+       ORDER BY seq DESC LIMIT 1`,
       conversationId,
     );
     return row === undefined ? undefined : messageOfRow(row);

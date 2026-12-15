@@ -73,20 +73,7 @@ import { PriceCatalog } from "./usage/pricing";
 import { op, publish, Refusal } from "./wire";
 import type { Wire } from "./pipe/wire-service";
 
-/**
- * Where the sessions get the host's tools for a task's session (`sessions/index.ts`): the task
- * board serves them (`tasks/tools.ts`). The board is made by `registerProduct`, which is made with
- * the sessions, so the sessions ask here and the board answers from when it is there.
- */
-export interface TaskToolsHook {
-  serve(agentId: string, taskId: string): Promise<TaskToolServer | undefined>;
-}
-
-/**
- * Where the sessions get the host's tools for a chat's session (`sessions/index.ts`): the task
- * board serves them too (`tasks/conversation-tools.ts`), from when it is there, for the same
- * reason.
- */
+/** The board chooses a session's MCP tools from its conversation. */
 export interface ConversationToolsHook {
   serve(
     agentId: string,
@@ -135,8 +122,6 @@ interface ProductDeps {
   taskRuns?: boolean | undefined;
   /** How long an agent may take to tidy a chat's title; a test hands in a short one. */
   namingTimeoutMs?: number | undefined;
-  taskTools: TaskToolsHook;
-  /** The tools a chat's session is opened with, as `taskTools` are a task's. */
   conversationTools: ConversationToolsHook;
   /** Where a skill is placed for an agent is looked at again when what it follows changes. */
   placements: AgentPlacementsHook;
@@ -402,7 +387,10 @@ export function registerProduct(deps: ProductDeps): Product {
     | ((reply: import("./conversations/store").MessageRecord) => void)
     | undefined;
   const engine = new EngineClass({
-    sendTask: (taskId, write) => tasks.send(taskId, write),
+    taskMessages: {
+      record: (taskId, write) => tasks.recordMessage(taskId, write),
+      enqueue: (taskId, input) => tasks.enqueueMessage(taskId, input),
+    },
     stopTask: (taskId, runId) => tasks.stopTurn(taskId, runId),
     store,
     agents,
@@ -555,9 +543,6 @@ export function registerProduct(deps: ProductDeps): Product {
       moved([row.conversationId]);
     },
   });
-  // Before a task can run: a run's session is opened with these.
-  deps.taskTools.serve = (agentId, taskId) => tasks.serveTools(agentId, taskId);
-  // And a chat's session with these, so a bot can propose and follow up work (`conversation-tools.ts`).
   deps.conversationTools.serve = (agentId, conversationId) =>
     tasks.serveConversationTools(agentId, conversationId);
 

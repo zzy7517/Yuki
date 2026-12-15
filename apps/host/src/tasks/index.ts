@@ -107,6 +107,7 @@ import { TaskQuestions } from "./questions";
 import { TaskStore } from "./store";
 import { TaskRunStore, viewOf as runViewOf } from "./runs";
 import { TaskRunner } from "./runner";
+import type { Said } from "./briefing";
 import { gitHere } from "./workspace";
 import { serveTaskTools } from "./tools";
 
@@ -892,7 +893,10 @@ export class Tasks {
    * is opened with. `agentId` is the agent the session is, `taskId` the task it works on; a call
    * says neither, so each session has a server of its own.
    */
-  serveTools(agentId: string, taskId: string): Promise<TaskToolServer> {
+  #serveExecutorTools(
+    agentId: string,
+    taskId: string,
+  ): Promise<TaskToolServer> {
     return serveTaskTools(
       {
         board: this.board,
@@ -908,16 +912,16 @@ export class Tasks {
     );
   }
 
-  /**
-   * The host's tools for one chat session, served over MCP (`conversation-tools.ts`): what a bot
-   * talking in a conversation is opened with, so it can look at the board and at the agents it
-   * could hand work to, and propose a task when the user asks for one. The executor's tools
-   * (`finish_task`, `ask_user`, `update_task`) are not among them: a chat session works on no task.
-   */
+  /** Bind tools to the conversation on both open and remote reattachment.
+   * A source chat keeps its dispatch tools even if it created the task. */
   serveConversationTools(
     agentId: string,
     conversationId: string,
   ): Promise<TaskToolServer> {
+    const conversation = this.#deps.conversations.get(conversationId);
+    if (!conversation) throw new Error("The conversation is gone.");
+    if (conversation.taskId)
+      return this.#serveExecutorTools(agentId, conversation.taskId);
     return serveConversationTools(
       {
         board: this.board,
@@ -1014,10 +1018,7 @@ export class Tasks {
 
   /** The task scheduler owns the worktree and the MCP report. A message must
    * wake that session exactly once, never a second session in the project root. */
-  async send(
-    taskId: string,
-    write: () => MessageRecord,
-  ): Promise<MessageRecord> {
+  recordMessage(taskId: string, write: () => MessageRecord): MessageRecord {
     const task = this.board.detail(taskId);
     if (
       !task ||
@@ -1032,7 +1033,11 @@ export class Tasks {
         "task_unavailable",
         "This task has no available executor.",
       );
-    return this.board.receive(taskId, USER, write);
+    return this.board.recordMessage(taskId, USER, write);
+  }
+
+  enqueueMessage(taskId: string, input: Said) {
+    this.#runner.enqueueMessage(taskId, input);
   }
 
   stopTurn(taskId: string, runId: string): void {

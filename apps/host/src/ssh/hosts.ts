@@ -971,7 +971,9 @@ export class SshHosts {
               task_id: string | null;
               conversation_id: string | null;
             }>(
-              "SELECT id, agent_id, task_id, conversation_id FROM session WHERE id = ?",
+              `SELECT s.id, s.agent_id, s.conversation_id, COALESCE(c.task_id, s.task_id) AS task_id
+                 FROM session s LEFT JOIN conversation c ON c.id = s.conversation_id
+                WHERE s.id = ?`,
               one.hostId,
             );
       return {
@@ -982,7 +984,8 @@ export class SshHosts {
           : {
               agentId: own.agent_id,
               taskId: own.task_id,
-              conversationId: own.conversation_id,
+              // The SSH page links to either the task or an ordinary chat.
+              conversationId: own.task_id === null ? own.conversation_id : null,
             }),
         runtimeId: one.runtimeId,
         cwd: one.cwd ?? "",

@@ -23,7 +23,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { sortQuestion } from "../src/ssh/askpass";
 import { LADDER, TIMINGS } from "../src/ssh/connection";
 import {
@@ -860,6 +860,10 @@ describe("keeping the connection", () => {
   it("says a connection cannot be kept where there is no directory of the user's own, and asks nothing there", async () => {
     const { world, lab, test, connect, ssh, close } = await yard({}, usual);
     try {
+      // Exercise the same batch fallback even when an editor supplied its own helper.
+      vi.stubEnv("SSH_ASKPASS", join(world.dataDir, "editor-helper"));
+      vi.stubEnv("SSH_ASKPASS_REQUIRE", "force");
+      vi.stubEnv("YUKI_SSH_ASKPASS", join(world.dataDir, "other-socket"));
       // Open to the group: no socket is put there, and nothing of the host's is run from it.
       mkdirSync(join(world.dataDir, "ssh"), { mode: 0o755 });
       const { host } = await lab();
@@ -874,10 +878,15 @@ describe("keeping the connection", () => {
         failure: { kind: "auth" },
       });
       expect(ssh.alone()[0]!.join(" ")).toContain("-o BatchMode=yes");
-      expect(ssh.told()[0]).toMatchObject({ askpass: null, socket: null });
+      expect(ssh.told()[0]).toMatchObject({
+        askpass: null,
+        require: null,
+        socket: null,
+      });
       expect(existsSync(join(world.dataDir, "ssh", "askpass"))).toBe(false);
       expect(ssh.asked()).toHaveLength(0);
     } finally {
+      vi.unstubAllEnvs();
       await close();
     }
   });

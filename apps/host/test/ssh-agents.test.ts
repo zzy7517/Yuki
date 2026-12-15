@@ -1525,7 +1525,6 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
             lab.home,
             ".yuki-remote",
             "worktrees",
-            project.id,
             "task-1",
             "node_modules",
             "slow",
@@ -1557,13 +1556,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       );
       const task = tasks[0]!;
       await runIs(world, task.id, "completed");
-      const worktree = join(
-        lab.home,
-        ".yuki-remote",
-        "worktrees",
-        project.id,
-        "task-1",
-      );
+      const worktree = join(lab.home, ".yuki-remote", "worktrees", "task-1");
       expect(existsSync(worktree)).toBe(true);
       // The machine away as the task is finished: nothing can be asked of it, and the worktree
       // stays, its path with the task.

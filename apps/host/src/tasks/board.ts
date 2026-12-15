@@ -797,29 +797,24 @@ export class TaskBoard {
     } = {},
   ): Promise<void> {
     if (!text.trim()) throw new Error("a comment needs some text");
-    await this.receive(
-      id,
-      actor,
-      () =>
-        this.#deps.chats.append(id, text, actor, options.delivery ?? "steer"),
-      options,
+    const message = this.recordMessage(id, actor, () =>
+      this.#deps.chats.append(id, text, actor, options.delivery ?? "steer"),
     );
+    if (options.deliver !== false && message.data.delivery !== "record")
+      await this.#runs?.receive(id, message, options.wake !== false);
   }
 
-  async receive(
+  recordMessage(
     id: string,
     actor: TaskActor,
     write: () => MessageRecord,
-    options: { deliver?: boolean; wake?: boolean } = {},
-  ): Promise<MessageRecord> {
+  ): MessageRecord {
     this.#existing(id);
     let message!: MessageRecord;
     this.#commit(id, "changed", () => {
       message = write();
       this.#deps.tasks.record(id, "comment", actor, { messageId: message.id });
     });
-    if (options.deliver !== false && message.data.delivery !== "record")
-      await this.#runs?.receive(id, message, options.wake !== false);
     return message;
   }
 

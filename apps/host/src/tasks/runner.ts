@@ -37,6 +37,7 @@
  * - A finished task's worktree, whose removal was asked while its machine was away, is asked for
  *   again as the machine is linked (`#lookAtWorktrees`): eta's one machine is never away.
  */
+import { commentEntry } from "@eta/client-contracts";
 import type {
   BoardTaskDetail,
   CommentDelivery,
@@ -534,8 +535,20 @@ export class TaskRunner implements TaskRuns {
       .some((run) => run.status === "starting" || run.status === "running");
   }
 
-  /** Only the task executor receives a chat message. Review jobs, if enabled,
-   * start exclusively from finish_task. */
+  /** Only work that could not join a live reply needs another scheduled run. */
+  enqueueMessage(taskId: string, input: Said): void {
+    const task = this.#deps.tasks.get(taskId);
+    if (
+      !task ||
+      task.archivedAt ||
+      !workable(task.status) ||
+      this.#deps.board.isParent(taskId)
+    )
+      return;
+    this.#hand({ taskId, agentId: null }, input, true, "queue");
+  }
+
+  /** Board-originated notes and answers have the same message format as chat input. */
   async receive(
     taskId: string,
     message: MessageView,
@@ -544,7 +557,17 @@ export class TaskRunner implements TaskRuns {
     if (message.author === "system") return;
     const task = this.#deps.tasks.get(taskId);
     if (!task) return;
-    const { said, delivery } = await this.#briefing.message(task, message);
+    const agentId = executorOf(task);
+    const conversation = this.#deps.engine.conversations.get(
+      message.conversationId,
+    );
+    if (!conversation || !agentId || conversation.stewardId !== agentId) return;
+    const { delivery } = commentEntry(message.data);
+    const said = await this.#deps.engine.messageFor(
+      conversation,
+      agentId,
+      message,
+    );
     this.#hand(
       { taskId, agentId: null },
       said,

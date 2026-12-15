@@ -1629,14 +1629,7 @@ export class Sessions {
    * briefing asks on every wake. A failure is not kept — the machine may be reachable next time.
    */
   readonly #imageCap = new Map<string, boolean>();
-  /** What serves the host's tools to a task's session; the task runner's, which is made after this. */
-  readonly #taskTools:
-    | ((agentId: string, taskId: string) => Promise<TaskToolServer | undefined>)
-    | undefined;
-  /**
-   * What serves a chat session the tools it needs to dispatch work (`tasks/conversation-tools.ts`);
-   * the task board's, which is made after this.
-   */
+  /** One MCP provider for all conversations, including execution chats. */
   readonly #conversationTools:
     | ((
         agentId: string,
@@ -1657,13 +1650,6 @@ export class Sessions {
       now?: () => number;
       pricing?: PriceCatalog | undefined;
       onUsage?: ((record: SessionRecord) => void) | undefined;
-      /** The host's tools for a task's session, by the agent and the task it is for. */
-      taskTools?:
-        | ((
-            agentId: string,
-            taskId: string,
-          ) => Promise<TaskToolServer | undefined>)
-        | undefined;
       /** The host's tools for a chat session, by the agent and the conversation it speaks in. */
       conversationTools?:
         | ((
@@ -1683,7 +1669,6 @@ export class Sessions {
     this.#now = options.now ?? Date.now;
     this.#pricing = options.pricing ?? new PriceCatalog();
     this.#onUsage = options.onUsage;
-    this.#taskTools = options.taskTools;
     this.#conversationTools = options.conversationTools;
   }
 
@@ -2117,6 +2102,11 @@ export class Sessions {
     return await ask.call(live.session, requestId, answer);
   }
 
+  #toolsFor(record: SessionRecord) {
+    if (record.purpose === "chat" && record.conversationId)
+      return this.#conversationTools?.(record.agentId, record.conversationId);
+  }
+
   /**
    * Take up again a session of an SSH machine that a host starting again finds there: the agent's
    * runtime session on the machine is attached from what the transcript stood at, and the turn
@@ -2132,9 +2122,7 @@ export class Sessions {
    * that session again: the next turn opens the conversation where it stood.
    */
   async resumeTask(record: SessionRecord, agent: AgentSnapshot, runId: string) {
-    const tools = record.taskId
-      ? await this.#taskTools?.(agent.id, record.taskId)
-      : undefined;
+    const tools = await this.#toolsFor(record);
     let attached = false;
     try {
       const taken = await this.#rejoin(record, agent, tools, runId);
@@ -2812,14 +2800,7 @@ export class Sessions {
               ? await effortsFor(this.#runtimes, first.runtime, first.model)
               : await remote.effortsFor(first.runtime, first.model),
           );
-    // A task's session is opened with the tools of its task (`taskTools`), a chat's with the ones
-    // it dispatches work through (`conversationTools`); a naming turn gets no tools at all.
-    const tools =
-      first.taskId !== null
-        ? await this.#taskTools?.(first.agentId, first.taskId)
-        : first.conversationId !== null && first.purpose === "chat"
-          ? await this.#conversationTools?.(first.agentId, first.conversationId)
-          : undefined;
+    const tools = await this.#toolsFor(first);
     this.#keepLaunchModel(first, agent.model);
     const options = this.#options(
       runtime,

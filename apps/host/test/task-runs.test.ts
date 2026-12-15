@@ -513,34 +513,6 @@ function brief(
     .join("\n\n");
 }
 
-/** What a run that carries the task on is told: the task and the project are already above it. */
-function carryOn(
-  task: BoardTaskView,
-  cwd: string,
-  branch: string | null,
-  standing: "in_review" | "blocked" | "other",
-  hasWords: boolean,
-): string {
-  const said = {
-    in_review:
-      "It is in review: you reported it, and what follows is the user's answer to that — a change " +
-      "they want on top of what you did, or the thing you asked them for.",
-    blocked:
-      "You stopped because you needed the user. What follows is what they said, which may be the " +
-      "answer you were waiting for.",
-    other: `It is [${task.status}] and being worked on: what follows is what people on the task want of it now.`,
-  };
-  return [
-    `You are the executor of task #${task.number}, "${task.title}", again. This is the session your earlier run worked in: what you read, changed and reported above is your own work, and the task came back to you because something was said on it.`,
-    `## Where the task stands\n\n${said[standing]}\n\nRead what is above before you read the project again, and do not redo what you already did. get_task shows the whole task with its timeline, including anything changed since you were first briefed.`,
-    `## Where you work\n\n${workingIn(cwd, branch)}`,
-    `## Reporting\n\n${ROUND_REPORTING}\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.`,
-    hasWords
-      ? "What was said on the task is below."
-      : "Nothing was left for you to read below it: open get_task, and answer what its timeline last asked of the task.",
-  ].join("\n\n");
-}
-
 /** The task creator receives the result for review. */
 function reviewBrief(
   task: BoardTaskView,
@@ -576,16 +548,6 @@ const REPORTING =
   "the task to review and posts the summary in the conversation. A run that stops without calling " +
   "it is reminded once, then fails.";
 
-/** The same, for a run that carries the task on. */
-const ROUND_REPORTING =
-  "- comment_task posts a progress note on the task.\n" +
-  "- To have the user decide something, call ask_user with the question: this run ends, the task " +
-  "waits blocked until they answer, and their answer starts your next run in this session.\n" +
-  "- When this round is done, or you cannot go on for a reason other than a question, call " +
-  "finish_task with a summary: what you did, the result, and what the user should check. It moves " +
-  "the task to review and posts the summary in the conversation. A run that stops without calling " +
-  "it is reminded once, then fails.";
-
 /** What a run the restart left going is said to have ended with. */
 const REMEMBERED = "The host restarted before this run finished.";
 
@@ -613,9 +575,9 @@ const STOPPED_OUTSIDE =
 const claude = (turn: Turn) => runtimeOf("claude", turn, "Claude Code");
 const codex = (turn: Turn) => runtimeOf("codex", turn, "Codex");
 
-/** A comment from the user, as a run reads it. */
-const commentFrom = (who: string, number: number, body: string): string =>
-  `A comment from ${who} on task #${number}:\n\n${body}`;
+/** Ordinary chat input, with no task instructions in a continuation. */
+const chatInput = (task: BoardTaskView, body: string): string =>
+  `[conversation: #${task.number} ${task.title}]\nthe user says:\n${body}`;
 
 /* ---------------------------------------------------------------- starting and reporting */
 
@@ -682,6 +644,73 @@ describe("a task's execution chat", () => {
       ]);
     } finally {
       close.open();
+      await world.stop();
+    }
+  });
+
+  it("queues a follow-up sent after finish_task while the model is still closing", async () => {
+    const close = latch();
+    const ada = model(async (turn, tools) => {
+      await finishes("First pass.")(turn, tools);
+      await holdsUntil(turn, close);
+    }, finishes("Second pass."));
+    const { world, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({ title: "Greet" });
+      await page(world, made.id);
+      await taskIs(world, made.id, "in_review");
+      const input = { text: "And in French?", clientId: "after-report" };
+      const follow = await world.sendTask(made.id, input);
+      expect(follow.joined).toEqual([]);
+      await world.sendTask(made.id, input);
+      close.open();
+      const second = await runIs(world, made.id, "completed", 1);
+      expect(second.sessionId).toBe(runOf(world, made.id, 0)?.sessionId);
+      expect(ada.told).toHaveLength(2);
+      expect(ada.told[0]!.steered).toEqual([]);
+      expect(ada.told[1]!.input).toBe(chatInput(made, input.text));
+    } finally {
+      close.open();
+      await world.stop();
+    }
+  });
+
+  it("keeps queued input out of a later steer and attaches the next reply to the queued message", async () => {
+    const gate = latch();
+    const ada = model(async (turn, tools) => {
+      await holdsUntil(turn, gate);
+      await finishes("First.")(turn, tools);
+    }, finishes("Second."));
+    const { world, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({ title: "Greet" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      const first = await runIs(world, made.id, "running");
+      await turnUnderWay(world, first.sessionId!);
+      const queued = await world.sendTask(made.id, {
+        text: "Later",
+        mode: "queue",
+      });
+      expect(queued.nobody).toBe(false);
+      const steer = await world.sendTask(made.id, { text: "Now" });
+      expect(steer.joined).toHaveLength(1);
+      gate.open();
+      const second = await runIs(world, made.id, "completed", 1);
+      expect(ada.told[0]!.steered).toEqual([chatInput(made, "Now")]);
+      expect(ada.told[1]!.input).toBe(chatInput(made, "Later"));
+      expect(
+        world.timeline(chat).find((row) => row.data.taskRunId === second.id)
+          ?.replyToId,
+      ).toBe(queued.message.id);
+    } finally {
+      gate.open();
       await world.stop();
     }
   });
@@ -955,9 +984,7 @@ describe("a task's execution chat", () => {
       expect(
         world.timeline(id).filter((m) => m.id === input.clientId),
       ).toHaveLength(1);
-      expect(ada.told[0]!.steered).toEqual([
-        commentFrom("the user", 1, input.text),
-      ]);
+      expect(ada.told[0]!.steered).toEqual([chatInput(made, input.text)]);
       expect(world.timeline(id)[1]?.status).toBe("done");
       await world.send({ conversationId: id, text: "Keep working." });
       const next = await runIs(world, made.id, "running", 1);
@@ -1166,7 +1193,7 @@ describe("a task's run", () => {
     }
   });
 
-  it("carries a task in review on when the user comments on it: the same session, told where the task stands", async () => {
+  it("carries a task in review on when the user comments on it: the same session, with just the chat message", async () => {
     const settled = latch();
     const ada = model(finishes("First pass."), async (turn, tools) => {
       turn.say("On it again.");
@@ -1195,7 +1222,7 @@ describe("a task's run", () => {
       });
       expect(ada.told).toHaveLength(2);
       expect(ada.told[1]!.input).toBe(
-        `${carryOn(made, first.workspace!, "yuki/task-1", "in_review", true)}\n\n${commentFrom("the user", 1, "Please add a goodbye too.")}`,
+        chatInput(made, "Please add a goodbye too."),
       );
       expect(await taskIs(world, made.id, "in_progress")).toMatchObject({
         runStatus: "running",
@@ -1256,15 +1283,12 @@ describe("a task's run", () => {
         brief(made, undefined, first.workspace!, "yuki/task-1", DESCRIPTION),
       );
 
-      // A run that carries the task on is told where the task stands: the project is above it
-      // already, and is not said again.
+      // The same session already has the project and reporting instructions.
       await world.sendTask(made.id, { text: "Add a goodbye too." });
       const second = await runIs(world, made.id, "completed", 1);
       expect(second).toMatchObject({ continuesRunId: first.id });
       expect(ada.told).toHaveLength(2);
-      expect(ada.told[1]!.input).toBe(
-        `${carryOn(made, first.workspace!, "yuki/task-1", "in_review", true)}\n\n${commentFrom("the user", 1, "Add a goodbye too.")}`,
-      );
+      expect(ada.told[1]!.input).toBe(chatInput(made, "Add a goodbye too."));
       expect(ada.told[1]!.input).not.toContain("## The project");
     } finally {
       await world.stop();
@@ -1294,7 +1318,7 @@ describe("a task's run", () => {
       expect(runsOf(world, made.id)).toHaveLength(1);
       expect(ada.told).toHaveLength(1);
       expect(ada.told[0]!.steered).toEqual([
-        commentFrom("the user", 1, "Make it two lines."),
+        chatInput(made, "Make it two lines."),
       ]);
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
         runStatus: "completed",
@@ -1303,7 +1327,7 @@ describe("a task's run", () => {
         logOf(world, made.id).find(
           (entry) => entry.kind === "comment" && entry.actor.kind === "agent",
         )!.body,
-      ).toBe(`Done, with: ${commentFrom("the user", 1, "Make it two lines.")}`);
+      ).toBe(`Done, with: ${chatInput(made, "Make it two lines.")}`);
     } finally {
       await world.stop();
     }
@@ -1346,9 +1370,7 @@ describe("a task's run", () => {
         },
       ]);
       expect(ada.told[0]!.steered).toEqual([]);
-      expect(ada.told[1]!.input).toContain(
-        commentFrom("the user", 1, "Add a goodbye."),
-      );
+      expect(ada.told[1]!.input).toContain(chatInput(made, "Add a goodbye."));
     } finally {
       await world.stop();
     }
@@ -1376,7 +1398,7 @@ describe("a task's run", () => {
       expect(second.continuesRunId).toBeNull();
       expect(ada.told[0]!.steered).toEqual([]);
       expect(ada.told[1]!.input).toContain(
-        commentFrom("the user", 1, "Start from the new brief."),
+        chatInput(made, "Start from the new brief."),
       );
     } finally {
       await world.stop();
@@ -1478,7 +1500,7 @@ describe("a task's run", () => {
       );
       const path = join(world.dataDir, "worktrees", "task-3");
       expect(ada.told[2]!.input).toBe(
-        `${brief(made[2]!, conversation, path, "yuki/task-3")}\n\n${commentFrom("the user", 3, "Also say goodbye.")}`,
+        `${brief(made[2]!, conversation, path, "yuki/task-3")}\n\n${chatInput(made[2]!, "Also say goodbye.")}`,
       );
       gates[1]!.open();
       await runIs(world, made[1]!.id, "completed");
@@ -3564,7 +3586,7 @@ describe("the agent at work", () => {
         { model: undefined, resume: undefined },
       ]);
       expect(ada.told[3]!.input).toBe(
-        `${brief(wave, world.conversations()[0]!, again.workspace!, "yuki/task-2")}\n\n${commentFrom("the user", 2, "Wave in Spanish too.")}`,
+        `${brief(wave, world.conversations()[0]!, again.workspace!, "yuki/task-2")}\n\n${chatInput(wave, "Wave in Spanish too.")}`,
       );
     } finally {
       for (const gate of gates) gate.open();
@@ -3983,7 +4005,7 @@ describe("a task carried on", () => {
       expect(before.world.logs.join("\n")).toMatch(/no longer has session/);
       // Told the whole brief again, then what was said on the task: it remembers nothing.
       expect(ada.told[1]!.input).toBe(
-        `${brief(made, before.conversation, second.workspace!, "yuki/task-1")}\n\n${commentFrom("the user", 1, "Greet in Spanish too.")}`,
+        `${brief(made, before.conversation, second.workspace!, "yuki/task-1")}\n\n${chatInput(made, "Greet in Spanish too.")}`,
       );
       // The old session is not followed any more; the new one holds this run alone.
       await expect(
@@ -4016,9 +4038,7 @@ describe("a task carried on", () => {
           continuesRunId: second.id,
           sessionId: second.sessionId,
         });
-        expect(ada.told[2]!.input).toBe(
-          `${carryOn(made, second.workspace!, "yuki/task-1", "in_review", true)}\n\n${commentFrom("the user", 1, "And in French.")}`,
-        );
+        expect(ada.told[2]!.input).toBe(chatInput(made, "And in French."));
       } finally {
         await after.world.halt();
       }
@@ -5161,12 +5181,9 @@ describe("a task's question to the user", () => {
       expect(inboxOf(world).filter((one) => one.status === "pending")).toEqual(
         [],
       );
-      // What the run after it was told: where the task stands, and the answer below it.
-      const path = heldTask(world, made.id)!.workspace.path!;
+      // The answer goes into the same session as a normal chat message.
       expect(ada.told).toHaveLength(2);
-      expect(ada.told[1]!.input).toBe(
-        `${carryOn({ ...made, status: "in_progress" }, path, "yuki/task-1", "other", true)}\n\n${commentFrom("the user", 1, "greeting.txt")}`,
-      );
+      expect(ada.told[1]!.input).toBe(chatInput(made, "greeting.txt"));
     } finally {
       await world.stop();
     }
@@ -5241,9 +5258,8 @@ describe("a task's question to the user", () => {
           (entry) => entry.kind === "comment" && entry.actor.kind === "user",
         ),
       ).toEqual([]);
-      const path = heldTask(world, made.id)!.workspace.path!;
       expect(ada.told[1]!.input).toBe(
-        `${carryOn(made, path, "yuki/task-1", "blocked", true)}\n\nThe user did not answer your question: "Which name should the file have?". Go on as you think best. If you cannot, call finish_task with status blocked.`,
+        `The user did not answer your question: "Which name should the file have?". Go on as you think best. If you cannot, call finish_task with status blocked.`,
       );
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
         runStatus: "completed",
@@ -5503,9 +5519,7 @@ describe("a task's question to the user", () => {
         continuesRunId: first.id,
         sessionId: first.sessionId,
       });
-      expect(ada.told[1]!.input).toBe(
-        `${carryOn({ ...made, status: "blocked" }, heldTask(world, made.id)!.workspace.path!, "yuki/task-1", "blocked", true)}\n\n${commentFrom("the user", 1, "Use greeting.txt.")}`,
-      );
+      expect(ada.told[1]!.input).toBe(chatInput(made, "Use greeting.txt."));
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
         runStatus: "completed",
       });
