@@ -44,7 +44,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { disallowedToolsFor } from "../src/sessions";
 import { TaskStore } from "../src/tasks/store";
 import { section, until } from "./client";
@@ -498,7 +498,7 @@ function brief(
   project?: string,
 ): string {
   return [
-    `You are the executor of task #${task.number}, "${task.title}". This is a session of its own: you have no memory of the conversation the task came from, and everything you need is here.`,
+    `Task #${task.number} "${task.title}"`,
     `## The task\n\n${
       (task as BoardTaskDetail).description?.trim() === "" ||
       (task as BoardTaskDetail).description === undefined
@@ -507,12 +507,12 @@ function brief(
     }`,
     conversation === undefined
       ? undefined
-      : `It came from the conversation "${conversation.name}" (id ${conversation.id}); your result is posted there.`,
+      : `Source chat: "${conversation.name}" (${conversation.id}).`,
     project === undefined
       ? undefined
       : `## The project\n\nThe user's own description of the project you are working in, written for the agents that take its tasks:\n\n${project}`,
     `## Where you work\n\n${workingIn(cwd, branch)}`,
-    `## Reporting\n\n${REPORTING}\n- The user may send you messages while you work. A follow-up after you finish starts another run in this session.\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.\n- get_task shows the whole task with its timeline.`,
+    `## Reporting\n\n${REPORTING}\nDo not merge into main unless explicitly requested.`,
   ]
     .filter((part) => part !== undefined)
     .join("\n\n");
@@ -537,21 +537,9 @@ function reviewBrief(
 }
 
 /** What a run that stops without reporting is told. */
-const NUDGE =
-  "You stopped without calling finish_task. If the task is done, call finish_task now with a " +
-  "summary of where it stands. If you need the user to decide something, call ask_user: it ends " +
-  "this run and the task waits for their answer. Otherwise carry on.";
-
-/** How a run is told to report, in its brief (`runner.ts`). */
 const REPORTING =
-  "- comment_task posts a progress note on the task.\n" +
-  "- To have the user decide something, call ask_user with the question: this run ends, the task " +
-  "waits blocked until they answer, and their answer starts your next run in this session. Ask " +
-  "only when the answer changes the work, and you cannot pick a reasonable default yourself.\n" +
-  "- When the work is done, or you cannot go on for a reason other than a question, call " +
-  "finish_task with a summary: what you did, the result, and what the user should check. It moves " +
-  "the task to review and posts the summary in the conversation. A run that stops without calling " +
-  "it is reminded once, then fails.";
+  "When finished, call finish_task once with your final answer. For decisions, ask_user pauses the task until the user answers.";
+const NUDGE = REPORTING;
 
 /** What a run the restart left going is said to have ended with. */
 const REMEMBERED = "The host restarted before this run finished.";
@@ -1387,6 +1375,88 @@ describe("a task's run", () => {
     }
   });
 
+  it("queues rejected board and chat steers together and retries the complete batch", async () => {
+    const gate = latch();
+    const ada = model(
+      async (turn, tools) => {
+        await holdsUntil(turn, gate);
+        await finishes("First.")(turn, tools);
+      },
+      fails,
+      finishes("Recovered."),
+    );
+    const { world, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    const steer = vi
+      .spyOn(world.host.product.sessions, "steer")
+      .mockResolvedValue(false);
+    try {
+      const made = await task({ title: "Greet" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      const run = await runIs(world, made.id, "running");
+      await turnUnderWay(world, run.sessionId!);
+      await world.host.product.tasks.board.postMessage(
+        made.id,
+        "From the board",
+        { kind: "user", agentId: null },
+      );
+      const sent = await world.sendTask(made.id, { text: "From chat" });
+      expect(sent.joined).toEqual([]);
+      expect(steer).toHaveBeenCalledTimes(2);
+      expect(
+        world.host.store.value("SELECT count(*) FROM conversation_input"),
+      ).toBe(2);
+      gate.open();
+      await runIs(world, made.id, "failed", 1);
+      const failed = world.timeline(chat).at(-1)!;
+      await world.call("conversations", "retry", {
+        conversationId: chat,
+        messageId: failed.id,
+      });
+      await runIs(world, made.id, "completed", 2);
+      const both = ["From the board", "From chat"]
+        .map((text) => chatInput(made, text))
+        .join("\n\n");
+      expect(ada.told.map((turn) => turn.input).slice(1)).toEqual([both, both]);
+      expect(
+        world.host.store.value("SELECT count(*) FROM conversation_input"),
+      ).toBe(0);
+    } finally {
+      gate.open();
+      steer.mockRestore();
+      await world.stop();
+    }
+  });
+
+  it("stopping a task chat cancels the active turn once and clears its queued follow-up", async () => {
+    const ada = model(holds);
+    const { world, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    const stop = vi.spyOn(world.host.product.sessions, "stop");
+    try {
+      const made = await task({ title: "Greet" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      const run = await runIs(world, made.id, "running");
+      await turnUnderWay(world, run.sessionId!);
+      await world.sendTask(made.id, { text: "Later", mode: "queue" });
+      await world.call("conversations", "stop", { conversationId: chat });
+      await runIs(world, made.id, "interrupted");
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(runsOf(world, made.id)).toHaveLength(1);
+      expect(
+        world.host.store.value("SELECT count(*) FROM conversation_input"),
+      ).toBe(0);
+    } finally {
+      stop.mockRestore();
+      await world.stop();
+    }
+  });
+
   it("holds a comment until the run ends when asked to wait", async () => {
     const gate = latch();
     const ada = model(async (turn, tools) => {
@@ -1745,6 +1815,72 @@ describe("what a run reports back to the chat", () => {
 /* ---------------------------------------------------------------- what a run does not change */
 
 describe("what a run does not change", () => {
+  it("retries a failed follow-up once in the same task chat without deleting history", async () => {
+    const ada = model(finishes("First."), fails, finishes("Recovered."));
+    const { world, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({ title: "Greet" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      await runIs(world, made.id, "completed");
+      const sent = await world.sendTask(made.id, { text: "Also in French" });
+      const failed = await runIs(world, made.id, "failed", 1);
+      const retry = {
+        conversationId: chat,
+        messageId: world
+          .timeline(chat)
+          .find((row) => row.data.taskRunId === failed.id)!.id,
+      };
+      await world.call("conversations", "retry", retry);
+      await world.call("conversations", "retry", retry);
+      const next = await runIs(world, made.id, "completed", 2);
+      expect(next.sessionId).toBe(failed.sessionId);
+      expect(ada.told.map((turn) => turn.input).slice(1)).toEqual([
+        chatInput(made, "Also in French"),
+        chatInput(made, "Also in French"),
+      ]);
+      expect(
+        world
+          .timeline(chat)
+          .filter((row) => row.replyToId === sent.message.id)
+          .map((row) => row.status),
+      ).toEqual(["failed", "done"]);
+      expect(
+        world.timeline(chat).filter((row) => row.author === "user"),
+      ).toHaveLength(2);
+    } finally {
+      await world.stop();
+    }
+  });
+  it("retries a failed initial task without repeating its brief", async () => {
+    const ada = model(fails, finishes("Recovered."));
+    const { world, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({ title: "Greet", description: "Say hello." });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      await runIs(world, made.id, "failed");
+      const failed = world.timeline(chat).at(-1)!;
+      await world.call("conversations", "retry", {
+        conversationId: chat,
+        messageId: failed.id,
+      });
+      await runIs(world, made.id, "completed", 1);
+      expect(ada.told[1]!.input).toBe(ada.told[0]!.input);
+      expect(
+        world.timeline(chat).filter((row) => row.author === "user"),
+      ).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("leaves the task where it is when the run fails", async () => {
     const ada = model(fails);
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });

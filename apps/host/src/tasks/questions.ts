@@ -347,7 +347,7 @@ export class TaskQuestions {
         runner.workingRunOf(task.id)?.id === row.run_id
       )
         board.update(task.id, { status: "in_progress" }, USER);
-      runner.tell(task.id, notAnsweredText(row.prompt));
+      await runner.tell(task.id, notAnsweredText(row.prompt));
       return { interaction: viewOf(this.#row(id)!), answered: true };
     }
     if (response.kind === "selection") {

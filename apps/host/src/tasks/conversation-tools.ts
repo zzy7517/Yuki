@@ -41,12 +41,7 @@ import {
   INBOX_ITEM_KINDS,
   TASK_STATUSES,
 } from "@eta/client-contracts";
-import { serveMcpTools } from "@botiverse/oar/mcp";
-import type {
-  HostTool,
-  HostToolResult,
-  ServedMcpTools,
-} from "@botiverse/oar/mcp";
+import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import type { Agents } from "../agents";
 import type { Conversations } from "../conversations/store";
 import type { ProjectRecord } from "../projects";
@@ -62,7 +57,7 @@ import {
   requireNoDuplicate,
 } from "./proposals";
 import { executorOf } from "./store";
-import { readingTool, TOOLS_SERVER } from "./tools";
+import { readingTool } from "./tools";
 
 /** What the chat's tools need: the board, the host's agents, and the conversation they speak in. */
 export interface ConversationToolDeps {
@@ -107,7 +102,7 @@ export interface ConversationToolDeps {
 }
 
 /** The guidance the server gives with its tools, once per session. */
-const INSTRUCTIONS = [
+export const DISPATCH_INSTRUCTIONS = [
   "These tools are the task board of this host. Use them only when the user asks you " +
     "to create a task, hand work to an agent, or follow one up: while you are talking, reading " +
     "code or explaining, call none of them and no task appears.",
@@ -875,16 +870,4 @@ export function conversationTools(
     markInboxRead,
     archiveInbox,
   ];
-}
-
-/** The tools of one chat session, served over MCP: the server its runtime session opens with. */
-export function serveConversationTools(
-  deps: ConversationToolDeps,
-  who: { agentId: string; conversationId: string },
-): Promise<ServedMcpTools> {
-  return serveMcpTools({
-    name: TOOLS_SERVER,
-    tools: conversationTools(deps, who),
-    instructions: INSTRUCTIONS,
-  });
 }

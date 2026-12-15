@@ -13,7 +13,8 @@ async function chat(
   rows: Partial<MessageView>[],
   width = 1440,
   skin = "default",
-  execution = false,
+  execution: boolean | "failed" = false,
+  direct = false,
 ) {
   const messages = rows.map(
     (row, index): MessageView => ({
@@ -44,6 +45,7 @@ async function chat(
     storage: {
       "eta.appearance.palette": skin,
       messages: JSON.stringify(messages),
+      ...(direct ? { direct: "true" } : {}),
       ...(execution
         ? {
             execution: JSON.stringify([
@@ -64,12 +66,13 @@ async function chat(
                 kind: "message",
                 author: "agent",
                 agentId: "ada",
+                status: execution === "failed" ? "failed" : "done",
                 text: "Updated all avatars",
                 conversationId: "execution",
                 replyToId: "first",
                 data: {
                   taskRunId: "r1",
-                  taskReport: true,
+                  taskReport: execution !== "failed",
                   process: [
                     { type: "text", text: "The avatars have been updated." },
                   ],
@@ -85,6 +88,44 @@ async function chat(
   await app.waitFor("id:conversation-messages");
   return app;
 }
+
+test("a single-member chat retries in place even when its kind is group", async () => {
+  const app = await chat(
+    [
+      { author: "user", text: "Hello" },
+      { status: "failed", replyToId: "m1" },
+    ],
+    1440,
+    "default",
+    false,
+    true,
+  );
+  await app.waitFor("label:Retry");
+  await app.press("label:Retry");
+  expect(JSON.parse(app.storage().retry!)).toEqual({
+    conversationId: "group",
+    messageId: "m2",
+  });
+  expect(app.storage().rewind).toBe(undefined);
+});
+
+test("a failed task chat retries its reply without rewinding history", async () => {
+  const app = await chat(
+    [card, { text: report, data: result }],
+    1440,
+    "default",
+    "failed",
+  );
+  await app.waitFor(header);
+  await app.press(header);
+  await app.waitFor("label:Retry");
+  await app.press("label:Retry");
+  expect(JSON.parse(app.storage().retry!)).toEqual({
+    conversationId: "execution",
+    messageId: "reply",
+  });
+  expect(app.storage().rewind).toBe(undefined);
+});
 
 for (const width of [1440, 1024, 390])
   test(`task card opens its own single-agent chat and returns to the source (${width}px)`, async () => {

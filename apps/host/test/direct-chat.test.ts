@@ -11,7 +11,10 @@ import type {
   UserQuestionAnswer,
 } from "@botiverse/oar";
 import { scriptedRuntime } from "@botiverse/oar/testing";
-import type { InteractionView } from "@eta/client-contracts";
+import type {
+  ConversationResults,
+  InteractionView,
+} from "@eta/client-contracts";
 import { describe, expect, it } from "vitest";
 import {
   bareCompact,
@@ -351,6 +354,41 @@ describe("a direct chat", () => {
       await world.settled(conversation.id, first.replies[0]!.id, "done");
       await world.settled(conversation.id, queued.replies[0]!.id, "done");
       expect(inputs[1]).toBe("later please");
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("retries the latest failure once without deleting the failed reply", async () => {
+    const inputs: string[] = [];
+    const runtime = runtimeOf("claude", async (turn) => {
+      inputs.push(turn.input);
+      if (inputs.length === 1) throw new Error("temporary failure");
+      turn.say("Recovered.");
+    });
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const {
+        conversation: { id: conversationId },
+      } = await world.chat();
+      const sent = await world.send({ conversationId, text: "Try me" });
+      const messageId = sent.replies[0]!.id;
+      await world.settled(conversationId, messageId, "failed");
+      const retried = await world.call<ConversationResults["retry"]>(
+        "conversations",
+        "retry",
+        { conversationId, messageId },
+      );
+      await world.settled(conversationId, retried.replies.at(-1)!.id, "done");
+      await world.call("conversations", "retry", { conversationId, messageId });
+      expect(inputs).toHaveLength(2);
+      expect(inputs[1]).toContain("Try me");
+      expect(
+        world
+          .timeline(conversationId)
+          .filter((row) => row.author === "agent")
+          .map((row) => row.status),
+      ).toEqual(["failed", "done"]);
     } finally {
       await world.stop();
     }

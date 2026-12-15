@@ -8,27 +8,19 @@ import { executorOf, type TaskRecord as Task } from "./store";
 
 /** A message prepared for the runtime. */
 export interface Said {
-  messageId?: string;
   text: string;
 
   /** Travel with the words whether steered or held for the next prompt. */
   images?: readonly InputImage[] | undefined;
 }
 
-function reporting(native: boolean) {
-  const question = native
-    ? "- For a decision that changes the work, prefer the built-in question tool. The answer resumes this turn. Use ask_user only to end the run and wait for a later answer. Never ask the same question through both.\n"
-    : "- To have the user decide something, call ask_user with the question: this run ends, the task " +
-      "waits blocked until they answer, and their answer starts your next run in this session. Ask " +
-      "only when the answer changes the work, and you cannot pick a reasonable default yourself.\n";
-  return (
-    "- comment_task posts a progress note on the task.\n" +
-    question +
-    "- When the work is done, or you cannot go on for a reason other than a question, call " +
-    "finish_task with a summary: what you did, the result, and what the user should check. It moves " +
-    "the task to review and posts the summary in the conversation. A run that stops without calling " +
-    "it is reminded once, then fails."
-  );
+/** The tool schemas describe their arguments. Only the turn boundary
+ * and the available way to ask a question belong in the initial brief. */
+export function reporting(native: boolean) {
+  const ask = native
+    ? "Use the built-in question tool for decisions. The answer resumes this turn."
+    : "For decisions, ask_user pauses the task until the user answers.";
+  return `When finished, call finish_task once with your final answer. ${ask}`;
 }
 
 /** One of the projects a task works in, as a run is told of it. */
@@ -190,14 +182,14 @@ export class TaskBriefing {
         ? undefined
         : this.deps.conversations.get(task.originConversationId);
     return [
-      `You are the executor of task #${task.number}, "${task.title}". This is a session of its own: you have no memory of the conversation the task came from, and everything you need is here.`,
+      `Task #${task.number} "${task.title}"`,
       `## The task\n\n${task.description.trim() === "" ? "(no description)" : task.description.trim()}`,
       conversation === undefined
         ? undefined
-        : `It came from the conversation "${conversation.name}" (id ${conversation.id}); your result is posted there.`,
+        : `Source chat: "${conversation.name}" (${conversation.id}).`,
       aboutProject(where),
       `## Where you work\n\n${workingInAll(where)}`,
-      `## Reporting\n\n${reporting(native)}\n- The user may send you messages while you work. A follow-up after you finish starts another run in this session.\n- Merging (opening a pull request) is decided after review: do not merge into the main branch unless the task says to.\n- get_task shows the whole task with its timeline.`,
+      `## Reporting\n\n${reporting(native)}\nDo not merge into main unless explicitly requested.`,
     ]
       .filter((part) => part !== undefined)
       .join("\n\n");

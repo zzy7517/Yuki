@@ -48,7 +48,7 @@ import type {
 } from "@eta/client-contracts";
 import { TaskConversation, type Ended, THE_RUN_FAILED } from "./conversation";
 import { deliverReport, type ReportDelivery, type Submission } from "./report";
-import { TaskBriefing, type Said, type Where } from "./briefing";
+import { TaskBriefing, type Where } from "./briefing";
 import type { RefusedSessionOptions } from "@botiverse/oar";
 import { basename } from "node:path";
 import type { AgentSnapshot } from "../agents";
@@ -360,16 +360,16 @@ export class TaskRunner implements TaskRuns {
     }
   }
 
-  /**
-   * A new run of a task, in a session of its own that remembers nothing. Refused while the task has
-   * a run that has not ended. What was said on the task and never got read still goes: a rerun
-   * forgets what the executor did, not what was asked of it.
-   */
-  rerun(taskId: string): { task: BoardTaskDetail; run: RunRecord } {
+  /** A board rerun starts fresh. A chat retry carries the failed inputs
+   * into the same session for follow-ups. Both wait for dependencies. */
+  rerun(
+    taskId: string,
+    inputs?: MessageView[],
+  ): { task: BoardTaskDetail; run: RunRecord } {
     const task = this.#task(taskId);
     if (this.#openIn({ taskId: task.id, agentId: null }).length > 0)
       throw new Error("this task already has a run that has not ended");
-    const run = this.#queue(task.id);
+    const run = this.#queue(task.id, inputs ? { retry: inputs } : {});
     return { task: this.#deps.board.detail(task.id)!, run };
   }
 
@@ -514,29 +514,22 @@ export class TaskRunner implements TaskRuns {
     );
     if (!conversation || !agentId || conversation.stewardId !== agentId) return;
     const { delivery } = commentEntry(message.data);
-    const said = await this.#deps.engine.messageFor(
-      conversation,
-      agentId,
-      message,
-    );
-    this.#hand(
+    await this.#hand(
       { taskId, agentId: null },
-      { ...said, messageId: message.id },
+      message,
       wake && workable(task.status) && !this.#deps.board.isParent(task.id),
       delivery,
     );
   }
 
-  /**
-   * Hand words to a lane: into its run that is going (steering the turn in flight, or with the
-   * next), or — when `wake` — left for its next run, which this asks for if none is waiting.
-   */
-  #hand(
+  /** Internal answers and reviews follow the same steering and queue
+   * boundaries as a send. Only private notes have no message row. */
+  async #hand(
     lane: Lane,
-    said: Said,
+    input: MessageView | { text: string },
     wake: boolean,
     delivery: CommentDelivery = "steer",
-  ): void {
+  ): Promise<void> {
     const open = this.#openIn(lane);
     if (delivery === "restart") {
       for (const run of open)
@@ -546,13 +539,17 @@ export class TaskRunner implements TaskRuns {
         (run) => run.status === "starting" || run.status === "running",
       );
       const live = going && this.#live.get(going.id);
-      if (live && !live.reported && !live.asked && !live.stopped) {
-        live.steer(said);
-        return;
+      if (live && !live.stopped) {
+        if (await live.trySteer(input)) return;
+        if (live.stopped && live.stopped !== "closing") return;
       }
     }
     if (!wake && !(delivery === "queue" && open.length)) return;
-    this.#inputs.leave(lane, said, delivery === "restart");
+    this.#inputs.leave(
+      lane,
+      "id" in input ? { messageId: input.id } : input,
+      delivery === "restart",
+    );
     this.pump();
   }
 
@@ -636,8 +633,8 @@ export class TaskRunner implements TaskRuns {
    * Words for the executor's next run, on no timeline: what the user said when they did not answer
    * a question goes to the agent alone, since the task's timeline has nothing new to show for it.
    */
-  tell(taskId: string, text: string): void {
-    this.#hand({ taskId, agentId: null }, { text }, true);
+  tell(taskId: string, text: string) {
+    return this.#hand({ taskId, agentId: null }, { text }, true);
   }
 
   /**
@@ -712,7 +709,7 @@ export class TaskRunner implements TaskRuns {
       run.agentId === null && !split,
     );
     if (review)
-      this.#hand(
+      await this.#hand(
         { taskId: task.id, agentId: review.agentId },
         { text: review.text },
         true,
@@ -736,7 +733,11 @@ export class TaskRunner implements TaskRuns {
    */
   #queue(
     taskId: string,
-    options: { continues?: boolean; agentId?: string | null } = {},
+    options: {
+      continues?: boolean;
+      agentId?: string | null;
+      retry?: MessageView[];
+    } = {},
   ): RunRecord {
     const { runs, board, projects, agents } = this.#deps;
     const task = this.#task(taskId);
@@ -762,8 +763,9 @@ export class TaskRunner implements TaskRuns {
       task.projectId === null ? undefined : projects.get(task.projectId);
     if (project === undefined)
       throw new Error("this task's project is gone, so it has nowhere to run");
+    const followUp = options.retry?.some((input) => input.seq > 1);
     const continued =
-      options.continues === true
+      options.continues === true || followUp
         ? runs.lastSessionOf(task.id, agentId)
         : undefined;
     // Where it works: its agent's machine (every agent of this host's is on one), else the
@@ -783,6 +785,10 @@ export class TaskRunner implements TaskRuns {
       agentId,
       agentId === null && options.continues !== true,
     );
+    // The first message is already in the task brief. A failed follow-up
+    // reuses its session and the original attachment references.
+    for (const input of options.retry ?? [])
+      if (input.seq > 1) this.#inputs.add(input);
     board.runEvent(task.id, {
       kind: "run_queued",
       runId: run.id,
@@ -1035,10 +1041,7 @@ export class TaskRunner implements TaskRuns {
     // Closing preserves undelivered messages. An explicit stop or failed
     // startup drops the old request so it cannot wake the same run forever.
     const lane = laneOf(run);
-    const remaining = live.remaining();
-    if (remaining) {
-      for (const input of remaining) this.#inputs.leave(lane, input);
-    } else if (live.stopped !== "closing")
+    if (live.stopped !== "closing" && (live.stopped || !live.inputStarted))
       this.#inputs.clear(lane, live.stopped === "interrupt");
     // A comment left unread, a run that has now ended, a task still being worked on: that is a run.
     this.pump();

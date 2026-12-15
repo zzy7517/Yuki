@@ -96,7 +96,8 @@ void Promise.all([
   Storage.getItem("unread"),
   Storage.getItem("messages"),
   Storage.getItem("execution"),
-]).then(([storedSkin, unread, transcript, execution]) => {
+  Storage.getItem("direct"),
+]).then(([storedSkin, unread, transcript, execution, direct]) => {
   const messages: MessageView[] = JSON.parse(transcript || "[]");
   const board = transcript
     ? [
@@ -133,15 +134,17 @@ void Promise.all([
         ...(transcript
           ? {
               "conversations.group": target({
-                members: [
-                  ...group.participants,
-                  {
-                    agentId: "ben",
-                    sessionId: null,
-                    lastSeq: 1,
-                    status: "idle",
-                  },
-                ],
+                members: direct
+                  ? group.participants
+                  : [
+                      ...group.participants,
+                      {
+                        agentId: "ben",
+                        sessionId: null,
+                        lastSeq: 1,
+                        status: "idle",
+                      },
+                    ],
                 timeline: { messages, hasMore: false, held: [] },
               }),
             }
@@ -225,6 +228,8 @@ void Promise.all([
             replies: [],
           } as T;
         }
+        if (action === "retry")
+          await Storage.setItem("retry", JSON.stringify(args));
         if (action === "rewind")
           await Storage.setItem("rewind", JSON.stringify(args));
         return undefined as T;
