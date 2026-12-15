@@ -1,0 +1,46 @@
+apps/client/src/pages/settings/agents/avatar.tsx
+  s_f899f1db3a7c94::t_59e7e6dbb1313a 104-111,114
+  s_f899f1db3a7c94::t_32469d9a926a78 11,19,21,33,52-56,59-60,79,90-92,130,137,139-140,142-145,148-163
+  s_f899f1db3a7c94::t_ee0bb328847ace 95-98
+docs/DESIGN.md
+  s_f899f1db3a7c94::t_32469d9a926a78 42,228-229,382,503,609
+apps/client/test/fixtures/agent-avatar.tsx
+  s_f899f1db3a7c94::t_59e7e6dbb1313a 3-6,10-20,25,28,32-34,49-50,56-64,70-102,107,113-114,117,121
+apps/client/src/pages/settings/runtimes/logos.ts
+  s_f899f1db3a7c94::t_32469d9a926a78 2,44-45,80-82
+apps/client/test/agent-avatar.test.tsx
+  s_f899f1db3a7c94::t_ee0bb328847ace 7-12,46-52
+  s_f899f1db3a7c94::t_59e7e6dbb1313a 3-6,20,23-24,30,34,37,44-45,53-59,61-109,111,113-116,118-123,126-132,135-141,144-150,153-162,165-174,176-182
+VENDORED.md
+  s_f899f1db3a7c94::t_2749ace6bee804 25-33
+apps/client/src/components/agent-face.tsx
+  s_f899f1db3a7c94::t_f0addf60a05c88 127
+apps/client/src/components/avatar-custom.ts
+  s_f899f1db3a7c94::t_de0d8d93b3128e 21,25,49
+apps/client/src/components/motion.ts
+  s_f899f1db3a7c94::t_b051a3cf9cf4e8 100
+apps/client/test/avatar-custom.test.ts
+  s_f899f1db3a7c94::t_4061d967709f08 32-36,41
+apps/client/test/runtimes.test.tsx
+  s_f899f1db3a7c94::t_f96aed48f26f50 233-241
+apps/host/test/e2e.test.ts
+  s_f899f1db3a7c94::t_87a5cbb4c276d2 238-265
+scripts/vendor/lobehub-LICENSE
+  s_f899f1db3a7c94::t_eda6a90498749c 1-21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "8ff7a6b819efdf1afd6b49579b705c06c45892af",
+  "prompts": {},
+  "sessions": {
+    "s_f899f1db3a7c94": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27709-32c9-7df0-8cf0-44953fdf5b1e",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
