@@ -39,7 +39,7 @@
 | 卡片、分隔线                       | `ui/surface.tsx` 的 `Card`、`Separator`                                                                                                            | §8            |
 | 复制                               | `ui/copy-button.tsx` 的 `CopyButton`                                                                                                               | §10           |
 | 头像                               | `components/agent-face.tsx` 的 `AgentFace`                                                                                                         | §9            |
-| 头像的三种形式（字符、图片、图案） | `components/avatar-custom.ts` 的 `avatarOf`：一个字符串 `char:` / `pattern:` / `image:`，没前缀的还是脸；编辑在 `pages/settings/agents/avatar.tsx` | §9            |
+| 智能体头像设置                     | `pages/settings/agents/avatar.tsx` 预览头像、选择或更换图片、恢复默认。旧头像由 `components/avatar-custom.ts` 的 `avatarOf` 读取 | §9            |
 | 成员的上下文读数                   | `components/context-ring.tsx` 的 `useContextUsage`；成员行上只写百分比，不画环（§17）                                                              | §9            |
 | 键盘（Esc、方向键、打字定位）      | `ui/behaviors/`，不要自己写；替换输入框的卡片接窗口级的按键用 `pages/chat/card-keys.ts`                                                            | §12           |
 | 新页面、改壳、改导航               | `app/workspace.tsx`、`navigation/`；页面只管自己的内容                                                                                             | §11           |
@@ -225,6 +225,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 9. 状态标记
 
+**智能体头像**默认显示当前运行时的标志。内置运行时沿用 Orca 的本地图标，保留品牌色，单色标志跟随主题文字颜色。头像组件不额外添加圆底。运行时没有标志时，显示智能体名称的首字。选择图片或恢复默认会立即保存，保存失败时恢复上一次保存的头像。已有字符、图案和图片会一直显示到用户主动更换或恢复默认。
+
 **状态的记号是圆点**（`components/status-dot.tsx` 的 `StatusDot`，建在 `ui/badge.tsx` 的点上，`dotSize` 8，取 `radius.pill`），今天起的每一个状态标记都是它：任务的字形是圆，徽标是胶囊。记在 §17。
 
 记号有两种不止是颜色的画法（`StatusDot` 的两个开关，各处按自己的状态传，颜色不替它们决定：蓝也是「信息」）：**失败和阻塞是一个叉**（`failed`），不只是一个红点；比 `dotSize` 小的点画不出叉，还是圆点。**进行中的点会呼吸**（`running`）：在引擎上跑（`createMotion`，一次 `motion.pulse.ms`，淡到 `motion.pulse.low`），应用里不逐帧算，`reduceMotion()` 要的时候站着不动。
@@ -377,7 +379,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - **验收完一项**：状态的圆先交叉淡成勾（`motion.check`），那一行亮一下（`services/completed.ts`，`motion.reflow` 那么久）再走。
 - **静止时没有在跑的动画**；列表重排 200 行时没有超过 50 毫秒的长任务。
 
-**循环的动效交给引擎**：转圈、流式回复的光标、骨架的扫光、数字的滚动，用 `createMotion().play(…, { iterations: "infinite" })`，或者 `AnimatedValue` 上的弹簧加派生的节点（`components/rolling-number.tsx`）。**必须**：不在应用里 `requestAnimationFrame` 加 `signal.set` 去跑一个循环，一个成员跑一小时不能把页面钉在每秒几十帧上。头像是静止的 Pixelbot，不再在画布上按步进画。
+**循环的动效交给引擎**：转圈、流式回复的光标、骨架的扫光、数字的滚动，用 `createMotion().play(…, { iterations: "infinite" })`，或者 `AnimatedValue` 上的弹簧加派生的节点（`components/rolling-number.tsx`）。**必须**：不在应用里 `requestAnimationFrame` 加 `signal.set` 去跑一个循环，一个成员跑一小时不能把页面钉在每秒几十帧上。头像是静态的。
 
 **不夸口**：界面不说它没做的事。「已删除」只在主机回话以后说；进行中用过程的话，结果的话留给结果（§13）。
 
@@ -498,7 +500,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 **注释**：「the design」25 处（指 eta 的 Figma 稿，对读代码的人是死线索）。`ui/tooltip.tsx` 那句「eta's square-corner surface tokens」2026-12-03 改掉了。
 
-**动效**（§12）：应用里逐帧跑的循环没有了（2026-12-02 起，数字的滚动交给引擎；2026-12-12 起头像是静止的 Pixelbot，不再在画布上按步进画）；循环动效要不要给 `frameRate`，让支持的平台降到 30 帧，还没定。
+**动效**（§12）：应用里逐帧跑的循环没有了（2026-12-02 起，数字的滚动交给引擎；2026-12-12 起头像不再在画布上按步进画）；循环动效要不要给 `frameRate`，让支持的平台降到 30 帧，还没定。
 
 **抬升**（§7、§8；2026-12-12 的那一轮）：阴影里负的 `spread` 和主按钮的 `sheen`（`backgroundImage`）只在网页构建上看过，macOS 和手机原生的画法没验。任务详情页、提示条（toast）在截图的夹具里出不来，只靠和看板的卡、菜单同一档 token 推断。`Field` 聚焦时没有一圈柔光，只换线色，是有意留平的。还没上梯子的直角：`pages/chat/members.tsx` 平板上的对话框（和上面「直角的对话框」是同一笔）、富文本引擎自己画的代码块。
 
@@ -604,6 +606,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 | 2026-12-14 | 顶上那行只说未读任务和未读群聊（已做） | 胶囊不再报等你、待验收、在跑、刚完成。它只读两份已经有的未读：收件箱里还开着、标着未读、并且指向一个任务的行（同一任务只算一次，延后和归档的不算），以及 `kind === "group"`、未归档、`unread > 0` 的群聊。Captain 不是群聊。未读任务在前。只有一件时胶囊写它的名字，多于一件才写「N 个未读任务 · M 个未读群聊」。点开仍是每组最多 3 行，任务行去任务，群聊行去那个群；有未读任务时卡片底部仍是收件箱。出处是 Open Island（`Octane0411/open-vibe-island`）：缺口里放你还没处理的那一件，点一下跳回去，而不是报一段状态。位置和字不被裁切的画法不动。**待用户确认** | 用户：「我觉得现在的灵动岛挺蠢的，他只需要显示我未读的任务或者群聊就可以了。你可以参考下有些开源项目，比如openisland」 | 把 `services/island.ts` 的四段（等你 / 待验收 / 在跑 / 刚完成）和 `islandFinished` 从这次改动之前的提交取回。 |
 | 2026-12-14 | 经典皮肤聊天列表去掉项目文件夹、只留会话名（已做） | 补齐 PR #58 漏掉的一处：`navigation/chat-list.tsx` 的 `sectionsView` 不再按 `explorer()` 分叉结构，删掉 `navigation/explorer.tsx` 的 `projectFolders` 和无处再用的 `explorerOther` 文案；Win98 / XP 下的侧栏列表与黑白同一结构（「工作中」分区 → 平铺的其余聊天 → 底部「已归档」分区），列表里只显示会话名（第二行保留「最后对话：时间」），不带项目路径或项目名，多项目会话只出现一次，手动排序下可直接跨项目拖拽。经典皮肤保留彩色图标、文件夹样式页签、「工作中 / 已归档」分区的缩进与虚线引导线（平铺的其余聊天不再画悬空的引导线）、虚线选中框、底部「项目 / 会话」计数与窄窗收起侧栏。§3 主题段写明「皮肤只改长相，不改内容」，并新增 `test/chat-list-skins.test.tsx` 覆盖 `paletteIds` 里全部内置皮肤。设置 › 归档和手机会话信息页的项目名不动。 | 用户在 #68：「不是展示全部项目名，我是觉得你可以只展示群聊名，我知道群聊名的含义，所以没必要再展示项目名了。」看完 PR #58 后：「win98 和 xp 皮肤下，这里应该是没改好的。」（任务 #73） | 退回本次提交：从 `25699ea` 取回 `navigation/explorer.tsx` 的 `projectFolders`、`i18n/messages/common.ts` 的 `explorerOther`、`navigation/chat-list.tsx` 的 `explorer()` 分叉和 `navigation/chat-list-rows.tsx` 的无条件引导线，并删掉 `test/chat-list-skins.test.tsx`。 |
 | 2026-12-14 | 技能：一份清单勾给智能体（已做） | 设置里多一节「技能」，在「MCP 服务器」之后，概览行是数量，有冲突时是待处理的数量。主机有一份技能清单（文案里叫「资源库」），每个技能是带 `SKILL.md` 的文件夹，从这台电脑的文件夹（复制进来）或 git 地址（取下来）添加。列表一行一个：名字（等宽）、描述、来源（本地文件夹，或缩成 `owner/repo` 的地址）、勾了的智能体；要看的用小徽标：在这里改过、有更新、冲突、副本。点开一个（手机上是整页）：勾智能体，整份名单一次保存，在别的机器上的、运行方式没有技能文件夹的置灰并写原因，同一种运行方式在同一台机器上共用一个技能文件夹、没勾的也会读到，底下写明；「放在哪里」每处一行，状态点加一个词（链接 / 副本 / 冲突 / 留着原来的 / 出错），冲突时给两个选择（用资源库的、留着原来的），给项目的放在「项目」下面；操作里是编辑 `SKILL.md`（等宽的文本框，Ctrl/Cmd+S 保存，退出不问）、检查更新和更新（在这里改过的先问一句）、移除（红色确认，写明只拿走自己放的）。添加分「文件夹」和「Git」两段，文件夹那一格可以借用添加项目的文件夹浏览器。项目页多一段「技能」：给这个项目的技能和各自的状态，从清单里挑一个加进来，每行一个安静的「移除」；别的机器上的项目只写一句。主机怎么放见 `VENDORED.md` 的「The skills」。插件市场不在，以后再做：`plugins` 开关只跟 `plugins` target 走，主机提供 `skills` 不再带出 eta 的插件页和老的技能编辑器。 | 任务 #81。行为照 Magpie 的资源库（借行为，不搬代码）。线上的名字按用户的话从 `skillLibrary` 改成 `skills`；用户：「叫 skills，插件市场我以后会做，现在先不做。」 | 退回这次改动：主机去掉 `skills/` 模块、迁移 0026 和 `skills` target，已经放进各运行方式技能目录的链接或副本留在原地（链接指向 `<数据目录>/skills/`，副本带 `.yuki-skill.json`）；客户端删 `pages/settings/skills/`、`pages/projects/project-skills.tsx`、`features.ts` 的 `skills`，`plugins` 改回 `served("plugins", "skills")`。 |
+| 2026-12-15 | 智能体头像设置（已做） | 桌面和手机共用预览、选图和恢复默认。恢复默认保存 `runtime:`，按当前运行时显示标志。9 个内置运行时以及外部的 Aider、Amp、Droid 和 Kimi 使用 Orca 图标，来源见 `VENDORED.md`。保留 `char:`、`pattern:` 和 `image:` 的读取逻辑。历史记录仍由主机维护，编辑器不再列出。 |
 
 ## 18. 禁止项
 

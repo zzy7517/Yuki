@@ -97,10 +97,7 @@ export const motion = {
   open: [0.32, 0.72, 0, 1] as Easing,
   /** Going away: eases in, so it leaves quickly once it starts. */
   close: [0.32, 0, 0.67, 0] as Easing,
-  /** The avatar editor: each face passing over before one lands, the landed face settling, a
-   * face taken back from the recent ones fading in. */
-  avatarFlick: 60,
-  avatarSettle: 160,
+  /** Fade in the new avatar in the editor. */
   avatarFade: 120,
   /** A rolling number (`RollingNumber`). Each digit's wheel springs to its new digit over about
    * `period` (critically damped, so it never passes it), on the engine; a digit the number gains

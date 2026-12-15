@@ -18,11 +18,11 @@ export type Avatar =
   /** Not chosen — empty, or a seed left by the faces once drawn at random: the default. */
   | { kind: "default" };
 
-/** How many built-in patterns there are; a tile for each in the editor. */
+/** Number of patterns supported for previously saved avatars. */
 export const patternCount = 8;
 
 /** The most a character avatar holds, in code points: an emoji with its modifiers, or two letters. */
-export const charMax = 4;
+const charMax = 4;
 
 /** `avatarSeed` for an agent that wears its runtime's mark, whichever runtime that is now. */
 export const runtimeSeed = "runtime:";
@@ -46,9 +46,7 @@ export function avatarOf(seed: string | null | undefined): Avatar {
   return { kind: "default" };
 }
 
-/** The strings the editor saves for a character, a pattern and a picture. */
-export const charSeed = (text: string) => `char:${text.trim()}`;
-export const patternSeed = (number: number) => `pattern:${number}`;
+/** The seed saved when the user picks a picture. */
 export const imageSeed = (dataUrl: string) => `image:${dataUrl}`;
 
 /**

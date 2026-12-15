@@ -22,6 +22,20 @@ The file carries, in itself, the licence text of every package in it — oar's a
 BlueOak-1.0 — and `node yuki-remote.cjs licenses` prints them. Pi's SDK is left out of the build: its `pi` runtime is
 reported as not available rather than failing a session later.
 
+## Runtime logos
+
+The client bundles icons from [Orca at `9ff042859`](https://github.com/stablyai/orca/tree/9ff042859e51331ecff03ad44590e49d060aace2)
+([MIT licence](scripts/vendor/orca-LICENSE), copyright 2026 Lovecast Inc.).
+This revision applies to the icons only. Brand names and marks belong to their respective owners.
+
+- `apps/client/assets/agent-icons/` contains unmodified PNGs from Orca's
+  `src/shared/agent-icons/` for Amp, Antigravity, Cursor, Kimi, Mistral Vibe and Qwen Code.
+- `apps/client/src/pages/settings/runtimes/logos.ts` uses SVG paths from Orca's
+  `src/renderer/src/components/status-bar/accounts/provider-icons.tsx` (Claude, OpenAI for Codex,
+  Droid) and `src/renderer/src/components/agent/icons/agent-icon-glyphs.tsx` (Pi, OpenCode, Grok,
+  Aider). JSX attributes were converted to SVG, React sizing and class props were removed, and
+  the Claude mark uses Orca's default orange. The client tints `currentColor` with the theme ink.
+
 ## nsh — longbridge/nsh, Apache-2.0
 
 Not vendored either: the client is an nsh application, built with the nsh CLI (`0.9.0`, the

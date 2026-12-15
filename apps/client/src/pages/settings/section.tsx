@@ -1,4 +1,4 @@
-import type { JSX, ViewRef, ViewStyle } from "nsh";
+import type { ImageAsset, JSX, ViewRef, ViewStyle } from "nsh";
 import { Image, View, windowSize } from "nsh";
 import {
   ActionMenu,
@@ -14,7 +14,7 @@ import { hoverFade } from "../../components/motion";
 import { StatusDot } from "../../components/status-dot";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { tintedLogo } from "./models/logos";
+import { logoSource } from "./models/logos";
 
 export { SectionHeader, WarningLine } from "../../ui";
 
@@ -280,15 +280,11 @@ export function EntityRow(props: {
   );
 }
 
-/**
- * The 24px box standing in for an entity's logo or avatar: its logo (one-colour SVG markup, drawn
- * in the text colour, or a data URI drawn as it is; at 60% of the box) when there is one, else its
- * name's first letter.
- */
+/** A logo at 60% of the box size, or the name's first letter. */
 export function LetterBox(props: {
   name: string;
   size?: number;
-  logo?: string | undefined;
+  logo?: string | ImageAsset | undefined;
 }) {
   const c = colors();
   const size = () => props.size ?? 24;
@@ -314,9 +310,7 @@ export function LetterBox(props: {
       >
         {(logo) => (
           <Image
-            src={
-              logo().startsWith("data:") ? logo() : tintedLogo(logo(), c().ink)
-            }
+            src={logoSource(logo(), c().ink)}
             fadeDuration={0}
             style={{
               width: Math.round(size() * 0.6),

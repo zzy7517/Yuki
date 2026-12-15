@@ -235,6 +235,34 @@ describe("what the host offers", () => {
     }
   });
 
+  it("keeps custom avatars, the runtime default and their history across restarts", async () => {
+    const runtimes = registryOf(CLAUDE);
+    let world = await World.start({ runtimes });
+    try {
+      const { id: agentId } = await world.agent("Ada");
+      const picture = "image:data:image/png;base64,AAEC";
+      const history: string[] = [];
+      for (const avatarSeed of ["char:Z", "pattern:8", picture, "runtime:"]) {
+        await world.call("agents", "update", { agentId, avatarSeed });
+        history.unshift(avatarSeed);
+        await world.call("agents", "update", {
+          agentId,
+          instructions: `Step ${history.length}`,
+        });
+        await world.halt();
+        world = await World.start({ runtimes, dataDir: world.dataDir });
+        expect(
+          world.agents().find((agent) => agent.id === agentId),
+        ).toMatchObject({
+          avatarSeed,
+          avatarSeeds: history,
+        });
+      }
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("makes an agent with a home, and a project from a directory", async () => {
     const world = await World.start({ runtimes: registryOf(CLAUDE) });
     try {
