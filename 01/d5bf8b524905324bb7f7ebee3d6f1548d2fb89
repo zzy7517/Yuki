@@ -1,0 +1,85 @@
+apps/host/test/direct-chat.test.ts
+  s_4494b856df6e84::t_4d36f180427898 197,200-301
+  s_4494b856df6e84::t_6c65629f1cffcc 7-8,196,198-199,302-303
+apps/client/src/pages/chat/native-actions.tsx
+  s_4494b856df6e84::t_4d36f180427898 3-13,17-19,21-91,93,95,97-135,138-144,147-149,151-155,158-159,161-165,168-169,171-172,176-185,187-190,193-196,200-212,214-230,233-255
+  s_4494b856df6e84::t_4d5433c5416862 1-2,256-257,260
+apps/client/src/pages/chat/composer.tsx
+  s_4494b856df6e84::t_4d36f180427898 983-1031
+  s_4494b856df6e84::t_a4bb6cc0a42f7f 1-2,73,419-491,501,512,589
+apps/host/src/product.ts
+  s_4494b856df6e84::t_4d36f180427898 1566-1578
+  s_4494b856df6e84::t_f2aa403062412d 1562-1565,1579-1580,1591
+apps/host/test/native-actions.test.ts
+  s_4494b856df6e84::t_4d36f180427898 26-32,74-103
+  s_4494b856df6e84::t_dc211a4b49ab2a 104-112
+apps/client/src/pages/chat/children.tsx
+  s_4494b856df6e84::t_4d36f180427898 23-24,26,31,35-36,38,41-52,54-60
+  s_4494b856df6e84::t_81c9d4bb85e145 1-3,8,21-22
+apps/client/test/fixtures/native-actions.tsx
+  s_4494b856df6e84::t_4d36f180427898 8-45,48-69,74-80,83,85,87,90-92,96-98,100-101,103-111,114-126
+  s_4494b856df6e84::t_debeccd8a6905e 1,3-4
+apps/client/test/native-actions.test.tsx
+  s_4494b856df6e84::t_4d36f180427898 3-5,9-15,17,21,23-26,29,33-38,41,50,58-60
+  s_4494b856df6e84::t_c1b7da9d04f0df 2,42-43,48-49,51-57,61-69
+apps/client/src/pages/chat/member-list.tsx
+  s_4494b856df6e84::t_4d36f180427898 230-233,239,243-244,256-275,402,404-405,407-413,415-421,423-431,433-444,446,448,477,479,483,509-523,526-529
+  s_4494b856df6e84::t_3cb32b3aec5c84 1,182,277,393,396-398,400-401,403,414,432,531
+apps/client/src/pages/chat/message.tsx
+  s_4494b856df6e84::t_4d36f180427898 1550-1612
+  s_4494b856df6e84::t_1e8ac46d6c06b3 1,1333
+apps/client/src/pages/chat/conversation.tsx
+  s_4494b856df6e84::t_4d36f180427898 478-486
+  s_4494b856df6e84::t_538d8600fdd220 1,487-488
+apps/client/src/pages/chat/member-steps.tsx
+  s_4494b856df6e84::t_4d36f180427898 32-54,65-71,73-84,128
+  s_4494b856df6e84::t_dbb7769a105d96 31,129
+apps/client/src/pages/chat/conversation-info.tsx
+  s_4494b856df6e84::t_4d36f180427898 160-164
+apps/client/test/member-inspect.test.tsx
+  s_4494b856df6e84::t_4d36f180427898 12-23,25-36,38-40,42-44,46-51,53-57
+  s_4494b856df6e84::t_75ec690b986c8d 10,60,70,76,86,93,100-104
+apps/host/src/sessions/index.ts
+  s_4494b856df6e84::t_4d36f180427898 822-874,1466,1468-1473,1631,1643,2194-2223,2226-2227,3206-3211
+  s_4494b856df6e84::t_22bf05a64f2364 215-217,224,549,818-821
+apps/client/src/i18n/messages/conversations.ts
+  s_4494b856df6e84::t_e1025ebab5ff68 77-78,99-100,107,113
+apps/client/src/pages/chat/native-goal.ts
+  s_4494b856df6e84::t_1ba3d396ff0fe8 1-2,4-8,10-19,21-23,30-50,52
+apps/client/test/chat-usage.test.tsx
+  s_4494b856df6e84::t_5bf268fb8298c8 37-46
+apps/client/test/fixtures/chat-usage.tsx
+  s_4494b856df6e84::t_6460e8516f8ef5 183,198
+apps/client/test/reveal-actions.test.tsx
+  s_4494b856df6e84::t_51f86195167779 91,98-101
+apps/host/src/conversations/engine.ts
+  s_4494b856df6e84::t_e388746958ceb2 1257-1258,1655-1659,1663
+apps/host/test/world.ts
+  s_4494b856df6e84::t_935867581737cc 125
+docs/DESIGN.md
+  s_4494b856df6e84::t_895f8409732209 619
+packages/client-contracts/src/context-usage.ts
+  s_4494b856df6e84::t_6a9a2841f5ebd0 79,101
+packages/client-contracts/src/operations.ts
+  s_4494b856df6e84::t_ccfd6dafece2d1 536
+packages/client-contracts/src/product.ts
+  s_4494b856df6e84::t_1c7f9be498b728 386-387
+packages/client-contracts/test/context-usage.test.ts
+  s_4494b856df6e84::t_170b8ba6d075c5 56
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "01d5bf8b524905324bb7f7ebee3d6f1548d2fb89",
+  "prompts": {},
+  "sessions": {
+    "s_4494b856df6e84": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a35-16ff-7bb3-8af4-391115c5a348",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
