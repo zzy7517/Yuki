@@ -538,6 +538,15 @@ export interface TurnOpen {
   additionalDirectories?: readonly string[];
 }
 
+/** Turn options chosen by the caller. Runtime controls are wired by the engine. */
+export interface TurnOptions extends Omit<TurnOpen, "onAsk"> {
+  origin?: InputOrigin;
+  /** Send an unwrapped runtime command. */
+  verbatim?: boolean;
+  /** Attribute usage to the scheduled run, when present. */
+  taskRunId?: string | null;
+}
+
 /**
  * A runtime session that is open: one turn at a time. What the runtime says is folded into rows
  * as it arrives and handed to `onCommit`; the turn's end is what `prompt` waits for.
@@ -2030,21 +2039,13 @@ export class Sessions {
     agent: AgentSnapshot,
     text: string,
     name: string,
-    hooks: TurnOpen & {
-      go?: () => boolean;
-      onStart?: (start: { runFrom: number; sessionId: string }) => void;
-      /** Images for the turn's first prompt. */
-      images?: readonly InputImage[];
-      /** Who typed this, on a one-seat chat. A group turn leaves it unset. */
-      origin?: InputOrigin;
-      /**
-       * Send `text` unchanged. A slash command is the runtime's own command only when nothing
-       * is wrapped around it (`conversations/slash.ts`).
-       */
-      verbatim?: boolean;
-      /** Active task_run.id when running a task, for direct usage row attribution. */
-      taskRunId?: string | null;
-    } = {},
+    hooks: TurnOptions &
+      Pick<TurnOpen, "onAsk"> & {
+        go?: () => boolean;
+        onStart?: (start: { runFrom: number; sessionId: string }) => void;
+        /** Images for the turn's first prompt. */
+        images?: readonly InputImage[];
+      } = {},
   ): Promise<RunOutcome & { record: SessionRecord }> {
     let first = await this.open(record, agent, name, hooks);
     for (let attempt = 0; ; attempt++) {

@@ -15,7 +15,7 @@ Multica 产品内 Chat 与任务评论在可插话时**默认 steer**（偏好 `
 
 ## 决定
 
-**群聊（conversation）与任务聊天（task comment），在目标智能体有正在进行、且可插话的一轮时，默认 steering；排队是显式选择，不是默认。**
+**群聊与任务聊天，在目标智能体有正在进行、且可插话的一轮时，默认 steering；排队是显式选择，不是默认。**
 
 细则：
 
@@ -24,9 +24,9 @@ Multica 产品内 Chat 与任务评论在可插话时**默认 steer**（偏好 `
    - 用户显式选择「本轮结束后再发 / 排队」时才用 `mode: "queue"`。
    - 插不进去（轮次已结束、运行时拒收）时，退回为新的一轮回复，话不丢——主机已有这条退路（`conversations/engine.ts`）。
 
-2. **任务评论**
-   - 任务上有进行中的运行：评论默认进入该运行的会话并 steer（合约 `comment.delivery`，缺省 `steer`；主机 `tasks/runner.ts` 的 `#hand`）。
-   - 发送前可以改成 `queue`（本轮结束后在同一会话续跑）、`restart`（停掉当前运行，新会话从头开始）或 `record`（只留下，不唤醒）。
+2. **任务聊天**（聊天入口和汇报边界见 [ADR-0002](0002-task-conversations.md)）
+   - 任务聊天通过 `conversations.send` 发送。默认尝试插话，已汇报的轮次不再接收新输入。
+   - 任务聊天可显式选择排队。看板内部投递和工具调用还支持 `queue`（本轮结束后在同一会话续跑）、`restart`（停掉当前运行，新会话从头开始）或 `record`（只留下，不唤醒）。
    - 没有运行、任务仍可做：评论唤醒执行者开续跑，不是「只记一笔」。`record` 除外。
    - 不可再做的状态（`backlog` / `done` / `cancelled`）只记录，不唤醒。
 
@@ -42,7 +42,7 @@ Multica 产品内 Chat 与任务评论在可插话时**默认 steer**（偏好 `
 
 ## 运行时是否真能插话（三条接入）
 
-产品层一律**尝试** steer；主机能不能真正插进当前轮，看会话上有没有 `session.steer`（`apps/host/src/sessions/index.ts`：成员缺失则 `false`）。失败时群聊退成新回复、任务评论进 `pending`——话不丢。
+产品层一律**尝试** steer；主机能不能真正插进当前轮，看会话上有没有 `session.steer`（`apps/host/src/sessions/index.ts`：成员缺失则 `false`）。失败时群聊退成新回复，任务追问进入持久化的会话输入队列。
 
 **先分清三层，勿把「Yuki 适配器没接线」说成「CLI / 协议不支持」。**
 
@@ -67,14 +67,14 @@ Multica 产品内 Chat 与任务评论在可插话时**默认 steer**（偏好 `
 
 | 入口                                     | 约束要求                 | 现状                                                                                |
 | ---------------------------------------- | ------------------------ | ----------------------------------------------------------------------------------- |
-| 任务评论                                 | 运行中默认 steer         | 已符合（合约 + `runner.#hand`）                                                     |
+| 任务聊天                                 | 运行中默认 steer         | 已符合（`Engine.send` 与 `Engine.trySteer`）                                        |
 | 群聊：插入到某条回复（`insert-message`） | steer                    | 已符合（`mode: "steer"`）                                                           |
 | 群聊：主输入框发信（`composer-draft`）   | 默认 steer               | 已符合（`mode: "steer"`）                                                           |
 | 主机 `conversations.send` 省略 `mode`    | 默认 steer               | 已符合（`mode !== "queue"` 即 join）                                                |
 | 乐观 UI / 收件人提示                     | 不按排队猜位置；提示插话 | 已符合（`waitsForOf` 对 steer 返回空；文案「插话到当前这一轮」）                    |
 | 各运行时都能 mid-turn 插话               | 不要求；失败有退路       | oar / Cursor hooks 能插话；Vibe（oar 的 `vibe-acp`）与装不上 hooks 的 Cursor 走退路 |
 
-任务评论在执行者有进行中的运行时，发送前可以选择排队、停掉并从头开始，或只留下。没选时仍是 steer。群聊要排队仍须由调用方传 `mode: "queue"`。
+任务聊天和群聊都通过 `conversations.send` 显式传入 `mode: "queue"` 选择排队。看板的从头执行是独立操作。
 
 ## 依据摘录（Multica，只作对照）
 

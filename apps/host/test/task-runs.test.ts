@@ -574,6 +574,96 @@ const chatInput = (task: BoardTaskView, body: string): string =>
 
 /* ---------------------------------------------------------------- starting and reporting */
 
+describe("one execution flow for single-agent conversations", () => {
+  it.each(["direct", "task"])(
+    "steers, stops, and retries without losing history in a %s chat",
+    async (kind) => {
+      const ada = model(
+        holds,
+        fails,
+        kind === "task" ? finishes("Recovered.") : says("Recovered."),
+      );
+      const { world, task, agent, conversation } = await yard({
+        runtimes: [claude(ada.turn)],
+        plain: true,
+      });
+      try {
+        const made =
+          kind === "task" ? await task({ title: "Start" }) : undefined;
+        const conversationId = made
+          ? (await page(world, made.id)).executionConversationId!
+          : conversation.id;
+        await world.follow(`conversations.${conversationId}`);
+        const timeline = () => world.timeline(conversationId);
+        if (!made) await world.send({ conversationId, text: "Start" });
+        await until(
+          () =>
+            ada.told.length === 1 &&
+            timeline().some((row) => row.status === "working"),
+          "a running turn",
+        );
+        const active = timeline().find((row) => row.status === "working")!;
+        const steer = {
+          conversationId,
+          text: "Clarification",
+          clientId: "same-steer",
+        };
+        expect((await world.send(steer)).joined).toEqual([agent.id]);
+        expect((await world.send(steer)).joined).toEqual([agent.id]);
+        await world.send({ conversationId, text: "Do not run", mode: "queue" });
+        await world.call("conversations", "stop", { conversationId });
+        await world.settled(conversationId, active.id, "stopped");
+        if (made) await runIs(world, made.id, "interrupted");
+        await until(() => ada.told[0]!.steered.length === 1, "one steer");
+        expect(ada.told[0]!.steered[0]).toContain("Clarification");
+        const { message } = await world.send({
+          conversationId,
+          text: "Try again",
+        });
+        await until(
+          () =>
+            timeline().some(
+              (row) => row.replyToId === message.id && row.status === "failed",
+            ),
+          "a failed reply",
+        );
+        if (made) await runIs(world, made.id, "failed", 1);
+        const failed = timeline().find(
+          (row) => row.replyToId === message.id && row.status === "failed",
+        )!;
+        const retry = { conversationId, messageId: failed.id };
+        await world.call("conversations", "retry", retry);
+        await world.call("conversations", "retry", retry);
+        await until(
+          () =>
+            timeline().some(
+              (row) => row.replyToId === message.id && row.status === "done",
+            ),
+          "a successful retry",
+        );
+        expect(
+          timeline()
+            .filter((row) => row.replyToId === message.id)
+            .map((row) => row.status),
+        ).toEqual(["failed", "done"]);
+        expect(
+          timeline().filter((row) => row.id === steer.clientId),
+        ).toHaveLength(1);
+        expect(ada.told).toHaveLength(3);
+        expect(
+          ada.told.slice(1).every((turn) => turn.input.includes("Try again")),
+        ).toBe(true);
+        expect(
+          world.host.store.value("SELECT count(*) FROM conversation_input"),
+        ).toBe(0);
+      } finally {
+        await world.stop();
+      }
+    },
+    20000,
+  );
+});
+
 describe("a task's execution chat", () => {
   it("shows one task answer when the runtime repeats its finish_task summary", async () => {
     const close = latch();

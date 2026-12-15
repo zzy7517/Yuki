@@ -386,12 +386,7 @@ export function registerProduct(deps: ProductDeps): Product {
     | ((reply: import("./conversations/store").MessageRecord) => void)
     | undefined;
   const engine = new EngineClass({
-    taskMessages: {
-      record: (taskId, write) => tasks.recordMessage(taskId, write),
-      pump: () => tasks.pump(),
-      stop: (id, runId) => tasks.stopTurn(id, runId),
-      retry: (id, inputs) => tasks.retry(id, inputs),
-    },
+    scheduleFor: (conversation) => tasks.scheduleFor(conversation),
     store,
     agents,
     projects,
@@ -745,7 +740,7 @@ export function registerProduct(deps: ProductDeps): Product {
       // host's own sentence, not the agent's name: a name is whatever its user wrote, and a page
       // shows a run's end only when it is a sentence.
       tasks.stopAgent(agentId, "The agent was deleted.");
-      engine.stopAgent(agentId);
+      await engine.stopAgent(agentId);
       await sessions.releaseAgent(agentId);
       await engine.drained(agentId);
       agents.delete(agentId);
@@ -1104,8 +1099,8 @@ export function registerProduct(deps: ProductDeps): Product {
       );
       return { conversationId, landed, delivered: landed !== "rejected" };
     }),
-    op(wire, "conversations", "stop", (args) => ({
-      stopped: engine.stop(
+    op(wire, "conversations", "stop", async (args) => ({
+      stopped: await engine.stop(
         args.string("conversationId"),
         args.optionalString("messageId"),
       ),

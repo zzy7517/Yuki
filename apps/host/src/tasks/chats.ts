@@ -5,11 +5,36 @@ import type {
   TaskActivityView,
 } from "@eta/client-contracts";
 import type { Agents } from "../agents";
+import type { Timeline } from "../conversations/store";
 import type { Engine } from "../conversations/engine";
 import type { Projects } from "../projects";
 import { newId, type Store } from "../store";
 import { legacyHistory, taskRequest } from "./history";
 import { executorOf, type TaskRecord, type TaskStore } from "./store";
+
+/** A queued run already has a visible reply. A reminder in the same
+ * run needs a new one. Reattachment keeps the row and its event cursor. */
+export function reserveReply(
+  timeline: Timeline,
+  conversationId: string,
+  agentId: string,
+  runId: string,
+  inputIds: readonly string[] = [],
+) {
+  const trigger = timeline.lastTaskRequest(conversationId);
+  if (!trigger) return;
+  const reply =
+    timeline
+      .active(conversationId)
+      .find((row) => row.data.taskRunId === runId) ??
+    timeline.reply(conversationId, agentId, trigger);
+  timeline.setData(reply.id, {
+    ...reply.data,
+    taskRunId: runId,
+    ...(inputIds.length ? { inputIds } : {}),
+  });
+  return { reply, seen: trigger.seq };
+}
 
 /** The board schedules work and owns the working directory. The transcript, including
  * live replies, belongs to a private one-member conversation. Opening it never runs a task. */
@@ -192,10 +217,7 @@ export class TaskChats {
     const timeline = this.engine.timeline;
     if (event.kind === "run_queued") {
       const agent = this.engine.conversations.require(id).stewardId;
-      const trigger = timeline.lastTaskRequest(id);
-      if (!agent || !trigger) return;
-      const reply = timeline.reply(id, agent, trigger);
-      timeline.setData(reply.id, { taskRunId: event.runId });
+      if (agent) reserveReply(timeline, id, agent, event.runId);
     } else if (
       event.kind === "run_failed" ||
       event.kind === "run_interrupted"

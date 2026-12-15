@@ -1,6 +1,20 @@
+import type { AttachmentOwner } from "../attachments";
+import type { MessageRecord } from "./store";
 import type { InputImage } from "@botiverse/oar";
 import type { AgentSnapshot } from "../agents";
 import type { Live, RunOutcome, SessionRecord, Sessions } from "../sessions";
+
+/** Optional scheduling for a conversation whose replies must wait for
+ * admission. Ordinary chats reserve their own replies immediately. */
+export interface ConversationSchedule {
+  readonly owner: AttachmentOwner;
+  mentions(requested: readonly string[]): string[];
+  record(write: () => MessageRecord): MessageRecord;
+  pump(): void;
+  stop(reply: MessageRecord): void;
+  retry(failed: MessageRecord, source: MessageRecord): void;
+  reported(reply: MessageRecord): boolean;
+}
 
 /** A turn owns its controls. A late steer or stop must never reach a later turn
  * that happens to reuse the same session. */
@@ -45,17 +59,8 @@ export interface Execution {
   agent: AgentSnapshot;
   name: string;
   active?: Running | undefined;
-}
-
-/** The scheduler supplies the task policy. The engine owns the session, including
- * an SSH turn that was already in progress before this host started. */
-export interface TaskExecution extends Execution {
-  runId: string;
-  conversationId: string;
-  reviewing: boolean;
-  live: Live;
-  inputIds?: string[];
-  onInputStarted?: (() => void) | undefined;
-  onSession: (sessionId: string, cwd: string) => void;
+  /** Preopened sessions can be reattached to an existing remote turn. */
+  live?: Live;
   resumed?: Promise<RunOutcome> | null | undefined;
+  onStart?: (session: SessionRecord) => void;
 }

@@ -47,7 +47,7 @@ import type { ProjectRecord, Projects } from "../projects";
 import { Sessions, Unavailable, type HeldLanding } from "../sessions";
 import { offline } from "../ssh/runtimes";
 import { explain } from "../sessions/failure";
-import { type RunOutcome } from "../sessions";
+import type { RunOutcome, TurnOptions } from "../sessions";
 import { laneKey, messageOf, newId, type Store } from "../store";
 import { Refusal } from "../wire";
 import { briefing, type Briefing, filesOfRow } from "./briefing";
@@ -55,7 +55,11 @@ import { messageHandoff } from "./handoff";
 import { bareCompact, runtimeSlash } from "./slash";
 
 import { ConversationQueue } from "./queue";
-import { Running, type Execution, type TaskExecution } from "./execution";
+import {
+  Running,
+  type ConversationSchedule,
+  type Execution,
+} from "./execution";
 import { replyOf } from "./reply";
 import {
   type ConversationRecord,
@@ -66,12 +70,6 @@ import {
   Timeline,
   WAKE_BUDGET,
 } from "./store";
-
-function attachmentOwner(conversation: ConversationRecord) {
-  return conversation.taskId
-    ? { kind: "task" as const, id: conversation.taskId }
-    : { kind: "conversation" as const, id: conversation.id };
-}
 
 /** A person typed this. Only a one-seat chat says so (`InputOrigin`). */
 const USER_ORIGIN: InputOrigin = { kind: "user" };
@@ -141,12 +139,9 @@ interface SendInput {
 }
 
 interface EngineDeps {
-  taskMessages?: {
-    stop(taskId: string, runId: string): void;
-    retry(taskId: string, inputs: MessageRecord[]): void;
-    record(taskId: string, write: () => MessageRecord): MessageRecord;
-    pump(): void;
-  };
+  scheduleFor(
+    conversation: ConversationRecord,
+  ): ConversationSchedule | undefined;
   store: Store;
   agents: Agents;
   projects: Projects;
@@ -224,7 +219,7 @@ const ENDED: ReadonlySet<MessageStatus> = new Set([
 ]);
 
 export class Engine {
-  readonly #taskMessages: EngineDeps["taskMessages"];
+  readonly #scheduleFor: EngineDeps["scheduleFor"];
   readonly #store: Store;
   readonly #conversations: Conversations;
   readonly queue: ConversationQueue;
@@ -266,7 +261,7 @@ export class Engine {
   #closing = false;
 
   constructor(deps: EngineDeps) {
-    this.#taskMessages = deps.taskMessages;
+    this.#scheduleFor = deps.scheduleFor;
     this.#store = deps.store;
     this.queue = new ConversationQueue(deps.store);
     this.#conversations = new Conversations(deps.store, deps);
@@ -291,6 +286,20 @@ export class Engine {
     this.#onEnd = deps.onEnd;
     this.#onAsks = deps.onAsks;
     this.#onUserMessage = deps.onUserMessage;
+  }
+
+  #owner(conversation: ConversationRecord) {
+    return (
+      this.#scheduleFor(conversation)?.owner ?? {
+        kind: "conversation" as const,
+        id: conversation.id,
+      }
+    );
+  }
+
+  #scheduleOf(row: MessageRecord) {
+    const conversation = this.#conversations.get(row.conversationId);
+    return conversation && this.#scheduleFor(conversation);
   }
 
   get conversations(): Conversations {
@@ -364,33 +373,19 @@ export class Engine {
       );
 
     const id = input.clientId ?? newId();
-    const { taskId, stewardId } = conversation;
-    const scheduler = taskId ? this.#taskMessages : undefined;
-    if (
-      taskId &&
-      (!scheduler || input.mentions?.some((id) => id !== stewardId))
-    )
-      throw new Refusal(
-        "task_executor_only",
-        "Only the task executor can answer here.",
-      );
-
-    // Inline steering may name the executor. It never invites another member.
+    const scheduler = this.#scheduleFor(conversation);
+    const direct =
+      !scheduler && this.#conversations.directChat(conversation.id);
     const routing = routeMessage(conversation.kind, {
       members: this.#conversations
         .participants(conversation.id)
         .map((one) => one.agentId),
-      mentions: taskId ? [] : (input.mentions ?? []),
-      steward: stewardId,
+      mentions:
+        scheduler?.mentions(input.mentions ?? []) ?? input.mentions ?? [],
+      steward: conversation.stewardId,
     });
-    // Runtime commands run in their own turn. An execution chat must complete
-    // its scheduled run and report through MCP instead.
     const command =
-      !taskId &&
-      files.length === 0 &&
-      this.#conversations.directChat(conversation.id)
-        ? runtimeSlash(text)
-        : undefined;
+      direct && files.length === 0 ? runtimeSlash(text) : undefined;
     const planned = routing.targets.map((agentId) => ({
       agentId,
       join:
@@ -399,10 +394,7 @@ export class Engine {
           : undefined,
     }));
     const write = () => {
-      const carried = this.#attachments.claim(
-        attachmentOwner(conversation),
-        files,
-      );
+      const carried = this.#attachments.claim(this.#owner(conversation), files);
       return this.#timeline.append({
         id,
         conversationId: conversation.id,
@@ -424,49 +416,40 @@ export class Engine {
           ...(carried.length === 0 ? {} : { attachments: carried }),
           // Where the sender's folded pastes sit in `text`, kept as sent and never read.
           ...(blocks.length === 0 ? {} : { blocks }),
-          ...(conversation.taskId && input.clientId ? { clientId: id } : {}),
-          ...(conversation.taskId && input.mode === "queue"
-            ? { delivery: "queue" }
-            : {}),
+          // Activity consumers use the original client correlation id when supplied.
+          ...(scheduler && input.clientId ? { clientId: id } : {}),
+          ...(scheduler && input.mode === "queue" ? { delivery: "queue" } : {}),
           // Who on a chat platform wrote it, so the reply can be sent back there.
           ...(input.channel === undefined ? {} : { channel: input.channel }),
         },
       });
     };
     const replies: MessageRecord[] = [];
-    // The board records a reference in the same transaction. Its run_queued
-    // event reserves the reply once the scheduler has assigned a run ID.
-    const direct = !taskId && this.#conversations.directChat(conversation.id);
+    // All input is recorded once. A scheduler reserves the reply later,
+    // after its gates have passed. Either path queues the original row.
     const reserve = (
       row: MessageRecord,
       agentId: string,
       queued = input.mode === "queue",
     ) => {
+      if (scheduler) return this.queue.add(row);
       const reply = this.#timeline.reply(conversation.id, agentId, row);
       if (direct && queued) this.queue.add(row, reply);
       replies.push(reply);
     };
-    const message =
-      taskId && scheduler
-        ? scheduler.record(taskId, () => {
-            const row = write();
-            if (!planned.some((target) => target.join)) this.queue.add(row);
-            return row;
-          })
-        : this.#store.transaction(() => {
-            const row = write();
-            for (const target of planned)
-              if (!target.join) reserve(row, target.agentId);
-            return row;
-          });
-
+    const record = () => {
+      const row = write();
+      for (const target of planned)
+        if (!target.join) reserve(row, target.agentId);
+      return row;
+    };
+    const message = scheduler
+      ? scheduler.record(record)
+      : this.#store.transaction(record);
     const joined: string[] = [];
     for (const { agentId, join: running } of planned) {
       if (!running) continue;
-      if (await this.trySteer(running, message, agentId)) {
-        joined.push(agentId);
-        continue;
-      }
+      if (await this.trySteer(running, message, agentId)) joined.push(agentId);
     }
     if (joined.length !== planned.filter((target) => target.join).length)
       this.#store.transaction(() => {
@@ -477,11 +460,9 @@ export class Engine {
             .map((target) => target.agentId),
           joined,
         });
-        if (scheduler) this.queue.add(message);
-        else
-          for (const { agentId, join } of planned)
-            if (join && !joined.includes(agentId))
-              reserve(message, agentId, true);
+        for (const { agentId, join } of planned)
+          if (join && !joined.includes(agentId))
+            reserve(message, agentId, true);
       });
     if (scheduler && !joined.length) scheduler.pump();
     const queueText = command ?? message.text;
@@ -496,7 +477,7 @@ export class Engine {
     this.#changed([conversation.id]);
     // After the row is written, whichever way the words came (a client's call, or a chat
     // platform's): a chat of one is named after the first thing said in it. Never waited for.
-    if (!taskId) this.#onUserMessage?.(conversation.id, message.id);
+    if (!scheduler) this.#onUserMessage?.(conversation.id, message.id);
     return this.#sent(this.#timeline.get(message.id) ?? message);
   }
 
@@ -525,7 +506,11 @@ export class Engine {
     const running = this.#running.get(laneKey(conversationId, agentId));
     if (!running) return;
     const reply = this.#timeline.get(running.replyId);
-    if (reply && reply.status !== "stopping" && !reply.data.taskReport)
+    if (
+      reply &&
+      reply.status !== "stopping" &&
+      !this.#scheduleOf(reply)?.reported(reply)
+    )
       return running;
   }
 
@@ -582,7 +567,10 @@ export class Engine {
   /* ---------------------------------------------------------------- stop */
 
   /** Stop one reply, or every reply in flight in a conversation. Returns the rows as they now read. */
-  stop(conversationId: string, messageId?: string): MessageView[] {
+  async stop(
+    conversationId: string,
+    messageId?: string,
+  ): Promise<MessageView[]> {
     this.#conversations.require(conversationId);
     const rows =
       messageId === undefined
@@ -593,7 +581,7 @@ export class Engine {
               row.conversationId === conversationId &&
               IN_FLIGHT.includes(row.status),
           );
-    const stopped = rows.flatMap((row) => this.#stopRow(row));
+    const stopped = await this.#stopRows(rows);
     if (stopped.length > 0) this.#changed([conversationId]);
     return stopped;
   }
@@ -614,13 +602,14 @@ export class Engine {
   }
 
   /** Stop everything an agent has in flight, everywhere. */
-  stopAgent(agentId: string): void {
-    const touched = new Set<string>();
-    for (const row of this.#timeline.active()) {
-      if (row.agentId !== agentId || row.data.taskRunId) continue;
-      if (this.#stopRow(row).length > 0) touched.add(row.conversationId);
-    }
-    if (touched.size > 0) this.#changed([...touched]);
+  async stopAgent(agentId: string): Promise<void> {
+    const stopped = await this.#stopRows(
+      this.#timeline
+        .active()
+        .filter((row) => row.agentId === agentId && !this.#scheduleOf(row)),
+    );
+    if (stopped.length)
+      this.#changed([...new Set(stopped.map((row) => row.conversationId))]);
   }
 
   /* ---------------------------------------------------------------- context */
@@ -716,6 +705,7 @@ export class Engine {
    * start another turn, even when its replacement has already finished. */
   retry(conversationId: string, replyId: string): SendResult {
     const conversation = this.#conversations.require(conversationId);
+    const scheduler = this.#scheduleFor(conversation);
     const failed = this.#timeline.get(replyId);
     const source = failed?.replyToId && this.#timeline.get(failed.replyToId);
     if (
@@ -726,7 +716,7 @@ export class Engine {
       failed.status !== "failed" ||
       failed.author !== "agent" ||
       !failed.agentId ||
-      failed.data.taskReport ||
+      scheduler?.reported(failed) ||
       failed.data.event === "task_result" ||
       !source ||
       source.conversationId !== conversationId ||
@@ -749,28 +739,8 @@ export class Engine {
     )
       throw new Refusal("busy", "Only the latest failed reply can be retried.");
     this.#wakeThere(conversation);
-    if (conversation.taskId) {
-      if (!this.#taskMessages || typeof failed.data.taskRunId !== "string")
-        throw new Refusal("task_unavailable", "The task is unavailable.");
-      const ids = failed.data.inputIds;
-      const inputs =
-        Array.isArray(ids) && ids.length
-          ? ids.map((id) => {
-              const row = typeof id === "string" && this.#timeline.get(id);
-              if (
-                !row ||
-                row.conversationId !== conversationId ||
-                row.kind !== "message"
-              )
-                throw new Refusal(
-                  "unknown_message",
-                  "An input of this turn is missing.",
-                );
-              return row;
-            })
-          : [source];
-      this.#taskMessages.retry(conversation.taskId, inputs);
-    } else {
+    if (scheduler) scheduler.retry(failed, source);
+    else {
       const agentId = failed.agentId;
       const reply = this.#store.transaction(() => {
         const row = this.#timeline.reply(conversationId, agentId, source);
@@ -814,7 +784,7 @@ export class Engine {
       throw new Refusal("empty", "there is nothing in the message to send");
 
     // Stop what is still running, then wait for its lanes so the rows can be deleted.
-    this.stop(conversation.id);
+    await this.stop(conversation.id);
     const lane = `${conversation.id}\u0000`;
     await settlesWithin(
       Promise.all(
@@ -884,8 +854,27 @@ export class Engine {
     return this.#sent(this.#timeline.get(message.id) ?? message);
   }
 
+  /** Aborting a turn can immediately deliver the next held input. Withdraw those first. */
+  async #stopRows(rows: MessageRecord[]): Promise<MessageRecord[]> {
+    const withdrawals: Promise<boolean>[] = [];
+    const queued = new Map<string, MessageRecord[]>();
+    for (const row of rows) {
+      if (row.status === "queued")
+        queued.set(row.id, this.#stopRow(row, withdrawals));
+    }
+    if (withdrawals.length)
+      await settlesWithin(Promise.all(withdrawals), this.#stopGraceMs);
+    return rows.flatMap(
+      (row) =>
+        queued.get(row.id) ?? this.#stopRow(this.#timeline.get(row.id) ?? row),
+    );
+  }
+
   /** A reply stops. One waiting for its turn ends now; one running is told to stop and ends when its run does. */
-  #stopRow(row: MessageRecord): MessageRecord[] {
+  #stopRow(
+    row: MessageRecord,
+    withdrawals: Promise<boolean>[] = [],
+  ): MessageRecord[] {
     if (
       row.author !== "agent" ||
       row.agentId === null ||
@@ -893,20 +882,15 @@ export class Engine {
     )
       return [];
     if (row.status === "stopping") return [row];
-    const runId = row.data.taskRunId;
-    const { taskId } = this.#conversations.require(row.conversationId);
-    // Withdraw scheduled work and mark the run as interrupted. The same
-    // running turn below handles cancellation for either kind of chat.
-    if (taskId && typeof runId === "string" && this.#taskMessages)
-      this.#taskMessages.stop(taskId, runId);
+    const schedule = this.#scheduleOf(row);
+    if (schedule) schedule.stop(row);
     else if (row.status === "queued") {
-      const sessionId =
-        row.agentId === null
-          ? undefined
-          : this.#conversations.participant(row.conversationId, row.agentId)
-              ?.sessionId;
+      const sessionId = this.#conversations.participant(
+        row.conversationId,
+        row.agentId,
+      )?.sessionId;
       if (sessionId != null)
-        void this.#sessions.withdrawHold(sessionId, row.id);
+        withdrawals.push(this.#sessions.withdrawHold(sessionId, row.id));
       this.#timeline.transition(row.id, ["queued"], "stopped");
       return [this.#timeline.get(row.id) ?? row];
     }
@@ -947,7 +931,7 @@ export class Engine {
       const files = filesOfRow(trigger);
       if (handing.images && files.length > 0) {
         const told = await this.#attachments.tell(
-          attachmentOwner(conversation),
+          this.#owner(conversation),
           files,
           handing.onThisMachine,
           { machineId: agent.machineId, images: handing.images },
@@ -991,7 +975,7 @@ export class Engine {
     replyId: string,
   ): void {
     const key = laneKey(conversationId, agentId);
-    void this.#serial(conversationId, agentId, async () => {
+    void this.inSequence(conversationId, agentId, async () => {
       try {
         const sessionId = this.#conversations.participant(
           conversationId,
@@ -1115,7 +1099,7 @@ export class Engine {
 
   /** Queue a reply behind whatever its member's lane is doing. */
   #schedule(conversationId: string, agentId: string, replyId: string): void {
-    void this.#serial(conversationId, agentId, () =>
+    void this.inSequence(conversationId, agentId, () =>
       this.#execute(replyId),
     ).catch((error: unknown) =>
       this.#warn(`[conversations] a reply could not run: ${messageOf(error)}`),
@@ -1124,7 +1108,7 @@ export class Engine {
 
   /** Queue work behind this member's previous turn. A failure belongs to that
    * turn alone and never prevents the next one from starting. */
-  #serial<T>(
+  inSequence<T>(
     conversationId: string,
     agentId: string,
     work: () => Promise<T>,
@@ -1194,8 +1178,11 @@ export class Engine {
   /** Stop an agent's reply in flight and wait until that lane has ended. */
   async #halt(conversationId: string, agentId: string): Promise<void> {
     const key = laneKey(conversationId, agentId);
-    for (const row of this.#timeline.active(conversationId))
-      if (row.agentId === agentId) this.#stopRow(row);
+    await this.#stopRows(
+      this.#timeline
+        .active(conversationId)
+        .filter((row) => row.agentId === agentId),
+    );
     await (this.#chains.get(key) ?? Promise.resolve());
   }
 
@@ -1263,14 +1250,8 @@ export class Engine {
     const verbatim = transferred === undefined && command !== undefined;
 
     const session = this.#sessions.ensure(agent, conversation.id, project.path);
-    if (participant.sessionId === null)
-      this.#conversations.setSession(conversation.id, agent.id, session.id);
-
-    // A stop may have arrived while the briefing was being prepared.
-    if (!this.#timeline.transition(replyId, ["queued"], "working")) return;
-    this.#conversations.setSeen(conversation.id, agent.id, told.seen);
     try {
-      await this.#runTurn(
+      await this.turn(
         {
           session,
           agent: this.#snapshot(agent, conversation),
@@ -1282,138 +1263,71 @@ export class Engine {
             : `${this.#projectsNote(conversation)}${told.text}`,
           images: told.images,
           go: () => this.#timeline.get(replyId)?.status === "working",
-          direct,
-          verbatim,
           compact: verbatim && command !== undefined && bareCompact(command),
-          additionalDirectories: this.#extraDirectories(conversation),
+          options: {
+            hostQuestions: direct,
+            verbatim,
+            ...(direct ? { origin: USER_ORIGIN } : {}),
+            additionalDirectories: this.#extraDirectories(conversation),
+          },
         },
-        { conversation, reply, agent },
+        { conversation, reply, agent, seen: told.seen },
       );
     } catch {
       // The failure is already recorded on the reply.
     }
   }
 
-  /** A task can prepare its first brief only after the runtime has confirmed
-   * whether it could keep the previous session. Reviews have no chat reply. */
-  async prepareTask(input: {
-    taskId: string;
-    runId: string;
-    agent: AgentSnapshot;
-    name: string;
-    conversationId: string;
-    reviewing: boolean;
-    onSession: TaskExecution["onSession"];
-    source:
-      | { cwd: string; existing: string | null }
-      | { resume: string | null };
-  }): Promise<TaskExecution | { gone: string }> {
-    const { taskId, runId, agent, name, source, conversationId } = input;
-    const work = {
-      runId,
-      agent,
-      name,
-      conversationId,
-      reviewing: input.reviewing,
-      onSession: input.onSession,
-    };
-    if ("resume" in source) {
-      const session = source.resume
-        ? this.#sessions.get(source.resume)
-        : undefined;
-      if (
-        !session ||
-        session.conversationId !== conversationId ||
-        session.taskId !== taskId ||
-        session.agentId !== agent.id
-      )
-        return { gone: "its session was never opened" };
-      const taken = await this.#sessions.resumeTask(session, agent, runId);
-      if ("gone" in taken) {
-        await this.#sessions.recoverUsage(session.id, runId, agent.machineId);
-        return { gone: taken.why };
-      }
-      return { ...work, session, live: taken.live, resumed: taken.outcome };
-    }
-    const record = this.#sessions.ensure(
-      agent,
-      conversationId,
-      source.cwd,
-      source.existing,
-    );
-    const live = await this.#sessions.open(record, agent, name, {
-      hostQuestions: !input.reviewing,
-    });
-    work.onSession(live.record.id, live.record.cwd);
-    return { ...work, live, session: live.record };
-  }
-
-  finishTaskExecution(work: TaskExecution): void {
-    this.#sessions.runOver(work.session.id);
-  }
-
-  detachRemote(): void {
-    this.#sessions.detachRemote();
-  }
-
-  /** Worktree and dependency gates have been satisfied. Use the same per-member
-   * queue and turn as a chat, with the task's session and MCP tools. */
-  async taskTurn(
-    work: TaskExecution,
-    prompt: string,
-    images: readonly InputImage[],
-    go: () => boolean,
-  ) {
-    const { conversationId: id, runId, agent } = work;
-    const request = { prompt, images, go };
-    if (work.reviewing) return this.#runTurn(work, request);
-    return this.#serial(id, agent.id, async () => {
-      const conversation = this.#conversations.require(id);
-      const trigger = this.#timeline.lastTaskRequest(id)!;
-      const reply =
-        this.#timeline.active(id).find((row) => row.data.taskRunId === runId) ??
-        this.#timeline.reply(id, agent.id, trigger);
-      this.#timeline.setData(reply.id, {
-        ...reply.data,
-        taskRunId: runId,
-        ...(work.inputIds?.length ? { inputIds: work.inputIds } : {}),
-      });
-      this.#timeline.transition(reply.id, ["queued"], "working");
-      this.#conversations.setSession(id, agent.id, work.session.id);
-      this.#conversations.setSeen(id, agent.id, trigger.seq);
-      return this.#runTurn(work, request, { conversation, reply, agent });
-    });
-  }
-
-  /** One lifecycle for an ordinary reply, an executor turn and a resumed turn. */
-  async #runTurn(
-    work: Execution | TaskExecution,
+  /** Run one admitted turn. A private turn has controls and usage but no
+   * chat row. All visible replies share the same state transitions. */
+  async turn(
+    work: Execution,
     input: {
       prompt: string;
       images: readonly InputImage[];
       go: () => boolean;
-      direct?: boolean;
-      verbatim?: boolean;
       compact?: boolean;
-      additionalDirectories?: string[];
+      options: TurnOptions;
     },
-    target?: {
-      conversation: ConversationRecord;
-      reply: MessageRecord;
-      agent: AgentSnapshot;
-    },
+    destination:
+      | { privateId: string }
+      | {
+          conversation: ConversationRecord;
+          reply: MessageRecord;
+          agent: AgentSnapshot;
+          seen: number;
+        },
   ): Promise<RunOutcome & { failureText?: string }> {
     const { session, agent, name } = work;
-    const task = "runId" in work ? work : undefined;
-    const replyId = target?.reply.id ?? task?.runId;
-    if (!replyId) throw new Error("Missing turn identity");
+    const target = "reply" in destination ? destination : undefined;
+    const replyId =
+      "reply" in destination ? destination.reply.id : destination.privateId;
+    if (target) {
+      // A stop may arrive while files are loading. A reattached turn is
+      // already running and must be drained even if a stop is pending.
+      if (
+        !this.#timeline.transition(replyId, ["queued"], "working") &&
+        work.resumed === undefined
+      )
+        return { end: { status: "aborted" }, rows: [] };
+      this.#conversations.setSession(
+        target.conversation.id,
+        agent.id,
+        session.id,
+      );
+      this.#conversations.setSeen(
+        target.conversation.id,
+        agent.id,
+        target.seen,
+      );
+    }
     const running = new Running(this.#sessions, replyId, session.id);
     work.active = running;
     const key = target && laneKey(target.conversation.id, agent.id);
     if (target && key) {
       this.#running.set(key, running);
       this.#changed([target.conversation.id]);
-      if (!task)
+      if (!this.#scheduleFor(target.conversation))
         this.#onWorking?.(
           this.#timeline.get(running.replyId) ?? target.reply,
           target.conversation,
@@ -1430,20 +1344,13 @@ export class Engine {
           runFrom: number;
         }) => {
           running.sessionId = sessionId;
-          if (task) {
-            task.onInputStarted?.();
-            task.onInputStarted = undefined;
-            // A runtime can disappear between turns. Follow a reopened or
-            // replacement session for cancellation, SSH recovery and usage.
-            const opened = this.#sessions.live(sessionId);
-            if (opened) {
-              task.live = opened;
-              if (task.session.id !== sessionId) {
-                task.session = opened.record;
-                task.onSession(sessionId, opened.record.cwd);
-              }
-            }
+          // A runtime can reopen in a replacement session between turns.
+          const opened = this.#sessions.live(sessionId);
+          if (opened) {
+            work.live = opened;
+            work.session = opened.record;
           }
+          work.onStart?.(work.session);
           if (!target) return;
           const row = this.#timeline.get(running.replyId);
           if (!row) return;
@@ -1456,26 +1363,19 @@ export class Engine {
           this.#changed([row.conversationId]);
         },
         images: input.images,
-        hostQuestions: task ? !task.reviewing : !!input.direct,
+        ...input.options,
         ...(target
           ? {
               onAsk: (ask: ChatAsk | null) =>
                 this.#asked(target.conversation.id, running.replyId, ask),
             }
           : {}),
-        ...(task
-          ? { taskRunId: task.runId }
-          : {
-              verbatim: !!input.verbatim,
-              ...(input.direct ? { origin: USER_ORIGIN } : {}),
-              additionalDirectories: input.additionalDirectories ?? [],
-            }),
       };
       let outcome: RunOutcome;
-      if (task && task.resumed !== undefined) {
-        const resumed = task.resumed;
+      if (work.resumed !== undefined) {
+        const resumed = work.resumed;
         if (resumed && !input.go()) running.stop();
-        task.resumed = undefined;
+        work.resumed = undefined;
         outcome = resumed
           ? await resumed
           : { end: { status: "completed" }, rows: [] };
@@ -1494,7 +1394,7 @@ export class Engine {
         work.session = result.record;
         outcome = result;
       }
-      if (task?.live.detached && outcome.end.status === "aborted")
+      if (work.live?.detached && outcome.end.status === "aborted")
         return outcome;
       const failure =
         outcome.end.status === "failed"
@@ -1743,7 +1643,8 @@ export class Engine {
     // What the run did with tools, and the order of its steps, stay on the row, so the page draws
     // it after the run as it did during it.
     const kept = replyOf(outcome.rows);
-    const reported = current.data.taskReport === true;
+    const scheduler = this.#scheduleFor(conversation);
+    const reported = scheduler?.reported(current);
     // The executor may add a closing sentence after finish_task. Keep it
     // in the process along with the calls, never as another chat answer.
     if (reported && kept.text && kept.text !== current.text)
@@ -1787,7 +1688,7 @@ export class Engine {
         thinking: kept.thinking,
         data: { ...base, ...activity },
       });
-      if (!conversation.taskId && outcome.end.status === "completed") {
+      if (!scheduler && outcome.end.status === "completed") {
         const finished = this.#timeline.get(reply.id) ?? reply;
         this.#wake(finished, agent, conversation);
         this.#onReply?.(finished, conversation);
@@ -1804,7 +1705,7 @@ export class Engine {
     const base = { ...current.data };
     delete base.ask;
     const said = messageOf(error);
-    if (current.data.taskReport === true)
+    if (this.#scheduleOf(current)?.reported(current))
       this.#timeline.finish(reply.id, { status: "done" });
     else if (error instanceof Unavailable)
       this.#timeline.finish(reply.id, {
@@ -1901,7 +1802,7 @@ export class Engine {
       handed.set(
         row.id,
         await this.#attachments.tell(
-          attachmentOwner(conversation),
+          this.#owner(conversation),
           files,
           handing.onThisMachine,
           { machineId: me.machineId, images: handing.images },
@@ -1958,7 +1859,7 @@ export class Engine {
   ): Promise<Briefing & { images: readonly InputImage[] }> {
     // The task scheduler delivers each pending message explicitly. Replaying
     // unseen rows here would leak queued messages into an earlier steer.
-    const rows = conversation.taskId
+    const rows = this.#scheduleFor(conversation)
       ? [trigger]
       : this.#timeline.after(conversation.id, participant.lastSeq);
     const shown = rows.some((row) => row.id === trigger.id)
@@ -2033,7 +1934,7 @@ export class Engine {
     const touched = new Set<string>();
     for (const row of this.#timeline.active()) {
       // Queued inputs belong to their lane. Task runs stop through the scheduler.
-      if (row.status === "queued" || row.data.taskRunId) continue;
+      if (row.status === "queued" || this.#scheduleOf(row)) continue;
       if (this.#stopRow(row).length > 0) touched.add(row.conversationId);
     }
     const drained = Promise.all([...this.#chains.values()]);

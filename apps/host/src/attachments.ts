@@ -49,7 +49,7 @@ import { newId, type Row, type Store } from "./store";
 import { Refusal } from "./wire";
 
 /** Who a file was uploaded for: the conversation of a message, or the task of a comment. */
-interface AttachmentOwner {
+export interface AttachmentOwner {
   kind: "conversation" | "task";
   id: string;
 }
