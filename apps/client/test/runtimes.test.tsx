@@ -266,6 +266,18 @@ test("Orca runtime logos keep their own colours or take the theme ink", () => {
   expect(runtimeLogo("acp.custom", "Unknown")).toBe(undefined);
 });
 
+test("external runtimes without a bundled icon fall back to initials", () => {
+  for (const [id, label] of [
+    ["acp.gemini", "Gemini CLI"],
+    ["acp.goose", "Goose"],
+    ["acp.cline", "Cline"],
+    ["acp.github-copilot", "GitHub Copilot"],
+  ]) {
+    expect(runtimeLogo(id, id)).toBe(undefined);
+    expect(runtimeLogo("acp.custom", label)).toBe(undefined);
+  }
+});
+
 test("Antigravity uses agy acp --login and its bundled mark", async () => {
   expect(LOGIN_COMMANDS.antigravity).toBe("agy acp --login");
   const logo = runtimeLogo("antigravity", "Antigravity");

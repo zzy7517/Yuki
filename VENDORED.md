@@ -35,8 +35,6 @@ This revision applies to the icons only. Brand names and marks belong to their r
   Droid) and `src/renderer/src/components/agent/icons/agent-icon-glyphs.tsx` (Pi, OpenCode, Grok,
   Aider). JSX attributes were converted to SVG, React sizing and class props were removed, and
   the Claude mark uses Orca's default orange. The client tints `currentColor` with the theme ink.
-- The other external agent marks in that file come from `@lobehub/icons-static-svg` 1.104.0
-  ([MIT licence](scripts/vendor/lobehub-LICENSE), copyright 2023 LobeHub).
 
 ## nsh — longbridge/nsh, Apache-2.0
 
