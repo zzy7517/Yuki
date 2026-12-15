@@ -105,6 +105,11 @@ it("upgrades a pre-chat database once, preserving files, comments and continued 
       const chat =
         world.host.product.tasks.board.detail("t")!.executionConversationId!;
       await world.follow(`conversations.${chat}`);
+      expect(
+        db.get(
+          "SELECT conversation_id,task_id,purpose FROM session WHERE id='s'",
+        ),
+      ).toEqual({ conversation_id: chat, task_id: null, purpose: "chat" });
       const history = world.timeline(chat);
       expect(history.map((m) => m.text)).toEqual([
         "Read the brief.",
@@ -220,3 +225,54 @@ it.each([28, 29])(
     }
   },
 );
+
+it("moves v30 task sessions and usage to the execution chat without changing the origin chat or run", () => {
+  const dir = mkdtempSync(join(tmpdir(), "yuki-session-owner-"));
+  const store = oldStore(dir, 30);
+  try {
+    store.db.exec(`
+      INSERT INTO conversation(id,project_id,task_id,kind,name,created_at,updated_at)
+        VALUES ('origin','p',NULL,'group','Origin',1,1), ('execution','p','t','group','Execution',1,1);
+      UPDATE task SET origin_conversation_id='origin' WHERE id='t';
+      INSERT INTO session(id,agent_id,conversation_id,task_id,purpose,runtime,cwd,created_at,updated_at)
+        VALUES ('chat','ada','origin',NULL,'chat','claude','.',1,1),
+               ('work','ada',NULL,'t','task','claude','.',2,3);
+      INSERT INTO participant(conversation_id,agent_id,session_id,invited_at)
+        VALUES ('origin','ada','chat',1), ('execution','ada','work',2);
+      INSERT INTO task_run(id,task_id,session_id,status,created_at) VALUES ('run','t','work','completed',2);
+      INSERT INTO usage(at,session_id,agent_id,task_id,task_run_id,provider,model,status,total)
+        VALUES (3,'work','ada','t','run','claude','test','ok',42);
+    `);
+    applyMigrations(store.db, migrations);
+    expect(
+      store.all(
+        "SELECT id,conversation_id,task_id,purpose FROM session ORDER BY id",
+      ),
+    ).toEqual([
+      { id: "chat", conversation_id: "origin", task_id: null, purpose: "chat" },
+      {
+        id: "work",
+        conversation_id: "execution",
+        task_id: null,
+        purpose: "chat",
+      },
+    ]);
+    expect(
+      store.get("SELECT conversation_id,task_id,task_run_id,total FROM usage"),
+    ).toEqual({
+      conversation_id: "execution",
+      task_id: "t",
+      task_run_id: "run",
+      total: 42,
+    });
+    expect(store.value("SELECT session_id FROM task_run WHERE id='run'")).toBe(
+      "work",
+    );
+    expect(store.all("PRAGMA foreign_key_check")).toEqual([]);
+    store.run("DELETE FROM task WHERE id='t'");
+    expect(store.all("SELECT id FROM session")).toEqual([{ id: "chat" }]);
+  } finally {
+    store.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

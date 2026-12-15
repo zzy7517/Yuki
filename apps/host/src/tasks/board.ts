@@ -147,7 +147,10 @@ interface Fields {
 }
 
 interface TaskBoardDeps {
-  chats: Pick<TaskChats, "append" | "runEvent" | "id" | "updateRequest">;
+  chats: Pick<
+    TaskChats,
+    "report" | "append" | "runEvent" | "id" | "updateRequest"
+  >;
   /** The transaction the rows are written in: a task and the activity it leaves are one write. */
   store: Pick<Store, "transaction">;
   usageBrief?:
@@ -774,7 +777,14 @@ export class TaskBoard {
     return this.#detailOf(this.#existing(task.id));
   }
 
-  /** Client sends, MCP reports and answers all live on the conversation timeline.
+  report(id: string, runId: string, summary: string, actor: TaskActor): void {
+    this.#commit(id, "changed", () => {
+      const messageId = this.#deps.chats.report(id, runId, summary, actor);
+      this.#deps.tasks.record(id, "comment", actor, { messageId });
+    });
+  }
+
+  /** Client sends, progress notes and answers all live on the conversation timeline.
    * The board retains an ordered reference for inbox, archive and get_task. */
   async postMessage(
     id: string,

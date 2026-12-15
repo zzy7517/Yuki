@@ -1,29 +1,15 @@
 import { corner, Skin } from "../../components/window-style";
 import type {
-  AttachmentView,
   BoardTaskDetail,
   CaptainOperationView,
-  ConversationInfo,
-  HistoryResult,
   InteractionView,
-  MemberView,
   MessageView,
   ProjectView,
-  TimelineSection,
 } from "@eta/client-contracts";
 import type { JSX, Signal, ViewRef } from "nsh";
 import type { Layout } from "../../components";
 import type { PanelTab } from "./conversation-panel";
-import {
-  cleanup,
-  computed,
-  effect,
-  lifecycle,
-  signal,
-  untracked,
-  View,
-  windowSize,
-} from "nsh";
+import { cleanup, effect, signal, untracked, View, windowSize } from "nsh";
 import { useDesktopPanel } from "../../app/desktop-panel";
 import { paneWidth } from "../../app/pane-width";
 import {
@@ -57,7 +43,6 @@ import { uiText, useText } from "../../i18n";
 import { CaptainFace } from "../../navigation/captain";
 import { RailButton } from "../../navigation/rail-controls";
 import { conversationProjects } from "../../services/bindings";
-import { shouldMarkRead } from "../../services/unread";
 import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 import { useSshHosts } from "../../services/ssh-hosts";
@@ -66,7 +51,6 @@ import { isActiveRunStatus } from "../tasks/run-state";
 import { flashQuestion, PendingStrip, pendingStripHeight } from "./approvals";
 import { CardKeys, type CardRef } from "./card-keys";
 import { Composer } from "./composer";
-import { openComposerDraft, placedNow, retryOutgoing } from "./composer-draft";
 import { PhoneConversationInfo } from "./conversation-info";
 import {
   ConversationPanel,
@@ -74,11 +58,10 @@ import {
   waitingProposals,
 } from "./conversation-panel";
 import { ConversationTimeline } from "./conversation-timeline";
-import { indexInserts, InsertMessage } from "./insert-message";
-import { keptMessages } from "./kept-messages";
+import { createConversationState } from "./conversation-state";
+import { InsertMessage } from "./insert-message";
 import { rememberChatAgent } from "./last-chat-agent";
 import { InviteAgents, StewardMenu } from "./members";
-import { deliveries, outgoingRow, waitsForOf } from "./outbox";
 import { QuestionDialog } from "./pending";
 import { questionRowIndex, questionSource } from "./question-row";
 import { RemoveMember } from "./remove-member";
@@ -88,38 +71,6 @@ import { RunPanel } from "./run/run-panel";
 /** The toast that says a late insert went in, as wide as the app's toasts. */
 const lateInsertWidth = 356;
 const captionToolsLimit = "45%";
-
-const IN_FLIGHT_STATUSES = new Set<MessageView["status"]>([
-  "queued",
-  "working",
-  "waiting_for_input",
-  "stopping",
-]);
-
-/** Whether a stopped reply produced no text, thinking, tool calls, or non-steer steps. */
-function isEmptyStoppedReply(message: MessageView): boolean {
-  if (
-    message.author !== "agent" ||
-    message.kind !== "message" ||
-    message.status !== "stopped"
-  )
-    return false;
-  if (message.text.trim() !== "" || message.thinking.trim() !== "")
-    return false;
-  if (Array.isArray(message.data.activity) && message.data.activity.length > 0)
-    return false;
-  if (
-    Array.isArray(message.data.process) &&
-    message.data.process.some(
-      (step) =>
-        typeof step === "object" &&
-        step !== null &&
-        (step as { type?: unknown }).type !== "steer",
-    )
-  )
-    return false;
-  return true;
-}
 
 function FollowTask(props: { id: string }) {
   follow(() => `tasks.${props.id}`);
@@ -175,20 +126,30 @@ export function Conversation(props: {
   const quote = signal<{ conversationId: string; text: string } | undefined>(
     undefined,
   );
-  const older = signal<MessageView[]>([]);
-  const hasOlder = signal<boolean | undefined>(undefined);
-  const paging = signal(false);
+  const {
+    target,
+    info,
+    summary,
+    members,
+    stewardId,
+    timeline,
+    outbox,
+    messages,
+    indexed,
+    ownNewest,
+    deliveryRows,
+    atEnd,
+    history,
+    hasOlder,
+    paging,
+    forgetOlder,
+    runningReplies,
+    canRewrite,
+    canCompose,
+    archived,
+  } = createConversationState(props);
   const clearingContext = signal(false);
   const model = signal("");
-  const target = () =>
-    props.execution?.historyTarget ?? `conversations.${props.id}`;
-  follow(target);
-  const info = () => host.section<ConversationInfo>(target(), "info");
-  const summary = () => host.conversation(props.id);
-  const members = () =>
-    host.section<MemberView[]>(target(), "members") ??
-    summary()?.participants ??
-    [];
   const title = () =>
     props.execution?.title ??
     info()?.name ??
@@ -206,8 +167,6 @@ export function Conversation(props: {
       info() ?? summary() ?? { projectId: "", projectIds: [] },
       host.projects(),
     );
-  const stewardId = () => (info() ? info()!.stewardId : summary()?.stewardId);
-  const timeline = () => host.section<TimelineSection>(target(), "timeline");
   const approvals = () =>
     host
       .list<CaptainOperationView>("captain", "operations")
@@ -244,199 +203,6 @@ export function Conversation(props: {
           task.runStatus !== null &&
           isActiveRunStatus(task.runStatus),
       );
-  const held = () => timeline()?.held ?? [];
-  /*
-   * A message that waits for a lane is not in the conversation yet, and neither is the reply the
-   * host queued for it. The host leaves the message out of the window but not the reply rows under
-   * it (they carry no `held` of their own), so they are held back here: otherwise the transcript
-   * draws an empty turn, as if the message had gone out. Both stay in the lane above the composer
-   * until a lane takes the message.
-   */
-  const keep = keptMessages();
-  /*
-   * The reader's messages on their way (the outbox the composer sends from, and the ones the host
-   * took whose row has not come yet). One that goes into the conversation is a row at the end of
-   * the transcript under the id the host will give it, so the host's row takes its place without
-   * the list moving; one that will wait is in the queue above the composer.
-   */
-  const outbox = openComposerDraft(host.address()!.origin, props.id);
-  const shownIds = computed(
-    () =>
-      new Set(
-        [...(timeline()?.messages ?? []), ...held()].map(
-          (message) => message.id,
-        ),
-      ),
-  );
-  const onTheWay = computed(() =>
-    deliveries({
-      outgoing: outbox.value().outgoing,
-      landed: outbox.landed(),
-      shown: shownIds(),
-    }),
-  );
-  // The host's rows came: they show from now on.
-  effect(() => outbox.settle([...shownIds()]));
-  // When a live reply stops before producing any text, thinking, or tool steps, hand its tail
-  // user prompt to the composer so it can be restored into an empty box (or kept if a draft exists).
-  const seenStatuses = new Map<string, MessageView["status"]>();
-  const handledStopped = new Set<string>();
-  let statusFor = props.id;
-  effect(() => {
-    if (props.id !== statusFor) {
-      statusFor = props.id;
-      seenStatuses.clear();
-      handledStopped.clear();
-    }
-    if (props.execution) return;
-    const list = timeline()?.messages;
-    if (!list) return;
-    const newlyStopped: MessageView[] = [];
-    for (const row of list) {
-      const prev = seenStatuses.get(row.id);
-      if (
-        prev !== undefined &&
-        IN_FLIGHT_STATUSES.has(prev) &&
-        row.status === "stopped" &&
-        isEmptyStoppedReply(row)
-      )
-        newlyStopped.push(row);
-      seenStatuses.set(row.id, row.status);
-    }
-    for (const reply of newlyStopped) {
-      const triggerId = reply.replyToId;
-      if (!triggerId || handledStopped.has(triggerId)) continue;
-      const trigger = list.find((entry) => entry.id === triggerId);
-      if (
-        !trigger ||
-        trigger.author !== "user" ||
-        trigger.kind !== "message" ||
-        trigger.data.channel !== undefined
-      )
-        continue;
-      const tail = list.filter((entry) => entry.seq > trigger.seq);
-      if (
-        tail.length === 0 ||
-        !tail.every(
-          (entry) =>
-            entry.replyToId === trigger.id && isEmptyStoppedReply(entry),
-        )
-      )
-        continue;
-      handledStopped.add(trigger.id);
-      untracked(() =>
-        outbox.retracting.set({
-          id: trigger.id,
-          text: trigger.text,
-          attachments: Array.isArray(trigger.data.attachments)
-            ? (trigger.data.attachments as AttachmentView[])
-            : [],
-          blocks: Array.isArray(trigger.data.blocks)
-            ? (trigger.data.blocks as [number, number][])
-            : undefined,
-          mentions: trigger.mentions,
-        }),
-      );
-    }
-  });
-  // A message saved by an earlier run of the app is placed once its chat knows who is busy.
-  effect(() => {
-    const kind = info()?.kind ?? summary()?.kind;
-    const memberViews = members();
-    if (!kind || !memberViews.length || !outbox.ready()) return;
-    const unplaced = outbox.value().outgoing.filter((item) => !item.waitsFor);
-    if (!unplaced.length) return;
-    untracked(() =>
-      outbox.edit({
-        outgoing: outbox.value().outgoing.map((item) =>
-          item.waitsFor
-            ? item
-            : placedNow({
-                ...item,
-                at: item.at ?? Date.now(),
-                waitsFor: waitsForOf({
-                  kind,
-                  members: memberViews,
-                  steward: stewardId(),
-                  mentions: item.mentions,
-                  mode: item.mode === "queue" ? "queue" : "steer",
-                }),
-              }),
-        ),
-      }),
-    );
-  });
-  const deliveryActions = (id: string) => ({
-    onRetry: () =>
-      retryOutgoing(outbox, host, host.address()!.origin, props.id, id),
-    onEdit: () => {
-      const message = outbox.value().outgoing.find((item) => item.id === id);
-      if (message) outbox.editing.set(message);
-    },
-    onDiscard: () =>
-      outbox.edit({
-        outgoing: outbox.value().outgoing.filter((item) => item.id !== id),
-      }),
-  });
-  const sending = computed(() =>
-    onTheWay().filter((entry) => !entry.waitsFor.length),
-  );
-  const deliveryRows = computed(
-    () =>
-      new Map(
-        // One the host took is sent: it reads as sent while its row is on the way.
-        sending().flatMap((entry) =>
-          entry.landed
-            ? []
-            : [
-                [
-                  entry.message.id,
-                  {
-                    failure: entry.failure,
-                    ...deliveryActions(entry.message.id),
-                  },
-                ] as const,
-              ],
-        ),
-      ),
-  );
-  /** Messages this window sent: the transcript is taken to the end when one of them lands in it. */
-  const mine = signal<ReadonlySet<string>>(new Set());
-  effect(() => {
-    const ids = onTheWay().map((entry) => entry.message.id);
-    const known = untracked(mine);
-    if (ids.some((id) => !known.has(id))) mine.set(new Set([...known, ...ids]));
-  });
-  const messages = computed(() => {
-    const waiting = new Set(held().map((message) => message.id));
-    return keep([
-      ...[
-        ...new Map(
-          [...older(), ...(timeline()?.messages ?? [])].map((message) => [
-            message.id,
-            message,
-          ]),
-        ).values(),
-      ].filter(
-        (message) =>
-          !waiting.has(message.id) &&
-          !(
-            message.author === "agent" &&
-            (waiting.has(message.rootMessageId ?? "") ||
-              waiting.has(message.replyToId ?? ""))
-          ),
-      ),
-      ...sending().map((entry) => outgoingRow(props.id, entry.message)),
-    ]);
-  });
-  const indexed = computed(() => indexInserts(messages()));
-  /** The newest of this window's messages in the transcript, and whether it failed. */
-  const ownNewest = computed(() => {
-    const own = messages().findLast((message) => mine().has(message.id));
-    return (
-      own && `${own.id}${deliveryRows().get(own.id)?.failure ? ":failed" : ""}`
-    );
-  });
   const questionSourceOf = (item: InteractionView) =>
     questionSource(
       item,
@@ -483,59 +249,11 @@ export function Conversation(props: {
   });
   const phone = () => props.layout === "phone";
   const offline = () => phone() && host.disconnected();
-  // Read only while this chat is on screen, the window is focused, and the timeline is at its
-  // end. Opening another chat starts that judgment over.
-  const atEnd = signal(true);
-  let markedSeq = 0;
-  let markedFor = "";
   // The conversation's machine, where its agents work: said over the transcript while the link
   // to it is down, as the work there goes on all the same.
   const sshHosts = useSshHosts();
   const link = () => machineLinkOf(sshHosts(), project()?.machineId);
   const noCachedMessages = () => offline() && !messages().length;
-  effect(() => {
-    const id = props.id;
-    if (props.execution?.historyTarget) return;
-    if (id !== markedFor) {
-      markedFor = id;
-      markedSeq = 0;
-      atEnd.set(true);
-    }
-    const seq = timeline()?.messages.at(-1)?.seq ?? 0;
-    if (
-      !shouldMarkRead({
-        active: lifecycle() === "active",
-        atEnd: atEnd(),
-        connected: host.state().status === "open",
-        seq,
-        unread: summary()?.unread ?? 0,
-        markedSeq,
-      })
-    )
-      return;
-    markedSeq = seq;
-    void host
-      .call("conversations", "read", { conversationId: id, seq })
-      .catch(() => {
-        if (markedSeq === seq) markedSeq = 0;
-      });
-  });
-
-  async function history() {
-    if (paging()) return;
-    paging.set(true);
-    const page = await host.action(() =>
-      host.call<HistoryResult>("conversations", "history", {
-        conversationId: props.id,
-        beforeSeq: messages()[0]?.seq,
-      }),
-    );
-    if (page) {
-      older.update((list) => [...page.messages, ...list]);
-      hasOlder.set(page.hasMore);
-    }
-    paging.set(false);
-  }
   function openTask(id: string) {
     props.onTask(id);
     if (props.layout === "desktop") desktopPanel.set(true);
@@ -548,11 +266,7 @@ export function Conversation(props: {
   async function jumpTo(item: InteractionView) {
     const loaded = () => questionRowIndex(indexed().rows, item.replyId);
     if (item.replyId !== null)
-      while (
-        loaded() === undefined &&
-        (hasOlder() ?? timeline()?.hasMore) &&
-        !paging()
-      ) {
+      while (loaded() === undefined && hasOlder() && !paging()) {
         const before = messages().length;
         await history();
         if (messages().length === before) break;
@@ -572,11 +286,6 @@ export function Conversation(props: {
     // Nowhere to take the user (no loaded reply, no task matched yet): it is answered right here.
     questionId.set(item.id);
   }
-  /** Drop paged-in rows so a rewind's truncated timeline is not mixed with stale ones. */
-  function forgetOlder() {
-    older.set([]);
-    hasOlder.set(undefined);
-  }
   /**
    * Re-run from a user message: truncate what came after it and start the model again (optionally
    * with new wording once the composer has it).
@@ -595,7 +304,7 @@ export function Conversation(props: {
   /** Rewind deletes later messages. Only offer it for an explicit, loaded user source. */
   function retryFor(reply: MessageView) {
     if (
-      props.execution ||
+      !canRewrite() ||
       reply.status !== "failed" ||
       reply.kind !== "message" ||
       reply.author !== "agent" ||
@@ -632,12 +341,6 @@ export function Conversation(props: {
       mentions: message.mentions,
     });
   }
-  const archived = () => Boolean(info()?.archived ?? summary()?.archived);
-  const runningReplies = () =>
-    messages().some(
-      (message) =>
-        message.author === "agent" && IN_FLIGHT_STATUSES.has(message.status),
-    );
   const canResetContext = () =>
     !props.captain &&
     group() &&
@@ -829,9 +532,7 @@ export function Conversation(props: {
         <If when={detailed() && timeline()}>
           <Label variant="caption" tone="buttonInk" lines={1}>
             {uiText("explorerMessages", {
-              count:
-                String(messages().length) +
-                ((hasOlder() ?? timeline()?.hasMore) ? "+" : ""),
+              count: String(messages().length) + (hasOlder() ? "+" : ""),
             })}
           </Label>
         </If>
@@ -1024,7 +725,7 @@ export function Conversation(props: {
                 loaded={Boolean(timeline())}
                 noCachedMessages={noCachedMessages()}
                 hasMessages={messages().length > 0}
-                hasOlder={hasOlder() ?? timeline()?.hasMore}
+                hasOlder={hasOlder()}
                 paging={paging()}
                 phone={phone()}
                 compact={props.layout === "tablet" || props.alignComposer}
@@ -1066,7 +767,7 @@ export function Conversation(props: {
                 }
                 retryFor={retryFor}
                 onEditMessage={
-                  !props.execution && host.state().status === "open"
+                  canRewrite() && host.state().status === "open"
                     ? editMessage
                     : undefined
                 }
@@ -1133,13 +834,9 @@ export function Conversation(props: {
               </View>
             </If>
             {props.execution?.beforeComposer()}
-            <If
-              when={
-                !props.execution ||
-                (!props.execution.readOnly && members().length > 0)
-              }
-            >
+            <If when={canCompose()}>
               <Composer
+                draft={outbox}
                 id={props.id}
                 name={title()}
                 members={members()}
@@ -1149,14 +846,14 @@ export function Conversation(props: {
                   project()?.kind === "agent_home" ? undefined : project()?.id
                 }
                 blocked={
-                  (info()?.archived ?? summary()?.archived)
+                  archived()
                     ? "archived"
                     : (info() || summary()) && !members().length
                       ? "empty"
                       : undefined
                 }
                 onResolveBlock={() => {
-                  if (info()?.archived ?? summary()?.archived)
+                  if (archived())
                     void host.action(() =>
                       host.optimistic(props.id, { archived: false }, () =>
                         host.call("conversations", "update", {

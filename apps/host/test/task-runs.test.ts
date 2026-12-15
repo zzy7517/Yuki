@@ -620,6 +620,72 @@ const commentFrom = (who: string, number: number, body: string): string =>
 /* ---------------------------------------------------------------- starting and reporting */
 
 describe("a task's execution chat", () => {
+  it("shows one task answer when the runtime repeats its finish_task summary", async () => {
+    const close = latch();
+    const ada = model(async (turn, tools) => {
+      await turn.tool("inspect", "{}", () => "already set");
+      await served(tools).call("finish_task", {
+        summary: "No configuration is needed.",
+      });
+      await holdsUntil(turn, close);
+      turn.say("You can skip the configuration.");
+    });
+    const { world, task, conversation } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({ title: "Check the configuration" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await taskIs(world, made.id, "in_review");
+      await world.follow(`conversations.${chat}`);
+      const active = world
+        .timeline(chat)
+        .filter((row) => row.author === "agent");
+      expect(active).toMatchObject([
+        {
+          status: "working",
+          text: "No configuration is needed.",
+          data: { taskReport: true },
+        },
+      ]);
+      close.open();
+      const run = await runIs(world, made.id, "completed");
+      const replies = world
+        .timeline(chat)
+        .filter((row) => row.author === "agent");
+      expect(replies.map((row) => row.text)).toEqual([
+        "No configuration is needed.",
+      ]);
+      expect(ada.told).toHaveLength(1);
+      expect(replies[0]).toMatchObject({
+        id: active[0]!.id,
+        status: "done",
+        data: { taskRunId: run.id, activity: [{ name: "inspect" }] },
+      });
+      expect(
+        world.host.store.value(
+          "SELECT message_id FROM task_activity WHERE task_id=? AND kind='comment'",
+          made.id,
+        ),
+      ).toBe(replies[0]!.id);
+      expect(
+        world.host.product.tasks.board
+          .activity(made.id)
+          .filter((e) => e.kind === "comment"),
+      ).toMatchObject([{ body: "No configuration is needed.", data: {} }]);
+      expect(world.timeline(conversation.id)).toMatchObject([
+        {
+          text: "#1 Check the configuration\n\nNo configuration is needed.",
+          data: { event: "task_result", taskId: made.id },
+        },
+      ]);
+    } finally {
+      close.open();
+      await world.stop();
+    }
+  });
+
   it("opens projectless notes and tasks whose executor was deleted read-only", async () => {
     const ada = model(finishes("Should never run."));
     const { world, project } = await yard({
@@ -708,6 +774,11 @@ describe("a task's execution chat", () => {
         `UPDATE task_activity SET body = (SELECT text FROM message WHERE id=message_id), message_id=NULL
          WHERE task_id=? AND message_id IS NOT NULL`,
         made.id,
+      );
+      world.host.store.run(
+        "UPDATE session SET conversation_id=NULL, task_id=?, purpose='task' WHERE id=?",
+        made.id,
+        run.sessionId!,
       );
       world.host.store.run(
         "DELETE FROM conversation WHERE id=?",
@@ -984,7 +1055,12 @@ describe("a task's run", () => {
           "SELECT conversation_id, task_id, cwd FROM session WHERE id = ?",
           sessionId,
         ),
-      ).toEqual({ conversation_id: null, task_id: made.id, cwd: path });
+      ).toEqual({
+        conversation_id: world.host.product.tasks.board.detail(made.id)!
+          .executionConversationId,
+        task_id: null,
+        cwd: path,
+      });
       // The conversation's own member still points at no session: this one is nobody's side of it.
       expect(world.members(conversation.id)[0]!.sessionId).toBe(null);
 
@@ -2010,7 +2086,7 @@ describe("the queue", () => {
       expect(
         Number(
           world.host.store.value<number>(
-            "SELECT COUNT(*) FROM session WHERE task_id = ?",
+            "SELECT COUNT(*) FROM session s JOIN conversation c ON s.conversation_id=c.id WHERE c.task_id = ?",
             made.id,
           ),
         ),

@@ -138,7 +138,14 @@ function setup() {
     wire.dispose();
     db.close();
   });
-  const record = sessions.ensure(agent, { taskId: "t", existing: null }, dir);
+  db.exec(`
+    INSERT INTO machine(id,kind,name,created_at) VALUES('m','primary','local',1);
+    INSERT INTO project(id,machine_id,path,name,created_at,updated_at) VALUES('p','m','.','Project',1,1);
+    INSERT INTO conversation(id,project_id,task_id,name,kind,created_at,updated_at) VALUES('chat','p','t','Task','group',1,1);
+  `);
+  const record = sessions.ensure(agent, "chat", dir);
+  expect(record.taskId).toBe("t");
+  expect(sessions.of(agent.id, "chat")?.id).toBe(record.id);
   store.run(
     "INSERT INTO task_run(id,task_id,status,session_id,created_at,started_at) VALUES('r','t','running',?,?,?)",
     record.id,

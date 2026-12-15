@@ -1,0 +1,310 @@
+// A scheduled run's conversation, adapted from eta (MIT, see VENDORED.md).
+import type { InputImage } from "@botiverse/oar";
+import type { AgentMessage } from "@eta/client-contracts";
+import type { AgentSnapshot } from "../agents";
+import { MAX_IMAGES } from "../attachments";
+import type { Engine } from "../conversations/engine";
+import type { TaskExecution } from "../conversations/execution";
+import { Unavailable } from "../sessions";
+import { messageOf } from "../store";
+import { Refusal } from "../wire";
+import type { TaskBoard } from "./board";
+import type { TaskBriefing, Said, Where } from "./briefing";
+import type { RunFailure, RunRecord, TaskRunStore } from "./runs";
+import type { TaskRecord } from "./store";
+
+export const THE_RUN_FAILED =
+  "The run could not be carried out. Its own words are in the host's log.";
+export interface Ended {
+  status: "completed" | "failed" | "interrupted";
+  error?: string | undefined;
+  failure?: RunFailure | undefined;
+}
+
+const NUDGE =
+  "You stopped without calling finish_task. If the task is done, call finish_task now with a " +
+  "summary of where it stands. If you need the user to decide something, call ask_user: it ends " +
+  "this run and the task waits for their answer. Otherwise carry on.";
+
+function failureFromThrown(error: unknown): RunFailure | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error))
+    return undefined;
+  const code = error.code;
+  if (typeof code !== "string") return undefined;
+  if (code === "ENOENT")
+    return { code: "configuration_missing", retryable: false };
+  if (code === "EACCES" || code === "EPERM")
+    return { code: "permission", retryable: false };
+  return undefined;
+}
+
+/** What the session said last, for a run that did not say it on the task: the words of its last message. */
+function lastSaid(rows: readonly AgentMessage[]): string {
+  for (let at = rows.length - 1; at >= 0; at--) {
+    const row = rows[at];
+    if (row === undefined || row.role !== "assistant") continue;
+    return row.content
+      .map((block) => (block.type === "text" ? block.text : ""))
+      .join("");
+  }
+  return "";
+}
+
+interface Dependencies {
+  engine: Engine;
+  board: TaskBoard;
+  runs: TaskRunStore;
+  runtimeLabel(id: string, machineId?: string | null): string;
+  warn(message: string): void;
+}
+
+type Start = { where: Where[]; started: () => Said[] } | { resume: true };
+
+/** One scheduled run can need multiple turns. The chat engine owns each
+ * turn and its controls. Here we handle follow-ups, questions and the
+ * one reminder when the executor stops without submitting a report. */
+export class TaskConversation {
+  #execution?: TaskExecution;
+  readonly #pending: Said[] = [];
+  #read = false;
+  remote = false;
+  reported: boolean;
+  asked: boolean;
+  stopped?: "interrupt" | "closing" | "failed";
+  stopError?: string | undefined;
+
+  constructor(
+    private readonly deps: Dependencies,
+    private readonly run: RunRecord,
+    private readonly briefing: TaskBriefing,
+    private readonly closing: () => boolean,
+    resume: boolean,
+  ) {
+    this.reported = run.reported;
+    this.asked = run.asked;
+    this.remote = resume;
+    this.#read = resume;
+  }
+
+  get nativeId() {
+    return this.#execution?.session.nativeId;
+  }
+  get opened() {
+    return !!this.#execution;
+  }
+  stop(reason: "interrupt" | "closing" | "failed", error?: string) {
+    this.stopped ??= reason;
+    this.stopError ??= error;
+    this.#execution?.active?.stop();
+  }
+  remaining() {
+    return this.#read && !this.stopped ? this.#pending.splice(0) : undefined;
+  }
+  steer(said: Said) {
+    const active = this.#execution?.active;
+    if (!active) this.#pending.push(said);
+    else
+      void active.steer(said.text, said.images).then(
+        (accepted) => {
+          if (!accepted) this.#pending.push(said);
+        },
+        (error) => {
+          this.deps.warn(
+            `[tasks] could not steer run ${this.run.id}: ${messageOf(error)}`,
+          );
+          this.#pending.push(said);
+        },
+      );
+  }
+
+  async start(
+    task: TaskRecord,
+    agent: AgentSnapshot,
+    source: Start,
+  ): Promise<{ ended: Ended }> {
+    const { run } = this;
+    const { engine, runs } = this.deps;
+    const reviewing = run.agentId !== null;
+    const conversationId = engine.conversations.taskChatId(task.id);
+    if (conversationId === undefined)
+      return {
+        ended: {
+          status: "failed",
+          error: "The execution conversation is gone.",
+        },
+      };
+    const request = {
+      taskId: task.id,
+      runId: run.id,
+      agent,
+      name: `#${task.number} ${task.title}`,
+      conversationId,
+      reviewing,
+      onSession: (sessionId: string, cwd: string) =>
+        runs.setSession(run.id, sessionId, cwd),
+    };
+    const previous = run.continuesRunId
+      ? (runs.get(run.continuesRunId)?.sessionId ?? null)
+      : null;
+    let execution: TaskExecution;
+    try {
+      const taken = await engine.prepareTask({
+        ...request,
+        source:
+          "resume" in source
+            ? { resume: run.sessionId }
+            : { cwd: source.where[0]!.cwd, existing: previous },
+      });
+      if ("gone" in taken)
+        return {
+          ended: {
+            status: "interrupted",
+            error: `The host was restarted, and the run could not be read on from its machine (${taken.gone.replace(/[{}[\]<>]/g, "").slice(0, 120)}), so it is interrupted.`,
+          },
+        };
+      this.#execution = taken;
+      execution = taken;
+    } catch (error) {
+      return {
+        ended: this.#couldNotRun(
+          error,
+          run,
+          this.deps.runtimeLabel(agent.runtime, agent.machineId),
+        ),
+      };
+    }
+    try {
+      if ("resume" in source) return await this.#turns(execution, "", []);
+      if (this.stopped) return { ended: { status: "interrupted" } };
+      const words = [...source.started(), ...this.#pending.splice(0)];
+      this.#read = true;
+      const { prompt, images } = await this.briefing.initial(
+        task,
+        agent,
+        source.where,
+        reviewing,
+        execution.session.id === previous,
+        words,
+      );
+      return await this.#turns(execution, prompt, images);
+    } finally {
+      engine.finishTaskExecution(execution);
+    }
+  }
+
+  async #turns(
+    execution: TaskExecution,
+    prompt: string,
+    images: readonly InputImage[],
+  ): Promise<{ ended: Ended }> {
+    const { board, runs, engine } = this.deps;
+    const { agent } = execution;
+    const run = this.run;
+    let lastAnswer = "";
+    for (;;) {
+      // A remote turn may have been taken up while a stop was arriving.
+      // Let the engine stop and drain it before the run ends here.
+      if (this.stopped !== undefined && !execution.resumed)
+        return { ended: { status: "interrupted" } };
+      let outcome;
+      try {
+        outcome = await engine.taskTurn(
+          execution,
+          prompt,
+          images,
+          () =>
+            this.stopped === undefined &&
+            (!this.closing() || execution.resumed !== undefined),
+        );
+      } catch (error) {
+        return {
+          ended: this.#couldNotRun(
+            error,
+            run,
+            this.deps.runtimeLabel(agent.runtime, agent.machineId),
+          ),
+        };
+      }
+      const said = lastSaid(outcome.rows);
+      if (said.trim() !== "") lastAnswer = said;
+      if (this.stopped !== undefined || outcome.end.status === "aborted")
+        return { ended: { status: "interrupted" } };
+      if (outcome.end.status === "failed") {
+        return {
+          ended: {
+            status: "failed",
+            error: outcome.failureText ?? THE_RUN_FAILED,
+            failure: {
+              code: outcome.end.failure ?? "unknown",
+              retryable: false,
+            },
+          },
+        };
+      }
+      // Comments that came while the turn was ending go in with the next.
+      if (this.#pending.length > 0) {
+        const next = this.#pending.splice(0);
+        prompt = next.map((item) => item.text).join("\n\n");
+        images = next.flatMap((item) => item.images ?? []).slice(0, MAX_IMAGES);
+        continue;
+      }
+      if (run.agentId !== null) {
+        // An answer that never went to the thread goes there now: what it said last is it.
+        if (!this.reported && lastAnswer.trim() !== "")
+          await board.postMessage(
+            run.taskId,
+            lastAnswer,
+            { kind: "agent", agentId: agent.id },
+            {
+              wake: false,
+            },
+          );
+        return { ended: { status: "completed" } };
+      }
+      if (this.reported) return { ended: { status: "completed" } };
+      // It asked the user and the turn ended: the run is done, and the task waits for them
+      // (`questions.ts` put it in `blocked`). Nothing is reminded, and nothing failed.
+      if (this.asked) return { ended: { status: "completed" } };
+      const current = runs.get(run.id);
+      if (current?.nudged !== true) {
+        runs.nudged(run.id);
+        board.runEvent(run.taskId, { kind: "run_nudged", runId: run.id });
+        prompt = NUDGE;
+        continue;
+      }
+      return {
+        ended: {
+          status: "failed",
+          error: "The run ended without calling finish_task.",
+        },
+      };
+    }
+  }
+
+  /**
+   * A run whose session could not be opened, or whose turn could not be given, as the timeline
+   * reads it. What the sessions say of a runtime that is not there is a sentence of the host's
+   * own already; what they say of one that would not open a session carries the runtime's words,
+   * which are for the host's log (`Unavailable`).
+   */
+  #couldNotRun(error: unknown, run: RunRecord, label: string): Ended {
+    // A refusal of the host's own (`machine_offline`) is a sentence already.
+    const said =
+      (error instanceof Unavailable && error.cause === undefined) ||
+      error instanceof Refusal;
+    if (!said)
+      this.deps.warn(
+        `[tasks] run ${run.id} of task ${run.taskId} could not run: ${error instanceof Error ? error.message : messageOf(error)}`,
+      );
+    return {
+      status: "failed",
+      error: said
+        ? messageOf(error)
+        : `${label} could not open the session this run works in. Its own words are in the host's log.`,
+      // Sorted as the runtime's failure is (not installed, not allowed), where it can be.
+      failure: failureFromThrown(
+        error instanceof Unavailable ? (error.cause ?? error) : error,
+      ),
+    };
+  }
+}

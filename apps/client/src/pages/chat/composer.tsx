@@ -84,6 +84,7 @@ import { activeReply } from "./member-status";
 import { deliveries, waitsForOf } from "./outbox";
 
 interface ComposerProps {
+  draft?: ReturnType<typeof openComposerDraft>;
   id: string;
   name: string;
   members: MemberView[];
@@ -118,7 +119,7 @@ const quoted = new WeakSet<object>();
 export function Composer(props: ComposerProps) {
   const host = useHost();
   const origin = host.address()!.origin;
-  const store = openComposerDraft(origin, props.id);
+  const store = props.draft ?? openComposerDraft(origin, props.id);
   return (
     <If when={store.ready()} else={<ComposerShell phone={props.phone} />}>
       {() => <ComposerBody {...props} store={store} origin={origin} />}

@@ -67,7 +67,13 @@ async function chat(
                 text: "Updated all avatars",
                 conversationId: "execution",
                 replyToId: "first",
-                data: {},
+                data: {
+                  taskRunId: "r1",
+                  taskReport: true,
+                  process: [
+                    { type: "text", text: "The avatars have been updated." },
+                  ],
+                },
               },
             ]),
           }
@@ -93,6 +99,7 @@ for (const width of [1440, 1024, 390])
     await app.waitFor("id:task-chat");
     await app.waitFor("text:Make all avatars round");
     await app.waitFor("text:Updated all avatars");
+    expect(app.shows("text:The avatars have been updated.")).toBe(false);
     expect(app.shows("id:conversation-composer")).toBe(true);
     expect(app.shows("label:Steward")).toBe(false);
     expect(app.shows("id:task-page")).toBe(false);
