@@ -1,0 +1,254 @@
+/** Runs on the machine holding the checkout. A preview is never a write token. */
+import type { WorkspaceFileView } from "@eta/client-contracts";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { access, lstat, open, rename, unlink } from "node:fs/promises";
+import { dirname, isAbsolute, join, sep } from "node:path";
+
+export type WorkspaceOp = {
+  op: "workspace";
+  root: string;
+  scope: string;
+  path?: string;
+  save?: { version: string; text: string };
+};
+
+export type WorkspaceReply =
+  | { root: true; git: boolean }
+  | { file: WorkspaceFileView }
+  | {
+      error:
+        | "no_workspace"
+        | "bad_path"
+        | "file_changed"
+        | "read_only"
+        | "file_io"
+        | "too_large";
+    };
+
+const limit = 512 * 1024;
+const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+const saving = new Set<string>();
+
+export function validWorkspacePath(path: string): boolean {
+  return (
+    typeof path === "string" &&
+    path.length <= 4096 &&
+    !/[\0:]/.test(path) &&
+    !isAbsolute(path) &&
+    (sep === "\\" || !path.includes("\\")) &&
+    path
+      .split(/[\\/]/)
+      .every(
+        (part) =>
+          part !== "" &&
+          part !== "." &&
+          part !== ".." &&
+          !/^\.git$/i.test(part) &&
+          (sep !== "\\" || !/[ .]$/.test(part)),
+      )
+  );
+}
+
+async function regular(root: string, path: string) {
+  let here = root;
+  for (const part of path.split(/[\\/]/)) {
+    here = join(here, part);
+    const entry = await lstat(here);
+    if (entry.isSymbolicLink()) return false;
+    if (here === join(root, path)) return entry.isFile();
+    if (!entry.isDirectory()) return false;
+  }
+  return false;
+}
+
+function decode(path: string, bytes: Buffer): WorkspaceFileView {
+  const view: WorkspaceFileView = {
+    path,
+    kind: "text",
+    lines: [],
+    truncated: bytes.length > limit,
+  };
+  if (bytes.includes(0)) return { ...view, kind: "binary" };
+  const text = bytes
+    .subarray(bytes.subarray(0, 3).equals(bom) ? 3 : 0, limit)
+    .toString("utf8");
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  if (lines.length > 8000) view.truncated = true;
+  view.lines = lines.slice(0, 8000).map((line) => {
+    const body = line.replace(/\r$/, "");
+    if (body.length > 2000) view.truncated = true;
+    return body.slice(0, 2000);
+  });
+  return view;
+}
+
+async function snapshot(op: WorkspaceOp, path: string) {
+  const full = join(op.root, path);
+  if (!(await regular(op.root, path))) return undefined;
+  const handle = await open(
+    full,
+    constants.O_RDONLY |
+      (constants.O_NOFOLLOW ?? 0) |
+      (constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const stat = await handle.stat({ bigint: true });
+    if (!stat.isFile()) return undefined;
+    const buffer = Buffer.alloc(
+      Number(stat.size > BigInt(limit) ? BigInt(limit + 1) : stat.size),
+    );
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        length,
+        buffer.length - length,
+      );
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    const bytes = buffer.subarray(0, length);
+    const view = decode(path, bytes);
+    const text = bytes.toString("utf8");
+    const crlf = text.includes("\r\n");
+    const writable =
+      view.kind === "text" &&
+      !view.truncated &&
+      length === buffer.length &&
+      stat.nlink === 1n &&
+      Buffer.from(text).equals(bytes) &&
+      !text.replaceAll("\r\n", "").includes("\r") &&
+      (!crlf || !text.replaceAll("\r\n", "").includes("\n")) &&
+      (await access(full, constants.W_OK).then(
+        () => true,
+        () => false,
+      )) &&
+      (await access(dirname(full), constants.W_OK).then(
+        () => true,
+        () => false,
+      ));
+    const latest = await lstat(full, { bigint: true });
+    if (
+      latest.dev !== stat.dev ||
+      latest.ino !== stat.ino ||
+      latest.ctimeNs !== stat.ctimeNs ||
+      latest.size !== stat.size
+    )
+      throw new Error("File changed during read");
+    if (writable) {
+      const version = createHash("sha256")
+        .update(
+          JSON.stringify([
+            op.scope,
+            op.root,
+            path,
+            String(stat.dev),
+            String(stat.ino),
+            String(stat.ctimeNs),
+          ]),
+        )
+        .update(bytes)
+        .digest("hex");
+      view.edit = { version, finalNewline: text.endsWith("\n") };
+    }
+    return {
+      view,
+      crlf,
+      hasBom: bytes.subarray(0, 3).equals(bom),
+      mode: Number(stat.mode & 0o777n),
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function replace(
+  op: WorkspaceOp,
+  path: string,
+  save: NonNullable<WorkspaceOp["save"]>,
+): Promise<WorkspaceReply> {
+  const base = await snapshot(op, path);
+  if (!base?.view.edit) return { error: "read_only" };
+  if (base.view.edit.version !== save.version) return { error: "file_changed" };
+  if (
+    typeof save.text !== "string" ||
+    /[\0\r]/.test(save.text) ||
+    (!base.hasBom && save.text.startsWith("\uFEFF")) ||
+    !save.text.isWellFormed()
+  )
+    return { error: "read_only" };
+  const text =
+    (base.hasBom ? "\uFEFF" : "") +
+    (base.crlf ? save.text.replaceAll("\n", "\r\n") : save.text);
+  const bytes = Buffer.from(text);
+  if (bytes.length > limit || decode(path, bytes).truncated)
+    return { error: "too_large" };
+  const full = join(op.root, path);
+  const temp = join(dirname(full), ".yuki-" + randomUUID());
+  const handle = await open(temp, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(bytes);
+      await handle.chmod(base.mode);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    // External editors do not participate in our lock. Recheck after the slow write, immediately
+    // before publishing the file, including replacements with the same contents.
+    if ((await snapshot(op, path))?.view.edit?.version !== save.version)
+      return { error: "file_changed" };
+    await rename(temp, full);
+  } finally {
+    await unlink(temp).catch(() => undefined);
+  }
+  const after = await snapshot(op, path);
+  if (
+    !after?.view.edit ||
+    after.view.lines.join("\n") + (after.view.edit.finalNewline ? "\n" : "") !==
+      save.text
+  )
+    return { error: "file_changed" };
+  return { file: after.view };
+}
+
+export async function workspaceFile(op: WorkspaceOp): Promise<WorkspaceReply> {
+  const { root, path, save } = op;
+  try {
+    if (!isAbsolute(root) || !(await lstat(root)).isDirectory())
+      return { error: "no_workspace" };
+    await access(root, constants.R_OK | constants.X_OK);
+  } catch {
+    return { error: "no_workspace" };
+  }
+  if (path === undefined) {
+    const git = await lstat(join(root, ".git")).then(
+      (s) => s.isDirectory() || s.isFile(),
+      () => false,
+    );
+    return { root: true, git };
+  }
+  if (!validWorkspacePath(path)) return { error: "bad_path" };
+  try {
+    if (!save) {
+      const read = await snapshot(op, path);
+      return read ? { file: read.view } : { error: "bad_path" };
+    }
+    const key = join(root, path);
+    if (saving.has(key)) return { error: "file_changed" };
+    saving.add(key);
+    try {
+      return await replace(op, path, save);
+    } finally {
+      saving.delete(key);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+      return save
+        ? { error: "file_changed" }
+        : { file: { path, kind: "missing", lines: [], truncated: false } };
+    return { error: "file_io" };
+  }
+}

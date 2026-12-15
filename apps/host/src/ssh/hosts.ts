@@ -44,6 +44,7 @@ import type {
   SshRemoteSession,
 } from "@eta/client-contracts";
 import { PathRules } from "@eta/places";
+import type { WorkspaceOp, WorkspaceReply } from "@yuki/remote/workspace-file";
 import type { ProjectFilesOp } from "@yuki/remote/project-files";
 import {
   ErrorCode,
@@ -765,7 +766,7 @@ export class SshHosts {
   /** A machine's answer of its own (`ok: false` being its failure), turned into the refusal this machine's would throw. */
   #place(
     program: RemoteProgram,
-    op: MachinePlaceOp | ProjectFilesOp,
+    op: MachinePlaceOp | ProjectFilesOp | WorkspaceOp,
   ): Promise<unknown> {
     return program
       .request("places.serve", { callId: newId(), op })
@@ -789,6 +790,7 @@ export class SshHosts {
     stderr: string;
     missing: boolean;
     timedOut: boolean;
+    tooMuch?: boolean;
   }> {
     const program = this.requireProgram(machineId);
     try {
@@ -798,19 +800,25 @@ export class SshHosts {
     }
   }
 
-  /**
-   * The files of a directory of the machine, walked there as this machine walks a project's
-   * (`@yuki/remote/project-files`): the one op of `places.serve` that is this host's own and
-   * not `@eta/places`'s, answered by the remote program (`daemon/services.ts`).
-   */
+  /** Run the entire version check and write on the host that owns the file. */
+  async workspace(machineId: string, op: WorkspaceOp): Promise<WorkspaceReply> {
+    return (await this.#place(
+      this.requireProgram(machineId),
+      op,
+    )) as WorkspaceReply;
+  }
+
+  /** Walk the directory through the same daemon. Editing requires a confined walk. */
   async files(
     machineId: string,
     path: string,
     limit?: number,
+    confined = false,
   ): Promise<{ files: string[]; truncated: boolean }> {
     const program = this.requireProgram(machineId);
     return (await this.#place(program, {
       op: "files",
+      ...(confined ? { confined } : {}),
       path,
       ...(limit === undefined ? {} : { limit }),
     })) as { files: string[]; truncated: boolean };

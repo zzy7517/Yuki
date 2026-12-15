@@ -1,3 +1,4 @@
+import { workspaceFile, type WorkspaceOp } from "../workspace-file";
 /*
  * What the daemon does on its machine besides owning sessions: the places of a machine as
  * `@eta/places` answers them (list, resolve, make a directory, clone, search), by the same rules
@@ -52,6 +53,7 @@ import {
 import type { LoginShellCapture } from "../login-env";
 import {
   nodeProjectFilesFs,
+  workspaceFilesFs,
   type ProjectFilesOp,
   walkProjectFiles,
 } from "../project-files";
@@ -93,7 +95,7 @@ interface Services {
   readonly login: LoginShellCapture;
   places(
     callId: string,
-    op: MachinePlaceOp | ProjectFilesOp,
+    op: MachinePlaceOp | ProjectFilesOp | WorkspaceOp,
     hooks: { emit?: (event: unknown) => void },
   ): Promise<MachinePlaceReply>;
   cancelPlace(callId: string): boolean;
@@ -250,6 +252,8 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       try {
         // A project's files, walked here as the host walks its own (`project-files.ts`): an op of
         // the host's own over `places.serve`, which `@eta/places` has not.
+        if (op.op === "workspace")
+          return { ok: true, value: await workspaceFile(op) };
         if (op.op === "files") {
           if (op.limit !== undefined && !Number.isInteger(op.limit))
             throw badRequest(
@@ -258,7 +262,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           return {
             ok: true,
             value: await walkProjectFiles(
-              nodeProjectFilesFs,
+              op.confined ? workspaceFilesFs : nodeProjectFilesFs,
               directory(op.path, "path"),
               op.limit,
             ),

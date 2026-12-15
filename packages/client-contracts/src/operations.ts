@@ -174,7 +174,7 @@ export const OPERATION_ACTIONS = {
     "setSettings",
     "workspaceFor",
   ],
-  taskWorkspace: ["status", "diff", "file", "tree", "commit"],
+  taskWorkspace: ["status", "diff", "file", "tree", "save", "commit"],
   usage: ["refreshPricing", "setCustomPrice", "deleteCustomPrice"],
   workspaces: ["scan", "setSettings", "runNow", "remove"],
 } as const;

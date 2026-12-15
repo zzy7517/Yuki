@@ -1,0 +1,263 @@
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { afterEach, beforeEach, it, expect } from "vitest";
+import { workspaceFile, type WorkspaceOp } from "@yuki/remote/workspace-file";
+import { workspaceFilesFs, walkProjectFiles } from "@yuki/remote/project-files";
+import { TaskWorkspace } from "../src/tasks/task-workspace";
+import { machineAt, type MachineDeps } from "../src/machine-work";
+
+let root: string;
+const chat = { conversationId: "chat" };
+const file = "same.txt";
+const path = (id: string) => join(root, id);
+const at = (id: string) => join(path(id), file);
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "workspace-edit-"));
+  for (const id of ["project", "second", "home", "worktree"]) {
+    mkdirSync(path(id));
+    writeFileSync(at(id), "first\n");
+  }
+});
+afterEach(() => rmSync(root, { recursive: true, force: true }));
+
+function panel(
+  ids = ["project", "second"],
+  members = ["agent", "peer"],
+  taskId?: string,
+) {
+  const deps = { primary: { id: "local" }, git: "git" } as MachineDeps;
+  return new TaskWorkspace({
+    primaryId: "local",
+    machineOf: (id) => machineAt(id, deps),
+    machineForAgent: (id) => (id === "remote" ? "other" : "local"),
+    warn: () => {},
+    projects: () =>
+      ["project", "second", "home", "elsewhere"].map((id) => ({
+        id,
+        path: path(id),
+        machineId: id === "elsewhere" ? "other" : "local",
+        kind: id === "home" ? "agent_home" : "project",
+        ownerAgentId: id === "home" ? "agent" : null,
+      })),
+    chat: () => ({
+      projectIds: ids,
+      projectId: ids[0]!,
+      kind: "group",
+      members,
+      ...(taskId ? { taskId } : {}),
+    }),
+    tasks: () => [
+      {
+        id: "task",
+        projectId: "project",
+        workspaceMode: "worktree",
+        workspaces: [{ projectId: "project", path: path("worktree") }],
+      },
+    ],
+  });
+}
+
+it("keeps identical files separate across chat projects and task checkout", async () => {
+  const api = panel();
+  const version = (await api.file(chat, file, "second")).edit!.version;
+  await expect(
+    api.save(chat, file, version, "other", "project"),
+  ).rejects.toMatchObject({ problem: { code: "file_changed" } });
+  await api.save(chat, file, version, "second", "second");
+  const task = await api.file("task", file);
+  await api.save("task", file, task.edit!.version, "task");
+  expect(readFileSync(at("project"), "utf8")).toBe("first\n");
+  expect(readFileSync(at("second"), "utf8")).toBe("second");
+  expect(readFileSync(at("worktree"), "utf8")).toBe("task");
+  await expect(api.file(chat, file, "home")).rejects.toThrow();
+  await expect(api.status("task", "second")).rejects.toThrow();
+  rmSync(path("worktree"), { recursive: true });
+  await expect(api.status("task")).rejects.toMatchObject({
+    problem: { code: "no_workspace" },
+  });
+});
+
+it("checks agent_home membership, execution chats and machines", async () => {
+  const api = panel(["home"], ["agent"]);
+  expect((await api.status(chat)).isGit).toBe(false);
+  const before = await api.file(chat, file);
+  await expect(
+    api.save(chat, file, before.edit!.version, "\uFEFFtext"),
+  ).rejects.toMatchObject({ problem: { code: "read_only" } });
+  expect(readFileSync(at("home"), "utf8")).toBe("first\n");
+  await api.save(chat, file, before.edit!.version, "");
+  expect(readFileSync(at("home"), "utf8")).toBe("");
+  for (const denied of [
+    panel(["home"]),
+    panel(["home"], ["peer"]),
+    panel(["project"], ["remote"]),
+    panel(["project"], ["agent"], "task"),
+  ])
+    await expect(denied.file(chat, file)).rejects.toMatchObject({
+      problem: { code: "no_workspace" },
+    });
+  await expect(
+    panel(["project", "elsewhere"]).status(chat, "elsewhere"),
+  ).rejects.toThrow();
+});
+
+it("round trips UTF-8 BOM, CRLF and missing final newline; refuses partial or ambiguous text", async () => {
+  const api = panel();
+  writeFileSync(at("project"), "\uFEFFone\r\ntwo");
+  const before = await api.file(chat, file);
+  expect(before.edit?.finalNewline).toBe(false);
+  await api.save(chat, file, before.edit!.version, "一\n二");
+  expect(readFileSync(at("project"), "utf8")).toBe("\uFEFF一\r\n二");
+  for (const bytes of [
+    "a\r\nb\n",
+    "a\0b",
+    Buffer.from([255]),
+    "a".repeat(2001),
+    "x\n".repeat(8001),
+    "a".repeat(600000),
+  ]) {
+    writeFileSync(at("project"), bytes);
+    expect((await api.file(chat, file)).edit).toBeUndefined();
+    await expect(
+      api.save(chat, file, before.edit!.version, "no"),
+    ).rejects.toThrow();
+  }
+});
+
+it("rejects an external write, a competing save and deletion without recreating the file", async () => {
+  const api = panel();
+  const before = await api.file(chat, file);
+  writeFileSync(at("project"), "agent");
+  await expect(
+    api.save(chat, file, before.edit!.version, "lost"),
+  ).rejects.toMatchObject({ problem: { code: "file_changed" } });
+  expect(readFileSync(at("project"), "utf8")).toBe("agent");
+  const ver = (await api.file(chat, file)).edit!.version;
+  const results = await Promise.allSettled(
+    ["a", "b"].map((value) => api.save(chat, file, ver, value)),
+  );
+  expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+  const next = (await api.file(chat, file)).edit!.version;
+  rmSync(at("project"));
+  await expect(api.save(chat, file, next, "gone")).rejects.toThrow();
+  expect((await api.file(chat, file)).kind).toBe("missing");
+});
+
+it("lists and edits only regular files under the root", async () => {
+  const api = panel();
+  symlinkSync(path("home"), join(path("project"), "linked"));
+  symlinkSync(at("home"), join(path("project"), "alias"));
+  expect((await api.tree(chat)).files).toEqual([file]);
+  for (const name of [
+    "alias",
+    "linked/same.txt",
+    "../home/same.txt",
+    ".git/config",
+  ])
+    await expect(api.file(chat, name)).rejects.toMatchObject({
+      problem: { code: "bad_path" },
+    });
+});
+
+it("refreshes HEAD-to-disk changes after a save including staged and new nested files", async () => {
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: path("project") });
+  git("init", "-q", "-b", "main");
+  git("add", ".");
+  expect((await panel().status(chat)).changes).toMatchObject([
+    { change: "added", staged: true, plus: 1, minus: 0 },
+  ]);
+  git(
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.org",
+    "commit",
+    "-qm",
+    "base",
+  );
+  writeFileSync(at("project"), "staged\n");
+  git("add", file);
+  mkdirSync(join(path("project"), "src"));
+  writeFileSync(join(path("project"), "src/new"), "hello");
+  const api = panel();
+  const base = await api.file(chat, file);
+  await api.save(chat, file, base.edit!.version, "saved\n");
+  const status = await api.status(chat);
+  expect(status.changes).toMatchObject([
+    { staged: true, unstaged: true, plus: 1, minus: 1 },
+    { path: "src/new", change: "untracked", plus: 1 },
+  ]);
+  expect((await api.diff(chat, file)).hunks[0]?.lines).toEqual([
+    { kind: "del", text: "first" },
+    { kind: "add", text: "saved" },
+  ]);
+  writeFileSync(at("project"), "first\n");
+  expect(await api.diff(chat, file)).toMatchObject({
+    hunks: [],
+    plus: 0,
+    minus: 0,
+  });
+});
+
+it("routes a remote task's tree, read, save and stale version through the SSH machine", async () => {
+  const calls: string[] = [];
+  const deps = {
+    primary: { id: "local" },
+    ssh: {
+      requireMachine: (machineId: string) => ({ machineId }),
+      workspace: (id: string, op: WorkspaceOp) => {
+        expect(id).toBe("ssh");
+        expect(op.root).toBe(path("worktree"));
+        calls.push(op.save ? "save" : op.path ? "file" : "root");
+        return workspaceFile(op);
+      },
+      files: (id: string, dir: string, limit: number, confined: boolean) => {
+        expect([id, dir, confined]).toEqual(["ssh", path("worktree"), true]);
+        return walkProjectFiles(workspaceFilesFs, dir, limit);
+      },
+    },
+  } as unknown as MachineDeps;
+  const api = new TaskWorkspace({
+    primaryId: "local",
+    machineOf: (id) => machineAt(id, deps),
+    warn: () => {},
+    projects: () => [
+      { id: "project", machineId: "ssh", path: path("project") },
+    ],
+    tasks: () => [
+      {
+        id: "task",
+        projectId: "project",
+        workspaceMode: "worktree",
+        workspaces: [{ projectId: "project", path: path("worktree") }],
+      },
+    ],
+  });
+  expect((await api.tree("task")).files).toEqual([file]);
+  const { edit } = await api.file("task", file);
+  await api.save("task", file, edit!.version, "remote");
+  await expect(
+    api.save("task", file, edit!.version, "stale"),
+  ).rejects.toMatchObject({ problem: { code: "file_changed" } });
+  expect(readFileSync(at("worktree"), "utf8")).toBe("remote");
+  expect(readFileSync(at("project"), "utf8")).toBe("first\n");
+  expect(calls).toEqual([
+    "root",
+    "root",
+    "file",
+    "root",
+    "save",
+    "root",
+    "save",
+  ]);
+});

@@ -1,37 +1,28 @@
-import { View } from "nsh";
+import type { WorkspaceTarget } from "@eta/client-contracts";
+import { Scroll, View } from "nsh";
 import { Button, colors, grow, Icon, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { problemText } from "../../services/problem-text";
 import { Field, Segmented } from "../../ui";
 import { ChangesPane } from "./workspace-changes";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { FilesPane } from "./workspace-files";
 import { OpenedFile } from "./workspace-opened";
-import { branchWords, commitShown } from "./workspace-policy";
+import {
+  branchWords,
+  commitShown,
+  codeOf,
+  workspaceProblem,
+} from "./workspace-policy";
 import { createWorkspaceState, workspaceTabs } from "./workspace-state";
 
-/*
- * A task's workspace, in its chat's side panel: where it is and whether it is a repository, the
- * files that changed in it and every file it has, one opened over the list, and a commit made of
- * everything there is. What it keeps and asks for is `workspace-state.ts`, what follows from
- * that is `workspace-policy.ts`, and each tab draws itself; this puts them together.
- */
-
-/**
- * The panel, for a task that has a workspace to read (`workspaceOf`): a worktree a run has made,
- * or the project's own directory of a task that works in `local`. `projectId` names the workspace
- * among a task's projects, where the task has more than one.
- */
-export function WorkspacePanel(props: {
-  taskId: string;
-  projectId?: string | undefined;
-}) {
+/** One panel per bound project. Only task targets offer commit-all. */
+export function WorkspacePanel(props: { target: WorkspaceTarget }) {
   const host = useHost();
   const c = colors();
-  const state = createWorkspaceState(props);
+  const state = createWorkspaceState(props.target);
 
   /** Where the workspace is said to be: its branch, and the way to ask again. */
   function Head() {
@@ -53,6 +44,22 @@ export function WorkspacePanel(props: {
         <Label variant="small" mono lines={1} style={{ flex: 1, minWidth: 0 }}>
           {branchWords(state.status())}
         </Label>
+        <If when={!state.plain()}>
+          <Label mono variant="caption">
+            {String(state.changes().length) +
+              (state.status()?.truncated ? "+" : "")}
+          </Label>
+          <Label
+            mono
+            variant="caption"
+            tone="green"
+          >{`+${state.status()?.plus}`}</Label>
+          <Label
+            mono
+            variant="caption"
+            tone="red"
+          >{`−${state.status()?.minus}`}</Label>
+        </If>
         <Button
           label={uiText("workspaceRefresh")}
           icon="refresh"
@@ -124,6 +131,20 @@ export function WorkspacePanel(props: {
       <View style={{ ...grow, minHeight: 0 }}>
         <If when={state.listShown()}>
           <View style={{ paddingHorizontal: space[8], flexShrink: 0 }}>
+            <If when={state.drafts().length}>
+              <Scroll horizontal style={{ height: control.lg, flexShrink: 0 }}>
+                <Each of={state.drafts()}>
+                  {(path) => (
+                    <Button
+                      label={uiText("workspaceResume", { path: path() })}
+                      tone="plain"
+                      size={control.md}
+                      onPress={() => void state.edit(path(), 1)}
+                    />
+                  )}
+                </Each>
+              </Scroll>
+            </If>
             <Segmented
               options={workspaceTabs.map((one) => ({
                 value: one.value,
@@ -156,13 +177,25 @@ export function WorkspacePanel(props: {
     >
       <View style={{ paddingHorizontal: space[8], flexShrink: 0 }}>
         <If when={state.status() !== undefined}>
+          <Label mono variant="caption" tone="muted" lines={1}>
+            {state.status()?.path}
+          </Label>
           <Head />
+          <If when={!state.plain()}>
+            <Label
+              variant="caption"
+              tone="muted"
+              style={{ paddingBottom: space[4] }}
+            >
+              {uiText("workspaceScope")}
+            </Label>
+          </If>
         </If>
         <If
           when={state.status() !== undefined && state.failure() !== undefined}
         >
           <FailureLine
-            text={problemText(state.failure())}
+            text={workspaceProblem(state.failure())}
             retry={() => state.refresh()}
           />
         </If>
@@ -173,7 +206,14 @@ export function WorkspacePanel(props: {
           status={state.failure() === undefined ? "loading" : "error"}
           loading={readingWords()}
           error={{
-            title: failedWords(),
+            title:
+              codeOf(state.failure()) === "no_workspace"
+                ? uiText(
+                    props.target.taskId
+                      ? "workspaceUnavailable"
+                      : "workspaceBind",
+                  )
+                : failedWords(),
             retry: () => void state.read(),
             retrying: state.reading(),
             problem: state.failure(),
@@ -184,7 +224,13 @@ export function WorkspacePanel(props: {
       <If when={state.status() !== undefined}>
         <Body />
       </If>
-      <If when={state.listShown() && commitShown(state.status())}>
+      <If
+        when={
+          state.listShown() &&
+          props.target.taskId &&
+          commitShown(state.status())
+        }
+      >
         <CommitLine />
       </If>
     </View>

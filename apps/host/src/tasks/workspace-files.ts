@@ -3,11 +3,9 @@
  * holds, walked on the machine the directory is on (`Machine.files`), and one file's words. So
  * they read the same where the directory is a plain folder as where git knows it.
  *
- * Reading a file's words is the one thing the machine interface has no call for. This host's own
- * files are read from the disk as they are; a machine reached over SSH has its words read by
- * `git grep --no-index`, which prints a file's lines numbered (`path:line:words`, "Binary file …
- * matches" for one of bytes) and needs no protocol the remote program does not already have
- * (`git.run`) — nor a repository: it is git's grep, not its index.
+ * Machines with a workspace operation read and write complete snapshots in workspace-file.ts.
+ * The legacy adapter below only returns previews. On SSH it uses git grep --no-index, which
+ * also works outside a repository. No version for editing is derived from those lines.
  *
  * An empty file makes grep answer 1 with nothing said — grep's word for "no match", not a
  * failure — and so does a file that is not there. In a repository the path's own status tells
@@ -48,7 +46,7 @@ const FILE_TYPE_SAMPLE_BYTES = 8192;
 export async function listFiles(
   checkout: Checkout,
 ): Promise<TaskWorkspaceTreeResult> {
-  return await checkout.machine.files(checkout.path, TREE_FILES_MAX);
+  return await checkout.machine.files(checkout.path, TREE_FILES_MAX, true);
 }
 
 /**

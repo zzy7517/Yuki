@@ -527,6 +527,21 @@ export class Tasks {
     // the directory its runs work in, asked of the machine that directory is on. Nothing of it
     // is kept: every answer is read as it is asked for.
     this.#workspacePanel = new TaskWorkspace({
+      chat: (id) => {
+        const chat = deps.conversations.get(id);
+        return (
+          chat && {
+            ...chat,
+            members: deps.conversations
+              .participants(id)
+              .map((one) => one.agentId),
+          }
+        );
+      },
+      machineForAgent: (id) => {
+        const agent = deps.agents.get(id);
+        return agent ? (agent.machineId ?? deps.primary.id) : undefined;
+      },
       tasks: () => tasks.list(),
       projects: () => deps.projects.list(),
       machineOf: deps.machineOf,
@@ -1731,7 +1746,7 @@ export class Tasks {
         "status",
         (args): Promise<TaskWorkspaceResults["status"]> =>
           this.#workspacePanel.status(
-            args.string("taskId"),
+            workspaceOwner(args),
             args.optionalString("projectId"),
           ),
       ),
@@ -1742,7 +1757,7 @@ export class Tasks {
         "diff",
         (args): Promise<TaskWorkspaceResults["diff"]> =>
           this.#workspacePanel.diff(
-            args.string("taskId"),
+            workspaceOwner(args),
             args.string("path"),
             args.optionalString("from"),
             args.optionalString("projectId"),
@@ -1755,7 +1770,7 @@ export class Tasks {
         "file",
         (args): Promise<TaskWorkspaceResults["file"]> =>
           this.#workspacePanel.file(
-            args.string("taskId"),
+            workspaceOwner(args),
             args.string("path"),
             args.optionalString("projectId"),
           ),
@@ -1767,11 +1782,22 @@ export class Tasks {
         "tree",
         (args): Promise<TaskWorkspaceResults["tree"]> =>
           this.#workspacePanel.tree(
-            args.string("taskId"),
+            workspaceOwner(args),
             args.optionalString("projectId"),
           ),
       ),
 
+      op(wire, "taskWorkspace", "save", (args) => {
+        const text = args.optionalString("text");
+        if (text === undefined) throw new Refusal("bad_args", "Missing text");
+        return this.#workspacePanel.save(
+          workspaceOwner(args),
+          args.string("path"),
+          args.string("version"),
+          text,
+          args.optionalString("projectId"),
+        );
+      }),
       op(
         wire,
         "taskWorkspace",
@@ -1848,4 +1874,12 @@ export class Tasks {
       for (const off of offs.reverse()) off();
     };
   }
+}
+
+function workspaceOwner(args: Args) {
+  const task = args.optionalString("taskId");
+  const conversationId = args.optionalString("conversationId");
+  if (task && conversationId === undefined) return task;
+  if (conversationId && task === undefined) return { conversationId };
+  throw new Refusal("bad_args", "Specify one task or conversation");
 }

@@ -1,24 +1,14 @@
 import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
-import { signal, View, windowSize } from "nsh";
-import { paneWidth } from "../../app/pane-width";
-import {
-  Button,
-  colors,
-  Compact,
-  dialogWidth,
-  grow,
-  Label,
-  Modal,
-  PaneHandle,
-  row,
-} from "../../components";
+import { signal, View } from "nsh";
+import { workspacesOf } from "../../services/bindings";
+import { Button, colors, grow, Label, row } from "../../components";
 import { AgentFace } from "../../components/agent-face";
 import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { WorkspacePanel } from "../chat/workspace-panel";
+import { WorkspaceDock } from "../chat/workspace-dock";
 import { workspaceOf } from "../chat/workspace-policy";
 import { StatusSelect } from "./status-select";
 
@@ -35,33 +25,24 @@ export function TaskChatLayout(props: {
   const c = colors();
   /** Whether the workspace is shown, once the reader has said so with the button in the chat's bar. */
   const workspaceChosen = signal<boolean | undefined>(undefined);
-  /**
-   * The task's workspace beside its chat: open from the start on a desktop, where there is room
-   * for it on the right; on a phone and a tablet it opens by hand, over the chat, as there is
-   * not. Never in the chat's own side panel (`docked`), which is that narrow already. A task
-   * with no workspace to read (`workspaceOf`) has neither the panel nor its button, until a
-   * run makes one.
-   */
   const workspaceOpen = () => workspaceChosen() ?? props.layout === "desktop";
-  const phone = () => props.layout === "phone";
   /** The task's workspace there is to read, as its page says of it; undefined while there is none. */
   const workspaceToRead = () => {
     const item = state.task();
-    return item === undefined ? undefined : workspaceOf(item);
+    return item?.workspace ? workspaceOf(item) : undefined;
+  };
+  const ids = () => {
+    const item = state.task();
+    if (!item?.workspace) return [];
+    return workspacesOf(item)
+      .filter((one) => one.mode === "local" || one.path !== null)
+      .map((one) => one.projectId);
   };
   const workspaceShown = () =>
     workspaceOpen() && !props.docked && workspaceToRead() !== undefined;
-  const workspacePanel = () => (
-    <Compact>
-      <WorkspacePanel
-        taskId={props.id}
-        projectId={workspaceToRead()?.projectId}
-      />
-    </Compact>
-  );
   const workspace = () => {
     const item = state.task();
-    if (!item) return "";
+    if (!item?.workspace) return "";
     const project = host.projects().find((p) => p.id === item.projectId);
     return (
       item.workspace.branch ??
@@ -96,6 +77,11 @@ export function TaskChatLayout(props: {
       >
         {workspace()}
       </Label>
+      <If when={!workspaceToRead()}>
+        <Label variant="caption" tone="muted" style={{ flexShrink: 1 }}>
+          {uiText("workspaceUnmade")}
+        </Label>
+      </If>
       <If when={state.task()}>
         {(item) => (
           <If
@@ -153,34 +139,13 @@ export function TaskChatLayout(props: {
       }}
     >
       <View style={grow}>{props.children(header)}</View>
-      <If when={props.layout === "desktop" && workspaceShown()}>
-        <View
-          style={{
-            width: paneWidth("panel"),
-            borderLeftWidth: 1,
-            borderColor: c().border,
-            flexShrink: 0,
-          }}
-        >
-          {workspacePanel()}
-          <PaneHandle pane="panel" />
-        </View>
-      </If>
-      <If when={props.layout !== "desktop" && workspaceShown()}>
-        <Modal
-          title={uiText("workspacePanel")}
-          width={dialogWidth.sm}
-          side={!phone()}
-          sheet={phone()}
-          phone={phone()}
-          // A sheet is as tall as what it holds, and the list of changes is only as tall
-          // as the room the panel leaves it: given no height, the sheet leaves it none,
-          // and the list is not drawn. So the sheet is given one, as the chat's drawer is.
-          height={phone() ? Math.max(0, windowSize().height - 104) : "100%"}
-          onClose={() => workspaceChosen.set(false)}
-        >
-          {workspacePanel()}
-        </Modal>
+      <If when={workspaceShown()}>
+        <WorkspaceDock
+          layout={props.layout}
+          owner={{ taskId: props.id }}
+          ids={ids()}
+          close={() => workspaceChosen.set(false)}
+        />
       </If>
     </View>
   );
