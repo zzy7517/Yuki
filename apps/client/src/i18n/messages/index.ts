@@ -5,6 +5,7 @@ import { commonMessages } from "./common";
 import { connectionMessages } from "./connection";
 import { conversationsMessages } from "./conversations";
 import { machinesMessages } from "./machines";
+import { mcpMessages } from "./mcp";
 import { onboardingMessages } from "./onboarding";
 import { projectsMessages } from "./projects";
 import { settingsMessages } from "./settings";
@@ -34,6 +35,7 @@ export const messageGroups = [
   connectionMessages,
   conversationsMessages,
   machinesMessages,
+  mcpMessages,
   onboardingMessages,
   projectsMessages,
   settingsMessages,
