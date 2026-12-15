@@ -674,10 +674,10 @@ describe("a task's execution chat", () => {
       await world.stop();
     }
   });
-  it("imports an existing session once and reopens the same chat without running the task", async () => {
+  it("keeps the original MCP report in the source chat without reposting on import or restart", async () => {
     const ada = model(finishes("Finished the work."));
     const runtimes = registryOf(claude(ada.turn));
-    const { world, task } = await yard({
+    const { world, task, conversation } = await yard({
       runtimes: [claude(ada.turn)],
       plain: true,
     });
@@ -689,6 +689,20 @@ describe("a task's execution chat", () => {
       });
       const detail = await page(world, made.id);
       const run = await runIs(world, made.id, "completed");
+      await until(
+        () =>
+          world
+            .timeline(conversation.id)
+            .some((row) => row.data.event === "task_result"),
+        "the original MCP report",
+      );
+      const reports = world.timeline(conversation.id);
+      expect(reports).toMatchObject([
+        {
+          text: "#1 Restore history\n\nFinished the work.",
+          data: { event: "task_result", taskId: made.id },
+        },
+      ]);
       // Simulate a pre-chat task with the original inline activity bodies and CLI transcript.
       world.host.store.run(
         `UPDATE task_activity SET body = (SELECT text FROM message WHERE id=message_id), message_id=NULL
@@ -703,9 +717,18 @@ describe("a task's execution chat", () => {
       next = await World.start({ dataDir: world.dataDir, runtimes });
       const chat = (await page(next, made.id)).executionConversationId!;
       await next.follow(`conversations.${chat}`);
+      await next.follow(`conversations.${conversation.id}`);
+      expect(next.timeline(conversation.id)).toEqual(reports);
       const history = next.timeline(chat);
       expect(history[0]?.text).toBe("Keep the first request.");
-      expect(history.map((row) => row.text)).toContain("Finished the work.");
+      expect(
+        history.filter((row) => row.text === "Finished the work."),
+      ).toHaveLength(1);
+      expect(
+        next.host.product.tasks.board
+          .activity(made.id)
+          .filter((entry) => entry.kind === "comment"),
+      ).toMatchObject([{ body: "Finished the work." }]);
       expect(
         history.some((row) => row.text.includes("You are the executor")),
       ).toBe(false);
@@ -715,6 +738,8 @@ describe("a task's execution chat", () => {
       next = await World.start({ dataDir: world.dataDir, runtimes });
       expect((await page(next, made.id)).executionConversationId).toBe(chat);
       await next.follow(`conversations.${chat}`);
+      await next.follow(`conversations.${conversation.id}`);
+      expect(next.timeline(conversation.id)).toEqual(reports);
       expect(next.timeline(chat)).toEqual(history);
       expect(ada.told).toHaveLength(1);
     } finally {

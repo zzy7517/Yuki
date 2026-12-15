@@ -1,6 +1,6 @@
 import type {
   AgentMessage,
-  TaskRunView,
+  MessageView,
   ViewMessageRow,
 } from "@eta/client-contracts";
 import { mount, signal, View, windowSize } from "nsh";
@@ -66,20 +66,23 @@ const rows = [
   }),
 ];
 
-const run: TaskRunView = {
-  id: "run-1",
-  agentId: null,
-  status: "completed",
-  queueReason: null,
-  machineId: null,
-  sessionId: "s-task",
-  continuesRunId: null,
-  workspace: null,
-  nudged: false,
-  error: null,
+const reply: MessageView = {
+  id: "answer",
+  conversationId: "task-chat",
+  seq: 2,
+  kind: "message",
+  author: "agent",
+  agentId: "bo",
+  text: "Published.",
+  thinking: "",
+  status: "done",
+  revision: 1,
+  mentions: [],
+  rootMessageId: "request",
+  replyToId: "request",
+  data: { runFrom: 0, taskRunId: "run-1" },
   createdAt: at,
-  startedAt: at,
-  finishedAt: at + 5000,
+  updatedAt: at + 6000,
 };
 
 function Fixture() {
@@ -124,8 +127,7 @@ function Fixture() {
             <MemberRun
               session="s-task"
               agentId="bo"
-              executorName="Bo"
-              taskRun={run}
+              reply={reply}
               phone={layout() === "phone"}
               onClose={() => open.set(false)}
             />

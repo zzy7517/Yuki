@@ -3,7 +3,7 @@ import { windowSize } from "nsh";
 import { Modal } from "../../../components";
 
 /**
- * The frame a whole run is read in: a task run's log, a member's run, a reply's process. Its size
+ * The panel shows the latest run of a member or the steps of one reply. Its size
  * does not follow what is in it — 960 wide on a desktop, the window less 144 on a tablet, the
  * window's height less 100 (48 on a tablet) — so a log that grows while it is read does not move
  * the frame. On a phone it is the whole screen, over the tab bar. The body (`MemberRun`) draws its
