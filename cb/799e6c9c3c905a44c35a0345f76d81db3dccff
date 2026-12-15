@@ -1,0 +1,19 @@
+apps/remote/test/side-question.test.ts
+  s_f3bcecdc6af612::t_9e59befa61a55e 7,13-16,21-28,44-81
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cb799e6c9c3c905a44c35a0345f76d81db3dccff",
+  "prompts": {},
+  "sessions": {
+    "s_f3bcecdc6af612": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e9-c5c4-7a43-9a42-28a4eaeece7a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
