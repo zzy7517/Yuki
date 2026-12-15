@@ -130,3 +130,19 @@ test("a view still on its way is being read", async () => {
   expect(app.shows("label:Reading the context…")).toBe(true);
   expect(app.texts()).not.toContain("Could not read this session's context.");
 });
+
+test("workspace lists stay folded until requested for one chat member", async () => {
+  const app = await open(fixture, {
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.press("label:Context");
+  expect(app.shows("label:Skills")).toBe(false);
+  await app.press("label:Workspace capabilities >> nth=0");
+  await app.press("label:Skills");
+  await app.waitFor("text:ada-project-skills");
+  await app.press("label:Workspace capabilities >> nth=0");
+  expect(app.shows("label:Skills")).toBe(false);
+  expect(app.texts()).not.toContain("ada-project-skills");
+});

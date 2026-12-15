@@ -88,6 +88,7 @@ function Fixture() {
   host.state.update((s) => ({
     ...s,
     status: "open",
+    ops: ["conversations.inventory"],
     missing: { ...s.missing, "sessions.s-dana": true },
     targets: {
       ...s.targets,
@@ -110,6 +111,7 @@ function Fixture() {
       "sessions.s-cody": state({ transcript, prompt, tools }),
       "sessions.s-eve": state({ transcript: { messages: [] } }),
       "conversations.group": state({
+        info: summary,
         timeline: { messages: [], hasMore: false, held: [] },
       }),
     },
@@ -117,6 +119,20 @@ function Fixture() {
   host.address.set({ origin: "http://example.invalid" });
   host.call = (async (_target: string, action: string, args: unknown) => {
     const session = (args as { session?: string } | undefined)?.session;
+    if (action === "inventory") {
+      const input = args as {
+        projectId: string;
+        agentId: string;
+        kind: string;
+      };
+      return {
+        kind: "ok",
+        view: "all",
+        items: [
+          { name: [input.agentId, input.projectId, input.kind].join("-") },
+        ],
+      };
+    }
     if (action === "resync" && session === "s-fay")
       return new Promise(() => {});
     if (action === "resync" && session === "s-dana")

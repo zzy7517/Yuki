@@ -180,3 +180,14 @@ test("an unrecognised pattern still shows the initial", async () => {
   expect(app.texts()).toContain("A");
   expect(app.texts()).not.toContain("pattern:99");
 });
+
+test("agent settings stay independent of workspace discovery", async () => {
+  const app = await editing();
+  for (const label of [
+    "Workspace capabilities",
+    "MCP servers",
+    "Skills",
+    "Tools",
+  ])
+    expect(app.shows("label:" + label)).toBe(false);
+});

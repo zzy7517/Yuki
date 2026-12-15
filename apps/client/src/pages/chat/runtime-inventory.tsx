@@ -72,6 +72,7 @@ export function RuntimeInventory(props: {
   projectId: string;
 }) {
   const host = useHost();
+  const expanded = signal("");
   const selected = signal<InventoryKind | undefined>(undefined);
   const result = signal<RuntimeList | undefined>(undefined);
   const search = signal("");
@@ -141,87 +142,100 @@ export function RuntimeInventory(props: {
   return (
     <If when={host.can("conversations.inventory")}>
       <View style={{ gap: space[4], paddingVertical: space[4] }}>
-        <Label variant="caption" tone="muted">
-          {t("Discover in this workspace", "在当前工作目录中查询")}
-        </Label>
-        <View style={{ ...row, flexWrap: "wrap", gap: space[4] }}>
-          <Each of={lists}>
-            {(kind) => (
-              <Button
-                size={control.sm}
-                tone={chosen() === kind() ? "primary" : "ghost"}
-                label={title(kind())}
-                onPress={() => ask(kind())}
-              />
-            )}
-          </Each>
-        </View>
-        <If when={chosen()}>
-          {(kind) => (
-            <View style={{ gap: space[4] }}>
-              <View style={{ ...row, gap: space[4] }}>
-                <Label variant="small" style={{ flex: 1 }}>
-                  {summary()}
-                </Label>
+        <Button
+          size={control.sm}
+          tone="ghost"
+          labelVariant="caption"
+          label={t("Workspace capabilities", "查看项目可用功能")}
+          onPress={() => {
+            token++;
+            selected.set(undefined);
+            result.set(undefined);
+            expanded.set(expanded() === key() ? "" : key());
+          }}
+        />
+        <If when={expanded() === key()}>
+          <View style={{ ...row, flexWrap: "wrap", gap: space[4] }}>
+            <Each of={lists}>
+              {(kind) => (
                 <Button
                   size={control.sm}
-                  tone="ghost"
-                  label={t("Refresh", "刷新")}
+                  tone={chosen() === kind() ? "primary" : "ghost"}
+                  label={title(kind())}
                   onPress={() => ask(kind())}
                 />
-                <Button
-                  size={control.sm}
-                  tone="ghost"
-                  label={t("Hide", "收起")}
-                  onPress={() => {
-                    token++;
-                    selected.set(undefined);
-                  }}
-                />
-              </View>
-              <If when={result()?.kind === "ok"}>
-                <Field
-                  label={t("Filter by name or path", "搜索名称或路径")}
-                  value={search()}
-                  onChange={search.set}
-                />
-                <Each of={matches().slice(0, limit())}>
-                  {(item) => (
-                    <View style={{ gap: space[2], paddingVertical: space[4] }}>
-                      <Label variant="small">
-                        {(kind() === "commands" ? "/" : "") + item().name}
-                      </Label>
-                      <If when={item().description}>
-                        {(desc) => <Label variant="caption">{desc()}</Label>}
-                      </If>
-                      <If when={details(item(), kind())}>
-                        {(line) => (
-                          <Label variant="caption" tone="muted">
-                            {line()}
-                          </Label>
-                        )}
-                      </If>
-                      <If when={item().path}>
-                        {(path) => (
-                          <Label variant="caption" tone="muted">
-                            {path()}
-                          </Label>
-                        )}
-                      </If>
-                    </View>
-                  )}
-                </Each>
-                <If when={matches().length > limit()}>
+              )}
+            </Each>
+          </View>
+          <If when={chosen()}>
+            {(kind) => (
+              <View style={{ gap: space[4] }}>
+                <View style={{ ...row, gap: space[4] }}>
+                  <Label variant="small" style={{ flex: 1 }}>
+                    {summary()}
+                  </Label>
                   <Button
                     size={control.sm}
                     tone="ghost"
-                    label={t("Show more", "显示更多")}
-                    onPress={() => limit.set(limit() + 20)}
+                    label={t("Refresh", "刷新")}
+                    onPress={() => ask(kind())}
                   />
+                  <Button
+                    size={control.sm}
+                    tone="ghost"
+                    label={t("Hide", "收起")}
+                    onPress={() => {
+                      token++;
+                      selected.set(undefined);
+                    }}
+                  />
+                </View>
+                <If when={result()?.kind === "ok"}>
+                  <Field
+                    label={t("Filter by name or path", "搜索名称或路径")}
+                    value={search()}
+                    onChange={search.set}
+                  />
+                  <Each of={matches().slice(0, limit())}>
+                    {(item) => (
+                      <View
+                        style={{ gap: space[2], paddingVertical: space[4] }}
+                      >
+                        <Label variant="small">
+                          {(kind() === "commands" ? "/" : "") + item().name}
+                        </Label>
+                        <If when={item().description}>
+                          {(desc) => <Label variant="caption">{desc()}</Label>}
+                        </If>
+                        <If when={details(item(), kind())}>
+                          {(line) => (
+                            <Label variant="caption" tone="muted">
+                              {line()}
+                            </Label>
+                          )}
+                        </If>
+                        <If when={item().path}>
+                          {(path) => (
+                            <Label variant="caption" tone="muted">
+                              {path()}
+                            </Label>
+                          )}
+                        </If>
+                      </View>
+                    )}
+                  </Each>
+                  <If when={matches().length > limit()}>
+                    <Button
+                      size={control.sm}
+                      tone="ghost"
+                      label={t("Show more", "显示更多")}
+                      onPress={() => limit.set(limit() + 20)}
+                    />
+                  </If>
                 </If>
-              </If>
-            </View>
-          )}
+              </View>
+            )}
+          </If>
         </If>
       </View>
     </If>

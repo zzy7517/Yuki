@@ -37,6 +37,7 @@ function Fixture(props: {
     host.state.update((state) => ({
       ...state,
       status: "open",
+      ops: ["conversations.inventory"],
       targets: {
         ...state.targets,
         agents: { version: 1, revisions: {}, sections: { list: [next] } },
