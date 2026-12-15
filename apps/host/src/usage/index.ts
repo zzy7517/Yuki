@@ -54,10 +54,6 @@ const WINDOW_MS: Readonly<Record<UsageWindow, number>> = {
   "30d": 30 * 86_400_000,
 };
 
-export function emptyTotals(): UsageTotals {
-  return emptyUsageTotals();
-}
-
 function emptyWindows(): Record<UsageWindow, UsageTotals> {
   return {
     "5h": emptyUsageTotals(),

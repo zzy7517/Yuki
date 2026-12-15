@@ -179,8 +179,6 @@ export const OPERATION_ACTIONS = {
 export type OperationActions = typeof OPERATION_ACTIONS;
 /** A target this host registers. */
 export type OperationTarget = keyof OperationActions;
-/** An action of any of them. */
-export type OperationAction = OperationActions[OperationTarget][number];
 
 /**
  * Every action of every target, answering `unknown`: what `OperationResults` builds on, so a

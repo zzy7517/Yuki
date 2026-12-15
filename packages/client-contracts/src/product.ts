@@ -631,18 +631,6 @@ interface MachineRemoveResult {
   removedConversations: string[];
 }
 
-/** An install over SSH, as it goes (`machines.installs`). */
-export interface MachineInstallView {
-  id: string;
-  host: string;
-  /** The step it is on; `done` and `failed` are where it ended. */
-  step: "connect" | "send" | "register" | "service" | "done" | "failed";
-  error: string | null;
-  /** The machine it registered as, once it has. */
-  machineId: string | null;
-  startedAt: number;
-}
-
 /** A node of the tailnet, as `machines.discover` shows it. */
 interface TailnetPeerView {
   /** Tailscale's stable node id. */

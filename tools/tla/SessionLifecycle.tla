@@ -3,11 +3,18 @@
  * Machine 3 of docs/state-machines.md: a session — the thing a runtime runs one turn in.
  *
  * Code this models:
- *   apps/host/src/sessions/index.ts   — the `Sessions` class and `Live`: `ensure` (1886), `forTask`
- *                                       (1715), `oneshot` (1939), `open` (2045), `#openRuntime`
- *                                       (2806), `#startSession` (3046), `#letGo` (3214), `#retire`
- *                                       (2624), `retireAgent` (2493), `clearConversation` (2454),
- *                                       `showAll` (1856), `stop` (2418), `detachRemote` (2256).
+ *   apps/host/src/sessions/index.ts   — the `Sessions` class and `Live`: `ensure` (1821), `of`
+ *                                       (1808), `oneshot` (1901), `open`, `#openRuntime`,
+ *                                       `#startSession`, `#letGo`, `#retire` (2600), `retireAgent`
+ *                                       (2469), `clearConversation` (2430), `showAll`, `stop`,
+ *                                       `detachRemote` (2232).
+ *
+ * `forTask` and the `task` door it made are gone (PR #76): a task has no session of its own any
+ * more. Its execution chat is a conversation like any other (`tasks/chats.ts`), the session is the
+ * member's chat session, and `task_id` is derived from `conversation.task_id` in `COLUMNS`. The
+ * `purpose` value "task" still exists in the schema and in rows written before that, which the
+ * chat adopts (`chats.ts`, `UPDATE session SET purpose = 'chat'`), but no door mints a new one —
+ * `NoTaskPurposeIsMinted` below is the invariant that says so.
  *   apps/host/src/sessions/fold.ts    — `RunEnd`: how a turn ends.
  *   apps/host/src/conversations/engine.ts:1125, 532 — the events that enter it.
  *   apps/host/src/conversations/title.ts:361          — the naming oneshot.
@@ -28,7 +35,7 @@ CONSTANTS
 
 VARIABLES
   phase,       (* "absent" | "row" | "open" | "running" | "gone" | "detached" | "retired" *)
-  purpose,     (* `SessionPurpose`: "chat" | "task" | "naming" — index.ts:143 *)
+  purpose,     (* `SessionPurpose`: "chat" | "task" | "naming" — index.ts:134. "task" is legacy. *)
   native,      (* `nativeId !== null`: a runtime session was opened for this row. *)
   resumed,     (* this open continued the runtime's own session instead of beginning one. *)
   machine      (* the agent's machine, or Primary. *)
@@ -42,19 +49,25 @@ Init ==
   /\ resumed = FALSE
   /\ machine = Primary
 
-(* --- three doors in, one purpose each (index.ts:1886, 1715, 1939) *)
+(* --- two doors in, one purpose each (index.ts:1821, 1901) *)
 
+\* `ensure(agent, conversation, cwd, previous)`. Every door that is not the naming oneshot makes a
+\* chat row: a conversation's member, and a task's execution chat too, since the task's session is
+\* that chat's.
 EnsureChat ==
   /\ phase = "absent"
   /\ phase' = "row" /\ purpose' = "chat"
   /\ native' = FALSE /\ resumed' = FALSE
   /\ UNCHANGED machine
 
-EnsureTask ==
-  /\ phase = "absent"
-  /\ phase' = "row" /\ purpose' = "task"
-  /\ native' = FALSE /\ resumed' = FALSE
-  /\ UNCHANGED machine
+\* `previous = null`: a caller asking for a fresh session gets one even where the member already has
+\* a live one, and the participant's `session_id` moves to it (index.ts:1841-1845). This is how a
+\* rerun starts afresh, and the only way a member ends up with a second row.
+EnsureFresh ==
+  /\ phase \in {"row", "open", "running", "gone", "detached"}
+  /\ purpose = "chat"
+  /\ phase' = "row" /\ native' = FALSE /\ resumed' = FALSE
+  /\ UNCHANGED <<purpose, machine>>
 
 \* The naming oneshot. It runs on a machine like any other session, but it is never resumed and
 \* never published: it exists for one turn and is retired in its own `finally` (index.ts:2025).
@@ -169,7 +182,7 @@ Idle == UNCHANGED vars
 Ends == TurnEnded \/ Stopped \/ Exited
 
 Next ==
-  \/ EnsureChat \/ EnsureTask \/ EnsureNaming
+  \/ EnsureChat \/ EnsureFresh \/ EnsureNaming
   \/ FirstOpen \/ OpenResumed \/ ReopenAfterGone
   \/ StartTurn \/ TurnEnded \/ Stopped \/ Exited
   \/ IdleRelease \/ DetachRemote \/ MachineEnded
@@ -194,6 +207,15 @@ AnOpenRowHasASession == phase \in {"open", "running", "gone", "detached"} => nat
 \* The purpose is written at insert and never moved, and the database refuses anything else
 \* (0024-session-purpose.sql:6-7).
 PurposeIsSet == purpose \in {"chat", "task", "naming"}
+
+\* No door makes a task's session any more (PR #76): `forTask` is gone, and the only writer of
+\* `purpose = 'task'` left is the import of a chat that predates execution chats, which sets it
+\* *back* to "chat" (`chats.ts`). So a session this host opens is a chat's or the naming one's.
+NoTaskPurposeIsMinted == purpose # "task"
+
+\* A fresh row is made only for a conversation's member: the naming oneshot never asks for one,
+\* and an SSH-pinned agent's row is still the same table's (index.ts:1821-1873).
+FreshRowsAreChats == phase = "row" => purpose \in {"chat", "naming"}
 
 \* An SSH-only phase cannot happen on this host: `#machineNamed` returns null for the primary
 \* (index.ts:1824-1831), so `remote` is never set and the two branches are shut.

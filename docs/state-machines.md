@@ -2,17 +2,17 @@
 
 这份文档做三件事，顺序即依赖顺序：
 
-1. 把项目里**没有写成显式状态机、但行为上就是状态机**的九处逐台列清：状态集合、事件集合、每条转移与它的守卫、对应代码位置、以及它今天受哪道门控制。
+1. 把项目里**没有写成显式状态机、但行为上就是状态机**的十处逐台列清：状态集合、事件集合、每条转移与它的守卫、对应代码位置、以及它今天受哪道门控制。
 2. 给每台机器写一个 TLA+ 规格（`tools/tla/`），用 TLC 穷举可达状态。TLC 证明了什么、哪些动作一次都没被触发，都记在下面 —— 这是删代码的数学依据。
 3. 只有在「模型说走不到」**且**「删完之后全仓 grep 为空」两条同时成立时才删。删了哪些、依据是什么、复核后决定不删哪些、模型报了但代码其实是对的哪些，都在后面。
 
-复现全部结论只需要一条命令：`pnpm tla`（见 §11）。
+复现全部结论只需要一条命令：`pnpm tla`（见 §12）。
 
 ---
 
 ## 0. 一句话结论
 
-九台机器里只有两台真正受门控，其余七台在**任何一台连上的主机上都会发生**。真正决定「画不画、出不出现」的那道门是主机在 `hello.ops` 里报的 op 名单：`apps/host/src` 里一共注册了 **14 个 target、137 个 op**，没有 `machines.*`、`providers.*`、`llm.*`、`acp.*`、`plugins.*`、`upgrade.*`、`captain.*`、`routines.*`。于是这些家族的客户端界面一条都到不了 —— 这是本次删除的全部依据。
+十台机器里只有两台真正受门控，其余八台在**任何一台连上的主机上都会发生**。真正决定「画不画、出不出现」的那道门是主机在 `hello.ops` 里报的 op 名单：`apps/host/src` 里一共注册了 **14 个 target、137 个 op**，没有 `machines.*`、`providers.*`、`llm.*`、`acp.*`、`plugins.*`、`upgrade.*`、`captain.*`、`routines.*`。于是这些家族的客户端界面一条都到不了 —— 这是本次删除的全部依据。
 
 一个必须写下来的更正：任务描述里说「只有 12 个 target」，把 `pullRequests` 和 `workspaces` 数漏了。它们真的注册了（`pullRequests.scan/scanTask`、`workspaces.scan/remove/runNow/setSettings`），所以 `features().pullRequests` 和 `features().workspaces` 是 **true**，那两页是活的，不能删。
 
@@ -137,34 +137,38 @@ OpAnnounce.Install         ← 五个安装阶段一条都没走过
 
 ### 状态
 
-代码里**没有** `SessionState` 并集；状态是若干独立字段的元组（`apps/host/src/sessions/index.ts`）：`SessionRecord.nativeId`（156）、`SessionRecord.retired`（163）、`Live#turn`（605）、`Live#gone`（611）、`Live#detached`（599）。抽象成七相：
+代码里**没有** `SessionState` 并集；状态是若干独立字段的元组（`apps/host/src/sessions/index.ts`）：`SessionRecord.nativeId`（145）、`SessionRecord.retired`（153）、`Live#turn`（597）、`Live#gone`（603）、`Live#detached`（591）。抽象成七相：
 
 `absent → row → open → running → gone / detached → retired`
 
 两个**真的**写进代码的并集：
 
 ```ts
-export type SessionPurpose = "chat" | "task" | "naming";        // index.ts:143
-type RunEnd = {status:"completed"} | {status:"aborted"} | {status:"failed"; …}; // fold.ts:75-79
+export type SessionPurpose = "chat" | "task" | "naming";        // index.ts:134
+type RunEnd = {status:"completed"} | {status:"aborted"} | {status:"failed"; …}; // fold.ts:75-78
 ```
 
-`naming` 是那个 oneshot：给会话起标题用一条临时会话，跑完在自己的 `finally` 里 retire（index.ts:2025），永远不 resume、永远不 publish。
+`naming` 是那个 oneshot：给会话起标题用一条临时会话，跑完在自己的 `finally` 里 retire（index.ts:1901-1975），永远不 resume、永远不 publish。
+
+**PR #76 之后这台机器变了，这一段跟着改过。** 原来有第三个入口 `forTask`（任务自己的一条 session，`conversation_id` 为 NULL）；那个函数已经删掉，任务不再有自己的 session：任务的执行会话就是一条普通 `conversation`（`tasks/chats.ts`），session 是成员在**那条会话**里的 `chat` session，`task_id` 由 `COLUMNS` 里的子查询从 `conversation.task_id` 现算（index.ts:170-174）。`purpose = "task"` 这个值仍留在 schema 和老数据里，`chats.ts` 把老数据收进来时把它写回 `"chat"`（`UPDATE session SET conversation_id=?, task_id=NULL, purpose='chat'`），**再没有入口会新造一个 `task`**：这正是模型里 `NoTaskPurposeIsMinted` 这条不变量，也是这一轮删掉的入口在数学上的记录。
+
+`ensure` 也因此多了第四个参数 `previous`（index.ts:1821）：不给 ⇒ 按 `of()` 找当前那条；给一个 id ⇒ 接着那一条（守卫是「同一个 agent、同一条会话、同一个 runtime、purpose 是 chat、没 retire」）；给 `null` ⇒ **即使已经有**也新造一条，participant 的 `session_id` 挪过去（index.ts:1868-1872）—— 重跑要从新的一轮开始，就是靠这条路。`of()` 也跟着变成有序的：先认 `participant.session_id` 那条，再认最新的（index.ts:1803-1810）。
 
 ### 事件与转移（摘要）
 
-| 从             | 事件                       | 守卫                            | 到                  | 代码                      |
-| -------------- | -------------------------- | ------------------------------- | ------------------- | ------------------------- |
-| —              | `ensure`（聊天）           | 没有未 retire 的 chat 会话      | row                 | index.ts:1886             |
-| —              | `forTask`（任务）          | 没有可复用的                    | row                 | index.ts:1715             |
-| —              | `oneshot`（起名）          | —                               | row（naming）       | index.ts:1939             |
-| row            | `open`                     | `nativeId !== null` 且非 naming | open（resumed）     | index.ts:2908/3012        |
-| row            | `open`                     | `nativeId === null`             | open                | index.ts:3046             |
-| open           | `prompt`                   | `#turn === undefined`           | running             | index.ts:1010             |
-| running        | 回合结束 / stop / 进程退出 | —                               | open / open / gone  | index.ts:1361, 2418, 1324 |
-| open/running   | 10 min 空闲                | 没有回合在跑                    | row（放掉进程）     | index.ts:1584, 3214       |
-| running        | `detachRemote`             | **SSH 机器上**的 agent          | detached            | index.ts:2256             |
-| 任意非 retired | 主机重启                   | `retired=0 ∧ purpose≠naming`    | row（重新 publish） | index.ts:1856-1864        |
-| row            | 重启后下一次 `open`        | —                               | open（resumed）     | index.ts:3012             |
+| 从             | 事件                       | 守卫                                       | 到                  | 代码                      |
+| -------------- | -------------------------- | ------------------------------------------ | ------------------- | ------------------------- |
+| —              | `ensure`（聊天/任务）      | `previous` 指定的那条不合守卫               | row                 | index.ts:1821-1878        |
+| —              | `ensure(…, null)`（重跑）  | —                                          | row（新的一条）     | index.ts:1841-1872        |
+| —              | `oneshot`（起名）          | —                                          | row（naming）       | index.ts:1901             |
+| row            | `open`                     | `nativeId !== null` 且非 naming            | open（resumed）     | index.ts:2908/3012        |
+| row            | `open`                     | `nativeId === null`                        | open                | index.ts:3046             |
+| open           | `prompt`                   | `#turn === undefined`                      | running             | index.ts:1010-1022        |
+| running        | 回合结束 / stop / 进程退出 | —                                          | open / open / gone  | index.ts:1361, 2418, 1324 |
+| open/running   | 10 min 空闲                | 没有回合在跑（`IDLE_MS`）                   | row（放掉进程）     | index.ts:102, 1579        |
+| running        | `detachRemote`             | **SSH 机器上**的 agent                     | detached            | index.ts:2232             |
+| 任意非 retired | 主机重启                   | `retired=0 ∧ purpose≠naming`               | row（重新 publish） | index.ts:1856-1864        |
+| row            | 重启后下一次 `open`        | —                                          | open（resumed）     | index.ts:3012             |
 
 ### 门
 
@@ -174,7 +178,14 @@ type RunEnd = {status:"completed"} | {status:"aborted"} | {status:"failed"; …}
 
 ### TLC 结论
 
-`SessionLifecycle.tla`：50 个可达状态，7 条不变量、2 条性质通过，无 0:0 动作。
+`SessionLifecycle.tla`：**29 个可达状态，9 条不变量、2 条性质通过**，无 0:0 动作。
+
+去掉 `EnsureTask` 之后可达状态从 50 降到 29 —— 少了整整一个 purpose 维度，这正是那条入口带走的状态。新加的两条不变量：
+
+- `NoTaskPurposeIsMinted`：`purpose ≠ "task"`，即没有任何入口会新造一个任务 session（老数据的收纳不算造）。
+- `FreshRowsAreChats`：新造的行只能是 `chat` 或 `naming` 的。
+
+`EnsureFresh`（`previous = null`）是这一轮新加进 `Next` 的动作，TLC 报了它不是 0:0：重跑那条路是真的走得到。`previous` 指名接着一条的那条分支没有单独的动作 —— 它选的是**哪一行**，不是**哪一个相**，模型里不产生新状态，所以写在表里、不写进 `Next`，免得用一个永远自旋的动作冒充证据。
 
 ---
 
@@ -396,7 +407,60 @@ disabled | connecting | connected | needs_reauth | error | target_unavailable
 
 ---
 
-## 10. 「模型里的动作 ↔ 代码里的函数」对照表
+## 10. 任务聊天（执行会话）
+
+### 状态
+
+PR #76 把任务的转录搬进一条自己的会话（`tasks/chats.ts`），这件事本身就是一台状态机：任务有没有聊天、聊天是哪一次建的、请求行写没写进去、页面发布过没有，以及运行和它那一行的关系。
+
+| 名字           | 含义                                              | 位置            |
+| -------------- | ------------------------------------------------- | --------------- |
+| `chats`        | 这个任务被给过几条聊天；`ensure` 最多给一条        | chats.ts:29-31  |
+| `request`      | 任务请求那一行写没写进去（`mode === "new"`）      | chats.ts:64-67  |
+| `page`         | `tasks.<id>` 这一页发布过没有（`shown` 表）       | index.ts:1092   |
+| `run`/`reply`  | 运行到哪一步，以及它那一行是什么状态              | chats.ts:188-220 |
+| `reports`      | 当前这一轮运行写进过几行汇报                      | chats.ts:138-160 |
+
+任务的处境不是一个变量，是三个：有项目（能拥有会话）、没有项目（`ensure` 返回 undefined，页面只给 `snapshot()` 的只读转录）、还没有任务。
+
+### 事件与转移（摘要）
+
+| 从                  | 事件                    | 守卫                         | 到                          | 代码                      |
+| ------------------- | ----------------------- | ---------------------------- | --------------------------- | ------------------------- |
+| 没有任务            | 建一个没项目的任务      | —                            | note，永远没有聊天          | chats.ts:38-52            |
+| 没有任务            | 建一个有项目的任务      | —                            | project                     | board.ts `create`         |
+| project，页未发布   | `show(id, "new")`       | `chats = 0`（`shown` 先返回）| 聊天建起来 + 请求行 1 条    | index.ts:1143、chats.ts:64 |
+| project，页未发布   | `show(id, "restore")`   | —                            | 聊天建起来，请求行**不加**  | index.ts:1108-1111        |
+| note，页未发布      | 打开页面                | —                            | `snapshot()`，什么都不写    | chats.ts:125、index.ts:1098 |
+| 页已发布            | 再打开一次              | —                            | 什么都不做                  | index.ts:1093             |
+| 页已发布            | 主机重启                | —                            | 页回到未发布，行都还在      | index.ts:1108-1111        |
+| 有聊天              | `run_queued`            | 有 steward 且有触发那一行    | 运行排上，reply = streaming | chats.ts:195-201          |
+| 有聊天              | `run_queued`            | 没有 steward / 触发行        | 运行排上，**没有那一行**    | chats.ts:196-199          |
+| note                | 排一次运行              | —                            | 运行排上，什么都不写        | chats.ts:189-190          |
+| 运行中              | `finish_task`           | 那一行还在                   | **同一行**写成汇报          | chats.ts:141-160          |
+| 运行中              | 回合失败 / 被打断       | 那一行还在                   | 同一行写成 failed / stopped | chats.ts:200-210          |
+| 运行中              | 失败，但没有那一行      | 最后一行不是 failed          | 补一行 failed               | chats.ts:211-220          |
+| 没有运行            | 汇报先到                | 有聊天                       | 追加一行汇报                | chats.ts:150-152          |
+
+### 门
+
+没有 `tasks.open` 这个 op：任务页由 `publish(wire, "tasks." + id)` 出来，每个任务一页、归档的也有（index.ts:1108-1111）。`chatId ? showChat(chatId) : snapshot`（index.ts:1095-1098）这一句就是「有会话就跟会话，没有就只读」。
+
+### TLC 结论
+
+`TaskChat.tla`：**40 个可达状态，7 条不变量、1 条性质通过**，没有 0:0 动作。
+
+三条是这次合并真正要证明的：
+
+1. `ChatIsMadeOnce` —— 一个任务最多被给一条聊天。`ensure` 先返回已有的那条（chats.ts:30-31），页面再打开、主机再重启都不加。
+2. `OneReportPerRun` / `AReportIsTheReportedRow` —— 一次运行只有一行汇报，而且就是它正在流的那一行。合并前「模型收尾一次、汇报又显示一次」说的就是这里变成两行。
+3. `SnapshotWritesNothing`、`NoChatWithoutAProject` —— 没有项目的任务只能看，永远不会被给一条会话。
+
+一条被 TLC 打回来又改对的地方：一开始我把「运行一定先有它那一行」写成不变量，`RunQueuedWithoutAChat` 一跑就破 —— `runEvent` 在 `if (!id) return;`（chats.ts:189）就返回了，没有聊天时**根本不会有那一行**，结束时也不会补。代码本来就是这么写的，于是不变量改成 `AChatlessTaskHasNoRunRow`（没聊天 ⇒ 没有行），另外补了 `RunEndedWithNoRow` 走「有聊天、但没有那一行」的那条分支。
+
+---
+
+## 11. 「模型里的动作 ↔ 代码里的函数」对照表
 
 防的是模型和实现各说各话。每个规格头注释里也写了同一份对应关系。
 
@@ -428,16 +492,30 @@ disabled | connecting | connected | needs_reauth | error | target_unavailable
 
 | TLA+ 动作                                    | 代码                                                                                 |
 | -------------------------------------------- | ------------------------------------------------------------------------------------ |
-| `EnsureChat` / `EnsureTask` / `EnsureNaming` | `ensure` 1886 / `forTask` 1715 / `oneshot` 1939                                      |
+| `EnsureChat` / `EnsureNaming`                | `ensure` 1821 / `oneshot` 1901（`forTask` 1715 已随 PR #76 删除）                    |
+| `EnsureFresh`                                | `ensure(…, previous = null)` 1841-1872                                              |
 | `FirstOpen` / `OpenResumed`                  | `open` 2045 → `#openRuntime` 2806 → `#startSession` 3046                             |
 | `StartTurn` / `TurnEnded`                    | `Live.prompt` 1010 / 1361-1369                                                       |
 | `Stopped`                                    | `Sessions.stop` 2418                                                                 |
 | `Exited`                                     | 1324-1329                                                                            |
 | `IdleRelease`                                | `#letGo` 3214                                                                        |
 | `DetachRemote` / `MachineEnded`              | 2256 / 1208-1213                                                                     |
-| `Retire` / `RetireNaming`                    | `#retire` 2624、`retireAgent` 2493、`clearConversation` 2454、oneshot `finally` 2025 |
+| `Retire` / `RetireNaming`                    | `#retire` 2600、`retireAgent` 2469、`clearConversation` 2430、oneshot `finally`      |
 | `HostRestart`                                | `showAll` 1856-1864                                                                  |
 | `PinToAMachine`                              | `#machineNamed` 1824-1831                                                            |
+
+### `TaskChat.tla` → `tasks/chats.ts` + `tasks/index.ts`
+
+| TLA+ 动作                                                   | 代码                                     |
+| ----------------------------------------------------------- | ---------------------------------------- |
+| `BornANote` / `BornInAProject`                              | `board.create`、`TaskChats.ensure` 38-52 |
+| `ShowAsNew` / `ShowAsRestore` / `ShowAgain`                 | `index.ts` `show()` 1092-1113、1143      |
+| `ShowTheSnapshot`                                           | `chats.snapshot` 125、`index.ts:1098`    |
+| `Restart`                                                   | `index.ts:1108-1111` 启动时重新 publish  |
+| `RunQueued` / `RunQueuedWithoutAChat`                       | `chats.runEvent` 195-201 / 189-190       |
+| `Reports` / `ReportWithNoRow`                               | `chats.report` 141-160 / 150-152         |
+| `RunEndedWithoutAReport` / `RunEndedWithNoRow` / `RunEndedAfterAReport` | `chats.runEvent` 200-220       |
+| `NoteAdded`                                                 | `chats.append` 164-186                   |
 
 ### `TaskBoard.tla` → `apps/host/src/tasks/`
 
@@ -507,10 +585,10 @@ disabled | connecting | connected | needs_reauth | error | target_unavailable
 
 ---
 
-## 11. 怎么跑
+## 12. 怎么跑
 
 ```bash
-pnpm tla            # 九个规格全跑
+pnpm tla            # 十个规格全跑
 node tools/tla/run.mjs --only TaskBoard --verbose
 ```
 
@@ -525,9 +603,9 @@ node tools/tla/run.mjs --only TaskBoard --verbose
 
 ---
 
-## 12. 删除清单（每条带依据）
+## 13. 删除清单（每条带依据）
 
-删除前：**1586 个受版本控制的文件、735,682 行**。删除后见 §14。
+删除前：**1586 个受版本控制的文件、735,682 行**。删除后见 §15。
 
 | #  | 位置                                                                                                                                                                                                                   | 为什么走不到                                                                                                                                                                      | 依据                                                                                                                                      |
 | -- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
@@ -547,15 +625,39 @@ node tools/tla/run.mjs --only TaskBoard --verbose
 | 14 | `scripts/vendor/nsh-client.ts`                                                                                                                                                                                         | 从已不存在的 `../apps/eta/scripts/notices` 导入，无任何调用者；它的功能已由 `scripts/client-assets.mjs` 与 `scripts/nsh.mjs` 接管                                                 | grep `nsh-client` 只剩 `client-assets.mjs` 的一行来源注释                                                                                 |
 | 15 | `apps/client/test/fixtures/progress-notifications.tsx` 的 `ssh` 分支 + `test/progress-notifications.test.tsx` 里那条 10 s 断言                                                                                         | 该用例整条都在测 2 的十秒计时                                                                                                                                                     | 同 1                                                                                                                                      |
 
+### 13.1 这一轮（PR #76 合并之后）删掉的
+
+合并把旧任务详情页和独立日志分支换成了一条执行会话，留下的孤儿和上一轮不同：不再是一整块界面，而是一批**再也没人读的声明**。判据换成了机械的两条，一起用：
+
+- `node .tools/scan-dead.mjs`（临时脚本，不进仓库）：对每个导出名，在全仓（含 `test/`、`scripts/`、`App.tsx`）里数出现次数；只有「除自己那一行声明以外，一次都不出现」才算死。
+- `node .tools/reach.mjs`（同上）：从**真的入口**（`apps/client/App.tsx`、`apps/host/src/main.ts`、`apps/remote/src/relay-main.ts`）顺着 import 走一遍，走不到的模块才算死模块。
+
+按这两条，这一轮删了 9 个声明、1 个模块、5 条 i18n：
+
+| #  | 位置                                                              | 为什么走不到                                                                                                        | 依据                                                                    |
+| -- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| 16 | `apps/client/src/pages/tasks/plan.tsx` 的 `TaskPlan`（97 行）     | 旧任务详情页的 Plan 页签，随 #73 一起没了；`TaskPlanBoard` 还在用，`TaskPlan` 没有读者                                | 全仓 1 次出现（就是声明本身）；`reach.mjs` 从 `App.tsx` 到不了           |
+| 17 | `apps/client/src/pages/tasks/facts.ts` 的 `workspaceText`、`taskWhen`、`taskMoment` | 同上，旧任务页的行内文字；删掉 `taskWhen` 之后 `taskMoment` 跟着没人读，一并删掉（连带 3 个 import） | 三者在全仓的读者只有彼此                                                  |
+| 18 | `apps/client/src/pages/hosts/machine-link.tsx` 的 `machineLinkWhat` | 只有旧的机器链接语用；`MachineLinkWhat` 这个类型仍被 `machineLinkText` 用，函数本身没人调                            | 全仓 1 次出现                                                            |
+| 19 | `apps/client/src/components/agent-face-motion.tsx`（整文件 + 它的 fixture 与用例） | 文件自己写着「Not used on any screen yet」；除了那条 fixture，没有任何入口引用它                                     | `reach.mjs` 从 `App.tsx` 到不了；全仓只有 test 引用                       |
+| 20 | `emptyTotals`（`apps/host/src/usage/index.ts`）                    | 只是 `emptyUsageTotals()` 的一层包装，没有调用者                                                                     | 全仓 1 次出现                                                            |
+| 21 | `ErrorsOf`（`apps/remote/src/protocol.ts`）                        | 给方法的错误码起的泛型别名，没有用上                                                                                | 全仓 1 次出现                                                            |
+| 22 | `LLM_PROVIDER_ID`（`client-contracts/src/llm.ts`）、`OperationAction`（`operations.ts`）、`MachineInstallView`（`product.ts`） | 三个都属于这台主机从不注册的家族（`llm.*`、`machines.install`，见 §2 的注册表实测）                                  | 各 1 次出现；`machines.install` 从不在 `hello.ops` 里                     |
+| 23 | i18n `taskOwnWorktree`、`taskOwnWorktrees`、`taskProjectDirectory`、`taskToday`、`taskYesterday` | 读者正是 17 里删掉的那几个函数                                                                                       | grep 每条 key 在 `apps/client` 为 0                                       |
+
+删完之后 `scan-dead.mjs` 报「read by nothing, not even their own file: 0」，`reach.mjs` 从 `App.tsx` 到不了的只剩 `pages/templates/role-card.ts` —— 那个是 `scripts/agent-templates.ts` 在用的，不是死代码。
+
+另外有一类**没删**，写在这里免得下次再被当成漏删：`scan-dead.mjs` 还报 68 个「只在定义它的那个文件里被读」的导出（`NOTHING_THERE`、`patternOf`、`sanitize`、`snoozeDeadline` …）。它们是被导出了但只用在自己文件里 —— 删掉 `export` 是整理，不是删死代码，而这类改动会把 68 个 diff 混进这次改动里，所以留着，记在这里。
+
 删除后每条符号的全仓 grep 结果：`AddMachine` 0、`add-machine` 0、`PhonePairing` 0、`connectPhone` 0、`machineInstallConnecting` 0、`copyInstallCommand` 0、`writeClientIcons` 0、`icon.iconset` 0、`dmg.json` 0、`x-eta-token` 0、`thisHostNeedsTheEtaDesktop` 0。
 
 （`phone-pairing` 与 `client-icons` 各剩 1 处，都是散文：`docs/DESIGN.md` 的一处列表里已删掉该文件名残留的逗号，`scripts/client-assets.mjs:5` 是讲「从 eta 的 `scripts/client-icons.ts` 移植过来」的 MIT 出处说明，按 VENDORED 要求保留。）
 
 ---
 
-## 13. 复核后决定不删的（以及模型报了但代码其实是对的）
+## 14. 复核后决定不删的（以及模型报了但代码其实是对的）
 
-### 13.1 不删，理由
+### 14.1 不删，理由
 
 | 项                                                                                                           | 任务里的说法                     | 复核结论                                                                                                                                                                                                                                                                                                                                                     |
 | ------------------------------------------------------------------------------------------------------------ | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -569,7 +671,7 @@ node tools/tla/run.mjs --only TaskBoard --verbose
 | `packages/client-contracts/src/desktop.ts`（`MIN_DESKTOP`、`compareVersions`、`desktopTooOld`）              | —                                | 只剩测试在用它（`test/desktop.test.ts`）。它是「主机与桌面应用互相承诺的版本」这份契约本身，删 8 之后仍导出；本轮保留，记在这里以免下次又被当成漏删。                                                                                                                                                                                                        |
 | `packages/client-contracts/src/inbox.ts` 的 `InteractionStatus: "expired"`                                   | —                                | 没有写入者（`questions.ts` 只写 `answered`/`canceled`，其头注释明说超时不在范围内）。但它是**协议值**，客户端不读它。留，记在这里。理由是删一个跨端协议里的枚举值会改契约。                                                                                                                                                                                  |
 
-### 13.2 模型报了、但代码其实是对的（分歧）
+### 14.2 模型报了、但代码其实是对的（分歧）
 
 写出来是为了以后不要照着模型去「修」这些。
 
@@ -587,15 +689,15 @@ node tools/tla/run.mjs --only TaskBoard --verbose
 
 ---
 
-## 14. 验证
+## 15. 验证
 
 | 项                                  | 结果                                                                                                                                         |
 | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
 | `pnpm tla`                          | **9/9 全部通过**，共 20,000+ 可达状态；不可达动作 4 个（§2、§4）                                                                             |
 | `pnpm check`                        | 通过（host typecheck + client check + design lint 6/6）                                                                                      |
 | `pnpm test`（host/remote/packages） | 11 失败 / 1034 通过；**改动前基线是 12 条同名失败**（`attachment-files`×2、`e2e`×6、`ssh-agents`×2、`task-runs`×1、`nested`×1 抖动），无新增 |
-| `pnpm test:client`                  | 49 失败 / 1437 通过（1486 条，比改动前少 1 条 —— 删掉的是 §12 第 15 项那条只测十秒计时的用例）；**49 条失败逐条同名**，无新增                |
-| 删除后 grep                         | §12 每条符号为 0（两处散文例外已说明）                                                                                                       |
+| `pnpm test:client`                  | 49 失败 / 1437 通过（删掉的是 §13 第 15 项那条只测十秒计时的用例）；**49 条失败逐条同名**，无新增                |
+| 删除后 grep                         | §13 每条符号为 0（两处散文例外已说明）                                                                                                       |
 
 计数（`git ls-files`）：
 
