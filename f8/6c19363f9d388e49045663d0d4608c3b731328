@@ -1,0 +1,31 @@
+VENDORED.md
+  s_f3bcecdc6af612::t_cd301ab9358650 10
+apps/client/package.json
+  s_f3bcecdc6af612::t_5bc7984f21b7a3 18
+apps/host/package.json
+  s_f3bcecdc6af612::t_76b96d3c7682f9 15
+apps/remote/package.json
+  s_f3bcecdc6af612::t_6142aa465179c2 20
+packages/runtimes/package.json
+  s_f3bcecdc6af612::t_deae24de67cead 18
+pnpm-lock.yaml
+  s_f3bcecdc6af612::t_7a6e202a120aca 229-230,254-255,288-289,403-404,587-588,2668
+pnpm-workspace.yaml
+  s_f3bcecdc6af612::t_f7dda1577998a3 12-14
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f86c19363f9d388e49045663d0d4608c3b731328",
+  "prompts": {},
+  "sessions": {
+    "s_f3bcecdc6af612": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279e9-c5c4-7a43-9a42-28a4eaeece7a",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "zhangzhongyuan <zz7517@proton.me>"
+    }
+  }
+}
