@@ -760,6 +760,11 @@ describe("a task's execution chat", () => {
         made.id,
       );
       world.host.store.run(
+        "UPDATE session SET conversation_id=NULL, task_id=?, purpose='task' WHERE id=?",
+        made.id,
+        run.sessionId!,
+      );
+      world.host.store.run(
         "DELETE FROM conversation WHERE id=?",
         detail.executionConversationId!,
       );
@@ -1034,7 +1039,12 @@ describe("a task's run", () => {
           "SELECT conversation_id, task_id, cwd FROM session WHERE id = ?",
           sessionId,
         ),
-      ).toEqual({ conversation_id: null, task_id: made.id, cwd: path });
+      ).toEqual({
+        conversation_id: world.host.product.tasks.board.detail(made.id)!
+          .executionConversationId,
+        task_id: null,
+        cwd: path,
+      });
       // The conversation's own member still points at no session: this one is nobody's side of it.
       expect(world.members(conversation.id)[0]!.sessionId).toBe(null);
 
@@ -2060,7 +2070,7 @@ describe("the queue", () => {
       expect(
         Number(
           world.host.store.value<number>(
-            "SELECT COUNT(*) FROM session WHERE task_id = ?",
+            "SELECT COUNT(*) FROM session s JOIN conversation c ON s.conversation_id=c.id WHERE c.task_id = ?",
             made.id,
           ),
         ),

@@ -85,6 +85,18 @@ export class TaskChats {
             taskId,
           );
       }
+      // Databases older than execution chats had no conversation at the
+      // time migration 0031 ran. Adopt their sessions in this transaction.
+      this.store.run(
+        "UPDATE session SET conversation_id=?, task_id=NULL, purpose='chat' WHERE task_id=? AND conversation_id IS NULL",
+        chat.id,
+        taskId,
+      );
+      this.store.run(
+        "UPDATE usage SET conversation_id=? WHERE task_id=? AND conversation_id IS NULL",
+        chat.id,
+        taskId,
+      );
       if (session && member)
         this.engine.conversations.setSession(chat.id, member, session);
       return chat.id;

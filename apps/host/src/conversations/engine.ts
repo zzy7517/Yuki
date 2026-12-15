@@ -1196,7 +1196,8 @@ export class Engine {
     runId: string;
     agent: AgentSnapshot;
     name: string;
-    conversationId: string | null;
+    conversationId: string;
+    reviewing: boolean;
     onSession: TaskExecution["onSession"];
     source:
       | { cwd: string; existing: string | null }
@@ -1208,13 +1209,19 @@ export class Engine {
       agent,
       name,
       conversationId,
+      reviewing: input.reviewing,
       onSession: input.onSession,
     };
     if ("resume" in source) {
       const session = source.resume
         ? this.#sessions.get(source.resume)
         : undefined;
-      if (!session || session.taskId !== taskId || session.agentId !== agent.id)
+      if (
+        !session ||
+        session.conversationId !== conversationId ||
+        session.taskId !== taskId ||
+        session.agentId !== agent.id
+      )
         return { gone: "its session was never opened" };
       const taken = await this.#sessions.resumeTask(session, agent, runId);
       if ("gone" in taken) {
@@ -1225,8 +1232,9 @@ export class Engine {
     }
     const record = this.#sessions.ensure(
       agent,
-      { taskId, existing: source.existing },
+      conversationId,
       source.cwd,
+      source.existing,
     );
     const live = await this.#sessions.open(record, agent, name);
     work.onSession(live.record.id, live.record.cwd);
@@ -1251,7 +1259,7 @@ export class Engine {
   ) {
     const { conversationId: id, runId, agent } = work;
     const request = { prompt, images, go };
-    if (!id) return this.#runTurn(work, request);
+    if (work.reviewing) return this.#runTurn(work, request);
     return this.#serial(id, agent.id, async () => {
       const conversation = this.#conversations.require(id);
       const trigger = this.#timeline.lastUser(id)!;

@@ -51,7 +51,8 @@ export interface Execution {
  * an SSH turn that was already in progress before this host started. */
 export interface TaskExecution extends Execution {
   runId: string;
-  conversationId: string | null;
+  conversationId: string;
+  reviewing: boolean;
   live: Live;
   onSession: (sessionId: string, cwd: string) => void;
   resumed?: Promise<RunOutcome> | null | undefined;

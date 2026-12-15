@@ -3,7 +3,7 @@
  * under the MIT license.
  *
  * Changed from eta:
- * - A run's session is this host's (`sessions/index.ts`): a row owned by the task (`session.task_id`),
+ * - A run's session is this host's (`sessions/index.ts`): a row owned by the execution chat,
  *   opened on the agent's runtime through oar, its transcript the run's log. It is told the agent's
  *   standing instructions as a conversation's session is. The host's tools come to it over MCP
  *   (`tools.ts`), and a runtime that refuses them (`mcpServers`) is not started at all: the run
@@ -1430,9 +1430,7 @@ export class TaskRunner implements TaskRuns {
       return {
         ended: { status: "failed", error: "The task's project is gone." },
       };
-    const conversationId = reviewing
-      ? null
-      : this.#deps.engine.conversations.taskChatId(task.id);
+    const conversationId = this.#deps.engine.conversations.taskChatId(task.id);
     if (conversationId === undefined)
       return {
         ended: {
@@ -1446,6 +1444,7 @@ export class TaskRunner implements TaskRuns {
       agent,
       name: `#${task.number} ${task.title}`,
       conversationId,
+      reviewing,
       onSession: (sessionId: string, cwd: string) =>
         runs.setSession(run.id, sessionId, cwd),
     };

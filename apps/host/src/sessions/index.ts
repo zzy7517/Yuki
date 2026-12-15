@@ -15,16 +15,9 @@
  * 0xfe-project/eta, MIT; see VENDORED.md): what a session opens with, the effort asked for a
  * thinking level, resuming, and letting an idle process go.
  *
- * A session belongs to a conversation or to a task. A conversation's is an agent's side of it,
- * found by (agent, conversation) and opened where the conversation's project is. A task's is where
- * the task's executor works (`session.task_id`, `conversation_id` NULL): the task runner names the
- * directory before each run (`forTask`), since a run may work in a worktree made for it, and the
- * session is opened with the host's tools for the task over MCP (`taskTools`), which the runner
- * serves. A conversation's session is never a task's, and nothing that looks one up by its
- * conversation finds a task's. (eta files a task's session under a key of its own,
- * `session-owner.ts`.) A conversation's session is opened with its own tools over MCP
- * (`conversationTools`, `tasks/conversation-tools.ts`): what a bot needs to propose and follow up
- * work, never an executor's tools, since it works on no task.
+ * Each member session belongs to its conversation. The execution chat of a
+ * task supplies the task id for MCP, usage and worktree cleanup. The source
+ * chat that receives the report keeps its own independent session.
  *
  * An agent pinned to an SSH machine has its sessions there (`ssh/runtimes.ts`, the thin runtime):
  * the runtime session is the machine's daemon's, and what it says is streamed here and folded the
@@ -135,10 +128,8 @@ const NOTHING_TO_STOP: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * What a session is for. A `chat` session is a member's side of a conversation; a `task` one is
- * where a run works, and its `conversationId` is null; a `naming` one is a turn of the host's own
- * (`oneshot`), over a chat's usage but belonging to none of its sides: what looks a chat's session
- * up by its conversation never finds one, and clearing a chat's context never takes one away.
+ * A member uses a chat session. Naming is a separate short-lived turn. Only
+ * pre-chat history without a project can still have the old task purpose.
  */
 export type SessionPurpose = "chat" | "task" | "naming";
 
@@ -146,9 +137,8 @@ export interface SessionRecord {
   id: string;
   agentId: string;
   conversationId: string | null;
-  /** The task this session works on, when it is a task's: then `conversationId` is null. */
+  /** Derived from the execution conversation, or the legacy owner during import. */
   taskId: string | null;
-  /** What it is for (`SessionPurpose`): a chat's side, a task's run, or one turn of the host's. */
   purpose: SessionPurpose;
   runtime: string;
   /** What the runtime calls it; null until it opens. */
@@ -179,8 +169,10 @@ export interface SessionRecord {
   usageSeq?: number | null;
 }
 
-const COLUMNS =
-  "id, agent_id, conversation_id, task_id, purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage, usage_seq";
+const COLUMNS = `id, agent_id, conversation_id,
+   CASE WHEN conversation_id IS NULL THEN task_id
+     ELSE (SELECT c.task_id FROM conversation c WHERE c.id = session.conversation_id) END AS task_id,
+   purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage, usage_seq`;
 
 /** The host's tools of one task session, served over MCP: what a runtime session is opened with, and how to stop serving them. */
 export interface TaskToolServer {
@@ -1816,37 +1808,37 @@ export class Sessions {
   /** The session that holds an agent's side of a conversation now. */
   of(agentId: string, conversationId: string): SessionRecord | undefined {
     const row = this.#store.get<Row>(
-      `SELECT ${COLUMNS} FROM session WHERE agent_id = ? AND conversation_id = ? AND purpose = 'chat' AND retired = 0`,
+      `SELECT ${COLUMNS} FROM session WHERE agent_id = ? AND conversation_id = ? AND purpose = 'chat' AND retired = 0
+       ORDER BY id IS (SELECT p.session_id FROM participant p WHERE p.agent_id = session.agent_id AND p.conversation_id = session.conversation_id) DESC, created_at DESC, rowid DESC LIMIT 1`,
       agentId,
       conversationId,
     );
     return row === undefined ? undefined : recordOf(row);
   }
 
-  /** Resolve one session for a chat or its task. A task may explicitly start over,
-   * or carry on in its previous session after the scheduler prepares the worktree. */
+  /** Default to the member’s current session. A caller can continue a specific
+   * session or explicitly request a fresh one with null. */
   ensure(
     agent: AgentSnapshot,
-    owner: string | { taskId: string; existing: string | null },
+    conversationId: string,
     cwd: string,
+    previous?: string | null,
   ): SessionRecord {
-    const conversationId = typeof owner === "string" ? owner : null;
-    const taskId = typeof owner === "string" ? null : owner.taskId;
     const existing =
-      typeof owner === "string"
-        ? this.of(agent.id, owner)
-        : owner.existing
-          ? this.get(owner.existing)
-          : undefined;
+      previous === undefined
+        ? this.of(agent.id, conversationId)
+        : previous === null
+          ? undefined
+          : this.get(previous);
     if (
       existing &&
       !existing.retired &&
       existing.agentId === agent.id &&
-      existing.taskId === taskId &&
+      existing.purpose === "chat" &&
       existing.conversationId === conversationId &&
-      (taskId === null || existing.runtime === agent.runtime)
+      existing.runtime === agent.runtime
     ) {
-      if (taskId !== null && existing.cwd !== cwd) {
+      if (existing.taskId !== null && existing.cwd !== cwd) {
         this.#store.run(
           "UPDATE session SET cwd = ? WHERE id = ?",
           cwd,
@@ -1861,8 +1853,12 @@ export class Sessions {
       id: newId(),
       agentId: agent.id,
       conversationId,
-      taskId,
-      purpose: taskId === null ? "chat" : "task",
+      taskId:
+        this.#store.value<string | null>(
+          "SELECT task_id FROM conversation WHERE id = ?",
+          conversationId,
+        ) ?? null,
+      purpose: "chat",
       runtime: agent.runtime,
       nativeId: null,
       cwd,
@@ -1877,10 +1873,9 @@ export class Sessions {
     };
     this.#store.transaction(() => {
       this.#insert(record);
-      if (conversationId === null) return;
-      // A conversation whose side went with its session (its runtime's was gone) points here again.
+      // A fresh session replaces the previous one only for this member.
       this.#store.run(
-        "UPDATE participant SET session_id = ? WHERE conversation_id = ? AND agent_id = ? AND session_id IS NULL",
+        "UPDATE participant SET session_id = ?, last_seq = 0 WHERE conversation_id = ? AND agent_id = ?",
         record.id,
         conversationId,
         agent.id,
@@ -3211,11 +3206,10 @@ export class Sessions {
 
   #insert(record: SessionRecord): void {
     this.#store.run(
-      "INSERT INTO session (id, agent_id, conversation_id, task_id, purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO session (id, agent_id, conversation_id, purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       record.id,
       record.agentId,
       record.conversationId,
-      record.taskId,
       record.purpose,
       record.runtime,
       record.nativeId,
