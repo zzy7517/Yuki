@@ -8,8 +8,19 @@ import type {
   MessageView,
   TaskActivityView,
 } from "@eta/client-contracts";
-import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
-import { Modal } from "../../src/components";
+import type { JSX } from "nsh";
+import {
+  colorScheme,
+  mount,
+  signal,
+  Text,
+  UrlScheme,
+  View,
+  windowSize,
+} from "nsh";
+import { storedPalette } from "../../src/app/appearance-preferences";
+import { Modal, palette, Palette } from "../../src/components";
+import { classic, Skin, WindowTheme } from "../../src/components/window-style";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -165,9 +176,25 @@ const proposalRow: MessageView = {
   },
 };
 
+function fixtureRequest() {
+  const rest = (UrlScheme.url() ?? "eta://fixture/single").replace(
+    "eta://fixture/",
+    "",
+  );
+  const queryAt = rest.indexOf("?");
+  return {
+    scenario: (queryAt === -1 ? rest : rest.slice(0, queryAt)) || "single",
+    skin: new URLSearchParams(
+      queryAt === -1 ? "" : rest.slice(queryAt + 1),
+    ).get("skin"),
+  };
+}
+
 function Fixture() {
   const host = createHost();
-  const scenario = UrlScheme.url()?.replace("eta://fixture/", "") ?? "single";
+  const request = fixtureRequest();
+  const scenario = request.scenario;
+  const skin = storedPalette(request.skin);
   const messages = [
     ...Array.from({ length: 41 }, (_, i) => message(i)).map((row) =>
       row.id === "m4"
@@ -391,6 +418,53 @@ function Fixture() {
     return undefined as T;
   };
   const noop = () => {};
+  function ChatBody() {
+    const active = Skin();
+    const caption = signal<(() => JSX.Element) | undefined>(undefined);
+    // Classic chat parks its tools in the window caption. The fixture draws
+    // that slot so a test can see the panel's own button is not only there.
+    const framed = () => classic(active());
+    return (
+      <>
+        <If when={framed()}>
+          <View
+            testID="fixture-caption"
+            style={{ flexDirection: "row", height: 40, flexShrink: 0 }}
+          >
+            <If when={caption()}>{(render) => render()()}</If>
+          </View>
+        </If>
+        <Conversation
+          id="group"
+          caption={framed() ? caption : undefined}
+          layout={
+            windowSize().width < 600
+              ? "phone"
+              : windowSize().width < 1200
+                ? "tablet"
+                : "desktop"
+          }
+          taskId={opened() || undefined}
+          onTask={opened.set}
+          onRelatedTask={noop}
+          onAccessLost={noop}
+          onCloseTask={noop}
+        />
+      </>
+    );
+  }
+  function Chat() {
+    if (skin === "default") return <ChatBody />;
+    const paletteId = () => skin;
+    const fonts = () => ({ interface: "", mono: "" });
+    return (
+      <Palette.Provider value={() => palette(colorScheme(), skin)}>
+        <WindowTheme paletteId={paletteId} fonts={fonts}>
+          <ChatBody />
+        </WindowTheme>
+      </Palette.Provider>
+    );
+  }
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
@@ -414,21 +488,7 @@ function Fixture() {
         </Text>
         <Text>{decided() ? `Decided ${decided()}` : "Nothing decided"}</Text>
         <Text>{first() || "First idle"}</Text>
-        <Conversation
-          id="group"
-          layout={
-            windowSize().width < 600
-              ? "phone"
-              : windowSize().width < 1200
-                ? "tablet"
-                : "desktop"
-          }
-          taskId={opened() || undefined}
-          onTask={opened.set}
-          onRelatedTask={noop}
-          onAccessLost={noop}
-          onCloseTask={noop}
-        />
+        <Chat />
         <If when={dialog()}>
           <Modal title="A dialog" width={360} onClose={() => dialog.set(false)}>
             <Text>A dialog is open</Text>
