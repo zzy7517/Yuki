@@ -187,7 +187,26 @@ void Promise.all([
   Storage.getItem("unread"),
   Storage.getItem("eta.appearance.palette"),
   Storage.getItem("homes"),
-]).then(([storedLayout, selected, unread, storedSkin, homes]) => {
+  Storage.getItem("runs"),
+]).then(([storedLayout, selected, unread, storedSkin, homes, runs]) => {
+  if (runs) {
+    tasks.push(
+      {
+        ...tasks[0]!,
+        id: "t2",
+        conversationId: "launch",
+        status: "in_progress",
+        runStatus: "running",
+        runStartedAt: minutes(-2),
+      },
+      {
+        ...tasks[0]!,
+        id: "t3",
+        conversationId: "docs",
+        runStartedAt: minutes(-1),
+      },
+    );
+  }
   if (homes) {
     for (const [index, name] of ["Notes", "Scratch"].entries()) {
       const id = "home-" + index;

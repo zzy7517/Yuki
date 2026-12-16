@@ -28,6 +28,7 @@ import { classic, classicEdge, Skin } from "../components/window-style";
 import { uiText } from "../i18n";
 import { relativeTime } from "../services/host";
 import { formatUnread } from "../services/unread";
+import { activityOf } from "./group-sort";
 import { RunningChats } from "./project-folder";
 import { hint, UnreadPill } from "../ui";
 import { RailEntry } from "./rail-controls";
@@ -43,6 +44,7 @@ export function GroupRow(props: {
   layout: Layout;
   collapsed?: boolean;
   running?: boolean;
+  activityAt?: number;
   linkedProjects?: string;
   locate?: { id: string };
   /** A row inside a project or archived section. */
@@ -114,10 +116,7 @@ export function GroupRow(props: {
   const titleWeight = () =>
     unread() ? weight.strong : phone() ? weight.medium : weight.regular;
   const people = () => props.group.participants.slice(0, 3);
-  const time = () =>
-    relativeTime(
-      Math.max(props.group.lastMessageAt ?? 0, props.group.updatedAt),
-    );
+  const time = () => relativeTime(props.activityAt ?? activityOf(props.group));
   const restore = () => (
     <Button
       label={props.restore!.label}

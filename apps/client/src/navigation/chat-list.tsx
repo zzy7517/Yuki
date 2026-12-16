@@ -52,7 +52,13 @@ import {
   restoreGroup,
 } from "./group-actions";
 import { sectionFolded, setSectionFolded } from "./group-fold";
-import { arrangeAfterDrop, arrangeGroups, groupSortModes } from "./group-sort";
+import {
+  activityOf,
+  arrangeAfterDrop,
+  arrangeGroups,
+  groupSortModes,
+  moveGroupTo,
+} from "./group-sort";
 import {
   foldedProjects,
   foldProjects,
@@ -259,15 +265,6 @@ export function ChatList(
       .filter(
         (group) => !group.archived && group.kind === "group" && inTab(group),
       );
-  /** What the search leaves of them: a few rows by name, not the list's places. */
-  const matches = () => {
-    const wanted = query().trim().toLowerCase();
-    return arrangeGroups(
-      live().filter((group) => group.name.toLowerCase().includes(wanted)),
-      groupsSortMode(),
-      groupsOrder(),
-    );
-  };
   const attention = computed(() =>
     groupAttention(
       host.pending(),
@@ -275,13 +272,32 @@ export function ChatList(
       host.list<CaptainOperationView>("captain", "operations"),
     ),
   );
+  const recentAt = (chat: ConversationSummary) => {
+    const info = phone() ? undefined : attention().get(chat.id);
+    return Math.max(
+      activityOf(chat),
+      info?.lastRunAt ?? 0,
+      info?.runs?.newest ?? 0,
+    );
+  };
+  /** What the search leaves of them: a few rows by name, not the list's places. */
+  const matches = () => {
+    const wanted = query().trim().toLowerCase();
+    return arrangeGroups(
+      live().filter((group) => group.name.toLowerCase().includes(wanted)),
+      groupsSortMode(),
+      groupsOrder(),
+      recentAt,
+    );
+  };
   const running = (chat: ConversationSummary) =>
     chat.participants.some((p) => memberWorking(p.status)) ||
     !!attention().get(chat.id)?.runs;
   const folders = computed(() =>
     chatFolders(
-      arrangeGroups(live(), groupsSortMode(), groupsOrder()),
+      arrangeGroups(live(), groupsSortMode(), groupsOrder(), recentAt),
       projects(),
+      groupsSortMode(),
       projectOrder.get(),
       uiText("chatFreeFolder"),
       uiText("chatUnknownFolder"),
@@ -291,11 +307,19 @@ export function ChatList(
     folders()
       .map((folder) => folder.id)
       .filter((id) => id !== freeChats);
-  const projectDrag = groupRowsDrag(projectIds, (id, to) =>
-    projectOrder.set(
-      arrangeAfterDrop(projectOrder.get(), projectIds(), id, to),
-    ),
-  );
+  const projectDrag = groupRowsDrag(projectIds, (id, to) => {
+    const listed = projectIds();
+    if (listed.indexOf(id) === to) return;
+    // Start from the order on screen, leaving filtered-out projects in their saved slots.
+    const moved = moveGroupTo(listed, id, to);
+    const visible = new Set(listed);
+    let index = 0;
+    const saved = projectOrder
+      .get()
+      .map((key) => (visible.has(key) ? moved[index++]! : key));
+    projectOrder.set([...saved, ...moved.slice(index)]);
+    setGroupsSortMode("manual");
+  });
   const folded = computed(() => new Set(foldedProjects.get()));
   const folderOpen = (id: string) => !folded().has(id);
   const canFold = () => folders().some((folder) => folderOpen(folder.id));
@@ -425,6 +449,7 @@ export function ChatList(
         layout={props.layout}
         collapsed={props.collapsed}
         running={!phone() && running(group())}
+        activityAt={recentAt(group())}
         linkedProjects={projectsOf(group())
           .slice(1)
           .map((id) => projects().get(id)?.name ?? uiText("chatUnknownFolder"))

@@ -9,13 +9,13 @@ import { classic } from "../src/components/window-style";
 const fixture = "./fixtures/group-sections-list.tsx";
 
 const liveChats = [
-  "Launch",
   "Sketch",
   "Asking",
   "Checking",
   "Busy",
   "Pricing page",
   "Docs",
+  "Launch",
 ];
 const liveGroupChats = ["Standup"];
 const forbiddenProjectText = [

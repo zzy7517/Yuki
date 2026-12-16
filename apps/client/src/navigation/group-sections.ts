@@ -32,6 +32,8 @@ interface GroupAttention {
   asks?: { count: number; newest: number };
   /** Tasks of the group waiting to be checked, or for a decision on a cancelled dependency. */
   reviews?: { count: number; newest: number };
+  /** Latest task start, including runs that have already finished. */
+  lastRunAt?: number;
   /** Runs of the group's tasks in flight. */
   runs?: { count: number; newest: number };
 }
@@ -96,6 +98,15 @@ export function groupAttention(
   }
   for (const task of tasks) {
     if (!task.conversationId) continue;
+    const current = map.get(task.conversationId);
+    if (
+      task.runStartedAt != null &&
+      task.runStartedAt > (current?.lastRunAt ?? 0)
+    )
+      map.set(task.conversationId, {
+        ...current,
+        lastRunAt: task.runStartedAt,
+      });
     if (taskNeedsAttention(task))
       note(task.conversationId, "reviews", task.updatedAt);
     else if (
