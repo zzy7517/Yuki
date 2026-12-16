@@ -35,14 +35,13 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
 
   const collapseIcon = app.layout("id:sidebar-collapse-icon")!;
   expect(app.shows("label:Captain")).toBe(false);
-  const tasksBadge = app.layout("label:Tasks >> text:1")!;
+  expect(app.shows("label:Tasks >> text:1")).toBe(false);
   const newGroupIcon = app.layout("id:sidebar-new-group-icon")!;
   const groupTimeNow = app.layout("text:now")!;
   const groupTimeMinutes = app.layout("text:29m")!;
 
   const trailingBoxes = [
     collapseIcon,
-    tasksBadge,
     newGroupIcon,
     groupTimeNow,
     groupTimeMinutes,
@@ -77,7 +76,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   const prIcon = app.layout("id:sidebar-nav-icon-pr")!;
   expect(app.shows("id:sidebar-nav-icon-routines")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-plugins")).toBe(false);
-  const groupsCaption = app.layout("text:Chats")!;
+  const groupsCaption = app.layout("text:All")!;
   const settingsIcon = app.layout("id:sidebar-nav-icon-settings")!;
 
   for (const box of [
@@ -92,7 +91,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
     expect(box).not.toBeNull();
     expect(Math.abs(box.x - leftGuide)).toBeLessThanOrEqual(1);
   }
-  expect(app.shows("text:eta")).toBe(false);
+  expect(app.count("text:eta")).toBe(1);
 
   // Collapsed mode keeps the expand button centered inside the 64px rail.
   await app.press("label:Collapse sidebar");
@@ -128,7 +127,6 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
 
   const trailingBoxes = [
     app.layout("id:sidebar-collapse-icon")!,
-    app.layout("label:任务 >> text:1")!,
     app.layout("id:sidebar-new-group-icon")!,
     app.layout("text:刚刚")!,
     app.layout("text:29 分钟")!,
@@ -143,8 +141,7 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
     app.layout("id:sidebar-mark")!,
     app.layout("id:sidebar-nav-icon-chat")!,
     app.layout("id:sidebar-nav-icon-tasks")!,
-    // The nav item and the chat list's heading read the same in Chinese: this is the heading.
-    app.layout("text:聊天 >> nth=1")!,
+    app.layout("text:全部")!,
     app.layout("id:sidebar-nav-icon-settings")!,
   ]) {
     expect(box).not.toBeNull();

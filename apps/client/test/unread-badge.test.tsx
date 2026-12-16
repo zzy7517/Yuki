@@ -41,11 +41,13 @@ for (const scheme of ["light", "dark"] as const) {
       expect(badge.x + badge.width).toBeLessThanOrEqual(width);
       // A finger's row stays at least 44 tall on a phone.
       if (layout === "phone") expect(row.height).toBeGreaterThanOrEqual(44);
-      // The time stays on screen, after the badge, not clipped.
+      // The desktop tree reserves the trailing edge for unread counts.
       const time = app.layout(`label:${longName} >> text:1h`)!;
       expect(time).not.toBeNull();
       expect(time.clipped).toBe(false);
-      expect(time.x).toBeGreaterThanOrEqual(badge.x + badge.width - 1);
+      if (layout === "phone")
+        expect(time.x).toBeGreaterThanOrEqual(badge.x + badge.width - 1);
+      else expect(time.x + time.width).toBeLessThanOrEqual(badge.x + 1);
       expect(time.x + time.width).toBeLessThanOrEqual(width);
     });
   }

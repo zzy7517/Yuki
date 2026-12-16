@@ -2,8 +2,7 @@ import type { App } from "nsh/test";
 import { expect, open, test } from "nsh/test";
 import { opacity } from "../src/components/tokens";
 
-// The sidebar's groups on a host that says something of each: working under its heading, the
-// rest in one list under none, what a folded heading keeps, the archived at the foot, and
+// The project tree and its folded summaries, the archived section, and
 // archiving from the menu (at once with a toast to take it back, or asked about first while a
 // reply runs).
 
@@ -25,7 +24,7 @@ async function sidebar(
     storage,
   });
   // The tab is kept on the device. A test that opened Group chats must not leave the next one there.
-  const chats = options.locale === "zh-CN" ? "label:聊天" : "label:Chats";
+  const chats = options.locale === "zh-CN" ? "label:单聊" : "label:Chats";
   await app.waitFor(chats);
   await app.press(chats);
   await app.waitFor("label:Asking");
@@ -45,27 +44,24 @@ const top = (app: App, text: string) => {
   return box ? box.y : -1;
 };
 
-test("working reads under its heading, and the rest under none", async () => {
+test("running chats keep their positions under their primary projects", async () => {
   const app = await sidebar();
-  expect(app.shows("label:Working 2")).toBe(true);
-  expect(app.shows("label:Waiting for you 2")).toBe(false);
-  expect(app.shows("label:Other 3")).toBe(false);
-  expect(app.texts().join("\n")).not.toContain("Waiting for you");
-  expect(app.texts().join("\n")).not.toContain("Other");
+  expect(app.shows("label:Working 2")).toBe(false);
+  expect(app.count("text:Running")).toBe(2);
   expect(
     reads(app, [
+      "api",
+      "Launch",
+      "site",
       "Sketch",
-      "Busy",
       "Asking",
       "Checking",
-      "Launch",
+      "Busy",
       "Pricing page",
       "Docs",
     ]),
   ).toBe(true);
-  // Working stands over its own rows. Asking waits for an answer and is not lifted above them.
-  expect(top(app, "Working")).toBeLessThan(top(app, "Sketch"));
-  expect(top(app, "Busy")).toBeLessThan(top(app, "Asking"));
+  expect(app.count("label:Launch")).toBe(1);
 });
 
 test("the archived fold at the foot, and open by their heading", async () => {
@@ -87,29 +83,46 @@ test("the archived fold at the foot, and open by their heading", async () => {
   expect(again.shows("label:Restore chat")).toBe(true);
 });
 
-test("a folded working heading keeps what is unread and the group that is open", async () => {
-  const app = await sidebar({ selected: "busy", unread: "sketch" });
-  await app.waitFor("label:Asking");
-  await app.press("label:Working 2");
-  // Sketch is unread, Busy is open. The untitled list has no heading, so it stays.
-  expect(app.shows("label:Sketch")).toBe(true);
-  expect(app.shows("label:Busy")).toBe(true);
-  expect(app.shows("label:Asking")).toBe(true);
+test("folders remember folds, summarize unread and running chats, and reveal a selected chat", async () => {
+  const app = await sidebar({ selected: "busy", unread: "sketch,busy" });
+  await app.press("label:site");
+  expect(app.shows("label:Sketch")).toBe(false);
+  expect(app.shows("label:Busy")).toBe(false);
   expect(app.shows("label:Launch")).toBe(true);
-  expect(app.shows("label:Working 2")).toBe(true);
-  expect(JSON.parse(app.storage()[foldKey]!)).toEqual({ working: true });
-  // Quiet working rows hide. Asking, which only waits, was never under the heading.
-  const quiet = await sidebar({ selected: "launch" });
-  await quiet.waitFor("label:Sketch");
-  await quiet.press("label:Working 2");
-  expect(quiet.shows("label:Sketch")).toBe(false);
-  expect(quiet.shows("label:Busy")).toBe(false);
-  expect(quiet.shows("label:Asking")).toBe(true);
-  expect(quiet.shows("label:Launch")).toBe(true);
-  expect(JSON.parse(quiet.storage()[foldKey]!)).toEqual({ working: true });
-  await quiet.press("label:Working 2");
-  expect(quiet.shows("label:Sketch")).toBe(true);
-  expect(JSON.parse(quiet.storage()[foldKey]!)).toEqual({ working: false });
+  expect(app.shows("text:2 running")).toBe(true);
+  expect(app.shows("label:site >> text:4")).toBe(true);
+  const key = "yuki.sidebar.folded-projects.v1";
+  expect(JSON.parse(app.storage()[key]!)).toEqual(["p-site"]);
+  const again = await open(fixture, {
+    platform: "linux",
+    locale: "en-US",
+    width: 1024,
+    height: 700,
+    storage: { [key]: app.storage()[key]! },
+  });
+  await again.waitFor("label:Launch");
+  await again.waitUntil(() => !again.shows("label:Busy"));
+  const selected = await sidebar({
+    [key]: app.storage()[key]!,
+    selected: "busy",
+  });
+  await selected.waitUntil(() => selected.storage()[key] === "[]");
+  expect(selected.shows("label:Busy")).toBe(true);
+});
+
+test("project drag is independent of chat sort and persists across filters", async () => {
+  const app = await sidebar();
+  await app.drag("label:api", { y: 120 });
+  expect(reads(app, ["site", "Sketch", "Docs", "api", "Launch"])).toBe(true);
+  const key = "yuki.sidebar.project-order.v1";
+  expect(JSON.parse(app.storage()[key]!)).toEqual(["p-site", "p-api"]);
+  const again = await sidebar({ [key]: app.storage()[key]! });
+  await again.waitUntil(() => reads(again, ["site", "api"]));
+  await again.press("label:Collapse all projects");
+  expect(again.shows("label:Launch")).toBe(false);
+  expect(again.shows("label:Sketch")).toBe(false);
+  await again.press("label:Expand all projects");
+  expect(again.shows("label:Launch")).toBe(true);
 });
 
 test("a group is restored from the archived heading and goes back into the list", async () => {
@@ -185,23 +198,20 @@ test("a search reads the matching rows flat, under no heading, and a drag there 
   expect(phone.storage()["eta.groups-order.v1"]).toBeUndefined();
 });
 
-test("manual order drags the untitled list, and not a group that is working", async () => {
+test("manual drag is constrained to one project and includes running chats", async () => {
   const app = await sidebar();
   await app.press("label:Sort chats");
   await app.press("label:Manual");
-  await app.dragAndHold("label:Asking", { y: 80 });
+  await app.dragAndHold("label:Asking", { y: 40 });
   expect(
     Math.abs((app.viewStyle("label:Asking")?.opacity ?? 1) - opacity.muted),
   ).toBeLessThan(0.01);
   await app.drop();
-  expect(reads(app, ["Checking", "Asking", "Launch"])).toBe(true);
-  // A working row is not a place in that list: holding it does not dim it or move it.
-  await app.dragAndHold("label:Busy", { y: 200 });
-  expect(app.viewStyle("label:Busy")?.opacity ?? 1).toBe(1);
-  await app.drop();
-  expect(reads(app, ["Sketch", "Busy", "Checking", "Asking"])).toBe(true);
-  await app.drag("label:Docs", { y: -80 });
-  expect(reads(app, ["Docs", "Pricing page"])).toBe(true);
+  expect(reads(app, ["Sketch", "Checking", "Asking", "Busy"])).toBe(true);
+  await app.drag("label:Busy", { y: -200 });
+  expect(
+    reads(app, ["Launch", "site", "Busy", "Sketch", "Checking", "Asking"]),
+  ).toBe(true);
 });
 
 test("on a phone the list reads the same, under the list's own heading", async () => {
@@ -228,7 +238,7 @@ test("on a phone the list reads the same, under the list's own heading", async (
 test("the headings say the same in Chinese", async () => {
   const app = await sidebar({}, { locale: "zh-CN" });
   expect(app.shows("label:等你回答 2")).toBe(false);
-  expect(app.shows("label:工作中 2")).toBe(true);
+  expect(app.count("text:运行中")).toBe(2);
   expect(app.shows("label:其他 3")).toBe(false);
   expect(app.shows("label:已归档 1")).toBe(true);
   await app.press("label:已归档 1");
@@ -242,11 +252,43 @@ test("a group chat is on its own tab, not in the chat list", async () => {
   const app = await sidebar();
   expect(app.shows("label:Standup")).toBe(false);
   expect(app.shows("label:Asking")).toBe(true);
-  await app.press("label:Group chats");
+  await app.press("label:Groups");
   expect(app.shows("label:Standup")).toBe(true);
   expect(app.shows("label:Asking")).toBe(false);
   expect(app.shows("label:Sketch")).toBe(false);
   await app.press("label:Chats");
   expect(app.shows("label:Standup")).toBe(false);
   expect(app.shows("label:Asking")).toBe(true);
+});
+
+test("creating from a project folder carries its id and the chosen chat kind", async () => {
+  const app = await sidebar();
+  await app.press("label:New chat in api");
+  await app.press("label:New group chat");
+  await app.waitUntil(() => app.storage().created === "group:p-api");
+  await app.clock!.runFor(500);
+  await app.press("label:New chat in site");
+  await app.press("label:New direct chat");
+  await app.waitUntil(() => app.storage().created === "chat:p-site");
+});
+
+test("all chats groups agent homes together after named projects", async () => {
+  const app = await open(fixture, {
+    platform: "linux",
+    width: 1024,
+    height: 800,
+    locale: "en-US",
+    storage: { homes: "yes" },
+  });
+  await app.waitFor("label:Standup");
+  expect(reads(app, ["api", "site", "Free chats", "Notes", "Scratch"])).toBe(
+    true,
+  );
+  expect(app.count("label:Free chats")).toBe(1);
+  expect(app.shows("text:private directory")).toBe(false);
+  await app.press("label:New chat in Free chats");
+  await app.waitUntil(() => app.storage().created === "chat:");
+  await app.press("label:Groups");
+  expect(app.shows("label:Free chats")).toBe(false);
+  expect(app.shows("label:Standup")).toBe(true);
 });

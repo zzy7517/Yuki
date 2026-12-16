@@ -48,6 +48,33 @@ test("with the rows in the sidebar the page asks which one to open, and a row op
   await app.waitFor("text:Tasks page");
 });
 
+test("opening a task from the inbox reveals its chat even across filters and collapsed projects", async () => {
+  const app = await window();
+  await app.press("label:site");
+  await app.press("label:Groups");
+  expect(app.shows("text:Design review")).toBe(false);
+  await app.press(firstRow);
+  await app.waitFor("text:Tasks page");
+  await app.waitFor("text:Design review");
+  expect(app.shows("label:site")).toBe(true);
+  expect(app.accessibility("label:Core team")?.selected).toBe(true);
+  await app.press("label:site");
+  expect(app.shows("label:Core team")).toBe(false);
+  await app.press("label:#481 Row 2");
+  await app.waitFor("label:Core team");
+});
+
+test("opening an inbox notification scrolls the linked conversation into view", async () => {
+  const app = await window(760, true);
+  const bottom = app.layout("label:Settings")!.y;
+  const linked = () => app.layout("label:Core team")!;
+  expect(linked().y).toBeGreaterThan(bottom);
+  await app.press(firstRow);
+  await app.waitFor("text:Tasks page");
+  await app.waitUntil(() => linked().y + linked().height <= bottom + 1);
+  expect(linked().clipped).toBe(false);
+});
+
 /** What the title row is in a skin, read off the window: the title, its fold, and where the row
  * ends. With a "…" at the right of the row (#63's own shape) the row ended 36 further in. */
 function titleRow(app: App, skin: PaletteId) {

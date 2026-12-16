@@ -34,7 +34,7 @@ import { useFeatures } from "../services/features";
 import { useHost } from "../services/host";
 import type { InboxItemView } from "@eta/client-contracts";
 import { showToast, undoMs } from "../components/toast";
-import { inboxOpenUnread } from "../services/inbox-trail";
+import { inboxOpenUnread, inboxTrail } from "../services/inbox-trail";
 import { chatUnreadTotal, formatUnread, unreadCap } from "../services/unread";
 import { UnreadPill } from "../ui";
 import { InboxSection } from "./inbox-section";
@@ -269,19 +269,24 @@ export function DesktopSidebar(
   const skin = Skin();
   // Captain, the tasks, the routines and the plugins are drawn where the host has them.
   const features = useFeatures();
-  const check = () =>
-    host.tasks().filter((task) => task.status === "in_review").length;
-  const chats = () => chatUnreadTotal(host.conversations());
-  const inbox = () =>
-    inboxOpenUnread(host.list<InboxItemView>("inbox", "items"));
+  const locate = signal<{ id: string } | undefined>(undefined);
+  const selectedChat = () => {
+    if (props.selected) return props.selected;
+    if (!props.taskId || !inboxTrail()?.includes(props.taskId)) return "";
+    return (
+      host.tasks().find((task) => task.id === props.taskId)?.conversationId ??
+      host
+        .list<InboxItemView>("inbox", "items")
+        .find((item) => item.taskId === props.taskId)?.conversationId ??
+      ""
+    );
+  };
   const navCount = (page: string) =>
-    page === "tasks"
-      ? check()
-      : page === "chat"
-        ? chats()
-        : page === "pending"
-          ? inbox()
-          : 0;
+    page === "chat"
+      ? chatUnreadTotal(host.conversations())
+      : page === "pending"
+        ? inboxOpenUnread(host.list<InboxItemView>("inbox", "items"))
+        : 0;
   const inboxMenu = signal<Point | undefined>(undefined);
   let focusToggle = false;
   let sidebarNode: ViewRef | undefined;
@@ -421,6 +426,7 @@ export function DesktopSidebar(
                   <InboxSection
                     selected={props.page === "pending"}
                     taskId={props.taskId}
+                    onLocate={(id) => locate.set({ id })}
                     onOpenTask={props.onOpenInboxTask}
                     onConversation={props.onConversation}
                   />
@@ -456,7 +462,8 @@ export function DesktopSidebar(
         <ChatList
           layout="desktop"
           collapsed={props.collapsed}
-          selected={props.selected}
+          selected={selectedChat()}
+          locate={locate()}
           onConversation={props.onConversation}
           onCreate={props.onCreate}
           onArchived={props.onArchived}

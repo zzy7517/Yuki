@@ -9,11 +9,11 @@ import { classic } from "../src/components/window-style";
 const fixture = "./fixtures/group-sections-list.tsx";
 
 const liveChats = [
+  "Launch",
   "Sketch",
-  "Busy",
   "Asking",
   "Checking",
-  "Launch",
+  "Busy",
   "Pricing page",
   "Docs",
 ];
@@ -23,15 +23,13 @@ const forbiddenProjectText = [
   "~/workspace/api",
   "/workspace/site",
   "/workspace/api",
-  "site",
-  "api",
 ];
 
 function renderedOrder(texts: string[], names: readonly string[]): string[] {
   return texts.filter((value) => names.includes(value));
 }
 
-function assertNoProjectLabels(texts: string[]) {
+function assertNoProjectPaths(texts: string[]) {
   for (const label of forbiddenProjectText) {
     expect(texts).not.toContain(label);
     for (const line of texts) {
@@ -44,7 +42,7 @@ for (const [layout, width] of [
   ["desktop", 1280],
   ["tablet", 1024],
 ] as const) {
-  test(`all built-in skins show the same flat chat list without project paths or names (${layout} ${width}px)`, async () => {
+  test(`all built-in skins show the same project tree without directory paths (${layout} ${width}px)`, async () => {
     const orders: Record<string, string[]> = {};
     const groupOrders: Record<string, string[]> = {};
 
@@ -61,6 +59,9 @@ for (const [layout, width] of [
         },
       });
       await app.waitFor("label:Chats");
+      expect(app.shows("label:Standup")).toBe(true);
+      expect(app.shows("label:site")).toBe(true);
+      expect(app.shows("label:api")).toBe(true);
       await app.press("label:Chats");
       await app.waitFor("label:Asking");
 
@@ -73,18 +74,19 @@ for (const [layout, width] of [
       }
 
       const texts = app.texts();
-      assertNoProjectLabels(texts);
+      assertNoProjectPaths(texts);
       orders[skin] = renderedOrder(texts, liveChats);
       expect(orders[skin]).toEqual(liveChats);
 
-      // Group chats tab follows the same rule: conversation name only, no project folders.
-      await app.press("label:Group chats");
+      // Filtering removes folders with no matches.
+      await app.press("label:Groups");
+      expect(app.shows("label:api")).toBe(false);
       await app.waitFor("label:Standup");
       for (const name of liveGroupChats) {
         expect(app.count(`label:${name}`)).toBe(1);
       }
       const groupTexts = app.texts();
-      assertNoProjectLabels(groupTexts);
+      assertNoProjectPaths(groupTexts);
       groupOrders[skin] = renderedOrder(groupTexts, liveGroupChats);
       expect(groupOrders[skin]).toEqual(liveGroupChats);
 
@@ -117,39 +119,35 @@ test("classic skins still support manual drag reordering, sorting, and section f
     await app.press("label:Chats");
     await app.waitFor("label:Asking");
 
-    // Manual drag works across chats from different projects ("Asking" -> below "Checking").
     await app.press("label:Sort chats");
     await app.press("label:Manual");
-    await app.drag("label:Asking", { y: 80 });
+    await app.drag("label:Asking", { y: 50 });
     expect(renderedOrder(app.texts(), liveChats)).toEqual([
+      "Launch",
       "Sketch",
-      "Busy",
       "Checking",
       "Asking",
-      "Launch",
+      "Busy",
       "Pricing page",
       "Docs",
     ]);
 
-    // A-Z sort reorders the entire untitled list without splitting by project.
     await app.press("label:Sort chats");
     await app.press("label:A to Z");
     expect(renderedOrder(app.texts(), liveChats)).toEqual([
-      "Sketch",
-      "Busy",
+      "Launch",
       "Asking",
+      "Busy",
       "Checking",
       "Docs",
-      "Launch",
       "Pricing page",
+      "Sketch",
     ]);
 
-    // Working and Archived sections still fold/expand and keep their counts.
-    expect(app.shows("label:Working 2")).toBe(true);
-    await app.press("label:Working 2");
+    await app.press("label:site");
     expect(app.shows("label:Sketch")).toBe(false);
-    expect(app.shows("label:Busy")).toBe(false);
-    await app.press("label:Working 2");
+    expect(app.shows("label:Launch")).toBe(true);
+    await app.press("label:site");
     expect(app.shows("label:Sketch")).toBe(true);
 
     expect(app.shows("label:Archived 1")).toBe(true);

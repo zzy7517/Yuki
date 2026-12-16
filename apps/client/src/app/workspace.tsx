@@ -39,6 +39,7 @@ import { showToast } from "../components/toast";
 import { CommandPalette } from "../components/command-palette";
 import { useModels } from "../components/model-select";
 import { fade, fadeIn, motion, passing, pushed } from "../components/motion";
+import { projectsOf } from "../services/bindings";
 import { ChatList } from "../navigation/chat-list";
 import {
   chatListTab,
@@ -321,7 +322,7 @@ export function Workspace(props: {
   const newGroup = signal(false);
   /** Which scene the dialog opens on: a group chat. A chat no longer opens this dialog. */
   const newGroupScene = signal<ChatListKind>("group");
-  /** The project a group chat is made in from its page; nothing from the sidebar. */
+  /** Preselected by the project page or the sidebar folder. */
   const newGroupProject = signal<string | undefined>(undefined);
   /** A direct chat waiting on the agent list (or the machine list) before it can pick someone. */
   const pendingDirect = signal<{ projectId?: string } | undefined>(undefined);
@@ -806,7 +807,7 @@ export function Workspace(props: {
                   page() === "chat" && !settings() ? conversation() : ""
                 }
                 onConversation={open}
-                onCreate={() => beginNew(chatListTab())}
+                onCreate={beginNew}
                 onArchived={leaveArchived}
                 onPalette={() => palette.set(true)}
                 collapsed={desktopRail()}
@@ -862,7 +863,7 @@ export function Workspace(props: {
                   layout={props.layout}
                   selected={conversation()}
                   onConversation={open}
-                  onCreate={() => beginNew(chatListTab())}
+                  onCreate={beginNew}
                   onArchived={leaveArchived}
                   onPalette={() => palette.set(true)}
                   onFold={props.layout === "tablet" ? toggleList : undefined}
@@ -1129,13 +1130,22 @@ export function Workspace(props: {
             open={palette()}
             phone={phone()}
             onClose={() => palette.set(false)}
-            groups={() =>
-              host.conversations().map((one) => ({
+            groups={() => {
+              const names = new Map(
+                host
+                  .projects()
+                  .map((p) => [
+                    p.id,
+                    p.kind === "agent_home" ? uiText("chatFreeFolder") : p.name,
+                  ]),
+              );
+              return host.conversations().map((one) => ({
                 id: one.id,
                 name: one.name,
+                projects: projectsOf(one).map((id) => names.get(id) ?? ""),
                 unread: one.archived ? 0 : one.unread,
-              }))
-            }
+              }));
+            }}
             tasks={() => host.tasks()}
             commands={paletteCommands}
             onGroup={open}

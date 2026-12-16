@@ -48,6 +48,7 @@ const headerHeight = space[32];
 export function InboxSection(props: {
   selected: boolean;
   taskId: string;
+  onLocate?: (id: string) => void;
   onOpenTask: (id: string) => void;
   onConversation: (id: string) => void;
 }) {
@@ -84,6 +85,7 @@ export function InboxSection(props: {
   const folded = () => inboxSectionFolded();
 
   function openRow(item: InboxItemView) {
+    if (item.conversationId) props.onLocate?.(item.conversationId);
     if (item.unread && !item.archived)
       void host
         .call("inbox", "markRead", { ids: [item.id], unread: false })
@@ -114,7 +116,7 @@ export function InboxSection(props: {
       style={{
         flexShrink: 1,
         minHeight:
-          tree() && (folded() || !items().length)
+          folded() || (tree() && !items().length)
             ? headerHeight
             : headerHeight + rowHeight,
       }}

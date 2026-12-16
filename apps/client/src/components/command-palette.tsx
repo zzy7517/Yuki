@@ -43,7 +43,12 @@ export function CommandPalette(props: {
   open: boolean;
   phone: boolean;
   onClose: () => void;
-  groups: () => { id: string; name: string; unread?: number }[];
+  groups: () => {
+    id: string;
+    name: string;
+    projects?: string[];
+    unread?: number;
+  }[];
   tasks: () => { id: string; number: number; title: string }[];
   commands: () => PaletteCommand[];
   onGroup: (id: string) => void;
@@ -69,7 +74,7 @@ export function CommandPalette(props: {
     if (wanted()) {
       for (const group of props
         .groups()
-        .filter((one) => matches(one.name))
+        .filter((one) => matches(one.name) || one.projects?.some(matches))
         .slice(0, perKind))
         out.push({
           key: `g:${group.id}`,

@@ -50,7 +50,7 @@ test("the groups read newest first, by name, and as they were dragged", async ()
   expect(reads(app, ["Launch", "Pricing page", "Docs"])).toBe(true);
   // Held, the row dims; dropped past the one below it, it takes that place, and the list stays
   // that way.
-  await app.dragAndHold("label:Launch", { y: 80 });
+  await app.dragAndHold("label:Launch", { y: 40 });
   expect(
     Math.abs((app.viewStyle("label:Launch")?.opacity ?? 1) - opacity.muted),
   ).toBeLessThan(0.01);
@@ -65,7 +65,7 @@ test("a sorted list takes no drag: only the manual one does", async () => {
   await sortBy(app, "A to Z");
   // A sorted list would read the same whatever a drop kept, so the order says nothing. What a
   // drag leaves does: the row does not dim while it is held, and no arrangement is kept.
-  await app.dragAndHold("label:Launch", { y: 80 });
+  await app.dragAndHold("label:Launch", { y: 40 });
   expect(app.viewStyle("label:Launch")?.opacity ?? 1).toBe(1);
   await app.drop();
   expect(reads(app, ["Docs", "Launch", "Pricing page"])).toBe(true);
@@ -75,7 +75,7 @@ test("a sorted list takes no drag: only the manual one does", async () => {
 test("the mode and the arrangement are kept on the device, and come back", async () => {
   const app = await sidebar();
   await sortBy(app, "Manual");
-  await app.drag("label:Launch", { y: 80 });
+  await app.drag("label:Launch", { y: 40 });
   const kept = app.storage();
   expect(kept[modeKey]).toBe("manual");
   expect(JSON.parse(kept[orderKey]!)).toEqual(["pricing", "launch", "docs"]);
@@ -97,7 +97,7 @@ test("the mode and the arrangement are kept on the device, and come back", async
 test("a group that is away keeps its place in the arrangement", async () => {
   const app = await sidebar();
   await sortBy(app, "Manual");
-  await app.drag("label:Launch", { y: 80 });
+  await app.drag("label:Launch", { y: 40 });
   expect(reads(app, ["Pricing page", "Launch", "Docs"])).toBe(true);
   // Archived at once: no dialog asks, a toast can take it back.
   await app.rightClick("label:Pricing page");
@@ -140,7 +140,7 @@ test("on a phone the sort control stands at the right of the heading, and opens 
   await app.press("label:Manual");
   expect(app.storage()[modeKey]).toBe("manual");
   // A finger drags nothing: it scrolls, or holds a row for its menu.
-  await app.drag("label:Launch", { y: 80 });
+  await app.drag("label:Launch", { y: 40 });
   expect(reads(app, ["Launch", "Pricing page", "Docs"])).toBe(true);
   expect(app.storage()[orderKey]).toBeUndefined();
 });

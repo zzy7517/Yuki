@@ -1,11 +1,7 @@
 import { signal, Storage } from "nsh";
 import { reflow } from "../components/motion";
 
-/**
- * Which list the sidebar shows. A chat is one member (a bot). A group chat is two or more.
- * They are two tabs, kept apart the way DS-Bot's bots and rooms are, and the way Orca keeps a
- * bot's chats off a group's rooms. `kind` stays `group` either way.
- */
+/** Chat kind for creation and the phone tabs. The project tree can also show both together. */
 export type ChatListKind = "chat" | "group";
 
 const key = "eta.chat-list-tab.v1";
