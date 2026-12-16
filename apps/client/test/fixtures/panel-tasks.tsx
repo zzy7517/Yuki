@@ -13,6 +13,7 @@ const task = (
   status: BoardTaskView["status"],
   minutesAgo: number,
   agentId: string,
+  extra: Partial<BoardTaskView> = {},
 ) =>
   ({
     id: `t${number}`,
@@ -26,6 +27,7 @@ const task = (
     comments: 0,
     createdAt: now - minutesAgo * 60_000,
     updatedAt: now - minutesAgo * 60_000,
+    ...extra,
   }) as unknown as BoardTaskView;
 
 const tasks = [
@@ -33,6 +35,15 @@ const tasks = [
   task(5, "Build the login API", "in_review", 12, "bo"),
   task(7, "Wire up the login page", "todo", 0, "ada"),
   task(9, "Design the login flow", "done", 1, "bo"),
+  task(4, "Sketch the error states", "done", 400, "ada"),
+  task(6, "Drop the old form", "cancelled", 20, "ada"),
+  // Another group's, newer than anything here: it must not lead the list.
+  task(8, "Review the other group's API", "in_review", 0, "bo", {
+    conversationId: "other",
+  }),
+  task(3, "Review the archived notes", "in_review", 0, "ada", {
+    archivedAt: now,
+  }),
 ];
 
 function Fixture() {

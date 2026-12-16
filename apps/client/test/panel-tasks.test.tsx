@@ -52,75 +52,72 @@ for (const [name, width, height] of sizes) {
   });
 }
 
-// The sort beside the title: by what each task needs from you (the default), or every open task in
-// one list by when it last changed, the time leading its second line. Done ones stay folded.
-const titles = [
+// Open tasks are one list: what waits on you first, then the rest by when they last changed.
+// Done and cancelled stay folded. Another group's task, and an archived one, stay out.
+const openTitles = [
   "Build the login API",
-  "Write the login API tests",
   "Wire up the login page",
+  "Write the login API tests",
+];
+const titles = [
+  ...openTitles,
   "Design the login flow",
+  "Sketch the error states",
+  "Drop the old form",
+  "Review the other group's API",
+  "Review the archived notes",
 ];
 const order = (texts: string[]) =>
   texts.filter((text) => titles.includes(text));
 
-test("by default the tasks are grouped by what they need", async () => {
+test("open tasks put what waits on you first, then the newest change", async () => {
   const app = await open("./fixtures/panel-tasks.tsx", {
     width: 1440,
     height: 900,
     locale: "en-US",
   });
   await app.waitFor("text:Build the login API");
-  expect(app.texts()).toContain("Needs you first");
-  expect(order(app.texts())).toEqual([
-    "Build the login API",
-    "Write the login API tests",
-    "Wire up the login page",
-  ]);
+  const texts = app.texts();
+  expect(texts).not.toContain("This bot");
+  expect(texts).not.toContain("All bots");
+  expect(texts).not.toContain("Needs you first");
+  expect(texts).not.toContain("Sort tasks");
+  expect(texts).not.toContain("Going 1");
+  expect(texts).not.toContain("Waiting 1");
+  expect(texts).not.toContain("Review the other group's API");
+  expect(texts).not.toContain("Review the archived notes");
+  // #5 is in review (12 minutes ago), ahead of #7, which moved just now.
+  expect(order(texts)).toEqual(openTitles);
+  expect(texts).toContain("Completed 2");
+  expect(texts).toContain("Cancelled 1");
+  expect(texts).not.toContain("Design the login flow");
+  expect(texts).not.toContain("Drop the old form");
 });
 
-test("Recently updated lists the open tasks newest first", async () => {
+test("done and cancelled open newest first", async () => {
   const app = await open("./fixtures/panel-tasks.tsx", {
     width: 1440,
     height: 900,
     locale: "en-US",
   });
   await app.waitFor("text:Build the login API");
-  await app.press("label:Sort tasks");
-  await app.press("label:Recently updated");
-  expect(app.texts()).toContain("Recently updated");
-  expect(app.texts()).not.toContain("Needs you 1");
-  expect(order(app.texts())).toEqual([
-    "Wire up the login page",
-    "Build the login API",
-    "Write the login API tests",
+  await app.press("text:Completed 2");
+  expect(order(app.texts()).slice(-2)).toEqual([
+    "Design the login flow",
+    "Sketch the error states",
   ]);
-  expect(app.texts()).toContain("12 minutes ago");
-
-  const glyph5 = app.layout("id:panel-task-glyph-5")!;
-  const title5 = app.layout("text:Build the login API")!;
-  const time5 = app.layout("text:12 minutes ago")!;
-  expect(
-    Math.abs(glyph5.y + glyph5.height / 2 - (title5.y + title5.height / 2)),
-  ).toBeLessThanOrEqual(1);
-  expect(title5.x).toBeGreaterThan(glyph5.x + glyph5.width);
-  expect(Math.abs(time5.x - title5.x)).toBeLessThanOrEqual(1);
-
-  // Done tasks are still folded at the end.
-  await app.press("text:Completed 1");
-  expect(order(app.texts()).at(-1)).toBe("Design the login flow");
+  await app.press("text:Cancelled 1");
+  expect(order(app.texts()).at(-1)).toBe("Drop the old form");
 });
 
-test("the sort chosen on this device is kept", async () => {
+test("a saved sort is ignored: what waits on you still leads", async () => {
   const app = await open("./fixtures/panel-tasks.tsx", {
     width: 1440,
     height: 900,
     locale: "en-US",
     storage: { "eta.tasks-panel-sort.v1": "updated" },
   });
-  await app.waitFor("text:Recently updated");
-  expect(order(app.texts())).toEqual([
-    "Wire up the login page",
-    "Build the login API",
-    "Write the login API tests",
-  ]);
+  await app.waitFor("text:Build the login API");
+  expect(app.texts()).not.toContain("Recently updated");
+  expect(order(app.texts())).toEqual(openTitles);
 });
