@@ -1,24 +1,14 @@
 import type { BoardTaskStatus, BoardTaskView } from "@eta/client-contracts";
-import type { TaskPanelSort } from "./panel-sort";
 import { signal, View } from "nsh";
-import {
-  ActionItem,
-  ActionMenu,
-  colors,
-  Icon,
-  Label,
-  row,
-  Screen,
-} from "../../components";
+import { colors, Icon, Label, row, Screen } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { dotSize, StatusDot } from "../../components/status-dot";
-import { control, icon, sizes, space, weight } from "../../components/tokens";
+import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { Disclosure } from "../../ui";
 import { taskTime } from "../tasks/facts";
-import { Segmented } from "../tasks/segmented";
 import {
   statusName,
   SubtaskSegments,
@@ -27,7 +17,6 @@ import {
   TaskStatus,
 } from "../tasks/status";
 import { cardUsage, UsageLine, usageShown, useLiveRate } from "../tasks/usage";
-import { setTaskPanelSort, taskPanelSort } from "./panel-sort";
 import {
   latestChange,
   needingYou,
@@ -40,6 +29,16 @@ import { SectionHeading, ViewAll } from "./section-heading";
 
 const closed = (task: BoardTaskView) =>
   task.status === "done" || task.status === "cancelled";
+
+/**
+ * A root waits on you when it is in review or blocked, or a subtask under it is. Subtasks start
+ * folded, and the rank follows `needingYou` whether or not the parent is open, so opening it does
+ * not reshuffle the list.
+ */
+const waitsOnYou = (task: BoardTaskView, all: BoardTaskView[]) =>
+  task.status === "in_review" ||
+  task.status === "blocked" ||
+  needingYou(task, all) > 0;
 
 /** A parent's fold: its subtasks under it, or not. */
 export function SubtaskToggle(props: {
@@ -115,7 +114,7 @@ export function ContextTasks(props: {
       props.tasks.filter((task) => !closed(task)),
       host.tasks(),
     );
-  // The Tasks tab lists every unarchived task: offered when that is more than shown here.
+  // The Tasks tab lists this group's unarchived tasks, closed ones included: offered when that is more than shown here.
   const listed = () =>
     taskRoots(
       props.tasks.filter((task) => !task.archivedAt),
@@ -211,15 +210,6 @@ export function ContextTasks(props: {
   );
 }
 
-const sections = [
-  ["taskNeedsYou", ["in_review", "blocked"]],
-  ["taskSectionGoing", ["in_progress"]],
-  ["taskSectionWaiting", ["todo", "backlog"]],
-] as const satisfies readonly (readonly [
-  Parameters<typeof uiText>[0],
-  readonly BoardTaskStatus[],
-])[];
-
 /** The Tasks tab's side inset, on each part rather than the whole, so rows can reach both edges. */
 const inset = space[12];
 
@@ -234,36 +224,28 @@ const folded = [
   ["cancelled", "taskCancelledCount"],
 ] as const;
 
-const sortNames = {
-  needs: "tasksSortNeedsYou",
-  updated: "tasksSortUpdated",
-} as const satisfies Record<TaskPanelSort, Parameters<typeof uiText>[0]>;
-
 /**
- * The Tasks tab: this group's tasks (or every group's) by what they need, or, sorted by Recently
- * updated, the open ones in one list by when they last changed. Done and cancelled stay folded
- * under either sort.
+ * The Tasks tab: this group's unarchived tasks, whoever runs them. Open ones are one list, those
+ * waiting on you first, and within that by when anything in the task last changed. Done and
+ * cancelled stay folded underneath, newest first when opened.
  */
 export function TasksTab(props: {
   conversationId: string;
   onTask: (id: string) => void;
 }) {
   const host = useHost();
-  const c = colors();
   const load = useLoadState({ targets: () => ["tasks"] });
-  const everywhere = signal(false);
   const open = signal<BoardTaskStatus[]>([]);
   const tasks = () =>
     host
       .tasks()
       .filter(
         (task) =>
-          !task.archivedAt &&
-          (everywhere() || task.conversationId === props.conversationId),
+          !task.archivedAt && task.conversationId === props.conversationId,
       )
       .sort((a, b) => b.updatedAt - a.updatedAt);
-  // Parents with their subtasks under them, placed and ordered as one: by the parent's status (its
-  // subtasks' own), and by when anything in it last changed.
+  // Parents with their subtasks under them. Open roots wait on you first; every band is newest
+  // first, and a parent's time is its newest subtask's.
   const tree = () => taskRoots(tasks(), host.tasks());
   const roots = () => {
     const all = host.tasks();
@@ -272,105 +254,26 @@ export function TasksTab(props: {
       .sort((a, b) => b.at - a.at)
       .map((entry) => entry.task);
   };
-  const branch = (task: BoardTaskView, timeFirst?: boolean) => (
+  const openRoots = () => {
+    const all = host.tasks();
+    // `roots` is already newest first. A stable sort keeps that order inside each band.
+    return roots()
+      .filter((task) => !closed(task))
+      .sort((a, b) => Number(waitsOnYou(b, all)) - Number(waitsOnYou(a, all)));
+  };
+  const branch = (task: BoardTaskView) => (
     <TaskBranch
       task={task}
       depth={0}
       revealed={tree().revealed}
-      timeFirst={timeFirst}
       onTask={props.onTask}
     />
   );
   return (
     // No side padding here: each part carries its own, so the rows can reach both edges.
     <View>
-      <View
-        style={{
-          ...row,
-          justifyContent: "space-between",
-          height: sizes.sectionHeader,
-          gap: space[8],
-          paddingHorizontal: inset,
-          borderBottomWidth: 1,
-          borderColor: c().border,
-        }}
-      >
-        <Segmented
-          options={[
-            { value: "this", label: uiText("thisGroup") },
-            { value: "all", label: uiText("allGroups") },
-          ]}
-          value={everywhere() ? "all" : "this"}
-          subtle
-          onChange={(value) => everywhere.set(value === "all")}
-        />
-        <ActionMenu
-          label={uiText("tasksSortBy")}
-          sheetTitle={uiText("tasksSortBy")}
-          leading={<Icon name="sort" size={icon.sm} tone="muted" />}
-          value={uiText("tasksSorting", {
-            name: uiText(sortNames[taskPanelSort()]),
-          })}
-          valueTone="muted"
-          truncateValue
-          triggerStyle={{
-            borderWidth: 0,
-            height: control.sm,
-            marginVertical: -space[4],
-            marginRight: -space[8],
-            paddingHorizontal: space[8],
-            gap: space[4],
-            flexShrink: 1,
-            minWidth: 0,
-          }}
-        >
-          <Each of={["needs", "updated"] as const}>
-            {(sort) => (
-              <ActionItem
-                label={uiText(sortNames[sort()])}
-                checked={taskPanelSort() === sort()}
-                onSelect={() => setTaskPanelSort(sort())}
-              />
-            )}
-          </Each>
-        </ActionMenu>
-      </View>
-      <If when={taskPanelSort() === "updated"}>
-        <View style={{ height: space[2] }} />
-        <Each
-          of={roots().filter((task) => !closed(task))}
-          key={(task) => task.id}
-        >
-          {(task) => branch(task(), true)}
-        </Each>
-      </If>
-      <Each of={taskPanelSort() === "needs" ? sections : []}>
-        {(section, index) => {
-          const items = () =>
-            roots().filter((task) =>
-              (section()[1] as readonly BoardTaskStatus[]).includes(
-                task.status,
-              ),
-            );
-          return (
-            <If when={items().length}>
-              <Label
-                variant="small"
-                tone="muted"
-                style={{
-                  paddingTop: index() ? space[12] : space[2],
-                  paddingBottom: space[8],
-                  paddingHorizontal: inset,
-                }}
-              >
-                {`${uiText(section()[0])} ${items().length}`}
-              </Label>
-              <Each of={items()} key={(task) => task.id}>
-                {(task) => branch(task())}
-              </Each>
-            </If>
-          );
-        }}
+      <Each of={openRoots()} key={(task) => task.id}>
+        {(task) => branch(task())}
       </Each>
       <Each of={folded}>
         {(group, index) => {
@@ -408,7 +311,7 @@ export function TasksTab(props: {
                 </Disclosure.Trigger>
                 <Disclosure.Content>
                   <Each of={items()} key={(task) => task.id}>
-                    {(task) => branch(task(), taskPanelSort() === "updated")}
+                    {(task) => branch(task())}
                   </Each>
                 </Disclosure.Content>
               </Disclosure.Root>
@@ -426,11 +329,7 @@ export function TasksTab(props: {
             retry: load.retry,
             retrying: load.retrying(),
           }}
-          empty={{
-            title: everywhere()
-              ? uiText("noTasksYet")
-              : uiText("noTasksInThisGroupYet"),
-          }}
+          empty={{ title: uiText("noTasksInThisGroupYet") }}
           style={{ paddingHorizontal: inset, paddingVertical: space[12] }}
         />
       </If>
@@ -459,7 +358,6 @@ function TaskBranch(props: {
   task: BoardTaskView;
   depth: number;
   revealed: Set<string>;
-  timeFirst?: boolean | undefined;
   onTask: (id: string) => void;
 }) {
   const host = useHost();
@@ -485,7 +383,6 @@ function TaskBranch(props: {
       >
         <TaskRow
           task={props.task}
-          timeFirst={props.timeFirst}
           toggle={toggle()}
           onPress={() => props.onTask(props.task.id)}
         />
@@ -561,8 +458,6 @@ function SubtaskRow(props: {
 
 function TaskRow(props: {
   task: BoardTaskView;
-  /** Sorted by Recently updated: the time leads the second line, in ink. */
-  timeFirst?: boolean | undefined;
   /** A parent's fold, beside its progress. */
   toggle?: { open: boolean; onToggle: () => void } | undefined;
   onPress: () => void;
@@ -581,12 +476,7 @@ function TaskRow(props: {
   // `taskTime`, not the routines' `runAgo`: a task's line says its own words ("Just now", "3 hours
   // ago", the date once it is a day old), and it says them without a relative-time formatter.
   const meta = () =>
-    (props.timeFirst
-      ? [`#${task().number}`, executor()]
-      : [`#${task().number}`, executor(), changed()]
-    )
-      .filter(Boolean)
-      .join(" · ");
+    [`#${task().number}`, executor(), changed()].filter(Boolean).join(" · ");
   const waitingFor = () =>
     task().status === "todo" ? task().waitingOn?.[0] : undefined;
   const minutes = () =>
@@ -604,7 +494,7 @@ function TaskRow(props: {
         flexShrink: 0,
         paddingHorizontal: inset,
         // A line under every row, as the Context tab's rows: the row reaches both edges, so the
-        // line and the hover do too. A group's heading has none, so its first row has one line.
+        // line and the hover do too.
         borderBottomWidth: 1,
         borderColor: c().border,
         cursor: "pointer",
@@ -628,18 +518,6 @@ function TaskRow(props: {
             paddingLeft: icon.sm + space[8],
           }}
         >
-          <If when={props.timeFirst}>
-            <Label variant="caption" lines={1} style={{ flexShrink: 0 }}>
-              {changed()}
-            </Label>
-            <Label
-              variant="caption"
-              tone="muted"
-              style={{ flexShrink: 0, marginHorizontal: space[4] }}
-            >
-              ·
-            </Label>
-          </If>
           <Label
             variant="caption"
             tone="muted"

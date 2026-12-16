@@ -5,9 +5,9 @@ import type { GroupSortMode } from "./group-sort";
 /**
  * How the sidebar's groups are put in order, and the arrangement manual mode keeps.
  *
- * Both are kept on this device and shared by every project, like the Tasks tab's sort: how a list
- * is read is a habit of a screen, not of a group. The mode starts at `recent`, which is the order
- * the list had before it could be arranged.
+ * Both are kept on this device and shared by every project: how a list is read is a habit of a
+ * screen, not of a group. The mode starts at `recent`, which is the order the list had before it
+ * could be arranged.
  */
 const modeKey = "eta.groups-sort.v1";
 
