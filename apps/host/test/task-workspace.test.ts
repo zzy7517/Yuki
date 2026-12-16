@@ -19,10 +19,29 @@ const TASKS = [
     id: "t1",
     projectId: "p1",
     workspaceMode: WORKTREE,
-    workspaces: [{ projectId: "p1", path: "/ws" }],
+    workspaces: [{ directoryId: "p1", path: "/ws" }],
   },
 ];
-const PROJECTS = [{ id: "p1", machineId: "m1", path: "/proj" }];
+const DIRECTORY = {
+  id: "p1",
+  machineId: "m1",
+  path: "/proj",
+  git: true,
+  position: 0,
+  createdAt: 0,
+  updatedAt: 0,
+};
+const PROJECTS = [
+  {
+    id: "p1",
+    machineId: "m1",
+    name: "P1",
+    kind: "project",
+    archived: false,
+    directories: [DIRECTORY],
+    primary: DIRECTORY,
+  },
+];
 
 /** A machine whose git answers as the case hands in, and whose files walk as it says. */
 function machineOf(
@@ -433,7 +452,17 @@ describe("one file's words", () => {
     // The same panel, on a project that is not this host's machine.
     const ssh = new TaskWorkspace({
       tasks: () => TASKS,
-      projects: () => [{ id: "p1", machineId: "m2", path: "/ws" }],
+      projects: () => [
+        {
+          id: "p1",
+          machineId: "m2",
+          name: "P1",
+          kind: "project",
+          archived: false,
+          directories: [{ ...DIRECTORY, machineId: "m2", path: "/ws" }],
+          primary: { ...DIRECTORY, machineId: "m2", path: "/ws" },
+        },
+      ],
       machineOf: machineOf(async (args, cwd, what) => {
         expect(cwd).toBe("/ws");
         const question = asked(args);
@@ -548,7 +577,17 @@ describe("a folder that is no repository", () => {
     const askedFor: string[] = [];
     const ssh = new TaskWorkspace({
       tasks: () => TASKS,
-      projects: () => [{ id: "p1", machineId: "m2", path: "/ws" }],
+      projects: () => [
+        {
+          id: "p1",
+          machineId: "m2",
+          name: "P1",
+          kind: "project",
+          archived: false,
+          directories: [{ ...DIRECTORY, machineId: "m2", path: "/ws" }],
+          primary: { ...DIRECTORY, machineId: "m2", path: "/ws" },
+        },
+      ],
       machineOf: machineOf(async (args, cwd, what) => {
         askedFor.push(asked(args));
         // Grep is git's own and no repository's: it reads the file, and says nothing of an
@@ -700,7 +739,7 @@ describe("where a question is asked", () => {
           id: "t2",
           projectId: "p1",
           workspaceMode: WORKTREE,
-          workspaces: [{ projectId: "p1", path: null }],
+          workspaces: [{ directoryId: "p1", path: null }],
         },
       ],
       projects: () => PROJECTS,
@@ -721,7 +760,7 @@ describe("where a question is asked", () => {
           projectId: "p1",
           workspaceMode: "local",
           // No run wrote a path down: there is no worktree to write down.
-          workspaces: [{ projectId: "p1", path: null }],
+          workspaces: [{ directoryId: "p1", path: null }],
         },
       ],
       projects: () => PROJECTS,
@@ -769,14 +808,20 @@ describe("where a question is asked", () => {
           projectId: "p1",
           workspaceMode: WORKTREE,
           workspaces: [
-            { projectId: "p1", path: null },
-            { projectId: "p2", path: "/ws-p2" },
+            { directoryId: "p1", path: null },
+            { directoryId: "p2", path: "/ws-p2" },
           ],
         },
       ],
+      // Both directories are the task's own project's: a task works in directories of one.
       projects: () => [
-        ...PROJECTS,
-        { id: "p2", machineId: "m1", path: "/proj-p2" },
+        {
+          ...PROJECTS[0]!,
+          directories: [
+            DIRECTORY,
+            { ...DIRECTORY, id: "p2", path: "/proj-p2" },
+          ],
+        },
       ],
       machineOf: machineOf(async (args) => {
         const question = asked(args);

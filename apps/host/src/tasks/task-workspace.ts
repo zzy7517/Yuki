@@ -32,18 +32,18 @@ interface TaskWithWorkspaces {
   projectId: string | null;
   workspaceMode: "worktree" | "local";
   workspaces: readonly {
-    projectId: string;
+    directoryId: string;
     path: string | null;
   }[];
 }
 
-/** A project as this module reads it: which machine it is on and where its directory is. */
+/** A project as this module reads it: which machine it is on and the directories it works in. */
 interface ProjectOnMachine {
   id: string;
   machineId: string;
   kind?: string;
   ownerAgentId?: string | null;
-  path: string;
+  directories: readonly { id: string; machineId: string; path: string }[];
 }
 
 type Owner = string | { conversationId: string };
@@ -52,7 +52,7 @@ interface Chat {
   kind: string;
   taskId?: string;
   projectId: string;
-  projectIds: string[];
+  directoryIds: string[];
   members: string[];
 }
 
@@ -100,9 +100,9 @@ export class TaskWorkspace {
    */
   async status(
     taskId: Owner,
-    projectId?: string,
+    directoryId?: string,
   ): Promise<WorkspaceStatusView> {
-    const where = await this.#where(taskId, projectId);
+    const where = await this.#where(taskId, directoryId);
     if (where.repository === false)
       return {
         path: where.path,
@@ -124,11 +124,11 @@ export class TaskWorkspace {
     taskId: Owner,
     path: string,
     from?: string,
-    projectId?: string,
+    directoryId?: string,
   ): Promise<WorkspaceDiffView> {
     insidePath(path);
     if (from !== undefined) insidePath(from);
-    const where = await this.#where(taskId, projectId);
+    const where = await this.#where(taskId, directoryId);
     if (where.repository === false)
       throw new Refusal("not_a_repository", "No repository here");
     const head = await readCheckoutDiff(where, path, from);
@@ -204,10 +204,10 @@ export class TaskWorkspace {
   async file(
     taskId: Owner,
     path: string,
-    projectId?: string,
+    directoryId?: string,
   ): Promise<WorkspaceFileView> {
     insidePath(path);
-    return this.#file(await this.#where(taskId, projectId), path);
+    return this.#file(await this.#where(taskId, directoryId), path);
   }
 
   async save(
@@ -215,10 +215,10 @@ export class TaskWorkspace {
     path: string,
     version: string,
     text: string,
-    projectId?: string,
+    directoryId?: string,
   ): Promise<WorkspaceFileView> {
     insidePath(path);
-    return this.#file(await this.#where(owner, projectId), path, {
+    return this.#file(await this.#where(owner, directoryId), path, {
       version,
       text,
     });
@@ -256,16 +256,16 @@ export class TaskWorkspace {
   /** The workspace's files, relative to it, as its machine walks them. */
   async tree(
     taskId: Owner,
-    projectId?: string,
+    directoryId?: string,
   ): Promise<TaskWorkspaceTreeResult> {
-    return listFiles(await this.#where(taskId, projectId));
+    return listFiles(await this.#where(taskId, directoryId));
   }
 
   /** Commit everything the workspace holds, with the message given. */
   async commit(
     taskId: string,
     message: string,
-    projectId?: string,
+    directoryId?: string,
   ): Promise<TaskWorkspaceCommitResult> {
     const words = message.trim();
     if (words === "")
@@ -275,7 +275,7 @@ export class TaskWorkspace {
         "message_too_long",
         "that commit message is too long to send",
       );
-    const where = await this.#where(taskId, projectId);
+    const where = await this.#where(taskId, directoryId);
     if (where.repository === false)
       throw new Refusal("not_a_repository", "No repository here");
     return {
@@ -283,32 +283,50 @@ export class TaskWorkspace {
     };
   }
 
-  async #where(owner: Owner, projectId?: string): Promise<Checkout> {
+  async #where(owner: Owner, directoryId?: string): Promise<Checkout> {
     const projects = this.#deps.projects();
-    const find = (id: string | null) => projects.find((one) => one.id === id);
+    const projectOf = (id: string | null | undefined) =>
+      id === null || id === undefined
+        ? undefined
+        : projects.find((one) => one.id === id);
+    const directoryOf = (project: ProjectOnMachine | undefined, id: string) =>
+      project?.directories.find((one) => one.id === id) ??
+      projects.flatMap((one) => one.directories).find((one) => one.id === id);
     const unavailable = () =>
       new Refusal("no_workspace", "This workspace is unavailable");
     let project: ProjectOnMachine;
+    let directory: { id: string; machineId: string; path: string };
     let path: string;
     let agents: string[];
+    const same = (one: ProjectOnMachine | undefined, id: string) =>
+      one !== undefined && one.directories.some((held) => held.id === id);
     if (typeof owner === "string") {
       const task = this.#deps.tasks().find((one) => one.id === owner);
       if (!task) throw new Refusal("no_task", "No such task");
-      const id = projectId ?? task.projectId;
-      const bound = task.workspaces.find((one) => one.projectId === id);
-      const selected = find(id);
+      const holder = projectOf(task.projectId);
+      const first = task.workspaces[0]?.directoryId;
+      // A task with no workspace row (a note with a project, before a run wrote one) works in the
+      // first directory its project lists.
+      const id = directoryId ?? first ?? holder?.directories[0]?.id;
+      if (id === undefined) throw unavailable();
+      const bound = task.workspaces.find((one) => one.directoryId === id);
+      const found = directoryOf(holder, id);
+      const listed =
+        bound !== undefined || id === first || task.workspaces.length === 0;
       if (
-        !selected ||
-        (!bound && id !== task.projectId) ||
-        selected.machineId !== find(task.projectId)?.machineId
+        holder === undefined ||
+        found === undefined ||
+        !listed ||
+        !same(holder, id)
       )
         throw unavailable();
-      project = selected;
+      project = holder;
+      directory = found;
       const agent = task.assigneeAgentId ?? task.createdBy?.agentId;
       agents = agent ? [agent] : [];
       if (task.workspaceMode === "local") {
-        if (bound?.path && bound.path !== project.path) throw unavailable();
-        path = project.path;
+        if (bound?.path && bound.path !== directory.path) throw unavailable();
+        path = directory.path;
       } else {
         if (!bound?.path) throw unavailable();
         path = bound.path;
@@ -322,17 +340,19 @@ export class TaskWorkspace {
         chat.members.length === 0
       )
         throw unavailable();
-      const id = projectId ?? chat.projectId;
-      const bound = find(id);
+      const id = directoryId ?? chat.directoryIds[0];
+      const bound = projectOf(chat.projectId);
+      const found = id === undefined ? undefined : directoryOf(bound, id);
       if (
-        !bound ||
-        !chat.projectIds.includes(id) ||
-        bound.machineId !== find(chat.projectId)?.machineId
+        bound === undefined ||
+        found === undefined ||
+        !chat.directoryIds.includes(found.id)
       )
         throw unavailable();
       project = bound;
+      directory = found;
       agents = chat.members;
-      path = project.path;
+      path = directory.path;
     }
     if (
       project.kind === "agent_home" &&
@@ -340,15 +360,18 @@ export class TaskWorkspace {
     )
       throw unavailable();
     const machineFor = this.#deps.machineForAgent;
-    if (machineFor && agents.some((id) => machineFor(id) !== project.machineId))
+    if (
+      machineFor &&
+      agents.some((id) => machineFor(id) !== directory.machineId)
+    )
       throw unavailable();
-    const machine = this.#deps.machineOf(project.machineId);
-    const scope = JSON.stringify([owner, project.id, project.machineId]);
+    const machine = this.#deps.machineOf(directory.machineId);
+    const scope = JSON.stringify([owner, directory.id, directory.machineId]);
     const where: Checkout = {
       scope,
       path,
       machine,
-      local: project.machineId === this.#deps.primaryId,
+      local: directory.machineId === this.#deps.primaryId,
       warn: this.#warn,
       ...(this.#deps.read ? { read: this.#deps.read } : {}),
     };

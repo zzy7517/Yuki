@@ -1,22 +1,31 @@
 /*
- * Projects: a directory on the machine, known by name. A conversation lives in one, and an agent's
- * sessions run in it (their working directory is the project's path). A task works in one, and
- * what the user wrote about it (`description`) is told to the agents that work there.
+ * Projects: a piece of work, known by name, that works in one or more directories on one machine.
+ * A conversation belongs to one project and starts in one of its directories; a task belongs to
+ * one project and works in some of its directories. What the user wrote about a project
+ * (`description`) is told to the agents that work there.
+ *
+ * A directory is a place of its own (`directory`): a machine and a path, and whether git knows
+ * it. One directory may be worked in by several projects (`project_directory`), each listing it
+ * at a position of its own; position 0 is the project's primary directory, where its
+ * conversations start and where a task made from the project's own page works. A project may
+ * list no directory for a while: its conversations and tasks then say what they need
+ * (`project_has_no_directory`) instead of running somewhere arbitrary.
  *
  * Every agent also gets a directory of its own, which is a project too (`agent_home`): a chat with
  * it alone lives there.
  *
- * Adding a directory as a project follows orca (stablyai/orca, MIT; see VENDORED.md), its
+ * Adding a directory follows orca (stablyai/orca, MIT; see VENDORED.md), its
  * `addLocalRepoFromPath`: the directory is asked of git, a work tree's root stands in for a
- * directory inside it, and four passes find the project that is there already (`add`).
+ * directory inside it, and four passes find the directory that is there already (`add`).
  *
- * A project is a directory on a machine, and a machine may be an SSH host (`ssh/hosts.ts`):
- * such a directory is asked of the host itself, by the caller (`addRemote`), and its path is
- * shown by that host's home. A host that was forgotten leaves its projects recorded and out of
- * the lists (`list`), so they come back when the host is added again.
+ * A directory is on a machine, and a machine may be an SSH host (`ssh/hosts.ts`): such a
+ * directory is asked of the host itself, by the caller (`addRemote`), and its path is shown by
+ * that host's home. A host that was forgotten leaves its projects recorded and out of the lists
+ * (`list`), so they come back when the host is added again.
  */
 import {
   MAX_PROJECT_DESCRIPTION,
+  type ProjectDirectoryView,
   type ProjectView,
 } from "@eta/client-contracts";
 import { homedir } from "node:os";
@@ -33,24 +42,45 @@ import type { Row, Store } from "./store";
 import { newId } from "./store";
 import { Refusal } from "./wire";
 
-export interface ProjectRecord {
+/** A directory on a machine: a place, with an identity that outlives the projects using it. */
+export interface DirectoryRecord {
   id: string;
   machineId: string;
   path: string;
+  /** In a git work tree; null until git has been asked (a machine with no git never hears). */
+  git: boolean | null;
+  /**
+   * Its place in the order of the project it was read for (0 is the primary one). A directory two
+   * projects share has one per project, so this is the project's, not the directory's; reading one
+   * by its own id says 0.
+   */
+  position: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ProjectRecord {
+  id: string;
+  /** The machine it works on: every directory it lists is on this one. */
+  machineId: string;
   name: string;
   kind: "project" | "agent_home";
   ownerAgentId: string | null;
   archived: boolean;
-  /** In a git work tree; null until git has been asked (a machine with no git never hears). */
-  git: boolean | null;
   /** What the user wrote about the project, for the agents that work in it; "" is nothing. */
   description: string;
+  /** The directories it works in, in its order; the first is the primary one. May be empty. */
+  directories: DirectoryRecord[];
+  /** The first of `directories`: where its conversations start; null when it lists none. */
+  primary: DirectoryRecord | null;
   createdAt: number;
   updatedAt: number;
 }
 
 const COLUMNS =
-  "id, machine_id, path, name, kind, owner_agent_id, archived, git, description, created_at, updated_at";
+  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at";
+
+const DIRECTORY_COLUMNS = "id, machine_id, path, git, created_at, updated_at";
 
 /** A project is listed unless its machine is an SSH host that was forgotten (`ssh_host.removed_at`). */
 const LISTED = `NOT EXISTS (
@@ -61,18 +91,30 @@ const LISTED = `NOT EXISTS (
 /** The most a description may hold: it is told to an agent with every task of the project. */
 const MAX_DESCRIPTION = MAX_PROJECT_DESCRIPTION;
 
-function recordOf(row: Row): ProjectRecord {
+function directoryOf(row: Row): DirectoryRecord {
   return {
     id: row.id as string,
     machineId: row.machine_id as string,
     path: row.path as string,
+    git:
+      row.git === null || row.git === undefined ? null : Number(row.git) === 1,
+    position: row.position === undefined ? 0 : Number(row.position),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function recordOf(row: Row, directories: DirectoryRecord[]): ProjectRecord {
+  return {
+    id: row.id as string,
+    machineId: row.machine_id as string,
     name: row.name as string,
     kind: row.kind as ProjectRecord["kind"],
     ownerAgentId: (row.owner_agent_id as string | null) ?? null,
     archived: Number(row.archived) === 1,
-    git:
-      row.git === null || row.git === undefined ? null : Number(row.git) === 1,
     description: (row.description as string | null) ?? "",
+    directories,
+    primary: directories[0] ?? null,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
@@ -127,19 +169,19 @@ export const agentOtherMachine = (
   );
 
 /**
- * A project of a group that is on another machine than the group's first project: refused, in a
- * sentence a page shows (`project_other_machine`). A bot's projects are all on one machine,
- * since its agent's session has one directory to start in and a task of the bot makes its
- * worktrees there.
+ * A directory of another machine than the project's: refused, in a sentence a page shows
+ * (`directory_other_machine`). A project's directories are all on its own machine, since one
+ * member's session has one directory to start in and a task of the project makes its worktrees
+ * there.
  */
-export const projectOtherMachine = (
-  project: { id: string; name: string },
+export const directoryOtherMachine = (
+  directory: { id: string; path: string },
   machineId: string,
 ): Refusal =>
   new Refusal(
-    "project_other_machine",
-    `${project.name} is on another machine than the bot's first project: a bot's projects are all to be on one machine.`,
-    { projectId: project.id, machineId },
+    "directory_other_machine",
+    `${directory.path} is on another machine than this project: a project's directories are all to be on one machine.`,
+    { directoryId: directory.id, machineId },
   );
 
 /**
@@ -195,12 +237,15 @@ export class Projects {
     this.#probe = options.probe ?? ((path) => inspect(path, git));
   }
 
+  /* ---------------------------------------------------------------- projects */
+
   get(id: string): ProjectRecord | undefined {
     const row = this.#store.get<Row>(
       `SELECT ${COLUMNS} FROM project WHERE id = ?`,
       id,
     );
-    return row === undefined ? undefined : recordOf(row);
+    if (row === undefined) return undefined;
+    return recordOf(row, this.directoriesOf(id));
   }
 
   /** A project's directory: a refusal names what was asked for. */
@@ -218,11 +263,32 @@ export class Projects {
    * its machine and path, one is there as it was.
    */
   list(): ProjectRecord[] {
+    const directories = this.#directoriesByProject();
     return this.#store
       .all<Row>(
         `SELECT ${COLUMNS} FROM project WHERE ${LISTED} ORDER BY created_at`,
       )
-      .map(recordOf);
+      .map((row) => recordOf(row, directories.get(row.id as string) ?? []));
+  }
+
+  /** Every project's directories, in their order, from one read. */
+  #directoriesByProject(): Map<string, DirectoryRecord[]> {
+    const out = new Map<string, DirectoryRecord[]>();
+    for (const row of this.#store.all<Row>(
+      `SELECT link.project_id AS project_id, link.position AS position,
+              ${DIRECTORY_COLUMNS.split(", ")
+                .map((one) => `d.${one}`)
+                .join(", ")}
+         FROM project_directory link JOIN directory d ON d.id = link.directory_id
+         ORDER BY link.project_id, link.position`,
+    )) {
+      const projectId = row.project_id as string;
+      const one = directoryOf(row);
+      const known = out.get(projectId);
+      if (known === undefined) out.set(projectId, [one]);
+      else known.push(one);
+    }
+    return out;
   }
 
   /** Whether the machine a project is on is an SSH host's (`ssh/hosts.ts`), not this one. */
@@ -236,11 +302,11 @@ export class Projects {
   }
 
   /** The home a path is shown by: the machine's, which an SSH host says of itself when it is reached. */
-  #homeOf(record: ProjectRecord): string | null {
-    if (!this.#remote(record.machineId)) return this.#home;
+  #homeOf(machineId: string): string | null {
+    if (!this.#remote(machineId)) return this.#home;
     const machine = this.#store.get<Row>(
       "SELECT home FROM machine WHERE id = ?",
-      record.machineId,
+      machineId,
     );
     return (machine?.home as string | null | undefined) ?? null;
   }
@@ -255,54 +321,174 @@ export class Projects {
     return (machine?.os as string | null | undefined) ?? null;
   }
 
-  /** The project at a path on a machine, when there is one. */
-  at(machineId: string, path: string): ProjectRecord | undefined {
+  /* ---------------------------------------------------------------- directories */
+
+  /** A directory by its id: its own, not the project's. */
+  directory(id: string): DirectoryRecord | undefined {
     const row = this.#store.get<Row>(
-      `SELECT ${COLUMNS} FROM project WHERE machine_id = ? AND path = ?`,
+      `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE id = ?`,
+      id,
+    );
+    return row === undefined ? undefined : directoryOf(row);
+  }
+
+  /** A directory, or a refusal that names it (`unknown_directory`). */
+  requireDirectory(id: string): DirectoryRecord {
+    const record = this.directory(id);
+    if (record === undefined)
+      throw new Refusal("unknown_directory", `no directory is ${id}`, { id });
+    return record;
+  }
+
+  /** The directories a project works in, in its order; empty for a project that lists none. */
+  directoriesOf(projectId: string): DirectoryRecord[] {
+    return this.#store
+      .all<Row>(
+        `SELECT link.position AS position,
+                ${DIRECTORY_COLUMNS.split(", ")
+                  .map((one) => `d.${one}`)
+                  .join(", ")}
+           FROM project_directory link JOIN directory d ON d.id = link.directory_id
+           WHERE link.project_id = ? ORDER BY link.position`,
+        projectId,
+      )
+      .map(directoryOf);
+  }
+
+  /** A project's primary directory: where its conversations start. Undefined while it lists none. */
+  primaryOf(projectId: string): DirectoryRecord | undefined {
+    return this.#store
+      .all<Row>(
+        `SELECT link.position AS position,
+                ${DIRECTORY_COLUMNS.split(", ")
+                  .map((one) => `d.${one}`)
+                  .join(", ")}
+           FROM project_directory link JOIN directory d ON d.id = link.directory_id
+           WHERE link.project_id = ? ORDER BY link.position LIMIT 1`,
+        projectId,
+      )
+      .map(directoryOf)[0];
+  }
+
+  /**
+   * The primary directory of a project that is to work somewhere, or a refusal a page can act
+   * on: a project with no directory says so (`project_has_no_directory`) rather than running in
+   * a directory nobody chose.
+   */
+  requirePrimary(project: { id: string; name: string }): DirectoryRecord {
+    const directory = this.primaryOf(project.id);
+    if (directory === undefined)
+      throw new Refusal(
+        "project_has_no_directory",
+        `${project.name} works in no directory: add one to the project before working in it.`,
+        { projectId: project.id },
+      );
+    return directory;
+  }
+
+  /** The projects that work in a directory: its ids are not a project's, since a directory may be shared. */
+  projectsOfDirectory(directoryId: string): ProjectRecord[] {
+    return this.#store
+      .all<Row>(
+        "SELECT project_id FROM project_directory WHERE directory_id = ?",
+        directoryId,
+      )
+      .map((row) => this.get(row.project_id as string))
+      .filter((one): one is ProjectRecord => one !== undefined);
+  }
+
+  /**
+   * The project a directory is best known as: the oldest one that works in it. A directory no
+   * project lists any more has none, and what names it still says so itself.
+   */
+  projectOfDirectory(directoryId: string): ProjectRecord | undefined {
+    return this.projectsOfDirectory(directoryId).sort(
+      (left, right) => left.createdAt - right.createdAt,
+    )[0];
+  }
+
+  /** The project at a path on a machine, when a directory there is that project's primary one. */
+  at(machineId: string, path: string): DirectoryRecord | undefined {
+    const row = this.#store.get<Row>(
+      `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ? AND path = ?`,
       machineId,
       path,
     );
-    return row === undefined ? undefined : recordOf(row);
+    return row === undefined ? undefined : directoryOf(row);
   }
 
   /**
-   * The project at a path on a machine, compared as paths are compared (`compareKey`: one
+   * The directory at a path on a machine, compared as paths are compared (`compareKey`: one
    * spelling of the same characters), not as the row happens to spell it. This machine's paths;
-   * a project on an SSH host is found by the host's own rules (`addRemote`).
+   * a directory on an SSH host is found by the host's own rules (`addRemote`).
    */
-  byKey(machineId: string, path: string): ProjectRecord | undefined {
+  byKey(machineId: string, path: string): DirectoryRecord | undefined {
     const exact = this.at(machineId, path);
     if (exact !== undefined) return exact;
     const key = compareKey(path);
-    return this.list().find(
-      (one) => one.machineId === machineId && compareKey(one.path) === key,
-    );
+    for (const row of this.#store.all<Row>(
+      `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
+      machineId,
+    )) {
+      const one = directoryOf(row);
+      if (compareKey(one.path) === key) return one;
+    }
+    return undefined;
   }
 
   /**
-   * The project at a path however it is written: as given, or as its links resolve (a parent
+   * The directory at a path however it is written: as given, or as its links resolve (a parent
    * that is a link). For a directory a call is about to make, as orca's `repos:create` finds the
    * project there already.
    */
   async atSpellings(
     machineId: string,
     path: string,
-  ): Promise<ProjectRecord | undefined> {
+  ): Promise<DirectoryRecord | undefined> {
     const typed = this.at(machineId, path);
     if (typed !== undefined) return typed;
     const keys = new Set(await pathKeys(path));
-    return this.list().find(
-      (one) => one.machineId === machineId && keys.has(compareKey(one.path)),
-    );
+    for (const row of this.#store.all<Row>(
+      `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
+      machineId,
+    )) {
+      const one = directoryOf(row);
+      if (keys.has(compareKey(one.path))) return one;
+    }
+    return undefined;
   }
 
-  /** The directory that is an agent's own. */
+  /**
+   * The project that works at a path on a machine: the oldest project of the directory there,
+   * when there is one. A path no project works in has none.
+   */
+  projectAt(machineId: string, path: string): ProjectRecord | undefined {
+    const directory = this.at(machineId, path);
+    return directory === undefined
+      ? undefined
+      : this.projectOfDirectory(directory.id);
+  }
+
+  /** The same, for a path however it is spelled (a link, another case). */
+  async projectAtSpellings(
+    machineId: string,
+    path: string,
+  ): Promise<ProjectRecord | undefined> {
+    const directory = await this.atSpellings(machineId, path);
+    return directory === undefined
+      ? undefined
+      : this.projectOfDirectory(directory.id);
+  }
+
+  /** The directory that is an agent's own, and the project it is. */
   homeOf(agentId: string): ProjectRecord | undefined {
     const row = this.#store.get<Row>(
       `SELECT ${COLUMNS} FROM project WHERE owner_agent_id = ? AND kind = 'agent_home'`,
       agentId,
     );
-    return row === undefined ? undefined : recordOf(row);
+    return row === undefined
+      ? undefined
+      : recordOf(row, this.directoriesOf(row.id as string));
   }
 
   /** What a directory is to git, as this host asks it. */
@@ -310,13 +496,65 @@ export class Projects {
     return this.#probe(path);
   }
 
+  /* ---------------------------------------------------------------- making projects */
+
   /**
-   * The project at a path, made if the machine has none there, as a new conversation needs one.
-   * `existed` says which: the one that was there is returned, with the name it already had. The
-   * path is kept as it was given: where a conversation runs is the directory it was given, not
-   * the root of the work tree above it (`add` is what stands a root in for a subdirectory). `git`
-   * is what the caller heard of the directory (`probe`, and `keptOf` for what to keep); left
-   * out, nothing was heard, and it is asked of when the host starts next.
+   * The directory at a path on a machine, found as `add` finds one, or made there. The four
+   * passes of `add` are here so that a directory added to a project and a project added from a
+   * directory find the same directory.
+   */
+  async #directoryAt(input: {
+    machineId: string;
+    path: string;
+    name?: string | undefined;
+  }): Promise<{ directory: DirectoryRecord; existed: boolean }> {
+    const { machineId, path } = input;
+    const found = await this.#probe(path);
+    const root = found.root ?? path;
+    const typed = this.byKey(machineId, path);
+    if (typed !== undefined) return { directory: typed, existed: true };
+    if (compareKey(root) !== compareKey(path)) {
+      const atRoot = this.byKey(machineId, root);
+      if (atRoot !== undefined) return { directory: atRoot, existed: true };
+    }
+    const real = await realKey(root);
+    if (real !== null) {
+      for (const row of this.#store.all<Row>(
+        `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
+        machineId,
+      )) {
+        const one = directoryOf(row);
+        if ((await realKey(one.path)) === real)
+          return { directory: one, existed: true };
+      }
+    }
+    if (found.mainCheckout !== null) {
+      const checkout = await this.#checkoutOf(machineId, found.mainCheckout);
+      if (checkout !== undefined) return { directory: checkout, existed: true };
+    }
+    // Another add may have finished while the links above were followed.
+    const raced = this.byKey(machineId, root);
+    if (raced !== undefined) return { directory: raced, existed: true };
+    const directory: DirectoryRecord = {
+      id: newId(),
+      machineId,
+      path: root,
+      git: keptOf(found),
+      position: 0,
+      createdAt: this.#now(),
+      updatedAt: this.#now(),
+    };
+    this.#insertDirectory(directory);
+    return { directory, existed: false };
+  }
+
+  /**
+   * A project at a directory, made if no project works there, as a new conversation needs one.
+   * `existed` says which: a project that worked in the directory already is returned, with the
+   * name it had. The path is kept as it was given: where a conversation runs is the directory it
+   * was given, not the root of the work tree above it (`add` is what stands a root in for a
+   * subdirectory). `git` is what the caller heard of the directory (`probe`, and `keptOf` for
+   * what to keep); left out, nothing was heard, and it is asked of when the host starts next.
    */
   ensure(input: {
     machineId: string;
@@ -324,93 +562,74 @@ export class Projects {
     name: string;
     git?: boolean | null;
   }): { record: ProjectRecord; existed: boolean } {
-    const existing = this.at(input.machineId, input.path);
-    if (existing !== undefined) return { record: existing, existed: true };
-    const record: ProjectRecord = {
-      id: newId(),
+    const typed = this.at(input.machineId, input.path);
+    if (typed !== undefined) {
+      const known = this.projectOfDirectory(typed.id);
+      if (known !== undefined) return { record: known, existed: true };
+      const record = this.#insertProject({
+        machineId: input.machineId,
+        name: input.name,
+        kind: "project",
+        ownerAgentId: null,
+        description: "",
+      });
+      this.#link(record.id, typed.id);
+      return { record: this.require(record.id), existed: false };
+    }
+    const record = this.#insertProject({
       machineId: input.machineId,
-      path: input.path,
       name: input.name,
       kind: "project",
       ownerAgentId: null,
-      archived: false,
-      git: input.git ?? null,
       description: "",
+    });
+    this.#insertDirectory({
+      id: newId(),
+      machineId: input.machineId,
+      path: input.path,
+      git: input.git ?? null,
+      position: 0,
       createdAt: this.#now(),
       updatedAt: this.#now(),
-    };
-    this.#insert(record);
-    return { record, existed: false };
+    });
+    this.#link(record.id, this.at(input.machineId, input.path)!.id);
+    return { record: this.require(record.id), existed: false };
   }
 
   /**
    * A directory as a project, as "Add project" gives one: orca's `addLocalRepoFromPath`. In a git
    * work tree the root stands in for the directory chosen, so a subdirectory and its root are one
-   * project. Then four passes find the project that is there already, and the first to find one
-   * ends it (`existed`):
-   *
-   * 1. the path as it was given, compared as paths are (`compareKey`);
-   * 2. the root it resolved to, when that is another path, the same way;
-   * 3. the same entry under another name (a link, another case): both sides' real paths;
-   * 4. a linked worktree whose main checkout is a project: that one is the project, as a
-   *    checkout's worktrees are the same repository. Only a project that is a git checkout can
-   *    be matched this way; one whose git was never asked is asked now.
-   *
-   * A directory in no work tree is a project too, in the directory itself.
+   * directory; then the paths above (`#directoryAt`) find the directory that is there already.
+   * When that directory is a project's, that project is what comes back (`existed`); when no
+   * project works in it, a project is made around it. A directory in no work tree is a directory
+   * too, in the directory itself.
    */
   async add(input: {
     machineId: string;
     path: string;
     name?: string | undefined;
   }): Promise<{ record: ProjectRecord; existed: boolean }> {
-    const { machineId, path } = input;
-    const found = await this.#probe(path);
-    const root = found.root ?? path;
-    const typed = this.byKey(machineId, path);
-    if (typed !== undefined) return { record: typed, existed: true };
-    if (compareKey(root) !== compareKey(path)) {
-      const atRoot = this.byKey(machineId, root);
-      if (atRoot !== undefined) return { record: atRoot, existed: true };
-    }
-    const real = await realKey(root);
-    if (real !== null) {
-      for (const one of this.list()) {
-        if (one.machineId !== machineId) continue;
-        if ((await realKey(one.path)) === real)
-          return { record: one, existed: true };
-      }
-    }
-    if (found.mainCheckout !== null) {
-      const checkout = await this.#checkoutOf(machineId, found.mainCheckout);
-      if (checkout !== undefined) return { record: checkout, existed: true };
-    }
-    // Another add may have finished while the links above were followed.
-    const raced = this.byKey(machineId, root);
-    if (raced !== undefined) return { record: raced, existed: true };
-    const record: ProjectRecord = {
-      id: newId(),
-      machineId,
-      path: root,
-      name: input.name?.trim() || basename(root),
+    const { directory } = await this.#directoryAt(input);
+    const known = this.projectOfDirectory(directory.id);
+    if (known !== undefined) return { record: known, existed: true };
+    const record = this.#insertProject({
+      machineId: directory.machineId,
+      name: input.name?.trim() || basename(directory.path),
       kind: "project",
       ownerAgentId: null,
-      archived: false,
-      git: keptOf(found),
       description: "",
-      createdAt: this.#now(),
-      updatedAt: this.#now(),
-    };
-    this.#insert(record);
-    return { record, existed: false };
+    });
+    this.#link(record.id, directory.id);
+    return { record: this.require(record.id), existed: false };
   }
 
   /**
    * A directory on an SSH host as a project, as "Add project" gives one there: the caller
    * asked the host whether the directory is in a work tree, and `path` is the root of it when
    * it is (`ssh/hosts.ts`, `probe`). The links of this machine are no help on another one, so
-   * the project is found again by its path as given, compared by the host's own rules
+   * the directory is found again by its path as given, compared by the host's own rules
    * (`remoteKey`: its paths are POSIX, and their case matters only where the host's system
-   * folds it), and a directory in no work tree is a project too, as it is here.
+   * folds it), and a directory in no work tree is a directory too, as it is here.
    */
   addRemote(input: {
     machineId: string;
@@ -418,75 +637,104 @@ export class Projects {
     repository: boolean;
     name?: string | undefined;
   }): { record: ProjectRecord; existed: boolean } {
-    const typed = this.at(input.machineId, input.path);
-    if (typed !== undefined) return { record: typed, existed: true };
-    const os = this.#systemOf(input.machineId);
-    const key = remoteKey(input.path, os);
-    const same = this.list().find(
-      (one) =>
-        one.machineId === input.machineId && remoteKey(one.path, os) === key,
-    );
-    if (same !== undefined) return { record: same, existed: true };
-    const record: ProjectRecord = {
-      id: newId(),
+    const directory = this.#remoteDirectoryAt({
       machineId: input.machineId,
       path: input.path,
-      name: input.name?.trim() || basename(input.path),
+      repository: input.repository,
+    });
+    const known = this.projectOfDirectory(directory.id);
+    if (known !== undefined) return { record: known, existed: true };
+    const record = this.#insertProject({
+      machineId: input.machineId,
+      name: input.name?.trim() || basename(directory.path),
       kind: "project",
       ownerAgentId: null,
-      archived: false,
-      git: input.repository,
       description: "",
-      createdAt: this.#now(),
-      updatedAt: this.#now(),
-    };
-    this.#insert(record);
-    return { record, existed: false };
+    });
+    this.#link(record.id, directory.id);
+    return { record: this.require(record.id), existed: false };
   }
 
   /**
-   * The project at a main checkout's root, when it is a git checkout: a linked worktree of it
-   * is that project. A project there that was never asked whether it is one (`git` null: the
+   * The directory at a path on an SSH host, found by that host's own rules or made: the answer
+   * the host gave of it (`repository`) is kept as what git says of it.
+   */
+  #remoteDirectoryAt(input: {
+    machineId: string;
+    path: string;
+    repository: boolean;
+  }): DirectoryRecord {
+    const typed = this.at(input.machineId, input.path);
+    if (typed !== undefined) return typed;
+    const os = this.#systemOf(input.machineId);
+    const key = remoteKey(input.path, os);
+    for (const row of this.#store.all<Row>(
+      `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
+      input.machineId,
+    )) {
+      const one = directoryOf(row);
+      if (remoteKey(one.path, os) === key) return one;
+    }
+    const directory: DirectoryRecord = {
+      id: newId(),
+      machineId: input.machineId,
+      path: input.path,
+      git: input.repository,
+      position: 0,
+      createdAt: this.#now(),
+      updatedAt: this.#now(),
+    };
+    this.#insertDirectory(directory);
+    return directory;
+  }
+
+  /**
+   * The directory at a main checkout's root, when it is a git checkout: a linked worktree of it
+   * is that directory. A directory there that was never asked whether it is one (`git` null: the
    * host's own asking has not reached it yet) is asked now, and keeps the answer.
    */
   async #checkoutOf(
     machineId: string,
     mainCheckout: string,
-  ): Promise<ProjectRecord | undefined> {
+  ): Promise<DirectoryRecord | undefined> {
     const main = compareKey(mainCheckout);
-    for (const one of this.list()) {
-      if (one.machineId !== machineId || compareKey(one.path) !== main)
-        continue;
+    for (const row of this.#store.all<Row>(
+      `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
+      machineId,
+    )) {
+      const one = directoryOf(row);
+      if (compareKey(one.path) !== main) continue;
       if (one.git === null) {
         const found = await this.#probe(one.path).catch(() => undefined);
         const kept = found === undefined ? null : keptOf(found);
         if (kept === null) continue;
         this.#store.run(
-          "UPDATE project SET git = ? WHERE id = ? AND git IS NULL",
+          "UPDATE directory SET git = ? WHERE id = ? AND git IS NULL",
           kept ? 1 : 0,
           one.id,
         );
         if (!kept) continue;
       } else if (one.git !== true) continue;
-      return this.get(one.id) ?? one;
+      return this.directory(one.id) ?? one;
     }
     return undefined;
   }
 
   /**
-   * Whether the projects there already are sit in git work trees: asked of git once, for the rows
-   * that never heard (`git` null), and kept (`keptOf`). A machine that cannot be asked, of a
+   * Whether the directories there already are sit in git work trees: asked of git once, for the
+   * rows that never heard (`git` null), and kept (`keptOf`). A machine that cannot be asked, of a
    * directory its markers do not vouch for either, is asked again next time. Returns how many
    * rows were written.
    */
   async probeExisting(): Promise<number> {
-    // An SSH host's project was said of by the host when it was added (`addRemote`), and is
+    // An SSH host's directory was said of by the host when it was added (`addRemote`), and is
     // never asked of this machine's git.
-    const unasked = this.list().filter(
-      (one) => one.git === null && !this.#remote(one.machineId),
-    );
+    const rows = this.#store
+      .all<Row>(`SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE git IS NULL`)
+      .map(directoryOf)
+      .filter((one) => !this.#remote(one.machineId));
     const answers = await Promise.all(
-      unasked.map(async (one) => ({
+      rows.map(async (one) => ({
         id: one.id,
         found: await this.#probe(one.path).catch(() => undefined),
       })),
@@ -496,7 +744,7 @@ export class Projects {
       const kept = found === undefined ? null : keptOf(found);
       if (kept === null) continue;
       written += this.#store.run(
-        "UPDATE project SET git = ? WHERE id = ? AND git IS NULL",
+        "UPDATE directory SET git = ? WHERE id = ? AND git IS NULL",
         kept ? 1 : 0,
         id,
       ).changes;
@@ -511,21 +759,27 @@ export class Projects {
     name: string;
     machineId: string;
   }): ProjectRecord {
-    const record: ProjectRecord = {
-      id: newId(),
+    const record = this.#insertProject({
       machineId: input.machineId,
-      path: input.path,
       name: input.name,
       kind: "agent_home",
       ownerAgentId: input.agentId,
-      archived: false,
-      git: null,
       description: "",
+    });
+    const directory: DirectoryRecord = {
+      id: newId(),
+      machineId: input.machineId,
+      path: input.path,
+      git: null,
+      position: 0,
       createdAt: this.#now(),
       updatedAt: this.#now(),
     };
-    this.#insert(record);
-    return record;
+    this.#store.transaction(() => {
+      this.#insertDirectory(directory);
+      this.#link(record.id, directory.id);
+    });
+    return this.require(record.id);
   }
 
   /**
@@ -576,46 +830,486 @@ export class Projects {
     return this.require(id);
   }
 
-  #insert(record: ProjectRecord): void {
+  /* ---------------------------------------------------------------- a project's directories */
+
+  /**
+   * A directory the project works in: the directory that is there (found as `add` finds one, on
+   * the project's own machine), found or made, and linked last. `existed` says whether the
+   * project listed it already; a directory another project works in is shared, not copied.
+   */
+  async addDirectory(input: {
+    projectId: string;
+    machineId: string;
+    path: string;
+    name?: string | undefined;
+    /** What the host said of the directory, when the caller asked it (an SSH host). */
+    found?: { path: string; repository: boolean } | undefined;
+  }): Promise<{
+    record: ProjectRecord;
+    directory: DirectoryRecord;
+    existed: boolean;
+  }> {
+    const project = this.require(input.projectId);
+    if (input.machineId !== project.machineId)
+      throw directoryOtherMachine(
+        { id: "", path: input.path },
+        project.machineId,
+      );
+    const found =
+      input.found === undefined
+        ? await this.#directoryAt({
+            machineId: input.machineId,
+            path: input.path,
+            ...(input.name === undefined ? {} : { name: input.name }),
+          })
+        : {
+            directory: this.#remoteDirectoryAt({
+              machineId: input.machineId,
+              path: input.found.path,
+              repository: input.found.repository,
+            }),
+            existed: false,
+          };
+    const directory = found.directory;
+    if (directory.machineId !== project.machineId)
+      throw directoryOtherMachine(directory, project.machineId);
+    if (this.#linked(project.id, directory.id))
+      return { record: project, directory, existed: true };
     this.#store.run(
-      "INSERT INTO project (id, machine_id, path, name, kind, owner_agent_id, archived, git, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "UPDATE project SET updated_at = ? WHERE id = ?",
+      this.#now(),
+      project.id,
+    );
+    this.#link(project.id, directory.id);
+    return {
+      record: this.require(project.id),
+      directory: this.requireDirectory(directory.id),
+      existed: false,
+    };
+  }
+
+  /**
+   * Take a directory out of the project: nothing on the disk, the directory itself, another
+   * project's list, or any task's worktree changes. A directory this project's conversations or
+   * tasks work in is refused with what uses it (`directory_in_use`) unless `force` says the
+   * conversations fall back to the primary directory (their first directory, when it was the one
+   * taken away) and the tasks keep the worktree they have.
+   */
+  removeDirectory(input: {
+    projectId: string;
+    directoryId: string;
+    force?: boolean;
+  }): ProjectRecord {
+    const project = this.require(input.projectId);
+    const directory = this.requireDirectory(input.directoryId);
+    if (!this.#linked(project.id, directory.id))
+      throw new Refusal(
+        "directory_not_in_project",
+        `${directory.path} is not one of ${project.name}'s directories`,
+        { projectId: project.id, directoryId: directory.id },
+      );
+    const uses = this.usesOf(project.id, directory.id);
+    if (uses.conversations > 0 || uses.tasks > 0) {
+      if (input.force !== true)
+        throw new Refusal(
+          "directory_in_use",
+          `${directory.path} is where ${uses.conversations} conversation(s) and ${uses.tasks} task(s) of ${project.name} work: say force to take it away anyway.`,
+          { projectId: project.id, directoryId: directory.id, ...uses },
+        );
+      this.#fallBack(project.id, directory.id);
+    }
+    this.#store.transaction(() => {
+      this.#store.run(
+        "DELETE FROM project_directory WHERE project_id = ? AND directory_id = ?",
+        project.id,
+        directory.id,
+      );
+      this.#renumber(project.id);
+      this.#store.run(
+        "UPDATE project SET updated_at = ? WHERE id = ?",
+        this.#now(),
+        project.id,
+      );
+    });
+    return this.require(project.id);
+  }
+
+  /** The project's directories in the order given: the first is the primary one. */
+  reorderDirectories(input: {
+    projectId: string;
+    directoryIds: readonly string[];
+  }): ProjectRecord {
+    const project = this.require(input.projectId);
+    const held = new Set(project.directories.map((one) => one.id));
+    const asked = [...new Set(input.directoryIds)];
+    for (const id of asked)
+      if (!held.has(id))
+        throw new Refusal(
+          "directory_not_in_project",
+          `${id} is not one of ${project.name}'s directories`,
+          { projectId: project.id, directoryId: id },
+        );
+    if (asked.length !== held.size)
+      throw new Refusal(
+        "directories_incomplete",
+        `${project.name} works in ${held.size} director(ies): every one of them is to be named`,
+        {
+          projectId: project.id,
+          missing: [...held].filter((id) => !asked.includes(id)).join(","),
+        },
+      );
+    if (asked.every((id, at) => project.directories[at]?.id === id))
+      return project;
+    this.#store.transaction(() => {
+      asked.forEach((id, position) =>
+        this.#store.run(
+          "UPDATE project_directory SET position = ? WHERE project_id = ? AND directory_id = ?",
+          position,
+          project.id,
+          id,
+        ),
+      );
+      this.#store.run(
+        "UPDATE project SET updated_at = ? WHERE id = ?",
+        this.#now(),
+        project.id,
+      );
+    });
+    return this.require(project.id);
+  }
+
+  /** One of the project's directories moves to the front; the rest keep their order. */
+  setPrimaryDirectory(input: {
+    projectId: string;
+    directoryId: string;
+  }): ProjectRecord {
+    const project = this.require(input.projectId);
+    if (project.directories[0]?.id === input.directoryId) return project;
+    return this.reorderDirectories({
+      projectId: project.id,
+      directoryIds: [
+        input.directoryId,
+        ...project.directories
+          .map((one) => one.id)
+          .filter((id) => id !== input.directoryId),
+      ],
+    });
+  }
+
+  /**
+   * What works in a directory of a project: the conversations of the project bound to it, and
+   * the tasks of the project that have a workspace there.
+   */
+  usesOf(
+    projectId: string,
+    directoryId: string,
+  ): { conversations: number; tasks: number } {
+    return {
+      conversations: Number(
+        this.#store.value<number>(
+          `SELECT COUNT(*) FROM conversation_directory link
+             JOIN conversation c ON c.id = link.conversation_id
+            WHERE c.project_id = ? AND link.directory_id = ?`,
+          projectId,
+          directoryId,
+        ) ?? 0,
+      ),
+      tasks: Number(
+        this.#store.value<number>(
+          `SELECT COUNT(*) FROM task_workspace workspace
+             JOIN task t ON t.id = workspace.task_id
+            WHERE t.project_id = ? AND workspace.directory_id = ?`,
+          projectId,
+          directoryId,
+        ) ?? 0,
+      ),
+    };
+  }
+
+  /**
+   * The conversations that worked in a directory fall back to the project's primary directory
+   * (or to the primary one they have left), and the tasks keep their workspace: what `force`
+   * says when a directory is taken away.
+   */
+  #fallBack(projectId: string, directoryId: string): void {
+    const staying = this.directoriesOf(projectId).filter(
+      (one) => one.id !== directoryId,
+    );
+    if (staying.length === 0) return;
+    const conversations = this.#store.all<Row>(
+      `SELECT conversation_id FROM conversation_directory
+        WHERE directory_id = ? AND conversation_id IN (
+          SELECT id FROM conversation WHERE project_id = ?
+        )`,
+      directoryId,
+      projectId,
+    );
+    for (const row of conversations) {
+      const conversationId = row.conversation_id as string;
+      const others = this.#store.all<Row>(
+        `SELECT directory_id FROM conversation_directory
+          WHERE conversation_id = ? AND directory_id <> ? ORDER BY position`,
+        conversationId,
+        directoryId,
+      );
+      this.#store.run(
+        "DELETE FROM conversation_directory WHERE conversation_id = ? AND directory_id = ?",
+        conversationId,
+        directoryId,
+      );
+      if (others.length === 0)
+        this.#store.run(
+          "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, 0)",
+          conversationId,
+          staying[0]!.id,
+        );
+      else
+        others.forEach((one, position) =>
+          this.#store.run(
+            "UPDATE conversation_directory SET position = ? WHERE conversation_id = ? AND directory_id = ?",
+            position,
+            conversationId,
+            one.directory_id as string,
+          ),
+        );
+    }
+  }
+
+  /* ---------------------------------------------------------------- selections */
+
+  /**
+   * The directories a project works in for one call: the ones it names, in that order (each has
+   * to be one of the project's), or the project's primary directory alone. A project with no
+   * directory says so (`project_has_no_directory`).
+   */
+  selection(projectId: string, named?: readonly string[]): DirectoryRecord[] {
+    const project = this.require(projectId);
+    const asked = [...new Set((named ?? []).filter((id) => id !== ""))];
+    if (asked.length === 0) return [this.requirePrimary(project)];
+    const held = project.directories;
+    return asked.map((id) => {
+      const one = held.find((directory) => directory.id === id);
+      if (one === undefined) {
+        // A directory that is gone is not the project's, and a client is told which it is: one it
+        // can forget, or one of another project's it may not name here.
+        if (this.directory(id) === undefined)
+          throw new Refusal("unknown_directory", `no directory is ${id}`, {
+            directoryId: id,
+          });
+        throw new Refusal(
+          "directory_not_in_project",
+          `${id} is not one of ${project.name}'s directories`,
+          { projectId: project.id, directoryId: id },
+        );
+      }
+      return one;
+    });
+  }
+
+  /**
+   * What a call that names projects names, as a project and the directories it works in: a
+   * client older than `directoryIds` sends `projectId`/`projectIds`, where each project stood
+   * for its own directory, and a newer one may send directory ids. Both are read here, so an
+   * old value never silently loses a second project: each project named stands for its primary
+   * directory (`directoryIds`, positions kept), and the project the scope belongs to is the one
+   * of the first value. A project whose primary directory has left its list since says so
+   * (`project_has_no_directory`).
+   */
+  scope(
+    ids: readonly string[],
+    options: { link?: boolean } = {},
+  ): {
+    project: ProjectRecord;
+    directories: DirectoryRecord[];
+  } {
+    const asked = ids.map((id) => id.trim()).filter((id) => id !== "");
+    if (asked.length === 0)
+      throw new Refusal(
+        "unknown_project",
+        "a call that names no project names no directory either",
+        { id: "" },
+      );
+    const directories: DirectoryRecord[] = [];
+    let project: ProjectRecord | undefined;
+    /** Whether an id named a project (an older client's) rather than a directory of one. */
+    let byProject = false;
+    for (const id of asked) {
+      const directory = this.directory(id);
+      const named = directory === undefined ? this.get(id) : undefined;
+      const owner =
+        directory === undefined ? named : this.projectOfDirectory(directory.id);
+      if (owner === undefined)
+        throw new Refusal(
+          directory === undefined ? "unknown_project" : "unknown_directory",
+          `no project and no directory is ${id}`,
+          { id },
+        );
+      project = project ?? owner;
+      if (directory === undefined) byProject = true;
+      const one = directory ?? this.requirePrimary(owner);
+      if (!directories.some((held) => held.id === one.id))
+        directories.push(one);
+    }
+    if (project === undefined)
+      throw new Refusal("unknown_project", "no project to work in", { id: "" });
+    // Every directory named is to be one the project works in: a selection is a subset, and a
+    // directory that is another project's alone is refused rather than silently dropped. A call
+    // that named projects (an older client's fields) is mapped instead: the directory of a project
+    // it named joins this project, in the order it named it, so a second project of a group stays
+    // the second directory of the one project the group now belongs to.
+    for (const one of directories) {
+      if (project.directories.some((held) => held.id === one.id)) continue;
+      if (options.link === true && byProject) {
+        // A group works on one machine: one member's session starts in one directory, and a task
+        // of the group makes its worktrees there. A second project of another machine is refused
+        // rather than linked, and is named.
+        if (one.machineId !== project.machineId)
+          throw new Refusal(
+            "project_other_machine",
+            `${basename(one.path)} is on another machine than ${project.name}: a group works on one machine.`,
+            { projectId: project.id, machineId: one.machineId },
+          );
+        this.#link(project.id, one.id);
+        continue;
+      }
+      throw new Refusal(
+        "directory_not_in_project",
+        `${one.path} is not one of ${project.name}'s directories`,
+        { projectId: project.id, directoryId: one.id },
+      );
+    }
+    return { project: this.require(project.id), directories };
+  }
+
+  /* ---------------------------------------------------------------- reading */
+
+  #insertProject(input: {
+    machineId: string;
+    name: string;
+    kind: ProjectRecord["kind"];
+    ownerAgentId: string | null;
+    description: string;
+  }): ProjectRecord {
+    const now = this.#now();
+    const record: ProjectRecord = {
+      id: newId(),
+      machineId: input.machineId,
+      name: input.name,
+      kind: input.kind,
+      ownerAgentId: input.ownerAgentId,
+      archived: false,
+      description: input.description,
+      directories: [],
+      primary: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.#store.run(
+      "INSERT INTO project (id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
       record.id,
       record.machineId,
-      record.path,
       record.name,
       record.kind,
       record.ownerAgentId,
-      record.archived ? 1 : 0,
-      record.git === null ? null : record.git ? 1 : 0,
       record.description,
+      record.createdAt,
+      record.updatedAt,
+    );
+    return record;
+  }
+
+  #insertDirectory(record: DirectoryRecord): void {
+    this.#store.run(
+      "INSERT INTO directory (id, machine_id, path, git, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+      record.id,
+      record.machineId,
+      record.path,
+      record.git === null ? null : record.git ? 1 : 0,
       record.createdAt,
       record.updatedAt,
     );
   }
 
+  /** Link a directory to a project, last. */
+  #link(projectId: string, directoryId: string): void {
+    const position = Number(
+      this.#store.value<number>(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM project_directory WHERE project_id = ?",
+        projectId,
+      ) ?? 0,
+    );
+    this.#store.run(
+      "INSERT OR IGNORE INTO project_directory (project_id, directory_id, position) VALUES (?, ?, ?)",
+      projectId,
+      directoryId,
+      position,
+    );
+  }
+
+  #linked(projectId: string, directoryId: string): boolean {
+    return (
+      this.#store.get<Row>(
+        "SELECT 1 FROM project_directory WHERE project_id = ? AND directory_id = ?",
+        projectId,
+        directoryId,
+      ) !== undefined
+    );
+  }
+
+  /** The project's order, 0 first, with no ties. */
+  #renumber(projectId: string): void {
+    const ids = this.directoriesOf(projectId).map((one) => one.id);
+    ids.forEach((id, position) =>
+      this.#store.run(
+        "UPDATE project_directory SET position = ? WHERE project_id = ? AND directory_id = ?",
+        position,
+        projectId,
+        id,
+      ),
+    );
+  }
+
   #viewOf(record: ProjectRecord, facts: TaskFacts): ProjectView {
+    const primary = record.primary;
     return {
       id: record.id,
       machineId: record.machineId,
-      path: record.path,
-      display: this.#displayOf(record),
+      path: primary?.path ?? "",
+      display: primary === null ? "" : this.#displayOf(primary),
       name: record.name,
       kind: record.kind,
       ownerAgentId: record.ownerAgentId,
       archived: record.archived,
       // Not yet asked reads as no: the answer comes with the next list.
-      git: record.git === true,
+      git: primary?.git === true,
       description: record.description,
       tasks: { total: facts.total, done: facts.done },
       lastActivityAt: Math.max(record.updatedAt, facts.last ?? 0),
+      directories: record.directories.map((one) => this.directoryView(one)),
+      primaryDirectoryId: primary?.id ?? null,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+    };
+  }
+
+  /** A directory as a client reads it. */
+  directoryView(record: DirectoryRecord): ProjectDirectoryView {
+    return {
+      id: record.id,
+      machineId: record.machineId,
+      path: record.path,
+      display: this.#displayOf(record),
+      name: basename(record.path),
+      git: record.git,
+      position: record.position,
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };
   }
 
   /** The path as a person reads it: short under the home, itself elsewhere. A host that has not said where its home is shows the path itself. */
-  #displayOf(record: ProjectRecord): string {
-    const home = this.#homeOf(record);
+  #displayOf(record: DirectoryRecord): string {
+    const home = this.#homeOf(record.machineId);
     return home === null || home === ""
       ? record.path
       : displayPath(record.path, home);

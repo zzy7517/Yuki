@@ -52,6 +52,12 @@ export function loadMigrations(dir: string): Migration[] {
  * Apply what is not applied yet, each in its own transaction, and record it with a checksum of
  * its SQL: a migration that changed after it was applied is refused, because what the database
  * holds was made by the old one.
+ *
+ * A migration whose first line is `-- rebuild: foreign keys off` rebuilds a table (SQLite cannot
+ * drop a constraint in place). Such a migration runs with the foreign keys off, since dropping a
+ * table whose rows other tables point at would otherwise take those rows with it, and it is held
+ * to `PRAGMA foreign_key_check` before it commits: a rebuild that leaves a row pointing at
+ * nothing is rolled back, not applied.
  */
 export function applyMigrations(
   db: DB,
@@ -80,9 +86,14 @@ export function applyMigrations(
         );
       continue;
     }
+    // A migration that rebuilds a table says so on its first line: the pragma cannot be changed
+    // inside a transaction, so it is set before this one begins.
+    const rebuild = migration.sql.startsWith(REBUILD);
+    if (rebuild) db.exec("PRAGMA foreign_keys = OFF");
     db.exec("BEGIN");
     try {
       db.exec(migration.sql);
+      if (rebuild) held(db);
       db.prepare(
         "INSERT INTO schema_migration (id, checksum, applied_at) VALUES (?, ?, ?)",
       ).run(migration.id, checksum, Date.now());
@@ -92,8 +103,32 @@ export function applyMigrations(
       throw new Error(
         `migration ${migration.id}: ${error instanceof Error ? error.message : String(error)}`,
       );
+    } finally {
+      if (rebuild) db.exec("PRAGMA foreign_keys = ON");
     }
     done.push(migration.id);
   }
   return done;
+}
+
+/** The first line of a migration that rebuilds a table (`0035-project-directories.sql`). */
+const REBUILD = "-- rebuild: foreign keys off";
+
+/**
+ * Refuse a rebuild that left a row pointing at nothing: the foreign keys were off while it ran, so
+ * this is where they are held. Thrown before the commit, so nothing of it is kept.
+ */
+function held(db: DB): void {
+  const broken = db.prepare("PRAGMA foreign_key_check").all();
+  if (broken.length === 0) return;
+  const named = broken
+    .slice(0, 5)
+    .map((row) => {
+      const one = row as { table: string; rowid: number; parent: string };
+      return `${one.table}#${one.rowid} -> ${one.parent}`;
+    })
+    .join(", ");
+  throw new Error(
+    `the rebuild left ${broken.length} row(s) pointing at nothing: ${named}`,
+  );
 }

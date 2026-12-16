@@ -27,6 +27,7 @@ import type {
   AgentResults,
   AgentView,
   ConversationResults,
+  ProjectResults,
   SshHostResults,
   TaskResults,
 } from "@eta/client-contracts";
@@ -333,7 +334,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
     }
   });
 
-  it("makes a worktree in each remote project of a group, and takes each away there", async () => {
+  it("makes a worktree in each remote directory of a task, and takes each away there", async () => {
     const lab = await yard({ runs: true }, (home) => {
       usual(home);
       repository(join(home, "api"));
@@ -344,14 +345,21 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
       const { project: web } = await addProject(host.machineId, "~/repo");
-      const { project: api } = await addProject(host.machineId, "~/api");
+      // A second directory of the same project, on the machine.
+      const { directory: api } = await world.call<
+        ProjectResults["addDirectory"]
+      >("projects", "addDirectory", {
+        projectId: web.id,
+        path: "~/api",
+        machineId: host.machineId,
+      });
       const far = await farAgent(world, host.machineId);
       const { conversation } = await world.call<ConversationResults["create"]>(
         "conversations",
         "create",
         {
           projectId: web.id,
-          projectIds: [web.id, api.id],
+          directoryIds: [web.primaryDirectoryId!, api.id],
           agentIds: [far.id],
         },
       );
@@ -360,41 +368,41 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         tasks: [{ title: "Both", assignee: far.id }],
       });
       const task = made.tasks[0]!;
-      const at = (projectId: string) =>
+      const at = (directoryId: string) =>
         join(
           lab.home,
           ".yuki-remote",
           "worktrees",
-          projectId === web.id
+          directoryId === web.primaryDirectoryId
             ? "task-1"
-            : `task-1-${projectId.replaceAll("-", "").slice(0, 8)}`,
+            : `task-1-${directoryId.replaceAll("-", "").slice(0, 8)}`,
         );
       const run = await runIs(world, task.id, "completed");
       expect(run).toMatchObject({ error: null, reported: 1 });
-      // One worktree on the machine a project, the first at task-1, and the session
-      // is the first project's.
+      // One worktree on the machine a directory, the first at task-1, and the session
+      // is the first directory's.
       expect(run.session_id).not.toBeNull();
       expect(
         world.host.store.value<string | null>(
           "SELECT workspace FROM task_run WHERE task_id = ?",
           task.id,
         ),
-      ).toBe(at(web.id));
-      expect(existsSync(at(web.id))).toBe(true);
+      ).toBe(at(web.primaryDirectoryId!));
+      expect(existsSync(at(web.primaryDirectoryId!))).toBe(true);
       expect(existsSync(at(api.id))).toBe(true);
       expect(
         world.host.store.all(
-          "SELECT project_id, path, branch FROM task_workspace WHERE task_id = ? ORDER BY position",
+          "SELECT directory_id, path, branch FROM task_workspace WHERE task_id = ? ORDER BY position",
           task.id,
         ),
       ).toEqual([
         {
-          project_id: web.id,
-          path: at(web.id),
+          directory_id: web.primaryDirectoryId,
+          path: at(web.primaryDirectoryId!),
           branch: "yuki/task-1",
         },
         {
-          project_id: api.id,
+          directory_id: api.id,
           path: at(api.id),
           branch: "yuki/task-1",
         },
@@ -405,7 +413,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       // answers: the machine can be done with both a moment before the second is written here.
       await until(
         () =>
-          !existsSync(at(web.id)) &&
+          !existsSync(at(web.primaryDirectoryId!)) &&
           !existsSync(at(api.id)) &&
           world.host.store.value<number>(
             "SELECT COUNT(*) FROM task_workspace WHERE task_id = ? AND path IS NOT NULL",
@@ -1424,8 +1432,8 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       );
       const task = tasks[0]!;
       await runIs(world, task.id, "completed");
-      // The next of its names, with the project's mark in it; the worktree where it always is.
-      const marked = `yuki/task-1-${project.id.replaceAll("-", "").slice(0, 8)}`;
+      // The next of its names, with the directory's mark in it; the worktree where it always is.
+      const marked = `yuki/task-1-${project.primaryDirectoryId!.replaceAll("-", "").slice(0, 8)}`;
       expect(
         world.host.store.value<string>(
           "SELECT worktree_branch FROM task WHERE id = ?",

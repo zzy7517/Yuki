@@ -104,14 +104,17 @@ export type TaskWorkspaceTreeResult = {
 export type TaskWorkspaceCommitResult = { commit: string };
 
 /**
- * Each request names one task or conversation. The first bound project is the default.
- * The host resolves its machine and directory. A task whose runs have not made a
- * workspace yet is refused (`no_workspace`), as is a workspace that has been taken away.
+ * Each request names one task or conversation, and one of the directories it works in: the first
+ * one is the default. The host resolves its machine and directory. A task whose runs have not made
+ * a workspace yet is refused (`no_workspace`), as is a workspace that has been taken away.
+ *
+ * `directoryId` is which of them; `projectId` is kept for a client older than it, and is read as
+ * the same thing (a directory of a task that was its project has the project's id).
  */
 export type WorkspaceTarget = (
   | { taskId: string; conversationId?: never }
   | { conversationId: string; taskId?: never }
-) & { projectId?: string };
+) & { directoryId?: string; projectId?: string };
 
 export interface TaskWorkspaceArgs {
   status: WorkspaceTarget;
@@ -119,7 +122,12 @@ export interface TaskWorkspaceArgs {
   file: WorkspaceTarget & { path: string };
   tree: WorkspaceTarget;
   save: WorkspaceTarget & { path: string; version: string; text: string };
-  commit: { taskId: string; message: string; projectId?: string };
+  commit: {
+    taskId: string;
+    message: string;
+    directoryId?: string;
+    projectId?: string;
+  };
 }
 
 /** What the `taskWorkspace` calls answer. */

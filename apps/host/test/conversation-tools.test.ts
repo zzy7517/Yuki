@@ -113,6 +113,7 @@ const detailOf = (view: BoardTaskView, description: string) =>
     workspaces: [
       {
         projectId: "notes",
+        directoryId: "notes",
         mode: "worktree",
         base: null,
         path: null,
@@ -126,7 +127,7 @@ const detailOf = (view: BoardTaskView, description: string) =>
 const conversation: ConversationRecord = {
   id: "chat",
   projectId: "notes",
-  projectIds: ["notes"],
+  directoryIds: ["notes"],
   kind: "group",
   name: "Group",
   nameSource: "agent",
@@ -141,11 +142,22 @@ const conversation: ConversationRecord = {
   updatedAt: 0,
 };
 
+const directoryOf = (id: string, machineId: string, path: string) => ({
+  id,
+  machineId,
+  path,
+  git: true,
+  position: 0,
+  createdAt: 0,
+  updatedAt: 0,
+});
+
 const project = {
   id: "notes",
   name: "Notes",
   machineId: HERE.id,
-  path: "/home/lab/notes",
+  directories: [directoryOf("notes", HERE.id, "/home/lab/notes")],
+  primary: directoryOf("notes", HERE.id, "/home/lab/notes"),
   kind: "project",
   archived: false,
 } as unknown as ProjectRecord;
@@ -247,10 +259,13 @@ function depsOf(options: {
       make: (() => [] as BoardTaskDetail[]) as never,
       whereTheyWork: (input) => {
         if (input.projectId !== undefined)
-          return { projectId: input.projectId, projectIds: [input.projectId] };
+          return {
+            projectId: input.projectId,
+            directoryIds: [input.projectId],
+          };
         return {
           projectId: currentConversation.projectId,
-          projectIds: [...currentConversation.projectIds],
+          directoryIds: [...currentConversation.directoryIds],
         };
       },
     },
@@ -667,7 +682,10 @@ describe("the tools of a chat session", () => {
       id: "home-ada",
       name: "Ada",
       machineId: HERE.id,
-      path: "/home/lab/.yuki/agents/ada",
+      directories: [
+        directoryOf("home-ada", HERE.id, "/home/lab/.yuki/agents/ada"),
+      ],
+      primary: directoryOf("home-ada", HERE.id, "/home/lab/.yuki/agents/ada"),
       kind: "agent_home",
       ownerAgentId: "ada",
       archived: false,
@@ -676,7 +694,8 @@ describe("the tools of a chat session", () => {
       id: "p-gpu",
       name: "Trainer",
       machineId: FAR.id,
-      path: "/srv/trainer",
+      directories: [directoryOf("p-gpu", FAR.id, "/srv/trainer")],
+      primary: directoryOf("p-gpu", FAR.id, "/srv/trainer"),
       kind: "project",
       archived: false,
     } as unknown as ProjectRecord;
@@ -684,7 +703,8 @@ describe("the tools of a chat session", () => {
       id: "p-old",
       name: "Legacy",
       machineId: HERE.id,
-      path: "/home/lab/legacy",
+      directories: [directoryOf("p-old", HERE.id, "/home/lab/legacy")],
+      primary: directoryOf("p-old", HERE.id, "/home/lab/legacy"),
       kind: "project",
       archived: true,
     } as unknown as ProjectRecord;
@@ -712,7 +732,7 @@ describe("the tools of a chat session", () => {
       id: "home-ada",
       name: "Ada",
       machineId: HERE.id,
-      path: "/home/lab/.yuki/agents/ada",
+      directories: [],
       kind: "agent_home",
       ownerAgentId: "ada",
       archived: false,
@@ -721,7 +741,7 @@ describe("the tools of a chat session", () => {
       id: "p-web-1",
       name: "Web",
       machineId: HERE.id,
-      path: "/home/lab/web",
+      directories: [],
       kind: "project",
       archived: false,
     } as unknown as ProjectRecord;
@@ -729,14 +749,14 @@ describe("the tools of a chat session", () => {
       id: "p-web-2",
       name: "web",
       machineId: FAR.id,
-      path: "/srv/web",
+      directories: [],
       kind: "project",
       archived: false,
     } as unknown as ProjectRecord;
     const generalConversation: ConversationRecord = {
       ...conversation,
       projectId: home.id,
-      projectIds: [home.id],
+      directoryIds: [home.id],
     };
     const deps = depsOf({
       conversation: generalConversation,

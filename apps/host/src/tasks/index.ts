@@ -71,6 +71,7 @@ import type { MachineRecord } from "../machines";
 import type { Wire } from "../pipe/wire-service";
 import {
   agentOtherMachine,
+  type DirectoryRecord,
   type ProjectRecord,
   type Projects,
 } from "../projects";
@@ -341,7 +342,7 @@ interface TasksDeps {
   agents: Agents;
   /** The files a comment carries (`attachments.ts`): claimed by the board, told by the runner. */
   attachments: Attachments;
-  projects: Pick<Projects, "get" | "list">;
+  projects: Pick<Projects, "get" | "list" | "directory" | "scope">;
   conversations: Pick<Conversations, "get" | "participants">;
   /** The drafts an agent proposes, and what becomes of them (`drafts.ts`). */
   drafts: TaskDrafts;
@@ -480,6 +481,7 @@ export class Tasks {
       conversations: deps.conversations,
       agents: deps.agents,
       attachments: deps.attachments,
+      projects: deps.projects,
       // Whoever is to work in a project is to run on the machine it is on (`#executorOn`).
       executorFits: (agentId, projectId) =>
         this.#executorOn(agentId, projectId),
@@ -503,8 +505,8 @@ export class Tasks {
       settled: () => this.#runner.pump(),
       hasChildren: (taskId) => tasks.hasChildren(taskId),
       letGo: (taskId) => deps.sessions.letGoTask(taskId),
-      clearWorktree: (taskId, projectId) =>
-        tasks.clearWorktree(taskId, projectId),
+      clearWorktree: (taskId, directoryId) =>
+        tasks.clearWorktree(taskId, directoryId),
       settings: deps.settings,
       store: deps.store,
       localRoot: deps.worktreesDir,
@@ -623,15 +625,23 @@ export class Tasks {
    * The worktrees themselves are made by a run, when one starts, one a project.
    */
   async workspaceFor(
-    projectIds: readonly string[],
+    projectId: string,
+    directoryIds: readonly string[],
   ): Promise<TaskWorkspaceMode> {
-    const projects = projectIds.map((id) => this.#deps.projects.get(id));
-    if (projects.length === 0)
-      throw new Error("a task works in a project at least");
-    if (projects.some((project) => project === undefined))
+    const project = this.#deps.projects.get(projectId);
+    if (project === undefined)
       throw new Error("a project this task works in is gone");
-    for (const project of projects)
-      if ((await this.workspaceIn(project!)) === "local") return "local";
+    if (directoryIds.length === 0)
+      throw new Error(
+        `${project.name} works in no directory: add one to the project before working in it`,
+      );
+    for (const id of directoryIds) {
+      const directory = this.#deps.projects.directory(id);
+      if (directory === undefined)
+        throw new Error("a directory this task works in is gone");
+      if ((await this.workspaceIn(project, directory)) === "local")
+        return "local";
+    }
     return "worktree";
   }
 
@@ -683,14 +693,11 @@ export class Tasks {
    * Every executor of a batch runs on the project's machine: asked of the page's call before
    * the project's host is (so an agent of another machine's is refused as that, whatever stands).
    */
-  #executorsOn(
-    tasks: readonly NewTaskInput[],
-    projectIds: readonly string[],
-  ): void {
+  #executorsOn(tasks: readonly NewTaskInput[], projectId: string): void {
     for (const entry of tasks) {
       const agentId = resolveAssignee(entry.assignee, this.#deps.agents);
       if (agentId === undefined) continue;
-      for (const projectId of projectIds) this.#agentOn(agentId, projectId);
+      this.#agentOn(agentId, projectId);
     }
   }
 
@@ -698,13 +705,16 @@ export class Tasks {
    * The same for a project, as a task made from a project's page needs: on an SSH host, the
    * machine's own git is asked, through its remote program.
    */
-  async workspaceIn(project: ProjectRecord): Promise<TaskWorkspaceMode> {
+  async workspaceIn(
+    project: ProjectRecord,
+    directory: DirectoryRecord,
+  ): Promise<TaskWorkspaceMode> {
     let git: boolean | undefined;
     try {
       git =
         this.#onThisHost(project.machineId) || this.#deps.ssh === undefined
-          ? await this.#isRepository(project.path)
-          : (await this.#deps.ssh.probe(project.machineId, project.path))
+          ? await this.#isRepository(directory.path)
+          : (await this.#deps.ssh.probe(project.machineId, directory.path))
               .repository;
     } catch {
       git = undefined;
@@ -849,11 +859,11 @@ export class Tasks {
       this.#deps.agents,
       assigneeScopeFor(conversationId, this.#deps.conversations),
     );
-    const { projectIds } = this.board.whereTheyWork({
+    const { projectId } = this.board.whereTheyWork({
       ...(subtask ? { parent: taskId } : {}),
       conversationId,
     });
-    for (const projectId of projectIds) this.#executorOn(agentId, projectId);
+    this.#executorOn(agentId, projectId);
   }
 
   /** What a task's timeline means for its inbox row, and tell whoever is looking. */
@@ -999,12 +1009,12 @@ export class Tasks {
     const conversation = this.#deps.conversations.get(conversationId);
     if (conversation === undefined)
       throw new Error(`no such conversation: ${conversationId}`);
-    const { projectIds } = this.board.whereTheyWork({
+    const place = this.board.whereTheyWork({
       conversationId,
       ...(parentId === undefined ? {} : { parent: parentId }),
       ...(projectId === undefined ? {} : { projectId }),
     });
-    for (const id of projectIds) this.#executorOn(agentId, id);
+    this.#executorOn(agentId, place.projectId);
   }
 
   /** An agent is going away: its runs end, saying why. */
@@ -1311,15 +1321,26 @@ export class Tasks {
           // the parent's projects, else the conversation's (all of them, or the ones the call
           // picked out of those), else the one named. On an SSH host's project, that host is to be
           // linked.
+          // A client older than `directoryIds` names the projects it works in
+          // (`projectId`, `projectIds`): each stands for its own primary directory, so a second
+          // project is not dropped.
+          const askedDirectories = args.strings("directoryIds");
+          const legacy = args.strings("projectIds");
+          const mapped =
+            askedDirectories.length === 0 && legacy.length > 0
+              ? this.#deps.projects.scope(legacy, { link: true })
+              : undefined;
           const places = board.whereTheyWork({
             parent,
             conversationId,
-            projectId: owns ? named : undefined,
-            projectIds: args.strings("projectIds"),
+            projectId: owns ? named : mapped?.project.id,
+            directoryIds:
+              askedDirectories.length > 0
+                ? askedDirectories
+                : mapped?.directories.map((one) => one.id),
           });
-          this.#executorsOn(tasks, places.projectIds);
-          for (const id of places.projectIds)
-            this.#onThisMachine(this.#deps.projects.get(id));
+          this.#executorsOn(tasks, places.projectId);
+          this.#onThisMachine(this.#deps.projects.get(places.projectId));
           // With no parent to take it from, the projects they work in say whether there is a
           // repository to work in. What the call asks for is kept as said, as in eta: only an
           // agent's proposal is refused a worktree where there is no repository.
@@ -1328,9 +1349,12 @@ export class Tasks {
             (parent !== undefined
               ? undefined
               : conversationId !== undefined
-                ? await this.workspaceFor(places.projectIds)
+                ? await this.workspaceFor(places.projectId, places.directoryIds)
                 : owns
-                  ? await this.workspaceFor(places.projectIds)
+                  ? await this.workspaceFor(
+                      places.projectId,
+                      places.directoryIds,
+                    )
                   : undefined);
           return {
             tasks: board.make(
@@ -1341,7 +1365,7 @@ export class Tasks {
                 ...(owns ? { projectId: project.id } : {}),
                 ...(conversationId === undefined
                   ? {}
-                  : { projectIds: places.projectIds }),
+                  : { directoryIds: places.directoryIds }),
                 status: args.optionalString("status"),
                 workspace,
               },
@@ -1646,7 +1670,12 @@ export class Tasks {
           const conversation = this.#deps.conversations.get(conversationId);
           if (conversation === undefined)
             throw new Error("this conversation is gone");
-          return { mode: await this.workspaceFor(conversation.projectIds) };
+          return {
+            mode: await this.workspaceFor(
+              conversation.projectId,
+              conversation.directoryIds,
+            ),
+          };
         },
       ),
 
@@ -1747,7 +1776,7 @@ export class Tasks {
         (args): Promise<TaskWorkspaceResults["status"]> =>
           this.#workspacePanel.status(
             workspaceOwner(args),
-            args.optionalString("projectId"),
+            panelDirectory(args),
           ),
       ),
 
@@ -1760,7 +1789,7 @@ export class Tasks {
             workspaceOwner(args),
             args.string("path"),
             args.optionalString("from"),
-            args.optionalString("projectId"),
+            panelDirectory(args),
           ),
       ),
 
@@ -1772,7 +1801,7 @@ export class Tasks {
           this.#workspacePanel.file(
             workspaceOwner(args),
             args.string("path"),
-            args.optionalString("projectId"),
+            panelDirectory(args),
           ),
       ),
 
@@ -1781,10 +1810,7 @@ export class Tasks {
         "taskWorkspace",
         "tree",
         (args): Promise<TaskWorkspaceResults["tree"]> =>
-          this.#workspacePanel.tree(
-            workspaceOwner(args),
-            args.optionalString("projectId"),
-          ),
+          this.#workspacePanel.tree(workspaceOwner(args), panelDirectory(args)),
       ),
 
       op(wire, "taskWorkspace", "save", (args) => {
@@ -1795,7 +1821,7 @@ export class Tasks {
           args.string("path"),
           args.string("version"),
           text,
-          args.optionalString("projectId"),
+          panelDirectory(args),
         );
       }),
       op(
@@ -1806,7 +1832,7 @@ export class Tasks {
           this.#workspacePanel.commit(
             args.string("taskId"),
             args.string("message"),
-            args.optionalString("projectId"),
+            panelDirectory(args),
           ),
       ),
 
@@ -1874,6 +1900,14 @@ export class Tasks {
       for (const off of offs.reverse()) off();
     };
   }
+}
+
+/**
+ * Which of a task's (or a conversation's) directories the workspace panel is about: `directoryId`,
+ * or the `projectId` a client older than it sends, which is a directory's id the same way.
+ */
+function panelDirectory(args: Args): string | undefined {
+  return args.optionalString("directoryId") ?? args.optionalString("projectId");
 }
 
 function workspaceOwner(args: Args) {

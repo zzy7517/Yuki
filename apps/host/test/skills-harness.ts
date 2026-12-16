@@ -72,16 +72,25 @@ export function project(
   path: string,
   machineId: string = PRIMARY,
 ): ProjectRecord {
-  return {
+  const directory = {
     id,
     machineId,
     path,
+    git: null,
+    position: 0,
+    createdAt: 0,
+    updatedAt: 0,
+  };
+  return {
+    id,
+    machineId,
     name: id,
     kind: "project",
     ownerAgentId: null,
     archived: false,
-    git: null,
     description: "",
+    directories: [directory],
+    primary: directory,
     createdAt: 0,
     updatedAt: 0,
   };

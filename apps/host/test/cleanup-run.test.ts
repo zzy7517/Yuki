@@ -44,7 +44,7 @@ const doneTask = (over: Partial<TaskRecord> = {}): TaskRecord =>
     updatedAt: NOW - 10 * DAY,
     baseBranch: null,
     projectId: "p1",
-    workspaces: [{ projectId: "p1", path: PATH, branch: "yuki/task-1" }],
+    workspaces: [{ directoryId: "p1", path: PATH, branch: "yuki/task-1" }],
     ...over,
   }) as unknown as TaskRecord;
 
@@ -114,19 +114,37 @@ function yard(over: {
   const cleanup = new WorkspaceCleanup({
     machines: () => over.machines,
     tasks: () => over.tasks ?? [doneTask()],
+    // The directories the tasks work in, by id: a project is a piece of work with its own name.
     projects: () =>
-      ["p1", "p2"].map((id) => ({
-        id,
-        machineId: over.machines[0]!.id,
-        path: `/repo/${id}`,
-        name: id,
-      })) as never,
+      ["p1", "p2"].map((id) => {
+        const one = {
+          id,
+          machineId: over.machines[0]!.id,
+          path: `/repo/${id}`,
+          git: true,
+          position: 0,
+          createdAt: 0,
+          updatedAt: 0,
+        };
+        return {
+          id,
+          machineId: one.machineId,
+          name: id,
+          kind: "project",
+          archived: false,
+          description: "",
+          directories: [one],
+          primary: one,
+          createdAt: 0,
+          updatedAt: 0,
+        };
+      }) as never,
     running: () => over.running?.() === true,
     settled: (taskId) => void asked.push(`settled ${taskId}`),
     hasChildren: () => false,
     letGo: (taskId) => void asked.push(`letGo ${taskId}`),
-    clearWorktree: (taskId, projectId) =>
-      void asked.push(`clearWorktree ${taskId} ${projectId}`),
+    clearWorktree: (taskId, directoryId) =>
+      void asked.push(`clearWorktree ${taskId} ${directoryId}`),
     settings: {
       get: () => saved,
       set: (_key: string, value: unknown) => {
@@ -257,9 +275,9 @@ describe("the rules at work against a machine", () => {
     const here = machine("here", async () => clean);
     const task = doneTask({
       workspaces: [
-        { projectId: "p1", path: PATH, branch: "yuki/task-1" },
+        { directoryId: "p1", path: PATH, branch: "yuki/task-1" },
         {
-          projectId: "p2",
+          directoryId: "p2",
           path: "/worktrees/p2/task-1",
           branch: "yuki/task-1",
         },

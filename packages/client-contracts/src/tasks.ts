@@ -148,17 +148,23 @@ export interface BoardTaskView {
   /** The conversation it is discussed in, if linked. */
   conversationId: string | null;
   /**
-   * The project it works in: the first of `projectIds`. Said on the board's rows too (Yuki's
-   * own), so a page can pick a project's tasks out of the list; absent from a host that does not
-   * say it here.
+   * The project it belongs to. Said on the board's rows too (Yuki's own), so a page can pick a
+   * project's tasks out of the list, and counted once there however many of its directories the
+   * task works in; absent from a host that does not say it here.
    */
   projectId?: string | null;
   /**
-   * Every project it works in, the first one first: one git worktree of its own in each, or the
-   * directory of each. Absent from a host older than this field, and from a task with no project,
-   * which the page reads as the one in `projectId`.
+   * Every project it works in, the first one first, for a client older than `directoryIds`. A
+   * task belongs to one project now, so this holds that one (`projectId`).
    */
   projectIds?: string[];
+  /**
+   * The directories of that project it works in, the first one first: one git worktree of its own
+   * in each, or the directory of each, and its session starts in the first. Absent from a host
+   * older than this field, and from a task with no project, which the page reads as the one
+   * directory of the project in `projectId`.
+   */
+  directoryIds?: string[];
   /**
    * Where its runs work: the project's directory or a git worktree of it. Absent from a host older
    * than this field, which the page reads as not known.
@@ -313,9 +319,15 @@ export interface TaskWorkspace {
 }
 
 /**
- * Where a task's runs work in one of its projects: a task with several has one of these for each.
+ * Where a task's runs work in one of its directories: a task with several has one of these for
+ * each, in the order of its `directoryIds`.
  */
-export type ProjectWorkspace = { projectId: string } & TaskWorkspace;
+export type ProjectWorkspace = {
+  /** The project it belongs to: the one in `BoardTaskView.projectId`, as it always was. */
+  projectId: string;
+  /** The directory of that project this one is; absent from a host older than the field. */
+  directoryId?: string;
+} & TaskWorkspace;
 
 /** One attempt of the executor at the task, in the task's session; its transcript is its log. */
 export interface TaskRunView {
@@ -361,7 +373,7 @@ export interface BoardTaskDetail extends BoardTaskView {
   /** The first of `workspaces`: where a run's session starts. */
   workspace: TaskWorkspace;
   /**
-   * Where its runs work in each of its projects, in the order of `projectIds` (the first one
+   * Where its runs work in each of its directories, in the order of `directoryIds` (the first one
    * first). Absent from a host older than this field, and from a task with no project, which the
    * page reads as the one in `workspace`.
    */

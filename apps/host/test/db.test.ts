@@ -195,22 +195,51 @@ describe("migrations", () => {
         )
         .all(),
     ).toEqual([{ conversation_id: "c1", project_id: "p1", position: 0 }]);
-    // The task's worktree is its first row's, path and branch alike; the note has none.
+    // The directory each project was is one of its own, with the project's id, and the project
+    // lists it first: nothing of what named a project by that id has to be renamed.
+    expect(
+      db
+        .prepare("SELECT id, machine_id, path FROM directory ORDER BY id")
+        .all(),
+    ).toEqual([
+      { id: "p1", machine_id: "m1", path: "/repos/p1" },
+      { id: "p2", machine_id: "m1", path: "/repos/p2" },
+    ]);
     expect(
       db
         .prepare(
-          "SELECT task_id, project_id, position, path, branch FROM task_workspace ORDER BY task_id",
+          "SELECT project_id, directory_id, position FROM project_directory ORDER BY project_id",
+        )
+        .all(),
+    ).toEqual([
+      { project_id: "p1", directory_id: "p1", position: 0 },
+      { project_id: "p2", directory_id: "p2", position: 0 },
+    ]);
+    // The task works in the directory its project was, and its own worktree columns are that
+    // row's, path and branch alike; the note works nowhere.
+    expect(
+      db
+        .prepare(
+          "SELECT task_id, directory_id, position, path, branch FROM task_workspace ORDER BY task_id",
         )
         .all(),
     ).toEqual([
       {
         task_id: "t1",
-        project_id: "p1",
+        directory_id: "p1",
         position: 0,
         path: "/data/worktrees/p1/task-1",
         branch: "yuki/task-1",
       },
     ]);
+    // The conversation works in the directory its project was, which is what it names.
+    expect(
+      db
+        .prepare(
+          "SELECT conversation_id, directory_id, position FROM conversation_directory",
+        )
+        .all(),
+    ).toEqual([{ conversation_id: "c1", directory_id: "p1", position: 0 }]);
     // A conversation's links go with it, and a project's too.
     expect(
       db.prepare("DELETE FROM project WHERE id = 'p2'").run().changes,

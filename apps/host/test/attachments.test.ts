@@ -33,6 +33,7 @@ import { putBytes, type LinkAccess } from "../src/ssh/deploy";
 import { shellQuote } from "../src/ssh/run";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Store } from "../src/store";
+import { projectRows } from "./project-rows";
 
 const NOW = 1_800_000_000_000;
 const sh = promisify(execFile);
@@ -58,12 +59,13 @@ function open(now: () => number = () => NOW): Opened {
   );
   const store = new Store(db);
   // A file's row names the place it was uploaded for, so the place has to be there.
-  for (const sql of [
+  store.run(
     "INSERT INTO machine (id, kind, name, created_at) VALUES ('m-1', 'primary', 'Here', 0)",
-    "INSERT INTO project (id, machine_id, path, name, created_at, updated_at) VALUES ('p-1', 'm-1', '/work', 'Work', 0, 0)",
+  );
+  projectRows(db, { id: "p-1", machineId: "m-1", path: "/work", name: "Work" });
+  store.run(
     "INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('c-1', 'p-1', 'group', 'A group', 0, 0)",
-  ])
-    store.run(sql);
+  );
   const files = join(root, "attachments");
   const one: Opened = {
     attachments: new Attachments(store, { dir: files, now }),

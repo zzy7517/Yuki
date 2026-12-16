@@ -19,7 +19,7 @@ import type {
   MemberView,
 } from "@eta/client-contracts";
 import type { AgentSnapshot } from "../agents";
-import type { ProjectRecord } from "../projects";
+import type { DirectoryRecord, ProjectRecord } from "../projects";
 import { type Row, type Store, newId } from "../store";
 import { Refusal } from "../wire";
 
@@ -32,10 +32,14 @@ export const RESTART_TEXT = "The host restarted before this reply finished.";
 export interface ConversationRecord {
   taskId?: string;
   id: string;
-  /** The first of `projectIds`: where its members' sessions start. */
+  /** The project it belongs to. */
   projectId: string;
-  /** Every project it works in, the first one first; always at least one. */
-  projectIds: string[];
+  /**
+   * The directories of that project it works in, the first one first: the first is where its
+   * members' sessions start. The conversation keeps them: a project that names another primary
+   * directory moves nothing here.
+   */
+  directoryIds: string[];
   kind: "group" | "captain";
   name: string;
   /** Where the name came from. Automatic changes preserve a manual name. */
@@ -84,16 +88,15 @@ const IN_FLIGHT_SQL = `(${IN_FLIGHT.map((status) => `'${status}'`).join(", ")})`
 
 function conversationOf(
   row: Row,
-  projectIds: readonly string[],
+  directoryIds: readonly string[],
 ): ConversationRecord {
-  const first = row.project_id as string;
   return {
     id: row.id as string,
     ...(typeof row.task_id === "string" ? { taskId: row.task_id } : {}),
-    projectId: first,
-    // A conversation always works in one project at least; one written before the links were kept
-    // has no row, and is the one its own column names.
-    projectIds: projectIds.length === 0 ? [first] : [...projectIds],
+    projectId: row.project_id as string,
+    // A conversation works in at least one directory; one written before the links were kept has
+    // no row, and is the project's own (its id is the directory's, for a project that was one).
+    directoryIds: [...directoryIds],
     kind: row.kind as ConversationRecord["kind"],
     name: row.name as string,
     nameSource: row.name_source as ChatNameSource,
@@ -141,8 +144,8 @@ function messageOfRow(row: Row): MessageRecord {
 }
 
 interface NewConversation {
-  /** Every project it works in, the first one first; at least one. */
-  projectIds: readonly string[];
+  /** The directories of the project it works in, the first one first; at least one. */
+  directoryIds: readonly string[];
   agentIds: readonly string[];
   /**
    * Who a message that names nobody goes to: one of `agentIds`, or null for none. Left out, a
@@ -173,12 +176,12 @@ export class Conversations {
     );
     if (row === undefined) return undefined;
     const links = this.#store.all<Row>(
-      "SELECT project_id FROM conversation_project WHERE conversation_id = ? ORDER BY position",
+      "SELECT directory_id FROM conversation_directory WHERE conversation_id = ? ORDER BY position",
       id,
     );
     return conversationOf(
       row,
-      links.map((link) => link.project_id as string),
+      links.map((link) => link.directory_id as string),
     );
   }
 
@@ -209,7 +212,7 @@ export class Conversations {
         : archived
           ? " AND archived = 1"
           : " AND archived = 0";
-    const links = this.#projectsOf(filter);
+    const links = this.#directoriesOf(filter);
     return this.#store
       .all<Row>(
         `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE task_id IS NULL${filter} ORDER BY created_at`,
@@ -230,38 +233,39 @@ export class Conversations {
     return counts;
   }
 
-  /** Every conversation's projects, in their order, from one read. */
-  #projectsOf(filter: string): Map<string, string[]> {
+  /** Every conversation's directories, in their order, from one read. */
+  #directoriesOf(filter: string): Map<string, string[]> {
     const out = new Map<string, string[]>();
     for (const link of this.#store.all<Row>(
-      `SELECT conversation_id, project_id FROM conversation_project WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id IS NULL${filter}) ORDER BY conversation_id, position`,
+      `SELECT conversation_id, directory_id FROM conversation_directory WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id IS NULL${filter}) ORDER BY conversation_id, position`,
     )) {
       const id = link.conversation_id as string;
-      const projectId = link.project_id as string;
+      const directoryId = link.directory_id as string;
       const known = out.get(id);
-      if (known === undefined) out.set(id, [projectId]);
-      else known.push(projectId);
+      if (known === undefined) out.set(id, [directoryId]);
+      else known.push(directoryId);
     }
     return out;
   }
 
   /**
-   * Make a conversation in a project, or in several at once. `agentOf` says whether an agent is
-   * there to be a member. The projects are kept in the order given: the first is the one a
-   * member's session starts in, and the one the conversation's own column names.
+   * Make a conversation in a project, working in some of its directories. `agentOf` says whether
+   * an agent is there to be a member. The directories are kept in the order given: the first is
+   * the one a member's session starts in.
    */
   create(
     input: NewConversation,
     deps: {
       /** A historical task can outlive its executor and remains readable without a member. */
       taskId?: string;
-      projects: readonly ProjectRecord[];
+      project: ProjectRecord;
+      /** The directories of that project it works in, the first one first; at least one. */
+      directories: readonly DirectoryRecord[];
       agentOf: (agentId: string) => AgentSnapshot | undefined;
     },
   ): ConversationRecord {
-    const [project, ...others] = deps.projects;
-    if (project === undefined)
-      throw new Error("a conversation works in a project at least");
+    const project = deps.project;
+    const directories = deps.directories;
     const known = [...new Set(input.agentIds)];
     for (const id of known)
       if (deps.agentOf(id) === undefined)
@@ -302,7 +306,7 @@ export class Conversations {
       id: newId(),
       ...(deps.taskId ? { taskId: deps.taskId } : {}),
       projectId: project.id,
-      projectIds: [project.id, ...others.map((one) => one.id)],
+      directoryIds: directories.map((one) => one.id),
       kind: "group",
       name,
       // A chat nobody named is called after its agent until something said in it names it
@@ -331,11 +335,16 @@ export class Conversations {
         record.updatedAt,
       );
       for (const agentId of known) this.#insertMember(record.id, agentId, now);
-      record.projectIds.forEach((projectId, position) =>
+      this.#store.run(
+        "INSERT INTO conversation_project (conversation_id, project_id, position) VALUES (?, ?, 0)",
+        record.id,
+        project.id,
+      );
+      record.directoryIds.forEach((directoryId, position) =>
         this.#store.run(
-          "INSERT INTO conversation_project (conversation_id, project_id, position) VALUES (?, ?, ?)",
+          "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, ?)",
           record.id,
-          projectId,
+          directoryId,
           position,
         ),
       );
@@ -653,8 +662,18 @@ export class Conversations {
         );
         this.#insertMember(conversation.id, agentId, now);
         if (migrateHome !== undefined) {
+          // The chat moves to the incoming agent's own directory: its project, and that one
+          // directory as what it works in.
+          const home = this.#store.get<Row>(
+            `SELECT directory_id FROM project_directory WHERE project_id = ? ORDER BY position LIMIT 1`,
+            migrateHome.id,
+          );
           this.#store.run(
             "DELETE FROM conversation_project WHERE conversation_id = ?",
+            conversation.id,
+          );
+          this.#store.run(
+            "DELETE FROM conversation_directory WHERE conversation_id = ?",
             conversation.id,
           );
           this.#store.run(
@@ -662,6 +681,12 @@ export class Conversations {
             conversation.id,
             migrateHome.id,
           );
+          if (home !== undefined)
+            this.#store.run(
+              "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, 0)",
+              conversation.id,
+              home.directory_id as string,
+            );
           this.#store.run(
             "UPDATE conversation SET project_id = ?, steward_id = ?, updated_at = ? WHERE id = ?",
             migrateHome.id,

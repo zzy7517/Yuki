@@ -107,11 +107,44 @@ type ProjectKind = "project" | "agent_home";
  */
 export const MAX_PROJECT_DESCRIPTION = 10_000;
 
-/** A directory on a machine. Stewards belong to groups, not projects (`ConversationSummary.stewardId`). */
-export interface ProjectView {
+/**
+ * One directory a project works in, as `ProjectView.directories` lists it. A directory has an
+ * identity of its own (`id`), which is not the project's: one directory may be worked in by
+ * several projects, and a project may work in several directories. The first of them is the
+ * project's primary directory: where its conversations start and where a task made from the
+ * project's own page works by default.
+ */
+export interface ProjectDirectoryView {
   id: string;
+  /** The machine the directory is on; every directory of one project is on the project's machine. */
   machineId: string;
   /** Absolute, and unique per machine. */
+  path: string;
+  /** The path as its machine writes it for a person (as `ProjectView.display`). */
+  display: string;
+  /** Its name: a project's own name is the name of its primary directory. */
+  name: string;
+  /** Inside a git work tree; null until git has been asked. */
+  git: boolean | null;
+  /** Its place in the project's order; 0 is the primary one. */
+  position: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/**
+ * A project is a piece of work with a stable identity of its own: a name, a description, an
+ * archived flag, and the directories it works in (`directories`, the first being the primary
+ * one). It is not a directory: `path`, `machineId`, `display` and `git` are its primary
+ * directory's (`""`, `""`, `""` and `false` for a project whose last directory was taken away).
+ *
+ * Stewards belong to groups, not projects (`ConversationSummary.stewardId`).
+ */
+export interface ProjectView {
+  id: string;
+  /** The machine the project's directories are on. */
+  machineId: string;
+  /** The primary directory's path; `""` while the project has no directory. */
   path: string;
   /**
    * The path as its machine writes it for a person: `~/Developer/eta` under the machine's home,
@@ -140,6 +173,14 @@ export interface ProjectView {
    * that does not say, which the page reads as `updatedAt`.
    */
   lastActivityAt?: number;
+  /**
+   * Every directory the project works in, in its own order, the primary one first: where its
+   * chats start and where its tasks work. Absent from a host older than this field, which the
+   * page reads as the one directory `path` and `machineId` name.
+   */
+  directories?: ProjectDirectoryView[];
+  /** The id of the directory `path` names; null while the project has none. Absent from an older host. */
+  primaryDirectoryId?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -241,13 +282,19 @@ export interface MemberView {
 /** One row of the conversation list. */
 export interface ConversationSummary {
   id: string;
-  /** The first of `projectIds`: where its members' sessions start. */
+  /** The project it belongs to: where its members' sessions start. */
   projectId: string;
   /**
-   * Every project the group works in, the first one first: its own order, as it was made. Absent
-   * from a host older than this field, which the page reads as the one in `projectId`.
+   * Every project the group works in, the first one first. Kept for a client older than
+   * `directoryIds`: a conversation belongs to one project now, so this holds that one.
    */
   projectIds?: string[];
+  /**
+   * The directories of its project its members work in, the first one first: the first is where
+   * their sessions start, the rest are paths they are told of. Absent from a host older than this
+   * field, which the page reads as the project's own directory (`projectId`).
+   */
+  directoryIds?: string[];
   kind: ConversationKind;
   name: string;
   /**
@@ -276,10 +323,12 @@ export interface ConversationSummary {
 /** The conversation's own facts (the `info` section). */
 export interface ConversationInfo {
   id: string;
-  /** The first of `projectIds`: where its members' sessions start. */
+  /** The project it belongs to: where its members' sessions start. */
   projectId: string;
   /** Every project the group works in, as `ConversationSummary.projectIds` says. */
   projectIds?: string[];
+  /** The directories of that project it works in, as `ConversationSummary.directoryIds` says. */
+  directoryIds?: string[];
   kind: ConversationKind;
   name: string;
   goal: string;
@@ -1186,10 +1235,51 @@ export interface ProjectArgs {
     archived?: boolean;
   };
   /**
-   * The project's files, relative to its directory, listed on the project's own machine. Shallow
-   * files come first; `limit` (default 2000, at most 5000) caps the list.
+   * A directory the project works in: one that is there (found as `add` finds one, the root of a
+   * work tree standing in for a subdirectory), on the project's own machine
+   * (`directory_other_machine`). A directory another project already works in is shared, not
+   * copied: the same directory has one id, and both projects list it (`existed`). It is added
+   * last, so the primary directory does not change; the project keeps the name it had.
    */
-  files: { projectId: string; limit?: number };
+  addDirectory: {
+    projectId: string;
+    path: string;
+    machineId?: string;
+  };
+  /**
+   * Take a directory out of the project's list. Nothing on the disk is deleted, the directory
+   * keeps its id, and another project that works in it keeps working in it. A directory a
+   * conversation or a task of this project works in is refused (`directory_in_use`, with what
+   * uses it) unless `force` says the conversations that work in it fall back to the project's
+   * primary directory and the tasks keep the worktree they already have. Taking away the primary
+   * directory makes the next one the primary; taking away the last one leaves the project with
+   * no directory (`path` is `""` until one is added), and it cannot start a conversation or a
+   * task until it has one (`project_has_no_directory`).
+   */
+  removeDirectory: {
+    projectId: string;
+    directoryId: string;
+    force?: boolean;
+  };
+  /**
+   * The project's directories in their new order, the first being the primary one. Every id is
+   * to be one of the project's directories and every one of them is to be named
+   * (`unknown_directory`, `directory_not_in_project`, `directories_incomplete`). Changing which
+   * directory is primary moves nothing that exists: a conversation keeps the directory it
+   * started in, and a task keeps the workspace it already has.
+   */
+  reorderDirectories: { projectId: string; directoryIds: string[] };
+  /**
+   * Make one of the project's directories the primary one: it moves to the front of the order,
+   * the rest keep theirs. Nothing that exists moves with it, as `reorderDirectories` says.
+   */
+  setPrimaryDirectory: { projectId: string; directoryId: string };
+  /**
+   * The project's files, relative to its directory, listed on the project's own machine. Shallow
+   * files come first; `limit` (default 2000, at most 5000) caps the list. `directoryId` reads the
+   * files of another directory of the project; absent is the primary one.
+   */
+  files: { projectId: string; directoryId?: string; limit?: number };
   /**
    * The git repositories inside a directory (Yuki's own, after orca's scan before an import):
    * looked for breadth-first, links not followed, and not inside a repository once one is found;
@@ -1208,6 +1298,16 @@ export interface ProjectResults {
   /** `existed` only when the target was a project already, before anything was made. */
   createFresh: { project: ProjectView; existed: boolean };
   update: { project: ProjectView };
+  /** `existed` when the project already worked in that directory: it lists it once. */
+  addDirectory: {
+    project: ProjectView;
+    directory: ProjectDirectoryView;
+    existed: boolean;
+  };
+  /** The project as it is after the directory left it. */
+  removeDirectory: { project: ProjectView };
+  reorderDirectories: { project: ProjectView };
+  setPrimaryDirectory: { project: ProjectView };
   /** `truncated` when more files exist than were returned. */
   files: { files: string[]; truncated: boolean };
   scanNested: NestedScan;
@@ -1228,18 +1328,30 @@ export interface ConversationArgs {
    */
   create: {
     /**
-     * The first of `projectIds`: where its members' sessions start. Left out together with an
-     * omitted or empty `projectIds`, the host places the bot in its sole agent's own `agent_home`.
+     * The project the chat belongs to. Left out, it is the project of the first of `directoryIds`
+     * (or of the first of `projectIds`), and a chat that names neither is placed in its sole
+     * agent's own `agent_home`.
      */
     projectId?: string;
     /**
-     * Every project the group works in, `projectId` first: the order is the group's own, and the
-     * first is the one whose directory a member's session starts in. Left out, the group works in
-     * `projectId` alone (or the sole agent's `agent_home` when `projectId` is also omitted). Each
-     * has to be a project there is (`unknown_project`) on the same machine as the first
-     * (`project_other_machine`), and when both are given `projectId` is to be the first of them.
+     * Every project the group works in, the first one first, for a client older than
+     * `directoryIds`: each named project stands for its own primary directory, the first one
+     * first. A host maps them onto directories (`directoryIds`), so a second project is not
+     * dropped: the chat works in that project's primary directory too, and belongs to the first.
+     * Each has to be a project there is (`unknown_project`), on the same machine as the first
+     * (`project_other_machine`), and the host reads a value that is a directory's id as that
+     * directory. When both are given, `projectId` is to be the first of them.
      */
     projectIds?: string[];
+    /**
+     * The directories of that project the group works in, the first one first: the first is where
+     * its members' sessions start, the rest are paths they are told of. Absent is the project's
+     * primary directory alone. Each has to be one of the project's directories
+     * (`directory_not_in_project`) and on the project's machine. A project with no directory
+     * cannot start a chat (`project_has_no_directory`). The chat keeps these: changing the
+     * project's primary directory afterwards does not move it.
+     */
+    directoryIds?: string[];
     name?: string;
     agentIds?: string[];
     stewardId?: string | null;

@@ -26,8 +26,8 @@ import {
   runtimeOf,
 } from "./world";
 
-describe("a group of several projects", () => {
-  it("says which projects it works in, and tells its members where each of them is", async () => {
+describe("a group of several directories", () => {
+  it("says which directories it works in, and tells its members where each of them is", async () => {
     const told: string[] = [];
     const world = await World.start({
       runtimes: registryOf(
@@ -42,40 +42,53 @@ describe("a group of several projects", () => {
       for (const name of ["web", "api"])
         mkdirSync(join(world.dataDir, name), { recursive: true });
       const web = (await world.project(join(world.dataDir, "web"))).project;
-      const api = (await world.project(join(world.dataDir, "api"))).project;
+      // The second directory is one of the same project's: a project may work in several, and a
+      // directory of it may be another project's too.
+      const { directory } = await world.call<ProjectResults["addDirectory"]>(
+        "projects",
+        "addDirectory",
+        { projectId: web.id, path: join(world.dataDir, "api") },
+      );
       const { conversation } = await world.call<ConversationResults["create"]>(
         "conversations",
         "create",
-        { projectId: web.id, projectIds: [web.id, api.id], agentIds: [ada.id] },
+        {
+          projectId: web.id,
+          directoryIds: [web.primaryDirectoryId!, directory.id],
+          agentIds: [ada.id],
+        },
       );
       world.client.wire.subscribe(`conversations.${conversation.id}`);
-      // The first project is the one its members' sessions start in; the rest follow it.
+      // The first directory is the one its members' sessions start in; the rest follow it, and
+      // the chat belongs to the one project they are of.
       expect(conversation).toMatchObject({
         projectId: web.id,
-        projectIds: [web.id, api.id],
+        projectIds: [web.id],
+        directoryIds: [web.primaryDirectoryId, directory.id],
         name: web.name,
         stewardId: ada.id,
       });
+      const expected = [web.primaryDirectoryId, directory.id];
       await until(
         () =>
-          section<{ projectIds?: string[] }>(
+          section<{ directoryIds?: string[] }>(
             world.client,
             `conversations.${conversation.id}`,
             "info",
-          )?.projectIds?.length === 2,
+          )?.directoryIds?.length === 2,
         "the conversation's own facts",
       );
       expect(
-        section<{ projectIds?: string[] }>(
+        section<{ directoryIds?: string[] }>(
           world.client,
           `conversations.${conversation.id}`,
           "info",
         ),
-      ).toMatchObject({ projectId: web.id, projectIds: [web.id, api.id] });
+      ).toMatchObject({ projectId: web.id, directoryIds: expected });
       expect(
         world.conversations().find((one) => one.id === conversation.id)
-          ?.projectIds,
-      ).toEqual([web.id, api.id]);
+          ?.directoryIds,
+      ).toEqual(expected);
 
       const { replies } = await world.send({
         conversationId: conversation.id,
@@ -84,10 +97,10 @@ describe("a group of several projects", () => {
       await world.settled(conversation.id, replies[0]!.id, "done");
       // What it is told of them comes first: which they are, and where each is.
       expect(told[0]).toContain(
-        "[projects in this conversation: 2. Your session starts in the first; the others are reached by their paths.]",
+        "[directories in this chat: 2. Your session starts in the first; the others are reached by their paths.]",
       );
       expect(told[0]).toContain(`- web — ${web.path}`);
-      expect(told[0]).toContain(`- api — ${api.path}`);
+      expect(told[0]).toContain(`- api — ${directory.path}`);
 
       // A group of one says nothing of projects: its session starts where the work is.
       const one = await world.chat("Bob", "claude");
@@ -97,7 +110,7 @@ describe("a group of several projects", () => {
       });
       expect(second.replies).toHaveLength(1);
       await world.settled(one.conversation.id, second.replies[0]!.id, "done");
-      expect(told[1]).not.toContain("projects in this conversation");
+      expect(told[1]).not.toContain("directories in this chat");
       expect(
         world.conversations().find((each) => each.id === one.conversation.id)
           ?.projectIds,
@@ -123,6 +136,12 @@ describe("what the host offers", () => {
         "projects.add",
         "projects.createFresh",
         "projects.update",
+        // A project's directories: a place has an identity of its own, and a project works in as
+        // many of them as it is given, in its own order.
+        "projects.addDirectory",
+        "projects.removeDirectory",
+        "projects.reorderDirectories",
+        "projects.setPrimaryDirectory",
         "projects.files",
         "conversations.create",
         "conversations.send",

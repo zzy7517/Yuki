@@ -25,6 +25,8 @@ function oldStore(dir: string, version: number) {
     INSERT INTO machine(id,kind,name,created_at) VALUES('local','primary','Local',1);
     INSERT INTO agent(id,name,runtime,machine_id,created_at,updated_at) VALUES('ada','Ada','claude','local',1,1);
   `);
+  // Written as the version this builds had them: a project was a directory then, and a task's
+  // workspace was keyed by its project.
   store.run(
     "INSERT INTO project(id,machine_id,path,name,created_at,updated_at) VALUES('p','local',?,'Project',1,1)",
     dir,

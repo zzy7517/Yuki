@@ -55,10 +55,11 @@ import type { MachineRecord } from "./machines";
 import { Places, folderNameOk } from "./places";
 import {
   agentOtherMachine,
+  directoryOtherMachine,
   keptOf,
+  type DirectoryRecord,
   type ProjectRecord,
   type Projects,
-  projectOtherMachine,
 } from "./projects";
 import {
   RUNTIME_UNNAMED,
@@ -341,7 +342,7 @@ export function registerProduct(deps: ProductDeps): Product {
         ? runtimes.seats.get(agent.runtime)?.runtime
         : ssh.requireRuntimes(machineId).get(agent.runtime);
     if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
-    return { runtime, cwd: project.path };
+    return { runtime, cwd: projects.requirePrimary(project).path };
   }
   const agentOf = (agentId: string): AgentSnapshot | undefined =>
     agents.get(agentId);
@@ -957,6 +958,78 @@ export function registerProduct(deps: ProductDeps): Product {
       projectMoved();
       return { project: projects.view(project) };
     }),
+    /**
+     * A directory the project works in: found as `projects.add` finds one (a work tree's root
+     * standing in for a subdirectory, a directory another project works in being shared), on the
+     * project's own machine, and listed last. The primary directory does not move.
+     */
+    op(
+      wire,
+      "projects",
+      "addDirectory",
+      async (args) => {
+        const project = projects.require(args.string("projectId"));
+        const machineId = args.nullableString("machineId") ?? project.machineId;
+        if (machineId !== project.machineId)
+          throw directoryOtherMachine(
+            { id: "", path: args.string("path") },
+            project.machineId,
+          );
+        const found = await machineOf(machineId).directoryAt(
+          args.string("path"),
+        );
+        const added = await projects.addDirectory({
+          projectId: project.id,
+          machineId,
+          path: found.path,
+          ...(machineId === primary.id
+            ? {}
+            : { found: { path: found.path, repository: found.repository } }),
+        });
+        projectMoved();
+        return {
+          project: projects.view(added.record),
+          directory: projects.directoryView(
+            added.record.directories.find(
+              (one) => one.id === added.directory.id,
+            ) ?? added.directory,
+          ),
+          existed: added.existed,
+        };
+      },
+      { unordered: true },
+    ),
+    /**
+     * Take a directory out of the project. Nothing on the disk goes; a conversation or a task of
+     * this project that works in it is refused with what uses it, unless `force` says to go ahead.
+     */
+    op(wire, "projects", "removeDirectory", (args) => {
+      const project = projects.removeDirectory({
+        projectId: args.string("projectId"),
+        directoryId: args.string("directoryId"),
+        force: args.optionalBoolean("force") === true,
+      });
+      projectMoved();
+      moved([]);
+      return { project: projects.view(project) };
+    }),
+    op(wire, "projects", "reorderDirectories", (args) => {
+      const project = projects.reorderDirectories({
+        projectId: args.string("projectId"),
+        directoryIds: args.strings("directoryIds"),
+      });
+      projectMoved();
+      moved([]);
+      return { project: projects.view(project) };
+    }),
+    op(wire, "projects", "setPrimaryDirectory", (args) => {
+      const project = projects.setPrimaryDirectory({
+        projectId: args.string("projectId"),
+        directoryId: args.string("directoryId"),
+      });
+      projectMoved();
+      return { project: projects.view(project) };
+    }),
     // A walk of the project's directory: on this machine, here; on an SSH host, there, by the
     // remote program (`ssh/hosts.ts`, `files`), which asks nothing of ssh when none is joined.
     // The same path on this machine would answer of another computer, or of nothing, so it is
@@ -968,8 +1041,25 @@ export function registerProduct(deps: ProductDeps): Product {
       "files",
       async (args) => {
         const record = projects.require(args.string("projectId"));
+        const named = args.optionalString("directoryId");
+        const directory =
+          named === undefined
+            ? projects.requirePrimary(record)
+            : projects.directory(named);
+        if (directory === undefined || directory.machineId !== record.machineId)
+          throw new Refusal(
+            "directory_not_in_project",
+            `${named ?? ""} is not one of ${record.name}'s directories`,
+            { projectId: record.id, directoryId: named ?? "" },
+          );
+        if (!record.directories.some((one) => one.id === directory.id))
+          throw new Refusal(
+            "directory_not_in_project",
+            `${directory.path} is not one of ${record.name}'s directories`,
+            { projectId: record.id, directoryId: directory.id },
+          );
         return await machineOf(record.machineId).files(
-          record.path,
+          directory.path,
           args.optionalInteger("limit"),
         );
       },
@@ -996,9 +1086,11 @@ export function registerProduct(deps: ProductDeps): Product {
   offs.push(
     op(wire, "conversations", "create", (args) => {
       const givenProjectId = args.optionalString("projectId")?.trim();
-      // The group's projects, the first first. A client older than this field says the one only;
-      // omitting both creates a general chat in the sole agent's own `agent_home`.
-      const named = [
+      // The group's directories, the first first. A client older than `directoryIds` says the
+      // projects it works in (`projectId`, `projectIds`), each standing for its own primary
+      // directory, so a second project is kept as that directory and not dropped; omitting both
+      // creates a general chat in the sole agent's own `agent_home`.
+      const legacy = [
         ...new Set(
           args
             .strings("projectIds")
@@ -1006,16 +1098,41 @@ export function registerProduct(deps: ProductDeps): Product {
             .filter((id) => id !== ""),
         ),
       ];
+      const namedDirectories = [
+        ...new Set(
+          args
+            .strings("directoryIds")
+            .map((id) => id.trim())
+            .filter((id) => id !== ""),
+        ),
+      ];
       const agentIds = args.strings("agentIds");
-      let projectIds: string[];
+      let project: ProjectRecord;
+      let directories: DirectoryRecord[];
       if (givenProjectId !== undefined && givenProjectId !== "") {
-        projectIds = named.length === 0 ? [givenProjectId] : named;
-        if (projectIds[0] !== givenProjectId)
+        if (legacy.length > 0 && legacy[0] !== givenProjectId)
           throw new TypeError(
             "conversations.create: projectId is to be the first of projectIds",
           );
-      } else if (named.length > 0) {
-        projectIds = named;
+        project = projects.require(givenProjectId);
+        directories =
+          namedDirectories.length > 0
+            ? projects.selection(project.id, namedDirectories)
+            : legacy.length === 0
+              ? projects.selection(project.id)
+              : projects.scope(legacy, { link: true }).directories;
+      } else if (namedDirectories.length > 0) {
+        const scope = projects.scope(namedDirectories);
+        project = scope.project;
+        directories = projects.selection(project.id, namedDirectories);
+      } else if (legacy.length > 0) {
+        // An older client's fields: the projects it names, each standing for its own directory.
+        const scope = projects.scope(legacy, { link: true });
+        project = scope.project;
+        directories = projects.selection(
+          project.id,
+          scope.directories.map((one) => one.id),
+        );
       } else {
         const uniqueAgents = [...new Set(agentIds)];
         if (uniqueAgents.length === 0)
@@ -1028,24 +1145,18 @@ export function registerProduct(deps: ProductDeps): Product {
             count: uniqueAgents.length,
           });
         const sole = agents.require(uniqueAgents[0]!);
-        projectIds = [agents.ensureHome(sole.id).id];
+        project = agents.ensureHome(sole.id);
+        directories = [projects.requirePrimary(project)];
       }
-      const all = projectIds.map((id) => projects.require(id));
-      const [first] = all as [ProjectRecord];
-      // One machine, since one member's session has one directory to start in and a task of the
-      // group makes its worktrees there.
-      for (const one of all.slice(1))
-        if (one.machineId !== first.machineId)
-          throw projectOtherMachine(one, one.machineId);
-      membersOn(all, agentIds);
+      membersOn([project], agentIds);
       const record = engine.conversations.create(
         {
-          projectIds,
+          directoryIds: directories.map((one) => one.id),
           agentIds,
           stewardId: args.nullableString("stewardId"),
           name: args.optionalString("name"),
         },
-        { projects: all, agentOf },
+        { project, directories, agentOf },
       );
       showConversation(record.id);
       listsMoved();
@@ -1125,9 +1236,7 @@ export function registerProduct(deps: ProductDeps): Product {
       // Same machine check as an invite, before the seat changes hands.
       if (agentId !== null) {
         const conversation = engine.conversations.require(id);
-        const bound = conversation.projectIds.map((projectId) =>
-          projects.require(projectId),
-        );
+        const bound = [projects.require(conversation.projectId)];
         // A general (`agent_home`) conversation moves to the incoming agent's own `agent_home`,
         // so check that agent's own machine is online rather than comparing with the old agent's.
         if (bound.length === 1 && bound[0]?.kind === "agent_home") {
@@ -1423,7 +1532,7 @@ export function registerProduct(deps: ProductDeps): Product {
       agent.runtime !== source.runtime
     )
       throw new Refusal("inactive_session", "The chat session has changed");
-    const bound = chat.projectIds.map((id) => projects.require(id));
+    const bound = [projects.require(chat.projectId)];
     membersOn(bound, [agent.id]);
     return { source, chat, agent, bound };
   };
@@ -1590,8 +1699,18 @@ export function registerProduct(deps: ProductDeps): Product {
       // The child needs its own id and scoped MCP tools before the CLI starts.
       // Only publish the new conversation after the runtime has accepted the fork.
       const child = engine.conversations.create(
-        { name, agentIds: [agent.id], projectIds: chat.projectIds },
-        { projects: bound, agentOf },
+        {
+          name,
+          agentIds: [agent.id],
+          directoryIds: chat.directoryIds,
+        },
+        {
+          project: bound[0]!,
+          directories: chat.directoryIds
+            .map((id) => projects.directory(id))
+            .filter((one): one is DirectoryRecord => one !== undefined),
+          agentOf,
+        },
       );
       try {
         const record = sessions.ensure(agent, child.id, source.cwd);
@@ -1599,7 +1718,10 @@ export function registerProduct(deps: ProductDeps): Product {
           forkFrom: source.nativeId,
           ...(forkThrough ? { forkThrough } : {}),
           hostQuestions: true,
-          additionalDirectories: bound.slice(1).map((project) => project.path),
+          additionalDirectories: chat.directoryIds
+            .slice(1)
+            .map((id) => projects.directory(id)?.path)
+            .filter((path): path is string => path !== undefined),
         });
       } catch (error) {
         await sessions.clearConversation(child.id);
