@@ -50,8 +50,6 @@ test("running chats keep their positions under their primary projects", async ()
   expect(app.count("text:Running")).toBe(2);
   expect(
     reads(app, [
-      "api",
-      "Launch",
       "site",
       "Sketch",
       "Asking",
@@ -59,6 +57,8 @@ test("running chats keep their positions under their primary projects", async ()
       "Busy",
       "Pricing page",
       "Docs",
+      "api",
+      "Launch",
     ]),
   ).toBe(true);
   expect(app.count("label:Launch")).toBe(1);
@@ -110,14 +110,31 @@ test("folders remember folds, summarize unread and running chats, and reveal a s
   expect(selected.shows("label:Busy")).toBe(true);
 });
 
-test("project drag is independent of chat sort and persists across filters", async () => {
+test("recent follows task starts across projects and within a project", async () => {
+  const app = await sidebar({ runs: "yes" });
+  expect(reads(app, ["api", "Launch", "site", "Docs", "Sketch"])).toBe(true);
+  expect(app.count("text:Running")).toBe(3);
+  await app.press("label:Sort chats");
+  await app.press("label:A to Z");
+  expect(reads(app, ["api", "Launch", "site", "Asking", "Docs"])).toBe(true);
+});
+
+test("drag saves manual order and recent can override it without losing it", async () => {
   const app = await sidebar();
-  await app.drag("label:api", { y: 120 });
-  expect(reads(app, ["site", "Sketch", "Docs", "api", "Launch"])).toBe(true);
+  expect(reads(app, ["site", "api"])).toBe(true);
+  await app.drag("label:api", { y: -300 });
+  expect(reads(app, ["api", "Launch", "site", "Sketch", "Docs"])).toBe(true);
   const key = "yuki.sidebar.project-order.v1";
-  expect(JSON.parse(app.storage()[key]!)).toEqual(["p-site", "p-api"]);
-  const again = await sidebar({ [key]: app.storage()[key]! });
-  await again.waitUntil(() => reads(again, ["site", "api"]));
+  expect(JSON.parse(app.storage()[key]!)).toEqual(["p-api", "p-site"]);
+  expect(app.storage()["eta.groups-sort.v1"]).toBe("manual");
+  const again = await sidebar(app.storage());
+  await again.waitUntil(() => reads(again, ["api", "site"]));
+  await again.press("label:Sort chats");
+  await again.press("label:Recent");
+  expect(reads(again, ["site", "api"])).toBe(true);
+  await again.press("label:Sort chats");
+  await again.press("label:Manual");
+  expect(reads(again, ["api", "site"])).toBe(true);
   await again.press("label:Collapse all projects");
   expect(again.shows("label:Launch")).toBe(false);
   expect(again.shows("label:Sketch")).toBe(false);
@@ -131,7 +148,7 @@ test("a group is restored from the archived heading and goes back into the list"
   await app.press("label:Restore chat");
   // Gone said its last word before the others, so it reads last of them.
   await app.waitUntil(() =>
-    reads(app, ["Launch", "Pricing page", "Docs", "Gone"]),
+    reads(app, ["Pricing page", "Docs", "Gone", "Launch"]),
   );
   expect(app.shows("label:Restore chat")).toBe(false);
   expect(app.shows("label:Archived 1")).toBe(false);
@@ -153,7 +170,7 @@ test("a group with no reply running is archived at once, with five seconds to ta
   await app.clock!.runFor(3000);
   await app.press("id:toast >> label:Undo");
   expect(app.shows("id:toast")).toBe(false);
-  await app.waitUntil(() => reads(app, ["Launch", "Pricing page", "Docs"]));
+  await app.waitUntil(() => reads(app, ["Pricing page", "Docs", "Launch"]));
   expect(app.shows("label:Other 3")).toBe(false);
   expect(app.shows("label:Archived 1")).toBe(true);
   // After the five seconds the toast is gone, and the group stays archived.
@@ -281,7 +298,7 @@ test("all chats groups agent homes together after named projects", async () => {
     storage: { homes: "yes" },
   });
   await app.waitFor("label:Standup");
-  expect(reads(app, ["api", "site", "Free chats", "Notes", "Scratch"])).toBe(
+  expect(reads(app, ["site", "api", "Free chats", "Notes", "Scratch"])).toBe(
     true,
   );
   expect(app.count("label:Free chats")).toBe(1);

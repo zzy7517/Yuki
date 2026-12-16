@@ -197,6 +197,7 @@ test("what waits for the user is read from the inbox, the tasks and Captain's op
   });
   expect(attention.has("b2")).toBe(false);
   expect(attention.get("c")).toEqual({
+    lastRunAt: now - 4000,
     runs: { count: 1, newest: now - 4000 },
   });
   expect(attention.has("d")).toBe(false);

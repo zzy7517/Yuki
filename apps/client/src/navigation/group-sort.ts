@@ -82,9 +82,10 @@ export function arrangeGroups(
   groups: readonly ConversationSummary[],
   mode: GroupSortMode,
   order: readonly string[],
+  recentAt: (group: ConversationSummary) => number = activityOf,
 ): ConversationSummary[] {
   const recent = (a: ConversationSummary, b: ConversationSummary) =>
-    activityOf(b) - activityOf(a) ||
+    recentAt(b) - recentAt(a) ||
     compareGroupNames(a.name, b.name) ||
     a.id.localeCompare(b.id);
   if (mode === "recent") return [...groups].sort(recent);

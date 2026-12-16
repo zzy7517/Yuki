@@ -1,6 +1,6 @@
 import type { ConversationSummary, ProjectView } from "@eta/client-contracts";
 import { projectsOf } from "../services/bindings";
-import { compareGroupNames } from "./group-sort";
+import { compareGroupNames, type GroupSortMode } from "./group-sort";
 
 export interface ChatFolder {
   id: string;
@@ -20,10 +20,11 @@ export function chatFolderId(
   return projects.get(id)?.kind === "agent_home" ? freeChats : id;
 }
 
-/** The caller supplies chats in the chosen order. Activity never moves a project. */
+/** Chats arrive sorted, so in recent mode each project first appears at its latest chat. */
 export function chatFolders(
   chats: readonly ConversationSummary[],
   projects: ReadonlyMap<string, ProjectView>,
+  mode: GroupSortMode,
   order: readonly string[],
   freeLabel: string,
   unknownLabel: string,
@@ -44,14 +45,21 @@ export function chatFolders(
     }
     folder.chats.push(chat);
   }
-  const rank = new Map(order.map((id, index) => [id, index]));
-  return [...folders.values()].sort((a, b) => {
-    if (a.id === freeChats || b.id === freeChats)
-      return Number(a.id === freeChats) - Number(b.id === freeChats);
-    return (
-      (rank.get(a.id) ?? order.length) - (rank.get(b.id) ?? order.length) ||
-      compareGroupNames(a.name, b.name) ||
-      a.id.localeCompare(b.id)
+  const free = folders.get(freeChats);
+  folders.delete(freeChats);
+  const result = [...folders.values()];
+  if (mode !== "recent") {
+    const rank = new Map(
+      mode === "manual" ? order.map((id, index) => [id, index] as const) : [],
     );
-  });
+    result.sort((a, b) => {
+      return (
+        (rank.get(a.id) ?? order.length) - (rank.get(b.id) ?? order.length) ||
+        compareGroupNames(a.name, b.name) ||
+        a.id.localeCompare(b.id)
+      );
+    });
+  }
+  if (free) result.push(free);
+  return result;
 }
