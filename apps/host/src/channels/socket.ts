@@ -11,7 +11,7 @@ export function pushSession(
     onFrame: (frame: unknown) => void,
     signal: AbortSignal,
     die: (error: Error) => void,
-  ) => Promise<{ close(): void }>,
+  ) => Promise<{ account?: string; close(): void }>,
   read: (frame: unknown) => Inbound | undefined,
   signal: AbortSignal,
 ): Promise<ChannelSession> {
@@ -46,6 +46,7 @@ export function pushSession(
   )
     .then((socket) => {
       const session: ChannelSession = {
+        account: socket.account,
         poll(from) {
           if (failed !== undefined) return Promise.reject(failed);
           if (signal.aborted)

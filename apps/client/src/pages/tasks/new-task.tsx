@@ -33,7 +33,7 @@ export function NewTask(props: {
   conversation?: string;
   /**
    * The project the task is made for, from that project's page: it starts selected. The form
-   * still offers a conversation, but only a group chat, and never a chat of one member.
+   * still offers a conversation, including free chats that supply only the source.
    */
   projectId?: string;
   onOpen: (id: string) => void;
@@ -57,9 +57,21 @@ export function NewTask(props: {
       .projects()
       .filter((item) => item.kind === "project" && !item.archived)
       .sort((a, b) => a.name.localeCompare(b.name));
-  /** Group chats a task can be filed in. A chat of one member is never one of them. */
-  const groups = () =>
-    taskGroups(host.conversations(), pickedProject() || undefined);
+  // A free chat may own a task without supplying its execution directory.
+  const isFree = (id: string) =>
+    host.projects().some((p) => p.id === id && p.kind === "agent_home");
+  const groups = () => [
+    ...taskGroups(host.conversations(), pickedProject() || undefined),
+    ...host
+      .conversations()
+      .filter(
+        (item) =>
+          !item.archived &&
+          item.kind === "group" &&
+          item.participants.length === 1 &&
+          isFree(item.projectId),
+      ),
+  ];
   const chosenConversation = () =>
     groups().some((entry) => entry.id === conversation()) ? conversation() : "";
   const selectedParent = () =>
@@ -82,9 +94,11 @@ export function NewTask(props: {
     }
     return pickedProject();
   };
+  const free = () => isFree(effectiveGroup()?.projectId ?? "");
   const projectMachineId = () => {
-    const projectId =
-      effectiveGroup()?.projectId ?? (shownProjectId() || undefined);
+    const projectId = free()
+      ? (selectedParent()?.projectId ?? shownProjectId())
+      : (effectiveGroup()?.projectId ?? (shownProjectId() || undefined));
     if (!projectId) return undefined;
     const found = host.projects().find((entry) => entry.id === projectId);
     return found && found.kind !== "agent_home" ? found.machineId : undefined;
@@ -101,6 +115,12 @@ export function NewTask(props: {
     const picked = agent();
     if (picked && candidates.some((entry) => entry.id === picked))
       return picked;
+    if (free()) {
+      const bound = effectiveGroup()?.stewardId;
+      return !picked && bound && candidates.some((one) => one.id === bound)
+        ? bound
+        : "";
+    }
     return candidates[0]?.id || "";
   };
   /** What a task can wait for or belong to: the project's own, when it is made for a project. */
@@ -129,9 +149,14 @@ export function NewTask(props: {
     minWidth: 0,
   });
   const ready = () =>
-    !!title().trim() && !!executor() && !busy() && !description.tooLong();
+    (!free() || !!parent() || !!shownProjectId()) &&
+    !!title().trim() &&
+    !!executor() &&
+    !busy() &&
+    !description.tooLong();
   function selectConversation(id: string) {
     conversation.set(id);
+    if (free()) agent.set("");
     if (!id) return;
     const item = host.conversations().find((entry) => entry.id === id);
     if (!item) return;
@@ -143,11 +168,11 @@ export function NewTask(props: {
     const current = chosenConversation();
     if (!current) return;
     const conv = host.conversations().find((entry) => entry.id === current);
-    if (conv && conv.projectId !== id) conversation.set("");
+    if (conv && !free() && conv.projectId !== id) conversation.set("");
   }
   function clearProject() {
     pickedProject.set("");
-    conversation.set("");
+    if (!free()) conversation.set("");
   }
   async function save() {
     if (!ready()) return;
@@ -155,7 +180,7 @@ export function NewTask(props: {
     const text = description.read();
     const pending = description.pendingFiles();
     const convId = chosenConversation();
-    const projId = convId ? "" : shownProjectId();
+    const projId = convId && !free() ? "" : shownProjectId();
     const result = await host.action(() =>
       host.call<TaskResults["create"]>("tasks", "create", {
         parent: parent() || undefined,
@@ -281,6 +306,13 @@ export function NewTask(props: {
               </Each>
             </ActionMenu>
           </NewTaskRow>
+          <If
+            when={free() && ((!parent() && !shownProjectId()) || !executor())}
+          >
+            <Label variant="small" tone="warning">
+              {uiText("channelsProject")}
+            </Label>
+          </If>
           <NewTaskRow label={uiText("newTaskProject")}>
             <ActionMenu
               label={uiText("newTaskProject")}

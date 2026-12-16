@@ -1295,7 +1295,7 @@ export class Tasks {
           if (asked !== undefined && asked !== "local" && asked !== "worktree")
             throw new TypeError("tasks.create: workspace is local or worktree");
           // A task made from a project's page belongs to the project it names; under a parent or
-          // in a conversation the project is theirs, and the one named is checked and not read.
+          // in a project chat the project is theirs. A free chat supplies only the source.
           const named = args.optionalString("projectId");
           const project =
             named === undefined ? undefined : this.#deps.projects.get(named);
@@ -1303,10 +1303,25 @@ export class Tasks {
             throw new Refusal("unknown_project", `no project is ${named}`, {
               id: named,
             });
+          const source =
+            conversationId && this.#deps.conversations.get(conversationId);
+          const free =
+            source &&
+            this.#deps.projects.get(source.projectId)?.kind === "agent_home";
+          if (
+            parent === undefined &&
+            ((free && !project) ||
+              project?.kind === "agent_home" ||
+              project?.archived)
+          )
+            throw new Refusal(
+              "project_required",
+              "Choose an active code project on the agent's machine. The free chat stays the source.",
+            );
           const owns =
             project !== undefined &&
             parent === undefined &&
-            conversationId === undefined;
+            (conversationId === undefined || free);
           // Where they work, and so whose machine their executors are to run on (`#executorOn`):
           // the parent's projects, else the conversation's (all of them, or the ones the call
           // picked out of those), else the one named. On an SSH host's project, that host is to be
@@ -1396,10 +1411,10 @@ export class Tasks {
               `no project is ${targetProjectId}`,
               { id: targetProjectId },
             );
-          if (targetProject.kind === "agent_home")
+          if (targetProject.kind === "agent_home" || targetProject.archived)
             throw new Refusal(
               "invalid_project",
-              "a task cannot be created in an agent home directory; choose a code project",
+              "Choose an active code project outside the agent home directory.",
               { id: targetProjectId },
             );
         } else if (data.parentId === undefined) {

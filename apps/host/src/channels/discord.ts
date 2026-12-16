@@ -140,7 +140,7 @@ async function connect(
   onFrame: (frame: unknown) => void,
   signal: AbortSignal,
   die: (error: Error) => void,
-): Promise<{ close(): void }> {
+): Promise<{ account: string; close(): void }> {
   const gateway = await platformFetch(
     `${API}/gateway`,
     { headers: { authorization: `Bot ${token}` }, signal },
@@ -207,8 +207,15 @@ async function connect(
             },
           }),
         );
+        return;
+      }
+      if (frame.op === 0 && frame.t === "READY") {
+        const account = (frame.d as { user?: { id?: unknown } } | null)?.user
+          ?.id;
+        if (typeof account !== "string")
+          return fail(new ChannelError("Discord could not verify the bot"));
         ready = true;
-        resolve({ close: stop });
+        resolve({ account, close: stop });
         return;
       }
       if (frame.op === 0) onFrame(frame);

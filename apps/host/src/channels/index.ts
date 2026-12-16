@@ -13,6 +13,9 @@ import { ChannelsStore } from "./store";
 
 export function registerChannels(deps: {
   store: Store;
+  defaultAgent: () => unknown;
+  hasAgent: (id: string) => boolean;
+  createDirect: (id: string, name: string) => string;
   wire: Wire;
   engine: Engine;
   warn: (message: string) => void;
@@ -30,7 +33,11 @@ export function registerChannels(deps: {
 }) {
   const channels = new ChannelService({
     store: new ChannelsStore(deps.store, deps.now ?? Date.now),
+    now: deps.now ?? Date.now,
     engine: {
+      defaultAgent: deps.defaultAgent,
+      hasAgent: deps.hasAgent,
+      createDirect: deps.createDirect,
       send: (input) => deps.engine.send(input),
       message: (id) => deps.engine.timeline.get(id),
       conversation: (id) => deps.engine.conversations.get(id),
@@ -46,11 +53,22 @@ export function registerChannels(deps: {
       { list: () => channels.list() },
       { eager: true },
     ),
+    op(deps.wire, "channels", "pair", (args) => ({
+      channel: channels.pair(args.string("channelId")),
+    })),
+    op(deps.wire, "channels", "confirmPair", (args) => ({
+      channel: channels.confirmPair(
+        args.string("channelId"),
+        args.string("code"),
+        args.string("senderId"),
+      ),
+    })),
     op(deps.wire, "channels", "add", (args) => ({
       channel: channels.add({
         platform: args.string("platform"),
         name: args.string("name"),
-        conversationId: args.string("conversationId"),
+        conversationId: args.optionalString("conversationId"),
+        agentId: args.optionalString("agentId"),
         token: args.string("token"),
         appKey: args.optionalString("appKey"),
         allowedSenders: args.strings("allowedSenders"),
@@ -62,6 +80,7 @@ export function registerChannels(deps: {
       channel: channels.update({
         channelId: args.string("channelId"),
         name: args.optionalString("name"),
+        agentId: args.optionalString("agentId"),
         conversationId: args.optionalString("conversationId"),
         token: args.optionalString("token"),
         appKey: args.optionalString("appKey"),

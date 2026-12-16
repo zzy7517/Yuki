@@ -3,6 +3,7 @@ import { agentsOnMachine } from "../../services/agent-machine";
 
 /** An agent a new chat can be handed to: a name to sort by, and where it runs. */
 interface DirectAgent extends AgentMachineRef {
+  isDefault?: boolean;
   id: string;
   name: string;
 }
@@ -59,6 +60,10 @@ export function planDirectChat(input: {
   machinesKnown: boolean;
 }): DirectChatPlan {
   if (!input.agentsKnown) return { kind: "wait" };
+  // An explicitly selected host agent can also own a free chat on SSH.
+  const selected = input.agents.find((agent) => agent.isDefault);
+  if (input.projectMachineId === undefined && selected)
+    return { kind: "create", agentId: selected.id };
   const agent = pickDefaultAgent(
     input.agents,
     input.rememberedId,

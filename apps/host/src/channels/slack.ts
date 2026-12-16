@@ -224,7 +224,7 @@ async function connect(
   onFrame: (frame: unknown) => void,
   signal: AbortSignal,
   die: (error: Error) => void,
-): Promise<{ close(): void }> {
+): Promise<{ account: string; close(): void }> {
   if (channel.appKey === null || channel.appKey === "")
     throw new ChannelError("Slack needs an app-level token and a bot token");
   const opened = await platformFetch(
@@ -237,6 +237,19 @@ async function connect(
     channel.appKey,
   );
   refuseSlack(opened);
+  const identity = await platformFetch(
+    `${API}/auth.test`,
+    { signal, headers: { authorization: `Bearer ${channel.token}` } },
+    channel.token,
+  );
+  refuseSlack(identity);
+  const verified = identity as {
+    ok?: boolean;
+    user_id?: string;
+    team_id?: string;
+  } | null;
+  if (!verified?.ok || !verified.user_id || !verified.team_id)
+    throw new ChannelError("Slack could not verify the bot");
   const url = (opened as { ok?: unknown; url?: unknown }).url;
   if ((opened as { ok?: unknown }).ok !== true || typeof url !== "string")
     throw new ChannelError("Slack did not open a socket");
@@ -261,7 +274,10 @@ async function connect(
     );
     ws.addEventListener("open", () => {
       ready = true;
-      resolve({ close: stop });
+      resolve({
+        account: verified.team_id + "/" + verified.user_id,
+        close: stop,
+      });
     });
     ws.addEventListener("close", () =>
       fail(new ChannelError("Slack's socket closed")),
@@ -276,7 +292,10 @@ async function connect(
       const read = slackInbound(frame);
       if (read?.ack !== undefined && ws.readyState === WebSocket.OPEN)
         ws.send(JSON.stringify(read.ack));
-      if (read?.message !== undefined) onFrame(frame);
+      const team = (frame as { payload?: { team_id?: unknown } }).payload
+        ?.team_id;
+      if (read?.message !== undefined && team === verified.team_id)
+        onFrame(frame);
     });
   });
 }

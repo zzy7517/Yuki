@@ -1,12 +1,12 @@
 /**
- * A channel reads one platform account and writes what an allowed sender said into one
- * conversation, then sends the agent's reply back while mirroring is on.
+ * A channel reads one platform account. Each authorized sender gets a free chat with
+ * its agent. Legacy channels keep their fixed destination. Only marked replies go back.
  *
  * The loop is the one eta's channels use (0xfe-project/eta, MIT): poll, decide who is heard,
  * remember the read position, and back off when the platform fails. A pushing platform waits
  * inside `poll` the same way Telegram's long poll does.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   MAX_ATTACHMENT_BYTES,
   type ChannelPlatform,
@@ -38,6 +38,9 @@ import {
 import type { ChannelSession } from "./telegram";
 
 interface ChannelEngine {
+  defaultAgent?(): unknown;
+  hasAgent?(id: string): boolean;
+  createDirect?(id: string, name: string): string;
   send(input: {
     conversationId: string;
     text: string;
@@ -74,10 +77,14 @@ export class ChannelService {
         file: InboundFile,
       ) => Promise<OutboundFile | undefined>)
     | undefined;
+  readonly #expiry = new Map<string, NodeJS.Timeout>();
+  readonly #pairings = new Map<string, NonNullable<ChannelView["pairing"]>>();
+  readonly #now: () => number;
   readonly #loops = new Map<string, AbortController>();
 
   constructor(deps: {
     store: ChannelsStore;
+    now?: () => number;
     engine: ChannelEngine;
     warn: (message: string) => void;
     changed: () => void;
@@ -95,6 +102,7 @@ export class ChannelService {
       | undefined;
   }) {
     this.#store = deps.store;
+    this.#now = deps.now ?? Date.now;
     this.#engine = deps.engine;
     this.#warn = deps.warn;
     this.#changed = deps.changed;
@@ -105,7 +113,85 @@ export class ChannelService {
   }
 
   list(): ChannelView[] {
-    return this.#store.list().map(viewOf);
+    return this.#store.list().map((record) => this.#view(record));
+  }
+
+  #view(record: ChannelRecord): ChannelView {
+    const view = viewOf(record);
+    if (!record.agentId) return view;
+    const pairing = this.#pairings.get(record.id);
+    if (pairing && pairing.expiresAt > this.#now())
+      view.pairing = { ...pairing };
+    view.chats = this.#store.chats(record.id).map((chat) => {
+      const found = this.#engine.conversation(chat.conversationId);
+      return {
+        ...chat,
+        unavailable:
+          !found || found.archived || found.stewardId !== record.agentId,
+      };
+    });
+    if (record.enabled && !this.#engine.hasAgent?.(record.agentId))
+      view.status = "target_unavailable";
+    return view;
+  }
+
+  #forget(id: string) {
+    clearTimeout(this.#expiry.get(id));
+    this.#expiry.delete(id);
+    this.#pairings.delete(id);
+  }
+
+  pair(id: string): ChannelView {
+    const channel = this.#require(id);
+    if (
+      !channel.agentId ||
+      channel.status !== "connected" ||
+      !this.#engine.hasAgent?.(channel.agentId)
+    )
+      throw new Refusal(
+        "unavailable",
+        "Connect the account to an available agent first.",
+      );
+    this.#forget(id);
+    const ttl = 15 * 60_000;
+    this.#expiry.set(
+      id,
+      setTimeout(() => {
+        this.#forget(id);
+        this.#changed();
+      }, ttl).unref(),
+    );
+    this.#pairings.set(id, {
+      code: "YUKI-" + randomBytes(5).toString("hex").toUpperCase(),
+      expiresAt: this.#now() + ttl,
+    });
+    this.#changed();
+    return this.#view(channel);
+  }
+
+  confirmPair(id: string, code: string, senderId: string): ChannelView {
+    const channel = this.#require(id);
+    const pair = this.#pairings.get(id);
+    if (
+      !pair ||
+      pair.code !== code ||
+      !senderId ||
+      pair.senderId !== senderId ||
+      pair.expiresAt <= this.#now() ||
+      channel.status !== "connected" ||
+      !channel.agentId ||
+      !this.#engine.hasAgent?.(channel.agentId)
+    )
+      throw new Refusal(
+        "expired",
+        "Start pairing again and send the new code.",
+      );
+    this.#forget(id);
+    this.#store.update(id, {
+      allowedSenders: sendersOf([...channel.allowedSenders, senderId]),
+    });
+    this.#changed();
+    return this.#view(this.#require(id));
   }
 
   start(): void {
@@ -114,13 +200,15 @@ export class ChannelService {
   }
 
   stop(): void {
+    for (const id of this.#pairings.keys()) this.#forget(id);
     for (const id of [...this.#loops.keys()]) this.#disarm(id);
   }
 
   add(input: {
     platform: string;
     name: string;
-    conversationId: string;
+    agentId?: string | undefined;
+    conversationId?: string | undefined;
     token: string;
     appKey?: string | undefined;
     allowedSenders: readonly string[];
@@ -134,7 +222,17 @@ export class ChannelService {
       );
     const name = input.name.trim();
     if (name === "") throw new Refusal("bad_name", "a channel needs a name");
-    this.#conversation(input.conversationId);
+    if (input.agentId !== undefined) {
+      if (
+        input.conversationId !== undefined ||
+        !this.#engine.hasAgent?.(input.agentId) ||
+        input.agentId !== this.#engine.defaultAgent?.()
+      )
+        throw new Refusal(
+          "default_agent",
+          "Choose the current default agent and try again.",
+        );
+    } else this.#conversation(input.conversationId ?? "");
     const token = input.token.trim();
     if (token === "")
       throw new Refusal("bad_token", "a channel needs its token");
@@ -148,7 +246,7 @@ export class ChannelService {
       );
     const allowedSenders = sendersOf(input.allowedSenders);
     const enabled = input.enabled ?? false;
-    if (enabled && allowedSenders.length === 0)
+    if (!input.agentId && enabled && allowedSenders.length === 0)
       throw new Refusal(
         "no_senders",
         "a channel that is on needs at least one sender it will hear",
@@ -156,7 +254,8 @@ export class ChannelService {
     const record = this.#store.add({
       platform: input.platform,
       name,
-      conversationId: input.conversationId,
+      conversationId: input.conversationId ?? "",
+      agentId: input.agentId,
       allowedSenders,
       enabled,
       token,
@@ -166,11 +265,12 @@ export class ChannelService {
     });
     if (enabled) this.#arm(record.id);
     this.#changed();
-    return viewOf(record);
+    return this.#view(record);
   }
 
   update(input: {
     channelId: string;
+    agentId?: string | undefined;
     name?: string | undefined;
     conversationId?: string | undefined;
     token?: string | undefined;
@@ -180,14 +280,28 @@ export class ChannelService {
     enabled?: boolean | undefined;
   }): ChannelView {
     const current = this.#require(input.channelId);
-    if (input.conversationId !== undefined)
+    if (input.conversationId !== undefined) {
+      if (current.agentId)
+        throw new Refusal("binding", "This account uses private chats.");
       this.#conversation(input.conversationId);
+    }
+    if (
+      input.agentId !== undefined &&
+      (!current.agentId ||
+        !this.#engine.hasAgent?.(input.agentId) ||
+        (current.agentId !== input.agentId &&
+          this.#engine.defaultAgent?.() !== input.agentId))
+    )
+      throw new Refusal(
+        "binding",
+        "Choose the current default agent to repair this account.",
+      );
     const allowedSenders =
       input.allowedSenders === undefined
         ? current.allowedSenders
         : sendersOf(input.allowedSenders);
     const enabled = input.enabled ?? current.enabled;
-    if (enabled && allowedSenders.length === 0)
+    if (!current.agentId && enabled && allowedSenders.length === 0)
       throw new Refusal(
         "no_senders",
         "a channel that is on needs at least one sender it will hear",
@@ -205,6 +319,18 @@ export class ChannelService {
           ? "DingTalk needs an app key as well as the app secret"
           : "Slack needs an app-level token as well as the bot token",
       );
+    if (input.agentId) {
+      const invalid =
+        this.#view(current).chats?.filter(
+          (chat) => chat.unavailable || input.agentId !== current.agentId,
+        ) ?? [];
+      this.#store.repair(
+        current.id,
+        input.agentId,
+        invalid.map((chat) => chat.conversationId),
+      );
+    }
+    this.#forget(current.id);
     this.#store.update(current.id, {
       ...(input.name === undefined
         ? {}
@@ -225,12 +351,13 @@ export class ChannelService {
     this.#disarm(current.id);
     if (enabled) this.#arm(current.id);
     this.#changed();
-    return viewOf(this.#store.get(current.id)!);
+    return this.#view(this.#require(current.id));
   }
 
   remove(channelId: string): void {
     this.#require(channelId);
     this.#disarm(channelId);
+    this.#forget(channelId);
     this.#store.remove(channelId);
     this.#changed();
   }
@@ -249,9 +376,16 @@ export class ChannelService {
     const root = this.#engine.message(reply.rootMessageId);
     const mark = root === undefined ? undefined : channelMark(root.data);
     if (mark === undefined || root?.conversationId !== conversation.id) return;
-    const channel = this.#store.get(mark.channelId);
-    if (channel === undefined || !channel.mirror || !channel.enabled) return;
-    void this.#send(channel, mark, text, files);
+    const channel = this.#destination(mark, conversation.id);
+    if (!channel) return;
+    void this.#send(channel, mark, text, files, conversation.id).catch(
+      (error) => {
+        const said = scrub(messageOf(error), channel.token, channel.appKey);
+        this.#warn(`[channels] ${channel.id} could not answer: ${said}`);
+        this.#store.delivery(channel.id, said);
+        this.#changed();
+      },
+    );
   }
 
   /**
@@ -281,8 +415,8 @@ export class ChannelService {
     const mark = root === undefined ? undefined : channelMark(root.data);
     if (mark === undefined || root?.conversationId !== reply.conversationId)
       return;
-    const channel = this.#store.get(mark.channelId);
-    if (channel === undefined) return;
+    const channel = this.#destination(mark, reply.conversationId);
+    if (!channel) return;
     const clear = platforms[channel.platform].clearTyping;
     if (clear === undefined) return;
     void clear(channel, mark).catch(() => undefined);
@@ -323,7 +457,7 @@ export class ChannelService {
       if (channel === undefined || !channel.enabled) return;
       try {
         await this.#read(channel, signal);
-        delay = 2_000;
+        return; // Aborted or refused by the identity check. Only transient errors retry.
       } catch (error) {
         if (signal.aborted || isAbort(error)) return;
         if (error instanceof ChannelAuthError) {
@@ -356,18 +490,44 @@ export class ChannelService {
     this.#store.update(channel.id, { status: "connecting", lastError: null });
     this.#changed();
     const session = await this.#open(channel, signal);
-    this.#store.update(channel.id, { status: "connected", lastError: null });
-    this.#changed();
+    if (signal.aborted) {
+      session.close();
+      return;
+    }
     try {
+      if (
+        channel.agentId &&
+        (!session.account ||
+          !this.#store.verify(
+            channel.id,
+            createHash("sha256").update(session.account).digest("hex"),
+          ))
+      ) {
+        this.#store.update(channel.id, {
+          status: "needs_reauth",
+          lastError:
+            "Different or already connected bot. Restore the original credentials or add a separate account.",
+        });
+        this.#changed();
+        return;
+      }
+      this.#store.update(channel.id, { status: "connected", lastError: null });
+      this.#changed();
       let cursor = this.#store.get(channel.id)?.cursor ?? null;
       while (!signal.aborted) {
         const polled = await session.poll(cursor, signal);
         for (const message of polled.messages) {
-          await this.#accept(channel.id, message);
+          if (signal.aborted) return;
+          await this.#accept(channel.id, message, signal);
+          if (signal.aborted) return;
           cursor = message.cursor;
           this.#store.setCursor(channel.id, cursor);
         }
-        if (polled.messages.length === 0 && polled.cursor !== "") {
+        if (
+          !signal.aborted &&
+          polled.messages.length === 0 &&
+          polled.cursor !== ""
+        ) {
           cursor = polled.cursor;
           this.#store.setCursor(channel.id, cursor);
         }
@@ -377,17 +537,64 @@ export class ChannelService {
     }
   }
 
-  async #accept(channelId: string, message: Inbound): Promise<void> {
+  async #accept(
+    channelId: string,
+    message: Inbound,
+    signal: AbortSignal,
+  ): Promise<void> {
     const channel = this.#store.get(channelId);
     if (channel === undefined || !channel.enabled) return;
-    if (!channel.allowedSenders.includes(message.senderId)) {
-      this.#store.dropped(channelId);
+    const key = createHash("sha256")
+      .update(JSON.stringify([message.senderId, message.id]))
+      .digest("hex");
+    const client = clientId(channelId, channel.agentId ? key : message.id);
+    if (this.#store.rejected(channelId, key) || this.#engine.message(client))
+      return;
+    const code = message.text.trim().toUpperCase();
+    if (
+      !channel.allowedSenders.includes(message.senderId) ||
+      (channel.agentId && /^YUKI-[0-9A-F]{10}$/.test(code))
+    ) {
+      const pending = this.#pairings.get(channelId);
+      if (
+        pending &&
+        !pending.senderId &&
+        pending.expiresAt > this.#now() &&
+        code === pending.code
+      )
+        pending.senderId = message.senderId;
+      this.#store.dropped(channelId, key, pending?.code === code);
       this.#changed();
       return;
     }
-    const conversation = this.#engine.conversation(channel.conversationId);
-    if (conversation === undefined || conversation.archived)
-      throw new TargetUnavailable();
+    let target = channel.conversationId;
+    if (channel.agentId) {
+      const agent = channel.agentId;
+      if (!this.#engine.hasAgent?.(agent) || !this.#engine.createDirect)
+        throw new TargetUnavailable();
+      const chat = this.#store.chat(channelId, message.senderId);
+      if (chat) target = chat;
+      else {
+        target = this.#engine.createDirect(
+          agent,
+          `${channel.name} · ${message.senderId}`,
+        );
+        this.#store.bind(channelId, message.senderId, target);
+        this.#changed();
+      }
+    }
+    const conversation = this.#engine.conversation(target);
+    if (
+      !conversation ||
+      conversation.archived ||
+      (channel.agentId && conversation.stewardId !== channel.agentId)
+    ) {
+      if (!channel.agentId) throw new TargetUnavailable();
+      // A stale sender binding must not prevent other senders from getting their messages.
+      this.#store.dropped(channelId, key);
+      this.#changed();
+      return;
+    }
     const senderName = await this.#name(
       channel,
       message.senderId,
@@ -396,7 +603,11 @@ export class ChannelService {
     const notes: string[] = [];
     const attachmentIds: string[] = [];
     for (const file of message.files ?? []) {
-      const kept = await this.#keep(channel, file);
+      if (signal.aborted) return;
+      const kept = await this.#keep(
+        { ...channel, conversationId: target },
+        file,
+      );
       if (kept === undefined) notes.push(fileNote(file));
       else attachmentIds.push(kept);
     }
@@ -412,10 +623,19 @@ export class ChannelService {
       replyTo: message.replyTo,
       ...(message.quoteId === undefined ? {} : { messageId: message.quoteId }),
     };
+    if (signal.aborted) return;
+    if (
+      channel.agentId &&
+      this.#engine.conversation(target)?.stewardId !== channel.agentId
+    ) {
+      this.#store.dropped(channelId, key);
+      this.#changed();
+      return;
+    }
     await this.#engine.send({
       conversationId: conversation.id,
       text: inboundText(mark, body),
-      clientId: clientId(channelId, message.id),
+      clientId: client,
       channel: mark,
       ...(attachmentIds.length === 0 ? {} : { attachments: attachmentIds }),
     });
@@ -482,7 +702,10 @@ export class ChannelService {
     mark: ChannelMark,
     text: string,
     files: readonly { id: string; name: string }[],
+    conversationId: string,
   ): Promise<void> {
+    if (channel.agentId && channel.status !== "connected")
+      throw new Error("Account disconnected before delivery");
     const platform = platforms[channel.platform];
     const chunks =
       text === "" ? [] : splitMarkdown(text, platform.limit, platform.render);
@@ -509,7 +732,8 @@ export class ChannelService {
         outboundFiles.push(read);
       }
     }
-    if (pieces.length === 0 && outboundFiles.length === 0) return;
+    if (pieces.length === 0 && outboundFiles.length === 0)
+      throw new Error("No attachment could be sent");
     const outbound: Outbound = {
       replyTo: mark.replyTo,
       ...(has(platform.capabilities, Cap.quote) && mark.messageId !== undefined
@@ -518,14 +742,41 @@ export class ChannelService {
       pieces,
       files: outboundFiles,
     };
-    try {
-      await this.#sendBack(channel, outbound);
-    } catch (error) {
-      const said = scrub(messageOf(error), channel.token, channel.appKey);
-      this.#warn(`[channels] ${channel.name} could not answer: ${said}`);
-      this.#store.update(channel.id, { lastError: said });
-      this.#changed();
-    }
+    const current = this.#destination(mark, conversationId);
+    if (
+      !current ||
+      current.token !== channel.token ||
+      current.appKey !== channel.appKey
+    )
+      return;
+    if (current.agentId && current.status !== "connected")
+      throw new Error("Account disconnected before delivery");
+    await this.#sendBack(channel, outbound);
+    this.#store.delivery(
+      channel.id,
+      files.length === outboundFiles.length
+        ? null
+        : "Some attachments could not be sent",
+    );
+    this.#changed();
+  }
+
+  #destination(mark: ChannelMark, conversationId: string) {
+    const channel = this.#store.get(mark.channelId);
+    if (
+      !channel?.enabled ||
+      !channel.mirror ||
+      !channel.allowedSenders.includes(mark.senderId)
+    )
+      return;
+    if (channel.agentId) {
+      if (
+        this.#store.chat(channel.id, mark.senderId) !== conversationId ||
+        this.#engine.conversation(conversationId)?.stewardId !== channel.agentId
+      )
+        return;
+    } else if (channel.conversationId !== conversationId) return;
+    return channel;
   }
 
   #marked(
@@ -544,9 +795,8 @@ export class ChannelService {
     const mark = root === undefined ? undefined : channelMark(root.data);
     if (mark === undefined || root?.conversationId !== conversationId)
       return undefined;
-    const channel = this.#store.get(mark.channelId);
-    if (channel === undefined || !channel.mirror || !channel.enabled)
-      return undefined;
+    const channel = this.#destination(mark, conversationId);
+    if (!channel) return undefined;
     return { channel, mark, platform: platforms[channel.platform] };
   }
 }
@@ -570,8 +820,14 @@ function clientId(channelId: string, messageId: string): string {
 
 function scrub(text: string, token: string, appKey: string | null): string {
   let out = text;
-  if (token !== "") out = out.split(token).join("…");
-  if (appKey !== null && appKey !== "") out = out.split(appKey).join("…");
+  for (const secret of [token, appKey])
+    if (secret) {
+      out = out
+        .split(encodeURIComponent(secret))
+        .join("…")
+        .split(secret)
+        .join("…");
+    }
   return out;
 }
 

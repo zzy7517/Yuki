@@ -38,7 +38,7 @@ export async function sendDingtalk(
   if (!outbound.replyTo.startsWith("https://"))
     throw new ChannelError("DingTalk did not give an address to answer at");
   for (const piece of outbound.pieces) {
-    await platformFetch(
+    const response = await platformFetch(
       outbound.replyTo,
       {
         method: "POST",
@@ -53,6 +53,10 @@ export async function sendDingtalk(
       },
       "",
     );
+    if ((response as { errcode?: number } | null)?.errcode !== 0)
+      throw new ChannelError(
+        "DingTalk refused the reply. Check the session webhook.",
+      );
   }
 }
 
@@ -138,7 +142,7 @@ async function connect(
   onFrame: (frame: unknown) => void,
   signal: AbortSignal,
   die: (error: Error) => void,
-): Promise<{ close(): void }> {
+): Promise<{ account: string; close(): void }> {
   if (channel.appKey === null || channel.appKey === "")
     throw new ChannelError("DingTalk needs an app key and an app secret");
   const opened = await platformFetch(
@@ -181,7 +185,7 @@ async function connect(
     );
     ws.addEventListener("open", () => {
       ready = true;
-      resolve({ close: stop });
+      resolve({ account: channel.appKey!, close: stop });
     });
     ws.addEventListener("close", () =>
       fail(new ChannelError("DingTalk's stream closed")),

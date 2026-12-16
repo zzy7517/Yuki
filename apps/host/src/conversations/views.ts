@@ -120,7 +120,13 @@ export class Views {
           return first || remaining >= 0;
         },
       );
-      messages.push(...page.messages);
+      for (const message of page.messages) {
+        // A DingTalk reply address is a signed webhook. Only the host needs it.
+        const mark = message.data.channel;
+        if (mark && typeof mark === "object" && "replyTo" in mark)
+          message.data.channel = { ...mark, replyTo: undefined };
+        messages.push(message);
+      }
       return page.hasMore;
     };
     if (request.aroundMessageId !== undefined) {

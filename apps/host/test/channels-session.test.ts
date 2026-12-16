@@ -145,7 +145,9 @@ describe("Discord's gateway", () => {
           this.deliver({ op: 10, d: { heartbeat_interval: 60_000 } }),
         );
       }
-      send(_data: string) {}
+      send(_data: string) {
+        this.deliver({ op: 0, t: "READY", d: { user: { id: "bot" } } });
+      }
       close() {
         this.readyState = FakeSocket.CLOSED;
       }

@@ -110,3 +110,18 @@ test("a task's place lists only open group chats of two or more", () => {
     ).map((item) => item.id),
   ).toEqual(["group"]);
 });
+
+test("the host default wins over a local choice only for new free chats", () => {
+  const base = {
+    agents: agents.map((a) => ({ ...a, isDefault: a.id === "lin" })),
+    rememberedId: "zoe",
+    primaryId: "local",
+    agentsKnown: true,
+    machinesKnown: true,
+  };
+  expect(planDirectChat(base)).toEqual({ kind: "create", agentId: "lin" });
+  expect(planDirectChat({ ...base, projectMachineId: "local" })).toEqual({
+    kind: "create",
+    agentId: "zoe",
+  });
+});

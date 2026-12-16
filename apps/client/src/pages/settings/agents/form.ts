@@ -167,7 +167,8 @@ export function createAgentForm(props: AgentEditorProps) {
     if (slot === undefined) return true;
     return slot.loading;
   };
-  const modelsLoading = () => creating && probing();
+  const modelsLoading = () =>
+    (creating || runtime() !== saved?.runtime) && probing();
   /** Some runtime on this machine already has a model list to choose from. */
   const hasSelectableModels = () =>
     Object.values(slots()).some((slot) => (slot.info?.models.length ?? 0) > 0);
@@ -371,6 +372,7 @@ export function createAgentForm(props: AgentEditorProps) {
     if (runtime() === next) return;
     runtime.set(next);
     model.set("");
+    thinking.set(null);
     settleThinking();
   }
   function chooseModel(next: string) {
