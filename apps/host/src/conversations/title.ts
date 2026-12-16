@@ -377,7 +377,8 @@ export class ChatTitles {
     try {
       answer = await this.#sessions.oneshot(agent, {
         conversationId,
-        cwd: this.#agents.ensureHome(agent.id).path,
+        cwd:
+          this.#agents.ensureHome(agent.id).primary?.path ?? this.#agents.home,
         prompt: namingPrompt(text),
         name: `${agent.name} · naming`,
         timeoutMs: this.#tidyTimeoutMs,

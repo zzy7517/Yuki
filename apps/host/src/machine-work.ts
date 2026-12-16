@@ -78,6 +78,12 @@ export interface Machine {
   git: AskGit;
   /** Take a path away with everything in it: what a rule that failed made, and nothing else. A path that is not there is nothing to say. */
   discard(path: string): Promise<void>;
+  /**
+   * Where the directory at a path on this machine is, and whether git knows it: the root of the
+   * work tree it is in stands in for a subdirectory, and a path that is not there is refused the
+   * way its path rules refuse one.
+   */
+  directoryAt(raw: string): Promise<{ path: string; repository: boolean }>;
   /** The project of this machine at a path, however the path is spelled; undefined where there is none. */
   projectAt(path: string): Promise<ProjectRecord | undefined>;
   /**
@@ -153,7 +159,13 @@ function here(deps: MachineDeps): Machine {
     discard: async (path) => {
       await rm(path, { recursive: true, force: true }).catch(() => undefined);
     },
-    projectAt: (path) => deps.projects.atSpellings(deps.primary.id, path),
+    directoryAt: async (raw) => {
+      const path = await deps.places.directory(raw);
+      const found = await deps.projects.probe(path);
+      return { path: found.root ?? path, repository: found.repository };
+    },
+    projectAt: (path) =>
+      deps.projects.projectAtSpellings(deps.primary.id, path),
     addProject: async (input) =>
       await deps.projects.add({
         machineId: deps.primary.id,
@@ -233,7 +245,11 @@ function there(
         .run(record, `rm -rf -- ${shellQuote(path)}`)
         .catch(() => undefined);
     },
-    projectAt: (path) => deps.projects.atSpellings(machineId, path),
+    directoryAt: async (raw) => {
+      const found = await ssh.probe(machineId, raw);
+      return { path: found.root, repository: found.repository };
+    },
+    projectAt: (path) => deps.projects.projectAtSpellings(machineId, path),
     addProject: async (input) => {
       const found = await ssh.probe(machineId, input.path);
       return deps.projects.addRemote({

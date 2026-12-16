@@ -374,15 +374,17 @@ export class Library {
       const project = this.deps.projects.get(projectId);
       if (project === undefined || project.machineId !== this.deps.primary)
         continue;
-      for (const { dir, runtime } of PROJECT_DIRS)
-        out.push({
-          where: projectWhere(projectId, dir),
-          scope: "project",
-          runtime,
-          directory: join(project.path, dir, row.name),
-          agents: [],
-          project,
-        });
+      // Every directory the project works in: a skill is placed where the work is done.
+      for (const directory of project.directories)
+        for (const { dir, runtime } of PROJECT_DIRS)
+          out.push({
+            where: projectWhere(projectId, dir),
+            scope: "project",
+            runtime,
+            directory: join(directory.path, dir, row.name),
+            agents: [],
+            project,
+          });
     }
     return out;
   }
@@ -561,7 +563,7 @@ export class Library {
           // A copy does not follow the library: it is written again when the library's files changed.
           rewrite,
           aside: this.toBackups(labelOf(one, current.name)),
-          within: one.project?.path,
+          within: one.project?.primary?.path,
         });
         if (after.state === "error") {
           this.deps.warn(
@@ -620,10 +622,11 @@ export class Library {
       await take(join(root.directory, name), `${root.runtime}-${name}`);
     }
     for (const project of this.projectsHere())
-      for (const { dir } of PROJECT_DIRS) {
-        if (skip(projectWhere(project.id, dir))) continue;
-        await take(join(project.path, dir, name), `project-${name}`);
-      }
+      for (const directory of project.directories)
+        for (const { dir } of PROJECT_DIRS) {
+          if (skip(projectWhere(project.id, dir))) continue;
+          await take(join(directory.path, dir, name), `project-${name}`);
+        }
     return failures;
   }
 
@@ -675,29 +678,31 @@ export class Library {
     const project = this.deps.projects.get(projectId);
     if (project === undefined || project.machineId !== this.deps.primary)
       return;
-    const entries: string[] = [];
-    for (const skillId of this.#catalog.givenIn(projectId)) {
-      const row = this.#catalog.get(skillId);
-      if (row === undefined) continue;
-      for (const { dir } of PROJECT_DIRS) {
-        const target = join(project.path, dir, row.name);
-        // Only what this host placed there: what is somebody else's is the project's own to ignore or keep.
-        if (isOurs(standingAt(skillId, this.folderOf(skillId), target)))
-          entries.push(`${dir}/${row.name}`);
+    for (const directory of project.directories) {
+      const entries: string[] = [];
+      for (const skillId of this.#catalog.givenIn(projectId)) {
+        const row = this.#catalog.get(skillId);
+        if (row === undefined) continue;
+        for (const { dir } of PROJECT_DIRS) {
+          const target = join(directory.path, dir, row.name);
+          // Only what this host placed there: what is somebody else's is the project's own to ignore or keep.
+          if (isOurs(standingAt(skillId, this.folderOf(skillId), target)))
+            entries.push(`${dir}/${row.name}`);
+        }
       }
-    }
-    try {
-      const file = await excludeFileOf(
-        this.#run,
-        gitEnv(this.deps.env),
-        project.path,
-        this.#askMs,
-      );
-      if (file !== undefined) await writeBlock(file, entries);
-    } catch (error) {
-      this.deps.warn(
-        `[skills] could not keep the skills of ${project.path} out of its git: ${messageOf(error)}`,
-      );
+      try {
+        const file = await excludeFileOf(
+          this.#run,
+          gitEnv(this.deps.env),
+          directory.path,
+          this.#askMs,
+        );
+        if (file !== undefined) await writeBlock(file, entries);
+      } catch (error) {
+        this.deps.warn(
+          `[skills] could not keep the skills of ${directory.path} out of its git: ${messageOf(error)}`,
+        );
+      }
     }
   }
 
@@ -1539,7 +1544,7 @@ export class Library {
       if (project.machineId !== this.deps.primary)
         throw new Refusal(
           "remoteProject",
-          `${project.path} is on another machine, where its skills are given`,
+          `${project.primary?.path ?? project.name} is on another machine, where its skills are given`,
           { projectId },
         );
       this.#catalog.give(projectId, id);
@@ -1564,19 +1569,20 @@ export class Library {
       // Both folders, this host's own only. A project that is gone has none here to look in.
       const failures: string[] = [];
       if (project !== undefined && project.machineId === this.deps.primary)
-        for (const { dir } of PROJECT_DIRS) {
-          const target = join(project.path, dir, row.name);
-          try {
-            await takeAway(
-              id,
-              folder,
-              target,
-              this.toBackups(`project-${row.name}`),
-            );
-          } catch (error) {
-            failures.push(`${target}: ${messageOf(error)}`);
+        for (const directory of project.directories)
+          for (const { dir } of PROJECT_DIRS) {
+            const target = join(directory.path, dir, row.name);
+            try {
+              await takeAway(
+                id,
+                folder,
+                target,
+                this.toBackups(`project-${row.name}`),
+              );
+            } catch (error) {
+              failures.push(`${target}: ${messageOf(error)}`);
+            }
           }
-        }
       this.#catalog.unkeep(
         id,
         PROJECT_DIRS.map(({ dir }) => projectWhere(projectId, dir)),

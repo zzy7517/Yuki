@@ -29,12 +29,12 @@ import type { Row, Store } from "../store";
 import { newId } from "../store";
 
 /**
- * Where a task's runs work in one of its projects: the worktree's directory once a run has made
- * one, and the branch it is on or will be made on. The first row of a task is the one its
- * `worktreePath` and `worktreeBranch` say, kept equal.
+ * Where a task's runs work in one of its project's directories: the worktree's directory once a
+ * run has made one, and the branch it is on or will be made on. The first row of a task is the
+ * one its `worktreePath` and `worktreeBranch` say, kept equal.
  */
 interface TaskWorkspaceRecord {
-  projectId: string;
+  directoryId: string;
   /** The worktree's directory, once a run has made it; cleared when it is taken away. */
   path: string | null;
   /** `yuki/task-<number>`, or a name of its own; null until made, and in `local`. */
@@ -46,9 +46,9 @@ export interface TaskRecord extends BoardTaskView {
   description: string;
   /** The files its description carries, in the order they were named. */
   descriptionAttachments: AttachmentView[];
-  /** The first of `workspaces`: where a run's session starts. */
+  /** The project it belongs to: where its tasks are counted. Null for a note with no project. */
   projectId: string | null;
-  /** Every project it works in, in its order; empty for a task with no project. */
+  /** Every directory it works in, in its order; empty for a task with no project. */
   workspaces: TaskWorkspaceRecord[];
   workspaceMode: TaskWorkspaceMode;
   /** The branch or commit the worktree starts at, as the proposer named it; null is the checkout's HEAD. */
@@ -78,10 +78,10 @@ export interface NewTask {
   parentId?: string | null | undefined;
   /** Where it is discussed, and, for good, where it came from. */
   conversationId?: string | undefined;
-  /** The first of `projectIds`: where its runs start. */
+  /** The project it belongs to. */
   projectId?: string | undefined;
-  /** Every project it works in, the first one first; absent is `projectId` alone. */
-  projectIds?: string[] | undefined;
+  /** Every directory it works in, the first one first; absent is none. */
+  directoryIds?: string[] | undefined;
   workspaceMode?: TaskWorkspaceMode | undefined;
   /** More for the `created` entry. */
   origin?: Record<string, unknown> | undefined;
@@ -210,7 +210,9 @@ const recordOf = (
         ? []
         : [
             {
-              projectId: row.project_id,
+              // A task written before directories had ids of their own is read as working in the
+              // directory its project was: their ids are one, for a project that was a directory.
+              directoryId: row.project_id,
               path: row.worktree_path,
               branch: row.worktree_branch,
             },
@@ -317,12 +319,10 @@ export class TaskStore {
     const id = newId();
     const now = Date.now();
     const status = input.status ?? "todo";
-    // The projects it works in, the first first: one row each, and the task's own columns are the
-    // first row's.
-    const projectIds =
-      input.projectIds ??
-      (input.projectId === undefined ? [] : [input.projectId]);
-    const projectId = projectIds[0] ?? null;
+    // The directories it works in, the first first: one row each, and the task's own columns are
+    // the first row's. The project it belongs to is its own column, not a directory's.
+    const directoryIds = input.directoryIds ?? [];
+    const projectId = input.projectId ?? null;
     this.#store.transaction(() => {
       this.#store.run(
         `INSERT INTO task
@@ -345,9 +345,9 @@ export class TaskStore {
         now,
         now,
       );
-      projectIds.forEach((one, position) =>
+      directoryIds.forEach((one, position) =>
         this.#store.run(
-          "INSERT INTO task_workspace (task_id, project_id, position) VALUES (?, ?, ?)",
+          "INSERT INTO task_workspace (task_id, directory_id, position) VALUES (?, ?, ?)",
           id,
           one,
           position,
@@ -398,11 +398,11 @@ export class TaskStore {
   #workspacesByTask(): Map<string, TaskWorkspaceRecord[]> {
     const out = new Map<string, TaskWorkspaceRecord[]>();
     for (const row of this.#store.all<Row>(
-      "SELECT task_id, project_id, path, branch FROM task_workspace ORDER BY task_id, position",
+      "SELECT task_id, directory_id, path, branch FROM task_workspace ORDER BY task_id, position",
     )) {
       const taskId = row.task_id as string;
       const one: TaskWorkspaceRecord = {
-        projectId: row.project_id as string,
+        directoryId: row.directory_id as string,
         path: (row.path as string | null) ?? null,
         branch: (row.branch as string | null) ?? null,
       };
@@ -417,11 +417,11 @@ export class TaskStore {
   #workspacesOf(taskId: string): TaskWorkspaceRecord[] {
     return this.#store
       .all<Row>(
-        "SELECT project_id, path, branch FROM task_workspace WHERE task_id = ? ORDER BY position",
+        "SELECT directory_id, path, branch FROM task_workspace WHERE task_id = ? ORDER BY position",
         taskId,
       )
       .map((row) => ({
-        projectId: row.project_id as string,
+        directoryId: row.directory_id as string,
         path: (row.path as string | null) ?? null,
         branch: (row.branch as string | null) ?? null,
       }));
@@ -576,52 +576,60 @@ export class TaskStore {
   }
 
   /**
-   * The worktree a run made for the task in one of its projects, which the next run finds. The
-   * task's own two columns are the first project's row: both are written here, in one write, so
+   * The worktree a run made for the task in one of its directories, which the next run finds. The
+   * task's own two columns are the first directory's row: both are written here, in one write, so
    * they cannot say different things.
    */
   setWorktree(
     id: string,
-    projectId: string,
+    directoryId: string,
     path: string,
     branch: string,
   ): void {
     const now = Date.now();
     this.#store.transaction(() => {
       this.#store.run(
-        "UPDATE task_workspace SET path = ?, branch = ? WHERE task_id = ? AND project_id = ?",
+        "UPDATE task_workspace SET path = ?, branch = ? WHERE task_id = ? AND directory_id = ?",
         path,
         branch,
         id,
-        projectId,
+        directoryId,
       );
       this.#store.run(
-        "UPDATE task SET worktree_path = ?, worktree_branch = ?, updated_at = ? WHERE id = ? AND project_id = ?",
+        `UPDATE task SET worktree_path = ?, worktree_branch = ?, updated_at = ?
+          WHERE id = ? AND EXISTS (
+            SELECT 1 FROM task_workspace
+             WHERE task_id = task.id AND directory_id = ? AND position = 0
+          )`,
         path,
         branch,
         now,
         id,
-        projectId,
+        directoryId,
       );
     });
   }
 
   /**
-   * The task's worktree in a project is gone (taken away, or never there): its path is nothing
+   * The task's worktree in a directory is gone (taken away, or never there): its path is nothing
    * now. The branch stays, for a run again.
    */
-  clearWorktree(id: string, projectId: string): void {
+  clearWorktree(id: string, directoryId: string): void {
     this.#store.transaction(() => {
       this.#store.run(
-        "UPDATE task_workspace SET path = NULL WHERE task_id = ? AND project_id = ?",
+        "UPDATE task_workspace SET path = NULL WHERE task_id = ? AND directory_id = ?",
         id,
-        projectId,
+        directoryId,
       );
       this.#store.run(
-        "UPDATE task SET worktree_path = NULL, updated_at = ? WHERE id = ? AND project_id = ?",
+        `UPDATE task SET worktree_path = NULL, updated_at = ?
+          WHERE id = ? AND EXISTS (
+            SELECT 1 FROM task_workspace
+             WHERE task_id = task.id AND directory_id = ? AND position = 0
+          )`,
         Date.now(),
         id,
-        projectId,
+        directoryId,
       );
     });
   }

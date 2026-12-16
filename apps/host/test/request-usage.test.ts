@@ -8,6 +8,7 @@ import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { createWire } from "../src/pipe/wire-service";
 import { Sessions } from "../src/sessions";
 import { Store } from "../src/store";
+import { projectRows } from "./project-rows";
 import { computeTaskUsage, computeTaskUsageBrief } from "../src/tasks/usage";
 import { UsageLedger } from "../src/usage";
 import { PriceCatalog, parseModelsDevApi } from "../src/usage/pricing";
@@ -138,11 +139,19 @@ function setup() {
     wire.dispose();
     db.close();
   });
-  db.exec(`
-    INSERT INTO machine(id,kind,name,created_at) VALUES('m','primary','local',1);
-    INSERT INTO project(id,machine_id,path,name,created_at,updated_at) VALUES('p','m','.','Project',1,1);
-    INSERT INTO conversation(id,project_id,task_id,name,kind,created_at,updated_at) VALUES('chat','p','t','Task','group',1,1);
-  `);
+  db.exec(
+    `INSERT INTO machine(id,kind,name,created_at) VALUES('m','primary','local',1);`,
+  );
+  projectRows(db, {
+    id: "p",
+    machineId: "m",
+    path: ".",
+    name: "Project",
+    at: 1,
+  });
+  db.exec(
+    `INSERT INTO conversation(id,project_id,task_id,name,kind,created_at,updated_at) VALUES('chat','p','t','Task','group',1,1);`,
+  );
   const record = sessions.ensure(agent, "chat", dir);
   expect(record.taskId).toBe("t");
   expect(sessions.of(agent.id, "chat")?.id).toBe(record.id);

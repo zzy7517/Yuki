@@ -6,6 +6,7 @@
 import type {
   BoardTaskDetail,
   ConversationResults,
+  ProjectResults,
   ProjectView,
   TaskActivityView,
   TaskBoardSettings,
@@ -493,6 +494,7 @@ describe("the task board", () => {
         // Said on the board's rows too, so a page can pick a project's tasks out.
         projectId: project.id,
         projectIds: [project.id],
+        directoryIds: [project.primaryDirectoryId],
         workspaceMode: "local",
         runStatus: null,
         runStartedAt: null,
@@ -565,6 +567,7 @@ describe("the task board", () => {
         workspaces: [
           {
             projectId: project.id,
+            directoryId: project.primaryDirectoryId,
             mode: "local",
             base: null,
             path: null,
@@ -1538,20 +1541,30 @@ describe("the task board", () => {
     }
   });
 
-  it("works a task in every project of its group, the first first, and says so on its rows", async () => {
+  it("works a task in every directory of its project, the first first, and says so on its rows", async () => {
     const world = await World.start({
       runtimes: registryOf(CLAUDE),
       taskRuns: false,
     });
     try {
       const agent = await world.agent("Ada");
-      const [web, api] = await twoProjects(world);
+      for (const name of ["web", "api"])
+        mkdirSync(join(world.dataDir, name), { recursive: true });
+      const web = (await world.project(join(world.dataDir, "web"))).project;
+      // A second directory of the same project: a project works in as many as it lists.
+      const { directory: api } = await world.call<
+        ProjectResults["addDirectory"]
+      >("projects", "addDirectory", {
+        projectId: web.id,
+        path: join(world.dataDir, "api"),
+      });
+      const firstDirectory = web.primaryDirectoryId!;
       const { conversation } = await world.call<ConversationResults["create"]>(
         "conversations",
         "create",
         {
-          projectId: web!.id,
-          projectIds: [web!.id, api!.id],
+          projectId: web.id,
+          directoryIds: [firstDirectory, api.id],
           agentIds: [agent.id],
         },
       );
@@ -1562,31 +1575,35 @@ describe("the task board", () => {
         })
       ).tasks;
       const [task] = made;
-      // The task copied the group's projects, in the group's order: the first is its own.
+      // The task copied the chat's directories, in its order, and belongs to its one project.
       expect(task).toMatchObject({
-        projectId: web!.id,
-        projectIds: [web!.id, api!.id],
+        projectId: web.id,
+        projectIds: [web.id],
+        directoryIds: [firstDirectory, api.id],
       });
       const detail = await page(world, task!.id);
-      expect(detail.projectId).toBe(web!.id);
-      expect(detail.projectIds).toEqual([web!.id, api!.id]);
-      // Its `workspace` is the first project's, as it always was, and each project has its own.
+      expect(detail.projectId).toBe(web.id);
+      expect(detail.projectIds).toEqual([web.id]);
+      expect(detail.directoryIds).toEqual([firstDirectory, api.id]);
+      // Its `workspace` is the first directory's, as it always was, and each has its own.
       expect(detail.workspace).toBeDefined();
       expect(detail.workspaces).toEqual([
         expect.objectContaining({
-          projectId: web!.id,
+          projectId: web.id,
+          directoryId: firstDirectory,
           path: null,
           branch: null,
         }),
         expect.objectContaining({
-          projectId: api!.id,
+          projectId: web.id,
+          directoryId: api.id,
           path: null,
           branch: null,
         }),
       ]);
       expect(detail.workspaces?.[0]).toMatchObject(detail.workspace!);
 
-      // A subtask works where its parent does, and in the same projects.
+      // A subtask works where its parent does, and in the same directories.
       const [under] = (
         await make(world, {
           parent: task!.id,
@@ -1594,12 +1611,14 @@ describe("the task board", () => {
         })
       ).tasks;
       expect(under).toMatchObject({
-        projectId: web!.id,
-        projectIds: [web!.id, api!.id],
+        projectId: web.id,
+        projectIds: [web.id],
+        directoryIds: [firstDirectory, api.id],
       });
 
-      // A task of a group of one is what it always was: one project, one workspace.
-      const one = await world.conversation(web!.id, [agent.id]);
+      // A chat that names no directory works in the project's primary one alone: a chat of a
+      // project is what it always was, one directory, one workspace.
+      const one = await world.conversation(web.id, [agent.id]);
       const [single] = (
         await make(world, {
           conversationId: one.id,
@@ -1607,12 +1626,28 @@ describe("the task board", () => {
         })
       ).tasks;
       expect(single).toMatchObject({
-        projectId: web!.id,
-        projectIds: [web!.id],
+        projectId: web.id,
+        projectIds: [web.id],
+        directoryIds: [firstDirectory],
       });
       expect((await page(world, single!.id)).workspaces).toEqual([
-        expect.objectContaining({ projectId: web!.id }),
+        expect.objectContaining({
+          projectId: web.id,
+          directoryId: firstDirectory,
+        }),
       ]);
+
+      // A task made from the project's page works in its primary directory alone.
+      const [fromPage] = (
+        await make(world, {
+          projectId: web.id,
+          tasks: [{ title: "From the page", assignee: agent.id }],
+        })
+      ).tasks;
+      expect(fromPage).toMatchObject({
+        projectId: web.id,
+        directoryIds: [firstDirectory],
+      });
 
       // A note, made before tasks had projects: it works in none, and says nothing of them.
       world.host.store.run(
@@ -1629,9 +1664,10 @@ describe("the task board", () => {
       const note = listed(world).find((each) => each.id === "note-1")!;
       expect(note.projectId).toBeNull();
       expect(note.projectIds).toBeUndefined();
+      expect(note.directoryIds).toBeUndefined();
       expect(
         world.host.store.all(
-          "SELECT project_id FROM task_workspace WHERE task_id = 'note-1'",
+          "SELECT directory_id FROM task_workspace WHERE task_id = 'note-1'",
         ),
       ).toEqual([]);
     } finally {
@@ -1639,7 +1675,7 @@ describe("the task board", () => {
     }
   });
 
-  it("refuses projects a group does not work in, or a list whose first is another", async () => {
+  it("maps the projects an older client names onto directories, and refuses what is not one", async () => {
     const world = await World.start({
       runtimes: registryOf(CLAUDE),
       taskRuns: false,
@@ -1648,7 +1684,7 @@ describe("the task board", () => {
       const agent = await world.agent("Ada");
       const [web, api, other] = await threeProjects(world);
       const create = (args: Record<string, unknown>) =>
-        world.call("conversations", "create", {
+        world.call<ConversationResults["create"]>("conversations", "create", {
           agentIds: [agent.id],
           ...args,
         });
@@ -1663,31 +1699,71 @@ describe("the task board", () => {
       ).rejects.toThrow(/the first of projectIds/);
       expect(world.conversations()).toEqual([]);
 
-      // A group of two, and a task asked for a project it does not work in.
+      // A group of two, as an older client asks for it: the chat belongs to the first project and
+      // works in the second's directory too, which that project now lists.
       const { conversation } = await create({
         projectId: web!.id,
         projectIds: [web!.id, api!.id],
-      }).then((out) => out as ConversationResults["create"]);
-      await expect(
-        make(world, {
+      });
+      expect(conversation.projectId).toBe(web!.id);
+      expect(conversation.projectIds).toEqual([web!.id]);
+      expect(conversation.directoryIds).toEqual([
+        web!.primaryDirectoryId,
+        api!.primaryDirectoryId,
+      ]);
+      const listedDirectories = () =>
+        (
+          world.projects().find((one) => one.id === web!.id)?.directories ?? []
+        ).map((one) => one.id);
+      await until(
+        () => listedDirectories().length === 2,
+        "the second project's directory to join the first's",
+      );
+      expect(listedDirectories()).toEqual([
+        web!.primaryDirectoryId,
+        api!.primaryDirectoryId,
+      ]);
+
+      // A task of that chat works in both, unless the call names directories of them.
+      const [both] = (
+        await make(world, {
           conversationId: conversation.id,
-          projectIds: [web!.id, other!.id],
-          tasks: [{ title: "Nowhere", assignee: agent.id }],
-        }),
-      ).rejects.toThrow(/does not work in/);
-      expect(listed(world)).toEqual([]);
-      // Some of them is what it asks for: those, and no more.
+          tasks: [{ title: "Both", assignee: agent.id }],
+        })
+      ).tasks;
+      expect(both).toMatchObject({
+        projectId: web!.id,
+        directoryIds: [web!.primaryDirectoryId, api!.primaryDirectoryId],
+      });
       const [partly] = (
         await make(world, {
           conversationId: conversation.id,
-          projectIds: [api!.id],
+          directoryIds: [api!.primaryDirectoryId!],
           tasks: [{ title: "In one of them", assignee: agent.id }],
         })
       ).tasks;
       expect(partly).toMatchObject({
-        projectId: api!.id,
-        projectIds: [api!.id],
+        projectId: web!.id,
+        directoryIds: [api!.primaryDirectoryId],
       });
+      // A directory the chat does not work in is not one it may name.
+      await expect(
+        make(world, {
+          conversationId: conversation.id,
+          directoryIds: [other!.primaryDirectoryId!],
+          tasks: [{ title: "Nowhere", assignee: agent.id }],
+        }),
+      ).rejects.toThrow(/does not work in/);
+      // A project's page task names a directory of its own project: another project's is refused
+      // before anything is written.
+      await refused(
+        make(world, {
+          projectId: web!.id,
+          directoryIds: [other!.primaryDirectoryId!],
+          tasks: [{ title: "Elsewhere", assignee: agent.id }],
+        }),
+        "directory_not_in_project",
+      );
     } finally {
       await world.stop();
     }

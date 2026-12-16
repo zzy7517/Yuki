@@ -55,7 +55,10 @@ export class Views {
     return {
       id: conversation.id,
       projectId: conversation.projectId,
-      projectIds: conversation.projectIds,
+      // A conversation belongs to one project now; `projectIds` stays for a client older than
+      // `directoryIds`, which is where the directories it works in are.
+      projectIds: [conversation.projectId],
+      directoryIds: conversation.directoryIds,
       kind: conversation.kind,
       name: conversation.name,
       nameSource: conversation.nameSource,
@@ -76,7 +79,10 @@ export class Views {
     return {
       id: conversation.id,
       projectId: conversation.projectId,
-      projectIds: conversation.projectIds,
+      // A conversation belongs to one project now; `projectIds` stays for a client older than
+      // `directoryIds`, which is where the directories it works in are.
+      projectIds: [conversation.projectId],
+      directoryIds: conversation.directoryIds,
       kind: conversation.kind,
       name: conversation.name,
       goal: conversation.goal,

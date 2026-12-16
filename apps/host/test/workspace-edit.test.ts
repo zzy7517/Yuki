@@ -41,15 +41,33 @@ function panel(
     machineForAgent: (id) => (id === "remote" ? "other" : "local"),
     warn: () => {},
     projects: () =>
-      ["project", "second", "home", "elsewhere"].map((id) => ({
-        id,
-        path: path(id),
-        machineId: id === "elsewhere" ? "other" : "local",
-        kind: id === "home" ? "agent_home" : "project",
-        ownerAgentId: id === "home" ? "agent" : null,
-      })),
+      ["project", "second", "home", "elsewhere"].map((id) => {
+        const one = {
+          id,
+          machineId: id === "elsewhere" ? "other" : "local",
+          path: path(id),
+          git: true,
+          position: 0,
+          createdAt: 0,
+          updatedAt: 0,
+        };
+        return {
+          id,
+          machineId: one.machineId,
+          path: path(id),
+          name: id,
+          kind: id === "home" ? "agent_home" : "project",
+          ownerAgentId: id === "home" ? "agent" : null,
+          archived: false,
+          description: "",
+          directories: [one],
+          primary: one,
+          createdAt: 0,
+          updatedAt: 0,
+        };
+      }),
     chat: () => ({
-      projectIds: ids,
+      directoryIds: ids,
       projectId: ids[0]!,
       kind: "group",
       members,
@@ -60,7 +78,7 @@ function panel(
         id: "task",
         projectId: "project",
         workspaceMode: "worktree",
-        workspaces: [{ projectId: "project", path: path("worktree") }],
+        workspaces: [{ directoryId: "project", path: path("worktree") }],
       },
     ],
   });
@@ -232,14 +250,41 @@ it("routes a remote task's tree, read, save and stale version through the SSH ma
     machineOf: (id) => machineAt(id, deps),
     warn: () => {},
     projects: () => [
-      { id: "project", machineId: "ssh", path: path("project") },
+      {
+        id: "project",
+        machineId: "ssh",
+        path: path("project"),
+        name: "project",
+        kind: "project",
+        archived: false,
+        directories: [
+          {
+            id: "project",
+            machineId: "ssh",
+            path: path("project"),
+            git: true,
+            position: 0,
+            createdAt: 0,
+            updatedAt: 0,
+          },
+        ],
+        primary: {
+          id: "project",
+          machineId: "ssh",
+          path: path("project"),
+          git: true,
+          position: 0,
+          createdAt: 0,
+          updatedAt: 0,
+        },
+      },
     ],
     tasks: () => [
       {
         id: "task",
         projectId: "project",
         workspaceMode: "worktree",
-        workspaces: [{ projectId: "project", path: path("worktree") }],
+        workspaces: [{ directoryId: "project", path: path("worktree") }],
       },
     ],
   });

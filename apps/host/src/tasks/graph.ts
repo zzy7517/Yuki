@@ -40,9 +40,9 @@ import { reviewedOrDone } from "./status";
  *   answer is the board's and the runner's.
  */
 
-/** The worktree a task has in one of the projects it works in. */
+/** The worktree a task has in one of the directories it works in. */
 interface GraphWorkspace {
-  projectId: string;
+  directoryId: string;
   /** The branch it was made on, once one was (`workspace.ts`): the default name, or one of its own. */
   branch: string | null;
 }
@@ -60,7 +60,7 @@ export interface GraphTask {
   parentId: string | null;
   /** The branch its worktree was made on in the first project (`workspace.ts`), if one was. */
   branch?: string | null | undefined;
-  /** Every project it works in, in its order, with the branch of its worktree there. */
+  /** Every directory it works in, in its order, with the branch of its worktree there. */
   workspaces?: readonly GraphWorkspace[] | undefined;
 }
 
@@ -106,19 +106,19 @@ export const nameOf = (task: Pick<GraphTask, "number" | "title">): string =>
   `#${task.number} "${task.title}"`;
 
 /**
- * The branch a task's worktree is on in one of its projects, or the name it will have when it has
- * none yet. No project named is the first one's, which `branch` holds.
+ * The branch a task's worktree is on in one of its directories, or the name it will have when it
+ * has none yet. No directory named is the first one's, which `branch` holds.
  */
 export const branchKnown = (
   task: Pick<GraphTask, "number" | "branch"> & {
     workspaces?: readonly GraphWorkspace[] | undefined;
   },
-  projectId?: string | null,
+  directoryId?: string | null,
 ): string => {
   const there =
-    projectId === undefined || projectId === null
+    directoryId === undefined || directoryId === null
       ? undefined
-      : (task.workspaces ?? []).find((one) => one.projectId === projectId);
+      : (task.workspaces ?? []).find((one) => one.directoryId === directoryId);
   return there?.branch ?? task.branch ?? branchOf(task.number);
 };
 
@@ -364,24 +364,24 @@ export class TaskGraph {
   }
 
   /**
-   * The branch the task's worktree starts at in one of its projects when nobody named one, from
-   * what it waits for: only one dependency, in that project, a worktree of its own there, and no
+   * The branch the task's worktree starts at in one of its directories when nobody named one, from
+   * what it waits for: only one dependency, in that directory, a worktree of its own there, and no
    * subtasks on either side (a parent has no branch of its own work). Asked when the worktree is
    * made, not when the task is, because by then the other task may be done and its branch merged
-   * away. `projectId` left out is the task's first project.
+   * away. `directoryId` left out is the task's first directory.
    */
-  derivedBase(id: string, projectId?: string | null): DerivedBase {
+  derivedBase(id: string, directoryId?: string | null): DerivedBase {
     const task = this.#tasks.get(id);
     const edges = this.dependenciesOf(id);
     if (task === undefined || edges.length !== 1 || this.hasChildren(id))
       return { kind: "none" };
     const target = this.#tasks.get(edges[0]!.dependsOnId)!;
-    const where = projectId ?? task.projectId;
+    const where = directoryId ?? task.workspaces?.[0]?.directoryId;
     if (
       where === null ||
       where === undefined ||
       target.workspaceMode !== "worktree" ||
-      !(target.workspaces ?? []).some((one) => one.projectId === where) ||
+      !(target.workspaces ?? []).some((one) => one.directoryId === where) ||
       this.hasChildren(target.id)
     )
       return { kind: "none" };

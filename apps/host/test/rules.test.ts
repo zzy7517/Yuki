@@ -1025,31 +1025,31 @@ describe("the rules of making a conversation", () => {
       expect(
         codeOf(() =>
           world.conversations.create(
-            { projectIds: [code.id], agentIds: [] },
-            { ...deps, projects: [code] },
+            { directoryIds: [code.id], agentIds: [] },
+            { ...deps, project: code, directories: [code.directories[0]!] },
           ),
         ),
       ).toBe("no_members");
       expect(
         codeOf(() =>
           world.conversations.create(
-            { projectIds: [code.id], agentIds: [ada.id, "nope"] },
-            { ...deps, projects: [code] },
+            { directoryIds: [code.id], agentIds: [ada.id, "nope"] },
+            { ...deps, project: code, directories: [code.directories[0]!] },
           ),
         ),
       ).toBe("unknown_agent");
       expect(
         codeOf(() =>
           world.conversations.create(
-            { projectIds: [code.id], agentIds: [ada.id], stewardId: bob.id },
-            { ...deps, projects: [code] },
+            { directoryIds: [code.id], agentIds: [ada.id], stewardId: bob.id },
+            { ...deps, project: code, directories: [code.directories[0]!] },
           ),
         ),
       ).toBe("steward_not_member");
       // A chat of several: every member in, and a steward of none of them unless one is named.
       const group = world.conversations.create(
-        { projectIds: [code.id], agentIds: [ada.id, bob.id, ada.id] },
-        { ...deps, projects: [code] },
+        { directoryIds: [code.id], agentIds: [ada.id, bob.id, ada.id] },
+        { ...deps, project: code, directories: [code.directories[0]!] },
       );
       expect(group).toMatchObject({ kind: "group", stewardId: null });
       expect(
@@ -1061,17 +1061,17 @@ describe("the rules of making a conversation", () => {
       expect(
         world.conversations.create(
           {
-            projectIds: [code.id],
+            directoryIds: [code.id],
             agentIds: [ada.id, bob.id],
             stewardId: bob.id,
           },
-          { ...deps, projects: [code] },
+          { ...deps, project: code, directories: [code.directories[0]!] },
         ).stewardId,
       ).toBe(bob.id);
       // Left out, the steward is that agent, and the name is the project's.
       const room = world.conversations.create(
-        { projectIds: [code.id], agentIds: [ada.id] },
-        { ...deps, projects: [code] },
+        { directoryIds: [code.id], agentIds: [ada.id] },
+        { ...deps, project: code, directories: [code.directories[0]!] },
       );
       expect(room).toMatchObject({
         kind: "group",
@@ -1088,15 +1088,15 @@ describe("the rules of making a conversation", () => {
       // A second one in the same project is a second row with the same name.
       expect(
         world.conversations.create(
-          { projectIds: [code.id], agentIds: [bob.id] },
-          { ...deps, projects: [code] },
+          { directoryIds: [code.id], agentIds: [bob.id] },
+          { ...deps, project: code, directories: [code.directories[0]!] },
         ).name,
       ).toBe("the-project");
       // Naming nobody still leaves the one agent to answer.
       expect(
         world.conversations.create(
-          { projectIds: [code.id], agentIds: [bob.id], stewardId: null },
-          { ...deps, projects: [code] },
+          { directoryIds: [code.id], agentIds: [bob.id], stewardId: null },
+          { ...deps, project: code, directories: [code.directories[0]!] },
         ).stewardId,
       ).toBe(bob.id);
     } finally {
@@ -1115,22 +1115,34 @@ describe("the rules of making a conversation", () => {
       expect(
         codeOf(() =>
           world.conversations.create(
-            { projectIds: [home.id], agentIds: [ada.id, bob.id] },
-            { ...deps, projects: [home] },
+            { directoryIds: [home.id], agentIds: [ada.id, bob.id] },
+            {
+              ...deps,
+              project: home,
+              directories: [home.directories[0]!],
+            },
           ),
         ),
       ).toBe("not_your_home");
       expect(
         codeOf(() =>
           world.conversations.create(
-            { projectIds: [home.id], agentIds: [bob.id] },
-            { ...deps, projects: [home] },
+            { directoryIds: [home.id], agentIds: [bob.id] },
+            {
+              ...deps,
+              project: home,
+              directories: [home.directories[0]!],
+            },
           ),
         ),
       ).toBe("not_your_home");
       const chat = world.conversations.create(
-        { projectIds: [home.id], agentIds: [ada.id] },
-        { ...deps, projects: [home] },
+        { directoryIds: [home.id], agentIds: [ada.id] },
+        {
+          ...deps,
+          project: home,
+          directories: [home.directories[0]!],
+        },
       );
       // It is named for the agent, as its home project is.
       expect(chat.name).toBe("Ada");
@@ -1169,8 +1181,8 @@ describe("the rules of making a conversation", () => {
       });
       const deps = { agentOf: world.agentOf, project: code };
       const room = world.conversations.create(
-        { projectIds: [code.id], agentIds: [ada.id] },
-        { ...deps, projects: [code] },
+        { directoryIds: [code.id], agentIds: [ada.id] },
+        { ...deps, project: code, directories: [code.directories[0]!] },
       );
       const members = () =>
         world.conversations
@@ -1233,8 +1245,8 @@ describe("the rules of making a conversation", () => {
       });
       const deps = { agentOf: world.agentOf, project: code };
       const room = world.conversations.create(
-        { projectIds: [code.id], agentIds: [ada.id] },
-        { ...deps, projects: [code] },
+        { directoryIds: [code.id], agentIds: [ada.id] },
+        { ...deps, project: code, directories: [code.directories[0]!] },
       );
       const members = () =>
         world.conversations
@@ -1294,8 +1306,12 @@ describe("the rules of making a conversation", () => {
         name: "code",
       });
       const room = world.conversations.create(
-        { projectIds: [code.id], agentIds: [ada.id] },
-        { agentOf: world.agentOf, projects: [code] },
+        { directoryIds: [code.id], agentIds: [ada.id] },
+        {
+          agentOf: world.agentOf,
+          project: code,
+          directories: [code.directories[0]!],
+        },
       );
       const t = world.timeline;
       // Places are taken as rows arrive, and kept while a reply's text does.
@@ -1425,8 +1441,12 @@ describe("the rules of making a conversation", () => {
         name: "code",
       });
       const room = world.conversations.create(
-        { projectIds: [code.id], agentIds: [ada.id] },
-        { agentOf: world.agentOf, projects: [code] },
+        { directoryIds: [code.id], agentIds: [ada.id] },
+        {
+          agentOf: world.agentOf,
+          project: code,
+          directories: [code.directories[0]!],
+        },
       );
       const t = world.timeline;
       const u = t.append({

@@ -124,9 +124,9 @@ const actorOf = (run: RunRecord): TaskActor | undefined =>
 
 const SYSTEM: TaskActor = { kind: "system", agentId: null };
 
-/** The name a project goes by in a sentence: its own, or the last of its path. */
-const nameOfProject = (project: { name: string; path: string }): string =>
-  project.name === "" ? basename(project.path) : project.name;
+/** The name a directory goes by in a sentence: the last of its path. */
+const nameOfDirectory = (directory: { path: string }): string =>
+  basename(directory.path);
 
 /** What a task is, to the runner: every field it reads. */
 type Task = TaskRecord;
@@ -156,15 +156,19 @@ interface TaskRunnerDeps extends ReportDelivery {
    * a worktree needs is asked of that machine alone, so nothing here decides which kind it is.
    */
   machineOf: MachineOf;
-  /** The projects tasks work in: their paths, and what the user wrote about them for the agents. */
+  /** The projects tasks work in, and the directories of them: paths, and what the user wrote. */
   projects: {
     get(id: string):
       | {
           id: string;
           name: string;
-          path: string;
           machineId: string;
           description?: string | undefined;
+          directories: readonly {
+            id: string;
+            machineId: string;
+            path: string;
+          }[];
         }
       | undefined;
   };
@@ -458,7 +462,7 @@ export class TaskRunner implements TaskRuns {
   release(
     task: {
       id: string;
-      workspaces: readonly { projectId: string; path: string | null }[];
+      workspaces: readonly { directoryId: string; path: string | null }[];
     },
     attempt = 0,
   ): void {
@@ -1085,37 +1089,45 @@ export class TaskRunner implements TaskRuns {
       };
     if (resume) return live.start(task, agent, { resume: true });
 
-    // Every project it works in, the first first: each has to be there, and on the machine this
+    // Every directory it works in, the first first: each has to be there, and on the machine this
     // run works on, since one session has one machine under it. Built here, and filled with the
     // worktrees below.
+    const paths = new Map(project.directories.map((d) => [d.id, d]));
     const where: Where[] = [];
     for (const one of task.workspaces) {
-      const there =
-        one.projectId === project.id ? project : projects.get(one.projectId);
-      if (there === undefined)
+      const directory = paths.get(one.directoryId);
+      if (directory === undefined)
         return {
           ended: {
             status: "failed",
-            error: "A project this task works in is gone.",
+            error:
+              "A directory this task works in is no longer one of its project's.",
           },
         };
-      if (there.machineId !== project.machineId)
+      if (directory.machineId !== project.machineId)
         return {
           ended: {
             status: "failed",
-            error: `${nameOfProject(there)} is on another machine than this task's first project: a task's worktrees are all on one machine.`,
+            error: `${nameOfDirectory(directory)} is on another machine than this task's project: a task's worktrees are all on one machine.`,
           },
         };
       where.push({
-        projectId: there.id,
-        name: nameOfProject(there),
-        ...(there.description === undefined
+        directoryId: directory.id,
+        name: nameOfDirectory(directory),
+        ...(project.description === undefined
           ? {}
-          : { description: there.description }),
-        cwd: there.path,
+          : { description: project.description }),
+        cwd: directory.path,
         branch: null,
       });
     }
+    if (where.length === 0)
+      return {
+        ended: {
+          status: "failed",
+          error: "The task's project works in no directory: add one to it.",
+        },
+      };
     // Whoever is to work in a project is to run on the machine it is on (the page is told so as
     // the task is made): stood by here, where the run starts.
     const machineId = agent.machineId ?? this.#deps.machine().id;
@@ -1147,31 +1159,28 @@ export class TaskRunner implements TaskRuns {
         },
       };
 
-    // Where it works: a worktree a project in `worktree`, the project's own directory in `local`.
+    // Where it works: a worktree a directory in `worktree`, the directory itself in `local`.
     // They are made one after another, the first first, and every one is made before the session
-    // opens: a task that works in two projects works in both or in neither.
+    // opens: a task that works in two directories works in both or in neither.
     if (task.workspaceMode === "worktree") {
       // The machine the work is on: this one, or an SSH host, which makes the worktree and fills
       // it by the same rules (`machine-work.ts`). Nothing here asks which kind it is.
       const machine = this.#deps.machineOf(machineId);
       for (const [at, one] of where.entries()) {
-        const there =
-          one.projectId === project.id ? project : projects.get(one.projectId)!;
-        const before = task.workspaces.find(
-          (row) => row.projectId === one.projectId,
-        );
+        const directory = paths.get(one.directoryId)!;
+        const before = task.workspaces[at];
         // The base is worked out now: one the task depends on may be done, and its branch gone.
-        // The one the task named is the first project's alone. A base that names a task's branch
+        // The one the task named is the first directory's alone. A base that names a task's branch
         // that is gone is no base, by the rule of the machine's own git (`@yuki/reposcan`,
         // `prepareWorktree`), the same here and over ssh; the worktree says when it was so.
-        const asked = board.baseFor(task, one.projectId);
+        const asked = board.baseFor(task, one.directoryId);
         const why = asked.why;
         const base = asked.base;
         let made: Worktree;
         try {
           made = await machine.worktree({
-            projectPath: there.path,
-            projectId: there.id,
+            projectPath: directory.path,
+            projectId: directory.id,
             number: task.number,
             base,
             known: before?.branch ?? null,
@@ -1197,7 +1206,7 @@ export class TaskRunner implements TaskRuns {
         one.cwd = made.cwd;
         one.branch = made.branch;
         if (before?.path !== made.path)
-          board.setWorktree(task.id, one.projectId, made.path, made.branch);
+          board.setWorktree(task.id, one.directoryId, made.path, made.branch);
       }
       if (live.stopped !== undefined)
         return { ended: { status: "interrupted" } };
@@ -1208,13 +1217,11 @@ export class TaskRunner implements TaskRuns {
       for (const one of where) {
         if (live.stopped !== undefined)
           return { ended: { status: "interrupted" } };
-        const inProject =
-          one.projectId === project.id ? project : projects.get(one.projectId);
-        if (inProject === undefined) continue;
+        const directory = paths.get(one.directoryId)!;
         await machine.deps({
-          projectPath: inProject.path,
+          projectPath: directory.path,
           worktreePath: one.cwd,
-          projectId: one.projectId,
+          projectId: one.directoryId,
         });
       }
     }

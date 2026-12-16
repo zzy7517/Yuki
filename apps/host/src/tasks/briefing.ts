@@ -25,12 +25,12 @@ export function reporting(native: boolean) {
 
 /** One of the projects a task works in, as a run is told of it. */
 export interface Where {
-  projectId: string;
-  /** The project's name, or the last of its path when it has none. */
+  directoryId: string;
+  /** The directory's name: the last of its path. */
   name: string;
-  /** What the user wrote about the project for the agents that work there. */
+  /** What the user wrote about the project it is one of, for the agents that work there. */
   description?: string | undefined;
-  /** The directory the work is in: the project's, or its worktree's once a run has made one. */
+  /** The directory the work is in: the project's directory, or its worktree once a run made one. */
   cwd: string;
   /** The worktree's branch; null in `local`. */
   branch: string | null;
@@ -45,8 +45,8 @@ const workingIn = (cwd: string, branch: string | null): string =>
     : `You work in ${cwd}, a git worktree of the project on the branch ${branch}. Commit your work there; the worktree stays after you finish, for the user to review. The worktree is a new checkout: files the project ignores (node_modules, .env) are not in it, so install whatever the task needs.`;
 
 /**
- * Where a run works when its task works in several projects: a sentence, and then what
- * `workingIn` says of each, a line each. One project keeps the sentence it has always had.
+ * Where a run works when its task works in several directories: a sentence, and then what
+ * `workingIn` says of each, a line each. One directory keeps the sentence it has always had.
  */
 const workingInAll = (where: readonly Where[]): string => {
   const first = where[0];
@@ -59,12 +59,12 @@ const workingInAll = (where: readonly Where[]): string => {
   const lines = where.map(
     (one) => `- ${one.name} — ${workingIn(one.cwd, one.branch)}`,
   );
-  return `This task works in ${where.length} projects, ${each}. Your session starts in the first; go into the others by these paths.\n\n${lines.join("\n")}`;
+  return `This task works in ${where.length} directories, ${each}. Your session starts in the first; go into the others by these paths.\n\n${lines.join("\n")}`;
 };
 
 /**
  * Where the work is, as a reviewer is told: the one directory and its branch, or the
- * projects a line each when the task works in several.
+ * directories a line each when the task works in several.
  */
 const workIsAt = (where: readonly Where[]): string => {
   const first = where[0];
@@ -73,7 +73,7 @@ const workIsAt = (where: readonly Where[]): string => {
     `${one.cwd}${one.branch === null ? "" : ` (the branch ${one.branch})`}`;
   if (where.length === 1) return line(first);
   const paths = where.map((one) => `- ${one.name} — ${line(one)}`).join("\n");
-  return `This task works in ${where.length} projects. Your session starts in the first; the others are reached by their paths.\n\n${paths}`;
+  return `This task works in ${where.length} directories. Your session starts in the first; the others are reached by their paths.\n\n${paths}`;
 };
 
 /**

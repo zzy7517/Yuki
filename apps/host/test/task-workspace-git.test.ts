@@ -121,13 +121,23 @@ function panel(onThisHost = true): TaskWorkspace {
         id: "t2",
         projectId: "p1",
         workspaceMode: "worktree",
-        workspaces: [{ projectId: "p1", path: worktree }],
+        workspaces: [{ directoryId: "p1", path: worktree }],
       },
     ],
     // The same directory, said to be on another machine: its files are then read by git's
     // grep, as a machine reached over SSH has them read.
     projects: () => [
-      { id: "p1", machineId: onThisHost ? "m1" : "m2", path: project },
+      {
+        id: "p1",
+        machineId: onThisHost ? "m1" : "m2",
+        directories: [
+          {
+            id: "p1",
+            machineId: onThisHost ? "m1" : "m2",
+            path: project,
+          },
+        ],
+      },
     ],
     machineOf: () => machine,
     primaryId: "m1",
@@ -150,7 +160,13 @@ function inFolder(folder: string, onThisHost = true): TaskWorkspace {
       { id: "t3", projectId: "p2", workspaceMode: "local", workspaces: [] },
     ],
     projects: () => [
-      { id: "p2", machineId: onThisHost ? "m1" : "m2", path: folder },
+      {
+        id: "p2",
+        machineId: onThisHost ? "m1" : "m2",
+        directories: [
+          { id: "p2", machineId: onThisHost ? "m1" : "m2", path: folder },
+        ],
+      },
     ],
     machineOf: () => machine,
     primaryId: "m1",

@@ -208,8 +208,8 @@ describe("adding a project", () => {
       // A row git never heard of (the host's own asking has not got to it yet): only a checkout
       // can own a linked worktree, so it is asked now, and keeps the answer.
       world.host.store.run(
-        "UPDATE project SET git = NULL WHERE id = ?",
-        project.id,
+        "UPDATE directory SET git = NULL WHERE id = ?",
+        project.primaryDirectoryId ?? "",
       );
       expect(await add(linked)).toMatchObject({
         existed: true,
@@ -691,7 +691,7 @@ describe("the projects there already are", () => {
     });
     const repo = await before.project(code);
     const plain = await before.project(notes);
-    before.host.store.run("UPDATE project SET git = NULL");
+    before.host.store.run("UPDATE directory SET git = NULL");
     const dataDir = before.dataDir;
     await before.halt();
 
@@ -775,13 +775,16 @@ describe("the projects there already are", () => {
     });
     const repo = await before.project(code);
     const plain = await before.project(notes);
-    before.host.store.run("UPDATE project SET git = NULL");
+    before.host.store.run("UPDATE directory SET git = NULL");
     const dataDir = before.dataDir;
+    // The directory a project works in has an id of its own: it is not the project's.
+    const repoDirectory = repo.project.primaryDirectoryId!;
+    const plainDirectory = plain.project.primaryDirectoryId!;
     await before.halt();
 
     const stored = (world: World, id: string) =>
       world.host.store.get<{ git: number | null }>(
-        "SELECT git FROM project WHERE id = ?",
+        "SELECT git FROM directory WHERE id = ?",
         id,
       )?.git;
     // With no git to ask, what its markers vouch for is kept as a repository, and what they do
@@ -793,10 +796,10 @@ describe("the projects there already are", () => {
       git: join(dir, "no-such-git"),
     });
     await until(
-      () => stored(blind, repo.project.id) === 1,
+      () => stored(blind, repoDirectory) === 1,
       "the repository to be known by its markers",
     );
-    expect(stored(blind, plain.project.id)).toBeNull();
+    expect(stored(blind, plainDirectory)).toBeNull();
     expect(
       blind.projects().find((one) => one.id === plain.project.id)?.git,
     ).toBe(false);
@@ -809,10 +812,10 @@ describe("the projects there already are", () => {
     });
     try {
       await until(
-        () => stored(after, plain.project.id) === 0,
+        () => stored(after, plainDirectory) === 0,
         "the plain folder to be known as one",
       );
-      expect(stored(after, repo.project.id)).toBe(1);
+      expect(stored(after, repoDirectory)).toBe(1);
     } finally {
       await after.stop();
       rmSync(dir, { recursive: true, force: true });

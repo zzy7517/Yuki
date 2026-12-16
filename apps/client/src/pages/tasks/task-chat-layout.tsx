@@ -36,7 +36,7 @@ export function TaskChatLayout(props: {
     if (!item?.workspace) return [];
     return workspacesOf(item)
       .filter((one) => one.mode === "local" || one.path !== null)
-      .map((one) => one.projectId);
+      .map((one) => one.directoryId ?? one.projectId);
   };
   const workspaceShown = () =>
     workspaceOpen() && !props.docked && workspaceToRead() !== undefined;
@@ -143,6 +143,7 @@ export function TaskChatLayout(props: {
         <WorkspaceDock
           layout={props.layout}
           owner={{ taskId: props.id }}
+          byDirectory={!!state.task()?.directoryIds}
           ids={ids()}
           close={() => workspaceChosen.set(false)}
         />

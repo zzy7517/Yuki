@@ -227,6 +227,7 @@ export function ActionItem(props: {
   roomy?: boolean;
   disabled?: boolean;
   checked?: boolean | (() => boolean);
+  multiple?: boolean;
   tone?: "red";
   onSelect: () => void;
 }) {
@@ -236,7 +237,10 @@ export function ActionItem(props: {
     <MenuRow
       label={props.label}
       disabled={props.disabled}
-      role={checked() === undefined ? "menuitem" : "menuitemradio"}
+      closeOnSelect={!props.multiple}
+      role={
+        checked() === undefined || props.multiple ? "menuitem" : "menuitemradio"
+      }
       checked={checked()}
       style={itemStyle(props.roomy === true)}
       onSelect={props.onSelect}

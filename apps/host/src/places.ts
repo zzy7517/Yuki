@@ -391,13 +391,17 @@ export class Places {
       if (seen.has(one.path)) continue;
       seen.set(one.path, this.#recentPlace(one.path, one.usedAt));
     }
-    // A project never used here counts from when it was made.
-    for (const project of this.#projects.list())
-      if (!seen.has(project.path) && project.machineId === this.#machineId)
-        seen.set(
-          project.path,
-          this.#recentPlace(project.path, project.createdAt, project),
-        );
+    // A project never used here counts from when it was made, by its primary directory: a project
+    // with none (its last directory was taken away) is no place to offer.
+    for (const project of this.#projects.list()) {
+      const primary = project.primary;
+      if (primary === null || project.machineId !== this.#machineId) continue;
+      if (seen.has(primary.path)) continue;
+      seen.set(
+        primary.path,
+        this.#recentPlace(primary.path, project.createdAt, project),
+      );
+    }
     return [...seen.values()].sort((a, b) => b.usedAt - a.usedAt);
   }
 
@@ -406,7 +410,7 @@ export class Places {
     usedAt: number,
     known?: ProjectRecord,
   ): RecentPlace {
-    const project = known ?? this.#projects.at(this.#machineId, path);
+    const project = known ?? this.#projects.projectAt(this.#machineId, path);
     const parent = this.#machine.rules.parent(path);
     return {
       ...this.#machine.ref(path),
@@ -418,7 +422,7 @@ export class Places {
   }
 
   #projectAt(machineId: string, path: string): ProjectRecord | undefined {
-    return this.#projects.at(machineId, path);
+    return this.#projects.projectAt(machineId, path);
   }
 
   /** The host's part of a listing: which entries are projects. A file never is one, whatever lies at its path. */

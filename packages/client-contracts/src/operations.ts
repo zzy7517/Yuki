@@ -136,7 +136,19 @@ export const OPERATION_ACTIONS = {
     "remember",
     "importRecent",
   ],
-  projects: ["create", "add", "createFresh", "update", "files", "scanNested"],
+  projects: [
+    "create",
+    "add",
+    "createFresh",
+    "update",
+    "createEmpty",
+    "addDirectory",
+    "removeDirectory",
+    "reorderDirectories",
+    "setPrimaryDirectory",
+    "files",
+    "scanNested",
+  ],
   pullRequests: ["scan", "scanTask"],
   skills: [
     "add",
@@ -387,14 +399,30 @@ export interface TaskArgs {
   usage: { taskId: string; includeSubtasks?: boolean };
   /**
    * A batch of at least one task. `parent` and `conversationId` say where it goes, and on which
-   * of their projects it works; `projectId` is read only for a task made on a project's page.
+   * of their directories it works; `projectId` is read only for a task made on a project's page,
+   * and `directoryIds` narrows either to those directories (a project's primary directory alone
+   * when a task is made from the project's page and nothing is named).
    */
   create: {
     tasks: NewTaskInput[];
     parent?: string;
     conversationId?: string;
     projectId?: string;
+    /**
+     * The directories the tasks work in, the first one first, for a client older than
+     * `directoryIds`: each named project stands for its own primary directory, the first one
+     * first, so a project the call names is not dropped. A value that is a directory's id is read
+     * as that directory.
+     */
     projectIds?: string[];
+    /**
+     * The directories of the task's project it works in, the first one first: its cwd is the
+     * first, each has a worktree of its own. Absent is the parent's, else the conversation's, else
+     * the project's primary directory. Each has to be one the conversation (or the project) works
+     * in (`directory_not_in_project`). A task whose project has no directory cannot be made
+     * (`project_has_no_directory`).
+     */
+    directoryIds?: string[];
     status?: BoardTaskStatus;
     workspace?: TaskWorkspaceMode;
   };

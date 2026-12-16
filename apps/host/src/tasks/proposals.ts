@@ -213,14 +213,13 @@ export function proposalSaid(input: {
 }
 
 /**
- * The projects a task on the board works in: every one of them, or the first alone for a host that
- * does not say, and none for a task with no project (a note).
+ * The project a task on the board belongs to: one, or none for a task that is a note. A task works
+ * in several directories of it, which are not projects and are counted nowhere.
  */
 export const projectsOf = (task: BoardTaskView): readonly string[] =>
-  task.projectIds ??
-  (task.projectId === null || task.projectId === undefined
+  task.projectId === null || task.projectId === undefined
     ? []
-    : [task.projectId]);
+    : [task.projectId];
 
 /** A title as it is compared: case and extra spaces do not make two tasks of one piece of work. */
 const foldedTitle = (title: string): string =>
@@ -266,7 +265,7 @@ export function requireNoDuplicate(input: {
 }): void {
   if (input.allowDuplicate === true) return;
   const parent = input.parentId ?? null;
-  const { projectIds } = input.board.whereTheyWork({
+  const { projectId } = input.board.whereTheyWork({
     ...(parent === null ? {} : { parent }),
     conversationId: input.conversationId,
     ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
@@ -275,7 +274,7 @@ export function requireNoDuplicate(input: {
     tasks: input.board.list({ archived: "include" }),
     title: input.title,
     parentId: parent,
-    projectIds,
+    projectIds: [projectId],
   });
   if (same === undefined) return;
   throw new Error(

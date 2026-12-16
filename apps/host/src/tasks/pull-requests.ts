@@ -477,16 +477,25 @@ export class OpenPullRequests {
     path: string;
     branch: string | null;
   }[] {
-    const projects = new Map(this.#deps.projects().map((one) => [one.id, one]));
+    // The directory a worktree is of, by its id, with the project it belongs to.
+    const directories = new Map(
+      this.#deps
+        .projects()
+        .flatMap((project) =>
+          project.directories.map(
+            (directory) => [directory.id, { project, directory }] as const,
+          ),
+        ),
+    );
     const out: { path: string; branch: string | null }[] = [];
     const seen = new Set<string>();
     for (const task of this.#deps.tasks()) {
       if (taskId !== undefined && task.id !== taskId) continue;
       for (const workspace of task.workspaces) {
         if (workspace.path === null) continue;
-        const project = projects.get(workspace.projectId);
-        if (project === undefined) continue;
-        if (project.machineId !== this.#deps.primaryMachineId) {
+        const found = directories.get(workspace.directoryId);
+        if (found === undefined) continue;
+        if (found.directory.machineId !== this.#deps.primaryMachineId) {
           // SSH (or another machine): no remote `gh` op yet; skip rather than fail the scan.
           continue;
         }

@@ -145,16 +145,25 @@ describe("OpenPullRequests store", () => {
       ),
     );
     const store = new Store(db);
-    const project: ProjectRecord = {
+    const directory = {
       id: "p1",
       machineId: "m1",
       path: "/repo",
+      git: true,
+      position: 0,
+      createdAt: 0,
+      updatedAt: 0,
+    };
+    const project: ProjectRecord = {
+      id: "p1",
+      machineId: "m1",
       name: "app",
       kind: "project",
       ownerAgentId: null,
       archived: false,
-      git: true,
       description: "",
+      directories: [directory],
+      primary: directory,
       createdAt: 0,
       updatedAt: 0,
     };
@@ -162,7 +171,11 @@ describe("OpenPullRequests store", () => {
       {
         id: "t1",
         workspaces: [
-          { projectId: "p1", path: "/worktrees/t1", branch: "yuki/task-1" },
+          {
+            directoryId: "p1",
+            path: "/worktrees/t1",
+            branch: "yuki/task-1",
+          },
         ],
       } as TaskRecord,
     ];
@@ -320,7 +333,11 @@ describe("OpenPullRequests store", () => {
       tasks.push({
         id: "t2",
         workspaces: [
-          { projectId: "p1", path: "/worktrees/t2", branch: "yuki/task-2" },
+          {
+            directoryId: "p1",
+            path: "/worktrees/t2",
+            branch: "yuki/task-2",
+          },
         ],
       } as TaskRecord);
       await open.scanTask("t2");

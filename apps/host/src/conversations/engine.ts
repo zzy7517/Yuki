@@ -43,7 +43,7 @@ import type { AgentSnapshot } from "../agents";
 import type { Attachments } from "../attachments";
 import { AgentFiles } from "../agent-files";
 import { Agents } from "../agents";
-import type { ProjectRecord, Projects } from "../projects";
+import type { DirectoryRecord, ProjectRecord, Projects } from "../projects";
 import { Sessions, Unavailable, type HeldLanding } from "../sessions";
 import { offline } from "../ssh/runtimes";
 import { explain } from "../sessions/failure";
@@ -1267,7 +1267,16 @@ export class Engine {
         : await this.#briefingFor(conversation, participant, trigger, agent));
     const verbatim = transferred === undefined && command !== undefined;
 
-    const session = this.#sessions.ensure(agent, conversation.id, project.path);
+    // Where its session starts: the first directory the conversation works in. One that named
+    // directories the project no longer lists keeps the first it has left; a project with none
+    // cannot start a reply, since there is nowhere to run.
+    const start = this.#startOf(conversation, project);
+    if (start === undefined)
+      return fail(
+        "no_directory",
+        "This chat's project works in no directory: add one to the project before sending a message.",
+      );
+    const session = this.#sessions.ensure(agent, conversation.id, start.path);
     try {
       await this.turn(
         {
@@ -1607,29 +1616,46 @@ export class Engine {
     this.#onAsks?.();
   }
 
+  /** The directories a conversation works in, in its order, as this host knows them now. */
+  #directoriesOf(conversation: ConversationRecord): DirectoryRecord[] {
+    return conversation.directoryIds
+      .map((id) => this.#projects.directory(id))
+      .filter((one): one is DirectoryRecord => one !== undefined);
+  }
+
   /**
-   * What a member is told before its briefing when the group works in several projects: which they
-   * are, where each is, and that its own session starts in the first. One project says nothing: its
-   * session already starts there, and its briefing names no projects.
+   * Where a member's session starts: the first directory the conversation works in that its
+   * project still lists. Undefined when the conversation has none left (the project lists no
+   * directory, or none of them is one it works in): a reply refuses rather than run in a
+   * directory nobody chose.
    */
-  /** Projects after the first, as directories the runtime may also open. */
+  #startOf(
+    conversation: ConversationRecord,
+    project: ProjectRecord,
+  ): DirectoryRecord | undefined {
+    const held = new Set(project.directories.map((one) => one.id));
+    return this.#directoriesOf(conversation).find((one) => held.has(one.id));
+  }
+
+  /**
+   * What a member is told before its briefing when the group works in several directories: which
+   * they are, where each is, and that its own session starts in the first. One directory says
+   * nothing: its session already starts there, and its briefing names no directory.
+   */
+  /** Directories after the first, as directories the runtime may also open. */
   #extraDirectories(conversation: ConversationRecord): string[] {
-    return conversation.projectIds.slice(1).flatMap((id) => {
-      const project = this.#projects.get(id);
-      return project === undefined ? [] : [project.path];
-    });
+    return this.#directoriesOf(conversation)
+      .slice(1)
+      .map((one) => one.path);
   }
 
   #projectsNote(conversation: ConversationRecord): string {
-    const projects = conversation.projectIds
-      .map((id) => this.#projects.get(id))
-      .filter((project) => project !== undefined);
-    if (projects.length < 2) return "";
-    const lines = projects.map(
-      (project) =>
-        `- ${project.name === "" ? basename(project.path) : project.name} — ${project.path}`,
+    const directories = this.#directoriesOf(conversation);
+    if (directories.length < 2) return "";
+    const lines = directories.map(
+      (one) => `- ${basename(one.path)} — ${one.path}`,
     );
-    return `[projects in this conversation: ${projects.length}. Your session starts in the first; the others are reached by their paths.]\n${lines.join("\n")}\n\n`;
+    return `[directories in this chat: ${directories.length}. Your session starts in the first; the others are reached by their paths.]\n${lines.join("\n")}\n\n`;
   }
 
   #failure(end: Parameters<typeof explain>[0], agent: AgentSnapshot) {

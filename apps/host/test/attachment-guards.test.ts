@@ -25,6 +25,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { Attachments, storedName } from "../src/attachments";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
 import { Store } from "../src/store";
+import { projectRows } from "./project-rows";
 import { createSite } from "../src/http";
 
 const NOW = 1_800_000_000_000;
@@ -43,12 +44,13 @@ function open(): { attachments: Attachments; root: string; store: Store } {
   );
   const store = new Store(db);
   // A file's row names the place it was uploaded for, so the place has to be there.
-  for (const sql of [
+  store.run(
     "INSERT INTO machine (id, kind, name, created_at) VALUES ('m-1', 'primary', 'Here', 0)",
-    "INSERT INTO project (id, machine_id, path, name, created_at, updated_at) VALUES ('p-1', 'm-1', '/work', 'Work', 0, 0)",
+  );
+  projectRows(db, { id: "p-1", machineId: "m-1", path: "/work", name: "Work" });
+  store.run(
     "INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('c-1', 'p-1', 'group', 'A group', 0, 0)",
-  ])
-    store.run(sql);
+  );
   const attachments = new Attachments(store, {
     dir: join(root, "attachments"),
     now: () => NOW,

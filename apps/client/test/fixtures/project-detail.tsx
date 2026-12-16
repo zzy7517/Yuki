@@ -10,7 +10,7 @@ import type {
   SkillView,
 } from "@eta/client-contracts";
 import { WireError } from "@eta/client-contracts/wire";
-import { mount, signal, Storage, Text, View, windowSize } from "nsh";
+import { mount, signal, Storage, Text, UrlScheme, View, windowSize } from "nsh";
 import { NotificationHost } from "../../src/components/notifications";
 import { Projects } from "../../src/pages/projects/projects";
 import { NewTask } from "../../src/pages/tasks/new-task";
@@ -376,6 +376,23 @@ function Fixture(props: {
     ]);
   /** What the host lists now: a change is kept for the next one, as a host would. */
   let current = props.runs === "yes" ? [...projects, labProject] : projects;
+  const directories = UrlScheme.url()?.includes("multi-dir");
+  if (directories)
+    current = current.map((p) => ({
+      ...p,
+      primaryDirectoryId: "dir-notes",
+      directories: ["notes", "sdk"].map((name, position) => ({
+        id: "dir-" + name,
+        machineId: p.machineId,
+        name,
+        path: "/home/dev/" + name,
+        display: "~/" + name,
+        position,
+        git: true,
+        createdAt: now,
+        updatedAt: now,
+      })),
+    }));
   const list = (entries: ProjectView[]) => {
     current = entries;
     host.state.update((state) => ({
@@ -390,6 +407,7 @@ function Fixture(props: {
     ...state,
     status: "open",
     ops: [
+      ...(directories ? ["projects.addDirectory", "projects.createEmpty"] : []),
       "projects.add",
       "projects.update",
       "tasks.create",
@@ -487,6 +505,20 @@ function Fixture(props: {
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
     log(target, action, args);
     const input = (args ?? {}) as Record<string, unknown>;
+    if (target === "projects" && action === "createEmpty") {
+      const created = project("empty", String(input.name), "", {
+        directories: [],
+        primaryDirectoryId: null,
+      });
+      list([...current, created]);
+      return { project: created } as T;
+    }
+    if (target === "projects" && action === "removeDirectory") {
+      throw new WireError("server", "directory_in_use", {
+        code: "directory_in_use",
+        params: { conversations: 2, tasks: 3 },
+      });
+    }
     if (target === "projects" && action === "update") {
       const id = input.projectId as string;
       if (

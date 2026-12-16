@@ -1,3 +1,4 @@
+import { ProjectDirectories } from "./directories";
 import type {
   BoardTaskStatus,
   ConversationSummary,
@@ -105,7 +106,9 @@ export function ProjectDetail(props: {
   /** An SSH host this host cannot run anything on: said as it is, not as if one did. */
   const remoteIdle = () => Boolean(remote()) && !runsThere();
   /** Whether groups can be made at all: the host has the op, and the machine can run them. */
-  const withGroups = () => host.can("conversations.create") && runsThere();
+  const hasDirectory = () => props.project.directories?.length !== 0;
+  const withGroups = () =>
+    hasDirectory() && host.can("conversations.create") && runsThere();
   const tab = signal<"overview" | "tasks" | "groups">(
     props.layout === "phone" ? "overview" : "tasks",
   );
@@ -141,7 +144,7 @@ export function ProjectDetail(props: {
           (b.lastMessageAt ?? b.updatedAt) - (a.lastMessageAt ?? a.updatedAt),
       );
   const project = () => props.project;
-  /** Its tasks on the board, as the list has them: a task of several projects is under each. */
+  /** Count a task once under the project that owns it, regardless of its directories. */
   const tasks = () =>
     features.tasks()
       ? host
@@ -454,13 +457,48 @@ export function ProjectDetail(props: {
           </View>
         </RailSection>
 
+        <RailSection
+          label={uiText(
+            host.can("projects.addDirectory")
+              ? "workingDirectories"
+              : "projectResources",
+          )}
+          folded={isFolded("resources")}
+          onToggle={() => fold("resources")}
+        >
+          <If
+            when={host.can("projects.addDirectory")}
+            else={
+              <View style={{ paddingVertical: space[8], gap: space[4] }}>
+                <View style={{ ...row, alignItems: "center", gap: space[8] }}>
+                  <Icon
+                    name={project().git === true ? "gitBranch" : "folder"}
+                    size={icon.md}
+                    tone="muted"
+                  />
+                  <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
+                    {project().display}
+                  </Label>
+                </View>
+                <Label variant="caption" tone="muted" mono lines={1}>
+                  {project().path}
+                </Label>
+              </View>
+            }
+          >
+            <ProjectDirectories project={project()} phone={phone()} />
+          </If>
+        </RailSection>
+
         {/* The skills it is given, from the host's library; on another machine, none from here */}
-        <ProjectSkills
-          project={project()}
-          phone={phone()}
-          folded={isFolded("skills")}
-          onToggle={() => fold("skills")}
-        />
+        <If when={hasDirectory()}>
+          <ProjectSkills
+            project={project()}
+            phone={phone()}
+            folded={isFolded("skills")}
+            onToggle={() => fold("skills")}
+          />
+        </If>
 
         {/* What it is, and where */}
         <RailSection
@@ -468,14 +506,20 @@ export function ProjectDetail(props: {
           folded={isFolded("properties")}
           onToggle={() => fold("properties")}
         >
-          <PropertyRow
-            label={uiText("projectType")}
-            value={
-              project().git === true
-                ? uiText("projectKindGit")
-                : uiText("projectKindFolder")
-            }
-          />
+          <If when={hasDirectory()}>
+            <PropertyRow
+              label={uiText(
+                (project().directories?.length ?? 0) > 1
+                  ? "primaryDirectory"
+                  : "projectType",
+              )}
+              value={
+                project().git === true
+                  ? uiText("projectKindGit")
+                  : uiText("projectKindFolder")
+              }
+            />
+          </If>
           <PropertyRow
             label={uiText("projectHostFact")}
             value={remote()?.name ?? uiText("projectThisMachine")}
@@ -484,28 +528,6 @@ export function ProjectDetail(props: {
             label={uiText("projectActivity")}
             value={relativeTime(activityOf(project()))}
           />
-        </RailSection>
-
-        <RailSection
-          label={uiText("projectResources")}
-          folded={isFolded("resources")}
-          onToggle={() => fold("resources")}
-        >
-          <View style={{ paddingVertical: space[8], gap: space[4] }}>
-            <View style={{ ...row, alignItems: "center", gap: space[8] }}>
-              <Icon
-                name={project().git === true ? "gitBranch" : "folder"}
-                size={icon.md}
-                tone="muted"
-              />
-              <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
-                {project().display}
-              </Label>
-            </View>
-            <Label variant="caption" tone="muted" mono lines={1}>
-              {project().path}
-            </Label>
-          </View>
         </RailSection>
       </View>
     </SmoothScroll>
@@ -660,7 +682,7 @@ export function ProjectDetail(props: {
               onOpen={props.onOpenTask}
               onRelatedTask={props.onRelatedTask}
               onClose={props.onCloseTask}
-              canCreate={runsThere()}
+              canCreate={hasDirectory() && runsThere()}
               onCreate={props.onCreateTask}
             />
           </If>

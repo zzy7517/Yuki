@@ -37,30 +37,36 @@ export class TaskChats {
     if (!task) return;
     const executor = executorOf(task);
 
-    const projects = task.workspaces
-      .map((w) => this.projects.get(w.projectId))
-      .filter((p) => p !== undefined);
-    if (!projects.length && task.projectId) {
-      const project = this.projects.get(task.projectId);
-      if (project) projects.push(project);
-    }
-    if (!projects.length) return;
+    // The chat belongs to the task's project and works in the directories the task works in: the
+    // task's own chat, opened where the work is.
+    const project =
+      task.projectId === null ? undefined : this.projects.get(task.projectId);
+    if (project === undefined) return;
+    const directories = task.workspaces
+      .map((w) => project.directories.find((one) => one.id === w.directoryId))
+      .filter((one) => one !== undefined);
+    if (directories.length === 0 && project.primary !== null)
+      directories.push(project.primary);
+    if (directories.length === 0) return;
     const member =
       executor &&
       this.agents.get(executor) &&
-      projects.every(
-        (p) => p.kind !== "agent_home" || p.ownerAgentId === executor,
-      )
+      (project.kind !== "agent_home" || project.ownerAgentId === executor)
         ? executor
         : undefined;
     return this.store.transaction(() => {
       const chat = this.engine.conversations.create(
         {
           name: `#${task.number} ${task.title}`,
-          projectIds: projects.map((p) => p.id),
+          directoryIds: directories.map((one) => one.id),
           agentIds: member ? [member] : [],
         },
-        { taskId, projects, agentOf: (id) => this.agents.get(id) },
+        {
+          taskId,
+          project,
+          directories,
+          agentOf: (id) => this.agents.get(id),
+        },
       );
       const timeline = this.engine.timeline;
       if (mode === "new") {

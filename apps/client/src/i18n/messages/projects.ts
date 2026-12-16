@@ -1,4 +1,54 @@
 export const projectsMessages = {
+  createLogicalProject: ["Create", "创建"],
+  workingDirectories: ["Working directories", "工作目录"],
+  noProjectDirectories: ["No directories", "尚未关联目录"],
+  directoryCount: ["{{count}} directories", "{{count}} 个目录"],
+  needProjectDirectory: [
+    "Link a directory on the project page first",
+    "请先在项目页关联工作目录",
+  ],
+  pickDirectory: ["Select at least one directory", "至少选择一个目录"],
+  startDirectory: ["Start here", "起始目录"],
+  primaryDirectory: ["Primary", "主目录"],
+  makePrimaryDirectory: ["Make primary", "设为主目录"],
+  directoryMoveUp: ["Move up", "上移"],
+  directoryMoveDown: ["Move down", "下移"],
+  manageDirectory: ["Manage {{name}}", "管理 {{name}}"],
+  linkDirectory: ["Link directory", "关联目录"],
+  linkDirectoryNote: [
+    "You can share this directory across projects.",
+    "同一个目录可以关联到多个项目。",
+  ],
+  unlinkDirectory: ["Unlink directory", "解除关联"],
+  unlinkDirectoryNote: [
+    "Unlink {{path}} from this project? Files and other projects stay unchanged.",
+    "要从此项目解除与 {{path}} 的关联吗？文件和其他项目不受影响。",
+  ],
+  directoryInUse: [
+    "Used by {{conversations}} chats and {{tasks}} tasks. This directory must stay linked.",
+    "还有 {{conversations}} 个会话和 {{tasks}} 个任务使用此目录，暂时无法解除关联。",
+  ],
+  directoryChanged: [
+    "Directories changed. Check your selection.",
+    "工作目录已变更，请重新选择",
+  ],
+  directoryMachine: [
+    "Choose a directory on this project's machine",
+    "请选择项目所在机器上的目录",
+  ],
+  newEmptyProject: ["Create empty project", "创建空项目"],
+  ngOneProject: [
+    "Choose a project or skip for a general chat",
+    "选择一个项目，或跳过创建自由聊天",
+  ],
+  ngOneGroupProject: [
+    "Choose one project for this group chat",
+    "选择群聊所属的项目",
+  ],
+  ngDirectoryOrder: [
+    "Select in order. Sessions start in the first directory.",
+    "按顺序选择，成员从第一个目录开始工作。",
+  ],
   /* The list */
   projectsSearch: ["Search projects", "搜索项目"],
   projectsSearchPlaceholder: ["Name or path", "名称或路径"],

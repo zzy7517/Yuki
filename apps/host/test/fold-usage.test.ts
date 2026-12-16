@@ -17,6 +17,7 @@ import {
 import { Sessions } from "../src/sessions";
 import { type Row, Store } from "../src/store";
 import { parseModelsDevApi, PriceCatalog } from "../src/usage/pricing";
+import { projectRows } from "./project-rows";
 import { puppet } from "./world";
 
 function usageEvent(
@@ -430,12 +431,13 @@ describe("fold usage across normal rounds, compaction, and counter resets", () =
         now,
         now,
       );
-      store.run(
-        "INSERT OR IGNORE INTO project (id, machine_id, path, name, created_at, updated_at) VALUES ('proj-1', 'm1', ?, 'p1', ?, ?)",
-        dir,
-        now,
-        now,
-      );
+      projectRows(db, {
+        id: "proj-1",
+        machineId: "m1",
+        path: dir,
+        name: "p1",
+        at: now,
+      });
       store.run(
         "INSERT OR IGNORE INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('conv-1', 'proj-1', 'group', 'Chat', ?, ?)",
         now,

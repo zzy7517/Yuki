@@ -2425,7 +2425,7 @@ describe("on the host", () => {
       // Recorded still, with its machine and its path; and nothing else is done with the machine.
       expect(
         world.host.store.all<{ machine_id: string; path: string }>(
-          "SELECT machine_id, path FROM project WHERE id = ?",
+          "SELECT machine_id, path FROM directory WHERE id IN (SELECT directory_id FROM project_directory WHERE project_id = ?)",
           project.id,
         ),
       ).toEqual([{ machine_id: host.machineId, path: join(home, "srv") }]);

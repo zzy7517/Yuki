@@ -42,7 +42,9 @@ import type {
 import type { Agents } from "../agents";
 import type { Attachments } from "../attachments";
 import type { Conversations } from "../conversations/store";
+import type { Projects } from "../projects";
 import type { Store } from "../store";
+import { Refusal } from "../wire";
 import { statusEntry, TASK_STATUSES } from "@eta/client-contracts";
 import { branchOf, taskNumberIn } from "@yuki/reposcan";
 import { assigneeScopeFor, resolveAssignee } from "./assignee";
@@ -102,7 +104,7 @@ export interface TaskRuns {
    */
   release: (task: {
     id: string;
-    workspaces: readonly { projectId: string; path: string | null }[];
+    workspaces: readonly { directoryId: string; path: string | null }[];
   }) => void;
   /** Whether a run of the task is starting or going. */
   active: (taskId: string) => boolean;
@@ -162,6 +164,8 @@ interface TaskBoardDeps {
   /** The runs of tasks (`runs.ts`): what a page lists, and whether one is still going. */
   runs: Pick<TaskRunStore, "ofTask" | "openOf" | "get">;
   conversations: Pick<Conversations, "get" | "participants">;
+  /** The project a task belongs to, and the directories it may work in. */
+  projects: Pick<Projects, "get" | "directory">;
   /** Who an assignee is: the caller names it, the task keeps the agent's id. */
   agents: Pick<Agents, "get" | "list">;
   /**
@@ -183,7 +187,7 @@ const graphTaskOf = (task: TaskRecord): GraphTask => ({
   parentId: task.parentId,
   branch: task.worktreeBranch,
   workspaces: task.workspaces.map((one) => ({
-    projectId: one.projectId,
+    directoryId: one.directoryId,
     branch: one.branch,
   })),
 });
@@ -258,9 +262,12 @@ const viewOf = (task: TaskRecord, graph: TaskGraph): BoardTaskView => ({
   // Said here too (Yuki's own), so a page can pick a project's tasks out of the list without
   // opening each one.
   projectId: task.projectId,
+  // A task belongs to one project, counted once there, however many of its directories the task
+  // works in. `directoryIds` is where it works; `projectIds` is kept for a client older than it.
+  ...(task.projectId === null ? {} : { projectIds: [task.projectId] }),
   ...(task.workspaces.length === 0
     ? {}
-    : { projectIds: task.workspaces.map((one) => one.projectId) }),
+    : { directoryIds: task.workspaces.map((one) => one.directoryId) }),
   workspaceMode: task.workspaceMode,
   runStatus: task.runStatus,
   runStartedAt: task.runStartedAt,
@@ -362,17 +369,17 @@ export class TaskBoard {
    */
   baseFor(
     task: TaskRecord,
-    projectId: string | null = task.projectId,
+    directoryId: string | null = task.workspaces[0]?.directoryId ?? null,
   ): { base: string | null; why?: string } {
     // A base that names a task (`#N`, kept as that task's default branch name) is the branch that
     // task's worktree is on now: it may have taken another of its names since the base was written.
     if (
-      projectId !== null &&
-      projectId === task.projectId &&
+      directoryId !== null &&
+      directoryId === task.workspaces[0]?.directoryId &&
       task.baseBranch !== null
     )
       return { base: this.#branchNow(task.baseBranch) };
-    const derived = this.graph().derivedBase(task.id, projectId);
+    const derived = this.graph().derivedBase(task.id, directoryId);
     if (derived.kind !== "branch") return { base: null };
     return {
       base: derived.branch,
@@ -408,31 +415,68 @@ export class TaskBoard {
   /* ---------------------------------------------------------------- changes */
 
   /**
-   * The projects a task of a call works in, the first first, and where it starts: its parent's,
-   * for a subtask works where its parent does; else the conversation's, all of them or the ones
-   * the call picked out of those; else the one the call names (a task made from a project's page).
-   * Asked by the caller to check the executors and the machines before anything is written, and by
-   * `make`, so the rule is written once.
+   * The directories a task of a call works in, the first first, and the project it belongs to: its
+   * parent's, for a subtask works where its parent does; else the project the call names, with the
+   * directories it picked out of that project's (its primary one alone when it names none, as a
+   * task made from a project's page, and as a draft a chat of one project dispatches to another);
+   * else the conversation's, all of them or the ones the call picked out of those. Asked by the
+   * caller to check the executors and the machines before anything is written, and by `make`, so
+   * the rule is written once.
    */
   whereTheyWork(input: {
     parent?: string | undefined;
     conversationId?: string | undefined;
     /** Explicit project to work in when there is no parent (a project-page task, or a cross-project dispatch). */
     projectId?: string | undefined;
-    /** Some of the conversation's projects to work in; read only when there is no parent and no explicit projectId. */
-    projectIds?: readonly string[] | undefined;
-  }): { projectId: string; projectIds: string[] } {
+    /**
+     * Some of the directories to work in, out of the ones the project above has; read when there is
+     * no parent.
+     */
+    directoryIds?: readonly string[] | undefined;
+  }): { projectId: string; directoryIds: string[] } {
     const parent =
       input.parent === undefined || input.parent.trim() === ""
         ? undefined
         : this.#named(input.parent);
-    if (parent !== undefined && parent.workspaces.length > 0)
+    if (
+      parent !== undefined &&
+      parent.projectId !== null &&
+      parent.workspaces.length > 0
+    )
       return {
-        projectId: parent.workspaces[0]!.projectId,
-        projectIds: parent.workspaces.map((one) => one.projectId),
+        projectId: parent.projectId,
+        directoryIds: parent.workspaces.map((one) => one.directoryId),
       };
-    if (input.projectId !== undefined)
-      return { projectId: input.projectId, projectIds: [input.projectId] };
+    if (input.projectId !== undefined) {
+      const project = this.#deps.projects.get(input.projectId);
+      if (project === undefined)
+        throw new Refusal(
+          "unknown_project",
+          `no project is ${input.projectId}`,
+          {
+            id: input.projectId,
+          },
+        );
+      const asked = [...new Set(input.directoryIds ?? [])];
+      if (asked.length === 0) {
+        const first = project.directories[0];
+        if (first === undefined)
+          throw new Refusal(
+            "project_has_no_directory",
+            `${project.name} works in no directory: add one to the project before working in it.`,
+            { projectId: project.id },
+          );
+        return { projectId: project.id, directoryIds: [first.id] };
+      }
+      for (const id of asked)
+        if (!project.directories.some((one) => one.id === id))
+          throw new Refusal(
+            "directory_not_in_project",
+            `${id} is not one of ${project.name}'s directories: a task works in the directories of its project.`,
+            { projectId: project.id, directoryId: id },
+          );
+      return { projectId: project.id, directoryIds: asked };
+    }
     const conversationId =
       this.#conversation(input.conversationId) ??
       parent?.conversationId ??
@@ -443,16 +487,18 @@ export class TaskBoard {
         ? undefined
         : this.#deps.conversations.get(conversationId);
     if (conversation !== undefined) {
-      const bound = conversation.projectIds;
-      const asked = [...new Set(input.projectIds ?? [])];
+      const bound = conversation.directoryIds;
+      const asked = [...new Set(input.directoryIds ?? [])];
       if (asked.length === 0)
-        return { projectId: bound[0]!, projectIds: [...bound] };
+        return { projectId: conversation.projectId, directoryIds: [...bound] };
       for (const id of asked)
         if (!bound.includes(id))
-          throw new Error(
-            `this conversation does not work in ${id}: a task works in the projects of its conversation`,
+          throw new Refusal(
+            "directory_not_in_conversation",
+            `this chat does not work in ${id}: a task works in the directories of its chat.`,
+            { conversationId: conversation.id, directoryId: id },
           );
-      return { projectId: asked[0]!, projectIds: asked };
+      return { projectId: conversation.projectId, directoryIds: asked };
     }
     throw new Error(
       "a task needs a project to work in: give it a parent, or a conversation in a project",
@@ -481,8 +527,8 @@ export class TaskBoard {
       conversationId?: string | undefined;
       /** The project they work in when there is no parent and no conversation. */
       projectId?: string | undefined;
-      /** Some of the conversation's projects to work in, when there is no parent; absent is all. */
-      projectIds?: readonly string[] | undefined;
+      /** Some of the conversation's (or the project's) directories to work in; absent is all of them. */
+      directoryIds?: readonly string[] | undefined;
       /** Start once what they wait for is there, or keep them in the backlog. */
       status?: string | undefined;
       /** Where they work; absent is the parent's, else what `workspaceFor` chose for the conversation or the project. */
@@ -514,11 +560,11 @@ export class TaskBoard {
       parent?.conversationId ??
       parent?.originConversationId ??
       undefined;
-    const { projectId, projectIds } = this.whereTheyWork({
+    const { projectId, directoryIds } = this.whereTheyWork({
       parent: input.parent,
       conversationId: input.conversationId,
       projectId: input.projectId,
-      projectIds: input.projectIds,
+      directoryIds: input.directoryIds,
     });
     const workspace = input.workspace ?? parent?.workspaceMode ?? "local";
     const scope = assigneeScopeFor(conversationId, this.#deps.conversations);
@@ -534,9 +580,8 @@ export class TaskBoard {
       );
       if (assigneeAgent === undefined)
         throw new Error(`task ${index + 1} needs an executor`);
-      // Whoever works in a project is to run on its machine: asked of every project it works in.
-      for (const one of projectIds)
-        this.#deps.executorFits?.(assigneeAgent, one);
+      // Whoever works in a project is to run on its machine: asked of the project it works in.
+      this.#deps.executorFits?.(assigneeAgent, projectId);
       for (const at of [
         ...(entry.after ?? []),
         ...(entry.under === undefined ? [] : [entry.under]),
@@ -572,7 +617,7 @@ export class TaskBoard {
             : { createdByAgent: input.madeBy }),
           conversationId,
           projectId,
-          projectIds,
+          directoryIds,
           workspaceMode: workspace,
           baseBranch: entry.base,
         }),
@@ -944,14 +989,14 @@ export class TaskBoard {
     });
   }
 
-  /** The worktree a run made for the task in one of its projects. */
+  /** The worktree a run made for the task in one of its directories. */
   setWorktree(
     id: string,
-    projectId: string,
+    directoryId: string,
     path: string,
     branch: string,
   ): void {
-    this.#deps.tasks.setWorktree(id, projectId, path, branch);
+    this.#deps.tasks.setWorktree(id, directoryId, path, branch);
     this.#commit(id, "changed", () => undefined);
   }
 
@@ -1488,7 +1533,7 @@ export class TaskBoard {
     // Each project's base is worked out as a run of it would find it; the first one's is what the
     // task was given, as its own `workspace` has always said.
     const baseIn = (at: string): TaskBaseBranch =>
-      at === projectId && baseBranch !== null
+      at === workspaces[0]?.directoryId && baseBranch !== null
         ? baseBranch
         : this.baseFor(task, at).base;
     const executionConversationId = this.#deps.chats.id(task.id);
@@ -1511,9 +1556,11 @@ export class TaskBoard {
         ? {}
         : {
             workspaces: workspaces.map((one) => ({
-              projectId: one.projectId,
+              // A task's directories are its own project's, so each row says that one.
+              projectId: projectId ?? "",
+              directoryId: one.directoryId,
               mode: workspaceMode,
-              base: baseIn(one.projectId),
+              base: baseIn(one.directoryId),
               path: one.path,
               branch: one.branch,
             })),

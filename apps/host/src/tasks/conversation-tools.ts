@@ -192,16 +192,15 @@ export function conversationTools(
   };
   const nameOf = (agentId: string): string =>
     deps.agentOf(agentId)?.name ?? "a deleted agent";
-  const projectIds = (): string[] => [...conversation().projectIds];
-  const projectOf = (id: string) => deps.projects.get(id);
-  const boundProjects = (): ProjectRecord[] =>
-    projectIds()
-      .map((id) => projectOf(id))
-      .filter((one): one is ProjectRecord => one !== undefined);
+  /** The directories this chat works in, in its order. */
+  const directoryIds = (): string[] => [...conversation().directoryIds];
+  /** The project this chat belongs to. */
+  const boundProject = (): ProjectRecord | undefined =>
+    deps.projects.get(conversation().projectId);
   /** A general chat lives in its agent's own `agent_home` rather than in a code project. */
   const isGeneralChat = (): boolean => {
-    const bound = boundProjects();
-    return bound.length > 0 && bound.every((one) => one.kind === "agent_home");
+    const project = boundProject();
+    return project !== undefined && project.kind === "agent_home";
   };
   /** All active code projects on this host (non-`agent_home`, non-archived). */
   const codeProjects = (): ProjectRecord[] =>
@@ -241,7 +240,7 @@ export function conversationTools(
     if (matches.length === 1) return matches[0]!;
     if (matches.length > 1) {
       const candidates = matches
-        .map((one) => `${one.name} (${one.id}, ${one.path})`)
+        .map((one) => `${one.name} (${one.id}, ${one.primary?.path ?? ""})`)
         .join("; ");
       throw new Error(
         `project "${wanted}" is ambiguous; pass the project id instead: ${candidates}`,
@@ -261,14 +260,15 @@ export function conversationTools(
     machineId: string | null;
   }): string | undefined => {
     const machine = machineOf(agent);
-    if (!isGeneralChat()) {
-      for (const id of projectIds()) {
-        const project = projectOf(id);
-        if (project === undefined) continue;
-        if (project.machineId !== machine)
-          return `${deps.machineName(machine)} is where it runs, and this chat works in ${project.name} on ${deps.machineName(project.machineId)}`;
-      }
-    }
+    // A general chat lives in its agent's own directory, which is no machine's project: work
+    // proposed from it is a code project's, and the board asks of that one.
+    const project = boundProject();
+    if (
+      project !== undefined &&
+      project.kind !== "agent_home" &&
+      project.machineId !== machine
+    )
+      return `${deps.machineName(machine)} is where it runs, and this chat works in ${project.name} on ${deps.machineName(project.machineId)}`;
     if (!isMachineOnline(machine))
       return `${deps.machineName(machine)} is offline`;
     return undefined;
@@ -288,7 +288,7 @@ export function conversationTools(
         if (all.length === 0) return "This host has no projects.";
         const lines = all.map(
           (one) =>
-            `- ${one.name} (${one.id}), ${one.path}, on ${deps.machineName(one.machineId)} (${isMachineOnline(one.machineId) ? "online" : "offline"})`,
+            `- ${one.name} (${one.id}), ${one.primary?.path ?? "no directory"}, on ${deps.machineName(one.machineId)} (${isMachineOnline(one.machineId) ? "online" : "offline"})`,
         );
         return `Projects of this host:\n${lines.join("\n")}`;
       } catch (error) {
@@ -431,7 +431,7 @@ export function conversationTools(
             limit > 100)
         )
           throw new Error("limit is a whole number from 1 to 100");
-        const mine = new Set(current.projectIds);
+        const mine = current.projectId;
         const tasks = board
           .list({ archived: includeClosed ? "include" : undefined })
           .filter((task) => {
@@ -439,7 +439,7 @@ export function conversationTools(
               return false;
             if (
               scope === "project" &&
-              !projectsOf(task).some((id) => mine.has(id))
+              !projectsOf(task).some((id) => id === mine)
             )
               return false;
             if (!includeClosed && task.status === "done") return false;
@@ -569,12 +569,7 @@ export function conversationTools(
         if (askedProject !== "") {
           targetProject = resolveProject(askedProject);
           if (parent !== undefined) {
-            const parentProjects =
-              parent.workspaces.length > 0
-                ? parent.workspaces.map((one) => one.projectId)
-                : parent.projectId === null
-                  ? []
-                  : [parent.projectId];
+            const parentProjects = projectsOf(parent);
             if (
               parentProjects.length > 0 &&
               !parentProjects.includes(targetProject.id)

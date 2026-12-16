@@ -90,7 +90,9 @@ async function yard(): Promise<Yard> {
     const made = tasks[0]!;
     return { id: made.id, number: made.number };
   };
-  const root = join(world.dataDir, "worktrees", project.id);
+  // A task's worktree is made under the directory it works in, which has an id of its own.
+  const directoryId = project.primaryDirectoryId!;
+  const root = join(world.dataDir, "worktrees", directoryId);
   const place: Yard["place"] = (one, options = {}) => {
     const path = join(root, `task-${one.number}`);
     mkdirSync(dirname(path), { recursive: true });
@@ -98,11 +100,11 @@ async function yard(): Promise<Yard> {
     git(repo, "worktree", "add", "--quiet", path, "-b", branch);
     if (options.dirty === true) writeFileSync(join(path, "work.txt"), "work\n");
     const { changes } = world.host.store.run(
-      "UPDATE task_workspace SET path = ?, branch = ? WHERE task_id = ? AND project_id = ?",
+      "UPDATE task_workspace SET path = ?, branch = ? WHERE task_id = ? AND directory_id = ?",
       path,
       branch,
       one.id,
-      project.id,
+      directoryId,
     );
     expect(changes).toBe(1);
     return path;

@@ -1,3 +1,5 @@
+import { DirectoryPicker } from "../projects/directories";
+import { createDirectoryChoice } from "../projects/directory-choice";
 import type { TaskResults } from "@eta/client-contracts";
 import type { JSX } from "nsh";
 import { signal, View } from "nsh";
@@ -95,6 +97,10 @@ export function NewTask(props: {
     return pickedProject();
   };
   const free = () => isFree(effectiveGroup()?.projectId ?? "");
+  const directories = createDirectoryChoice(
+    () => host.projects().find((p) => p.id === shownProjectId()),
+    () => (free() ? undefined : effectiveGroup()?.directoryIds),
+  );
   const projectMachineId = () => {
     const projectId = free()
       ? (selectedParent()?.projectId ?? shownProjectId())
@@ -149,6 +155,7 @@ export function NewTask(props: {
     minWidth: 0,
   });
   const ready = () =>
+    (!!parent() || directories.valid()) &&
     (!free() || !!parent() || !!shownProjectId()) &&
     !!title().trim() &&
     !!executor() &&
@@ -194,6 +201,7 @@ export function NewTask(props: {
         ],
         status: start() === "backlog" ? "backlog" : "todo",
         ...(projId ? { projectId: projId } : {}),
+        ...(!parent() ? directories.args() : {}),
         conversationId: convId || undefined,
       }),
     );
@@ -339,6 +347,11 @@ export function NewTask(props: {
               </Each>
             </ActionMenu>
           </NewTaskRow>
+          <If when={!parent() && directories.visible()}>
+            <NewTaskRow label={uiText("workingDirectories")}>
+              <DirectoryPicker choice={directories} phone={props.phone} />
+            </NewTaskRow>
+          </If>
           <NewTaskRow label={uiText("newTaskIn")}>
             <ActionMenu
               label={uiText("newTaskIn")}

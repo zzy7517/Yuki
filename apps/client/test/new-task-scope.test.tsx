@@ -5,6 +5,31 @@ const fixture = "./fixtures/new-task-scope.tsx";
 const created = (app: Awaited<ReturnType<typeof open>>) =>
   app.texts().find((text) => text.startsWith("Calls: tasks.create")) ?? "";
 
+test("a task can narrow the group to its second directory without offering other project directories", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "eta://fixture/multi-dir",
+  });
+  await app.waitFor("label:In");
+  await app.press("label:In");
+  await app.press("label:Design");
+  await app.waitFor("label:Working directories");
+  await app.press("label:Working directories");
+  await app.waitFor("label:~/sdk");
+  expect(app.shows("label:~/ops")).toBe(false);
+  await app.press("label:~/web");
+  await app.keyboard.press("escape");
+  await app.type("label:Title", "Review SDK");
+  await app.press("label:Create");
+  await app.waitUntil(() => created(app) !== "");
+  const args = JSON.parse(created(app).slice("Calls: tasks.create ".length));
+  expect(args.directoryIds).toEqual(["sdk"]);
+  expect(args.conversationId).toBe("grp-lin");
+});
+
 test("picking a group keeps every agent on this machine as an executor", async () => {
   const app = await open(fixture, {
     platform: "macos",

@@ -252,7 +252,7 @@ export class Agents {
 
   view(record: AgentRecord, status: AgentStatus = "idle"): AgentView {
     const home = this.#projects.homeOf(record.id);
-    const homePath = home?.path ?? join(this.home, record.id);
+    const homePath = home?.primary?.path ?? join(this.home, record.id);
     return {
       id: record.id,
       name: record.name,

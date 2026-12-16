@@ -19,6 +19,7 @@ import { WorkspacePanel } from "./workspace-panel";
 type DockProps = {
   owner: { taskId: string } | { conversationId: string };
   ids: string[];
+  byDirectory?: boolean;
   layout: Layout;
   close: () => void;
 };
@@ -32,6 +33,7 @@ export function WorkspaceDock(props: DockProps) {
       <Projects
         owner={props.owner}
         ids={props.ids}
+        byDirectory={props.byDirectory}
         layout={props.layout}
         close={props.close}
       />
@@ -76,6 +78,14 @@ function Projects(props: DockProps) {
   const chosen = signal("");
   const id = () => (props.ids.includes(chosen()) ? chosen() : props.ids[0]);
   const name = (key: string) => {
+    if (props.byDirectory) {
+      const owner = host
+        .projects()
+        .find((p) => p.directories?.some((d) => d.id === key));
+      if (owner?.kind === "agent_home") return uiText("workspaceHome");
+      const directory = owner?.directories?.find((d) => d.id === key);
+      return directory?.display ?? key;
+    }
     const project = host.projects().find((p) => p.id === key);
     if (!project) return key;
     if (
@@ -114,7 +124,9 @@ function Projects(props: DockProps) {
       <If when={id()}>
         <If when={props.ids.length > 1} else={label()}>
           <LayoutSelect
-            accessibilityLabel={uiText("workspaceProject")}
+            accessibilityLabel={uiText(
+              props.byDirectory ? "workingDirectories" : "workspaceProject",
+            )}
             items={props.ids.map((key) => ({ value: key, title: name(key) }))}
             value={id()}
             trigger={label()}
@@ -122,7 +134,14 @@ function Projects(props: DockProps) {
           />
         </If>
         <Each
-          of={[{ ...props.owner, projectId: id()! }]}
+          of={[
+            {
+              ...props.owner,
+              ...(props.byDirectory
+                ? { directoryId: id()! }
+                : { projectId: id()! }),
+            },
+          ]}
           key={(target) => JSON.stringify([host.address()?.origin, target])}
         >
           {(target) => <WorkspacePanel target={target()} />}

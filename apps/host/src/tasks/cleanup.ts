@@ -46,8 +46,9 @@ import {
   type WorktreeTaking,
 } from "@yuki/reposcan";
 import { newId, type Row, type Store } from "../store";
-import type { ProjectRecord } from "../projects";
+import type { DirectoryRecord, ProjectRecord } from "../projects";
 import type { Settings } from "../settings";
+import { basename } from "node:path";
 import type { TaskRecord } from "./store";
 
 /** What a rule that counts days needs of a task: when it last moved. */
@@ -245,7 +246,7 @@ interface WorkspaceCleanupDeps {
   /** Let go the sessions of a task whose worktree is gone, so nothing works in a directory removed. */
   letGo: (taskId: string) => void;
   /** The path a task's workspace is cleared from once the directory is gone. */
-  clearWorktree: (taskId: string, projectId: string) => void;
+  clearWorktree: (taskId: string, directoryId: string) => void;
   settings: Pick<Settings, "get" | "set">;
   store: Store;
   /** The worktrees' root of this host: what a leftover of the local machine is found under. */
@@ -263,8 +264,8 @@ const SETTINGS_KEY = "workspaces.cleanup";
 const LOOK_DELAY_MS = 1_500;
 
 /** One workspace's key: a task's, or a leftover's. */
-const taskKey = (taskId: string, projectId: string): string =>
-  `task:${taskId}:${projectId}`;
+const taskKey = (taskId: string, directoryId: string): string =>
+  `task:${taskId}:${directoryId}`;
 const leftoverKey = (machineId: string, path: string): string =>
   `leftover:${machineId}:${path}`;
 
@@ -290,7 +291,7 @@ interface RunRow extends Row {
 /** What a worktree a task claims is, before its machine is asked anything. */
 interface Claimed {
   task: TaskRecord;
-  projectId: string;
+  directoryId: string;
   path: string;
   branch: string | null;
   base: string | null;
@@ -461,8 +462,11 @@ export class WorkspaceCleanup {
     return this.#deps.machines().find((one) => one.id === id);
   }
 
-  #project(id: string): ProjectRecord | undefined {
-    return this.#deps.projects().find((one) => one.id === id);
+  /** The directory a workspace is of, by its id: its machine, its path, and the project that lists it. */
+  #directory(id: string): DirectoryRecord | undefined {
+    for (const project of this.#deps.projects())
+      for (const one of project.directories) if (one.id === id) return one;
+    return undefined;
   }
 
   /** The worktrees every task claims, one per project it works in. */
@@ -473,7 +477,7 @@ export class WorkspaceCleanup {
         if (workspace.path === null) continue;
         out.push({
           task,
-          projectId: workspace.projectId,
+          directoryId: workspace.directoryId,
           path: workspace.path,
           branch: workspace.branch,
           base: task.baseBranch,
@@ -489,10 +493,10 @@ export class WorkspaceCleanup {
     const settings = this.settings();
     const out: WorkspaceView[] = [];
     for (const one of this.#claimed()) {
-      const project = this.#project(one.projectId);
-      if (project === undefined) continue;
-      const machine = this.#machine(project.machineId);
-      const key = taskKey(one.task.id, one.projectId);
+      const directory = this.#directory(one.directoryId);
+      if (directory === undefined) continue;
+      const machine = this.#machine(directory.machineId);
+      const key = taskKey(one.task.id, one.directoryId);
       out.push({
         key,
         kind: "task",
@@ -502,10 +506,11 @@ export class WorkspaceCleanup {
         status: one.task.status,
         archived:
           one.task.archivedAt !== null && one.task.archivedAt !== undefined,
-        projectId: project.id,
-        projectName: project.name,
-        machineId: project.machineId,
-        machineName: machine?.name ?? project.machineId,
+        projectId: one.task.projectId,
+        directoryId: directory.id,
+        projectName: basename(directory.path),
+        machineId: directory.machineId,
+        machineName: machine?.name ?? directory.machineId,
         path: one.path,
         branch: one.branch,
         updatedAt: one.task.updatedAt,
@@ -538,7 +543,7 @@ export class WorkspaceCleanup {
     for (const leftover of this.#leftovers) {
       const machine = this.#machine(leftover.machineId);
       const key = leftoverKey(leftover.machineId, leftover.path);
-      const project = this.#project(leftover.projectId);
+      const directory = this.#directory(leftover.projectId);
       out.push({
         key,
         kind: "leftover",
@@ -547,8 +552,9 @@ export class WorkspaceCleanup {
         title: null,
         status: null,
         archived: false,
-        projectId: leftover.projectId,
-        projectName: project?.name ?? null,
+        projectId: null,
+        directoryId: leftover.projectId,
+        projectName: directory === undefined ? null : basename(directory.path),
         machineId: leftover.machineId,
         machineName: machine?.name ?? leftover.machineId,
         path: leftover.path,
@@ -667,11 +673,11 @@ export class WorkspaceCleanup {
       // Every worktree any machine holds, by machine, so each is asked once.
       const byMachine = new Map<string, Claimed[]>();
       for (const one of this.#claimed()) {
-        const project = this.#project(one.projectId);
-        if (project === undefined) continue;
-        const list = byMachine.get(project.machineId) ?? [];
+        const directory = this.#directory(one.directoryId);
+        if (directory === undefined) continue;
+        const list = byMachine.get(directory.machineId) ?? [];
         list.push(one);
-        byMachine.set(project.machineId, list);
+        byMachine.set(directory.machineId, list);
       }
       this.#scanState.total = online.reduce(
         (all, machine) => all + (byMachine.get(machine.id)?.length ?? 0),
@@ -680,12 +686,14 @@ export class WorkspaceCleanup {
       for (const machine of online) {
         const claimed = byMachine.get(machine.id) ?? [];
         for (const one of claimed) {
-          const project = this.#project(one.projectId);
-          const key = taskKey(one.task.id, one.projectId);
+          const directory = this.#directory(one.directoryId);
+          const key = taskKey(one.task.id, one.directoryId);
           const facts = await machine
             .inspect({
               path: one.path,
-              ...(project === undefined ? {} : { projectPath: project.path }),
+              ...(directory === undefined
+                ? {}
+                : { projectPath: directory.path }),
               ...(one.base === null ? {} : { base: one.base }),
             })
             .catch((error: unknown) => {
@@ -704,7 +712,7 @@ export class WorkspaceCleanup {
             scanned += 1;
             // A directory that is gone is not a workspace any more: the path it was kept at goes.
             if (facts.state === "missing")
-              this.#deps.clearWorktree(one.task.id, one.projectId);
+              this.#deps.clearWorktree(one.task.id, one.directoryId);
           }
           this.#scanState.done += 1;
           this.#deps.onChange?.();
@@ -782,10 +790,12 @@ export class WorkspaceCleanup {
       const wanted = only === undefined ? undefined : new Set(only);
       for (const one of this.#claimed()) {
         if (wanted !== undefined && !wanted.has(one.task.id)) continue;
-        const key = taskKey(one.task.id, one.projectId);
-        const project = this.#project(one.projectId);
+        const key = taskKey(one.task.id, one.directoryId);
+        const directory = this.#directory(one.directoryId);
         const machine =
-          project === undefined ? undefined : this.#machine(project.machineId);
+          directory === undefined
+            ? undefined
+            : this.#machine(directory.machineId);
         // A machine that is not linked, and a task a run is in, are said no without a read.
         const quick = this.#judgeWithoutReading(one, machine, settings);
         if (quick !== undefined) {
@@ -865,12 +875,12 @@ export class WorkspaceCleanup {
     machine: WorkspaceMachine,
     settings: WorkspaceCleanupSettings,
   ): Promise<{ verdict: WorkspaceVerdict; facts: WorkspaceFactsView } | null> {
-    const key = taskKey(one.task.id, one.projectId);
-    const project = this.#project(one.projectId);
+    const key = taskKey(one.task.id, one.directoryId);
+    const directory = this.#directory(one.directoryId);
     const facts = await machine
       .inspect({
         path: one.path,
-        ...(project === undefined ? {} : { projectPath: project.path }),
+        ...(directory === undefined ? {} : { projectPath: directory.path }),
         ...(one.base === null ? {} : { base: one.base }),
       })
       .catch((error: unknown) => {
@@ -885,7 +895,7 @@ export class WorkspaceCleanup {
     const view = asView(facts);
     this.#facts.set(key, { facts: view, checkedAt: this.#now() });
     if (view.state === "missing")
-      this.#deps.clearWorktree(one.task.id, one.projectId);
+      this.#deps.clearWorktree(one.task.id, one.directoryId);
     const verdict = verdictOf(
       {
         kind: "task",
@@ -938,16 +948,16 @@ export class WorkspaceCleanup {
     deleteBranch: boolean,
     discardChanges: boolean,
   ): Promise<WorkspaceCleanupRunRow> {
-    const key = taskKey(one.task.id, one.projectId);
-    const project = this.#project(one.projectId);
-    // The task's sessions work from its first project's worktree (`TaskRecord.projectId`): when
+    const key = taskKey(one.task.id, one.directoryId);
+    const directory = this.#directory(one.directoryId);
+    // The task's sessions work from its first directory's worktree: when
     // that one is gone they have nowhere to be, though a worktree of the task in another project
     // is still there. When the last one goes, they have nowhere to be whatever.
     const nowhere =
-      one.task.projectId === one.projectId ||
+      one.task.workspaces[0]?.directoryId === one.directoryId ||
       one.task.workspaces.every(
         (workspace) =>
-          workspace.projectId === one.projectId || workspace.path === null,
+          workspace.directoryId === one.directoryId || workspace.path === null,
       );
     if (this.#deps.running(one.task.id))
       return { key, outcome: "kept", cause: "run-going" };
@@ -955,7 +965,7 @@ export class WorkspaceCleanup {
     try {
       const took = await machine.take({
         path: one.path,
-        ...(project === undefined ? {} : { projectPath: project.path }),
+        ...(directory === undefined ? {} : { projectPath: directory.path }),
         ...(one.branch === null ? {} : { branch: one.branch }),
         ...(one.base === null ? {} : { base: one.base }),
         ...(discardChanges ? { discardChanges: true } : {}),
@@ -992,8 +1002,8 @@ export class WorkspaceCleanup {
 
   /** What the bookkeeping of a worktree that is gone: its path, its facts, its sessions. */
   #forget(one: Claimed, nowhere: boolean): void {
-    this.#deps.clearWorktree(one.task.id, one.projectId);
-    this.#facts.delete(taskKey(one.task.id, one.projectId));
+    this.#deps.clearWorktree(one.task.id, one.directoryId);
+    this.#facts.delete(taskKey(one.task.id, one.directoryId));
     // A session whose working directory was in there has nowhere to be: it is let go, once the
     // worktree the task's sessions work from is gone.
     if (nowhere) this.#deps.letGo(one.task.id);
@@ -1019,7 +1029,7 @@ export class WorkspaceCleanup {
     for (const key of keys) {
       if (key.startsWith("task:")) {
         const one = this.#claimed().find(
-          (it) => taskKey(it.task.id, it.projectId) === key,
+          (it) => taskKey(it.task.id, it.directoryId) === key,
         );
         if (one === undefined) {
           // Taken by a rule between the list and the press: nothing to do, and nothing wrong.
@@ -1048,9 +1058,9 @@ export class WorkspaceCleanup {
     settings: WorkspaceCleanupSettings,
     options: RemovalOptions,
   ): Promise<WorkspaceCleanupRunRow> {
-    const project = this.#project(one.projectId);
+    const directory = this.#directory(one.directoryId);
     const machine =
-      project === undefined ? undefined : this.#machine(project.machineId);
+      directory === undefined ? undefined : this.#machine(directory.machineId);
     if (machine === undefined || !machine.online)
       return { key, outcome: "kept", cause: "machine-offline" };
     if (this.#deps.running(one.task.id))
