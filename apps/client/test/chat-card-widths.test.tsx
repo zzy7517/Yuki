@@ -146,9 +146,9 @@ test("classic windows change the frame without losing the chat or the settings d
   expect(app.shows("id:window-minimize")).toBe(false);
   expect(app.shows("id:caption-chat")).toBe(true);
   expect(app.shows("label:Show panel")).toBe(true);
-  await app.press("label:Show panel");
-  await app.waitFor("label:Hide panel");
-  await app.press("label:Hide panel");
+  await app.press("id:panel-header-toggle >> label:Show panel");
+  await app.waitFor("id:panel-header-toggle >> label:Hide panel");
+  await app.press("id:panel-header-toggle >> label:Hide panel");
   expect(app.storage()["eta.panel.explorer.open"]).toBe("false");
   expect(app.storage()["eta.panel.open"]).toBe(undefined);
   const status = app.layout("id:island-capsule")!;
