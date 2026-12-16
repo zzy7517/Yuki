@@ -19,6 +19,7 @@ import {
   textFaces,
   textStyle,
 } from "../../../components";
+import { createFieldValidation, FormField } from "../../../ui/input";
 import { DownloadProgressBar } from "../../../components/download-progress";
 import { shownWhile } from "../../../components/pending";
 import { control, opacity, space } from "../../../components/tokens";
@@ -83,6 +84,9 @@ export function CloneStep(props: {
   const phone = () => props.layout === "phone";
   follow(() => "places");
   const url = signal("");
+  const urlField = createFieldValidation(() =>
+    url().trim() ? undefined : uiText("apGitUrlRequired"),
+  );
   const parent = signal("");
   /** Shown once the name the repository would have is taken in the folder. */
   const name = signal("");
@@ -171,7 +175,7 @@ export function CloneStep(props: {
   });
 
   const valid = () =>
-    url().trim() !== "" &&
+    urlField.valid() &&
     parent().trim() !== "" &&
     (!nameNeeded() || name().trim() !== "");
 
@@ -190,7 +194,9 @@ export function CloneStep(props: {
     return `${base}-new`;
   }
   async function start() {
-    if (busy() || asking() || !valid()) return;
+    if (busy() || asking()) return;
+    urlField.reveal();
+    if (!valid()) return;
     failure.set(undefined);
     const own = nameOfUrl(url());
     const folder = nameNeeded() ? name().trim() : own;
@@ -256,17 +262,9 @@ export function CloneStep(props: {
     borderColor: c().strong,
   };
   const box = (label: string, control: JSX.Element, hint?: string) => (
-    <View style={{ gap: space[4] }}>
-      <Label variant="caption">{label}</Label>
+    <FormField label={label} hint={hint}>
       {control}
-      <If when={hint}>
-        {(text) => (
-          <Label variant="small" tone="muted">
-            {text()}
-          </Label>
-        )}
-      </If>
-    </View>
+    </FormField>
   );
   effect(() => {
     props.onRunning?.(busy());
@@ -307,22 +305,22 @@ export function CloneStep(props: {
               ? uiText("apCloneHintHost", { name: props.hostName })
               : uiText("apCloneHint")}
           </Label>
-          {box(
-            uiText("apGitUrl"),
+          <FormField label={uiText("apGitUrl")} error={urlField.error()}>
             <Field
               label={uiText("apGitUrl")}
               placeholder="https://github.com/user/repo.git"
               value={url()}
               autoFocus
-              invalid={url().trim() === "" && failure() !== undefined}
+              invalid={!!urlField.error()}
+              onBlur={urlField.reveal}
               onChange={(text) => {
                 url.set(text);
                 if (!nameNeeded()) failure.set(undefined);
               }}
               onSubmit={() => void start()}
               style={field}
-            />,
-          )}
+            />
+          </FormField>
           {box(
             uiText("apParentFolder"),
             <View style={{ ...row, gap: space[8], alignItems: "center" }}>

@@ -42,7 +42,7 @@ for (const [surface, width] of surfaces) {
 
     await app.press(trigger);
     // The detail page's menu: its caption, every status with what it does.
-    expect(app.texts()).toContain("CHANGE STATUS");
+    expect(app.texts()).toContain("Change status");
     expect(app.texts()).toContain("Parked; it won't start");
     expect(app.texts()).toContain(
       "Dropped; the 1 task waiting for it becomes blocked",

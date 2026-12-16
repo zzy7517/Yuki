@@ -28,12 +28,11 @@ import { StatusDot } from "../../components/status-dot";
 import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { relativeTime, useHost } from "../../services/host";
-import { Disclosure } from "../../ui";
+import { Descriptions, Disclosure } from "../../ui";
 import { bindCardKeys, CardKeys } from "./card-keys";
 
-/** A free answer's field; a proposal card's header and its fields' label column. */
+/** Height of the proposal header. */
 const cardHeaderHeight = 32;
-const fieldLabelWidth = 72;
 
 /** The strip above the transcript naming a question waiting off screen. */
 export const pendingStripHeight = 32;
@@ -247,25 +246,12 @@ function SheetProposal(props: {
 }) {
   const host = useHost();
   const c = colors();
-  /** The decision on its way. */
-  const working = signal<false | "approve" | "reject">(false);
   const op = () => props.operation;
-  const pending = () => op().requiresApproval && op().status === "pending";
+  const { pending, working, decide, shownFields } = createProposal(op, host);
   const title = () =>
     String(op().payload.name ?? op().payload.title ?? kindName(op().kind));
   const conversation = () =>
     host.conversation(op().payload.originConversationId as string | undefined);
-  async function decide(decision: "approve" | "reject") {
-    if (working()) return;
-    working.set(decision);
-    await host.action(() =>
-      host.call("captain", "decideOperation", {
-        operationId: op().id,
-        decision,
-      }),
-    );
-    working.set(false);
-  }
   return (
     <View style={grow}>
       <SmoothScroll style={grow} scrollbar={false}>
@@ -288,14 +274,7 @@ function SheetProposal(props: {
             />
             <Label variant="subtitle">{title()}</Label>
           </View>
-          <Each of={proposalFields(op(), host).filter(([, value]) => value)}>
-            {(field) => (
-              <View style={{ gap: space[4] }}>
-                <Caption text={uiText(field()[0])} />
-                <Label variant="small">{field()[1]}</Label>
-              </View>
-            )}
-          </Each>
+          <Descriptions items={shownFields()} layout="vertical" />
           <If
             when={pending()}
             else={
@@ -336,27 +315,82 @@ function SheetProposal(props: {
             borderColor: c().border,
           }}
         >
-          <Button
-            label={uiText("reject")}
-            size={control.touch}
-            style={{ paddingHorizontal: space[16] }}
-            disabled={working() === "approve"}
-            busy={working() === "reject"}
-            onPress={() => void decide("reject")}
-          />
-          <View style={{ flex: 1 }} />
-          <Button
-            label={uiText("proposalCreate")}
-            tone="primary"
-            size={control.touch}
-            labelWeight={weight.strong}
-            style={{ paddingHorizontal: space[20] }}
-            disabled={working() === "reject"}
-            busy={working() === "approve"}
-            onPress={() => void decide("approve")}
-          />
+          <ProposalActions sheet working={working()} decide={decide} />
         </View>
       </If>
+    </View>
+  );
+}
+
+type Decision = "approve" | "reject";
+
+/** Both layouts show the same parameters and lock both actions during submission. */
+function createProposal(
+  op: () => CaptainOperationView,
+  host: ReturnType<typeof useHost>,
+) {
+  const working = signal<false | Decision>(false);
+  const pending = () => op().requiresApproval && op().status === "pending";
+  const shownFields = () =>
+    proposalFields(op(), host)
+      .filter(([, value]) => value)
+      .map(([label, value]) => ({ label: uiText(label), value }));
+  async function decide(decision: Decision) {
+    if (!pending() || working()) return;
+    const operationId = op().id;
+    working.set(decision);
+    try {
+      await host.action(() =>
+        host.call("captain", "decideOperation", { operationId, decision }),
+      );
+    } finally {
+      working.set(false);
+    }
+  }
+  return { pending, working, decide, shownFields };
+}
+
+function ProposalActions(props: {
+  sheet?: boolean;
+  working: false | Decision;
+  decide: (choice: Decision) => void;
+}) {
+  const approve = () => (
+    <Button
+      label={uiText("proposalCreate")}
+      tone="primary"
+      size={props.sheet ? control.touch : control.sm}
+      labelVariant={props.sheet ? "small" : "caption"}
+      labelWeight={props.sheet ? weight.strong : undefined}
+      style={{ paddingHorizontal: props.sheet ? space[20] : space[12] }}
+      disabled={props.working === "reject"}
+      busy={props.working === "approve"}
+      onPress={() => props.decide("approve")}
+    />
+  );
+  const reject = () => (
+    <Button
+      label={uiText("reject")}
+      tone={props.sheet ? "plain" : "ghost"}
+      size={props.sheet ? control.touch : control.sm}
+      labelVariant={props.sheet ? "small" : "caption"}
+      labelTone={props.sheet ? "ink" : "muted"}
+      style={{ paddingHorizontal: props.sheet ? space[16] : space[12] }}
+      disabled={props.working === "approve"}
+      busy={props.working === "reject"}
+      onPress={() => props.decide("reject")}
+    />
+  );
+  return props.sheet ? (
+    <>
+      {reject()}
+      <View style={{ flex: 1 }} />
+      {approve()}
+    </>
+  ) : (
+    <View style={{ ...row, gap: space[8], paddingTop: space[4] }}>
+      {approve()}
+      {reject()}
     </View>
   );
 }
@@ -670,9 +704,8 @@ function ProposalCard(props: {
   const skin = Skin();
   const host = useHost();
   const c = colors();
-  const working = signal<false | "approve" | "reject">(false);
   const op = () => props.operation;
-  const pending = () => op().requiresApproval && op().status === "pending";
+  const { pending, working, decide, shownFields } = createProposal(op, host);
   const failed = () => op().status === "failed";
   const open = signal<boolean | undefined>(undefined);
   const expanded = () => open() ?? (pending() || failed());
@@ -681,8 +714,6 @@ function ProposalCard(props: {
     typeof payload()[key] === "string" ? (payload()[key] as string) : "";
   const title = () =>
     text("name") || text("title") || op().kind.replaceAll("_", " ");
-  const fields = () => proposalFields(op(), host);
-  const shownFields = () => fields().filter(([, value]) => value);
   const badge = () => proposalStatusBadge(op().status);
   const result = () =>
     failed()
@@ -692,17 +723,6 @@ function ProposalCard(props: {
         : "";
   const hasBody = () =>
     shownFields().length > 0 || pending() || Boolean(result());
-  async function decide(decision: "approve" | "reject") {
-    if (working()) return;
-    working.set(decision);
-    await host.action(() =>
-      host.call("captain", "decideOperation", {
-        operationId: op().id,
-        decision,
-      }),
-    );
-    working.set(false);
-  }
   /** Whether this card takes the window's keys: said so, or the conversation's one card that does. */
   const keyed = () =>
     props.keys ?? CardKeys()({ kind: "proposal", id: op().id });
@@ -734,12 +754,7 @@ function ProposalCard(props: {
             paddingHorizontal: space[8],
           }}
         >
-          <Label
-            tracking="caps"
-            variant="caption"
-            tone="muted"
-            style={{ textTransform: "uppercase" }}
-          >
+          <Label variant="caption" tone="muted">
             {kindName(op().kind)}
           </Label>
           <Label
@@ -780,60 +795,9 @@ function ProposalCard(props: {
                 borderColor: c().border,
               }}
             >
-              <Each of={shownFields()}>
-                {(field) => (
-                  <View
-                    style={{ ...row, alignItems: "flex-start", gap: space[8] }}
-                  >
-                    <Label
-                      tracking="caps"
-                      variant="caption"
-                      tone="muted"
-                      style={{
-                        width: fieldLabelWidth,
-                        flexShrink: 0,
-                        textTransform: "uppercase",
-                      }}
-                    >
-                      {uiText(field()[0])}
-                    </Label>
-                    <Label variant="small" style={{ flex: 1 }}>
-                      {field()[1]}
-                    </Label>
-                  </View>
-                )}
-              </Each>
+              <Descriptions items={shownFields()} />
               <If when={pending()}>
-                <View style={{ ...row, gap: space[8], paddingTop: space[4] }}>
-                  <Button
-                    label={uiText("proposalCreate")}
-                    tone="primary"
-                    size={control.sm}
-                    labelVariant="caption"
-                    style={{ paddingHorizontal: space[12] }}
-                    disabled={working() === "reject"}
-                    busy={working() === "approve"}
-                    onPress={() => void decide("approve")}
-                  />
-                  <View
-                    role="button"
-                    accessibilityLabel={uiText("reject")}
-                    onPress={() => {
-                      if (!working()) void decide("reject");
-                    }}
-                    hoverStyle={{ backgroundColor: c().selected }}
-                    style={{
-                      ...row,
-                      height: control.sm,
-                      paddingHorizontal: space[12],
-                      cursor: "pointer",
-                    }}
-                  >
-                    <Label variant="caption" tone="muted">
-                      {uiText("reject")}
-                    </Label>
-                  </View>
-                </View>
+                <ProposalActions working={working()} decide={decide} />
               </If>
               <If when={!pending() && result()}>
                 <View

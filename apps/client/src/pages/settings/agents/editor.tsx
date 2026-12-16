@@ -114,7 +114,6 @@ export function AgentEditor(props: AgentEditorProps) {
             : editorHeight
       }
       modalFocus
-      blurBackdrop={creating && !props.tablet}
       hideHeader
       dismissible={!busy()}
       onClose={close}
@@ -300,11 +299,7 @@ export function AgentEditor(props: AgentEditorProps) {
           }}
         >
           <View style={{ ...row, gap: space[8] }}>
-            <Label
-              tracking="caps"
-              variant="caption"
-              tone="muted"
-            >{`${step()}/2`}</Label>
+            <Label variant="caption" tone="muted">{`${step()}/2`}</Label>
             <Label variant="small" weight={weight.strong}>
               {step() === 1
                 ? localizedText("Name and model", "名称与模型")

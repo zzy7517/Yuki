@@ -56,7 +56,7 @@ import { conversationProjects, projectsOf } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 import { useSshHosts } from "../../services/ssh-hosts";
-import { MachineLinkNote, machineLinkOf } from "../hosts/machine-link";
+import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
 import { isActiveRunStatus } from "../tasks/run-state";
 import { flashQuestion } from "./question-card";
 import { Question, PendingStrip, pendingStripHeight } from "./approvals";
@@ -961,7 +961,6 @@ export function Conversation(props: {
             side={!phone()}
             hideHeader
             sheet={phone()}
-            blurBackdrop={false}
             overPhoneNavigation
             height={phone() ? Math.max(0, windowSize().height - 104) : "100%"}
             phone={phone()}

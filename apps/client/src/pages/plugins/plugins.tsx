@@ -732,7 +732,6 @@ function PluginSourceDialog(props: { item: PluginView; onClose: () => void }) {
     <Modal
       title={uiText("sourceFor", { name: props.item.name })}
       width={dialogWidth.md}
-      blurBackdrop={false}
       onClose={props.onClose}
     >
       <View style={{ padding: space[16] }}>

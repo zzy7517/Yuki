@@ -2,6 +2,8 @@ import { cleanup, platform, signal, View, WebView } from "nsh";
 import { BackHandler } from "nsh/mobile";
 import decoder from "../../../assets/qr-decoder.txt?url";
 import { fill, grow } from "../../components";
+import { media } from "../../components/theme";
+import { layer } from "../../components/tokens";
 import { scannerDocument } from "./scanner-document";
 
 const cameraOrigin = "https://eta-camera.invalid/";
@@ -37,10 +39,8 @@ export function Scanner(props: {
     <View
       style={{
         ...fill,
-        // design-value: over the Connect page's own parts, under the dialogs it opens
-        zIndex: 10,
-        // design-value: the camera's backdrop is dark in either theme
-        backgroundColor: "#0a0b0c",
+        zIndex: layer.sticky,
+        backgroundColor: media.backdrop,
       }}
     >
       <If when={html()}>

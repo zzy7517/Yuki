@@ -94,11 +94,9 @@ export function PhoneTaskList(props: {
           const heading = () => (
             <>
               <Label
-                tracking="caps"
                 variant="caption"
                 weight={weight.strong}
                 tone={group().name === "Needs you" ? "warning" : "mutedInk"}
-                style={{ textTransform: "uppercase" }}
               >
                 {uiText(group().label)}
               </Label>

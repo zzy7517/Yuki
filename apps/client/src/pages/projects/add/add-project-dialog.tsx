@@ -358,7 +358,6 @@ export function AddProjectDialog(props: {
         overPhoneNavigation={phone()}
         modalFocus
         stepHeader
-        blurBackdrop={props.layout === "desktop"}
         width={phone() ? undefined : dialogWidth.lg}
         height={phone() ? "100%" : height()}
         // While a clone runs, only its Back ends it (and stops the clone).

@@ -50,8 +50,8 @@ test("working reads under its heading, and the rest under none", async () => {
   expect(app.shows("label:Working 2")).toBe(true);
   expect(app.shows("label:Waiting for you 2")).toBe(false);
   expect(app.shows("label:Other 3")).toBe(false);
-  expect(app.texts().join("\n")).not.toContain("WAITING FOR YOU");
-  expect(app.texts().join("\n")).not.toContain("OTHER");
+  expect(app.texts().join("\n")).not.toContain("Waiting for you");
+  expect(app.texts().join("\n")).not.toContain("Other");
   expect(
     reads(app, [
       "Sketch",
@@ -64,7 +64,7 @@ test("working reads under its heading, and the rest under none", async () => {
     ]),
   ).toBe(true);
   // Working stands over its own rows. Asking waits for an answer and is not lifted above them.
-  expect(top(app, "WORKING")).toBeLessThan(top(app, "Sketch"));
+  expect(top(app, "Working")).toBeLessThan(top(app, "Sketch"));
   expect(top(app, "Busy")).toBeLessThan(top(app, "Asking"));
 });
 
@@ -73,11 +73,11 @@ test("the archived fold at the foot, and open by their heading", async () => {
   expect(app.shows("label:Archived 1")).toBe(true);
   // Folded to start with: the heading is there, its row is not.
   expect(app.shows("text:Gone")).toBe(false);
-  expect(top(app, "ARCHIVED")).toBeGreaterThan(top(app, "Docs"));
+  expect(top(app, "Archived")).toBeGreaterThan(top(app, "Docs"));
   await app.press("label:Archived 1");
   expect(app.shows("text:Gone")).toBe(true);
   expect(app.shows("label:Restore chat")).toBe(true);
-  expect(top(app, "ARCHIVED")).toBeLessThan(top(app, "Gone"));
+  expect(top(app, "Archived")).toBeLessThan(top(app, "Gone"));
   // The choice is kept on the device, and comes back.
   expect(JSON.parse(app.storage()[foldKey]!)).toEqual({ archived: false });
   const again = await sidebar({
@@ -221,7 +221,7 @@ test("on a phone the list reads the same, under the list's own heading", async (
     ]),
   ).toBe(true);
   expect(top(app, "Chats")).toBeGreaterThanOrEqual(0);
-  expect(top(app, "Chats")).toBeLessThan(top(app, "WORKING"));
+  expect(top(app, "Chats")).toBeLessThan(top(app, "Working"));
   expect(app.shows("label:Archived 1")).toBe(true);
 });
 

@@ -31,7 +31,7 @@ import { settled } from "../../components/pending";
 import { dotSize } from "../../components/status-dot";
 import { showToast } from "../../components/toast";
 import { control, icon, radius, space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
+import { uiText, useText } from "../../i18n";
 import { useAgentMentions } from "../../services/agent-mentions";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
@@ -40,6 +40,7 @@ import { RoutineEditor } from "./editor";
 import { PhoneRoutineRow } from "./history";
 import { RoutineRow } from "./list-row";
 import { PendingReports } from "./pending-reports";
+import { MasterDetailNav } from "../../ui/master-detail";
 import { RoutineDetail } from "./routine-detail";
 import { RoutineReport } from "./run-report";
 
@@ -62,6 +63,7 @@ export function Routines(props: {
   const agentMentions = useAgentMentions();
   const host = useHost();
   const c = colors();
+  const text = useText();
   const selected = signal(props.initialId ?? "");
   const editing = signal<"new" | "edit" | null>(null);
   const drawer = signal(false);
@@ -190,6 +192,13 @@ export function Routines(props: {
             : props.onBack
       }
     >
+      <If when={selected() && !editing() && !report() && !deleting()}>
+        <MasterDetailNav
+          ids={list().map((item) => item.id)}
+          selectedId={selected()}
+          onSelect={select}
+        />
+      </If>
       <If when={props.layout === "desktop"}>
         <Button
           label={uiText("newRoutine")}
@@ -235,7 +244,7 @@ export function Routines(props: {
       <If when={tablet()}>
         <View
           role="button"
-          accessibilityLabel="Captain"
+          accessibilityLabel={text("captain")}
           onPress={props.onCaptain}
           hoverStyle={{ backgroundColor: c().selected }}
           focusVisibleStyle={focusRing(c(), "inset")}
@@ -253,7 +262,7 @@ export function Routines(props: {
         >
           <Icon name="folder" size={icon.sm} tone="muted" />
           <Label variant="small" tone="muted" lines={1}>
-            Captain
+            {text("captain")}
           </Label>
         </View>
         <View style={{ flex: 1 }} />

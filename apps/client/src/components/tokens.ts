@@ -41,9 +41,9 @@ export const avatar = { sm: 16, md: 24, lg: 32, xl: 40 } as const;
  * JetBrains Mono Bold (700). */
 export const weight = { regular: 400, medium: 500, strong: 600 } as const;
 
-/** Letter spacing, in em of the text's size: `caps` for uppercase captions, `tight` for display
+/** Letter spacing, in em of the text's size: `code` for pairing codes, `tight` for display
  * text. */
-export const tracking = { caps: 0.08, tight: -0.02 } as const;
+export const tracking = { code: 0.08, tight: -0.02 } as const;
 
 /** A tracking step in pixels, for text of `size` (a `Label` takes `tracking` itself). */
 export const tracked = (step: keyof typeof tracking, size: number) =>

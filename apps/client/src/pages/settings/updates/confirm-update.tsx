@@ -17,7 +17,6 @@ export function ConfirmHostUpdate(props: {
         title={uiText("updateTheHostTo", { value1: check()?.latest ?? "" })}
         phone={props.phone}
         width={dialogWidth.md}
-        blurBackdrop={false}
         overPhoneNavigation
         dismissible={!pending()}
         onClose={() => {

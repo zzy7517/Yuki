@@ -15,8 +15,8 @@ import {
   windowSize,
 } from "nsh";
 import { useText } from "../i18n";
-import { textFaces } from "./theme";
-import { space } from "./tokens";
+import { colors, textFaces } from "./theme";
+import { border, radius, space } from "./tokens";
 
 const storageKey = "eta.appearance.element-picker";
 
@@ -122,6 +122,7 @@ export function pickerTarget(component: string, source: string, touch = true) {
 export function ElementPickerOverlay() {
   const picker = ElementPicking();
   const type = textFaces();
+  const color = colors();
   const text = useText();
   if (!picker) return null;
   return (
@@ -146,8 +147,8 @@ export function ElementPickerOverlay() {
                 left: target().pagePosition.x,
                 width: target().bounds.size.width,
                 height: target().bounds.size.height,
-                borderWidth: 1,
-                borderColor: "#638eff", // design-value: the element picker is a developer tool, drawn the same over any theme
+                borderWidth: border.hair,
+                borderColor: color().blue,
               }}
             />
           )}
@@ -160,13 +161,18 @@ export function ElementPickerOverlay() {
                 position: "absolute",
                 pointerEvents: "none",
                 bottom: 76,
-                right: 16,
+                right: space[16],
                 padding: space[8],
-                backgroundColor: "#24417f", // design-value: the element picker's notice, a developer tool
+                backgroundColor: color().button,
+                borderRadius: radius.md,
               }}
             >
-              {/* design-value: the element picker's notice, a developer tool */}
-              <Text style={{ color: "#ffffff", fontSize: type("small").size }}>
+              <Text
+                style={{
+                  color: color().buttonInk,
+                  fontSize: type("small").size,
+                }}
+              >
                 {text(message())}
               </Text>
             </View>

@@ -1,4 +1,5 @@
 export const chatMessages = {
+  jsonSchemaLabel: ["JSON Schema", "JSON Schema"],
   inspectRun: ["Inspect", "查看"],
   inspectTrace: ["Trace", "轨迹"],
   inspectContext: ["Context", "上下文"],
@@ -237,6 +238,18 @@ export const chatMessages = {
     "前置任务已取消 · 要你决定",
   ],
   processSteps: ["Process · {{length}} steps", "过程 · {{length}} 步"],
+  composerMention: ["Mention a member or file", "提及成员或文件"],
+  composerFiles: [
+    "Attachments {{count}} / {{limit}}",
+    "附件 {{count}} / {{limit}}",
+  ],
+  composerUploading: ["Uploading {{count}}", "正在上传 {{count}} 个"],
+  composerFailed: [
+    "{{count}} failed. Retry or remove the attachment.",
+    "{{count}} 个上传失败，请重试或移除附件。",
+  ],
+  processElapsed: ["Elapsed {{duration}}", "用时 {{duration}}"],
+  processFailures: ["Failed {{count}}", "失败 {{count}} 步"],
   processOneStep: ["Process · 1 step", "过程 · 1 步"],
   processNote: ["Note", "说明"],
   processViewMore: ["View more", "查看全部"],

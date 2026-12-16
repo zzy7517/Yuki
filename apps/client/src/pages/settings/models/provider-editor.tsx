@@ -121,8 +121,10 @@ export function ProviderEditor(props: {
           onChange={url.set}
         />
         <Field
-          label="API key"
-          placeholder={item?.hasApiKey ? uiText("apiKeySaved") : "API key"}
+          label={uiText("sourceApiKey")}
+          placeholder={
+            item?.hasApiKey ? uiText("apiKeySaved") : uiText("sourceApiKey")
+          }
           value={key()}
           masked
           onChange={key.set}

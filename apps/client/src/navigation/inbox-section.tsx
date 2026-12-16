@@ -1,6 +1,7 @@
 import type { BoardTaskStatus, InboxItemView } from "@eta/client-contracts";
 import { signal, View } from "nsh";
 import {
+  Button,
   chosenEdge,
   SmoothScroll,
   colors,
@@ -289,39 +290,15 @@ export function InboxSection(props: {
                   }}
                 </Each>
               </SmoothScroll>
-              <If when={!expanded() && hidden() > 0}>
-                <View
-                  role="button"
-                  onPress={() => expanded.set(true)}
-                  style={{
-                    flexShrink: 0,
-                    height: headerHeight,
-                    justifyContent: "center",
-                    paddingHorizontal: space[12],
-                    cursor: "pointer",
-                  }}
-                >
-                  <Label variant="caption" tone="muted">
-                    {uiText("inboxShowMore", { count: hidden() })}
-                  </Label>
-                </View>
-              </If>
-              <If when={expanded() && rows().length > limit()}>
-                <View
-                  role="button"
-                  onPress={() => expanded.set(false)}
-                  style={{
-                    flexShrink: 0,
-                    height: headerHeight,
-                    justifyContent: "center",
-                    paddingHorizontal: space[12],
-                    cursor: "pointer",
-                  }}
-                >
-                  <Label variant="caption" tone="muted">
-                    {uiText("inboxShowLess")}
-                  </Label>
-                </View>
+              <If when={expanded() ? rows().length > limit() : hidden() > 0}>
+                <InboxAction
+                  label={
+                    expanded()
+                      ? uiText("inboxShowLess")
+                      : uiText("inboxShowMore", { count: hidden() })
+                  }
+                  onPress={() => expanded.set(!expanded())}
+                />
               </If>
             </If>
           }
@@ -341,21 +318,28 @@ export function InboxSection(props: {
               </Label>
             }
           >
-            <View
-              role="button"
+            <InboxAction
+              label={uiText("inboxCouldNotLoad")}
               onPress={load.retry}
-              style={{
-                paddingHorizontal: space[12],
-                paddingVertical: space[8],
-              }}
-            >
-              <Label variant="caption" tone="muted">
-                {uiText("inboxCouldNotLoad")}
-              </Label>
-            </View>
+            />
           </If>
         </If>
       </If>
     </View>
+  );
+}
+
+function InboxAction(props: { label: string; onPress: () => void }) {
+  return (
+    <Button
+      label={props.label}
+      onPress={props.onPress}
+      tone="ghost"
+      labelVariant="caption"
+      labelTone="muted"
+      size={headerHeight}
+      focusRingKind="inset"
+      style={{ justifyContent: "flex-start", paddingHorizontal: space[12] }}
+    />
   );
 }

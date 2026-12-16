@@ -4,21 +4,15 @@ import { signal, View } from "nsh";
 import {
   Caption,
   colors,
-  Icon,
   Label,
   Markdown,
-  row,
   SmoothScroll,
 } from "../../components";
-import { Spinner } from "../../components/spinner";
-import { icon, space, weight } from "../../components/tokens";
+import { space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Disclosure } from "../../ui";
 import { ToolOutput } from "./run/tool-code";
-import { toolTitle } from "./run/transcript-line";
-
-/** A step's row in a reply's process. */
-const stepRowHeight = 32;
+import { ToolTraceStep } from "./run/tool-trace-step";
 
 export function ProcessStep(props: { value: RunBlock }) {
   const c = colors();
@@ -28,12 +22,6 @@ export function ProcessStep(props: { value: RunBlock }) {
   const opened = signal<string | undefined>(undefined);
   const expanded = () => opened() === props.value.id;
   const toggle = () => opened.set(expanded() ? undefined : props.value.id);
-  const title = () => {
-    const step = tool();
-    if (!step) return "";
-    const { name, detail } = toolTitle(step);
-    return name + (detail ? ` · ${detail}` : "");
-  };
   return (
     <If
       when={tool()}
@@ -54,49 +42,12 @@ export function ProcessStep(props: { value: RunBlock }) {
     >
       {(step) => (
         <View>
-          <View
-            role={step().output ? "button" : undefined}
-            onPress={step().output ? toggle : undefined}
-            style={{
-              ...row,
-              minHeight: stepRowHeight,
-              paddingHorizontal: space[12],
-              gap: space[8],
-              borderBottomWidth: 1,
-              borderColor: c().border,
-            }}
-          >
-            <Label variant="small" lines={1} style={{ flex: 1 }}>
-              {title()}
-            </Label>
-            <If
-              when={step().status === "running"}
-              else={
-                <If
-                  when={step().status === "completed"}
-                  else={
-                    <View
-                      testID="step-failed"
-                      accessibilityLabel={uiText("failed")}
-                    >
-                      <Icon name="warning" size={icon.md} tone="red" />
-                    </View>
-                  }
-                >
-                  <View testID="step-check" accessibilityLabel={uiText("done")}>
-                    <Icon name="check" size={icon.md} tone="green" />
-                  </View>
-                </If>
-              }
-            >
-              <View
-                testID="step-spinner"
-                accessibilityLabel={uiText("inProgress")}
-              >
-                <Spinner size={icon.md} tone="ink" />
-              </View>
-            </If>
-          </View>
+          <ToolTraceStep
+            compact
+            tool={step()}
+            expanded={expanded()}
+            onToggle={step().output ? toggle : undefined}
+          />
           <If when={expanded() && step().output}>
             <View style={{ padding: space[8], backgroundColor: c().surface }}>
               <ToolOutput text={step().output ?? ""} tone="muted" />

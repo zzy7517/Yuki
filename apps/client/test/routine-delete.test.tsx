@@ -62,3 +62,23 @@ test("a connection that cannot delete routines sees the item dimmed", async () =
   await app.press("label:Routine actions");
   expect(app.enabled("label:Delete…")).toBe(false);
 });
+
+for (const width of [390, 1280]) {
+  test(`routine navigation follows the list and older runs stay in time order at ${width}px`, async () => {
+    const app = await routines(width);
+    expect(app.enabled("label:Previous item")).toBe(false);
+    await app.press("label:Next item");
+    await app.waitFor("text:Last week");
+    expect(app.enabled("label:Next item")).toBe(false);
+    const texts = app.texts();
+    const failure = texts.findIndex(
+      (line) => line.startsWith("Failed · ") && line.endsWith(" · 2s"),
+    );
+    expect(failure).toBeGreaterThan(-1);
+    expect(failure).toBeLessThan(texts.indexOf("Last week"));
+    expect(app.shows("label:Retry")).toBe(true);
+    await app.press("label:Previous item");
+    await app.waitUntil(() => !app.shows("text:Last week"));
+    expect(app.enabled("label:Previous item")).toBe(false);
+  });
+}

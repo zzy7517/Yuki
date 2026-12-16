@@ -128,7 +128,7 @@ if (unreasoned.length || found.length) {
       `${m.file}:${m.range.start.line + 1}  ${m.ruleId}  ${m.lines.split("\n")[0]!.trim()}\n    ${m.message}`,
   );
   console.error(
-    `A design value comes from tokens.ts, the palette and the type scale (src/components/theme.ts); a line of copy follows docs/DESIGN.md. Or the line says why it keeps its own: \`// design-value: <reason>\`.\n\n${[...unreasoned, ...shown].join("\n")}`,
+    `Client UI checks failed. See docs/DESIGN.md §15 for the rules and how to handle an exception.\n\n${[...unreasoned, ...shown].join("\n")}`,
   );
   process.exit(1);
 }

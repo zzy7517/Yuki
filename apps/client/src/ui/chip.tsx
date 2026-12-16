@@ -1,6 +1,8 @@
 import type { ViewStyle } from "nsh";
 import type { IconName } from "../components/icons";
 import { View } from "nsh";
+import { uiText } from "../i18n";
+import { touchSlop } from "../components/menu";
 import { colors, row } from "../components/theme";
 import { icon, radius, space, weight } from "../components/tokens";
 import { createPressable } from "./behaviors";
@@ -28,8 +30,10 @@ export function Chip(props: {
     selected: () => props.selected,
     onPress: props.onPress,
   });
+  const removeName = () =>
+    props.removeLabel ?? uiText("chipRemove", { name: props.label });
   const removePress = createPressable({
-    label: () => props.removeLabel ?? `Remove ${props.label}`,
+    label: removeName,
     focusRingKind: "inset",
     hoverBackground: () => c().border,
     onPress: props.onRemove,
@@ -120,7 +124,8 @@ export function Chip(props: {
       <If when={props.onRemove}>
         <View
           role="button"
-          accessibilityLabel={props.removeLabel ?? `Remove ${props.label}`}
+          accessibilityLabel={removeName()}
+          hitSlop={touchSlop(space[16])}
           accessibilityState={removePress.accessibilityState()}
           onMouseEnter={removePress.onMouseEnter}
           onMouseLeave={removePress.onMouseLeave}

@@ -37,7 +37,7 @@ import { groupInProject, taskInProject } from "../../services/bindings";
 import { useFeatures } from "../../services/features";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { sshHostOf, useSshHosts } from "../../services/ssh-hosts";
-import { MachineLinkNote, machineLinkOf } from "../hosts/machine-link";
+import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
 import { statusName, TaskGlyph } from "../tasks/status";
 import { TaskWorkspace } from "../tasks/task-workspace";
 import { projectFailure, type ProjectFailure } from "./project-failure";

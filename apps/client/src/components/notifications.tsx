@@ -10,7 +10,7 @@ import {
   windowSize,
 } from "nsh";
 import { uiText } from "../i18n";
-import { ConnectMachineButton } from "../pages/hosts/machine-link";
+import { ConnectMachineButton } from "./machine-link";
 import { Host } from "../services/host";
 import { Button } from "../ui/button";
 import { CopyButton } from "../ui/copy-button";

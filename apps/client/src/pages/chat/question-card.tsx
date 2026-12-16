@@ -1,6 +1,8 @@
 import type { JSX } from "nsh";
-import { signal, View } from "nsh";
+import { reduceMotion, signal, View } from "nsh";
 import { colors, focusRing, Label, row } from "../../components";
+import { canHover, touchSlop } from "../../components/menu";
+import { motion, curve } from "../../components/motion";
 import { shownWhile } from "../../components/pending";
 import { Spinner } from "../../components/spinner";
 import { classic, corner, Skin } from "../../components/window-style";
@@ -43,6 +45,7 @@ export function Choice(props: {
 }) {
   const skin = Skin();
   const c = colors();
+  const interactive = () => !props.disabled && !props.busy;
   const waiting = shownWhile(() => !!props.busy);
   const tone = () =>
     props.selected ? "buttonInk" : props.quiet ? "muted" : "ink";
@@ -58,11 +61,14 @@ export function Choice(props: {
         busy: props.busy ?? false,
       }}
       onPress={() => {
-        if (!props.disabled && !props.busy) props.onPress();
+        if (interactive()) props.onPress();
       }}
       hoverStyle={
-        props.selected ? undefined : { backgroundColor: c().selected }
+        !canHover || props.selected || !interactive()
+          ? undefined
+          : { backgroundColor: c().selected }
       }
+      hitSlop={touchSlop(control.md)}
       focusVisibleStyle={focusRing(c())}
       style={{
         ...row,
@@ -79,14 +85,13 @@ export function Choice(props: {
         borderRadius: corner(skin(), "md"),
         backgroundColor: props.selected ? c().ink : "transparent",
         opacity: props.disabled ? opacity.disabled : 1,
-        cursor: props.disabled ? "default" : "pointer",
+        cursor: interactive() ? "pointer" : "default",
       }}
     >
       <Label
-        tracking="caps"
         variant="caption"
         tone={tone()}
-        style={{ textTransform: "uppercase", opacity: waiting() ? 0 : 1 }}
+        style={{ opacity: waiting() ? 0 : 1 }}
       >
         {props.label}
       </Label>
@@ -117,7 +122,7 @@ let flashTimer: ReturnType<typeof setTimeout> | undefined;
 export function flashQuestion(id: string) {
   clearTimeout(flashTimer);
   flashing.set(id);
-  flashTimer = setTimeout(() => flashing.set(""), 1200);
+  flashTimer = setTimeout(() => flashing.set(""), motion.highlight.hold);
 }
 
 /** Whether a jump just lit this question's card. */
@@ -148,8 +153,10 @@ export function QuestionFrame(props: {
         boxShadow: classic(skin()) ? undefined : shadow().card,
         // A jump from the strip above the transcript lights the card up for a moment.
         backgroundColor: questionLit(props.id) ? c().warningFill : c().canvas,
-        transitionProperty: "backgroundColor",
-        transitionDuration: questionLit(props.id) ? 0 : 900,
+        transitionProperty: "background-color",
+        transitionDuration:
+          reduceMotion() || questionLit(props.id) ? 0 : motion.highlight.fade,
+        transitionTimingFunction: curve(motion.close),
       }}
     >
       <View
@@ -163,20 +170,10 @@ export function QuestionFrame(props: {
           borderColor: c().border,
         }}
       >
-        <Label
-          tracking="caps"
-          variant="caption"
-          tone="warning"
-          style={{ textTransform: "uppercase" }}
-        >
+        <Label variant="caption" tone="warning">
           {uiText("confirmationRequestCaption")}
         </Label>
-        <Label
-          tracking="caps"
-          variant="caption"
-          lines={1}
-          style={{ textTransform: "uppercase" }}
-        >
+        <Label variant="caption" lines={1}>
           {name()}
         </Label>
       </View>

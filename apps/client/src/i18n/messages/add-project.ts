@@ -91,6 +91,7 @@ export const addProjectMessages = {
     "输入 Git URL，选择克隆到 {{name}} 的哪里",
   ],
   apGitUrl: ["Git URL", "Git URL"],
+  apGitUrlRequired: ["Enter the repository URL.", "请输入仓库地址。"],
   apParentFolder: ["Parent folder", "父目录"],
   apParentPlaceholder: ["/path/to/destination", "/path/to/destination"],
   apParentPlaceholderHost: ["/home/user/projects", "/home/user/projects"],

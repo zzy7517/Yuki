@@ -123,7 +123,7 @@ test("the start offers the host, the way taken first as one card, and the two ot
     "Host",
     "This computer",
     "Local project, Git repo, or folder with many repos",
-    "OTHER WAYS TO ADD",
+    "Other ways to add",
     "Clone a remote Git repository",
     "Start from an empty folder",
     "⏎",
@@ -135,11 +135,11 @@ test("the start offers the host, the way taken first as one card, and the two ot
   await app.keyboard.press("enter");
   await app.waitFor("text:Create a new project");
   await app.press("label:Back");
-  await app.waitFor("text:OTHER WAYS TO ADD");
+  await app.waitFor("text:Other ways to add");
   await app.keyboard.press("enter");
   await app.waitFor("label:Select folder");
   await app.press("label:Cancel");
-  await app.waitFor("text:OTHER WAYS TO ADD");
+  await app.waitFor("text:Other ways to add");
 });
 
 test("the browser walks a folder a level at a time, with the files beside the folders, a filter and a path in one box", async () => {
@@ -208,7 +208,7 @@ test("the browser walks a folder a level at a time, with the files beside the fo
       app.shows("label:tmp") && !app.shows("label:Browse folder >> text:No"),
   );
   await app.keyboard.press("escape");
-  await app.waitFor("text:OTHER WAYS TO ADD");
+  await app.waitFor("text:Other ways to add");
 });
 
 test("a file is listed to be seen, not chosen", async () => {
@@ -237,7 +237,7 @@ test("a folder that is a repository is added as it is; one that is a project alr
   expect(app.texts()).toContain("Project already added");
   expect(app.texts()).toContain("Alpha");
   await app.waitUntil(() => added(app) === "p-local-alpha");
-  await app.waitUntil(() => !app.shows("text:OTHER WAYS TO ADD"));
+  await app.waitUntil(() => !app.shows("text:Other ways to add"));
 });
 
 test("a folder with repositories in it offers them to import apart; all are chosen, and one toast says how many", async () => {
@@ -301,7 +301,7 @@ test("with none chosen, the folder itself can be opened as it is; and a folder t
   await app.waitUntil(() => !app.shows("This folder isn't a Git repository."));
   expect(count(app, "projects.add")).toBe(0);
   // Asking leaves the start step under it.
-  await app.waitFor("text:OTHER WAYS TO ADD");
+  await app.waitFor("text:Other ways to add");
 
   // A folder with no repository anywhere: the scan stops at its depth, which the asking says.
   await app.press("label:Browse folder…");
@@ -330,7 +330,7 @@ test("while the folder is looked into the start says so, and can be stopped", as
   await app.waitFor("text:Scanning for repositories…");
   expect(app.shows("label:Stop")).toBe(true);
   await app.press("label:Stop");
-  await app.waitFor("text:OTHER WAYS TO ADD");
+  await app.waitFor("text:Other ways to add");
   await app.wait(1600);
   expect(app.shows("text:Import repositories from folder")).toBe(false);
   expect(count(app, "projects.add")).toBe(0);
@@ -384,7 +384,7 @@ test("a host that says it cannot look through an SSH host's folders yet does not
   });
   await app.waitFor("id:toast");
   expect(app.texts()).toContain("Project added on SSH host");
-  expect(app.shows("text:OTHER WAYS TO ADD")).toBe(false);
+  expect(app.shows("text:Other ways to add")).toBe(false);
 });
 
 test("what the host refuses is said on the start, and the dialog stays", async () => {
@@ -392,7 +392,7 @@ test("what the host refuses is said on the start, and the dialog stays", async (
   await enter(app, "projects");
   await enter(app, "beta");
   await app.press("label:Select folder");
-  await app.waitFor("text:OTHER WAYS TO ADD");
+  await app.waitFor("text:Other ways to add");
   await app.waitFor("text:That path is not a directory.");
   expect(app.shows("text:Add a project")).toBe(true);
   expect(added(app)).toBe("");

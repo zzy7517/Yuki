@@ -14,6 +14,7 @@ const steps: RunBlock[] = [
   {
     type: "tool",
     id: "s2",
+    output: "Rendered result",
     name: "esmrun",
     input: { script: "return await eta.fs.read('src/foo.ts');" },
     details: { effects: [{ name: "view", detail: "src/foo.ts" }] },

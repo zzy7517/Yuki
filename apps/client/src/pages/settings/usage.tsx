@@ -20,10 +20,10 @@ import type {
   UsageHourBucket,
   UsagePricingStatus,
 } from "@eta/client-contracts";
-import { effect, signal, View } from "nsh";
+import { computed, effect, signal, View } from "nsh";
 import {
   Button,
-  Caption,
+  focusRing,
   colors,
   grow,
   Label,
@@ -36,7 +36,13 @@ import { control, space, weight } from "../../components/tokens";
 import { corner, Skin } from "../../components/window-style";
 import { formatLocale, uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
-import { Callout, Chip, Empty, Segmented } from "../../ui";
+import {
+  Callout,
+  type ActiveFilter,
+  FilterBar,
+  Empty,
+  Segmented,
+} from "../../ui";
 import {
   buildUsageDashboard,
   exactTokens,
@@ -50,12 +56,9 @@ import {
   type UsageMetricKey,
   type UsageRangeKey,
 } from "../../usage";
-import { HintBox } from "../../usage/hint-box";
+import { KpiCard, Meter } from "../../ui";
 import { UsageDailyChart } from "./usage-chart";
 import { type CustomPriceDraft, UsagePriceDialog } from "./usage-price-dialog";
-
-/** Minimum proportional fill percent so small non-zero rows remain visible. */
-const minBarPercent = 2;
 
 export function UsageSettings(props: { phone?: boolean } = {}) {
   const host = useHost();
@@ -87,7 +90,7 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
     host.section<ModelUsage[]>("usage", "models") ?? [];
   const pricing = () => host.section<UsagePricingStatus>("usage", "pricing");
 
-  const dashboard = () =>
+  const dashboard = computed(() =>
     buildUsageDashboard({
       hourly: hourly(),
       legacy: {
@@ -103,7 +106,8 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
       filter: filter(),
       since: since(),
       now: Date.now(),
-    });
+    }),
+  );
 
   const agentName = (agentId: string | null): string => {
     if (agentId === null) return uiText("usageNoAgent");
@@ -170,17 +174,39 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
     }));
   };
 
-  const hasActiveFilters = () =>
-    selectedDay() !== null ||
-    filter().agentId !== undefined ||
-    filter().modelKey !== undefined ||
-    filter().provider !== undefined;
-
-  const filterCount = () =>
-    (selectedDay() !== null ? 1 : 0) +
-    (filter().agentId !== undefined ? 1 : 0) +
-    (filter().modelKey !== undefined ? 1 : 0) +
-    (filter().provider !== undefined ? 1 : 0);
+  const activeFilters = () => {
+    const items: ActiveFilter[] = [];
+    const { agentId, modelKey, provider } = filter();
+    const day = selectedDay();
+    if (day)
+      items.push({
+        id: "day",
+        label: uiText("usageDaySelected", { day }),
+        remove: () => selectedDay.set(null),
+      });
+    if (agentId !== undefined)
+      items.push({
+        id: "agent",
+        label: uiText("usageFilterAgent", { name: agentName(agentId) }),
+        remove: () =>
+          filter.update((prev) => ({ ...prev, agentId: undefined })),
+      });
+    if (modelKey !== undefined)
+      items.push({
+        id: "model",
+        label: uiText("usageFilterModel", { name: activeModelLabel() }),
+        remove: () =>
+          filter.update((prev) => ({ ...prev, modelKey: undefined })),
+      });
+    if (provider !== undefined)
+      items.push({
+        id: "provider",
+        label: uiText("usageFilterProvider", { name: provider }),
+        remove: () =>
+          filter.update((prev) => ({ ...prev, provider: undefined })),
+      });
+    return items;
+  };
 
   const clearAllFilters = () => {
     selectedDay.set(null);
@@ -211,21 +237,22 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
     return `${formatDelta(change)} ${suffix}`;
   };
 
-  const maxAgentValue = () =>
+  const maxAgentValue = computed(() =>
     Math.max(
-      1e-9,
+      0,
       ...dashboard().agents.map((a) =>
         metric() === "cost" ? (a.cost ?? 0) : a.displayTokens,
       ),
-    );
-
-  const maxProviderValue = () =>
+    ),
+  );
+  const maxProviderValue = computed(() =>
     Math.max(
-      1e-9,
+      0,
       ...dashboard().providers.map((p) =>
         metric() === "cost" ? (p.cost ?? 0) : p.displayTokens,
       ),
-    );
+    ),
+  );
 
   const activeModelLabel = (): string => {
     const key = filter().modelKey;
@@ -340,68 +367,11 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
           </View>
         </View>
 
-        {/* Active drilldown & cross-filter chips */}
-        <If when={hasActiveFilters()}>
-          <View
-            style={{
-              ...row,
-              gap: space[8],
-              flexWrap: "wrap",
-              alignItems: "center",
-            }}
-          >
-            <If when={selectedDay()}>
-              {(day) => (
-                <Chip
-                  label={uiText("usageDaySelected", { day: day() })}
-                  selected
-                  onRemove={() => selectedDay.set(null)}
-                />
-              )}
-            </If>
-            <If when={filter().agentId !== undefined}>
-              <Chip
-                label={uiText("usageFilterAgent", {
-                  name: agentName(filter().agentId ?? null),
-                })}
-                selected
-                onRemove={() =>
-                  filter.update((prev) => ({ ...prev, agentId: undefined }))
-                }
-              />
-            </If>
-            <If when={filter().modelKey !== undefined}>
-              <Chip
-                label={uiText("usageFilterModel", {
-                  name: activeModelLabel(),
-                })}
-                selected
-                onRemove={() =>
-                  filter.update((prev) => ({ ...prev, modelKey: undefined }))
-                }
-              />
-            </If>
-            <If when={filter().provider !== undefined}>
-              <Chip
-                label={uiText("usageFilterProvider", {
-                  name: filter().provider ?? "",
-                })}
-                selected
-                onRemove={() =>
-                  filter.update((prev) => ({ ...prev, provider: undefined }))
-                }
-              />
-            </If>
-            <If when={filterCount() > 1}>
-              <Button
-                label={uiText("usageClearFilters")}
-                tone="ghost"
-                size={control.sm}
-                onPress={clearAllFilters}
-              />
-            </If>
-          </View>
-        </If>
+        <FilterBar
+          items={activeFilters()}
+          clear={clearAllFilters}
+          clearLabel={uiText("usageClearFilters")}
+        />
 
         {/* Empty state when the host has recorded nothing yet */}
         <If
@@ -626,13 +596,7 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
                         metric() === "cost"
                           ? (a().cost ?? 0)
                           : a().displayTokens;
-                      const pct = () =>
-                        val() > 0
-                          ? Math.max(
-                              minBarPercent,
-                              Math.round((val() / maxAgentValue()) * 100),
-                            )
-                          : 0;
+
                       const detail = () => {
                         const parts = [
                           tokens(a().displayTokens),
@@ -650,7 +614,9 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
                       return (
                         <View
                           role="button"
+                          focusVisibleStyle={focusRing(c(), "inset")}
                           accessibilityLabel={agentName(a().agentId)}
+                          accessibilityDescription={detail()}
                           accessibilityState={{ selected: active() }}
                           onPress={() => toggleAgentFilter(a().agentId)}
                           hoverStyle={{ backgroundColor: c().selectedSoft }}
@@ -686,22 +652,11 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
                               {detail()}
                             </Label>
                           </View>
-                          <View
-                            style={{
-                              height: space[4],
-                              borderRadius: corner(skin(), "sm"),
-                              backgroundColor: c().surface,
-                              overflow: "hidden",
-                            }}
-                          >
-                            <View
-                              style={{
-                                height: space[4],
-                                width: `${pct()}%`,
-                                backgroundColor: c().chartInput,
-                              }}
-                            />
-                          </View>
+                          <Meter
+                            value={val()}
+                            max={maxAgentValue()}
+                            tone="chartInput"
+                          />
                         </View>
                       );
                     }}
@@ -763,6 +718,7 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
                         >
                           <View
                             role="button"
+                            focusVisibleStyle={focusRing(c(), "inset")}
                             accessibilityLabel={m().model}
                             accessibilityState={{ selected: active() }}
                             onPress={() =>
@@ -833,21 +789,19 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
                   <Each of={[...dashboard().providers]} key={(p) => p.provider}>
                     {(p) => {
                       const active = () => filter().provider === p().provider;
+                      const detail = () =>
+                        `${tokens(p().displayTokens)} · ${formatCost(p().cost, p().unpriced, locale())}`;
                       const val = () =>
                         metric() === "cost"
                           ? (p().cost ?? 0)
                           : p().displayTokens;
-                      const pct = () =>
-                        val() > 0
-                          ? Math.max(
-                              minBarPercent,
-                              Math.round((val() / maxProviderValue()) * 100),
-                            )
-                          : 0;
+
                       return (
                         <View
                           role="button"
+                          focusVisibleStyle={focusRing(c(), "inset")}
                           accessibilityLabel={p().provider}
+                          accessibilityDescription={detail()}
                           accessibilityState={{ selected: active() }}
                           onPress={() => toggleProviderFilter(p().provider)}
                           hoverStyle={{ backgroundColor: c().selectedSoft }}
@@ -897,25 +851,14 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
                               </If>
                             </View>
                             <Label variant="caption" tone="muted" mono>
-                              {`${tokens(p().displayTokens)} · ${formatCost(p().cost, p().unpriced, locale())}`}
+                              {detail()}
                             </Label>
                           </View>
-                          <View
-                            style={{
-                              height: space[4],
-                              borderRadius: corner(skin(), "sm"),
-                              backgroundColor: c().surface,
-                              overflow: "hidden",
-                            }}
-                          >
-                            <View
-                              style={{
-                                height: space[4],
-                                width: `${pct()}%`,
-                                backgroundColor: c().chartCacheWrite,
-                              }}
-                            />
-                          </View>
+                          <Meter
+                            value={val()}
+                            max={maxProviderValue()}
+                            tone="chartCacheWrite"
+                          />
                         </View>
                       );
                     }}
@@ -986,55 +929,5 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
         onRemoved={() => statusNote.set(uiText("usagePriceRemoved"))}
       />
     </SmoothScroll>
-  );
-}
-
-function KpiCard(props: {
-  label: string;
-  value: string;
-  sub: string;
-  delta?: string;
-  hint?: string[];
-}) {
-  const c = colors();
-  const skin = Skin();
-  return (
-    <View
-      tooltip={props.hint ? <HintBox lines={props.hint} /> : undefined}
-      style={{
-        flex: 1,
-        minWidth: 0,
-        padding: space[12],
-        borderRadius: corner(skin(), "lg"),
-        borderWidth: 1,
-        borderColor: c().border,
-        backgroundColor: c().surface,
-        gap: space[4],
-      }}
-    >
-      <View
-        style={{
-          ...row,
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: space[4],
-        }}
-      >
-        <Caption tone="muted" text={props.label} />
-        <If when={props.delta}>
-          {(d) => (
-            <Label variant="caption" tone="mutedInk" mono lines={1}>
-              {d()}
-            </Label>
-          )}
-        </If>
-      </View>
-      <Label variant="subtitle" weight={weight.strong} mono lines={1}>
-        {props.value}
-      </Label>
-      <Label variant="caption" tone="muted" lines={1}>
-        {props.sub}
-      </Label>
-    </View>
   );
 }

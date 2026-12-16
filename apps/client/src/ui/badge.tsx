@@ -5,56 +5,21 @@ import { effect, reduceMotion, untracked, View } from "nsh";
 import { motion, passing } from "../components/motion";
 import { RollingNumber } from "../components/rolling-number";
 import { corner, Skin } from "../components/window-style";
-import { colors, row, Screen } from "../components/theme";
+import { colors, row } from "../components/theme";
 import { formatUnread, unreadCap } from "../services/unread";
-import { icon, radius, space } from "../components/tokens";
+import { icon, space } from "../components/tokens";
 import { Icon, Label } from "./text";
 
-/** A round dot beside a name or a row: a state, an unread count's place. Every mark of a state
- * is this dot, as a task's status glyph is a circle and a badge is a pill. */
-export const dotSize = 8;
+export { StatusDot, dotSize } from "../components/status-dot";
 
-export function StatusDot(props: {
-  color: string;
-  size?: number;
-  opacity?: number;
-  testID?: string;
-}) {
-  const skin = Skin();
-  const layout = Screen();
-  return (
-    <View
-      testID={props.testID}
-      accessibilityElementsHidden
-      style={{
-        width: props.size ?? dotSize,
-        height: props.size ?? dotSize,
-        borderRadius:
-          layout() !== "phone" && skin() === "win98" ? 0 : radius.pill,
-        backgroundColor: props.color,
-        opacity: props.opacity ?? 1,
-        flexShrink: 0,
-      }}
-    />
-  );
-}
-
-type BadgeTone = "neutral" | "blue" | "green" | "warning" | "red";
-
-const softToneMap: Record<
-  BadgeTone,
-  {
-    fill: keyof typeof light;
-    text: keyof typeof light;
-    border: keyof typeof light;
-  }
-> = {
-  neutral: { fill: "selected", text: "mutedInk", border: "strong" },
-  blue: { fill: "blueFill", text: "blue", border: "blue" },
-  green: { fill: "greenFill", text: "green", border: "green" },
-  warning: { fill: "warningFill", text: "warningInk", border: "warning" },
-  red: { fill: "redFill", text: "red", border: "red" },
-};
+const badgeTones = {
+  neutral: { text: "mutedInk", icon: undefined },
+  blue: { text: "blue", icon: "info" },
+  green: { text: "green", icon: "check" },
+  warning: { text: "warningInk", icon: "warning" },
+  red: { text: "red", icon: "warning" },
+} as const;
+type BadgeTone = keyof typeof badgeTones;
 
 export function Badge(props: {
   /** What it says: a word, or a count as it is written (`99+`). Assistive technologies hear this
@@ -70,20 +35,16 @@ export function Badge(props: {
   tone?: BadgeTone;
   /** Override semantic text color when domain status maps to a specific palette key. */
   textTone?: keyof typeof light;
-  variant?: "soft" | "outline";
   size?: "caption" | "small";
   icon?: IconName;
   leading?: JSX.Element;
   style?: ViewStyle;
 }) {
-  const c = colors();
-  const skin = Skin();
-  const palette = () => softToneMap[props.tone ?? "neutral"];
-  const outline = () => props.variant === "outline";
+  const palette = () => badgeTones[props.tone ?? "neutral"];
   const textTone = () => props.textTone ?? palette().text;
-  const hasLeading = () =>
-    props.icon !== undefined || props.leading !== undefined;
-  // A count that comes into being fades in over `motion.badge` (`motion.badge`), the first one
+  const mark = () =>
+    props.leading ? undefined : (props.icon ?? palette().icon);
+  // A count that comes into being fades in over `motion.badge`, the first one
   // beside a name included. Only while that plays does the badge carry an opacity of its own: at
   // rest it has none to bind, and with less motion asked for it is simply there.
   const entering = passing();
@@ -103,21 +64,14 @@ export function Badge(props: {
       accessibilityLabel={props.count !== undefined ? props.label : undefined}
       style={{
         ...row,
-        paddingVertical: 1,
-        paddingLeft: hasLeading() ? space[4] : space[8],
-        paddingRight: space[8],
         gap: space[4],
         flexShrink: 0,
-        backgroundColor: outline() ? c().canvas : c()[palette().fill],
-        borderWidth: outline() ? 1 : 0,
-        borderColor: c()[palette().border],
-        borderRadius: corner(skin(), "pill"),
         ...props.style,
         ...entering.style(),
       }}
     >
-      <If when={props.icon !== undefined}>
-        <Icon name={props.icon!} size={icon.sm} tone={textTone()} />
+      <If when={mark()}>
+        {(name) => <Icon name={name()} size={icon.sm} tone={textTone()} />}
       </If>
       {props.leading}
       <If

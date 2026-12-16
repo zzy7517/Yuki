@@ -1,5 +1,6 @@
 import { View } from "nsh";
-import { colors, Label } from "../components";
+import { colors } from "../components/theme";
+import { Label } from "./text";
 import { space, weight } from "../components/tokens";
 import { corner, Skin } from "../components/window-style";
 

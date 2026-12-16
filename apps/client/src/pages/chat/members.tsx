@@ -27,6 +27,7 @@ import {
   MenuRule,
   touchRow,
   touchScreen,
+  touchSlop,
 } from "../../components/menu";
 import { CloseButton } from "../../components/navigation-buttons";
 import { showToast } from "../../components/toast";
@@ -221,7 +222,7 @@ export function StewardMenu(props: {
         ) : (
           <View
             accessibilityLabel={uiText("steward2")}
-            hitSlop={touchScreen ? (control.touch - control.sm) / 2 : undefined}
+            hitSlop={touchSlop(control.sm)}
             onMouseEnter={() => hovered.set(canHover)}
             onMouseLeave={() => hovered.set(false)}
             hoverStyle={canHover ? { borderColor: c().strong } : undefined}

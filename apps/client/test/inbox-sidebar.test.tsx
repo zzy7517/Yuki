@@ -196,7 +196,7 @@ test("show more keeps the chat list its room, and Settings and its own way back 
   for (const height of [1100, 900, 760]) {
     const app = await window(height, true);
     await app.waitFor(firstRow);
-    await app.press("text:Show 25 more");
+    await app.press("label:Show 25 more");
     await app.waitFor("text:Show less");
     for (const kept of [
       "label:Settings",
@@ -208,7 +208,7 @@ test("show more keeps the chat list its room, and Settings and its own way back 
     expect(room(app, height).bottom).toBeLessThanOrEqual(height);
     // Every row is there to be scrolled to, inside the room the section has.
     expect(app.layout("label:#509 Row 30")).not.toBeNull();
-    await app.press("text:Show less");
+    await app.press("label:Show less");
     await app.waitUntil(() => !app.shows("text:Show less"));
     expect(app.shows("label:#486 Row 6")).toBe(false);
   }
@@ -225,7 +225,7 @@ test("on a short window the section gives way: the chat list keeps its room, and
   const fourth = app.layout("label:#483 Row 4")!;
   expect(fourth.y + fourth.height).toBeGreaterThan(more.y);
   // "Show more" puts every row in that same room; what is below keeps what it had.
-  await app.press("text:Show 25 more");
+  await app.press("label:Show 25 more");
   await app.waitFor("text:Show less");
   expect(room(app, 700).chatList).toBeGreaterThanOrEqual(150);
   expect(room(app, 700).bottom).toBeLessThanOrEqual(700);

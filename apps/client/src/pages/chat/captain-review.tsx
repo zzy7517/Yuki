@@ -127,21 +127,10 @@ export function CaptainReview(props: {
         >
           {uiText("captainReviewTitle")}
         </Label>
-        <Label
-          tracking="caps"
-          variant="caption"
-          tone="faint"
-          lines={1}
-          style={{ flex: 1, textTransform: "uppercase" }}
-        >
+        <Label variant="caption" tone="faint" lines={1} style={{ flex: 1 }}>
           {uiText("captainObservations", { count: props.items.length })}
         </Label>
-        <Label
-          tracking="caps"
-          variant="caption"
-          tone="faint"
-          style={{ textTransform: "uppercase" }}
-        >
+        <Label variant="caption" tone="faint">
           {props.time}
         </Label>
       </View>
@@ -191,12 +180,7 @@ function Observation(props: {
       <View style={{ ...row, gap: space[8] }}>
         <View style={{ ...row, flex: 1, gap: space[4] }}>
           <StatusDot color={c()[marks[tone()]]} />
-          <Label
-            tracking="caps"
-            variant="caption"
-            tone={ordinary() ? "muted" : "ink"}
-            style={{ textTransform: "uppercase" }}
-          >
+          <Label variant="caption" tone={ordinary() ? "muted" : "ink"}>
             {uiText(kind()?.label ?? "reviewOther")}
           </Label>
         </View>
@@ -234,12 +218,7 @@ function Observation(props: {
             label={uiText("reviewRawDetails")}
             style={{ alignSelf: "flex-start", paddingTop: space[2] }}
           >
-            <Label
-              tracking="caps"
-              variant="caption"
-              tone="faint"
-              style={{ textTransform: "uppercase" }}
-            >
+            <Label variant="caption" tone="faint">
               {uiText("reviewRawDetails")}
             </Label>
           </Disclosure.Trigger>

@@ -15,9 +15,6 @@ export const motion = {
   minShown: 500,
   /** One turn of a continuous indeterminate spinner. */
   spin: 800,
-  /** A dot that is under way (a run, a connection being made) breathes: it dims to `low` of
-   * itself and comes back over `ms`, on the engine (`components/status-dot.tsx`). */
-  pulse: { ms: 1600, low: 0.35 },
   /** Action-icon spin (SpinningIcon): accelerates over the first 18%, sustains at ~600°/s,
    * decelerates over the last 18%, minimum 640 ms for one full turn, landing on a whole turn. */
   spinAction: {
@@ -28,30 +25,23 @@ export const motion = {
     finishLinearMs: 60,
     minTurnMs: 640,
   },
-  /** A dialog, sheet or drawer coming in (`Modal`): the phone's and the larger windows'. The
-   * phone's is longer, as the spec of #379 asks for sheets (350–500 ms), the others about 2/3. */
-  dialogIn: { phone: 360, window: 240 },
-  /** The same going out: a little quicker than it came. */
-  dialogOut: { phone: 260, window: 180 },
-  /** A page pushed in on the phone (a conversation over the chat list, a task, a page of More),
-   * or the one under it coming back. */
-  pageIn: 320,
-  /** The same page going back off the one under it: a little quicker than it came. */
-  pageOut: 260,
-  /** A popup menu growing from its trigger, and going back into it: the spec's menus are
-   * 350–500 ms on a phone, about 2/3 of that on the larger windows, the only ones with popups. */
-  menuIn: 240,
-  menuOut: 160,
+  /** Keep navigation and overlays anchored. Larger sheets take a little longer. */
+  dialogIn: { phone: 240, window: 180 },
+  dialogOut: { phone: 180, window: 120 },
+  pageIn: 180,
+  pageOut: 120,
+  menuIn: 160,
+  menuOut: 110,
   /** How much smaller a popup menu starts than it ends. */
   menuScale: 0.96,
   /** Rows making way as a group or a parent folds or unfolds, within the screen: the rows that
    * stay move over all of it, the rows that come fade in over its second half and the rows that
    * go fade out over its first 30%. */
-  fold: 320,
+  fold: 180,
   /** Rows making way for other rows in a list, as one comes, goes or moves (a chat list, a
    * board's column, an inbox, a table): the rows that stay move over all of it, the rows that
    * come fade in over its second half and the rows that go fade out over its first 30%. */
-  reflow: 330,
+  reflow: 220,
   /** Rows coming back one after another (an undo of a few): each one lands this long after the
    * one before it, and all of them within `undoSpread`. */
   reflowStagger: 36,
@@ -66,7 +56,7 @@ export const motion = {
   crossIn: 160,
   /** A page, a chat or a task taking the place of another on a desktop or a tablet: it fades in
    * where it lands, and the old one is gone at once (nothing of it plays out). */
-  pageSwap: 160,
+  pageSwap: 180,
   /** A tick that lands in a checkbox or a switch, or the switch's knob moving across. */
   check: 160,
   /** A count that appears beside something (an unread badge), and the mark of a chosen thing. */
@@ -80,6 +70,8 @@ export const motion = {
   ring: 300,
   /** A field's error appearing: the line, the words under it, and the wash over the field. */
   error: 160,
+  /** A jump briefly marks the target before returning to its resting surface. */
+  highlight: { hold: 1200, fade: 220 },
   /** A card lifted off a board by the pointer: how much bigger it is held, how long it takes to
    * come up, and how long it takes to land where it was dropped. */
   lift: { scale: 1.02, up: 160, down: 220 },
@@ -87,7 +79,7 @@ export const motion = {
    * line of a button. Shorter than a movement, so it reads as the view answering the pointer. */
   hover: 90,
   /** The same view pressed, over the hover it is already under. */
-  press: 120,
+  press: 90,
   /** A scroll bar (`components/scrollbar.ts`): it fades in as its view scrolls, stays `idle`
    * after the last scroll, drag or hover, and fades away slower than it came. */
   scrollbar: { idle: 1200, enter: 120, exit: 320 },
@@ -206,8 +198,7 @@ export function chosenFade(chosen: boolean): ViewStyle {
 }
 
 /**
- * A pressed state's `style` (`activeStyle`): what it becomes, over `motion.press` instead of the
- * hover's shorter fade. Its `transitionProperty` is said again, so that a state style alone (a
+ * A pressed state's `style` (`activeStyle`): what it becomes, over `motion.press`. Its `transitionProperty` is said again, so that a state style alone (a
  * view whose own style has no fade) still fades nothing else.
  */
 export function pressFade(style: ViewStyle): ViewStyle {

@@ -262,10 +262,10 @@ export function NativeActions(props: {
                 />
                 <If when={current() === "structuredOutput"}>
                   <Label variant="caption" tone="muted">
-                    JSON Schema
+                    {uiText("jsonSchemaLabel")}
                   </Label>
                   <Field
-                    label="JSON Schema"
+                    label={uiText("jsonSchemaLabel")}
                     multiline
                     readonly={working()}
                     value={schema()}

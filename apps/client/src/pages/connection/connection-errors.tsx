@@ -172,7 +172,7 @@ export function LostPhoneConnection(
         }}
       >
         <Label tracking="tight" variant="display">
-          {PRODUCT.toUpperCase()}
+          {PRODUCT}
         </Label>
         <Label tracking="tight" variant="title">
           {uiText("lostTheConnectionToTheHost")}

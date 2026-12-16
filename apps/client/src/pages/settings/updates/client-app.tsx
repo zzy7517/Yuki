@@ -89,7 +89,6 @@ export function ClientUpdateConfirm(props: { onClose: () => void }) {
       height={dialogHeight}
       hideHeader
       modalFocus
-      blurBackdrop={false}
       dismissible={!update.restarting()}
       onClose={props.onClose}
     >

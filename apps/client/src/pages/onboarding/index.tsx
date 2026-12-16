@@ -182,7 +182,7 @@ export function Onboard(props: { phone: boolean; onClose: () => void }) {
           >
             <View style={{ ...row, gap: space[8] }}>
               <If when={step() < 3} else={<Icon name="check" size={icon.sm} />}>
-                <Label tracking="caps" variant="caption" tone="muted">
+                <Label variant="caption" tone="muted">
                   {`${step()}/2`}
                 </Label>
               </If>

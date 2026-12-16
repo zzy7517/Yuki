@@ -1,9 +1,11 @@
 import type { RoutineSummary, RunView } from "@eta/client-contracts";
 import { View } from "nsh";
-import { colors, focusRing, Icon, Label, row } from "../../components";
+import { Button, colors, focusRing, Icon, Label, row } from "../../components";
 import { chatText, shownMentions } from "../../components/eta-editor";
 import { StatusDot } from "../../components/status-dot";
 import { control, icon, space, weight } from "../../components/tokens";
+import { TimelineItem } from "../../ui/timeline";
+import { formatDuration } from "../../usage/format";
 import { uiText } from "../../i18n";
 import { useAgentMentions } from "../../services/agent-mentions";
 import { problemText } from "../../services/problem-text";
@@ -147,9 +149,6 @@ export function reportBody(run: RunView) {
 /** How much of the latest report its card shows before it is opened. */
 const reportPreviewHeight = 280;
 
-/** An earlier run's card when the run was missed, outside the compact list. */
-const missedCardHeight = 112;
-
 export function LatestReportCard(props: {
   run: RunView;
   /** The phone shows the whole report in a tighter card. */
@@ -215,107 +214,109 @@ export function LatestReportCard(props: {
   );
 }
 
-/** One of the earlier reports: its title and the start of it, or why there is none. */
-export function EarlierReportCard(props: {
-  run: RunView;
-  canRetry: boolean;
-  /** One full-width card a row: a missed run on one line, the summary unclipped. */
-  compact?: boolean;
+/** The same status vocabulary for the routine history and the pending reports feed. */
+export function RunEvent(props: {
+  run: RoutineSummary["runs"][number];
+  last: boolean;
   onOpen: () => void;
-  onRetry: () => void;
+  routineName?: string;
+  detail?: string;
+  onRetry?: () => void;
+  canRetry?: boolean;
 }) {
-  const c = colors();
-  const retry = () => (
-    <If when={props.run.status === "failed"}>
-      <View
-        role="button"
-        accessibilityLabel={uiText("retry")}
-        accessibilityState={{ disabled: !props.canRetry }}
-        onPress={() => {
-          if (props.canRetry) props.onRetry();
-        }}
-        style={{
-          alignSelf: props.compact ? undefined : "flex-start",
-          flexShrink: 0,
-          cursor: props.canRetry ? "pointer" : "default",
-        }}
-      >
-        <Label variant="small" tone={props.canRetry ? "mutedInk" : "faint"}>
-          {uiText("retry")}
-        </Label>
-      </View>
-    </If>
+  const title = () =>
+    props.run.title?.trim() ||
+    uiText(
+      props.run.status === "running"
+        ? "running"
+        : props.run.status === "sent"
+          ? "report"
+          : "noReport",
+    );
+  const state = () => props.run.status;
+  const duration = () => {
+    const { startedAt, finishedAt } = props.run;
+    return finishedAt !== null &&
+      finishedAt > startedAt &&
+      state() !== "skipped"
+      ? formatDuration(finishedAt - startedAt)
+      : undefined;
+  };
+  return (
+    <TimelineItem
+      status={uiText(
+        state() === "failed"
+          ? "failed"
+          : state() === "running"
+            ? "running"
+            : state() === "skipped"
+              ? "routineSkipped"
+              : state() === "sent"
+                ? "routineReported"
+                : "routineNoNews",
+      )}
+      tone={
+        state() === "failed"
+          ? "failed"
+          : state() === "running"
+            ? "running"
+            : state() === "sent"
+              ? "success"
+              : "neutral"
+      }
+      title={props.routineName ? `${props.routineName}: ${title()}` : title()}
+      time={feedTime(props.run.startedAt)}
+      duration={duration()}
+      detail={props.detail}
+      last={props.last}
+      openLabel={
+        props.routineName
+          ? uiText(state() === "sent" ? "openReport" : "viewRun")
+          : undefined
+      }
+      onOpen={props.onOpen}
+    >
+      <If when={state() === "failed" && !!props.onRetry}>
+        <Button
+          label={uiText("retry")}
+          tone="ghost"
+          size={control.md}
+          style={{ alignSelf: "flex-start" }}
+          disabled={!props.canRetry}
+          onPress={() => props.onRetry?.()}
+        />
+      </If>
+    </TimelineItem>
   );
-  const missed = () =>
-    props.run.status === "failed" || props.run.status === "skipped";
-  const summary = () =>
-    reportBody(props.run)
+}
+
+export function RunTimeline(props: {
+  runs: RunView[];
+  onOpen: (id: string) => void;
+  onRetry: () => void;
+  canRetry: boolean;
+}) {
+  const detail = (run: RunView) => {
+    if (run.error) return problemText(run.error);
+    return reportBody(run)
       .split(/\n\s*\n/)
       .map((part) => part.trim())
-      .find((part) => part && !part.startsWith("#")) ?? "";
+      .find((part) => part && !part.startsWith("#"));
+  };
   return (
-    <View
-      role="button"
-      accessibilityLabel={runTitle(props.run)}
-      onPress={props.onOpen}
-      hoverStyle={{ backgroundColor: c().surface }}
-      focusVisibleStyle={focusRing(c(), "inset")}
-      style={{
-        flex: 1,
-        minWidth: 0,
-        gap: props.compact && missed() ? space[2] : space[4],
-        paddingVertical: space[12],
-        paddingHorizontal: space[12],
-        borderWidth: 1,
-        borderColor: c().border,
-        cursor: "pointer",
-        height: missed() && !props.compact ? missedCardHeight : undefined,
-      }}
-    >
-      <Label variant="small" tone="muted">
-        {feedTime(props.run.startedAt)}
-      </Label>
-      <If
-        when={missed()}
-        else={
-          <>
-            <Label weight={weight.strong} lines={1}>
-              {runTitle(props.run)}
-            </Label>
-            <Label
-              lines={props.compact ? undefined : 2}
-              style={props.compact ? undefined : { height: control.touch }}
-            >
-              {summary()}
-            </Label>
-          </>
-        }
-      >
-        <If when={props.compact}>
-          <View style={{ ...row, gap: space[8] }}>
-            <StatusDot color={c().red} />
-            <Label weight={weight.strong} tone="muted">
-              {uiText("noReport")}
-            </Label>
-            <Label tone="muted" lines={1} style={{ flex: 1, minWidth: 0 }}>
-              {problemText(props.run.error ?? "")}
-            </Label>
-            {retry()}
-          </View>
-        </If>
-        <If when={!props.compact}>
-          <View style={{ ...row, gap: space[8] }}>
-            <StatusDot color={c().red} />
-            <Label weight={weight.strong} tone="muted">
-              {uiText("noReport")}
-            </Label>
-          </View>
-          <Label tone="muted" lines={1} style={{ flex: 1 }}>
-            {problemText(props.run.error ?? "")}
-          </Label>
-          {retry()}
-        </If>
-      </If>
+    <View>
+      <Each of={props.runs} key={(run) => run.id}>
+        {(run) => (
+          <RunEvent
+            run={run()}
+            last={props.runs.at(-1)?.id === run().id}
+            detail={detail(run())}
+            onOpen={() => props.onOpen(run().id)}
+            onRetry={props.onRetry}
+            canRetry={props.canRetry}
+          />
+        )}
+      </Each>
     </View>
   );
 }

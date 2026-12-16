@@ -579,6 +579,7 @@ export const tasksMessages = {
   tasksBefore: ["Before · {{count}}", "前置 · {{count}}"],
   tasksAfter: ["After · {{count}}", "后续 · {{count}}"],
   expandFullText: ["Expand full text", "展开全文"],
+  kanbanColumn: ["{{name}} · {{count}}", "{{name}} · {{count}}"],
   collapseFullText: ["Collapse", "收起"],
   oneTaskUpdate: ["{{count}} update", "{{count}} 条动态"],
   oneTaskReply: ["{{count}} reply", "{{count}} 条回复"],

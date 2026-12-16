@@ -32,7 +32,7 @@ import {
   useHostChoices,
 } from "../hosts/host-choices";
 import { HostSelector } from "../hosts/host-selector";
-import { ConnectMachineButton } from "../hosts/machine-link";
+import { ConnectMachineButton } from "../../components/machine-link";
 import { AddProjectDialog } from "../projects/add/add-project-dialog";
 import { AgentEditor } from "../settings/agents/editor";
 import { ConversationMembers } from "./conversation-members";
@@ -519,7 +519,6 @@ export function NewGroup(props: {
         overPhoneNavigation={phone()}
         modalFocus
         stepHeader
-        blurBackdrop={props.layout === "desktop"}
         onClose={previous}
         width={dialogWidth.lg}
         height={
@@ -543,7 +542,7 @@ export function NewGroup(props: {
           }}
         >
           <View style={{ ...row, ...grow, gap: space[8] }}>
-            <Label tracking="caps" variant="caption" tone="muted">
+            <Label variant="caption" tone="muted">
               {step() === "project" ? "1/2" : "2/2"}
             </Label>
             <Label variant="small" weight={weight.strong}>

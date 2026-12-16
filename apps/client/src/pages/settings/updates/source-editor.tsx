@@ -38,7 +38,6 @@ export function UpdateSourceEditor(props: {
           }
           phone={props.phone}
           width={dialogWidth.md}
-          blurBackdrop={false}
           overPhoneNavigation
           dismissible={!pending()}
           onClose={closeEditor}

@@ -87,3 +87,24 @@ test("a screen or more from the end, the way back is offered and brings the end"
   expect(app.shows(back)).toBe(false);
   expect(inView(app, "text:Turn 40")).toBe(true);
 });
+
+test("a short upward scroll pauses streaming until the reader returns to the end", async () => {
+  const app = await page();
+  const last = "text:Turn 40";
+  const end = box(app, last).y;
+  await app.scroll(messages, -20);
+  await app.wait(250);
+  const reading = box(app, last).y;
+  expect(reading).toBeGreaterThan(end);
+  for (let i = 1; i <= 3; i++) {
+    await app.press("label:Grow last");
+    await app.waitFor(`text:More ${i}`);
+    await app.wait(200);
+    expect(box(app, last).y).toBe(reading);
+  }
+  await app.scroll(messages, 3000);
+  await app.wait(200);
+  await app.press("label:Grow last");
+  await app.waitFor("text:More 4");
+  expect(inView(app, "text:More 4")).toBe(true);
+});

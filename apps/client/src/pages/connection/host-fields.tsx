@@ -89,10 +89,10 @@ export function HostFields(props: {
             ...fieldStyle(),
             // A token's characters spaced apart, in em of the field's text.
             ...(props.tablet && props.token
-              ? { letterSpacing: tracked("caps", type("body").size) }
+              ? { letterSpacing: tracked("code", type("body").size) }
               : {}),
             ...(props.plain && props.token
-              ? { letterSpacing: tracked("caps", type("subtitle").size) }
+              ? { letterSpacing: tracked("code", type("subtitle").size) }
               : {}),
             ...(props.tokenWrong ? { borderColor: c().ink } : {}),
           }}

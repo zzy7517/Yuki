@@ -23,6 +23,7 @@ import { shownWhile } from "../../../components/pending";
 import { StatusDot } from "../../../components/status-dot";
 import { showToast } from "../../../components/toast";
 import { control, icon, space, weight } from "../../../components/tokens";
+import { createDataTable, DataTableToolbar } from "../../../ui/data-table";
 import { uiText, useText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import {
@@ -547,16 +548,13 @@ export function SshHostsPane(props: { phone: boolean; onBack: () => void }) {
   const filter = signal("");
   const phone = () => props.phone;
   /** What the filter leaves, by name or address. */
-  const shown = () => {
-    const words = filter().trim().toLowerCase();
-    return words === ""
-      ? hosts()
-      : hosts().filter(
-          (one) =>
-            one.name.toLowerCase().includes(words) ||
-            sshAddress(one).toLowerCase().includes(words),
-        );
-  };
+  const table = createDataTable({
+    source: hosts,
+    query: filter,
+    fields: (item) => [item.name, sshAddress(item)],
+    compare: (a, b) => a.name.localeCompare(b.name),
+  });
+  const shown = table.rows;
   /** Every alias of the config not added yet, brought in at once; nothing to do is said too. */
   async function sync() {
     if (syncing() || !host.can("sshHosts.configHosts")) return;
@@ -643,7 +641,7 @@ export function SshHostsPane(props: { phone: boolean; onBack: () => void }) {
         description={uiText("sshHostsHint")}
         phone={tall()}
       >
-        <If when={hosts().length >= filterFrom}>
+        <If when={hosts().length >= filterFrom || !!filter()}>
           <Field
             label={uiText("sshFilterHosts")}
             placeholder={uiText("sshFilterHosts")}
@@ -670,6 +668,16 @@ export function SshHostsPane(props: { phone: boolean; onBack: () => void }) {
         >
           {actions()}
         </View>
+      </If>
+      <If when={hosts().length > 1 || !!filter()}>
+        <DataTableToolbar
+          count={shown().length}
+          total={hosts().length}
+          query={filter()}
+          clear={() => filter.set("")}
+          order={table.order()}
+          onSort={table.cycleOrder}
+        />
       </If>
       <SmoothScroll style={grow} scrollbar={false}>
         <If

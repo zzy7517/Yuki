@@ -7,7 +7,7 @@ import type {
 } from "@eta/client-contracts";
 import { MODEL_SOURCES, modelSource } from "@eta/client-contracts";
 import { effect, type ImageAsset, signal, untracked } from "nsh";
-import { useHost } from "../../../services/host";
+import { useHost } from "../services/host";
 
 // Model source logos, as models.dev draws them. The host finds each source's models.dev entry (by
 // the gateway connector's provider, or by the source's address) and fetches the SVG; the page

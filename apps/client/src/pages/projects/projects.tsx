@@ -32,6 +32,7 @@ import {
 } from "../../components/tokens";
 import { CheckControl } from "../../components/check-control";
 import { showToast } from "../../components/toast";
+import { createDataTable, DataTableToolbar } from "../../ui/data-table";
 import { uiText, useText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
@@ -125,8 +126,7 @@ export function Projects(props: {
   const open = signal("");
   /** The dialog from the empty state, which opens on its start. */
   const adding = signal(false);
-  /** The list's search and scope, kept while a project's page is open over the list. */
-  const list = { query: signal(""), scope: signal<Scope>("all") };
+  const list = createProjectListState();
   const opened = () => host.projects().find((entry) => entry.id === open());
   /** The project whose page was shown before the last change. */
   let page = "";
@@ -205,10 +205,25 @@ interface Group {
  * user's. Searched by name and path, in the scope chosen, then sorted, filtered and gathered as
  * the toolbar has it, and drawn either as rows or as a board.
  */
+/** Keep the visible list context while a project occupies the detail page.
+ * Batch selection stays local to the list, so returning cannot act on hidden rows. */
+function createProjectListState() {
+  return {
+    query: signal(""),
+    scope: signal<Scope>("all"),
+    searching: signal(false),
+    view: signal<ViewMode>("list"),
+    sort: signal<SortField>("activity"),
+    newestFirst: signal(true),
+    group: signal<GroupField>("none"),
+    withoutKinds: signal<string[]>([]),
+    withoutMachines: signal<string[]>([]),
+  };
+}
+
 function ProjectList(props: {
   layout: Layout;
-  /** Its search and scope, which outlive it. */
-  list: { query: Signal<string>; scope: Signal<Scope> };
+  list: ReturnType<typeof createProjectListState>;
   onOpen: (id: string) => void;
   /** The dialog from the empty state: a project is added, and its page opened. */
   onAdd: () => void;
@@ -224,17 +239,17 @@ function ProjectList(props: {
   follow(() => "projects");
   const load = useLoadState({ targets: () => ["projects"] });
   const sshHosts = useSshHosts();
-  const { query, scope } = props.list;
-  /** A phone's search box is shown while it is looked for. */
-  const searching = signal(false);
-  /** The toolbar's choices: they are this page's while it is open. */
-  const view = signal<ViewMode>("list");
-  const sort = signal<SortField>("activity");
-  const newestFirst = signal(true);
-  const group = signal<GroupField>("none");
-  /** What is left out: a kind of directory, a machine — empty is nothing left out. */
-  const withoutKinds = signal<string[]>([]);
-  const withoutMachines = signal<string[]>([]);
+  const {
+    query,
+    scope,
+    searching,
+    view,
+    sort,
+    newestFirst,
+    group,
+    withoutKinds,
+    withoutMachines,
+  } = props.list;
   /** The projects ticked for what the batch bar does to them. */
   const selected = signal<string[]>([]);
   const machineName = (machineId: string) =>
@@ -259,26 +274,50 @@ function ProjectList(props: {
           !withoutMachines().includes(entry.machineId),
       ),
   );
-  const listed = computed(() => {
-    const words = query().trim().toLowerCase();
-    const found = filtered().filter(
-      (entry) =>
-        words === "" ||
-        entry.name.toLowerCase().includes(words) ||
-        entry.path.toLowerCase().includes(words) ||
-        entry.display.toLowerCase().includes(words),
-    );
-    const direction = newestFirst() ? -1 : 1;
-    return found.sort((a, b) =>
-      sort() === "name"
-        ? direction * a.name.localeCompare(b.name)
-        : direction * (activityOf(a) - activityOf(b)),
-    );
-  });
+  const listed = createDataTable({
+    source: filtered,
+    query,
+    fields: (entry) => [entry.name, entry.path, entry.display],
+    sortByDefault: true,
+    compare: (a, b) =>
+      (newestFirst() ? -1 : 1) *
+      (sort() === "name"
+        ? a.name.localeCompare(b.name)
+        : activityOf(a) - activityOf(b)),
+  }).rows;
   /** What the rows are gathered under: the grouping. A board has none of its own — columns are
    * its shape — so an ungrouped board gathers them by machine, which every project has. */
   const groupField = (): GroupField =>
     view() === "board" && group() === "none" ? "machine" : group();
+  /**
+   * What this machine is called in the grouping: the id a project on it carries. A list with a
+   * project on another machine and none here has no such id to name, so the group is the one the
+   * host calls its own — `machineId` of the projects that no SSH host claims.
+   */
+  const localMachine = () => {
+    const one = all().find((entry) => !machineName(entry.machineId));
+    return one?.machineId ?? "";
+  };
+  /** The board's columns: every value of the field, in its own order, and the empty ones too. */
+  const boardGroups = (field: GroupField, byKey: Map<string, Group>) => {
+    if (field === "kind")
+      return [
+        { key: "git", label: uiText("projectsFilterKindGit") },
+        { key: "folder", label: uiText("projectsFilterKindFolder") },
+      ].map(({ key, label }) => byKey.get(key) ?? { key, label, items: [] });
+    if (field === "progress")
+      return [
+        { key: "none", label: uiText("projectsGroupNoTasks") },
+        { key: "started", label: uiText("projectsGroupInProgress") },
+        { key: "done", label: uiText("projectsGroupDone") },
+      ].map(({ key, label }) => byKey.get(key) ?? { key, label, items: [] });
+    // This machine's column leads, and stands only when something of it is here.
+    const here = byKey.get(localMachine());
+    const rest = [...byKey.values()].filter(
+      (one) => one.key !== localMachine(),
+    );
+    return here ? [here, ...rest] : rest;
+  };
   const groups = computed<Group[]>(() => {
     const field = groupField();
     const items = listed();
@@ -323,35 +362,6 @@ function ProjectList(props: {
     // shows only the ones that have rows.
     return view() === "board" ? boardGroups(field, byKey) : [...byKey.values()];
   });
-  /** The board's columns: every value of the field, in its own order, and the empty ones too. */
-  const boardGroups = (field: GroupField, byKey: Map<string, Group>) => {
-    if (field === "kind")
-      return [
-        { key: "git", label: uiText("projectsFilterKindGit") },
-        { key: "folder", label: uiText("projectsFilterKindFolder") },
-      ].map(({ key, label }) => byKey.get(key) ?? { key, label, items: [] });
-    if (field === "progress")
-      return [
-        { key: "none", label: uiText("projectsGroupNoTasks") },
-        { key: "started", label: uiText("projectsGroupInProgress") },
-        { key: "done", label: uiText("projectsGroupDone") },
-      ].map(({ key, label }) => byKey.get(key) ?? { key, label, items: [] });
-    // This machine's column leads, and stands only when something of it is here.
-    const here = byKey.get(localMachine());
-    const rest = [...byKey.values()].filter(
-      (one) => one.key !== localMachine(),
-    );
-    return here ? [here, ...rest] : rest;
-  };
-  /**
-   * What this machine is called in the grouping: the id a project on it carries. A list with a
-   * project on another machine and none here has no such id to name, so the group is the one the
-   * host calls its own — `machineId` of the projects that no SSH host claims.
-   */
-  const localMachine = () => {
-    const one = all().find((entry) => !machineName(entry.machineId));
-    return one?.machineId ?? "";
-  };
   const anyFilter = () =>
     withoutKinds().length > 0 || withoutMachines().length > 0;
   /** Clear what hid every project: the search, the scope, the filters, or all of them. */
@@ -683,6 +693,9 @@ function ProjectList(props: {
             style={{ width: "100%", backgroundColor: c().canvas }}
           />
         </View>
+      </If>
+      <If when={query().trim() && listed().length}>
+        <DataTableToolbar count={listed().length} total={filtered().length} />
       </If>
       <If
         when={listed().length && load.status() === "ready"}

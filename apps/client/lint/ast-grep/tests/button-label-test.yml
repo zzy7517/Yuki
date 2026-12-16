@@ -1,0 +1,10 @@
+id: button-label
+valid:
+  - '<View role="button" accessibilityLabel={title} onPress={go} />'
+  - '<View role="group"><Label>{title}</Label></View>'
+  - '<Button label={title} />'
+invalid:
+  - '<View role="button" onPress={go}><Icon name="add" /></View>'
+  - '<View role={"button"} onPress={go} />'
+  - '<View role="button" accessibilityLabel=" " />'
+  - '<View role="button" accessibilityLabel={undefined} />'

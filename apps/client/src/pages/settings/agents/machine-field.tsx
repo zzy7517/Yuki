@@ -14,7 +14,10 @@ import { StatusDot } from "../../../components/status-dot";
 import { control, icon, space, weight } from "../../../components/tokens";
 import { localizedText, uiText } from "../../../i18n";
 import { sshStatus, sshUp, useSshHosts } from "../../../services/ssh-hosts";
-import { MachineLinkNote, machineLinkOf } from "../../hosts/machine-link";
+import {
+  MachineLinkNote,
+  machineLinkOf,
+} from "../../../components/machine-link";
 
 import { EditorRow } from "./editor-row";
 

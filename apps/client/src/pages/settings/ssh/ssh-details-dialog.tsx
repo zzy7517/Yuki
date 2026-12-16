@@ -3,7 +3,7 @@ import type {
   SshHostView,
   SshRemoteSession,
 } from "@eta/client-contracts";
-import { cleanup, effect, Scroll, signal, View } from "nsh";
+import { cleanup, effect, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -19,31 +19,16 @@ import { clock, useHost } from "../../../services/host";
 import { machineRefusal, runtimeName } from "../../../services/machine-refusal";
 import { problemText } from "../../../services/problem-text";
 import { sshUp } from "../../../services/ssh-hosts";
-import { Callout, CopyButton, dotSize, StatusDot } from "../../../ui";
+import {
+  Callout,
+  CodeBlock,
+  Descriptions,
+  dotSize,
+  StatusDot,
+} from "../../../ui";
 
-/** The log's box scrolls within this. */
-const logHeight = 224;
-/** What a fact is called, before what it says. */
-const factWidth = 72;
-
-/** A fact of the host, as a line: what it is, muted, then what it says. */
-function Fact(props: { label: string; value: string | undefined }) {
-  return (
-    <View style={{ ...row, gap: space[12], alignItems: "flex-start" }}>
-      <Label
-        variant="small"
-        tone="muted"
-        style={{ width: factWidth, flexShrink: 0 }}
-      >
-        {props.label}
-      </Label>
-      <Label variant="small" tone="mutedInk" style={{ flex: 1 }}>
-        {props.value ?? uiText("sshUnknown")}
-      </Label>
-    </View>
-  );
-}
-
+/** Recent lines visible before expanding the full log. */
+const logPreviewLines = 8;
 /**
  * The program's build as a fact says it: a digest is named by its first characters, as the
  * host's log names it; anything else (a version) as it is.
@@ -236,7 +221,6 @@ export function SshDetailsDialog(props: {
   onClose: () => void;
 }) {
   const host = useHost();
-  const c = colors();
   const phone = () => props.phone;
   /** What the host kept: undefined while it is asked for, null when it is not this host's to give. */
   const kept = signal<SshHostResults["details"] | null | undefined>(undefined);
@@ -401,35 +385,38 @@ export function SshDetailsDialog(props: {
             gap: space[12],
           }}
         >
-          <Fact
-            label={uiText("sshDetailsSystem")}
-            value={systemOf(info().os)}
-          />
-          <Fact
-            label={uiText("sshDetailsHome")}
-            value={info().home ?? undefined}
-          />
-          <Fact
-            label={uiText("sshDetailsVersion")}
-            value={shortDigest(remote()?.version)}
-          />
-          <Fact
-            label={uiText("sshDetailsNode")}
-            value={remote()?.nodeVersion}
-          />
-          <Fact
-            label={uiText("sshDetailsArch")}
-            value={
-              remote()
-                ? [
-                    capitalized(remote()!.platform),
-                    remote()!.arch,
-                    remote()!.libc ?? undefined,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")
-                : undefined
-            }
+          <Descriptions
+            layout={phone() ? "vertical" : "horizontal"}
+            items={[
+              {
+                label: uiText("sshDetailsSystem"),
+                value: systemOf(info().os) ?? uiText("sshUnknown"),
+              },
+              {
+                label: uiText("sshDetailsHome"),
+                value: info().home ?? uiText("sshUnknown"),
+              },
+              {
+                label: uiText("sshDetailsVersion"),
+                value: shortDigest(remote()?.version) ?? uiText("sshUnknown"),
+              },
+              {
+                label: uiText("sshDetailsNode"),
+                value: remote()?.nodeVersion ?? uiText("sshUnknown"),
+              },
+              {
+                label: uiText("sshDetailsArch"),
+                value: remote()
+                  ? [
+                      capitalized(remote()!.platform),
+                      remote()!.arch,
+                      remote()!.libc,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")
+                  : uiText("sshUnknown"),
+              },
+            ]}
           />
           <If when={listsSessions()}>
             <Label variant="small" tone="muted" weight={weight.strong}>
@@ -513,53 +500,36 @@ export function SshDetailsDialog(props: {
             <ListSkeleton label={uiText("sshDetailsLog")} />
           </If>
           <If when={kept() !== undefined}>
-            <View style={{ ...row, alignItems: "center", gap: space[8] }}>
-              <Label
-                variant="small"
-                tone="muted"
-                weight={weight.strong}
-                style={{ flex: 1 }}
-              >
-                {uiText("sshDetailsLog")}
-              </Label>
-              <If when={log() !== ""}>
-                <CopyButton
-                  value={() => log()}
-                  label={uiText("sshCopyLog")}
-                  iconOnly
-                  tone="ghost"
-                  size={control.sm}
-                />
-              </If>
-            </View>
-            <If when={kept() === null}>
-              <Callout
-                tone="neutral"
-                inline
-                title={uiText("loadFailedUnsupported")}
+            <If
+              when={log().trim() !== ""}
+              else={
+                <>
+                  <Label variant="small" tone="muted" weight={weight.medium}>
+                    {uiText("sshDetailsLog")}
+                  </Label>
+                  <If
+                    when={kept() === null}
+                    else={
+                      <Label variant="small" tone="muted">
+                        {uiText("sshDetailsNoLog")}
+                      </Label>
+                    }
+                  >
+                    <Callout
+                      tone="neutral"
+                      inline
+                      title={uiText("loadFailedUnsupported")}
+                    />
+                  </If>
+                </>
+              }
+            >
+              <CodeBlock
+                title={uiText("sshDetailsLog")}
+                code={log()}
+                copyLabel={uiText("sshCopyLog")}
+                tailLines={logPreviewLines}
               />
-            </If>
-            <If when={kept() !== null && log() === ""}>
-              <Label variant="small" tone="muted">
-                {uiText("sshDetailsNoLog")}
-              </Label>
-            </If>
-            <If when={log() !== ""}>
-              <View
-                style={{
-                  borderWidth: 1,
-                  borderColor: c().border,
-                  backgroundColor: c().surface,
-                }}
-              >
-                <Scroll style={{ maxHeight: logHeight }} scrollbar={false}>
-                  <View selectable style={{ padding: space[12] }}>
-                    <Label variant="caption" mono>
-                      {log().trimEnd()}
-                    </Label>
-                  </View>
-                </Scroll>
-              </View>
             </If>
           </If>
         </View>

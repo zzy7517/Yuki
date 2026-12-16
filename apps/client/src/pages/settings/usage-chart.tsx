@@ -24,7 +24,7 @@ import {
   type UsageDayPoint,
   type UsageMetricKey,
 } from "../../usage";
-import { HintBox } from "../../usage/hint-box";
+import { HintBox } from "../../ui/hint-box";
 
 /** Chart geometry constants, all on the 4px design grid. */
 const chartPlotHeight = 144;

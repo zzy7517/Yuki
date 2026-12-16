@@ -253,6 +253,11 @@ export const sshMessages = {
   ],
   sshUsername: ["Username", "用户名"],
   sshPort: ["Port", "端口"],
+  sshHostRequired: ["Enter a host or alias.", "请输入主机或别名。"],
+  sshPortRange: [
+    "Enter a port from 1 to 65535.",
+    "请输入 1 到 65535 之间的端口号。",
+  ],
   sshIdentityFile: ["Identity file", "Identity file"],
   sshIdentityHint: [
     "A key file on this machine. Leave empty to use the ssh agent and your default keys",

@@ -1,8 +1,5 @@
 import type { SshHostView } from "@eta/client-contracts";
-import { View } from "nsh";
-import { Label, row } from "../../../components";
-import { CopyButton } from "../../../ui/copy-button";
-import { control, space } from "../../../components/tokens";
+import { CodeBlock } from "../../../ui/code-block";
 import { uiText } from "../../../i18n";
 
 /**
@@ -24,23 +21,11 @@ export function forgetKeyCommand(
 
 /** Under a changed key's sentence: the command for the user's own file, to copy and run (after orca, which puts it in the sentence). */
 export function ForgetKeyLine(props: { host: SshHostView }) {
-  const command = () => forgetKeyCommand(props.host);
   return (
-    <View
-      style={{ ...row, alignItems: "center", gap: space[8], flexWrap: "wrap" }}
-    >
-      <Label variant="small" tone="muted" style={{ flex: 1, minWidth: 0 }}>
-        {uiText("sshForgetKeyCommand")}
-      </Label>
-      <Label variant="small" mono>
-        {command()}
-      </Label>
-      <CopyButton
-        value={command}
-        label={uiText("copy")}
-        iconOnly
-        size={control.sm}
-      />
-    </View>
+    <CodeBlock
+      title={uiText("sshForgetKeyCommand")}
+      code={forgetKeyCommand(props.host)}
+      copyLabel={uiText("copy")}
+    />
   );
 }

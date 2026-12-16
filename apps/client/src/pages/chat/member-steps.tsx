@@ -26,10 +26,13 @@ export function MemberStepsToggle(props: {
   const steps = () => host.list<StoredTask>(target(), "tasks");
   const count = () =>
     steps().filter((step) => step.status === "completed").length;
+  const caption = () =>
+    uiText("stepCount", { completed: count(), total: steps().length });
   const c = colors();
   return (
     <View
       role="button"
+      accessibilityLabel={caption()}
       accessibilityState={{ expanded: props.open }}
       onPress={props.onToggle}
       focusVisibleStyle={focusRing(c(), "inset")}
@@ -46,7 +49,7 @@ export function MemberStepsToggle(props: {
       }}
     >
       <Label variant="caption" tone={props.open ? "ink" : "muted"}>
-        {uiText("stepCount", { completed: count(), total: steps().length })}
+        {caption()}
       </Label>
     </View>
   );

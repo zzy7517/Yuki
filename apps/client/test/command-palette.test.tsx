@@ -12,7 +12,7 @@ async function palette() {
 
 test("with nothing typed, the palette lists the commands", async () => {
   const app = await palette();
-  expect(app.shows("text:COMMANDS")).toBe(true);
+  expect(app.shows("text:Commands")).toBe(true);
   expect(app.shows("id:palette-row:2")).toBe(true);
   expect(app.shows("id:palette-row:3")).toBe(false);
   expect(app.accessibility("id:palette-rows")?.role).toBe("listbox");
@@ -24,8 +24,8 @@ test("with nothing typed, the palette lists the commands", async () => {
 test("a query narrows the list to the chats and tasks it names", async () => {
   const app = await palette();
   await app.type(search, "garden");
-  expect(app.shows("text:CHATS")).toBe(true);
-  expect(app.shows("text:TASKS")).toBe(true);
+  expect(app.shows("text:Chats")).toBe(true);
+  expect(app.shows("text:Tasks")).toBe(true);
   expect(app.shows("text:Garden")).toBe(true);
   expect(app.shows("text:Sort the garden")).toBe(true);
   expect(app.shows("text:#34")).toBe(true);
@@ -128,4 +128,16 @@ test("F6 skips an area that is not there", async () => {
   await app.waitFor("text:focus:sidebar");
   expect(app.shows("text:focus:panel")).toBe(false);
   expect(app.shows("text:focus:stray")).toBe(false);
+});
+
+test("choosing an IME candidate does not navigate or run a command", async () => {
+  const app = await palette();
+  await app.compose(search, "ni");
+  await app.keyboard.press("down");
+  await app.keyboard.press("enter");
+  expect(app.shows("id:command-palette")).toBe(true);
+  await app.compose(search, "");
+  expect(app.accessibility("id:palette-row:0")?.selected).toBe(true);
+  await app.keyboard.press("down");
+  expect(app.accessibility("id:palette-row:1")?.selected).toBe(true);
 });

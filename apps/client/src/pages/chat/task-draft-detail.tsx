@@ -6,7 +6,7 @@ import type {
   TaskResults,
   TaskWorkspaceMode,
 } from "@eta/client-contracts";
-import type { JSX } from "nsh";
+import { Descriptions, FormField } from "../../ui";
 import { draftStatus } from "@eta/client-contracts";
 import { cleanup, signal, View, windowSize } from "nsh";
 import {
@@ -42,38 +42,11 @@ export function draftTitle(message: MessageView) {
   return message.text.trim() ? message.text : uiText("draftNoTitle");
 }
 
-/** The label column of a draft's details. */
-const detailLabelWidth = 84;
-
 /** The executor select's width, as the new-task form's is. */
 const executorWidth = 116;
 
 /** The confirm dialog's height off phones (a phone gives it the whole page). */
 const dialogHeight = "85%";
-
-function Detail(props: { label: string; value: string }) {
-  return (
-    <View style={{ ...row, alignItems: "flex-start", gap: space[8] }}>
-      <Label variant="small" tone="muted" style={{ width: detailLabelWidth }}>
-        {props.label}
-      </Label>
-      <Label variant="small" style={{ flex: 1 }}>
-        {props.value}
-      </Label>
-    </View>
-  );
-}
-
-function FormRow(props: { label: string; children: JSX.Element }) {
-  return (
-    <View style={{ gap: space[4] }}>
-      <Label variant="small" tone="mutedInk">
-        {props.label}
-      </Label>
-      {props.children}
-    </View>
-  );
-}
 
 /** A task's title as a toast's second line: long ones are cut. */
 const TOAST_TITLE_MAX = 80;
@@ -250,7 +223,7 @@ export function TaskDraftDetail(props: {
     if (open) props.onClose();
   }
   /** A row of a project the task targets: explicit cross-project target when set, else the group's. */
-  const projects = () => {
+  const execution = () => {
     const explicit = data().projectId;
     const names =
       typeof explicit === "string" && explicit !== ""
@@ -259,17 +232,15 @@ export function TaskDraftDetail(props: {
               explicit,
           ]
         : (props.projectNames ?? []);
-    return names.map((name, at) => ({
-      name,
-      labelled: at === 0,
+    const items = names.map((name, at) => ({
+      label:
+        at === 0 ? uiText(names.length > 1 ? "draftProjects" : "project2") : "",
+      value: name,
     }));
+    const base = data().base;
+    if (base) items.push({ label: uiText("draftBase"), value: base });
+    return items;
   };
-  /** What a draft cannot change here: the branch its worktree starts at, and the projects. */
-  const execution = () =>
-    [{ label: uiText("draftBase"), value: data().base }].filter(
-      (field): field is { label: string; value: string } =>
-        Boolean(field.value),
-    );
   const taskName = (id: string) => {
     if (host.state().missing.tasks) return id;
     const task =
@@ -333,7 +304,7 @@ export function TaskDraftDetail(props: {
             <Label variant="small" tone="muted">
               {uiText("draftConfirmHint")}
             </Label>
-            <FormRow label={uiText("title")}>
+            <FormField label={uiText("title")}>
               <Field
                 label={uiText("title")}
                 placeholder={uiText("draftNoTitle")}
@@ -342,16 +313,16 @@ export function TaskDraftDetail(props: {
                 onChange={title.set}
                 style={{ ...input, height: control.lg }}
               />
-            </FormRow>
-            <FormRow label={uiText("description")}>
+            </FormField>
+            <FormField label={uiText("description")}>
               <DescriptionBox
                 description={description}
                 label={uiText("description")}
                 placeholder={uiText("draftNoDescription")}
                 phone={props.phone}
               />
-            </FormRow>
-            <FormRow label={uiText("status")}>
+            </FormField>
+            <FormField label={uiText("status")}>
               <View style={{ ...row }}>
                 <Segmented
                   options={[
@@ -367,8 +338,8 @@ export function TaskDraftDetail(props: {
                   status() === "backlog" ? "draftToBacklog" : "draftToDo",
                 )}
               </Label>
-            </FormRow>
-            <FormRow label={uiText("executor")}>
+            </FormField>
+            <FormField label={uiText("executor")}>
               <View style={{ ...row }}>
                 <ActionMenu
                   label={uiText("executor")}
@@ -395,8 +366,8 @@ export function TaskDraftDetail(props: {
                   </Each>
                 </ActionMenu>
               </View>
-            </FormRow>
-            <FormRow label={uiText("draftWorkspace")}>
+            </FormField>
+            <FormField label={uiText("draftWorkspace")}>
               <View style={{ ...row }}>
                 <Segmented
                   options={[
@@ -407,31 +378,11 @@ export function TaskDraftDetail(props: {
                   onChange={workspace.set}
                 />
               </View>
-            </FormRow>
-            <If when={execution().length || projects().length}>
+            </FormField>
+            <If when={execution().length}>
               <View style={{ gap: space[4] }}>
                 <Caption text={uiText("draftExecution")} />
-                <Each of={projects()} key="index">
-                  {(one) => (
-                    <Detail
-                      label={
-                        one().labelled
-                          ? uiText(
-                              projects().length > 1
-                                ? "draftProjects"
-                                : "project2",
-                            )
-                          : ""
-                      }
-                      value={one().name}
-                    />
-                  )}
-                </Each>
-                <Each of={execution()} key={(field) => field.label}>
-                  {(field) => (
-                    <Detail label={field().label} value={field().value} />
-                  )}
-                </Each>
+                <Descriptions items={execution()} />
               </View>
             </If>
             <If when={data().dependsOn?.length}>
@@ -453,7 +404,11 @@ export function TaskDraftDetail(props: {
             </If>
             <If when={data().parentId}>
               {(id) => (
-                <Detail label={uiText("draftParent")} value={taskName(id())} />
+                <Descriptions
+                  items={[
+                    { label: uiText("draftParent"), value: taskName(id()) },
+                  ]}
+                />
               )}
             </If>
           </If>

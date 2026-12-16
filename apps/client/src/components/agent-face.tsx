@@ -1,7 +1,7 @@
 import { Image, View } from "nsh";
 import { Host } from "../services/host";
-import { logoSource } from "../pages/settings/models/logos";
-import { runtimeLogo } from "../pages/settings/runtimes/logos";
+import { logoSource } from "./model-logos";
+import { runtimeLogo } from "./runtime-logos";
 import {
   avatarFill,
   avatarInk,
@@ -59,7 +59,9 @@ export function AgentFace(props: {
   const text = () => {
     const one = avatar();
     if (one.kind === "char") return one.text;
-    return one.kind === "image" || one.kind === "pattern" ? "" : avatarInitial(name());
+    return one.kind === "image" || one.kind === "pattern"
+      ? ""
+      : avatarInitial(name());
   };
   const pattern = () => {
     const one = avatar();
@@ -144,11 +146,11 @@ export function AgentFace(props: {
 }
 
 /**
- * The user's own face ("Me"): the design's grey disc with two dark eyes, the
- * same in both themes. The routine report's feedback thread draws it.
+ * The user's own face ("Me"): two eyes on a neutral disc. The routine report's feedback thread draws it.
  * @public
  */
 export function UserFace(props: { size?: number }) {
+  const c = colors();
   const size = () => props.size ?? 20;
   const eye = (left: number) => ({
     position: "absolute" as const,
@@ -156,8 +158,7 @@ export function UserFace(props: { size?: number }) {
     top: size() * 0.4,
     width: Math.max(1, Math.round(size() * 0.12)),
     height: Math.max(1, Math.round(size() * 0.2)),
-    // design-value: the drawn face's own ink, the same in both themes
-    backgroundColor: "#2b2b2b",
+    backgroundColor: c().ink,
   });
   return (
     <View
@@ -166,8 +167,7 @@ export function UserFace(props: { size?: number }) {
         width: size(),
         height: size(),
         borderRadius: size() / 2,
-        // design-value: the drawn face's own skin, the same in both themes
-        backgroundColor: "#b8b8b8",
+        backgroundColor: c().strong,
         flexShrink: 0,
       }}
     >

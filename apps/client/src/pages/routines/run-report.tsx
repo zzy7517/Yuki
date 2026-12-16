@@ -179,12 +179,7 @@ function PhoneRoutineFailure(props: RoutineReportProps) {
                   backgroundColor: c().ink,
                 }}
               >
-                <Label
-                  tracking="caps"
-                  variant="caption"
-                  tone="buttonInk"
-                  style={{ textTransform: "uppercase" }}
-                >
+                <Label variant="caption" tone="buttonInk">
                   {status()}
                 </Label>
               </View>

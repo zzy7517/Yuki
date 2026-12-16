@@ -1,0 +1,24 @@
+id: interaction-style
+language: tsx
+severity: error
+message: Preserve label casing, name transition properties explicitly and use the shared dialog scrim.
+rule:
+  kind: pair
+  any:
+    - has:
+        field: key
+        regex: ^["']?(backdropFilter|WebkitBackdropFilter)["']?$
+    - all:
+        - has:
+            field: key
+            regex: ^["']?textTransform["']?$
+        - has:
+            field: value
+            regex: ^["']uppercase["']$
+    - all:
+        - has:
+            field: key
+            regex: ^["']?transitionProperty["']?$
+        - has:
+            field: value
+            regex: ^["']all["']$

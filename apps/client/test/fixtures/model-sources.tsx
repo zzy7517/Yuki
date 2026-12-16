@@ -29,7 +29,13 @@ function Fixture() {
     name: "Source",
     baseUrl: "https://api.deepseek.com",
     hasApiKey: true,
-    models: [{ id: "model" }],
+    models:
+      mode === "catalog"
+        ? [
+            { id: "fast-v1", name: "Zebra" },
+            { id: "fast-v2", name: "Alpaca" },
+          ]
+        : [{ id: "model" }],
   };
   host.state.update((prev) => ({
     ...prev,

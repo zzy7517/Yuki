@@ -4,6 +4,7 @@ import type { IconName } from "../components/icons";
 import type { light, TextVariant } from "../components/theme";
 import { View } from "nsh";
 import { pickerTarget } from "../components/element-picker";
+import { touchSlop } from "../components/menu";
 import { shownWhile } from "../components/pending";
 import { Spinner, SpinningIcon } from "../components/spinner";
 import { colors, densityDefaults, row } from "../components/theme";
@@ -118,6 +119,7 @@ export function Button(props: {
         props.controlRef?.(node);
       }}
       role="button"
+      hitSlop={touchSlop(props.style?.height ?? size())}
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       accessibilityState={press.accessibilityState()}
       tooltip={hint(props.tooltip, color)}
@@ -167,7 +169,7 @@ export function Button(props: {
               : shadow().control,
         opacity:
           props.disabled && props.dimDisabled !== false ? opacity.disabled : 1,
-        cursor: props.disabled ? "default" : "pointer",
+        cursor: press.interactive() ? "pointer" : "default",
         ...press.fade(),
         ...(!ghost()
           ? buttonFace(

@@ -45,10 +45,10 @@ import { createQuoteSelection, QuoteSelectionOverlay } from "./quote-selection";
 import { isSystemNotice, SystemNotice } from "./system-notice";
 import { TaskDraftDetail } from "./task-draft-detail";
 
-/** Within this many points of its end the list counts as at it, and keeps following a reply that
- * grows and a viewport that shrinks (DESIGN §12); further up, the reader is left where they are.
- * About three lines of a reply. */
-const followThreshold = 64;
+/** A reply can be visible enough to read without the reader wanting to follow it.
+ * Allow about three lines for read receipts, only rounding slack for auto-scroll. */
+const readThreshold = 64;
+const followThreshold = 2;
 /** How long a press inside the list holds that follow off: past the frame its growth is laid out
  * in, a few times over. */
 const followHold = 150;
@@ -365,7 +365,7 @@ export function ConversationTimeline(props: {
             const distance =
               event.contentSize.height - event.size.height - event.offset.y;
             fromEnd.set(distance);
-            props.onAtEnd?.(distance <= followThreshold);
+            props.onAtEnd?.(distance <= readThreshold);
             viewport.set(event.size.height);
             if (onWindows) glide.onScroll(event);
           }}
@@ -394,7 +394,9 @@ export function ConversationTimeline(props: {
                   onPress={() => {
                     if (!props.paging) props.onPageOlder();
                   }}
-                  hoverStyle={{ opacity: opacity.muted }}
+                  hoverStyle={
+                    props.paging ? undefined : { opacity: opacity.muted }
+                  }
                   focusVisibleStyle={focusRing(c())}
                   style={{
                     ...row,

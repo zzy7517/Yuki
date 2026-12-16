@@ -109,7 +109,6 @@ export function WorkspaceSkeleton(props: {
       style={{
         ...fill,
         flexDirection: "row",
-        filter: props.backdrop ? "blur(3px)" : undefined,
       }}
     >
       <If when={!phone()}>

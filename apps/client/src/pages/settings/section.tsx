@@ -14,7 +14,7 @@ import { hoverFade } from "../../components/motion";
 import { StatusDot } from "../../components/status-dot";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { logoSource } from "./models/logos";
+import { logoSource } from "../../components/model-logos";
 
 export { SectionHeader, WarningLine } from "../../ui";
 

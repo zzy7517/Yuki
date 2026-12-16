@@ -6,7 +6,7 @@ import type {
   ProvidersView,
 } from "@eta/client-contracts";
 import { providerLabel } from "@eta/client-contracts";
-import { signal, View } from "nsh";
+import { computed, signal, View } from "nsh";
 import {
   Button,
   colors,
@@ -29,12 +29,13 @@ import {
   space,
   weight,
 } from "../../../components/tokens";
+import { createDataTable, DataTableToolbar } from "../../../ui/data-table";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { Disclosure, Tabs } from "../../../ui";
 import { LetterBox, PaneBack, SectionHeader, WarningLine } from "../section";
-import { logoKey, useSourceLogos } from "./logos";
+import { logoKey, useSourceLogos } from "../../../components/model-logos";
 import { ProviderEditor } from "./provider-editor";
 
 /** The source's name field (narrower on phones) and the model search. */
@@ -63,19 +64,18 @@ export function ProviderDetail(props: {
   const query = signal("");
   const advanced = signal(false);
   const removing = signal(false);
-  const candidates = () => {
+  const candidates = computed(() => {
     const found = new Map(catalog().map((model) => [model.id, model]));
     for (const model of provider()?.models ?? []) found.set(model.id, model);
     return [...found.values()];
-  };
-  const shown = () => {
-    const needle = query().trim().toLowerCase();
-    return needle
-      ? candidates().filter((model) =>
-          `${model.name ?? ""} ${model.id}`.toLowerCase().includes(needle),
-        )
-      : candidates();
-  };
+  });
+  const table = createDataTable({
+    source: candidates,
+    query,
+    fields: (item) => [item.name ?? "", item.id],
+    compare: (a, b) => (a.name ?? a.id).localeCompare(b.name ?? b.id),
+  });
+  const shown = table.rows;
   const configured = (id: string) =>
     provider()?.models.some((model) => model.id === id) ?? false;
   async function refresh() {
@@ -408,6 +408,16 @@ export function ProviderDetail(props: {
             onPress={() => void refresh()}
           />
         </View>
+        <If when={candidates().length > 1 || !!query()}>
+          <DataTableToolbar
+            count={shown().length}
+            total={candidates().length}
+            query={query()}
+            clear={() => query.set("")}
+            order={table.order()}
+            onSort={table.cycleOrder}
+          />
+        </If>
         <SmoothScroll style={grow} scrollbar={false}>
           <Each of={shown()} key={(model) => model.id}>
             {(model) => (

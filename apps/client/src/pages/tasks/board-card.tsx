@@ -2,7 +2,7 @@ import type { BoardTaskStatus, BoardTaskView } from "@eta/client-contracts";
 import type { Layout } from "../../components";
 import type { taskDropZones } from "./drag";
 import { cleanup, createMotion, effect, reduceMotion, View } from "nsh";
-import { colors, Compact, Icon, Label, row } from "../../components";
+import { colors, focusRing, Compact, Icon, Label, row } from "../../components";
 import { curve, hoverFade, motion, pressFade } from "../../components/motion";
 import { justCompleted } from "../../services/completed";
 import { dotSize, StatusDot } from "../../components/status-dot";
@@ -34,6 +34,7 @@ export function BoardCard(props: {
   layout: Layout;
   onOpen: () => void;
   drag: ReturnType<typeof taskDropZones<BoardTaskStatus>>;
+  selected?: boolean;
   draggable: boolean;
 }) {
   const host = useHost();
@@ -171,6 +172,8 @@ export function BoardCard(props: {
         <View
           role="button"
           accessibilityLabel={props.task.title}
+          accessibilityState={{ selected: props.selected }}
+          focusVisibleStyle={focusRing(c(), "inset")}
           onPressDown={props.draggable ? gesture.onPressDown : undefined}
           onPanStart={props.draggable ? gesture.onPanStart : undefined}
           onPanEnd={props.draggable ? gesture.onPanEnd : undefined}
@@ -187,10 +190,16 @@ export function BoardCard(props: {
               : space[4],
             borderWidth: 1,
             borderRadius: radius.lg,
-            borderColor: stacked() ? c().strong : c().border,
+            borderColor: props.selected
+              ? c().ring
+              : stacked()
+                ? c().strong
+                : c().border,
             backgroundColor: justCompleted(props.task.id)
               ? c().greenFill
-              : c().canvas,
+              : props.selected
+                ? c().selectedSoft
+                : c().canvas,
             boxShadow: shadow().card,
             cursor: lift() ? "grabbing" : props.draggable ? "grab" : "pointer",
             opacity: lifted() ? opacity.muted : 1,

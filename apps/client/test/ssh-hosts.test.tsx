@@ -646,6 +646,29 @@ test("Remove… in a row's menu is an item as the others; the red is in its conf
   );
 });
 
+test("host and port errors wait for blur and clear as each field is corrected", async () => {
+  const app = await pane();
+  await app.press("label:Add host");
+  const host = "label:Host or alias";
+  const port = "label:Port";
+  const missing = "text:Enter a host or alias.";
+  const range = "text:Enter a port from 1 to 65535.";
+  await app.waitFor(host);
+  expect(app.shows(missing)).toBe(false);
+  await app.clear(port);
+  await app.waitFor(missing);
+  expect(app.shows(range)).toBe(false);
+  await app.type(host, "b");
+  await app.waitFor(range);
+  await app.type(host, "uild");
+  expect(app.shows(missing)).toBe(false);
+  expect(app.enabled(inAdd("Add host"))).toBe(false);
+  await app.type(port, "2222");
+  expect(app.shows(range)).toBe(false);
+  expect(app.enabled(inAdd("Add host"))).toBe(true);
+  expect(app.value(host)).toBe("build");
+});
+
 test("Add host opens with the focus on the host field, and Cancel is a quiet way out", async () => {
   const app = await pane();
   await app.press("label:Add host");
@@ -999,6 +1022,20 @@ test("with no host yet the page says so, and with many the count gives way to a 
   expect(many.texts()).toContain("box-11");
   await many.type("label:Filter hosts", "zzz");
   await many.waitFor("text:No hosts match");
+  await many.press("label:Clear search");
+  await many.waitFor("text:box-12");
+  await many.press("label:Default order");
+  expect(many.texts().indexOf("box-12")).toBeLessThan(
+    many.texts().indexOf("box-2"),
+  );
+  await many.press("label:Name A–Z");
+  expect(many.texts().indexOf("box-12")).toBeGreaterThan(
+    many.texts().indexOf("box-2"),
+  );
+  await many.press("label:Name Z–A");
+  expect(many.texts().indexOf("box-12")).toBeGreaterThan(
+    many.texts().indexOf("box-2"),
+  );
 });
 
 test("in Chinese", async () => {

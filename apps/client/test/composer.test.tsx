@@ -59,6 +59,17 @@ test("Escape closes the list first and only an empty draft can stop the running 
   await app.waitFor("text:stopped alpha");
 });
 
+test("the mention action opens the editor suggestions and keeps the draft", async () => {
+  const app = await fixture(390);
+  await app.type(input, "Meet");
+  await app.press("label:Mention a member or file");
+  await app.waitFor("role:listbox");
+  await app.press("label:Mention Ada");
+  await app.type(input, "soon");
+  await app.press("label:Send");
+  await app.waitFor(sent(["alpha", "Meet @Ada soon", "steer", []]));
+});
+
 test("a picked member goes in as a mention and out in the text", async () => {
   const app = await fixture();
   await app.type(input, "看 @Ad");
@@ -184,6 +195,9 @@ test("an interrupted upload shows on its block and can be retried in its chat", 
   const app = await fixture();
   await app.paste(input, { files: ["assets/onboard.jpg"] });
   await app.waitFor("label:Retry uploading onboard.jpg");
+  expect(screen(app)).toContain("Attachments 1 / 10");
+  expect(screen(app)).toContain("1 failed. Retry or remove the attachment.");
+  expect(app.enabled("label:Send")).toBe(false);
   await app.type(input, "photo");
   await app.keyboard.press("enter");
   expect(screen(app)).not.toContain("sent [");
@@ -194,6 +208,7 @@ test("an interrupted upload shows on its block and can be retried in its chat", 
   await app.waitFor("label:View picture onboard.jpg · 0.0 KB");
   await app.keyboard.press("enter");
   await app.waitFor("text:attachments onboard.jpg");
+  expect(screen(app)).not.toContain("Attachments 1 / 10");
 });
 
 test("phone: Enter picks a task and Shift+Enter starts a second line", async () => {

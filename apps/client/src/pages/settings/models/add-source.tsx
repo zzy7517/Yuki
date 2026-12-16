@@ -62,7 +62,7 @@ import {
   unsupportedReason,
   wireErrorText,
 } from "./add-source-model";
-import { logoKey, useSourceLogos } from "./logos";
+import { logoKey, useSourceLogos } from "../../../components/model-logos";
 
 /** The dialog: a sheet's height on phones, its height elsewhere at most, and a step's least. */
 const phoneSheetHeight = 712;
@@ -253,7 +253,6 @@ export function AddSource(props: {
       plainSheetHeader={props.phone}
       hideHeader={!props.phone}
       overPhoneNavigation
-      blurBackdrop={false}
       dismissible={!busy()}
       panelStyle={props.phone ? undefined : { maxHeight: dialogMaxHeight }}
       onClose={props.onClose}
@@ -858,7 +857,7 @@ function DeviceLogin(props: { connector: LlmConnector; onDone: () => void }) {
               })}
             >
               <Label
-                tracking="caps"
+                tracking="code"
                 variant="subtitle"
                 weight={weight.strong}
                 style={{

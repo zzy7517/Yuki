@@ -54,6 +54,28 @@ async function create(urlScheme?: string) {
   return app;
 }
 
+test("empty project fields explain a submit and clear the error on edit", async () => {
+  const cloneApp = await clone();
+  const url = "label:Git URL";
+  const missingUrl = "text:Enter the repository URL.";
+  expect(cloneApp.shows(missingUrl)).toBe(false);
+  await cloneApp.submit(url);
+  await cloneApp.waitFor(missingUrl);
+  expect(count(cloneApp, "places.clone")).toBe(0);
+  await cloneApp.type(url, "https://example.com/sample.git");
+  expect(cloneApp.shows(missingUrl)).toBe(false);
+
+  const createApp = await create();
+  const name = "label:Name";
+  const missingName = "text:The project needs a name.";
+  expect(createApp.shows(missingName)).toBe(false);
+  await createApp.submit(name);
+  await createApp.waitFor(missingName);
+  expect(count(createApp, "projects.createFresh")).toBe(0);
+  await createApp.type(name, "sample");
+  expect(createApp.shows(missingName)).toBe(false);
+});
+
 test("cloning asks for the URL and where it goes, which is where the machine keeps clones by default", async () => {
   const app = await clone();
   const shown = app.texts().join("\n");
@@ -188,7 +210,7 @@ test("Back while a clone runs stops it and returns to the start; the X and Escap
   await app.press("label:Back");
   await app.waitUntil(() => count(app, "places.cancelClone") === 1);
   expect(args(app, "places.cancelClone")).toEqual({ cloneId: "c1" });
-  await app.waitFor("text:OTHER WAYS TO ADD");
+  await app.waitFor("text:Other ways to add");
   expect(count(app, "projects.add")).toBe(0);
 });
 

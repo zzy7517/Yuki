@@ -133,7 +133,6 @@ export function Status(props: {
         <Badge
           label={uiText("needsConfiguring")}
           tone="warning"
-          variant="outline"
           size="caption"
           style={{ alignSelf: props.phone ? "flex-start" : "center" }}
         />

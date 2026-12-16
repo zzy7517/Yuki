@@ -1,6 +1,10 @@
 import type { Platform } from "nsh/test";
 import { expect, open, test } from "nsh/test";
-import { menuEngine, menuPresentation } from "../src/components/menu";
+import {
+  menuEngine,
+  menuPresentation,
+  touchSlop,
+} from "../src/components/menu";
 
 // A menu shows as the layout says, whatever the platform: the phone layout's is the sheet at
 // the bottom (its grabber on top), the tablet's and the desktop's a popup at the trigger.
@@ -61,3 +65,12 @@ for (const platform of platforms) {
     });
   }
 }
+
+test("compact controls gain a 44-point touch target only for coarse pointers", () => {
+  expect(touchSlop(24, true)).toBe(10);
+  expect(touchSlop(28, true)).toBe(8);
+  expect(touchSlop(32, true)).toBe(6);
+  expect(touchSlop(44, true)).toBeUndefined();
+  expect(touchSlop(52, true)).toBeUndefined();
+  expect(touchSlop(24, false)).toBeUndefined();
+});

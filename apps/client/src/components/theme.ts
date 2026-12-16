@@ -14,6 +14,18 @@ import jetbrains from "../../assets/JetBrainsMono-Regular.woff2";
 import "../../assets/JetBrainsMono-Bold.woff2";
 import { border, densities, focus } from "./tokens";
 
+/** Media stays on a dark backing even when the surrounding UI is light. */
+export const media = {
+  backdrop: "#0a0b0c",
+  foreground: "#ffffff",
+  credit: "#ffffffbf",
+  headlineShade:
+    "linear-gradient(0deg, #000000c7 0%, #00000080 40%, #00000000 70%)",
+  topShade:
+    "linear-gradient(180deg, #00000099 0%, #00000040 14%, #00000000 28%)",
+  creditShade: "linear-gradient(0deg, #00000099 0%, #00000000 30%)",
+} as const;
+
 /** Default: neutral surfaces and ink; color is reserved for states. */
 export const light = {
   canvas: "#ffffff",

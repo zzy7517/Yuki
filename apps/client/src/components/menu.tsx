@@ -27,7 +27,7 @@ import { menuMotion } from "./motion";
 import { screenInsets } from "./safe-area";
 import { SmoothScroll } from "./smooth-scroll";
 import { colors, focusRing, Screen } from "./theme";
-import { icon, radius, shadow, space, weight } from "./tokens";
+import { control, icon, radius, shadow, space, weight } from "./tokens";
 import { Icon, Label } from "./text";
 
 /** The grabber atop a phone sheet. */
@@ -95,7 +95,14 @@ export const touchScreen = pointerMatches(
 export const canHover = pointerMatches("(hover: hover)", platform.desktop);
 
 /** The least height of a menu row a finger presses, in a popup. */
-export const touchRow = 44;
+export const touchRow = control.touch;
+
+/** Expand a compact control's hit area without moving the surrounding labels. */
+export function touchSlop(height: ViewStyle["height"], coarse = touchScreen) {
+  if (!coarse || typeof height !== "number" || height >= control.touch)
+    return undefined;
+  return Math.ceil((control.touch - height) / 2);
+}
 
 /** What a submenu's page holds: its title, and its rows, built on demand. */
 interface MenuPage {

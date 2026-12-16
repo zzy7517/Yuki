@@ -30,6 +30,7 @@ import {
   MenuRow,
   touchRow,
   touchScreen,
+  touchSlop,
 } from "../../components/menu";
 import {
   control as controlHeight,
@@ -196,7 +197,7 @@ function ScheduleSelect(props: {
         trigger={
           <View
             accessibilityLabel={props.label}
-            hitSlop={touchScreen ? 6 : undefined}
+            hitSlop={touchSlop(props.triggerStyle?.height ?? controlHeight.lg)}
             hoverStyle={
               canHover ? { backgroundColor: c().selected } : undefined
             }

@@ -13,7 +13,7 @@ import { classic, Skin } from "../../components/window-style";
 import { motion, passing } from "../../components/motion";
 import { icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { Badge, Card, Disclosure } from "../../ui";
+import { Badge, Card, Disclosure, Icon } from "../../ui";
 import { UsageLine } from "./usage";
 
 export const statusKeys = {
@@ -206,16 +206,6 @@ function ShapeImage(props: { shape: string; size?: number; testID?: string }) {
   );
 }
 
-const badgeTones = {
-  backlog: "neutral",
-  todo: "neutral",
-  in_progress: "blue",
-  in_review: "warning",
-  blocked: "red",
-  done: "green",
-  cancelled: "neutral",
-} as const;
-
 export function TaskStatus(props: { task: BoardTaskView }) {
   const waiting = () =>
     Boolean(props.task.waitingOn?.length && props.task.status === "todo");
@@ -226,10 +216,14 @@ export function TaskStatus(props: { task: BoardTaskView }) {
           ? uiText("waitingForPrerequisites")
           : statusName(props.task.status)
       }
-      tone={waiting() ? "neutral" : badgeTones[props.task.status]}
       textTone={waiting() ? "mutedInk" : tones[props.task.status]}
-      variant={waiting() ? "outline" : "soft"}
-      icon={waiting() ? "lock" : undefined}
+      leading={
+        waiting() ? (
+          <Icon name="lock" size={icon.sm} tone="mutedInk" />
+        ) : (
+          <TaskGlyph status={props.task.status} size={icon.sm} />
+        )
+      }
     />
   );
 }
@@ -303,15 +297,15 @@ function TaskCardStatus(props: { task: BoardTaskView }) {
   return (
     <Badge
       label={label()}
-      tone={waiting() || blocked() ? "neutral" : badgeTones[task().status]}
       textTone={
         waiting() ? "mutedInk" : blocked() ? "ink" : tones[task().status]
       }
-      variant={waiting() ? "outline" : "soft"}
       leading={
-        !waiting() ? (
+        waiting() ? (
+          <Icon name="lock" size={icon.sm} tone="mutedInk" />
+        ) : (
           <TaskGlyph status={task().status} size={icon.sm} />
-        ) : undefined
+        )
       }
       style={{ flexShrink: 1, minWidth: 0 }}
     />

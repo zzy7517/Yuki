@@ -52,9 +52,11 @@ export function CommandPalette(props: {
   const c = colors();
   const query = signal("");
   const chosen = signal(0);
+  const composing = signal(false);
   // Every opening starts empty, at the first row.
   effect(() => {
     if (props.open) {
+      composing.set(false);
       query.set("");
       chosen.set(0);
     }
@@ -132,7 +134,7 @@ export function CommandPalette(props: {
   // aria-activedescendant. A native input swallows the arrows itself, so they are bound as app
   // shortcuts while the palette is open, and dropped as it closes.
   effect(() => {
-    if (!props.open) return;
+    if (!props.open || composing()) return;
     const unbind = keymap.bind(
       {
         down: () => roving.move(1),
@@ -164,6 +166,8 @@ export function CommandPalette(props: {
             placeholder={uiText("palettePlaceholder")}
             autoFocus
             accessibilityActiveDescendant={activeRow()}
+            onCompositionChange={(event) => composing.set(event.composing)}
+            onBlur={() => composing.set(false)}
             onChange={(value) => {
               query.set(value);
               chosen.set(0);

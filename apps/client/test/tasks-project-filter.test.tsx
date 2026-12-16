@@ -126,3 +126,25 @@ test("on a phone the Project filter is a folder in the header", async () => {
   expect(app.shows("text:Ship the site")).toBe(false);
   expect(app.shows("text:Orphan")).toBe(false);
 });
+
+test("a board column folds independently and the project chip removes only that facet", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+  });
+  await app.waitFor("text:Write the notes");
+  const column = "label:To do · 4";
+  await app.press(column);
+  expect(app.shows("text:Write the notes")).toBe(false);
+  expect(app.shows("text:Tidy the notes")).toBe(true);
+  await app.press(column);
+  await app.waitFor("text:Write the notes");
+  await app.press("label:Project: All projects");
+  await app.press("label:Notes");
+  await app.type("label:Search tasks", "the");
+  await app.press("label:Remove Project: Notes");
+  expect(app.value("label:Search tasks")).toBe("the");
+  expect(app.shows("text:Ship the site")).toBe(true);
+  expect(app.shows("text:Orphan")).toBe(false);
+});

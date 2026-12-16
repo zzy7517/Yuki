@@ -1,32 +1,17 @@
-import type {
-  LogBlock,
-  RunImage,
-  SessionImage,
-  ToolBlock,
-} from "@eta/client-contracts";
+import type { LogBlock, RunImage, SessionImage } from "@eta/client-contracts";
 import type { Signal } from "nsh";
 import type { ShownPicture } from "../../../components/picture-cards";
 import { fullOutputOf } from "@eta/client-contracts/tool-shape";
 import { computed, signal, View } from "nsh";
-import {
-  Caption,
-  colors,
-  focusRing,
-  Label,
-  Markdown,
-  row,
-} from "../../../components";
+import { Caption, colors, Label, Markdown, row } from "../../../components";
 import { PictureCards, PictureChip } from "../../../components/picture-cards";
 import { Lightbox } from "../../../components/picture-viewer";
 import { space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { PictureModes } from "../../../services/picture-mode";
-import { toolDescription } from "./run-timing";
+import { ToolTraceStep } from "./tool-trace-step";
 import { ToolInput, ToolOutput } from "./tool-code";
-
-/** A step's row in a run's transcript. */
-const lineRowHeight = 32;
 
 export function TranscriptLine(props: {
   session: string;
@@ -40,10 +25,6 @@ export function TranscriptLine(props: {
 }) {
   const c = colors();
   const tool = () => (props.block.type === "tool" ? props.block : undefined);
-  const title = () => {
-    const entry = tool();
-    return entry ? toolTitle(entry) : { name: "", detail: "" };
-  };
   const images = () =>
     props.block.type === "tool" || props.block.type === "user"
       ? (props.block.images ?? [])
@@ -123,53 +104,12 @@ export function TranscriptLine(props: {
             borderColor: c().border,
           }}
         >
-          <View
-            role="button"
-            accessibilityLabel={
-              title().detail
-                ? `${title().name} · ${title().detail}`
-                : title().name
-            }
-            accessibilityState={{
-              expanded: props.opened,
-              selected: props.selected,
-            }}
-            onPress={props.onToggle}
-            hoverStyle={{ backgroundColor: c().selected }}
-            focusVisibleStyle={focusRing(c(), "inset")}
-            style={{
-              ...row,
-              height: lineRowHeight,
-              paddingHorizontal: space[12],
-              gap: space[4],
-              cursor: "pointer",
-              backgroundColor: props.selected ? c().selected : c().canvas,
-            }}
-          >
-            <Label variant="small" lines={1}>
-              {title().name}
-            </Label>
-            <Label
-              variant="small"
-              tone="muted"
-              lines={1}
-              style={{ flex: 1, minWidth: 0 }}
-            >
-              {title().detail ? `· ${title().detail}` : ""}
-            </Label>
-            <Caption
-              text={
-                entry().status === "running"
-                  ? uiText("running")
-                  : entry().status === "failed"
-                    ? uiText("failed")
-                    : uiText("done")
-              }
-              style={{
-                color: entry().status === "failed" ? c().red : c().muted,
-              }}
-            />
-          </View>
+          <ToolTraceStep
+            tool={entry()}
+            expanded={props.opened}
+            selected={props.selected}
+            onToggle={props.onToggle}
+          />
           <If when={props.opened}>
             <View
               style={{
@@ -313,30 +253,4 @@ function TranscriptImages(props: {
       <Lightbox pictures={pictures} index={open} onIndex={open.set} />
     </>
   );
-}
-
-export function toolTitle(tool: ToolBlock) {
-  if (
-    tool.name === "esmrun" &&
-    tool.details &&
-    typeof tool.details === "object" &&
-    "effects" in tool.details &&
-    Array.isArray(tool.details.effects)
-  ) {
-    const actions = tool.details.effects.filter(
-      (effect) =>
-        effect &&
-        typeof effect.name === "string" &&
-        ["view", "search", "edit"].includes(effect.name) &&
-        typeof effect.detail === "string",
-    );
-    if (actions.length === 1) {
-      const action = actions[0]!;
-      return {
-        name: String(action.name),
-        detail: toolDescription(action.detail),
-      };
-    }
-  }
-  return { name: tool.name, detail: toolDescription(tool.input) };
 }

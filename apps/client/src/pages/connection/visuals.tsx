@@ -1,6 +1,7 @@
 import { Image, View } from "nsh";
 import photo from "../../../assets/onboard.jpg";
 import { colors, fill, Label } from "../../components";
+import { media } from "../../components/theme";
 import { opacity, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 
@@ -99,15 +100,13 @@ export function PhoneHero() {
       <View
         style={{
           ...fill,
-          backgroundImage:
-            "linear-gradient(0deg, #000000c7 0%, #00000080 40%, #00000000 70%)",
+          backgroundImage: media.headlineShade,
         }}
       />
       <View
         style={{
           ...fill,
-          backgroundImage:
-            "linear-gradient(180deg, #00000099 0%, #00000040 14%, #00000000 28%)",
+          backgroundImage: media.topShade,
         }}
       />
       <Label
@@ -115,19 +114,14 @@ export function PhoneHero() {
         variant="display"
         weight={weight.strong}
         style={{
-          // design-value: text over the photograph, the same in either theme
-          color: "#ffffff",
+          color: media.foreground,
           maxWidth: headlineWidth,
         }}
       >
         {uiText("yourMachinesInYourPocket")}
       </Label>
-      <Label
-        variant="caption"
-        // design-value: text over the photograph, the same in either theme
-        style={{ color: "#ffffffbf" }}
-      >
-        Photo: Barnabas Davoti / Unsplash
+      <Label variant="caption" style={{ color: media.credit }}>
+        {uiText("welcomePhotoCredit")}
       </Label>
     </View>
   );

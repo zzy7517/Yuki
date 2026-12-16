@@ -37,7 +37,12 @@ import {
   sshFailure,
   useSshConnections,
 } from "../../../services/ssh-hosts";
-import { Callout, Disclosure } from "../../../ui";
+import {
+  Callout,
+  createFieldValidation,
+  Disclosure,
+  FormField,
+} from "../../../ui";
 
 /** The port ssh connects on when none is said. */
 const DEFAULT_PORT = 22;
@@ -102,7 +107,13 @@ export function SshHostForm(props: {
   const portNumber = () => Number(port().trim());
   const portOk = () =>
     /^\d+$/.test(port().trim()) && portNumber() >= 1 && portNumber() <= 65535;
-  const valid = () => target().trim() !== "" && portOk();
+  const hostField = createFieldValidation(() =>
+    target().trim() ? undefined : uiText("sshHostRequired"),
+  );
+  const portField = createFieldValidation(() =>
+    portOk() ? undefined : uiText("sshPortRange"),
+  );
+  const valid = () => hostField.valid() && portField.valid();
   /** X, Esc or the backdrop: from the alias picker that is Back, elsewhere it closes. */
   const close = () => {
     if (busy()) return;
@@ -188,7 +199,10 @@ export function SshHostForm(props: {
   }
 
   async function save() {
-    if (busy() || !valid()) return;
+    if (busy()) return;
+    hostField.reveal();
+    portField.reveal();
+    if (!valid()) return;
     busy.set(true);
     failure.set(undefined);
     // A user or a port typed with the host fills the field left as it was (orca's form).
@@ -249,18 +263,11 @@ export function SshHostForm(props: {
     label: string,
     hint: string | undefined,
     box: JSX.Element,
+    error?: () => string | undefined,
   ) => (
-    <View style={{ gap: space[4] }}>
-      <Label variant="caption">{label}</Label>
+    <FormField label={label} hint={hint} error={error?.()}>
       {box}
-      <If when={hint}>
-        {(text) => (
-          <Label variant="small" tone="muted">
-            {text()}
-          </Label>
-        )}
-      </If>
-    </View>
+    </FormField>
   );
   /** A field's share of a row off a phone; the whole width on one. */
   const cell = (share: number): ViewStyle =>
@@ -416,11 +423,7 @@ export function SshHostForm(props: {
                       {one().alias}
                     </Label>
                     <If when={one().alreadyAdded}>
-                      <Badge
-                        label={uiText("sshAlreadyAdded")}
-                        tone="green"
-                        variant="outline"
-                      />
+                      <Badge label={uiText("sshAlreadyAdded")} tone="green" />
                     </If>
                   </View>
                   <Label variant="small" tone="mutedInk" lines={1}>
@@ -539,9 +542,11 @@ export function SshHostForm(props: {
                   autoFocus={!phone()}
                   onChange={target.set}
                   onSubmit={() => void save()}
-                  invalid={target().trim() === "" && failure() !== undefined}
+                  invalid={!!hostField.error()}
+                  onBlur={hostField.reveal}
                   style={field}
                 />,
+                hostField.error,
               )}
             </View>
           </View>
@@ -575,9 +580,12 @@ export function SshHostForm(props: {
                   placeholder={String(DEFAULT_PORT)}
                   value={port()}
                   onChange={port.set}
-                  invalid={!portOk()}
+                  invalid={!!portField.error()}
+                  onBlur={portField.reveal}
+                  onSubmit={() => void save()}
                   style={field}
                 />,
+                portField.error,
               )}
             </View>
           </View>
@@ -693,7 +701,6 @@ export function SshHostForm(props: {
       phonePage={phone()}
       overPhoneNavigation={phone()}
       modalFocus
-      blurBackdrop={!phone()}
       width={phone() ? undefined : dialogWidth.lg}
       height={phone() ? "100%" : dialogHeight}
       onClose={close}

@@ -1,0 +1,27 @@
+id: button-label
+language: tsx
+severity: error
+message: Give the button an explicit accessible name that matches its visible action.
+files:
+  - src/ui/**/*
+  - src/navigation/**/*
+  - src/pages/**/*
+  - src/app/**/*
+  - App.tsx
+rule:
+  any:
+    - kind: jsx_opening_element
+    - kind: jsx_self_closing_element
+  all:
+    - has:
+        field: name
+        regex: ^View$
+    - has:
+        kind: jsx_attribute
+        regex: ^role\s*=\s*\{?\s*["']button["']\s*\}?$
+    - not:
+        has:
+          kind: jsx_attribute
+          regex: ^accessibilityLabel\s*=
+          not:
+            regex: '=\s*(\{\s*)?(["'']\s*["'']|undefined|null)\s*\}?$'

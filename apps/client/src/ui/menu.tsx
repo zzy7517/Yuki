@@ -13,6 +13,7 @@ import {
   MenuSub,
   touchRow,
   touchScreen,
+  touchSlop,
   useMenu,
 } from "../components/menu";
 import { colors, focusRing, grow, row, Screen } from "../components/theme";
@@ -122,9 +123,9 @@ export function ActionMenu(props: {
           role="button"
           accessibilityLabel={props.label}
           accessibilityState={{ disabled: props.disabled }}
-          hitSlop={touchScreen ? 7 : undefined}
+          hitSlop={touchSlop(props.triggerStyle?.height ?? control.lg)}
           hoverStyle={
-            canHover
+            canHover && !props.disabled
               ? (props.triggerHoverStyle ?? { backgroundColor: c().selected })
               : undefined
           }

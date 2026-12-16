@@ -169,7 +169,7 @@ export function transcriptTiming(
     });
     reached = end;
   }
-  return { segments, totals, blocksByKind };
+  return { segments, totals, blocksByKind, elapsed };
 }
 
 export function runDuration(ms: number) {

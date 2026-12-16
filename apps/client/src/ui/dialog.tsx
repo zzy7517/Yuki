@@ -1,15 +1,7 @@
 import { classic, windowEdge, corner, Skin } from "../components/window-style";
 import type { JSX, ViewStyle } from "nsh";
 import type { DialogProps } from "nsh/base";
-import {
-  cleanup,
-  computed,
-  Overlay,
-  platform,
-  signal,
-  View,
-  windowSize,
-} from "nsh";
+import { cleanup, computed, Overlay, signal, View, windowSize } from "nsh";
 import { Dialog } from "nsh/base";
 import { Regular } from "../components/density";
 import { fade, fadeIn, fadeOut, motion, passing } from "../components/motion";
@@ -120,7 +112,6 @@ export function Modal(props: {
    * a 14/18 semibold title and a 16pt close glyph. */
   stepHeader?: boolean;
   headerActions?: JSX.Element;
-  blurBackdrop?: boolean;
   modalFocus?: boolean;
   panelStyle?: ViewStyle;
   overPhoneNavigation?: boolean;
@@ -187,32 +178,19 @@ export function Modal(props: {
     ...lift.style(),
     pointerEvents: leaving() ? "none" : "auto",
   });
-  const backdropStyle = (): ViewStyle => {
-    const blur =
-      !classic(skin()) &&
-      !props.sheet &&
-      !props.phonePage &&
-      (props.blurBackdrop ?? (centred() && !tablet()));
-    const usesSystemMaterial = platform.os === "macos" || platform.os === "ios";
-    return {
-      backgroundColor: props.phonePage
-        ? color().canvas
-        : props.phone || props.side || tablet()
-          ? color().sheetScrim
-          : color().scrim,
-      backdropFilter: blur ? "blur(3px)" : undefined,
-      maskImage:
-        blur && usesSystemMaterial
-          ? "linear-gradient(black, black)"
-          : undefined,
-    };
-  };
+  // A single scrim keeps the surrounding workspace still, including under a nested dialog.
+  const backdropColor = () =>
+    props.phonePage
+      ? color().canvas
+      : props.phone || props.side || tablet()
+        ? color().sheetScrim
+        : color().scrim;
   const panel = () => (
     <Regular>
       <View
         style={{
           ...fill,
-          ...backdropStyle(),
+          backgroundColor: backdropColor(),
           ...shade.style(),
           pointerEvents: leaving() ? "none" : "auto",
         }}

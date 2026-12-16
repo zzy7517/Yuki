@@ -51,8 +51,8 @@ test("a press lists the unread things, a row at a time", async () => {
   const app = await island();
   await app.press("id:island-capsule");
   await app.waitFor("id:island-card");
-  expect(app.texts()).toContain("UNREAD TASKS");
-  expect(app.texts()).toContain("UNREAD CHATS");
+  expect(app.texts()).toContain("Unread tasks");
+  expect(app.texts()).toContain("Unread chats");
   expect(app.texts()).toContain("Write the island");
   expect(app.texts()).toContain("Changelog");
 });

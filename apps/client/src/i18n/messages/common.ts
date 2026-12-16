@@ -1,4 +1,9 @@
 export const commonMessages = {
+  welcomePhotoCredit: [
+    "Photo: Barnabas Davoti / Unsplash",
+    "摄影：Barnabas Davoti / Unsplash",
+  ],
+  codeShowRecent: ["Show latest {{count}} lines", "只显示最后 {{count}} 行"],
   completed: ["Completed", "已完成"],
   updatePreparing: ["Preparing the update", "正在准备更新"],
   updateDownloading: ["Downloading the update", "正在下载更新"],
@@ -103,10 +108,6 @@ export const commonMessages = {
     "正在恢复到上一版本",
   ],
   retry: ["Retry", "重试"],
-  routine: [
-    "Routine {{value1}} · {{routineTime}}",
-    "定时任务 {{value1}} · {{routineTime}}",
-  ],
   routines: ["Routines  {{length}}", "定时任务  {{length}}"],
   routines2: ["Routines", "定时任务"],
   running: ["Running", "运行中"],
@@ -158,6 +159,16 @@ export const commonMessages = {
   retrying: ["Retrying…", "正在重试…"],
   showDetails: ["Details", "详情"],
   hideDetails: ["Hide details", "收起详情"],
+  chipRemove: ["Remove {{name}}", "移除{{name}}"],
+  tableMatches: [
+    "{{shown}} of {{total}}",
+    "共 {{total}} 项，显示 {{shown}} 项",
+  ],
+  tableAscending: ["Name A–Z", "名称升序"],
+  tableDescending: ["Name Z–A", "名称降序"],
+  tableDefault: ["Default order", "默认顺序"],
+  detailPrevious: ["Previous item", "上一项"],
+  detailNext: ["Next item", "下一项"],
   clearFilters: ["Clear filters", "清除筛选"],
   problemOffline: [
     "Can't reach the host. Try again once it's connected.",

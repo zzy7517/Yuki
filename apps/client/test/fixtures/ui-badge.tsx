@@ -7,13 +7,8 @@ function App() {
   return (
     <View>
       <Badge label="Running" tone="blue" />
-      <Badge
-        label="Needs setup"
-        tone="warning"
-        variant="outline"
-        size="caption"
-      />
-      <Badge label="Locked" tone="neutral" variant="outline" icon="lock" />
+      <Badge label="Needs setup" tone="warning" size="caption" />
+      <Badge label="Locked" tone="neutral" icon="lock" />
       <StatusDot color={c().green} size={dotSize} />
     </View>
   );

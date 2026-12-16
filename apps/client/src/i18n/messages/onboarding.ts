@@ -71,10 +71,6 @@ export const onboardingMessages = {
     "{{length}} to install{{value2}}",
     "{{length}} 个待安装{{value2}}",
   ],
-  twoShortStepsThenYourAgents: [
-    "Two short steps, then your agents are ready to work",
-    "只需两步，即可让智能体开始工作",
-  ],
   twoStepsLeftOpenEtaOn: [
     "Two steps left. Open Yuki on your computer to finish them.",
     "还有两步。请在电脑上打开 Yuki 完成设置。",

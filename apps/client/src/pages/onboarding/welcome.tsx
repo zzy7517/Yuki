@@ -1,6 +1,7 @@
 import { Image, View } from "nsh";
 import photo from "../../../assets/onboard.jpg";
 import { fill, Label, row } from "../../components";
+import { media } from "../../components/theme";
 import { space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 
@@ -30,20 +31,19 @@ export function WelcomeStep(props: { phone: boolean }) {
         <View
           style={{
             ...fill,
-            backgroundImage:
-              "linear-gradient(0deg, #00000059 0%, #00000000 30%)",
+            backgroundImage: media.creditShade,
           }}
         />
         <Label
           variant="caption"
           style={{
             position: "absolute",
-            right: 12,
-            bottom: 10,
-            color: "#ffffffb3", // design-value: text over the photograph, which is the same in either theme
+            right: space[12],
+            bottom: space[8],
+            color: media.credit,
           }}
         >
-          Photo: Barnabas Davoti / Unsplash
+          {uiText("welcomePhotoCredit")}
         </Label>
       </View>
       <View
@@ -53,12 +53,9 @@ export function WelcomeStep(props: { phone: boolean }) {
           gap: space[16],
         }}
       >
-        <View style={{ gap: space[4] }}>
-          <Label tracking="tight" variant="title" weight={weight.strong}>
-            {uiText("welcomeToEta")}
-          </Label>
-          <Label tone="mutedInk">{uiText("twoShortStepsThenYourAgents")}</Label>
-        </View>
+        <Label tracking="tight" variant="title" weight={weight.strong}>
+          {uiText("welcomeToEta")}
+        </Label>
         <View style={{ gap: space[4] }}>
           <View style={{ ...row, gap: space[8] }}>
             <Label variant="small" tone="muted" style={{ width: space[16] }}>

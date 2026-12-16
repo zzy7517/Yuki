@@ -1,6 +1,6 @@
 import type { BriefView, RoutineInfo, RunView } from "@eta/client-contracts";
 import type { Layout } from "../../components";
-import { View } from "nsh";
+import { computed, View } from "nsh";
 import {
   ActionItem,
   ActionMenu,
@@ -16,7 +16,7 @@ import { EmptyState } from "../../components/empty-state";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { EarlierReportCard, LatestReportCard } from "./history";
+import { LatestReportCard, RunTimeline } from "./history";
 import {
   clockDistance,
   clockTime,
@@ -50,15 +50,12 @@ export function RoutineDetail(props: {
   const phone = () => props.layout === "phone";
   const inset = () => (phone() ? space[16] : space[24]);
   const latest = () => props.runs.find((run) => run.status === "sent");
-  const earlier = () => props.runs.filter((run) => run.id !== latest()?.id);
-  // Two cards a row on the desktop, one on the narrower layouts.
-  const earlierRows = () => {
-    const perRow = props.layout === "desktop" ? 2 : 1;
-    const rows: RunView[][] = [];
-    for (let index = 0; index < earlier().length; index += perRow)
-      rows.push(earlier().slice(index, index + perRow));
-    return rows;
-  };
+  const earlier = computed(() => {
+    const featured = latest()?.id;
+    return props.runs
+      .filter((run) => run.id !== featured)
+      .sort((a, b) => b.startedAt - a.startedAt);
+  });
   return (
     <View style={grow}>
       <If when={props.layout !== "phone"}>
@@ -293,34 +290,12 @@ export function RoutineDetail(props: {
             <Label variant="small" tone="muted">
               {uiText("earlierReports")}
             </Label>
-            <View
-              style={{ gap: props.layout === "desktop" ? space[12] : space[8] }}
-            >
-              <Each of={earlierRows()} key={(cards) => cards[0]!.id}>
-                {(cards) => (
-                  <View
-                    style={{ ...row, alignItems: "stretch", gap: space[12] }}
-                  >
-                    <Each of={cards()} key={(run) => run.id}>
-                      {(run) => (
-                        <EarlierReportCard
-                          run={run()}
-                          onOpen={() => props.onReport(run().id)}
-                          onRetry={props.onRun}
-                          canRetry={props.canRun}
-                          compact={props.layout === "tablet"}
-                        />
-                      )}
-                    </Each>
-                    <If
-                      when={cards().length === 1 && props.layout === "desktop"}
-                    >
-                      <View style={grow} />
-                    </If>
-                  </View>
-                )}
-              </Each>
-            </View>
+            <RunTimeline
+              runs={earlier()}
+              onOpen={props.onReport}
+              onRetry={props.onRun}
+              canRetry={props.canRun}
+            />
           </View>
         </If>
         <View

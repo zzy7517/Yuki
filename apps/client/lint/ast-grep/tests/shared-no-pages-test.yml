@@ -1,0 +1,11 @@
+id: shared-no-pages
+valid:
+  - 'import { Button } from "../ui/button";'
+  - 'import { groupPages } from "../services/pages";'
+  - 'const route = "../pages/chat";'
+  - 'navigate("../pages/chat");'
+invalid:
+  - 'import { logo } from "../pages/settings/logos";'
+  - 'import type { Task } from "../../pages/tasks";'
+  - 'export { Note } from "../pages/hosts";'
+  - 'const load = () => import("../../pages/chat");'

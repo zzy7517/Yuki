@@ -26,3 +26,21 @@ test("every key of the client's words has one definition", () => {
   // The table `uiText` reads is exactly those keys: nothing dropped on the way in.
   expect(Object.keys(clientMessages).sort()).toEqual([...keys].sort());
 });
+
+test("each message has two non-empty translations with the same placeholders", () => {
+  const placeholders = (text: string) =>
+    [...new Set(text.match(/\{\{\w+\}\}/g))].sort().join(",");
+  const mismatches: string[] = [];
+  for (const [key, pair] of Object.entries(clientMessages)) {
+    const [en, zh] = pair;
+    if (
+      pair.length !== 2 ||
+      !en?.trim() ||
+      !zh?.trim() ||
+      placeholders(en) !== placeholders(zh)
+    ) {
+      mismatches.push(key);
+    }
+  }
+  expect(mismatches).toEqual([]);
+});

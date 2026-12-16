@@ -18,7 +18,7 @@ import { opacity, space } from "../../../components/tokens";
 import { formatLocale, uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { EntityRow, LetterBox } from "../section";
-import { logoKey, useSourceLogos } from "./logos";
+import { logoKey, useSourceLogos } from "../../../components/model-logos";
 import { billingClock, localTime, percentText } from "./quota";
 
 /** The bar showing how much of a source's quota is used. */

@@ -369,6 +369,11 @@ export function MemberRun(props: {
                   rowGap: props.phone ? space[4] : 1,
                 }}
               >
+                <Label variant="caption" tone="mutedInk">
+                  {uiText("processElapsed", {
+                    duration: runDuration(trail().elapsed),
+                  })}
+                </Label>
                 <Each
                   of={Object.keys(runKinds) as (keyof typeof runKinds)[]}
                   key={(kind) => kind}

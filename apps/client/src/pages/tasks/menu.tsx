@@ -18,9 +18,8 @@ import { statusHint, statusName, TaskGlyph } from "./status";
 
 /**
  * The Tasks page's popover menu, the design's "Cards & Menus" popover: a
- * strong border, 4px above and below the rows, an optional 10px uppercase
- * caption. In the phone layout it is a sheet at the bottom, as the shared
- * `ActionMenu` is (`menuPresentation`).
+ * strong border, 4px above and below the rows, and an optional Caption.
+ * On phones it uses the same bottom sheet as `ActionMenu`.
  */
 /** A menu row in a phone's sheet. */
 const sheetRowHeight = 52;

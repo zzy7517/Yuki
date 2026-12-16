@@ -18,7 +18,7 @@ import { border, icon, space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { LetterBox, PaneBack, SectionHeader } from "../section";
-import { logoKey, useSourceLogos } from "./logos";
+import { logoKey, useSourceLogos } from "../../../components/model-logos";
 
 export function SubscriptionDetail(props: {
   connector: string;

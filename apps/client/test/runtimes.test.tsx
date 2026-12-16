@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
-import { logoSource } from "../src/pages/settings/models/logos";
-import { runtimeLogo } from "../src/pages/settings/runtimes/logos";
+import { logoSource } from "../src/components/model-logos";
+import { runtimeLogo } from "../src/components/runtime-logos";
 import { LOGIN_COMMANDS } from "../src/pages/settings/runtimes/status";
 
 // The agent editor's Runtime field and Settings › Runtimes over the scripted host of

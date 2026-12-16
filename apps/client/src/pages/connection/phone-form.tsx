@@ -51,7 +51,7 @@ export function PhoneConnectionForm(props: {
           else={
             <>
               <Label tracking="tight" variant="display">
-                {PRODUCT.toUpperCase()}
+                {PRODUCT}
               </Label>
               <ConnectionIntro phone />
             </>

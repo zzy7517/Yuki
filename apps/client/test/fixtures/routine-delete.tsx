@@ -55,7 +55,41 @@ function Fixture() {
   const target = <T,>(sections: T) => ({ sections, revisions: {}, version: 0 });
   const items = [
     routine("digest", "Weekly digest"),
-    routine("inbox", "Inbox sweep"),
+    {
+      ...routine("inbox", "Inbox sweep"),
+      runs: [
+        {
+          id: "last",
+          routineId: "inbox",
+          startedBy: "schedule",
+          status: "sent",
+          startedAt: now - 60000,
+          finishedAt: now - 55000,
+          title: "This week",
+          sessionId: null,
+        },
+        {
+          id: "previous",
+          routineId: "inbox",
+          startedBy: "schedule",
+          status: "sent",
+          startedAt: now - 180000,
+          finishedAt: now - 170000,
+          title: "Last week",
+          sessionId: null,
+        },
+        {
+          id: "missed",
+          routineId: "inbox",
+          startedBy: "schedule",
+          status: "failed",
+          startedAt: now - 120000,
+          finishedAt: now - 118000,
+          title: null,
+          sessionId: null,
+        },
+      ] satisfies RunListing[],
+    },
   ];
   const set = (next: RoutineSummary[]) =>
     host.state.update((state) => {

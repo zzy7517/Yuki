@@ -143,3 +143,29 @@ test("unmount ends the visit and reopening starts a fresh one", async () => {
   expect(app.texts()).not.toContain("USD 1");
   expect(app.texts()).toContain("visits 2");
 });
+
+test("the model toolbar searches names and ids together and stays out of connection settings", async () => {
+  const app = await open("./fixtures/model-sources.tsx", {
+    width: 390,
+    height: 844,
+    urlScheme: "eta://fixture/catalog",
+    locale: "en-US",
+  });
+  await app.waitFor("text:USD 1");
+  await app.press("label:Source · USD 1 · CNY 0.00");
+  expect(app.texts()).toContain("Zebra");
+  expect(app.texts()).toContain("Alpaca");
+  await app.press("Default order");
+  expect(app.texts().indexOf("Alpaca")).toBeLessThan(
+    app.texts().indexOf("Zebra"),
+  );
+  await app.type("label:Search models", "ALP v2");
+  expect(app.texts()).toContain("1 of 2");
+  expect(app.texts()).toContain("Alpaca");
+  expect(app.texts()).not.toContain("Zebra");
+  await app.press("Connection");
+  expect(app.texts()).not.toContain("1 of 2");
+  await app.press("Models");
+  await app.press("Clear search");
+  expect(app.texts()).toContain("2 of 2");
+});

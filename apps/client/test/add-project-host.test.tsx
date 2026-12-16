@@ -302,7 +302,7 @@ test("a way the menu opened on a host that is not up waits for the connection on
   expect(app.texts()).toContain("Opens as a project on box · ~");
   // The start was shown for the connection: Cancel comes back to it, with the ways open.
   await app.press("label:Cancel");
-  await app.waitFor("text:OTHER WAYS TO ADD");
+  await app.waitFor("text:Other ways to add");
   expect(app.enabled("label:Browse folder…")).toBe(true);
 });
 
@@ -313,10 +313,10 @@ test("a way the menu opened on a host that is up goes straight to the way, and C
   await app.press("label:lab");
   await app.press("label:Browse folder…");
   await app.waitFor("label:proj");
-  expect(app.shows("text:OTHER WAYS TO ADD")).toBe(false);
+  expect(app.shows("text:Other ways to add")).toBe(false);
   await app.press("label:Cancel");
   await app.waitUntil(() => !app.shows("label:proj"));
-  expect(app.shows("text:OTHER WAYS TO ADD")).toBe(false);
+  expect(app.shows("text:Other ways to add")).toBe(false);
 });
 
 test("a host disconnected while the panel is on it offers the way to connect it, there in the panel", async () => {

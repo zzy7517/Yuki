@@ -21,7 +21,7 @@ export function Label(props: {
   weight?: number;
   /** Use the client's monospace font stack (codes, shortcuts, paths). */
   mono?: boolean;
-  /** Letter spacing, in em of the role's size: `caps` with uppercase, `tight` for display text. */
+  /** Letter spacing, in em of the role's size: `code` for pairing codes, `tight` for display text. */
   tracking?: keyof typeof tracking;
   lines?: number;
   style?: TextStyle;
@@ -95,8 +95,8 @@ export function Caption(props: {
     <Label
       variant="caption"
       tone={props.tone ?? "muted"}
-      tracking="caps"
-      style={{ textTransform: "uppercase", ...props.style }}
+      weight={weight.medium}
+      style={props.style}
     >
       {props.text}
     </Label>

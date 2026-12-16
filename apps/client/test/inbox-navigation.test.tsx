@@ -20,7 +20,7 @@ const showing = (app: App, number: number) =>
   app.shows("id:task-chat") &&
   app.texts().some((text) => text.startsWith(`#${number} `));
 /** The phone's tasks page, the list without a task. */
-const taskList = (app: App) => app.shows("text:NEEDS YOU");
+const taskList = (app: App) => app.shows("text:Needs you");
 
 async function window(
   width: number,

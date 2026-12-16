@@ -21,7 +21,12 @@ import { shownWhile } from "../../../components/pending";
 import { control, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { follow, useHost } from "../../../services/host";
-import { Callout, Disclosure } from "../../../ui";
+import {
+  Callout,
+  createFieldValidation,
+  Disclosure,
+  FormField,
+} from "../../../ui";
 import { projectFailure, type ProjectFailure } from "../project-failure";
 import { toastAdded } from "./added";
 import { FolderBrowser, IconIconButton } from "./folder-browser";
@@ -63,6 +68,9 @@ export function CreateStep(props: {
   const phone = () => props.layout === "phone";
   follow(() => "places");
   const name = signal("");
+  const nameField = createFieldValidation(() =>
+    name().trim() ? undefined : uiText("projectNameRequired"),
+  );
   const parent = signal("");
   /** The fold over the location: closed on this computer, open on an SSH host (orca's). */
   const open = signal(props.hostName !== undefined);
@@ -145,8 +153,7 @@ export function CreateStep(props: {
     !host.can("places.capabilities") || capabilities()?.git !== false;
   const parentOk = () => parent().trim() !== "" && resolved() !== null;
   const valid = () =>
-    name().trim() !== "" && parentOk() && hasGit() && resolved() !== undefined;
-  /** Where the project will be, as the machine writes it for a person; nothing until the parent is read. */
+    nameField.valid() && parentOk() && hasGit() && resolved() !== undefined;
   /** Where the project will be; while the parent typed is being read, as typed. */
   const target = () => {
     const typed = parent().trim();
@@ -181,7 +188,9 @@ export function CreateStep(props: {
   };
 
   async function create() {
-    if (busy() || !valid()) return;
+    if (busy()) return;
+    nameField.reveal();
+    if (!valid()) return;
     busy.set(true);
     failure.set(undefined);
     try {
@@ -235,14 +244,14 @@ export function CreateStep(props: {
           <Label variant="small" tone="muted">
             {uiText("apCreateHint")}
           </Label>
-          <View style={{ gap: space[4] }}>
-            <Label variant="caption">{uiText("apName")}</Label>
+          <FormField label={uiText("apName")} error={nameField.error()}>
             <Field
               label={uiText("apName")}
               placeholder={uiText("apNamePlaceholder")}
               value={name()}
               autoFocus
-              invalid={name().trim() === "" && failure() !== undefined}
+              invalid={!!nameField.error()}
+              onBlur={nameField.reveal}
               onChange={(text) => {
                 name.set(text);
                 failure.set(undefined);
@@ -253,8 +262,8 @@ export function CreateStep(props: {
                 height: phone() ? control.touch : space[40] + space[8],
               }}
             />
-          </View>
-          <View style={{ borderWidth: 1, borderColor: c().border }}>
+          </FormField>
+          <View>
             <Disclosure.Root open={open} onOpenChange={open.set}>
               <Disclosure.Trigger
                 label={uiText("apLocation")}

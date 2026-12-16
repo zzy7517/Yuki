@@ -17,7 +17,7 @@
 
 | 要做的事                           | 优先复用（都在 `apps/client/src/`）                                                                                                                | 规则          |
 | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
-| 一段文字                           | `ui/text.tsx` 的 `Label`（`variant` 选角色，`tone` 选颜色，`mono` 给机器文本）；小号大写的小标题用 `Caption`                                       | §5、§13       |
+| 一段文字                           | `ui/text.tsx` 的 `Label`（`variant` 选角色，`tone` 选颜色，`mono` 给机器文本）；保留原文大小写的小标题用 `Caption`                                       | §5、§13       |
 | 按钮                               | `ui/button.tsx` 的 `Button`（`tone`：`primary` / `plain` / `ghost` / `danger`；`busy`）                                                            | §10、§12      |
 | 只有图标的按钮                     | `Button iconOnly` 加 `tooltip`；返回、关闭用 `BackButton`、`CloseButton`                                                                           | §10、§12      |
 | 输入框                             | `ui/input.tsx` 的 `Field`；带标签、说明、错误的用 `FormField`                                                                                      | §10、§13      |
@@ -28,7 +28,7 @@
 | 对话框                             | `ui/dialog.tsx` 的 `Modal`；要确认的用 `ui/dialogs.tsx` 的 `ConfirmDialog`；改一个名字的用 `FieldDialog`                                           | §7、§10、§12  |
 | 标签页、分段切换                   | `ui/tabs.tsx` 的 `Tabs`（下划线 / 侧栏）、`Segmented`                                                                                              | §10、§12      |
 | 复选、单选、开关                   | `ui/selection-controls.tsx` 的 `CheckControl`、`ToggleSwitch`                                                                                      | §10           |
-| 徽标、状态点                       | `ui/badge.tsx` 的 `Badge`；`components/status-dot.tsx` 的 `StatusDot`（`running` 呼吸，`failed` 是叉）                                             | §9            |
+| 徽标、状态点                       | `ui/badge.tsx` 的 `Badge`；`components/status-dot.tsx` 的 `StatusDot`（`running` 空心环，`failed` 是叉）                                             | §9            |
 | 一条提示或警告                     | `ui/callout.tsx` 的 `Callout`、`WarningLine`                                                                                                       | §10、§13      |
 | 列表行、段头                       | `ui/list-row.tsx` 的 `ListRow`、`SectionHeader`；设置里的实体行用 `pages/settings/section.tsx` 的 `EntityRow`                                      | §10           |
 | 设置项（名字、控件）、设置的一组   | `ui/setting.tsx` 的 `SettingRow`、`SettingGroup`（一张卡，标题在卡外）；控件用 `settingTriggerStyle`、`settingFieldStyle`                          | §10、§13      |
@@ -152,7 +152,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 | 角色       | 用在哪                                               | 桌面、平板（字号 / 行高 / 正文行高） | 手机         |
 | ---------- | ---------------------------------------------------- | ------------------------------------ | ------------ |
-| `caption`  | 时间、计数、徽标、元数据；`Caption` 的小号大写小标题 | 12 / 16 / 18                         | 12 / 16 / 18 |
+| `caption`  | 时间、计数、徽标、元数据；`Caption` 的分区小标题 | 12 / 16 / 18                         | 12 / 16 / 18 |
 | `small`    | 列表行、按钮、次要文字、帮助                         | 13 / 18 / 22                         | 14 / 20 / 24 |
 | `body`     | 正文、输入框                                         | 14 / 20 / 24                         | 15 / 22 / 26 |
 | `subtitle` | 节和对话框的标题、Markdown 的标题                    | 16 / 24 / 26                         | 16 / 24 / 26 |
@@ -161,7 +161,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 - `line` 是界面文字的行高，`prose` 是成段文字（Markdown：消息、描述）的行高。**中文正文 1.7**（`prose` ÷ 字号）是 Yuki 留着 eta 的一条：拉丁字 1.4 够，汉字不够。成段文字用 `textStyle(face, "prose")`。
 - **字重**（`tokens.ts` 的 `weight`）：`regular` 400 给正文；`medium` 500 给行和列表里被叫到名字的东西（一行里的一项、一个群组的名字、标签旁边的值）；`strong` 600 给领头的（标题、节头、Markdown 标题）和被选中的东西的标签。和 paseo 不一样：它页面标题更轻（400 / 300），这里标题 600，记在 §17。
-- **字距**（`tracking`）：`caps` 0.08em 给小号大写的 `Caption`，`tight` −0.02em 给 `display`。别处不调字距。
+- **字距**（`tracking`）：`code` 0.08em 只给配对码等需要逐字核对的机器文本，`Caption` 保持原文大小写和字距，`tight` −0.02em 给 `display`。别处不调字距。
 - 密度（`tokens.ts` 的 `densities`，`theme.ts` 的 `Density`）：主区域（对话、任务页、设置）是 `regular`，默认 `body`、`control.sm` 的按钮；侧栏、右栏、看板卡、菜单和弹层里是 `compact`（根上写 `<Compact>`），默认 `small`、`icon.sm` 的图标、`avatar.sm` 的头像。对话框从 compact 里打开时回到 regular（`<Regular>`）。
 
 ## 6. 间距、控件高度、图标尺寸
@@ -227,15 +227,15 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 **智能体头像**默认显示当前运行时的标志。内置运行时沿用 Orca 的本地图标，保留品牌色，单色标志跟随主题文字颜色。头像组件不额外添加圆底。运行时没有标志时，显示智能体名称的首字。选择图片或恢复默认会立即保存，保存失败时恢复上一次保存的头像。已有字符、图案和图片会一直显示到用户主动更换或恢复默认。
 
-**状态的记号是圆点**（`components/status-dot.tsx` 的 `StatusDot`，建在 `ui/badge.tsx` 的点上，`dotSize` 8，取 `radius.pill`），今天起的每一个状态标记都是它：任务的字形是圆，徽标是胶囊。记在 §17。
+**状态记号**统一用 `components/status-dot.tsx` 的 `StatusDot`（`dotSize` 8）。`Badge` 用行内图标和文字表示状态，任务沿用 `TaskGlyph`。未读计数单独用 `UnreadPill`。
 
-记号有两种不止是颜色的画法（`StatusDot` 的两个开关，各处按自己的状态传，颜色不替它们决定：蓝也是「信息」）：**失败和阻塞是一个叉**（`failed`），不只是一个红点；比 `dotSize` 小的点画不出叉，还是圆点。**进行中的点会呼吸**（`running`）：在引擎上跑（`createMotion`，一次 `motion.pulse.ms`，淡到 `motion.pulse.low`），应用里不逐帧算，`reduceMotion()` 要的时候站着不动。
+一般状态用实心点，进行中（`running`）用静止的空心环。失败或阻塞（`failed`）优先，画同宽的叉。比 `dotSize` 小的记号放不下叉时保留实心点，配文字说明。
 
-颜色表示状态，一张表登记（任务的那份在 `pages/tasks/status.tsx` 的 `badgeTones`）：
+颜色表示状态，一张表登记（任务的那份在 `pages/tasks/status.tsx` 的 `tones`）：
 
 | 状态                     | 颜色                                 | 读法     |
 | ------------------------ | ------------------------------------ | -------- |
-| 积压、待办、已取消、等待 | 中性（`selected` 底、`mutedInk` 字） | 不动，等 |
+| 积压、待办、已取消、等待 | 中性（`mutedInk` 字） | 不动，等 |
 | 进行中                   | `blue`                               | 在跑     |
 | 待验收、警告             | `warning` / `warningInk`             | 要你看   |
 | 已完成                   | `green`                              | 完了     |
@@ -251,16 +251,30 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 `apps/client/src/ui/` 的原语。**必须**：能用原语就用原语，不用一个 `View` 加 `Label` 装成按钮；调用处只挑 variant，不改它的样子（不传 `style` 改圆角、高、线色）。
 
+**组件放在哪里**
+
+- 多个页面共用的展示和交互放在 `ui/`。组件接收展示所需的数据、当前状态和回调。跨页面共享的业务组件放在 `components/`，用明确的模块路径引入，避免通过自己的聚合出口形成循环依赖。
+- 如果两处操作需要相同的领域判断，先在所属业务里共用逻辑。聊天的提议卡和手机审批页共用 `createProposal` 与 `ProposalActions`，实时工具步骤和执行记录共用 `ToolTraceStep`。只有聊天用到的组件仍跟随聊天模块。
+- 页面决定哪些字段有业务含义、缺失值怎样解释、何时向主机提交。新增使用场景先查 [Tone UI 组件对照](tonenote-research.md#组件对照)，再决定扩展现有组件或补一个新组件。
+
 | 原语                                        | 用途                                    | 什么时候用                                                                            | 不要怎么用                                                                                |
 | ------------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | `Label`                                     | 一段字                                  | 所有文字                                                                              | 不给数字字号；`mono` 只给机器文本                                                         |
-| `Caption`                                   | 小号大写的小标题                        | 分区标题、列头                                                                        | 不给一句话                                                                                |
+| `Caption`                                   | 保留原文大小写的小标题                        | 分区标题、列头                                                                        | 不给一句话                                                                                |
 | `Icon`                                      | 图标集里的一枚（`components/icons.ts`） | 装饰时省 `accessibilityLabel`                                                         | 不自己画 SVG 当图标                                                                       |
 | `RowChevron`                                | 手机列表行末的箭头                      | 行通向一页                                                                            | 桌面上不用                                                                                |
 | `Button`                                    | 按钮                                    | `primary` 一屏一个；`plain` 是默认；`ghost` 给图标按钮和退出的路；`danger` 只在确认里 | 不给取消、关闭配 `danger` 或快捷键                                                        |
 | `BackButton`、`CloseButton`                 | 返回、关闭                              | 标题栏、对话框                                                                        | 不换颜色                                                                                  |
-| `Badge`                                     | 胶囊徽标                                | 状态、计数、标签                                                                      | 不当按钮                                                                                  |
-| `StatusDot`                                 | 圆点；失败是叉，进行中会呼吸            | 任何状态的记号                                                                        | 不用方、菱、环当状态；失败不只换颜色                                                      |
+| `FilterBar` | 已选条件和撤销操作 | 由页面提供稳定 ID、可读名称与移除操作。多个条件可一起清除 | 清除条件不连带重置搜索词或统计区间 |
+| `createDataTable`、`DataTableToolbar` | 多字段搜索、排序与匹配计数 | 页面先限定数据范围，筛选与排序后再分组，宽窄屏共用结果 | 保留页面已有的清除和排序入口，避免重复按钮 |
+| `MasterDetailNav` | 详情里的前后导航 | 按可见列表的 ID 顺序切换，首尾禁用越界操作 | 条目消失时不沿用旧下标选择其他条目 |
+| `TimelineItem` | 执行记录与活动 | 状态配文字，时间和耗时由业务层提供。重试与打开详情分开操作 | 缺失耗时不填零，并行调用的耗时不能相加当作总时长 |
+| `Descriptions` | 一组只读键值 | 任务草稿、审批参数、主机详情。手机默认上下排，宽屏对齐两列 | 可编辑的内容用 `FormField` |
+| `CodeBlock` | 只读片段与日志 | `tailLines` 控制预览，复制保留原文和行尾 | 编辑和语法高亮用编辑器插件 |
+| `KpiCard` | 单项指标及比较 | 数值和比较区间可换行，业务层提供格式化文案 | 成本增加不自动标成正面变化 |
+| `Meter` | 同组数据的相对大小 | 同一组使用同一上限，行内同时给出准确值 | 传输进度用 `DownloadProgressBar` |
+| `Badge`                                     | 行内图标和文字                                | 状态、计数、标签                                                                      | 不当按钮                                                                                  |
+| `StatusDot`                                 | 圆点；失败是叉，进行中是空心环            | 任何状态的记号                                                                        | 失败优先于进行中；失败不只换颜色                                                      |
 | `Chip`                                      | 可点、可删的小标签                      | 选中的成员、过滤器                                                                    | 不拿来当徽标显示状态                                                                      |
 | `Callout`                                   | 带底色的一块提示                        | 表单上的错误、一条警告、一段说明                                                      | 不拿来排版；能一行说完用 `WarningLine`                                                    |
 | `WarningLine`                               | 一行带警告标记的字                      | 行内、卡片里的提醒                                                                    | —                                                                                         |
@@ -321,16 +335,18 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - **Esc 只关最上层的浮层。** 所有浮层（对话框、抽屉、菜单、弹层）上 `createDismissable` 的栈；按 Esc 栈顶的关，栈顶不许关（忙碌的确认框）时底下的也不关。**必须**：新浮层要上栈，不自己监听 Esc。
 - **roving focus 和 typeahead。** 一组可选的东西（列表、标签页、分段、菜单）只有一个 Tab 停靠点，方向键在里面走，Home / End 到头；菜单和下拉里打字就跳到那个开头。**必须**：用 `createRovingFocus`、`createTypeahead`，不自己处理按键。
 - **Enter 提交，Esc 退出；默认焦点落在最可能的字段或主按钮上**（`FieldDialog` 打开时全选名字，就是为了直接打字）。会关掉的表单打开时焦点在主输入上；确认框打开时焦点在「取消」上，关掉以后焦点回到触发它的地方；设置页里没被里面的搜索、弹层接走的 Esc 退一层。
-- **输入法正在选字的时候，回车不能发送。** 回车发送、Shift 加回车换行，这个判断只在一处（`components/eta-editor/plugins/submit-keys.ts`，看 `composing`），别处不要再写一遍。
+- **输入法选字优先。** 编辑器由 `components/eta-editor/plugins/submit-keys.ts` 处理回车和换行。普通 `Field` 合成期间不提交，命令面板也暂停列表方向键。
+- **字段错误在失焦或尝试提交时出现。** 用 `createFieldValidation` 和 `FormField`，错误紧跟字段，改对即清除。手机 `Field` 的字号至少 16，紧凑样式也遵守。禁用或忙碌中的按钮不响应悬停和重复点击。
+- **弹窗用统一的幕。** 由 `ui/dialog.tsx` 按布局取主题色，页面不单独加背景模糊。
 - **焦点环不降透明度**：`focusRing` 的线是实的，选中也是实底；靠淡下去表示选中不算。
 
 **指针和触屏**
 
 - **菜单里选中画勾，底色只给指针所在的行。** `checked` 是「这是选中的值」，画一个勾；悬停、按下的底色是「指针在这一行」，两件事不合并，选中的行不加底（`ui/menu.tsx`、`pages/tasks/menu.tsx`）。弹层里行的悬停底色是菜单里的一枚 chip：行离菜单两边 4、圆角，字的位置不变（`components/menu.tsx` 的 `MenuRow`）。
 - **悬停才出现的东西，触屏上要常显。** 行上的「更多」、复制、拖动的把手，用 `canHover`（`components/menu.tsx`）判断：能悬停才藏，不能就常显。**必须**：新写的悬停操作都走这一条。
-- **点一下不挪页面，打字也不挪。** 读者眼睛所在的位置不因为自己点了一下而变：展开一行、加载更早的消息、内容在下面长出来，可见的内容留在原处。新消息进来，在底部的跟着走，往上翻过就不跟；输入框长高、键盘出来让视口变矮，在底部的还留在底部。**必须**：能收到上面插进来的内容、或者最后一行会长高的区域用 `List` 的 `maintainVisibleContentPosition`（对话页的时间线，`pages/chat/conversation-timeline.tsx`：离底部 64 以内算在底部），并在那一下按下、那一下按键时把它暂停，不然人点开的那一行会被顶出视口；`Scroll` 钉不住位置，这类区域不用它。滚过一屏给一条回去的路：对话页离底部超过一屏时，时间线右下角出「回到最新」；别的长页面是「回顶部」（还没做，§16）。
+- **点一下不挪页面，打字也不挪。** 读者眼睛所在的位置不因为自己点了一下而变：展开一行、加载更早的消息、内容在下面长出来，可见的内容留在原处。新消息进来，在底部的跟着走，往上翻过就不跟；输入框长高、键盘出来让视口变矮，在底部的还留在底部。**必须**：能收到上面插进来的内容、或者最后一行会长高的区域用 `List` 的 `maintainVisibleContentPosition`（对话页的时间线，`pages/chat/conversation-timeline.tsx`：自动跟随只容许离底部 2 点的舍入误差，已读另算），并在那一下按下、那一下按键时把它暂停，不然人点开的那一行会被顶出视口；`Scroll` 钉不住位置，这类区域不用它。滚过一屏给一条回去的路：对话页离底部超过一屏时，时间线右下角出「回到最新」；别的长页面是「回顶部」（还没做，§16）。
 - **聊天算已读，要人正在看。** 三个条件一起成立才把这条聊天标成已读：应用在前台并且窗口有焦点、这条聊天正开着、时间线停在底部附近（离底部 64 以内，新回复在屏幕上看得到）。退到后台、窗口没焦点、或者正在往上翻，回复来了就留着未读，等条件成立再标。正在写的回复不计入。归档的聊天不显示未读。
-- **手指至少 `control.touch`。** 触屏上小的按钮用 `hitSlop` 补到这个数（§16 有一处补得不够）。
+- **手指至少 `control.touch`。** 触屏上小的按钮和菜单触发器用 `touchSlop(控件高度)` 算出两侧的 `hitSlop`。鼠标和已足够大的控件保持原有热区。
 - **内容能选，骨架不能选。** 消息正文、代码、文档能选中复制；按钮、菜单项、标签、侧栏的行不能。判断的办法是问一句：用户会不会想把这段复制走。
 
 **替换输入框的卡片**（授权、确认计划、向用户提问）：窗口级的回车、Esc、数字快捷键只在没有别人接的时候才接；输入法正在合成、焦点在一个可编辑的字段里、回车落在卡片自己的控件上，这些都优先。
@@ -355,15 +371,17 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 **动效**：处处问 `reduceMotion()`，开着的时候改了也跟着停；用户要少动时转圈站着不动，但「忙」还给读屏说。时长全在 `components/motion.ts` 的 `motion`，不另写。
 
-判据不是「有没有动」，是**用户自己造成的每一次变化都有一段过渡**，时长按参照量出来：一部 38 秒的界面动效连播（十九段，2026-12-10 的交互质感任务用它当标准）。按变化的大小分档：
+交互参考 [Tone UI 对齐协议](https://tonenote.chendahuang.com/r/tone/guides/align.md)（TN-BRAND-111）。nsh 客户端用已有的主题、组件和动效接口实现。按键输入和即时筛选直接更新。过渡只写实际变化的属性，响应系统的减少动态效果设置。下表的时长单位为毫秒。
 
 | 变的是什么                                                           | 时长                                                                                       | 现成的                                                                      |
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
-| 悬停、按下的反馈                                                     | `motion.hover` 90、`motion.press` 120                                                      | `hoverFade()`、`pressFade()`：按钮、能点的行、菜单行、标签页、手机底栏      |
+| 悬停、按下的反馈                                                     | `motion.hover` 90、`motion.press` 90                                                      | `hoverFade()`、`pressFade()`：按钮、能点的行、菜单行、标签页、手机底栏      |
 | 小的状态切换（选中的标记、勾落进格子、开关的滑块、徽标、字段的错误） | `motion.check` / `motion.badge` / `motion.error` 160；换掉的标记旧的 80 出、新的 160 进    | `chosenFade()`、`ui/selection-controls.tsx`、`ui/badge.tsx`、`ui/input.tsx` |
-| 布局变化（一行收起或展开、列表里行进出、周围的行让位）               | `motion.fold` 320（折叠）、`motion.reflow` 330（列表）                                     | `foldNext()`、`reflow()`                                                    |
+| 布局变化（一行收起或展开、列表里行进出、周围的行让位）               | `motion.fold` 180（折叠）、`motion.reflow` 220（列表）                                     | `foldNext()`、`reflow()`                                                    |
 | 分几步的流程（撤销多行、验收完一项）                                 | 每步 400 到 500，步与步重叠：每行隔 `motion.reflowStagger`，总共不超过 `motion.undoSpread` | `reflowSteps()`、`services/completed.ts`                                    |
-| 内容换掉（切页面、切聊天、切任务）                                   | `motion.pageSwap` 160，只淡入新的，旧的不演；手机上推页面仍是 `motion.pageIn` / `pageOut`  | `app/workspace.tsx` 的 `swapIn()`、`pushed()`                               |
+| 内容换掉（切页面、切聊天、切任务）                                   | `motion.pageSwap` 180，只淡入新的，旧的不演；手机上推页面仍是 `motion.pageIn` / `pageOut`  | `app/workspace.tsx` 的 `swapIn()`、`pushed()`                               |
+| 弹窗和页面进出 | 桌面弹窗和页面进 180、出 120，手机弹窗进 240、出 180 | `dialogIn`、`dialogOut`、`pageIn`、`pageOut` |
+| 菜单 | 进 160、出 110 | `menuIn`、`menuOut` |
 | 数字在原地变                                                         | `motion.counter`                                                                           | `RollingNumber`（第一次出现不滚）                                           |
 | 提示条                                                               | 进 `motion.toastIn` 200、出 `motion.toastOut` 150                                          | `components/toast.tsx`：它说的时间是它整个的时间，出去的那一段在之后        |
 | 拖放                                                                 | 抬起 `motion.lift.up` 160（1.02 加 `shadow.card`），落下 `motion.lift.down` 220            | `pages/tasks/drag.tsx`                                                      |
@@ -456,16 +474,24 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 15. 设计值检查
 
+[Client UI rules](../.github/workflows/client-ui.yml) 在 PR 创建、重新打开、推送新提交以及 `main` 更新时运行。检查失败时，在 PR 的 Checks 中查看文件、行号和规则名，本地执行 `pnpm lint:client` 可复现。是否强制通过后才能合并由目标分支的保护规则决定。
+
 `pnpm lint:client`（在 `apps/client` 里是 `pnpm client:lint`）跑 `scripts/check-design-values.ts`，Node 下就行；它先跑每条规则自己的用例（`lint/ast-grep/tests`），再扫 `src` 和 `App.tsx`。`pnpm check` 里有它，新写的界面必须过。规则在 `lint/ast-grep/rules/`，是 ast-grep 的 YAML：
 
 | 规则               | 拦什么                                                                          |
 | ------------------ | ------------------------------------------------------------------------------- |
 | `design-color`     | 组件里写了颜色（十六进制、`rgb()`、token 后拼透明度）                           |
-| `design-number`    | 样式键里写了数字（间距、宽高、透明度、层级、字重、字距），不是从 `tokens.ts` 取 |
+| `design-number`    | 样式键里直接写尺寸、透明度、层级、字重、字距、过渡时长，或在 JSX 里写死 `hitSlop` |
 | `design-grid`      | 有名字的长度常量不在网格上                                                      |
 | `type-scale`       | 写了字号、行高；`Label` / `Caption` / `Markdown` 给了 `size` 而不是 `variant`   |
+| `interaction-style` | 强制全大写的文字样式、对所有属性做过渡、单独的背景滤镜 |
+| `shared-no-pages` | `ui/`、`components/`、`services/`、`i18n/` 从相对路径直接引用、转导出或动态加载 `pages/` |
+| `button-label` | 页面、导航、应用壳及 UI 中声明 `role="button"` 的 `View` 缺少显式名称或使用空名称 |
+| `copy-jsx` | `Label`、`Text` 的直接文本和 `label`、`accessibilityLabel`、`title`、`hint`、`tooltip` 里的中英文字符串字面量 |
 | `copy-em-dash`     | `i18n/messages/*.ts` 的字符串里有破折号                                         |
 | `copy-hint-length` | `*Hint` 的说明超过两行：含汉字的 80 个字符，其余 160 个                         |
+
+静态规则只能看见源码中写明的值。动态名称、翻译和加载过程的实际行为由 nsh 测试覆盖。在仓库根目录运行 `node scripts/nsh.mjs test`。`test/i18n-messages.test.ts` 还会检查各业务词库的键、双语非空和占位符集合，允许翻译调整词序。
 
 确实要例外的，行上（或上一行）写 `// design-value: 理由`；只写 `design-value:` 不写理由不算。例外是登记，不是放行：每一条都在 §16 里有一笔。
 
@@ -480,8 +506,6 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 **写死的数**（§6、§15 管不到的键）：
 
-- `hitSlop` 的字面量 3 处：`ui/menu.tsx` 的 7（32 的按钮在触屏上只到 46，不到 `control.touch`）、`pages/routines/editor.tsx` 的 6、`pages/chat/members.tsx` 一处算式。
-- `blur(3px)` 2 处：`ui/dialog.tsx`、`pages/connection/workspace-skeleton.tsx`。
 - 样式值里的算式 10 处（`ui/header.tsx` 的 `marginLeft: 6 - …` 这类）；`ui/selection-controls.tsx` 开关的圆钮 10 和 14 不在网格上；`ui/dialogs.tsx` 的 50 毫秒延迟。
 
 **直角的对话框**：`Modal` 的抽屉和手机整页不带角是设计（§7）；自己画的三个对话框没走 `Modal`，是直角：`pages/chat/members.tsx`（约 434 行，居中的）、`pages/plugins/configure.tsx`（约 602 行，这台主机到不了）。
@@ -622,7 +646,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - 组件里写颜色、写数字的字号和间距；在 token 后面拼透明度。
 - 一个 `View` 加 `Label` 装成按钮；调用处改原语的圆角、高、线色。
 - 行、表头、贴边的抽屉带圆角。
-- 状态用方、菱、环、三种字形混着画；一个状态只靠颜色说。
+- 状态绕过 §9 的统一记号，或单靠颜色区分。
 - 红色出现在确认框之外；取消、关闭配红色或快捷键提示。
 - 折叠的箭头放在标题后面；自己监听 Esc；自己处理方向键。
 - 悬停才出现的操作在触屏上藏起来；触屏上的点得小于 `control.touch`。

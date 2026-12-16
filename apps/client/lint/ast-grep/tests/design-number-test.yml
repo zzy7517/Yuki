@@ -17,7 +17,11 @@ valid:
   - "<Row end=\"return\" />"
   - "<Bar width=\"100%\" height={barHeight.line} />"
   - "const a = { fontWeight: weight.strong, letterSpacing: tracking.caps };"
+  - "const style = { transitionDuration: instant ? 0 : motion.press };"
+  - "<View hitSlop={touchSlop(control.sm)} />"
 invalid:
+  - "const style = { transitionDuration: instant ? 0 : 900 };"
+  - "<View hitSlop={6} />"
   - "const a = { padding: 8 };"
   - "const a = { paddingHorizontal: 12 };"
   - "const a = { marginTop: -8 };"

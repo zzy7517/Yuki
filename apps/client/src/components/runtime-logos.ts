@@ -1,10 +1,10 @@
 import type { ImageAsset } from "nsh";
-import amp from "../../../../assets/agent-icons/amp.png";
-import antigravity from "../../../../assets/agent-icons/antigravity.png";
-import cursor from "../../../../assets/agent-icons/cursor.png";
-import kimi from "../../../../assets/agent-icons/kimi.png";
-import vibe from "../../../../assets/agent-icons/mistral-vibe.png";
-import qwen from "../../../../assets/agent-icons/qwen-code.png";
+import amp from "../../assets/agent-icons/amp.png";
+import antigravity from "../../assets/agent-icons/antigravity.png";
+import cursor from "../../assets/agent-icons/cursor.png";
+import kimi from "../../assets/agent-icons/kimi.png";
+import vibe from "../../assets/agent-icons/mistral-vibe.png";
+import qwen from "../../assets/agent-icons/qwen-code.png";
 
 // Orca's desktop AgentIcon assets and SVGs. See VENDORED.md for the source and licences.
 const LOGOS: Readonly<Record<string, string | ImageAsset>> = {

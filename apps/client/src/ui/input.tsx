@@ -5,7 +5,7 @@ import {
   Skin,
 } from "../components/window-style";
 import type { InputRef, JSX, TextStyle, ViewStyle } from "nsh";
-import { effect, reduceMotion, untracked, View } from "nsh";
+import { effect, reduceMotion, signal, untracked, View } from "nsh";
 import { Input } from "nsh/base";
 import { pickerTarget } from "../components/element-picker";
 import { curve, motion, passing } from "../components/motion";
@@ -13,6 +13,7 @@ import {
   colors,
   fontFamily,
   Fonts,
+  Screen,
   textFaces,
   textStyle,
 } from "../components/theme";
@@ -52,7 +53,11 @@ function FieldLine(props: { children: JSX.Element }) {
       true,
     );
   });
-  return <View style={entering.style()}>{props.children}</View>;
+  return (
+    <View role="alert" style={entering.style()}>
+      {props.children}
+    </View>
+  );
 }
 
 type FieldInputProps = Pick<
@@ -71,6 +76,18 @@ type FieldInputProps = Pick<
   | "pasteBehavior"
   | "onPaste"
 >;
+
+/** Keep validity live for the save button, but let people finish typing before
+ * showing a problem. Once revealed the error follows edits without another blur. */
+export function createFieldValidation(check: () => string | undefined) {
+  const touched = signal(false);
+  const error = () => (touched() ? check() : undefined);
+  return {
+    error,
+    valid: () => !check(),
+    reveal: () => touched.set(true),
+  };
+}
 
 export function Field(
   props: FieldInputProps & {
@@ -92,9 +109,15 @@ export function Field(
   },
 ) {
   const color = colors();
+  const layout = Screen();
+  const type = textFaces();
+  let composing = false;
+  const phoneSize = () => {
+    const size = props.style?.fontSize;
+    return Math.max(type("subtitle").size, typeof size === "number" ? size : 0);
+  };
   const skin = Skin();
   const fonts = Fonts();
-  const type = textFaces();
   const picker = pickerTarget("Field", "apps/client/src/ui/input.tsx", false);
   return (
     <Input
@@ -112,7 +135,10 @@ export function Field(
       onContentSizeChange={props.onContentSizeChange}
       onSelectionChange={props.onSelectionChange}
       onFocus={props.onFocus}
-      onCompositionChange={props.onCompositionChange}
+      onCompositionChange={(event) => {
+        composing = event.composing;
+        props.onCompositionChange?.(event);
+      }}
       pasteBehavior={props.pasteBehavior}
       onPaste={props.onPaste}
       onMouseEnter={picker.onMouseEnter}
@@ -131,8 +157,13 @@ export function Field(
             : "blurAndSubmit"
       }
       onChange={({ value }) => props.onChange(value)}
-      onSubmit={() => props.onSubmit?.()}
-      onBlur={props.onBlur}
+      onSubmit={() => {
+        if (!composing) props.onSubmit?.();
+      }}
+      onBlur={() => {
+        composing = false;
+        props.onBlur?.();
+      }}
       focusStyle={
         props.invalid
           ? { borderColor: color().red }
@@ -148,16 +179,19 @@ export function Field(
         paddingHorizontal: space[8],
         paddingVertical: props.compact ? 0 : space[4],
         borderWidth: 1,
-        borderColor: props.invalid
-          ? color().red
-          : props.compact
-            ? color().strong
-            : color().border,
+        borderColor: props.compact ? color().strong : color().border,
         borderRadius: corner(skin(), "md"),
         ...(props.multiline ? { overflow: "hidden" as const } : {}),
         ...errorWash(),
         ...(!props.invalid ? inputFace(skin(), color()) : {}),
         ...props.style,
+        // Compact styles must not shrink phone input text or mask an error.
+        ...(layout() === "phone"
+          ? {
+              fontSize: phoneSize(),
+            }
+          : {}),
+        ...(props.invalid ? { borderColor: color().red } : {}),
       }}
     />
   );
@@ -175,7 +209,7 @@ export function FormField(props: {
 }) {
   return (
     <View style={{ gap: space[4], ...props.style }}>
-      <Label variant="small" weight={weight.strong}>
+      <Label variant="small" weight={weight.medium}>
         {props.label}
       </Label>
       {props.children}

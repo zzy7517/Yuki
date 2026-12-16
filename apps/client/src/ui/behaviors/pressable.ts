@@ -53,7 +53,7 @@ export function createPressable(options: PressableOptions) {
   };
 
   const hoverStyle = (): ViewStyle | undefined => {
-    if (!canHover || disabled()) return undefined;
+    if (!canHover || !interactive()) return undefined;
     const bg = options.hoverBackground
       ? options.hoverBackground()
       : c().selected;
@@ -62,7 +62,7 @@ export function createPressable(options: PressableOptions) {
 
   const focusVisibleStyle = () =>
     focusRing(c(), options.focusRingKind ?? "ring");
-  const onMouseEnter = () => hovered.set(canHover && !disabled());
+  const onMouseEnter = () => hovered.set(canHover);
   const onMouseLeave = () => hovered.set(false);
 
   /**
@@ -71,13 +71,13 @@ export function createPressable(options: PressableOptions) {
    */
   const fade = () => hoverFade();
   const pressedStyle = (): ViewStyle | undefined => {
-    if (disabled() || !interactive()) return undefined;
+    if (!interactive()) return undefined;
     const style = options.pressedStyle?.();
     return style === undefined ? undefined : pressFade(style);
   };
 
   return {
-    hovered: () => hovered(),
+    hovered: () => hovered() && interactive(),
     disabled,
     busy,
     interactive,

@@ -1,0 +1,36 @@
+id: copy-jsx
+language: tsx
+severity: error
+message: Put UI copy in the English and Chinese catalog and use uiText or useText.
+utils:
+  words:
+    kind: string
+    regex: '[A-Za-z\p{Han}]'
+  literal:
+    any:
+      - matches: words
+      - kind: jsx_expression
+        has:
+          matches: words
+rule:
+  any:
+    - kind: jsx_attribute
+      all:
+        - has:
+            kind: property_identifier
+            regex: ^(accessibilityLabel|label|title|hint|tooltip)$
+        - has:
+            matches: literal
+    - all:
+        - any:
+            - kind: jsx_text
+              regex: '[A-Za-z\p{Han}]'
+            - kind: jsx_expression
+              matches: literal
+        - inside:
+            kind: jsx_element
+            has:
+              kind: jsx_opening_element
+              has:
+                field: name
+                regex: ^(Label|Text)$

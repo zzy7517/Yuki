@@ -212,6 +212,8 @@ test("the board draws one column of what the projects share, a card to each", as
   await app.waitFor("text:Properties");
   await app.press("label:Back");
   await app.waitFor("label:Add project");
+  expect(app.shows("text:This machine")).toBe(true);
+  expect(app.shows("text:Last activity")).toBe(false);
   // The list comes back from the same menu.
   await app.press("label:Display");
   await app.press("label:List");

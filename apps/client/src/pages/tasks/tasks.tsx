@@ -37,6 +37,7 @@ import { Segmented } from "./segmented";
 import { TaskListSkeleton } from "./skeleton";
 import { TaskGlyph } from "./status";
 import { ViewMenu } from "./view-menu";
+import { type ActiveFilter, FilterBar } from "../../ui/filter-bar";
 import { TaskWorkspaceBoard } from "./workspace-board";
 import { TaskWorkspaceList } from "./workspace-list";
 
@@ -71,9 +72,14 @@ export function Tasks(props: {
   const type = textFaces();
   follow(() => "tasks");
   const canCreate = () => props.canCreate !== false;
+  const foldedColumns = signal<BoardTaskStatus[]>([]);
   const boardDrag = taskDropZones<BoardTaskStatus>((id, status) => {
     const task = host.tasks().find((item) => item.id === id);
     if (task && !task.subtasks && task.status !== status) {
+      if (foldedColumns().includes(status))
+        foldedColumns.update((cols) =>
+          cols.filter((column) => column !== status),
+        );
       // The card lands in its column at once (#380); a refused move puts it back.
       void host.action(() =>
         host.optimistic(id, { status }, () =>
@@ -170,11 +176,7 @@ export function Tasks(props: {
         : executor() || part() || project()
           ? {
               label: uiText("clearFilters"),
-              onPress: () => {
-                executor.set("");
-                part.set("");
-                project.set("");
-              },
+              onPress: clearFilters,
             }
           : undefined,
     ].filter((action) => action !== undefined);
@@ -185,6 +187,39 @@ export function Tasks(props: {
         projectsWithTasks().find((entry) => entry.id === project())?.name ??
         uiText("allProjects"),
     });
+  function clearFilters() {
+    executor.set("");
+    part.set("");
+    project.set("");
+  }
+  const partLabel = () =>
+    uiText("partOf", {
+      value1:
+        parents().find((entry) => entry.id === part())?.title ??
+        (part() || uiText("allItems")),
+    });
+  const activeFilters = () => {
+    const items: ActiveFilter[] = [];
+    if (project())
+      items.push({
+        id: "project",
+        label: projectLabel(),
+        remove: () => project.set(""),
+      });
+    if (executor())
+      items.push({
+        id: "executor",
+        label: host.agent(executor())?.name ?? executor(),
+        remove: () => executor.set(""),
+      });
+    if (part())
+      items.push({
+        id: "part",
+        label: partLabel(),
+        remove: () => part.set(""),
+      });
+    return items;
+  };
   /** The Project filter's rows: the same off a phone, where its trigger is a folder to press. */
   const ProjectItems = () => (
     <>
@@ -427,11 +462,7 @@ export function Tasks(props: {
                     <FilterTrigger
                       tablet={tablet()}
                       active={partOpen()}
-                      label={uiText("partOf", {
-                        value1:
-                          parents().find((entry) => entry.id === part())
-                            ?.title ?? uiText("allItems"),
-                      })}
+                      label={partLabel()}
                     />
                   }
                 >
@@ -525,6 +556,13 @@ export function Tasks(props: {
           </If>
         </Header>
       </If>
+      <If when={!archive() && filtered().length > 0}>
+        <FilterBar
+          items={activeFilters()}
+          clear={clearFilters}
+          style={{ paddingHorizontal: space[16], paddingVertical: space[4] }}
+        />
+      </If>
       <If
         when={archive() && !phone() && !props.condensed}
         else={
@@ -612,6 +650,16 @@ export function Tasks(props: {
                   }
                 >
                   <TaskWorkspaceBoard
+                    folded={foldedColumns()}
+                    onToggle={(status) => {
+                      foldNext();
+                      foldedColumns.update((cols) =>
+                        cols.includes(status)
+                          ? cols.filter((id) => id !== status)
+                          : [...cols, status],
+                      );
+                    }}
+                    selected={props.selected}
                     items={filtered()}
                     drag={boardDrag}
                     layout={props.layout}

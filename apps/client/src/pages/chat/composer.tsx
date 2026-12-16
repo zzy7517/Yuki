@@ -5,7 +5,7 @@ import {
   inputFocus,
   Skin,
 } from "../../components/window-style";
-import { mix } from "../../components/palettes";
+import { PromptComposerActions, AttachmentSummary } from "./prompt-composer";
 import type {
   ConversationResults,
   MemberView,
@@ -37,7 +37,6 @@ import {
   ActionMenu,
   Button,
   colors,
-  focusRing,
   grow,
   Icon,
   Label,
@@ -740,6 +739,7 @@ function ComposerBody(
           onToggleRecipient={toggle}
         />
       </If>
+      <AttachmentSummary state={state()} />
       <If when={limits.tooLong()}>
         <Label tone="warning" variant="small">
           {uiText("composerTooLong")}
@@ -888,50 +888,30 @@ function ComposerBody(
               ...(separateBar() ? field() : {}),
             }}
           />
-          <View
-            style={{
-              ...row,
-              height: props.phone ? phoneRowHeight : footHeight,
-              backgroundColor: separateBar()
-                ? mix(c().input, c().canvas, 0.35)
-                : undefined,
-              paddingLeft: props.phone
-                ? 0
-                : separateBar()
-                  ? space[4]
-                  : space[12],
-              paddingRight: space[4],
-              gap: props.phone ? space[4] : space[12],
+          <PromptComposerActions
+            phone={props.phone}
+            height={props.phone ? phoneRowHeight : footHeight}
+            separate={separateBar()}
+            blocked={blocked()}
+            composing={editor.composing()}
+            canMention={!!props.group}
+            onMention={() => {
+              if (blocked() || editor.composing()) return;
+              editor.focus();
+              editor.insert([
+                {
+                  type: DOC_NODES.text,
+                  text: state().blank || /\s$/.test(text()) ? "@" : " @",
+                },
+              ]);
             }}
+            canAttach={takesFiles()}
+            onAttach={() => void host.action(() => files$.pick(editor))}
+            uploading={state().uploading}
+            failed={state().failed}
+            disabled={!sendable()}
+            onSend={send}
           >
-            {/* Files go with a message where the host takes them (`conversations.attach`). */}
-            <If when={takesFiles()}>
-              <View
-                role="button"
-                accessibilityLabel={uiText("attachFiles")}
-                accessibilityState={{ disabled: blocked() }}
-                onPress={() => {
-                  if (!blocked()) void host.action(() => files$.pick(editor));
-                }}
-                hoverStyle={{ opacity: opacity.muted }}
-                focusVisibleStyle={focusRing(c())}
-                style={{
-                  ...row,
-                  justifyContent: "center",
-                  width: props.phone ? control.lg : icon.md,
-                  height: props.phone ? control.lg : icon.md,
-                  flexShrink: 0,
-                  opacity: blocked() ? opacity.disabled : 1,
-                  cursor: blocked() ? "default" : "pointer",
-                }}
-              >
-                <Icon
-                  name={separateBar() ? "clip" : "plus"}
-                  size={icon.md}
-                  tone="muted"
-                />
-              </View>
-            </If>
             <If when={joining().length > 0}>
               <SendMode
                 value={delivery()}
@@ -941,34 +921,7 @@ function ComposerBody(
                 onChange={delivery.set}
               />
             </If>
-            <View style={{ flex: props.phone ? 0 : 1 }} />
-            <Button
-              label={uiText("send")}
-              icon={
-                props.phone ? "arrowUp" : separateBar() ? "send" : undefined
-              }
-              iconOnly={props.phone || separateBar()}
-              tooltip={separateBar() ? uiText("send") : undefined}
-              end={props.phone || separateBar() ? undefined : "return"}
-              size={props.phone ? control.lg : control.sm}
-              iconSize={props.phone || separateBar() ? icon.md : undefined}
-              labelWeight={weight.regular}
-              style={
-                props.phone || separateBar()
-                  ? undefined
-                  : { paddingHorizontal: space[12], gap: space[8] }
-              }
-              tone={separateBar() ? "plain" : "primary"}
-              dimDisabled={
-                separateBar() ||
-                state().uploading > 0 ||
-                state().failed > 0 ||
-                !!props.blocked
-              }
-              disabled={!sendable()}
-              onPress={send}
-            />
-          </View>
+          </PromptComposerActions>
         </View>
       </View>
     </View>

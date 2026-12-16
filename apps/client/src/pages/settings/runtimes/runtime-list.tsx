@@ -28,7 +28,7 @@ import {
 } from "../section";
 import { tokens } from "../setting-row";
 import { reachable } from "./listing";
-import { runtimeLogo } from "./logos";
+import { runtimeLogo } from "../../../components/runtime-logos";
 import { RuntimeWords } from "./runtime-hints";
 import {
   LOGIN_COMMANDS,

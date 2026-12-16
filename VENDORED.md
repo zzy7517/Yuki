@@ -30,7 +30,7 @@ This revision applies to the icons only. Brand names and marks belong to their r
 
 - `apps/client/assets/agent-icons/` contains unmodified PNGs from Orca's
   `src/shared/agent-icons/` for Amp, Antigravity, Cursor, Kimi, Mistral Vibe and Qwen Code.
-- `apps/client/src/pages/settings/runtimes/logos.ts` uses SVG paths from Orca's
+- `apps/client/src/components/runtime-logos.ts` uses SVG paths from Orca's
   `src/renderer/src/components/status-bar/accounts/provider-icons.tsx` (Claude, OpenAI for Codex,
   Droid) and `src/renderer/src/components/agent/icons/agent-icon-glyphs.tsx` (Pi, OpenCode, Grok,
   Aider). JSX attributes were converted to SVG, React sizing and class props were removed, and

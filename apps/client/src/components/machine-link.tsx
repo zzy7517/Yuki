@@ -1,10 +1,12 @@
 import type { SshHostView } from "@eta/client-contracts";
 import { View } from "nsh";
-import { Button, colors, Icon, Label, row } from "../../components";
-import { control, icon, space } from "../../components/tokens";
-import { uiText } from "../../i18n";
-import { useHost } from "../../services/host";
-import { sshNeverUp, sshUp, useSshHosts } from "../../services/ssh-hosts";
+import { Button } from "../ui/button";
+import { Icon, Label } from "../ui/text";
+import { colors, row } from "./theme";
+import { control, icon, space } from "./tokens";
+import { uiText } from "../i18n";
+import { useHost } from "../services/host";
+import { sshNeverUp, sshUp, useSshHosts } from "../services/ssh-hosts";
 
 /** The link to an SSH machine, for what runs there: down, and getting back or not. */
 interface MachineLink {
