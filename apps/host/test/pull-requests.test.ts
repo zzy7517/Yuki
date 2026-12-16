@@ -160,6 +160,8 @@ describe("OpenPullRequests store", () => {
       name: "app",
       kind: "project",
       ownerAgentId: null,
+      leaderAgentId: null,
+      shareReports: false,
       archived: false,
       description: "",
       directories: [directory],

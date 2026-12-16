@@ -2957,6 +2957,12 @@ describe("stopping", () => {
       await page(world, made.id);
       const run = await runIs(world, made.id, "running");
       await turnUnderWay(world, run.sessionId!);
+      // An agent that leads a project is not deleted while it does (its chats would have nobody
+      // to answer): the project is left to wait for a choice first.
+      await world.call("projects", "setLeader", {
+        projectId: conversation.projectId,
+        agentId: null,
+      });
       // The runs end at once; the agent goes once its turn has.
       const deleting = world.call("agents", "delete", { agentId: agent.id });
       expect(await runIs(world, made.id, "failed")).toMatchObject({
@@ -3154,8 +3160,11 @@ describe("the host's tools", () => {
         input: expect.stringContaining("Hello there."),
         served: true,
       });
+      // A chat's tools: the task board's, and the ones for asking another agent (`collab/`).
       expect(chatListed).toEqual([
+        "answer_request",
         "archive_inbox",
+        "cancel_request",
         "comment_task",
         "draft_task",
         "get_task",
@@ -3165,6 +3174,7 @@ describe("the host's tools", () => {
         "list_projects",
         "list_tasks",
         "mark_inbox_read",
+        "request_agent",
       ]);
       expect(world.timeline(conversation.id).at(-1)!.text).toBe("Hello.");
     } finally {

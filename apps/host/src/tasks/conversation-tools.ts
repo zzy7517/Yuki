@@ -21,6 +21,11 @@
  *   in. `list_agents` says which those are, and why not for the others.
  * - The same project and parent with a title that reads the same is one piece of work: a second
  *   task is refused unless `allow_duplicate` says it was meant (`proposals.ts`).
+ * - A project's Leader sees the whole project's work (`ADR-0004`, `docs/project-leader.md`):
+ *   `list_tasks` reads `scope: "leading"` (by the role of the turn, never the model's word,
+ *   `standing.ts`) and `view: "open"` (by where the work stands, paged by `cursor`); the original
+ *   scopes read as they always did for everyone. `list_agents` and `list_projects` say who leads
+ *   what and where each is working. The tools for asking another agent are `../collab/`.
  *
  * The words the model reads are where the discipline is, as in eta: a model that is told only when
  * the user asked, and what a draft means, does not announce a task that nobody confirmed.
@@ -43,7 +48,7 @@ import {
 } from "@eta/client-contracts";
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import type { Agents } from "../agents";
-import type { Conversations } from "../conversations/store";
+import type { ConversationRecord, Conversations } from "../conversations/store";
 import type { ProjectRecord } from "../projects";
 import type { TaskBoard } from "./board";
 import type { InboxKind, TaskInbox } from "./inbox";
@@ -57,6 +62,15 @@ import {
   requireNoDuplicate,
 } from "./proposals";
 import { executorOf } from "./store";
+import {
+  ago,
+  projectsLedBy,
+  standingOf,
+  STANDINGS,
+  STANDING_SAID,
+  STANDING_SHORT,
+  type Standing,
+} from "./standing";
 import { readingTool } from "./tools";
 
 /** What the chat's tools need: the board, the host's agents, and the conversation they speak in. */
@@ -88,6 +102,27 @@ export interface ConversationToolDeps {
   proposals: Pick<TaskProposals, "write" | "direct">;
   /** The person's inbox. Absent in a test that does not build one; the tools then say so. */
   inbox?: TaskInbox;
+  /**
+   * What the person's inbox says waits on them, by task (`Tasks.waitingOnUser`), for the lines of
+   * a task list. Absent says nothing of it.
+   */
+  waitingOnUser?:
+    | ((
+        taskIds: readonly string[],
+      ) => Map<string, { kind: string; detail: string }[]>)
+    | undefined;
+  /** The free chat that is the global Leader's door, and the agent it is with; none was chosen. */
+  globalLeader?:
+    | (() => { conversationId: string; agentId: string } | null)
+    | undefined;
+  /** Every agent at work in a chat of some project (`Engine.occupancies`): who is free to be asked. */
+  occupied?:
+    | (() => readonly {
+        projectId: string;
+        agentId: string;
+        conversationId: string;
+      }[])
+    | undefined;
   /** Whether an agent runs where this work would go (the parent's projects, an explicit target project, or this chat's): throws the board's own refusal when it does not. */
   assigneeFits: (
     conversationId: string,
@@ -98,6 +133,18 @@ export interface ConversationToolDeps {
   /** The reply row the agent is writing now, which a proposal's row hangs on. */
   turnOf?:
     | ((agentId: string, conversationId: string) => string | undefined)
+    | undefined;
+  /**
+   * The tools for asking another agent and answering one (`collab/`): given for the session's
+   * agent and the chat or project its turn speaks for. Absent where none may ask.
+   */
+  collab?:
+    | ((who: {
+        agentId: string;
+        conversation: () => ConversationRecord | undefined;
+        project: () => ProjectRecord | undefined;
+        request: () => string | null;
+      }) => HostTool[])
     | undefined;
 }
 
@@ -123,6 +170,17 @@ export const DISPATCH_INSTRUCTIONS = [
   "The inbox (list_inbox, inbox_unread, mark_inbox_read, archive_inbox) is the person's. Read or " +
     "change it only when they ask, and tell them what you changed. Listing it does not mark " +
     "anything read. There is no way to delete a row.",
+  "As a project's Leader (your header says so) you see every open task of the project, whichever " +
+    "chat or agent it came from, and the line at the top of each of your turns counts them and " +
+    "says what the person's inbox holds. Asked what is going on or what needs the person, call " +
+    'list_tasks with view "open" and scope "leading" and read every page (pass the cursor ' +
+    "each page ends with) before you answer. Answer what waits on the person first (the lines that " +
+    "say so), then sum up the rest. An open task is not one that needs the person. Reading tasks " +
+    "wakes nobody and changes nothing: it does not let you take over, approve or answer for " +
+    "another's task.",
+  "To ask another agent without the person carrying the words, use request_agent: in a project " +
+    "ask its Leader, and if you are the Leader ask any agent that works here; across projects " +
+    "only a Leader asks a Leader. list_agents says who leads what and who is working where.",
 ].join("\n\n");
 
 /** A failure the model can act on, from anything the board refused. */
@@ -177,11 +235,47 @@ const schema = (
  */
 export function conversationTools(
   deps: ConversationToolDeps,
-  who: { agentId: string; conversationId: string },
+  who: {
+    agentId: string;
+    /**
+     * The conversation the tools act for: the chat's own id, or — for a session that is an
+     * instance of an agent's context in a project, used from each of the project's chats — a
+     * reader of the chat of the turn under way. A tool call then acts for the chat that is
+     * speaking, never for the one the session happened to be opened for.
+     */
+    conversationId: string | (() => string | null);
+    /**
+     * The project a turn speaks for when it speaks as no chat of it: an agent answering another's
+     * request in a project that has no chat (`Engine.speakFor`). What a chat is for elsewhere is
+     * the project's then, and what needs a chat says it has none.
+     */
+    projectId?: string | undefined;
+    /** The request of another agent the turn under way answers, when it answers one (`collab/`). */
+    request?: (() => string | null) | undefined;
+  },
 ): HostTool[] {
   const { board, agents, conversations } = deps;
+  /** The chat the tools act for, or undefined for a turn that speaks as none. */
+  const maybeConversation = (): ConversationRecord | undefined => {
+    const id =
+      typeof who.conversationId === "function"
+        ? who.conversationId()
+        : who.conversationId;
+    if (id === null) return undefined;
+    return conversations.get(id);
+  };
   const conversation = () => {
-    const found = conversations.get(who.conversationId);
+    const id =
+      typeof who.conversationId === "function"
+        ? who.conversationId()
+        : who.conversationId;
+    if (id === null)
+      throw new Error(
+        who.projectId === undefined
+          ? "no turn of this session is under way, so there is no chat for this to act in"
+          : "this project has no chat yet, so there is nowhere for this to go: it needs a chat of the project",
+      );
+    const found = conversations.get(id);
     if (found === undefined)
       throw new Error("this conversation is gone, so there is nothing to ask");
     if (found.archived)
@@ -190,13 +284,49 @@ export function conversationTools(
       );
     return found;
   };
+  /**
+   * What a tool that only reads acts for: the chat, or — for a turn that speaks as none — the
+   * project it speaks for. A session with neither has nothing to act in.
+   */
+  const place = (): {
+    conversation: ConversationRecord | undefined;
+    project: ProjectRecord | undefined;
+  } => {
+    const found = maybeConversation();
+    if (found !== undefined) {
+      // As it always was for a chat's tools: an archived chat is read nothing.
+      if (found.archived)
+        throw new Error(
+          "this conversation is archived, so nothing new goes on it",
+        );
+      return {
+        conversation: found,
+        project: deps.projects.get(found.projectId),
+      };
+    }
+    const project =
+      who.projectId === undefined
+        ? undefined
+        : deps.projects.get(who.projectId);
+    if (project === undefined)
+      throw new Error(
+        "no turn of this session is under way, so there is nothing for this to act in",
+      );
+    return { conversation: undefined, project };
+  };
   const nameOf = (agentId: string): string =>
     deps.agentOf(agentId)?.name ?? "a deleted agent";
   /** The directories this chat works in, in its order. */
   const directoryIds = (): string[] => [...conversation().directoryIds];
-  /** The project this chat belongs to. */
-  const boundProject = (): ProjectRecord | undefined =>
-    deps.projects.get(conversation().projectId);
+  /** The project this chat belongs to — or the one a turn that speaks as no chat speaks for. */
+  const boundProject = (): ProjectRecord | undefined => {
+    const found = maybeConversation();
+    return found !== undefined
+      ? deps.projects.get(found.projectId)
+      : who.projectId === undefined
+        ? undefined
+        : deps.projects.get(who.projectId);
+  };
   /** A general chat lives in its agent's own `agent_home` rather than in a code project. */
   const isGeneralChat = (): boolean => {
     const project = boundProject();
@@ -277,18 +407,23 @@ export function conversationTools(
   const listProjects: HostTool = {
     name: "list_projects",
     description:
-      "The active code projects on this host: their id, name, path, machine, and whether that " +
-      "machine is online. Read it before passing `project` to draft_task (required when this chat " +
-      "is not bound to a project).",
+      "The active code projects on this host: their id, name, path, machine, whether that " +
+      "machine is online, and who leads each (the agent a request for that project goes to). " +
+      "Read it before passing `project` to draft_task (required when this chat is not bound to a " +
+      "project) or to request_agent.",
     inputSchema: schema({}, [], true),
     handler() {
       try {
-        conversation();
+        place();
         const all = codeProjects();
         if (all.length === 0) return "This host has no projects.";
         const lines = all.map(
           (one) =>
-            `- ${one.name} (${one.id}), ${one.primary?.path ?? "no directory"}, on ${deps.machineName(one.machineId)} (${isMachineOnline(one.machineId) ? "online" : "offline"})`,
+            `- ${one.name} (${one.id}), ${one.primary?.path ?? "no directory"}, on ${deps.machineName(one.machineId)} (${isMachineOnline(one.machineId) ? "online" : "offline"}), ${
+              one.leaderAgentId === null
+                ? "no Leader yet"
+                : `led by ${nameOf(one.leaderAgentId)} (${one.leaderAgentId})`
+            }`,
         );
         return `Projects of this host:\n${lines.join("\n")}`;
       } catch (error) {
@@ -300,20 +435,48 @@ export function conversationTools(
   const listAgents: HostTool = {
     name: "list_agents",
     description:
-      "The agents of this host: their id, their name, the runtime they run on, the machine, and " +
+      "The agents of this host: their id, their name, the runtime they run on, the machine, " +
       "whether they can take work in this chat's project (or, in a general chat, which machine's " +
-      "projects they can work on). Read it before naming an assignee, and read it again when the " +
-      "user says they made another agent: names and machines change.",
+      "projects they can work on), what each leads (a project's Leader answers for that project; " +
+      "the global Leader coordinates across projects), and where each is working now (an agent " +
+      "working in one chat of a project takes nothing else in that project until free). Read it " +
+      "before naming an assignee or asking another agent (request_agent), and read it again when " +
+      "the user says they made another agent: names, roles and machines change.",
     inputSchema: schema({}, [], true),
     handler() {
       try {
-        conversation();
+        place();
         const general = isGeneralChat();
         const statuses = agents.statuses();
+        const projects = deps.projects.list();
+        const door = deps.globalLeader?.() ?? null;
+        const atWork = new Map<string, string[]>();
+        for (const one of deps.occupied?.() ?? []) {
+          const chat =
+            deps.conversations.get(one.conversationId)?.name ?? "another chat";
+          const project =
+            projects.find((it) => it.id === one.projectId)?.name ?? "";
+          const listed = atWork.get(one.agentId) ?? [];
+          listed.push(
+            `working in the chat "${chat}"${project === "" ? "" : ` of "${project}"`} now`,
+          );
+          atWork.set(one.agentId, listed);
+        }
         const lines = agents.list().map((agent) => {
           const why = whyNotEligible(agent);
           const machine = machineOf(agent);
           const status = statuses.get(agent.id) ?? "idle";
+          const leads = projects
+            .filter(
+              (one) => one.kind === "project" && one.leaderAgentId === agent.id,
+            )
+            .map((one) => `"${one.name}"`);
+          const role = [
+            ...(leads.length === 0 ? [] : [`Leader of ${leads.join(", ")}`]),
+            ...(door !== null && door.agentId === agent.id
+              ? ["global Leader, in the free chat that is its door"]
+              : []),
+          ].join(" and ");
           const busy =
             status === "working"
               ? "working on something"
@@ -327,8 +490,12 @@ export function conversationTools(
                 ? `online, can take work in projects on ${deps.machineName(machine)} (assignee must be on the same machine as the target project)`
                 : "can take work in this chat";
           return (
-            `- ${agent.name} (${agent.id}), ${agent.runtime} on ${deps.machineName(machine)}, ` +
-            `${busy}: ${availability}`
+            `- ${agent.name} (${agent.id}), ${agent.runtime} on ${deps.machineName(machine)}` +
+            `${role === "" ? "" : `, ${role}`}, ${busy}${
+              (atWork.get(agent.id) ?? []).length === 0
+                ? ""
+                : ` (${(atWork.get(agent.id) ?? []).join("; ")})`
+            }: ${availability}`
           );
         });
         return lines.length === 0
@@ -355,19 +522,102 @@ export function conversationTools(
     );
   };
 
+  /** Why a task's work waits, from what the host knows of its run and its dependencies. */
+  const waitingSaid = (task: BoardTaskView): string => {
+    const on = (task.waitingOn ?? [])
+      .map((one) => `#${one.number} (${one.status})`)
+      .join(", ");
+    if (task.queueReason === "task_busy")
+      return "waits for its own earlier run to end";
+    if (task.queueReason === "machine_offline")
+      return "waits for its machine to come online";
+    if (on !== "") return `waits for ${on}`;
+    if (task.status === "blocked") return "blocked";
+    return "";
+  };
+
+  /**
+   * A task of the Leader's list (`view: "open"`): its status, its run, what it waits for, where it
+   * was said and whether the person is waited on, each said apart (`standing.ts`).
+   */
+  const openLine = (
+    task: BoardTaskView,
+    theirs: ReadonlyMap<string, { kind: string; detail: string }[]>,
+  ): string => {
+    const executor = executorOf(task);
+    const now = Date.now();
+    const parent =
+      task.parentId == null ? undefined : board.find(task.parentId);
+    const chat =
+      task.conversationId === null
+        ? undefined
+        : conversations.get(task.conversationId);
+    const run =
+      task.subtasks != null
+        ? "does not run itself: its status is its subtasks'"
+        : task.runStatus === null
+          ? "never run"
+          : task.runStatus === "running" || task.runStatus === "starting"
+            ? `run ${task.runStatus} since ${ago(task.runStartedAt, now)}`
+            : task.runStatus === "queued"
+              ? "run queued"
+              : `last run ${task.runStatus}`;
+    const theirsSaid = (theirs.get(task.id) ?? []).map((one) =>
+      one.kind === "question"
+        ? "a question of its executor's waits for the person's answer"
+        : one.kind === "review"
+          ? "acceptance is the person's to give"
+          : one.kind === "blocked"
+            ? `the person is told it is blocked${one.detail === "" ? "" : `: ${one.detail}`}`
+            : `the person is told its run failed${one.detail === "" ? "" : `: ${one.detail}`}`,
+    );
+    return `- ${[
+      `#${task.number} [${task.status}] ${task.title}`,
+      executor === null
+        ? "no executor"
+        : executor === who.agentId
+          ? "you"
+          : nameOf(executor),
+      run,
+      waitingSaid(task),
+      task.subtasks == null
+        ? ""
+        : `subtasks ${task.subtasks.done}/${task.subtasks.total} done`,
+      parent === undefined ? "" : `subtask of #${parent.number}`,
+      chat === undefined ? "" : `said in the chat "${chat.name}"`,
+      `changed ${ago(task.updatedAt, now)}`,
+      ...theirsSaid,
+    ]
+      .filter((part) => part !== "")
+      .join(" — ")}`;
+  };
+
   const listTasks: HostTool = {
     name: "list_tasks",
     description:
-      "The tasks on the board, newest first, with their number, status, executor and how their " +
-      "run stands. Read it before dispatching work, so the same piece of work is not asked for " +
-      "twice, and when the user asks what is going on. Finished work is left out unless " +
-      "include_closed says otherwise.",
+      "The tasks on the board with their number, status, executor and how their run stands. " +
+      "Read it before dispatching work, so the same piece of work is not asked for twice, and " +
+      "when the user asks what is going on or what needs them. Finished work is left out unless " +
+      'include_closed says otherwise. view "open" lists work that is not finished by where it ' +
+      "stands (running, queued, waiting, last run failed, awaiting acceptance, not started), each " +
+      "line saying status, run, what it waits for and whether the person is waited on; it is " +
+      "read newest first and pages by cursor, so a project with many tasks is read whole. scope: " +
+      "conversation (this chat's tasks, the default in a chat), project (every task of the " +
+      "chat's project, whichever chat or agent it came from), leading (the projects you are the " +
+      "Leader of in this turn: one project's, or every project for the global Leader in its door; " +
+      "refused for anyone else), or all. For strictly in_progress, pass status.",
     inputSchema: schema({
       scope: {
         type: "string",
-        enum: ["conversation", "project", "all"],
+        enum: ["conversation", "project", "leading", "all"],
         description:
-          "conversation (this chat's own tasks, the default), project (everything the chat's project is working on), or all",
+          "conversation (this chat's own tasks, the default), project (everything the chat's project holds, from every chat), leading (the projects you lead in this turn), or all",
+      },
+      view: {
+        type: "string",
+        enum: ["open"],
+        description:
+          "open: the work that is not finished, grouped by where it stands, with what each waits for. Left out: the plain list",
       },
       status: {
         type: "string",
@@ -387,6 +637,11 @@ export function conversationTools(
         description:
           "Include the done and cancelled tasks, which are left out by default",
       },
+      cursor: {
+        type: "string",
+        description:
+          "To read on: the number the last page ended with (as its last line says). Pages are newest first",
+      },
       limit: {
         type: "integer",
         description: "How many to list at most, 1 to 100 (20 by default)",
@@ -394,11 +649,28 @@ export function conversationTools(
     }),
     handler(input) {
       try {
-        const current = conversation();
-        const scope = stringOf(input, "scope") ?? "conversation";
-        if (scope !== "conversation" && scope !== "project" && scope !== "all")
+        // A turn that speaks as no chat (`Engine.speakFor`) has a project and no chat of its own.
+        const at = place();
+        const chatless = at.conversation === undefined;
+        const scope =
+          stringOf(input, "scope") ?? (chatless ? "project" : "conversation");
+        if (
+          scope !== "conversation" &&
+          scope !== "project" &&
+          scope !== "leading" &&
+          scope !== "all"
+        )
           throw new Error(
-            `scope is conversation, project or all, not ${JSON.stringify(scope)}`,
+            `scope is conversation, project, leading or all, not ${JSON.stringify(scope)}`,
+          );
+        if (scope === "conversation" && chatless)
+          throw new Error(
+            "this turn speaks as no chat, so there are no chat's tasks here: use scope project",
+          );
+        const view = stringOf(input, "view");
+        if (view !== undefined && view !== "open")
+          throw new Error(
+            `view is "open", or left out for the plain list, not ${JSON.stringify(view)}`,
           );
         const asked = stringOf(input, "assignee")?.trim() ?? "";
         const assignee =
@@ -422,6 +694,10 @@ export function conversationTools(
           input.include_closed === true ||
           wantedStatus === "done" ||
           wantedStatus === "cancelled";
+        if (view === "open" && includeClosed)
+          throw new Error(
+            'view "open" lists work that is not finished: leave include_closed out, and do not ask for done or cancelled',
+          );
         const limit = input.limit;
         if (
           limit !== undefined &&
@@ -431,34 +707,165 @@ export function conversationTools(
             limit > 100)
         )
           throw new Error("limit is a whole number from 1 to 100");
-        const mine = current.projectId;
-        const tasks = board
-          .list({ archived: includeClosed ? "include" : undefined })
-          .filter((task) => {
-            if (scope === "conversation" && task.conversationId !== current.id)
+        const cursor = stringOf(input, "cursor")?.trim();
+        const after =
+          cursor === undefined || cursor === ""
+            ? undefined
+            : Number(cursor.replace(/^#/, ""));
+        if (after !== undefined && (!Number.isInteger(after) || after < 1))
+          throw new Error(
+            "cursor is the number a page of this list ended with",
+          );
+
+        // Whose list this is. A Leader sees whole projects, by the role it has in this turn and
+        // no other (`projectsLedBy`): the host says, never the model.
+        const led =
+          scope === "leading"
+            ? projectsLedBy(
+                {
+                  agentId: who.agentId,
+                  project: at.project,
+                  conversationId: at.conversation?.id ?? null,
+                },
+                deps.globalLeader?.() ?? null,
+                deps.projects.list(),
+              )
+            : undefined;
+        if (scope === "leading" && led === undefined)
+          throw new Error(
+            at.project?.kind === "project"
+              ? `you are not the Leader of "${at.project.name}" in this turn, so there is nothing here for you as a Leader: scope conversation, project or all is what you have`
+              : "you are nobody's Leader in this turn: not a project's, and not the global Leader in this chat. Scope conversation or all is what you have",
+          );
+        const mine = at.conversation?.projectId ?? at.project?.id;
+        const waiting = deps.waitingOnUser;
+        // Without the usage briefs: no line here says them, and a Leader pages through them all.
+        const all = board.list({
+          ...(view === "open"
+            ? {}
+            : { archived: includeClosed ? "include" : undefined }),
+          usage: false,
+        });
+        const matching = all.filter((task) => {
+          if (
+            scope === "conversation" &&
+            task.conversationId !== at.conversation?.id
+          )
+            return false;
+          if (
+            scope === "project" &&
+            !projectsOf(task).some((id) => id === mine)
+          )
+            return false;
+          if (
+            scope === "leading" &&
+            !led!.some((one) => one.id === task.projectId)
+          )
+            return false;
+          if (view === "open") {
+            // Not finished, and not put away: neither is work under way.
+            if (task.archivedAt != null || standingOf(task) === undefined)
               return false;
-            if (
-              scope === "project" &&
-              !projectsOf(task).some((id) => id === mine)
-            )
-              return false;
+          } else {
             if (!includeClosed && task.status === "done") return false;
             if (!includeClosed && task.status === "cancelled") return false;
-            if (wantedStatus !== undefined && task.status !== wantedStatus)
-              return false;
-            if (assignee !== undefined && executorOf(task) !== assignee)
-              return false;
-            if (search !== "" && !task.title.toLowerCase().includes(search))
-              return false;
-            return true;
-          })
-          .slice(0, typeof limit === "number" ? limit : 20);
+          }
+          if (wantedStatus !== undefined && task.status !== wantedStatus)
+            return false;
+          if (assignee !== undefined && executorOf(task) !== assignee)
+            return false;
+          if (search !== "" && !task.title.toLowerCase().includes(search))
+            return false;
+          return true;
+        });
+        // A page is read newest first by number, which never moves; the first page of a paged
+        // read is too, so a cursor never skips or repeats a task.
+        const paged = view === "open" || after !== undefined;
+        const sorted = paged
+          ? [...matching].sort((a, b) => b.number - a.number)
+          : matching;
+        const rest =
+          after === undefined
+            ? sorted
+            : sorted.filter((task) => task.number < after);
+        const tasks = rest.slice(0, typeof limit === "number" ? limit : 20);
         if (tasks.length === 0) {
           if (scope === "project" && isGeneralChat())
             return 'This chat is not bound to a project; use scope "conversation" or "all".';
+          if (after !== undefined)
+            return "Nothing comes after that cursor: the list is read to its end.";
           return "There is no task like that on the board.";
         }
-        return `${tasks.length} task${tasks.length === 1 ? "" : "s"}:\n${tasks.map(line).join("\n")}`;
+        const more = rest.length - tasks.length;
+        const last = tasks[tasks.length - 1]!.number;
+        if (view !== "open") {
+          const plain = `${tasks.length} task${tasks.length === 1 ? "" : "s"}:\n${tasks.map(line).join("\n")}`;
+          if (more === 0) return plain;
+          return paged
+            ? `${plain}\n(${more} more not shown: call again with cursor "${last}" to read on.)`
+            : `${plain}\n(${more} more match and are not listed: call again with view "open" to read them page by page.)`;
+        }
+
+        // `view: "open"`: counts of everything that matches, then this page by where it stands.
+        const counted = new Map<Standing, number>();
+        for (const task of matching) {
+          const standing = standingOf(task)!;
+          counted.set(standing, (counted.get(standing) ?? 0) + 1);
+        }
+        const said = STANDINGS.filter((one) => counted.has(one)).map(
+          (one) => `${STANDING_SHORT[one]} ${counted.get(one)}`,
+        );
+        const whose =
+          scope === "conversation"
+            ? "this chat"
+            : scope === "all"
+              ? "the board"
+              : scope === "project"
+                ? `the project "${at.project?.name ?? ""}"`
+                : led!.length === 1
+                  ? `the project "${led![0]!.name}"`
+                  : `the ${led!.length} projects you lead`;
+        const of = (name: string): string =>
+          `${name}${
+            scope === "conversation" || scope === "all"
+              ? ""
+              : ", from every chat of it and whoever made them"
+          }`;
+        const theirs =
+          waiting === undefined
+            ? new Map()
+            : waiting(tasks.map((one) => one.id));
+        const page = (shown: BoardTaskView[]): string =>
+          STANDINGS.map((standing) => {
+            const here = shown.filter((one) => standingOf(one) === standing);
+            return here.length === 0
+              ? ""
+              : `${STANDING_SAID[standing]} (${here.length}):\n${here.map((one) => openLine(one, theirs)).join("\n")}`;
+          })
+            .filter((part) => part !== "")
+            .join("\n\n");
+        const head = `Open tasks of ${of(whose)}: ${matching.length}${
+          said.length === 0 ? "" : ` (${said.join(", ")})`
+        }. Showing ${tasks.length}, newest first.`;
+        const body =
+          scope === "leading" && led!.length > 1
+            ? led!
+                .map((project) => {
+                  const here = tasks.filter(
+                    (one) => one.projectId === project.id,
+                  );
+                  return here.length === 0
+                    ? ""
+                    : `Project "${project.name}", led by ${project.leaderAgentId === null ? "nobody yet" : nameOf(project.leaderAgentId)}:\n${page(here)}`;
+                })
+                .filter((part) => part !== "")
+                .join("\n\n")
+            : page(tasks);
+        return `${head}\n\n${body}${
+          more === 0
+            ? ""
+            : `\n\n(${more} more not shown: call again with cursor "${last}" to read on.)`
+        }`;
       } catch (error) {
         return failure(error);
       }
@@ -591,7 +998,7 @@ export function conversationTools(
         // works in its parent's projects, an explicit target project uses that one, and else this
         // chat's projects.
         deps.assigneeFits(
-          who.conversationId,
+          conversation().id,
           assignee,
           parent?.id,
           parent === undefined ? targetProject?.id : undefined,
@@ -619,7 +1026,7 @@ export function conversationTools(
           board,
           title,
           parentId: parent?.id ?? null,
-          conversationId: who.conversationId,
+          conversationId: conversation().id,
           ...(parent === undefined && targetProject !== undefined
             ? { projectId: targetProject.id }
             : {}),
@@ -639,13 +1046,13 @@ export function conversationTools(
           ...(dependsOn.length === 0 ? {} : { dependsOn }),
         };
         const written = deps.proposals.write({
-          conversationId: who.conversationId,
+          conversationId: conversation().id,
           agentId: who.agentId,
           data,
           ...(deps.turnOf === undefined
             ? {}
             : {
-                turnMessageId: deps.turnOf(who.agentId, who.conversationId),
+                turnMessageId: deps.turnOf(who.agentId, conversation().id),
               }),
         });
         return proposalSaid({
@@ -857,6 +1264,12 @@ export function conversationTools(
     },
   };
 
+  const here = {
+    agentId: who.agentId,
+    conversation: maybeConversation,
+    project: boundProject,
+    request: () => who.request?.() ?? null,
+  };
   return [
     listProjects,
     listAgents,
@@ -868,5 +1281,6 @@ export function conversationTools(
     inboxUnread,
     markInboxRead,
     archiveInbox,
+    ...(deps.collab === undefined ? [] : deps.collab(here)),
   ];
 }

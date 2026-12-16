@@ -220,9 +220,23 @@ describe("the migration that pulls a project apart from a directory", () => {
       expect(
         db.prepare("SELECT id, conversation_id, text FROM message").all(),
       ).toEqual([{ id: "m1", conversation_id: "chat", text: "Both, please." }]);
+      // The chat's session is kept, where it starts, and is now an instance of the agent's context
+      // in the project (`0038-project-leader`): the project's and the agent's, and no one chat's.
       expect(
-        db.prepare("SELECT id, conversation_id, cwd FROM session").all(),
-      ).toEqual([{ id: "s-chat", conversation_id: "chat", cwd: "/repos/a" }]);
+        db
+          .prepare(
+            "SELECT id, conversation_id, project_id, agent_id, cwd FROM session",
+          )
+          .all(),
+      ).toEqual([
+        {
+          id: "s-chat",
+          conversation_id: null,
+          project_id: "a",
+          agent_id: "ada",
+          cwd: "/repos/a",
+        },
+      ]);
       expect(
         db
           .prepare(

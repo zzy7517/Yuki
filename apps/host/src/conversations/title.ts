@@ -175,23 +175,35 @@ export class ChatTitles {
     );
   }
 
+  /**
+   * The chat a session's title names. A session is its chat's own; an instance of an agent's
+   * context in a project belongs to none (`SessionRecord.projectId`), and the runtime titles it
+   * for the turn it was asked in, so the title names the chat of the turn it was titled in.
+   */
+  static chatOf(record: SessionRecord): string | null {
+    return record.conversationId ?? record.spokeIn ?? null;
+  }
+
   /** Leave the runtime free to name a single-member chat when following it. */
   followsSession(record: SessionRecord): boolean {
     if (
       record.purpose !== "chat" ||
       record.taskId !== null ||
-      record.conversationId === null ||
       namingSettings(this.#settings).mode !== "session"
     )
       return false;
-    const chat = this.#conversations.get(record.conversationId);
+    const id = ChatTitles.chatOf(record);
+    // An instance of a project's context that no turn spoke in yet: its titles are read, and
+    // name the chat of the turn that makes the runtime give them.
+    if (id === null) return record.projectId !== null;
+    const chat = this.#conversations.get(id);
     return (
       chat !== undefined && chat.nameSource !== "user" && this.#canName(chat)
     );
   }
 
   fromSession(record: SessionRecord, raw: string): void {
-    const id = record.conversationId;
+    const id = ChatTitles.chatOf(record);
     if (id === null || !this.followsSession(record)) return;
     // Older hosts gave sessions "Agent · Chat" labels. Resuming can replay that label.
     const agent = this.#agents.get(record.agentId);

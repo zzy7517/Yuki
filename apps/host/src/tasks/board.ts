@@ -329,7 +329,11 @@ export class TaskBoard {
    * archived task like any other.
    */
   list(
-    options: { archived?: TaskArchivedFilter | undefined } = {},
+    options: {
+      archived?: TaskArchivedFilter | undefined;
+      /** False to leave the usage briefs out, for a reader that does not show them. */
+      usage?: boolean | undefined;
+    } = {},
   ): BoardTaskView[] {
     const tasks = this.#deps.tasks.list();
     const graph = this.#graphOf(tasks);
@@ -345,7 +349,7 @@ export class TaskBoard {
           : tasks.filter((task) => !archived(task));
     return chosen.map((task) => {
       const view = viewOf(task, graph);
-      if (this.#deps.usageBrief !== undefined) {
+      if (this.#deps.usageBrief !== undefined && options.usage !== false) {
         const own = this.#deps.usageBrief(task.id, false);
         const withSub = this.#deps.usageBrief(task.id, true);
         if (own !== null) view.usage = own;

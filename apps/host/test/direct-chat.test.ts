@@ -17,6 +17,9 @@ import type {
   ConversationResults,
   InteractionView,
 } from "@eta/client-contracts";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   bareCompact,
@@ -344,7 +347,7 @@ describe("a direct chat", () => {
     });
     const world = await World.start({ runtimes: registryOf(runtime) });
     try {
-      const { conversation } = await world.chat("Ada");
+      const { conversation } = await world.freeChat("Ada");
       const bob = await world.agent("Bob");
       const first = await world.send({
         conversationId: conversation.id,
@@ -381,7 +384,7 @@ describe("a direct chat", () => {
       ),
     });
     try {
-      const { conversation, agent } = await world.chat("Writer", "claude");
+      const { conversation, agent } = await world.freeChat("Writer", "claude");
       const reviewer = await world.agent("Reviewer", "codex");
       const conversationId = conversation.id;
       const first = await world.send({
@@ -465,7 +468,9 @@ describe("a direct chat", () => {
     }
   });
 
-  it("does not hand a group's session the host's questions", async () => {
+  it("asks a person through the host in a project chat whoever else took part in it", async () => {
+    // There is no chat of several any more: whoever is named answers, one turn at a time, and
+    // the turn is that agent's own. So it is asked through the host as a chat of one was.
     const { runtime, opened } = questioning({ ask: () => undefined });
     const world = await World.start({ runtimes: registryOf(runtime) });
     try {
@@ -482,8 +487,12 @@ describe("a direct chat", () => {
         mentions: [ada.id],
       });
       await world.settled(conversation.id, sent.replies[0]!.id, "done");
-      expect(opened[0]?.userQuestions).toBeUndefined();
-      expect(opened[0]?.disallowedTools).toEqual(["AskUserQuestion"]);
+      expect(opened[0]?.userQuestions).toBe("host");
+      expect(opened[0]?.disallowedTools).toBeUndefined();
+      // Bob was named by nobody, and was not woken.
+      expect(world.timeline(conversation.id).map((row) => row.agentId)).toEqual(
+        [null, ada.id],
+      );
     } finally {
       await world.stop();
     }
@@ -593,9 +602,12 @@ describe("a direct chat", () => {
         await after.settled(conversationId, queued.replies[0]!.id, "done");
         const retry = await after.send(input);
         expect(retry.replies[0]!.id).toBe(queued.replies[0]!.id);
+        // The held input was not begun by the host that was going away (a runtime delivers what
+        // it holds as soon as the turn under it is stopped, and none of that runs on a host
+        // that stops): the host that started after ran it, once, as a turn of its own.
         expect(inputs).toEqual([
           expect.stringContaining("hello"),
-          "later please",
+          expect.stringContaining("later please"),
         ]);
         expect(
           after.host.store.value("SELECT count(*) FROM conversation_input"),
@@ -687,7 +699,7 @@ describe("a direct chat", () => {
     }
   });
 
-  it("tells a one-seat prompt who typed it, and not a group's", async () => {
+  it("tells the prompt who typed it in a project chat, whoever else took part in it", async () => {
     const seen: (string | undefined)[] = [];
     const inner = scriptedRuntime({
       id: "claude",
@@ -737,14 +749,16 @@ describe("a direct chat", () => {
         mentions: [agent.id],
       });
       await world.settled(group.id, sent.replies[0]!.id, "done");
+      // Both turns are one agent's own: the second is marked as the person's words all the same,
+      // even though Bob took part in that chat too.
       expect(seen[0]).toBe("user");
-      expect(seen[1]).toBeUndefined();
+      expect(seen[1]).toBe("user");
     } finally {
       await world.stop();
     }
   });
 
-  it("offers commands and invocable skills only in a one-seat chat", async () => {
+  it("offers the commands of the agent a slash command would go to, and none where there is none", async () => {
     const inner = runtimeOf("claude", async (turn) => {
       turn.say("ok");
     });
@@ -813,12 +827,32 @@ describe("a direct chat", () => {
         agent.id,
         bob.id,
       ]);
+      // Bob took part in this chat too, and a slash command still goes to the project's Leader:
+      // it is Ada's commands, not nobody's.
       const shared = await world.call<{ commands: { name: string }[] }>(
         "conversations",
         "commands",
         { conversationId: group.id },
       );
-      expect(shared.commands).toEqual([]);
+      expect(shared.commands.map((command) => command.name).sort()).toEqual([
+        "compact",
+        "ship",
+      ]);
+      // A project with no Leader yet has nobody a command could go to.
+      const elsewhere = mkdtempSync(join(tmpdir(), "yuki-unled-"));
+      const leaderless = await world.project(elsewhere);
+      const { conversation: unled } = await world.call<
+        ConversationResults["create"]
+      >("conversations", "create", { projectId: leaderless.project.id });
+      expect(
+        await world.call<{ commands: { name: string }[] }>(
+          "conversations",
+          "commands",
+          {
+            conversationId: unled.id,
+          },
+        ),
+      ).toEqual({ commands: [] });
     } finally {
       await world.stop();
     }

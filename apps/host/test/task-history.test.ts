@@ -246,15 +246,24 @@ it("moves v30 task sessions and usage to the execution chat without changing the
         VALUES (3,'work','ada','t','run','claude','test','ok',42);
     `);
     applyMigrations(store.db, migrations);
+    // The origin chat's session is now an instance of the agent's context in the project
+    // (`0038-project-leader`): no one chat's, and the project's and the agent's.
     expect(
       store.all(
-        "SELECT id,conversation_id,task_id,purpose FROM session ORDER BY id",
+        "SELECT id,conversation_id,project_id,task_id,purpose FROM session ORDER BY id",
       ),
     ).toEqual([
-      { id: "chat", conversation_id: "origin", task_id: null, purpose: "chat" },
+      {
+        id: "chat",
+        conversation_id: null,
+        project_id: "p",
+        task_id: null,
+        purpose: "chat",
+      },
       {
         id: "work",
         conversation_id: "execution",
+        project_id: null,
         task_id: null,
         purpose: "chat",
       },

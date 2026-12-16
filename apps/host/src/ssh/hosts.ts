@@ -979,7 +979,16 @@ export class SshHosts {
               task_id: string | null;
               conversation_id: string | null;
             }>(
-              `SELECT s.id, s.agent_id, s.conversation_id, COALESCE(c.task_id, s.task_id) AS task_id
+              // An instance of an agent's context in a project is no one chat's (`SessionRecord.projectId`):
+              // the page is taken to one it works in, the main chat before a topic.
+              `SELECT s.id, s.agent_id,
+                 COALESCE(c.task_id, s.task_id) AS task_id,
+                 COALESCE(s.conversation_id, (
+                   SELECT p.conversation_id FROM participant p
+                     JOIN conversation own ON own.id = p.conversation_id
+                    WHERE p.session_id = s.id AND own.task_id IS NULL
+                    ORDER BY own.main DESC, own.archived, own.created_at LIMIT 1
+                 )) AS conversation_id
                  FROM session s LEFT JOIN conversation c ON c.id = s.conversation_id
                 WHERE s.id = ?`,
               one.hostId,

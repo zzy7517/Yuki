@@ -280,6 +280,27 @@ export class World {
     return conversation;
   }
 
+  /**
+   * An agent, and a free chat with it alone in its own directory: where a chat's agent can be
+   * changed, as a project's chat's cannot (a project's chats go to its Leader).
+   */
+  async freeChat(
+    name = "Ada",
+    runtime?: string,
+  ): Promise<{
+    agent: AgentView;
+    conversation: ConversationSummary;
+  }> {
+    const agent = await this.agent(name, runtime);
+    const { conversation } = await this.call<ConversationResults["create"]>(
+      "conversations",
+      "create",
+      { agentIds: [agent.id] },
+    );
+    this.client.wire.subscribe(`conversations.${conversation.id}`);
+    return { agent, conversation };
+  }
+
   /** An agent on the host's directory, and a conversation with it alone. */
   async chat(
     name = "Ada",
@@ -297,7 +318,10 @@ export class World {
     return { agent, project, conversation };
   }
 
-  sendTask(taskId: string, input: Omit<Send, "conversationId">) {
+  sendTask(
+    taskId: string,
+    input: Omit<Send, "conversationId" | "projectId" | "main">,
+  ) {
     const conversationId =
       this.host.product.tasks.board.detail(taskId)?.executionConversationId;
     if (!conversationId) throw new Error("Missing task conversation");

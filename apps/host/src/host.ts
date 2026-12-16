@@ -262,8 +262,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
     warn,
     pricing,
     onUsage: (record) => usageHook.onUsage(record),
-    conversationTools: (agentId, conversationId) =>
-      conversationTools.serve(agentId, conversationId),
+    conversationTools: (agentId, conversationId, scope) =>
+      conversationTools.serve(agentId, conversationId, scope),
   });
   // A session ended from an SSH host's page has its turn stopped first, as a Stop does, so that
   // the session's going does not end it as failed (the board is told of the same for a run).

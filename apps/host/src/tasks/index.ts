@@ -102,7 +102,11 @@ import {
 import { assigneeScopeFor, resolveAssignee } from "./assignee";
 import { landingStatus, TaskDrafts } from "./drafts";
 import { serveMcpTools } from "@botiverse/oar/mcp";
-import { conversationTools, DISPATCH_INSTRUCTIONS } from "./conversation-tools";
+import {
+  type ConversationToolDeps,
+  conversationTools,
+  DISPATCH_INSTRUCTIONS,
+} from "./conversation-tools";
 import { TaskProposals } from "./proposals";
 import { anyRuleOn, WorkspaceCleanup, type WorkspaceMachine } from "./cleanup";
 import { OpenPullRequests } from "./pull-requests";
@@ -354,6 +358,14 @@ interface TasksDeps {
   turnOf?:
     | ((agentId: string, conversationId: string) => string | undefined)
     | undefined;
+  /** The tools for asking another agent and answering one (`collab/`), for a chat session. */
+  collaboration?: ConversationToolDeps["collab"];
+  /** The free chat that is the global Leader's door, and the agent it is with; none was chosen. */
+  globalLeader?:
+    | (() => { conversationId: string; agentId: string } | null)
+    | undefined;
+  /** Where each agent is working now, for what `list_agents` says of who is free. */
+  occupied?: ConversationToolDeps["occupied"];
   /** Questions a direct chat's runtime is waiting on, shown with a task's (`conversations/engine.ts`). */
   chatQuestions?: (() => InteractionView[]) | undefined;
   /**
@@ -929,20 +941,263 @@ export class Tasks {
     }
   }
 
+  /**
+   * What the person's inbox says waits on them, by task: a question, an acceptance, why a task is
+   * blocked, a run to decide about. For the lines a task list says. Read only: no snooze is woken
+   * and no row is marked.
+   */
+  waitingOnUser(
+    taskIds: readonly string[],
+    now: number = this.#deps.now?.() ?? Date.now(),
+  ): Map<string, { kind: string; detail: string }[]> {
+    const waiting = new Map<string, { kind: string; detail: string }[]>();
+    const ids = [...new Set(taskIds)];
+    // A list's page is small; the join is still written for any number of ids.
+    for (let at = 0; at < ids.length; at += 400) {
+      const page = ids.slice(at, at + 400);
+      const rows = this.#deps.store.all<{
+        task_id: string;
+        kind: string;
+        detail: string;
+      }>(
+        `SELECT i.task_id, i.kind, i.detail
+           FROM inbox_item i
+          WHERE i.archived = 0
+            AND (i.snooze_until IS NULL OR i.snooze_until <= ?)
+            AND i.kind IN ('question', 'review', 'blocked', 'failed')
+            AND i.task_id IN (${page.map(() => "?").join(", ")})
+          ORDER BY i.surfaced_at DESC, i.rowid DESC`,
+        now,
+        ...page,
+      );
+      for (const row of rows) {
+        const listed = waiting.get(row.task_id) ?? [];
+        listed.push({ kind: row.kind, detail: row.detail });
+        waiting.set(row.task_id, listed);
+      }
+    }
+    return waiting;
+  }
+
+  /**
+   * The line a Leader is told each turn of where the tasks stand (`ADR-0004`, `standing.ts`):
+   * counts of the open tasks of whole projects, whoever made them and whichever chat they came
+   * from, and what the person's inbox says waits on them. Counts only, so no turn carries the
+   * tasks themselves: `list_tasks` lists them. An open count is not a count of what needs the
+   * person; the inbox's is, and the two are said apart.
+   */
+  overview(
+    projectIds: readonly string[] | "all",
+    now: number = this.#deps.now?.() ?? Date.now(),
+  ): string {
+    const store = this.#deps.store;
+    const all = projectIds === "all";
+    const ids = all ? [] : [...new Set(projectIds)];
+    const ofProjects = all
+      ? ""
+      : ` AND t.project_id IN (${ids.map(() => "?").join(", ")})`;
+    const open = new Map<
+      string,
+      { status: string; run: string; n: number }[]
+    >();
+    for (const row of store.all<{
+      project_id: string | null;
+      status: string;
+      run_status: string | null;
+      n: number;
+    }>(
+      `SELECT t.project_id, t.status,
+              (SELECT r.status FROM task_run r
+                WHERE r.task_id = t.id AND r.agent_id IS NULL
+                ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1) AS run_status,
+              COUNT(*) AS n
+         FROM task t
+        WHERE t.archived_at IS NULL AND t.status NOT IN ('done', 'cancelled')${ofProjects}
+        GROUP BY t.project_id, t.status, run_status`,
+      ...ids,
+    )) {
+      const list = open.get(row.project_id ?? "") ?? [];
+      list.push({
+        status: row.status,
+        run: row.run_status ?? "",
+        n: Number(row.n),
+      });
+      open.set(row.project_id ?? "", list);
+    }
+    const inbox = new Map<string, Map<string, number>>();
+    const addInbox = (
+      projectId: string | null,
+      kind: string,
+      n: number,
+    ): void => {
+      const kinds = inbox.get(projectId ?? "") ?? new Map<string, number>();
+      kinds.set(kind, (kinds.get(kind) ?? 0) + n);
+      inbox.set(projectId ?? "", kinds);
+    };
+    const live =
+      "i.archived = 0 AND (i.snooze_until IS NULL OR i.snooze_until <= ?)";
+    const ofTasks = all
+      ? ""
+      : ` AND t.project_id IN (${ids.map(() => "?").join(", ")})`;
+    for (const row of store.all<{
+      project_id: string | null;
+      kind: string;
+      n: number;
+    }>(
+      `SELECT t.project_id, i.kind, COUNT(*) AS n
+         FROM inbox_item i JOIN task t ON t.id = i.task_id
+        WHERE ${live} AND i.kind IN ('question', 'review', 'blocked', 'failed')${ofTasks}
+        GROUP BY t.project_id, i.kind`,
+      now,
+      ...ids,
+    ))
+      addInbox(row.project_id, row.kind, Number(row.n));
+    const ofChats = all
+      ? ""
+      : ` AND c.project_id IN (${ids.map(() => "?").join(", ")})`;
+    for (const row of store.all<{ project_id: string | null; n: number }>(
+      `SELECT c.project_id, COUNT(*) AS n
+         FROM inbox_item i JOIN conversation c ON c.id = i.conversation_id
+        WHERE ${live} AND i.kind = 'draft' AND i.task_id IS NULL${ofChats}
+        GROUP BY c.project_id`,
+      now,
+      ...ids,
+    ))
+      addInbox(row.project_id, "draft", Number(row.n));
+
+    const sum = (
+      rows: { status: string; run: string; n: number }[],
+      keep: (one: { status: string; run: string }) => boolean,
+    ): number =>
+      rows.filter((one) => keep(one)).reduce((total, one) => total + one.n, 0);
+    /** One project's counts, as a clause. */
+    const clause = (projectId: string): string => {
+      const rows = open.get(projectId) ?? [];
+      const inboxRows = [
+        ...(inbox.get(projectId) ?? new Map<string, number>()),
+      ];
+      const total = rows.reduce((total, one) => total + one.n, 0);
+      const byStatus = (status: string): number =>
+        sum(rows, (one) => one.status === status);
+      const running = sum(
+        rows,
+        (one) => one.run === "running" || one.run === "starting",
+      );
+      const queued = sum(rows, (one) => one.run === "queued");
+      const failed = sum(
+        rows,
+        (one) => one.run === "failed" || one.run === "interrupted",
+      );
+      // What the person's inbox rows of a kind are called: one, and more than one.
+      const inboxSaid = [
+        ["question", "question", "questions"],
+        ["draft", "draft to confirm", "drafts to confirm"],
+        ["review", "awaiting acceptance", "awaiting acceptance"],
+        ["blocked", "blocked", "blocked"],
+        ["failed", "failed run to decide about", "failed runs to decide about"],
+      ]
+        .map(([kind, one, many]) => {
+          const n = inboxRows.find(([it]) => it === kind)?.[1] ?? 0;
+          return n === 0 ? "" : `${n} ${n === 1 ? one : many}`;
+        })
+        .filter((part) => part !== "");
+      if (total === 0 && inboxSaid.length === 0) return "";
+      return [
+        total === 0
+          ? "no open tasks"
+          : `${total} open: in progress ${byStatus("in_progress")}, in review ${byStatus("in_review")}, blocked ${byStatus("blocked")}, to do ${byStatus("todo")}, backlog ${byStatus("backlog")}`,
+        `runs under way ${running}, queued ${queued}, last run failed or interrupted ${failed}`,
+        inboxSaid.length === 0
+          ? "the person's inbox holds nothing of this project's"
+          : `in the person's inbox: ${inboxSaid.join(", ")}`,
+      ].join("; ");
+    };
+    if (!all) {
+      const project = ids[0];
+      if (project === undefined) return "";
+      const said = clause(project);
+      // A project with nothing open and nothing waiting on the person has no line to take up a
+      // turn with.
+      if (said === "") return "";
+      const named = this.#deps.projects.get(project);
+      return [
+        `[project tasks — "${named?.name ?? project}": every open task of the project, whoever made it and whichever chat it came from. ${said}]`,
+        'These are counts. An open task is not one that needs the person: the inbox\'s rows are. Asked what is going on or what needs them, call list_tasks with view "open" and scope "leading" (it pages: pass the cursor it ends with), then get_task for one.',
+      ].join("\n");
+    }
+    const projects = this.#deps.projects
+      .list()
+      .filter((one) => one.kind === "project" && !one.archived);
+    const lines = projects
+      .map((one) => ({ one, said: clause(one.id) }))
+      .filter((row) => row.said !== "");
+    const elsewhere = [...open.keys()].filter(
+      (id) => !projects.some((one) => one.id === id),
+    );
+    const loose = elsewhere
+      .map((id) => sum(open.get(id) ?? [], () => true))
+      .reduce((a, b) => a + b, 0);
+    const totals = [...open.values()]
+      .flat()
+      .reduce((total, one) => total + one.n, 0);
+    const running = [...open.values()]
+      .flat()
+      .filter((one) => one.run === "running" || one.run === "starting")
+      .reduce((total, one) => total + one.n, 0);
+    const inboxTotal = [...inbox.values()].reduce(
+      (total, kinds) =>
+        [...kinds.values()].reduce((sum, n) => sum + n, 0) + total,
+      0,
+    );
+    // The door's line is said even where nothing is open: it is also what tells the global
+    // Leader, in this turn, that it is one.
+    const shown = lines.slice(0, 10);
+    const leaderOf = (projectId: string): string =>
+      this.#deps.agents.get(
+        this.#deps.projects.get(projectId)?.leaderAgentId ?? "",
+      )?.name ?? "no Leader yet";
+    return [
+      `[projects — you are the global Leader in this chat, and see every project's tasks. ${shown
+        .map(
+          (row) =>
+            `"${row.one.name}" (led by ${leaderOf(row.one.id)}): ${row.said}`,
+        )
+        .join(
+          " | ",
+        )}${lines.length > shown.length ? ` | and ${lines.length - shown.length} more projects with open tasks` : ""}${loose > 0 ? ` | ${loose} open with no project` : ""}${lines.length === 0 && loose === 0 ? "nothing is open anywhere" : `. In all: ${totals} open, ${running} running; the person's inbox holds ${inboxTotal} row${inboxTotal === 1 ? "" : "s"} that wait${inboxTotal === 1 ? "s" : ""} on them`}]`,
+      'These are counts. Asked what is going on or what needs them, call list_tasks with view "open" and scope "leading" (every project, grouped; it pages: pass the cursor it ends with), then get_task for one.',
+    ].join("\n");
+  }
+
   /** One OAR server per session. The conversation determines tool scope
    * on both open and reattachment, including private reviewer sessions. */
   serveConversationTools(
     agentId: string,
-    conversationId: string,
+    conversationId: string | null,
+    scope?: {
+      projectId?: string;
+      chat: () => string | null;
+      request: () => string | null;
+    },
   ): Promise<TaskToolServer> {
-    const conversation = this.#deps.conversations.get(conversationId);
-    if (!conversation) throw new Error("The conversation is gone.");
+    // An instance of an agent's context in a project is served once and reads the chat of the
+    // turn under way each time it is asked; a chat's own session is that chat's always.
+    const conversationIdOf = (): string | null =>
+      scope === undefined ? conversationId : scope.chat();
+    const conversation = this.#deps.conversations.get(conversationIdOf() ?? "");
+    // A turn of a project's context that speaks as no chat (`Engine.speakFor`, a project that has
+    // none) is served for the project; a session of no chat and no project has nothing to act for.
+    if (
+      !conversation &&
+      (scope?.projectId === undefined || conversationIdOf() !== null)
+    )
+      throw new Error("The conversation is gone.");
     const shared = {
       board: this.board,
       agentOf: (id: string) => this.#deps.agents.get(id),
       proposals: this.#proposals,
     };
-    const { taskId } = conversation;
+    const taskId = conversation?.taskId;
     const tools = taskId
       ? taskTools(
           {
@@ -974,11 +1229,29 @@ export class Tasks {
                 projectId,
               ),
             inbox: this.#inbox,
+            waitingOnUser: (taskIds) => this.waitingOnUser(taskIds),
+            ...(this.#deps.globalLeader === undefined
+              ? {}
+              : { globalLeader: this.#deps.globalLeader }),
+            ...(this.#deps.occupied === undefined
+              ? {}
+              : { occupied: this.#deps.occupied }),
             ...(this.#deps.turnOf === undefined
               ? {}
               : { turnOf: this.#deps.turnOf }),
+            ...(this.#deps.collaboration === undefined
+              ? {}
+              : { collab: this.#deps.collaboration }),
           },
-          { agentId, conversationId },
+          {
+            agentId,
+            conversationId:
+              scope === undefined ? (conversationId ?? "") : () => scope.chat(),
+            ...(scope?.projectId === undefined
+              ? {}
+              : { projectId: scope.projectId }),
+            request: () => scope?.request() ?? null,
+          },
         );
     return serveMcpTools({
       name: TOOLS_SERVER,

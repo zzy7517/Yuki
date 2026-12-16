@@ -373,7 +373,9 @@ describe("a chat named through an agent", () => {
       const cleared = await one.call<ConversationResults["resetContext"]>(
         "conversations",
         "resetContext",
-        { conversationId: conversation.id },
+        // The chat's agent shares what it learned with the project's other chats: clearing
+        // its context there is said to reach all of them.
+        { conversationId: conversation.id, scope: "project" },
       );
       expect(cleared.cleared).toBe(1);
     } finally {
@@ -846,7 +848,9 @@ describe("a chat named through an agent", () => {
       const cleared = await one.call<ConversationResults["resetContext"]>(
         "conversations",
         "resetContext",
-        { conversationId: conversation.id },
+        // The chat's agent shares what it learned with the project's other chats: clearing
+        // its context there is said to reach all of them.
+        { conversationId: conversation.id, scope: "project" },
       );
       expect(cleared.cleared).toBe(1);
 

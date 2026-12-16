@@ -63,6 +63,16 @@ interface ChannelFiles {
 
 const NEEDS_APP_KEY = new Set<ChannelPlatform>(["dingtalk", "slack"]);
 
+/**
+ * A chat's refusal of a message that waiting does not mend (ADR-0004): the Leader of the chat's
+ * project has a turn under way in another of its chats (`agent_busy`), or the project has no
+ * Leader yet (`leader_required`). The person is told on the channel; the message is not tried again.
+ */
+const notTaken = (error: unknown): boolean =>
+  error instanceof Refusal &&
+  (error.problem.code === "agent_busy" ||
+    error.problem.code === "leader_required");
+
 export class ChannelService {
   readonly #store: ChannelsStore;
   readonly #engine: ChannelEngine;
@@ -632,13 +642,33 @@ export class ChannelService {
       this.#changed();
       return;
     }
-    await this.#engine.send({
-      conversationId: conversation.id,
-      text: inboundText(mark, body),
-      clientId: client,
-      channel: mark,
-      ...(attachmentIds.length === 0 ? {} : { attachments: attachmentIds }),
-    });
+    try {
+      await this.#engine.send({
+        conversationId: conversation.id,
+        text: inboundText(mark, body),
+        clientId: client,
+        channel: mark,
+        ...(attachmentIds.length === 0 ? {} : { attachments: attachmentIds }),
+      });
+    } catch (error) {
+      if (!notTaken(error)) throw error;
+      // The chat's project has its Leader's turn under way in another of its chats, or no Leader
+      // yet (ADR-0004): waiting here mends neither soon, and keeping the message to try again
+      // would queue it behind that turn without the person knowing. It is dropped, and said
+      // back where this channel answers; they send again once it can be taken.
+      this.#store.dropped(channelId, key);
+      this.#changed();
+      const said = `Not delivered: ${messageOf(error)} Nothing was kept: send it again once it can be taken.`;
+      this.#warn(`[channels] ${channel.name}: ${said}`);
+      try {
+        await this.#send(channel, mark, said, [], target);
+      } catch (problem) {
+        this.#warn(
+          `[channels] ${channel.name} could not say that a message was not taken: ${scrub(messageOf(problem), channel.token, channel.appKey)}`,
+        );
+      }
+      return;
+    }
     this.#store.heard(channelId);
     this.#changed();
   }

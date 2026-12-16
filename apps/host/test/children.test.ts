@@ -52,6 +52,7 @@ it("binds children to the live parent, limits them, follows up and shares only o
     expect(children.view()).toHaveLength(1);
     await world.call("conversations", "resetContext", {
       conversationId: conversation.id,
+      scope: "project",
     });
     await until(() => children.view().length === 0, "released");
     await expect(
