@@ -190,6 +190,56 @@ describe("the migration that gives a project one Leader and an agent one context
     }
   });
 
+  it("leaves the old database as it was when this migration fails part way, and the old host can still open it", () => {
+    const db = oldHost();
+    try {
+      const names = (sql: string) =>
+        db
+          .prepare(sql)
+          .all()
+          .map((row) => Object.values(row)[0]);
+      const columns = (table: string) =>
+        db
+          .prepare(`PRAGMA table_info(${table})`)
+          .all()
+          .map((row) => String((row as { name: string }).name));
+      const shape = () => ({
+        tables: names(
+          "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name",
+        ),
+        projectColumns: columns("project"),
+        sessionColumns: columns("session"),
+        applied: names("SELECT id FROM schema_migration ORDER BY id"),
+      });
+      const was = { rows: counts(db), shape: shape() };
+      // The migration as shipped, with one statement more at its end that cannot run: everything
+      // of its own has been written by then.
+      const broken = shipped.map((one) =>
+        one.id === "0038-project-leader"
+          ? { ...one, sql: `${one.sql}\nSELECT * FROM no_such_table_anywhere;` }
+          : one,
+      );
+      expect(() => applyMigrations(db, broken)).toThrow(/0038-project-leader/);
+      // Not one table, column, index or row of it stays, and it is not recorded as applied.
+      expect(shape()).toEqual(was.shape);
+      expect(counts(db)).toEqual(was.rows);
+      expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+      expect(
+        (
+          db.prepare("PRAGMA integrity_check").get() as {
+            integrity_check: string;
+          }
+        ).integrity_check,
+      ).toBe("ok");
+      // The next start, with the migration as it ships, takes on that database as it would have.
+      expect(applyMigrations(db, shipped)).toEqual(["0038-project-leader"]);
+      expect(columns("project")).toContain("leader_agent_id");
+      expect(counts(db)).toEqual(was.rows);
+    } finally {
+      db.close();
+    }
+  });
+
   it("takes a Leader only where the old stewards name one agent that is still there", () => {
     const db = oldHost();
     try {
