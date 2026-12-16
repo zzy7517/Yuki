@@ -1,9 +1,16 @@
 import type { ResizeEdge, WindowRef } from "nsh/desktop";
 import type { ViewStyle } from "nsh";
-import { effect, Image, View } from "nsh";
+import { effect, Image, platform, View } from "nsh";
 import { currentWindow, isAvailable } from "nsh/desktop";
 import { colors, row } from "../components/theme";
-import { border, icon, layer, opacity, space } from "../components/tokens";
+import {
+  border,
+  control,
+  icon,
+  layer,
+  opacity,
+  space,
+} from "../components/tokens";
 import {
   captionButton,
   classic,
@@ -21,17 +28,25 @@ const symbols = {
     "M1 2h2v1h1v1h1v1h2V4h1V3h1V2h2v2h-1v1H9v1H8v1h1v1h1v1h1v2H9v-1H8V9H7V8H5v1H4v1H3v1H1V9h1V8h1V7h1V6H3V5H2V4H1z",
 };
 
-/**
- * The window the desktop app is drawn in. The system frame comes off once, the first time
- * this runs, and never goes back on: asking AppKit for it back at runtime aborts the process
- * (2026-12-14), so the app draws its own chrome instead (the caption, `ui/window-caption.tsx`)
- * whatever skin it is in. Off the desktops (a browser, a phone) there is no window to ask for.
- */
+export const nativeWindowControls = platform.os === "macos";
+
+export function trafficLightWidth(win?: WindowRef) {
+  if (!nativeWindowControls || !win || win.state()?.mode === "fullScreen")
+    return 0;
+  // Keep the tools clear even before AppKit reports the title bar area.
+  return win.titleBar().left || space[64];
+}
+
+// Keep the frame choice independent of the skin. Restoring a removed frame at
+// runtime crashes AppKit. A hidden title bar keeps its traffic lights, native
+// resizing and full-screen behavior while letting the app draw underneath.
 export function useDesktopFrame(): WindowRef | undefined {
   if (!isAvailable) return undefined;
   const win = currentWindow();
   effect(() => {
-    win.set({ frame: "none" });
+    if (nativeWindowControls)
+      win.set({ titleBar: { style: "hidden", height: control.lg } });
+    else win.set({ frame: "none" });
   });
   return win;
 }

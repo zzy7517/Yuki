@@ -32,7 +32,11 @@ import {
   windowEdge,
 } from "../components/window-style";
 import { WindowCaption } from "../ui/window-caption";
-import { useDesktopFrame, WindowResizeEdges } from "../ui/desktop-frame";
+import {
+  nativeWindowControls,
+  useDesktopFrame,
+  WindowResizeEdges,
+} from "../ui/desktop-frame";
 import { PRODUCT } from "../product";
 import { Island } from "../components/island";
 import { showToast } from "../components/toast";
@@ -111,10 +115,7 @@ export function Workspace(props: {
   const c = colors();
   const skin = Skin();
   const windowTitle = signal<string>(PRODUCT);
-  // The desktop window is the app's own: the system frame comes off once and never goes back
-  // (restoring it at runtime aborts the AppKit process, 2026-12-14), and the caption the app
-  // draws instead (`ui/window-caption.tsx`) is drawn in every skin, not only the classic ones.
-  // A phone draws none of it.
+  // All skins share the workspace caption outside the phone layout.
   const framed = () => props.layout !== "phone";
   // The float is positioned against this view, the whole window. The caption's
   // trailing slot is only the space beside the title, so mounting the line
@@ -1122,7 +1123,7 @@ export function Workspace(props: {
             }}
           </If>
           <If when={!islandInCaption()}>{status()}</If>
-          <If when={framed() ? win : undefined}>
+          <If when={framed() && !nativeWindowControls ? win : undefined}>
             {(native) => <WindowResizeEdges win={native()} />}
           </If>
           <Attention

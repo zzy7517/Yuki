@@ -163,8 +163,7 @@ test("classic windows change the frame without losing the chat or the settings d
   await app.press("id:window-caption >> label:Appearance");
   await app.waitFor("label:Mono");
   await app.press("label:Mono");
-  // The caption the app draws stays in every skin (the desktop window is frameless in all of
-  // them); what leaves with the classic skin is the dialog's own caption, so one is left.
+  // Only the dialog's caption leaves with the classic skin.
   await app.waitUntil(() => app.count("id:window-caption") === 1);
   expect(app.shows("label:Hide panel")).toBe(true);
   await app.press("label:Close");
@@ -173,11 +172,60 @@ test("classic windows change the frame without losing the chat or the settings d
   app.dispose();
 });
 
+test("macOS keeps system controls when switching to classic skins and back", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+  });
+  const appearance = "id:window-caption >> label:Appearance";
+  await app.waitFor(appearance);
+  await app.press(appearance);
+  for (const skin of ["Windows 98", "Windows XP", "Mono"]) {
+    await app.waitFor(`label:${skin}`);
+    await app.press(`label:${skin}`);
+    await app.waitUntil(
+      () => app.count("id:window-caption") === (skin === "Mono" ? 1 : 2),
+    );
+    expect(app.count("id:window-close")).toBe(0);
+    expect(app.count("id:window-maximize")).toBe(0);
+  }
+  await app.press("label:Close");
+  await app.waitFor("id:sidebar-mark");
+  expect(app.layout(appearance)!.clipped).toBe(false);
+  app.dispose();
+});
+
+for (const mode of ["normal", "maximized", "fullScreen"] as const) {
+  test(`macOS leaves window controls to the system in ${mode} mode`, async () => {
+    const app = await open(fixture, {
+      platform: "macos",
+      width: 1440,
+      height: 900,
+      locale: "en-US",
+      urlScheme: `eta://fixture?mode=${mode}`,
+    });
+    await app.waitFor("id:sidebar-mark");
+    expect(app.window("main").state()?.mode).toBe(mode);
+    for (const action of ["minimize", "maximize", "close"]) {
+      expect(app.count(`id:window-${action}`)).toBe(0);
+    }
+    const search = app.layout("id:window-caption >> label:Search")!;
+    if (mode === "fullScreen") expect(search.x).toBeLessThan(16);
+    else expect(search.x).toBeGreaterThan(48);
+    expect(search.x).toBeLessThan(app.layout("id:desktop-sidebar")!.width);
+    expect(search.clipped).toBe(false);
+    app.dispose();
+  });
+}
+
 for (const [id, platform] of [
   ["win98", "macos"],
+  ["win98", "linux"],
   ["xp", "windows"],
 ] as const) {
-  test(`${id}: desktop window commands and project tree track the open chat`, async () => {
+  test(`${id} on ${platform}: desktop window commands and project tree track the open chat`, async () => {
     const app = await open(fixture, {
       platform,
       width: 1280,
@@ -188,7 +236,9 @@ for (const [id, platform] of [
     });
     await app.waitFor("id:caption-chat");
     for (const action of ["minimize", "maximize", "close"]) {
-      expect(app.count(`id:window-${action}`)).toBe(1);
+      expect(app.count(`id:window-${action}`)).toBe(
+        platform === "macos" ? 0 : 1,
+      );
     }
     expect(app.shows("id:caption-chat >> text:Messages: 5")).toBe(true);
     expect(app.shows("id:explorer-status >> text:Projects: 1")).toBe(true);
@@ -208,7 +258,8 @@ for (const [id, platform] of [
     await app.waitFor("label:Expand sidebar");
     expect(app.shows("id:explorer-status")).toBe(false);
     expect(app.layout("id:conversation-messages")!.width).toBeGreaterThan(480);
-    expect(app.layout("id:window-close")!.clipped).toBe(false);
+    if (platform !== "macos")
+      expect(app.layout("id:window-close")!.clipped).toBe(false);
     await app.press("label:Expand sidebar");
     await app.press("label:Yuki desktop");
     await app.waitFor("label:Expand sidebar");
@@ -219,7 +270,7 @@ for (const [id, platform] of [
     await app.setViewport(1280, 800);
     await app.waitFor("id:explorer-status");
     expect(app.count("id:caption-chat")).toBe(1);
-    expect(app.count("id:window-close")).toBe(1);
+    expect(app.count("id:window-close")).toBe(platform === "macos" ? 0 : 1);
     app.dispose();
   });
 }

@@ -39,7 +39,7 @@ import {
 } from "./src/components/element-picker";
 import { WindowTheme } from "./src/components/window-style";
 import { PRODUCT } from "./src/product";
-import { useDesktopFrame } from "./src/ui/desktop-frame";
+import { trafficLightWidth, useDesktopFrame } from "./src/ui/desktop-frame";
 import { WindowCaption } from "./src/ui/window-caption";
 import { NotificationHost } from "./src/components/notifications";
 import { settled } from "./src/components/pending";
@@ -242,9 +242,7 @@ function App() {
       );
   });
   const c = computed(() => palette(colorScheme(), paletteId()));
-  // The desktop window's own frame is off for good (see `ui/desktop-frame.tsx`), so the
-  // caption before the workspace (the connection page, the loading skeleton) is the app's
-  // too: a window with nothing to drag or close it by is no window.
+  // The connection and loading screens use the same frame as the workspace.
   const win = useDesktopFrame();
   // The scroll bars are the app's own, redrawn in the palette's colours when it changes, and
   // with the corner its skin gives a pill.
@@ -263,6 +261,21 @@ function App() {
                         testID="app-safe-area"
                         style={{ backgroundColor: c().canvas }}
                       >
+                        {/* A narrow desktop window can use the phone layout,
+                            which has no caption to clear the traffic lights. */}
+                        <If
+                          when={
+                            layout() === "phone" && trafficLightWidth(win) > 0
+                          }
+                        >
+                          <View
+                            desktop={{ windowDrag: true }}
+                            style={{
+                              height: win?.titleBar().height || control.lg,
+                              flexShrink: 0,
+                            }}
+                          />
+                        </If>
                         <If
                           when={showsWorkspace({
                             connected: host.hasConnected(),
