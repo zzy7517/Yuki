@@ -435,7 +435,22 @@ export function registerProduct(deps: ProductDeps): Product {
     onUserMessage: (conversationId, messageId) =>
       onUserMessage?.(conversationId, messageId),
   });
+  // The default is host-owned and only consulted for new bindings.
+  const settings = new Settings(store);
+  const defaultAgent = () => settings.get("chat.defaultAgent");
   const channels = registerChannels({
+    defaultAgent,
+    hasAgent: (id) => !!agents.get(id),
+    createDirect: (id, name) => {
+      const home = agents.ensureHome(id);
+      const record = engine.conversations.create(
+        { projectIds: [home.id], agentIds: [id], stewardId: id, name },
+        { projects: [home], agentOf },
+      );
+      showConversation(record.id);
+      listsMoved();
+      return record.id;
+    },
     store,
     wire,
     engine,
@@ -462,9 +477,6 @@ export function registerProduct(deps: ProductDeps): Product {
     conversations: engine.conversations,
     timeline: engine.timeline,
   });
-  // What the host keeps that is not a row of anything (`settings.ts`): the chats' naming here,
-  // and the board's own in `tasks/`.
-  const settings = new Settings(store);
   // A chat of one is named after what is said in it first (`conversations/title.ts`): the title
   // is written after the user's row, and the reply it woke is never held up by it.
   const titles = new ChatTitles({
@@ -595,9 +607,11 @@ export function registerProduct(deps: ProductDeps): Product {
 
   const agentViews = () => {
     const statuses = agents.statuses();
-    return agents
-      .list()
-      .map((agent) => agents.view(agent, statuses.get(agent.id) ?? "idle"));
+    const selected = defaultAgent();
+    return agents.list().map((agent) => ({
+      ...agents.view(agent, statuses.get(agent.id) ?? "idle"),
+      ...(agent.id === selected ? { isDefault: true } : {}),
+    }));
   };
   // Membership, title and history of an execution chat belong to its task.
   const editableChat = (id: string) => {
@@ -731,6 +745,14 @@ export function registerProduct(deps: ProductDeps): Product {
       },
       { unordered: true },
     ),
+    op(wire, "agents", "setDefault", (args) => {
+      const agentId =
+        args.raw("agentId") === null ? null : args.string("agentId");
+      if (agentId !== null) agents.require(agentId);
+      settings.set("chat.defaultAgent", agentId);
+      wire.pushNow("agents");
+      return { agentId };
+    }),
     op(wire, "agents", "update", async (args) => {
       const agentId = args.string("agentId");
       const before = agents.require(agentId);
@@ -796,6 +818,8 @@ export function registerProduct(deps: ProductDeps): Product {
       await sessions.releaseAgent(agentId);
       await engine.drained(agentId);
       agents.delete(agentId);
+      if (defaultAgent() === agentId) settings.set("chat.defaultAgent", null);
+      wire.pushNow("channels");
       // It is not ticked for a skill any more: what was placed for it goes, where it was the last.
       deps.placements.changed(agentId);
       listsMoved();
@@ -1094,6 +1118,7 @@ export function registerProduct(deps: ProductDeps): Product {
         archived: args.optionalBoolean("archived"),
       });
       moved([id]);
+      wire.pushNow("channels");
       return { conversation: views.summary(record) };
     }),
     op(wire, "conversations", "invite", (args) => {
@@ -1141,6 +1166,7 @@ export function registerProduct(deps: ProductDeps): Product {
         }
       }
       await engine.appoint(id, agentId);
+      wire.pushNow("channels");
       if (createdHome) wire.pushNow("projects");
       moved([id]);
       return { conversation: conversationNow(id) };

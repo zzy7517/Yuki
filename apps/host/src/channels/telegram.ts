@@ -12,6 +12,7 @@ import { platformBytes, platformFetch } from "./http";
 import { ChannelError, telegramInbound, type Inbound } from "./parse";
 
 export interface ChannelSession {
+  account?: string | undefined;
   poll(
     cursor: string | null,
     signal: AbortSignal,
@@ -25,11 +26,20 @@ export interface ChannelSession {
 const root = (token: string): string =>
   `https://api.telegram.org/bot${encodeURIComponent(token)}`;
 
-export function openTelegram(
+export async function openTelegram(
   channel: ChannelRecord,
   signal: AbortSignal,
-): ChannelSession {
+): Promise<ChannelSession> {
+  const bot = await platformFetch(
+    `${root(channel.token)}/getMe`,
+    { signal },
+    channel.token,
+  );
+  const id = (bot as { result?: { id?: unknown } } | null)?.result?.id;
+  if ((bot as { ok?: boolean } | null)?.ok !== true || typeof id !== "number")
+    throw new ChannelError("Telegram could not verify the bot");
   return {
+    account: String(id),
     async poll(cursor) {
       const offset =
         cursor === null || cursor === "" ? "" : `&offset=${cursor}`;

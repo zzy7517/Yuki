@@ -212,6 +212,7 @@ describe("channel payloads", () => {
       type: "CALLBACK",
       headers: { messageId: "m", topic: "/v1.0/im/bot/messages/get" },
       data: JSON.stringify({
+        conversationType: "1",
         msgId: "mid",
         msgtype: "text",
         senderStaffId: "staff",

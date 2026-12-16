@@ -504,7 +504,11 @@ export class Agents {
         `that SSH host has no runtime ${runtime}`,
         { runtime, machineId },
       );
-    const asked = had(fields.model, current?.model ?? null);
+    const switching = runtime !== current?.runtime;
+    const asked = had(
+      fields.model,
+      switching ? null : (current?.model ?? null),
+    );
     // An empty string clears it too, as a form that was emptied sends.
     const model = asked === null || asked === "" ? null : asked;
     if (model !== null && !isModelOf(runtime, model))
@@ -515,7 +519,7 @@ export class Agents {
       );
     const thinkingLevel = had(
       fields.thinkingLevel,
-      current?.thinkingLevel ?? null,
+      switching ? null : (current?.thinkingLevel ?? null),
     );
     if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel))
       throw new Refusal(

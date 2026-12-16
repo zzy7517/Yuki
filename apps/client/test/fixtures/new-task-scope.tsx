@@ -67,10 +67,32 @@ function Fixture() {
           ],
         },
       },
+      projects: {
+        version: 1,
+        revisions: {},
+        sections: {
+          list: [
+            { id: "home", kind: "agent_home" },
+            { id: "repo", name: "Code", kind: "project" },
+          ],
+        },
+      },
       conversations: {
         version: 1,
         revisions: {},
-        sections: { list: [designGroup, soloChat] },
+        sections: {
+          list: [
+            designGroup,
+            soloChat,
+            {
+              ...soloChat,
+              id: "dm",
+              name: "Telegram",
+              projectId: "home",
+              stewardId: "lin",
+            },
+          ],
+        },
       },
       tasks: {
         version: 1,
@@ -94,7 +116,11 @@ function Fixture() {
         <NewTask
           phone={UrlScheme.url()?.includes("phone") ?? false}
           conversation={
-            UrlScheme.url()?.includes("from-solo") ? "solo" : undefined
+            UrlScheme.url()?.includes("from-solo")
+              ? "solo"
+              : UrlScheme.url()?.includes("free")
+                ? "dm"
+                : undefined
           }
           projectId={
             UrlScheme.url()?.includes("project") ? "proj-1" : undefined

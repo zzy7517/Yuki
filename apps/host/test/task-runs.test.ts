@@ -48,6 +48,7 @@ import { describe, expect, it, vi } from "vitest";
 import { disallowedToolsFor } from "../src/sessions";
 import { TaskStore } from "../src/tasks/store";
 import { section, until } from "./client";
+import { fakePlatform } from "./channel-fake";
 import { reads } from "./sentence";
 import {
   type Turn,
@@ -3166,6 +3167,91 @@ describe("the host's tools", () => {
       expect(world.timeline(conversation.id).at(-1)!.text).toBe("Hello.");
     } finally {
       await world.stop();
+    }
+  });
+
+  it("keeps a DM task on the sender's chat and agent while making the repository explicit", async () => {
+    const bot = fakePlatform("telegram");
+    const ada = model(async (turn, tools) => {
+      const reply = await served(tools).call("draft_task", {
+        title: "External widget",
+        project: "external-repo",
+        goal: "Add a widget",
+        acceptance: "Tests pass",
+      });
+      turn.say(reply.text);
+    });
+    const world = await World.start({
+      runtimes: registryOf(claude(ada.turn)),
+      taskRuns: false,
+    });
+    try {
+      const dir = join(world.dataDir, "external-repo");
+      repository(dir);
+      const repo = (await world.project(dir)).project;
+      const agent = await world.agent("Ada");
+      await world.call("agents", "setDefault", { agentId: agent.id });
+      const { channel } = await world.call<{ channel: { id: string } }>(
+        "channels",
+        "add",
+        {
+          platform: "telegram",
+          token: "mock",
+          allowedSenders: ["9"],
+          enabled: true,
+          name: "Desk",
+          agentId: agent.id,
+        },
+      );
+      const next = await world.agent("Lin");
+      await world.call("agents", "setDefault", { agentId: next.id });
+      bot.emit(channel.id, "9", "1", "Create a task in external-repo");
+      await until(() => bot.replies.length === 1, "draft reply");
+      const conversation = world
+        .conversations()
+        .find((item) => item.projectId === agent.homeProjectId)!;
+      await world.follow("conversations." + conversation.id);
+      const draft = world
+        .timeline(conversation.id)
+        .find((row) => row.kind === "task_draft")!;
+      expect(draft.data).toMatchObject({
+        assignee: agent.id,
+        projectId: repo.id,
+      });
+      const { task } = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        {
+          conversationId: conversation.id,
+          messageId: draft.id,
+          edits: { status: "backlog" },
+        },
+      );
+      expect(task).toMatchObject({
+        conversationId: conversation.id,
+        projectId: repo.id,
+        assigneeAgentId: agent.id,
+      });
+      const manual = {
+        conversationId: conversation.id,
+        tasks: [{ assignee: agent.id, title: "Manual" }],
+        status: "backlog",
+      };
+      await expect(world.call("tasks", "create", manual)).rejects.toMatchObject(
+        { problem: { code: "project_required" } },
+      );
+      const made = await world.call<TaskResults["create"]>("tasks", "create", {
+        ...manual,
+        projectId: repo.id,
+      });
+      expect(made.tasks[0]).toMatchObject({
+        conversationId: conversation.id,
+        projectId: repo.id,
+      });
+      expect(bot.replies).toHaveLength(1);
+    } finally {
+      await world.stop();
+      vi.restoreAllMocks();
     }
   });
 

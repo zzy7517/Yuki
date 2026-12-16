@@ -263,8 +263,7 @@ function dingParts(
   data: DingMessage,
 ): { text: string; files: InboundFile[] } | undefined {
   const type = data.msgtype;
-  if (data.conversationType === "2" || data.conversationType === 2)
-    return undefined;
+  if (String(data.conversationType) !== "1") return undefined;
   if (type !== undefined && !DING_TYPES.has(String(type))) return undefined;
   const robot = typeof data.robotCode === "string" ? data.robotCode : "";
   const content = data.content;
@@ -457,7 +456,9 @@ export function slackInbound(frame: unknown):
     return { ack };
   const direct =
     event.channel_type === "im" ||
-    (typeof event.channel === "string" && event.channel.startsWith("D"));
+    (event.channel_type === undefined &&
+      typeof event.channel === "string" &&
+      event.channel.startsWith("D"));
   if (!direct) return { ack };
   const text = typeof event.text === "string" ? event.text : "";
   const files = slackFiles(event);

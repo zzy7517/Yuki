@@ -29,6 +29,8 @@ export type AgentStatus = "idle" | "working" | "waiting_for_input";
  * steward; a private chat with the agent is a conversation in that project.
  */
 export interface AgentView {
+  /** Published on the host’s agent list. */
+  isDefault?: boolean;
   id: string;
   name: string;
   /** Standing instructions, added to the base of the system prompt of each of its sessions. */
@@ -626,6 +628,7 @@ export interface AgentFields {
 
 /** Valid requests from a client. The server still validates untrusted JSON at runtime. */
 interface AgentArgs {
+  setDefault: { agentId: string | null };
   /**
    * Makes the agent, its workspace directory and its home project, on `machineId`'s machine.
    * Refused with `machine_offline` for an SSH host that is not up, and `unknown_runtime` for an unavailable runtime.
@@ -654,6 +657,7 @@ interface AgentArgs {
   runtimeAdmin: RuntimeAdminArgs;
 }
 export interface AgentResults {
+  setDefault: { agentId: string | null };
   create: { agent: AgentView };
   update: {
     agent: AgentView;

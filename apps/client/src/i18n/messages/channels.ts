@@ -1,8 +1,72 @@
 export const channelsMessages = {
   channels: ["Messaging", "外部聊天"],
   channelsHint: [
-    "A bot's direct messages land in one chat, and the agent's reply can go back.",
-    "机器人的私聊写进一个聊天，智能体的回复可以送回去。",
+    "New free chats and new accounts use this agent. Existing chats and accounts keep their agent.",
+    "新自由聊天和新接入的账号使用此智能体。已有聊天和账号保持原绑定。",
+  ],
+  channelsProject: [
+    "Choose a code project and executor on the same machine.",
+    "请选择代码项目和同一机器上的执行者。",
+  ],
+  channelsDefault: ["Default agent", "默认智能体"],
+  channelsNone: ["No default", "不设默认"],
+  channelsChoose: [
+    "Choose or create a default agent to connect a bot.",
+    "选择或创建智能体，设为默认后即可接入机器人。",
+  ],
+  channelsRuntime: ["Runtime & model", "运行时与模型"],
+  channelsSwitch: [
+    "Switching affects all chats and tasks of this agent. Wait for work to finish. The next session replays chat history.",
+    "切换会影响该智能体的所有会话和任务。请等当前工作结束，新会话会回放聊天历史。",
+  ],
+  channelsNewCode: ["Get a new code", "重新获取配对码"],
+  channelsPair: ["Pair sender", "配对发送者"],
+  channelsRetry: ["Reconnect", "重连"],
+  channelsRepair: ["Repair binding", "修复绑定"],
+  channelsRepairHint: [
+    "Unavailable chats will start fresh with {{name}}. History stays in Yuki.",
+    "失效的私聊将由 {{name}} 重新开始，原历史保留在 Yuki。",
+  ],
+  channelsApprove: ["Allow {{id}}", "允许 {{id}}"],
+  channelsCode: [
+    "DM this code to the bot within 15 minutes, then confirm here. Only approve your own account.",
+    "请在 15 分钟内将此码私发给机器人，再回到这里确认。仅允许本人账号。",
+  ],
+  channelsVerify: [
+    "Save and wait for Connected. Pair a sender, then DM again to verify the reply. Each sender gets a separate free chat.",
+    "保存后等待连接成功，配对发送者，再发一条私聊验证回传。每人独享一个自由聊天。",
+  ],
+  channelsBlank: [
+    "Leave empty to pair after connecting. Only authorized senders can start chats and request tasks.",
+    "可留空，连接后配对。只有授权的发送者能发起聊天和请求任务。",
+  ],
+  channelsReceived: ["Received {{time}}", "最近接收 {{time}}"],
+  channelsReplied: ["Sent {{time}}", "最近回传 {{time}}"],
+  channelsWaiting: ["Waiting for a message", "等待私聊"],
+  channelsNoReply: ["No reply sent yet", "尚未回传"],
+  channelsFailed: [
+    "Reply failed · {{reason}}. Check bot permissions and send another DM.",
+    "回传失败 · {{reason}}。请检查机器人权限并重新私聊。",
+  ],
+  channelsFix: [
+    "Edit credentials and check the network and bot permissions, then reconnect.",
+    "请编辑凭据，检查网络和机器人权限后重连。",
+  ],
+  channelsTelegramHelp: [
+    "DM @BotFather with /newbot and copy the bot token. Disable webhooks and other polling clients.",
+    "向 @BotFather 私发 /newbot，复制机器人令牌。请关闭 webhook 和其他轮询客户端。",
+  ],
+  channelsDiscordHelp: [
+    "Developer Portal → Applications → Bot → Reset Token. Install the bot and allow direct messages.",
+    "在 Developer Portal 的 Applications → Bot 中重置并复制令牌。安装机器人，允许私聊。",
+  ],
+  channelsDingHelp: [
+    "In the DingTalk developer console, enable a Stream robot, publish it and copy AppSecret and AppKey from credentials.",
+    "在钉钉开放平台启用 Stream 模式机器人并发布，从凭证页复制 AppSecret 和 AppKey。",
+  ],
+  channelsSlackHelp: [
+    "Enable Socket Mode and message.im. Install with im:history and chat:write. Copy xoxb from OAuth and xapp with connections:write from Basic Information.",
+    "启用 Socket Mode 和 message.im，授予 im:history、chat:write 后安装。从 OAuth 复制 xoxb，从基本信息生成带 connections:write 的 xapp。",
   ],
   channelsEmpty: ["No messaging accounts yet", "还没有外部聊天账号"],
   channelsAdd: ["Add account", "添加账号"],
@@ -10,29 +74,15 @@ export const channelsMessages = {
   channelsName: ["Name", "名称"],
   channelsPlatform: ["Platform", "平台"],
   channelsToken: ["Token", "令牌"],
-  channelsTokenHint: [
-    "The bot token. It stays on this host.",
-    "机器人令牌。只留在这台主机上。",
-  ],
-  channelsAppKey: ["App key", "应用标识"],
-  channelsAppKeyDing: [
-    "DingTalk app key. The token is the app secret.",
-    "钉钉的 AppKey。令牌填 AppSecret。",
-  ],
-  channelsAppKeySlack: [
-    "Slack app-level token (xapp-). The token is the bot token (xoxb-).",
-    "Slack 的应用级令牌（xapp-）。令牌填机器人令牌（xoxb-）。",
-  ],
+  channelsTokenHint: ["Stored only on this host", "仅保存在这台主机上"],
+  channelsAppKeyDing: ["AppKey", "AppKey"],
+  channelsAppKeySlack: ["App-level token (xapp-)", "应用级令牌（xapp-）"],
   channelsSenders: ["Senders", "允许的发送者"],
   channelsSendersHint: [
-    "Their ids on that platform, separated by commas. Anyone else is dropped.",
-    "他们在那个平台上的 id，用逗号分开。不在名单上的会被丢掉。",
+    "Platform IDs, separated by commas",
+    "平台 ID，用逗号分隔",
   ],
   channelsGroup: ["Chat", "聊天"],
-  channelsNoGroup: [
-    "Make a chat first. Messages need somewhere to land.",
-    "先建一个聊天。消息要有地方可去。",
-  ],
   channelsMirror: ["Send replies back", "把回复送回去"],
   channelsMirrorHint: [
     "An agent's reply in the chat is sent to the person it answers.",
@@ -47,10 +97,7 @@ export const channelsMessages = {
   ],
   channelsEdit: ["Edit", "编辑"],
   channelsEditTitle: ["Edit account", "编辑账号"],
-  channelsTokenKeep: [
-    "Leave blank to keep the current one",
-    "留空则继续用现在的",
-  ],
+  channelsTokenKeep: ["Leave blank to keep", "留空则继续用现在的"],
   channelsDropped: ["{{count}} dropped", "丢掉了 {{count}} 条"],
   channelsStatusConnecting: ["Connecting", "正在连接"],
   channelsStatusConnected: ["Connected", "已连接"],

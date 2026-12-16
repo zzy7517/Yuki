@@ -1,7 +1,7 @@
 /**
- * Channels: a chat-platform account whose direct messages are written into one group.
+ * Channels: a chat-platform account whose direct messages are written into a private chat per sender or a legacy group.
  *
- * `channels` publishes `list`. A channel is one platform account, one conversation, the senders
+ * `channels` publishes `list`. A channel is one platform account, one binding, the senders
  * it listens to, and an on/off switch. The token stays on the host: a view says only whether one
  * is set (`tokenSet`).
  *
@@ -44,8 +44,14 @@ export interface ChannelView {
   id: string;
   platform: ChannelPlatform;
   name: string;
+  /** Empty for agent bindings. Older hosts only have fixed conversations. */
   conversationId: string;
-  /** Platform ids of the senders who are heard. Never empty while enabled. */
+  agentId?: string;
+  chats?: { senderId: string; conversationId: string; unavailable: boolean }[];
+  pairing?: { code: string; expiresAt: number; senderId?: string };
+  lastReplyAt?: number | null;
+  replyError?: string | null;
+  /** Empty means nobody. */
   allowedSenders: string[];
   /** An agent's reply goes back to the person whose message it answers. */
   mirror: boolean;
@@ -63,6 +69,8 @@ export interface ChannelView {
 }
 
 export interface ChannelResults {
+  pair: { channel: ChannelView };
+  confirmPair: { channel: ChannelView };
   add: { channel: ChannelView };
   update: { channel: ChannelView };
   remove: { channelId: string };
