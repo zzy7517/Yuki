@@ -436,7 +436,27 @@ export function registerProduct(deps: ProductDeps): Product {
     onUserMessage: (conversationId, messageId) =>
       onUserMessage?.(conversationId, messageId),
   });
+  // The default is host-owned and only consulted for new bindings.
+  const settings = new Settings(store);
+  const defaultAgent = () => settings.get("chat.defaultAgent");
   const channels = registerChannels({
+    defaultAgent,
+    hasAgent: (id) => !!agents.get(id),
+    createDirect: (id, name) => {
+      const home = agents.ensureHome(id);
+      const record = engine.conversations.create(
+        {
+          directoryIds: [projects.requirePrimary(home).id],
+          agentIds: [id],
+          stewardId: id,
+          name,
+        },
+        { project: home, directories: home.directories, agentOf },
+      );
+      showConversation(record.id);
+      listsMoved();
+      return record.id;
+    },
     store,
     wire,
     engine,
@@ -463,9 +483,6 @@ export function registerProduct(deps: ProductDeps): Product {
     conversations: engine.conversations,
     timeline: engine.timeline,
   });
-  // What the host keeps that is not a row of anything (`settings.ts`): the chats' naming here,
-  // and the board's own in `tasks/`.
-  const settings = new Settings(store);
   // A chat of one is named after what is said in it first (`conversations/title.ts`): the title
   // is written after the user's row, and the reply it woke is never held up by it.
   const titles = new ChatTitles({
@@ -596,9 +613,11 @@ export function registerProduct(deps: ProductDeps): Product {
 
   const agentViews = () => {
     const statuses = agents.statuses();
-    return agents
-      .list()
-      .map((agent) => agents.view(agent, statuses.get(agent.id) ?? "idle"));
+    const selected = defaultAgent();
+    return agents.list().map((agent) => ({
+      ...agents.view(agent, statuses.get(agent.id) ?? "idle"),
+      ...(agent.id === selected ? { isDefault: true } : {}),
+    }));
   };
   // Membership, title and history of an execution chat belong to its task.
   const editableChat = (id: string) => {
@@ -732,6 +751,14 @@ export function registerProduct(deps: ProductDeps): Product {
       },
       { unordered: true },
     ),
+    op(wire, "agents", "setDefault", (args) => {
+      const agentId =
+        args.raw("agentId") === null ? null : args.string("agentId");
+      if (agentId !== null) agents.require(agentId);
+      settings.set("chat.defaultAgent", agentId);
+      wire.pushNow("agents");
+      return { agentId };
+    }),
     op(wire, "agents", "update", async (args) => {
       const agentId = args.string("agentId");
       const before = agents.require(agentId);
@@ -797,6 +824,8 @@ export function registerProduct(deps: ProductDeps): Product {
       await sessions.releaseAgent(agentId);
       await engine.drained(agentId);
       agents.delete(agentId);
+      if (defaultAgent() === agentId) settings.set("chat.defaultAgent", null);
+      wire.pushNow("channels");
       // It is not ticked for a skill any more: what was placed for it goes, where it was the last.
       deps.placements.changed(agentId);
       listsMoved();
@@ -949,6 +978,13 @@ export function registerProduct(deps: ProductDeps): Product {
       projectMoved();
       return result;
     }),
+    op(wire, "projects", "createEmpty", (args) => {
+      const machineId = args.nullableString("machineId") ?? primary.id;
+      machineOf(machineId);
+      const project = projects.createEmpty(machineId, args.string("name"));
+      projectMoved();
+      return { project: projects.view(project) };
+    }),
     op(wire, "projects", "update", (args) => {
       const project = projects.update(args.string("projectId"), {
         name: args.optionalString("name"),
@@ -1001,13 +1037,12 @@ export function registerProduct(deps: ProductDeps): Product {
     ),
     /**
      * Take a directory out of the project. Nothing on the disk goes; a conversation or a task of
-     * this project that works in it is refused with what uses it, unless `force` says to go ahead.
+     * this project that works in it is refused with what uses it.
      */
     op(wire, "projects", "removeDirectory", (args) => {
       const project = projects.removeDirectory({
         projectId: args.string("projectId"),
         directoryId: args.string("directoryId"),
-        force: args.optionalBoolean("force") === true,
       });
       projectMoved();
       moved([]);
@@ -1107,57 +1142,59 @@ export function registerProduct(deps: ProductDeps): Product {
         ),
       ];
       const agentIds = args.strings("agentIds");
-      let project: ProjectRecord;
-      let directories: DirectoryRecord[];
-      if (givenProjectId !== undefined && givenProjectId !== "") {
-        if (legacy.length > 0 && legacy[0] !== givenProjectId)
-          throw new TypeError(
-            "conversations.create: projectId is to be the first of projectIds",
-          );
-        project = projects.require(givenProjectId);
-        directories =
-          namedDirectories.length > 0
-            ? projects.selection(project.id, namedDirectories)
-            : legacy.length === 0
-              ? projects.selection(project.id)
-              : projects.scope(legacy, { link: true }).directories;
-      } else if (namedDirectories.length > 0) {
-        const scope = projects.scope(namedDirectories);
-        project = scope.project;
-        directories = projects.selection(project.id, namedDirectories);
-      } else if (legacy.length > 0) {
-        // An older client's fields: the projects it names, each standing for its own directory.
-        const scope = projects.scope(legacy, { link: true });
-        project = scope.project;
-        directories = projects.selection(
-          project.id,
-          scope.directories.map((one) => one.id),
+      const record = store.transaction(() => {
+        let project: ProjectRecord;
+        let directories: DirectoryRecord[];
+        const ownerId = givenProjectId || legacy[0];
+        if (ownerId) {
+          if (legacy[0] && legacy[0] !== ownerId)
+            throw new TypeError(
+              "conversations.create: projectId is to be the first of projectIds",
+            );
+          if (namedDirectories.length && legacy.length > 1)
+            throw new TypeError(
+              "Specify directoryIds or legacy projectIds, not both",
+            );
+          directories =
+            legacy.length > 1
+              ? projects.legacyDirectories(legacy, true)
+              : projects.selection(ownerId, namedDirectories);
+          project = projects.require(ownerId);
+        } else if (namedDirectories.length) {
+          const owners = projects.projectsOfDirectory(namedDirectories[0]!);
+          if (owners.length !== 1)
+            throw new Refusal(
+              "project_required",
+              "Specify the project for these directories",
+            );
+          project = owners[0]!;
+          directories = projects.selection(project.id, namedDirectories);
+        } else {
+          const uniqueAgents = [...new Set(agentIds)];
+          if (uniqueAgents.length === 0)
+            throw new Refusal(
+              "no_members",
+              "a conversation needs at least one member",
+            );
+          if (uniqueAgents.length !== 1)
+            throw new Refusal("one_agent", "a bot has one agent", {
+              count: uniqueAgents.length,
+            });
+          const sole = agents.require(uniqueAgents[0]!);
+          project = agents.ensureHome(sole.id);
+          directories = [projects.requirePrimary(project)];
+        }
+        membersOn([project], agentIds);
+        return engine.conversations.create(
+          {
+            directoryIds: directories.map((one) => one.id),
+            agentIds,
+            stewardId: args.nullableString("stewardId"),
+            name: args.optionalString("name"),
+          },
+          { project, directories, agentOf },
         );
-      } else {
-        const uniqueAgents = [...new Set(agentIds)];
-        if (uniqueAgents.length === 0)
-          throw new Refusal(
-            "no_members",
-            "a conversation needs at least one member",
-          );
-        if (uniqueAgents.length !== 1)
-          throw new Refusal("one_agent", "a bot has one agent", {
-            count: uniqueAgents.length,
-          });
-        const sole = agents.require(uniqueAgents[0]!);
-        project = agents.ensureHome(sole.id);
-        directories = [projects.requirePrimary(project)];
-      }
-      membersOn([project], agentIds);
-      const record = engine.conversations.create(
-        {
-          directoryIds: directories.map((one) => one.id),
-          agentIds,
-          stewardId: args.nullableString("stewardId"),
-          name: args.optionalString("name"),
-        },
-        { project, directories, agentOf },
-      );
+      });
       showConversation(record.id);
       listsMoved();
       return { conversation: views.summary(record) };
@@ -1205,6 +1242,7 @@ export function registerProduct(deps: ProductDeps): Product {
         archived: args.optionalBoolean("archived"),
       });
       moved([id]);
+      wire.pushNow("channels");
       return { conversation: views.summary(record) };
     }),
     op(wire, "conversations", "invite", (args) => {
@@ -1250,6 +1288,7 @@ export function registerProduct(deps: ProductDeps): Product {
         }
       }
       await engine.appoint(id, agentId);
+      wire.pushNow("channels");
       if (createdHome) wire.pushNow("projects");
       moved([id]);
       return { conversation: conversationNow(id) };

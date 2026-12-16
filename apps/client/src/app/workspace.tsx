@@ -1007,6 +1007,10 @@ export function Workspace(props: {
                   }}
                 >
                   <Settings
+                    onConversation={(id) => {
+                      closeSettings(section());
+                      open(id);
+                    }}
                     initial={section()}
                     layout={props.layout}
                     theme={props.theme}

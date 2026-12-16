@@ -389,7 +389,7 @@ export class Engine {
     const planned = routing.targets.map((agentId) => ({
       agentId,
       join:
-        command === undefined && input.mode !== "queue"
+        !input.channel && command === undefined && input.mode !== "queue"
           ? this.#joinable(conversation.id, agentId)
           : undefined,
     }));
@@ -509,6 +509,12 @@ export class Engine {
     const running = this.#running.get(laneKey(conversationId, agentId));
     if (!running) return;
     const reply = this.#timeline.get(running.replyId);
+    // Steering a local follow-up into a mirrored reply would send it off the host.
+    if (
+      reply?.rootMessageId &&
+      this.#timeline.get(reply.rootMessageId)?.data.channel
+    )
+      return;
     if (
       reply &&
       reply.status !== "stopping" &&

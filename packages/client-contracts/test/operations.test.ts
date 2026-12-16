@@ -95,3 +95,39 @@ it("addresses either workspace for saving, keeping project commits task-only", (
   expect(commit).not.toHaveProperty("taskId");
   expect(both).toHaveProperty("conversationId");
 });
+
+it("keeps fixed chats distinct from agent bindings and requires explicit pairing confirmation", () => {
+  type Channels = import("../src/operations").ChannelArgs;
+  type Agents = import("../src/operations").AgentArgs;
+  const clear: Agents["setDefault"] = { agentId: null };
+  const direct: Channels["add"] = {
+    agentId: "agent",
+    platform: "telegram",
+    name: "Desk",
+    allowedSenders: [],
+    token: "mock",
+  };
+  const legacy: Channels["add"] = {
+    platform: "slack",
+    name: "Desk",
+    conversationId: "chat",
+    allowedSenders: ["U1"],
+    token: "mock",
+    appKey: "mock",
+  };
+  const confirm: Channels["confirmPair"] = {
+    channelId: "c",
+    senderId: "U1",
+    code: "code",
+  };
+  expect(OPERATION_ACTIONS.channels).toEqual(
+    expect.arrayContaining(["pair", "confirmPair"]),
+  );
+  // @ts-expect-error A new agent binding cannot also be a legacy fixed chat.
+  const both: Channels["add"] = { ...direct, conversationId: "chat" };
+  expect(both.agentId).toBe("agent");
+  expect(clear.agentId).toBeNull();
+  expect(direct.conversationId).toBeUndefined();
+  expect(legacy.agentId).toBeUndefined();
+  expect(confirm.senderId).toBe("U1");
+});

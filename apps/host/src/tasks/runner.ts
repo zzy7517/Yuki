@@ -1092,11 +1092,10 @@ export class TaskRunner implements TaskRuns {
     // Every directory it works in, the first first: each has to be there, and on the machine this
     // run works on, since one session has one machine under it. Built here, and filled with the
     // worktrees below.
+    const paths = new Map(project.directories.map((d) => [d.id, d]));
     const where: Where[] = [];
     for (const one of task.workspaces) {
-      const directory = project.directories.find(
-        (held) => held.id === one.directoryId,
-      );
+      const directory = paths.get(one.directoryId);
       if (directory === undefined)
         return {
           ended: {
@@ -1168,12 +1167,8 @@ export class TaskRunner implements TaskRuns {
       // it by the same rules (`machine-work.ts`). Nothing here asks which kind it is.
       const machine = this.#deps.machineOf(machineId);
       for (const [at, one] of where.entries()) {
-        const directory = project.directories.find(
-          (held) => held.id === one.directoryId,
-        )!;
-        const before = task.workspaces.find(
-          (row) => row.directoryId === one.directoryId,
-        );
+        const directory = paths.get(one.directoryId)!;
+        const before = task.workspaces[at];
         // The base is worked out now: one the task depends on may be done, and its branch gone.
         // The one the task named is the first directory's alone. A base that names a task's branch
         // that is gone is no base, by the rule of the machine's own git (`@yuki/reposcan`,
@@ -1222,10 +1217,7 @@ export class TaskRunner implements TaskRuns {
       for (const one of where) {
         if (live.stopped !== undefined)
           return { ended: { status: "interrupted" } };
-        const directory = project.directories.find(
-          (held) => held.id === one.directoryId,
-        );
-        if (directory === undefined) continue;
+        const directory = paths.get(one.directoryId)!;
         await machine.deps({
           projectPath: directory.path,
           worktreePath: one.cwd,

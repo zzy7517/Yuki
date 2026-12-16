@@ -62,6 +62,7 @@ import type {
  */
 export const OPERATION_ACTIONS = {
   agents: [
+    "setDefault",
     "create",
     "update",
     "delete",
@@ -69,7 +70,7 @@ export const OPERATION_ACTIONS = {
     "runtimeAccount",
     "runtimeAdmin",
   ],
-  channels: ["add", "update", "remove", "setEnabled"],
+  channels: ["pair", "confirmPair", "add", "update", "remove", "setEnabled"],
   conversations: [
     "create",
     "setSettings",
@@ -140,6 +141,7 @@ export const OPERATION_ACTIONS = {
     "add",
     "createFresh",
     "update",
+    "createEmpty",
     "addDirectory",
     "removeDirectory",
     "reorderDirectories",
@@ -518,6 +520,7 @@ export interface UsageArgs {
  * the machine offers; `machineId` is the machine it runs on, absent being this host's.
  */
 export interface AgentArgs {
+  setDefault: { agentId: string | null };
   runtimeAccount: { runtime: string; machineId?: string };
   runtimeAdmin: RuntimeAdminArgs;
   /** `name` is required by the host, which refuses a blank one (`name_required`). */
@@ -671,22 +674,28 @@ export interface PlaceArgs {
 
 /** What a channel call reads: one platform's way into a chat. */
 export interface ChannelArgs {
+  pair: { channelId: string };
+  confirmPair: { channelId: string; code: string; senderId: string };
   add: {
     platform: string;
     name: string;
-    conversationId: string;
     token: string;
     appKey?: string;
-    /** Who may write through it; empty is anybody the platform lets through. */
+    /** Who may write through it; empty means nobody. */
     allowedSenders: string[];
     mirror?: boolean;
     enabled?: boolean;
-  };
-  /** Absent fields keep their setting; a null `allowedSenders` list clears it. */
+  } & (
+    | { conversationId: string; agentId?: never }
+    | { agentId: string; conversationId?: never }
+  );
+  /** Absent fields keep their setting; an empty `allowedSenders` list clears it. */
   update: {
     channelId: string;
     name?: string;
     conversationId?: string;
+    /** Explicit repair starts fresh chats without moving history. */
+    agentId?: string;
     token?: string;
     appKey?: string;
     allowedSenders?: string[];

@@ -4,7 +4,7 @@
  * directories has one `directory` row and one `project_directory` row for each, in its order.
  *
  * A directory's id is its own. This helper gives the project's first directory the project's id,
- * which is what a database the migration of `0035-project-directories` ran on holds, and what a
+ * which is what a database the migration of `0036-project-directories` ran on holds, and what a
  * test that names a directory by a project's id means.
  */
 import type { DB } from "../src/db";

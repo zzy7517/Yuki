@@ -107,3 +107,23 @@ test("picking a parent task keeps every agent on this machine as an executor", a
   expect(args.parent).toBe("parent-1");
   expect(args.tasks[0].assignee).toBe("lin");
 });
+
+test("a free chat keeps the bound agent and source when choosing a code project", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    urlScheme: "eta://fixture/free",
+  });
+  await app.waitFor("label:Executor >> text:Lin");
+  await app.press("label:Project");
+  await app.press("label:Code");
+  await app.type("label:Title", "Build widget");
+  await app.press("label:Create");
+  await app.waitUntil(() => created(app) !== "");
+  const args = JSON.parse(created(app).slice("Calls: tasks.create ".length));
+  expect(args.conversationId).toBe("dm");
+  expect(args.projectId).toBe("repo");
+  expect(args.tasks[0].assignee).toBe("lin");
+});

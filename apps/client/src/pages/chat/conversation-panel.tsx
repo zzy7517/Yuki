@@ -3,7 +3,7 @@ import type {
   ConversationInfo,
   MemberView,
 } from "@eta/client-contracts";
-import type { Signal, ViewRef } from "nsh";
+import type { JSX, Signal, ViewRef } from "nsh";
 import type { Layout } from "../../components";
 import { signal, View } from "nsh";
 import { useFocusArea } from "../../app/focus-areas";
@@ -21,7 +21,7 @@ import {
 } from "../../components";
 import { ModelSelect } from "../../components/model-select";
 import { CloseButton } from "../../components/navigation-buttons";
-import { icon, space } from "../../components/tokens";
+import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { useFeatures } from "../../services/features";
@@ -96,6 +96,8 @@ export function ConversationPanel(props: {
   onRelatedTask: (id: string) => void;
   onCloseTask: () => void;
   onCloseDrawer: () => void;
+  /** Desktop only: the fold control, on the tab row's side toward the transcript. */
+  edge?: JSX.Element;
 }) {
   const host = useHost();
   const c = colors();
@@ -154,8 +156,12 @@ export function ConversationPanel(props: {
           <View
             style={{
               ...row,
-              justifyContent: docked() ? "space-between" : "center",
-              gap: space[2],
+              justifyContent: docked()
+                ? "space-between"
+                : props.edge
+                  ? "flex-start"
+                  : "center",
+              gap: props.edge ? 0 : space[2],
               paddingLeft: docked() ? space[12] : 0,
               paddingRight: docked() ? space[8] : 0,
               height: space[40],
@@ -164,51 +170,80 @@ export function ConversationPanel(props: {
               borderColor: c().border,
             }}
           >
+            <If when={props.edge}>
+              {(edge) => (
+                <View style={{ flexShrink: 0, marginLeft: space[4] }}>
+                  {edge()}
+                </View>
+              )}
+            </If>
             <View
-              style={{
-                ...row,
-                gap: space[2],
-                padding: space[2],
-                backgroundColor: c().selected,
-              }}
+              style={
+                props.edge
+                  ? {
+                      ...row,
+                      flexGrow: 1,
+                      flexShrink: 1,
+                      minWidth: 0,
+                      justifyContent: "center",
+                    }
+                  : { ...row, flexShrink: 0 }
+              }
             >
-              <Each of={tabs()}>
-                {(tab) => {
-                  const selected = () =>
-                    props.taskId ? tab()[0] === "Tasks" : panel() === tab()[0];
-                  return (
-                    <View
-                      role="button"
-                      accessibilityLabel={uiText(tab()[2])}
-                      accessibilityState={{ selected: selected() }}
-                      onPress={() => {
-                        panel.set(tab()[0]);
-                        if (props.taskId) props.onCloseTask();
-                      }}
-                      hoverStyle={{ backgroundColor: c().canvas }}
-                      focusVisibleStyle={focusRing(c())}
-                      style={{
-                        ...row,
-                        gap: space[4],
-                        height: space[24],
-                        paddingHorizontal: space[12],
-                        cursor: "pointer",
-                        backgroundColor: selected() ? c().canvas : c().selected,
-                      }}
-                    >
-                      <Icon
-                        name={tab()[1]}
-                        size={icon.sm}
-                        tone={selected() ? "ink" : "muted"}
-                      />
-                      <If when={selected()}>
-                        <Label variant="small">{uiText(tab()[2])}</Label>
-                      </If>
-                    </View>
-                  );
+              <View
+                style={{
+                  ...row,
+                  flexShrink: 0,
+                  gap: space[2],
+                  padding: space[2],
+                  backgroundColor: c().selected,
                 }}
-              </Each>
+              >
+                <Each of={tabs()}>
+                  {(tab) => {
+                    const selected = () =>
+                      props.taskId
+                        ? tab()[0] === "Tasks"
+                        : panel() === tab()[0];
+                    return (
+                      <View
+                        role="button"
+                        accessibilityLabel={uiText(tab()[2])}
+                        accessibilityState={{ selected: selected() }}
+                        onPress={() => {
+                          panel.set(tab()[0]);
+                          if (props.taskId) props.onCloseTask();
+                        }}
+                        hoverStyle={{ backgroundColor: c().canvas }}
+                        focusVisibleStyle={focusRing(c())}
+                        style={{
+                          ...row,
+                          gap: space[4],
+                          height: space[24],
+                          paddingHorizontal: space[12],
+                          cursor: "pointer",
+                          backgroundColor: selected()
+                            ? c().canvas
+                            : c().selected,
+                        }}
+                      >
+                        <Icon
+                          name={tab()[1]}
+                          size={icon.sm}
+                          tone={selected() ? "ink" : "muted"}
+                        />
+                        <If when={selected()}>
+                          <Label variant="small">{uiText(tab()[2])}</Label>
+                        </If>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
             </View>
+            <If when={props.edge}>
+              <View style={{ width: control.md + space[4], flexShrink: 0 }} />
+            </If>
             <If when={docked()}>
               <CloseButton
                 iconSize={icon.sm}

@@ -104,7 +104,7 @@ describe("the markup each platform is sent", () => {
         url: String(url),
         body: JSON.parse(String(init.body)),
       });
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, errcode: 0 });
     });
     await sendTelegram(
       channel("telegram"),

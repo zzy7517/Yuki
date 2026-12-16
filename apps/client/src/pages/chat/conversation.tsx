@@ -39,6 +39,7 @@ import { dotSize, StatusDot } from "../../components/status-dot";
 import { showToast } from "../../components/toast";
 import {
   avatar,
+  border,
   control,
   icon,
   layer,
@@ -199,11 +200,38 @@ export function Conversation(props: {
   const firstAsk = () => questions().first;
   const firstProposal = () => waitingProposals(host, props.id)[0];
   /** A desktop's panel, which draws the waiting cards itself; nowhere else has one. */
-  const panelOpen = () =>
-    !browsing() &&
-    capabilities().panel &&
-    props.layout === "desktop" &&
-    desktopPanel.open();
+  const panelColumn = () =>
+    !browsing() && capabilities().panel && props.layout === "desktop";
+  const panelOpen = () => panelColumn() && desktopPanel.open();
+  // Folding unmounts this button and mounts the strip's: the one pressed keeps
+  // the focus, as the sidebar's toggle does. The caption's switch is the same
+  // state and does not take the focus from itself.
+  let focusPanelEdge = false;
+  function togglePanel(fromEdge = false) {
+    if (fromEdge) focusPanelEdge = true;
+    desktopPanel.set(!panelOpen());
+    workspace.set(false);
+  }
+  function attachPanelEdge(node: ViewRef | null) {
+    if (!node || !focusPanelEdge) return;
+    focusPanelEdge = false;
+    node.focus();
+  }
+  function PanelEdgeButton() {
+    const open = panelOpen();
+    return (
+      <RailButton
+        testID="panel-edge"
+        label={uiText(open ? "hidePanel" : "showPanel")}
+        icon="sidebar"
+        size={control.md}
+        iconSize={icon.md}
+        expanded={open}
+        attach={attachPanelEdge}
+        onPress={() => togglePanel(true)}
+      />
+    );
+  }
   // The transcript's card takes the keys, except where the open panel draws that card itself:
   // then the panel's does.
   const keysTaker = (card: CardRef) =>
@@ -416,6 +444,7 @@ export function Conversation(props: {
         onRelatedTask={props.onRelatedTask}
         onCloseTask={props.onCloseTask}
         onCloseDrawer={() => drawer.set(false)}
+        edge={props.layout === "desktop" ? <PanelEdgeButton /> : undefined}
       />
     );
   }
@@ -482,7 +511,7 @@ export function Conversation(props: {
         <SessionMenu kind="exportVoyage" members={members()} phone={phone()} />
       </If>
       <If when={capabilities().panel && (!phone() || !props.captain)}>
-        <View>
+        <View testID="panel-header-toggle">
           <If
             when={props.layout === "desktop"}
             else={
@@ -514,10 +543,7 @@ export function Conversation(props: {
               hoverTone="ink"
               size={inCaption() ? control.sm : control.md}
               iconSize={icon.md}
-              onPress={() => {
-                desktopPanel.set(!panelOpen());
-                workspace.set(false);
-              }}
+              onPress={() => togglePanel()}
             />
           </If>
           <If
@@ -952,18 +978,52 @@ export function Conversation(props: {
             close={() => workspace.set(false)}
           />
         </If>
-        <If when={panelOpen()}>
-          <View
-            style={{
-              width: paneWidth("panel"),
-              borderLeftWidth: 1,
-              borderColor: c().border,
-              flexShrink: 0,
-            }}
+        <If when={panelColumn()}>
+          <If
+            when={desktopPanel.open()}
+            else={
+              // Folded, the column is only wide enough for the same button.
+              // Not the sidebar's icon rail, and nothing else of the panel
+              // moves into it. The status line is gone; the button stays in
+              // the tab row's place, so the press does not move it. Classic
+              // skins park the sidebar's toggle in the caption; this one
+              // stays on the panel.
+              <View
+                testID="panel-strip"
+                style={{
+                  width: control.md + border.hair,
+                  flexShrink: 0,
+                  borderLeftWidth: border.hair,
+                  borderColor: c().border,
+                  backgroundColor: c().surface,
+                }}
+              >
+                <View style={{ paddingTop: space[32], alignItems: "center" }}>
+                  <View
+                    style={{
+                      height: space[40],
+                      justifyContent: "center",
+                      alignItems: "center",
+                    }}
+                  >
+                    <PanelEdgeButton />
+                  </View>
+                </View>
+              </View>
+            }
           >
-            <Panel />
-            <PaneHandle pane="panel" />
-          </View>
+            <View
+              style={{
+                width: paneWidth("panel"),
+                borderLeftWidth: 1,
+                borderColor: c().border,
+                flexShrink: 0,
+              }}
+            >
+              <Panel />
+              <PaneHandle pane="panel" />
+            </View>
+          </If>
         </If>
         <If when={drawer() && !invite() && props.layout !== "desktop"}>
           <Modal

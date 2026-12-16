@@ -837,6 +837,14 @@ export class Projects {
    * the project's own machine), found or made, and linked last. `existed` says whether the
    * project listed it already; a directory another project works in is shared, not copied.
    */
+  #checkEditable(project: ProjectRecord): void {
+    if (project.kind === "agent_home")
+      throw new Refusal(
+        "not_your_home",
+        "An agent's home directory is private",
+      );
+  }
+
   async addDirectory(input: {
     projectId: string;
     machineId: string;
@@ -850,6 +858,7 @@ export class Projects {
     existed: boolean;
   }> {
     const project = this.require(input.projectId);
+    this.#checkEditable(project);
     if (input.machineId !== project.machineId)
       throw directoryOtherMachine(
         { id: "", path: input.path },
@@ -871,36 +880,40 @@ export class Projects {
             existed: false,
           };
     const directory = found.directory;
+    for (const owner of this.projectsOfDirectory(directory.id))
+      this.#checkEditable(owner);
     if (directory.machineId !== project.machineId)
       throw directoryOtherMachine(directory, project.machineId);
-    if (this.#linked(project.id, directory.id))
-      return { record: project, directory, existed: true };
-    this.#store.run(
-      "UPDATE project SET updated_at = ? WHERE id = ?",
-      this.#now(),
-      project.id,
-    );
-    this.#link(project.id, directory.id);
-    return {
-      record: this.require(project.id),
-      directory: this.requireDirectory(directory.id),
-      existed: false,
-    };
+    // The probe may have yielded to another request. Read the current link, append
+    // and return the fresh list together, including on a repeated request.
+    return this.#store.transaction(() => {
+      if (this.#linked(project.id, directory.id))
+        return { record: this.require(project.id), directory, existed: true };
+      this.#store.run(
+        "UPDATE project SET updated_at = ? WHERE id = ?",
+        this.#now(),
+        project.id,
+      );
+      this.#link(project.id, directory.id);
+      return {
+        record: this.require(project.id),
+        directory: this.requireDirectory(directory.id),
+        existed: false,
+      };
+    });
   }
 
   /**
    * Take a directory out of the project: nothing on the disk, the directory itself, another
    * project's list, or any task's worktree changes. A directory this project's conversations or
-   * tasks work in is refused with what uses it (`directory_in_use`) unless `force` says the
-   * conversations fall back to the primary directory (their first directory, when it was the one
-   * taken away) and the tasks keep the worktree they have.
+   * tasks work in cannot be removed. Redirecting them would invalidate existing sessions.
    */
   removeDirectory(input: {
     projectId: string;
     directoryId: string;
-    force?: boolean;
   }): ProjectRecord {
     const project = this.require(input.projectId);
+    this.#checkEditable(project);
     const directory = this.requireDirectory(input.directoryId);
     if (!this.#linked(project.id, directory.id))
       throw new Refusal(
@@ -910,13 +923,11 @@ export class Projects {
       );
     const uses = this.usesOf(project.id, directory.id);
     if (uses.conversations > 0 || uses.tasks > 0) {
-      if (input.force !== true)
-        throw new Refusal(
-          "directory_in_use",
-          `${directory.path} is where ${uses.conversations} conversation(s) and ${uses.tasks} task(s) of ${project.name} work: say force to take it away anyway.`,
-          { projectId: project.id, directoryId: directory.id, ...uses },
-        );
-      this.#fallBack(project.id, directory.id);
+      throw new Refusal(
+        "directory_in_use",
+        `${directory.path} is where ${uses.conversations} conversation(s) and ${uses.tasks} task(s) of ${project.name} work.`,
+        { projectId: project.id, directoryId: directory.id, ...uses },
+      );
     }
     this.#store.transaction(() => {
       this.#store.run(
@@ -940,6 +951,7 @@ export class Projects {
     directoryIds: readonly string[];
   }): ProjectRecord {
     const project = this.require(input.projectId);
+    this.#checkEditable(project);
     const held = new Set(project.directories.map((one) => one.id));
     const asked = [...new Set(input.directoryIds)];
     for (const id of asked)
@@ -1026,55 +1038,6 @@ export class Projects {
     };
   }
 
-  /**
-   * The conversations that worked in a directory fall back to the project's primary directory
-   * (or to the primary one they have left), and the tasks keep their workspace: what `force`
-   * says when a directory is taken away.
-   */
-  #fallBack(projectId: string, directoryId: string): void {
-    const staying = this.directoriesOf(projectId).filter(
-      (one) => one.id !== directoryId,
-    );
-    if (staying.length === 0) return;
-    const conversations = this.#store.all<Row>(
-      `SELECT conversation_id FROM conversation_directory
-        WHERE directory_id = ? AND conversation_id IN (
-          SELECT id FROM conversation WHERE project_id = ?
-        )`,
-      directoryId,
-      projectId,
-    );
-    for (const row of conversations) {
-      const conversationId = row.conversation_id as string;
-      const others = this.#store.all<Row>(
-        `SELECT directory_id FROM conversation_directory
-          WHERE conversation_id = ? AND directory_id <> ? ORDER BY position`,
-        conversationId,
-        directoryId,
-      );
-      this.#store.run(
-        "DELETE FROM conversation_directory WHERE conversation_id = ? AND directory_id = ?",
-        conversationId,
-        directoryId,
-      );
-      if (others.length === 0)
-        this.#store.run(
-          "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, 0)",
-          conversationId,
-          staying[0]!.id,
-        );
-      else
-        others.forEach((one, position) =>
-          this.#store.run(
-            "UPDATE conversation_directory SET position = ? WHERE conversation_id = ? AND directory_id = ?",
-            position,
-            conversationId,
-            one.directory_id as string,
-          ),
-        );
-    }
-  }
-
   /* ---------------------------------------------------------------- selections */
 
   /**
@@ -1106,82 +1069,44 @@ export class Projects {
     });
   }
 
-  /**
-   * What a call that names projects names, as a project and the directories it works in: a
-   * client older than `directoryIds` sends `projectId`/`projectIds`, where each project stood
-   * for its own directory, and a newer one may send directory ids. Both are read here, so an
-   * old value never silently loses a second project: each project named stands for its primary
-   * directory (`directoryIds`, positions kept), and the project the scope belongs to is the one
-   * of the first value. A project whose primary directory has left its list since says so
-   * (`project_has_no_directory`).
-   */
-  scope(
-    ids: readonly string[],
-    options: { link?: boolean } = {},
-  ): {
-    project: ProjectRecord;
-    directories: DirectoryRecord[];
-  } {
-    const asked = ids.map((id) => id.trim()).filter((id) => id !== "");
-    if (asked.length === 0)
-      throw new Refusal(
-        "unknown_project",
-        "a call that names no project names no directory either",
-        { id: "" },
-      );
-    const directories: DirectoryRecord[] = [];
-    let project: ProjectRecord | undefined;
-    /** Whether an id named a project (an older client's) rather than a directory of one. */
-    let byProject = false;
-    for (const id of asked) {
-      const directory = this.directory(id);
-      const named = directory === undefined ? this.get(id) : undefined;
-      const owner =
-        directory === undefined ? named : this.projectOfDirectory(directory.id);
-      if (owner === undefined)
+  // Legacy projectIds are always project IDs. After migration the original directory
+  // can have the very same ID, even when another directory is now primary.
+  legacyDirectories(ids: readonly string[], link = false): DirectoryRecord[] {
+    const projects = [...new Set(ids)].map((id) => this.require(id));
+    const first = projects[0];
+    if (!first) return [];
+    const directories = new Map<string, DirectoryRecord>();
+    for (const project of projects) {
+      if (projects.length > 1) this.#checkEditable(project);
+      const directory = this.requirePrimary(project);
+      if (directory.machineId !== first.machineId)
         throw new Refusal(
-          directory === undefined ? "unknown_project" : "unknown_directory",
-          `no project and no directory is ${id}`,
-          { id },
+          "project_other_machine",
+          `Project “${project.name}” is on a different machine`,
+          { projectId: project.id, machineId: directory.machineId },
         );
-      project = project ?? owner;
-      if (directory === undefined) byProject = true;
-      const one = directory ?? this.requirePrimary(owner);
-      if (!directories.some((held) => held.id === one.id))
-        directories.push(one);
+      directories.set(directory.id, directory);
     }
-    if (project === undefined)
-      throw new Refusal("unknown_project", "no project to work in", { id: "" });
-    // Every directory named is to be one the project works in: a selection is a subset, and a
-    // directory that is another project's alone is refused rather than silently dropped. A call
-    // that named projects (an older client's fields) is mapped instead: the directory of a project
-    // it named joins this project, in the order it named it, so a second project of a group stays
-    // the second directory of the one project the group now belongs to.
-    for (const one of directories) {
-      if (project.directories.some((held) => held.id === one.id)) continue;
-      if (options.link === true && byProject) {
-        // A group works on one machine: one member's session starts in one directory, and a task
-        // of the group makes its worktrees there. A second project of another machine is refused
-        // rather than linked, and is named.
-        if (one.machineId !== project.machineId)
-          throw new Refusal(
-            "project_other_machine",
-            `${basename(one.path)} is on another machine than ${project.name}: a group works on one machine.`,
-            { projectId: project.id, machineId: one.machineId },
-          );
-        this.#link(project.id, one.id);
-        continue;
-      }
-      throw new Refusal(
-        "directory_not_in_project",
-        `${one.path} is not one of ${project.name}'s directories`,
-        { projectId: project.id, directoryId: one.id },
-      );
+    if (link) {
+      for (const id of directories.keys())
+        if (!this.#linked(first.id, id)) this.#link(first.id, id);
     }
-    return { project: this.require(project.id), directories };
+    return [...directories.values()];
   }
 
   /* ---------------------------------------------------------------- reading */
+
+  createEmpty(machineId: string, name: string): ProjectRecord {
+    if (!name.trim())
+      throw new Refusal("name_required", "A project needs a name");
+    return this.#insertProject({
+      machineId,
+      name: name.trim(),
+      kind: "project",
+      ownerAgentId: null,
+      description: "",
+    });
+  }
 
   #insertProject(input: {
     machineId: string;

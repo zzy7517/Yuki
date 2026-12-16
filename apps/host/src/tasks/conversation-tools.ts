@@ -106,6 +106,10 @@ export const DISPATCH_INSTRUCTIONS = [
   "These tools are the task board of this host. Use them only when the user asks you " +
     "to create a task, hand work to an agent, or follow one up: while you are talking, reading " +
     "code or explaining, call none of them and no task appears.",
+  "In a free chat, keep the current agent unless the user explicitly requests another. " +
+    "Ask which code project to use if unclear, even if only one exists. If the machines differ, " +
+    "ask the user to choose a compatible project or executor. Never substitute either silently. " +
+    "For external DMs, only report work requested here. Confirm drafts in Yuki.",
   "Look before you dispatch: list_projects says which code projects exist, their paths, and which " +
     "machine each is on (required before draft_task when this chat is not bound to a project, or " +
     "when dispatching to another project); list_agents says which agents exist, where they run and " +
@@ -577,7 +581,7 @@ export function conversationTools(
         } else if (parent === undefined && isGeneralChat()) {
           if (codeProjects().length > 0)
             throw new Error(
-              "this chat is not bound to a project; call list_projects to see available projects and pass one in `project`",
+              "this chat is not bound to a project; call list_projects and ask the user which code project to pass in `project`. Never guess.",
             );
           throw new Error(
             "this chat is not bound to a project and this host has no code projects yet; add a project before creating a task",

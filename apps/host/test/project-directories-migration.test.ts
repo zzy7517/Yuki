@@ -1,5 +1,5 @@
 /*
- * The migration that pulls a project apart from a directory (`0035-project-directories`), run on a
+ * The migration that pulls a project apart from a directory (`0036-project-directories`), run on a
  * database of the shape the host had before it: a project was one directory, so a chat of two
  * projects worked in two directories and could not be one project's, and nothing could work in a
  * directory another project worked in.
@@ -29,7 +29,7 @@ function at(id: string): number {
 }
 
 /** Everything up to this migration, and not it. */
-const before = () => shipped.slice(0, at("0035-project-directories"));
+const before = () => shipped.slice(0, at("0036-project-directories"));
 
 /**
  * A database as the host left it under the old model, and the ids in it that mean something here:
@@ -99,7 +99,7 @@ describe("the migration that pulls a project apart from a directory", () => {
     const { db, paths } = oldHost();
     try {
       const ran = applyMigrations(db, shipped);
-      expect(ran).toContain("0035-project-directories");
+      expect(ran).toContain("0036-project-directories");
 
       // Every directory a project was keeps the project's own id: an old client's `projectId`
       // still names something, and it names both the project and its directory.
@@ -266,11 +266,63 @@ describe("the migration that pulls a project apart from a directory", () => {
     }
   });
 
+  it("keeps a free chat as the source and aligns the execution chat with the task owner", () => {
+    const { db } = oldHost();
+    try {
+      db.exec(`
+        INSERT INTO task (id,title,status,conversation_id,origin_conversation_id,project_id,workspace_mode,created_at,updated_at)
+          VALUES ('from_free','SDK','todo','free','free','b','local',0,0);
+        INSERT INTO task_workspace (task_id,project_id,position) VALUES ('from_free','b',0);
+        UPDATE task SET project_id='b' WHERE id='in_b';
+        INSERT INTO conversation (id,project_id,kind,name,task_id,created_at,updated_at) VALUES ('run','b','group','SDK','in_b',0,0);
+        INSERT INTO conversation_project (conversation_id,project_id,position) VALUES ('run','b',0);
+      `);
+      applyMigrations(db, shipped);
+      expect(
+        db
+          .prepare(
+            "SELECT project_id,conversation_id FROM task WHERE id='from_free'",
+          )
+          .get(),
+      ).toEqual({ project_id: "b", conversation_id: "free" });
+      expect(
+        db
+          .prepare(
+            "SELECT directory_id FROM project_directory WHERE project_id='home'",
+          )
+          .all(),
+      ).toEqual([{ directory_id: "home" }]);
+      expect(
+        db
+          .prepare(
+            "SELECT c.project_id,link.project_id AS owner,d.directory_id FROM conversation c JOIN conversation_project link ON link.conversation_id=c.id JOIN conversation_directory d ON d.conversation_id=c.id WHERE c.id='run'",
+          )
+          .get(),
+      ).toEqual({ project_id: "a", owner: "a", directory_id: "b" });
+      expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("recognizes an identical rebuild applied under the pre-merge migration number", () => {
+    const { db } = oldHost();
+    try {
+      const rebuild = shipped[at("0036-project-directories")]!;
+      applyMigrations(db, [{ ...rebuild, id: "0035-project-directories" }]);
+      expect(applyMigrations(db, shipped)).not.toContain(rebuild.id);
+      expect(applyMigrations(db, shipped)).toEqual([]);
+      expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("runs once: a host starting again finds nothing to apply, and the same rows", () => {
     const { db } = oldHost();
     try {
       expect(applyMigrations(db, shipped)).toContain(
-        "0035-project-directories",
+        "0036-project-directories",
       );
       const directories = db
         .prepare("SELECT id, path FROM directory ORDER BY id")

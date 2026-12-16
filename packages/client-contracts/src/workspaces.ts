@@ -103,7 +103,7 @@ export interface WorkspaceFactsView {
 
 /** One worktree, as the page reads it. */
 export interface WorkspaceView {
-  /** `task:<task id>:<project id>`, or `leftover:<machine id>:<path>`. */
+  /** `task:<task id>:<directory id>`, or `leftover:<machine id>:<path>`. */
   key: string;
   kind: "task" | "leftover";
   taskId: string | null;
@@ -112,6 +112,7 @@ export interface WorkspaceView {
   status: BoardTaskStatus | null;
   archived: boolean;
   projectId: string | null;
+  directoryId?: string;
   projectName: string | null;
   machineId: string;
   machineName: string;

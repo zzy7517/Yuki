@@ -486,3 +486,31 @@ describe("the store", () => {
     db.close();
   });
 });
+
+it("keeps pre-0035 channels on their original group and preserves permissions, cursor and mirroring", () => {
+  const db = openDatabase(":memory:");
+  try {
+    applyMigrations(db, shipped.slice(0, at("0035-channel-chats")));
+    db.exec(
+      `INSERT INTO channel (id,platform,name,conversation_id,allowed_senders,enabled,token,cursor,mirror,created_at,updated_at) VALUES ('old','telegram','Desk','group','["9"]',1,'mock','123',0,1,1)`,
+    );
+    applyMigrations(db, shipped);
+    expect(
+      db
+        .prepare(
+          "SELECT agent_id,conversation_id,allowed_senders,enabled,cursor,mirror FROM channel",
+        )
+        .get(),
+    ).toEqual({
+      agent_id: null,
+      conversation_id: "group",
+      allowed_senders: '["9"]',
+      enabled: 1,
+      cursor: "123",
+      mirror: 0,
+    });
+    expect(db.prepare("SELECT * FROM channel_chat").all()).toEqual([]);
+  } finally {
+    db.close();
+  }
+});

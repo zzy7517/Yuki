@@ -29,6 +29,8 @@ export type AgentStatus = "idle" | "working" | "waiting_for_input";
  * steward; a private chat with the agent is a conversation in that project.
  */
 export interface AgentView {
+  /** Published on the host’s agent list. */
+  isDefault?: boolean;
   id: string;
   name: string;
   /** Standing instructions, added to the base of the system prompt of each of its sessions. */
@@ -675,6 +677,7 @@ export interface AgentFields {
 
 /** Valid requests from a client. The server still validates untrusted JSON at runtime. */
 interface AgentArgs {
+  setDefault: { agentId: string | null };
   /**
    * Makes the agent, its workspace directory and its home project, on `machineId`'s machine.
    * Refused with `machine_offline` for an SSH host that is not up, and `unknown_runtime` for an unavailable runtime.
@@ -703,6 +706,7 @@ interface AgentArgs {
   runtimeAdmin: RuntimeAdminArgs;
 }
 export interface AgentResults {
+  setDefault: { agentId: string | null };
   create: { agent: AgentView };
   update: {
     agent: AgentView;
@@ -1234,6 +1238,7 @@ export interface ProjectArgs {
     description?: string;
     archived?: boolean;
   };
+  createEmpty: { name: string; machineId?: string };
   /**
    * A directory the project works in: one that is there (found as `add` finds one, the root of a
    * work tree standing in for a subdirectory), on the project's own machine
@@ -1250,8 +1255,7 @@ export interface ProjectArgs {
    * Take a directory out of the project's list. Nothing on the disk is deleted, the directory
    * keeps its id, and another project that works in it keeps working in it. A directory a
    * conversation or a task of this project works in is refused (`directory_in_use`, with what
-   * uses it) unless `force` says the conversations that work in it fall back to the project's
-   * primary directory and the tasks keep the worktree they already have. Taking away the primary
+   * uses it). Taking away the primary
    * directory makes the next one the primary; taking away the last one leaves the project with
    * no directory (`path` is `""` until one is added), and it cannot start a conversation or a
    * task until it has one (`project_has_no_directory`).
@@ -1259,7 +1263,6 @@ export interface ProjectArgs {
   removeDirectory: {
     projectId: string;
     directoryId: string;
-    force?: boolean;
   };
   /**
    * The project's directories in their new order, the first being the primary one. Every id is
@@ -1298,6 +1301,7 @@ export interface ProjectResults {
   /** `existed` only when the target was a project already, before anything was made. */
   createFresh: { project: ProjectView; existed: boolean };
   update: { project: ProjectView };
+  createEmpty: { project: ProjectView };
   /** `existed` when the project already worked in that directory: it lists it once. */
   addDirectory: {
     project: ProjectView;
@@ -1328,7 +1332,7 @@ export interface ConversationArgs {
    */
   create: {
     /**
-     * The project the chat belongs to. Left out, it is the project of the first of `directoryIds`
+     * The project the chat belongs to. Left out, it is the sole project of the first of `directoryIds`
      * (or of the first of `projectIds`), and a chat that names neither is placed in its sole
      * agent's own `agent_home`.
      */
@@ -1339,8 +1343,7 @@ export interface ConversationArgs {
      * first. A host maps them onto directories (`directoryIds`), so a second project is not
      * dropped: the chat works in that project's primary directory too, and belongs to the first.
      * Each has to be a project there is (`unknown_project`), on the same machine as the first
-     * (`project_other_machine`), and the host reads a value that is a directory's id as that
-     * directory. When both are given, `projectId` is to be the first of them.
+     * (`project_other_machine`). When both are given, `projectId` is to be the first of them.
      */
     projectIds?: string[];
     /**

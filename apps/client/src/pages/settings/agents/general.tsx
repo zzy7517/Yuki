@@ -198,6 +198,15 @@ export function AgentGeneral(props: {
         />
       </EditorRow>
       <MachineField form={props.form} />
+      <If when={!creating && props.form.saved?.runtime !== runtime()}>
+        <Label
+          style={{ paddingHorizontal: space[16], paddingTop: space[8] }}
+          tone="warning"
+          variant="small"
+        >
+          {uiText("channelsSwitch")}
+        </Label>
+      </If>
       <EditorRow
         label={uiText("runtime")}
         stack={stacked()}

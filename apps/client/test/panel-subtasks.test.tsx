@@ -16,18 +16,35 @@ const absent = (texts: string[], titles: string[]) => {
   for (const title of titles) expect(texts).not.toContain(title);
 };
 
-test("Tasks tab: subtasks stay folded and their parent sits in its own group", async () => {
+test("Tasks tab: subtasks stay folded, and a parent that waits on you leads", async () => {
   const app = await show("tasks");
   await app.waitFor("text:Ship the onboarding");
   const texts = app.texts();
   absent(texts, [...subtasks, "Test on Android"]);
-  // #3 is in review, but it is #1's: Needs you holds only #7, and #1 is Going.
-  expect(texts).toContain("Needs you 1");
-  expect(texts).toContain("Going 2");
-  expect(texts).toContain("Waiting 1");
+  expect(texts).not.toContain("Needs you 1");
+  expect(texts).not.toContain("Going 2");
+  expect(texts).not.toContain("Waiting 1");
+  expect(texts).not.toContain("This bot");
   expect(texts).toContain("1/3");
   // Folded, the parent says what in it waits on you.
   expect(texts).toContain("1 needs you");
+  // #1 waits through #3 (five minutes ago), ahead of #7 (an hour ago). #8 moved more
+  // recently than #7 and still follows both, because it does not wait on you.
+  expect(
+    texts.filter((text) =>
+      [
+        "Ship the onboarding",
+        "Write the release notes",
+        "Update the favicon",
+        "Move CI to new runners",
+      ].includes(text),
+    ),
+  ).toEqual([
+    "Ship the onboarding",
+    "Write the release notes",
+    "Update the favicon",
+    "Move CI to new runners",
+  ]);
 });
 
 test("Tasks tab: opening a parent shows each subtask with its status", async () => {
@@ -54,27 +71,11 @@ test("Tasks tab: a subtask listed without its parent brings the parent, open", a
   expect(app.texts()).toContain("Port the test jobs");
 });
 
-test("Recently updated: a parent is placed by its newest subtask", async () => {
+test("Tasks tab: a parent is placed by its newest subtask", async () => {
   const app = await show("tasks");
   await app.waitFor("text:Ship the onboarding");
-  await app.press("label:Sort tasks");
-  await app.press("label:Recently updated");
-  const order = app
-    .texts()
-    .filter((text) =>
-      [
-        "Ship the onboarding",
-        "Update the favicon",
-        "Write the release notes",
-      ].includes(text),
-    );
-  // #1 itself last moved 5 hours ago, its #3 five minutes ago.
-  expect(order).toEqual([
-    "Ship the onboarding",
-    "Update the favicon",
-    "Write the release notes",
-  ]);
-  expect(app.texts()).toContain("5 minutes ago");
+  // #1 itself last moved 5 hours ago; #3, five minutes ago, is what the row says.
+  expect(app.texts()).toContain("#1 · Ada · 5 minutes ago");
 });
 
 test("Context tab: one row per parent, its subtasks and their statuses when opened", async () => {

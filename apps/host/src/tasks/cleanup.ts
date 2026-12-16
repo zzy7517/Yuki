@@ -506,8 +506,8 @@ export class WorkspaceCleanup {
         status: one.task.status,
         archived:
           one.task.archivedAt !== null && one.task.archivedAt !== undefined,
-        // The page's `projectId` is the directory the worktree is of: an id of its own.
-        projectId: directory.id,
+        projectId: one.task.projectId,
+        directoryId: directory.id,
         projectName: basename(directory.path),
         machineId: directory.machineId,
         machineName: machine?.name ?? directory.machineId,
@@ -552,7 +552,8 @@ export class WorkspaceCleanup {
         title: null,
         status: null,
         archived: false,
-        projectId: leftover.projectId,
+        projectId: null,
+        directoryId: leftover.projectId,
         projectName: directory === undefined ? null : basename(directory.path),
         machineId: leftover.machineId,
         machineName: machine?.name ?? leftover.machineId,
@@ -949,11 +950,11 @@ export class WorkspaceCleanup {
   ): Promise<WorkspaceCleanupRunRow> {
     const key = taskKey(one.task.id, one.directoryId);
     const directory = this.#directory(one.directoryId);
-    // The task's sessions work from its first project's worktree (`TaskRecord.projectId`): when
+    // The task's sessions work from its first directory's worktree: when
     // that one is gone they have nowhere to be, though a worktree of the task in another project
     // is still there. When the last one goes, they have nowhere to be whatever.
     const nowhere =
-      one.task.projectId === one.directoryId ||
+      one.task.workspaces[0]?.directoryId === one.directoryId ||
       one.task.workspaces.every(
         (workspace) =>
           workspace.directoryId === one.directoryId || workspace.path === null,

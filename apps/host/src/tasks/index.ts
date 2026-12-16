@@ -342,7 +342,7 @@ interface TasksDeps {
   agents: Agents;
   /** The files a comment carries (`attachments.ts`): claimed by the board, told by the runner. */
   attachments: Attachments;
-  projects: Pick<Projects, "get" | "list" | "directory" | "scope">;
+  projects: Pick<Projects, "get" | "list" | "directory" | "legacyDirectories">;
   conversations: Pick<Conversations, "get" | "participants">;
   /** The drafts an agent proposes, and what becomes of them (`drafts.ts`). */
   drafts: TaskDrafts;
@@ -1132,6 +1132,23 @@ export class Tasks {
   register(): () => void {
     const { wire } = this.#deps;
     const board = this.board;
+    // Old clients send the owning project. Follow the saved cwd even after a primary
+    // change. An explicit secondary project still has to pass the panel's scope checks.
+    const panelDirectory = (args: Args) => {
+      const requested = args.optionalString("directoryId");
+      const legacy = args.optionalString("projectId");
+      if (requested !== undefined || legacy === undefined) return requested;
+      const owner = workspaceOwner(args);
+      const projectId =
+        typeof owner === "string"
+          ? board.find(owner)?.projectId
+          : this.#deps.conversations.get(owner.conversationId)?.projectId;
+      if (legacy === projectId) return undefined;
+      const primary = this.#deps.projects.get(legacy)?.directories[0];
+      if (!primary)
+        throw new Refusal("no_workspace", "This workspace is unavailable");
+      return primary.id;
+    };
     // A parent's status is a copy of what its subtasks make: one the last process left stale is
     // made again now, before anything is shown.
     const corrected = board.reconcile();
@@ -1305,7 +1322,7 @@ export class Tasks {
           if (asked !== undefined && asked !== "local" && asked !== "worktree")
             throw new TypeError("tasks.create: workspace is local or worktree");
           // A task made from a project's page belongs to the project it names; under a parent or
-          // in a conversation the project is theirs, and the one named is checked and not read.
+          // in a project chat the project is theirs. A free chat supplies only the source.
           const named = args.optionalString("projectId");
           const project =
             named === undefined ? undefined : this.#deps.projects.get(named);
@@ -1313,10 +1330,25 @@ export class Tasks {
             throw new Refusal("unknown_project", `no project is ${named}`, {
               id: named,
             });
+          const source =
+            conversationId && this.#deps.conversations.get(conversationId);
+          const free =
+            source &&
+            this.#deps.projects.get(source.projectId)?.kind === "agent_home";
+          if (
+            parent === undefined &&
+            ((free && !project) ||
+              project?.kind === "agent_home" ||
+              project?.archived)
+          )
+            throw new Refusal(
+              "project_required",
+              "Choose an active code project on the agent's machine. The free chat stays the source.",
+            );
           const owns =
             project !== undefined &&
             parent === undefined &&
-            conversationId === undefined;
+            (conversationId === undefined || free);
           // Where they work, and so whose machine their executors are to run on (`#executorOn`):
           // the parent's projects, else the conversation's (all of them, or the ones the call
           // picked out of those), else the one named. On an SSH host's project, that host is to be
@@ -1326,18 +1358,15 @@ export class Tasks {
           // project is not dropped.
           const askedDirectories = args.strings("directoryIds");
           const legacy = args.strings("projectIds");
-          const mapped =
-            askedDirectories.length === 0 && legacy.length > 0
-              ? this.#deps.projects.scope(legacy, { link: true })
-              : undefined;
           const places = board.whereTheyWork({
             parent,
             conversationId,
-            projectId: owns ? named : mapped?.project.id,
-            directoryIds:
-              askedDirectories.length > 0
-                ? askedDirectories
-                : mapped?.directories.map((one) => one.id),
+            projectId: owns ? named : undefined,
+            directoryIds: askedDirectories.length
+              ? askedDirectories
+              : this.#deps.projects
+                  .legacyDirectories(legacy)
+                  .map((one) => one.id),
           });
           this.#executorsOn(tasks, places.projectId);
           this.#onThisMachine(this.#deps.projects.get(places.projectId));
@@ -1363,9 +1392,7 @@ export class Tasks {
                 parent,
                 conversationId,
                 ...(owns ? { projectId: project.id } : {}),
-                ...(conversationId === undefined
-                  ? {}
-                  : { directoryIds: places.directoryIds }),
+                directoryIds: places.directoryIds,
                 status: args.optionalString("status"),
                 workspace,
               },
@@ -1420,10 +1447,10 @@ export class Tasks {
               `no project is ${targetProjectId}`,
               { id: targetProjectId },
             );
-          if (targetProject.kind === "agent_home")
+          if (targetProject.kind === "agent_home" || targetProject.archived)
             throw new Refusal(
               "invalid_project",
-              "a task cannot be created in an agent home directory; choose a code project",
+              "Choose an active code project outside the agent home directory.",
               { id: targetProjectId },
             );
         } else if (data.parentId === undefined) {
@@ -1900,14 +1927,6 @@ export class Tasks {
       for (const off of offs.reverse()) off();
     };
   }
-}
-
-/**
- * Which of a task's (or a conversation's) directories the workspace panel is about: `directoryId`,
- * or the `projectId` a client older than it sends, which is a directory's id the same way.
- */
-function panelDirectory(args: Args): string | undefined {
-  return args.optionalString("directoryId") ?? args.optionalString("projectId");
 }
 
 function workspaceOwner(args: Args) {

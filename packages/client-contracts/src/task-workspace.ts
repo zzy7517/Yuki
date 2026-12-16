@@ -108,8 +108,8 @@ export type TaskWorkspaceCommitResult = { commit: string };
  * one is the default. The host resolves its machine and directory. A task whose runs have not made
  * a workspace yet is refused (`no_workspace`), as is a workspace that has been taken away.
  *
- * `directoryId` is which of them; `projectId` is kept for a client older than it, and is read as
- * the same thing (a directory of a task that was its project has the project's id).
+ * `directoryId` selects the checkout. A legacy client sending the owner's `projectId`
+ * opens the first saved directory, even when the project's primary has changed.
  */
 export type WorkspaceTarget = (
   | { taskId: string; conversationId?: never }

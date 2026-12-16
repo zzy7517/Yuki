@@ -133,6 +133,57 @@ async function twoDirectories(world: World): Promise<{
 /* ---------------------------------------------------------------- tests */
 
 describe("a project's directories", () => {
+  it("creates an independent project with a shared first directory and handles concurrent links", async () => {
+    const world = await World.start({
+      runtimes: registryOf(CLAUDE),
+      taskRuns: false,
+    });
+    try {
+      const { app, sdk } = await twoDirectories(world);
+      const { project } = await world.call<ProjectResults["createEmpty"]>(
+        "projects",
+        "createEmpty",
+        { name: " API " },
+      );
+      expect(project).toMatchObject({
+        name: "API",
+        directories: [],
+        primaryDirectoryId: null,
+        machineId: app.machineId,
+      });
+      const link = () =>
+        world.call<ProjectResults["addDirectory"]>("projects", "addDirectory", {
+          projectId: project.id,
+          path: sdk.path,
+        });
+      const links = await Promise.all([link(), link()]);
+      expect(links.map((one) => one.existed).sort()).toEqual([false, true]);
+      for (const result of links)
+        expect(result.project).toMatchObject({
+          id: project.id,
+          primaryDirectoryId: sdk.id,
+          directories: [{ id: sdk.id }],
+        });
+      const ada = await world.agent("Ada");
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: app.id,
+          directoryIds: [sdk.id],
+          tasks: [{ title: "SDK only", assignee: ada.id }],
+        },
+      );
+      expect(tasks[0]).toMatchObject({
+        projectId: app.id,
+        directoryIds: [sdk.id],
+        workspaces: [{ projectId: app.id, directoryId: sdk.id }],
+      });
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("adds one that another project works in, in its own order, and takes it away again", async () => {
     const world = await World.start({
       runtimes: registryOf(CLAUDE),
@@ -304,20 +355,18 @@ describe("a project's directories", () => {
           params: { conversations: 2, tasks: 1 },
         },
       });
-      // Forced, the chat falls back to the project's primary directory and the task keeps the
-      // workspace it has; the second project's list is untouched.
-      const forced = await world.call<ProjectResults["removeDirectory"]>(
-        "projects",
-        "removeDirectory",
-        { projectId: app.id, directoryId: sdk.id, force: true },
-      );
-      expect(forced.project.directories!.map((one) => one.id)).toEqual([
-        appDirectoryId,
-      ]);
+      // Even a stale client trying to force this cannot redirect a live session.
+      await expect(
+        world.call("projects", "removeDirectory", {
+          projectId: app.id,
+          directoryId: sdk.id,
+          force: true,
+        }),
+      ).rejects.toMatchObject({ problem: { code: "directory_in_use" } });
       expect(
         conversationsOf(world).find((one) => one.id === conversation.id)
           ?.directoryIds,
-      ).toEqual([appDirectoryId]);
+      ).toEqual([appDirectoryId, sdk.id]);
       expect(workspacesOf(world, task.id)).toEqual([
         { directory_id: sdk.id, position: 0, path: null, branch: null },
       ]);
@@ -686,6 +735,21 @@ describe("a project's directories", () => {
         projectIds: [ada.homeProjectId],
       });
       expect(free.conversation.directoryIds).toHaveLength(1);
+      const home = projectsOf(world).find((p) => p.id === ada.homeProjectId)!;
+      await refused(
+        world.call("projects", "addDirectory", {
+          projectId: first.id,
+          path: home.path,
+        }),
+        "not_your_home",
+      );
+      await refused(
+        world.call("projects", "addDirectory", {
+          projectId: home.id,
+          path: first.path,
+        }),
+        "not_your_home",
+      );
       expect(
         projectsOf(world).find((one) => one.id === ada.homeProjectId)?.kind,
       ).toBe("agent_home");

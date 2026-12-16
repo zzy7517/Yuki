@@ -50,6 +50,7 @@ export function Settings(
     layout: Layout;
     onConnect: () => void;
     onTask: (id: string) => void;
+    onConversation?: (id: string) => void;
     /** Start from a template instead: the workspace opens the template gallery; no link without it. */
     onTemplates?: () => void;
     onClose: () => void;
@@ -194,6 +195,8 @@ export function Settings(
               </If>
               <If when={current() === "Messaging"}>
                 <ChannelsSettings
+                  onAgent={(id) => agent.set(id)}
+                  onConversation={props.onConversation}
                   phone={phone()}
                   onBack={() => section.set(undefined)}
                 />

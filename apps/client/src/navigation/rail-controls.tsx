@@ -18,6 +18,7 @@ export function RailButton(props: {
   size?: number;
   width?: number;
   iconSize?: number;
+  testID?: string;
   iconTestID?: string;
   selected?: boolean;
   expanded?: boolean;
@@ -30,6 +31,7 @@ export function RailButton(props: {
   const c = colors();
   return (
     <View
+      testID={props.testID}
       role="button"
       accessibilityLabel={props.label}
       accessibilityHint={formatUnread(props.count ?? 0)}

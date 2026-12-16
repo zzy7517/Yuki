@@ -34,7 +34,17 @@ task n ── n directory               （task_workspace：任务实际工作�
 
 ---
 
-## 2. 迁移（`0035-project-directories.sql`）
+### 项目和目录的操作约定
+
+- 添加已有目录时继续打开已有项目。需要独立的任务、群聊和统计时，在项目页点「+」并选择「创建空项目」，然后关联已有目录。同一仓库可以是两个独立项目的唯一目录。
+- 链接的 Git worktree 沿用原来的检出去重规则，已识别主检出时复用它。临时任务工作树由任务管理，不自动加入项目目录。
+- 在项目页关联、排序或设为主目录只改变后续默认选择。正在使用的目录不能解除关联，提示中列出使用它的会话和任务数量。解除关联不删除磁盘文件。
+- 主机在探测路径后复查目录，在事务内确认项目关联，重复请求返回同一目录和最新列表。数据库仍按机器和路径去重，不引入额外的跨进程锁。
+- 新群聊选一个项目，单聊可以跳过。多目录时按勾选顺序决定起始目录。从会话新建任务默认继承原顺序，可以缩小范围。子任务继承父任务的目录。
+
+## 2. 迁移（`0036-project-directories.sql` 和 `0037-task-projects.sql`）
+
+主线的 `0035` 已用于外部渠道会话。早期分支库若跑过 `0035-project-directories`，仅在 SQL 校验和相同的情况下跳过重复重建，并照常补齐其他迁移。
 
 只新增迁移，不改历史 SQL；迁移**不问磁盘、不问网络**（不跑 git、不连 SSH），也没有删除任何
 `task` / `conversation` / `message` / `session` / `attachment` 行。
@@ -44,7 +54,7 @@ task n ── n directory               （task_workspace：任务实际工作�
 | 每个旧项目（一个目录）                         | 一个 `directory`，**id 与项目 id 相同**；该项目 `project_directory` 的第一行（`position 0`）就是它。于是旧的 `projectId` 仍然指向一个真实的东西。                                                                |
 | 旧会话（`conversation_project` 里 position 0） | 归属 `conversation.project_id`（原本就是首项目）；它在 `conversation_project` 里的每个项目，改成该项目主目录的 id，按原顺序写入 `conversation_directory`；`conversation_project` 只留一行（position 0）。        |
 | 会话选 A+B、任务只选 B                         | 会话归属 A、目录 `[A, B]`；任务归属 **A**，其工作目录仍是 **B**，cwd 与 worktree 路径、分支原样。A 的目录列表里加入 B 的主目录（排在它自己之后），这样会话/任务的选择仍是 A 的子集。B 仍然是独立项目，不被合并。 |
-| 任务归属                                       | 优先来源会话的项目；其次父任务（上溯一层）；再次保留它原来的项目。没有项目的任务（如历史上的备忘）仍然没有项目、没有工作区行。                                                                                   |
+| 任务归属                                       | 优先来源项目会话，其次父任务，再次保留原项目。自由聊天只作为来源，任务仍归属实际代码项目。执行会话跟随任务的项目，工作目录不变。没有项目的任务（如历史上的备忘）仍然没有项目、没有工作区行。                     |
 | `task_workspace`                               | 列 `project_id` → `directory_id`，值不变（同一个 id）；`task.worktree_path` / `worktree_branch` 不动，仍等于第一行的路径/分支。                                                                                  |
 | `project` 表                                   | 去掉 `path` / `git` 和 `UNIQUE(machine_id, path)`，保留 `machine_id`、名称、描述、归档、`kind`、owner。                                                                                                          |
 | 没有扩容                                       | 会话的目录列表原样保留；新会话默认只用主目录。                                                                                                                                                                   |
@@ -79,7 +89,7 @@ interface ProjectDirectoryView {
   machineId: string;
   path: string; // 绝对路径，每台机器唯一
   display: string; // 给人看的写法（~ 之类）
-  name: string; // 路径最后一段（项目名是它主目录的名字）
+  name: string; // 路径最后一段，项目名独立设置
   git: boolean | null; // 在 git 工作树里；null 是还没问过
   position: number; // 0 是主目录
   createdAt: number;
@@ -134,29 +144,34 @@ interface BoardTaskDetail extends BoardTaskView {
 
 ### 3.2 操作名（`operations.ts`）
 
-| 操作                                    | 作用                                                                           |
-| --------------------------------------- | ------------------------------------------------------------------------------ |
-| `projects.create`                       | 从已有目录快速建项目（原有路径，保留）。                                       |
-| `projects.add` / `projects.createFresh` | 原有：加一个已有目录 / 造一个新仓库再加。                                      |
-| `projects.update`                       | 改名、描述、归档（原有）。                                                     |
-| `projects.addDirectory`                 | **新增**：把一个目录加进项目的列表（末尾），别的项目已在用就是共享。           |
-| `projects.removeDirectory`              | **新增**：从列表移除；`force` 时占用它的会话回落到主目录，任务保留已有工作区。 |
-| `projects.reorderDirectories`           | **新增**：给出完整的新顺序，第一项成为主目录。                                 |
-| `projects.setPrimaryDirectory`          | **新增**：把某一个目录提到最前。                                               |
-| `projects.files`                        | 原有，新增可选 `directoryId`（默认主目录）。                                   |
-| `conversations.create`                  | 原有，新增可选 `directoryIds`（对话的目录子集）。                              |
-| `tasks.create`                          | 原有，新增可选 `directoryIds`（任务的目录子集，须是会话/项目目录的子集）。     |
+| 操作                                    | 作用                                                                       |
+| --------------------------------------- | -------------------------------------------------------------------------- |
+| `projects.create`                       | 从已有目录快速建项目（原有路径，保留）。                                   |
+| `projects.add` / `projects.createFresh` | 原有：加一个已有目录 / 造一个新仓库再加。                                  |
+| `projects.createEmpty`                  | 按名称和机器创建独立项目，可以稍后关联任意已有目录。                       |
+| `projects.update`                       | 改名、描述、归档（原有）。                                                 |
+| `projects.addDirectory`                 | **新增**：把一个目录加进项目的列表（末尾），别的项目已在用就是共享。       |
+| `projects.removeDirectory`              | 从项目解除关联。使用中的目录会被拒绝，保留会话和任务原有的工作目录。       |
+| `projects.reorderDirectories`           | **新增**：给出完整的新顺序，第一项成为主目录。                             |
+| `projects.setPrimaryDirectory`          | **新增**：把某一个目录提到最前。                                           |
+| `projects.files`                        | 原有，新增可选 `directoryId`（默认主目录）。                               |
+| `conversations.create`                  | 原有，新增可选 `directoryIds`（对话的目录子集）。                          |
+| `tasks.create`                          | 原有，新增可选 `directoryIds`（任务的目录子集，须是会话/项目目录的子集）。 |
 
 ### 3.3 请求/响应
 
 ```ts
+// projects.createEmpty
+{ name: string; machineId?: string }
+→ { project: ProjectView }
+
 // projects.addDirectory
 { projectId: string; path: string; machineId?: string }
 → { project: ProjectView; directory: ProjectDirectoryView; existed: boolean }
 //   existed 表示“这个项目之前就在这个目录工作”，不是“目录已存在”。
 
 // projects.removeDirectory
-{ projectId: string; directoryId: string; force?: boolean }
+{ projectId: string; directoryId: string }
 → { project: ProjectView }
 
 // projects.reorderDirectories
@@ -217,7 +232,7 @@ const { tasks } = await call("tasks", "create", {
 ```
 
 项目页直接建任务（不经群聊）同理：`tasks.create` 给 `projectId`，不给 `directoryIds` 时用主目录；
-给了就是那台项目目录里的一个有序子集。
+给出时必须是项目工作目录的有序子集。
 
 ---
 
@@ -240,18 +255,18 @@ const { tasks } = await call("tasks", "create", {
 
 ## 5. 错误码
 
-| code                            | 什么时候                                                                      | 页面怎么说                              |
-| ------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------- |
-| `unknown_project`               | 项目 id/名字不存在                                                            | 项目没了，刷新列表                      |
-| `unknown_directory`             | 目录 id 不存在（被删/旧值）                                                   | 那个目录没了，重新选                    |
-| `directory_not_in_project`      | 目录存在，但不是这个项目的                                                    | “这个目录不属于该项目”                  |
-| `directory_in_use`              | 解绑的目录还有会话或任务在用（`params.conversations` / `params.tasks`）       | 提示数量，给“仍然解绑”（`force: true`） |
-| `directories_incomplete`        | `reorderDirectories` 没列全（`params.missing`）                               | 内部错误式提示，重发完整列表            |
-| `directory_other_machine`       | 目录在另一台机器（项目的目录必须同机）                                        | “只能加这台机器上的目录”                |
-| `directory_not_in_conversation` | 任务的目录不在它的会话目录里（`params.conversationId`、`params.directoryId`） | “这个会话不在那个目录工作”              |
-| `project_has_no_directory`      | 项目还没有目录却要建群聊/建任务                                               | “先给项目加一个目录”                    |
-| `project_other_machine`         | 旧客户端把两个不同机器的项目塞进一个群聊（`params.projectId`）                | 升级提示：一个群聊只能在一台机器上      |
-| `agent_other_machine`           | 执行者不在项目的机器上（原有）                                                | 选这台机器上的智能体                    |
+| code                            | 什么时候                                                                      | 页面怎么说                         |
+| ------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------- |
+| `unknown_project`               | 项目 id/名字不存在                                                            | 项目没了，刷新列表                 |
+| `unknown_directory`             | 目录 id 不存在（被删/旧值）                                                   | 那个目录没了，重新选               |
+| `directory_not_in_project`      | 目录存在，但不是这个项目的                                                    | “这个目录不属于该项目”             |
+| `directory_in_use`              | 解绑的目录还有会话或任务在用（`params.conversations` / `params.tasks`）       | 提示数量，保留关联                 |
+| `directories_incomplete`        | `reorderDirectories` 没列全（`params.missing`）                               | 内部错误式提示，重发完整列表       |
+| `directory_other_machine`       | 目录在另一台机器（项目的目录必须同机）                                        | “只能加这台机器上的目录”           |
+| `directory_not_in_conversation` | 任务的目录不在它的会话目录里（`params.conversationId`、`params.directoryId`） | “这个会话不在那个目录工作”         |
+| `project_has_no_directory`      | 项目还没有目录却要建群聊/建任务                                               | “先给项目加一个目录”               |
+| `project_other_machine`         | 旧客户端把两个不同机器的项目塞进一个群聊（`params.projectId`）                | 升级提示：一个群聊只能在一台机器上 |
+| `agent_other_machine`           | 执行者不在项目的机器上（原有）                                                | 选这台机器上的智能体               |
 
 ---
 
@@ -275,7 +290,7 @@ const { tasks } = await call("tasks", "create", {
 - 旧请求：`conversations.create` 与 `tasks.create` 收到 `projectId` / `projectIds` 时，每个项目按它自己的
   **主目录** 解释，并按顺序全部保留（不静默丢第二个）。如果第二个项目在当前主机的另一台机器上，返回
   `project_other_machine`，而不是悄悄改成一台机器。旧客户端只用单项目的流程，行为与以前一致。
-- 迁移过的旧数据：目录 id 等于项目 id，所以旧客户端把 `projectId` 当目录用的地方仍然对得上。
+- 旧库迁移生成的目录 id 可能与项目 id 相同。旧工作区请求给出归属项目时打开原来保存的第一个目录。新请求通过 `directoryId` 明确指定目录。
 
 **版本化接口**：本轮没有新建 `v2` 命名空间，只加了字段与新操作名（上面 §3.2）。判断能力用 `ops` 与字段是否存在。
 

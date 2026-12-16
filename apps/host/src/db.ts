@@ -78,7 +78,13 @@ export function applyMigrations(
   const done: string[] = [];
   for (const migration of migrations) {
     const checksum = createHash("sha256").update(migration.sql).digest("hex");
-    const known = applied.get(migration.id);
+    // Early builds of PR #94 preceded 0035-channel-chats. Match the exact SQL checksum
+    // before skipping their already-applied rebuild under its final migration number.
+    const known =
+      applied.get(migration.id) ??
+      (migration.id === "0036-project-directories"
+        ? applied.get("0035-project-directories")
+        : undefined);
     if (known !== undefined) {
       if (known !== checksum)
         throw new Error(
@@ -111,7 +117,7 @@ export function applyMigrations(
   return done;
 }
 
-/** The first line of a migration that rebuilds a table (`0035-project-directories.sql`). */
+/** The first line of a migration that rebuilds a table (`0036-project-directories.sql`). */
 const REBUILD = "-- rebuild: foreign keys off";
 
 /**
