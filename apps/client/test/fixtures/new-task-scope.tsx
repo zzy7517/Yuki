@@ -51,6 +51,7 @@ const designParent = {
 } as unknown as BoardTaskView;
 
 function Fixture() {
+  const multi = UrlScheme.url()?.includes("multi-dir");
   const host = createHost();
   host.state.update((state) => ({
     ...state,
@@ -72,6 +73,20 @@ function Fixture() {
         revisions: {},
         sections: {
           list: [
+            ...(multi
+              ? [
+                  {
+                    id: "proj-1",
+                    name: "Design system",
+                    kind: "project",
+                    directories: ["web", "sdk", "ops"].map((id) => ({
+                      id,
+                      name: id,
+                      display: "~/" + id,
+                    })),
+                  },
+                ]
+              : []),
             { id: "home", kind: "agent_home" },
             { id: "repo", name: "Code", kind: "project" },
           ],
@@ -82,7 +97,9 @@ function Fixture() {
         revisions: {},
         sections: {
           list: [
-            designGroup,
+            multi
+              ? { ...designGroup, directoryIds: ["web", "sdk"] }
+              : designGroup,
             soloChat,
             {
               ...soloChat,

@@ -276,6 +276,24 @@ export function placesFakeHost(variant: string) {
       ? [projectAt(`${LOCAL}/projects/beta`)]
       : []),
   ];
+  if (variant.includes("multi-dir")) {
+    for (const project of projects) {
+      project.directories = [project.name.toLowerCase(), "sdk"].map(
+        (name, position) => ({
+          id: "dir-" + name,
+          path: LOCAL + "/" + name,
+          display: "~/" + name,
+          name,
+          git: true,
+          position,
+          machineId: local.id,
+          createdAt: now,
+          updatedAt: now,
+        }),
+      );
+      project.primaryDirectoryId = project.directories[0]!.id;
+    }
+  }
   const clones = signal<CloneView[]>([]);
   const inner = host.call;
   const section = <T>(items: T) => ({
@@ -285,6 +303,7 @@ export function placesFakeHost(variant: string) {
   });
   // Laid over the SSH fake through its `extra`, so its own publishes keep all of this.
   extra.ops = [
+    ...(variant.includes("multi-dir") ? ["projects.addDirectory"] : []),
     "projects.add",
     "projects.createFresh",
     ...(variant.includes("no-scan") ? [] : ["projects.scanNested"]),

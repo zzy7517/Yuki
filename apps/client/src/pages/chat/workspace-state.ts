@@ -312,6 +312,7 @@ export function createWorkspaceState(target: WorkspaceTarget) {
       const made = await host.call("taskWorkspace", "commit", {
         taskId: target.taskId,
         message,
+        ...(target.directoryId ? { directoryId: target.directoryId } : {}),
         ...(target.projectId ? { projectId: target.projectId } : {}),
       });
       if (!alive) return;

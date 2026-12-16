@@ -1,3 +1,5 @@
+import { DirectoryPicker, projectLocation } from "../projects/directories";
+import { createDirectoryChoice } from "../projects/directory-choice";
 import type {
   ConversationResults,
   MachineView,
@@ -104,6 +106,10 @@ export function NewGroup(props: {
       .filter((one): one is ProjectView => one !== undefined);
   /** The first ticked: the machine the members are on, and where their sessions start. */
   const project = () => picked()[0];
+  const singleProject = () => host.can("projects.addDirectory");
+  const directories = createDirectoryChoice(project);
+  const canProceed = () =>
+    (!groupScene() || !!project()) && directories.valid();
   /** The host chosen, as the picker names it (this computer by the primary machine's id). */
   const choices = useHostChoices();
   const value = signal<string | undefined>(
@@ -161,7 +167,10 @@ export function NewGroup(props: {
     return rows().filter(
       (one) =>
         one.project.name.toLowerCase().includes(words) ||
-        one.project.display.toLowerCase().includes(words),
+        one.project.display.toLowerCase().includes(words) ||
+        one.project.directories?.some((d) =>
+          d.path.toLowerCase().includes(words),
+        ),
     );
   };
   /** Whether a project is ticked already. */
@@ -171,15 +180,14 @@ export function NewGroup(props: {
     picked()
       .map((one) => one.name)
       .join(", ");
-  /**
-   * Ticking a project adds it last, so the order ticked in is the order the chat keeps; ticking
-   * it again takes it out.
-   */
+  // Only legacy hosts accept a list of projects.
   const tick = (id: string) => {
     pickedIds.set(
       ticked(id)
         ? pickedIds().filter((one) => one !== id)
-        : [...pickedIds(), id],
+        : singleProject()
+          ? [id]
+          : [...pickedIds(), id],
     );
     failure.set(undefined);
   };
@@ -262,7 +270,7 @@ export function NewGroup(props: {
   }
   /** On to the members: the projects ticked are the chat's, or none for a general chat. */
   function next() {
-    if (saving()) return;
+    if (saving() || !canProceed()) return;
     askedForAgent.set(false);
     memberIds.set(undefined);
     steward.set(undefined);
@@ -272,7 +280,7 @@ export function NewGroup(props: {
   async function start() {
     const all = picked();
     const one = all[0];
-    if (members().length === 0 || saving()) return;
+    if (!canProceed() || members().length === 0 || saving()) return;
     saving.set(true);
     failure.set(undefined);
     try {
@@ -283,8 +291,9 @@ export function NewGroup(props: {
           ...(one
             ? {
                 projectId: one.id,
-                // The first is the one an older host reads; all of them are the chat's.
-                projectIds: all.map((each) => each.id),
+                ...(singleProject()
+                  ? directories.args()
+                  : { projectIds: all.map((each) => each.id) }),
               }
             : {}),
           ...(name().trim() ? { name: name().trim() } : {}),
@@ -364,9 +373,11 @@ export function NewGroup(props: {
         tone="muted"
         style={{ paddingHorizontal: space[16] }}
       >
-        {uiText(groupScene() ? "ngGroupPickProject" : "ngPickProject")}
+        {singleProject()
+          ? uiText(groupScene() ? "ngOneGroupProject" : "ngOneProject")
+          : uiText(groupScene() ? "ngGroupPickProject" : "ngPickProject")}
       </Label>
-      <If when={picked().length > 0}>
+      <If when={!singleProject() && picked().length > 0}>
         <View
           style={{
             paddingHorizontal: space[16],
@@ -381,7 +392,7 @@ export function NewGroup(props: {
           </Label>
         </View>
       </If>
-      <If when={picked().length === 0}>
+      <If when={!singleProject() && picked().length === 0}>
         <Label
           variant="caption"
           tone="muted"
@@ -465,11 +476,11 @@ export function NewGroup(props: {
                     {entry().project.name}
                   </Label>
                   <Label variant="small" tone="muted" lines={1}>
-                    {entry().project.display}
+                    {projectLocation(entry().project)}
                   </Label>
                 </View>
                 {/* Where it stands in the order ticked: the first is where sessions start. */}
-                <If when={on()}>
+                <If when={!singleProject() && on()}>
                   <Label variant="caption" tone="muted">
                     {String(pickedIds().indexOf(entry().project.id) + 1)}
                   </Label>
@@ -484,30 +495,49 @@ export function NewGroup(props: {
   const membersStep = () => {
     const one = project();
     return (
-      <ConversationMembers
-        agents={agents()}
-        machineId={one?.machineId}
-        several={several()}
-        projects={picked().map((each) => ({
-          name: each.name,
-          path: each.display,
-        }))}
-        machineName={
-          one
-            ? machineName(
-                one.machineId === primaryId() ? undefined : one.machineId,
-              )
-            : ""
-        }
-        name={name()}
-        onName={name.set}
-        phone={phone()}
-        agentIds={members()}
-        stewardId={currentSteward()}
-        onToggleAgent={toggleAgent}
-        onSteward={steward.set}
-        onNewAgent={() => addingAgent.set(true)}
-      />
+      <>
+        <If when={directories.visible()}>
+          <View
+            style={{
+              paddingHorizontal: space[16],
+              paddingTop: space[12],
+              gap: space[4],
+            }}
+          >
+            <Label variant="small">{uiText("workingDirectories")}</Label>
+            <View style={row}>
+              <DirectoryPicker choice={directories} phone={phone()} />
+            </View>
+            <Label variant="caption" tone="muted">
+              {uiText("ngDirectoryOrder")}
+            </Label>
+          </View>
+        </If>
+        <ConversationMembers
+          agents={agents()}
+          machineId={one?.machineId}
+          several={several()}
+          projects={picked().map((each) => ({
+            name: each.name,
+            path: directories.first()?.display ?? each.display,
+          }))}
+          machineName={
+            one
+              ? machineName(
+                  one.machineId === primaryId() ? undefined : one.machineId,
+                )
+              : ""
+          }
+          name={name()}
+          onName={name.set}
+          phone={phone()}
+          agentIds={members()}
+          stewardId={currentSteward()}
+          onToggleAgent={toggleAgent}
+          onSteward={steward.set}
+          onNewAgent={() => addingAgent.set(true)}
+        />
+      </>
     );
   };
   return (
@@ -609,7 +639,9 @@ export function NewGroup(props: {
               borderColor: c().border,
             }}
           >
-            {uiText("ngHint")}
+            {project()?.directories?.length === 0
+              ? uiText("needProjectDirectory")
+              : uiText("ngHint")}
           </Label>
         </If>
         <View
@@ -650,7 +682,7 @@ export function NewGroup(props: {
               }
               tone="primary"
               size={phone() ? control.touch : control.sm}
-              disabled={saving() || (groupScene() && picked().length === 0)}
+              disabled={saving() || !canProceed()}
               onPress={next}
             />
           </If>
@@ -660,6 +692,7 @@ export function NewGroup(props: {
               tone="primary"
               size={phone() ? control.touch : control.sm}
               disabled={
+                !canProceed() ||
                 members().length === 0 ||
                 (groupScene() && members().length < 2) ||
                 !host.can("conversations.create")

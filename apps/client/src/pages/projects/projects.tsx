@@ -1,3 +1,4 @@
+import { projectLocation } from "./directories";
 import type { ProjectView } from "@eta/client-contracts";
 import type { JSX, Signal, ViewStyle } from "nsh";
 import type { Layout } from "../../components";
@@ -277,7 +278,12 @@ function ProjectList(props: {
   const listed = createDataTable({
     source: filtered,
     query,
-    fields: (entry) => [entry.name, entry.path, entry.display],
+    fields: (entry) => [
+      entry.name,
+      entry.path,
+      entry.display,
+      ...(entry.directories ?? []).flatMap((d) => [d.path, d.display]),
+    ],
     sortByDefault: true,
     compare: (a, b) =>
       (newestFirst() ? -1 : 1) *
@@ -997,7 +1003,7 @@ function NameCell(props: { project: ProjectView; path?: boolean }) {
       </View>
       <If when={props.path}>
         <Label variant="caption" tone="muted" mono lines={1}>
-          {props.project.display}
+          {projectLocation(props.project)}
         </Label>
       </If>
     </View>
@@ -1218,7 +1224,7 @@ function ProjectTable(props: {
               lines={1}
               style={{ width: column.path[layout()], flexShrink: 0 }}
             >
-              {project.display}
+              {projectLocation(project)}
             </Label>
           }
           kind={
@@ -1392,7 +1398,7 @@ function PhoneRows(props: {
                 </If>
               </View>
               <Label variant="small" tone="muted" mono lines={1}>
-                {project().display}
+                {projectLocation(project())}
               </Label>
               <View style={{ ...row, gap: space[4], alignItems: "center" }}>
                 <Label

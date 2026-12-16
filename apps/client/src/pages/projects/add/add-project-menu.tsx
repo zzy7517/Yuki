@@ -1,3 +1,7 @@
+import type { ProjectResults } from "@eta/client-contracts";
+import { useHost } from "../../../services/host";
+import { FieldDialog } from "../../../ui";
+import { projectFailure } from "../project-failure";
 import { corner, Skin } from "../../../components/window-style";
 import type { ViewStyle } from "nsh";
 import type { Layout } from "../../../components";
@@ -36,7 +40,7 @@ const sheetMaxHeight = "80%";
 
 /** The ways, as the menu lists them. */
 const ways = (): {
-  way: AddWay;
+  way: AddWay | "empty";
   label: string;
   icon: "folder" | "globe" | "plus";
   enter: boolean;
@@ -44,13 +48,18 @@ const ways = (): {
   { way: "browse", label: uiText("apBrowseMenu"), icon: "folder", enter: true },
   { way: "clone", label: uiText("apCloneMenu"), icon: "globe", enter: false },
   { way: "create", label: uiText("apCreateMenu"), icon: "plus", enter: false },
+  {
+    way: "empty",
+    label: uiText("newEmptyProject"),
+    icon: "plus",
+    enter: false,
+  },
 ];
 
 /**
  * The menu that adds a project (after orca's `AddProjectMenu`): a title with the host it adds
  * on, whose capsule opens the hosts (this computer, the machines, the SSH hosts, and a way to
- * add one), and under it the three ways: browse for a folder, clone from a URL, make a new
- * one. Each opens the dialog on its way, with no way back to the start. The trigger is the
+ * add one), and the available ways to create a project. Each opens the dialog on its way, with no way back to the start. The trigger is the
  * page's own button.
  */
 export function AddProjectMenu(props: {
@@ -63,6 +72,28 @@ export function AddProjectMenu(props: {
   iconSize?: number;
   onAdded: (id: string) => void;
 }) {
+  const host = useHost();
+  const empty = signal(false);
+  const name = signal("");
+  const busy = signal(false);
+  const error = signal<string | undefined>(undefined);
+  async function createEmpty() {
+    if (!name().trim() || busy()) return;
+    busy.set(true);
+    try {
+      const { project } = await host.call<ProjectResults["createEmpty"]>(
+        "projects",
+        "createEmpty",
+        { name: name().trim(), machineId: machineId() },
+      );
+      empty.set(false);
+      props.onAdded(project.id);
+    } catch (problem) {
+      error.set(projectFailure(problem).text);
+    } finally {
+      busy.set(false);
+    }
+  }
   const skin = Skin();
   const c = colors();
   const choices = useHostChoices();
@@ -84,10 +115,14 @@ export function AddProjectMenu(props: {
     if (!next) page.set("ways");
     open.set(next);
   }
-  function choose(way: AddWay) {
+  function choose(way: AddWay | "empty") {
     open.set(false);
     page.set("ways");
-    dialog.set(way);
+    if (way === "empty") {
+      name.set("");
+      error.set(undefined);
+      empty.set(true);
+    } else dialog.set(way);
   }
 
   const capsule = () => (
@@ -142,7 +177,12 @@ export function AddProjectMenu(props: {
         {capsule()}
       </View>
       {rule()}
-      <Each of={ways()} key={(one) => one.way}>
+      <Each
+        of={ways().filter(
+          (one) => one.way !== "empty" || host.can("projects.createEmpty"),
+        )}
+        key={(one) => one.way}
+      >
         {(one) => (
           <View
             role="menuitem"
@@ -306,6 +346,21 @@ export function AddProjectMenu(props: {
             {content()}
           </SmoothScroll>
         </Sheet>
+      </If>
+      <If when={empty()}>
+        <FieldDialog
+          title={uiText("newEmptyProject")}
+          label={uiText("projectName")}
+          saveLabel={uiText("createLogicalProject")}
+          value={name()}
+          phone={phone()}
+          busy={busy()}
+          valid={!!name().trim()}
+          error={error()}
+          onChange={name.set}
+          onSave={() => void createEmpty()}
+          onClose={() => empty.set(false)}
+        />
       </If>
       <If when={dialog()}>
         {(way) => (

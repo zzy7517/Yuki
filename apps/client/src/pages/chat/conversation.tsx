@@ -909,6 +909,7 @@ export function Conversation(props: {
                 steward={stewardId()}
                 group={group()}
                 commandsEnabled={capabilities().commands}
+                directoryId={(info() ?? summary())?.directoryIds?.[0]}
                 projectId={
                   project()?.kind === "agent_home" ? undefined : project()?.id
                 }
@@ -972,9 +973,13 @@ export function Conversation(props: {
           <WorkspaceDock
             layout={props.layout}
             owner={{ conversationId: props.id }}
-            ids={projectsOf(
-              info() ?? summary() ?? { projectId: "", projectIds: [] },
-            )}
+            byDirectory={!!(info() ?? summary())?.directoryIds}
+            ids={
+              (info() ?? summary())?.directoryIds ??
+              projectsOf(
+                info() ?? summary() ?? { projectId: "", projectIds: [] },
+              )
+            }
             close={() => workspace.set(false)}
           />
         </If>

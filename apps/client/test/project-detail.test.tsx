@@ -13,6 +13,54 @@ const calls = (app: App) => app.texts().flatMap((text) => text.split("\n"));
 const hasCall = (app: App, call: string) => calls(app).includes(call);
 const description = "label:Description";
 
+test("a project can start without a folder and offers to link one", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "eta://fixture/multi-dir",
+  });
+  await app.waitFor("label:Add project");
+  await app.press("label:Add project");
+  await app.waitFor("label:Create empty project");
+  await app.press("label:Create empty project");
+  await app.waitFor("label:Name");
+  await app.type("label:Name", "Release");
+  await app.press("label:Create");
+  await app.waitFor("label:Link directory");
+  expect(app.shows("text:Link a directory on the project page first")).toBe(
+    true,
+  );
+  expect(hasCall(app, 'projects.createEmpty {"name":"Release"}')).toBe(true);
+});
+
+test("a project sends the selected directory id and explains when a link must stay", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "eta://fixture/multi-dir",
+  });
+  await opened(app);
+  await app.press("label:Manage sdk");
+  await app.press("label:Make primary");
+  await app.waitUntil(() =>
+    hasCall(
+      app,
+      'projects.setPrimaryDirectory {"projectId":"p-notes","directoryId":"dir-sdk"}',
+    ),
+  );
+  await app.press("label:Manage sdk");
+  await app.press("label:Unlink directory");
+  await app.waitFor(
+    "text:Unlink ~/sdk from this project? Files and other projects stay unchanged.",
+  );
+  await app.press("label:Unlink directory");
+  await app.waitFor(
+    "text:Used by 2 chats and 3 tasks. This directory must stay linked.",
+  );
+});
+
 test("the page tells what the project is and how its tasks stand, and saves what the user writes for the agents", async () => {
   const app = await open(fixture, {
     width: 1280,

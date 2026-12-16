@@ -97,6 +97,7 @@ interface ComposerProps {
   /** The conversation's kind (`group` by default, `captain`): who a message goes to follows from it. */
   kind?: string;
   projectId?: string;
+  directoryId?: string;
   tablet: boolean;
   writing: boolean;
   blocked?: "archived" | "empty";
@@ -214,6 +215,7 @@ function ComposerBody(
     void host
       .call<ProjectResults["files"]>("projects", "files", {
         projectId: props.projectId,
+        ...(props.directoryId ? { directoryId: props.directoryId } : {}),
       })
       .then((result) => files.set(result.files))
       .catch(() => {

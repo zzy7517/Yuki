@@ -27,6 +27,22 @@ export function projectFailure(problem: unknown): ProjectFailure {
   const withDetail = (text: string): ProjectFailure =>
     detail === undefined ? { text } : { text, detail };
   switch (code) {
+    case "directory_in_use":
+      return {
+        text: uiText("directoryInUse", {
+          conversations: Number(params.conversations ?? 0),
+          tasks: Number(params.tasks ?? 0),
+        }),
+      };
+    case "unknown_directory":
+    case "directory_not_in_project":
+    case "directories_incomplete":
+    case "directory_not_in_conversation":
+      return { text: uiText("directoryChanged") };
+    case "directory_other_machine":
+      return { text: uiText("directoryMachine") };
+    case "project_has_no_directory":
+      return { text: uiText("needProjectDirectory") };
     case "name_required":
       return { text: uiText("projectNameRequired") };
     case "name_invalid":

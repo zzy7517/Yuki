@@ -78,6 +78,29 @@ test("a group is made in a project: this computer's projects are the first step,
   await app.waitUntil(() => opened(app) === "c-1");
 });
 
+test("a group has one owner and starts in the first selected directory", async () => {
+  const app = await start({
+    urlScheme: "eta://fixture/opie-two-projects-multi-dir?scene=group",
+  });
+  await app.press("label:Beta");
+  await app.press("label:Alpha");
+  await app.press("label:Next: pick members");
+  await app.waitFor("label:Opie");
+  await app.press("label:Opie");
+  await app.press("label:Working directories");
+  await app.waitFor("label:~/sdk");
+  await app.press("label:~/sdk");
+  await app.press("label:~/alpha");
+  await app.press("label:~/alpha");
+  await app.keyboard.press("escape");
+  await app.press("label:Start");
+  await app.waitUntil(() => count(app, "conversations.create") === 1);
+  const sent = args(app, "conversations.create");
+  expect(sent.projectId).toBe("p-local-alpha");
+  expect(sent.projectIds).toBeUndefined();
+  expect(sent.directoryIds).toEqual(["dir-sdk", "dir-alpha"]);
+});
+
 test("a group may work in several projects: the order ticked is the order kept, and the first is where sessions start", async () => {
   const app = await start({ urlScheme: "eta://fixture/group-two-projects" });
   await app.waitFor("label:Beta");
