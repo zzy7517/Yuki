@@ -141,3 +141,11 @@ test("choosing an IME candidate does not navigate or run a command", async () =>
   await app.keyboard.press("down");
   expect(app.accessibility("id:palette-row:1")?.selected).toBe(true);
 });
+
+test("a linked project name finds its chat once", async () => {
+  const app = await palette();
+  await app.type(search, "beta");
+  expect(app.count("text:Kitchen")).toBe(1);
+  await app.submit(search);
+  await app.waitFor("text:ran group g1");
+});

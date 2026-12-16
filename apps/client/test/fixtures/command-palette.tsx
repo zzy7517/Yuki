@@ -10,7 +10,7 @@ import {
 } from "../../src/app/focus-areas";
 
 const groups = [
-  { id: "g1", name: "Kitchen" },
+  { id: "g1", name: "Kitchen", projects: ["Alpha", "Beta"] },
   { id: "g2", name: "Garden" },
 ];
 

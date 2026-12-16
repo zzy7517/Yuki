@@ -177,7 +177,7 @@ for (const [id, platform] of [
   ["win98", "macos"],
   ["xp", "windows"],
 ] as const) {
-  test(`${id}: desktop window commands and flat chat list track the open chat`, async () => {
+  test(`${id}: desktop window commands and project tree track the open chat`, async () => {
     const app = await open(fixture, {
       platform,
       width: 1280,
@@ -193,10 +193,7 @@ for (const [id, platform] of [
     expect(app.shows("id:caption-chat >> text:Messages: 5")).toBe(true);
     expect(app.shows("id:explorer-status >> text:Projects: 1")).toBe(true);
     expect(app.shows("id:explorer-status >> text:Chats: 4")).toBe(true);
-    // Project folders are gone: chats sit flat without a project heading ("Yuki 2" or "Other chats").
-    expect(app.shows("label:Yuki 2")).toBe(false);
-    expect(app.shows("label:Other chats 1")).toBe(false);
-    expect(app.shows("id:desktop-sidebar >> text:Yuki")).toBe(false);
+    expect(app.shows("id:desktop-sidebar >> label:Yuki")).toBe(true);
     await app.press("label:Windows themes");
     await app.waitFor("id:caption-chat >> text:Windows themes");
     expect(app.shows("id:caption-chat >> text:Messages: 2+")).toBe(true);

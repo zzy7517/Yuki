@@ -75,3 +75,49 @@ export function setGroupsOrder(ids: readonly string[]): void {
   order.set([...ids]);
   void Storage.setItem(orderKey, JSON.stringify(ids)).catch(() => {});
 }
+
+/** Folder order and folds are independent of the ordering of chats inside a folder. */
+function projectPreference(key: string) {
+  const ids = signal<readonly string[]>([]);
+  const ready = signal(false);
+  let requested = false;
+  function read() {
+    if (requested) return;
+    requested = true;
+    void Storage.getItem(key)
+      .then((raw) => {
+        if (!ready() && raw) ids.set(idsIn(raw));
+      })
+      .catch(() => {})
+      .finally(() => ready.set(true));
+  }
+  return {
+    get() {
+      read();
+      return ids();
+    },
+    loaded() {
+      read();
+      return ready();
+    },
+    set(next: readonly string[]) {
+      ready.set(true);
+      ids.set(next);
+      void Storage.setItem(key, JSON.stringify(next)).catch(() => {});
+    },
+  };
+}
+
+export const projectOrder = projectPreference("yuki.sidebar.project-order.v1");
+export const foldedProjects = projectPreference(
+  "yuki.sidebar.folded-projects.v1",
+);
+
+export function foldProjects(ids: readonly string[], fold: boolean) {
+  const next = new Set(foldedProjects.get());
+  for (const id of ids) {
+    if (fold) next.add(id);
+    else next.delete(id);
+  }
+  if (next.size !== foldedProjects.get().length) foldedProjects.set([...next]);
+}

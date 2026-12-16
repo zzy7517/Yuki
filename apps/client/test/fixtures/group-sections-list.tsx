@@ -186,7 +186,26 @@ void Promise.all([
   Storage.getItem("selected"),
   Storage.getItem("unread"),
   Storage.getItem("eta.appearance.palette"),
-]).then(([storedLayout, selected, unread, storedSkin]) => {
+  Storage.getItem("homes"),
+]).then(([storedLayout, selected, unread, storedSkin, homes]) => {
+  if (homes) {
+    for (const [index, name] of ["Notes", "Scratch"].entries()) {
+      const id = "home-" + index;
+      projects.push({
+        ...projects[0]!,
+        id,
+        kind: "agent_home",
+        name: "private directory",
+      });
+      conversations.push(
+        group("chat-" + id, name, {
+          projectId: id,
+          lastMessageAt: minutes(index),
+          updatedAt: minutes(index),
+        }),
+      );
+    }
+  }
   const withUnread = (items: ConversationSummary[]) =>
     unread
       ? items.map((item) =>
@@ -228,7 +247,12 @@ void Promise.all([
                   layout={resolvedLayout}
                   selected={chosen()}
                   onConversation={chosen.set}
-                  onCreate={noop}
+                  onCreate={(kind, projectId) => {
+                    void Storage.setItem(
+                      "created",
+                      kind + ":" + (projectId ?? ""),
+                    );
+                  }}
                   onArchived={noop}
                   onPalette={noop}
                 />

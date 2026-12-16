@@ -1,12 +1,13 @@
 import type { ConversationSummary } from "@eta/client-contracts";
 import type { JSX, PanEvent, Point, PressEvent, ViewRef } from "nsh";
 import type { Layout } from "../components";
-import { View } from "nsh";
+import { effect, View } from "nsh";
 import {
   Button,
   chosenEdge,
   colors,
   focusRing,
+  Icon,
   Label,
   row,
   RowChevron,
@@ -18,6 +19,7 @@ import {
   avatar,
   border,
   control,
+  icon,
   opacity,
   space,
   weight,
@@ -26,10 +28,11 @@ import { classic, classicEdge, Skin } from "../components/window-style";
 import { uiText } from "../i18n";
 import { relativeTime } from "../services/host";
 import { formatUnread } from "../services/unread";
-import { UnreadPill } from "../ui";
+import { RunningChats } from "./project-folder";
+import { hint, UnreadPill } from "../ui";
 import { RailEntry } from "./rail-controls";
 
-const groupRowHeight = { phone: 64, regular: space[40] } as const;
+const groupRowHeight = { phone: 64, regular: space[32] } as const;
 /** A phone's group row: its members' faces, overlapped. */
 const facesWidth = 36;
 const branchHeight = "50%";
@@ -39,12 +42,10 @@ export function GroupRow(props: {
   selected: boolean;
   layout: Layout;
   collapsed?: boolean;
-  /**
-   * The row stands under one of the list's headings (Working, Archived). In the classic skins
-   * only, that is a branch of the tree: it hangs from the heading, indented, with the dotted
-   * guide beside it. A row under no heading is at the tree's root, where it stands in every
-   * skin: flush, with no guide (there is nothing above it to hang from).
-   */
+  running?: boolean;
+  linkedProjects?: string;
+  locate?: { id: string };
+  /** A row inside a project or archived section. */
   branch?: boolean;
   /** A branch's guide goes on to a sibling under the same heading. */
   continues?: boolean;
@@ -73,6 +74,27 @@ export function GroupRow(props: {
   /** Drawn over the row, such as its menu. */
   children?: JSX.Element;
 }) {
+  // Reveal on navigation (including another notification for the same chat), never on a stream update.
+  let node: ViewRef | null = null;
+  let revealed = false;
+  let lastJump: typeof props.locate;
+  function reveal() {
+    const jump = props.locate;
+    if (!node || !props.selected || props.layout === "phone") {
+      revealed = false;
+      return;
+    }
+    if (!revealed || (jump !== lastJump && jump?.id === props.group.id)) {
+      const target = node;
+      void target.measure().then((box) => {
+        if (box && node === target && props.selected)
+          target.reveal({ vertical: "nearest", animated: false });
+      });
+    }
+    revealed = true;
+    lastJump = jump;
+  }
+  effect(reveal);
   const menu = {
     onContextMenu: (event: { position: Point }) =>
       props.onMenu?.(event.position),
@@ -161,14 +183,18 @@ export function GroupRow(props: {
                 : groupRowHeight.regular,
               justifyContent: phone() ? undefined : "center",
               paddingRight: phone() ? space[12] : space[16],
-              paddingVertical: phone() ? 0 : space[8],
+              paddingVertical: phone() ? 0 : space[4],
               gap: phone() ? space[12] : space[2],
-              borderBottomWidth: border.hair,
+              borderBottomWidth: phone() ? border.hair : 0,
               borderColor: c().border,
               backgroundColor: current() ? c().selected : "transparent",
               ...(phone()
                 ? { ...row, paddingLeft: space[16] }
-                : chosenEdge(c(), current(), space[16])),
+                : chosenEdge(
+                    c(),
+                    current(),
+                    props.branch ? space[32] + space[4] : space[16],
+                  )),
             }),
       }}
     >
@@ -242,7 +268,7 @@ export function GroupRow(props: {
             </View>
           </If>
           <Label
-            variant={tree() ? "small" : "subtitle"}
+            variant="small"
             lines={1}
             weight={titleWeight()}
             tone={archived() ? "muted" : "ink"}
@@ -250,6 +276,38 @@ export function GroupRow(props: {
           >
             {props.group.name}
           </Label>
+          <If when={props.linkedProjects}>
+            <View
+              accessibilityLabel={uiText("chatLinkedProjects", {
+                names: props.linkedProjects,
+              })}
+              tooltip={hint(
+                uiText("chatLinkedProjects", { names: props.linkedProjects }),
+                c,
+              )}
+            >
+              <Icon name="link" size={icon.sm} tone="muted" />
+            </View>
+          </If>
+          <If
+            when={archived()}
+            else={
+              <If
+                when={props.running}
+                else={
+                  <If when={!tree()}>
+                    <Label variant="caption" tone="muted">
+                      {time()}
+                    </Label>
+                  </If>
+                }
+              >
+                <RunningChats />
+              </If>
+            }
+          >
+            {restore()}
+          </If>
           <If when={unread()}>
             {(mark) => (
               <UnreadPill
@@ -259,18 +317,6 @@ export function GroupRow(props: {
                 label={mark()}
               />
             )}
-          </If>
-          <If
-            when={archived()}
-            else={
-              <If when={!tree()}>
-                <Label variant="caption" tone="muted">
-                  {time()}
-                </Label>
-              </If>
-            }
-          >
-            {restore()}
           </If>
         </View>
         <If when={tree()}>
@@ -282,7 +328,14 @@ export function GroupRow(props: {
     </View>
   );
   return (
-    <View ref={props.drag?.register} style={{ flexShrink: 0 }}>
+    <View
+      ref={(view) => {
+        node = view;
+        props.drag?.register(view);
+        reveal();
+      }}
+      style={{ flexShrink: 0 }}
+    >
       <If when={branched() && !props.collapsed}>
         <View
           accessibilityElementsHidden
@@ -332,6 +385,20 @@ export function GroupRow(props: {
             </Each>
           </View>
         </RailEntry>
+      </If>
+      <If when={props.branch && !phone() && !tree() && !props.collapsed}>
+        <View
+          accessibilityElementsHidden
+          style={{
+            position: "absolute",
+            pointerEvents: "none",
+            top: 0,
+            bottom: 0,
+            left: space[16] + space[2],
+            borderLeftWidth: border.hair,
+            borderColor: c().strong,
+          }}
+        />
       </If>
       {props.children}
     </View>
