@@ -30,28 +30,30 @@ export function MemberStepsToggle(props: {
     uiText("stepCount", { completed: count(), total: steps().length });
   const c = colors();
   return (
-    <View
-      role="button"
-      accessibilityLabel={caption()}
-      accessibilityState={{ expanded: props.open }}
-      onPress={props.onToggle}
-      focusVisibleStyle={focusRing(c(), "inset")}
-      hoverStyle={{ backgroundColor: c().selected }}
-      style={{
-        ...row,
-        height: space[24],
-        paddingHorizontal: space[8],
-        flexShrink: 0,
-        borderWidth: 1,
-        borderColor: props.open ? c().ink : c().border,
-        backgroundColor: c().canvas,
-        cursor: "pointer",
-      }}
-    >
-      <Label variant="caption" tone={props.open ? "ink" : "muted"}>
-        {caption()}
-      </Label>
-    </View>
+    <If when={steps().length}>
+      <View
+        role="button"
+        accessibilityLabel={caption()}
+        accessibilityState={{ expanded: props.open }}
+        onPress={props.onToggle}
+        focusVisibleStyle={focusRing(c(), "inset")}
+        hoverStyle={{ backgroundColor: c().selected }}
+        style={{
+          ...row,
+          height: space[24],
+          paddingHorizontal: space[8],
+          flexShrink: 0,
+          borderWidth: 1,
+          borderColor: props.open ? c().ink : c().border,
+          backgroundColor: c().canvas,
+          cursor: "pointer",
+        }}
+      >
+        <Label variant="caption" tone={props.open ? "ink" : "muted"}>
+          {caption()}
+        </Label>
+      </View>
+    </If>
   );
 }
 
@@ -62,43 +64,26 @@ export function MemberStepsLedger(props: { session: string }) {
   const steps = () => host.section<StoredTask[]>(target(), "tasks");
   const online = () => host.state().status === "open";
   return (
-    <View
-      style={{
-        paddingHorizontal: space[12],
-        paddingVertical: space[4],
-        backgroundColor: c().surface,
-      }}
-    >
-      <If when={!online()}>
-        <View style={{ ...row, gap: space[8] }}>
-          <Label variant="caption" tone="muted" style={{ flex: 1 }}>
-            {uiText("runReconnectStatus")}
-          </Label>
-          <Button
-            label={uiText("retry")}
-            tone="ghost"
-            onPress={host.reconnect}
-          />
-        </View>
-      </If>
-      <If
-        when={!!steps()?.length}
-        else={
-          <Label
-            variant="small"
-            tone="muted"
-            style={{ paddingVertical: space[4] }}
-          >
-            {host.state().missing[target()]
-              ? uiText("sessionUnavailable")
-              : !steps()
-                ? online()
-                  ? uiText("stepLoading")
-                  : uiText("offlineRunSteps")
-                : uiText("noRunSteps")}
-          </Label>
-        }
+    <If when={steps()?.length}>
+      <View
+        style={{
+          paddingHorizontal: space[12],
+          paddingVertical: space[4],
+          backgroundColor: c().surface,
+        }}
       >
+        <If when={!online()}>
+          <View style={{ ...row, gap: space[8] }}>
+            <Label variant="caption" tone="muted" style={{ flex: 1 }}>
+              {uiText("runReconnectStatus")}
+            </Label>
+            <Button
+              label={uiText("retry")}
+              tone="ghost"
+              onPress={host.reconnect}
+            />
+          </View>
+        </If>
         <Each of={steps() ?? []} key={(step) => step.id}>
           {(step) => (
             <View
@@ -142,7 +127,7 @@ export function MemberStepsLedger(props: { session: string }) {
             </View>
           )}
         </Each>
-      </If>
-    </View>
+      </View>
+    </If>
   );
 }

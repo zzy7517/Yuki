@@ -1,3 +1,5 @@
+import { changeGoal, goalDetail, type Goal } from "./native-goal";
+import { SessionMenu } from "./native-actions";
 import {
   classic,
   corner,
@@ -67,7 +69,7 @@ import {
 } from "../../components/tokens";
 import { localizedText as t, uiText } from "../../i18n";
 import { useFeatures } from "../../services/features";
-import { useHost } from "../../services/host";
+import { followSession, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
 import {
   drainOutbox,
@@ -413,6 +415,79 @@ function ComposerBody(
           menu.set({ commands: [], status: "unavailable" });
       });
   });
+  const goalSession = () =>
+    slashHint() && /^\/goal(?:\s|$)/i.test(text().trim())
+      ? (props.members[0]?.sessionId ?? undefined)
+      : undefined;
+  followSession(goalSession);
+  const changingGoal = signal(false);
+  // A live pause/clear must not queue behind the work it is meant to control.
+  function controlGoal(command: string) {
+    const session = goalSession();
+    const match = /^\/goal(?:\s+(pause|resume|clear))?$/.exec(command);
+    if (
+      !session ||
+      !match ||
+      !host.section<{ goals: boolean }>("sessions." + session, "liveFacts")
+        ?.goals
+    )
+      return false;
+    const goal = host.section<Goal | null>("sessions." + session, "nativeGoal");
+    if (!goal) return false;
+    const action = match[1];
+    if (action !== "pause" && action !== "resume" && action !== "clear") {
+      showToast({ title: goal.objective, body: goalDetail(goal) });
+      editor.clear();
+    } else if (!changingGoal()) {
+      changingGoal.set(true);
+      void host
+        .action(() => changeGoal(host, session, goal, action))
+        .then((title) => {
+          if (!title) return;
+          showToast({ title });
+          if (text().trim().toLowerCase() === command) editor.clear();
+        })
+        .finally(() => changingGoal.set(false));
+    }
+    return true;
+  }
+  // Structured goal controls may exist even when the CLI has no slash catalog.
+  const commandList = computed<ConversationResults["commands"]["commands"]>(
+    () => {
+      const entries = menu()?.commands ?? [];
+      const member = props.members[0];
+      const runtime = member && host.agent(member.agentId)?.runtime;
+      if (
+        (runtime !== "codex" && runtime !== "dsh") ||
+        !host.can("sessions.setGoal")
+      )
+        return entries;
+      const facts = member?.sessionId
+        ? host.section<{ goals?: boolean }>(
+            "sessions." + member.sessionId,
+            "liveFacts",
+          )
+        : undefined;
+      if (facts?.goals === false) return entries;
+      return [
+        {
+          name: "goal",
+          argumentHint: t(
+            "<objective> | pause | resume | clear",
+            "<目标> | pause | resume | clear",
+          ),
+          description:
+            runtime === "codex"
+              ? t(
+                  "Optional token budget: /goal --tokens 5000 <objective>",
+                  "可选预算：/goal --tokens 5000 <目标>",
+                )
+              : t("Set, inspect or manage a goal", "设置、查看或管理目标"),
+        },
+        ...entries.filter((entry) => entry.name.toLowerCase() !== "goal"),
+      ];
+    },
+  );
   const statusLabel = () => {
     const value = menu();
     if (!value) return t("Reading commands…", "读取命令中…");
@@ -422,7 +497,7 @@ function ComposerBody(
       return t("Command discovery unavailable", "不支持命令查询");
     if (value.status === "partial")
       return t("Incomplete results", "结果不完整");
-    return value.commands.length === 0
+    return commandList().length === 0
       ? t("No commands found", "没有发现命令")
       : "";
   };
@@ -433,7 +508,7 @@ function ComposerBody(
     page.set(0);
   });
   const filtered = computed(() =>
-    (menu()?.commands ?? []).filter((command) =>
+    commandList().filter((command) =>
       command.name.toLowerCase().startsWith(slashName()),
     ),
   );
@@ -510,6 +585,7 @@ function ComposerBody(
     const sent = out.read();
     const slash =
       sent.attachments.length === 0 ? sent.text.trim().toLowerCase() : "";
+    if (slash && controlGoal(slash)) return;
     if (
       (slash === "/clear" || slash === "/new") &&
       (props.onResetContext ||
@@ -641,6 +717,12 @@ function ComposerBody(
       : [...selected, id];
     edit({ sticky: next.length ? next : undefined });
   }
+  const hasSessionMenu = () =>
+    props.group &&
+    props.kind !== "captain" &&
+    host.can("sessions.sideQuestion") &&
+    props.members.some((m) => !!m.sessionId);
+  const pickFiles = () => void host.action(() => files$.pick(editor));
   /** Files go with a message where the host takes them (`conversations.attach`). */
   const takesFiles = useFeatures().attachments;
   return (
@@ -905,13 +987,22 @@ function ComposerBody(
                 },
               ]);
             }}
-            canAttach={takesFiles()}
-            onAttach={() => void host.action(() => files$.pick(editor))}
+            canAttach={takesFiles() && !hasSessionMenu()}
+            onAttach={pickFiles}
             uploading={state().uploading}
             failed={state().failed}
             disabled={!sendable()}
             onSend={send}
           >
+            <If when={hasSessionMenu()}>
+              <SessionMenu
+                kind="sideQuestion"
+                members={props.members}
+                phone={props.phone}
+                disabled={blocked() || editor.composing()}
+                attach={takesFiles() ? pickFiles : undefined}
+              />
+            </If>
             <If when={joining().length > 0}>
               <SendMode
                 value={delivery()}

@@ -1,10 +1,8 @@
 import type {
   AgentView,
-  CaptainResults,
   ConversationResults,
   InboxItemView,
   MachineView,
-  ProvidersView,
 } from "@eta/client-contracts";
 import type { JSX, ViewRef } from "nsh";
 import type { PaletteCommand } from "../components/command-palette";
@@ -70,10 +68,8 @@ import { directChatArgs, planDirectChat } from "../pages/chat/start-chat";
 import { NewGroup } from "../pages/new-group";
 import { Onboard } from "../pages/onboarding";
 import { PhoneHostSetup } from "../pages/onboarding/phone-host-setup";
-import { Plugins } from "../pages/plugins/plugins";
 import { Projects } from "../pages/projects/projects";
 import { PullRequests } from "../pages/pull-requests";
-import { Routines } from "../pages/routines/routines";
 import { AgentEditor } from "../pages/settings/agents/editor";
 import { Settings } from "../pages/settings/settings";
 import { NewTask } from "../pages/tasks/new-task";
@@ -131,7 +127,6 @@ export function Workspace(props: {
     start.page === "settings" || start.page === "onboard" ? "chat" : start.page,
   );
   const conversation = signal(start.conversation);
-  const captain = signal("");
   const mobileOpen = signal(Boolean(start.conversation));
   const collapsed = signal(false);
   const settings = signal<SettingsSection | undefined>(
@@ -148,7 +143,7 @@ export function Workspace(props: {
     framed() &&
     classic(skin()) &&
     (props.layout === "desktop" ||
-      ((page() === "chat" || page() === "captain") && !settings()));
+      (page() === "chat" && !settings()));
   const sidebar = () => props.layout === "desktop" || explorer();
   const narrowTree = () => explorer() && windowSize().width < sizes.wideListAt;
   const narrowCollapsed = signal(true);
@@ -180,7 +175,6 @@ export function Workspace(props: {
     desktopSidebarCollapsed.set(props.layout === "desktop" && desktopRail());
   });
   const conversationWidth = () => chatColumnCap(props.chatWidth, narrowChat());
-  const routineId = signal("");
   const task = signal("");
   const phone = () => props.layout === "phone";
   // On a phone a page pushed in (a conversation over the chat list, a task, Settings) comes in
@@ -504,7 +498,6 @@ export function Workspace(props: {
     phone() &&
     start.page === "chat" &&
     host.state().status === "open" &&
-    Boolean(host.section("providers", "config")) &&
     Boolean(host.state().targets.agents) &&
     !host.people().length &&
     !host.conversations().some((item) => item.kind === "group");
@@ -516,14 +509,10 @@ export function Workspace(props: {
   follow(() => "projects");
   // The machines too, where the host has them: a refusal of what was asked of another machine is
   // said with their names, wherever it comes from.
-  follow(() => (host.can("machines.rename") ? "machines" : undefined));
+  follow(() => "machines");
   follow(() => (features.pending() ? "inbox" : undefined));
   follow(() => (features.tasks() ? "tasks" : undefined));
-  follow(() => (features.captain() ? "captain" : undefined));
-  follow(() => (features.models() ? "providers" : undefined));
-  follow(() => (host.can("llm.refresh") ? "llm" : undefined));
   follow(() => (host.can("sshHosts.add") ? "sshHosts" : undefined));
-  follow(() => (features.plugins() ? "plugins" : undefined));
   if (platform.os === "web")
     cleanup(
       UrlScheme.on("change", () => {
@@ -619,26 +608,6 @@ export function Workspace(props: {
     const id = await openAgentChat(host, agent);
     if (id) open(id);
   }
-  let openingCaptain = false;
-  /** Why Captain's conversation did not open: shown in its pane, with Retry. */
-  const captainProblem = signal<unknown>(undefined);
-  async function openCaptain() {
-    if (openingCaptain || captain() || !host.can("captain.direct")) return;
-    openingCaptain = true;
-    captainProblem.set(undefined);
-    try {
-      const result = await host.call<CaptainResults["direct"]>(
-        "captain",
-        "direct",
-        {},
-      );
-      captain.set(result.conversationId);
-    } catch (problem) {
-      captainProblem.set(problem ?? new Error("failed"));
-    } finally {
-      openingCaptain = false;
-    }
-  }
   function navigate(next: Page) {
     openTask("");
     if (next === "settings") {
@@ -652,12 +621,7 @@ export function Workspace(props: {
     mobileOpen.set(false);
     link(next);
   }
-  function showRoutine(id?: string) {
-    routineId.set(id ?? "");
-    navigate("routines");
-    step("end");
-  }
-  const activeId = () => (page() === "captain" ? captain() : conversation());
+  const activeId = () => conversation();
   function leaveUnavailableChat() {
     const next = host
       .conversations()
@@ -705,12 +669,10 @@ export function Workspace(props: {
       : activeId();
   const conversationVisible = () =>
     Boolean(shownChat()) &&
-    (page() === "captain" || !phone() || mobileOpen() || chatPush.leaving());
+    (!phone() || mobileOpen() || chatPush.leaving());
   effect(() => {
-    const providers = host.section<ProvidersView>("providers", "config");
     if (
       !checkedSetup &&
-      providers &&
       host.state().targets.agents &&
       host.state().status === "open"
     ) {
@@ -750,52 +712,18 @@ export function Workspace(props: {
       );
       if (first) conversation.set(first.id);
     }
-    if (
-      host.state().status === "open" &&
-      (page() === "captain" ||
-        !all.some((item) => item.kind === "group" && !item.archived)) &&
-      !captain()
-    )
-      untracked(() => {
-        void openCaptain();
-      });
   });
-  /** The open conversation, Captain's, or the empty page. */
+  /** The open conversation, or the empty page. */
   const chat = () => (
     <If
       when={conversationVisible()}
       else={
-        <If
-          when={page() === "chat" && !phone() && captain()}
-          else={
-            <ConversationEmpty
-              captain={page() === "captain"}
-              captainProblem={captainProblem()}
-              onRetryCaptain={() => void openCaptain()}
-              onCreate={() => beginNew(chatListTab())}
-              onExpandList={listHidden() ? toggleList : undefined}
-              attachExpandList={attachListToggle}
-            />
-          }
-        >
-          <Conversation
-            id={captain()}
-            caption={explorer() ? chatCaption : undefined}
-            layout={props.layout}
-            captain
-            onExpandList={listHidden() ? toggleList : undefined}
-            attachExpandList={attachListToggle}
-            onPending={() => navigate("pending")}
-            onTask={openTask}
-            onAccessLost={leaveUnavailableChat}
-            onRelatedTask={openRelatedTask}
-            contentWidth={conversationWidth()}
-            alignComposer={narrowChat()}
-            rail={props.chatRail}
-            taskId={task()}
-            onCloseTask={closeTask}
-          />
-        </If>
+        <ConversationEmpty
+          captain={false}
+          onCreate={() => beginNew(chatListTab())}
+          onExpandList={listHidden() ? toggleList : undefined}
+          attachExpandList={attachListToggle}
+        />
       }
     >
       <Each of={[shownChat()]}>
@@ -804,7 +732,7 @@ export function Workspace(props: {
             id={id()}
             caption={explorer() ? chatCaption : undefined}
             onReadDraft={() => mobileOpen.set(true)}
-            captain={page() === "captain"}
+            captain={false}
             layout={props.layout}
             onExpandList={listHidden() ? toggleList : undefined}
             attachExpandList={attachListToggle}
@@ -863,8 +791,7 @@ export function Workspace(props: {
             when={
               host.disconnected() &&
               (!phone() ||
-                (!(page() === "captain" && captain()) &&
-                  !(page() === "chat" && mobileOpen() && conversation())))
+                !(page() === "chat" && mobileOpen() && conversation()))
             }
           >
             <ReconnectingBanner phone={phone()} onConnect={props.onConnect} />
@@ -919,10 +846,9 @@ export function Workspace(props: {
             >
               <If
                 when={
-                  ((page() === "chat" &&
+                  (page() === "chat" &&
                     (props.layout === "tablet" ||
-                      (phone() && (!mobileOpen() || chatPush.under())))) ||
-                    (page() === "captain" && props.layout === "tablet")) &&
+                      (phone() && (!mobileOpen() || chatPush.under())))) &&
                   !sidebar() &&
                   !listHidden()
                 }
@@ -945,9 +871,8 @@ export function Workspace(props: {
               </If>
               <If
                 when={
-                  (page() === "chat" &&
-                    (!phone() || mobileOpen() || chatPush.leaving())) ||
-                  page() === "captain"
+                  page() === "chat" &&
+                    (!phone() || mobileOpen() || chatPush.leaving())
                 }
               >
                 <If when={phone() && page() === "chat"} else={chat()}>
@@ -993,35 +918,6 @@ export function Workspace(props: {
                   }}
                 />
               </If>
-              <If when={page() === "routines"}>
-                <Routines
-                  onCaptain={() => navigate("captain")}
-                  initialId={routineId()}
-                  layout={props.layout}
-                  onBack={
-                    phone()
-                      ? () => {
-                          navigate("pending");
-                          step("start");
-                        }
-                      : undefined
-                  }
-                />
-              </If>
-              <If when={page() === "plugins"}>
-                <Plugins
-                  layout={props.layout}
-                  onSettings={() => showSettings("Plugins")}
-                  onBack={
-                    phone()
-                      ? () => {
-                          navigate("more");
-                          step("start");
-                        }
-                      : undefined
-                  }
-                />
-              </If>
               <If when={page() === "pending"}>
                 <View style={{ ...row, ...grow, alignItems: "stretch" }}>
                   <View
@@ -1041,7 +937,6 @@ export function Workspace(props: {
                       taskId={task()}
                       listInSidebar={props.layout === "desktop" && !collapsed()}
                       onTask={openOnTaskPage}
-                      onRoutines={showRoutine}
                       onConversation={open}
                     />
                   </View>
@@ -1172,10 +1067,6 @@ export function Workspace(props: {
               onCreated={(agent) => {
                 templateGallery.set(undefined);
                 void chatWith(agent);
-              }}
-              onModelServices={() => {
-                templateGallery.set(undefined);
-                showSettings("Model services");
               }}
             />
           </If>

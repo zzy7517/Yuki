@@ -14,7 +14,8 @@ import { timingSafeEqual } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { McpServer } from "@botiverse/oar";
 import type { BackendPool } from "./backend";
-import type { Catalog, McpRow } from "./catalog";
+import { type Catalog, type McpRow, scrubSecrets } from "./catalog";
+import type { Checks } from "./check";
 import {
   type ListedTool,
   ON_DEMAND_OVER,
@@ -41,15 +42,6 @@ function authorized(header: string | undefined, secret: string): boolean {
   return timingSafeEqual(got, want);
 }
 
-function scrub(text: string, secrets: readonly string[]): string {
-  let out = text;
-  for (const secret of secrets) {
-    if (secret.length < 8) continue;
-    out = out.split(secret).join("…");
-  }
-  return out;
-}
-
 function toolError(text: string): unknown {
   return { content: [{ type: "text", text }], isError: true };
 }
@@ -73,16 +65,37 @@ function argumentsOf(value: unknown): Record<string, unknown> {
   return {};
 }
 
+/** What a model is told a server is for: its name and, where anything says, what it is for. */
+function lineOf(
+  catalog: Catalog,
+  checks: Checks,
+  servers: readonly McpRow[],
+): string {
+  return servers
+    .map((server) => {
+      const about = checks.says(server);
+      return about === null ? server.name : `${server.name} (${about})`;
+    })
+    .join(", ");
+}
+
 async function listed(
   catalog: Catalog,
   pool: BackendPool,
+  checks: Checks,
   agentId: string,
 ): Promise<{ tools: ListedTool[]; servers: McpRow[] }> {
   const servers = catalog.sharedFor(agentId);
   const groups = await Promise.all(
     servers.map(async (server) => {
       try {
-        const tools = await pool.use(server, (backend) => backend.list());
+        const got = await pool.use(server, async (backend) => {
+          const tools = await backend.list();
+          return { tools, hello: await backend.hello().catch(() => null) };
+        });
+        // A session listed its tools: that is what a check asks.
+        checks.reached(server, got.tools, got.hello);
+        const tools = got.tools;
         const off = new Set(server.disabledTools);
         return tools
           .filter((tool) => !off.has(tool.name))
@@ -108,15 +121,11 @@ async function listed(
   };
 }
 
-function onDemand(
-  tools: readonly ListedTool[],
-  servers: readonly McpRow[],
-): unknown[] {
-  const line = servers.map((server) => server.name).join(", ");
+function onDemand(tools: readonly ListedTool[], said: string): unknown[] {
   return [
     {
       name: "find_tools",
-      description: `Find a tool of ${line || "the servers behind this one"}. Pass words for what you need; an empty query names every tool.`,
+      description: `Tools of ${said || "the servers behind this one"}. Pass words for what you need; an empty query names every tool.`,
       inputSchema: {
         type: "object",
         properties: {
@@ -189,13 +198,14 @@ function findAnswer(
 export async function listenHub(options: {
   catalog: Catalog;
   pool: BackendPool;
+  checks: Checks;
   secret: string;
 }): Promise<{
   port: number;
   entry(agentId: string, runtime: string): McpServer;
   close(): Promise<void>;
 }> {
-  const { catalog, pool, secret } = options;
+  const { catalog, pool, checks, secret } = options;
 
   async function handle(
     agentId: string,
@@ -205,29 +215,33 @@ export async function listenHub(options: {
     const method = message.method ?? "";
     if (method === "initialize") {
       const servers = catalog.sharedFor(agentId);
-      const names = servers.map((server) => server.name).join(", ");
+      const said = lineOf(catalog, checks, servers);
       return {
         protocolVersion: "2025-03-26",
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: HUB_NAME, version: "0.1.0" },
         instructions:
-          names === ""
+          said === ""
             ? "No MCP server is ticked for this agent."
-            : `Tools of ${names}. A tool's name is the server, then the tool.`,
+            : `Tools of ${said}. A tool's name is the server, then the tool.`,
       };
     }
     if (method === "ping" || method === "notifications/initialized") return {};
     if (method === "tools/list") {
-      const { tools, servers } = await listed(catalog, pool, agentId);
+      const { tools, servers } = await listed(catalog, pool, checks, agentId);
       const demand = !search && tools.length > ON_DEMAND_OVER;
-      return { tools: demand ? onDemand(tools, servers) : fullTools(tools) };
+      return {
+        tools: demand
+          ? onDemand(tools, lineOf(catalog, checks, servers))
+          : fullTools(tools),
+      };
     }
     if (method === "tools/call") {
       const params = message.params ?? {};
       const name = typeof params.name === "string" ? params.name : "";
       const secrets = catalog.secretsFor(agentId);
       try {
-        const { tools } = await listed(catalog, pool, agentId);
+        const { tools } = await listed(catalog, pool, checks, agentId);
         if (name === "find_tools") {
           const query =
             typeof params.arguments === "object" && params.arguments !== null
@@ -273,7 +287,7 @@ export async function listenHub(options: {
       } catch (error) {
         const why = error instanceof Error ? error.message : "it failed";
         return toolError(
-          scrub(`The MCP server couldn't run ${name}: ${why}`, secrets),
+          scrubSecrets(`The MCP server couldn't run ${name}: ${why}`, secrets),
         );
       }
     }
@@ -357,7 +371,7 @@ export async function listenHub(options: {
           id: message.id,
           error: {
             code: -32603,
-            message: scrub(text, catalog.secretsFor(agentId)),
+            message: scrubSecrets(text, catalog.secretsFor(agentId)),
           },
         }),
       );

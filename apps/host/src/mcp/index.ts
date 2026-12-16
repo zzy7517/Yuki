@@ -5,11 +5,18 @@
  * it is ticked for. A new session of a ticked agent is given one router entry (`yuki-mcp`) beside
  * the task tools, plus any direct command, which that session starts in its project directory.
  * The same stdio command is one process. Tokens stay on the row; the view and the session entry
- * do not carry them. Nothing here reads or writes an agent's own MCP config.
+ * do not carry them.
+ *
+ * Nothing here writes a runtime's own MCP configuration. The files are read, to list what the
+ * runtimes already have and bring one of those into the catalog (`found.ts`), and the official
+ * MCP Registry is searched for servers to add (`market.ts`). Each server is checked by being
+ * asked for its tools (`check.ts`), and what a model is told of it is what its row says it is for.
  */
 import { randomBytes } from "node:crypto";
+import { homedir } from "node:os";
 import type { McpServer } from "@botiverse/oar";
 import type { McpServerView, McpTransport } from "@eta/client-contracts";
+import type { AgentRecord } from "../agents";
 import type { Wire } from "../pipe/wire-service";
 import type { Store } from "../store";
 import { type Args, op, publish } from "../wire";
@@ -22,8 +29,12 @@ import {
   spawnProcess,
   systemClock,
 } from "./backend";
-import { Catalog, type McpDraft } from "./catalog";
+import { Catalog, viewOf, type McpDraft, type McpRow } from "./catalog";
+import { Checks } from "./check";
+import { foundServers, requireFound, viewOf as foundView } from "./found";
 import { listenHub } from "./hub";
+import { Market } from "./market";
+import { sanitize } from "./names";
 import { type FetchLike, OAuth } from "./oauth";
 import type { SessionMcp } from "./session";
 
@@ -42,18 +53,26 @@ interface McpDeps {
   idleMs?: number;
   cwd?: string;
   now?: () => number;
+  /** The user's home and environment, as the runtimes' own configuration files are found from them. */
+  home?: string | undefined;
+  env?: Record<string, string | undefined> | undefined;
+  /** The agents, to know which runtimes are at work when a server is brought in. */
+  agents?: { list(): readonly AgentRecord[] } | undefined;
+  /** The MCP Registry's search; a test's own unless the real one. */
+  registry?: string | undefined;
 }
 
+/** `env` and `headers` as sent: strings, or `null` for a value that is to stay as it was saved. */
 function recordOf(
   value: unknown,
   label: string,
-): Record<string, string> | undefined {
+): Record<string, string | null> | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "object" || value === null || Array.isArray(value))
     throw new Error(`${label} must be an object of strings`);
-  const out: Record<string, string> = {};
+  const out: Record<string, string | null> = {};
   for (const [key, item] of Object.entries(value)) {
-    if (typeof item !== "string")
+    if (item !== null && typeof item !== "string")
       throw new Error(`${label} ${key} must be a string`);
     out[key] = item;
   }
@@ -79,6 +98,11 @@ function draftOf(args: Args, creating: boolean): McpDraft {
     args.raw("disabledTools") === undefined
       ? undefined
       : args.strings("disabledTools");
+  // A line, or `null` to clear it; left out, it stays as it was.
+  const said = args.raw("about");
+  if (said !== undefined && said !== null && typeof said !== "string")
+    throw new TypeError("mcp: about must be a line of text, or null");
+  const about = said as string | null | undefined;
   return {
     ...(name === undefined ? {} : { name }),
     ...(transport === undefined ? {} : { transport }),
@@ -99,6 +123,7 @@ function draftOf(args: Args, creating: boolean): McpDraft {
       ? {}
       : { direct: args.optionalBoolean("direct") }),
     ...(disabled === undefined ? {} : { disabledTools: disabled }),
+    ...(about === undefined ? {} : { about }),
   };
 }
 
@@ -113,39 +138,63 @@ export interface McpService extends SessionMcp {
  */
 export async function startMcp(deps: McpDeps): Promise<McpService> {
   const now = deps.now ?? Date.now;
+  const warn = deps.warn ?? (() => undefined);
+  const fetchImpl = deps.fetch ?? fetch;
+  const home = deps.home ?? homedir();
+  const env = deps.env ?? process.env;
   const catalog = new Catalog(deps.store, now);
-  const oauth = new OAuth(deps.fetch ?? fetch, now);
+  const oauth = new OAuth(fetchImpl, now);
   const pool = new BackendPool({
     catalog,
     oauth,
     spawn: deps.spawn ?? spawnProcess,
-    fetch: deps.fetch ?? fetch,
+    fetch: fetchImpl,
     clock: deps.clock ?? systemClock,
     idleMs: deps.idleMs ?? IDLE_MS,
     cwd: deps.cwd ?? poolCwd(),
   });
+  const checks = new Checks({ catalog, pool, now, warn });
+  const market = new Market({
+    fetch: fetchImpl,
+    now,
+    warn,
+    ...(deps.registry === undefined ? {} : { registry: deps.registry }),
+  });
   const secret = randomBytes(32).toString("hex");
-  const hub = await listenHub({ catalog, pool, secret });
+  const hub = await listenHub({ catalog, pool, checks, secret });
   const changed = (): void => {
     pool.retain(catalog.liveKeys());
     deps.wire.pushNow("mcp");
   };
+  checks.moved = changed;
+  oauth.moved = changed;
+
+  /** A row as the page sees it: what it says, and how its server was last checked. */
+  const view = (row: McpRow): McpServerView => ({
+    ...viewOf(row),
+    ...checks.state(row),
+    signIn: oauth.signInOf(row.id),
+  });
+  const views = (): McpServerView[] => catalog.rows().map(view);
 
   const offs = [
-    publish(deps.wire, "mcp", { list: () => catalog.list() }, { eager: true }),
+    publish(deps.wire, "mcp", { list: views }, { eager: true }),
     op(deps.wire, "mcp", "add", (args) => {
-      const server = catalog.add(draftOf(args, true));
+      const row = catalog.add(draftOf(args, true));
       changed();
-      return { server };
+      return { server: view(catalog.require(row.id)) };
     }),
     op(deps.wire, "mcp", "update", (args) => {
-      const server = catalog.update(args.string("id"), draftOf(args, false));
+      const id = args.string("id");
+      // What was found of the server is kept while it starts the same way: `Checks` compares.
+      const row = catalog.update(id, draftOf(args, false));
       changed();
-      return { server };
+      return { server: view(catalog.require(row.id)) };
     }),
     op(deps.wire, "mcp", "remove", (args) => {
       const id = args.string("id");
       catalog.remove(id);
+      checks.forget(id);
       changed();
       return { id };
     }),
@@ -164,10 +213,97 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       changed();
       return {};
     }),
+    // Asks servers, which may start them: a read that can take as long as a server is slow to.
+    op(
+      deps.wire,
+      "mcp",
+      "check",
+      async (args) => {
+        const ids =
+          args.raw("ids") === undefined ? undefined : args.strings("ids");
+        const rows = await checks.check(ids);
+        return { servers: rows.map(view) };
+      },
+      { unordered: true },
+    ),
+    op(
+      deps.wire,
+      "mcp",
+      "tools",
+      async (args) => {
+        const row = catalog.require(args.string("id"));
+        return await checks.tools(row);
+      },
+      { unordered: true },
+    ),
+    op(
+      deps.wire,
+      "mcp",
+      "reconnect",
+      async (args) => {
+        const row = catalog.require(args.string("id"));
+        return { health: await checks.reconnect(row) };
+      },
+      { unordered: true },
+    ),
+    op(deps.wire, "mcp", "found", () => {
+      const rows = catalog.rows();
+      return {
+        servers: foundServers(home, env)
+          .filter((one) => !rows.some((row) => sameServer(row, one)))
+          .map(foundView),
+      };
+    }),
+    op(deps.wire, "mcp", "import", (args) => {
+      const key = args.string("key");
+      const one = requireFound(foundServers(home, env), key);
+      const asked =
+        args.raw("agents") === undefined ? undefined : args.strings("agents");
+      const agents =
+        asked ??
+        (deps.agents ?? { list: () => [] })
+          .list()
+          .filter(
+            (agent) =>
+              !one.from.some((place) => place.runtime === agent.runtime),
+          )
+          .map((agent) => agent.id);
+      // Its name as the catalog may write it, and no other server's.
+      const taken = new Set(catalog.rows().map((row) => row.name));
+      const base = sanitize(one.name) || "server";
+      let name = base;
+      for (let n = 2; taken.has(name); n += 1) name = `${base}-${n}`;
+      const row = catalog.add({
+        name,
+        transport: one.transport,
+        ...(one.command === null ? {} : { command: one.command }),
+        args: one.args,
+        ...(Object.keys(one.env).length === 0 ? {} : { env: one.env }),
+        ...(one.url === null ? {} : { url: one.url }),
+        ...(Object.keys(one.headers).length === 0
+          ? {}
+          : { headers: one.headers }),
+        agents,
+      });
+      changed();
+      return { server: view(catalog.require(row.id)) };
+    }),
+    op(
+      deps.wire,
+      "mcp",
+      "market",
+      async (args) => ({
+        ...(await market.search(
+          args.optionalString("query") ?? "",
+          catalog.rows(),
+        )),
+      }),
+      { unordered: true },
+    ),
   ];
 
   return {
-    list: () => catalog.list(),
+    list: views,
     serversFor(agentId: string, runtime: string): McpServer[] {
       const shared = catalog.sharedFor(agentId);
       const direct = catalog.directFor(agentId);
@@ -185,9 +321,29 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       return out;
     },
     async stop(): Promise<void> {
+      checks.close();
       pool.stopAll();
+      oauth.close();
       for (const off of offs.reverse()) off();
       await hub.close();
     },
   };
+}
+
+/** Whether a catalog row is a server the runtimes have of their own: the same thing, started the same way. */
+function sameServer(
+  row: McpRow,
+  one: {
+    transport: string;
+    command: string | null;
+    args: string[];
+    url: string | null;
+  },
+): boolean {
+  return (
+    row.transport === one.transport &&
+    row.command === one.command &&
+    row.url === one.url &&
+    JSON.stringify(row.args) === JSON.stringify(one.args)
+  );
 }

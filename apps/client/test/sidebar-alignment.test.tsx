@@ -34,7 +34,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   expect(app.shows("text:SETSUNA")).toBe(false);
 
   const collapseIcon = app.layout("id:sidebar-collapse-icon")!;
-  const captainStatus = app.layout("text:Idle")!;
+  expect(app.shows("label:Captain")).toBe(false);
   const tasksBadge = app.layout("label:Tasks >> text:1")!;
   const newGroupIcon = app.layout("id:sidebar-new-group-icon")!;
   const groupTimeNow = app.layout("text:now")!;
@@ -42,7 +42,6 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
 
   const trailingBoxes = [
     collapseIcon,
-    captainStatus,
     tasksBadge,
     newGroupIcon,
     groupTimeNow,
@@ -76,18 +75,17 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   const chatIcon = app.layout("id:sidebar-nav-icon-chat")!;
   const tasksIcon = app.layout("id:sidebar-nav-icon-tasks")!;
   const prIcon = app.layout("id:sidebar-nav-icon-pr")!;
-  const routinesIcon = app.layout("id:sidebar-nav-icon-routines")!;
-  const pluginsIcon = app.layout("id:sidebar-nav-icon-plugins")!;
+  expect(app.shows("id:sidebar-nav-icon-routines")).toBe(false);
+  expect(app.shows("id:sidebar-nav-icon-plugins")).toBe(false);
   const groupsCaption = app.layout("text:Chats")!;
   const settingsIcon = app.layout("id:sidebar-nav-icon-settings")!;
 
   for (const box of [
     mark,
     chatIcon,
+    app.layout("id:sidebar-nav-icon-projects")!,
     tasksIcon,
     prIcon,
-    routinesIcon,
-    pluginsIcon,
     groupsCaption,
     settingsIcon,
   ]) {
@@ -130,7 +128,6 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
 
   const trailingBoxes = [
     app.layout("id:sidebar-collapse-icon")!,
-    app.layout("text:空闲")!,
     app.layout("label:任务 >> text:1")!,
     app.layout("id:sidebar-new-group-icon")!,
     app.layout("text:刚刚")!,

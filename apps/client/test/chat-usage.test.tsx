@@ -34,3 +34,13 @@ test("phone conversation info shows chat cumulative total and per-member spend a
   expect(pTexts).toContain("Spent 98.0k tok · $0.4150 · 76% cache");
   expect(pTexts).toContain("Spent 12.0k tok · 1 unpriced");
 });
+
+test("a single member has one bill, context and no empty plan or action menu", async () => {
+  const app = await open(fixture, { width: 834, height: 900, locale: "en-US" });
+  await app.waitFor("text:Chat cumulative");
+  expect(app.texts()).toContain("32%");
+  expect(app.texts().join(" ")).not.toContain("Spent ");
+  expect(app.texts()).not.toContain("Steps 0/0");
+  expect(app.shows("label:Inspect")).toBe(false);
+  expect(app.shows("label:Actions for Ada")).toBe(false);
+});

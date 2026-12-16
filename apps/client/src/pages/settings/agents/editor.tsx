@@ -29,7 +29,6 @@ import { localizedText, uiText } from "../../../i18n";
 import { createAgentForm } from "./form";
 import { AgentGeneral } from "./general";
 import { AgentInstructions } from "./instructions";
-import { AgentPlugins } from "./plugins";
 
 /** The editor dialog's height off phones, its header (taller on phones and when creating), its
  * tab column and a tab, and the footer when creating. */
@@ -41,7 +40,7 @@ const tabsWidth = 160;
 const tabRow = 32;
 const footerHeight = 52;
 
-const editorTabs = ["general", "instructions", "plugins"] as const;
+const editorTabs = ["general", "instructions"] as const;
 type AgentTab = (typeof editorTabs)[number];
 
 export function AgentEditor(props: AgentEditorProps) {
@@ -276,9 +275,6 @@ export function AgentEditor(props: AgentEditorProps) {
                 </If>
                 <If when={tab() === "instructions"}>
                   <AgentInstructions form={form} />
-                </If>
-                <If when={tab() === "plugins"}>
-                  <AgentPlugins form={form} />
                 </If>
                 <If when={!pinned() && tab() !== "general"}>{deleteRow()}</If>
               </SmoothScroll>

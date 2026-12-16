@@ -111,8 +111,91 @@ export interface ProjectSkillView {
   placements: SkillPlacementView[];
 }
 
+/**
+ * Where skills were looked for: a folder of the computer the library is on, or a repository at
+ * its ref. Passed back to `install` as it came.
+ */
+export type SkillFrom =
+  | { kind: "folder"; path: string }
+  | { kind: "git"; url: string; ref: string | null };
+
+/** A skill found inside what was pointed at. */
+export interface SkillCandidateView {
+  /** Passed back to `install` as it came: the skill's folder from what was pointed at (an empty string for the top of it). */
+  key: string;
+  name: string;
+  description: string;
+  /** A skill of the library already goes by this name. */
+  inLibrary: boolean;
+}
+
+/** What a look for skills found (`probe`). */
+export interface SkillProbeView {
+  from: SkillFrom;
+  candidates: SkillCandidateView[];
+}
+
+/** One folder a found skill is in: a runtime's own, by its name, or `agents` for `~/.agents/skills`. */
+export interface SkillFoundPlace {
+  where: string;
+  /** The path, as it stands in that folder: the skill's own, or a link to it. */
+  path: string;
+}
+
+/**
+ * A skill the agents already have in a skills folder of their own, which the library does not:
+ * not this host's own placement, and no skill of the library goes by its name.
+ */
+export interface SkillFoundView {
+  /** The skill's own folder, absolute; passed back to `importSkill` as it came. */
+  key: string;
+  name: string;
+  description: string;
+  in: SkillFoundPlace[];
+}
+
+/** A file of a skill's folder. */
+export interface SkillFileView {
+  /** From the skill's folder, with `/` between names. */
+  path: string;
+  size: number;
+}
+
+/** A skill skills.sh lists, as Discover shows it. */
+export interface SkillMarketView {
+  /** `owner/repo/skill`. */
+  id: string;
+  /** The skill's folder in its repository. */
+  name: string;
+  /** The repository it is in, as `owner/repo`. */
+  by: string | null;
+  installs: number | null;
+  /** The name of the one in the library that is this same skill; null when there is none. */
+  have: string | null;
+  /** One of the most installed, which the host names before anything is searched. */
+  featured: boolean;
+}
+
 export interface SkillLibraryResults {
   add: { skill: SkillView };
+  probe: SkillProbeView;
+  /** Those brought in, and those not, each with why. */
+  install: {
+    skills: SkillView[];
+    failed: { key: string; why: string }[];
+  };
+  found: { skills: SkillFoundView[] };
+  importSkill: { skill: SkillView };
+  create: { skill: SkillView };
+  files: { files: SkillFileView[] };
+  readFile: { path: string; text: string };
+  checkUpdates: { skills: SkillView[] };
+  updateAll: {
+    skills: SkillView[];
+    failed: { id: string; why: string }[];
+  };
+  /** `error` says why skills.sh's part of the answer is missing. */
+  market: { skills: SkillMarketView[]; error: string | null };
   remove: { id: string };
   /** `SKILL.md` as it is in the library. */
   read: { text: string };
@@ -150,4 +233,26 @@ export interface SkillLibraryArgs {
   applyUpdate: { id: string; replaceEdited?: boolean };
   addToProject: { projectId: string; id: string };
   removeFromProject: { projectId: string; id: string };
+  /** `where`: a folder on this computer (with `~` as the home), `owner/repo`, or any address a
+   * repository is fetched from. */
+  probe: { where: string };
+  /** Those of a probe's candidates to bring in, by their `key`; a key already in the library is
+   * skipped. */
+  install: { from: SkillFrom; keys: string[] };
+  found: Record<string, never>;
+  /** The skill is copied into the library; what stood in the agents' folders goes to the
+   * originals (`<data dir>/skill-origins`), and a link to the library's copy stands where it was. */
+  importSkill: { key: string };
+  /** A skill's folder is made in the library, with a `SKILL.md` that says its name and what it
+   * is for. */
+  create: { name: string; description?: string };
+  files: { id: string };
+  /** A text file of the skill's folder, by its path from it. */
+  readFile: { id: string; path: string };
+  checkUpdates: Record<string, never>;
+  /** Every skill with an update waiting is updated; those changed in the library are refused
+   * unless `replaceEdited`. */
+  updateAll: { replaceEdited?: boolean };
+  /** `query` left out or blank: the most installed. */
+  market: { query?: string };
 }

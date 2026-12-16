@@ -25,11 +25,10 @@ import { useLoadState } from "../../../services/load-status";
 import { problemText } from "../../../services/problem-text";
 import { emptyStyle, SectionHeader } from "../section";
 import { MachineDetail, machineSystem } from "./machine-detail";
-import { RemoveMachine, RenameMachine } from "./machine-dialogs";
-import { useMachineUpdate } from "./machine-update";
+import { RemoveMachine } from "./machine-dialogs";
 
 /** A machine's status column: wider while it updates, for the progress. */
-const statusWidth = { updating: 160, idle: 100 } as const;
+const statusWidth = { idle: 100 } as const;
 
 export function machineStatus(item: MachineView) {
   if (item.status === "pending") return uiText("machinePending");
@@ -46,15 +45,7 @@ function MachineRow(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const dialog = signal<"" | "menu" | "rename" | "remove">("");
-  const machineUpdate = useMachineUpdate(() => props.item);
-  const updating = machineUpdate.pressed;
-  const update = machineUpdate.start;
-  const updatable = () =>
-    props.item.kind === "daemon" &&
-    props.item.install === "service" &&
-    props.item.status === "online" &&
-    (props.item.build === "outdated" || !!props.item.updateError);
+  const dialog = signal<"" | "menu" | "remove">("");
   const metadata = () =>
     [
       props.item.kind === "primary" && uiText("machinePrimary"),
@@ -73,19 +64,13 @@ function MachineRow(props: {
       style={{
         ...row,
         height: props.phone ? space[16] : space[20],
-        width: props.phone
-          ? undefined
-          : machineUpdate.state()
-            ? statusWidth.updating
-            : statusWidth.idle,
+        width: props.phone ? undefined : statusWidth.idle,
         gap: space[4],
       }}
     >
       <StatusDot
         color={
-          machineUpdate.tone()
-            ? c()[machineUpdate.tone()!]
-            : props.item.status === "offline"
+          props.item.status === "offline"
               ? c().strong
               : props.item.status === "pending" ||
                   props.item.build === "outdated" ||
@@ -95,7 +80,7 @@ function MachineRow(props: {
         }
       />
       <Label variant="small" tone="mutedInk">
-        {machineUpdate.label() ?? machineStatus(props.item)}
+        {machineStatus(props.item)}
       </Label>
     </View>
   );
@@ -108,15 +93,6 @@ function MachineRow(props: {
   const sheetActions = (): SheetAction[] =>
     (
       [
-        host.can("machines.rename") && {
-          label: uiText("machineMenuRename"),
-          run: () => dialog.set("rename"),
-        },
-        updatable() && {
-          label: uiText("machineMenuUpdate"),
-          disabled: updating(),
-          run: () => void update(),
-        },
         props.item.kind !== "primary" && {
           label: uiText("machineMenuRemove"),
           run: () => dialog.set("remove"),
@@ -186,19 +162,6 @@ function MachineRow(props: {
                 // The row under it is already highlighted: a step darker, so the menu reads as its own target.
                 triggerHoverStyle={{ backgroundColor: c().border }}
               >
-                <If when={host.can("machines.rename")}>
-                  <ActionItem
-                    label={uiText("machineMenuRename")}
-                    onSelect={() => dialog.set("rename")}
-                  />
-                </If>
-                <If when={updatable()}>
-                  <ActionItem
-                    label={uiText("machineMenuUpdate")}
-                    disabled={updating()}
-                    onSelect={() => void update()}
-                  />
-                </If>
                 <If when={props.item.kind !== "primary"}>
                   <MenuRule
                     style={{
@@ -226,40 +189,6 @@ function MachineRow(props: {
             />
           </If>
         </View>
-        <If
-          when={
-            machineUpdate.state() === "failed"
-              ? problemText(props.item.updateError ?? "")
-              : undefined
-          }
-        >
-          {(reason) => (
-            <View
-              testID="machine-update-failure"
-              style={{
-                // Under the title: the row's inset, the icon's box and the gap after it.
-                paddingLeft:
-                  space[16] + (props.phone ? control.md : space[24]) + space[8],
-                paddingRight: space[16],
-                paddingBottom: space[8],
-                gap: space[8],
-                ...(props.phone ? {} : { ...row, alignItems: "flex-start" }),
-              }}
-            >
-              <Label variant="small" tone="mutedInk" style={{ flex: 1 }}>
-                {reason()}
-              </Label>
-              <If when={updatable() && host.can("machines.upgrade")}>
-                <Button
-                  label={uiText("updateTryAgain")}
-                  size={props.phone ? control.touch : undefined}
-                  disabled={updating()}
-                  onPress={() => void update()}
-                />
-              </If>
-            </View>
-          )}
-        </If>
       </View>
       <If when={dialog() === "menu"}>
         <Modal
@@ -299,13 +228,6 @@ function MachineRow(props: {
             </Each>
           </View>
         </Modal>
-      </If>
-      <If when={dialog() === "rename"}>
-        <RenameMachine
-          item={props.item}
-          phone={props.phone}
-          onClose={() => dialog.set("")}
-        />
       </If>
       <If when={dialog() === "remove"}>
         <RemoveMachine

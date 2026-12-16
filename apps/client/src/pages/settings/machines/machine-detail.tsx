@@ -24,7 +24,6 @@ import { TaskGlyph } from "../../tasks/status";
 import { EntityRow, leadingBoxWidth, SectionHeader } from "../section";
 import { SettingRow } from "../setting-row";
 import { RemoveMachine } from "./machine-dialogs";
-import { useMachineUpdate } from "./machine-update";
 import { machineStatus } from "./machines";
 
 /** A machine's detail dialog off phones. */
@@ -40,8 +39,6 @@ export function MachineDetail(props: {
   const c = colors();
   const fingerprint = signal("");
   const removing = signal(false);
-  const busy = signal(false);
-  const machineUpdate = useMachineUpdate(() => props.item);
   const pending = () => props.item.status === "pending";
   const candidates = () =>
     host.tasks().filter((item) => item.status === "in_progress");
@@ -90,19 +87,6 @@ export function MachineDetail(props: {
     borderBottomWidth: 1,
     borderColor: c().border,
   });
-  const upgrade = () =>
-    (props.item.kind === "daemon" &&
-      props.item.install === "service" &&
-      props.item.status === "online" &&
-      (props.item.build === "outdated" || !!props.item.updateError)) ||
-    machineUpdate.state() === "updating";
-  async function act(action: () => Promise<unknown>, onSuccess?: () => void) {
-    if (busy()) return;
-    busy.set(true);
-    const result = await host.action(action);
-    busy.set(false);
-    if (result !== undefined) onSuccess?.();
-  }
   return (
     <Modal
       title={props.item.name}
@@ -290,56 +274,6 @@ export function MachineDetail(props: {
           </Label>
         </If>
       </SmoothScroll>
-      <If when={pending() || upgrade()}>
-        <View
-          style={{
-            paddingHorizontal: space[16],
-            paddingVertical: space[8],
-            borderTopWidth: 1,
-            borderColor: c().border,
-          }}
-        >
-          <If
-            when={pending()}
-            else={
-              <Button
-                label={
-                  machineUpdate.state() === "updating"
-                    ? machineUpdate.label()!
-                    : props.phone && host.upgradeCheck()?.version
-                      ? uiText("updateMachineTo", {
-                          version: host.upgradeCheck()!.version,
-                        })
-                      : uiText("updateMachine")
-                }
-                tone="primary"
-                size={props.phone ? control.lg : undefined}
-                style={props.phone ? { alignSelf: "stretch" } : undefined}
-                disabled={busy() || machineUpdate.state() === "updating"}
-                onPress={() => void machineUpdate.start()}
-              />
-            }
-          >
-            <Button
-              label={uiText("approve")}
-              tone="primary"
-              size={props.phone ? control.lg : undefined}
-              style={props.phone ? { alignSelf: "stretch" } : undefined}
-              disabled={busy() || !fingerprint().trim()}
-              onPress={() =>
-                void act(
-                  () =>
-                    host.call("machines", "approve", {
-                      machineId: props.item.id,
-                      fingerprint: fingerprint().trim(),
-                    }),
-                  () => fingerprint.set(""),
-                )
-              }
-            />
-          </If>
-        </View>
-      </If>
       <If when={removing()}>
         <RemoveMachine
           item={props.item}

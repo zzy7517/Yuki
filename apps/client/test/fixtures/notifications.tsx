@@ -1,4 +1,4 @@
-import type { PluginView, UpgradeStatusView } from "@eta/client-contracts";
+import type { UpgradeStatusView } from "@eta/client-contracts";
 import type { Layout } from "../../src/components";
 import type { ViewedPicture } from "../../src/components/picture-viewer";
 import type { ProgressHandle } from "../../src/components/progress-notification";
@@ -9,6 +9,7 @@ import {
   Fonts,
   Label,
   Modal,
+  NativeDialog,
   palette,
   Palette,
   row,
@@ -21,8 +22,6 @@ import { startProgress } from "../../src/components/progress-notification";
 import { showToast } from "../../src/components/toast";
 import { space } from "../../src/components/tokens";
 import { InviteAgents } from "../../src/pages/chat/members";
-import { HostRestartScreen } from "../../src/pages/connection/host-restart";
-import { ConfigurePlugin } from "../../src/pages/plugins/configure";
 import { createHost, Host } from "../../src/services/host";
 
 const tinyPng =
@@ -37,44 +36,9 @@ const samplePictures: ViewedPicture[] = [
   },
 ];
 
-const samplePlugin: PluginView = {
-  name: "eta-docs",
-  version: "1.2.0",
-  description: "Documentation connector",
-  source: { kind: "local", path: "/plugins/eta-docs" },
-  enabled: true,
-  state: "needs_config",
-  problem: null,
-  reports: [],
-  skills: [],
-  servers: [],
-  requires: [],
-  machines: [],
-  fields: [
-    {
-      name: "autoSync",
-      title: "Auto-sync docs",
-      description: "Sync workspace markdown automatically",
-      type: "boolean",
-      required: false,
-      secret: false,
-      agent: "none",
-      set: false,
-      default: false,
-      value: false,
-      level: "none",
-      levels: ["none"],
-      issue: null,
-    },
-  ],
-  headers: [],
-  agents: [],
-};
-
 function Fixture(props: {
   scene: string;
   themeOverride: "light" | "dark" | null;
-  tabletConfigure: boolean;
 }) {
   const host = createHost();
   const layout = (): Layout =>
@@ -125,7 +89,7 @@ function Fixture(props: {
   const focusedClosed = signal(0);
   const nestedOverlayClosed = signal(0);
   const nestedFocusedClosed = signal(0);
-  const configureClosed = signal(0);
+  const paddedClosed = signal(0);
   const membersClosed = signal(0);
   const lightboxClosed = signal(0);
 
@@ -134,7 +98,7 @@ function Fixture(props: {
   const focusedModalOpen = signal(false);
   const nestedOverlayOpen = signal(false);
   const nestedFocusedOpen = signal(false);
-  const configureOpen = signal(false);
+  const paddedOpen = signal(false);
   const membersOpen = signal(false);
   const lightboxIndex = signal<number | undefined>(undefined);
   const slowOverlayModalOpen = signal(false);
@@ -270,7 +234,7 @@ function Fixture(props: {
                 <If when={props.scene === "interactive"}>
                   <View style={{ gap: space[8] }}>
                     <Label>
-                      {`Undo:${undoCount()} Cancel:${cancelCount()} Open:${openCount()} ModalClosed:${modalClosed()} PhoneInlineClosed:${phoneInlineClosed()} FocusedClosed:${focusedClosed()} NestedOverlayClosed:${nestedOverlayClosed()} NestedFocusedClosed:${nestedFocusedClosed()} ConfigureClosed:${configureClosed()} MembersClosed:${membersClosed()} LightboxClosed:${lightboxClosed()}`}
+                      {`Undo:${undoCount()} Cancel:${cancelCount()} Open:${openCount()} ModalClosed:${modalClosed()} PhoneInlineClosed:${phoneInlineClosed()} FocusedClosed:${focusedClosed()} NestedOverlayClosed:${nestedOverlayClosed()} NestedFocusedClosed:${nestedFocusedClosed()} PaddedClosed:${paddedClosed()} MembersClosed:${membersClosed()} LightboxClosed:${lightboxClosed()}`}
                     </Label>
                     {triggerControls("Root")}
                     <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
@@ -297,8 +261,8 @@ function Fixture(props: {
                         onPress={() => focusedModalOpen.set(true)}
                       />
                       <Button
-                        label="Open ConfigurePlugin"
-                        onPress={() => configureOpen.set(true)}
+                        label="Open padded dialog"
+                        onPress={() => paddedOpen.set(true)}
                       />
                       <Button
                         label="Open InviteAgents"
@@ -307,21 +271,6 @@ function Fixture(props: {
                       <Button
                         label="Open Lightbox"
                         onPress={() => lightboxIndex.set(0)}
-                      />
-                      <Button
-                        label="Open HostRestartScreen"
-                        onPress={() => {
-                          const status: UpgradeStatusView = {
-                            id: "u-restart",
-                            state: "running",
-                            phase: "restarting",
-                            from: "0.9.0",
-                            to: "0.9.1",
-                            startedAt: Date.now(),
-                            log: [],
-                          };
-                          host.upgrade.set(status);
-                        }}
                       />
                       <Button
                         label="Schedule notifications"
@@ -461,18 +410,21 @@ function Fixture(props: {
                 </Modal>
               </If>
 
-              <If when={configureOpen()}>
-                <ConfigurePlugin
-                  item={samplePlugin}
-                  phone={false}
-                  tablet={props.tabletConfigure}
-                  onClose={() => {
-                    configureOpen.set(false);
-                    configureClosed.update((n) => n + 1);
-                  }}
-                />
+              <If when={paddedOpen()}>
+                <NativeDialog
+                  accessibilityLabel="Padded dialog"
+                  animation="none"
+                  style={{ paddingTop: 56 }}
+                >
+                  <Button
+                    label="Close"
+                    onPress={() => {
+                      paddedOpen.set(false);
+                      paddedClosed.update((n) => n + 1);
+                    }}
+                  />
+                </NativeDialog>
               </If>
-
               <If when={membersOpen()}>
                 <InviteAgents
                   conversationId="group-1"
@@ -495,8 +447,6 @@ function Fixture(props: {
                   lightboxIndex.set(next);
                 }}
               />
-
-              <HostRestartScreen onConnect={() => {}} />
             </SafeArea>
             <NotificationHost />
           </Screen.Provider>
@@ -506,16 +456,12 @@ function Fixture(props: {
   );
 }
 
-void Promise.all([
-  Storage.getItem("scene"),
-  Storage.getItem("theme"),
-  Storage.getItem("tabletConfigure"),
-]).then(([scene, theme, tabletConfigure]) =>
-  mount(() => (
-    <Fixture
-      scene={scene ?? "interactive"}
-      themeOverride={theme === "light" || theme === "dark" ? theme : null}
-      tabletConfigure={tabletConfigure === "1"}
-    />
-  )),
+void Promise.all([Storage.getItem("scene"), Storage.getItem("theme")]).then(
+  ([scene, theme]) =>
+    mount(() => (
+      <Fixture
+        scene={scene ?? "interactive"}
+        themeOverride={theme === "light" || theme === "dark" ? theme : null}
+      />
+    )),
 );

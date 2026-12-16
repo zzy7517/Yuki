@@ -73,7 +73,6 @@ function Fixture(props: {
           onCreated={(agent) =>
             void openAgentChat(host, agent).then((id) => opened.set(id ?? ""))
           }
-          onModelServices={noop}
         />
         <NotificationHost />
       </View>

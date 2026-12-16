@@ -163,6 +163,8 @@ export interface World {
   backups(): string[];
   /** The skills folder a runtime reads, in the test's home. */
   root(runtime: string): string;
+  /** The originals: what was taken over from the agents' folders, by name, sorted. */
+  origins(): string[];
   /** A client, connected. */
   client(): Client;
   /** What the library shows now. */
@@ -210,6 +212,10 @@ export interface WorldOptions {
     | { fetchMs?: number; remoteMs?: number; askMs?: number }
     | undefined;
   now?: (() => number) | undefined;
+  /** How skills.sh is asked; the real one unless a test answers it. */
+  fetch?: typeof fetch | undefined;
+  /** Where skills.sh is; the real one unless a test says. */
+  marketBase?: string | undefined;
 }
 
 /** A wire whose frames go out as soon as they are marked (a test has no time to wait out a floor). */
@@ -286,6 +292,10 @@ export async function world(options: WorldOptions = {}): Promise<World> {
         ? {}
         : { githubBase: options.githubBase }),
       ...(options.timeouts === undefined ? {} : { timeouts: options.timeouts }),
+      ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+      ...(options.marketBase === undefined
+        ? {}
+        : { marketBase: options.marketBase }),
     };
     skills = await startSkills(deps);
   };
@@ -315,6 +325,14 @@ export async function world(options: WorldOptions = {}): Promise<World> {
       }
     },
     root: (runtime) => join(home, ...ROOTS[runtime]!),
+    /** The originals: skills taken over from the agents' folders, by name, sorted. */
+    origins: () => {
+      try {
+        return readdirSync(join(dataDir, "skill-origins")).sort();
+      } catch {
+        return [];
+      }
+    },
     client(): Client {
       const id = ++sockets;
       const box: ServerFrame[] = [];

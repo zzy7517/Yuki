@@ -5,6 +5,13 @@
 export const workspacesMessages = {
   workspacesRules: ["When a worktree goes", "工作区什么时候删"],
   workspacesList: ["Worktrees", "工作区列表"],
+  cleanupHistory: ["View history", "查看历史"],
+  cleanupCounts: [
+    "{{removed}} removed, {{kept}} kept, {{failed}} failed",
+    "删除 {{removed}} 个，保留 {{kept}} 个，失败 {{failed}} 个",
+  ],
+  cleanupWithErrors: ["Completed with errors", "清理有误"],
+  cleanupRemoved: ["Removed", "已删除"],
   workspacesReport: ["Tidying", "清理记录"],
   workspacesRuleFinished: [
     "A finished task's worktree goes",

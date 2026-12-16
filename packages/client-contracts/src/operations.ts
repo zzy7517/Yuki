@@ -109,7 +109,20 @@ export const OPERATION_ACTIONS = {
     "archiveCompleted",
     "archiveAll",
   ],
-  mcp: ["add", "update", "remove", "login", "completeLogin", "logout"],
+  mcp: [
+    "add",
+    "update",
+    "remove",
+    "login",
+    "completeLogin",
+    "logout",
+    "check",
+    "tools",
+    "reconnect",
+    "found",
+    "import",
+    "market",
+  ],
   places: [
     "capabilities",
     "resolve",
@@ -135,6 +148,16 @@ export const OPERATION_ACTIONS = {
     "applyUpdate",
     "addToProject",
     "removeFromProject",
+    "probe",
+    "install",
+    "found",
+    "importSkill",
+    "create",
+    "files",
+    "readFile",
+    "checkUpdates",
+    "updateAll",
+    "market",
   ],
   sessions: [
     "subagent",
@@ -533,7 +556,7 @@ export interface SessionArgs {
   };
   exportVoyage: { session: string; confirmed: boolean };
   nativeActions: { session: string };
-  fork: { session: string; name: string };
+  fork: { session: string; name: string; messageId?: string };
   sideQuestion: { session: string; question: string };
   structuredOutput: { session: string; prompt: string; schema: string };
   setGoal: {

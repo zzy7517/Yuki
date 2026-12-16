@@ -122,6 +122,7 @@ export function puppet(runtime = "pi") {
     } as unknown as RawEvent);
   const session = {
     id: "native-1",
+    capabilities: { attribution: "opaque" },
     usage: () => ({ value: { total: null }, seq }),
     contextUsage: () => ({ value: null, seq }),
     effort: () => ({ value: null, seq }),

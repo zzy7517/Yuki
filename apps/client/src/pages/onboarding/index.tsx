@@ -27,8 +27,6 @@ import {
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
-import { AddSource } from "../settings/models/add-source";
-import { ProviderDetail } from "../settings/models/provider-detail";
 import { PersonaStep } from "./persona-step";
 import { WelcomeStep } from "./welcome";
 
@@ -236,127 +234,6 @@ export function Onboard(props: { phone: boolean; onClose: () => void }) {
           <If when={step() === 0}>
             <WelcomeStep phone={props.phone} />
           </If>
-          <If when={step() === 1}>
-            <View
-              style={{
-                padding: space[16],
-                paddingTop: space[24],
-                gap: space[4],
-              }}
-            >
-              <Label variant="subtitle" weight={weight.strong}>
-                {uiText("whichModelShouldYourAgentsUse")}
-              </Label>
-              <Label tone="mutedInk">
-                {sources().length
-                  ? uiText(
-                      sources().length > 1 ? "areConnected" : "isConnected",
-                      {
-                        names: listText(
-                          sources().map((source) => source.name ?? source.id),
-                        ),
-                      },
-                    )
-                  : uiText("aSubscriptionAProviderApiKey")}
-              </Label>
-            </View>
-            <View
-              style={{
-                paddingHorizontal: space[16],
-                paddingBottom: space[24],
-                gap: space[8],
-              }}
-            >
-              <Each of={sources()} key={(source) => source.id}>
-                {(source) => (
-                  <View
-                    role="button"
-                    accessibilityLabel={source().name ?? source().id}
-                    onPress={() => detail.set(source().id)}
-                    hoverStyle={{ backgroundColor: c().selected }}
-                    style={{
-                      ...row,
-                      alignItems: "flex-start",
-                      gap: space[8],
-                      paddingVertical: space[8],
-                      paddingHorizontal: space[12],
-                      borderWidth: 1,
-                      borderColor: c().border,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <View
-                      style={{
-                        width: space[24],
-                        height: space[24],
-                        flexShrink: 0,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        borderWidth: 1,
-                        borderColor: c().strong,
-                      }}
-                    >
-                      <Icon name="plugins" size={icon.md} />
-                    </View>
-                    <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
-                      <Label weight={weight.regular}>
-                        {source().name ?? source().id}
-                      </Label>
-                      <Label variant="small" tone="muted">
-                        {[
-                          ...(source().hasApiKey
-                            ? [uiText("sourceApiKey")]
-                            : []),
-                          uiText("sourceModelCount", {
-                            count: source().models.length,
-                          }),
-                        ].join(" · ")}
-                      </Label>
-                    </View>
-                    <View
-                      style={{
-                        ...row,
-                        width: sourceStateWidth,
-                        height: space[20],
-                        gap: space[4],
-                        flexShrink: 0,
-                      }}
-                    >
-                      <StatusDot
-                        color={source().models.length ? c().green : c().warning}
-                      />
-                      <Label variant="small" tone="mutedInk">
-                        {source().models.length
-                          ? uiText("working2")
-                          : uiText("needsAttention")}
-                      </Label>
-                    </View>
-                    <View style={{ marginTop: space[2] }}>
-                      <Icon name="right" size={icon.md} tone="mutedInk" />
-                    </View>
-                  </View>
-                )}
-              </Each>
-              <Button
-                label={uiText("addSource")}
-                icon="plus"
-                tone={sources().length ? "ghost" : "primary"}
-                size={
-                  sources().length
-                    ? control.sm
-                    : props.phone
-                      ? phoneButton
-                      : control.md
-                }
-                onPress={() => adding.set(true)}
-                style={{
-                  alignSelf: "flex-start",
-                  gap: space[4],
-                  paddingHorizontal: sources().length ? 0 : space[12],
-                }}
-              />
-            </View>
-          </If>
           <If when={step() === 2}>
             <PersonaStep
               phone={props.phone}
@@ -515,18 +392,8 @@ export function Onboard(props: { phone: boolean; onClose: () => void }) {
                 label={uiText("getStarted")}
                 tone="primary"
                 size={props.phone ? phoneButton : undefined}
-                onPress={() => step.set(1)}
-                style={footerButton()}
-              />
-            </If>
-            <If when={step() === 1}>
-              <Button
-                label={uiText("nextStep")}
-                tone="primary"
-                size={props.phone ? phoneButton : undefined}
-                disabled={!chosenModel()}
                 onPress={() => step.set(2)}
-                style={footerButton(!chosenModel())}
+                style={footerButton()}
               />
             </If>
             <If when={step() === 2}>
@@ -557,27 +424,6 @@ export function Onboard(props: { phone: boolean; onClose: () => void }) {
           </View>
         </View>
       </Modal>
-      <If when={detail()}>
-        <Modal
-          title={
-            sources().find((source) => source.id === detail())?.name ?? detail()
-          }
-          phone={props.phone}
-          width={dialogWidth.xl}
-          height={props.phone ? providerHeight.phone : providerHeight.other}
-          hideHeader
-          onClose={() => detail.set("")}
-        >
-          <ProviderDetail
-            id={detail()}
-            phone={props.phone}
-            onClose={() => detail.set("")}
-          />
-        </Modal>
-      </If>
-      <If when={adding()}>
-        <AddSource phone={props.phone} onClose={() => adding.set(false)} />
-      </If>
     </>
   );
 }

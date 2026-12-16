@@ -189,3 +189,28 @@ test("a directory git cannot read goes as plain files only on the user's word", 
   );
   await app.waitUntil(() => !app.shows(dialog));
 });
+
+test("cleanup history moves between recorded runs without requesting a cleanup", async () => {
+  const app = await open(fixture, {
+    width: 1024,
+    height: 1600,
+    locale: "en-US",
+    platform: "web",
+    urlScheme: "eta://fixture/history",
+  });
+  await app.waitFor("label:View history");
+  await app.press("label:View history");
+  await app.waitFor("label:0 removed, 0 kept, 1 failed");
+  expect(shows(app, "4s")).toBe(true);
+  await app.press("label:0 removed, 0 kept, 1 failed");
+  await app.waitFor("text:Directory busy");
+  await app.press("label:Next item");
+  await app.waitFor("text:task:1");
+  expect(shows(app, "Directory busy")).toBe(false);
+  await app.press("label:Previous item");
+  await app.waitFor("text:Directory busy");
+  await app.press("label:Back");
+  await app.waitFor("label:1 removed, 0 kept, 0 failed");
+  await app.press("label:Close");
+  await app.waitFor("text:Calls: 0");
+});

@@ -180,12 +180,11 @@ function Fixture() {
           else={
             <View style={{ width: 400, flex: 1 }}>
               <ConversationMembers
-                members={members}
+                members={layout() === "tablet" ? members.slice(0, 1) : members}
                 group
                 info={info}
                 expandedSession=""
                 onToggleSteps={noop}
-                onInspect={noop}
                 onInvite={noop}
                 onRemove={noop}
               />
@@ -196,7 +195,7 @@ function Fixture() {
             id={info.id}
             name={info.name}
             projects={["Yuki"]}
-            members={members}
+            members={layout() === "tablet" ? members.slice(0, 1) : members}
             onClose={noop}
             onInspect={noop}
             onTask={noop}

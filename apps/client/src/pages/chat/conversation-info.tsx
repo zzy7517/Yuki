@@ -157,7 +157,11 @@ export function PhoneConversationInfo(props: {
           {(member) => (
             <MemberRow
               member={member()}
-              usage={memberUsageOf(member().agentId)}
+              usage={
+                props.members.length > 1
+                  ? memberUsageOf(member().agentId)
+                  : undefined
+              }
               onInspect={(session) =>
                 props.onInspect({ id: member().agentId, session })
               }

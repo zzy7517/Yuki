@@ -37,7 +37,6 @@ import { showToast, undoMs } from "../components/toast";
 import { inboxOpenUnread } from "../services/inbox-trail";
 import { chatUnreadTotal, formatUnread, unreadCap } from "../services/unread";
 import { UnreadPill } from "../ui";
-import { CaptainCard, RailCaptain } from "./captain";
 import { InboxSection } from "./inbox-section";
 import { ChatList } from "./chat-list";
 import { classic, classicEdge, Skin } from "../components/window-style";
@@ -381,22 +380,6 @@ export function DesktopSidebar(
             </View>
           </If>
         </View>
-      </If>
-      <If when={features.captain()}>
-        <If
-          when={props.collapsed}
-          else={
-            <CaptainCard
-              selected={props.page === "captain"}
-              onPress={() => props.onNavigate("captain")}
-            />
-          }
-        >
-          <RailCaptain
-            selected={props.page === "captain"}
-            onPress={() => props.onNavigate("captain")}
-          />
-        </If>
       </If>
       <View
         web={{ element: "nav" }}

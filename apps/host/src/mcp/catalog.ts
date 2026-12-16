@@ -46,22 +46,31 @@ export interface McpRow {
   disabledTools: string[];
   authRequired: boolean;
   auth: OAuthTokens | null;
+  /** What it is for, in a line; null when nothing says. */
+  about: string | null;
   createdAt: number;
   updatedAt: number;
 }
 
+/**
+ * What is written to a row. A record sent whole (`env`, `headers`) is the whole set after the
+ * write: a name left out is gone, and on an update a value of `null` keeps what was saved under
+ * that name, since the page is never told a saved value.
+ */
 export interface McpDraft {
   name?: string;
   transport?: McpTransport;
   command?: string | null;
   args?: string[];
-  env?: Record<string, string>;
+  env?: Record<string, string | null>;
   url?: string | null;
-  headers?: Record<string, string>;
+  headers?: Record<string, string | null>;
   agents?: string[];
   enabled?: boolean;
   direct?: boolean;
   disabledTools?: string[];
+  /** A line of at most 200 characters; `null` clears it. */
+  about?: string | null;
 }
 
 interface SqlRow {
@@ -79,6 +88,7 @@ interface SqlRow {
   disabled_tools: string;
   auth_required: number;
   auth: string | null;
+  about: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -152,13 +162,22 @@ function read(row: SqlRow): McpRow {
     disabledTools: jsonStrings(row.disabled_tools),
     authRequired: row.auth_required === 1,
     auth: parseAuth(row.auth),
+    about: row.about ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
-/** What the settings page is allowed to see. No header value, no env value, no token. */
-export function viewOf(row: McpRow): McpServerView {
+/**
+ * What the settings page is allowed to see of a row. No header value, no env value, no token.
+ * How the server was last checked is not on the row: the service adds it (`mcp/check.ts`).
+ */
+export type McpRowView = Omit<
+  McpServerView,
+  "health" | "checking" | "running" | "retryAt" | "signIn"
+>;
+
+export function viewOf(row: McpRow): McpRowView {
   const auth: McpAuthState =
     row.transport === "stdio"
       ? "none"
@@ -176,12 +195,40 @@ export function viewOf(row: McpRow): McpServerView {
     command: row.transport === "stdio" ? row.command : null,
     args: row.transport === "stdio" ? row.args : [],
     hasEnv: row.transport === "stdio" && Object.keys(row.env).length > 0,
+    envNames: row.transport === "stdio" ? Object.keys(row.env) : [],
+    updatedAt: row.updatedAt,
     url: row.transport === "stdio" ? null : row.url,
     headerNames: row.transport === "stdio" ? [] : Object.keys(row.headers),
     agents: row.agents,
     disabledTools: row.disabledTools,
     auth,
+    about: row.about,
   };
+}
+
+/** A text with what must not be said back taken out of it: each value is replaced by an ellipsis. */
+export function scrubSecrets(text: string, secrets: readonly string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret.length < 8) continue;
+    out = out.split(secret).join("…");
+  }
+  return out;
+}
+
+/** What a row keeps that must not be said back: its variables' and headers' values, and its tokens. */
+export function secretsOf(row: McpRow): string[] {
+  const secrets: string[] = [];
+  for (const value of Object.values(row.env)) secrets.push(value);
+  for (const value of Object.values(row.headers)) secrets.push(value);
+  if (row.auth !== null) {
+    secrets.push(row.auth.accessToken);
+    if (row.auth.refreshToken !== undefined)
+      secrets.push(row.auth.refreshToken);
+    if (row.auth.clientSecret !== undefined)
+      secrets.push(row.auth.clientSecret);
+  }
+  return secrets.filter((secret) => secret.length >= 8);
 }
 
 function checkName(name: string): void {
@@ -227,6 +274,40 @@ function sorted(record: Record<string, string>): Record<string, string> {
   return out;
 }
 
+/** A record as a write leaves it: one sent in place of the saved one, `null` standing for the saved value. */
+function merged(
+  saved: Record<string, string>,
+  sent: Record<string, string | null> | undefined,
+  label: string,
+  creating: boolean,
+): Record<string, string> {
+  if (sent === undefined) return creating ? {} : saved;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sent)) {
+    if (value === null) {
+      if (creating)
+        throw new Error(
+          `${label} ${key} must be a string when a server is added`,
+        );
+      const kept = saved[key];
+      if (kept !== undefined) out[key] = kept;
+    } else out[key] = value;
+  }
+  return out;
+}
+
+/** What a server is for, as it is kept: blank is none, and a line longer than 200 characters is cut at a word. */
+export const ABOUT_MAX = 200;
+
+function aboutOf(about: string | null | undefined): string | null {
+  const line = (about ?? "").replace(/\s+/g, " ").trim();
+  if (line === "") return null;
+  if (line.length <= ABOUT_MAX) return line;
+  const cut = line.slice(0, ABOUT_MAX);
+  const at = cut.lastIndexOf(" ");
+  return `${at > ABOUT_MAX / 2 ? cut.slice(0, at) : cut}…`;
+}
+
 /**
  * One process for one stdio command: the same command, arguments and environment, whatever it
  * is named and however many agents it is ticked for. A URL is one connection a row.
@@ -252,8 +333,13 @@ export class Catalog {
     private readonly now: () => number = Date.now,
   ) {}
 
-  list(): McpServerView[] {
+  list(): McpRowView[] {
     return this.#rows().map(viewOf);
+  }
+
+  /** Every row, oldest first: what the router and a check work from. */
+  rows(): McpRow[] {
+    return this.#rows();
   }
 
   get(id: string): McpRow | undefined {
@@ -300,40 +386,38 @@ export class Catalog {
   /** Values that must not be repeated in an error a session can see. */
   secretsFor(agentId: string): string[] {
     const secrets: string[] = [];
-    for (const row of this.sharedFor(agentId).concat(this.directFor(agentId))) {
-      for (const value of Object.values(row.env)) secrets.push(value);
-      for (const value of Object.values(row.headers)) secrets.push(value);
-      if (row.auth !== null) {
-        secrets.push(row.auth.accessToken);
-        if (row.auth.refreshToken !== undefined)
-          secrets.push(row.auth.refreshToken);
-        if (row.auth.clientSecret !== undefined)
-          secrets.push(row.auth.clientSecret);
-      }
-    }
+    for (const row of this.sharedFor(agentId).concat(this.directFor(agentId)))
+      secrets.push(...secretsOf(row));
     return secrets.filter((secret) => secret.length >= 8);
   }
 
-  add(draft: McpDraft): McpServerView {
+  add(draft: McpDraft): McpRowView {
     const row = this.#checked(draft, true);
+    row.about = aboutOf(draft.about);
     const now = this.now();
     const id = newId();
     this.#insert({ ...row, id, createdAt: now, updatedAt: now, auth: null });
     return viewOf(this.require(id));
   }
 
-  update(id: string, draft: McpDraft): McpServerView {
+  update(id: string, draft: McpDraft): McpRowView {
     const current = this.require(id);
     const row = this.#checked(
       { ...current, ...defined(draft), name: draft.name ?? current.name },
       false,
       id,
     );
+    // An unsent `about` stays as it was.
+    row.about =
+      draft.about === undefined ? current.about : aboutOf(draft.about);
     // A different URL is a different sign-in. The old token is not carried over.
     const sameSignIn =
       row.transport === current.transport && row.url === current.url;
     this.#insert({
       ...row,
+      // `null` in a record sent whole stands for the value saved under that name.
+      env: merged(current.env, draft.env, "env", false),
+      headers: merged(current.headers, draft.headers, "headers", false),
       id,
       createdAt: current.createdAt,
       updatedAt: this.now(),
@@ -401,12 +485,16 @@ export class Catalog {
       transport,
       command: transport === "stdio" ? command : null,
       args: transport === "stdio" ? (draft.args ?? []) : [],
-      env: transport === "stdio" ? (draft.env ?? {}) : {},
+      env: transport === "stdio" ? merged({}, draft.env, "env", creating) : {},
       url: transport === "stdio" ? null : url,
-      headers: transport === "stdio" ? {} : (draft.headers ?? {}),
+      headers:
+        transport === "stdio"
+          ? {}
+          : merged({}, draft.headers, "headers", creating),
       agents: draft.agents ?? [],
       disabledTools: draft.disabledTools ?? [],
       authRequired: false,
+      about: null,
     };
   }
 
@@ -414,8 +502,8 @@ export class Catalog {
     this.store.run(
       `INSERT INTO mcp_server (
          id, name, enabled, direct, transport, command, args, env, url, headers,
-         agents, disabled_tools, auth_required, auth, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         agents, disabled_tools, auth_required, auth, created_at, updated_at, about
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          name = excluded.name,
          enabled = excluded.enabled,
@@ -430,7 +518,8 @@ export class Catalog {
          disabled_tools = excluded.disabled_tools,
          auth_required = excluded.auth_required,
          auth = excluded.auth,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at,
+         about = excluded.about`,
       row.id,
       row.name,
       row.enabled ? 1 : 0,
@@ -447,6 +536,7 @@ export class Catalog {
       row.auth === null ? null : JSON.stringify(row.auth),
       row.createdAt,
       row.updatedAt,
+      row.about,
     );
   }
 }

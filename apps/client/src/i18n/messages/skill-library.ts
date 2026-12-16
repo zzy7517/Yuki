@@ -9,8 +9,8 @@ export const skillLibraryMessages = {
   libraryAdd: ["Add skill", "添加技能"],
   libraryEmptyTitle: ["No skills in the library yet", "资源库里还没有技能"],
   libraryEmptyHint: [
-    "Add one from a folder on this computer or from a git address",
-    "从这台电脑的文件夹或 git 地址添加一个",
+    "Add one from a folder or a repository, bring in one your agents already have, make a new one, or take one from Discover below",
+    "从文件夹或仓库添加一个、带进智能体本来就有的、新建一个，或者从下面的「发现」里挑一个",
   ],
   libraryLoading: ["Loading skills…", "正在加载技能…"],
   libraryDidNotLoad: ["Skills didn't load", "技能没加载出来"],
@@ -206,4 +206,67 @@ export const skillLibraryMessages = {
     "The skill's folder is gone from the library",
     "技能的文件夹已经不在资源库里了",
   ],
+  // The library as one library (docs/DESIGN.md §17): what is added to it, and from where.
+  libraryNew: ["New skill", "新建技能"],
+  libraryNewName: ["Name", "名字"],
+  libraryNewPlaceholder: ["release-notes", "release-notes"],
+  libraryNewDescription: ["What it is for", "它是做什么的"],
+  libraryNewDescriptionPlaceholder: [
+    "One line, said to the agents that can use it",
+    "一句话，会说给能用它的智能体",
+  ],
+  libraryNewHint: [
+    "A folder is made in the library with a SKILL.md that says this much; the rest is written in the editor",
+    "资源库里会建好文件夹和写了这两项的 SKILL.md，其余的在编辑器里写",
+  ],
+  libraryMake: ["Make skill", "创建技能"],
+  librarySearch: ["Search skills", "搜索技能"],
+  librarySearchNothing: ["No skill matches", "没有相符的技能"],
+  libraryWhereField: ["Where to look", "去哪里找"],
+  libraryWherePlaceholder: [
+    "A folder, owner/repo, or a repository's address",
+    "文件夹、owner/repo 或仓库的地址",
+  ],
+  libraryFind: ["Find", "查找"],
+  libraryFoundIn: [
+    "{{count}} found in {{where}}",
+    "在 {{where}} 里找到 {{count}} 个",
+  ],
+  libraryAlreadyIn: ["Already in the library", "资源库里已经有了"],
+  libraryAddCount: ["Add {{count}} skills", "添加 {{count}} 个技能"],
+  librarySourceNew: ["Made here", "在这里新建的"],
+  libraryCheckAll: ["Check for updates", "检查全部更新"],
+  libraryUpdatesReady: [
+    "{{count}} with an update ready",
+    "{{count}} 个技能有更新",
+  ],
+  libraryUpdateAll: ["Update {{count}}", "更新 {{count}} 个"],
+  libraryNotCheckedAll: ["Updates are not checked yet", "还没检查过更新"],
+  libraryUpToDate: ["Every skill is up to date", "都是最新的"],
+  libraryNotUpdatedNote: [
+    "Each of these is opened by pressing it, and updated from there",
+    "点开它，在里面更新",
+  ],
+  libraryInAgents: ["In your agents", "智能体自己就有的"],
+  libraryInAgentsHint: [
+    "Skills in the agents' own skills folders. Brought in, the library keeps it and a link stands where it was",
+    "在各智能体自己的技能目录里。带进来后由资源库保管，原地换成链接",
+  ],
+  libraryBringIn: ["Bring in", "带进来"],
+  libraryBringAllIn: ["Bring all in", "全部带进来"],
+  librarySearchRegistry: ["Search skills.sh", "搜索 skills.sh"],
+  libraryDiscoverNothing: [
+    "Nothing listed. Search for what you need",
+    "没有列出什么。搜一搜要用的",
+  ],
+  libraryInstalls: ["{{count}} installs", "{{count}} 次安装"],
+  // The skill's folder.
+  libraryFiles: ["The skill's folder", "技能文件夹"],
+  libraryFileEdit: ["Edit {{path}}", "编辑 {{path}}"],
+  libraryFileRead: ["Read {{path}}", "阅读 {{path}}"],
+  libraryFileReadOnly: [
+    "Read only: the skill's own file is the one that is edited",
+    "只读：能改的只有技能自己的那个文件",
+  ],
+  libraryNoFiles: ["Only SKILL.md is in it", "里面只有 SKILL.md"],
 } as const;

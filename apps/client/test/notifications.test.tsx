@@ -132,40 +132,8 @@ test("nested Modal (overlay and modalFocus) inside Settings keeps notifications 
   expect(counterValue(app, "FocusedClosed")).toBe(0);
 });
 
-test("direct NativeDialog surfaces (ConfigurePlugin, InviteAgents, Lightbox, HostRestartScreen) keep notifications clickable above backdrops", async () => {
-  // 1. ConfigurePlugin (also invokes host.action -> host.error while open)
-  const configureApp = await open(fixture, {
-    width: 1280,
-    height: 800,
-    locale: "en-US",
-    platform: "web",
-    clock: {},
-  });
-  await configureApp.press("label:Schedule notifications");
-  await configureApp.press("label:Open ConfigurePlugin");
-  await configureApp.clock!.runFor(400);
-  expect(configureApp.shows("text:Configure eta-docs")).toBe(true);
-  await assertAllNotificationsClickable(configureApp, "ConfigureClosed");
-
-  // Trigger host.error from inside ConfigurePlugin via Save failure
-  await configureApp.press("label:Auto-sync docs");
-  await configureApp.press("label:Save");
-  await configureApp.clock!.runFor(50);
-  expect(configureApp.shows("id:host-error-banner")).toBe(true);
-  expect(
-    configureApp.texts().some((t) => t.includes("Can't reach the host")),
-  ).toBe(true);
-  await configureApp.press("id:host-error-banner >> label:Details");
-  expect(
-    configureApp
-      .texts()
-      .some((t) => t.includes("Plugin registry unreachable (ECONNREFUSED)")),
-  ).toBe(true);
-  await configureApp.press("id:host-error-banner >> label:Dismiss error");
-  expect(configureApp.shows("id:host-error-banner")).toBe(false);
-  expect(counterValue(configureApp, "ConfigureClosed")).toBe(0);
-
-  // 2. Tablet InviteAgents (<NativeDialog>, 900px width also verifies Toast + Progress stack cleanly without overlapping)
+test("direct NativeDialog surfaces (InviteAgents, Lightbox) keep notifications clickable above backdrops", async () => {
+  // Tablet InviteAgents (<NativeDialog>, 900px width also verifies Toast + Progress stack cleanly without overlapping)
   const membersApp = await open(fixture, {
     width: 900,
     height: 700,
@@ -199,29 +167,6 @@ test("direct NativeDialog surfaces (ConfigurePlugin, InviteAgents, Lightbox, Hos
   await lightboxApp.clock!.runFor(400);
   expect(lightboxApp.shows("id:picture-stage")).toBe(true);
   await assertAllNotificationsClickable(lightboxApp, "LightboxClosed");
-
-  // 4. HostRestartScreen (<NativeDialog> with zIndex: 500 update screen)
-  const restartApp = await open(fixture, {
-    width: 1280,
-    height: 800,
-    locale: "en-US",
-    platform: "web",
-    clock: {},
-  });
-  await restartApp.press("label:Schedule notifications");
-  await restartApp.press("label:Open HostRestartScreen");
-  await restartApp.clock!.runFor(400);
-  expect(restartApp.shows("id:host-updating")).toBe(true);
-  expect(restartApp.shows("id:toast")).toBe(true);
-  expect(restartApp.shows("id:progress-notification-job")).toBe(true);
-  expect(restartApp.shows("id:host-error-banner")).toBe(true);
-  await restartApp.press("id:toast >> label:Undo");
-  expect(counterValue(restartApp, "Undo")).toBe(1);
-  await restartApp.press("id:host-error-banner >> label:Dismiss error");
-  expect(restartApp.shows("id:host-error-banner")).toBe(false);
-  await restartApp.press("id:progress-notification-job >> label:Cancel");
-  expect(counterValue(restartApp, "Cancel")).toBe(1);
-  expect(restartApp.shows("id:host-updating")).toBe(true);
 });
 
 test("opening and closing dialogs does not flicker ProgressNotification or reset reveal/slow timers", async () => {
@@ -254,11 +199,11 @@ test("opening and closing dialogs does not flicker ProgressNotification or reset
   await app.clock!.runFor(250);
 
   // Case B: mid-reveal timer does not reset 300ms delay when opening a dialog.
-  // Use ConfigurePlugin (animation="none") so opening does not advance the manual clock by 240ms.
+  // Use the padded dialog (animation="none") so opening does not advance the manual clock by 240ms.
   await app.press("label:Root Progress");
   await app.clock!.runFor(200);
   expect(app.shows("id:progress-notification-job")).toBe(false);
-  await app.press("label:Open ConfigurePlugin");
+  await app.press("label:Open padded dialog");
   expect(app.shows("id:progress-notification-job")).toBe(false);
   await app.clock!.runFor(120);
   expect(app.shows("id:progress-notification-job")).toBe(true);
@@ -269,7 +214,7 @@ test("opening and closing dialogs does not flicker ProgressNotification or reset
   await app.press("label:Root Indeterminate");
   await app.clock!.runFor(6000);
   expect(app.texts()).not.toContain("Taking longer than usual…");
-  await app.press("label:Open ConfigurePlugin");
+  await app.press("label:Open padded dialog");
   await app.clock!.runFor(3800);
   expect(app.texts()).not.toContain("Taking longer than usual…");
   await app.clock!.runFor(300);
@@ -350,7 +295,6 @@ test("safe-area insets are applied once, not doubled inside Modal or padded Nati
     width: 1280,
     height: 800,
     safeArea: { top: 40, bottom: 20 },
-    storage: { tabletConfigure: "1" },
     locale: "en-US",
     platform: "web",
     clock: {},
@@ -375,9 +319,9 @@ test("safe-area insets are applied once, not doubled inside Modal or padded Nati
   await deskApp.press("label:Close");
   await deskApp.clock!.runFor(250);
 
-  // Tablet ConfigurePlugin applies paddingTop: sizes.header + space[16] (56) on NativeDialog;
+  // The test NativeDialog has 56px of top padding.
   // NotificationHost <Overlay> must stay at top: space[16] + 40 = 56, not offset by dialog padding.
-  await deskApp.press("label:Open ConfigurePlugin");
+  await deskApp.press("label:Open padded dialog");
   await deskApp.clock!.runFor(300);
   expect(deskApp.layout("id:toast")?.y).toBe(56);
 });

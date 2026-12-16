@@ -48,7 +48,6 @@ import { control, icon, space } from "./src/components/tokens";
 import { createLanguagePreference, LanguageSettings, uiText } from "./src/i18n";
 import { resumeComposerOutbox } from "./src/pages/chat/composer-draft";
 import { Connection, WorkspaceSkeleton } from "./src/pages/connection";
-import { HostRestartScreen } from "./src/pages/connection/host-restart";
 import { SshPromptDialog } from "./src/pages/settings/ssh/ssh-prompt-dialog";
 import {
   canStartHost,
@@ -312,14 +311,6 @@ function App() {
                             chatRail={chatRail()}
                             onChatRail={changeChatRail}
                             onFonts={changeFonts}
-                            onConnect={() => {
-                              forcedConnect.set(true);
-                              host.start(null);
-                            }}
-                          />
-                        </If>
-                        <If when={!forcedConnect()}>
-                          <HostRestartScreen
                             onConnect={() => {
                               forcedConnect.set(true);
                               host.start(null);

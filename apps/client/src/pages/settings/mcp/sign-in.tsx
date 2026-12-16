@@ -1,0 +1,176 @@
+import type { McpServerView } from "@eta/client-contracts";
+import { effect, openUrl, signal, untracked, View } from "nsh";
+import { Fonts, monoFontFamily, row, Screen } from "../../../components/theme";
+import { space } from "../../../components/tokens";
+import { showToast } from "../../../components/toast";
+import { uiText } from "../../../i18n";
+import { problemDetail } from "../../../services/problem-text";
+import { useHost } from "../../../services/host";
+import { Button, ConfirmDialog, Field, Label } from "../../../ui";
+
+/** How long the host's own wait for the browser is given to show on the row before the box
+ * gives up on it (the host's wait itself is minutes). */
+const GRACE_MS = 4_000;
+
+/**
+ * The sign-in of a server that asks for one: a button that opens the provider's page, a wait
+ * that ends by itself when the browser comes back to this host, and the address pasted by hand
+ * where it does not (docs/DESIGN.md §17).
+ */
+export function SignInBox(props: { id: string }) {
+  const host = useHost();
+  const layout = Screen();
+  const fonts = Fonts();
+  const server = () =>
+    host.list<McpServerView>("mcp").find((one) => one.id === props.id);
+  const waiting = signal(server()?.signIn?.state === "waiting");
+  const pasting = signal(false);
+  const callback = signal("");
+  const busy = signal(false);
+  const confirming = signal(false);
+  let since = Date.now();
+
+  // The browser came back, or the host stopped waiting.
+  effect(() => {
+    const one = server();
+    if (!waiting()) return;
+    if (one === undefined || one.auth === "signed_in") {
+      untracked(() => reset());
+      return;
+    }
+    if (one.signIn === null && Date.now() - since > GRACE_MS)
+      untracked(() => reset());
+  });
+
+  function reset(): void {
+    waiting.set(false);
+    pasting.set(false);
+    callback.set("");
+  }
+
+  async function signIn(): Promise<void> {
+    const id = server()?.id;
+    if (id === undefined || busy()) return;
+    busy.set(true);
+    try {
+      const started = await host.call("mcp", "login", { id });
+      since = Date.now();
+      waiting.set(true);
+      openUrl(started.authorizationUrl);
+    } catch (error) {
+      showToast({ title: problemDetail(error) });
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  async function finish(): Promise<void> {
+    const id = server()?.id;
+    const text = callback().trim();
+    if (id === undefined || text === "" || busy()) return;
+    busy.set(true);
+    try {
+      await host.call("mcp", "completeLogin", { id, callback: text });
+      reset();
+    } catch (error) {
+      showToast({ title: problemDetail(error) });
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  async function signOut(): Promise<void> {
+    const id = server()?.id;
+    if (id === undefined) return;
+    confirming.set(false);
+    try {
+      await host.call("mcp", "logout", { id });
+    } catch (error) {
+      showToast({ title: problemDetail(error) });
+    }
+  }
+
+  const phone = () => layout() === "phone";
+  const signedIn = () => server()?.auth === "signed_in";
+  const refused = () => server()?.signIn?.state === "failed";
+  return (
+    <View style={{ gap: space[8] }}>
+      <If
+        when={signedIn()}
+        else={
+          <>
+            <Label variant="small" tone={refused() ? "red" : "muted"} lines={3}>
+              {refused()
+                ? (server()?.signIn as { detail: string }).detail
+                : uiText("mcpSignInHint")}
+            </Label>
+            <If when={waiting()}>
+              <>
+                <Label variant="small" tone="muted">
+                  {uiText("mcpWaitingHint")}
+                </Label>
+                <If when={pasting()}>
+                  <Field
+                    label={uiText("callbackUrl")}
+                    value={callback()}
+                    placeholder="http://127.0.0.1:…/callback?code=…"
+                    style={{ fontFamily: monoFontFamily(fonts()) }}
+                    onChange={(value) => callback.set(value)}
+                    onSubmit={() => void finish()}
+                  />
+                </If>
+                <View style={{ ...row, gap: space[8], flexWrap: "wrap" }}>
+                  <Button
+                    label={uiText(
+                      pasting() ? "finishSignIn" : "mcpPasteInstead",
+                    )}
+                    busy={busy()}
+                    onPress={() =>
+                      pasting() ? void finish() : pasting.set(true)
+                    }
+                  />
+                  <Button
+                    label={uiText("cancel")}
+                    disabled={busy()}
+                    onPress={reset}
+                  />
+                </View>
+              </>
+            </If>
+            <If when={!waiting()}>
+              <View style={{ ...row, gap: space[8] }}>
+                <Button
+                  label={uiText("mcpSignIn")}
+                  tone="primary"
+                  busy={busy()}
+                  onPress={() => void signIn()}
+                />
+              </View>
+            </If>
+          </>
+        }
+      >
+        <View style={{ ...row, gap: space[8] }}>
+          <Label variant="small" tone="muted" style={{ flex: 1 }}>
+            {uiText("mcpSignedIn")}
+          </Label>
+          <Button
+            label={uiText("signOut")}
+            onPress={() => confirming.set(true)}
+          />
+        </View>
+      </If>
+      <If when={confirming()}>
+        <ConfirmDialog
+          title={uiText("mcpConfirmSignOut", { server: server()?.name ?? "" })}
+          description={uiText("mcpSignOutHint")}
+          confirmLabel={uiText("signOut")}
+          tone="danger"
+          phone={phone()}
+          onConfirm={() => void signOut()}
+          onClose={() => confirming.set(false)}
+        />
+      </If>
+    </View>
+  );
+}

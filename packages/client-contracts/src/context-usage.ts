@@ -76,6 +76,7 @@ export function displayContext(
   if (!current || reason !== null)
     return {
       label: "N/A",
+      shortLabel: "N/A",
       detail: `N/A · ${reasons[reason ?? "missing"][zh ? 1 : 0]}`,
       fraction: 0,
     };
@@ -97,6 +98,7 @@ export function displayContext(
       : ` · ${last} ${new Date(current.observedAt).toLocaleString(zh ? "zh-CN" : "en-US")}`;
   return {
     label,
+    shortLabel: percent,
     detail: `${percent} · ${used.toLocaleString("en-US")} / ${window.toLocaleString("en-US")} tokens${checkedAt}`,
     fraction,
   };

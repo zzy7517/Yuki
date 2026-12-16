@@ -10,7 +10,6 @@ import { useHost } from "./host";
  * hello nothing is known, so nothing is left out: the workspace is drawn once it has.
  */
 export interface Features {
-  captain: () => boolean;
   /** Projects as a page of their own: the host adds them (`projects.add`). */
   projects: () => boolean;
   /** SSH hosts, as a page of Settings' own: the host adds them (`sshHosts.add`). */
@@ -24,15 +23,9 @@ export interface Features {
   pullRequests: () => boolean;
   /** Questions and approvals waiting for the user (the inbox, Captain's proposals, tasks'). */
   pending: () => boolean;
-  routines: () => boolean;
-  plugins: () => boolean;
   /** The host's own library of skills, each a folder with a `SKILL.md` (the `skills` target). */
   skills: () => boolean;
-  /** Model providers of the host's own (`providers`, `llm`): eta's built-in runtime has them; a host of external runtimes has none. */
-  models: () => boolean;
   mcp: () => boolean;
-  /** The host can be upgraded from the app (`upgrade.*`). */
-  upgrade: () => boolean;
   /** A message can carry files (`conversations.attach`). */
   attachments: () => boolean;
 }
@@ -52,7 +45,6 @@ export function useFeatures(): Features {
     (): boolean =>
       !host.everConnected() || has(...targets);
   return {
-    captain: served("captain"),
     // The list itself every host has (a conversation is made in a project); the page is for a
     // host that adds projects, and only that one offers it.
     projects: () => !host.everConnected() || host.can("projects.add"),
@@ -63,15 +55,9 @@ export function useFeatures(): Features {
     pullRequests: served("pullRequests"),
     // A board of tasks does not bring the inbox with it: each follows its own calls, and a host
     // whose tasks never ask has no such place.
-    pending: served("inbox", "captain"),
-    routines: served("routines"),
-    // A `skills` target no longer brings the plugin pages with it: the market is not this host's,
-    // and that key follows a `plugins` target alone.
-    plugins: served("plugins"),
+    pending: served("inbox"),
     skills: served("skills"),
-    models: served("providers", "llm"),
     mcp: served("mcp"),
-    upgrade: served("upgrade"),
     attachments: () =>
       !host.everConnected() || host.can("conversations.attach"),
   };

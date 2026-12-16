@@ -32,6 +32,7 @@ import {
 import { EmptyState } from "../../components/empty-state";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { control, space } from "../../components/tokens";
+import { WorkspaceHistory } from "./workspace-history";
 import { WorkspaceRemoveDialog } from "./workspace-remove-dialog";
 import { factsText, verdictText } from "../../components/workspace-text";
 import { formatLocale, uiText } from "../../i18n";
@@ -92,6 +93,7 @@ export function WorkspaceSettings(props: { phone?: boolean }) {
   const features = useFeatures();
   const saving = signal(false);
   const working = signal(false);
+  const showHistory = signal(false);
   const picked = signal<readonly string[]>([]);
   // Hello carries a snapshot; without a subscription the page keeps that copy and misses every
   // push (startup look, scan, a task's new worktree), so the list looks empty or stuck.
@@ -265,7 +267,19 @@ export function WorkspaceSettings(props: { phone?: boolean }) {
             />
           </If>
 
-          <SettingGroup title={uiText("workspacesReport")}>
+          <SettingGroup
+            title={uiText("workspacesReport")}
+            actions={
+              <If when={report()?.runs.length}>
+                <Button
+                  label={uiText("cleanupHistory")}
+                  size={control.md}
+                  tone="ghost"
+                  onPress={() => showHistory.set(true)}
+                />
+              </If>
+            }
+          >
             <SettingCell
               style={{
                 paddingHorizontal: space[16],
@@ -300,6 +314,13 @@ export function WorkspaceSettings(props: { phone?: boolean }) {
             </SettingCell>
           </SettingGroup>
         </SmoothScroll>
+      </If>
+      <If when={showHistory() && report()?.runs.length}>
+        <WorkspaceHistory
+          runs={report()?.runs ?? []}
+          phone={props.phone}
+          onClose={() => showHistory.set(false)}
+        />
       </If>
       <If when={picked().length > 0}>
         <WorkspaceRemoveDialog

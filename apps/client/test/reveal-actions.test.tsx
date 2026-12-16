@@ -88,10 +88,14 @@ test("the keyboard reaches the actions, and the focus inside the row shows them"
     locale: "en-US",
   });
   // Tab walks the rows as a pointer never rested on them: the user's Insert, then inside the
-  // reply Copy and its folded steps. Each is a stop, and the focus shows the row's actions.
+  // reply the folded steps and Copy. Each is a stop, and the focus shows the row's actions.
   await app.keyboard.press("tab");
   expect(opacity(app, insert)).toBe(1);
   expect(opacity(app, actions)).toBe(0);
+  await app.keyboard.press("tab");
+  expect(opacity(app, actions)).toBe(1);
+  expect(app.shows("label:Retry")).toBe(false);
+  // On to the copy button, still inside the row: still shown.
   await app.keyboard.press("tab");
   expect(opacity(app, actions)).toBe(1);
   expect(app.shows("label:Retry")).toBe(false);
@@ -99,10 +103,6 @@ test("the keyboard reaches the actions, and the focus inside the row shows them"
   await app.keyboard.press("enter");
   expect(app.clipboard()).toBe("The baseUrl is missing /v1.");
   expect(app.texts()).toContain("Retried: 0");
-  // On to the folded steps' line, still inside the row: still shown.
-  await app.keyboard.press("tab");
-  expect(opacity(app, actions)).toBe(1);
-  expect(app.shows("label:Retry")).toBe(false);
   // The focus leaves the row for the control after it, and the pointer is off it.
   await app.keyboard.press("tab");
   expect(opacity(app, actions)).toBe(0);

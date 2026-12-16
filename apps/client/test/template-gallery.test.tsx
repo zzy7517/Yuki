@@ -110,10 +110,10 @@ test("a refused import says why and makes nothing", async () => {
   expect(screen(app)).toContain("Created: \n");
 });
 
-test("with no model there is nothing to import with: it points to Model services", async () => {
+test("with no model there is nothing to import with: it names the missing prerequisite", async () => {
   const app = await gallery({ initial: "triage", models: false });
-  await app.waitFor("text:Add a model service first.");
-  expect(app.count("label:Model services")).toBe(1);
+  await app.waitFor("text:No model is available on this machine.");
+  expect(app.count("label:Model services")).toBe(0);
 });
 
 test("on a phone the list comes first, a template opens over it, and Back goes back", async () => {

@@ -41,6 +41,7 @@ import {
 import { basename, join, resolve } from "node:path";
 import type {
   ProjectSkillView,
+  SkillFoundView,
   SkillLibraryArgs,
   SkillLibraryResults,
   SkillPlacementView,
@@ -56,17 +57,18 @@ import type { ProjectRecord } from "../projects";
 import { messageOf, type Store } from "../store";
 import { type Args, op, publish, Refusal } from "../wire";
 import { Backups } from "./backups";
-import { Catalog, type SkillRow } from "./catalog";
+import { Catalog, type NewSkill, type SkillRow } from "./catalog";
 import {
   copyFolder,
   FolderHashes,
+  move,
   type SkillsInside,
   skillsInside,
   skillFile,
   textAt,
   withHome,
 } from "./files";
-import { identityOf } from "./frontmatter";
+import { asFolderName, identityOf } from "./frontmatter";
 import {
   type Address,
   checkout,
@@ -93,6 +95,18 @@ import {
   takeAway,
   userWhere,
 } from "./place";
+import type { FetchLike } from "../mcp/oauth";
+import {
+  checkUpdates,
+  files,
+  found,
+  importSkill,
+  install,
+  probe,
+  readFileOf,
+  updateAll,
+} from "./more";
+import { SkillMarket } from "./market";
 import { excludeFileOf, writeBlock } from "./project";
 
 /** How long git has to fetch a repository, unless the host says otherwise. */
@@ -149,6 +163,10 @@ export interface SkillsDeps {
   symlink?: Symlink | undefined;
   /** The GitHub base that `owner/repo` is an address of. */
   githubBase?: string | undefined;
+  /** How skills.sh is asked; the machine's way unless a test brings its own. */
+  fetch?: FetchLike | undefined;
+  /** Where skills.sh is; the real one unless a test says. */
+  marketBase?: string | undefined;
   /** How long git has; less in a test. */
   timeouts?:
     | { fetchMs?: number; remoteMs?: number; askMs?: number }
@@ -193,7 +211,7 @@ interface Fetched {
 const labelOf = (one: Placement, name: string): string =>
   one.scope === "user" ? `${one.runtime}-${name}` : `project-${name}`;
 
-class Library {
+export class Library {
   readonly #catalog: Catalog;
   readonly #backups: Backups;
   readonly #hashes = new FolderHashes();
@@ -871,6 +889,235 @@ class Library {
     }
   }
 
+  /* ---------------------------------------------------------------- what the other calls build on (`more.ts`) */
+
+  /** The library's folder: every skill's own is its id in it. */
+  skillsDir(): string {
+    return this.#dir;
+  }
+
+  /** Every skill's row. */
+  rows(): SkillRow[] {
+    return this.#catalog.list();
+  }
+
+  /** A row: a refusal names what was asked for. */
+  require(id: string): SkillRow {
+    return this.#catalog.require(id);
+  }
+
+  /** Whether a skill already goes by this name. */
+  taken(name: string): boolean {
+    try {
+      this.#catalog.refuseTaken(name);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  /** The user's home. */
+  home(): string {
+    return this.deps.home;
+  }
+
+  /** Say something in the log. */
+  warn(message: string): void {
+    this.deps.warn(message);
+  }
+
+  /** The refusal for a skill whose folder is gone from the library. */
+  missingOf(row: SkillRow): Refusal {
+    return this.missing(row);
+  }
+
+  /** Where a repository is fetched from, as what was typed says it. */
+  address(
+    raw: string,
+    given: { ref?: string; subPath?: string } = {},
+  ): Address {
+    return parseAddress(raw, this.deps.githubBase ?? GITHUB, given);
+  }
+
+  /**
+   * Take a folder's files in as a new skill: staged beside the skills, a row, and landed. Its
+   * name is refused before anything is copied, and once more before the row is written, as
+   * another call may have taken it meanwhile.
+   */
+  async takeIn(
+    dir: string,
+    called: string,
+    source: NewSkill["source"],
+    commit?: string | undefined,
+  ): Promise<SkillRow> {
+    const file = skillFile(dir);
+    if (file === undefined)
+      throw this.noSkillAt(dir, "its folder has no SKILL.md");
+    const about = identityOf(await readFile(file, "utf8"), called);
+    if (about === undefined) throw this.nameUnusable(`the folder ${called}`);
+    this.#catalog.refuseTaken(about.name);
+    const { staging, hash } = await this.staged(dir);
+    this.#catalog.refuseTaken(about.name);
+    const row = this.#catalog.insert({
+      about,
+      hash,
+      source,
+      ...(commit === undefined ? {} : { commit }),
+    });
+    await this.landed(staging, row.id);
+    return row;
+  }
+
+  /**
+   * Take a skill the agents already have of their own into the library (`found` in `more.ts`
+   * says where it is). Its files are copied in; what stood in each of those folders goes to the
+   * originals, where nothing trims it; and a link to the library's copy stands where it was,
+   * in each of them. The agents whose runtime read one of those folders are ticked for it.
+   */
+  async adopt(one: SkillFoundView): Promise<SkillView> {
+    const real = one.key;
+    const file = skillFile(real);
+    if (file === undefined)
+      throw this.noSkillAt(real, "its folder has no SKILL.md any more");
+    const about = identityOf(await readFile(file, "utf8"), basename(real));
+    if (about === undefined)
+      throw this.nameUnusable(`the folder ${basename(real)}`);
+    this.#catalog.refuseTaken(about.name);
+    const { staging, hash } = await this.staged(real);
+    this.#catalog.refuseTaken(about.name);
+    const row = this.#catalog.insert({
+      about,
+      hash,
+      source: { kind: "folder", path: real },
+    });
+    await this.landed(staging, row.id);
+    const folder = this.folderOf(row.id);
+    const readers = new Set(one.in.map((place) => place.where));
+    const agents = this.deps.agents
+      .list()
+      .filter(
+        (agent) =>
+          readers.has(agent.runtime) &&
+          (agent.machineId ?? this.deps.primary) === this.deps.primary,
+      )
+      .map((agent) => agent.id);
+    const after = this.#catalog.setAgents(row.id, agents);
+    // The links to the skill go first: what they point to is about to move.
+    for (const place of one.in) {
+      const entry = await lstat(place.path).catch(() => undefined);
+      if (entry?.isSymbolicLink() !== true) continue;
+      await unlink(place.path).catch((error: unknown) =>
+        this.deps.warn(
+          `[skills] could not take away the link ${place.path}: ${messageOf(error)}`,
+        ),
+      );
+    }
+    const when = new Date(this.deps.now?.() ?? Date.now()).toISOString();
+    for (const place of one.in) {
+      const entry = await lstat(place.path).catch(() => undefined);
+      if (entry === undefined || entry.isSymbolicLink()) continue;
+      const kept = await this.keepOriginal(
+        place.path,
+        `${place.where}-${about.name}`,
+        [
+          `${basename(place.path)} was at ${place.path}.`,
+          `It was moved here on ${when}, when its skill was taken into Yuki's library.`,
+          "It is yours: copy it back, or keep it, or let it be.",
+          "",
+        ].join("\n"),
+      );
+      this.deps.warn(`[skills] kept what was at ${place.path} as ${kept}`);
+    }
+    // A link to the library's copy stands where the skill was, in each folder it was in.
+    for (const place of one.in) {
+      const standing = await ensurePlaced({
+        id: row.id,
+        library: folder,
+        target: place.path,
+        symlink: this.#symlink,
+      });
+      if (standing.state === "error")
+        this.deps.warn(
+          `[skills] could not link the skill at ${place.path}: ${standing.detail}`,
+        );
+    }
+    this.#worn.delete(row.id);
+    const outcome = await this.reconcile(after, false);
+    await this.excludes(outcome.projects);
+    this.changed();
+    return this.one(row.id);
+  }
+
+  /**
+   * Move a folder of the user's into the originals, with a note of where it came from. Unlike
+   * the backups, the originals are never trimmed away: a skill taken over is the user's own.
+   */
+  async keepOriginal(
+    path: string,
+    label: string,
+    cameFrom: string,
+  ): Promise<string> {
+    const dir = join(this.deps.dataDir, "skill-origins");
+    await mkdir(dir, { recursive: true });
+    const stamp = new Date(this.deps.now?.() ?? Date.now())
+      .toISOString()
+      .replace(/[-:.]/g, "");
+    const to = join(dir, `${stamp}-${label}`);
+    await mkdir(to, { recursive: true });
+    await move(path, join(to, basename(path)));
+    await writeFile(join(to, "FROM.txt"), cameFrom, { flag: "wx" }).catch(
+      () => undefined,
+    );
+    return to;
+  }
+
+  /**
+   * Make a new skill of the library's own: a folder with a `SKILL.md` that says its name and
+   * what it is for, and nothing else yet. Its name is a folder's name, and one no skill has.
+   */
+  async create(called: string, description: string): Promise<SkillRow> {
+    const asked = called.trim();
+    const name = asFolderName(asked);
+    if (asked === "" || name !== asked || name === "." || name === "..")
+      throw this.nameUnusable(JSON.stringify(asked));
+    this.#catalog.refuseTaken(name);
+    const text = [
+      "---",
+      `name: ${name}`,
+      `description: ${JSON.stringify(description.trim())}`,
+      "---",
+      "",
+      `# ${name}`,
+      "",
+      "Write here what the skill does, step by step.",
+      "",
+    ].join("\n");
+    const about = identityOf(text, name);
+    if (about === undefined) throw this.nameUnusable(`the name ${asked}`);
+    await mkdir(this.#dir, { recursive: true });
+    const staging = join(this.#dir, `.incoming-${salt()}`);
+    try {
+      await mkdir(staging);
+      await writeFile(join(staging, "SKILL.md"), text);
+      const hash = this.#hashes.of(staging);
+      if (hash === undefined)
+        throw new Error("the new skill's folder could not be read");
+      const row = this.#catalog.insert({
+        about,
+        hash,
+        // Made here: there is no folder it came from.
+        source: { kind: "folder", path: "" },
+      });
+      await this.landed(staging, row.id);
+      return row;
+    } catch (error) {
+      await rm(staging, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+      throw error;
+    }
+  }
+
   /* ---------------------------------------------------------------- the calls */
 
   async add(
@@ -1126,11 +1373,14 @@ class Library {
    * fetched at, and whether its files are another there. Only a look: nothing of the library's
    * changes, and what was found stands on the row.
    */
-  async checkUpdate(
-    args: Args<SkillLibraryArgs["checkUpdate"]>,
-  ): Promise<SkillLibraryResults["checkUpdate"]> {
-    const id = args.string("id");
-    await this.serial(id, async () => {
+  /**
+   * Look at the repository of one skill: whether the skill's folder is at another commit than
+   * the one it was fetched at, and whether its files are another there. Only a look: nothing of
+   * the library's changes, and what was found stands on the row. Git's own failure is the row's
+   * `failed`, not a refusal.
+   */
+  look(id: string): Promise<void> {
+    return this.serial(id, async () => {
       const row = this.git(id);
       const address = this.addressOf(row);
       let update: SkillUpdate;
@@ -1166,6 +1416,13 @@ class Library {
       }
       this.#catalog.setUpdate(id, update);
     });
+  }
+
+  async checkUpdate(
+    args: Args<SkillLibraryArgs["checkUpdate"]>,
+  ): Promise<SkillLibraryResults["checkUpdate"]> {
+    const id = args.string("id");
+    await this.look(id);
     this.changed();
     return { skill: this.one(id) };
   }
@@ -1176,12 +1433,8 @@ class Library {
    * last step fails the old one is put back. What was changed in the library goes to the backups
    * before the old folder is let go of; what was as it was fetched is not kept, as git has it.
    */
-  async applyUpdate(
-    args: Args<SkillLibraryArgs["applyUpdate"]>,
-  ): Promise<SkillLibraryResults["applyUpdate"]> {
-    const id = args.string("id");
-    const replaceEdited = args.optionalBoolean("replaceEdited") === true;
-    const skill = await this.serial(id, async () => {
+  bring(id: string, replaceEdited: boolean): Promise<SkillView> {
+    return this.serial(id, async () => {
       const row = this.git(id);
       const folder = this.folderOf(id);
       const missing = !this.here(folder);
@@ -1257,6 +1510,16 @@ class Library {
       await this.excludes(outcome.projects);
       return this.one(id);
     });
+  }
+
+  async applyUpdate(
+    args: Args<SkillLibraryArgs["applyUpdate"]>,
+  ): Promise<SkillLibraryResults["applyUpdate"]> {
+    const id = args.string("id");
+    const skill = await this.bring(
+      id,
+      args.optionalBoolean("replaceEdited") === true,
+    );
     this.changed();
     return { skill };
   }
@@ -1346,6 +1609,12 @@ function nameOf(address: Address): string {
 export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
   const library = new Library(deps);
   await library.sweep();
+  const market = new SkillMarket({
+    fetch: deps.fetch ?? fetch,
+    now: deps.now ?? Date.now,
+    warn: deps.warn,
+    ...(deps.marketBase === undefined ? {} : { base: deps.marketBase }),
+  });
   const offs = [
     publish(
       deps.wire,
@@ -1390,6 +1659,85 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
     ),
     op(deps.wire, "skills", "removeFromProject", (args) =>
       library.removeFromProject(args),
+    ),
+    // Finding skills, and bringing them in (`more.ts`). A repository takes as long as a network.
+    op(
+      deps.wire,
+      "skills",
+      "probe",
+      (args) => probe(library, args.optionalString("where") ?? ""),
+      { unordered: true },
+    ),
+    op(
+      deps.wire,
+      "skills",
+      "install",
+      (args) => install(library, args.raw("from"), args.strings("keys")),
+      { unordered: true },
+    ),
+    op(deps.wire, "skills", "found", () => found(library)),
+    op(
+      deps.wire,
+      "skills",
+      "importSkill",
+      async (args) => ({
+        skill: await importSkill(library, args.string("key")),
+      }),
+      { unordered: true },
+    ),
+    op(deps.wire, "skills", "create", async (args) => ({
+      skill: library.one(
+        (
+          await library.create(
+            args.string("name"),
+            args.optionalString("description") ?? "",
+          )
+        ).id,
+      ),
+    })),
+    op(
+      deps.wire,
+      "skills",
+      "files",
+      async (args) => ({ files: await files(library, args.string("id")) }),
+      { unordered: true },
+    ),
+    op(
+      deps.wire,
+      "skills",
+      "readFile",
+      (args) => {
+        const path = args.optionalString("path") ?? "";
+        if (path === "")
+          throw new Refusal("badPath", "write which file of the skill", {
+            path,
+          });
+        return readFileOf(library, args.string("id"), path);
+      },
+      { unordered: true },
+    ),
+    op(
+      deps.wire,
+      "skills",
+      "checkUpdates",
+      async () => ({ skills: await checkUpdates(library) }),
+      { unordered: true },
+    ),
+    op(
+      deps.wire,
+      "skills",
+      "updateAll",
+      (args) =>
+        updateAll(library, args.optionalBoolean("replaceEdited") === true),
+      { unordered: true },
+    ),
+    op(
+      deps.wire,
+      "skills",
+      "market",
+      async (args) =>
+        market.search(args.optionalString("query") ?? "", library.rows()),
+      { unordered: true },
     ),
   ];
   return {

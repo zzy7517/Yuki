@@ -1,5 +1,4 @@
 export const chatMessages = {
-  jsonSchemaLabel: ["JSON Schema", "JSON Schema"],
   inspectRun: ["Inspect", "查看"],
   inspectTrace: ["Trace", "轨迹"],
   inspectContext: ["Context", "上下文"],

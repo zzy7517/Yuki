@@ -2,25 +2,20 @@ import type { InboxItemView } from "@eta/client-contracts";
 import type { Point } from "nsh";
 import type { Navigation } from "./routes";
 import { signal, View } from "nsh";
-import { colors, focusRing, sizes } from "../components";
+import { colors, sizes } from "../components";
 import { showToast, undoMs } from "../components/toast";
-import { avatar, space } from "../components/tokens";
-import { uiText, useText } from "../i18n";
+import { space } from "../components/tokens";
+import { uiText } from "../i18n";
 import { useFeatures } from "../services/features";
 import { useHost } from "../services/host";
 import { inboxOpenUnread } from "../services/inbox-trail";
 import { chatUnreadTotal } from "../services/unread";
-import { CaptainFace } from "./captain";
 import { sectionsOf } from "./routes";
 import { InboxReadMenu, NavItem } from "./sidebar";
 
-const captainHeight = 56;
-
 export function TabletRail(props: Navigation) {
-  const text = useText();
   const c = colors();
   const host = useHost();
-  // Captain, the tasks, the routines and the plugins are drawn where the host has them.
   const features = useFeatures();
   const check = () =>
     host.tasks().filter((task) => task.status === "in_review").length;
@@ -42,26 +37,6 @@ export function TabletRail(props: Navigation) {
         backgroundColor: c().surface,
       }}
     >
-      <If when={features.captain()}>
-        <View
-          role="button"
-          accessibilityLabel={text("captain")}
-          accessibilityState={{ selected: props.page === "captain" }}
-          onPress={() => props.onNavigate("captain")}
-          hoverStyle={{ backgroundColor: c().selected }}
-          focusVisibleStyle={focusRing(c())}
-          style={{
-            height: captainHeight,
-            backgroundColor:
-              props.page === "captain" ? c().selected : "transparent",
-            alignItems: "center",
-            justifyContent: "center",
-            cursor: "pointer",
-          }}
-        >
-          <CaptainFace size={avatar.lg} />
-        </View>
-      </If>
       <Each of={sectionsOf(features)}>
         {(item) => (
           <NavItem

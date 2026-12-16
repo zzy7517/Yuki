@@ -39,6 +39,7 @@ import {
   tickBlocked,
 } from "./library";
 import { SkillMarks } from "./marks";
+import { SkillFiles } from "./skill-files";
 import { PlacementLine, type PlacementChoice } from "./placement";
 
 /** How much of a skill's dialog its body takes off a phone; less where the window is short. */
@@ -62,6 +63,8 @@ export function SkillDialog(props: {
   primaryId: string | undefined;
   projects: ProjectView[];
   onEdit: () => void;
+  /** Another file of the folder is to be read, where the list opens its editor. */
+  onRead: (path: string) => void;
   /** It left the library. */
   onRemoved: () => void;
   onClose: () => void;
@@ -298,7 +301,13 @@ export function SkillDialog(props: {
                       checked={skill().agents.includes(agent().id)}
                       size={icon.md}
                       disabled={working() || blocked() !== undefined}
-                      style={{ minHeight: control.lg, gap: space[8] }}
+                      // A row of its own: the box, then the name beside it.
+                      style={{
+                        ...row,
+                        ...grow,
+                        minHeight: control.lg,
+                        gap: space[8],
+                      }}
                       onChange={(checked) =>
                         void setAgents(
                           checked
@@ -401,6 +410,17 @@ export function SkillDialog(props: {
               </SettingCell>
             )}
           </Each>
+        </SettingGroup>
+      </If>
+
+      {/* The skill's folder: its own file, and the others to read */}
+      <If when={!skill().missing && host.can("skills.files")}>
+        <SettingGroup title={uiText("libraryFiles")}>
+          <SkillFiles
+            skillId={skill().id}
+            onEdit={props.onEdit}
+            onRead={props.onRead}
+          />
         </SettingGroup>
       </If>
 

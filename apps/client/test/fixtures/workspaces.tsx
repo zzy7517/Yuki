@@ -5,7 +5,7 @@ import type {
   WorkspacesRemoveResult,
 } from "@eta/client-contracts";
 import type { Wire } from "@eta/client-contracts/wire";
-import { mount, signal, Text, View } from "nsh";
+import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { WorkspaceSettings } from "../../src/pages/settings/workspaces";
 import { createHost, Host } from "../../src/services/host";
 
@@ -157,7 +157,32 @@ function Fixture() {
             report: {
               running: false,
               nextRunAt: null,
-              runs: [],
+              runs: UrlScheme.url()?.endsWith("/history")
+                ? [
+                    {
+                      id: "second",
+                      startedAt: 1800000000000,
+                      finishedAt: 1800000004000,
+                      trigger: "hourly",
+                      counts: { removed: 0, kept: 0, failed: 1 },
+                      rows: [
+                        {
+                          key: "task:2",
+                          outcome: "failed",
+                          error: "Directory busy",
+                        },
+                      ],
+                    },
+                    {
+                      id: "first",
+                      startedAt: 1799900000000,
+                      finishedAt: 1799900003000,
+                      trigger: "hourly",
+                      counts: { removed: 1, kept: 0, failed: 0 },
+                      rows: [{ key: "task:1", outcome: "removed" }],
+                    },
+                  ]
+                : [],
               scan: { going: false, done: 0, total: 0, at: null },
             },
           },

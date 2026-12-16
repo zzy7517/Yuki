@@ -5,19 +5,17 @@ import { colors, Label, row, sizes } from "../components";
 import { pickerTarget } from "../components/element-picker";
 import { chosenFade, hoverFade } from "../components/motion";
 import { phoneTabPaths } from "../components/icons";
-import { avatar, border, icon, space, weight } from "../components/tokens";
+import { border, icon, space, weight } from "../components/tokens";
 import { useText } from "../i18n";
 import { useFeatures } from "../services/features";
 import { useHost } from "../services/host";
 import { inboxOpenUnread } from "../services/inbox-trail";
 import { chatUnreadTotal } from "../services/unread";
-import { CaptainFace } from "./captain";
 import { UnreadPill } from "../ui";
 
 export const phoneTabs = [
   ["chat", "chat"],
   ["pending", "pending"],
-  ["captain", "captain"],
   ["projects", "projects"],
   ["tasks", "tasks"],
   ["more", "more"],
@@ -39,9 +37,7 @@ export function PhoneTabItem(props: {
   );
   const page = () => props.tab[0];
   const glyph = () => {
-    const name = page();
-    if (name === "captain") return "";
-    const paths = phoneTabPaths[name][props.selected ? "selected" : "idle"];
+    const paths = phoneTabPaths[page()][props.selected ? "selected" : "idle"];
     const color = props.selected ? c().ink : c().muted;
     const markup = paths
       .map(
@@ -71,15 +67,11 @@ export function PhoneTabItem(props: {
         ...hoverFade(),
       }}
     >
-      <If when={page() === "captain"}>
-        <CaptainFace size={avatar.lg} />
-      </If>
-      <If when={page() !== "captain"}>
-        <Image
-          src={glyph()}
-          fadeDuration={0}
-          style={{ width: icon.lg, height: icon.lg, flexShrink: 0 }}
-        />
+      <Image
+        src={glyph()}
+        fadeDuration={0}
+        style={{ width: icon.lg, height: icon.lg, flexShrink: 0 }}
+      />
         <Label
           variant="caption"
           weight={props.selected ? weight.strong : weight.regular}
@@ -88,7 +80,6 @@ export function PhoneTabItem(props: {
         >
           {text(props.tab[1])}
         </Label>
-      </If>
       <If when={props.count > 0}>
         <UnreadPill
           count={props.count}
@@ -115,7 +106,6 @@ export function PhoneNavigation(props: Navigation) {
       ([page]) =>
         page === "chat" ||
         page === "more" ||
-        (page === "captain" && features.captain()) ||
         (page === "projects" && features.projects()) ||
         (page === "tasks" && features.tasks()) ||
         (page === "pending" && features.pending()),
@@ -141,9 +131,7 @@ export function PhoneNavigation(props: Navigation) {
             tab={tab()}
             selected={
               props.page === tab()[0] ||
-              (tab()[0] === "pending" && props.page === "routines") ||
-              (tab()[0] === "more" &&
-                ["plugins", "settings"].includes(props.page))
+              (tab()[0] === "more" && props.page === "settings")
             }
             count={
               tab()[0] === "pending"

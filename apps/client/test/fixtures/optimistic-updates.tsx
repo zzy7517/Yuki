@@ -10,12 +10,7 @@ import { mount, signal, Storage, View } from "nsh";
 import { Button, colors, Label, row } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
 import { space } from "../../src/components/tokens";
-import { StewardMenu } from "../../src/pages/chat/members";
-import { ComposioPluginSwitch } from "../../src/pages/plugins/composio-plugins";
-import { PluginEnabled } from "../../src/pages/plugins/plugin-name";
-import { Routines } from "../../src/pages/routines/routines";
 import { ArchiveSettings } from "../../src/pages/settings/archive";
-import { ModelSourceList } from "../../src/pages/settings/models/source-list";
 import { createHost, Host } from "../../src/services/host";
 
 const now = Date.UTC(2026, 10, 24, 12, 0);
@@ -366,63 +361,10 @@ function Fixture(props: { mode: string }) {
           <Label>{`Calls: ${calls().length}`}</Label>
         </View>
 
-        <If when={props.mode === "plugin"}>
-          <View testID="plugin-compact" style={{ ...row, gap: space[8] }}>
-            <PluginEnabled item={compactPlugin()} compact />
-            <View testID="plugin-compact-after">
-              <Label>After compact</Label>
-            </View>
-          </View>
-          <View testID="plugin-full">
-            <PluginEnabled item={fullPlugin()} />
-          </View>
-          <View testID="plugin-after">
-            <Label>After plugin</Label>
-          </View>
-          <View testID="composio-row" style={{ ...row, gap: space[8] }}>
-            <ComposioPluginSwitch
-              view={composioPlugin()}
-              onChanged={() => {}}
-            />
-          </View>
-          <View testID="composio-after">
-            <Label>After composio</Label>
-          </View>
-          <View style={{ ...row, gap: space[8] }}>
-            <StewardMenu
-              conversationId="c-arch"
-              members={[
-                { agentId: "ada", sessionId: null, lastSeq: 0, status: "idle" },
-                { agentId: "ben", sessionId: null, lastSeq: 0, status: "idle" },
-              ]}
-              current={steward()}
-            />
-            <View testID="steward-after">
-              <Label>After steward</Label>
-            </View>
-          </View>
-        </If>
-
-        <If when={props.mode === "routine"}>
-          <View style={{ flex: 1 }}>
-            <Routines layout="desktop" initialId="r1" onCaptain={() => {}} />
-          </View>
-        </If>
-
         <If when={props.mode === "archive"}>
           <View style={{ flex: 1 }}>
             <ArchiveSettings />
           </View>
-        </If>
-
-        <If when={props.mode === "models"}>
-          <ModelSourceList
-            phone={false}
-            summaries={[]}
-            onProvider={() => {}}
-            onAccount={() => {}}
-            onRef={() => {}}
-          />
         </If>
 
         <NotificationHost />

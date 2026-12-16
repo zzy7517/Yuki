@@ -927,12 +927,23 @@ describe("what the library shows", () => {
         "skills.addToProject",
         "skills.applyUpdate",
         "skills.checkUpdate",
+        // And the rest of the library: finding, bringing in, and every repository at once.
+        "skills.checkUpdates",
+        "skills.create",
+        "skills.files",
+        "skills.found",
+        "skills.importSkill",
+        "skills.install",
+        "skills.market",
+        "skills.probe",
         "skills.read",
+        "skills.readFile",
         "skills.remove",
         "skills.removeFromProject",
         "skills.resolve",
         "skills.save",
         "skills.setAgents",
+        "skills.updateAll",
       ]);
     }));
 

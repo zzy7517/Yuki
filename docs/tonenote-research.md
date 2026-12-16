@@ -26,10 +26,10 @@
 | [Filter Bar](https://tonenote.chendahuang.com/r/tone/api/filter-bar.md) | [筛选条](../apps/client/src/ui/filter-bar.tsx) 用于[任务](../apps/client/test/tasks-project-filter.test.tsx)和[用量](../apps/client/test/usage-settings.test.tsx) | 条件可以逐项移除，多项可一起清除。任务保留搜索词，用量保留统计区间 |
 | [Prompt Composer](https://tonenote.chendahuang.com/r/tone/api/prompt-composer.md) | [输入操作和附件摘要](../apps/client/src/pages/chat/prompt-composer.tsx) · [输入用例](../apps/client/test/composer.test.tsx) | 群聊可用 @ 唤起提及。显示附件数、上传和失败状态，沿用编辑器的重试、移除与输入法保护 |
 | [Reasoning Panel](https://tonenote.chendahuang.com/r/tone/api/reasoning-panel.md) | [过程面板](../apps/client/src/pages/chat/reasoning-panel.tsx)和[运行详情](../apps/client/src/pages/chat/run/member-run.tsx) · [计时用例](../apps/client/test/run-timing.test.ts) | 面板显示步骤与失败数，保留停止和立即发送。详情按主机提供的起止时间显示经过时长，并行调用不重复计时 |
-| [Data Table](https://tonenote.chendahuang.com/r/tone/api/data-table.md) | [数据筛选、排序、工具栏](../apps/client/src/ui/data-table.tsx) 用于[模型](../apps/client/src/pages/settings/models/provider-detail.tsx)（[搜索与切换用例](../apps/client/test/model-sources.test.tsx)）、[主机](../apps/client/test/ssh-hosts.test.tsx)和[项目](../apps/client/test/projects-list.test.tsx) | 多个词可分别命中不同字段。主机、模型可恢复原顺序。项目保留已有排序、批量操作和多种视图 |
-| [Master Detail](https://tonenote.chendahuang.com/r/tone/api/master-detail.md) | [详情导航](../apps/client/src/ui/master-detail.tsx)用于[例行任务](../apps/client/src/pages/routines/routines.tsx)，[项目页](../apps/client/src/pages/projects/projects.tsx)保留列表状态 | 例行任务按列表顺序切换相邻项。项目详情返回时恢复搜索、筛选、分组、排序与视图，清空批量勾选 |
+| [Data Table](https://tonenote.chendahuang.com/r/tone/api/data-table.md) | [数据筛选、排序、工具栏](../apps/client/src/ui/data-table.tsx) 用于[主机](../apps/client/test/ssh-hosts.test.tsx)和[项目](../apps/client/test/projects-list.test.tsx) | 多个词可分别命中不同字段。主机可恢复原顺序。项目保留已有排序、批量操作和多种视图 |
+| [Master Detail](https://tonenote.chendahuang.com/r/tone/api/master-detail.md) | [详情导航](../apps/client/src/ui/master-detail.tsx)用于[工作区清理记录](../apps/client/src/pages/settings/workspace-history.tsx)，[项目页](../apps/client/src/pages/projects/projects.tsx)保留列表状态 | 清理记录按时间顺序切换相邻项。项目详情返回时恢复搜索、筛选、分组、排序与视图，清空批量勾选 |
 | [Kanban Board](https://tonenote.chendahuang.com/r/tone/api/kanban-board.md) | [任务看板](../apps/client/src/pages/tasks/workspace-board.tsx) · [看板用例](../apps/client/test/tasks-project-filter.test.tsx) | 一次分列，列头带数量并可独立折叠。切换视图保留折叠状态，拖入时展开目标列。移动仍受任务规则约束 |
-| [Timeline](https://tonenote.chendahuang.com/r/tone/api/timeline.md) | [时间线条目](../apps/client/src/ui/timeline.tsx)用于[执行历史](../apps/client/src/pages/routines/history.tsx)和[待阅报告](../apps/client/src/pages/routines/pending-reports.tsx) · [导航和历史用例](../apps/client/test/routine-delete.test.tsx) | 按时间浏览状态、摘要和耗时，点开详情，失败时可重试。跳过或缺失有效时间的记录省略时长 |
+| [Timeline](https://tonenote.chendahuang.com/r/tone/api/timeline.md) | [时间线条目](../apps/client/src/ui/timeline.tsx)用于[工作区清理记录](../apps/client/src/pages/settings/workspace-history.tsx) · [历史用例](../apps/client/test/workspaces.test.tsx) | 按时间查看清理耗时、删除数、保留数和失败数。详情保留每项结果与失败原因，浏览不会触发清理 |
 
 ## 已在 nsh 里落地的规则
 
@@ -53,7 +53,7 @@
 node ~/.agents/skills/tone-ui/scripts/tone.mjs audit src/ App.tsx --align --receipt --json
 ```
 
-首轮审计覆盖 450 个文件，其中 279 个归为界面文件。修改后 MUST 从 6 降到 0，仍有 249 个文件未被识别为已迁移。第二轮接入业务组件后覆盖 455 个文件，其中 284 个为界面文件，MUST 仍为 0，253 个文件未被识别为已迁移。第三轮覆盖 461 个文件，其中 290 个为界面文件，MUST 和 SHOULD 均为 0，259 个文件未被识别为已迁移，得分 17/100。Tone 检查 Web 组件、CSS 和 DOM 标记。Yuki 用 nsh 组件和主题接口，未接入 `.tone-app`、Tone 样式表或字体包。该回执为 FAIL，无法据此确认明暗模式的实际效果。
+首轮审计覆盖 450 个文件，其中 279 个归为界面文件。修改后 MUST 从 6 降到 0，仍有 249 个文件未被识别为已迁移。第二轮接入业务组件后覆盖 455 个文件，其中 284 个为界面文件，MUST 仍为 0，253 个文件未被识别为已迁移。第三轮覆盖 461 个文件，其中 290 个为界面文件，MUST 和 SHOULD 均为 0，259 个文件未被识别为已迁移，得分 17/100。同步主分支移除旧插件、定时任务和模型服务等页面的变更后，审计覆盖 413 个文件，其中 249 个为界面文件，MUST 和 SHOULD 均为 0，220 个文件未被识别为已迁移，得分 17/100。Tone 检查 Web 组件、CSS 和 DOM 标记。Yuki 用 nsh 组件和主题接口，未接入 `.tone-app`、Tone 样式表或字体包。该回执为 FAIL，无法据此确认明暗模式的实际效果。
 
 ## 先读哪几份规范
 

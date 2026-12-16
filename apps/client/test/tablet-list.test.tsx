@@ -41,10 +41,11 @@ test("tablet: the conversation takes the width the list gave up", async () => {
   expect(after.width).toBeGreaterThan(before.width);
 });
 
-test("tablet: a folded list stays folded on Captain's page, and can be brought back there", async () => {
+test("tablet: a folded list stays folded after visiting Tasks and returning to Chat", async () => {
   const app = await start(834, 1112);
   await app.press(fold);
-  await app.press("label:Captain");
+  await app.press("label:Tasks");
+  await app.press("label:Chat");
   expect(app.shows(list)).toBe(false);
   expect(app.shows(unfold)).toBe(true);
   await app.press(unfold);
@@ -59,7 +60,7 @@ test("desktop keeps its own sidebar toggle and has no list button of its own", a
   expect(app.count(unfold)).toBe(1);
   expect(app.shows(fold)).toBe(false);
   // The expand button replaces the wordmark in the sidebar's top row.
-  expect(app.layout(unfold)!.y).toBeLessThan(app.layout("label:Captain")!.y);
+  expect(app.layout(unfold)!.y).toBeLessThan(app.layout("label:Chat")!.y);
 });
 
 test("phone has neither button", async () => {

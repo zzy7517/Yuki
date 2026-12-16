@@ -215,11 +215,11 @@ test("show more keeps the chat list its room, and Settings and its own way back 
 });
 
 test("on a short window the section gives way: the chat list keeps its room, and Settings stays on the window", async () => {
-  const app = await window(700, true);
+  const app = await window(584, true);
   await app.waitFor(firstRow);
   expect(app.shows("text:Show 25 more")).toBe(true);
-  expect(room(app, 700).chatList).toBeGreaterThanOrEqual(150);
-  expect(room(app, 700).bottom).toBeLessThanOrEqual(700);
+  expect(room(app, 584).chatList).toBeGreaterThanOrEqual(150);
+  expect(room(app, 584).bottom).toBeLessThanOrEqual(584);
   // Not all five rows of the preview are whole: the fourth is cut by the room the section has.
   const more = app.layout("text:Show 25 more")!;
   const fourth = app.layout("label:#483 Row 4")!;
@@ -227,6 +227,6 @@ test("on a short window the section gives way: the chat list keeps its room, and
   // "Show more" puts every row in that same room; what is below keeps what it had.
   await app.press("label:Show 25 more");
   await app.waitFor("text:Show less");
-  expect(room(app, 700).chatList).toBeGreaterThanOrEqual(150);
-  expect(room(app, 700).bottom).toBeLessThanOrEqual(700);
+  expect(room(app, 584).chatList).toBeGreaterThanOrEqual(150);
+  expect(room(app, 584).bottom).toBeLessThanOrEqual(584);
 });

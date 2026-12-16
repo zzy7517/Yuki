@@ -1,5 +1,3 @@
-import type { ProviderSummary } from "@eta/client-contracts";
-import type { ViewRef } from "nsh";
 import type { Layout } from "../../components";
 import type { AppearanceProps } from "./appearance";
 import type { SettingsSection } from "./overview";
@@ -27,17 +25,10 @@ import { Appearance } from "./appearance";
 import { ArchiveSettings } from "./archive";
 import { Machines } from "./machines/machines";
 import { McpSettings } from "./mcp/server-list";
-import { AddSource } from "./models/add-source";
-import { ProviderDetail } from "./models/provider-detail";
-import { ModelSourceList, useModelSources } from "./models/source-list";
-import { useSourceSummaries } from "./models/source-summaries";
-import { SubscriptionDetail } from "./models/subscription-detail";
 import { ChatSettings } from "./chats";
 import { SettingsNavigation } from "./navigation";
-import { NetworkSettings } from "./network";
 import { NotificationSettings } from "./notifications";
 import { sections, useSettingsOverview } from "./overview";
-import { PluginSettings } from "./plugins";
 import { RuntimeList } from "./runtimes/runtime-list";
 import { SshHostsPane } from "./ssh/ssh-hosts";
 import { ChannelsSettings } from "./channels/channels";
@@ -76,34 +67,13 @@ export function Settings(
       : props.initial,
   );
   const agent = signal<string | undefined>(undefined);
-  const provider = signal<ProviderSummary | undefined>(undefined);
-  /** The add-source dialog: open on its first step (`true`) or on a preset's connect step. */
-  const sources = signal<boolean | string>(false);
-  const connector = signal<string>();
-  let returnTo: string | undefined;
-  function sourceRef(id: string, node: ViewRef) {
-    if (id !== returnTo) return;
-    returnTo = undefined;
-    queueMicrotask(() => node.focus());
-  }
   const phone = () => props.layout === "phone";
-  const showingProvider = () =>
-    section() === "Model services" && (connector() || provider());
-  const summaries = useSourceSummaries(
-    () => section() === "Model services" && !showingProvider(),
-  );
   const { machines, runtimes, summary } = useSettingsOverview(
     () => onlyMode(props.paletteId) ?? props.theme,
   );
   const agentsLoad = useLoadState({ targets: () => ["agents"] });
-  const sourcesLoad = useLoadState({ targets: () => ["providers", "llm"] });
-  const { count: sourceCount } = useModelSources();
   const sectionCount = (name: SettingsSection) =>
-    (name === "Agents"
-      ? host.people().length
-      : name === "Model services"
-        ? sourceCount()
-        : undefined) || undefined;
+    (name === "Agents" ? host.people().length : undefined) || undefined;
   const sectionHint = (name: SettingsSection) =>
     name === "Runtimes" ? uiText("runtimesHint") : undefined;
   /** Panes that draw their own header instead of the section header. */
@@ -112,8 +82,7 @@ export function Settings(
     name === "SSH hosts" ||
     name === "Messaging" ||
     name === "MCP servers" ||
-    name === "Skills" ||
-    !!showingProvider();
+    name === "Skills";
   /** The phone and the tablet page draw the section header's row and buttons 28px tall. */
   const tall = () => phone() || props.layout === "tablet";
   const actionSize = () => (tall() ? 28 : undefined);
@@ -128,15 +97,6 @@ export function Settings(
           style={actionStyle()}
           icon="plus"
           onPress={() => agent.set("new")}
-        />
-      </If>
-      <If when={name === "Model services"}>
-        <Button
-          label={uiText("addSource")}
-          size={actionSize()}
-          style={actionStyle()}
-          icon="plus"
-          onPress={() => sources.set(true)}
         />
       </If>
     </>
@@ -224,80 +184,6 @@ export function Settings(
                   </SmoothScroll>
                 </If>
               </If>
-              <If when={current() === "Model services"}>
-                <If
-                  when={showingProvider()}
-                  else={
-                    <If
-                      when={sourceCount()}
-                      else={
-                        <EmptyState
-                          size="page"
-                          width="narrow"
-                          style={emptyStyle}
-                          status={sourcesLoad.shown()}
-                          loading={
-                            <ListSkeleton
-                              label={uiText("loadingModelSources")}
-                            />
-                          }
-                          error={{
-                            title: uiText("modelSourcesDidNotLoad"),
-                            description: sourcesLoad.why(),
-                            retry: sourcesLoad.retry,
-                            retrying: sourcesLoad.retrying(),
-                          }}
-                          empty={{
-                            title: uiText("noModelSources"),
-                            description: uiText("noModelSourcesHint"),
-                            actions: [
-                              {
-                                label: uiText("addEtaTokenPlan"),
-                                onPress: () => sources.set("eta"),
-                              },
-                            ],
-                          }}
-                        />
-                      }
-                    >
-                      <SmoothScroll style={grow} scrollbar={false}>
-                        <ModelSourceList
-                          summaries={summaries()}
-                          phone={phone()}
-                          onRef={sourceRef}
-                          onProvider={(item) => {
-                            returnTo = `source:${item.id}`;
-                            provider.set(item);
-                          }}
-                          onAccount={(id, name) => {
-                            returnTo = `account:${id}`;
-                            connector.set(name);
-                          }}
-                        />
-                      </SmoothScroll>
-                    </If>
-                  }
-                >
-                  <If
-                    when={connector()}
-                    else={
-                      <ProviderDetail
-                        id={
-                          (provider() as ProviderSummary | undefined)?.id ?? ""
-                        }
-                        phone={phone()}
-                        onClose={() => provider.set(undefined)}
-                      />
-                    }
-                  >
-                    <SubscriptionDetail
-                      connector={connector()!}
-                      phone={phone()}
-                      onClose={() => connector.set(undefined)}
-                    />
-                  </If>
-                </If>
-              </If>
               <If when={current() === "Machines"}>
                 <Machines
                   machines={machines().filter((item) => item.kind !== "ssh")}
@@ -330,9 +216,6 @@ export function Settings(
                   onBack={() => section.set(undefined)}
                 />
               </If>
-              <If when={current() === "Plugins"}>
-                <PluginSettings phone={phone()} />
-              </If>
               <If when={current() === "Runtimes"}>
                 <SmoothScroll style={grow} scrollbar={false}>
                   <RuntimeList listing={runtimes} phone={phone()} />
@@ -346,9 +229,6 @@ export function Settings(
               </If>
               <If when={current() === "Workspaces"}>
                 <WorkspaceSettings phone={phone()} />
-              </If>
-              <If when={current() === "Network"}>
-                <NetworkSettings />
               </If>
               <If when={current() === "Archived"}>
                 <ArchiveSettings phone={phone()} />
@@ -374,10 +254,7 @@ export function Settings(
                 />
               </If>
               <If when={current() === "Update"}>
-                <UpdateSettings
-                  onConnect={props.onConnect}
-                  layout={props.layout}
-                />
+                <UpdateSettings layout={props.layout} />
               </If>
             </View>
           )}
@@ -401,15 +278,6 @@ export function Settings(
                 props.onTemplates?.();
               })
             }
-          />
-        )}
-      </If>
-      <If when={sources()}>
-        {(adding) => (
-          <AddSource
-            phone={phone()}
-            initialPreset={adding() === true ? undefined : String(adding())}
-            onClose={() => sources.set(false)}
           />
         )}
       </If>

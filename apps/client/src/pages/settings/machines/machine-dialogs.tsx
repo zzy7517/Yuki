@@ -9,7 +9,6 @@ import {
   row,
   SmoothScroll,
 } from "../../../components";
-import { FieldDialog } from "../../../components/field-dialog";
 import { space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
@@ -17,42 +16,6 @@ import { problemText } from "../../../services/problem-text";
 
 /** Maximum height of the scrollable preview summary inside the remove-machine confirmation modal. */
 const previewMaxHeight = 240;
-
-export function RenameMachine(props: {
-  item: MachineView;
-  phone: boolean;
-  onClose: () => void;
-}) {
-  const host = useHost();
-  const name = signal(props.item.name);
-  const busy = signal(false);
-  const valid = () => !!name().trim() && name().trim() !== props.item.name;
-  async function save() {
-    if (busy() || !valid()) return;
-    busy.set(true);
-    const result = await host.action(() =>
-      host.call("machines", "rename", {
-        machineId: props.item.id,
-        name: name().trim(),
-      }),
-    );
-    busy.set(false);
-    if (result !== undefined) props.onClose();
-  }
-  return (
-    <FieldDialog
-      title={uiText("machineRenameTitle", { name: props.item.name })}
-      label={uiText("machineName")}
-      value={name()}
-      phone={props.phone}
-      busy={busy()}
-      valid={valid()}
-      onChange={name.set}
-      onSave={() => void save()}
-      onClose={props.onClose}
-    />
-  );
-}
 
 /** Permanently removing a machine previews every affected agent, project, chat, and active run first. */
 export function RemoveMachine(props: {

@@ -3,7 +3,7 @@ import type {
   ClientOffer,
   createClientUpdate,
 } from "../../../services/client-update";
-import { effect, signal, View } from "nsh";
+import { signal, View } from "nsh";
 import { BackHandler } from "nsh/mobile";
 import {
   Button,
@@ -24,9 +24,8 @@ import {
   clientVersion,
 } from "../../../services/client-update";
 import { useHost } from "../../../services/host";
-import { BusyList } from "./busy-list";
 import { UpdateChannelMenu } from "./channel";
-import { releaseRow, ReleaseStatus, statusWidth } from "./host-release";
+import { releaseRow, ReleaseStatus, statusWidth } from "./release-row";
 
 /** The update dialog's height, and one item of the channel menu. */
 const dialogHeight = 248;
@@ -76,11 +75,6 @@ export function ClientUpdateConfirm(props: { onClose: () => void }) {
   const host = useHost();
   const update = clientUpdate;
   const local = () => !!host.address()?.local;
-  effect(() => {
-    // The list of running work comes with the Host's update check.
-    if (local() && host.state().status === "open" && host.can("upgrade.check"))
-      void host.checkUpgrade().catch(() => {});
-  });
   const version = () => update.offer()?.version ?? "";
   return (
     <Modal
@@ -103,12 +97,6 @@ export function ClientUpdateConfirm(props: { onClose: () => void }) {
                 ? uiText("etaQuitsSwapsInTheNew")
                 : uiText("etaQuitsSwapsInTheNewVersion")}
             </Label>
-            <If when={local()}>
-              <BusyList
-                work={host.upgradeCheck()?.busy ?? []}
-                label={uiText("theRestartWouldStop")}
-              />
-            </If>
             <If when={update.failure()}>
               <Label variant="small" tone="red">
                 {update.failure()}

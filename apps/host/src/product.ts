@@ -1559,6 +1559,25 @@ export function registerProduct(deps: ProductDeps): Product {
           "session_busy",
           "Wait for the current reply to finish",
         );
+      const messageId = args.optionalString("messageId");
+      let forkThrough: string | undefined;
+      if (messageId !== undefined) {
+        const row = engine.timeline.get(messageId);
+        if (
+          row?.conversationId !== chat.id ||
+          row.agentId !== agent.id ||
+          row.author !== "agent" ||
+          row.status !== "done" ||
+          row.data.forkSession !== source.id ||
+          typeof row.data.forkAnchor !== "string" ||
+          !row.data.forkAnchor.trim()
+        )
+          throw new Refusal(
+            "fork_unavailable",
+            "This reply has no fork point in the current session",
+          );
+        forkThrough = row.data.forkAnchor;
+      }
       // The child needs its own id and scoped MCP tools before the CLI starts.
       // Only publish the new conversation after the runtime has accepted the fork.
       const child = engine.conversations.create(
@@ -1569,6 +1588,7 @@ export function registerProduct(deps: ProductDeps): Product {
         const record = sessions.ensure(agent, child.id, source.cwd);
         await sessions.open(record, agent, name, {
           forkFrom: source.nativeId,
+          ...(forkThrough ? { forkThrough } : {}),
           hostQuestions: true,
           additionalDirectories: bound.slice(1).map((project) => project.path),
         });
