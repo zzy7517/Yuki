@@ -23,10 +23,6 @@ async function sidebar(
     clock: {},
     storage,
   });
-  // The tab is kept on the device. A test that opened Group chats must not leave the next one there.
-  const chats = options.locale === "zh-CN" ? "label:单聊" : "label:Chats";
-  await app.waitFor(chats);
-  await app.press(chats);
   await app.waitFor("label:Asking");
   return app;
 }
@@ -247,8 +243,11 @@ test("on a phone the list reads the same, under the list's own heading", async (
       "Docs",
     ]),
   ).toBe(true);
-  expect(top(app, "Chats")).toBeGreaterThanOrEqual(0);
-  expect(top(app, "Chats")).toBeLessThan(top(app, "Working"));
+  // One list under the page's own heading; the chat-or-group tabs are gone.
+  expect(top(app, "Chat")).toBeGreaterThanOrEqual(0);
+  expect(top(app, "Chat")).toBeLessThan(top(app, "Working"));
+  expect(app.shows("label:Groups")).toBe(false);
+  expect(app.shows("label:Chats")).toBe(false);
   expect(app.shows("label:Archived 1")).toBe(true);
 });
 
@@ -265,28 +264,29 @@ test("the headings say the same in Chinese", async () => {
   await app.waitUntil(() => reads(app, ["Docs", "Gone"]));
 });
 
-test("a group chat is on its own tab, not in the chat list", async () => {
+test("a chat of one and a chat of several read in one list: there is no chat-or-group tab", async () => {
   const app = await sidebar();
-  expect(app.shows("label:Standup")).toBe(false);
-  expect(app.shows("label:Asking")).toBe(true);
-  await app.press("label:Groups");
+  // Standup has two agents, Asking one: both are in the list, under no tab of their own.
   expect(app.shows("label:Standup")).toBe(true);
-  expect(app.shows("label:Asking")).toBe(false);
-  expect(app.shows("label:Sketch")).toBe(false);
-  await app.press("label:Chats");
-  expect(app.shows("label:Standup")).toBe(false);
   expect(app.shows("label:Asking")).toBe(true);
+  expect(app.shows("label:Groups")).toBe(false);
+  expect(app.shows("label:Chats")).toBe(false);
+  expect(app.shows("label:Group chats")).toBe(false);
+  expect(
+    app.texts().some((text) => /pick members|group chat/i.test(text ?? "")),
+  ).toBe(false);
 });
 
-test("creating from a project folder carries its id and the chosen chat kind", async () => {
+test("creating from a project's row makes a topic of it at once, with no menu to pick members", async () => {
   const app = await sidebar();
+  // The "+" beside a project is a topic of that project; nothing opens to ask who is in it.
   await app.press("label:New chat in api");
-  await app.press("label:New group chat");
-  await app.waitUntil(() => app.storage().created === "group:p-api");
+  await app.waitUntil(() => app.storage().created === "topic:p-api");
+  expect(app.shows("label:New group chat")).toBe(false);
+  expect(app.shows("label:New direct chat")).toBe(false);
   await app.clock!.runFor(500);
   await app.press("label:New chat in site");
-  await app.press("label:New direct chat");
-  await app.waitUntil(() => app.storage().created === "chat:p-site");
+  await app.waitUntil(() => app.storage().created === "topic:p-site");
 });
 
 test("all chats groups agent homes together after named projects", async () => {
@@ -304,8 +304,6 @@ test("all chats groups agent homes together after named projects", async () => {
   expect(app.count("label:Free chats")).toBe(1);
   expect(app.shows("text:private directory")).toBe(false);
   await app.press("label:New chat in Free chats");
-  await app.waitUntil(() => app.storage().created === "chat:");
-  await app.press("label:Groups");
-  expect(app.shows("label:Free chats")).toBe(false);
+  await app.waitUntil(() => app.storage().created === "topic:");
   expect(app.shows("label:Standup")).toBe(true);
 });

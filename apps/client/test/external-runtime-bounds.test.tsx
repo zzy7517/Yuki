@@ -78,43 +78,28 @@ test("agent setting subtitle and Captain proposal card omit persona for external
   expect(texts).not.toContain("legacy-hidden");
 });
 
-test("ConversationMembers lists the agents of the project's machine alone, in en-US and zh-CN", async () => {
-  const en = await openPage("conv-members", "en-US");
-  expect(en.enabled("label:PrimaryClaude")).toBe(true);
+test("the Leader picker lists the agents of the project's machine alone, and the other machine's when the project moves", async () => {
+  const en = await openPage("leader", "en-US");
+  await en.press("label:Leader");
+  await en.waitFor("label:PrimaryClaude");
   // An agent of another machine is not listed at all, not even closed.
   expect(en.shows("label:DaemonAcp")).toBe(false);
+  expect(en.enabled("label:PrimaryClaude")).toBe(true);
+  await en.keyboard.press("escape");
 
+  // The project on the other machine: its agents alone, and nothing kept of before.
   await en.press("label:Pick gpu-box");
+  await en.press("label:Leader");
   await en.waitFor("label:DaemonAcp");
   expect(en.shows("label:PrimaryClaude")).toBe(false);
   expect(en.enabled("label:DaemonAcp")).toBe(true);
-  expect(en.texts().some((text) => text.includes("gpu-box"))).toBe(true);
+  await en.keyboard.press("escape");
 
-  const zh = await openPage("conv-members", "zh-CN");
+  const zh = await openPage("leader", "zh-CN");
   await zh.press("label:Pick gpu-box");
+  await zh.press("label:Leader");
   await zh.waitFor("label:DaemonAcp");
   expect(zh.shows("label:PrimaryClaude")).toBe(false);
-});
-
-test("NewGroup lists a project's machine's agents alone, and another project's when the project changes", async () => {
-  const app = await openPage("new-conv");
-  await app.waitFor("text:Studio App");
-  await app.press("label:Studio App");
-  await app.press("label:Next: pick members");
-  await app.waitFor("label:PrimaryClaude");
-  expect(app.shows("label:DaemonAcp")).toBe(false);
-
-  // Back to the project step, another host picked above the list, and one of its projects:
-  // its agents alone, and nothing kept of before.
-  await app.press("label:Back");
-  await app.press("label:Host");
-  await app.press("label:gpu-box");
-  await app.waitFor("label:GPU Job");
-  await app.press("label:GPU Job");
-  await app.press("label:Next: pick members");
-  await app.waitFor("label:DaemonAcp");
-  expect(app.shows("label:PrimaryClaude")).toBe(false);
-  expect(app.enabled("label:Start")).toBe(true);
 });
 
 test("InviteAgents disables cross-machine external agents with Only on <machine>", async () => {

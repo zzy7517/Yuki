@@ -119,6 +119,8 @@ export function ConversationTimeline(props: {
   onEditMessage?: (message: MessageView) => void;
   /** A mention's press in a message: its member, by agent id. */
   onMember?: (agentId: string) => void;
+  /** Who answers a message that names nobody (`leaderId`); an older host leaves it out. */
+  answering?: string | undefined;
 }) {
   const host = useHost();
   const load = useLoadState({
@@ -129,6 +131,16 @@ export function ConversationTimeline(props: {
   let transcriptList: ListRef | undefined;
   const firstVisibleId = signal<string>();
   const phone = () => props.phone;
+  /**
+   * Who an empty chat is with: the agent the host says answers (`answering`: the Leader, or a
+   * free chat's agent), else (an older host) the one member of a chat of one.
+   */
+  const greetingOf = () =>
+    props.answering !== undefined
+      ? props.answering
+      : props.members.length === 1
+        ? props.members[0]?.agentId
+        : undefined;
   // How far the reader is from the end of the list, and how tall the list is, by the last scroll
   // event. The way back to the end is offered once the end is more than a screen away (§12).
   const fromEnd = signal(0);
@@ -545,8 +557,8 @@ export function ConversationTimeline(props: {
             </If>
           )}
           empty={() =>
-            !props.captain && props.members.length === 1 ? (
-              <ChatGreeting agentId={props.members[0]!.agentId} />
+            !props.captain && greetingOf() ? (
+              <ChatGreeting agentId={greetingOf()!} />
             ) : (
               <EmptyState
                 size="page"
@@ -719,10 +731,10 @@ export function ConversationTimeline(props: {
 }
 
 /**
- * An empty chat of one member, before anything is said: the agent's face and who the chat is
- * with. There is no opener to suggest — an agent has no conversation-starter field.
+ * An empty chat before anything is said: the agent's face and who the chat is with. There is no
+ * opener to suggest — an agent has no conversation-starter field.
  */
-function ChatGreeting(props: { agentId: string }) {
+export function ChatGreeting(props: { agentId: string }) {
   const host = useHost();
   const name = () => host.agent(props.agentId)?.name ?? uiText("agent");
   return (

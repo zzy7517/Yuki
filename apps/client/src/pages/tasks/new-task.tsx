@@ -20,10 +20,11 @@ import { sendShortcut } from "../../components/eta-editor";
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { agentAllowedOnMachine } from "../../services/agent-machine";
+import { leaderOf } from "../../services/conversation-kind";
 import { useHost } from "../../services/host";
 import { uploadTaskFiles } from "../../services/upload-queue";
 import { createDescription, DescriptionBox } from "./description-box";
-import { taskGroups } from "./task-place";
+import { taskFreeChats, taskGroups } from "./task-place";
 
 /** A property menu's width: wide enough for a task's title. */
 const propertyMenuWidth = 240;
@@ -64,15 +65,7 @@ export function NewTask(props: {
     host.projects().some((p) => p.id === id && p.kind === "agent_home");
   const groups = () => [
     ...taskGroups(host.conversations(), pickedProject() || undefined),
-    ...host
-      .conversations()
-      .filter(
-        (item) =>
-          !item.archived &&
-          item.kind === "group" &&
-          item.participants.length === 1 &&
-          isFree(item.projectId),
-      ),
+    ...taskFreeChats(host.conversations(), isFree),
   ];
   const chosenConversation = () =>
     groups().some((entry) => entry.id === conversation()) ? conversation() : "";
@@ -122,7 +115,7 @@ export function NewTask(props: {
     if (picked && candidates.some((entry) => entry.id === picked))
       return picked;
     if (free()) {
-      const bound = effectiveGroup()?.stewardId;
+      const bound = leaderOf(effectiveGroup() ?? { stewardId: null });
       return !picked && bound && candidates.some((one) => one.id === bound)
         ? bound
         : "";

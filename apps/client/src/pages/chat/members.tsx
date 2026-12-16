@@ -46,6 +46,7 @@ import {
   onlyOnMachineNote,
 } from "../../services/agent-machine";
 import { runtimeName } from "../../services/machine-refusal";
+import { problemText } from "../../services/problem-text";
 import { useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 
@@ -73,6 +74,11 @@ export function StewardMenu(props: {
   appearance?: "seat" | "caption" | "line";
   /** A phone's line gives the switch a finger-sized target. */
   phone?: boolean;
+  /**
+   * What the seat is called to a screen reader: a steward (the older word, and an older host's),
+   * or the chat's agent, who can be switched (a free chat on the Leader version's host).
+   */
+  label?: string;
   /** After the seat moves to an agent: the empty chat remembers who it was opened with. */
   onChosen?: (agentId: string) => void;
 }) {
@@ -104,9 +110,11 @@ export function StewardMenu(props: {
       .catch((problem: unknown) => {
         if (turn !== currentTurn) return;
         pending.set(undefined);
+        // A refusal is said by its code where the client has the words for it (the global
+        // Leader's door keeps who it is with: `global_leader_chat`).
         showToast({
           title: uiText("saveFailed"),
-          body: problem instanceof Error ? problem.message : String(problem),
+          body: problemText(problem, host.names),
           tone: "red",
           action: {
             label: uiText("retry"),
@@ -221,7 +229,7 @@ export function StewardMenu(props: {
           </View>
         ) : (
           <View
-            accessibilityLabel={uiText("steward2")}
+            accessibilityLabel={props.label ?? uiText("steward2")}
             hitSlop={touchSlop(control.sm)}
             onMouseEnter={() => hovered.set(canHover)}
             onMouseLeave={() => hovered.set(false)}

@@ -68,15 +68,19 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   expect(innerRight - rightEdge(collapseButton)).toBeGreaterThanOrEqual(8);
   expect(innerRight - rightEdge(newGroupButton)).toBeGreaterThanOrEqual(8);
 
-  // Left edge alignment across the wordmark's dot, compact section nav icons, Groups heading,
-  // and Settings (the name beside the dot follows it, 20 along; group rows no longer show a
-  // second project-path line after PR #58).
+  // Left edge alignment across the wordmark's dot, compact section nav icons, and Settings
+  // (the name beside the dot follows it, 20 along; group rows no longer show a second
+  // project-path line after PR #58). The list's heading has nothing at its left any more: the
+  // chat-or-group tabs that stood there are gone with the two lists, and its tools all end on
+  // the right guide (above).
   const chatIcon = app.layout("id:sidebar-nav-icon-chat")!;
   const tasksIcon = app.layout("id:sidebar-nav-icon-tasks")!;
   const prIcon = app.layout("id:sidebar-nav-icon-pr")!;
   expect(app.shows("id:sidebar-nav-icon-routines")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-plugins")).toBe(false);
-  const groupsCaption = app.layout("text:All")!;
+  expect(app.shows("text:All")).toBe(false);
+  expect(app.shows("label:Chats")).toBe(false);
+  expect(app.shows("label:Groups")).toBe(false);
   const settingsIcon = app.layout("id:sidebar-nav-icon-settings")!;
 
   for (const box of [
@@ -85,7 +89,6 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
     app.layout("id:sidebar-nav-icon-projects")!,
     tasksIcon,
     prIcon,
-    groupsCaption,
     settingsIcon,
   ]) {
     expect(box).not.toBeNull();
@@ -141,7 +144,6 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
     app.layout("id:sidebar-mark")!,
     app.layout("id:sidebar-nav-icon-chat")!,
     app.layout("id:sidebar-nav-icon-tasks")!,
-    app.layout("text:全部")!,
     app.layout("id:sidebar-nav-icon-settings")!,
   ]) {
     expect(box).not.toBeNull();

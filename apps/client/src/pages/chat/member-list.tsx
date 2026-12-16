@@ -5,6 +5,7 @@ import type {
   ConversationMemberUsage,
   ConversationUsage,
   GenerationRate,
+  GlobalLeaderView,
   MemberSpend,
   MemberView,
 } from "@eta/client-contracts";
@@ -25,8 +26,17 @@ import { EmptyState } from "../../components/empty-state";
 import { fade, motion, passing } from "../../components/motion";
 import { RollingNumber } from "../../components/rolling-number";
 import { StatusDot } from "../../components/status-dot";
-import { avatar, control, icon, sizes, space } from "../../components/tokens";
+import { showToast } from "../../components/toast";
+import {
+  avatar,
+  control,
+  icon,
+  sizes,
+  space,
+  weight,
+} from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
+import { hasLeader } from "../../services/conversation-kind";
 import {
   exactTokens,
   formatConversationUsageLine,
@@ -36,8 +46,128 @@ import {
   hitRateValue,
 } from "../../usage";
 import { useHost } from "../../services/host";
+import { problemText } from "../../services/problem-text";
 import { activeReply, memberStatus } from "./member-status";
 import { MemberStepsLedger, MemberStepsToggle } from "./member-steps";
+
+/**
+ * The project's Leader at the head of a project chat's members: every chat of the project
+ * answers with them, so they are changed in the project's settings, not here.
+ */
+function LeaderRow(props: {
+  leaderId: string | null;
+  info?: ConversationInfo;
+  onChange?: () => void;
+}) {
+  const host = useHost();
+  const c = colors();
+  const name = () =>
+    props.leaderId
+      ? (host.agent(props.leaderId)?.name ?? props.leaderId)
+      : uiText("leaderUnset");
+  return (
+    <View
+      testID="leader-row"
+      style={{
+        ...row,
+        alignItems: "center",
+        gap: space[8],
+        paddingHorizontal: space[12],
+        paddingVertical: space[8],
+        borderBottomWidth: 1,
+        borderColor: c().border,
+      }}
+    >
+      <If when={props.leaderId}>{(id) => <MemberFace agentId={id()} />}</If>
+      <If when={!props.leaderId}>
+        <View style={{ width: avatar.lg, height: avatar.lg, flexShrink: 0 }} />
+      </If>
+      <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+        <Label variant="small" weight={weight.medium} lines={1}>
+          {name()}
+        </Label>
+        <Label variant="caption" tone="muted" lines={1}>
+          {uiText("leader")}
+        </Label>
+      </View>
+      <If when={props.onChange}>
+        <Button
+          label={uiText("leaderChangeInSettings")}
+          tone="ghost"
+          labelTone="muted"
+          size={control.sm}
+          onPress={() => props.onChange?.()}
+        />
+      </If>
+    </View>
+  );
+}
+
+/**
+ * A free chat as the global Leader's door: the one chat whose agent coordinates across
+ * projects. Set and unset from here; which chat is the door is said while another one is.
+ */
+function GlobalLeaderRow(props: {
+  info?: ConversationInfo;
+  global: GlobalLeaderView | null | undefined;
+}) {
+  const host = useHost();
+  const c = colors();
+  const busy = signal(false);
+  const mine = () => props.global?.conversationId === props.info?.id;
+  const entry = () => props.global?.conversationId;
+  const can = () => host.can("conversations.setGlobalLeader");
+  function set(conversationId: string | null) {
+    if (busy() || !can()) return;
+    busy.set(true);
+    void host
+      .call("conversations", "setGlobalLeader", { conversationId })
+      .catch((problem: unknown) => {
+        showToast({
+          title: uiText("globalLeaderFailed"),
+          body: problemText(problem, host.names),
+          tone: "red",
+        });
+      })
+      .finally(() => busy.set(false));
+  }
+  return (
+    <View
+      testID="global-leader-row"
+      style={{
+        paddingHorizontal: space[12],
+        paddingVertical: space[8],
+        gap: space[8],
+        borderBottomWidth: 1,
+        borderColor: c().border,
+      }}
+    >
+      <Label variant="caption" tone="muted">
+        {props.global
+          ? uiText("globalLeaderIs", {
+              name:
+                host.conversation(entry())?.name ??
+                host.agent(props.global?.agentId)?.name ??
+                uiText("agent"),
+            })
+          : uiText("globalLeaderEntry")}
+      </Label>
+      <If when={can()}>
+        <View>
+          <Button
+            label={uiText(mine() ? "globalLeaderUnset" : "globalLeaderSet")}
+            tone="ghost"
+            labelTone="muted"
+            size={control.sm}
+            busy={busy()}
+            disabled={!mine() && !host.conversation(props.info?.id)}
+            onPress={() => set(mine() ? null : (props.info?.id ?? null))}
+          />
+        </View>
+      </If>
+    </View>
+  );
+}
 
 /** Labels for the one shared conversation usage line (`src/usage/format.ts`). */
 const usageLabels = () => ({
@@ -51,6 +181,10 @@ export function ConversationMembers(props: {
   members: MemberView[];
   group: boolean;
   info?: ConversationInfo;
+  /** Who a message that names nobody goes to: the project's Leader, or a free chat's agent. */
+  leaderId?: string | null;
+  /** Opens a project's settings, where its Leader is changed. */
+  onManageProject?: (projectId: string) => void;
   expandedSession: string;
   onToggleSteps: (session: string) => void;
   onInvite: () => void;
@@ -58,14 +192,35 @@ export function ConversationMembers(props: {
 }) {
   const host = useHost();
   const c = colors();
+  const leaderHost = () => hasLeader(host);
+  /**
+   * This host says how the chat is placed; an older host's is read by where it sits. Until the
+   * chat's own facts arrive it is not taken for a free chat: the global Leader's door would show
+   * for a moment on every project's chat.
+   */
+  const free = () =>
+    props.info
+      ? props.info.type
+        ? props.info.type === "free"
+        : !projectOf(props.info.projectId)
+      : false;
+  const projectChat = () => !!props.info && !free();
+  function projectOf(id: string | undefined) {
+    return id ? host.projects().find((entry) => entry.id === id) : undefined;
+  }
   /**
    * Whether members can be invited. A general chat lives in its one agent's own directory, where
    * nobody else's session runs: the host would refuse anyone, so the way in is not offered there.
+   * On this host's version nobody is invited anywhere: a chat has no members, only agents that
+   * can be named.
    */
   const canInvite = () =>
     props.group &&
-    host.projects().find((entry) => entry.id === props.info?.projectId)
-      ?.kind !== "agent_home";
+    !leaderHost() &&
+    projectOf(props.info?.projectId)?.kind !== "agent_home";
+  /** The global Leader's door, as the host has it (this version's host). */
+  const globalLeader = () =>
+    host.section<GlobalLeaderView | null>("conversations", "globalLeader");
   const convUsage = () =>
     props.info
       ? (host.section<ConversationUsage | null>(
@@ -117,9 +272,12 @@ export function ConversationMembers(props: {
       >
         <Label variant="small" tone="muted">
           {uiText(
-            props.members.length === 1
-              ? "oneConversationMember"
-              : "conversationMembers",
+            // A project's chat keeps who took part as history; it has no members to count.
+            leaderHost() && projectChat()
+              ? "participantsHistory"
+              : props.members.length === 1
+                ? "oneConversationMember"
+                : "conversationMembers",
             {
               count: props.members.length,
             },
@@ -135,6 +293,46 @@ export function ConversationMembers(props: {
           />
         </If>
       </View>
+      {/* Who answers by default, and where that is changed. */}
+      <If when={leaderHost() && projectChat()}>
+        <LeaderRow
+          leaderId={props.leaderId ?? null}
+          info={props.info}
+          onChange={
+            props.onManageProject && props.info
+              ? () => props.onManageProject?.(props.info!.projectId)
+              : undefined
+          }
+        />
+      </If>
+      <If when={leaderHost() && free()}>
+        <GlobalLeaderRow info={props.info} global={globalLeader()} />
+      </If>
+      {/* What an agent learns here is known in the project's other topics too, except in a
+          topic forked from a reply. */}
+      <If when={leaderHost() && projectChat() ? props.info : undefined}>
+        {(info) => (
+          <View
+            testID="shared-context-note"
+            style={{
+              paddingHorizontal: space[12],
+              paddingVertical: space[8],
+              gap: space[4],
+              borderBottomWidth: 1,
+              borderColor: c().border,
+            }}
+          >
+            <Label variant="caption" tone="muted">
+              {uiText(
+                info().ownContext ? "ownContextNote" : "sharedContextNote",
+                {
+                  name: host.agent(props.leaderId)?.name ?? uiText("agent"),
+                },
+              )}
+            </Label>
+          </View>
+        )}
+      </If>
       <If when={convUsage()}>
         {(u) => (
           <View
@@ -164,7 +362,12 @@ export function ConversationMembers(props: {
           loading={null}
           error={null}
           empty={{
-            title: uiText("noMembersYet"),
+            // A project's chat has no members to wait for: its line says who has answered.
+            title: uiText(
+              leaderHost() && projectChat()
+                ? "noParticipantsYet"
+                : "noMembersYet",
+            ),
             actions:
               canInvite() && !props.info?.archived
                 ? [{ label: uiText("invite2"), onPress: props.onInvite }]
@@ -224,7 +427,11 @@ export function ConversationMembers(props: {
                       <MemberStats
                         session={session()}
                         model={host.agent(entry().agentId)?.model}
-                        direct={props.members.length === 1}
+                        direct={
+                          !props.info?.type
+                            ? props.members.length === 1
+                            : free()
+                        }
                         memberUsage={memberUsageOf(entry().agentId)}
                       />
                       <NativeGoal
@@ -241,7 +448,16 @@ export function ConversationMembers(props: {
                   )}
                 </If>
               </View>
-              <If when={props.group && props.members.length > 1 && props.info}>
+              {/* On this host's version a chat has no members to seat or remove: those who took
+                  part are history, and the Leader is the project's. */}
+              <If
+                when={
+                  !leaderHost() &&
+                  props.group &&
+                  props.members.length > 1 &&
+                  props.info
+                }
+              >
                 <ActionMenu
                   label={uiText("memberActions", {
                     name: host.agent(entry().agentId)?.name ?? uiText("agent"),

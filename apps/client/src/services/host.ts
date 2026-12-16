@@ -492,6 +492,8 @@ export function createHost(options: HostOptions = {}) {
       untracked(
         () => list<ProjectView>("projects").find((one) => one.id === id)?.name,
       ),
+    conversation: (id) =>
+      untracked(() => conversations().find((one) => one.id === id)?.name),
   };
 
   async function action<T>(work: () => Promise<T>): Promise<T | undefined> {

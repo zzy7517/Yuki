@@ -125,15 +125,28 @@ test("a group that is away keeps its place in the arrangement", async () => {
 test("on a phone the sort control stands at the right of the heading, and opens a sheet", async () => {
   const app = await open(phone, { locale: "en-US" });
   await app.waitFor("label:Launch");
-  // The heading is as wide as the list, and the control is a `space[24]` square `space[8]` in
-  // from that edge. As a sheet a menu is two nodes (its trigger, and the sheet while closed):
-  // set beside the caption in the heading's row, they would share the space out between them.
+  // The heading is as wide as the list. The row of chat-or-group tabs that once stood over the
+  // list is gone with them, so the control is a button of the page's heading: a `space[24]`
+  // square on the title's line, after the title and before the new-chat button, which ends
+  // `space[4]` short of the heading's edge.
   const list = app.layout("label:Launch")!;
+  const title = app.layout("text:Chat")!;
+  const create = app.layout("label:New chat")!;
   const control = app.layout("label:Sort chats")!;
+  expect(title).not.toBeNull();
+  expect(create).not.toBeNull();
   expect(control.width).toBe(space[24]);
   expect(
-    Math.abs(list.x + list.width - space[8] - (control.x + control.width)),
+    Math.abs(create.x + create.width + space[4] - (list.x + list.width)),
   ).toBeLessThanOrEqual(1);
+  expect(control.x).toBeGreaterThanOrEqual(title.x + title.width);
+  expect(control.x + control.width).toBeLessThanOrEqual(create.x);
+  expect(control.y).toBeGreaterThanOrEqual(create.y);
+  expect(control.y + control.height).toBeLessThanOrEqual(
+    create.y + create.height,
+  );
+  expect(app.shows("label:Chats")).toBe(false);
+  expect(app.shows("label:Groups")).toBe(false);
 
   await app.press("label:Sort chats");
   expect(app.shows("text:Sort chats")).toBe(true);

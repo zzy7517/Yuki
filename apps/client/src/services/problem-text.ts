@@ -2,6 +2,7 @@ import { WireError } from "@eta/client-contracts/wire";
 import { uiText } from "../i18n";
 import { machineRefusal, machineRefusalText } from "./machine-refusal";
 import type { RefusalNames } from "./machine-refusal";
+import { leaderRefusal, leaderRefusalText } from "./leader-refusal";
 import { skillRefusal, skillRefusalText } from "./skill-refusal";
 
 // What the user reads when something fails (#378): never the raw message ("connection closed",
@@ -68,6 +69,8 @@ export function problemText(
   if (raw === "") return "";
   const refused = machineRefusalText(problem, names);
   if (refused !== undefined) return refused;
+  const ofLeader = leaderRefusalText(problem, names);
+  if (ofLeader !== undefined) return ofLeader;
   const ofSkills = skillRefusalText(problem);
   if (ofSkills !== undefined) return ofSkills;
   if (offlineProblem(problem)) return uiText("problemOffline");
@@ -81,6 +84,7 @@ export function problemHasDetail(problem: unknown): boolean {
   return (
     raw !== "" &&
     (machineRefusal(problem) !== undefined ||
+      leaderRefusal(problem) !== undefined ||
       skillRefusal(problem) !== undefined ||
       offlineProblem(problem) ||
       timeoutProblem(problem) ||
@@ -112,6 +116,11 @@ export function problemReason(
   if (ofSkills !== undefined) {
     logProblem(problem);
     return ofSkills;
+  }
+  const ofLeader = leaderRefusalText(problem, names);
+  if (ofLeader !== undefined) {
+    logProblem(problem);
+    return ofLeader;
   }
   logProblem(problem);
   const raw = problemDetail(problem);

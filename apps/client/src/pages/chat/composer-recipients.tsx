@@ -1,5 +1,5 @@
 import { corner, Skin } from "../../components/window-style";
-import type { ConversationResults, MemberView } from "@eta/client-contracts";
+import type { ConversationResults } from "@eta/client-contracts";
 import { Scroll, signal, View } from "nsh";
 import { Button, colors, Icon, Label, row } from "../../components";
 import { AgentFace } from "../../components/agent-face";
@@ -9,6 +9,7 @@ import { StatusDot } from "../../components/status-dot";
 import { avatar, control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import type { AddressableAgent } from "./composer";
 
 function StopMemberReply(props: {
   conversationId: string;
@@ -62,12 +63,18 @@ function StopMemberReply(props: {
 export function ComposerRecipients(props: {
   phone: boolean;
   tablet: boolean;
-  members: MemberView[];
-  steward?: string | null;
+  /** Who `@` can name in this chat, the Leader among them. */
+  agents: AddressableAgent[];
+  /** The Leader: the recipient while nobody else is named. */
+  leader?: string | null;
+  /** The Leader is working in another chat of this project: that chat's name. */
+  leaderBusyIn?: string;
+  /** "Everyone" (every agent of the chat) is a choice; it is not where anyone can be named. */
+  everyone?: boolean;
   mentions: string[] | null;
   recipients: string[];
-  /** The members whose reply is still running. */
-  running: string[];
+  /** The agents whose reply is running in this chat, with the reply to stop. */
+  running: { id: string; activeReplyId?: string | undefined }[];
   names: string;
   /** Busy recipients a new message would join (steer), by name. */
   waitsFor: string;
@@ -80,14 +87,22 @@ export function ComposerRecipients(props: {
   const host = useHost();
   const expanded = signal(false);
   const collapsed = () =>
-    props.tablet && props.members.length > 3 && !expanded();
+    props.tablet && props.agents.length > 3 && !expanded();
   // With no scrollbar, a right-edge fade says the row goes on: it shows
   // while chips are hidden past the right edge.
   const viewport = signal(0);
   const content = signal(0);
   const offset = signal(0);
   const more = () => content() - offset() - viewport() > 1;
-  const everyone = () => props.mentions?.length === props.members.length;
+  const everyone = () =>
+    props.everyone === true && props.mentions?.length === props.agents.length;
+  /** The Leader alone is addressed, and is working in another topic of this project. */
+  const leaderBusy = () =>
+    !!props.leaderBusyIn &&
+    props.recipients.length === 1 &&
+    props.recipients[0] === props.leader;
+  const runningIn = (id: string) =>
+    props.running.find((entry) => entry.id === id);
   return (
     <View
       style={{
@@ -116,61 +131,63 @@ export function ComposerRecipients(props: {
             style={{ ...row, gap: space[4] }}
             onLayout={(event) => content.set(event.bounds.size.width)}
           >
-            <View
-              role="button"
-              accessibilityLabel={uiText("everyone")}
-              accessibilityState={{ selected: everyone() }}
-              onPress={() =>
-                props.onChangeMentions(
-                  everyone()
-                    ? null
-                    : props.members.map((member) => member.agentId),
-                )
-              }
-              hoverStyle={{ backgroundColor: c().selected }}
-              style={{
-                ...row,
-                height: control.md,
-                gap: space[4],
-                paddingLeft: space[8],
-                paddingRight: space[12],
-                flexShrink: 0,
-                borderWidth: 1,
-                borderColor: c().border,
-                // A chip here is a control's box (DESIGN §7), its tick box a checkbox's.
-                borderRadius: corner(skin(), "md"),
-                cursor: "pointer",
-              }}
-            >
+            <If when={props.everyone}>
               <View
+                role="button"
+                accessibilityLabel={uiText("everyone")}
+                accessibilityState={{ selected: everyone() }}
+                onPress={() =>
+                  props.onChangeMentions(
+                    everyone() ? null : props.agents.map((agent) => agent.id),
+                  )
+                }
+                hoverStyle={{ backgroundColor: c().selected }}
                 style={{
                   ...row,
-                  justifyContent: "center",
-                  width: icon.md,
-                  height: icon.md,
+                  height: control.md,
+                  gap: space[4],
+                  paddingLeft: space[8],
+                  paddingRight: space[12],
+                  flexShrink: 0,
                   borderWidth: 1,
-                  borderColor: c().strong,
-                  borderRadius: corner(skin(), "sm"),
-                  backgroundColor: c().canvas,
+                  borderColor: c().border,
+                  // A chip here is a control's box (DESIGN §7), its tick box a checkbox's.
+                  borderRadius: corner(skin(), "md"),
+                  cursor: "pointer",
                 }}
               >
-                <If when={everyone()}>
-                  <Icon name="check" size={icon.sm} />
-                </If>
+                <View
+                  style={{
+                    ...row,
+                    justifyContent: "center",
+                    width: icon.md,
+                    height: icon.md,
+                    borderWidth: 1,
+                    borderColor: c().strong,
+                    borderRadius: corner(skin(), "sm"),
+                    backgroundColor: c().canvas,
+                  }}
+                >
+                  <If when={everyone()}>
+                    <Icon name="check" size={icon.sm} />
+                  </If>
+                </View>
+                <Label variant="small" tone="mutedInk">
+                  {uiText("everyone")}
+                </Label>
               </View>
-              <Label variant="small" tone="mutedInk">
-                {uiText("everyone")}
-              </Label>
-            </View>
+            </If>
             <Each
-              of={collapsed() ? props.members.slice(0, 3) : props.members}
-              key={(member) => member.agentId}
+              of={collapsed() ? props.agents.slice(0, 3) : props.agents}
+              key={(agent) => agent.id}
             >
-              {(member) => {
-                const id = () => member().agentId;
+              {(agent) => {
+                const id = () => agent().id;
                 const selected = () => props.recipients.includes(id());
-                const running = () => props.running.includes(id());
-                const name = () => host.agent(id())?.name ?? uiText("agent");
+                const running = () => !!runningIn(id());
+                const name = () => agent().name || uiText("agent");
+                // Working in another topic of this project: said in the chip, as the picker says it.
+                const busyIn = () => agent().busyIn;
                 // The chip keeps only its border; the button fills it, padding inside, so its
                 // hover reaches the border, and the chip's corner cuts it. A running reply's
                 // stop button sits beside the button, past its right padding (the old gap),
@@ -191,7 +208,11 @@ export function ComposerRecipients(props: {
                   >
                     <View
                       role="button"
-                      accessibilityLabel={name()}
+                      accessibilityLabel={
+                        busyIn()
+                          ? `${name()} ${uiText("busyElsewhere", { chat: busyIn() })}`
+                          : name()
+                      }
                       accessibilityState={{ selected: selected() }}
                       onPress={() => props.onToggleRecipient(id())}
                       hoverStyle={{ backgroundColor: c().selected }}
@@ -212,38 +233,38 @@ export function ComposerRecipients(props: {
                       <Label
                         variant="small"
                         lines={1}
-                        tone={selected() ? "ink" : "mutedInk"}
+                        tone={
+                          selected() ? "ink" : busyIn() ? "muted" : "mutedInk"
+                        }
                         weight={selected() ? weight.strong : weight.regular}
                       >
                         {running()
                           ? uiText("memberWriting", { name: name() })
-                          : name()}
+                          : busyIn()
+                            ? uiText("busyElsewhere", { chat: busyIn() })
+                            : name()}
                       </Label>
                       <If when={running()}>
                         <StatusDot running color={c().blue} />
                       </If>
-                      <If when={!props.phone && id() === props.steward}>
+                      <If
+                        when={
+                          !props.phone && !busyIn() && id() === props.leader
+                        }
+                      >
                         <Label variant="caption" tone="muted">
-                          {uiText("steward")}
+                          {uiText("leader")}
                         </Label>
                       </If>
                     </View>
-                    <If when={running()}>
-                      <Each
-                        of={
-                          member().activeReplyId
-                            ? [member().activeReplyId!]
-                            : []
-                        }
-                      >
-                        {(replyId) => (
-                          <StopMemberReply
-                            conversationId={props.conversationId}
-                            messageId={replyId()}
-                            name={name()}
-                          />
-                        )}
-                      </Each>
+                    <If when={runningIn(id())?.activeReplyId}>
+                      {(replyId) => (
+                        <StopMemberReply
+                          conversationId={props.conversationId}
+                          messageId={replyId()}
+                          name={name()}
+                        />
+                      )}
                     </If>
                   </View>
                 );
@@ -251,7 +272,7 @@ export function ComposerRecipients(props: {
             </Each>
             <If when={collapsed()}>
               <Button
-                label={`+${props.members.length - 3}`}
+                label={`+${props.agents.length - 3}`}
                 size={control.md}
                 onPress={() => expanded.set(true)}
               />
@@ -273,18 +294,28 @@ export function ComposerRecipients(props: {
         </If>
       </View>
       <View style={{ ...row, gap: space[4] }}>
-        <StatusDot color={props.waitsFor ? c().blue : c().green} />
-        <Label variant="small" tone={props.waitsFor ? "blue" : "mutedInk"}>
+        <StatusDot
+          color={props.waitsFor || leaderBusy() ? c().blue : c().green}
+        />
+        <Label
+          variant="small"
+          tone={props.waitsFor || leaderBusy() ? "blue" : "mutedInk"}
+        >
           {props.waitsFor
             ? uiText("waitsUntilFinishes", { names: props.waitsFor })
-            : props.names
-              ? uiText(
-                  props.recipients.length > 1
-                    ? "recipientsReply"
-                    : "recipientReplies",
-                  { names: props.names },
-                )
-              : uiText("chooseWhoShouldReply")}
+            : leaderBusy() && props.leaderBusyIn
+              ? uiText("leaderBusyLine", {
+                  name: host.agent(props.leader)?.name ?? uiText("agent"),
+                  chat: props.leaderBusyIn,
+                })
+              : props.names
+                ? uiText(
+                    props.recipients.length > 1
+                      ? "recipientsReply"
+                      : "recipientReplies",
+                    { names: props.names },
+                  )
+                : uiText("chooseWhoShouldReply")}
         </Label>
       </View>
     </View>

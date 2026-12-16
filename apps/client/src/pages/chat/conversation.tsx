@@ -4,8 +4,11 @@ import { corner, Skin } from "../../components/window-style";
 import type {
   BoardTaskDetail,
   CaptainOperationView,
+  GlobalLeaderView,
   InteractionView,
+  MachineView,
   MessageView,
+  OccupancyView,
   ProjectView,
 } from "@eta/client-contracts";
 import type { JSX, Signal, ViewRef } from "nsh";
@@ -26,6 +29,7 @@ import {
   Button,
   colors,
   dialogWidth,
+  focusRing,
   grow,
   Header,
   Icon,
@@ -35,6 +39,8 @@ import {
   row,
 } from "../../components";
 import { AgentFace } from "../../components/agent-face";
+import { hint } from "../../components/controls";
+import { canHover } from "../../components/menu";
 import { dotSize, StatusDot } from "../../components/status-dot";
 import { showToast } from "../../components/toast";
 import {
@@ -55,14 +61,13 @@ import { RailButton } from "../../navigation/rail-controls";
 import { WorkspaceDock } from "./workspace-dock";
 import { conversationProjects, projectsOf } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
-import { problemText } from "../../services/problem-text";
 import { useSshHosts } from "../../services/ssh-hosts";
 import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
 import { isActiveRunStatus } from "../tasks/run-state";
 import { flashQuestion } from "./question-card";
 import { Question, PendingStrip, pendingStripHeight } from "./approvals";
 import { CardKeys, type CardRef } from "./card-keys";
-import { Composer } from "./composer";
+import { Composer, type AddressableAgent } from "./composer";
 import { PhoneConversationInfo } from "./conversation-info";
 import {
   ConversationPanel,
@@ -75,6 +80,8 @@ import { InsertMessage } from "./insert-message";
 import { rememberChatAgent } from "./last-chat-agent";
 import { InviteAgents, StewardMenu } from "./members";
 import { QuestionDialog } from "./pending";
+import { ProjectNotices } from "./project-notices";
+import { ResetProjectDialog, resetRefusalText } from "./reset-project-dialog";
 import {
   conversationQuestions,
   questionRowIndex,
@@ -83,6 +90,13 @@ import {
 import { RemoveMember } from "./remove-member";
 import { MemberInspect } from "./run/member-inspect";
 import { RunPanel } from "./run/run-panel";
+import {
+  addressableAgents,
+  hasLeader,
+  isProjectChat,
+  leaderOf,
+} from "../../services/conversation-kind";
+import { leaderRefusal } from "../../services/leader-refusal";
 
 /** The toast that says a late insert went in, as wide as the app's toasts. */
 const lateInsertWidth = 356;
@@ -91,6 +105,70 @@ const captionToolsLimit = "45%";
 function FollowTask(props: { id: string }) {
   follow(() => `tasks.${props.id}`);
   return null;
+}
+
+/**
+ * The project's Leader at the head of one of its chats: who a message that names nobody goes
+ * to. Not a menu: every chat of the project shares them, and the Leader is changed in the
+ * project's settings, which a press opens where the page has the way there.
+ */
+function LeaderSeat(props: {
+  id: string | null;
+  caption?: boolean;
+  onChange?: () => void;
+}) {
+  const host = useHost();
+  const c = colors();
+  const skin = Skin();
+  const hovered = signal(false);
+  const name = () =>
+    props.id ? (host.agent(props.id)?.name ?? props.id) : uiText("leaderUnset");
+  return (
+    <View
+      role={props.onChange ? "button" : undefined}
+      accessibilityLabel={`${uiText("leader")}: ${name()}`}
+      accessibilityState={{ disabled: !props.onChange }}
+      tooltip={hint(
+        uiText(props.onChange ? "leaderChangeInSettings" : "leader"),
+        c,
+      )}
+      onMouseEnter={() => hovered.set(canHover)}
+      onMouseLeave={() => hovered.set(false)}
+      hoverStyle={
+        props.onChange && canHover ? { borderColor: c().strong } : undefined
+      }
+      focusVisibleStyle={props.onChange ? focusRing(c()) : undefined}
+      onPress={props.onChange}
+      style={{
+        ...row,
+        height: control.sm,
+        gap: space[4],
+        paddingHorizontal: space[8],
+        borderWidth: 1,
+        borderRadius: corner(skin(), "md"),
+        borderColor: hovered() ? c().strong : c().border,
+        backgroundColor: props.caption ? c().canvas : undefined,
+        flexShrink: 1,
+        minWidth: 0,
+        cursor: props.onChange ? "pointer" : "default",
+      }}
+    >
+      <If when={props.id}>
+        {(id) => <AgentFace id={id()} size={avatar.sm} />}
+      </If>
+      <Label
+        variant="small"
+        tone={hovered() ? "ink" : "muted"}
+        lines={1}
+        style={{ flexShrink: 1 }}
+      >
+        {name()}
+      </Label>
+      <Label variant="caption" tone="muted" lines={1}>
+        {uiText("leader")}
+      </Label>
+    </View>
+  );
 }
 
 export function Conversation(props: {
@@ -119,6 +197,10 @@ export function Conversation(props: {
   rail?: boolean;
   taskId?: string;
   onCloseTask: () => void;
+  /** Opens a project's settings: where its Leader and its folders are changed. */
+  onManageProject?: ((projectId: string) => void) | undefined;
+  /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
+  onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
 }) {
   const skin = Skin();
   const host = useHost();
@@ -147,7 +229,8 @@ export function Conversation(props: {
     info,
     summary,
     members,
-    stewardId,
+    leaderId,
+    busy,
     timeline,
     outbox,
     messages,
@@ -184,6 +267,47 @@ export function Conversation(props: {
       info() ?? summary() ?? { projectId: "", projectIds: [] },
       host.projects(),
     );
+  /**
+   * This version's host says how the chat is placed (`type`, `isMain`, `ownContext`), who answers
+   * (`leaderId`) and what can be done in it (`abilities`); an older host says none of it, and the
+   * chat is read by where it sits and by `stewardId`, as before.
+   */
+  const leaderHost = () => hasLeader(host);
+  const projectChat = () =>
+    !props.access &&
+    isProjectChat(
+      info() ?? summary() ?? { projectId: "" },
+      new Map(host.projects().map((one) => [one.id, one])),
+    );
+  const isMain = () => (info()?.isMain ?? summary()?.isMain) === true;
+  /** Every agent that can be named here (a project's chat on this host): those on the project's
+   * machine, each with the other topic of the project it works in just now, if it does. */
+  const addressable = computed((): AddressableAgent[] | undefined => {
+    const one = project();
+    if (!one || !leaderHost() || !capabilities().group) return undefined;
+    const busyAt = new Map(
+      (host.section<OccupancyView[]>("conversations", "occupied") ?? [])
+        .filter(
+          (at) => at.projectId === one.id && at.conversationId !== props.id,
+        )
+        .map((at) => [at.agentId, at.conversationId] as const),
+    );
+    return addressableAgents(
+      host.people(),
+      one.machineId,
+      host
+        .list<MachineView>("machines")
+        .find((machine) => machine.kind === "primary")?.id,
+    ).map((agent) => ({
+      id: agent.id,
+      name: agent.name,
+      busyIn: busyAt.has(agent.id)
+        ? (host.conversation(busyAt.get(agent.id))?.name ?? "")
+        : undefined,
+    }));
+  });
+  // The requests between agents a timeline row may be about, kept current while the chat is open.
+  follow(() => (host.can("collaboration.list") ? "collaboration" : undefined));
   const approvals = () =>
     host
       .list<CaptainOperationView>("captain", "operations")
@@ -389,7 +513,37 @@ export function Conversation(props: {
     });
   }
   const canResetContext = () => capabilities().reset;
-  async function resetContextNow(): Promise<boolean> {
+  /** This chat is the global Leader's door, as the host has it (this version's host). */
+  const door = () =>
+    host.section<GlobalLeaderView | null>("conversations", "globalLeader")
+      ?.conversationId === props.id;
+  /**
+   * The topics a clearing would reach besides this one, when the host asks for that to be
+   * agreed to first (`shared_context_confirm`): the dialog is open while this has them.
+   */
+  const resetAsk = signal<string[] | undefined>(undefined);
+  /** Why the host refused the clearing for the project: said in the dialog that asked. */
+  const resetFailure = signal("");
+  /** Every agent whose context a clearing reaches: those that took part here (the host clears each of theirs across the project). */
+  const resetAgents = () => {
+    const tookPart = members().map((member) => member.agentId);
+    return tookPart.length ? tookPart : leaderId() ? [leaderId()!] : [];
+  };
+  /** The draft box holds just the `/clear` or `/new` that asked: it goes once the context is cleared. */
+  const slashToClear = () => {
+    const words: string[] = [];
+    const walk = (node: unknown) => {
+      if (!node || typeof node !== "object") return;
+      const one = node as { type?: string; text?: string; content?: unknown };
+      if (one.type === "text") words.push(one.text ?? "");
+      if (Array.isArray(one.content)) one.content.forEach(walk);
+    };
+    walk(outbox.value().doc);
+    return /^\/(clear|new)$/i.test(words.join("").trim());
+  };
+  async function resetContextNow(
+    scope: "project" | undefined = undefined,
+  ): Promise<boolean> {
     if (clearingContext() || archived()) return false;
     if (runningReplies()) {
       showToast({
@@ -402,13 +556,31 @@ export function Conversation(props: {
     try {
       await host.call("conversations", "resetContext", {
         conversationId: props.id,
+        ...(scope ? { scope } : {}),
       });
       showToast({ title: uiText("contextClearedToast") });
+      // The box held just the `/clear` or `/new` that asked, and all of the project was agreed to: it goes.
+      if (scope === "project" && slashToClear()) outbox.clear();
+      resetAsk.set(undefined);
       return true;
     } catch (problem) {
+      // The context is shared with the project's other topics: the host names them, and the
+      // person says yes to all of them before it is done.
+      const refused = leaderRefusal(problem);
+      if (refused?.code === "shared_context_confirm") {
+        resetFailure.set("");
+        resetAsk.set(refused.conversations);
+        return false;
+      }
+      // A clearing for the project, refused while its question is open: said there, where the
+      // person can read it and try again.
+      if (scope === "project" && resetAsk()) {
+        resetFailure.set(resetRefusalText(problem, host.names));
+        return false;
+      }
       showToast({
         title: uiText("resetContextFailed"),
-        body: problemText(problem),
+        body: resetRefusalText(problem, host.names),
         tone: "red",
       });
       return false;
@@ -434,6 +606,9 @@ export function Conversation(props: {
         info={info()}
         members={members()}
         group={group()}
+        leaderId={leaderId()}
+        isMain={isMain()}
+        onManageProject={props.onManageProject}
         memberSteps={memberSteps()}
         onToggleSteps={(session) =>
           memberSteps.set(memberSteps() === session ? "" : session)
@@ -450,15 +625,42 @@ export function Conversation(props: {
   }
   const tools = () => (
     <>
-      <If when={group()}>
+      {/* A free chat's agent can be switched, as the host says it may; on an older host any chat
+          that could address several had a steward to pick. A project's chats share their Leader,
+          who is changed in the project's settings. */}
+      {/* The global Leader's door keeps who it is with (the host refuses another: `global_leader_chat`). */}
+      <If when={leaderHost() ? capabilities().chooseAgent && !door() : group()}>
         <StewardMenu
           appearance={inCaption() ? "caption" : "seat"}
           conversationId={props.id}
           members={members()}
-          current={stewardId()}
+          current={leaderId()}
+          label={leaderHost() ? uiText("switchAgent") : undefined}
         />
       </If>
-      <If when={!phone() && !inCaption() && members().length > 1}>
+      <If
+        when={
+          leaderHost() &&
+          group() &&
+          projectChat() &&
+          !capabilities().chooseAgent
+        }
+      >
+        <LeaderSeat
+          id={leaderId()}
+          caption={inCaption()}
+          onChange={
+            props.onManageProject && project()
+              ? () => props.onManageProject?.(project()!.id)
+              : undefined
+          }
+        />
+      </If>
+      {/* The faces of a chat of several (an older host's groups): this host's version names the
+          Leader in the seat, and who took part is in the panel. */}
+      <If
+        when={!leaderHost() && !phone() && !inCaption() && members().length > 1}
+      >
         <View style={{ ...row, gap: space[8], marginLeft: space[4] }}>
           <Each of={members()} key={(entry) => entry.agentId}>
             {(entry) => <AgentFace id={entry().agentId} size={avatar.sm} />}
@@ -715,6 +917,17 @@ export function Conversation(props: {
           <If when={link()}>
             {(one) => <MachineLinkNote link={one()} what="talk" />}
           </If>
+          {/* What the project lacks before a word can be sent: its Leader, a folder. */}
+          <If when={leaderHost() && projectChat() ? project() : undefined}>
+            {(one) => (
+              <ProjectNotices
+                project={one()}
+                layout={props.layout}
+                onManageProject={props.onManageProject}
+                onCreateAgent={props.onCreateAgent}
+              />
+            )}
+          </If>
           <View
             style={{
               ...grow,
@@ -838,6 +1051,10 @@ export function Conversation(props: {
                 }
                 retryFor={retryFor}
                 onEditMessage={capabilities().edit ? editMessage : undefined}
+                answering={
+                  // This host says who answers; an older host's chat of one is read by its member.
+                  leaderHost() ? (leaderId() ?? undefined) : undefined
+                }
               />
             </View>
             <If when={lateInsert()}>
@@ -888,7 +1105,7 @@ export function Conversation(props: {
                   phone={phone()}
                   conversationId={props.id}
                   members={members()}
-                  current={stewardId()}
+                  current={leaderId()}
                   onChosen={rememberChatAgent}
                 />
               </View>
@@ -906,8 +1123,11 @@ export function Conversation(props: {
                 id={props.id}
                 name={title()}
                 members={members()}
-                steward={stewardId()}
+                leader={leaderId()}
                 group={group()}
+                type={info()?.type ?? summary()?.type}
+                addressable={addressable()}
+                busy={busy()}
                 commandsEnabled={capabilities().commands}
                 directoryId={(info() ?? summary())?.directoryIds?.[0]}
                 projectId={
@@ -916,7 +1136,11 @@ export function Conversation(props: {
                 blocked={
                   archived()
                     ? "archived"
-                    : (info() || summary()) && !members().length
+                    : (info() || summary()) &&
+                        !members().length &&
+                        // A project's chat on this host has no members to add: anyone on its
+                        // machine can be named, and the Leader needs not have taken part yet.
+                        !leaderHost()
                       ? "empty"
                       : undefined
                 }
@@ -1050,7 +1274,14 @@ export function Conversation(props: {
                   .filter((one) => one.kind !== "agent_home")
                   .map((one) => one.name)}
                 members={members()}
+                info={info()}
+                leaderId={leaderId()}
                 onClose={closeDrawer}
+                onManageProject={
+                  props.onManageProject && projectChat() && project()
+                    ? () => props.onManageProject?.(project()!.id)
+                    : undefined
+                }
                 onInspect={member.set}
                 onTask={(id) => {
                   drawer.set(false);
@@ -1081,6 +1312,22 @@ export function Conversation(props: {
                 }
               />
             </>
+          )}
+        </If>
+        <If when={resetAsk() ? { topics: resetAsk()! } : undefined}>
+          {(ask) => (
+            <ResetProjectDialog
+              agents={resetAgents()}
+              topics={ask().topics}
+              phone={phone()}
+              busy={clearingContext()}
+              error={resetFailure()}
+              onConfirm={() => void resetContextNow("project")}
+              onClose={() => {
+                resetAsk.set(undefined);
+                resetFailure.set("");
+              }}
+            />
           )}
         </If>
         <If when={removing() && info() ? removing() : undefined}>

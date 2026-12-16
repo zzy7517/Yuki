@@ -8,9 +8,17 @@ import type { PasteRange } from "@eta/client-contracts/composer-draft";
 import type { StickyTarget } from "@eta/client-contracts/composer-target";
 import type { Uploads } from "../../components/eta-editor";
 import type { useHost } from "../../services/host";
-import { legacyDraftToDoc } from "@eta/client-contracts/composer-doc";
+import {
+  legacyDraftToDoc,
+  isBlankDoc,
+} from "@eta/client-contracts/composer-doc";
 import { WireError } from "@eta/client-contracts/wire";
 import { cleanup, computed, effect, signal, Storage } from "nsh";
+import { showToast } from "../../components/toast";
+import { uiText } from "../../i18n";
+import { openChat } from "../../services/chat-opener";
+import { sendAddressOf } from "../../services/conversation-kind";
+import { busyTitle, leaderRefusal } from "../../services/leader-refusal";
 import { waitsForOf } from "./outbox";
 import { forgetPicture } from "../../services/pictures";
 import { problemText } from "../../services/problem-text";
@@ -61,6 +69,14 @@ const empty = (): Draft => ({ doc: null, uploads: {}, outgoing: [] });
 
 type Host = ReturnType<typeof useHost>;
 
+/** What one draft needs of another to take over what it kept. */
+interface DraftSource {
+  loaded: Promise<void>;
+  value: () => Draft;
+  edit: (patch: Partial<Draft>) => Promise<void>;
+  release: () => void;
+}
+
 const opened = new Map<string, ReturnType<typeof createDraft>>();
 function createDraft(key: string, legacyKey: string) {
   const value = signal<Draft>(empty());
@@ -79,6 +95,12 @@ function createDraft(key: string, legacyKey: string) {
    * `conversations.rewind` with this id instead of appending a new row.
    */
   const rewinding = signal<string | undefined>(undefined);
+  /**
+   * The page asked for the box to be emptied: counted, so each ask is one (a `/clear` agreed to
+   * after the host asked what it would reach).
+   */
+  const clearing = signal(0);
+  const clear = () => clearing.update((asks) => asks + 1);
   const busy = signal(false);
   /** Upload states of this session's blocks: uploading, failed, done (the done ones persist). */
   const queue = createUploadQueue({
@@ -116,6 +138,12 @@ function createDraft(key: string, legacyKey: string) {
       ),
     );
   }
+  /**
+   * What another draft hands this one while it loads (the words kept for a project's main chat
+   * before the host made it): the draft is not ready until they are in, as a composer opens on
+   * its document once, as it mounts.
+   */
+  let handed: Promise<void> | undefined;
   const loaded = Storage.getItem(key)
     .then(async (raw) => {
       if (raw) {
@@ -151,6 +179,8 @@ function createDraft(key: string, legacyKey: string) {
       await Storage.removeItem(legacyKey);
     })
     .catch(() => {})
+    .then(() => handed)
+    .then(() => undefined)
     .finally(() => {
       ready.set(true);
       release();
@@ -189,6 +219,8 @@ function createDraft(key: string, legacyKey: string) {
     editing,
     retracting,
     rewinding,
+    clearing,
+    clear,
     loaded,
     ready,
     busy,
@@ -223,6 +255,40 @@ function createDraft(key: string, legacyKey: string) {
       queue.clear(host, conversationUploads(host, conversationId), left);
       edit({ uploads: {} });
     },
+    /**
+     * Takes what `other` kept for this chat (a project's page before its first message): the
+     * words not sent yet, the chips' choice and what failed to go. What is on its way from
+     * `other` goes on from there. Asked for before this draft is ready, so the composer opens on
+     * what was handed in.
+     */
+    takeFrom(other: DraftSource) {
+      const move = () =>
+        other.loaded.then(() => {
+          const mine = value();
+          const theirs = other.value();
+          const failed = theirs.outgoing.filter((item) => item.failure);
+          const words =
+            theirs.doc && !isBlankDoc(theirs.doc) ? theirs.doc : null;
+          // Nothing was kept there: no write is made for either.
+          if (!words && !failed.length && theirs.sticky === undefined) return;
+          other.edit({
+            doc: null,
+            outgoing: theirs.outgoing.filter((item) => !item.failure),
+            sticky: undefined,
+          });
+          edit({
+            doc:
+              !mine.doc || isBlankDoc(mine.doc)
+                ? (words ?? mine.doc)
+                : mine.doc,
+            outgoing: [...mine.outgoing, ...failed],
+            sticky: mine.sticky ?? theirs.sticky,
+          });
+          other.release();
+        });
+      handed = (handed ?? Promise.resolve()).then(move);
+      return handed;
+    },
   };
   return entry;
 }
@@ -238,6 +304,8 @@ export function placeOutgoing(
   chat: {
     kind: string;
     members: readonly MemberView[];
+    /** Everyone the message may name, where that is more than who took part. */
+    addressable?: readonly string[] | undefined;
     steward: string | null | undefined;
   },
 ): Outgoing {
@@ -280,11 +348,24 @@ export function openComposerDraft(origin: string, conversationId: string) {
   return draft;
 }
 
+/**
+ * The chat is made that a name stood in for (a project's main chat, kept as `project:<id>` by
+ * the page shown before its first message): what was kept under that name is the chat's own
+ * composer's from now on, and nothing is left where no page reads it again.
+ */
+export function handDraft(origin: string, from: string, to: string) {
+  return getDraft(JSON.stringify([origin, to])).takeFrom(
+    getDraft(JSON.stringify([origin, from])),
+  );
+}
+
 export async function drainOutbox(
   store: ReturnType<typeof openComposerDraft>,
   host: Host,
   origin: string,
   conversationId: string,
+  /** Told each message the host took: where the main chat it made now is. */
+  onSent?: (answer: ConversationResults["send"], message: Outgoing) => void,
 ) {
   const { busy, edit, ready } = store;
   const outgoing = () => store.value().outgoing;
@@ -304,7 +385,7 @@ export async function drainOutbox(
           "conversations",
           "send",
           {
-            conversationId,
+            ...sendAddressOf(conversationId),
             clientId: message.id,
             text: message.text,
             // ADR-0001: steer unless this message was sent as queue.
@@ -329,6 +410,7 @@ export async function drainOutbox(
         edit({ outgoing: outgoing().filter((item) => item.id !== message.id) });
         // A row that never comes to this window (taken back from another one) goes all the same.
         setTimeout(() => store.settle([message.id]), LANDED_FOR_MS);
+        onSent?.(sent, message);
         return;
       } catch (cause) {
         if (
@@ -347,6 +429,7 @@ export async function drainOutbox(
             item.id === message.id ? { ...item, failure } : item,
           ),
         });
+        sayBusyElsewhere(cause, host);
         return;
       }
     }
@@ -366,6 +449,27 @@ export async function drainOutbox(
     busy.set(false);
     store.release();
   }
+}
+
+/**
+ * The host refused the message because an agent it names is at work in another topic of the
+ * project (`agent_busy`): the row keeps the message, its draft and its files, and a toast says
+ * where the agent is, with the way to that topic.
+ */
+function sayBusyElsewhere(cause: unknown, host: Host) {
+  const refused = leaderRefusal(cause);
+  if (refused?.code !== "agent_busy") return;
+  showToast({
+    title: busyTitle(cause, host.names),
+    body: uiText("agentBusyBody"),
+    tone: "warning",
+    action: refused.conversationId
+      ? {
+          label: uiText("openTopic"),
+          onPress: () => openChat(refused.conversationId!),
+        }
+      : undefined,
+  });
 }
 
 /** Discarding a failed send releases only its own unattached files. Editing
@@ -403,6 +507,8 @@ export function retryOutgoing(
   origin: string,
   conversationId: string,
   id: string,
+  /** As `drainOutbox`'s: told the chat a first message of a main chat made. */
+  onSent?: (answer: ConversationResults["send"], message: Outgoing) => void,
 ) {
   store.edit({
     outgoing: store
@@ -411,7 +517,7 @@ export function retryOutgoing(
         item.id === id ? { ...item, failure: undefined } : item,
       ),
   });
-  void drainOutbox(store, host, origin, conversationId);
+  void drainOutbox(store, host, origin, conversationId, onSent);
 }
 
 // A queued send belongs to its conversation even when another chat is on screen.

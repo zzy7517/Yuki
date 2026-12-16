@@ -1,12 +1,15 @@
 import type {
+  ConversationInfo,
   ConversationMemberUsage,
   ConversationUsage,
+  GlobalLeaderView,
   MemberView,
 } from "@eta/client-contracts";
 import type { JSX } from "nsh";
 import type { TextVariant } from "../../components";
 import { View } from "nsh";
 import {
+  Button,
   Caption,
   colors,
   grow,
@@ -30,9 +33,12 @@ import {
 } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { hasLeader } from "../../services/conversation-kind";
+import { problemText } from "../../services/problem-text";
 import { useFeatures } from "../../services/features";
 import { useLoadState } from "../../services/load-status";
 import { formatConversationUsageLine } from "../../usage";
+import { showToast } from "../../components/toast";
 import { statusName, TaskGlyph } from "../tasks/status";
 import { memberStatus } from "./member-status";
 import { SubtaskProgress, SubtaskToggle } from "./panel-tasks";
@@ -57,11 +63,34 @@ export function PhoneConversationInfo(props: {
   /** Where the group works: one line a project, in its order. */
   projects: string[];
   members: MemberView[];
+  /** The chat as the host says of it (this version's host). */
+  info?: ConversationInfo;
+  /** Who a message that names nobody goes to. */
+  leaderId?: string | null;
+  /** Opens a project's settings, where its Leader is changed. */
+  onManageProject?: (projectId: string) => void;
   onClose: () => void;
   onInspect: (value: { id: string; session: string }) => void;
   onTask: (id: string) => void;
 }) {
   const host = useHost();
+  const leaderHost = () => hasLeader(host);
+  // Not taken for a free chat until the chat's own facts arrive (the Leader version's rows would
+  // flash on a project's chat).
+  const free = () => props.info?.type === "free";
+  const projectChat = () => !!props.info && !free();
+  const globalLeader = () =>
+    host.section<GlobalLeaderView | null>("conversations", "globalLeader");
+  const setGlobalLeader = (conversationId: string | null) =>
+    void host
+      .call("conversations", "setGlobalLeader", { conversationId })
+      .catch((problem: unknown) => {
+        showToast({
+          title: uiText("globalLeaderFailed"),
+          body: problemText(problem, host.names),
+          tone: "red",
+        });
+      });
   // The tasks are drawn where the host has them, and only then asked for.
   const features = useFeatures();
   const tasksLoad = useLoadState({
@@ -152,7 +181,113 @@ export function PhoneConversationInfo(props: {
             </View>
           )}
         </If>
-        <Section label={uiText("members")} count={props.members.length} first />
+        <Section
+          label={uiText(
+            leaderHost() && projectChat() ? "participantsHistory" : "members",
+          )}
+          count={props.members.length}
+          first
+        />
+        <If when={leaderHost() && projectChat()}>
+          <InfoRow
+            testID="info-leader-row"
+            height={rowHeight.twoLine}
+            title={
+              props.leaderId
+                ? (host.agent(props.leaderId)?.name ?? props.leaderId)
+                : uiText("leaderUnset")
+            }
+            titleVariant="body"
+            detail={uiText("leader")}
+            trailing={
+              props.onManageProject ? (
+                <Button
+                  label={uiText("leaderChangeInSettings")}
+                  tone="ghost"
+                  labelTone="muted"
+                  size={control.sm}
+                  onPress={() =>
+                    props.onManageProject?.(props.info?.projectId ?? "")
+                  }
+                />
+              ) : undefined
+            }
+          >
+            <View
+              style={{
+                width: space[32],
+                height: space[32],
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              <If when={props.leaderId}>
+                {(id) => <AgentFace id={id()} size={avatar.md} />}
+              </If>
+            </View>
+          </InfoRow>
+          <View
+            style={{
+              paddingHorizontal: space[16],
+              paddingVertical: space[8],
+              borderBottomWidth: 1,
+              borderColor: c().border,
+            }}
+          >
+            <Label variant="caption" tone="muted">
+              {uiText(
+                props.info?.ownContext ? "ownContextNote" : "sharedContextNote",
+                {
+                  name: props.leaderId
+                    ? (host.agent(props.leaderId)?.name ?? uiText("agent"))
+                    : uiText("agent"),
+                },
+              )}
+            </Label>
+          </View>
+        </If>
+        <If
+          when={
+            leaderHost() && free() && host.can("conversations.setGlobalLeader")
+          }
+        >
+          <View
+            style={{
+              paddingHorizontal: space[16],
+              paddingVertical: space[8],
+              gap: space[8],
+              borderBottomWidth: 1,
+              borderColor: c().border,
+            }}
+          >
+            <Label variant="caption" tone="muted">
+              {globalLeader()
+                ? uiText("globalLeaderIs", {
+                    name:
+                      host.conversation(globalLeader()?.conversationId)?.name ??
+                      host.agent(globalLeader()?.agentId)?.name ??
+                      uiText("agent"),
+                  })
+                : uiText("globalLeaderEntry")}
+            </Label>
+            <Button
+              label={uiText(
+                globalLeader()?.conversationId === props.id
+                  ? "globalLeaderUnset"
+                  : "globalLeaderSet",
+              )}
+              tone="ghost"
+              labelTone="muted"
+              size={control.sm}
+              onPress={() =>
+                setGlobalLeader(
+                  globalLeader()?.conversationId === props.id ? null : props.id,
+                )
+              }
+            />
+          </View>
+        </If>
         <Each of={props.members} key={(member) => member.agentId}>
           {(member) => (
             <MemberRow
@@ -174,7 +309,13 @@ export function PhoneConversationInfo(props: {
             status="empty"
             loading={null}
             error={null}
-            empty={{ title: uiText("noMembersYet") }}
+            empty={{
+              title: uiText(
+                leaderHost() && projectChat()
+                  ? "noParticipantsYet"
+                  : "noMembersYet",
+              ),
+            }}
             style={infoEmpty}
           />
         </If>

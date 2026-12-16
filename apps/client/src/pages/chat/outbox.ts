@@ -12,6 +12,11 @@ import { activeReply } from "./member-status";
 export function waitsForOf(input: {
   kind: string;
   members: readonly MemberView[];
+  /**
+   * Everyone the message may name (the Leader version: each agent that runs on the project's
+   * machine); left out, only those who took part can be named.
+   */
+  addressable?: readonly string[] | undefined;
   steward: string | null | undefined;
   mentions: readonly string[] | undefined;
   /** How the send meets a turn in flight; omitted means steer. */
@@ -19,7 +24,7 @@ export function waitsForOf(input: {
 }): string[] {
   if (input.mode !== "queue") return [];
   const routing = routeMessage(input.kind, {
-    members: input.members.map((member) => member.agentId),
+    members: input.addressable ?? input.members.map((member) => member.agentId),
     mentions: input.mentions ?? [],
     steward: input.steward ?? null,
   });

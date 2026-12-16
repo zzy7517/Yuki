@@ -7,6 +7,7 @@ import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
+import { taskInProject } from "../../services/bindings";
 import { Disclosure } from "../../ui";
 import { taskTime } from "../tasks/facts";
 import {
@@ -99,9 +100,22 @@ export function SubtaskProgress(props: {
 /** A task's row in the context panel's list. */
 const contextRowHeight = 32;
 
+/** Whose tasks a panel lists, on this host's version: a project's (its main chat) or one chat's. */
+export type TaskScope = "project" | "chat";
+const taskScopeLabel = (scope: TaskScope | undefined) =>
+  scope === "project"
+    ? "projectTasksLabel"
+    : scope === "chat"
+      ? "chatTasksLabel"
+      : "tasks2";
+
 /** The Context tab's Tasks section: open tasks, each parent folded over its subtasks. */
 export function ContextTasks(props: {
   tasks: BoardTaskView[];
+  /** The project's tasks, for a main chat; a topic's are only its own. */
+  projectId?: string | undefined;
+  /** What the list is called: the project's tasks, or this chat's. Left out: the chat's, unnamed (an older host). */
+  scope?: TaskScope | undefined;
   onTask: (id: string) => void;
   /** To the Tasks tab, which also lists the closed ones and those past the first few. */
   onViewAll: () => void;
@@ -125,7 +139,10 @@ export function ContextTasks(props: {
   const rows = () => treeRows(shown(), open().revealed, host.tasks());
   return (
     <View>
-      <SectionHeading label={uiText("tasks2")} count={open().roots.length}>
+      <SectionHeading
+        label={uiText(taskScopeLabel(props.scope))}
+        count={open().roots.length}
+      >
         <If when={listed().length > shown().length}>
           <ViewAll label={uiText("tasksViewAll")} onPress={props.onViewAll} />
         </If>
@@ -225,12 +242,17 @@ const folded = [
 ] as const;
 
 /**
- * The Tasks tab: this group's unarchived tasks, whoever runs them. Open ones are one list, those
+ * The Tasks tab: this group's unarchived tasks, whoever runs them; the project's own where the
+ * chat is the project's main chat, said so in the heading. Open ones are one list, those
  * waiting on you first, and within that by when anything in the task last changed. Done and
  * cancelled stay folded underneath, newest first when opened.
  */
 export function TasksTab(props: {
   conversationId: string;
+  /** The project's tasks, for a main chat; left out, the chat's own. */
+  projectId?: string | undefined;
+  /** As `ContextTasks`'s. */
+  scope?: TaskScope | undefined;
   onTask: (id: string) => void;
 }) {
   const host = useHost();
@@ -239,10 +261,12 @@ export function TasksTab(props: {
   const tasks = () =>
     host
       .tasks()
-      .filter(
-        (task) =>
-          !task.archivedAt && task.conversationId === props.conversationId,
-      )
+      .filter((task) => {
+        if (task.archivedAt) return false;
+        return props.projectId
+          ? taskInProject(task, props.projectId)
+          : task.conversationId === props.conversationId;
+      })
       .sort((a, b) => b.updatedAt - a.updatedAt);
   // Parents with their subtasks under them. Open roots wait on you first; every band is newest
   // first, and a parent's time is its newest subtask's.
@@ -272,6 +296,13 @@ export function TasksTab(props: {
   return (
     // No side padding here: each part carries its own, so the rows can reach both edges.
     <View>
+      <If when={props.scope}>
+        <View style={{ paddingHorizontal: inset, paddingTop: space[8] }}>
+          <Label variant="caption" tone="muted">
+            {uiText(taskScopeLabel(props.scope))}
+          </Label>
+        </View>
+      </If>
       <Each of={openRoots()} key={(task) => task.id}>
         {(task) => branch(task())}
       </Each>
@@ -329,7 +360,11 @@ export function TasksTab(props: {
             retry: load.retry,
             retrying: load.retrying(),
           }}
-          empty={{ title: uiText("noTasksInThisGroupYet") }}
+          empty={{
+            title: props.projectId
+              ? uiText("projectNoTasksYet")
+              : uiText("noTasksInThisGroupYet"),
+          }}
           style={{ paddingHorizontal: inset, paddingVertical: space[12] }}
         />
       </If>

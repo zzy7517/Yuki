@@ -1,5 +1,4 @@
 import { addProjectMessages } from "./add-project";
-import { newGroupMessages } from "./new-group";
 import { chatMessages } from "./chat";
 import { commonMessages } from "./common";
 import { connectionMessages } from "./connection";
@@ -21,6 +20,7 @@ import { channelsMessages } from "./channels";
 import { usageMessages } from "./usage";
 import { inboxMessages } from "./inbox";
 import { islandMessages } from "./island";
+import { leaderMessages } from "./leader";
 
 /**
  * The words of the client, one file per part of it. A key belongs to one of them:
@@ -29,7 +29,6 @@ import { islandMessages } from "./island";
  */
 export const messageGroups = [
   addProjectMessages,
-  newGroupMessages,
   chatMessages,
   commonMessages,
   connectionMessages,
@@ -51,6 +50,7 @@ export const messageGroups = [
   usageMessages,
   inboxMessages,
   islandMessages,
+  leaderMessages,
 ] as const;
 
 /** A union of objects as the one object spreading each of them into it makes. */

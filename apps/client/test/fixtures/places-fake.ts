@@ -314,6 +314,10 @@ export function placesFakeHost(variant: string) {
     "places.cancelClone",
     "places.remember",
     "conversations.create",
+    // "leader": the Leader version's host, which makes a project with its Leader together.
+    ...(variant.includes("leader")
+      ? ["projects.setLeader", "projects.createEmpty"]
+      : []),
     // Only the creator asks a machine for its runtimes: where it is refused, or where the URL
     // says what the machine has.
     ...(variant.includes("runtime") ? ["agents.runtimes"] : []),
@@ -735,6 +739,14 @@ export function placesFakeHost(variant: string) {
       if (!existed) projects = [...projects, project];
       publish();
       return { project, existed } as T;
+    }
+    if (target === "projects" && action === "createEmpty") {
+      log(target, action, args);
+      const path = `${LOCAL}/empty/${input.name}`;
+      const project = { ...projectAt(path), path: "", display: "", git: false };
+      projects = [...projects, project];
+      publish();
+      return { project } as T;
     }
     if (target === "projects" && action === "createFresh") {
       log(target, action, args);

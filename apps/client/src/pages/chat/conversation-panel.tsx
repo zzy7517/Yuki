@@ -25,6 +25,7 @@ import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { useFeatures } from "../../services/features";
+import { taskInProject } from "../../services/bindings";
 import { TaskGlyph, taskNeedsAttention } from "../tasks/status";
 import { Proposal, Question } from "./approvals";
 import { ConversationMembers } from "./member-list";
@@ -88,6 +89,12 @@ export function ConversationPanel(props: {
   info?: ConversationInfo;
   members: MemberView[];
   group: boolean;
+  /** Who a message that names nobody goes to (the Leader version). */
+  leaderId?: string | null;
+  /** The project's main chat: its tasks are the project's, not only this chat's. */
+  isMain?: boolean;
+  /** Opens a project's settings, where its Leader is changed. */
+  onManageProject?: (projectId: string) => void;
   memberSteps: string;
   onToggleSteps: (session: string) => void;
   onInvite: () => void;
@@ -109,8 +116,23 @@ export function ConversationPanel(props: {
   const model = props.model;
   const savingModel = signal(false);
   const phone = () => props.layout === "phone";
+  /** The project whose tasks the main chat lists; another chat lists its own. */
+  /**
+   * A project's chat on this host's version: its tasks are the whole project's in the main chat,
+   * and only its own in a topic. A free chat's, or an older host's, are its own, as ever.
+   */
+  const scope = () =>
+    props.info?.type === "project"
+      ? props.isMain
+        ? "project"
+        : "chat"
+      : undefined;
+  const projectScope = () =>
+    scope() === "project" ? (props.info?.projectId ?? null) : null;
   const tasks = () =>
-    host.tasks().filter((entry) => entry.conversationId === props.id);
+    projectScope()
+      ? host.tasks().filter((entry) => taskInProject(entry, projectScope()!))
+      : host.tasks().filter((entry) => entry.conversationId === props.id);
   /** The tablet drawer: tabs start at the left, the close button sits at the right. */
   const docked = () => props.drawer && !phone();
   /** The questions waiting in this conversation, oldest first: the first one takes the keys. */
@@ -317,18 +339,27 @@ export function ConversationPanel(props: {
               >
                 <ContextTasks
                   tasks={tasks()}
+                  projectId={projectScope() ?? undefined}
+                  scope={scope()}
                   onTask={props.onTask}
                   onViewAll={() => panel.set("Tasks")}
                 />
               </If>
               <If when={panel() === "Tasks"}>
-                <TasksTab conversationId={props.id} onTask={props.onTask} />
+                <TasksTab
+                  conversationId={props.id}
+                  projectId={projectScope() ?? undefined}
+                  scope={scope()}
+                  onTask={props.onTask}
+                />
               </If>
               <If when={panel() === "Context"}>
                 <ConversationMembers
                   members={props.members}
                   group={props.group}
                   info={props.info}
+                  leaderId={props.leaderId}
+                  onManageProject={props.onManageProject}
                   expandedSession={props.memberSteps}
                   onToggleSteps={props.onToggleSteps}
                   onInvite={props.onInvite}

@@ -468,6 +468,10 @@ export function DesktopSidebar(
           onCreate={props.onCreate}
           onArchived={props.onArchived}
           onPalette={props.onPalette}
+          project={props.project}
+          onOpenProject={props.onOpenProject}
+          onManageProject={props.onManageProject}
+          onTopicDirectories={props.onTopicDirectories}
         />
       </View>
       <If

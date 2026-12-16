@@ -2,7 +2,7 @@ import { MAX_PROJECT_DESCRIPTION } from "@eta/client-contracts";
 import { WireError } from "@eta/client-contracts/wire";
 import { uiText } from "../../i18n";
 import { problemText } from "../../services/problem-text";
-import { failureText, placeFailure } from "../new-group/place-errors";
+import { failureText, placeFailure } from "./place-errors";
 
 /** Why adding or changing a project was refused, in the user's words: the sentence, and what the machine said underneath it. */
 export interface ProjectFailure {

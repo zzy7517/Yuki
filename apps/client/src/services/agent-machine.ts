@@ -58,3 +58,47 @@ export function agentsOnMachine<T extends AgentMachineRef>(
   const machine = machineId ?? primaryId;
   return agents.filter((agent) => machineOfAgent(agent, primaryId) === machine);
 }
+
+/** An agent as a picker names it: by its id, and by a name to sort by. */
+export interface NamedAgentRef extends AgentMachineRef {
+  id: string;
+  name: string;
+}
+
+/** Agents by name, id as the tie-break (two agents can share a name). */
+export function byAgentName<T extends { id: string; name: string }>(
+  a: T,
+  b: T,
+): number {
+  return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+}
+
+/**
+ * The agents that can take a role in a project on `machineId`: those that run there, by name.
+ * Nobody else qualifies: an agent and the project have to share a machine.
+ */
+export function agentsForMachine<T extends NamedAgentRef>(
+  agents: readonly T[],
+  machineId: string | undefined,
+  primaryId: string | undefined,
+): T[] {
+  return agentsOnMachine(agents, machineId, primaryId).sort(byAgentName);
+}
+
+/**
+ * Who to hand something to on `machineId`: the one used last, when it can still run there;
+ * otherwise the first by name.
+ */
+export function pickAgentForMachine<T extends NamedAgentRef>(
+  agents: readonly T[],
+  rememberedId: string | undefined,
+  machineId: string | undefined,
+  primaryId: string | undefined,
+): T | undefined {
+  const sorted = agentsForMachine(agents, machineId, primaryId);
+  if (rememberedId) {
+    const found = sorted.find((agent) => agent.id === rememberedId);
+    if (found) return found;
+  }
+  return sorted[0];
+}

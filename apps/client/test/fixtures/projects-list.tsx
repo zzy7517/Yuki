@@ -124,7 +124,7 @@ function Fixture() {
           onLeaveTasks={() => {}}
           onCreateTask={created.set}
           onOpenConversation={() => {}}
-          onNewGroup={() => {}}
+          onNewTopic={() => {}}
         />
       </View>
     </Host.Provider>

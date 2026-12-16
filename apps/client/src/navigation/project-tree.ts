@@ -20,7 +20,14 @@ export function chatFolderId(
   return projects.get(id)?.kind === "agent_home" ? freeChats : id;
 }
 
-/** Chats arrive sorted, so in recent mode each project first appears at its latest chat. */
+/**
+ * Chats arrive sorted, so in recent mode each project first appears at its latest chat.
+ *
+ * `quiet` names projects that have no chat yet: on a host whose project row is the project's
+ * main chat, such a project keeps its row (it opens the chat page before there is a chat). Each
+ * stands as a folder of its own; in recent order they follow the folders with chats, the one
+ * touched last first, and in the other orders they sort by their name like any.
+ */
 export function chatFolders(
   chats: readonly ConversationSummary[],
   projects: ReadonlyMap<string, ProjectView>,
@@ -28,6 +35,7 @@ export function chatFolders(
   order: readonly string[],
   freeLabel: string,
   unknownLabel: string,
+  quiet: readonly ProjectView[] = [],
 ): ChatFolder[] {
   const folders = new Map<string, ChatFolder>();
   for (const chat of chats) {
@@ -45,6 +53,14 @@ export function chatFolders(
     }
     folder.chats.push(chat);
   }
+  for (const project of quiet)
+    if (!project.archived && !folders.has(project.id))
+      folders.set(project.id, {
+        id: project.id,
+        project,
+        name: project.name,
+        chats: [],
+      });
   const free = folders.get(freeChats);
   folders.delete(freeChats);
   const result = [...folders.values()];
@@ -58,6 +74,16 @@ export function chatFolders(
         compareGroupNames(a.name, b.name) ||
         a.id.localeCompare(b.id)
       );
+    });
+  } else {
+    const touched = (folder: ChatFolder) =>
+      folder.project?.lastActivityAt ?? folder.project?.updatedAt ?? 0;
+    // Stable for the folders with chats: they keep the order of their newest chat.
+    result.sort((a, b) => {
+      const aQuiet = a.chats.length === 0;
+      const bQuiet = b.chats.length === 0;
+      if (aQuiet === bQuiet) return aQuiet ? touched(b) - touched(a) : 0;
+      return aQuiet ? 1 : -1;
     });
   }
   if (free) result.push(free);

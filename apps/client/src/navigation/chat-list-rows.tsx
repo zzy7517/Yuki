@@ -49,6 +49,8 @@ export function GroupRow(props: {
   locate?: { id: string };
   /** A row inside a project or archived section. */
   branch?: boolean;
+  /** What the chat is besides its name (the global Leader's door), said quietly after it. */
+  note?: string;
   /** A branch's guide goes on to a sibling under the same heading. */
   continues?: boolean;
   onPress: () => void;
@@ -222,9 +224,16 @@ export function GroupRow(props: {
           >
             {props.group.name}
           </Label>
-          <Label variant="caption" tone="muted" lines={1}>
-            {props.group.preview}
-          </Label>
+          <View style={{ ...row, gap: space[4] }}>
+            <Label variant="caption" tone="muted" lines={1} style={{ flex: 1 }}>
+              {props.group.preview}
+            </Label>
+            <If when={props.note}>
+              <Label variant="caption" tone="muted" lines={1}>
+                {props.note}
+              </Label>
+            </If>
+          </View>
         </View>
         <If
           when={archived()}
@@ -275,6 +284,11 @@ export function GroupRow(props: {
           >
             {props.group.name}
           </Label>
+          <If when={props.note}>
+            <Label variant="caption" tone="muted" lines={1}>
+              {props.note}
+            </Label>
+          </If>
           <If when={props.linkedProjects}>
             <View
               accessibilityLabel={uiText("chatLinkedProjects", {
