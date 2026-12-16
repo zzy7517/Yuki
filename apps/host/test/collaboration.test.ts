@@ -11,7 +11,8 @@
  *   it in the project, and what is said in the chat it answers as waits behind it;
  * - a chain of answers asking again is cut, and one turn asks so often and no more (a turn
  *   that answers included);
- * - what a restart and a cancel leave is a finished request, and the asker is told.
+ * - what a restart and a cancel leave is a finished request, and the asker is told; so does a
+ *   turn that could not be started at all;
  *
  * The model is a script; what it is told and what its tools answer are read from the host.
  */
@@ -1048,6 +1049,61 @@ describe("agents asking other agents", () => {
     // Nobody asked Bob again.
     expect(kept(again)).toEqual([{ id: request!.id, status: "failed" }]);
   }, 20000);
+
+  it("ends a request whose answering turn could not be started, and tells the one who asked", async () => {
+    world = await World.start({ runtimes: registryOf(model.runtime) });
+    model.attach(world);
+    const ada = await world.agent("Ada");
+    const bob = await world.agent("Bob");
+    const { q, main, qMain } = await twoProjects(world, ada.id, bob.id, true);
+    // What is done before the answering turn begins fails: the line that says a request arrived
+    // cannot be written. Nothing of it is left to reject with nobody to catch it.
+    const engine = world.host.product.engine;
+    const note = engine.note.bind(engine);
+    let failed = 0;
+    engine.note = ((
+      conversationId: string,
+      text: string,
+      data: Record<string, unknown>,
+    ) => {
+      if (data.event === "agent_request" && failed === 0) {
+        failed += 1;
+        throw new Error("the project's chat could not be written to");
+      }
+      return note(conversationId, text, data);
+    }) as typeof engine.note;
+    try {
+      const asking = await world.send({
+        conversationId: main,
+        text: `ASK Bob consult ${q.name} : TOKEN N1`,
+      });
+      await world.settled(main, asking.replies[0]!.id, "done");
+      await requestIs(world, 0, "failed");
+    } finally {
+      engine.note = note;
+    }
+    expect(failed).toBe(1);
+    // The request ended at once, with why, and Ada was told in the chat she asked from.
+    const [request] = (
+      await world.call<CollaborationResults["list"]>(
+        "collaboration",
+        "list",
+        {},
+      )
+    ).requests;
+    expect(request).toMatchObject({
+      status: "failed",
+      detail: "the project's chat could not be written to",
+    });
+    await until(() => saidIn(world, main).includes("GOT"), "Ada to be told");
+    expect(folded(world, main, "agent_request_result")[0]?.text).toContain(
+      "[no answer from Bob to your request",
+    );
+    expect(kept(world)).toHaveLength(1);
+    // Nothing was started in Q, and nothing was written in its chat.
+    expect(qMain).not.toBe("");
+    expect(folded(world, qMain, "agent_request")).toEqual([]);
+  });
 
   it("is taken back before it is answered, and cannot be twice", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });

@@ -4,7 +4,9 @@
  * conversation in the machine's project, its reply read from the machine's session; a task run in
  * a worktree made there, reporting through the bridge; a run that goes on while the host is down
  * and is taken up by the host that starts after; a disconnect that interrupts nothing, with
- * the session ended from the page at last; another session of the machine ending, which ends
+ * the session ended from the page at last; an agent of the machine kept to the one chat of its
+ * project where its turn goes on there, through such a disconnect, and let go when that turn is
+ * ended there; another session of the machine ending, which ends
  * nothing of a run that goes on there; and a session ended from the page, its turn stopped as a
  * Stop does and not failed; a task's branch named with the project's mark when the first name is
  * another task's on the machine; and what git said of a worktree in the SSH host's Details.
@@ -1001,6 +1003,91 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
     }
   });
 
+  it("keeps an agent of the machine to the one chat of its project where its turn goes on, through a disconnect, and lets go when that turn is ended there", async () => {
+    const lab = await yard({ runs: true }, usual);
+    const { world, addProject, close } = lab;
+    try {
+      longTurns(join(lab.home, "repo"), 400);
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { project } = await addProject(host.machineId, "~/repo");
+      const far = await farAgent(world, host.machineId);
+      // The first chat of the project names the agent its Leader; the second is another chat of it.
+      const main = await world.conversation(project.id, [far.id]);
+      const side = await world.conversation(project.id, [far.id]);
+      const engine = world.host.product.engine;
+      const working = await world.send({
+        conversationId: main.id,
+        text: "Take your time over there.",
+      });
+      const reply = working.replies[0]!;
+      await world.settled(main.id, reply.id, "working");
+      const session = await world.session(main.id, far.id);
+      await until(
+        () => pieces(world, session).length >= 3,
+        "the first pieces",
+        20_000,
+      );
+      const native = nativeOf(world, session);
+
+      // The link is taken down by the user: the turn goes on there, and the agent is still held
+      // where its reply is in flight. Nothing is taken for it while the machine is away.
+      await lab.disconnect(host.id);
+      await lab.standing(host.id, "disconnected");
+      const statusOf = () =>
+        world.timeline(main.id).find((row) => row.id === reply.id)?.status;
+      expect(statusOf()).toBe("working");
+      expect(engine.busyAnywhere(project.id, far.id)).toMatchObject({
+        conversationId: main.id,
+      });
+      await refused(
+        world.send({ conversationId: side.id, text: "From the side." }),
+        "machine_offline",
+      );
+
+      // Connected again, the turn is still going on there: the agent is still the first chat's,
+      // and the other chat's message is refused, as one to an agent at work elsewhere is.
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      expect(statusOf()).toBe("working");
+      await refused(
+        world.send({ conversationId: side.id, text: "From the side." }),
+        "agent_busy",
+      );
+      expect(world.timeline(side.id)).toEqual([]);
+
+      // The turn ended from the machine's page: its reply ends, and the agent is let go. The
+      // other chat's message is taken then, and the agent is that chat's from then on.
+      await world.call("sshHosts", "stopSession", {
+        hostId: host.id,
+        sessionId: native,
+      });
+      await until(
+        () => statusOf() === "stopped",
+        `the reply to be stopped (it reads ${statusOf()})`,
+        30_000,
+      );
+      expect(engine.busyAnywhere(project.id, far.id)).toBeUndefined();
+      const next = await world.send({
+        conversationId: side.id,
+        text: "From the side.",
+      });
+      expect(next.replies).toHaveLength(1);
+      const taken = next.replies[0]!;
+      await until(
+        () => world.row(side.id, taken.id)?.status === "working",
+        `the other chat's turn to begin (it reads ${world.row(side.id, taken.id)?.status})`,
+        60_000,
+      );
+      expect(engine.busyAnywhere(project.id, far.id)).toMatchObject({
+        conversationId: side.id,
+      });
+    } finally {
+      await close();
+    }
+  });
+
   it("ends nothing of a run by another session of the machine ending, and the run reads to its end", async () => {
     const lab = await yard({ runs: true }, usual);
     const { world, addProject, close } = lab;
@@ -1581,20 +1668,22 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
           task.id,
         ),
       ).toBe(worktree);
-      // Linked again: taken away, and the task has no path any more (its branch stays).
+      // Linked again: taken away, and the task has no path any more (its branch stays). The
+      // directory goes before the host is told it went, and the path is cleared when it is told:
+      // waited for both, since the directory alone can be gone a moment before.
+      const pathOf = () =>
+        world.host.store.value<string | null>(
+          "SELECT worktree_path FROM task WHERE id = ?",
+          task.id,
+        );
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
       await until(
-        () => !existsSync(worktree),
-        "the worktree to be taken away",
+        () => !existsSync(worktree) && pathOf() === null,
+        "the worktree to be taken away, and its path with the task",
         30_000,
       );
-      expect(
-        world.host.store.value<string>(
-          "SELECT worktree_path FROM task WHERE id = ?",
-          task.id,
-        ),
-      ).toBeNull();
+      expect(pathOf()).toBeNull();
     } finally {
       await close();
     }
