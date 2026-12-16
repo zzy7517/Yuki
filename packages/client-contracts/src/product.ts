@@ -1395,8 +1395,14 @@ export interface ConversationArgs {
   tryTitle: { agentId?: string; text?: string };
   /** Moves the user's read mark forward to `seq` (never back, never past the newest row). */
   read: { conversationId: string; seq: number };
-  /** The page of rows before `beforeSeq` (the newest when omitted), oldest first. */
-  history: { conversationId: string; beforeSeq?: number; limit?: number };
+  /** Oldest first. Use one exclusive sequence cursor, center on a message, or omit all three for the latest page. */
+  history: {
+    conversationId: string;
+    beforeSeq?: number;
+    afterSeq?: number;
+    aroundMessageId?: string;
+    limit?: number;
+  };
 }
 
 /** A file attached to a message (`data.attachments` of the user's row lists them). */
@@ -1449,6 +1455,8 @@ export interface HistoryResult {
   conversationId: string;
   messages: MessageView[];
   hasMore: boolean;
+  /** A window opened at an older row can have a gap to the live tail. */
+  hasNewer?: boolean;
 }
 
 export interface ConversationResults {

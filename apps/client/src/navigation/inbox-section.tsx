@@ -89,7 +89,11 @@ export function InboxSection(props: {
         .call("inbox", "markRead", { ids: [item.id], unread: false })
         .catch(() => {});
     if (item.kind === "draft" && item.conversationId) {
-      rowFocus.set(item.messageId);
+      if (item.messageId)
+        rowFocus.set({
+          conversationId: item.conversationId,
+          messageId: item.messageId,
+        });
       props.onConversation(item.conversationId);
       return;
     }

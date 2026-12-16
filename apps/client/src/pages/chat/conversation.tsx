@@ -155,6 +155,9 @@ export function Conversation(props: {
     deliveryRows,
     atEnd,
     history,
+    detached,
+    restore,
+    shownTimeline,
     hasOlder,
     paging,
     forgetOlder,
@@ -278,18 +281,11 @@ export function Conversation(props: {
     if (props.layout === "desktop") desktopPanel.set(true);
     else if (!phone()) drawer.set(true);
   }
-  /**
-   * Goes to a question: to its reply in the transcript (loading older messages until it is there),
-   * or, when this conversation has no such reply, to the task whose run asked it.
-   */
+  /** Jump straight to a question, even when the reply is many pages back. */
   async function jumpTo(item: InteractionView) {
     const loaded = () => questionRowIndex(indexed().rows, item.replyId);
-    if (item.replyId !== null)
-      while (loaded() === undefined && hasOlder() && !paging()) {
-        const before = messages().length;
-        await history();
-        if (messages().length === before) break;
-      }
+    if (item.replyId && loaded() === undefined && (hasOlder() || detached()))
+      await history("around", item.replyId);
     if (loaded() !== undefined) {
       reveal?.(item.replyId);
       flashQuestion(item.id);
@@ -763,7 +759,14 @@ export function Conversation(props: {
                     member.set({ id: agentId, session: named.sessionId ?? "" });
                 }}
                 target={target()}
-                loaded={Boolean(timeline())}
+                loaded={Boolean(shownTimeline())}
+                live={Boolean(timeline())}
+                detached={detached()}
+                onLatest={forgetOlder}
+                onPageNewer={() => void history("after")}
+                locate={(id) => history("around", id)}
+                restore={restore()}
+                onRestored={() => restore.set(undefined)}
                 noCachedMessages={noCachedMessages()}
                 hasMessages={messages().length > 0}
                 hasOlder={hasOlder()}
@@ -773,7 +776,7 @@ export function Conversation(props: {
                 captain={props.captain}
                 rail={props.rail}
                 onPending={props.onPending}
-                onPageOlder={() => void history()}
+                onPageOlder={() => history()}
                 writable={capabilities().writable}
                 onInsert={(message) => {
                   lateInsert.set(false);

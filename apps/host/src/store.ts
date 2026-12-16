@@ -14,6 +14,11 @@ export class Store {
     return this.db.prepare(sql).all(...params) as T[];
   }
 
+  /** Leave large rows in SQLite once the caller has filled its byte budget. */
+  iterate(sql: string, ...params: SQLInputValue[]) {
+    return this.db.prepare(sql).iterate(...params);
+  }
+
   get<T extends Row>(sql: string, ...params: SQLInputValue[]): T | undefined {
     return this.db.prepare(sql).get(...params) as T | undefined;
   }

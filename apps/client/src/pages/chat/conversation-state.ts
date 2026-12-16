@@ -6,8 +6,9 @@ import type {
   MessageView,
   TimelineSection,
 } from "@eta/client-contracts";
-import { computed, effect, lifecycle, signal, untracked } from "nsh";
+import { cleanup, computed, effect, lifecycle, signal, untracked } from "nsh";
 import { follow, useHost } from "../../services/host";
+import { rowFocus } from "../../services/inbox-trail";
 import { shouldMarkRead } from "../../services/unread";
 import {
   openComposerDraft,
@@ -61,8 +62,10 @@ export function createConversationState(props: {
   const host = useHost();
   let generation = 0;
   const older = signal<MessageView[]>([]);
+  const detached = signal(false);
   const hasOlder = signal<boolean | undefined>(undefined);
   const paging = signal(false);
+  const atEnd = signal(true);
   const target = () =>
     props.access?.kind === "snapshot"
       ? props.access.target
@@ -70,12 +73,70 @@ export function createConversationState(props: {
   follow(target);
   const info = () => host.section<ConversationInfo>(target(), "info");
   const summary = () => host.conversation(props.id);
+  const previewingList = () =>
+    !host.state().targets.conversations && Boolean(host.chatCache()?.list());
   const members = () =>
     host.section<MemberView[]>(target(), "members") ??
     summary()?.participants ??
     [];
   const stewardId = () => (info() ? info()!.stewardId : summary()?.stewardId);
   const timeline = () => host.section<TimelineSection>(target(), "timeline");
+  // A preview is only for drawing. Read receipts, delivery and stopped-reply recovery
+  // must wait for the live subscription.
+  const cached = () =>
+    props.access?.kind === "snapshot" || host.state().missing[target()]
+      ? undefined
+      : host.chatCache()?.read(props.id);
+  const shownTimeline = () => timeline() ?? cached()?.timeline;
+  const restore = signal(cached()?.position);
+  let savedTimeline: TimelineSection | undefined;
+  effect(() => {
+    const live = timeline();
+    if (!live || live === savedTimeline || props.access?.kind === "snapshot")
+      return;
+    const previous = savedTimeline;
+    savedTimeline = live;
+    host.chatCache()?.rememberTimeline(props.id, live);
+    if (!previous) return;
+    const first = live.messages[0];
+    const last = previous.messages.at(-1);
+    if (
+      !first ||
+      !last ||
+      !live.hasMore ||
+      first.conversationId !== last.conversationId ||
+      live.messages.at(-1)!.seq < last.seq
+    ) {
+      // A rewind can invalidate both the loaded history and a pending request.
+      if (untracked(older).length || untracked(paging)) forgetOlder();
+      return;
+    }
+    if (untracked(detached)) return;
+    const prior = untracked(older);
+    if (!prior.length && untracked(atEnd) && !untracked(paging)) return;
+
+    // If the live window slides during reading or a page request, retain the rows
+    // it drops. A reconnect may leave a gap: page forward before joining the tail.
+    if (first.seq > last.seq + 1) {
+      if (untracked(atEnd)) forgetOlder();
+      else {
+        detached.set(true);
+        older.set([...prior, ...previous.messages]);
+      }
+      return;
+    }
+    if (first.seq === previous.messages[0]?.seq) return;
+    const prefix = [...prior, ...previous.messages].filter(
+      (row) => row.seq < first.seq,
+    );
+    if (untracked(atEnd) && prefix.length > 80 && !untracked(paging)) {
+      older.set(prefix.slice(-80));
+      hasOlder.set(true);
+    } else older.set(prefix);
+  });
+  cleanup(() => {
+    generation++;
+  });
   const held = () => timeline()?.held ?? [];
   const archived = () => Boolean(info()?.archived ?? summary()?.archived);
   const capabilities = computed(() =>
@@ -187,6 +248,7 @@ export function createConversationState(props: {
   });
   // A message saved by an earlier run of the app is placed once its chat knows who is busy.
   effect(() => {
+    if (previewingList() && !info()) return;
     const kind = info()?.kind ?? summary()?.kind;
     const memberViews = members();
     if (!kind || !memberViews.length || !outbox.ready()) return;
@@ -254,10 +316,10 @@ export function createConversationState(props: {
     return keep([
       ...[
         ...new Map(
-          [...older(), ...(timeline()?.messages ?? [])].map((message) => [
-            message.id,
-            message,
-          ]),
+          [
+            ...older(),
+            ...(detached() ? [] : (shownTimeline()?.messages ?? [])),
+          ].map((message) => [message.id, message]),
         ).values(),
       ].filter(
         (message) =>
@@ -281,7 +343,6 @@ export function createConversationState(props: {
   });
   // Read only while this chat is on screen, the window is focused, and the timeline is at its
   // end. Opening another chat starts that judgment over.
-  const atEnd = signal(true);
   let markedSeq = 0;
   let markedFor = "";
   effect(() => {
@@ -294,7 +355,7 @@ export function createConversationState(props: {
       atEnd.set(true);
     }
     const list = timeline()?.messages ?? [];
-    const current = summary();
+    const current = previewingList() ? undefined : summary();
     const seq = current
       ? (list.at(-1)?.seq ?? 0)
       : capabilities().task
@@ -303,7 +364,11 @@ export function createConversationState(props: {
     if (
       !shouldMarkRead({
         active: lifecycle() === "active",
-        atEnd: atEnd(),
+        atEnd:
+          atEnd() &&
+          !detached() &&
+          !restore() &&
+          rowFocus()?.conversationId !== id,
         connected: host.state().status === "open",
         seq,
         unread: current?.unread ?? (seq > 0 ? 1 : 0),
@@ -319,42 +384,100 @@ export function createConversationState(props: {
       });
   });
 
-  const runningReplies = computed(() =>
-    messages().some(
-      (message) => message.author === "agent" && activeReply(message.status),
-    ),
+  const runningReplies = computed(
+    () =>
+      (timeline()?.messages ?? []).some(
+        (message) => message.author === "agent" && activeReply(message.status),
+      ) || members().some((member) => member.status !== "idle"),
   );
 
   function forgetOlder() {
     generation++;
+    detached.set(false);
     older.set([]);
     hasOlder.set(undefined);
     paging.set(false);
   }
-  async function history() {
-    if (paging() || !capabilities().history) return;
+  async function history(
+    direction: "before" | "after" | "around" = "before",
+    id?: string,
+  ): Promise<void> {
+    if (
+      !capabilities().history ||
+      !timeline() ||
+      host.state().status !== "open"
+    )
+      return;
+    if (direction === "around") generation++;
+    else if (paging()) return;
     const generationAtStart = generation;
     const conversationId = props.id;
+    const tail = timeline()!.messages;
+    const cursor =
+      direction === "around"
+        ? { aroundMessageId: id }
+        : direction === "after"
+          ? { afterSeq: older().at(-1)?.seq }
+          : { beforeSeq: older()[0]?.seq ?? tail[0]?.seq };
     paging.set(true);
     try {
       const page = await host.action(() =>
         host.call<HistoryResult>("conversations", "history", {
           conversationId,
-          beforeSeq: messages()[0]?.seq,
+          ...cursor,
         }),
       );
       if (
-        page &&
-        generation === generationAtStart &&
-        props.id === conversationId
-      ) {
+        !page ||
+        generation !== generationAtStart ||
+        props.id !== conversationId ||
+        page.conversationId !== conversationId
+      )
+        return;
+      if (direction === "before") {
         older.update((list) => [...page.messages, ...list]);
         hasOlder.set(page.hasMore);
+        return;
       }
+      if (
+        direction === "around" &&
+        !page.messages.some((row) => row.id === id)
+      ) {
+        // Older hosts ignore the new cursor. Keep their sequential lookup working.
+        if (page.hasNewer === undefined) {
+          paging.set(false);
+          while (
+            generation === generationAtStart &&
+            props.id === conversationId &&
+            (hasOlder() ?? timeline()?.hasMore) &&
+            !messages().some((row) => row.id === id)
+          ) {
+            const first = messages()[0]?.id;
+            await history();
+            if (messages()[0]?.id === first) break;
+          }
+        }
+        return;
+      }
+      const rows =
+        direction === "around" ? page.messages : [...older(), ...page.messages];
+      const first = timeline()?.messages[0];
+      const gap = Boolean(
+        page.hasNewer && (!first || (rows.at(-1)?.seq ?? 0) + 1 < first.seq),
+      );
+      older.set(
+        !gap && first ? rows.filter((row) => row.seq < first.seq) : rows,
+      );
+      if (direction === "around") hasOlder.set(page.hasMore);
+      detached.set(gap);
     } finally {
       if (generation === generationAtStart) paging.set(false);
     }
   }
+  // New sends always return to the live tail.
+  effect(() => {
+    if (sending().length && detached()) forgetOlder();
+  });
   return {
     target,
     info,
@@ -369,7 +492,11 @@ export function createConversationState(props: {
     deliveryRows,
     atEnd,
     history,
-    hasOlder: () => hasOlder() ?? timeline()?.hasMore,
+    detached,
+    restore,
+    shownTimeline,
+    hasOlder: () =>
+      capabilities().history && (hasOlder() ?? timeline()?.hasMore),
     paging,
     forgetOlder,
     runningReplies,

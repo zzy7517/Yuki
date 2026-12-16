@@ -17,8 +17,12 @@ export function keptMessages() {
   return (messages: MessageView[]) => {
     const next = new Map<string, { json: string; message: MessageView }>();
     const result = messages.map((message) => {
-      const json = JSON.stringify(message);
       const before = kept.get(message.id);
+      if (before?.message === message) {
+        next.set(message.id, before);
+        return message;
+      }
+      const json = JSON.stringify(message);
       const same = before?.json === json ? before.message : message;
       next.set(message.id, { json, message: same });
       return same;

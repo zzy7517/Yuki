@@ -126,6 +126,10 @@ export function ProjectDetail(props: {
   // The overview counts the board, and the other tab is it; the groups tab counts the groups.
   follow(() => (features.tasks() ? "tasks" : undefined));
   follow(() => (withGroups() ? "conversations" : undefined));
+  // The project page includes its archived groups in the tab count.
+  follow(() =>
+    withGroups() && host.archiveCounts() ? "archivedConversations" : undefined,
+  );
   /** The groups that work in this project, in any position, the one that changed last first. */
   const groups = () =>
     host

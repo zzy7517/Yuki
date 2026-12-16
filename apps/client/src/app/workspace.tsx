@@ -142,8 +142,7 @@ export function Workspace(props: {
   const explorer = () =>
     framed() &&
     classic(skin()) &&
-    (props.layout === "desktop" ||
-      (page() === "chat" && !settings()));
+    (props.layout === "desktop" || (page() === "chat" && !settings()));
   const sidebar = () => props.layout === "desktop" || explorer();
   const narrowTree = () => explorer() && windowSize().width < sizes.wideListAt;
   const narrowCollapsed = signal(true);
@@ -499,6 +498,7 @@ export function Workspace(props: {
     start.page === "chat" &&
     host.state().status === "open" &&
     Boolean(host.state().targets.agents) &&
+    Boolean(host.state().targets.conversations) &&
     !host.people().length &&
     !host.conversations().some((item) => item.kind === "group");
   // Only what the host has is followed (`services/features`): a target it lacks is not asked for.
@@ -668,11 +668,11 @@ export function Workspace(props: {
       ? leavingChat
       : activeId();
   const conversationVisible = () =>
-    Boolean(shownChat()) &&
-    (!phone() || mobileOpen() || chatPush.leaving());
+    Boolean(shownChat()) && (!phone() || mobileOpen() || chatPush.leaving());
   effect(() => {
     if (
       !checkedSetup &&
+      host.state().targets.conversations &&
       host.state().targets.agents &&
       host.state().status === "open"
     ) {
@@ -846,9 +846,9 @@ export function Workspace(props: {
             >
               <If
                 when={
-                  (page() === "chat" &&
-                    (props.layout === "tablet" ||
-                      (phone() && (!mobileOpen() || chatPush.under())))) &&
+                  page() === "chat" &&
+                  (props.layout === "tablet" ||
+                    (phone() && (!mobileOpen() || chatPush.under()))) &&
                   !sidebar() &&
                   !listHidden()
                 }
@@ -872,7 +872,7 @@ export function Workspace(props: {
               <If
                 when={
                   page() === "chat" &&
-                    (!phone() || mobileOpen() || chatPush.leaving())
+                  (!phone() || mobileOpen() || chatPush.leaving())
                 }
               >
                 <If when={phone() && page() === "chat"} else={chat()}>

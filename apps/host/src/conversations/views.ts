@@ -5,25 +5,17 @@
  * Ported from eta (`apps/eta/src/conversations/views.ts`, MIT; see VENDORED.md).
  */
 import type {
+  ConversationArgs,
   ConversationInfo,
   ConversationSummary,
+  HistoryResult,
   MemberView,
   TimelineSection,
 } from "@eta/client-contracts";
 import type { Conversations, ConversationRecord, Timeline } from "./store";
 
-/** Rows of a timeline a client is sent; older ones are paged for with `conversations.history`. */
-const TIMELINE_WINDOW = 200;
-/**
- * The most the timeline section of one state frame runs to: past it the newest rows are kept and
- * the rest left to `conversations.history` (`hasMore` says so). A count alone does not bound it —
- * one agent message can carry hundreds of kilobytes of thinking and data, and two hundred of
- * those swelled a snapshot past a desktop client's WebSocket message limit, whose connection
- * then died on it and came back only to die on it again, a skeleton the while.
- */
-const TIMELINE_BUDGET_BYTES = 2 * 1024 * 1024;
-/** However big single rows are, at least this many of the newest are sent. */
-const TIMELINE_FLOOR_ROWS = 10;
+const PAGE_SIZE = 40;
+const PAGE_BYTES = 512 * 1024;
 
 interface ViewDeps {
   conversations: Conversations;
@@ -52,9 +44,9 @@ export class Views {
   }
 
   /** What the list shows about every conversation. */
-  summaries(): ConversationSummary[] {
+  summaries(archived = false): ConversationSummary[] {
     return this.#conversations
-      .list()
+      .list(archived)
       .map((conversation) => this.summary(conversation));
   }
 
@@ -98,24 +90,70 @@ export class Views {
     };
   }
 
-  /** The newest rows, oldest first, within the byte budget; older ones are the history call's. */
   timeline(conversationId: string): TimelineSection {
-    const { messages, hasMore } = this.#timeline.window(
-      conversationId,
-      TIMELINE_WINDOW,
-    );
-    let kept = 0;
-    let total = 0;
-    for (let newest = messages.length - 1; newest >= 0; newest--) {
-      total += JSON.stringify(messages[newest])?.length ?? 0;
-      kept += 1;
-      if (kept >= TIMELINE_FLOOR_ROWS && total > TIMELINE_BUDGET_BYTES) break;
-    }
-    const from = messages.length - kept;
-    return {
-      messages: messages.slice(from),
-      hasMore: hasMore || from > 0,
-      held: [],
+    const { messages, hasMore } = this.history(conversationId, {});
+    return { messages, hasMore, held: [] };
+  }
+
+  /** Start at the cursor, so a byte cut never leaves a hole. One oversized row travels
+   * alone: every request must make progress, including a jump to a large tool result. */
+  history(
+    conversationId: string,
+    request: Omit<ConversationArgs["history"], "conversationId">,
+  ): HistoryResult {
+    const size = Math.min(500, Math.max(1, request.limit ?? PAGE_SIZE));
+    let remaining = PAGE_BYTES;
+    const messages: HistoryResult["messages"] = [];
+    const take = (
+      direction: "before" | "after",
+      cursor: number | undefined,
+      count: number,
+    ) => {
+      const page = this.#timeline.page(
+        conversationId,
+        cursor,
+        count,
+        direction,
+        (row) => {
+          const first = remaining === PAGE_BYTES;
+          remaining -= Buffer.byteLength(JSON.stringify(row)) + 1;
+          return first || remaining >= 0;
+        },
+      );
+      messages.push(...page.messages);
+      return page.hasMore;
     };
+    if (request.aroundMessageId !== undefined) {
+      const anchor = this.#timeline.get(request.aroundMessageId);
+      if (anchor?.conversationId !== conversationId)
+        return { conversationId, messages, hasMore: false, hasNewer: false };
+      const hasMore = take("before", anchor.seq + 1, Math.ceil(size / 2));
+      const hasNewer = take("after", anchor.seq, size - messages.length);
+      return { conversationId, messages, hasMore, hasNewer };
+    }
+    if (request.afterSeq !== undefined) {
+      const hasNewer = take("after", request.afterSeq, size);
+      return {
+        conversationId,
+        messages,
+        hasMore: request.afterSeq > 0,
+        hasNewer,
+      };
+    }
+    const hasMore = take("before", request.beforeSeq, size);
+    // A small adjustment keeps the first prompt with its replies. The next page
+    // starts at the actual first seq, so the skipped fragment is still reachable.
+    if (
+      hasMore &&
+      request.limit === undefined &&
+      messages[0]?.author === "agent"
+    ) {
+      const prompt = messages.findIndex(
+        (row) => row.author === "user" && !row.data.into,
+      );
+      if (prompt > 0 && prompt < 5 && prompt < messages.length / 2)
+        messages.splice(0, prompt);
+    }
+    return { conversationId, messages, hasMore };
   }
 }

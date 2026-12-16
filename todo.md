@@ -71,7 +71,7 @@ PR #48 把客户端升到 nsh 0.9；0.8.0 的发布说明里有这一条（#3719
 
 ### 8. 限制长任务的订阅数据量
 
-12 月 14 日会话快照超限后，`conversations.<id>.timeline` 已按 2 MiB 开窗，旧消息通过 `conversations.history` 读取。`sessions.<id>.transcript` 仍按 200 行开窗，`tasks.<id>.activity` 仍返回全部动态。旧任务日志页和动态页已经移除，后续先核对实际订阅者，再决定哪些数据需要分页。见[第四十九、五十步](#七任务聊天后续工作)。
+聊天首屏和历史页默认最多 40 条，按消息 JSON 的 UTF-8 大小控制在约 512 KiB，超大的单条消息单独返回。`conversations.history` 支持向前、向后翻页和按消息 ID 定位。`sessions.<id>.transcript` 仍按 200 行开窗，`tasks.<id>.activity` 仍返回全部动态。旧任务日志页和动态页已经移除，后续先核对实际订阅者，再决定哪些数据需要分页。见[第四十九、五十步](#七任务聊天后续工作)。
 
 运行日志已有 `sessions.history`，支持 `beforeSeq` 和 `limit`，见 `apps/host/src/sessions/index.ts`。任务动态由 `apps/host/src/tasks/index.ts` 调用 `board.activity(id)` 返回。验证时用隔离的测试库，分别核对每页的消息 ID、顺序和首屏字节数。
 

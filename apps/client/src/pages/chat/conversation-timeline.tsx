@@ -1,5 +1,6 @@
 import type { MemberView, MessageView } from "@eta/client-contracts";
 import type { JSX, ListRef, ViewRef } from "nsh";
+import type { ReadingPosition } from "../../services/chat-cache";
 import type { DeliveryActions } from "./composer-delivery";
 import { isCaptainOutcome } from "@eta/client-contracts";
 import {
@@ -9,6 +10,7 @@ import {
   List,
   reduceMotion,
   signal,
+  untracked,
   View,
 } from "nsh";
 import { useFocusArea } from "../../app/focus-areas";
@@ -86,7 +88,14 @@ export function ConversationTimeline(props: {
   /** Captain's own conversation: its replies need no name row. */
   captain?: boolean;
   rail?: boolean;
-  onPageOlder: () => void;
+  onPageOlder: () => void | Promise<void>;
+  live?: boolean;
+  detached?: boolean;
+  onPageNewer?: () => void;
+  onLatest?: () => void;
+  locate?: (id: string) => Promise<void>;
+  restore?: ReadingPosition;
+  onRestored?: () => void;
   writable?: boolean;
   onInsert: (message: MessageView) => void;
   /** The message or card whose insert popover is open. */
@@ -255,22 +264,128 @@ export function ConversationTimeline(props: {
       props.onAccessLost();
     } else if (!selected()) closeDraft();
   });
-  effect(() => {
-    const id = rowFocus();
-    if (!id) return;
-    const index = rows().findIndex((row) => row.id === id);
-    if (index < 0) return;
-    rowFocus.set(null);
-    setTimeout(
-      () =>
-        transcriptList?.scrollToIndex({
-          index,
-          viewPosition: 0.5,
-          animated: true,
-        }),
-      0,
-    );
+  const loaded = settled(() => props.loaded);
+  const chatId = () =>
+    props.target.startsWith("conversations.")
+      ? props.target.slice("conversations.".length)
+      : undefined;
+  let locating: string | undefined;
+  let disposed = false;
+  let lastOffset: number | undefined;
+  let measurement = 0;
+  let measureTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => {
+    disposed = true;
+    clearTimeout(measureTimer);
+    measurement++;
   });
+  // A saved position may be outside the live window. Fetch just the page around the row.
+  // An explicit inbox jump wins over the place where the conversation was left.
+  effect(() => {
+    const focus = rowFocus();
+    const jump = focus && focus.conversationId === chatId() ? focus : undefined;
+    const position = props.restore;
+    const id = jump?.messageId ?? position?.id;
+    if (!id || locating === id || !loaded() || props.live === false) return;
+    const target = props.target;
+    locating = id;
+    untracked(async () => {
+      if (!rows().some((row) => row.id === id)) await props.locate?.(id);
+      setTimeout(() => {
+        if (disposed || target !== props.target || locating !== id) return;
+        locating = undefined;
+        const index = rows().findIndex((row) => row.id === id);
+        if (index >= 0) {
+          props.onAtEnd?.(false);
+          transcriptList?.scrollToIndex({
+            index,
+            ...(jump
+              ? { viewPosition: 0.5 }
+              : { viewOffset: -(position?.offset ?? 0) }),
+            animated: false,
+          });
+        }
+        if (index < 0 && position) {
+          const chat = chatId();
+          if (chat) host.chatCache()?.rememberPosition(chat, undefined);
+        }
+        props.onRestored?.();
+        if (jump && rowFocus() === jump) rowFocus.set(null);
+      }, 0);
+    });
+  });
+
+  function rememberPosition(atEnd: boolean) {
+    const id = chatId();
+    const cache = host.chatCache();
+    if (!cache || !id || !props.live || locating || props.restore) return;
+    clearTimeout(measureTimer);
+    const turn = ++measurement;
+    if (atEnd && !props.detached) {
+      if (cache.read(id)?.position) cache.rememberPosition(id, undefined);
+      return;
+    }
+    // Measure once scrolling settles, not on every native scroll event.
+    measureTimer = setTimeout(() => {
+      const currentRows = rows();
+      void transcriptList?.measureScrollPosition().then((position) => {
+        if (!position || turn !== measurement || disposed) return;
+        const top = currentRows[position.index];
+        if (top)
+          cache.rememberPosition(id, { id: top.id, offset: position.offset });
+      });
+    }, 80);
+  }
+
+  // At scroll offset zero the virtual list can pin the header instead of the first
+  // message. Keep the latest visible row while the request is in flight, so a slow
+  // response also respects any scrolling that happened after the request began.
+  let captureAnchor: (() => void) | undefined;
+  async function pageOlder() {
+    if (props.paging || captureAnchor) return;
+    let anchor: Promise<ReadingPosition | undefined> | undefined;
+    const capture = () => {
+      const before = rows();
+      anchor = transcriptList?.measureScrollPosition().then((place) => {
+        const id = place && before[place.index]?.id;
+        return id && place ? { id, offset: place.offset } : undefined;
+      });
+    };
+    captureAnchor = capture;
+    capture();
+    try {
+      await props.onPageOlder();
+    } finally {
+      captureAnchor = undefined;
+    }
+    const place = await anchor;
+    if (!place || disposed || locating) return;
+    const index = rows().findIndex((row) => row.id === place.id);
+    if (index < 0) return;
+    transcriptList?.scrollToIndex({
+      index,
+      viewOffset: -place.offset,
+      animated: false,
+    });
+  }
+
+  function pageNearEdge(offset: number, distance: number) {
+    const previous = lastOffset;
+    lastOffset = offset;
+    if (
+      previous === undefined ||
+      locating ||
+      props.paging ||
+      props.restore ||
+      !props.live
+    )
+      return;
+    const threshold = Math.min(300, viewport() / 2);
+    if (props.hasOlder && offset <= threshold && offset < previous)
+      void pageOlder();
+    else if (props.detached && distance <= threshold && offset > previous)
+      props.onPageNewer?.();
+  }
   function registerAction(id: string, focus: () => void) {
     actions.set(id, focus);
     if (pendingFocus === id) {
@@ -281,8 +396,6 @@ export function ConversationTimeline(props: {
       if (actions.get(id) === focus) actions.delete(id);
     };
   }
-  // The skeleton, once it appeared, stays its least time before the messages (#380).
-  const loaded = settled(() => props.loaded);
   const pagingShown = shownWhile(() => props.paging);
   return (
     <If
@@ -365,8 +478,13 @@ export function ConversationTimeline(props: {
             const distance =
               event.contentSize.height - event.size.height - event.offset.y;
             fromEnd.set(distance);
-            props.onAtEnd?.(distance <= readThreshold);
+            props.onAtEnd?.(
+              distance <= readThreshold && !props.detached && !locating,
+            );
             viewport.set(event.size.height);
+            captureAnchor?.();
+            rememberPosition(distance <= followThreshold);
+            pageNearEdge(event.offset.y, distance);
             if (onWindows) glide.onScroll(event);
           }}
           onViewableItemsChange={({ viewableItems }) => {
@@ -392,7 +510,7 @@ export function ConversationTimeline(props: {
                   accessibilityLabel={uiText("loadEarlierMessages")}
                   accessibilityState={{ busy: props.paging }}
                   onPress={() => {
-                    if (!props.paging) props.onPageOlder();
+                    void pageOlder();
                   }}
                   hoverStyle={
                     props.paging ? undefined : { opacity: opacity.muted }
@@ -413,6 +531,17 @@ export function ConversationTimeline(props: {
                   </Label>
                 </View>
               </View>
+            </If>
+          )}
+          footer={() => (
+            <If when={props.detached}>
+              <Button
+                label={uiText("loadNewerMessages")}
+                tone="ghost"
+                size={control.sm}
+                disabled={props.paging}
+                onPress={() => props.onPageNewer?.()}
+              />
             </If>
           )}
           empty={() =>
@@ -492,7 +621,7 @@ export function ConversationTimeline(props: {
         </List>
         {/* The way back to the end (§12), once the end is more than a screen away: over the list's
             bottom right, clear of the rail when there is one. */}
-        <If when={farFromEnd()}>
+        <If when={props.detached || farFromEnd()}>
           <View
             style={{
               position: "absolute",
@@ -507,11 +636,20 @@ export function ConversationTimeline(props: {
               tone="plain"
               size={phone() ? control.touch : control.lg}
               tooltip={uiText("backToLatest")}
-              onPress={() =>
-                transcriptList?.scrollToEnd({
-                  animated: animateFollow(reduceMotion()),
-                })
-              }
+              onPress={() => {
+                if (props.detached) {
+                  props.onLatest?.();
+                  props.onAtEnd?.(true);
+                  rememberPosition(true);
+                  setTimeout(
+                    () => transcriptList?.scrollToEnd({ animated: false }),
+                    0,
+                  );
+                } else
+                  transcriptList?.scrollToEnd({
+                    animated: animateFollow(reduceMotion()),
+                  });
+              }}
             />
           </View>
         </If>
