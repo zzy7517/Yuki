@@ -200,22 +200,41 @@ export class Conversations {
   }
 
   /** Execution conversations are opened only through their task. */
-  list(): ConversationRecord[] {
+  list(archived?: boolean): ConversationRecord[] {
     // The links of every conversation in one read: `list` is asked often, and a read for each
     // conversation would be a query for each row of the list.
-    const links = this.#projectsOf();
+    const filter =
+      archived === undefined
+        ? ""
+        : archived
+          ? " AND archived = 1"
+          : " AND archived = 0";
+    const links = this.#projectsOf(filter);
     return this.#store
       .all<Row>(
-        `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE task_id IS NULL ORDER BY created_at`,
+        `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE task_id IS NULL${filter} ORDER BY created_at`,
       )
       .map((row) => conversationOf(row, links.get(row.id as string) ?? []));
   }
 
+  /** The two folded sidebar headings need counts, without reading any previews. */
+  archiveCounts() {
+    const counts = { chat: 0, group: 0 };
+    for (const row of this.#store.all<Row>(
+      `SELECT (SELECT count(*) FROM participant p WHERE p.conversation_id = c.id) >= 2 AS multi,
+              count(*) AS total
+       FROM conversation c WHERE task_id IS NULL AND archived = 1
+       GROUP BY multi`,
+    ))
+      counts[Number(row.multi) ? "group" : "chat"] = Number(row.total);
+    return counts;
+  }
+
   /** Every conversation's projects, in their order, from one read. */
-  #projectsOf(): Map<string, string[]> {
+  #projectsOf(filter: string): Map<string, string[]> {
     const out = new Map<string, string[]>();
     for (const link of this.#store.all<Row>(
-      "SELECT conversation_id, project_id FROM conversation_project WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id IS NULL) ORDER BY conversation_id, position",
+      `SELECT conversation_id, project_id FROM conversation_project WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id IS NULL${filter}) ORDER BY conversation_id, position`,
     )) {
       const id = link.conversation_id as string;
       const projectId = link.project_id as string;
@@ -770,46 +789,42 @@ export class Timeline {
     conversationId: string,
     size: number,
   ): { messages: MessageRecord[]; hasMore: boolean } {
-    const rows = this.#store.all<Row>(
-      `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ? ORDER BY seq DESC LIMIT ?`,
-      conversationId,
-      size + 1,
-    );
-    const hasMore = rows.length > size;
-    return {
-      messages: (hasMore ? rows.slice(0, -1) : rows)
-        .map(messageOfRow)
-        .reverse(),
-      hasMore,
-    };
+    return this.page(conversationId, undefined, size);
   }
 
-  /** The `size` rows before `beforeSeq` (the newest when omitted), oldest first. */
+  /** Read from the cursor outwards, returning the page in display order. */
   page(
     conversationId: string,
-    beforeSeq: number | undefined,
+    cursor: number | undefined,
     size: number,
+    direction: "before" | "after" = "before",
+    keep: (row: MessageRecord) => boolean = () => true,
   ): { messages: MessageRecord[]; hasMore: boolean } {
-    const rows =
-      beforeSeq === undefined
-        ? this.#store.all<Row>(
-            `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ? ORDER BY seq DESC LIMIT ?`,
-            conversationId,
-            size + 1,
-          )
-        : this.#store.all<Row>(
-            `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?`,
-            conversationId,
-            beforeSeq,
-            size + 1,
-          );
-    const hasMore = rows.length > size;
-    return {
-      messages: (hasMore ? rows.slice(0, -1) : rows)
-        .map(messageOfRow)
-        .reverse(),
-      hasMore,
-    };
+    const forward = direction === "after";
+    const bound =
+      cursor === undefined ? "" : forward ? " AND seq > ?" : " AND seq < ?";
+    const rows = this.#store.iterate(
+      `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ?${bound}
+       ORDER BY seq ${forward ? "ASC" : "DESC"} LIMIT ?`,
+      conversationId,
+      ...(cursor === undefined ? [] : [cursor]),
+      size + 1,
+    );
+    const messages: MessageRecord[] = [];
+    let hasMore = false;
+    for (const row of rows) {
+      if (messages.length === size) {
+        hasMore = true;
+        break;
+      }
+      const message = messageOfRow(row);
+      if (!keep(message)) {
+        hasMore = true;
+        break;
+      }
+      messages.push(message);
+    }
+    return { messages: forward ? messages : messages.reverse(), hasMore };
   }
 
   /** Write a row at the end of the timeline. */

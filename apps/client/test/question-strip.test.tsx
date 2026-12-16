@@ -93,3 +93,40 @@ test("with several questions the strip shows the oldest one off screen and how m
   await app.press(strip);
   await app.waitFor("id:question-q-early");
 });
+
+test("scrolling up near the first visible page automatically requests the preceding page", async () => {
+  const app = await openAt("older");
+  await app.waitFor("text:Reply number 40.");
+  expect(app.shows("text:No history request")).toBe(true);
+  for (let step = 0; step < 12 && app.shows("text:No history request"); step++)
+    await app.scroll("id:conversation-messages", -400);
+  await app.waitFor("text:Before 11");
+  // The page is prefetched while the reader can still be a few rows below 11.
+  await app.waitFor("text:Prompt number 13.");
+  expect(app.shows("text:Prompt number 1.")).toBe(false);
+  await app.scroll("id:conversation-messages", -400);
+  await app.waitFor("text:Prompt number 11.");
+  await app.waitFor("text:Reply number 12.");
+  if (!app.shows("text:Prompt number 1."))
+    await app.scroll("id:conversation-messages", -1800);
+  await app.waitFor("text:Prompt number 1.");
+});
+
+test("a direct jump to a distant reply can page forward to rejoin live messages", async () => {
+  const app = await openAt("far");
+  await app.waitFor(strip);
+  await app.press(strip);
+  await app.waitFor("text:Around m4");
+  await app.waitFor("text:Reply number 4.");
+  await app.waitFor("label:Back to the latest");
+  await app.scroll("id:conversation-messages", 750);
+  await app.waitFor("text:After 10");
+  await app.scroll("id:conversation-messages", 4700);
+  await app.waitFor("text:Reply number 40.");
+});
+
+test("reopening a chat can restore the saved reading row", async () => {
+  const app = await openAt("position");
+  await app.waitFor("text:Reply number 4.");
+  expect(app.shows("text:No history request")).toBe(true);
+});

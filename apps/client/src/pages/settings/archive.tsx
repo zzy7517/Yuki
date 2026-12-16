@@ -24,7 +24,7 @@ import { showToast } from "../../components/toast";
 import { control, icon, space, weight } from "../../components/tokens";
 import { formatLocale, uiText, useText } from "../../i18n";
 import { conversationProjectNames } from "../../services/bindings";
-import { useHost } from "../../services/host";
+import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { messageTime } from "../chat/message-time";
 import { TaskGlyph } from "../tasks/status";
@@ -66,7 +66,10 @@ export function ArchiveSettings(props: { phone?: boolean }) {
       .list<BoardTaskView>("tasks", "archived")
       .filter((item) => !restoredTasks().includes(item.id));
   const tasksLoad = useLoadState({ targets: () => ["tasks"] });
-  const conversationsLoad = useLoadState({ targets: () => ["conversations"] });
+  const archiveTarget = () =>
+    host.archiveCounts() ? "archivedConversations" : "conversations";
+  follow(archiveTarget);
+  const conversationsLoad = useLoadState({ targets: () => [archiveTarget()] });
   const restoreConversation = (id: string) => {
     restoredConversations.update((all) =>
       all.includes(id) ? all : [...all, id],

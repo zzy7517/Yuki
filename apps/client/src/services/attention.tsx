@@ -88,7 +88,11 @@ export function Attention(props: {
           .find((row) => row.id === id.slice("inbox:".length));
         if (!item) return;
         if (item.kind === "draft" && item.conversationId) {
-          rowFocus.set(item.messageId);
+          if (item.messageId)
+            rowFocus.set({
+              conversationId: item.conversationId,
+              messageId: item.messageId,
+            });
           props.onOpenConversation(item.conversationId);
           return;
         }
@@ -119,7 +123,8 @@ export function Attention(props: {
     } else if (desktop) quietly(() => currentWindow().set({ title }));
     const badgeOn = notes.badge();
     quietly(() => Notifications.setBadge(badgeOn ? total : 0));
-    if (host.state().status !== "open") return;
+    if (host.state().status !== "open" || !host.state().targets.conversations)
+      return;
     const nextOrigin = host.address()?.origin ?? "";
     if (nextOrigin !== origin) {
       origin = nextOrigin;

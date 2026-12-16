@@ -5,11 +5,15 @@
 import type { CredentialProblem, FailureClass, Runtime } from "@botiverse/oar";
 import { SessionNotFoundError } from "@botiverse/oar";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
-import type { AgentResults, ConversationResults } from "@eta/client-contracts";
+import type {
+  AgentResults,
+  ConversationResults,
+  ConversationSummary,
+} from "@eta/client-contracts";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { until } from "./client";
+import { section, until } from "./client";
 import { reads } from "./sentence";
 import { explain, machineInSentence } from "../src/sessions/failure";
 import {
@@ -632,12 +636,22 @@ describe("the runtime's side of a conversation", () => {
           ownerAgentId: null,
         }),
       );
+      expect(world.conversations().some((one) => one.id === solo.id)).toBe(
+        false,
+      );
+      world.client.wire.subscribe("archivedConversations");
+      const archive = () =>
+        section<ConversationSummary[]>(
+          world.client,
+          "archivedConversations",
+          "list",
+        );
+      await until(() => archive() !== undefined, "archived chats");
+      expect(archive()?.find((one) => one.id === solo.id)).toMatchObject({
+        archived: true,
+      });
       expect(
-        world.conversations().find((one) => one.id === solo.id),
-      ).toMatchObject({ archived: true });
-      expect(
-        world.conversations().find((one) => one.id === conversation.id)
-          ?.stewardId,
+        archive()?.find((one) => one.id === conversation.id)?.stewardId,
       ).toBeNull();
       await refused(
         world.call("agents", "update", { agentId: agent.id, name: "Back" }),

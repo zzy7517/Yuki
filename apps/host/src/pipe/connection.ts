@@ -31,6 +31,8 @@ import { decodeClientFrame } from "@eta/client-wire-proto";
 /** What one connected client looks like to this file. */
 export interface Socket {
   readonly id: number;
+  /** This client can paint a cached target while it waits for the first subscription. */
+  readonly defer?: string | null;
   send: (frame: ServerFrame) => void;
 }
 
@@ -94,6 +96,7 @@ export function createConnection(
     // Every eager target's state, so a client that just connected draws without asking.
     state: Object.fromEntries(
       deps.wire.registry.eagerTargets().flatMap((target: string) => {
+        if (target === socket.defer) return [];
         const snapshot = deps.wire.snapshot(target);
         return snapshot === undefined ? [] : [[target, snapshot] as const];
       }),

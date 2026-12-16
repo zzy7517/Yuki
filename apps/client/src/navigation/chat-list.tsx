@@ -28,7 +28,7 @@ import { canHover } from "../components/menu";
 import { control, icon, space, weight } from "../components/tokens";
 import { classic, Skin } from "../components/window-style";
 import { uiText, useText } from "../i18n";
-import { useHost } from "../services/host";
+import { follow, useHost } from "../services/host";
 import { useLoadState } from "../services/load-status";
 import { Disclosure, Tabs } from "../ui";
 import { chatListKind, chatListTab, setChatListTab } from "./chat-list-tab";
@@ -254,6 +254,16 @@ export function ChatList(
       groupsOrder(),
     ),
   );
+  const archivedCount = () =>
+    host.archiveCounts()?.[chatListTab()] ?? archived().length;
+  follow(() =>
+    host.archiveCounts() &&
+    archivedCount() &&
+    !sectionFolded("archived") &&
+    !props.collapsed
+      ? "archivedConversations"
+      : undefined,
+  );
   const searchingNow = () => !!query().trim();
   /** Every row the list draws in its order: working, then the rest, or the search's few. */
   const listed = () => (searchingNow() ? matches() : [...working(), ...rest()]);
@@ -388,10 +398,10 @@ export function ChatList(
       <Each of={rest()} key={(group) => group.id}>
         {(group) => rowOf(group, true)}
       </Each>
-      <If when={archived().length}>
+      <If when={archivedCount()}>
         <SectionHeading
           section="archived"
-          count={archived().length}
+          count={archivedCount()}
           layout={props.layout}
         />
         <If when={!sectionFolded("archived")}>

@@ -219,7 +219,11 @@ export function Pending(props: {
   function openRow(item: InboxItemView) {
     if (item.unread) void mark([item.id], false);
     if (item.kind === "draft" && item.conversationId) {
-      rowFocus.set(item.messageId);
+      if (item.messageId)
+        rowFocus.set({
+          conversationId: item.conversationId,
+          messageId: item.messageId,
+        });
       props.onConversation?.(item.conversationId);
       return;
     }

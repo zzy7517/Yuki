@@ -5,6 +5,7 @@ import type {
   MessageView,
 } from "@eta/client-contracts";
 import { mount, signal, Text, UrlScheme, View } from "nsh";
+import { createChatCache } from "../../src/services/chat-cache";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -86,8 +87,8 @@ function Fixture() {
   const host = createHost();
   const scenario = UrlScheme.url()?.replace("eta://fixture/", "") ?? "";
   // The loaded window starts at m11 when there is an older page, else at m1.
-  const first = scenario === "older" ? 11 : 1;
-  const messages = Array.from({ length: 41 - first }, (_, i) =>
+  const first = scenario === "far" ? 21 : scenario === "older" ? 11 : 1;
+  let messages = Array.from({ length: 41 - first }, (_, i) =>
     message(first + i),
   );
   const questions: InteractionView[] =
@@ -95,7 +96,7 @@ function Fixture() {
       ? [question("q-end", "m40", "Ship rc.9 today?", 1)]
       : scenario === "early"
         ? [question("q-early", "m4", "Bring the IME fix along?", 1)]
-        : scenario === "older"
+        : scenario === "older" || scenario === "far"
           ? [question("q-older", "m4", "Keep the old installer?", 1)]
           : scenario === "task" || scenario === "lost"
             ? [question("q-task", null, "Which branch should I cut?", 1)]
@@ -187,6 +188,13 @@ function Fixture() {
     }));
   seed(questions);
   host.address.set({ origin: "http://example.invalid" });
+  if (scenario === "position") {
+    const cache = createChatCache(host.address()!);
+    host.chatCache = () => cache;
+    cache.identify("fixture");
+    cache.rememberPosition("group", { id: "m4", offset: 0 });
+  }
+  const request = signal("No history request");
   const answered = signal("");
   host.call = async <T,>(
     target: string,
@@ -198,12 +206,38 @@ function Fixture() {
       answered.set(id);
       seed(questions.filter((item) => item.id !== id));
     }
-    if (target === "conversations" && op === "history")
+    if (target === "conversations" && op === "history") {
+      const { beforeSeq, aroundMessageId, afterSeq } = input as {
+        beforeSeq?: number;
+        aroundMessageId?: string;
+        afterSeq?: number;
+      };
+      request.set(
+        aroundMessageId
+          ? "Around " + aroundMessageId
+          : afterSeq
+            ? "After " + afterSeq
+            : "Before " + beforeSeq,
+      );
+      if (scenario === "older" && beforeSeq) {
+        // Two new rows push 11 and 12 out of the live window while the page is in flight.
+        messages = [...messages.slice(2), message(41), message(42)];
+        seed(questions);
+      }
+      if (scenario === "far" && afterSeq)
+        return {
+          conversationId: "group",
+          messages: Array.from({ length: 12 }, (_, i) => message(i + 11)),
+          hasMore: true,
+          hasNewer: true,
+        } satisfies HistoryResult as T;
       return {
         conversationId: "group",
         messages: Array.from({ length: 10 }, (_, i) => message(i + 1)),
         hasMore: false,
+        hasNewer: scenario === "far",
       } satisfies HistoryResult as T;
+    }
     return undefined as T;
   };
   const opened = signal("");
@@ -211,6 +245,7 @@ function Fixture() {
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1 }}>
+        <Text>{request()}</Text>
         <Text>{opened() ? `Opened task ${opened()}` : "No task opened"}</Text>
         <Text>
           {answered() ? `Answered ${answered()}` : "Nothing answered"}

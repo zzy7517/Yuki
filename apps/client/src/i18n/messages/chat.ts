@@ -103,6 +103,7 @@ export const chatMessages = {
   invite: ["Invite {{length}}", "邀请 {{length}} 位"],
   invite2: ["Invite", "邀请"],
   inviteAgents: ["Invite agents", "邀请智能体"],
+  loadNewerMessages: ["Load newer messages…", "加载更新的消息…"],
   loadEarlierMessages: ["Load earlier messages…", "加载更早的消息…"],
   loadingConversation: ["Loading conversation…", "正在读取对话…"],
   members: ["Members", "成员"],

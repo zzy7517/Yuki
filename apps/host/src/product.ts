@@ -351,15 +351,19 @@ export function registerProduct(deps: ProductDeps): Product {
    * stop, a reply that began or ended): the frames go now. What a runtime streams is not this:
    * a session's own state is paced (`sessions`), token by token.
    */
-  const moved = (conversationIds: readonly string[]): void => {
+  const pushChats = () => {
     wire.pushNow("conversations");
+    wire.pushNow("archivedConversations");
+  };
+  const moved = (conversationIds: readonly string[]): void => {
+    pushChats();
     wire.pushNow("agents");
     for (const id of conversationIds) wire.pushNow(`conversations.${id}`);
   };
   const listsMoved = (): void => {
     wire.pushNow("agents");
     wire.pushNow("projects");
-    wire.pushNow("conversations");
+    pushChats();
   };
 
   /**
@@ -650,12 +654,16 @@ export function registerProduct(deps: ProductDeps): Product {
       "conversations",
       {
         list: () => views.summaries(),
+        archiveCounts: () => engine.conversations.archiveCounts(),
         // How chats are named after what is said in them: the settings are the host's own, and
         // every client reads the same ones whatever machine it is on.
         settings: () => namingSettings(settings),
       },
       { eager: true },
     ),
+    publish(wire, "archivedConversations", {
+      list: () => views.summaries(true),
+    }),
   );
 
   /** A conversation is a target of its own, from startup or from its creation. */
@@ -1049,7 +1057,7 @@ export function registerProduct(deps: ProductDeps): Product {
         agentId: args.raw("agentId"),
         model: args.raw("model"),
       });
-      wire.pushNow("conversations");
+      pushChats();
       return { settings: naming };
     }),
     // A chat's name taken from what is said in it again (the row's menu): the title is written at
@@ -1313,7 +1321,7 @@ export function registerProduct(deps: ProductDeps): Product {
       const id = args.string("conversationId");
       engine.conversations.require(id);
       engine.conversations.markRead(id, args.optionalInteger("seq") ?? 0);
-      wire.pushNow("conversations");
+      pushChats();
       wire.pushNow(`conversations.${id}`);
       return { conversation: conversationNow(id) };
     }),
@@ -1324,20 +1332,21 @@ export function registerProduct(deps: ProductDeps): Product {
       (args) => {
         const id = args.string("conversationId");
         engine.conversations.require(id);
-        const size = Math.min(
-          Math.max(args.optionalInteger("limit") ?? 100, 1),
-          500,
-        );
-        const page = engine.timeline.page(
-          id,
-          args.optionalInteger("beforeSeq"),
-          size,
-        );
-        return {
-          conversationId: id,
-          messages: page.messages,
-          hasMore: page.hasMore,
-        };
+        const beforeSeq = args.optionalInteger("beforeSeq");
+        const afterSeq = args.optionalInteger("afterSeq");
+        const aroundMessageId = args.optionalString("aroundMessageId");
+        if (
+          [beforeSeq, afterSeq, aroundMessageId].filter(
+            (value) => value !== undefined,
+          ).length > 1
+        )
+          throw new Refusal("bad_args", "Choose one history cursor");
+        return views.history(id, {
+          beforeSeq,
+          afterSeq,
+          aroundMessageId,
+          limit: args.optionalInteger("limit"),
+        });
       },
       { unordered: true },
     ),

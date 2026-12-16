@@ -36,6 +36,7 @@ import {
 } from "nsh";
 import { connect } from "websocket";
 import { reflow } from "../components/motion";
+import { createChatCache } from "./chat-cache";
 import { completed } from "./completed";
 import { rowId, rowsMoved } from "./rows-moved";
 import { formatLocale, uiText } from "../i18n";
@@ -111,8 +112,11 @@ export function defaultAddress(): HostAddress | null {
 function openSocket(
   address: HostAddress,
   events: WireSocketEvents,
+  deferList = false,
 ): WireSocket {
-  const url = `${address.origin.replace(/^http/, "ws")}/ws`;
+  const url =
+    `${address.origin.replace(/^http/, "ws")}/ws` +
+    (deferList ? "?defer=conversations" : "");
   if (platform.os === "web" || !address.token) {
     const socket = new WebSocket(url);
     return fromWebSocket(
@@ -190,7 +194,11 @@ export interface HostOptions {
 }
 
 export function createHost(options: HostOptions = {}) {
-  const open = options.openSocket ?? openSocket;
+  const open = options.openSocket;
+  let cache: ReturnType<typeof createChatCache> | undefined;
+  cleanup(() => {
+    void cache?.flush();
+  });
   const state = signal<WireState>(initialWireState());
   /** The last failed action in the user's words, and as it came (for Details and the console). */
   const error = signal("");
@@ -240,6 +248,7 @@ export function createHost(options: HostOptions = {}) {
         if (paused() && at) start(at, { keepWorkspace: true });
         else wire?.wake();
       });
+    if (!now && active) void cache?.flush();
     active = now;
   });
 
@@ -272,6 +281,8 @@ export function createHost(options: HostOptions = {}) {
   ) {
     wire?.close();
     wire = undefined;
+    void cache?.flush();
+    cache = undefined;
     if (!options.keepWorkspace) everConnected.set(false);
     address.set(next);
     state.set(initialWireState());
@@ -287,8 +298,11 @@ export function createHost(options: HostOptions = {}) {
       subscriptionWire.set(undefined);
       return;
     }
-    wire = new Wire({
-      open: (events) => open(next, events),
+    const preview = createChatCache(next);
+    cache = preview;
+    const connection = new Wire({
+      open: (events) =>
+        open ? open(next, events) : openSocket(next, events, preview.hasList()),
       store: {
         getState: () => untracked(state),
         setState: (update) => {
@@ -297,6 +311,18 @@ export function createHost(options: HostOptions = {}) {
             ...previous,
             ...(typeof update === "function" ? update(previous) : update),
           };
+          if (next.status === "open") {
+            const machines = next.targets.machines?.sections.list as
+              | MachineView[]
+              | undefined;
+            preview.identify(
+              machines?.find((machine) => machine.kind === "primary")?.id,
+            );
+            const rows = next.targets.conversations?.sections.list as
+              | ConversationSummary[]
+              | undefined;
+            if (rows) preview.rememberList(rows);
+          }
           // What the host says decides which rows a list has, so rows come and go as its
           // answer lands: they do it as a list does in this app (`reflow`), not with a jump.
           if (rowsMoved(previous, next)) reflow();
@@ -330,8 +356,16 @@ export function createHost(options: HostOptions = {}) {
         },
       },
     });
-    wire.connect();
-    subscriptionWire.set(wire);
+    wire = connection;
+    subscriptionWire.set(connection);
+    if (open) connection.connect();
+    else {
+      // A slow or unavailable storage backend must never stall the connection.
+      void Promise.race([
+        preview.load(),
+        new Promise<void>((resolve) => setTimeout(resolve, 60)),
+      ]).then(() => connection.connect());
+    }
   }
 
   /**
@@ -485,6 +519,19 @@ export function createHost(options: HostOptions = {}) {
     if (wire === activeWire) upgradeCheck.set(result);
   }
 
+  const archiveCounts = () =>
+    section<{ chat: number; group: number }>("conversations", "archiveCounts");
+  const conversations = () => {
+    const live =
+      section<ConversationSummary[]>("conversations", "list") ??
+      cache?.list() ??
+      [];
+    const archived = list<ConversationSummary>("archivedConversations");
+    if (!archived.length) return live;
+    // Restoring publishes to two targets. Prefer the live copy while the second frame is in flight.
+    const ids = new Set(live.map((item) => item.id));
+    return live.concat(archived.filter((item) => !ids.has(item.id)));
+  };
   /**
    * Captain's conversation as a list row would show it. It is not a row of `conversations.list`
    * (the sidebar keeps Captain apart), so it comes with Captain's identity.
@@ -535,14 +582,14 @@ export function createHost(options: HostOptions = {}) {
     agent: (id: string | null | undefined) =>
       list<AgentView>("agents").find((agent) => agent.id === id),
     projects: () => list<ProjectView>("projects"),
-    conversations: () => list<ConversationSummary>("conversations"),
+    conversations,
+    archiveCounts,
+    chatCache: () => cache,
     captainConversation,
     /** A conversation's row by id: a group from the list, or Captain's own. */
     conversation: (id: string | null | undefined) =>
       id
-        ? (list<ConversationSummary>("conversations").find(
-            (item) => item.id === id,
-          ) ??
+        ? (conversations().find((item) => item.id === id) ??
           (captainConversation()?.id === id
             ? captainConversation()
             : undefined))

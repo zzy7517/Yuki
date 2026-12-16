@@ -46,12 +46,7 @@ export type SettingsSection = (typeof sections)[number][0];
 export const settingSectionsOf = (
   features: Pick<
     Features,
-    | "mcp"
-    | "skills"
-    | "tasks"
-    | "workspaces"
-    | "sshHosts"
-    | "channels"
+    "mcp" | "skills" | "tasks" | "workspaces" | "sshHosts" | "channels"
   >,
 ): (typeof sections)[number][] =>
   sections.filter(([name]) => {
@@ -162,13 +157,17 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
             count: runtimes.available(),
           }),
         };
-      case "Archived":
+      case "Archived": {
+        const counts = host.archiveCounts();
         return {
           text: String(
-            host.conversations().filter((item) => item.archived).length +
+            (counts
+              ? counts.chat + counts.group
+              : host.conversations().filter((item) => item.archived).length) +
               host.list<BoardTaskView>("tasks", "archived").length,
           ),
         };
+      }
       case "Notifications":
         return { text: "" };
       case "Appearance":

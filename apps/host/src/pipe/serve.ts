@@ -115,11 +115,14 @@ export function servePipe(
     noServer: true,
     maxPayload: MAX_FRAME_BYTES,
   });
-  sockets.on("connection", (socket) => {
+  sockets.on("connection", (socket, request) => {
     const id = nextId++;
     const connection = createConnection(
       {
         id,
+        defer: new URL(request.url ?? "/", "http://localhost").searchParams.get(
+          "defer",
+        ),
         send: (frame: ServerFrame) => {
           if (socket.readyState === WebSocket.OPEN)
             socket.send(JSON.stringify(frame));
