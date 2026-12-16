@@ -747,3 +747,67 @@ TLC：**39 个可达状态，6 条不变量、1 条时序性质通过**（`Termi
 | `readingColumnWidth`、`formatJumpCount`、`restingColumn`                                                                                                                                                                           | 页面只用 `chatColumnCap`。                                                                                                      |
 | `ActorName`、`launcherPath`、`LineReader`、`collectOpenPullRequests`                                                                                                                                                               | 分别只被夹具、包装路径测试、协议测试、一份去重测试引用。拉取请求的合并在 `OpenPullRequests.#upsert`。                           |
 | `groupBlocks`、`sentToDraft`、`isCaptainReview`、`isCustomKind`、`signsIn`、`isMonthDuration`、`billingRetryAt`、`patchCounts`、`withoutAnsi`、`exitCodeOf`、`stateSection`、`desktopHostLauncherName`、`desktopHostProcessGrants` | 各自只有测试引用。同文件里仍被生产代码调用的留下（`commandOf`、`keyMissing`、`modelSource`、`fullOutputOf`、`chatColumnCap`）。 |
+## 17. 项目 Leader：占用、请求、共享汇报（迁移 `0038` 之后的样子）
+
+这三台还没有写成 TLA+，所以这一节没有 TLC 的数字。状态、转移和门按代码写，每条由用例证明（各表最后一列）。要穷举的话，照这三张表写模型即可。接口和不变量的全文见 [`project-leader.md`](project-leader.md)，决定见 [ADR-0004](adr/0004-project-leader-shared-context.md)。
+
+### 17.1 一个智能体在一个项目里的占用
+
+占用不是一张表，是从回复行推出来的：同一个 `(projectId, agentId)` 在这个项目的**任意一条普通聊天**里有在飞的回复行（`queued` / `working` / `waiting_for_input` / `stopping`），就是占着（`Engine.busyAnywhere`）。主机是唯一裁决者，客户端的灰按钮只是预告。
+
+| 事件                                                         | 门                                         | 转移                                                                                                         | 用例（`project-leader.test.ts`）                                                                |
+| ------------------------------------------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| 一条消息要交给它（没点名给 Leader；点名）                    | 它在项目里空闲                             | **同一个同步事务**里写下用户行、它的回复行（`queued`）和参与记录 → 占着                                      | routes a message that names nobody to the Leader…                                               |
+| 同上                                                         | 它在项目的**另一条**聊天里占着             | 整条拒绝 `agent_busy`：什么都不写，附件不被认领，草稿不丢                                                    | refuses a message to an agent working in another chat of the project…                           |
+| 一条消息点名几位，其中一位在别处占着                         | —                                          | 整条拒绝，点名是谁、在哪；不部分派发，不叫醒任何人                                                           | refuses a message that names several agents whole when one of them is busy…                     |
+| 同一个合法 `clientId` 再发一次                               | 任何                                       | 返回原结果。**去重在忙碌判断之前**                                                                           | answers a message sent again by its id with what it answered before, busy or not                |
+| 在它正占着的那条聊天里再发                                   | —                                          | 照 ADR-0001：插话或排队，不拒绝                                                                              | （原有用例不变）                                                                                |
+| 它的回复结束（done / failed / stopped）                      | —                                          | 不再占着                                                                                                     | does not keep the agent once its turn is stopped, or fails                                      |
+| 主机重启                                                     | `recover()` 把死进程留下的在飞回复结成失败 | 都不再占着；同一个智能体在几条聊天里都有已接受的输入时，按接受顺序只让最早的一条继续，其余留在各自聊天里等着 | runs what was accepted for one agent in several chats one at a time, before and after a restart |
+| 别的聊天想对它的这一轮插话、停止、重试、撤回、回答提问、恢复 | 这一行不在那条聊天里                       | 拒绝：操作都带 `conversationId`，主机按行核对                                                                | （§3、§10 的门；`rewind` 另有 `shared_context`）                                                |
+
+守住的规则：
+
+- 一个 `(项目, 智能体)` 同一时刻只在一条聊天里有在飞的回复；别的项目、别的智能体、任务的运行互不影响（keeps other agents, other projects and a task's run out of it）。
+- 旧一轮的迟到回调按 `replyId` 对不上当前运行而作废，解不开新一轮。
+- 一轮**没能开始**的回复不会永远挂着：准备提示词时抛了错，`#wake` 把它结成失败（原来只有轮次开始之后的失败会被记录）。
+
+### 17.2 智能体之间的请求（`agent_request.status`）
+
+| 从                        | 事件                                    | 到          | 门                                                                    | 用例（`collaboration.test.ts`）                             |
+| ------------------------- | --------------------------------------- | ----------- | --------------------------------------------------------------------- | ----------------------------------------------------------- |
+| （没有）                  | `request_agent`，合规，对方在项目里空闲 | `queued`    | 行先写，再开始对方那一轮（`AgentCollaboration.ask`）                  | carries a question from one project's Leader to another's…  |
+| （没有）                  | `request_agent`，对方在忙               | `failed`    | 什么都没启动：`detail` 写在哪忙，`nothing was queued`；发起方不被叫醒 | does not queue a request behind an agent working elsewhere… |
+| `queued`                  | 回答的那一轮开始                        | `working`   | `to_conversation_id` 是它借的聊天，或 NULL                            | ends a request the host stopped under…                      |
+| `working`                 | `answer_request`                        | `answered`  | 只能一次；`result` 落库**之后**才在发起方聊天里投递                   | lets a Leader hand work to an agent…                        |
+| `queued` / `working`      | 对方那一轮失败，或没回答就结束          | `failed`    | 发起方被告知 `[no answer from …]`                                     | （同上，逐项）                                              |
+| `queued` / `working`      | 发起方 `cancel_request`，或人收回       | `cancelled` | 正在回答的那一轮被停掉；发起方只被告知一次                            | is taken back before it is answered, and cannot be twice    |
+| `queued`（主机重启之后）  | `recover()`                             | `working`…  | 照常开始                                                              | ends a request the host stopped under…                      |
+| `working`（主机重启之后） | `recover()`                             | `failed`    | **不重新开始**：那一轮可能已经建了任务                                | 同上                                                        |
+
+守住的规则：
+
+- 终态（`answered` / `failed` / `cancelled`）不再变；`collaboration.cancel` 对它拒绝 `request_finished`。
+- 一条请求只投递一次；一条链最多两层（第三层被拒）；同一条回复最多问 5 次；不能问自己。
+- 谁能问谁由主机定：项目里任何人问 Leader、Leader 问能在这个项目工作的任何智能体、Worker 不问 Worker；跨项目只有 Leader 问 Leader，且被问的是那个项目**现在**的 Leader。
+- 不新建任何用户聊天，不叫醒在忙的智能体，接收方那一轮不往任何时间线里写回复行。
+
+### 17.3 共享汇报的游标（`report_cursor`）
+
+每个 `(projectId, agentId)` 一份 `seen = (seen_at, seen_id)`，只向前走。
+
+| 事件                               | 条件     | 游标                                                                                 | 用例（`shared-reports.test.ts`）                                                    |
+| ---------------------------------- | -------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| 一轮开始，组装提示词               | 开关开着 | **只读**：游标之后、开关这次打开之后、24 小时内、别人写的、没直接给过它的，最新 5 条 | tells a turn nothing while off…                                                     |
+| 运行时接受了这一轮的话             | 有候选   | 游标 → 候选里最新的一行（`accepted`，在 `onStart` 里说）                             | …once it is on, and nothing twice                                                   |
+| 这一轮没能开始（运行时不肯开会话） | —        | 游标不动，下一次重给                                                                 | leaves the cursor where it was when a turn never reached the runtime…               |
+| 开关从关到开                       | —        | `since = now`（设置项），游标不动                                                    | keeps each cursor across a restart, stops telling while off, and starts fresh when… |
+| 开关关着                           | —        | 不读，不推进                                                                         | 同上                                                                                |
+| 主机重启                           | —        | 游标在表里，原样                                                                     | 同上                                                                                |
+
+守住的规则：
+
+- 不重复给（游标只向前）；一个任务只给最新的一份；自己写的不给；已经在来源聊天里直接给过它的不给。
+- 有预算（5 条、每条 600 字符）并且说明超出了多少；不补「关着的那段时间」。
+- 不唤醒任何智能体，不往任何聊天的时间线里写，不改任何已读；任务执行会话、自由聊天、起标题的会话都不注入。
+- 摘要永远是「另一个智能体的话」：提示词里把它围在一段说明里，不当作指令、权限或用户的确认。
