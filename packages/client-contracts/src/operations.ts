@@ -19,6 +19,7 @@
  */
 import type { CallFrame } from "@eta/client-wire-proto";
 import type { ChannelResults } from "./channels";
+import type { CollaborationArgs, CollaborationResults } from "./collaboration";
 import type { McpArgs, McpResults } from "./mcp";
 import type { InboxResponse, InboxResults } from "./inbox";
 import type {
@@ -61,6 +62,7 @@ import type {
  * this is what this host has.
  */
 export const OPERATION_ACTIONS = {
+  collaboration: ["list", "cancel"],
   agents: [
     "setDefault",
     "create",
@@ -89,6 +91,7 @@ export const OPERATION_ACTIONS = {
     "dictation",
     "inventory",
     "resetContext",
+    "setGlobalLeader",
     "answerAsk",
     "retry",
     "rewind",
@@ -142,6 +145,7 @@ export const OPERATION_ACTIONS = {
     "createFresh",
     "update",
     "createEmpty",
+    "setLeader",
     "addDirectory",
     "removeDirectory",
     "reorderDirectories",
@@ -249,6 +253,7 @@ type UnknownResults = {
  */
 export interface OperationResults extends UnknownResults {
   agents: AgentResults;
+  collaboration: CollaborationResults;
   channels: ChannelResults;
   conversations: ConversationResults;
   inbox: InboxResults;
@@ -332,6 +337,7 @@ type UnknownArgs = {
  */
 export interface OperationArgs extends UnknownArgs {
   agents: AgentArgs;
+  collaboration: CollaborationArgs;
   channels: ChannelArgs;
   conversations: ConversationArgs;
   inbox: InboxArgs;
