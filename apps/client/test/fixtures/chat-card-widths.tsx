@@ -10,6 +10,7 @@ import type { Layout } from "../../src/components";
 import { createAppearancePreferences } from "../../src/app/appearance-preferences";
 import type { ChatWidth } from "../../src/pages/settings/appearance";
 import { colorScheme, mount, signal, UrlScheme, windowSize } from "nsh";
+import { currentWindow } from "nsh/desktop";
 import { WindowTheme } from "../../src/components/window-style";
 import { Workspace } from "../../src/app/workspace";
 import { palette, Palette, SafeArea, Screen } from "../../src/components";
@@ -163,6 +164,9 @@ function Fixture() {
   const { theme, paletteId, changePalette, changeTheme } =
     createAppearancePreferences();
   theme.set(initialTheme);
+  const mode = parsed.searchParams.get("mode");
+  if (mode === "fullScreen" || mode === "maximized")
+    currentWindow().setMode(mode);
 
   const host = createHost();
   const folders = parsed.searchParams.has("folders");

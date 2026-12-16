@@ -16,7 +16,11 @@ import { control, icon, sizes, space, weight } from "../components/tokens";
 import { useText } from "../i18n";
 import { Button } from "./button";
 import { Icon, Label } from "./text";
-import { WindowControls } from "./desktop-frame";
+import {
+  nativeWindowControls,
+  trafficLightWidth,
+  WindowControls,
+} from "./desktop-frame";
 
 /** Search, appearance, and the sidebar toggle. One cluster, so the quiet bar can park it at the end. */
 function CaptionActions(props: {
@@ -33,7 +37,10 @@ function CaptionActions(props: {
   const sidebar = () =>
     text(props.collapsed ? "expandSidebar" : "collapseSidebar");
   return (
-    <View style={{ ...row, flexShrink: 0, gap: space[4] }}>
+    <View
+      desktop={{ windowDrag: false }}
+      style={{ ...row, flexShrink: 0, gap: space[4] }}
+    >
       <If when={props.onToggleSidebar}>
         <Button
           label={sidebar()}
@@ -126,9 +133,9 @@ export function WindowCaption(props: {
   // them; every other skin's caption is a quiet bar of the palette itself, read in its own ink.
   const classicBar = () => classic(skin());
   const showWordmark = () => props.wordmark !== false;
-  // The sidebar wordmark owns the corner. Actions go to the end of the bar instead of
-  // sitting where that portrait was.
-  const quiet = () => !!props.workspace && !classicBar();
+  // On macOS the tools follow the traffic lights on the left.
+  const trailingActions = () =>
+    !!props.workspace && !classicBar() && !nativeWindowControls;
   const caption = () => (classicBar() ? { ...c(), ink: titleInk } : { ...c() });
   // A filled button's ink is the wrong color for a ghost on this bar: in the dark theme it is
   // black, so the icons disappeared into the black caption.
@@ -147,7 +154,7 @@ export function WindowCaption(props: {
         ...captionStyle(skin(), c(), props.win?.state()?.focused ?? true),
         flexShrink: 0,
         height: captionHeight(skin()),
-        paddingLeft: space[8],
+        paddingLeft: space[8] + trafficLightWidth(props.win),
         paddingRight: space[4],
         gap: space[4],
       }}
@@ -184,7 +191,7 @@ export function WindowCaption(props: {
           </Label>
         </Palette.Provider>
       </If>
-      <If when={!quiet()}>
+      <If when={!trailingActions()}>
         <Palette.Provider value={controls}>
           <CaptionActions
             collapsed={props.collapsed}
@@ -209,7 +216,7 @@ export function WindowCaption(props: {
           }}
         >
           {props.children}
-          <If when={quiet()}>
+          <If when={trailingActions()}>
             <Palette.Provider value={controls}>
               <CaptionActions
                 collapsed={props.collapsed}
@@ -223,7 +230,7 @@ export function WindowCaption(props: {
             </Palette.Provider>
           </If>
         </View>
-        <If when={props.win}>
+        <If when={nativeWindowControls ? undefined : props.win}>
           {(native) => <WindowControls win={native()} />}
         </If>
       </If>
