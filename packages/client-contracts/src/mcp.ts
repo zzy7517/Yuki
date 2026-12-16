@@ -130,6 +130,11 @@ export interface McpFoundView {
   headerNames: string[];
   /** The runtimes that have it, and the file each keeps it in. */
   from: { runtime: string; file: string }[];
+  /**
+   * The agents that already have it through their own runtime, which keeps one of those files.
+   * They are the ones left unticked when it is brought in, unless `agents` says otherwise.
+   */
+  has: string[];
 }
 
 /** A value a server from the MCP Registry is started with: one to fill in where it has none. */

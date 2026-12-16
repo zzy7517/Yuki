@@ -974,12 +974,32 @@ export class Library {
   }
 
   /**
+   * The agents that already read a found skill where it is: each of a runtime one of its folders
+   * belongs to, on the computer the library is on. They are ticked when it is taken in, whether
+   * or not others are asked for.
+   */
+  readersOf(one: Pick<SkillFoundView, "in">): string[] {
+    const readers = new Set(one.in.map((place) => place.where));
+    return this.deps.agents
+      .list()
+      .filter(
+        (agent) =>
+          readers.has(agent.runtime) &&
+          (agent.machineId ?? this.deps.primary) === this.deps.primary,
+      )
+      .map((agent) => agent.id);
+  }
+
+  /**
    * Take a skill the agents already have of their own into the library (`found` in `more.ts`
    * says where it is). Its files are copied in; what stood in each of those folders goes to the
    * originals, where nothing trims it; and a link to the library's copy stands where it was,
-   * in each of them. The agents whose runtime read one of those folders are ticked for it.
+   * in each of them. The agents whose runtime read one of those folders are ticked for it, and
+   * so is each of `agents`. The readers cannot be left out: a link is left where the skill was
+   * found, and only a ticked agent's runtime keeps what the library placed in its folder, so one
+   * left out would find its own skill gone where it read it.
    */
-  async adopt(one: SkillFoundView): Promise<SkillView> {
+  async adopt(one: SkillFoundView, asked?: string[]): Promise<SkillView> {
     const real = one.key;
     const file = skillFile(real);
     if (file === undefined)
@@ -997,15 +1017,11 @@ export class Library {
     });
     await this.landed(staging, row.id);
     const folder = this.folderOf(row.id);
-    const readers = new Set(one.in.map((place) => place.where));
-    const agents = this.deps.agents
-      .list()
-      .filter(
-        (agent) =>
-          readers.has(agent.runtime) &&
-          (agent.machineId ?? this.deps.primary) === this.deps.primary,
-      )
-      .map((agent) => agent.id);
+    const readers = this.readersOf(one);
+    const agents = [
+      ...readers,
+      ...(asked ?? []).filter((id) => !readers.includes(id)),
+    ];
     const after = this.#catalog.setAgents(row.id, agents);
     // The links to the skill go first: what they point to is about to move.
     for (const place of one.in) {
@@ -1687,7 +1703,12 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
       "skills",
       "importSkill",
       async (args) => ({
-        skill: await importSkill(library, args.string("key")),
+        skill: await importSkill(
+          library,
+          args.string("key"),
+          // Not asked (`undefined`) is not "nobody" (`[]`).
+          args.raw("agents") === undefined ? undefined : args.strings("agents"),
+        ),
       }),
       { unordered: true },
     ),

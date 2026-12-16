@@ -276,7 +276,8 @@ export async function install(
  * The skills the agents already have in the skills folders they read of their own, which the
  * library does not: not this host's own placement, and no skill of the library goes by their
  * name. One that is in more than one folder (a link from one to another) is one, said to be in
- * each. `~/.agents/skills` is looked at too, as more than one runtime reads it.
+ * each. `~/.agents/skills` is looked at too, as more than one runtime reads it. Each says which
+ * agents already read it (`Library.readersOf`).
  */
 export function found(library: Library): SkillLibraryResults["found"] {
   const places = [
@@ -287,7 +288,7 @@ export function found(library: Library): SkillLibraryResults["found"] {
     { where: "agents", directory: join(library.home(), ".agents", "skills") },
   ];
   const own = `${library.skillsDir()}${sep}`;
-  const skills = new Map<string, SkillFoundView>();
+  const skills = new Map<string, Omit<SkillFoundView, "has">>();
   for (const place of places) {
     let entries;
     try {
@@ -334,11 +335,24 @@ export function found(library: Library): SkillLibraryResults["found"] {
       });
     }
   }
-  return { skills: [...skills.values()] };
+  // Said once every folder is looked at: who reads it depends on all the places it is in.
+  return {
+    skills: [...skills.values()].map((one) => ({
+      ...one,
+      has: library.readersOf(one),
+    })),
+  };
 }
 
-/** Take a found skill into the library (`Library.adopt`), on a queue of its own. */
-export function importSkill(library: Library, key: string): Promise<SkillView> {
+/**
+ * Take a found skill into the library (`Library.adopt`), on a queue of its own. The agents that
+ * already read it are ticked; `agents` names others to tick as well.
+ */
+export function importSkill(
+  library: Library,
+  key: string,
+  agents?: string[],
+): Promise<SkillView> {
   const real = resolve(key);
   return library.serial(`import:${real}`, async () => {
     const one = found(library).skills.find((skill) => skill.key === real);
@@ -348,7 +362,7 @@ export function importSkill(library: Library, key: string): Promise<SkillView> {
         `${key} is not in any of the agents' skills folders now`,
         { key },
       );
-    return await library.adopt(one);
+    return await library.adopt(one, agents);
   });
 }
 

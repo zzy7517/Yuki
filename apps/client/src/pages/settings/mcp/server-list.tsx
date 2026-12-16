@@ -12,7 +12,7 @@ import { colors, focusRing, grow, Header, row } from "../../../components";
 import type { light } from "../../../components/theme";
 import { StatusDot } from "../../../components/status-dot";
 import { EmptyState } from "../../../components/empty-state";
-import { canHover } from "../../../components/menu";
+import { canHover, touchScreen } from "../../../components/menu";
 import { showToast } from "../../../components/toast";
 import { control, icon, space, weight } from "../../../components/tokens";
 import { corner, Skin } from "../../../components/window-style";
@@ -24,6 +24,7 @@ import { runtimeName } from "../../../services/machine-refusal";
 import {
   Button,
   Card,
+  CheckControl,
   ConfirmDialog,
   Label,
   SearchField,
@@ -32,6 +33,12 @@ import {
 import { createPressable } from "../../../ui/behaviors";
 import { AgentChips, type ChipAgent } from "../library/agent-chips";
 import { Discover, type DiscoverItem } from "../library/discover";
+import {
+  AgentFaces,
+  AgentFilter,
+  BringInMenu,
+  PickBar,
+} from "../library/found";
 import { emptyStyle, LetterBox, SectionHeader } from "../section";
 import { detailOf, statusOf, type Status } from "./health";
 import {
@@ -53,7 +60,7 @@ const cardOf = (one: McpMarketView): MarketCard => ({
   by: one.publisher,
 });
 
-/** How wide the list's search is, in the header's row. */
+/** How wide the list's search is at least; on a phone it fills what is left of its row. */
 const searchWidth = 200;
 
 /** Past this many servers the list can be searched. */
@@ -68,8 +75,9 @@ const TOOLS_MS = 300;
  * A row is a server: whether it answers and how many tools it has (its status opens the list of
  * them, each with a switch), what starts it, and the agents it is given to, ticked on the row.
  * Under the list are the servers the runtimes keep for themselves in their own files, to be
- * brought in, and what the MCP Registry lists, to be added. Nothing of a value, a header or a
- * token is shown.
+ * brought in: who gets it is chosen as it is, and several can be picked to come in together.
+ * The page can show one agent's rows. Then what the MCP Registry lists, to be added. Nothing of
+ * a value, a header or a token is shown.
  */
 export function McpSettings(props: { layout: Layout; onBack: () => void }) {
   const host = useHost();
@@ -87,15 +95,11 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
   const removing = signal<McpServerView | undefined>(undefined);
 
   const search = () => query().trim().toLowerCase();
-  const shown = () =>
-    search() === ""
-      ? servers()
-      : servers().filter((one) =>
-          [one.name, lineOf(one), one.about ?? ""]
-            .join("\n")
-            .toLowerCase()
-            .includes(search()),
-        );
+  const matches = (one: McpServerView): boolean =>
+    [one.name, lineOf(one), one.about ?? ""]
+      .join("\n")
+      .toLowerCase()
+      .includes(search());
 
   // Each server that is on and given to an agent is asked for its tools once since it was
   // last written, and again when a check that did not go well falls due. The host keeps what
@@ -152,14 +156,120 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
     );
   });
 
-  const bring = (one: McpFoundView): void => {
-    void host
-      .call("mcp", "import", { key: one.key })
-      .catch((error: unknown) => showToast({ title: problemDetail(error) }));
+  // Whose rows are shown: every agent's, or one agent's — the servers ticked for it, and the
+  // ones it already has of their own. Searched and chosen at once.
+  const whose = signal<string | undefined>(undefined);
+  const theirs = (ids: readonly string[]): boolean =>
+    whose() === undefined || ids.includes(whose() ?? "");
+  const shown = () =>
+    servers().filter((one) => matches(one) && theirs(one.agents));
+  const foundShown = () => found().filter((one) => theirs(one.has));
+  // An agent that is no more is no longer the one whose rows are shown.
+  effect(() => {
+    const ids = agents().map((one) => one.id);
+    const id = untracked(() => whose());
+    if (id !== undefined && !ids.includes(id)) whose.set(undefined);
+  });
+  /** How many servers the list is headed with: every one, or the agent's; whatever is searched. */
+  const whoseOf = (): number =>
+    servers().filter((one) => theirs(one.agents)).length;
+  /** How many rows are an agent's: the servers ticked for it, and the ones it already has. */
+  const rowsOf = (id: string | undefined): number =>
+    servers().filter((one) => id === undefined || one.agents.includes(id))
+      .length +
+    found().filter((one) => id === undefined || one.has.includes(id)).length;
+  /** The one line of the list when nothing is shown: the search's doing, or the agent's. */
+  const nothing = (): string =>
+    search() !== ""
+      ? uiText("mcpSearchNothing")
+      : uiText("mcpNoneForAgent", {
+          agent: agents().find((one) => one.id === whose())?.name ?? "",
+        });
+
+  const names = (ids: readonly string[]): string =>
+    agents()
+      .filter((one) => ids.includes(one.id))
+      .map((one) => one.name)
+      .join(", ");
+  const said = (name: string, given: readonly string[]): void => {
+    // An agent the page does not know is not named; none named, none is said to have it.
+    const who = names(given);
+    showToast({
+      title:
+        who === ""
+          ? uiText("libraryBrought", { name })
+          : uiText("libraryBroughtFor", { name, agents: who }),
+    });
   };
-  const bringAll = (): void => {
-    for (const one of found()) bring(one);
+  // Asked for no agents in particular, the host gives it to every agent whose runtime does not
+  // already have it of its own.
+  const importOne = (one: McpFoundView, given?: string[]) =>
+    host.call("mcp", "import", {
+      key: one.key,
+      ...(given === undefined ? {} : { agents: given }),
+    });
+  /** Brought in for the agents chosen in its menu; what it was given to is said. */
+  const bring = async (one: McpFoundView, given?: string[]): Promise<void> => {
+    try {
+      const { server } = await importOne(one, given);
+      said(server.name, given ?? server.agents);
+    } catch (error: unknown) {
+      showToast({ title: problemDetail(error) });
+    }
   };
+  // Several as the host would have them: each that could not be is said, the rest as one.
+  const bringMany = async (ones: readonly McpFoundView[]): Promise<void> => {
+    const taken = await Promise.allSettled(ones.map((one) => importOne(one)));
+    for (const one of taken)
+      if (one.status === "rejected")
+        showToast({ title: problemDetail(one.reason) });
+    const count = taken.filter((one) => one.status === "fulfilled").length;
+    if (count > 0)
+      showToast({ title: uiText("libraryBroughtSome", { count }) });
+  };
+
+  // Some of the found rows picked, to be brought in together.
+  const picking = signal(false);
+  const picked = signal(new Set<string>());
+  const bringing = signal(false);
+  const toggle = (key: string): void =>
+    picked.update((now) => {
+      const next = new Set(now);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  /** Every row shown picked, or none of them; what is not shown keeps what it had. */
+  const pickAll = (on: boolean): void => {
+    const shownKeys = foundShown().map((one) => one.key);
+    const rest = [...picked()].filter((key) => !shownKeys.includes(key));
+    picked.set(on ? new Set([...rest, ...shownKeys]) : new Set(rest));
+  };
+  const endPicking = (): void => {
+    picking.set(false);
+    picked.set(new Set());
+  };
+  const bringPicked = async (): Promise<void> => {
+    bringing.set(true);
+    try {
+      await bringMany(found().filter((one) => picked().has(one.key)));
+    } finally {
+      bringing.set(false);
+      picked.set(new Set());
+    }
+  };
+  // What is no longer found is no longer picked. With no row left to pick in (none found, or
+  // the agent whose rows are shown has none), picking is over and nothing stays picked.
+  effect(() => {
+    const keys = new Set(found().map((one) => one.key));
+    const now = picked();
+    const left = [...now].filter((key) => keys.has(key));
+    if (left.length !== now.size) untracked(() => picked.set(new Set(left)));
+    if (picking() && foundShown().length === 0) {
+      untracked(() => picking.set(false));
+      untracked(() => picked.set(new Set()));
+    }
+  });
 
   // Discover: the host's own few, and the Registry for whatever is searched.
   const featured = signal<readonly MarketCard[]>([]);
@@ -181,6 +291,29 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
     one.have !== null || servers().some((mine) => mine.name === one.name);
   const open = (one: McpServerView): void =>
     editor.set({ draft: draftOf(one), existing: one });
+  /** The list's search, and whose rows are shown: in the header, or under it on a phone. */
+  const Tools = () => (
+    <>
+      <If when={agents().length > 1}>
+        <AgentFilter
+          agents={agents()}
+          count={rowsOf}
+          value={() => whose()}
+          onChange={(id) => whose.set(id)}
+        />
+      </If>
+      <If when={servers().length > SEARCH_AT}>
+        <View style={{ flexBasis: searchWidth, flexGrow: 1, minWidth: 0 }}>
+          <SearchField
+            compact
+            label={uiText("mcpSearchServers")}
+            value={query()}
+            onChange={(value) => query.set(value)}
+          />
+        </View>
+      </If>
+    </>
+  );
 
   return (
     <View style={grow}>
@@ -192,19 +325,12 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
         <View style={{ paddingBottom: space[24] }}>
           <SectionHeader
             title={uiText("mcpInLibrary")}
-            count={servers().length || undefined}
+            count={whoseOf() || undefined}
             description={uiText("mcpServersHint")}
             phone={phone()}
           >
-            <If when={servers().length > SEARCH_AT}>
-              <View style={{ width: searchWidth }}>
-                <SearchField
-                  compact
-                  label={uiText("mcpSearchServers")}
-                  value={query()}
-                  onChange={(value) => query.set(value)}
-                />
-              </View>
+            <If when={!phone()}>
+              <Tools />
             </If>
             <Button
               label={uiText("mcpAdd")}
@@ -215,6 +341,25 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
               onPress={() => editor.set({ draft: emptyDraft() })}
             />
           </SectionHeader>
+          {/* A phone's header has no room for them beside its button: a row of their own under it. */}
+          <If
+            when={
+              phone() && (agents().length > 1 || servers().length > SEARCH_AT)
+            }
+          >
+            <View
+              style={{
+                ...row,
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: space[8],
+                paddingHorizontal: space[16],
+                paddingTop: space[8],
+              }}
+            >
+              <Tools />
+            </View>
+          </If>
           <If
             when={servers().length > 0}
             else={
@@ -255,39 +400,83 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
                 <If when={shown().length === 0}>
                   <View style={{ padding: space[16] }}>
                     <Label variant="small" tone="muted">
-                      {uiText("mcpSearchNothing")}
+                      {nothing()}
                     </Label>
                   </View>
                 </If>
               </Card>
             </View>
           </If>
-          <If when={found().length > 0}>
+          <If when={foundShown().length > 0}>
             <View style={{ paddingTop: space[16] }}>
               <SectionHeader
                 title={uiText("mcpInAgents")}
-                count={found().length}
+                count={foundShown().length}
                 description={uiText("mcpInAgentsHint")}
                 phone={phone()}
               >
-                <Button
-                  label={uiText("mcpBringAll")}
-                  size={control.md}
-                  disabled={!host.can("mcp.import")}
-                  onPress={bringAll}
-                />
+                <If
+                  when={picking()}
+                  else={
+                    <>
+                      {/* Nobody to bring anything in for: nothing to pick. */}
+                      <If when={host.can("mcp.import")}>
+                        <Button
+                          label={uiText("libraryPick")}
+                          size={control.md}
+                          onPress={() => picking.set(true)}
+                        />
+                      </If>
+                      <Button
+                        label={uiText("mcpBringAll")}
+                        size={control.md}
+                        disabled={!host.can("mcp.import")}
+                        onPress={() => void bringMany(foundShown())}
+                      />
+                    </>
+                  }
+                >
+                  <Button
+                    label={uiText("done")}
+                    size={control.md}
+                    onPress={endPicking}
+                  />
+                </If>
               </SectionHeader>
               <View
                 style={{ paddingHorizontal: space[16], paddingTop: space[8] }}
               >
                 <Card>
-                  <Each of={found()} key={(one) => one.key}>
+                  <If when={picking()}>
+                    <PickBar
+                      picked={picked().size}
+                      shown={foundShown().length}
+                      label={uiText("mcpBringIn")}
+                      busy={bringing()}
+                      disabled={!host.can("mcp.import")}
+                      onAll={pickAll}
+                      onBring={() => void bringPicked()}
+                    />
+                  </If>
+                  <Each of={foundShown()} key={(one) => one.key}>
                     {(one) => (
                       <FoundRow
                         item={one()}
-                        last={found()[found().length - 1]?.key === one().key}
+                        agents={agents()}
+                        picking={
+                          picking()
+                            ? {
+                                checked: picked().has(one().key),
+                                onToggle: () => toggle(one().key),
+                              }
+                            : undefined
+                        }
+                        last={
+                          foundShown()[foundShown().length - 1]?.key ===
+                          one().key
+                        }
                         disabled={!host.can("mcp.import")}
-                        onBring={() => bring(one())}
+                        onBring={(given) => void bring(one(), given)}
                       />
                     )}
                   </Each>
@@ -786,13 +975,21 @@ function StatusPill(props: {
   );
 }
 
-/** A server one of the runtimes has in its own file, to be brought into the catalog. */
+/**
+ * A server one of the runtimes has in its own file, to be brought into the catalog. Its row
+ * says which agents already have it, as faces; "Bring in" opens the menu of the agents, where
+ * who gets it is chosen. While some rows are picked, its box stands for it instead.
+ */
 function FoundRow(props: {
   item: McpFoundView;
+  agents: readonly ChipAgent[];
+  /** While some of the found rows are picked: whether this one is, and what its box does. */
+  picking?: { checked: boolean; onToggle: () => void } | undefined;
   last: boolean;
   disabled: boolean;
-  onBring: () => void;
+  onBring: (agents: string[] | undefined) => void;
 }) {
+  const host = useHost();
   const c = colors();
   const item = () => props.item;
   const line = () =>
@@ -801,6 +998,11 @@ function FoundRow(props: {
       : (item().url ?? "");
   const from = () =>
     [...new Set(item().from.map((one) => runtimeName(one.runtime)))].join(", ");
+  /** Those that do not already have it: the ones the host gives it to unasked. */
+  const unticked = () =>
+    props.agents.flatMap((one) =>
+      item().has.includes(one.id) ? [] : [one.id],
+    );
   return (
     <View
       style={{
@@ -813,7 +1015,28 @@ function FoundRow(props: {
         borderColor: c().border,
       }}
     >
-      <LetterBox name={item().name} />
+      <If when={props.picking} else={<LetterBox name={item().name} />}>
+        {(picking) => (
+          // The box is as wide as the leading box, so nothing moves; a finger's is bigger
+          // still, over the box's edges.
+          <View
+            style={{
+              width: space[24],
+              height: space[24],
+              flexShrink: 0,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <CheckControl
+              label={item().name}
+              checked={picking().checked}
+              size={touchScreen ? control.md : space[24]}
+              onChange={() => picking().onToggle()}
+            />
+          </View>
+        )}
+      </If>
       <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
         <Label weight={weight.medium} lines={1}>
           {item().name}
@@ -824,13 +1047,31 @@ function FoundRow(props: {
         <Label variant="small" mono tone="muted" lines={1}>
           {line()}
         </Label>
+        <If when={props.agents.length > 0}>
+          <AgentFaces
+            agents={props.agents}
+            has={item().has}
+            testID={(id) => `mcp-has-${item().key}-${id}`}
+          />
+        </If>
       </View>
-      <Button
-        label={uiText("mcpBringIn")}
-        size={control.sm}
-        disabled={props.disabled}
-        onPress={props.onBring}
-      />
+      <If when={!props.picking}>
+        <BringInMenu
+          label={uiText("mcpBringIn")}
+          agents={props.agents}
+          has={item().has}
+          ticked={unticked()}
+          // An agent already has it through its own runtime, which keeps a file it was found in.
+          how={(one) =>
+            uiText("mcpHasOwn", {
+              runtime: runtimeName(host.agent(one.id)?.runtime ?? ""),
+            })
+          }
+          disabled={props.disabled}
+          testID={(id) => `mcp-pick-${item().key}-${id}`}
+          onBring={props.onBring}
+        />
+      </If>
     </View>
   );
 }

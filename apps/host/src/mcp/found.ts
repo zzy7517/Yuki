@@ -599,8 +599,11 @@ export function foundServers(home: string, env: Env): Found[] {
   return [...out.values()];
 }
 
-/** What the page is shown: no value of anything. */
-export function viewOf(found: Found): McpFoundView {
+/**
+ * What the page is shown: no value of anything. Not which agents already have it: that is the
+ * service's to say, as it knows the agents.
+ */
+export function viewOf(found: Found): Omit<McpFoundView, "has"> {
   return {
     key: found.key,
     name: found.name,

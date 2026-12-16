@@ -35,8 +35,10 @@ import { createHost, Host } from "../../src/services/host";
 // call is logged as `<target>.<action> <json>`, and what the host keeps follows each call as a
 // host's would. Storage `eta.appearance.palette` picks the skin. The URL names a variant:
 // `empty` (no server yet), `many` (twelve servers, so the list can be searched), `missing`
-// (the host names the catalog's calls but answers nothing for it), `workspace` (the whole
-// workspace over the same host, to reach Settings the way the user does).
+// (the host names the catalog's calls but answers nothing for it), `alone` (no agent, so
+// there is nobody to choose from when bringing one in), `stubborn` (the browser's server
+// cannot be brought in), `workspace` (the whole workspace over the same host, to reach
+// Settings the way the user does).
 
 const now = Date.now();
 
@@ -202,6 +204,8 @@ const found: McpFoundView[] = [
       { runtime: "claude", file: "/home/dev/.claude.json" },
       { runtime: "codex", file: "/home/dev/.codex/config.toml" },
     ],
+    // Ada's runtime is Claude Code and Bob's Codex: both already have it.
+    has: ["ada", "bob"],
   },
   {
     key: "k-browser",
@@ -213,6 +217,7 @@ const found: McpFoundView[] = [
     envNames: [],
     headerNames: [],
     from: [{ runtime: "claude", file: "/home/dev/.claude.json" }],
+    has: ["ada"],
   },
 ];
 
@@ -306,7 +311,8 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
       ],
       targets: {
         ...state.targets,
-        agents: list(agents),
+        // `alone`: no agent at all, so there is nobody to choose from.
+        agents: list(variant === "alone" ? [] : agents),
         machines: list([
           {
             id: "m1",
@@ -427,11 +433,25 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
         case "import": {
           const item = found.find((entry) => entry.key === input.key);
           if (!item) return refuse("notFound", "no such server was found");
+          // As the host does: asked for none in particular, every agent whose runtime does not
+          // already have it; in `stubborn`, the browser's cannot be brought in.
+          if (variant === "stubborn" && item.key === "k-browser")
+            return refuse(
+              "unavailable",
+              "the browser's server could not be read",
+            );
           const made = server(`s-${item.name}`, item.name, {
             command: item.command,
             args: item.args,
             transport: item.transport,
             url: item.url,
+            agents:
+              (input.agents as string[] | undefined) ??
+              agents
+                .filter(
+                  (one) => variant !== "alone" && !item.has.includes(one.id),
+                )
+                .map((one) => one.id),
             updatedAt: 100,
           });
           servers = [...servers, made];

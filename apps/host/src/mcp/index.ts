@@ -15,7 +15,11 @@
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import type { McpServer } from "@botiverse/oar";
-import type { McpServerView, McpTransport } from "@eta/client-contracts";
+import type {
+  McpFoundView,
+  McpServerView,
+  McpTransport,
+} from "@eta/client-contracts";
 import type { AgentRecord } from "../agents";
 import type { Wire } from "../pipe/wire-service";
 import type { Store } from "../store";
@@ -31,7 +35,12 @@ import {
 } from "./backend";
 import { Catalog, viewOf, type McpDraft, type McpRow } from "./catalog";
 import { Checks } from "./check";
-import { foundServers, requireFound, viewOf as foundView } from "./found";
+import {
+  type Found,
+  foundServers,
+  requireFound,
+  viewOf as foundView,
+} from "./found";
 import { listenHub } from "./hub";
 import { Market } from "./market";
 import { sanitize } from "./names";
@@ -176,6 +185,23 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
     signIn: oauth.signInOf(row.id),
   });
   const views = (): McpServerView[] => catalog.rows().map(view);
+  /**
+   * The agents that already have a found server of their own: each through its runtime, which
+   * keeps a file it was found in. A page shows them as the ones that have it, and they are left
+   * unticked when it is brought in, so that the agent is not given the same tools twice.
+   */
+  const havers = (one: Found): string[] => {
+    const runtimes = new Set(one.from.map((place) => place.runtime));
+    return (deps.agents ?? { list: () => [] })
+      .list()
+      .filter((agent) => runtimes.has(agent.runtime))
+      .map((agent) => agent.id);
+  };
+  /** A found server as the page sees it, with the agents that already have it. */
+  const foundShown = (one: Found): McpFoundView => ({
+    ...foundView(one),
+    has: havers(one),
+  });
 
   const offs = [
     publish(deps.wire, "mcp", { list: views }, { eager: true }),
@@ -251,7 +277,7 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       return {
         servers: foundServers(home, env)
           .filter((one) => !rows.some((row) => sameServer(row, one)))
-          .map(foundView),
+          .map(foundShown),
       };
     }),
     op(deps.wire, "mcp", "import", (args) => {
@@ -259,15 +285,14 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       const one = requireFound(foundServers(home, env), key);
       const asked =
         args.raw("agents") === undefined ? undefined : args.strings("agents");
+      // Not asked: every agent but those that already have it of their own.
+      const already = new Set(havers(one));
       const agents =
         asked ??
         (deps.agents ?? { list: () => [] })
           .list()
-          .filter(
-            (agent) =>
-              !one.from.some((place) => place.runtime === agent.runtime),
-          )
-          .map((agent) => agent.id);
+          .map((agent) => agent.id)
+          .filter((id) => !already.has(id));
       // Its name as the catalog may write it, and no other server's.
       const taken = new Set(catalog.rows().map((row) => row.name));
       const base = sanitize(one.name) || "server";

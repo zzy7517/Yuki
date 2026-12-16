@@ -15,6 +15,7 @@ import {
 } from "../src/pages/settings/mcp/model";
 import type { McpHealth, McpServerView, McpWhy } from "@eta/client-contracts";
 import { detailOf, statusOf } from "../src/pages/settings/mcp/health";
+import { control } from "../src/components/tokens";
 
 // Settings › MCP servers: what the list says of each server and what it does from a row (the
 // tools, the ticks, the sign-in); the servers the agents keep of their own; Discover; the
@@ -23,7 +24,7 @@ import { detailOf, statusOf } from "../src/pages/settings/mcp/health";
 const fixture = "./fixtures/mcp-library.tsx";
 
 type App = Awaited<ReturnType<typeof open>>;
-type Variant = "full" | "empty" | "many" | "missing";
+type Variant = "full" | "empty" | "many" | "missing" | "alone" | "stubborn";
 
 async function page(
   options: {
@@ -266,7 +267,12 @@ test("what is wrong with a draft, in the word its field says", () => {
 test("the list says how each server stands, what starts it and who it is given to, and asks the one never asked", async () => {
   const app = await page();
   const texts = app.texts();
-  expect(texts.slice(1, 4)).toEqual(["In the library", "5", "Add server"]);
+  expect(texts.slice(1, 5)).toEqual([
+    "In the library",
+    "5",
+    "All agents",
+    "Add server",
+  ]);
   /** One row's texts, from its name to the next row's. */
   const row = (name: string, next: string) =>
     // Up to the next row, whose tile's letter is a text of its own.
@@ -498,7 +504,27 @@ test("a server that asks for a sign-in is signed in from its row: the browser fi
   await app.waitUntil(() => called(app, 'mcp.logout {"id":"s-figma"}'));
 });
 
-test("what the agents have of their own is listed under the library, and brought in one at a time or all at once", async () => {
+/** Whether a face on a found row is lit (its agent already has it), as it is drawn. */
+const faceLit = (app: App, id: string): boolean =>
+  app.viewStyle(`id:${id}`)?.opacity === 1;
+/** Whether a menu row is ticked, as assistive technologies have it. */
+const ticked = (app: App, selector: string): boolean =>
+  String(app.accessibility(selector)?.checked) === "true";
+/** What a menu says, from its first row. */
+const menuSays = (app: App): string[] => {
+  const texts = app.texts();
+  return texts.slice(texts.indexOf("Who gets it"));
+};
+/** What "In your agents" says, up to Discover. */
+const foundSays = (app: App): string[] => {
+  const texts = app.texts();
+  return texts.slice(
+    texts.indexOf("In your agents"),
+    texts.indexOf("Discover"),
+  );
+};
+
+test("what the agents have of their own is listed under the library, each saying who already has it, and brought in one at a time or all at once", async () => {
   const app = await page();
   const texts = app.texts();
   expect(
@@ -506,6 +532,7 @@ test("what the agents have of their own is listed under the library, and brought
   ).toEqual([
     "In your agents",
     "2",
+    "Select",
     "Bring all in",
     "Found in the agents' own configuration. Bring one in and a copy is kept here; their files are not touched, and the agents that already have it are left unticked",
     "L",
@@ -519,14 +546,303 @@ test("what the agents have of their own is listed under the library, and brought
     "npx -y @agent-infra/mcp-server-browser",
     "Bring in",
   ]);
+  // Who already has it is on each row, as the agents' faces: lit for those that have it and
+  // faded for the rest. Both runtimes have `linear`; only Claude Code has `browser`.
+  expect(app.accessibility("role:text >> nth=0")?.label).toBe(
+    "Already has it: Ada, Bob",
+  );
+  expect(app.accessibility("role:text >> nth=1")?.label).toBe(
+    "Already has it: Ada",
+  );
+  expect(faceLit(app, "mcp-has-k-linear-ada")).toBe(true);
+  expect(faceLit(app, "mcp-has-k-linear-bob")).toBe(true);
+  expect(faceLit(app, "mcp-has-k-browser-ada")).toBe(true);
+  expect(faceLit(app, "mcp-has-k-browser-bob")).toBe(false);
+  // Brought in as its menu opens: for Bob, the one that did not already have it.
   await app.press("label:Bring in >> nth=1");
-  await app.waitUntil(() => called(app, 'mcp.import {"key":"k-browser"}'));
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:Bring in");
+  await app.waitUntil(() =>
+    called(app, 'mcp.import {"key":"k-browser","agents":["bob"]}'),
+  );
+  // Said what it was brought in for.
+  await app.waitFor("text:browser is in the library now, for Bob");
   // In the library now, and out from under it.
   await app.waitUntil(() => app.count("label:Bring in") === 1);
   await app.press("label:Bring all in");
   await app.waitUntil(() => called(app, 'mcp.import {"key":"k-linear"}'));
+  // Several as the host would have them: said as one.
+  await app.waitFor("text:1 brought in");
   await app.waitUntil(() => app.count("label:Bring all in") === 0);
   await app.waitFor("text:7");
+});
+
+test("Bring in asks first who gets it: those that already have it stand ticked and take no press, the rest start as the host would have them; the last row brings it in, and a press anywhere else brings nothing in", async () => {
+  const app = await page();
+  // `browser` is in Claude Code's file alone: Ada has it, Bob is the one to give it to.
+  await app.press("label:Bring in >> nth=1");
+  await app.waitFor("role:menu");
+  expect(menuSays(app)).toEqual([
+    "Who gets it",
+    "Ada",
+    "Already in Claude Code's own configuration",
+    "Bob",
+    "Bring in",
+  ]);
+  expect(app.accessibility("role:menu >> label:Ada")).toMatchObject({
+    role: "menuitem",
+    checked: "true",
+    disabled: true,
+    description: "Already in Claude Code's own configuration",
+  });
+  expect(app.accessibility("role:menu >> label:Bob")).toMatchObject({
+    role: "menuitem",
+    checked: "true",
+    disabled: false,
+  });
+  // It takes no press: the engine itself will not press a row that is disabled.
+  expect(app.enabled("role:menu >> label:Ada")).toBe(false);
+  // A press ticks or unticks, and the menu stays to change the choice.
+  await app.press("role:menu >> label:Bob");
+  expect(ticked(app, "role:menu >> label:Bob")).toBe(false);
+  expect(app.shows("role:menu")).toBe(true);
+  // Closed without its last row (Escape; a press on the backdrop does the same): nothing is
+  // brought in, and what was changed there is not kept.
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  expect(count(app, "mcp.import")).toBe(0);
+  // Opened again, it starts from the host's choice again.
+  await app.press("label:Bring in >> nth=1");
+  await app.waitFor("role:menu");
+  expect(ticked(app, "role:menu >> label:Bob")).toBe(true);
+  // Nobody ticked is not the host's own choice: brought in for nobody, and said so.
+  await app.press("role:menu >> label:Bob");
+  await app.press("role:menu >> label:Bring in");
+  await app.waitUntil(() =>
+    called(app, 'mcp.import {"key":"k-browser","agents":[]}'),
+  );
+  await app.waitFor("text:browser is in the library now");
+  expect(app.texts()).not.toContain("browser is in the library now, for");
+  // `linear` both already have, each through its own runtime: nobody is left to give it to.
+  await app.waitUntil(() => app.count("label:Bring in") === 1);
+  await app.press("label:Bring in");
+  await app.waitFor("role:menu");
+  expect(menuSays(app)).toEqual([
+    "Who gets it",
+    "Ada",
+    "Already in Claude Code's own configuration",
+    "Bob",
+    "Already in Codex's own configuration",
+    "Bring in",
+  ]);
+  expect(app.layout("role:menu")!.width).toBeLessThanOrEqual(1280);
+});
+
+test("Select picks several to bring in together, each as the host would have it; what could not be is said each, and with nothing left to pick in, picking is over", async () => {
+  const app = await page({ variant: "stubborn" });
+  await app.waitFor("label:Bring in");
+  await app.press("label:Select");
+  // The bar over the rows counts them; with none picked there is nothing to bring in.
+  expect(foundSays(app)).toEqual([
+    "In your agents",
+    "2",
+    "Done",
+    "Found in the agents' own configuration. Bring one in and a copy is kept here; their files are not touched, and the agents that already have it are left unticked",
+    "Select all",
+    "0 picked",
+    "Bring in",
+    "linear",
+    "In Claude Code, Codex",
+    "npx -y mcp-remote https://mcp.linear.app/mcp",
+    "browser",
+    "In Claude Code",
+    "npx -y @agent-infra/mcp-server-browser",
+  ]);
+  expect(app.enabled("label:Bring in")).toBe(false);
+  // A row's box picks it.
+  await app.press("label:browser");
+  expect(ticked(app, "label:browser")).toBe(true);
+  await app.press("label:linear");
+  await app.waitUntil(() => app.texts().includes("2 picked"));
+  expect(app.enabled("label:Bring in")).toBe(true);
+  // Every row picked, "Select all" takes them all off; then puts them back.
+  expect(ticked(app, "label:Select all")).toBe(true);
+  await app.press("label:Select all");
+  await app.waitUntil(() => app.texts().includes("0 picked"));
+  expect(ticked(app, "label:linear")).toBe(false);
+  expect(ticked(app, "label:browser")).toBe(false);
+  await app.press("label:Select all");
+  await app.waitUntil(() => app.texts().includes("2 picked"));
+  await app.press("label:Bring in");
+  await app.waitUntil(() => called(app, 'mcp.import {"key":"k-linear"}'));
+  await app.waitUntil(() => called(app, 'mcp.import {"key":"k-browser"}'));
+  // One came, and is said as one; the other could not, and is said in the host's own words.
+  await app.waitFor("text:1 brought in");
+  await app.waitFor("text:the browser's server could not be read");
+  // Still picking, with the one that is left and none picked.
+  await app.waitUntil(() => app.texts().includes("0 picked"));
+  expect(foundSays(app).slice(0, 7)).toEqual([
+    "In your agents",
+    "1",
+    "Done",
+    "Found in the agents' own configuration. Bring one in and a copy is kept here; their files are not touched, and the agents that already have it are left unticked",
+    "Select all",
+    "0 picked",
+    "Bring in",
+  ]);
+  // Done leaves picking, with nothing picked.
+  await app.press("label:Done");
+  expect(app.count("label:Select all")).toBe(0);
+  expect(foundSays(app).slice(0, 4)).toEqual([
+    "In your agents",
+    "1",
+    "Select",
+    "Bring all in",
+  ]);
+
+  // With nothing left, picking ends by itself.
+  const all = await page();
+  await all.press("label:Select");
+  await all.press("label:Select all");
+  await all.press("label:Bring in");
+  await all.waitUntil(() => count(all, "mcp.import") === 2);
+  await all.waitFor("text:2 brought in");
+  await all.waitUntil(() => all.count("label:Done") === 0);
+  expect(all.count("label:Select")).toBe(0);
+  expect(all.texts()).toContain("7");
+});
+
+test("the page can show one agent's rows: the servers ticked for it and the ones it already has, each choice saying how many", async () => {
+  const app = await page();
+  await app.waitFor("label:Bring in");
+  // Seven rows: five of the library and two the agents already have.
+  await app.press("label:Filter by agent");
+  await app.waitFor("role:menu");
+  const menu = app.texts();
+  expect(menu.slice(menu.lastIndexOf("All agents"))).toEqual([
+    "All agents",
+    "7",
+    "Ada",
+    "5",
+    "Bob",
+    "3",
+  ]);
+  expect(ticked(app, "role:menu >> label:All agents")).toBe(true);
+  // Bob: `context7` and `notes`, which he is ticked for, and `linear`, which Codex already has.
+  await app.press("role:menu >> label:Bob");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  const bob = app.texts();
+  expect(bob.slice(1, 4)).toEqual(["In the library", "2", "Bob"]);
+  expect(
+    bob
+      .slice(0, bob.indexOf("Discover"))
+      .filter((text) =>
+        [
+          "context7",
+          "figma",
+          "notes",
+          "old",
+          "fresh",
+          "linear",
+          "browser",
+        ].includes(text),
+      ),
+  ).toEqual(["context7", "notes", "linear"]);
+  expect(foundSays(app).slice(0, 5)).toEqual([
+    "In your agents",
+    "1",
+    "Select",
+    "Bring all in",
+    "Found in the agents' own configuration. Bring one in and a copy is kept here; their files are not touched, and the agents that already have it are left unticked",
+  ]);
+  // What is brought all in is what is shown: the one row of Bob's.
+  await app.press("label:Bring all in");
+  await app.waitUntil(() => called(app, 'mcp.import {"key":"k-linear"}'));
+  await app.waitUntil(() => count(app, "mcp.import") === 1);
+  // Codex already has it: brought in, it is ticked for nobody, so it is not one of Bob's rows.
+  expect(app.texts().slice(1, 4)).toEqual(["In the library", "2", "Bob"]);
+  // Ada: `context7`, `figma` and `fresh`, and `browser`.
+  await app.press("label:Filter by agent");
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:Ada");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  await app.waitUntil(() => app.texts()[3] === "Ada");
+  const ada = app.texts();
+  // `context7`, `figma` and `fresh`.
+  expect(ada.slice(1, 4)).toEqual(["In the library", "3", "Ada"]);
+  // All the agents' again.
+  await app.press("label:Filter by agent");
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:All agents");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  await app.waitUntil(() => app.texts()[3] === "All agents");
+  expect(app.texts().slice(1, 4)).toEqual([
+    "In the library",
+    "6",
+    "All agents",
+  ]);
+
+  // An agent with no row of its own says so, where the list would be; the search still narrows.
+  const many = await page({ variant: "many" });
+  await many.press("label:Filter by agent");
+  await many.waitFor("role:menu");
+  await many.press("role:menu >> label:Ada");
+  await many.waitUntil(() => !many.shows("role:menu"));
+  await many.waitFor("text:Ada has no server");
+  expect(many.count("text:server-1")).toBe(0);
+  expect(foundSays(many)[0]).toBe("In your agents");
+  await many.type("label:Search servers", "server-12");
+  await many.waitUntil(() => many.texts().includes("No server matches"));
+});
+
+test("with no agent there is nobody to choose from: no filter, no faces, and Bring in brings it in as the host would", async () => {
+  const app = await page({ variant: "alone" });
+  await app.waitFor("label:Bring in");
+  expect(app.count("label:Filter by agent")).toBe(0);
+  expect(app.count("role:text")).toBe(0);
+  expect(app.texts().slice(1, 3)).toEqual(["In the library", "5"]);
+  await app.press("label:Bring in >> nth=1");
+  await app.waitUntil(() => called(app, 'mcp.import {"key":"k-browser"}'));
+  expect(app.shows("role:menu")).toBe(false);
+  expect(app.texts()).toContain("browser is in the library now");
+});
+
+test("on a phone the picker is a sheet from the bottom, titled, and every row is a finger's; picking has its bar there too", async () => {
+  const app = await page({ width: 390 });
+  await app.waitFor("label:Bring in");
+  await app.press("label:Bring in >> nth=1");
+  await app.waitFor("id:menu-grabber");
+  // The sheet is drawn over the page, in the middle of what the page says.
+  expect(menuSays(app).slice(0, 5)).toEqual([
+    "Who gets it",
+    "Ada",
+    "Already in Claude Code's own configuration",
+    "Bob",
+    "Bring in",
+  ]);
+  const menu = app.layout("role:menu")!;
+  expect(menu.x).toBeGreaterThanOrEqual(0);
+  expect(menu.x + menu.width).toBeLessThanOrEqual(390);
+  for (const name of ["Ada", "Bob", "Bring in"]) {
+    const row = app.layout(`role:menu >> label:${name}`)!;
+    expect(row.height).toBeGreaterThanOrEqual(control.touch);
+    expect(row.x + row.width).toBeLessThanOrEqual(390);
+  }
+  // Closed by its own Close, nothing is brought in.
+  await app.press("label:Close");
+  await app.waitUntil(() => !app.shows("id:menu-grabber"));
+  expect(count(app, "mcp.import")).toBe(0);
+  // Picking: the bar is inside the screen, and its button is where a thumb reaches.
+  await app.press("label:Select");
+  const done = app.layout("label:Done")!;
+  const all = app.layout("label:Select all")!;
+  expect(done.x + done.width).toBeLessThanOrEqual(390);
+  expect(all.x).toBeGreaterThanOrEqual(0);
+  expect(all.height).toBeGreaterThanOrEqual(control.md);
+  await app.press("label:Select all");
+  await app.press("label:Bring in");
+  await app.waitUntil(() => count(app, "mcp.import") === 2);
+  await app.waitUntil(() => app.count("label:Done") === 0);
 });
 
 test("Discover adds a server of the Registry with what it needs filled in, and not without a value it requires", async () => {
@@ -825,6 +1141,7 @@ test("on a phone and in Chinese the same is said, and nothing runs past the scre
     "关着",
     "全部",
     "智能体自己就有的",
+    "选择",
     "全部带进来",
     "发现",
   ])
@@ -836,4 +1153,19 @@ test("on a phone and in Chinese the same is said, and nothing runs past the scre
   expect(edge.x).toBeGreaterThan(0);
   const pill = app.layout("label:12 个工具")!;
   expect(pill.x + pill.width).toBeLessThanOrEqual(edge.x);
+  // The picker is in Chinese too: a sheet titled "给谁用", and what was brought in is said.
+  await app.press("label:带进来 >> nth=1");
+  await app.waitFor("id:menu-grabber");
+  const sheet = app.texts();
+  expect(
+    sheet.slice(sheet.indexOf("给谁用"), sheet.indexOf("给谁用") + 5),
+  ).toEqual(["给谁用", "Ada", "Claude Code 自己的配置里就有", "Bob", "带进来"]);
+  // The filter names itself in Chinese, and its first choice too.
+  expect(texts).toContain("全部 Agent");
+  await app.press("role:menu >> label:Bob");
+  await app.press("role:menu >> label:带进来");
+  await app.waitUntil(() =>
+    called(app, 'mcp.import {"key":"k-browser","agents":[]}'),
+  );
+  await app.waitFor("text:browser 已带进来");
 });
