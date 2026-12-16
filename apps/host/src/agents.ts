@@ -197,7 +197,11 @@ export class Agents {
     );
   }
 
-  /** The agents with a reply in flight, and how it stands. A run of a task is not a reply: an agent is deleted under its runs, which end with it. */
+  /**
+   * The agents with a reply in flight, and how it stands. A run of a task is not a reply: an
+   * agent is deleted under its runs, which end with it. A turn answering a request of another
+   * agent writes no reply row, and is work all the same (`agent_request`, `collab/`).
+   */
   #replies(): Map<string, AgentStatus> {
     const statuses = new Map<string, AgentStatus>();
     for (const row of this.#store.all<Row>(
@@ -209,6 +213,11 @@ export class Agents {
       if (statuses.get(agentId) !== "waiting_for_input")
         statuses.set(agentId, status);
     }
+    for (const row of this.#store.all<Row>(
+      "SELECT to_agent_id AS agent_id FROM agent_request WHERE status IN ('queued', 'working')",
+    ))
+      if (statuses.get(row.agent_id as string) !== "waiting_for_input")
+        statuses.set(row.agent_id as string, "working");
     return statuses;
   }
 

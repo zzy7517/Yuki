@@ -593,12 +593,15 @@ export function registerProduct(deps: ProductDeps): Product {
     timeline: engine.timeline,
     projects,
     abilities: (conversation) => engine.abilities(conversation),
+    held: (projectId, agentId, exceptConversationId) =>
+      engine.busyElsewhere(projectId, agentId, exceptConversationId),
   });
   // A chat of one is named after what is said in it first (`conversations/title.ts`): the title
   // is written after the user's row, and the reply it woke is never held up by it.
   const titles = new ChatTitles({
     conversations: engine.conversations,
     timeline: engine.timeline,
+    projects,
     agents,
     sessions,
     settings,
@@ -1569,6 +1572,14 @@ export function registerProduct(deps: ProductDeps): Product {
             );
           const existing = engine.conversations.mainOf(project.id);
           if (existing !== undefined) return existing;
+          // The main chat is where a message that names nobody goes to the project's Leader:
+          // there is none to answer in it until one is chosen.
+          if (project.leaderAgentId === null)
+            throw new Refusal(
+              "leader_required",
+              `${project.name} has no Leader yet: choose one before making its main chat.`,
+              { projectId: project.id },
+            );
           return engine.conversations.create(
             {
               directoryIds: directories.map((one) => one.id),
@@ -1630,12 +1641,6 @@ export function registerProduct(deps: ProductDeps): Product {
     ),
     op(wire, "conversations", "update", (args) => {
       const id = editableChat(args.string("conversationId"));
-      // A chat put away is not a door: the global Leader's entry ends with it, where it was chosen.
-      if (
-        args.optionalBoolean("archived") === true &&
-        globalLeader()?.conversationId === id
-      )
-        settings.set("leader.globalChat", null);
       // The directories a topic works in, in their order (`ADR-0003`, `ADR-0004`): each one of the
       // chat's project, and at least one. Nothing that exists moves.
       if (args.raw("directoryIds") !== undefined) {
@@ -1668,6 +1673,10 @@ export function registerProduct(deps: ProductDeps): Product {
         decided: args.optionalString("decided"),
         archived: args.optionalBoolean("archived"),
       });
+      // A chat put away is not a door: the global Leader's entry ends with it, where it was chosen.
+      // Said once the update stands: one that was refused above leaves the door as it was.
+      if (record.archived && globalLeader()?.conversationId === id)
+        settings.set("leader.globalChat", null);
       moved([id]);
       wire.pushNow("channels");
       return { conversation: views.summary(record) };
@@ -2080,7 +2089,7 @@ export function registerProduct(deps: ProductDeps): Product {
     if (source.conversationId !== null)
       return engine.conversations.get(source.conversationId);
     if (source.projectId === null) return undefined;
-    const speaking = sessions.chatOf(source.id);
+    const speaking = sessions.chatOf(source);
     const spoken =
       speaking === null ? undefined : engine.conversations.get(speaking);
     if (spoken !== undefined) return spoken;

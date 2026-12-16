@@ -83,9 +83,11 @@ export class AgentCollaboration {
       );
   }
 
-  /** Start the turn that answers a request just made. Nothing is waited for. */
+  /** Start the turn that answers a request just made. Nothing is waited for, and nothing of it is left to reject unhandled. */
   ask(request: AgentRequest): void {
-    void this.#run(request.id);
+    void this.#run(request.id).catch((error: unknown) =>
+      this.deps.warn(`[collab] request ${request.id}: ${messageOf(error)}`),
+    );
   }
 
   /**
@@ -106,13 +108,16 @@ export class AgentCollaboration {
         },
       );
     if (tell) this.#deliver(now);
+    // Taken back by the one who asked: there is nobody else to tell, and nothing is brought later.
+    else this.requests.brought(request.id);
     return now;
   }
 
   /**
    * The host is starting again: a request whose turn never began is begun, and one whose turn was
    * under way when the host stopped is ended, and the one who asked is told. Not begun again: a
-   * turn that was making a task for a delegation may have made it.
+   * turn that was making a task for a delegation may have made one. One that ended under the host
+   * that stopped, before how it ended was brought to the one who asked, is brought.
    */
   recover(): void {
     for (const open of this.requests.openAll()) {
@@ -125,25 +130,29 @@ export class AgentCollaboration {
         this.#deliver(this.requests.require(open.id));
       }
     }
+    // One that ended under the host that stopped — answered, and not yet brought when the turn
+    // was stopped for the host going away — is brought now. A request refused because the one
+    // asked was busy, and one the asker took back themselves, have nothing to bring.
+    for (const row of this.requests.untold()) this.#deliver(row);
   }
 
   async #run(id: string): Promise<void> {
     const request = this.requests.open(id);
     if (request === undefined || request.toProjectId === null) return;
-    const target = this.deps.agents.require(request.toAgentId);
-    const project = this.deps.projects.require(request.toProjectId);
-    const main = this.deps.engine.conversations.mainOf(project.id);
-    // The record where the person reads it: the project's main chat, when it has one. Nothing is
-    // made for it.
-    if (main !== undefined)
-      this.deps.engine.note(
-        main.id,
-        `${this.#asker(request)} asked ${target.name} (${request.kind}): ${clip(request.text)}`,
-        { event: "agent_request", requestId: id },
-      );
-    this.requests.placed(id, main?.id ?? null);
     let outcome: Awaited<ReturnType<Engine["speakFor"]>> | undefined;
     try {
+      const target = this.deps.agents.require(request.toAgentId);
+      const project = this.deps.projects.require(request.toProjectId);
+      const main = this.deps.engine.conversations.mainOf(project.id);
+      // The record where the person reads it: the project's main chat, when it has one. Nothing
+      // is made for it.
+      if (main !== undefined)
+        this.deps.engine.note(
+          main.id,
+          `${this.#asker(request)} asked ${target.name} (${request.kind}): ${clip(request.text)}`,
+          { event: "agent_request", requestId: id },
+        );
+      this.requests.placed(id, main?.id ?? null);
       outcome = await this.deps.engine.speakFor(
         target.id,
         { project },
@@ -164,18 +173,22 @@ export class AgentCollaboration {
     const now = this.requests.require(id);
     // A request taken back is told of by the one who took it back (`cancel`), once.
     if (now.status === "cancelled") return;
-    if (now.status === "working")
+    if (now.status === "working") {
+      const named =
+        this.deps.agents.get(request.toAgentId)?.name ?? "the agent asked";
       this.requests.fail(
         id,
         outcome?.end.status === "failed"
-          ? `${target.name}'s turn failed before it answered`
-          : `${target.name} ended the turn without answering`,
+          ? `${named}'s turn failed before it answered`
+          : `${named} ended the turn without answering`,
       );
+    }
     this.#deliver(this.requests.require(id));
   }
 
   /** The answer, back to the one who asked: a folded line and a turn of its own, in the chat it asked from. */
   #deliver(request: AgentRequest): void {
+    this.requests.brought(request.id);
     if (request.fromConversationId === null) return;
     const target =
       this.deps.agents.get(request.toAgentId)?.name ?? "the agent asked";

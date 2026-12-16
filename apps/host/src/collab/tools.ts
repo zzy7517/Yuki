@@ -14,8 +14,11 @@
  *   the Leader is for.
  * - Across projects, only a Leader asks, and only a project's Leader is asked: the global Leader
  *   from the chat that is its door, and a project's Leader from its own project.
+ * - A turn that speaks as no chat of its project — one answering a request where the project has
+ *   no main chat — asks nobody: an answer to it would have nowhere to come back to.
  * - Nothing goes to an agent that is working: a request for one that is busy elsewhere fails at
- *   once, with why, and is not queued behind a turn the one asking cannot see.
+ *   once, with why, and is not queued behind a turn the one asking cannot see. A turn answering a
+ *   request holds the agent as any turn does, until it has ended.
  */
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import type { Agents } from "../agents";
@@ -36,18 +39,27 @@ export interface CollaborationDeps {
     get(id: string): ProjectRecord | undefined;
     list(): ProjectRecord[];
   };
-  board: { find(ref: string): { id: string; number: number } | undefined };
+  board: {
+    find(
+      ref: string,
+    ): { id: string; number: number; projectId: string | null } | undefined;
+  };
   requests: AgentRequests;
   /** The reply row of the turn of an agent in a chat, while it is writing it. */
   turnOf?:
     | ((agentId: string, conversationId: string) => string | undefined)
     | undefined;
-  /** Where an agent is working: in any chat of a project, or in one chat. */
+  /**
+   * Where an agent is working: in any chat of a project, or in one chat. A turn answering a request
+   * (`answering`) speaks as the project's main chat, or as no chat (`conversationId` null).
+   */
   busy: {
     anywhere(
       projectId: string,
       agentId: string,
-    ): { conversationId: string; name: string } | undefined;
+    ):
+      | { conversationId: string | null; name: string; answering: boolean }
+      | undefined;
     in(conversationId: string, agentId: string): boolean;
   };
   /** Whether an agent runs on the machine of a project. */
@@ -216,6 +228,13 @@ export function collaborationTools(
           );
         if (target.id === me)
           return said("that is you: there is nobody else to ask there");
+        // A turn that answers a request in a project with no main chat speaks as no chat: an
+        // answer to what it asked would have no chat to come back to (`AgentCollaboration
+        // .#deliver`), and nothing it asked would be counted against its turn. It asks nobody.
+        if (chat === undefined)
+          return said(
+            "you are answering as no chat of this project, so an answer to you would have nowhere to go: answer with what you have, and say what you could not check",
+          );
 
         // How deep in a chain of answers this stands, and how much this turn has asked already.
         const answering = who.request();
@@ -225,16 +244,15 @@ export function collaborationTools(
           return said(
             "this answer would ask a third agent in a chain of answers, and a chain is cut at the third: answer with what you have, and say what you could not check",
           );
+        // What the turn's asks are counted by: the reply it writes, or — for a turn that answers
+        // a request, which writes no reply in any chat — the request it answers. It is a turn like
+        // any other, and asks no more than any other.
         const replyId =
-          chat === undefined || deps.turnOf === undefined
-            ? undefined
-            : deps.turnOf(me, chat.id);
-        if (
-          replyId !== undefined &&
-          deps.requests.askedBy(replyId) >= MOST_PER_TURN
-        )
+          deps.turnOf === undefined ? undefined : deps.turnOf(me, chat.id);
+        const turn = replyId ?? answering;
+        if (turn !== null && deps.requests.askedBy(turn) >= MOST_PER_TURN)
           return said(
-            `this reply has already asked other agents ${MOST_PER_TURN} times: finish with what you have, or ask again in your next reply`,
+            `this turn has already asked other agents ${MOST_PER_TURN} times: finish with what you have, or ask again in your next reply`,
           );
 
         // Who may be asked where.
@@ -301,23 +319,26 @@ export function collaborationTools(
         // is kept, so the request is not taken for one already waiting.
         const busy = deps.busy.anywhere(to.id, target.id);
         if (busy !== undefined || deps.requests.answering(to.id, target.id)) {
+          // A turn answering a request of another agent is in no chat a reply of it shows in.
           const detail =
-            busy === undefined
+            busy === undefined || busy.answering
               ? `${target.name} is answering another request`
               : `${target.name} is working in "${busy.name}"`;
-          const refused = deps.requests.insert({
-            kind,
-            text,
-            depth,
-            from: {
-              agentId: me,
-              projectId: mine?.kind === "project" ? mine.id : null,
-              conversationId: chat?.id ?? null,
-              replyId: replyId ?? null,
+          deps.requests.refuse(
+            {
+              kind,
+              text,
+              depth,
+              from: {
+                agentId: me,
+                projectId: mine?.kind === "project" ? mine.id : null,
+                conversationId: chat.id,
+                replyId: turn,
+              },
+              to: { agentId: target.id, projectId: to.id },
             },
-            to: { agentId: target.id, projectId: to.id },
-          });
-          deps.requests.fail(refused.id, `${detail}; nothing was queued`);
+            `${detail}; nothing was queued`,
+          );
           return said(
             `${detail}, and takes nothing else until free there. Nothing was queued or sent: ask again when they are free.`,
           );
@@ -329,8 +350,8 @@ export function collaborationTools(
           from: {
             agentId: me,
             projectId: mine?.kind === "project" ? mine.id : null,
-            conversationId: chat?.id ?? null,
-            replyId: replyId ?? null,
+            conversationId: chat.id,
+            replyId: turn,
           },
           to: { agentId: target.id, projectId: to.id },
         });
@@ -395,6 +416,12 @@ export function collaborationTools(
         if (named !== undefined) {
           const found = deps.board.find(named.replace(/^#/, ""));
           if (found === undefined) return said(`no task is ${named}`);
+          // It stands in the answer as the task made for the request, where the one who asked
+          // reads it: so it is a task of the project answered for, and no other.
+          if (found.projectId !== open.toProjectId)
+            return said(
+              `task #${found.number} is not a task of the project you answer for, so it is not made for this request: name a task made here, or omit \'task\'`,
+            );
           task = found;
         }
         if (!deps.requests.answer(id, answer, task))

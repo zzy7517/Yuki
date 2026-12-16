@@ -36,7 +36,10 @@ export interface AgentRequest {
   fromAgentId: string;
   fromProjectId: string | null;
   fromConversationId: string | null;
-  /** The reply row of the turn that asked: how often a reply has asked is counted by it. */
+  /**
+   * What the asking turn's requests are counted by: the reply row it writes, or — for a turn that
+   * answers a request, which writes no reply in any chat — the request it answers.
+   */
   fromReplyId: string | null;
   toAgentId: string;
   toProjectId: string | null;
@@ -47,6 +50,12 @@ export interface AgentRequest {
   taskNumber: number | null;
   createdAt: number;
   updatedAt: number;
+  /**
+   * When how it ended was brought to the one who asked. Null while it is under way, and for one
+   * that ended under a host that stopped before bringing it: that host brings it when it starts
+   * again (`AgentCollaboration.recover`).
+   */
+  broughtAt: number | null;
 }
 
 export interface NewAgentRequest {
@@ -67,7 +76,7 @@ export interface NewAgentRequest {
 const COLUMNS = `id, kind, status, text, result, detail, depth,
   from_agent_id, from_project_id, from_conversation_id, from_reply_id,
   to_agent_id, to_project_id, to_conversation_id, task_id, task_number,
-  created_at, updated_at`;
+  created_at, updated_at, brought_at`;
 
 const recordOf = (row: Row): AgentRequest => ({
   id: row.id as string,
@@ -88,6 +97,7 @@ const recordOf = (row: Row): AgentRequest => ({
   taskNumber: (row.task_number as number | null) ?? null,
   createdAt: Number(row.created_at),
   updatedAt: Number(row.updated_at),
+  broughtAt: row.brought_at == null ? null : Number(row.brought_at),
 });
 
 /** The most one turn may ask of others: a turn that asks the whole host is not answering anybody. */
@@ -114,7 +124,7 @@ export class AgentRequests {
     const id = newId();
     const at = this.now();
     this.store.run(
-      `INSERT INTO agent_request (${COLUMNS}) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
+      `INSERT INTO agent_request (${COLUMNS}) VALUES (?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, NULL)`,
       id,
       input.kind,
       status,
@@ -147,6 +157,41 @@ export class AgentRequests {
     const found = this.get(id);
     if (found === undefined) throw new Error(`no request is ${id}`);
     return found;
+  }
+
+  /**
+   * Refused because the one asked is at work: written ended, with why, and nothing to bring to
+   * the one who asked (the tool's answer says it there and then).
+   */
+  refuse(input: NewAgentRequest, detail: string): AgentRequest {
+    const refused = this.insert(input);
+    this.fail(refused.id, detail);
+    this.store.run(
+      "UPDATE agent_request SET brought_at = ? WHERE id = ?",
+      this.now(),
+      refused.id,
+    );
+    return this.require(refused.id);
+  }
+
+  /** How the request ended has been brought to the one who asked, or there is nothing to bring. */
+  brought(id: string): void {
+    this.store.run(
+      "UPDATE agent_request SET brought_at = ? WHERE id = ? AND brought_at IS NULL",
+      this.now(),
+      id,
+    );
+  }
+
+  /** The requests that ended and were never brought to the one who asked: what a host that starts again brings. */
+  untold(): AgentRequest[] {
+    return this.store
+      .all<Row>(
+        `SELECT ${COLUMNS} FROM agent_request
+          WHERE status IN ('answered', 'failed', 'cancelled') AND brought_at IS NULL
+          ORDER BY created_at, id`,
+      )
+      .map(recordOf);
   }
 
   /** Written as the answering turn begins: status working, and the chat it speaks in, if any. */
@@ -195,12 +240,12 @@ export class AgentRequests {
     return changes > 0;
   }
 
-  /** A turn of this reply has asked this often already. */
-  askedBy(replyId: string): number {
+  /** How many requests a turn has asked of others: counted by its reply row, or by the request it answers (`fromReplyId`). */
+  askedBy(turn: string): number {
     return Number(
       this.store.value(
         "SELECT count(*) FROM agent_request WHERE from_reply_id = ?",
-        replyId,
+        turn,
       ),
     );
   }

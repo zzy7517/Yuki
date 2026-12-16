@@ -27,6 +27,16 @@ interface ViewDeps {
   projects: Pick<Projects, "get">;
   /** What can be done in a chat, as the engine decides it. */
   abilities: (conversation: ConversationRecord) => ChatAbilities;
+  /**
+   * Where an agent is held in a project outside one chat, as the engine decides it (`Engine
+   * .busyElsewhere`): a reply in flight in another chat, or a turn answering a request of another
+   * agent. Absent, only the reply rows are read.
+   */
+  held?: (
+    projectId: string,
+    agentId: string,
+    exceptConversationId: string,
+  ) => { conversationId: string | null; name: string } | undefined;
 }
 
 export class Views {
@@ -34,12 +44,14 @@ export class Views {
   readonly #timeline: Timeline;
   readonly #projects: Pick<Projects, "get">;
   readonly #abilities: ViewDeps["abilities"];
+  readonly #held: ViewDeps["held"];
 
   constructor(deps: ViewDeps) {
     this.#conversations = deps.conversations;
     this.#timeline = deps.timeline;
     this.#projects = deps.projects;
     this.#abilities = deps.abilities;
+    this.#held = deps.held;
   }
 
   /**
@@ -56,15 +68,18 @@ export class Views {
     const type = chatType(conversation, project);
     const inProject = type === "project";
     const leaderId = leaderOf(conversation, project);
-    // The Leader at work in another chat of the project just now: a message that names nobody
-    // is refused until they are free there (`agent_busy`), and the page says where they are.
+    // The Leader at work elsewhere in the project just now — a turn in another chat, or one
+    // answering a request of another agent, which speaks as the main chat: a message that names
+    // nobody is refused until they are free there (`agent_busy`), and the page says where they
+    // are. What the engine says stands; where it is not asked, the reply rows are read.
     const elsewhere =
       inProject && leaderId !== null
-        ? this.#timeline.busyElsewhere(
+        ? (this.#held?.(conversation.projectId, leaderId, conversation.id) ??
+          this.#timeline.busyElsewhere(
             conversation.projectId,
             leaderId,
             conversation.id,
-          )
+          ))
         : undefined;
     return {
       // An execution chat is the task's, opened through the task: no kind for the chat list.
@@ -75,7 +90,7 @@ export class Views {
       // For a client older than `leaderId`: the same agent, so it shows who will answer.
       stewardId: inProject ? leaderId : conversation.stewardId,
       busy:
-        elsewhere === undefined
+        elsewhere === undefined || elsewhere.conversationId === null
           ? null
           : {
               conversationId: elsewhere.conversationId,

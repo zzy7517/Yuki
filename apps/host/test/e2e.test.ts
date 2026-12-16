@@ -1212,7 +1212,7 @@ describe("a conversation", () => {
     }
   });
 
-  it("does not wake an agent a reply names when that agent is not in the chat", async () => {
+  it("wakes by a name in a reply an agent that can work in the project, though it was never named in the chat", async () => {
     const ada = runtimeOf("claude", (turn) => {
       if (turn.input.includes("the user says:\nstart"))
         turn.say("@Bob: please look into this.\nI asked Bob.");
@@ -1236,14 +1236,22 @@ describe("a conversation", () => {
       expect(sent.message.mentions).toEqual([first.id]);
       await world.settled(conversation.id, sent.replies[0]!.id, "done");
 
-      // Naming someone who is not this chat's does not pull them into it.
-      expect(
-        world
-          .timeline(conversation.id)
-          .some((row) => row.agentId === second.id),
-      ).toBe(false);
+      // A project's chat has no members: whoever can work in the project can be named, by the
+      // person and by an agent's reply alike (`docs/project-leader.md` §1.1). Bob's turn is in
+      // the chat he was named in.
+      await until(
+        () =>
+          world
+            .timeline(conversation.id)
+            .some((row) => row.agentId === second.id),
+        "Bob to be woken",
+      );
+      const bobs = world
+        .timeline(conversation.id)
+        .find((row) => row.agentId === second.id)!;
+      await world.settled(conversation.id, bobs.id, "done");
       const adas = world.row(conversation.id, sent.replies[0]!.id)!;
-      expect(adas.mentions).toEqual([]);
+      expect(adas.mentions).toEqual([second.id]);
 
       // Naming nobody still goes to the bot's one agent: it is the only reader.
       const plain = await world.send({

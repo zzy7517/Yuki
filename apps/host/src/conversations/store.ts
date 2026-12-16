@@ -631,7 +631,11 @@ export class Conversations {
     return this.participant(conversationId, agentId)!;
   }
 
-  /** Every agent with a record of taking part in a project's ordinary chats. */
+  /**
+   * Where an agent's context got to in each of a project's chats that share it: the main chat
+   * and its topics (`scope.ts`'s `ownsContext`). A topic forked from a reply keeps a context of
+   * its own and is not among them; nor is an execution chat of a task.
+   */
   participantsOfProject(
     projectId: string,
     agentId: string,
@@ -641,7 +645,7 @@ export class Conversations {
         `SELECT p.conversation_id, p.agent_id, p.session_id, p.last_seq, p.invited_at
            FROM participant p
            JOIN conversation c ON c.id = p.conversation_id
-          WHERE c.project_id = ? AND p.agent_id = ? AND c.task_id IS NULL
+          WHERE c.project_id = ? AND p.agent_id = ? AND c.task_id IS NULL AND c.own_context = 0
           ORDER BY p.invited_at, p.rowid`,
         projectId,
         agentId,

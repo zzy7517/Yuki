@@ -237,7 +237,8 @@ CREATE TABLE agent_request (
   from_project_id TEXT REFERENCES project (id) ON DELETE CASCADE,
   -- The chat the asking turn spoke in: where the answer is delivered.
   from_conversation_id TEXT REFERENCES conversation (id) ON DELETE SET NULL,
-  -- The reply row of the asking turn: what counts how often one reply has asked.
+  -- What counts how often the asking turn has asked: its reply row, or — for a turn that answers
+  -- a request, which writes no reply in any chat — the request it answers.
   from_reply_id TEXT,
   to_agent_id TEXT NOT NULL,
   to_project_id TEXT REFERENCES project (id) ON DELETE CASCADE,
@@ -247,7 +248,12 @@ CREATE TABLE agent_request (
   task_id TEXT REFERENCES task (id) ON DELETE SET NULL,
   task_number INTEGER,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  -- When how it ended was brought to the one who asked, as a turn of theirs in the chat they
+  -- asked from. A host that stopped after the request ended and before that was done brings it
+  -- when it starts again. Null until then; set at once where there is nothing to bring (a request
+  -- refused because the one asked was busy, and one the asker took back themselves).
+  brought_at INTEGER
 );
 
 CREATE INDEX agent_request_recent ON agent_request (created_at);

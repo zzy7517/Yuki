@@ -292,24 +292,26 @@ describe("a chat of one", () => {
   });
 });
 
-describe("a group chat", () => {
-  it("is not named after its first message", async () => {
+describe("a project's chat where two agents are recorded", () => {
+  it("is named after its first message, as any chat of the project is", async () => {
     const one = await started();
     try {
       const ada = await one.agent("Ada");
       const bob = await one.agent("Bob");
       const project = await one.project();
-      const group = await one.conversation(project.project.id, [
+      // How many agents were named in a project's chat says nothing about it
+      // (`docs/project-leader.md` §1.1): it takes its name from what is said in it as any chat does.
+      const topic = await one.conversation(project.project.id, [
         ada.id,
         bob.id,
       ]);
       const sent = await one.send({
-        conversationId: group.id,
+        conversationId: topic.id,
         text: "Fix the login bug",
       });
-      await one.settled(group.id, sent.message.id, "done");
+      await one.settled(topic.id, sent.message.id, "done");
       await settle();
-      expect(nameOf(one, group.id)).toBe(project.project.name);
+      expect(nameOf(one, topic.id)).toBe("Fix the login bug");
     } finally {
       await one.stop();
     }
