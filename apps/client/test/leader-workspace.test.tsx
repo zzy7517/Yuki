@@ -1288,7 +1288,7 @@ test("direct projects keep old transcripts readable without sending, and project
   });
   await app.waitFor("text:Looking at it now.");
   await app.press(side + "label:Expand site");
-  await app.press(side + "label:Chat history >> nth=0");
+  expect(app.shows(side + "label:Chat history")).toBe(false);
   await app.press(side + "label:Pricing page");
   await app.waitFor("text:Working on it.");
   expect(app.shows(input)).toBe(false);
@@ -1337,7 +1337,7 @@ test("direct projects clear only the selected agent’s context and identify aff
   );
 });
 
-test("single Leader on desktop offers task rows and folded project history", async () => {
+test("single Leader on desktop lists tasks and old chats directly under the project", async () => {
   const app = await workspace({
     address: "direct-project-single-leader-global-home-bound",
     conversation: "main-site",
@@ -1346,10 +1346,14 @@ test("single Leader on desktop offers task rows and folded project history", asy
   await app.press(side + "label:Expand site");
   await app.waitFor(side + "label:#480 Ship the header");
   expect(app.shows(side + "label:Ben")).toBe(false);
-  expect(app.shows(side + "label:Chat history")).toBe(true);
+  expect(app.shows(side + "label:Chat history")).toBe(false);
+  expect(app.shows(side + "label:Pricing page")).toBe(true);
   expect(app.shows(side + "label:#482 Write the API")).toBe(false);
   expect(app.shows(side + "label:#410 Backlog 0")).toBe(false);
+  await app.press(side + "label:Fold site");
+  expect(app.shows(side + "label:Pricing page")).toBe(false);
 });
+
 test("single Leader on a phone opens the project chat and exposes active tasks", async () => {
   const app = await open(fixture, {
     platform: "web",
@@ -1362,7 +1366,8 @@ test("single Leader on a phone opens the project chat and exposes active tasks",
   await app.press("label:Expand site");
   await app.waitFor("label:#480 Ship the header");
   expect(app.shows("label:Ben")).toBe(false);
-  expect(app.shows("label:Chat history")).toBe(true);
+  expect(app.shows("label:Chat history")).toBe(false);
+  expect(app.shows("label:Pricing page")).toBe(true);
   await app.press("label:site");
   await app.waitFor("text:Looking at it now.");
 });

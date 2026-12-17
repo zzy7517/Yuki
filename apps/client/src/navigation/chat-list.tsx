@@ -1,4 +1,3 @@
-import { UnreadPill } from "../ui";
 import type {
   CaptainOperationView,
   BoardTaskView,
@@ -648,21 +647,12 @@ export function ChatList(
     );
   };
   /** Contacts without a chat are just navigation. Only an explicit press asks
-   * the host to open one. Old transcripts live under a separate disclosure. */
+   * the host to open one. Old transcripts sit directly under the project. */
   const projectRows = (folder: () => ChatFolder) => {
     const people = computed(() => contacts(folder()));
     const other = computed(() => {
       const shown = new Set(people().map((person) => person.chat?.id));
       return folder().chats.filter((one) => !one.isMain && !shown.has(one.id));
-    });
-    const expanded = signal(false);
-    const history = computed(() => other().filter(historical));
-    const historyUnread = computed(() => chatUnreadTotal(history()));
-    const selectedHistory = computed(
-      () => history().find((chat) => props.selected === chat.id)?.id,
-    );
-    effect(() => {
-      if (selectedHistory()) expanded.set(true);
     });
     return (
       <>
@@ -697,44 +687,13 @@ export function ChatList(
             </If>
           )}
         </Each>
-        <Each
-          of={other().filter((one) => !historical(one))}
-          key={(chat) => chat.id}
-        >
-          {(chat) =>
-            rowOf(() => titled(chat()), false, { continues: () => false })
+        <Each of={other()} key={(chat) => chat.id}>
+          {(chat, index) =>
+            rowOf(() => (historical(chat()) ? chat() : titled(chat())), false, {
+              continues: () => index() + 1 < other().length,
+            })
           }
         </Each>
-        <If when={history().length}>
-          <Disclosure.Root open={expanded} onOpenChange={expanded.set}>
-            <Disclosure.Trigger
-              label={uiText("projectHistory")}
-              style={{
-                height: phone() ? control.touch : headingHeight,
-                paddingHorizontal: space[16],
-              }}
-            >
-              <Label variant="small" tone="muted" style={grow}>
-                {uiText("projectHistory")}
-              </Label>
-              <If
-                when={!expanded() && historyUnread() > 0}
-                else={
-                  <Label variant="caption" tone="muted">
-                    {history().length}
-                  </Label>
-                }
-              >
-                <UnreadPill count={historyUnread()} roll />
-              </If>
-            </Disclosure.Trigger>
-          </Disclosure.Root>
-        </If>
-        <If when={expanded()}>
-          <Each of={history()} key={(chat) => chat.id}>
-            {(chat) => rowOf(chat, false, { continues: () => false })}
-          </Each>
-        </If>
       </>
     );
   };
