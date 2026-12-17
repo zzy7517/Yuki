@@ -236,3 +236,16 @@ test("on an older host there is no Leader to pick, and nothing of one is sent", 
   for (const call of calls(app, "projects.add"))
     expect("leaderAgentId" in call).toBe(false);
 });
+
+test("single Leader imports each repository without a picker or an agent id", async () => {
+  const app = await browse("single-leader");
+  expect(app.shows("id:leader-field")).toBe(false);
+  await enter(app, "work");
+  await enter(app, "monorepo");
+  await app.press("label:Select folder");
+  await app.waitFor("text:Import repositories from folder");
+  await app.press("label:Import separately");
+  await app.waitUntil(() => calls(app, "projects.add").length === 3);
+  for (const call of calls(app, "projects.add"))
+    expect(call.leaderAgentId).toBe(undefined);
+});

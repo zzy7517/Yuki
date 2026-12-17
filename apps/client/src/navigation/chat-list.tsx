@@ -1,6 +1,7 @@
 import { UnreadPill } from "../ui";
 import type {
   CaptainOperationView,
+  BoardTaskView,
   ConversationSummary,
   GlobalLeaderView,
   ProjectView,
@@ -43,6 +44,7 @@ import {
 } from "../services/conversation-kind";
 import {
   hasProjectChats,
+  singleLeader,
   projectContacts,
   projectChatTitle,
   projectHistory,
@@ -157,6 +159,7 @@ export interface ChatListProps {
   onConversation: (id: string) => void;
   onGlobalLeader?: () => void;
   onOpenContact?: (projectId: string, agentId: string) => void;
+  onOpenTask?: ((id: string) => void) | undefined;
   onCreate: CreateChat;
   /** A repeated jump to the same conversation still reveals its folder. */
   locate?: { id: string };
@@ -357,11 +360,32 @@ export function ChatList(
       : undefined;
   const contacts = (folder: ChatFolder) =>
     folder.project ? projectContacts(host, folder.project, folder.chats) : [];
+  const projectTasks = computed(() => {
+    const result = new Map<string, BoardTaskView[]>();
+    if (singleLeader(host) && props.onOpenTask) {
+      for (const task of host.tasks()) {
+        if (
+          !task.projectId ||
+          task.archivedAt != null ||
+          task.status === "done" ||
+          task.status === "cancelled" ||
+          task.status === "backlog"
+        )
+          continue;
+        const tasks = result.get(task.projectId) ?? [];
+        tasks.push(task);
+        result.set(task.projectId, tasks);
+      }
+    }
+    return result;
+  });
+  const hasWork = (id: string) => projectTasks().has(id);
   const foldable = computed(() =>
     folders().filter(
       (folder) =>
         folder.chats.length > (mainOf(folder) ? 1 : 0) ||
-        contacts(folder).length > 0,
+        contacts(folder).length > 0 ||
+        hasWork(folder.id),
     ),
   );
   const canFold = () => foldable().some((folder) => folderOpen(folder.id));
@@ -747,7 +771,11 @@ export function ChatList(
               asChat={asChat()}
               direct={byAgent()}
               phone={phone()}
-              hasTopics={topics().length > 0 || contacts(folder()).length > 0}
+              hasTopics={
+                topics().length > 0 ||
+                contacts(folder()).length > 0 ||
+                hasWork(folder().id)
+              }
               main={main()?.id}
               running={working()}
               mainRunning={main() ? running(main()!) : false}
@@ -758,6 +786,35 @@ export function ChatList(
               onManageProject={props.onManageProject}
             />
             <If when={folderOpen(folder().id) && byAgent()}>
+              <If when={singleLeader(host)}>
+                <Each
+                  of={projectTasks().get(folder().id) ?? []}
+                  key={(task) => task.id}
+                >
+                  {(task) => (
+                    <View
+                      style={{
+                        ...row,
+                        paddingLeft: space[24],
+                        paddingRight: space[8],
+                      }}
+                    >
+                      <Button
+                        label={`#${task().number} ${task().title}`}
+                        tone="ghost"
+                        icon="tasks"
+                        size={phone() ? control.touch : control.md}
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          justifyContent: "flex-start",
+                        }}
+                        onPress={() => props.onOpenTask?.(task().id)}
+                      />
+                    </View>
+                  )}
+                </Each>
+              </If>
               {projectRows(folder)}
             </If>
             <If when={folderOpen(folder().id) && !byAgent()}>
@@ -922,15 +979,17 @@ export function ChatList(
             <If when={phone()}>
               <View>{sortMenu()}</View>
             </If>
-            <Button
-              label={headerCreateLabel()}
-              icon="plus"
-              iconOnly
-              tone={phone() ? "ghost" : "plain"}
-              size={phone() ? control.touch : undefined}
-              iconSize={phone() ? icon.md : undefined}
-              onPress={create}
-            />
+            <If when={!singleLeader(host)}>
+              <Button
+                label={headerCreateLabel()}
+                icon="plus"
+                iconOnly
+                tone={phone() ? "ghost" : "plain"}
+                size={phone() ? control.touch : undefined}
+                iconSize={phone() ? icon.md : undefined}
+                onPress={create}
+              />
+            </If>
             <If when={props.onFold}>
               <RailButton
                 label={text("collapseSidebar")}
@@ -994,29 +1053,33 @@ export function ChatList(
                         iconTestID="sidebar-palette-icon"
                         onPress={() => props.onPalette()}
                       />
-                      <Button
-                        label={listCreateLabel()}
-                        icon="plus"
-                        iconOnly
-                        tone="ghost"
-                        size={control.sm}
-                        iconSize={icon.sm}
-                        iconTestID="sidebar-new-group-icon"
-                        onPress={create}
-                        style={{
-                          backgroundColor: "transparent",
-                          marginRight: newGroupButtonRightInset,
-                        }}
-                      />
+                      <If when={!singleLeader(host)}>
+                        <Button
+                          label={listCreateLabel()}
+                          icon="plus"
+                          iconOnly
+                          tone="ghost"
+                          size={control.sm}
+                          iconSize={icon.sm}
+                          iconTestID="sidebar-new-group-icon"
+                          onPress={create}
+                          style={{
+                            backgroundColor: "transparent",
+                            marginRight: newGroupButtonRightInset,
+                          }}
+                        />
+                      </If>
                     </If>
                   </View>
                 }
               >
-                <RailButton
-                  label={listCreateLabel()}
-                  icon="plus"
-                  onPress={create}
-                />
+                <If when={!singleLeader(host)}>
+                  <RailButton
+                    label={listCreateLabel()}
+                    icon="plus"
+                    onPress={create}
+                  />
+                </If>
               </If>
             </If>
           </View>

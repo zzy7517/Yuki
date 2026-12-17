@@ -6,11 +6,8 @@
  * - What belongs to a conversation's task cards is left out with the cards (`cards.ts`): the draft
  *   an agent proposes is written and decided in `drafts.ts`, which this board's `make` is called
  *   from once the user confirms it (`madeBy`), and the refreshing of the cards in the same write as
- *   the change. What that write does for runs is kept (`#adopted`, `#derived`): a task that was
- *   given a subtask does not run itself, and a parent that is done lets its runs go. So is
- *   `create`, with the `create_subtask` tool that is its only caller on a running task: a user's
- *   tasks come from `make`, and so do subtasks.
- * - What belongs to Captain and to eta's several machines is left out: this host has neither.
+ *   the change. A Worker that delegates with create_subtask retains its own executor, while
+ *   manual plans take their status from their subtasks.
  * - A comment may carry files (`attachments.ts`), which it claims in the same write that records
  *   it: eta refused them here because this host had nowhere to keep them.
  * - The rows are written through this host's `Store`, and the news of a change waits until the
@@ -185,6 +182,7 @@ const graphTaskOf = (task: TaskRecord): GraphTask => ({
   projectId: task.projectId,
   workspaceMode: task.workspaceMode,
   parentId: task.parentId,
+  runsWithChildren: task.runsWithChildren,
   branch: task.worktreeBranch,
   workspaces: task.workspaces.map((one) => ({
     directoryId: one.directoryId,
@@ -276,6 +274,7 @@ const viewOf = (task: TaskRecord, graph: TaskGraph): BoardTaskView => ({
   dependsOn: dependsOnOf(graph, task.id),
   waitingOn: waitingOnOf(graph, task.id),
   parentId: task.parentId,
+  ...(task.runsWithChildren ? { runsWithChildren: true } : {}),
   subtasks: subtasksOf(graph, task.id),
   comments: task.comments,
   createdAt: task.createdAt,
@@ -391,9 +390,9 @@ export class TaskBoard {
     };
   }
 
-  /** Whether the task is a parent: it takes its status from its subtasks and does not run. */
-  isParent(id: string): boolean {
-    return this.graph().hasChildren(id);
+  /** A plan has no executor of its own. A Worker can delegate and keep executing. */
+  isPlan(id: string): boolean {
+    return this.graph().derivesStatus(id);
   }
 
   /** By id or number. */
@@ -544,6 +543,8 @@ export class TaskBoard {
        * still the user: an agent cannot make tasks behind their back.
        */
       madeBy?: string | undefined;
+      /** A Worker called create_subtask on its own task. Never set from user-supplied edits. */
+      delegated?: boolean | undefined;
     },
     actor: TaskActor,
   ): BoardTaskDetail[] {
@@ -610,6 +611,15 @@ export class TaskBoard {
       ),
     );
     const made = this.#write(() => {
+      // Persist this with the children. A delayed draft must never turn an existing plan into a run.
+      if (
+        parent &&
+        input.delegated &&
+        !parent.runsWithChildren &&
+        !this.isPlan(parent.id)
+      ) {
+        this.#deps.tasks.retainExecutor(parent.id);
+      }
       const rows = planned.map((entry) =>
         this.#deps.tasks.create({
           title: entry.title,
@@ -649,7 +659,6 @@ export class TaskBoard {
     // whose page reads one of them: the parent they went under, above all.
     for (const task of made) this.#announce(task.id, "created");
     for (const task of made) this.#tellReadersOf(task.id);
-    // A task that got a subtask here does not start its own work any more.
     if (parent !== undefined) this.#adopted(parent.id);
     // Leaves start; a parent does not.
     for (const [index, task] of made.entries())
@@ -660,7 +669,7 @@ export class TaskBoard {
   }
 
   /**
-   * Change a task's fields. A parent takes its status from its subtasks, so its own cannot be set:
+   * Change a task's fields. A plan derives its status from its subtasks, so its own cannot be set:
    * only cancelled, with all of them. What a change means for the task's runs (a task that became
    * workable starts; one that is done or cancelled stops) is the runner's, once tasks run.
    */
@@ -674,6 +683,7 @@ export class TaskBoard {
       graph.hasChildren(id);
     if (
       parent &&
+      graph.derivesStatus(id) &&
       fields.status !== "cancelled" &&
       before.status !== "cancelled"
     )
@@ -739,7 +749,7 @@ export class TaskBoard {
         workable(after.status) &&
         !workable(before.status) &&
         this.#deps.runs.ofTask(id).length === 0 &&
-        !parent
+        !graph.derivesStatus(id)
       )
         this.#runs?.start(id);
       // What waits for this task reads it again (above), and may start, block or unblock.
@@ -820,7 +830,7 @@ export class TaskBoard {
     );
     for (const other of [before, next?.id ?? null])
       if (other !== null) this.#announce(other, "changed");
-    // Its new parent does not start its own work any more.
+    // The new parent may have just become a plan.
     if (next !== null) this.#adopted(next.id);
     this.#graphChanged();
     return this.#detailOf(this.#existing(task.id));
@@ -1177,7 +1187,7 @@ export class TaskBoard {
       const depth = (id: string) => graph.ancestorsOf(id).length;
       const parents = this.#deps.tasks
         .list()
-        .filter((task) => graph.hasChildren(task.id))
+        .filter((task) => graph.derivesStatus(task.id))
         .map((task) => task.id)
         .sort((a, b) => depth(b) - depth(a));
       for (const id of parents) {
@@ -1377,12 +1387,9 @@ export class TaskBoard {
     if (moved.length > 0) this.#graphChanged();
   }
 
-  /**
-   * A task got a subtask: it does not start its own work any more (a run that would has not
-   * started yet is withdrawn; one that is going, such as an executor above work someone put under
-   * it, goes on).
-   */
+  /** A queued executor of a newly formed plan yields to its children. */
   #adopted(parentId: string): void {
+    if (!this.isPlan(parentId)) return;
     // No words of its own: the `subtask` entry next to it says why, in the reader's language.
     this.#runs?.withdraw(parentId, "executor");
   }

@@ -10,6 +10,14 @@ export const leaderMessages = {
     "这条历史对话仅供查阅。打开项目或选择智能体即可继续交流。",
   ],
   projectAgent: ["Agent", "智能体"],
+  leaderCoordinates: [
+    "Leader coordinates on {{leader}}. Select a Worker on {{project}} for project files.",
+    "Leader 在 {{leader}} 上协调，请选用 {{project}} 上的 Worker 操作项目文件。",
+  ],
+  homeLeaderNeeded: [
+    "Choose the Leader on the home page to start a project chat.",
+    "在首页选择 Leader 后，即可在项目内对话。",
+  ],
   projectLeaderNeeded: [
     "Choose a Leader to start this chat.",
     "选择一位 Leader 后即可开始对话。",

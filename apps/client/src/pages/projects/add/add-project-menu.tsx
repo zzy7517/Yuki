@@ -33,6 +33,7 @@ import { isHostChoice, useHostChoices } from "../../hosts/host-choices";
 import { HostList, hostRowHeight, useHostConnect } from "../../hosts/host-list";
 import { type AddWay, AddProjectDialog } from "./add-project-dialog";
 import { LeaderField } from "./leader-field";
+import { singleLeader } from "../../../services/project-chats";
 import { hasLeader } from "../../../services/conversation-kind";
 import { rememberLeader, useProjectLeader } from "../../../services/leader";
 
@@ -79,7 +80,7 @@ export function AddProjectMenu(props: {
 }) {
   const host = useHost();
   /** This host makes a project with its Leader together: the empty one has a Leader to pick too. */
-  const withLeader = () => hasLeader(host);
+  const withLeader = () => hasLeader(host) && !singleLeader(host);
   const empty = signal(false);
   const name = signal("");
   const busy = signal(false);

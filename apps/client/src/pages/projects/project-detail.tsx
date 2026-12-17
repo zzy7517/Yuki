@@ -49,6 +49,7 @@ import { ToggleSwitch } from "../../components/toggle-switch";
 import { CollaborationList } from "../chat/agent-request";
 import {
   hasProjectChats,
+  singleLeader,
   projectContacts,
   projectChatTitle,
   projectHistory,
@@ -406,37 +407,39 @@ export function ProjectDetail(props: {
       >
         {/* Who answers for the project, and what its agents are told: this host's version */}
         <If when={leaderHost()}>
-          <RailSection
-            label={uiText("leader")}
-            folded={isFolded("leader")}
-            onToggle={() => fold("leader")}
-          >
-            <View
-              style={{
-                gap: space[8],
-                paddingTop: space[4],
-              }}
+          <If when={!singleLeader(host)}>
+            <RailSection
+              label={uiText("leader")}
+              folded={isFolded("leader")}
+              onToggle={() => fold("leader")}
             >
-              <LeaderSelect
-                value={project().leaderAgentId ?? undefined}
-                machineId={project().machineId}
-                disabled={changingLeader() || project().archived}
-                triggerStyle={{ width: "100%", minWidth: 0 }}
-                onChange={setLeader}
-                onCreateAgent={
-                  props.onCreateAgent
-                    ? () =>
-                        props.onCreateAgent?.(project().machineId, (agent) =>
-                          setLeader(agent.id),
-                        )
-                    : undefined
-                }
-              />
-              <Label variant="caption" tone="muted">
-                {uiText("leaderPickHint")}
-              </Label>
-            </View>
-          </RailSection>
+              <View
+                style={{
+                  gap: space[8],
+                  paddingTop: space[4],
+                }}
+              >
+                <LeaderSelect
+                  value={project().leaderAgentId ?? undefined}
+                  machineId={project().machineId}
+                  disabled={changingLeader() || project().archived}
+                  triggerStyle={{ width: "100%", minWidth: 0 }}
+                  onChange={setLeader}
+                  onCreateAgent={
+                    props.onCreateAgent
+                      ? () =>
+                          props.onCreateAgent?.(project().machineId, (agent) =>
+                            setLeader(agent.id),
+                          )
+                      : undefined
+                  }
+                />
+                <Label variant="caption" tone="muted">
+                  {uiText("leaderPickHint")}
+                </Label>
+              </View>
+            </RailSection>
+          </If>
           <RailSection
             label={uiText("projectReportsSection")}
             folded={isFolded("reports")}

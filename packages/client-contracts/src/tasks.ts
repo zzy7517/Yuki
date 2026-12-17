@@ -198,10 +198,9 @@ export interface BoardTaskView {
   waitingOn?: TaskWaitView[];
   /** The task it is a subtask of. */
   parentId?: string | null;
-  /**
-   * Its subtasks, counted, when it has any: a task with subtasks does not run, and its status is
-   * theirs. Cancelled subtasks are not counted.
-   */
+  /** The executor delegated work and retains its own run and status. Older parents summarize a plan. */
+  runsWithChildren?: boolean;
+  /** Subtask progress excludes cancelled work, including for independently running parents. */
   subtasks?: { total: number; done: number } | null;
   comments: number;
   createdAt: number;
@@ -796,6 +795,8 @@ export interface TaskDraftData {
   dependsOn?: { taskId: string; requireDone: boolean }[] | undefined;
   /** The task it will be a subtask of, checked like `dependsOn`. Absent is none. */
   parentId?: string | undefined;
+  /** Set by create_subtask on the executor's own task, including drafts confirmed later. */
+  delegated?: boolean;
   /**
    * The target project for this draft when explicitly chosen (for example from a general chat
    * bound to an `agent_home`, or across projects). Absent means the conversation's own projects.

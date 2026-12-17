@@ -528,6 +528,68 @@ describe("a project and its Leader", () => {
       { agentId },
     );
 
+  it("routes new projects to the home Leader, retaining separate histories through switches and restart", async () => {
+    world = await World.start({ runtimes: registryOf(CLAUDE) });
+    const ada = await world.agent("Ada");
+    const bob = await world.agent("Bob");
+    const { project } = await world.project(world.dataDir);
+    expect(project.leaderAgentId).toBeNull();
+    const { conversationId } = (await ensureLeader(ada.id)).globalLeader;
+    expect(projectOf(world, project.id)?.leaderAgentId).toBe(ada.id);
+    const first = await toMain(world, project.id, "Only this project");
+    await world.settled(first.chatId, first.sent.replies[0]!.id, "done");
+    expect(first.chatId).not.toBe(conversationId);
+    const { project: empty } = await world.call<ProjectResults["createEmpty"]>(
+      "projects",
+      "createEmpty",
+      { name: "Another" },
+    );
+    expect(empty.leaderAgentId).toBe(ada.id);
+    expect(world.agents()).toHaveLength(2);
+    await world.call("conversations", "switchGlobalLeader", {
+      conversationId,
+      previousAgentId: ada.id,
+      agentId: bob.id,
+    });
+    expect(projectOf(world, project.id)?.leaderAgentId).toBe(bob.id);
+    expect(projectOf(world, project.id)?.mainConversationId).toBeNull();
+    await refused(
+      world.send({ conversationId: first.chatId, text: "stale" }),
+      "leader_changed",
+    );
+    await refused(
+      world.call("conversations", "send", {
+        projectId: project.id,
+        main: true,
+        text: "queued",
+        expectedLeaderId: ada.id,
+      }),
+      "leader_changed",
+    );
+    const second = await toMain(world, project.id, "Separate context");
+    await world.settled(second.chatId, second.sent.replies[0]!.id, "done");
+    expect(second.chatId).not.toBe(first.chatId);
+    expect(second.sent.replies[0]?.agentId).toBe(bob.id);
+    await world.halt();
+    world = await World.start({
+      dataDir: world.dataDir,
+      runtimes: registryOf(CLAUDE),
+    });
+    expect(projectOf(world, project.id)?.mainConversationId).toBe(
+      second.chatId,
+    );
+    await world.call("conversations", "switchGlobalLeader", {
+      conversationId,
+      previousAgentId: bob.id,
+      agentId: ada.id,
+    });
+    expect(projectOf(world, project.id)?.mainConversationId).toBe(first.chatId);
+    await world.call("conversations", "setGlobalLeader", {
+      conversationId: null,
+    });
+    expect(projectOf(world, project.id)?.leaderAgentId).toBeNull();
+  });
+
   it("opens one fresh global Leader chat across simultaneous calls and restarts", async () => {
     world = await World.start({ runtimes: registryOf(CLAUDE) });
     const { agent, conversation } = await world.freeChat();

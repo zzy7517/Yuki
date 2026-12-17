@@ -97,7 +97,7 @@ interface TaskQuestionDeps {
   store: Store;
   board: Pick<
     TaskBoard,
-    "find" | "isParent" | "postMessage" | "update" | "onChange" | "activity"
+    "find" | "isPlan" | "postMessage" | "update" | "onChange" | "activity"
   >;
   runner: Pick<TaskRunner, "asked" | "answered" | "tell" | "workingRunOf">;
   /** Told when a question is asked, answered or cancelled: what the inbox shows moved. */
@@ -247,7 +247,7 @@ export class TaskQuestions {
     const { board, runner, store } = this.#deps;
     const task = board.find(input.taskId);
     if (task === undefined) throw new Error(`no such task: ${input.taskId}`);
-    if (board.isParent(task.id))
+    if (board.isPlan(task.id))
       throw new Error(
         `#${task.number} has subtasks: it takes its status from them, so it cannot ask the user itself. Ask on a subtask instead`,
       );
@@ -343,7 +343,7 @@ export class TaskQuestions {
       // these words wake starts.
       if (
         task.status === "blocked" &&
-        !board.isParent(task.id) &&
+        !board.isPlan(task.id) &&
         runner.workingRunOf(task.id)?.id === row.run_id
       )
         board.update(task.id, { status: "in_progress" }, USER);
@@ -379,7 +379,7 @@ export class TaskQuestions {
     if (task === undefined)
       return { interaction: viewOf(this.#row(id)!), answered: true };
     // The task is worked on again before the words arrive, so a run woken by them finds it so.
-    if (task.status === "blocked" && !board.isParent(task.id))
+    if (task.status === "blocked" && !board.isPlan(task.id))
       board.update(task.id, { status: "in_progress" }, USER);
     await board.postMessage(task.id, text, USER);
     return { interaction: viewOf(this.#row(id)!), answered: true };

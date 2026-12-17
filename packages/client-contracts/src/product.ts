@@ -1516,6 +1516,8 @@ export interface ConversationArgs {
     | { projectId: string; main: true; conversationId?: never }
   ) & {
     text: string;
+    /** Refuse a stale project outbox instead of delivering to a successor. */
+    expectedLeaderId?: string;
     /** Only a historical project topic supports addressing other agents. A direct chat rejects a different recipient. */
     mentions?: string[];
     mode?: "queue" | "steer";

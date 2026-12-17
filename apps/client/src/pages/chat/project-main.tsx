@@ -33,6 +33,7 @@ import { Message } from "./message";
 import { deliveries, outgoingRow } from "./outbox";
 import {
   hasProjectChats,
+  coordinationMachines,
   projectChatLocation,
 } from "../../services/project-chats";
 import { ProjectNotices } from "./project-notices";
@@ -111,6 +112,7 @@ export function ProjectMainChat(props: {
   layout: Layout;
   onTask: (id: string) => void;
   onCreated: (conversationId: string) => void;
+  onGlobalLeader?: () => void;
   onManageProject?: ((projectId: string) => void) | undefined;
   onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
   phoneStatus?: (() => JSX.Element) | undefined;
@@ -201,6 +203,7 @@ export function ProjectMainChat(props: {
           project={project()}
           layout={props.layout}
           onManageProject={props.onManageProject}
+          onGlobalLeader={props.onGlobalLeader}
           onCreateAgent={props.onCreateAgent}
         />
         <View
@@ -219,11 +222,13 @@ export function ProjectMainChat(props: {
               <ChatGreeting
                 agentId={id()}
                 directory={
-                  hasProjectChats(host)
-                    ? projectChatLocation(project())
-                    : project().directories?.length === 0
-                      ? undefined
-                      : project().display
+                  coordinationMachines(host, project())
+                    ? undefined
+                    : hasProjectChats(host)
+                      ? projectChatLocation(project())
+                      : project().directories?.length === 0
+                        ? undefined
+                        : project().display
                 }
               />
             )}

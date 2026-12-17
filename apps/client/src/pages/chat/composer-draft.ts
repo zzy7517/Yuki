@@ -31,6 +31,7 @@ export interface Outgoing {
   /** The `clientId` it is sent with, which the host makes the row's id. */
   id: string;
   text: string;
+  expectedLeaderId?: string;
   mentions?: string[];
   attachments: AttachmentView[];
   blocks?: PasteRange[];
@@ -395,6 +396,9 @@ export async function drainOutbox(
           "send",
           {
             ...sendAddressOf(conversationId),
+            ...(message.expectedLeaderId
+              ? { expectedLeaderId: message.expectedLeaderId }
+              : {}),
             clientId: message.id,
             text: message.text,
             // ADR-0001: steer unless this message was sent as queue.

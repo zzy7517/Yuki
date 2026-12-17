@@ -388,7 +388,10 @@ export function placesFakeHost(variant: string) {
     publish();
   };
   const publish = () => {
-    extra.targets.projects = section(projects);
+    extra.targets.projects = section({
+      list: projects,
+      singleLeader: variant.includes("single-leader"),
+    });
     extra.targets.places = section({ recent: [], clones: clones() });
     host.state.update((prev) => ({
       ...prev,

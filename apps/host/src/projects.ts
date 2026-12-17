@@ -237,6 +237,29 @@ export class Projects {
   readonly #home: string;
   readonly #now: () => number;
   readonly #probe: Probe;
+  #homeLeader: () => string | null = () => null;
+
+  /** Refresh the routing index at startup and whenever the home Leader changes.
+   * 0039 moves the main marker without moving or copying any messages. */
+  followHomeLeader(read: () => string | null): string[] {
+    this.#homeLeader = read;
+    const id = read();
+    return this.#store
+      .all<{ id: string }>(
+        "UPDATE project SET leader_agent_id = ? WHERE kind = 'project' AND follows_home = 1 AND leader_agent_id IS NOT ? RETURNING id",
+        id,
+        id,
+      )
+      .map((row) => row.id);
+  }
+  followsHome(id: string): boolean {
+    return (
+      this.#store.value<number>(
+        "SELECT follows_home FROM project WHERE id = ? AND kind = 'project'",
+        id,
+      ) === 1
+    );
+  }
 
   constructor(store: Store, options: ProjectsOptions = {}) {
     this.#store = store;
@@ -881,7 +904,7 @@ export class Projects {
     )
       return record;
     this.#store.run(
-      "UPDATE project SET leader_agent_id = ?, updated_at = updated_at WHERE id = ?",
+      "UPDATE project SET leader_agent_id = ?, follows_home = 0, updated_at = updated_at WHERE id = ?",
       leaderAgentId,
       record.id,
     );
@@ -904,9 +927,10 @@ export class Projects {
     // Null leaves the project with no Leader: a message that names nobody in its chats is
     // refused until one is chosen, rather than answered by whoever was meant before.
     if (agentId !== null) check(agentId, current);
-    if (current.leaderAgentId === agentId) return current;
+    if (current.leaderAgentId === agentId && !this.followsHome(id))
+      return current;
     this.#store.run(
-      "UPDATE project SET leader_agent_id = ?, updated_at = ? WHERE id = ?",
+      "UPDATE project SET leader_agent_id = ?, follows_home = 0, updated_at = ? WHERE id = ?",
       agentId,
       this.#now(),
       id,
@@ -1214,7 +1238,9 @@ export class Projects {
       kind: input.kind,
       ownerAgentId: input.ownerAgentId,
       leaderAgentId:
-        input.kind === "project" ? (input.leaderAgentId ?? null) : null,
+        input.kind === "project"
+          ? (input.leaderAgentId ?? this.#homeLeader())
+          : null,
       shareReports: false,
       archived: false,
       description: input.description,
@@ -1224,7 +1250,7 @@ export class Projects {
       updatedAt: now,
     };
     this.#store.run(
-      "INSERT INTO project (id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0)",
+      "INSERT INTO project (id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports, follows_home) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?)",
       record.id,
       record.machineId,
       record.name,
@@ -1234,6 +1260,7 @@ export class Projects {
       record.createdAt,
       record.updatedAt,
       record.leaderAgentId,
+      input.kind === "project" && !input.leaderAgentId ? 1 : 0,
     );
     return record;
   }

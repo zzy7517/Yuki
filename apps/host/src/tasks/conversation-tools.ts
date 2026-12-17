@@ -553,7 +553,7 @@ export function conversationTools(
         ? undefined
         : conversations.get(task.conversationId);
     const run =
-      task.subtasks != null
+      task.subtasks != null && !task.runsWithChildren
         ? "does not run itself: its status is its subtasks'"
         : task.runStatus === null
           ? "never run"

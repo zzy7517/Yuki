@@ -213,6 +213,37 @@ const fakeClaude = (lab: {
 };
 
 describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
+  it("coordinates a project on another machine only from the Leader's own home", async () => {
+    const lab = await yard({}, usual);
+    const { world, close, addProject } = lab;
+    try {
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const local = await world.agent("Here");
+      await world.call("conversations", "ensureGlobalLeader", {
+        agentId: local.id,
+      });
+      const { project } = await addProject(host.machineId, "~/repo");
+      expect(project.leaderAgentId).toBe(local.id);
+      await lab.disconnect(host.id);
+      await lab.standing(host.id, "disconnected");
+      const sent = await world.send({
+        projectId: project.id,
+        main: true,
+        text: "Plan this remotely",
+      });
+      const id = sent.message.conversationId;
+      await world.follow("conversations." + id);
+      await world.settled(id, sent.replies[0]!.id, "done");
+      const session = await world.session(id, local.id);
+      expect(world.core(session)?.cwd).toBe(local.home);
+      expect(world.core(session)?.cwd).not.toBe(project.path);
+    } finally {
+      await close();
+    }
+  });
+
   it("requires an explicit choice to make an SSH agent the global Leader", async () => {
     const lab = await yard({}, usual);
     const { world, close } = lab;

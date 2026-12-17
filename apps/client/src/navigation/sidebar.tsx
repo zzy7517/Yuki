@@ -467,6 +467,7 @@ export function DesktopSidebar(
           onConversation={props.onConversation}
           onOpenContact={props.onOpenContact}
           onGlobalLeader={props.onGlobalLeader}
+          onOpenTask={props.onOpenTask}
           onCreate={props.onCreate}
           onArchived={props.onArchived}
           onPalette={props.onPalette}

@@ -358,8 +358,8 @@ export class TaskRunner implements TaskRuns {
   /** The task's first run (it was made workable, or taken out of the backlog). */
   start(taskId: string): void {
     if (!this.#attached) return;
-    // A task with subtasks does not run itself: that is the design, not something to warn about.
-    if (this.#deps.board.isParent(taskId)) return;
+    // A manual plan runs only its subtasks.
+    if (this.#deps.board.isPlan(taskId)) return;
     try {
       this.#queue(taskId);
     } catch (error) {
@@ -527,7 +527,7 @@ export class TaskRunner implements TaskRuns {
     await this.#hand(
       { taskId, agentId: null },
       message,
-      wake && workable(task.status) && !this.#deps.board.isParent(task.id),
+      wake && workable(task.status) && !this.#deps.board.isPlan(task.id),
       delivery,
     );
   }
@@ -705,8 +705,8 @@ export class TaskRunner implements TaskRuns {
     const summary = submission.summary.trim();
     if (summary === "") throw new Error("finish_task needs a summary");
     this.#deps.board.report(task.id, run.id, summary, executor);
-    // A task the executor found subtasks under takes its status from them, not from this run.
-    const split = this.#deps.board.isParent(task.id);
+    // A manual plan takes its status from the children. A delegating Worker reports independently.
+    const split = this.#deps.board.isPlan(task.id);
     if (!split)
       this.#deps.board.update(task.id, { status: submission.status }, executor);
     live.reported = true;
@@ -762,7 +762,7 @@ export class TaskRunner implements TaskRuns {
       // A task the user made runs too, once it names its executor (`TaskBoard.make`).
       if (executor === null)
         throw new Error("this task has no executor: only an agent's task runs");
-      if (board.isParent(task.id))
+      if (board.isPlan(task.id))
         throw new Error(
           `#${task.number} has subtasks: it does not run itself, and its status comes from them. Run or comment on a subtask instead`,
         );
@@ -842,8 +842,8 @@ export class TaskRunner implements TaskRuns {
     const { runs, board } = this.#deps;
     const graph = board.graph();
     for (const run of runs.queued()) {
-      if (run.agentId === null && graph.hasChildren(run.taskId)) {
-        // A task with subtasks does not run itself; this run should have been withdrawn with it
+      if (run.agentId === null && graph.derivesStatus(run.taskId)) {
+        // An executor queued before a task became a plan should have been withdrawn
         // (its `subtask` entries say why).
         this.withdraw(run.taskId, "executor");
         continue;
@@ -1232,7 +1232,7 @@ export class TaskRunner implements TaskRuns {
         if (
           !reviewing &&
           task.status !== "in_progress" &&
-          !board.isParent(task.id)
+          !board.isPlan(task.id)
         )
           board.update(task.id, { status: "in_progress" }, SYSTEM);
         board.runEvent(task.id, {

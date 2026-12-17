@@ -564,7 +564,10 @@ function Fixture(props: { skin: PaletteId }) {
             }
           : {}),
         machines: target({ list: machines }),
-        projects: target({ list: projects() }),
+        projects: target({
+          list: projects(),
+          singleLeader: address.includes("single-leader"),
+        }),
         conversations: target({
           list: chats(),
           archiveCounts: { chat: 0, group: 0 },

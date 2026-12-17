@@ -1,4 +1,7 @@
-import { projectChatLocation } from "../../services/project-chats";
+import {
+  coordinationMachines,
+  projectChatLocation,
+} from "../../services/project-chats";
 import { SessionMenu } from "./native-actions";
 import { retryAction, type ConversationAccess } from "./conversation-policy";
 import { corner, Skin } from "../../components/window-style";
@@ -436,7 +439,13 @@ export function Conversation(props: {
   // The conversation's machine, where its agents work: said over the transcript while the link
   // to it is down, as the work there goes on all the same.
   const sshHosts = useSshHosts();
-  const link = () => machineLinkOf(sshHosts(), project()?.machineId);
+  const link = () =>
+    machineLinkOf(
+      sshHosts(),
+      coordinationMachines(host, project())
+        ? (host.agent(project()?.leaderAgentId)?.machineId ?? undefined)
+        : project()?.machineId,
+    );
   const noCachedMessages = () => offline() && !messages().length;
   function openTask(id: string) {
     workspace.set(false);
@@ -990,7 +999,9 @@ export function Conversation(props: {
               <ConversationTimeline
                 globalLeader={globalHome()}
                 directory={
-                  directAgent() ? projectChatLocation(project()) : undefined
+                  directAgent() && !coordinationMachines(host, project())
+                    ? projectChatLocation(project())
+                    : undefined
                 }
                 revealer={(fn) => {
                   reveal = fn;
