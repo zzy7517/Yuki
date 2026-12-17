@@ -99,31 +99,31 @@ type ShadowSet = {
   float: ShadowLayer[];
 };
 
-/** Light paper: a hair of slate, so a white card reads above a white page. Each step up is the
- * step below with one more, farther layer: contact, then key, then ambient. */
+/** Light warm paper: a hair of warm ink shade, so a lifted card reads softly above warm paper.
+ * Each step up is the step below with one more, farther layer: contact, then key, then ambient. */
 const shadowLight: ShadowSet = {
-  control: [{ x: 0, y: 1, blur: 2, color: "#0f172a0f" }],
+  control: [{ x: 0, y: 1, blur: 2, color: "#1c1b180d" }],
   primary: [
-    { x: 0, y: 1, blur: 2, color: "#0f172a33" },
-    { x: 0, y: 2, blur: 6, spread: -1, color: "#0f172a1f" },
+    { x: 0, y: 1, blur: 2, color: "#1c1b182e" },
+    { x: 0, y: 2, blur: 6, spread: -1, color: "#1c1b181a" },
   ],
   card: [
-    { x: 0, y: 1, blur: 2, color: "#0f172a0a" },
-    { x: 0, y: 2, blur: 8, spread: -2, color: "#0f172a0f" },
+    { x: 0, y: 1, blur: 2, color: "#1c1b1808" },
+    { x: 0, y: 2, blur: 8, spread: -2, color: "#1c1b180d" },
   ],
   popover: [
-    { x: 0, y: 1, blur: 2, color: "#0f172a0f" },
-    { x: 0, y: 4, blur: 12, spread: -2, color: "#0f172a14" },
-    { x: 0, y: 16, blur: 40, spread: -8, color: "#0f172a24" },
+    { x: 0, y: 1, blur: 2, color: "#1c1b180d" },
+    { x: 0, y: 4, blur: 12, spread: -2, color: "#1c1b1814" },
+    { x: 0, y: 16, blur: 40, spread: -8, color: "#1c1b1822" },
   ],
   modal: [
-    { x: 0, y: 2, blur: 4, color: "#0f172a0f" },
-    { x: 0, y: 12, blur: 24, spread: -6, color: "#0f172a1f" },
-    { x: 0, y: 32, blur: 72, spread: -16, color: "#0f172a38" },
+    { x: 0, y: 2, blur: 4, color: "#1c1b180d" },
+    { x: 0, y: 12, blur: 24, spread: -6, color: "#1c1b181c" },
+    { x: 0, y: 32, blur: 72, spread: -16, color: "#1c1b1833" },
   ],
   float: [
-    { x: 0, y: 1, blur: 3, color: "#0f172a1f" },
-    { x: 0, y: 6, blur: 20, spread: -4, color: "#0f172a24" },
+    { x: 0, y: 1, blur: 3, color: "#1c1b181c" },
+    { x: 0, y: 6, blur: 20, spread: -4, color: "#1c1b1822" },
   ],
 };
 

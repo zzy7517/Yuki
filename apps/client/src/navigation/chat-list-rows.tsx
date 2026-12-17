@@ -4,7 +4,6 @@ import type { Layout } from "../components";
 import { effect, View } from "nsh";
 import {
   Button,
-  chosenEdge,
   colors,
   focusRing,
   Icon,
@@ -21,6 +20,7 @@ import {
   control,
   icon,
   opacity,
+  radius,
   space,
   weight,
 } from "../components/tokens";
@@ -126,7 +126,11 @@ export function GroupRow(props: {
   const unread = () =>
     archived() ? undefined : formatUnread(props.group.unread);
   const titleWeight = () =>
-    unread() ? weight.strong : phone() ? weight.medium : weight.regular;
+    unread()
+      ? weight.strong
+      : current() || phone()
+        ? weight.medium
+        : weight.regular;
   const people = () =>
     props.history
       ? []
@@ -169,7 +173,12 @@ export function GroupRow(props: {
       hoverStyle={
         archived() || (tree() && current())
           ? undefined
-          : { backgroundColor: c().selected }
+          : {
+              backgroundColor:
+                current() || phone() || tree()
+                  ? c().selected
+                  : c().selectedSoft,
+            }
       }
       focusVisibleStyle={
         archived() ? undefined : focusRing(c(), tree() ? "inset" : "ring")
@@ -208,19 +217,24 @@ export function GroupRow(props: {
                 ? groupRowHeight.phone
                 : groupRowHeight.regular,
               justifyContent: phone() ? undefined : "center",
-              paddingRight: phone() ? space[12] : space[16],
               paddingVertical: phone() ? 0 : space[4],
               gap: phone() ? space[12] : space[2],
               borderBottomWidth: phone() ? border.hair : 0,
               borderColor: c().border,
               backgroundColor: current() ? c().selected : "transparent",
               ...(phone()
-                ? { ...row, paddingLeft: space[16] }
-                : chosenEdge(
-                    c(),
-                    current(),
-                    props.branch ? space[32] + space[4] : space[16],
-                  )),
+                ? {
+                    ...row,
+                    paddingLeft: space[16],
+                    paddingRight: space[12],
+                  }
+                : {
+                    marginHorizontal: space[8],
+                    marginVertical: space[1],
+                    borderRadius: radius.md,
+                    paddingRight: space[8],
+                    paddingLeft: props.branch ? space[24] + space[4] : space[8],
+                  }),
             }),
       }}
     >
@@ -328,7 +342,9 @@ export function GroupRow(props: {
             variant="small"
             lines={1}
             weight={titleWeight()}
-            tone={archived() ? "muted" : "ink"}
+            tone={
+              archived() ? "muted" : current() || unread() ? "ink" : "mutedInk"
+            }
             style={{ flex: 1, minWidth: 0 }}
           >
             {props.group.name}
@@ -458,7 +474,7 @@ export function GroupRow(props: {
             bottom: 0,
             left: space[16] + space[2],
             borderLeftWidth: border.hair,
-            borderColor: c().strong,
+            borderColor: c().border,
           }}
         />
       </If>

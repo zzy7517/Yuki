@@ -8,7 +8,6 @@ import { useFocusArea } from "../app/focus-areas";
 import { paneWidth } from "../app/pane-width";
 import {
   ActionItem,
-  chosenEdge,
   colors,
   focusRing,
   Label,
@@ -18,6 +17,7 @@ import {
 } from "../components";
 import { pickerTarget } from "../components/element-picker";
 import { MenuFrame } from "../components/menu";
+import { hoverFade } from "../components/motion";
 import {
   border,
   control,
@@ -122,6 +122,7 @@ export function NavItem(props: {
         : props.compact
           ? space[12]
           : space[8];
+  const modernWide = () => wide() && !tree();
   return (
     <View
       {...picker}
@@ -130,8 +131,15 @@ export function NavItem(props: {
       accessibilityState={{ selected: props.selected }}
       onPress={() => props.onPress()}
       onContextMenu={props.onContextMenu}
-      hoverStyle={{ backgroundColor: c().selected }}
-      focusVisibleStyle={focusRing(c())}
+      hoverStyle={{
+        backgroundColor:
+          props.selected && !phone()
+            ? c().selected
+            : modernWide()
+              ? c().selectedSoft
+              : c().selected,
+      }}
+      focusVisibleStyle={focusRing(c(), modernWide() ? "inset" : "ring")}
       style={{
         ...(wide() ? row : { alignItems: "center", justifyContent: "center" }),
         height: tree()
@@ -140,38 +148,39 @@ export function NavItem(props: {
             ? props.compact
               ? space[32]
               : props.flush
-                ? itemHeight.flush
+                ? space[32]
                 : itemHeight.wide
             : phone()
               ? itemHeight.phone
               : itemHeight.rail,
-        width: tree() ? undefined : phone() ? phoneItemWidth : "100%",
+        width:
+          tree() || modernWide()
+            ? undefined
+            : phone()
+              ? phoneItemWidth
+              : "100%",
         flexShrink: 0,
-        // A row (the wide sidebar) keeps the room of the chosen row's edge; a cell over an
-        // icon (the rail, a phone's tab) has none to keep.
-        ...(wide() ? { paddingRight: inset() } : { paddingHorizontal: 0 }),
-        ...(!tree() && props.flush === "top"
-          ? { borderTopWidth: 1, borderColor: c().border }
-          : {}),
-        // After the rule above, which colours every side of the row, the left one too.
+        // Modern desktop sidebar uses Tone UI inset rounded rows (`marginHorizontal: 8` +
+        // `paddingHorizontal: 8` = 16px left & right guides). Classic tree and mobile keep theirs.
+        ...(modernWide()
+          ? {
+              marginHorizontal: space[8],
+              paddingHorizontal: space[8],
+              borderRadius: radius.md,
+              ...hoverFade(),
+            }
+          : wide()
+            ? { paddingRight: inset(), paddingLeft: inset() }
+            : { paddingHorizontal: 0 }),
         ...(tree()
           ? {
-              paddingLeft: inset(),
               marginHorizontal: space[8],
               ...(props.selected
                 ? classicEdge(true)
                 : { borderWidth: border.hair, borderColor: "transparent" }),
             }
-          : wide()
-            ? chosenEdge(c(), props.selected, inset())
-            : {}),
-        gap: tree()
-          ? space[8]
-          : wide()
-            ? props.compact
-              ? space[4]
-              : space[8]
-            : space[4],
+          : {}),
+        gap: tree() ? space[8] : wide() ? space[8] : space[4],
         backgroundColor:
           props.selected && !phone() ? c().selected : "transparent",
         cursor: "pointer",
@@ -188,14 +197,18 @@ export function NavItem(props: {
               ? icon.lg
               : icon.md
         }
-        tone={props.selected || wide() ? "ink" : "muted"}
+        tone={props.selected ? "ink" : "muted"}
         testID={wide() ? `sidebar-nav-icon-${props.item[0]}` : undefined}
       />
       <Label
         variant={wide() ? (props.compact ? "small" : "body") : "caption"}
-        tone={wide() || props.selected ? "ink" : "muted"}
+        tone={props.selected ? "ink" : wide() ? "mutedInk" : "muted"}
         weight={
-          (tree() || phone()) && props.selected ? weight.strong : weight.regular
+          props.selected
+            ? tree() || phone()
+              ? weight.strong
+              : weight.medium
+            : weight.regular
         }
         style={wide() ? { flex: 1 } : undefined}
       >
@@ -234,12 +247,16 @@ export function NavItem(props: {
             <If
               when={counting() > unreadCap}
               else={
-                <RollingNumber value={counting()} variant="small" tone="ink" />
+                <RollingNumber
+                  value={counting()}
+                  variant="small"
+                  tone={props.selected ? "ink" : "muted"}
+                />
               }
             >
               {/* Past the cap the count is written, not counted (`99+`): the digits roll up to
                   it, and the cap itself is one word. */}
-              <Label variant="small" tone="ink">
+              <Label variant="small" tone={props.selected ? "ink" : "muted"}>
                 {formatUnread(counting())}
               </Label>
             </If>
@@ -336,8 +353,6 @@ export function DesktopSidebar(
             justifyContent: props.collapsed ? "center" : "space-between",
             height: space[40],
             paddingHorizontal: props.collapsed ? space[4] : space[16],
-            borderBottomWidth: 1,
-            borderColor: c().border,
             flexShrink: 0,
           }}
         >
@@ -397,10 +412,11 @@ export function DesktopSidebar(
           borderBottomWidth: props.collapsed || !classic(skin()) ? 1 : 0,
           borderColor: c().border,
           ...(props.collapsed
-            ? { alignItems: "center", paddingVertical: space[8] }
+            ? { alignItems: "center", paddingVertical: space[8], gap: space[4] }
             : {
                 minHeight: 0,
-                paddingVertical: classic(skin()) ? space[4] : 0,
+                paddingVertical: space[4],
+                gap: classic(skin()) ? 0 : space[2],
               }),
         }}
       >
@@ -480,13 +496,26 @@ export function DesktopSidebar(
       <If
         when={props.collapsed}
         else={
-          <NavItem
-            item={["settings", "settings", "settings"]}
-            layout="desktop"
-            flush="top"
-            selected={props.page === "settings"}
-            onPress={() => props.onNavigate("settings")}
-          />
+          <View
+            style={
+              classic(skin())
+                ? { flexShrink: 0 }
+                : {
+                    flexShrink: 0,
+                    paddingVertical: space[4],
+                    borderTopWidth: 1,
+                    borderColor: c().border,
+                  }
+            }
+          >
+            <NavItem
+              item={["settings", "settings", "settings"]}
+              layout="desktop"
+              flush="top"
+              selected={props.page === "settings"}
+              onPress={() => props.onNavigate("settings")}
+            />
+          </View>
         }
       >
         <View

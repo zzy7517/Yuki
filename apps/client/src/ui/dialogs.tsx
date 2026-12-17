@@ -73,6 +73,7 @@ export function ConfirmDialog(props: {
               <Button
                 label={props.cancelLabel ?? uiText("cancel")}
                 size={control.md}
+                exit
                 disabled={props.busy}
                 onPress={props.onClose}
               />
@@ -115,6 +116,7 @@ export function ConfirmDialog(props: {
           <Button
             label={props.cancelLabel ?? uiText("cancel")}
             size={control.touch}
+            exit
             disabled={props.busy}
             onPress={props.onClose}
           />

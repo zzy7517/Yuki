@@ -144,7 +144,7 @@ export function Button(props: {
           ? color().ink
           : primary()
             ? color().brand
-            : color().strong,
+            : color().border,
         // A primary button's ground is the brand: one of the three places it shows (DESIGN §3).
         // A ghost button is bare text on whatever it sits on.
         backgroundColor: primary()

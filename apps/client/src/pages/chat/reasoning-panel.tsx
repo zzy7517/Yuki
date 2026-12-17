@@ -91,15 +91,15 @@ export function ReasoningPanel(props: {
               tone="ghost"
               size={control.sm}
               labelVariant="caption"
-              labelWeight={weight.strong}
+              labelTone="mutedInk"
+              hoverTone="ink"
+              labelWeight={weight.medium}
               focusRingKind="inset"
               style={{
                 alignSelf: "stretch",
                 height: "auto",
                 paddingHorizontal: space[8],
                 borderWidth: 0,
-                borderLeftWidth: 1,
-                borderColor: c().border,
               }}
               busy={props.sendNowBusy?.()}
               onPress={() => props.onSendNow?.()}
@@ -111,15 +111,15 @@ export function ReasoningPanel(props: {
               tone="ghost"
               size={control.sm}
               labelVariant="caption"
-              labelWeight={weight.strong}
+              labelTone="mutedInk"
+              hoverTone="ink"
+              labelWeight={weight.medium}
               focusRingKind="inset"
               style={{
                 alignSelf: "stretch",
                 height: "auto",
-                paddingHorizontal: space[8],
+                paddingHorizontal: space[12],
                 borderWidth: 0,
-                borderLeftWidth: 1,
-                borderColor: c().border,
               }}
               disabled={props.stopDisabled()}
               busy={props.stopBusy()}

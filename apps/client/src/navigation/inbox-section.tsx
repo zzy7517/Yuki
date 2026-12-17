@@ -10,8 +10,9 @@ import {
   row,
 } from "../components";
 import { AgentFace } from "../components/agent-face";
+import { hoverFade } from "../components/motion";
 import { StatusDot } from "../components/status-dot";
-import { icon, space, weight } from "../components/tokens";
+import { icon, radius, space, weight } from "../components/tokens";
 import { classic, Skin } from "../components/window-style";
 import { UnreadPill } from "../ui/badge";
 import { DisclosureMark } from "../ui/disclosure";
@@ -127,10 +128,19 @@ export function InboxSection(props: {
           flexDirection: tree() ? "row-reverse" : "row",
           flexShrink: 0,
           height: headerHeight,
-          paddingRight: space[8],
           gap: space[4],
           backgroundColor: props.selected ? c().selected : "transparent",
-          ...chosenEdge(c(), props.selected, tree() ? space[8] : space[12]),
+          ...(tree()
+            ? {
+                paddingRight: space[8],
+                ...chosenEdge(c(), props.selected, space[8]),
+              }
+            : {
+                marginHorizontal: space[8],
+                paddingLeft: space[8],
+                paddingRight: 0,
+                borderRadius: radius.md,
+              }),
         }}
       >
         <View
@@ -138,23 +148,36 @@ export function InboxSection(props: {
           accessibilityLabel={text("pending")}
           accessibilityState={{ expanded: !folded() }}
           onPress={() => inboxSectionFolded.set(!folded())}
-          hoverStyle={{ backgroundColor: c().selected }}
-          focusVisibleStyle={focusRing(c())}
+          hoverStyle={{
+            backgroundColor: props.selected
+              ? c().selected
+              : tree()
+                ? c().selected
+                : c().selectedSoft,
+          }}
+          focusVisibleStyle={focusRing(c(), "inset")}
           style={{
             ...row,
             flex: 1,
             height: space[32],
-            gap: space[4],
+            gap: tree() ? space[4] : space[8],
+            borderRadius: tree() ? 0 : radius.md,
             cursor: "pointer",
+            ...hoverFade(),
           }}
         >
           <NavIcon
             name="bell"
             size={icon.sm}
-            tone="ink"
+            tone={props.selected ? "ink" : "muted"}
             testID="sidebar-nav-icon-pending"
           />
-          <Label variant="small" tone="ink" style={{ flex: 1 }}>
+          <Label
+            variant="small"
+            tone={props.selected ? "ink" : "mutedInk"}
+            weight={props.selected ? weight.medium : weight.regular}
+            style={{ flex: 1 }}
+          >
             {text("pending")}
           </Label>
           <If when={unread() > 0}>
@@ -227,22 +250,34 @@ export function InboxSection(props: {
                         }
                         accessibilityState={{ selected: current() }}
                         onPress={() => openRow(item())}
-                        hoverStyle={{ backgroundColor: c().selected }}
-                        focusVisibleStyle={focusRing(c())}
+                        hoverStyle={{
+                          backgroundColor: current()
+                            ? c().selected
+                            : tree()
+                              ? c().selected
+                              : c().selectedSoft,
+                        }}
+                        focusVisibleStyle={focusRing(c(), "inset")}
                         style={{
                           ...row,
                           height: rowHeight,
-                          paddingRight: space[8],
                           gap: space[8],
                           backgroundColor: current()
                             ? c().selected
                             : "transparent",
-                          ...chosenEdge(
-                            c(),
-                            current(),
-                            tree() ? space[32] : space[12],
-                          ),
+                          ...(tree()
+                            ? {
+                                paddingRight: space[8],
+                                ...chosenEdge(c(), current(), space[32]),
+                              }
+                            : {
+                                marginHorizontal: space[8],
+                                marginVertical: space[1],
+                                paddingHorizontal: space[8],
+                                borderRadius: radius.md,
+                              }),
                           cursor: "pointer",
+                          ...hoverFade(),
                         }}
                       >
                         <View

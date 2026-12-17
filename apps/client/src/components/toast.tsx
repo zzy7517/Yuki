@@ -1,11 +1,12 @@
 import type { Accessor, MotionSpec } from "nsh";
 import { effect, reduceMotion, signal, untracked, View } from "nsh";
 import { uiText } from "../i18n";
-import { motion, passing } from "./motion";
+import { hoverFade, motion, passing } from "./motion";
 import { StatusDot } from "./status-dot";
 import { Label } from "./text";
 import { colors, focusRing, row, textFaces } from "./theme";
 import { shadow, space, weight } from "./tokens";
+import { corner, Skin } from "./window-style";
 
 const toastWidth = 356;
 
@@ -132,6 +133,7 @@ function ToastRow(props: {
   going: Accessor<ReadonlySet<number>>;
 }) {
   const c = colors();
+  const skin = Skin();
   const type = textFaces();
   const moving = passing();
   // It comes in as it is made, its first frame before the mount is drawn.
@@ -165,6 +167,7 @@ function ToastRow(props: {
         paddingHorizontal: space[16],
         borderWidth: 1,
         borderColor: c().border,
+        borderRadius: corner(skin(), "lg"),
         backgroundColor: c().canvas,
         boxShadow: shadow().float,
         cursor: "pointer",
@@ -205,13 +208,15 @@ function ToastRow(props: {
               dismiss(props.toast().id);
               action().onPress();
             }}
-            hoverStyle={{ backgroundColor: c().selected }}
+            hoverStyle={{ backgroundColor: c().selectedSoft }}
             focusVisibleStyle={focusRing(c())}
             style={{
               alignSelf: "center",
               paddingHorizontal: space[8],
               paddingVertical: space[4],
+              borderRadius: corner(skin(), "md"),
               cursor: "pointer",
+              ...hoverFade(),
             }}
           >
             <Label variant="small" weight={weight.strong}>

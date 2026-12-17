@@ -42,6 +42,7 @@ export function Card(props: {
   const press = createPressable({
     label: () => props.accessibilityLabel,
     selected: () => props.selected,
+    hoverBackground: () => (props.selected ? c().selected : c().selectedSoft),
     onPress: props.onPress,
   });
   const baseStyle = (): ViewStyle => ({

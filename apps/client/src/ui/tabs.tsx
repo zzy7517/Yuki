@@ -89,9 +89,15 @@ export function Tabs<T extends string>(props: {
                 if (!option().disabled) props.onChange(option().value);
               }}
               hoverStyle={
-                (sidebar() || props.variant === "folder") && !option().disabled
-                  ? { backgroundColor: c().selected }
-                  : undefined
+                sidebar() && !option().disabled
+                  ? {
+                      backgroundColor: active()
+                        ? c().selected
+                        : c().selectedSoft,
+                    }
+                  : props.variant === "folder" && !option().disabled
+                    ? { backgroundColor: c().selected }
+                    : undefined
               }
               focusVisibleStyle={focusRing(c(), "inset")}
               style={
@@ -100,7 +106,8 @@ export function Tabs<T extends string>(props: {
                       ...row,
                       height: space[32],
                       paddingHorizontal: space[12],
-                      backgroundColor: active() ? c().selected : c().canvas,
+                      borderRadius: corner(skin(), "md"),
+                      backgroundColor: active() ? c().selected : "transparent",
                       cursor: option().disabled ? "default" : "pointer",
                       ...hoverFade(),
                       ...chosenFade(active()),
@@ -142,7 +149,9 @@ export function Tabs<T extends string>(props: {
                 weight={
                   active() && (props.boldActive ?? props.stretch)
                     ? weight.strong
-                    : weight.regular
+                    : active() && sidebar()
+                      ? weight.medium
+                      : weight.regular
                 }
                 tone={
                   active()

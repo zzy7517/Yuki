@@ -43,6 +43,7 @@ import {
 import { AgentFace } from "../../components/agent-face";
 import { hint } from "../../components/controls";
 import { canHover } from "../../components/menu";
+import { hoverFade } from "../../components/motion";
 import { dotSize, StatusDot } from "../../components/status-dot";
 import { showToast } from "../../components/toast";
 import {
@@ -137,7 +138,9 @@ function LeaderSeat(props: {
       onMouseEnter={() => hovered.set(canHover)}
       onMouseLeave={() => hovered.set(false)}
       hoverStyle={
-        props.onChange && canHover ? { borderColor: c().strong } : undefined
+        props.onChange && canHover
+          ? { borderColor: c().border, backgroundColor: c().selectedSoft }
+          : undefined
       }
       focusVisibleStyle={props.onChange ? focusRing(c()) : undefined}
       onPress={props.onChange}
@@ -148,11 +151,16 @@ function LeaderSeat(props: {
         paddingHorizontal: space[8],
         borderWidth: 1,
         borderRadius: corner(skin(), "md"),
-        borderColor: hovered() ? c().strong : c().border,
-        backgroundColor: props.caption ? c().canvas : undefined,
+        borderColor: hovered() ? c().border : "transparent",
+        backgroundColor: hovered()
+          ? c().selectedSoft
+          : props.caption
+            ? c().canvas
+            : c().surface,
         flexShrink: 1,
         minWidth: 0,
         cursor: props.onChange ? "pointer" : "default",
+        ...hoverFade(),
       }}
     >
       <If when={props.phone ? null : props.id}>

@@ -2,8 +2,10 @@ import type { JSX, Point, ViewRef, ViewStyle } from "nsh";
 import type { IconName } from "../components/icons";
 import { View } from "nsh";
 import { colors, focusRing, Label } from "../components";
+import { hoverFade } from "../components/motion";
 import { dotSize } from "../components/status-dot";
 import { control, icon, radius, space } from "../components/tokens";
+import { corner, Skin } from "../components/window-style";
 import { formatUnread } from "../services/unread";
 import { NavIcon } from "./explorer";
 import { UnreadPill } from "../ui";
@@ -29,6 +31,7 @@ export function RailButton(props: {
   onContextMenu?: (event: { position: Point }) => void;
 }) {
   const c = colors();
+  const skin = Skin();
   return (
     <View
       testID={props.testID}
@@ -42,7 +45,9 @@ export function RailButton(props: {
       ref={props.attach}
       onPress={props.onPress}
       onContextMenu={props.onContextMenu}
-      hoverStyle={{ backgroundColor: c().selected }}
+      hoverStyle={{
+        backgroundColor: props.selected ? c().selected : c().selectedSoft,
+      }}
       focusVisibleStyle={focusRing(c())}
       style={{
         width: props.width ?? props.size ?? control.md,
@@ -50,8 +55,10 @@ export function RailButton(props: {
         alignItems: "center",
         justifyContent: "center",
         flexShrink: 0,
+        borderRadius: corner(skin(), "md"),
         backgroundColor: props.selected ? c().selected : "transparent",
         cursor: "pointer",
+        ...hoverFade(),
         ...props.style,
       }}
     >
@@ -65,6 +72,7 @@ export function RailButton(props: {
         <NavIcon
           name={props.icon}
           size={props.iconSize ?? icon.md}
+          tone={props.selected ? "ink" : "muted"}
           testID={props.iconTestID}
         />
         <If when={(props.count ?? 0) > 0}>
@@ -98,6 +106,7 @@ export function RailEntry(props: {
   children: JSX.Element;
 }) {
   const c = colors();
+  const skin = Skin();
   return (
     <View
       role="button"
@@ -106,25 +115,30 @@ export function RailEntry(props: {
       onPress={props.onPress}
       onContextMenu={props.onContextMenu}
       onLongPress={props.onLongPress}
-      hoverStyle={{ backgroundColor: c().selected }}
-      focusVisibleStyle={focusRing(c())}
+      hoverStyle={{
+        backgroundColor: props.selected ? c().selected : c().selectedSoft,
+      }}
+      focusVisibleStyle={focusRing(c(), "inset")}
       style={{
         position: "relative",
         height: buttonHeight,
         flexShrink: 0,
         alignItems: "center",
+        marginHorizontal: space[4],
+        marginVertical: space[2],
         paddingTop: space[4],
         paddingHorizontal: space[4],
         gap: space[2],
-        borderBottomWidth: 1,
-        borderColor: c().border,
+        borderRadius: corner(skin(), "md"),
         backgroundColor: props.selected ? c().selected : "transparent",
         cursor: "pointer",
+        ...hoverFade(),
       }}
     >
       {props.children}
       <Label
         variant="caption"
+        tone={props.selected ? "ink" : "mutedInk"}
         lines={1}
         style={{ maxWidth: labelWidth, textAlign: "center" }}
       >

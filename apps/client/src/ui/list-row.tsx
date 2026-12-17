@@ -31,6 +31,7 @@ export function ListRow(props: {
     disabled: () => Boolean(props.disabled),
     selected: () => props.selected,
     focusRingKind: "inset",
+    hoverBackground: () => (props.selected ? c().selected : c().selectedSoft),
     onPress: props.onPress,
   });
   const baseStyle = (): ViewStyle => ({
