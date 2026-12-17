@@ -426,22 +426,18 @@ test("a free chat keeps its agent switch, offers nobody to `@`, and says whether
 
   // Not the door: a way to make it one.
   expect(app.texts()).not.toContain(
-    "The global Leader's door is “Ada”: its agent coordinates across projects.",
+    "“Ada” is the Leader chat for coordinating projects.",
   );
-  await app.press("label:Make this the global Leader's door");
-  await app.waitFor(
-    "text:The global Leader's door is “Ada”: its agent coordinates across projects.",
-  );
+  await app.press("label:Use this chat for Leader");
+  await app.waitFor("text:“Ada” is the Leader chat for coordinating projects.");
   expect(
     called(
       app,
       'call:conversations.setGlobalLeader {"conversationId":"free-ada"}',
     ),
   ).toBe(true);
-  await app.press("label:No longer the global Leader's door");
-  await app.waitUntil(() =>
-    app.shows("label:Make this the global Leader's door"),
-  );
+  await app.press("label:Unset Leader chat");
+  await app.waitUntil(() => app.shows("label:Use this chat for Leader"));
   expect(
     called(app, 'call:conversations.setGlobalLeader {"conversationId":null}'),
   ).toBe(true);
@@ -868,20 +864,18 @@ test("a topic the host would not make, for one of its folders, says why in the d
 test("the global Leader's door is marked in the list, and opens from the command palette", async () => {
   const app = await workspace();
   await app.waitFor("text:Looking at it now.");
-  expect(app.shows(`${side}label:Ada >> text:Global Leader`)).toBe(false);
+  expect(app.shows(`${side}label:Ada >> text:Leader`)).toBe(false);
   await app.press(`${side}label:Ada`);
   await app.waitFor("text:Hi.");
-  await app.press("label:Make this the global Leader's door");
-  await app.waitUntil(() =>
-    app.shows(`${side}label:Ada >> text:Global Leader`),
-  );
+  await app.press("label:Use this chat for Leader");
+  await app.waitUntil(() => app.shows(`${side}label:Ada >> text:Leader`));
   // The way to it from anywhere.
   await app.press(`${side}label:site`);
   await app.waitFor("text:Looking at it now.");
   await app.keyboard.press("mod+k");
   await app.waitFor("id:command-palette");
-  await app.type("label:Search or run a command", "global");
-  await app.press("text:The global Leader's door · Ada");
+  await app.type("label:Search or run a command", "leader");
+  await app.press("text:Leader chat · Ada");
   await app.waitFor("text:Hi.");
 });
 
@@ -1042,24 +1036,50 @@ test("a Leader with no session cannot clear an earlier participant's goal", asyn
   expect(app.value(input)).toBe("/goal clear");
 });
 
-test("home opens the existing Global Leader with its history, pinned once and protected from archive", async () => {
+test("home opens the existing Leader with its history, pinned once and protected from archive", async () => {
   const app = await workspace({ address: "global-home-bound" });
   await app.waitFor("text:Hi.");
   expect(called(app, "call:conversations.ensureGlobalLeader")).toBe(false);
-  expect(selected(app, side + "label:Global Leader")).toBe(true);
-  expect(app.count(side + "label:Global Leader")).toBe(1);
+  expect(selected(app, side + "label:Leader")).toBe(true);
+  expect(app.count(side + "label:Leader")).toBe(1);
   expect(app.shows(side + "label:Ada")).toBe(false);
-  await app.rightClick(side + "label:Global Leader");
+  await app.rightClick(side + "label:Leader");
   await app.waitFor("label:Clear context…");
   expect(app.shows("label:Archive")).toBe(false);
 });
 
-test("a new Global Leader keeps the agent's other chats separate and reopens without creating another", async () => {
+test("switching the Leader from the composer preserves the draft and history across machines", async () => {
+  const app = await workspace({ address: "global-home-bound" });
+  await app.waitFor("text:Hi.");
+  const picker = "id:conversation-composer >> label:Switch Leader agent";
+  await app.waitFor(picker);
+  expect(app.shows("id:composer-agent-picker >> text:Ada")).toBe(true);
+  expect(app.shows("label:Switch")).toBe(false);
+  await app.type(input, "Carry on");
+  await app.press(picker);
+  await app.waitFor("label:Zed");
+  expect(app.shows("text:lab")).toBe(true);
+  expect(app.shows("label:Captain")).toBe(false);
+  await app.press("label:Zed");
+  await app.waitFor("id:composer-agent-picker >> text:Zed");
+  expect(
+    called(
+      app,
+      'call:conversations.switchGlobalLeader {"conversationId":"free-ada","previousAgentId":"ada","agentId":"zed"}',
+    ),
+  ).toBe(true);
+  expect(called(app, "call:conversations.setSteward")).toBe(false);
+  expect(app.value(input)).toBe("Carry on");
+  expect(app.shows("text:Hi.")).toBe(true);
+  expect(app.shows(side + "label:Leader >> text:Zed")).toBe(true);
+});
+
+test("a new Leader keeps the agent's other chats separate and reopens without creating another", async () => {
   const app = await workspace({ address: "global-home" });
   await app.waitFor("text:Across all projects.");
   await app.press(side + "label:Ada");
   await app.waitFor("text:Hi.");
-  await app.press(side + "label:Global Leader");
+  await app.press(side + "label:Leader");
   await app.waitFor("text:Across all projects.");
   expect(
     calls(app).filter((c) =>
@@ -1070,8 +1090,8 @@ test("a new Global Leader keeps the agent's other chats separate and reopens wit
 
 test("home asks who should coordinate across projects when the host cannot decide", async () => {
   const app = await workspace({ address: "global-home-pick" });
-  await app.waitFor("label:Choose a Global Leader");
-  await app.press("label:Choose a Global Leader");
+  await app.waitFor("label:Choose a Leader");
+  await app.press("label:Choose a Leader");
   await app.waitFor("label:Search agents");
   await app.press("role:option[Ada]");
   await app.waitFor("text:Across all projects.");
@@ -1087,12 +1107,12 @@ test("opening a topic link skips setup, and a late home response leaves the proj
   });
   await app.waitFor("text:Working on it.");
   expect(called(app, "call:conversations.ensureGlobalLeader")).toBe(false);
-  await app.press(side + "label:Global Leader");
-  await app.waitFor("text:Opening Global Leader…");
+  await app.press(side + "label:Leader");
+  await app.waitFor("text:Opening Leader…");
   await app.press(side + "label:api");
   await app.waitFor("text:Chat with Ada");
   await app.press("label:Finish global chat");
-  await app.waitFor(side + "label:Global Leader >> text:Ada");
+  await app.waitFor(side + "label:Leader >> text:Ada");
   expect(app.shows("text:Chat with Ada")).toBe(true);
 });
 
@@ -1105,13 +1125,21 @@ test("on a phone home opens once, then Back reveals the pinned chat and the proj
     urlScheme: "eta://fixture/global-home-bound/",
   });
   await app.waitFor("text:Hi.");
+  await app.waitFor("label:Switch Leader agent");
+  const button = app.layout("label:Switch Leader agent")!;
+  expect(button.height).toBeGreaterThanOrEqual(44);
+  expect(button.x + button.width).toBeLessThanOrEqual(390);
+  await app.press("label:Switch Leader agent");
+  await app.waitFor("label:Ben");
+  await app.press("label:Ben");
+  await app.waitFor("id:composer-agent-picker >> text:Ben");
   await app.press("label:Back");
   await app.waitFor("label:site");
-  await app.press("label:Global Leader");
+  await app.press("label:Leader");
   await app.waitFor("text:Hi.");
 });
 
-test("an empty Global Leader chat explains its scope without sending a prompt", async () => {
+test("an empty Leader chat explains its scope without sending a prompt", async () => {
   const app = await workspace({ address: "global-home-empty" });
   await app.waitFor(
     "text:Ask about progress across projects or what needs your attention.",
@@ -1122,21 +1150,21 @@ test("an empty Global Leader chat explains its scope without sending a prompt", 
   await app.waitFor("text:Looking at it now.");
   await app.keyboard.press("mod+k");
   await app.waitFor("id:command-palette");
-  await app.type("label:Search or run a command", "global");
-  await app.press("id:command-palette >> text:Global Leader");
+  await app.type("label:Search or run a command", "leader");
+  await app.press("id:command-palette >> text:Leader");
   await app.waitFor("text:Chat with Ada");
 });
 
-test("removing the Global Leader leaves its history in the free chat and keeps home available", async () => {
+test("removing the Leader leaves its history in the free chat and keeps home available", async () => {
   const app = await workspace({ address: "global-home-bound" });
   await app.waitFor("text:Hi.");
   await app.waitFor(
-    "text:Ada is the Global Leader and coordinates work across projects.",
+    "text:Ada is the Leader and coordinates work across projects.",
   );
-  await app.press("label:No longer the global Leader's door");
+  await app.press("label:Unset Leader chat");
   await app.waitFor(side + "label:Ada");
   expect(app.shows("text:Hi.")).toBe(true);
-  expect(app.shows(side + "label:Global Leader")).toBe(true);
+  expect(app.shows(side + "label:Leader")).toBe(true);
   expect(called(app, "call:conversations.ensureGlobalLeader")).toBe(false);
 });
 
@@ -1151,7 +1179,7 @@ test("tablet home stays reachable after switching to a project", async () => {
   await app.waitFor("text:Hi.");
   await app.press("label:site");
   await app.waitFor("text:Looking at it now.");
-  await app.press("label:Global Leader");
+  await app.press("label:Leader");
   await app.waitFor("text:Hi.");
 });
 

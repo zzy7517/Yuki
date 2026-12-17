@@ -66,20 +66,11 @@ export function StewardMenu(props: {
   conversationId: string;
   members: MemberView[];
   current?: string | null;
-  /**
-   * `seat` is the transparent header button. `caption` sits on the blue title bar.
-   * `line` is the row above an empty chat's composer: who answers,
-   * and a way to hand the seat to someone else before the first message.
-   */
-  appearance?: "seat" | "caption" | "line";
-  /** A phone's line gives the switch a finger-sized target. */
+  appearance?: "seat" | "caption" | "composer";
   phone?: boolean;
-  /**
-   * What the seat is called to a screen reader: a steward (the older word, and an older host's),
-   * or the chat's agent, who can be switched (a free chat on the Leader version's host).
-   */
-  label?: string;
-  /** After the seat moves to an agent: the empty chat remembers who it was opened with. */
+  leader?: boolean;
+  disabled?: boolean;
+  onSwitching?: (busy: boolean) => void;
   onChosen?: (agentId: string) => void;
 }) {
   const host = useHost();
@@ -90,28 +81,40 @@ export function StewardMenu(props: {
   const activeSteward = () =>
     pending() !== undefined ? pending() : (props.current ?? null);
   function choose(agentId: string | null) {
+    if (props.disabled) return;
     if (agentId === activeSteward()) return;
+    const previousAgentId = props.current;
+    const changeLeader =
+      props.leader && previousAgentId != null && agentId != null;
+    if (props.leader && !changeLeader) return;
     const currentTurn = ++turn;
     pending.set(agentId);
-    void host
-      .optimistic(props.conversationId, { stewardId: agentId }, () =>
-        host.call("conversations", "setSteward", {
+    props.onSwitching?.(true);
+    const request = changeLeader
+      ? host.call("conversations", "switchGlobalLeader", {
           conversationId: props.conversationId,
+          previousAgentId,
           agentId,
-        }),
-      )
+        })
+      : host.optimistic(props.conversationId, { stewardId: agentId }, () =>
+          host.call("conversations", "setSteward", {
+            conversationId: props.conversationId,
+            agentId,
+          }),
+        );
+    void request
       .then(() => {
         if (turn !== currentTurn) return;
         if (agentId) props.onChosen?.(agentId);
-        setTimeout(() => {
-          if (turn === currentTurn) pending.set(undefined);
-        }, 1500);
+        if (props.leader) pending.set(undefined);
+        else
+          setTimeout(() => {
+            if (turn === currentTurn) pending.set(undefined);
+          }, 1500);
       })
       .catch((problem: unknown) => {
         if (turn !== currentTurn) return;
         pending.set(undefined);
-        // A refusal is said by its code where the client has the words for it (the global
-        // Leader's door keeps who it is with: `global_leader_chat`).
         showToast({
           title: uiText("saveFailed"),
           body: problemText(problem, host.names),
@@ -121,6 +124,9 @@ export function StewardMenu(props: {
             onPress: () => choose(agentId),
           },
         });
+      })
+      .finally(() => {
+        if (turn === currentTurn) props.onSwitching?.(false);
       });
   }
   // A chat of several picks a steward among the members it has, or none at all. A bot's one seat
@@ -166,14 +172,34 @@ export function StewardMenu(props: {
   const hovered = signal(false);
   const open = signal(false);
   const tone = () => (hovered() || open() ? "ink" : "muted");
-  const line = () => props.appearance === "line";
+  const inComposer = () => props.appearance === "composer";
+  const machines = () => host.list<MachineView>("machines");
+  const machine = (id: string) => {
+    const machineId = host.agent(id)?.machineId;
+    return machines().find((one) =>
+      machineId ? one.id === machineId : one.kind === "primary",
+    );
+  };
+  const offline = (id: string) => {
+    const target = machine(id);
+    return inComposer() && target?.kind === "ssh" && target.status !== "online";
+  };
+  const location = (id: string) => {
+    const target = machine(id);
+    if (!inComposer() || !target || machines().length < 2) return "";
+    const name =
+      target.kind === "primary" ? uiText("sshHostThisComputer") : target.name;
+    return offline(id) ? name + " · " + uiText("machineOffline") : name;
+  };
   /** Who answers a chat of one, even before a steward is named: its only member. */
   const answering = () => activeSteward() ?? props.members[0]?.agentId;
   const answeringName = () => host.agent(answering())?.name ?? uiText("agent");
-  const lineHeight = () => (props.phone ? control.touch : control.lg);
+
   return (
     <MenuFrame
       scroll
+      disabled={props.disabled}
+      align={inComposer() ? "end" : "start"}
       onOpenChange={open.set}
       popupStyle={{
         width: menuWidth,
@@ -182,54 +208,44 @@ export function StewardMenu(props: {
         backgroundColor: c().canvas,
       }}
       trigger={
-        line() ? (
+        inComposer() ? (
           <View
+            testID="composer-agent-picker"
+            accessibilityLabel={uiText(
+              props.leader ? "switchLeaderAgent" : "switchAgent",
+            )}
+            accessibilityState={{ disabled: !!props.disabled }}
+            focusVisibleStyle={focusRing(c())}
+            hoverStyle={
+              canHover ? { backgroundColor: c().selected } : undefined
+            }
             style={{
               ...row,
-              alignItems: "center",
-              gap: space[8],
+              height: props.phone ? control.touch : control.sm,
               minWidth: 0,
+              maxWidth: menuWidth,
               flexShrink: 1,
+              paddingHorizontal: space[8],
+              gap: space[4],
+              borderRadius: corner(skin(), "md"),
+              backgroundColor: open() ? c().selected : undefined,
+              opacity: props.disabled ? opacity.disabled : 1,
+              cursor: props.disabled ? "default" : "pointer",
             }}
           >
+            <AgentFace id={answering()} size={avatar.sm} />
             <Label
               variant="small"
-              tone="muted"
               lines={1}
               style={{ flexShrink: 1, minWidth: 0 }}
             >
-              {uiText("answeredBy", { name: answeringName() })}
+              {answeringName()}
             </Label>
-            <View
-              accessibilityLabel={uiText("switchAgent")}
-              onMouseEnter={() => hovered.set(canHover)}
-              onMouseLeave={() => hovered.set(false)}
-              hoverStyle={canHover ? { borderColor: c().strong } : undefined}
-              expandedStyle={{ borderColor: c().strong }}
-              focusVisibleStyle={focusRing(c())}
-              style={{
-                ...row,
-                height: lineHeight(),
-                minWidth: lineHeight(),
-                flexShrink: 0,
-                alignItems: "center",
-                justifyContent: "center",
-                paddingHorizontal: space[12],
-                borderWidth: 1,
-                borderRadius: corner(skin(), "pill"),
-                borderColor: open() ? c().strong : c().border,
-                ...buttonFace(skin(), c(), false, open(), hovered()),
-                cursor: "pointer",
-              }}
-            >
-              <Label variant="small" lines={1}>
-                {uiText("switchAgent")}
-              </Label>
-            </View>
+            <Icon name="down" size={icon.sm} tone="muted" />
           </View>
         ) : (
           <View
-            accessibilityLabel={props.label ?? uiText("steward2")}
+            accessibilityLabel={uiText("steward2")}
             hitSlop={touchSlop(control.sm)}
             onMouseEnter={() => hovered.set(canHover)}
             onMouseLeave={() => hovered.set(false)}
@@ -273,6 +289,8 @@ export function StewardMenu(props: {
           <MenuRow
             role="menuitemradio"
             checked={id() === activeSteward()}
+            description={location(id())}
+            disabled={offline(id()) || props.disabled}
             label={host.agent(id())?.name ?? uiText("agent")}
             style={itemStyle()}
             onSelect={() => choose(id())}
@@ -281,15 +299,25 @@ export function StewardMenu(props: {
             <Label variant="caption" lines={1} style={{ flex: 1, minWidth: 0 }}>
               {host.agent(id())?.name ?? uiText("agent")}
             </Label>
+            <If when={location(id())}>
+              <Label
+                variant="caption"
+                tone="muted"
+                lines={1}
+                style={{ flexShrink: 1 }}
+              >
+                {location(id())}
+              </Label>
+            </If>
             <If when={id() === activeSteward()}>
               <Icon name="check" size={icon.sm} />
             </If>
           </MenuRow>
         )}
       </Each>
-      <MenuRule style={{ height: 1, backgroundColor: c().border }} />
       {/* A bot has one agent, and clearing its seat would leave nobody to answer. */}
       <If when={plural()}>
+        <MenuRule style={{ height: 1, backgroundColor: c().border }} />
         <MenuRow
           role="menuitemradio"
           checked={!activeSteward()}

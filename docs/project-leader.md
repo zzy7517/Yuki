@@ -69,7 +69,9 @@
 - **全局 Leader** 拥有一条长期会话，主机用 `leader.globalChat` 保存它的 ID。首页优先复用已绑定的聊天和历史。
   首次打开且从未绑定时，主机优先选本机默认智能体，或使用本机唯一的普通智能体。其他情况由用户选择。SSH 智能体必须显式选择。
   主机在一个事务内新建独立的自由聊天并绑定，多个窗口同时打开也只建一条。打开首页不会发送消息或启动模型。
-  用户仍可在自由聊天的信息面板中更换或取消绑定。取消后保留原聊天，下次进入首页需手动选择。绑定期间不能归档或换掉该聊天的智能体。
+  界面上称为「Leader」。在输入框底部点击智能体名称，可切换至本机或在线 SSH 主机的普通智能体。菜单同时列出机器名称和离线状态。
+  切换保留聊天 ID、历史和草稿。新智能体在自己的工作目录开启新运行时会话，下次发送消息时按自由聊天的规则接收历史。原有执行任务继续独立运行。
+  输入框里的切换操作只在聊天空闲时可用。用户仍可在自由聊天的信息面板中更换或取消绑定。取消后保留原聊天，下次进入首页需手动选择。绑定期间不能归档聊天。
 - Leader、Worker 是职责，不是新的智能体类型。同一个智能体可以同时是全局 Leader、多个项目的 Leader、任务的执行者，
   三种身份的上下文互不相通。
 
@@ -182,6 +184,7 @@ occupied:   () => { projectId: string; agentId: string; conversationId: string; 
 | `conversations.send`                                      | 多一种寻址：`{ projectId, main: true, text, … }`（不给 `conversationId`） | **原子**：主聊天不存在就在写消息的同一个事务里建。任何校验不过（Leader 缺失、忙碌、没目录）什么都不建。回答同普通 `send`，`message.conversationId` 是主聊天的 id。主聊天被归档了之后又从项目发来消息：它**随这条消息恢复**（项目的门就是这一条聊天，不会另建第二条）；消息被拒时它留在归档里 |
 | `conversations.send` 的 `mentions`                        | 智能体 **ID** 数组，按 ID 去重                                            | 点名的对象不必是「成员」。给了 `mentions` 就只交给被点名的；无效 ID 整条拒绝，不回退到 Leader                                                                                                                                                                                                |
 | `conversations.ensureGlobalLeader`                        | `{ agentId?: string }`                                                    | `{ globalLeader: { conversationId, agentId } }`。已有绑定时始终复用，即使请求指定了其他智能体。                                                                                                                                                                                              |
+| `conversations.switchGlobalLeader` | `{ conversationId, previousAgentId, agentId }` | 保留当前 Leader 聊天，返回 `{ globalLeader: { conversationId, agentId } }`。已有回复时拒绝 `leader_busy`，绑定已变化时拒绝 `leader_changed`。 |
 | `conversations.setGlobalLeader` **新增**                  | `{ conversationId: string \| null }`                                      | `{ globalLeader: { conversationId, agentId } \| null }`。仅接受未归档且属于普通智能体的自由聊天                                                                                                                                                                                              |
 | `conversations.resetContext`                              | `{ conversationId, scope?: "project" }`                                   | 共享上下文的项目聊天必须带 `scope: "project"`，否则拒绝 `shared_context_confirm` 并在 `params.conversations` 里列出会受影响的聊天 id（逗号分隔）                                                                                                                                             |
 | `collaboration.list` **新增**                             | `{ projectId?, conversationId?, taskId? }`                                | `{ requests: AgentRequestView[] }`，新的在前，最多 200 条；按项目、聊天或任务筛，它发出或收到的都算                                                                                                                                                                                          |
@@ -212,7 +215,7 @@ occupied:   () => { projectId: string; agentId: string; conversationId: string; 
 | `project_archived`         | 往已归档项目里发第一条消息、建主聊天                               | `projectId`                                                        | 「项目已归档」→ 去项目页恢复                           |
 | `leader_is_project_wide`   | 老客户端对项目聊天 `setSteward`                                    | —                                                                  | 升级提示                                               |
 | `global_leader_required`   | 首页无法自动选择智能体                                             | —                                                                  | 选择或创建全局 Leader                                  |
-| `global_leader_chat`       | 归档全局会话、替换或删除其智能体                                   | `conversationId`                                                   | 「先在设置里更换或取消全局 Leader」                    |
+| `global_leader_chat`       | 归档 Leader 会话、用 `setSteward` 替换或删除其智能体                                   | `conversationId`                                                   | 「先在设置里更换或取消 Leader」                    |
 | `not_a_free_chat`          | `setGlobalLeader` 指向的不是「有一位智能体的自由聊天」             | `conversationId`                                                   | 「请选一条自由聊天」                                   |
 | `agent_is_leader`          | 删除的智能体还是某些项目的 Leader                                  | `projects`（逗号分隔）                                             | 「先给这些项目改派 Leader」                            |
 | `shared_context`           | 对共享上下文的项目聊天做编辑重跑（`rewind`）                       | —                                                                  | 不给入口；提示「发一条新消息说明要改什么」             |

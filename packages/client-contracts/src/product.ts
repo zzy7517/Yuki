@@ -1601,6 +1601,12 @@ export interface ConversationArgs {
    * (`global_leader_required`). A remote agent always requires an explicit choice.
    */
   ensureGlobalLeader: { agentId?: string };
+  /** Replace the agent in the existing Leader chat only if its binding still matches. */
+  switchGlobalLeader: {
+    conversationId: string;
+    previousAgentId: string;
+    agentId: string;
+  };
   /**
    * The free chat that is the global Leader's door, or none. Only a live free chat can be it; the chat
    * itself is not copied or moved.
@@ -1731,6 +1737,7 @@ export interface ConversationResults {
   retract: { retracted: boolean; message?: MessageView };
   resetContext: { cleared: number; conversations: string[] };
   ensureGlobalLeader: { globalLeader: GlobalLeaderView };
+  switchGlobalLeader: { globalLeader: GlobalLeaderView };
   setGlobalLeader: { globalLeader: GlobalLeaderView | null };
   answerAsk: { answered: boolean };
   recall: { conversationId: string; recalled: boolean };

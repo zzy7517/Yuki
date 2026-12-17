@@ -12,6 +12,7 @@ export type LeaderRefusal =
   | { code: "unknown_mention"; agentId?: string }
   | { code: "project_has_no_directory"; projectId?: string }
   | { code: "leader_is_project_wide" }
+  | { code: "leader_busy" | "leader_changed" }
   | { code: "global_leader_chat"; conversationId?: string }
   | { code: "not_a_free_chat"; conversationId?: string }
   | { code: "agent_is_leader"; projects: string[] }
@@ -63,6 +64,10 @@ export function leaderRefusal(problem: unknown): LeaderRefusal | undefined {
       };
     case "leader_is_project_wide":
       return { code: "leader_is_project_wide" };
+    case "leader_busy":
+      return { code: "leader_busy" };
+    case "leader_changed":
+      return { code: "leader_changed" };
     case "global_leader_chat":
       return {
         code: "global_leader_chat",
@@ -133,6 +138,10 @@ export function leaderRefusalText(
       return uiText("noFolderTitle");
     case "leader_is_project_wide":
       return uiText("leaderProjectWide");
+    case "leader_busy":
+      return uiText("leaderSwitchBusy");
+    case "leader_changed":
+      return uiText("leaderSwitchChanged");
     case "global_leader_chat":
       return uiText("globalLeaderChatRefused");
     case "not_a_free_chat":
