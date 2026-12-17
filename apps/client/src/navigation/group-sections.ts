@@ -1,3 +1,4 @@
+import { isActiveRunStatus } from "@eta/client-contracts";
 import type {
   BoardTaskView,
   CaptainOperationView,
@@ -109,11 +110,7 @@ export function groupAttention(
       });
     if (taskNeedsAttention(task))
       note(task.conversationId, "reviews", task.updatedAt);
-    else if (
-      task.runStatus === "queued" ||
-      task.runStatus === "starting" ||
-      task.runStatus === "running"
-    )
+    else if (isActiveRunStatus(task.runStatus))
       note(task.conversationId, "runs", task.runStartedAt ?? task.updatedAt);
   }
   return map;

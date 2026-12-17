@@ -47,7 +47,7 @@ const TASK_WORKSPACE_MODES = ["worktree", "local"] as const;
 export type TaskBaseBranch = string | null;
 export type TaskWorkspaceMode = (typeof TASK_WORKSPACE_MODES)[number];
 
-/** A run is active while it starts or works; the rest are over. */
+/** A run waits, executes, then ends. */
 const TASK_RUN_STATUSES = [
   "queued",
   "starting",
@@ -57,6 +57,19 @@ const TASK_RUN_STATUSES = [
   "interrupted",
 ] as const;
 export type TaskRunStatus = (typeof TASK_RUN_STATUSES)[number];
+
+/** Starting and running occupy a machine. A queued run is active but still waiting. */
+export function isExecutingRunStatus(
+  status: TaskRunStatus | null | undefined,
+): boolean {
+  return status === "starting" || status === "running";
+}
+
+export function isActiveRunStatus(
+  status: TaskRunStatus | null | undefined,
+): boolean {
+  return status === "queued" || isExecutingRunStatus(status);
+}
 
 /**
  * How a comment reaches an agent that is already running. `steer` joins the turn in flight (and
@@ -124,6 +137,17 @@ export interface TaskDependencyView {
 export interface TaskActor {
   kind: "user" | "agent" | "system";
   agentId: string | null;
+}
+
+/**
+ * The agent that executes a task: the assignee when one was named (a draft can be written on
+ * someone else's behalf), else the maker. (eta's `executorOf`, MIT.)
+ */
+export function executorOf(task: {
+  assigneeAgentId?: string | null;
+  createdBy?: Pick<TaskActor, "agentId">;
+}): string | null {
+  return task.assigneeAgentId ?? task.createdBy?.agentId ?? null;
 }
 
 /** A task as the board lists it. */

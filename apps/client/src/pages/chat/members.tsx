@@ -43,7 +43,6 @@ import {
 import { formatLocale, uiText } from "../../i18n";
 import {
   agentAllowedOnMachine,
-  agentsOnMachine,
   onlyOnMachineNote,
 } from "../../services/agent-machine";
 import { runtimeName } from "../../services/machine-refusal";
@@ -157,13 +156,12 @@ export function StewardMenu(props: {
       ids.push(id);
     };
     for (const member of props.members) add(member.agentId);
-    const primary = machines().find((one) => one.kind === "primary")?.id;
-    const eligible = props.projectChat
-      ? agentsOnMachine(host.people(), machineId, primary)
-      : host
-          .people()
-          .filter((agent) => agentAllowedOnMachine(agent, machineId));
-    for (const agent of eligible) add(agent.id);
+    for (const agent of host.people()) {
+      // In a general (`agent_home`) chat, switching steward migrates the conversation to the
+      // incoming agent's own `agent_home`, so all available agents are eligible.
+      if (!agentAllowedOnMachine(agent, machineId, host.primaryId())) continue;
+      add(agent.id);
+    }
     return ids;
   };
   const itemStyle = () => ({
@@ -379,7 +377,10 @@ export function InviteAgents(props: {
     const machineId = projectMachineId();
     return selected().filter((id) => {
       const found = candidates().find((agent) => agent.id === id);
-      return found !== undefined && agentAllowedOnMachine(found, machineId);
+      return (
+        found !== undefined &&
+        agentAllowedOnMachine(found, machineId, host.primaryId())
+      );
     });
   };
   async function invite() {

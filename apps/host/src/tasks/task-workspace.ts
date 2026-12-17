@@ -12,6 +12,7 @@ import type {
   WorkspaceFileView,
   WorkspaceStatusView,
 } from "@eta/client-contracts";
+import { executorOf } from "@eta/client-contracts";
 import type { MachineOf } from "../machine-work";
 import { Refusal } from "../wire";
 import { listFiles, readWorkspaceFile } from "./workspace-files";
@@ -322,7 +323,7 @@ export class TaskWorkspace {
         throw unavailable();
       project = holder;
       directory = found;
-      const agent = task.assigneeAgentId ?? task.createdBy?.agentId;
+      const agent = executorOf(task);
       agents = agent ? [agent] : [];
       if (task.workspaceMode === "local") {
         if (bound?.path && bound.path !== directory.path) throw unavailable();

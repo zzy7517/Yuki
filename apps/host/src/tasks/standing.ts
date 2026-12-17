@@ -8,6 +8,7 @@
  * queued behind another is not failed, and an open count is not a count of what needs the person
  * (that is the inbox's). Nothing here writes, wakes anybody or moves a mark.
  */
+import { isExecutingRunStatus } from "@eta/client-contracts";
 import type { BoardTaskStatus, TaskRunStatus } from "@eta/client-contracts";
 import type { ProjectRecord } from "../projects";
 
@@ -62,8 +63,7 @@ export interface StandingOf {
  */
 export function standingOf(task: StandingOf): Standing | undefined {
   if (task.status === "done" || task.status === "cancelled") return undefined;
-  if (task.runStatus === "starting" || task.runStatus === "running")
-    return "running";
+  if (isExecutingRunStatus(task.runStatus)) return "running";
   if (task.runStatus === "queued") return "queued";
   if (task.status === "blocked" || (task.waitingOn?.length ?? 0) > 0)
     return "waiting";

@@ -21,11 +21,13 @@ test("a task in progress says its run is running only while it is; once stopped,
   // A dot before the line marks a run that is under way, and only such a run: not one stopped,
   // failed, done or waiting.
   const dot = (id: string) => app.viewStyle(`id:run-dot:${id}`) ?? null;
+  expect(dot("t8")).toBeNull();
   expect(dot("t1")).not.toBeNull();
   expect(dot("t5")).not.toBeNull();
   for (const id of ["t2", "t3", "t4", "t6", "t7"]) expect(dot(id)).toBeNull();
   // The card says the run's state above its title.
   const stateAbove = (title: string) => texts[texts.indexOf(title) - 1];
+  expect(stateAbove("Never ran")).toBe("In progress");
   expect(stateAbove("Stopped mid-way")).toBe("Stopped");
   expect(stateAbove("Failed outright")).toBe("Failed");
   expect(stateAbove("Done without a word")).toBe("Done");
@@ -44,6 +46,7 @@ test("in Chinese", async () => {
   const texts = app.texts();
   expect(texts.filter((text) => text === "运行中 1 分钟").length).toBe(2);
   const stateAbove = (title: string) => texts[texts.indexOf(title) - 1];
+  expect(stateAbove("Never ran")).toBe("进行中");
   expect(stateAbove("Stopped mid-way")).toBe("已停止");
   expect(stateAbove("Failed outright")).toBe("失败");
   expect(stateAbove("Done without a word")).toBe("已完成");
