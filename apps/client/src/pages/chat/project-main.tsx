@@ -35,6 +35,7 @@ import {
   hasProjectChats,
   coordinationMachines,
   projectChatLocation,
+  projectSwitchAgents,
 } from "../../services/project-chats";
 import { ProjectNotices } from "./project-notices";
 import {
@@ -120,6 +121,8 @@ export function ProjectMainChat(props: {
   /** A tablet's list is folded away: the button that brings it back, before the title. */
   onExpandList?: () => void;
   attachExpandList?: (node: ViewRef | null) => void;
+  /** Opens that agent's own chat. Choosing the Leader before a chat exists stays on this page. */
+  onOpenAgent?: (projectId: string, agentId: string) => void | Promise<void>;
   contentWidth?: number;
   alignComposer?: boolean;
 }) {
@@ -145,6 +148,10 @@ export function ProjectMainChat(props: {
     />
   );
   const leader = () => project().leaderAgentId ?? null;
+  const switchAgents = () =>
+    props.onOpenAgent && hasProjectChats(host)
+      ? projectSwitchAgents(host, project(), leader()).map((agent) => agent.id)
+      : [];
   const addressable = computed(() =>
     hasProjectChats(host) ? undefined : projectRecipients(host, project()),
   );
@@ -244,6 +251,13 @@ export function ProjectMainChat(props: {
           name={project().name}
           members={[]}
           leader={leader()}
+          agentPicker={switchAgents().length > 0 ? "project" : undefined}
+          switchAgents={switchAgents()}
+          onRelocate={(agentId) => {
+            if (leader() && agentId === leader()) return;
+            return props.onOpenAgent?.(project().id, agentId);
+          }}
+          main
           group={!hasProjectChats(host)}
           type="project"
           projectId={project().id}

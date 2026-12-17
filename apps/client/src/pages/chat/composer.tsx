@@ -94,7 +94,13 @@ import { deliveries } from "./outbox";
 import { addressedIn, type Addressing } from "./addressing";
 
 interface ComposerProps {
-  agentPicker?: "leader" | "chat" | undefined;
+  agentPicker?: "leader" | "chat" | "project" | undefined;
+  /** Agents the project picker can open. Ignored unless `agentPicker` is `"project"`. */
+  switchAgents?: readonly string[];
+  /** Opens that agent's own project chat. The chat on screen keeps its recipient. */
+  onRelocate?: (agentId: string) => void | Promise<void>;
+  /** This send is the project entry, so it must still name the current Leader. */
+  main?: boolean;
   draft?: ReturnType<typeof openComposerDraft>;
   id: string;
   name: string;
@@ -789,7 +795,10 @@ function ComposerBody(
           {
             id: crypto.randomUUID(),
             text: sent.text,
-            ...(singleLeader(host) && props.type === "project" && props.leader
+            ...(singleLeader(host) &&
+            props.main &&
+            props.type === "project" &&
+            props.leader
               ? { expectedLeaderId: props.leader }
               : {}),
             blocks: sent.blocks,
@@ -1241,11 +1250,22 @@ function ComposerBody(
                   members={props.members}
                   current={props.leader}
                   leader={props.agentPicker === "leader"}
+                  candidates={
+                    props.agentPicker === "project"
+                      ? props.switchAgents
+                      : undefined
+                  }
+                  onRelocate={
+                    props.agentPicker === "project"
+                      ? props.onRelocate
+                      : undefined
+                  }
                   disabled={
                     blocked() ||
                     switching() ||
-                    props.writing ||
-                    !!outgoing().length
+                    (props.agentPicker === "project"
+                      ? false
+                      : props.writing || !!outgoing().length)
                   }
                   onSwitching={switching.set}
                   onChosen={(id) => {

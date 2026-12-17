@@ -1183,7 +1183,7 @@ test("tablet home stays reachable after switching to a project", async () => {
   await app.waitFor("text:Hi.");
 });
 
-test("direct projects open the Leader without topic controls or a recipient picker", async () => {
+test("direct projects open the Leader without topic controls, and the composer names who answers", async () => {
   const app = await workspace({
     address: "direct-project",
     conversation: "main-site",
@@ -1193,7 +1193,8 @@ test("direct projects open the Leader without topic controls or a recipient pick
   expect(app.shows(side + "label:Pricing page")).toBe(false);
   expect(app.shows(side + "label:Zed")).toBe(false);
   expect(app.shows(side + "label:Captain")).toBe(false);
-  expect(app.shows("id:conversation-composer >> label:Ada")).toBe(false);
+  expect(app.shows("id:composer-agent-picker >> text:Ada")).toBe(true);
+  expect(app.shows("id:conversation-composer >> label:Switch")).toBe(true);
   expect(app.shows("id:shared-context-note")).toBe(false);
   await app.press(side + "label:Project actions >> nth=0");
   await app.waitFor("label:Project settings…");
@@ -1266,6 +1267,7 @@ test("direct projects reuse one Worker chat, keep it separate from Leader and do
   expect(app.shows("text:site · Ben")).toBe(true);
   expect(app.shows("label:Leader: Ben")).toBe(false);
   expect(app.shows("label:Leader: Ada")).toBe(false);
+  expect(app.shows("id:composer-agent-picker >> text:Ben")).toBe(true);
   expect(app.shows("id:conversation-composer >> label:Ada")).toBe(false);
   await app.press(side + "label:site");
   await app.waitFor("text:Looking at it now.");
@@ -1335,6 +1337,37 @@ test("direct projects clear only the selected agent’s context and identify aff
   expect(calls(app).some((call) => call.includes('"scope":"project"'))).toBe(
     false,
   );
+});
+
+test("Leader and Worker project chats switch to the other agent's own chat", async () => {
+  const app = await workspace({
+    address: "direct-project-single-leader-global-home-bound",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  const picker = "id:conversation-composer >> label:Switch";
+  await app.press(picker);
+  await app.waitFor("role:menuitemradio[Ben]");
+  expect(app.shows("role:menuitemradio[Zed]")).toBe(false);
+  expect(app.shows("role:menuitemradio[Captain]")).toBe(false);
+  await app.press("role:menuitemradio[Ben]");
+  await app.waitFor("text:Private chat with ben");
+  expect(app.shows("text:This conversation is read-only")).toBe(false);
+  expect(app.shows(input)).toBe(true);
+  expect(app.shows("id:composer-agent-picker >> text:Ben")).toBe(true);
+  await app.press(picker);
+  await app.press("role:menuitemradio[Ada]");
+  await app.waitFor("text:Looking at it now.");
+  expect(app.shows("id:composer-agent-picker >> text:Ada")).toBe(true);
+  expect(called(app, "call:conversations.setSteward")).toBe(false);
+  expect(called(app, "call:conversations.switchGlobalLeader")).toBe(false);
+  expect(
+    calls(app).filter((call) =>
+      call.startsWith("call:conversations.openProjectChat"),
+    ),
+  ).toEqual([
+    'call:conversations.openProjectChat {"projectId":"site","agentId":"ben"}',
+  ]);
 });
 
 test("single Leader on desktop lists tasks and old chats directly under the project", async () => {

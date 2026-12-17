@@ -69,6 +69,9 @@ export function StewardMenu(props: {
   appearance?: "seat" | "caption" | "composer";
   phone?: boolean;
   leader?: boolean;
+  /** When set, these are the only rows, and choosing one relocates instead of renaming the seat. */
+  candidates?: readonly string[];
+  onRelocate?: (agentId: string) => void | Promise<void>;
   disabled?: boolean;
   onSwitching?: (busy: boolean) => void;
   onChosen?: (agentId: string) => void;
@@ -83,6 +86,28 @@ export function StewardMenu(props: {
   function choose(agentId: string | null) {
     if (props.disabled) return;
     if (agentId === activeSteward()) return;
+    if (props.onRelocate) {
+      if (!agentId) return;
+      const currentTurn = ++turn;
+      props.onSwitching?.(true);
+      void Promise.resolve(props.onRelocate(agentId))
+        .catch((problem: unknown) => {
+          if (turn !== currentTurn) return;
+          showToast({
+            title: uiText("saveFailed"),
+            body: problemText(problem, host.names),
+            tone: "red",
+            action: {
+              label: uiText("retry"),
+              onPress: () => choose(agentId),
+            },
+          });
+        })
+        .finally(() => {
+          if (turn === currentTurn) props.onSwitching?.(false);
+        });
+      return;
+    }
     const previousAgentId = props.current;
     const changeLeader =
       props.leader && previousAgentId != null && agentId != null;
@@ -132,8 +157,9 @@ export function StewardMenu(props: {
   // A chat of several picks a steward among the members it has, or none at all. A bot's one seat
   // can be handed to any agent this chat's machine allows, not only whoever sits in it now;
   // current members stay first, so the person already here is the first choice.
-  const plural = () => props.members.length > 1;
+  const plural = () => props.members.length > 1 && !props.onRelocate;
   const choices = () => {
+    if (props.candidates) return [...props.candidates];
     if (plural()) return props.members.map((member) => member.agentId);
     const conversation = host
       .conversations()

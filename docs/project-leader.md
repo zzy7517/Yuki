@@ -6,7 +6,7 @@
 
 - 客户端点击项目名，打开当前 Leader 的单聊。没有记录时先展示输入框，首条消息通过 `conversations.send({projectId, main: true, ...})` 创建。
 - 选择 Worker 时调用 `conversations.openProjectChat({projectId, agentId})`，返回 `{conversation}`。同一个项目与智能体只对应一个聊天 ID。归档后再打开可恢复。
-- 项目单聊的 `directAgentId` 是固定收件人。`leaderId` 表示默认回复者。权限始终按项目的 `leaderAgentId` 计算。未绑定收件人的旧话题在新版客户端只读。
+- 项目单聊的 `directAgentId` 是固定收件人。输入框里换人会打开对方在该项目的单聊，不改当前这条的收件人。`leaderId` 表示默认回复者。权限始终按项目的 `leaderAgentId` 计算。未绑定收件人的旧话题在新版客户端只读。跟随首页的项目里，发给某位智能体自己的单聊仍然送达该智能体；`expectedLeaderId` 只约束按主聊天入口（`main: true`）发出的消息。
 - `effective_conversation_directory` 为单聊读取项目当前的目录顺序，为历史话题和任务读取原有绑定。修改目录请调用项目操作。多个目录时由 `prepareProjectWorkspace` 在项目所在机器创建链接，统一工作空间作为 `cwd`，所有原路径作为 `additionalDirectories`。任务的执行范围仍按自己的工作区确定。
 
 ## 迁移 0038 与兼容行为

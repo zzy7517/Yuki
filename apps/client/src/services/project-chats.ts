@@ -1,10 +1,12 @@
 import type {
+  AgentView,
   ConversationSummary,
   MachineView,
   ProjectView,
 } from "@eta/client-contracts";
 import { mentionLabel } from "@eta/client-contracts/composer-target";
 import { uiText } from "../i18n";
+import { byAgentName } from "./agent-machine";
 import { addressableAgents } from "./conversation-kind";
 import type { useHost } from "./host";
 
@@ -77,7 +79,33 @@ export function projectChatTitle(host: Host, chat: ConversationSummary) {
   return host.agent(chat.directAgentId)?.name ?? chat.name;
 }
 
-/** Missing agents keep their original timeline, never fall through to the new Leader. */
+/**
+ * Who a project chat can switch to: agents on the project's machine, plus the current
+ * recipient and the project Leader when either coordinates from another machine.
+ */
+export function projectSwitchAgents(
+  host: Host,
+  project: ProjectView,
+  currentId?: string | null,
+): AgentView[] {
+  const primary = host
+    .list<MachineView>("machines")
+    .find((machine) => machine.kind === "primary")?.id;
+  const listed = addressableAgents(host.people(), project.machineId, primary);
+  const seen = new Set(listed.map((agent) => agent.id));
+  const extra: AgentView[] = [];
+  for (const id of [project.leaderAgentId, currentId]) {
+    if (!id || seen.has(id)) continue;
+    const agent = host.agent(id);
+    if (!agent || agent.systemRole) continue;
+    seen.add(agent.id);
+    extra.push(agent);
+  }
+  return [...listed, ...extra].sort(byAgentName);
+}
+
+/** A chat with no bound agent, or whose agent is gone, keeps its timeline and takes no new messages.
+ * A Leader or Worker chat stays open, including after the home Leader changes. */
 export function projectHistory(
   host: Host,
   chat:
@@ -90,11 +118,7 @@ export function projectHistory(
   return (
     hasProjectChats(host) &&
     chat?.type === "project" &&
-    ((singleLeader(host) &&
-      (!chat.isMain ||
-        host.projects().find((one) => one.id === chat.projectId)
-          ?.leaderAgentId !== chat.directAgentId)) ||
-      !chat.directAgentId ||
+    (!chat.directAgentId ||
       (!!host.state().targets.agents && !host.agent(chat.directAgentId)))
   );
 }

@@ -1941,19 +1941,17 @@ export function registerProduct(deps: ProductDeps): Product {
           "bad_args",
           "projectId is for the main chat: say main",
         );
-      // A stale tab cannot address a previous Leader after a switch.
+      // A project entry that still names the previous Leader is not retargeted onto the new one.
+      // A direct chat keeps reaching the agent it is bound to, Leader or Worker.
       const expected = args.optionalString("expectedLeaderId");
       const chat = main
         ? undefined
         : engine.conversations.get(args.string("conversationId"));
       const route = projectId ?? chat?.projectId;
       if (
-        (expected &&
-          route &&
-          projects.require(route).leaderAgentId !== expected) ||
-        (chat?.directAgentId &&
-          !chat.main &&
-          projects.followsHome(chat.projectId))
+        expected &&
+        route &&
+        projects.require(route).leaderAgentId !== expected
       )
         throw new Refusal(
           "leader_changed",
