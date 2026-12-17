@@ -77,7 +77,8 @@ export function projectChatTitle(host: Host, chat: ConversationSummary) {
   return host.agent(chat.directAgentId)?.name ?? chat.name;
 }
 
-/** Missing agents keep their original timeline, never fall through to the new Leader. */
+/** A chat with no bound agent, or whose agent is gone, stays read-only.
+ * A Leader or Worker chat stays writable after the home Leader changes. */
 export function projectHistory(
   host: Host,
   chat:
@@ -90,11 +91,7 @@ export function projectHistory(
   return (
     hasProjectChats(host) &&
     chat?.type === "project" &&
-    ((singleLeader(host) &&
-      (!chat.isMain ||
-        host.projects().find((one) => one.id === chat.projectId)
-          ?.leaderAgentId !== chat.directAgentId)) ||
-      !chat.directAgentId ||
+    (!chat.directAgentId ||
       (!!host.state().targets.agents && !host.agent(chat.directAgentId)))
   );
 }

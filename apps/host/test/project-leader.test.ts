@@ -539,6 +539,19 @@ describe("a project and its Leader", () => {
     const first = await toMain(world, project.id, "Only this project");
     await world.settled(first.chatId, first.sent.replies[0]!.id, "done");
     expect(first.chatId).not.toBe(conversationId);
+    const { conversation: worker } = await world.call<
+      ConversationResults["openProjectChat"]
+    >("conversations", "openProjectChat", {
+      projectId: project.id,
+      agentId: bob.id,
+    });
+    world.client.wire.subscribe(`conversations.${worker.id}`);
+    const toWorker = await world.send({
+      conversationId: worker.id,
+      text: "Bob's own chat",
+    });
+    expect(toWorker.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
+    await world.settled(worker.id, toWorker.replies[0]!.id, "done");
     const { project: empty } = await world.call<ProjectResults["createEmpty"]>(
       "projects",
       "createEmpty",
@@ -552,11 +565,14 @@ describe("a project and its Leader", () => {
       agentId: bob.id,
     });
     expect(projectOf(world, project.id)?.leaderAgentId).toBe(bob.id);
-    expect(projectOf(world, project.id)?.mainConversationId).toBeNull();
-    await refused(
-      world.send({ conversationId: first.chatId, text: "stale" }),
-      "leader_changed",
-    );
+    expect(projectOf(world, project.id)?.mainConversationId).toBe(worker.id);
+    const kept = await world.send({
+      conversationId: first.chatId,
+      text: "Still Ada",
+    });
+    expect(kept.replies.map((reply) => reply.agentId)).toEqual([ada.id]);
+    await world.settled(first.chatId, kept.replies[0]!.id, "done");
+    expect(projectOf(world, project.id)?.leaderAgentId).toBe(bob.id);
     await refused(
       world.call("conversations", "send", {
         projectId: project.id,
