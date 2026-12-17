@@ -839,7 +839,7 @@ describe("what the entry points refuse", () => {
     await world?.stop();
   });
 
-  it("ends the global Leader's door only with an update that stands", async () => {
+  it("protects the global Leader chat from archival until explicitly unbound", async () => {
     world = await World.start({
       runtimes: registryOf(brain().runtime),
     });
@@ -857,11 +857,20 @@ describe("what the entry points refuse", () => {
     await expect(
       world.call("conversations", "update", {
         conversationId: conversation.id,
-        archived: true,
         name: "   ",
       }),
     ).rejects.toMatchObject({ problem: { code: "name_required" } });
     expect(door()).toContain(conversation.id);
+    await expect(
+      world.call("conversations", "update", {
+        conversationId: conversation.id,
+        archived: true,
+      }),
+    ).rejects.toMatchObject({ problem: { code: "global_leader_chat" } });
+    expect(door()).toBe(conversation.id);
+    await world.call("conversations", "setGlobalLeader", {
+      conversationId: null,
+    });
     await world.call("conversations", "update", {
       conversationId: conversation.id,
       archived: true,

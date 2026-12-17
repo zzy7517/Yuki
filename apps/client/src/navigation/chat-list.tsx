@@ -147,6 +147,7 @@ export interface ChatListProps {
   layout: Layout;
   selected: string;
   onConversation: (id: string) => void;
+  onGlobalLeader?: () => void;
   onCreate: CreateChat;
   /** A repeated jump to the same conversation still reveals its folder. */
   locate?: { id: string };
@@ -198,13 +199,18 @@ export function ChatList(
    * other topics. An older host lists every chat under its project, as before.
    */
   const asChat = () => hasLeader(host);
+  const home = () => host.can("conversations.ensureGlobalLeader");
+  const globalLeader = () =>
+    host.section<GlobalLeaderView | null>("conversations", "globalLeader");
+  const door = () => globalLeader()?.conversationId;
+  const pinned = (id: string) => home() && door() === id;
   // Only a navigation event can undo a manual fold or change a user's filter.
   let followed = "";
   let lastJump: ChatListProps["locate"];
   effect(() => {
     const id = props.selected;
     const jump = props.locate?.id === id ? props.locate : undefined;
-    if (!id) {
+    if (!id || pinned(id)) {
       followed = "";
       return;
     }
@@ -235,7 +241,10 @@ export function ChatList(
   const live = () =>
     host
       .conversations()
-      .filter((group) => !group.archived && group.kind === "group");
+      .filter(
+        (group) =>
+          !group.archived && group.kind === "group" && !pinned(group.id),
+      );
   const attention = computed(() =>
     groupAttention(
       host.pending(),
@@ -420,10 +429,6 @@ export function ChatList(
       : undefined,
   );
   const searchingNow = () => !!query().trim();
-  /** The free chat that is the global Leader's door, as the host has it: its row says so (§4: it is told from the others). */
-  const door = () =>
-    host.section<GlobalLeaderView | null>("conversations", "globalLeader")
-      ?.conversationId;
   /** A project's chat on this host works in folders of its own: they are changed from its row's menu. */
   const hasFolders = (chat: ConversationSummary) =>
     asChat() && chat.type === "project" && host.can("conversations.update");
@@ -511,7 +516,11 @@ export function ChatList(
     };
     return (
       <GroupRow
-        group={group()}
+        group={
+          pinned(group().id)
+            ? { ...group(), name: uiText("globalLeader") }
+            : group()
+        }
         project={context()}
         layout={props.layout}
         collapsed={props.collapsed}
@@ -524,7 +533,13 @@ export function ChatList(
         locate={props.locate}
         branch={Boolean(branch)}
         continues={branch?.continues()}
-        note={door() === group().id ? uiText("globalLeader") : undefined}
+        note={
+          pinned(group().id)
+            ? host.agent(globalLeader()?.agentId)?.name
+            : door() === group().id
+              ? uiText("globalLeader")
+              : undefined
+        }
         selected={props.selected === group().id}
         onPress={() => props.onConversation(group().id)}
         onMenu={(at) => menu.set({ id: group().id, at })}
@@ -538,6 +553,7 @@ export function ChatList(
         <If when={menu()?.id === group().id ? menu() : undefined}>
           {(open) => (
             <GroupMenu
+              pinned={pinned(group().id)}
               group={group()}
               at={open().at}
               onClose={() => menu.set(undefined)}
@@ -875,6 +891,31 @@ export function ChatList(
             </If>
           </View>
         </If>
+        <If when={home()}>
+          <View
+            style={{
+              flexShrink: 0,
+              borderBottomWidth: phone() ? 0 : 1,
+              borderColor: c().border,
+            }}
+          >
+            <If
+              when={host.conversation(door())}
+              else={
+                <Button
+                  label={uiText("globalLeader")}
+                  icon="chat"
+                  iconOnly={props.collapsed}
+                  tone="ghost"
+                  size={phone() ? control.touch : control.md}
+                  onPress={() => props.onGlobalLeader?.()}
+                />
+              }
+            >
+              {(chat) => rowOf(chat, false)}
+            </If>
+          </View>
+        </If>
         <SmoothScroll style={grow} scrollbar={false}>
           {/* Phone search and the collapsed rail read flat. The full list includes archived chats. */}
           <If when={searchingNow()}>
@@ -911,7 +952,7 @@ export function ChatList(
           </If>
           <If when={!searchingNow() && !props.collapsed}>
             {sectionsView()}
-            <If when={live().length === 0}>
+            <If when={live().length === 0 && !home()}>
               <EmptyState
                 size="row"
                 status={load.shown()}

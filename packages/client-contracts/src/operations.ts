@@ -91,6 +91,7 @@ export const OPERATION_ACTIONS = {
     "dictation",
     "inventory",
     "resetContext",
+    "ensureGlobalLeader",
     "setGlobalLeader",
     "answerAsk",
     "retry",

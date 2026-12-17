@@ -57,6 +57,7 @@ const followThreshold = 2;
 const followHold = 150;
 
 export function ConversationTimeline(props: {
+  globalLeader?: boolean;
   /** Every project the group is bound to, the first first, for the form that confirms a draft. */
   projectNames?: string[];
   title: string;
@@ -559,7 +560,10 @@ export function ConversationTimeline(props: {
           )}
           empty={() =>
             !props.captain && greetingOf() ? (
-              <ChatGreeting agentId={greetingOf()!} />
+              <ChatGreeting
+                agentId={greetingOf()!}
+                globalLeader={props.globalLeader}
+              />
             ) : (
               <EmptyState
                 size="page"
@@ -736,6 +740,7 @@ export function ConversationTimeline(props: {
  * opener to suggest — an agent has no conversation-starter field.
  */
 export function ChatGreeting(props: {
+  globalLeader?: boolean;
   agentId: string;
   directory?: string | undefined;
 }) {
@@ -759,6 +764,11 @@ export function ChatGreeting(props: {
       >
         {uiText("chatWithAgent", { name: name() })}
       </Label>
+      <If when={props.globalLeader}>
+        <Label variant="small" tone="muted" style={{ textAlign: "center" }}>
+          {uiText("globalLeaderGreeting")}
+        </Label>
+      </If>
       <If when={props.directory}>
         <View style={{ ...row, gap: space[4], maxWidth: "100%" }}>
           <Icon name="folder" size={icon.md} tone="muted" />

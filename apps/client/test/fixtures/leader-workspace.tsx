@@ -409,6 +409,9 @@ const ops = [
   "conversations.resetContext",
   "conversations.commands",
   "conversations.setGlobalLeader",
+  ...(address.includes("global-home")
+    ? ["conversations.ensureGlobalLeader"]
+    : []),
   "collaboration.list",
   "collaboration.cancel",
 ];
@@ -475,7 +478,12 @@ function Fixture(props: { skin: PaletteId }) {
   const globalLeader = signal<{
     conversationId: string;
     agentId: string;
-  } | null>(null);
+  } | null>(
+    address.includes("global-home-bound")
+      ? { conversationId: "free-ada", agentId: "ada" }
+      : null,
+  );
+  let finishHome: (() => void) | undefined;
   /** The host's requests, newest first; one taken back stays in the list as cancelled. */
   const requests = signal<AgentRequestView[]>(
     address.includes("request-working") ? [workingRequest, request] : [request],
@@ -684,6 +692,31 @@ function Fixture(props: { skin: PaletteId }) {
       sync();
       return projects().find((one) => one.id === args.projectId) as T;
     }
+    if (target === "conversations" && action === "ensureGlobalLeader") {
+      if (address.includes("global-home-pick") && !args.agentId)
+        throw new WireError("server", "Choose an agent", {
+          code: "global_leader_required",
+        });
+      if (address.includes("global-home-wait"))
+        await new Promise<void>((resolve) => {
+          finishHome = resolve;
+        });
+      const of = info("global-ada", "home-ada", "Ada", freeAbilities, "free");
+      chats.update((all) => [...all, summary(of, freeMembers)]);
+      made.update((all) => ({
+        ...all,
+        [of.id]: sections(
+          of,
+          freeMembers,
+          address.includes("global-home-empty")
+            ? []
+            : [message(of.id, 1, "agent", "ada", "Across all projects.")],
+        ),
+      }));
+      globalLeader.set({ conversationId: of.id, agentId: "ada" });
+      sync();
+      return { globalLeader: globalLeader() } as T;
+    }
     if (target === "conversations" && action === "setGlobalLeader") {
       const door =
         args.conversationId == null
@@ -776,6 +809,9 @@ function Fixture(props: { skin: PaletteId }) {
           finishFirst = undefined;
         }}
       />
+      <If when={address.includes("global-home-wait")}>
+        <Button label="Finish global chat" onPress={() => finishHome?.()} />
+      </If>
       <Text>{`at:${url()}`}</Text>
       <Text>{calls().join("\n")}</Text>
       <Text>{`topics:${madeTopics().join(",")}`}</Text>

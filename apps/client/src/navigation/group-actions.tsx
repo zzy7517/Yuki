@@ -36,6 +36,8 @@ function useGroupsEditable() {
 }
 
 export function GroupMenu(props: {
+  /** Home has a fixed title and stays in the list until the Leader is unbound. */
+  pinned?: boolean;
   group: ConversationSummary;
   /** Where it was asked for, in the row. */
   at: Point;
@@ -130,16 +132,18 @@ export function GroupMenu(props: {
         trigger={<View style={{ width: 1, height: 1 }} />}
       >
         {props.project}
-        <ActionItem
-          label={uiText("renameGroupMenu")}
-          disabled={!editable()}
-          onSelect={props.onRename}
-        />
-        <If when={renamable()}>
+        <If when={!props.pinned}>
           <ActionItem
-            label={uiText("regenerateNameMenu")}
-            onSelect={regenerate}
+            label={uiText("renameGroupMenu")}
+            disabled={!editable()}
+            onSelect={props.onRename}
           />
+          <If when={renamable()}>
+            <ActionItem
+              label={uiText("regenerateNameMenu")}
+              onSelect={regenerate}
+            />
+          </If>
         </If>
         <ActionItem
           label={uiText("resetContextMenu")}
@@ -156,11 +160,13 @@ export function GroupMenu(props: {
           label={uiText(muted() ? "unmuteChat" : "muteChat")}
           onSelect={() => notes.setMuted(props.group.id, !muted())}
         />
-        <ActionItem
-          label={archiveLabel()}
-          disabled={!editable()}
-          onSelect={props.onArchive}
-        />
+        <If when={!props.pinned}>
+          <ActionItem
+            label={archiveLabel()}
+            disabled={!editable()}
+            onSelect={props.onArchive}
+          />
+        </If>
         <If when={!editable()}>
           <Label
             variant="caption"

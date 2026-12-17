@@ -253,8 +253,15 @@ export function Conversation(props: {
   } = createConversationState(props);
   const clearingContext = signal(false);
   const model = signal("");
+  /** This chat is the global Leader's door, as the host has it (this version's host). */
+  const door = () =>
+    host.section<GlobalLeaderView | null>("conversations", "globalLeader")
+      ?.conversationId === props.id;
+  const globalHome = () =>
+    door() && host.can("conversations.ensureGlobalLeader");
   const title = () =>
     props.contextTitle ??
+    (globalHome() ? uiText("globalLeader") : undefined) ??
     info()?.name ??
     summary()?.name ??
     (props.captain ? "Captain" : "Chat");
@@ -496,10 +503,6 @@ export function Conversation(props: {
     });
   }
   const canResetContext = () => capabilities().reset;
-  /** This chat is the global Leader's door, as the host has it (this version's host). */
-  const door = () =>
-    host.section<GlobalLeaderView | null>("conversations", "globalLeader")
-      ?.conversationId === props.id;
   /**
    * The topics a clearing would reach besides this one, when the host asks for that to be
    * agreed to first (`shared_context_confirm`): the dialog is open while this has them.
@@ -951,6 +954,7 @@ export function Conversation(props: {
               rows), so the composer stays at the bottom by layout. */}
             <View testID="conversation-messages" style={grow}>
               <ConversationTimeline
+                globalLeader={globalHome()}
                 revealer={(fn) => {
                   reveal = fn;
                 }}
