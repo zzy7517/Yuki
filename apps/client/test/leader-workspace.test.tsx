@@ -17,6 +17,7 @@ const input = "id:eta-editor";
 async function workspace(
   options: {
     width?: number;
+    height?: number;
     conversation?: string;
     address?: string;
     locale?: string;
@@ -28,7 +29,7 @@ async function workspace(
   const app = await open(fixture, {
     platform: "web",
     width: options.width ?? 1440,
-    height: 900,
+    height: options.height ?? 900,
     locale: options.locale ?? "en-US",
     urlScheme: `eta://fixture/leader${options.address ?? ""}/${conversation}`,
   });
@@ -1043,6 +1044,60 @@ test("home opens the existing Leader with its history, pinned once and protected
   expect(app.shows("label:Archive")).toBe(false);
 });
 
+test("desktop keeps the double-height Leader above the scrolling projects on short and tall windows", async () => {
+  for (const height of [600, 800, 1080]) {
+    const app = await workspace({
+      address: "global-home-bound-sidebar",
+      height,
+    });
+    const entry = side + "label:Leader";
+    await app.waitFor(entry + " >> text:Ready for review.");
+    expect(app.count(entry)).toBe(1);
+    expect(app.shows(side + "label:Inbox")).toBe(true);
+    const row = app.layout(entry)!;
+    const avatar = app.layout("id:global-leader-avatar")!;
+    expect(row.height).toBe(76);
+    expect(row.width).toBeGreaterThanOrEqual(270);
+    expect(avatar.width).toBe(52);
+    expect(avatar.clipped).toBe(false);
+    const center = (row.y + row.height / 2) / height;
+    expect(center).toBeGreaterThan(0.28);
+    expect(center).toBeLessThan(0.48);
+    const tools = app.layout("id:chat-list-head")!;
+    expect(row.y - tools.y - tools.height).toBeLessThanOrEqual(12);
+    if (height === 600) {
+      await app.scroll(side + "label:site", 500);
+      expect(app.layout(entry)!.y).toBe(row.y);
+      expect(app.layout(side + "label:Settings")!.clipped).toBe(false);
+    }
+  }
+});
+
+test("narrow and collapsed Leader keep the unread count and open the same chat", async () => {
+  const app = await workspace({
+    address: "global-home-bound-sidebar",
+    conversation: "topic-site",
+  });
+  const entry = side + "label:Leader";
+  await app.waitFor("text:Working on it.");
+  expect(selected(app, entry)).toBe(false);
+  expect(app.shows(entry + " >> text:Ada")).toBe(true);
+  await app.drag("label:Resize sidebar", { x: -40 });
+  expect(app.layout("id:global-leader-avatar")!.width).toBe(48);
+  expect(app.shows(entry + " >> text:Ada")).toBe(false);
+  expect(app.shows(entry + " >> text:Ready for review.")).toBe(true);
+  await app.press("label:Collapse sidebar");
+  await app.waitFor("label:Expand sidebar");
+  expect(app.count(entry)).toBe(1);
+  expect(app.layout("id:global-leader-avatar")!.width).toBe(36);
+  expect(app.layout(entry)!.height).toBe(52);
+  expect(app.shows(entry + " >> id:unread-free-ada")).toBe(true);
+  await app.press(entry);
+  await app.waitFor("text:Hi.");
+  expect(selected(app, entry)).toBe(true);
+  expect(called(app, "call:conversations.ensureGlobalLeader")).toBe(false);
+});
+
 test("switching the Leader from the composer preserves the draft and history across machines", async () => {
   const app = await workspace({ address: "global-home-bound" });
   await app.waitFor("text:Hi.");
@@ -1102,6 +1157,7 @@ test("opening a topic link skips setup, and a late home response leaves the proj
   });
   await app.waitFor("text:Working on it.");
   expect(called(app, "call:conversations.ensureGlobalLeader")).toBe(false);
+  expect(app.layout("id:global-leader-row")!.height).toBe(76);
   await app.press(side + "label:Leader");
   await app.waitFor("text:Opening Leader…");
   await app.press(side + "label:api");

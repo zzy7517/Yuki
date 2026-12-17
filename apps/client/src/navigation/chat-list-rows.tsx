@@ -28,6 +28,7 @@ import { classic, classicEdge, Skin } from "../components/window-style";
 import { uiText } from "../i18n";
 import { relativeTime } from "../services/host";
 import { formatUnread } from "../services/unread";
+import { GlobalLeaderRow } from "./global-leader-row";
 import { activityOf } from "./group-sort";
 import { RunningChats } from "./project-folder";
 import { hint, UnreadPill } from "../ui";
@@ -40,6 +41,8 @@ const branchHeight = "50%";
 
 export function GroupRow(props: {
   group: ConversationSummary;
+  /** Only the pinned desktop row uses the sidebar's full width. */
+  leaderWidth?: number;
   history?: boolean;
   /** A phone has no tree to show a topic's parent. */
   project?:
@@ -442,27 +445,45 @@ export function GroupRow(props: {
           }}
         />
       </If>
-      <If when={props.collapsed} else={detailed()}>
-        <RailEntry
-          {...menu}
-          label={props.group.name}
-          selected={props.selected}
-          count={archived() ? 0 : props.group.unread}
-          active={props.group.participants.some(
-            (person) => person.status !== "idle",
-          )}
-          onPress={props.onPress}
-        >
-          <View style={{ ...row, height: avatar.sm }}>
-            <Each of={people()} key={(person) => person.agentId}>
-              {(person, index) => (
-                <View style={{ marginLeft: index() ? -space[4] : 0 }}>
-                  <AgentFace id={person().agentId} size={avatar.sm} />
-                </View>
+      <If
+        when={props.leaderWidth}
+        else={
+          <If when={props.collapsed} else={detailed()}>
+            <RailEntry
+              {...menu}
+              label={props.group.name}
+              selected={props.selected}
+              count={archived() ? 0 : props.group.unread}
+              active={props.group.participants.some(
+                (person) => person.status !== "idle",
               )}
-            </Each>
-          </View>
-        </RailEntry>
+              onPress={props.onPress}
+            >
+              <View style={{ ...row, height: avatar.sm }}>
+                <Each of={people()} key={(person) => person.agentId}>
+                  {(person, index) => (
+                    <View style={{ marginLeft: index() ? -space[4] : 0 }}>
+                      <AgentFace id={person().agentId} size={avatar.sm} />
+                    </View>
+                  )}
+                </Each>
+              </View>
+            </RailEntry>
+          </If>
+        }
+      >
+        {(width) => (
+          <GlobalLeaderRow
+            width={width()}
+            collapsed={props.collapsed}
+            group={props.group}
+            agent={props.note}
+            selected={props.selected}
+            running={props.running}
+            onPress={props.onPress}
+            onMenu={props.onMenu}
+          />
+        )}
       </If>
       <If when={props.branch && !phone() && !tree() && !props.collapsed}>
         <View
