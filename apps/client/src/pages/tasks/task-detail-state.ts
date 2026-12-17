@@ -20,18 +20,6 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   follow(target);
   const task = () => host.section<BoardTaskDetail>(target(), "task");
 
-  // Opening a task's page asks the host to look for open PRs in its worktrees once.
-  const scannedPrs = new Set<string>();
-  effect(() => {
-    const id = props.id;
-    if (scannedPrs.has(id)) return;
-    if (!host.can("pullRequests.scanTask")) return;
-    if (task() === undefined) return;
-    scannedPrs.add(id);
-    void host
-      .call("pullRequests", "scanTask", { taskId: id })
-      .catch(() => scannedPrs.delete(id));
-  });
   const load = useLoadState({
     targets: () => [target()],
     ready: () => task() !== undefined,

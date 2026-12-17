@@ -97,7 +97,8 @@ void Promise.all([
   Storage.getItem("messages"),
   Storage.getItem("execution"),
   Storage.getItem("direct"),
-]).then(([storedSkin, unread, transcript, execution, direct]) => {
+  Storage.getItem("legacyPRs"),
+]).then(([storedSkin, unread, transcript, execution, direct, legacyPRs]) => {
   const messages: MessageView[] = JSON.parse(transcript || "[]");
   const board = transcript
     ? [
@@ -125,6 +126,10 @@ void Promise.all([
     host.state.update((state) => ({
       ...state,
       status: "open",
+      // A previous host may still advertise the retired list and both scan actions.
+      ops: legacyPRs
+        ? ["pullRequests.scan", "pullRequests.scanTask"]
+        : state.ops,
       missing: transcript ? { "tasks.other": true } : state.missing,
       targets: {
         ...state.targets,
@@ -219,6 +224,7 @@ void Promise.all([
         action: string,
         args?: unknown,
       ) => {
+        if (_target === "pullRequests") await Storage.setItem("prCall", action);
         if (_target === "conversations" && action === "send") {
           await Storage.setItem("sent", JSON.stringify(args));
           const { clientId, text } = args as { clientId: string; text: string };

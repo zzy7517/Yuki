@@ -4,10 +4,8 @@ import { useHost } from "./host";
  * What this host has, as it says itself.
  *
  * A host names what can be asked of it (`hello.ops`) and what can be watched (its targets). What
- * it names nothing of, it does not have: a host without Captain, a task board, routines or plugins
- * leaves the places these fill out of the app (the sidebar's rows, a panel's tabs, Settings'
- * sections, and the open-PR page), as it already leaves out what has no call. Until a host has said
- * hello nothing is known, so nothing is left out: the workspace is drawn once it has.
+ * it names nothing of, it does not have. The app hides the corresponding navigation rows,
+ * panel tabs and Settings sections once the host has said hello.
  */
 export interface Features {
   /** Projects as a page of their own: the host adds them (`projects.add`). */
@@ -19,8 +17,6 @@ export interface Features {
   tasks: () => boolean;
   /** The worktrees' cleanup, as the host lists and judges them (`workspaces`). */
   workspaces: () => boolean;
-  /** Open pull requests found in task worktrees (`pullRequests`). */
-  pullRequests: () => boolean;
   /** Questions and approvals waiting for the user (the inbox, Captain's proposals, tasks'). */
   pending: () => boolean;
   /** The host's own library of skills, each a folder with a `SKILL.md` (the `skills` target). */
@@ -52,7 +48,6 @@ export function useFeatures(): Features {
     channels: () => !host.everConnected() || host.can("channels.add"),
     tasks: served("tasks"),
     workspaces: served("workspaces"),
-    pullRequests: served("pullRequests"),
     // A board of tasks does not bring the inbox with it: each follows its own calls, and a host
     // whose tasks never ask has no such place.
     pending: served("inbox"),

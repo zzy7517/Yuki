@@ -12,9 +12,9 @@
 
 ## 0. 一句话结论
 
-十台机器里只有两台真正受门控，其余八台在**任何一台连上的主机上都会发生**。真正决定「画不画、出不出现」的那道门是主机在 `hello.ops` 里报的 op 名单：`apps/host/src` 里一共注册了 **14 个 target、137 个 op**，没有 `machines.*`、`providers.*`、`llm.*`、`plugins.*`、`upgrade.*`、`captain.*`、`routines.*`。于是这些家族的客户端界面一条都到不了 —— 这是本次删除的全部依据。
+十台机器里只有两台真正受门控，其余八台在**任何一台连上的主机上都会发生**。真正决定「画不画、出不出现」的那道门是主机在 `hello.ops` 里报的 op 名单：`apps/host/src` 里一共注册了 **15 个 target、170 个 op**，没有 `machines.*`、`providers.*`、`llm.*`、`plugins.*`、`upgrade.*`、`captain.*`、`routines.*`。于是这些家族的客户端界面一条都到不了 —— 这是本次删除的全部依据。
 
-一个必须写下来的更正：任务描述里说「只有 12 个 target」，把 `pullRequests` 和 `workspaces` 数漏了。它们真的注册了（`pullRequests.scan/scanTask`、`workspaces.scan/remove/runNow/setSettings`），所以 `features().pullRequests` 和 `features().workspaces` 是 **true**，那两页是活的，不能删。
+独立 PR 页和自动扫描已移除。工作区管理仍使用 `workspaces.scan/remove/runNow/setSettings`，设置里的工作区页面继续由 `features().workspaces` 控制。
 
 ---
 
@@ -87,12 +87,12 @@ type WireStatus = "connecting" | "open" | "reconnecting";
 
 ### 注册表实测（`apps/host/src` 里全部 `op(...)` 调用）
 
-14 个 target：
+按 `packages/client-contracts/test/operations.test.ts` 的注册表检查统计，共 15 个 target。
 
 ```
-agents(4)       channels(4)     conversations(22)  inbox(10)     mcp(6)
-places(10)      projects(6)     pullRequests(2)    sessions(9)   skills(10)
-sshHosts(13)    tasks(21)       usage(3)           workspaces(4)
+agents(7)        channels(6)        collaboration(2)  conversations(30)  inbox(10)
+mcp(12)          places(10)         projects(12)      sessions(15)       skills(20)
+sshHosts(13)     taskWorkspace(6)   tasks(20)         usage(3)           workspaces(4)
 ```
 
 没有的：`machines`、`providers`、`llm`、`plugins`、`upgrade`、`captain`、`routines`。
@@ -110,15 +110,13 @@ sshHosts(13)    tasks(21)       usage(3)           workspaces(4)
 
 ### TLC 结论
 
-`OpAnnounce.tla`：**1025 个可达状态，14 条不变量、4 条时序性质全部通过**。
+`OpAnnounce.tla`：**513 个可达状态，9 条不变量、4 条时序性质全部通过**。
 
-其中 11 条不变量是「这些东西永远不在屏幕上」（通过 = 不可达）：
+其中 6 条不变量是「这些东西永远不在屏幕上」（通过 = 不可达）：
 
 ```
 AddMachineNeverShown  PhonePairingNeverShown  RenameNeverShown  UpgradeNeverShown
 NoSshInstall          DialogNeverOpens
-PluginsNeverShown     ModelsNeverShown
-UpdatesNeverShown     CaptainNeverShown        RoutinesNeverShown
 ```
 
 **动作级证据**（TLC coverage 报 0:0 —— 一次都没被触发过）：
@@ -782,7 +780,7 @@ TLC：**39 个可达状态，6 条不变量、1 条时序性质通过**（`Termi
 | `snoozeDeadline`                                                                                                                                                                                                                   | 主机不计算安静时段。客户端 `snoozeUntil` 在用。                                                                                 |
 | `nextInboxTask`                                                                                                                                                                                                                    | 关任务时回到收件箱页，没有调用「下一条还在的任务」。                                                                            |
 | `readingColumnWidth`、`formatJumpCount`、`restingColumn`                                                                                                                                                                           | 页面只用 `chatColumnCap`。                                                                                                      |
-| `ActorName`、`launcherPath`、`LineReader`、`collectOpenPullRequests`                                                                                                                                                               | 分别只被夹具、包装路径测试、协议测试、一份去重测试引用。拉取请求的合并在 `OpenPullRequests.#upsert`。                           |
+| `ActorName`、`launcherPath`、`LineReader`                                                                                                                                                                                          | 分别只被夹具、包装路径测试、协议测试引用。                                                                                      |
 | `groupBlocks`、`sentToDraft`、`isCaptainReview`、`isCustomKind`、`signsIn`、`isMonthDuration`、`billingRetryAt`、`patchCounts`、`withoutAnsi`、`exitCodeOf`、`stateSection`、`desktopHostLauncherName`、`desktopHostProcessGrants` | 各自只有测试引用。同文件里仍被生产代码调用的留下（`commandOf`、`keyMissing`、`modelSource`、`fullOutputOf`、`chatColumnCap`）。 |
 
 ## 17. 项目 Leader：占用、请求、共享汇报（迁移 `0038` 之后的样子）
