@@ -46,6 +46,7 @@ async function chat(
       "eta.appearance.palette": skin,
       messages: JSON.stringify(messages),
       ...(direct ? { direct: "true" } : {}),
+      ...(execution === true ? { legacyPRs: "true" } : {}),
       ...(execution
         ? {
             execution: JSON.stringify([
@@ -155,6 +156,7 @@ for (const width of [1440, 1024, 390])
     const sent = JSON.parse(app.storage().sent!);
     expect(sent.conversationId).toBe("execution");
     expect(sent.text).toBe("Also update thumbnails");
+    expect(app.storage().prCall).toBe(undefined);
     expect(sent.mentions).toBe(undefined);
     await app.press("label:Back");
     await app.waitFor("id:task-page");

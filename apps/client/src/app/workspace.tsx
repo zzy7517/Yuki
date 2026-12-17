@@ -8,7 +8,6 @@ import type {
 import type { JSX, ViewRef } from "nsh";
 import type { PaletteCommand } from "../components/command-palette";
 import type { Layout } from "../components";
-import type { MotionFrom } from "../components/motion";
 import type { PaletteId } from "../components/palettes";
 import type { Page } from "../navigation/routes";
 import type { ChatWidth, Theme } from "../pages/settings/appearance";
@@ -51,7 +50,7 @@ import { Island } from "../components/island";
 import { showToast } from "../components/toast";
 import { CommandPalette } from "../components/command-palette";
 import { useModels } from "../components/model-select";
-import { fade, fadeIn, motion, passing, pushed } from "../components/motion";
+import { fade, motion, passing, pushed } from "../components/motion";
 import { projectsOf } from "../services/bindings";
 import {
   hasProjectChats,
@@ -94,7 +93,6 @@ import { TopicDirectoriesDialog } from "../pages/chat/topic-directories";
 import { Onboard } from "../pages/onboarding";
 import { PhoneHostSetup } from "../pages/onboarding/phone-host-setup";
 import { Projects } from "../pages/projects/projects";
-import { PullRequests } from "../pages/pull-requests";
 import { AgentEditor } from "../pages/settings/agents/editor";
 import { Settings } from "../pages/settings/settings";
 import { NewTask } from "../pages/tasks/new-task";
@@ -233,15 +231,7 @@ export function Workspace(props: {
   const conversationWidth = () => chatColumnCap(props.chatWidth, narrowChat());
   const task = signal("");
   const phone = () => props.layout === "phone";
-  // On a phone a page pushed in (a conversation over the chat list, a task, Settings) comes in
-  // over the page it opened from and goes back off it: both are drawn while it moves. A page of
-  // More or Routines, which takes the place of the one before, fades in from the trailing edge,
-  // and the one before, coming back, from the leading edge. Tab changes and the larger layouts
-  // change at once, as before.
   const pane = passing();
-  function step(from: MotionFrom) {
-    if (phone()) void pane.play(fadeIn(from, motion.pageIn), true);
-  }
   /**
    * On a desktop or a tablet the page, the chat or the task taking the place of another fades
    * in where it lands (`motion.pageSwap`); the one before is gone at once, so nothing of it
@@ -1325,9 +1315,6 @@ export function Workspace(props: {
                     onCreate={() => newTask.set(true)}
                   />
                 </If>
-                <If when={page() === "pr"}>
-                  <PullRequests layout={props.layout} phone={phone()} />
-                </If>
                 <If when={page() === "projects"}>
                   <Projects
                     layout={props.layout}
@@ -1408,10 +1395,6 @@ export function Workspace(props: {
                 <If when={page() === "more"}>
                   <More
                     layout={props.layout}
-                    onNavigate={(next) => {
-                      navigate(next);
-                      step("end");
-                    }}
                     onSettings={() => showSettings()}
                   />
                 </If>

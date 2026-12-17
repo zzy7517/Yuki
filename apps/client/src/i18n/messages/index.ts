@@ -15,7 +15,6 @@ import { tasksMessages } from "./tasks";
 import { taskWorkspaceMessages } from "./task-workspace";
 import { updatesMessages } from "./updates";
 import { workspacesMessages } from "./workspaces";
-import { pullRequestsMessages } from "./pull-requests";
 import { channelsMessages } from "./channels";
 import { usageMessages } from "./usage";
 import { inboxMessages } from "./inbox";
@@ -45,7 +44,6 @@ export const messageGroups = [
   taskWorkspaceMessages,
   updatesMessages,
   workspacesMessages,
-  pullRequestsMessages,
   channelsMessages,
   usageMessages,
   inboxMessages,
