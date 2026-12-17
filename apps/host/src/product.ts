@@ -1839,7 +1839,7 @@ export function registerProduct(deps: ProductDeps): Product {
       return { conversation: conversationNow(id) };
     }),
     // A second window opening the home page must get the same chat. The choice, creation and
-    // binding are a single write. Only setGlobalLeader can replace an existing entry.
+    // binding are a single write. Only setGlobalLeader can point the entry at a different chat.
     op(wire, "conversations", "ensureGlobalLeader", (args) => {
       const result = store.transaction(() => {
         const existing = globalLeader();
@@ -1865,6 +1865,32 @@ export function registerProduct(deps: ProductDeps): Product {
         engine.publishConversation(result.globalLeader.conversationId);
       }
       return { globalLeader: result.globalLeader };
+    }),
+    // Only an explicit Leader switch can move the same conversation across agents or machines.
+    op(wire, "conversations", "switchGlobalLeader", async (args) => {
+      const id = editableChat(args.string("conversationId"));
+      const previous = args.string("previousAgentId");
+      const agentId = args.string("agentId");
+      const current = globalLeader();
+      if (current?.conversationId !== id || current.agentId !== previous)
+        throw new Refusal(
+          "leader_changed",
+          "The Leader changed. Select the agent again.",
+        );
+      if (previous === agentId) return { globalLeader: current };
+      const next = agents.require(agentId);
+      if (next.systemRole !== null)
+        throw new Refusal(
+          "global_leader_required",
+          "Choose an ordinary agent for the Leader chat.",
+        );
+      const createdHome = projects.homeOf(next.id) === undefined;
+      membersOn([agents.ensureHome(next.id)], [next.id]);
+      await engine.appoint(id, next.id, "idleOnly");
+      if (createdHome) wire.pushNow("projects");
+      wire.pushNow("channels");
+      moved([id]);
+      return { globalLeader: { conversationId: id, agentId: next.id } };
     }),
     /**
      * The free chat that is the global Leader's door, or none. The chat is not copied or moved:

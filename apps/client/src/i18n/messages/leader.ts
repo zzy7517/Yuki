@@ -229,9 +229,9 @@ export const leaderMessages = {
   collaborationTask: ["Task #{{number}}", "任务 #{{number}}"],
 
   /* ------------------------------------------------------ the global Leader */
-  globalLeader: ["Global Leader", "全局 Leader"],
-  globalLeaderOpening: ["Opening Global Leader…", "正在打开全局 Leader…"],
-  globalLeaderChoose: ["Choose a Global Leader", "选择全局 Leader"],
+  globalLeader: ["Leader", "Leader"],
+  globalLeaderOpening: ["Opening Leader…", "正在打开 Leader…"],
+  globalLeaderChoose: ["Choose a Leader", "选择 Leader"],
   globalLeaderScope: [
     "Choose an agent for a dedicated chat. It can see tasks across all projects and coordinate with their Leaders.",
     "选择一个智能体开启专属会话。它可以查看所有项目的任务，与你的项目 Leader 协作。",
@@ -241,32 +241,26 @@ export const leaderMessages = {
     "可以问我各个项目的进度，或有哪些事需要你决定。",
   ],
   globalLeaderAgent: [
-    "{{name}} is the Global Leader and coordinates work across projects.",
-    "{{name}} 是全局 Leader，负责协调各项目的工作。",
+    "{{name}} is the Leader and coordinates work across projects.",
+    "{{name}} 是 Leader，负责协调各项目的工作。",
   ],
-  globalLeaderEntry: ["The global Leader's door", "全局 Leader 入口"],
+  globalLeaderEntry: ["Leader chat", "Leader 会话"],
   globalLeaderIs: [
-    "The global Leader's door is “{{name}}”: its agent coordinates across projects.",
-    "全局 Leader 入口是「{{name}}」：由它的智能体跨项目协调。",
+    "“{{name}}” is the Leader chat for coordinating projects.",
+    "Leader 通过「{{name}}」协调各项目的工作。",
   ],
-  globalLeaderSet: [
-    "Make this the global Leader's door",
-    "设为全局 Leader 入口",
-  ],
-  globalLeaderUnset: [
-    "No longer the global Leader's door",
-    "取消全局 Leader 入口",
-  ],
+  globalLeaderSet: ["Use this chat for Leader", "设为 Leader 会话"],
+  globalLeaderUnset: ["Unset Leader chat", "取消 Leader 会话"],
   globalLeaderFailed: [
-    "The global Leader's door was not changed",
-    "全局 Leader 入口没有改成",
+    "Could not change the Leader chat",
+    "未能更改 Leader 会话",
   ],
   globalLeaderChatRefused: [
-    "Change or unset the global Leader in this chat's settings first.",
-    "先在设置里更换或取消全局 Leader。",
+    "Change or unset the Leader in this chat's settings first.",
+    "先在设置里更换或取消 Leader。",
   ],
   notAFreeChat: [
-    "The global Leader's door is a free chat with one agent.",
-    "全局 Leader 的入口是一位智能体的自由聊天。",
+    "Choose a free chat with one agent for the Leader.",
+    "Leader 的入口是一位智能体的自由聊天。",
   ],
 };

@@ -77,7 +77,15 @@ export const conversationsMessages = {
   muteChat: ["Mute", "免打扰"],
   unmuteChat: ["Unmute", "取消免打扰"],
   chatWithAgent: ["Chat with {{name}}", "和 {{name}} 聊天"],
-  answeredBy: ["{{name}} answers", "由 {{name}} 回答"],
+  switchLeaderAgent: ["Switch Leader agent", "切换 Leader 智能体"],
+  leaderSwitchBusy: [
+    "Wait for the Leader to finish replying before switching.",
+    "请等 Leader 回复结束后再切换。",
+  ],
+  leaderSwitchChanged: [
+    "The Leader has changed. Choose an agent again.",
+    "Leader 已更换，请重新选择智能体。",
+  ],
   switchAgent: ["Switch", "换一位"],
   slashHint: [
     "/clear and /new start a new session here. Other commands depend on the agent’s runtime.",

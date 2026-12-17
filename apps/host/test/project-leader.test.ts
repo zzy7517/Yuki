@@ -562,6 +562,45 @@ describe("a project and its Leader", () => {
     );
   });
 
+  it("switches the Leader in place while idle, preserving history and rejecting stale choices", async () => {
+    const gate = holding();
+    world = await World.start({ runtimes: registryOf(gate.runtime) });
+    const ada = await world.agent("Ada");
+    const bob = await world.agent("Bob");
+    const { conversationId } = (await ensureLeader(ada.id)).globalLeader;
+    await world.follow(`conversations.${conversationId}`);
+    const change = (id = conversationId) =>
+      world.call("conversations", "switchGlobalLeader", {
+        conversationId: id,
+        previousAgentId: ada.id,
+        agentId: bob.id,
+      });
+    await refused(change("another-chat"), "leader_changed");
+    const sent = await world.send({ conversationId, text: "Keep the plan." });
+    try {
+      await until(() => gate.turns === 1, "the Leader to start");
+      await refused(change(), "leader_busy");
+      expect((await ensureLeader()).globalLeader.agentId).toBe(ada.id);
+    } finally {
+      gate.release();
+    }
+    await world.settled(conversationId, sent.replies[0]!.id, "done");
+    const switched = { globalLeader: { conversationId, agentId: bob.id } };
+    expect(await change()).toEqual(switched);
+    expect(await ensureLeader()).toEqual(switched);
+    await refused(change(), "leader_changed");
+    expect(world.conversations()).toHaveLength(1);
+    expect(world.row(conversationId, sent.message.id)?.text).toBe(
+      "Keep the plan.",
+    );
+    expect(
+      world.members(conversationId).map((member) => member.agentId),
+    ).toEqual([bob.id]);
+    const next = await world.send({ conversationId, text: "Continue." });
+    expect(next.replies[0]?.agentId).toBe(bob.id);
+    await world.settled(conversationId, next.replies[0]!.id, "done");
+  });
+
   it("requires a clear first choice and respects an explicitly cleared global Leader", async () => {
     world = await World.start({ runtimes: registryOf(CLAUDE) });
     await refused(ensureLeader(), "global_leader_required");

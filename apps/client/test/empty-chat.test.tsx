@@ -10,14 +10,14 @@ test("an empty chat can switch agent, and the row leaves once a message lands", 
     locale: "en-US",
   });
   await app.waitFor("text:Chat with Ada");
-  await app.waitFor("text:Ada answers");
+  await app.waitFor("id:composer-agent-picker >> text:Ada");
   expect(app.shows("label:Switch")).toBe(true);
   expect(app.shows("id:conversation-composer")).toBe(true);
 
   await app.press("label:Switch");
   await app.waitFor("label:Ben");
   await app.press("label:Ben");
-  await app.waitFor("text:Ben answers");
+  await app.waitFor("id:composer-agent-picker >> text:Ben");
   expect(app.shows("label:Switch")).toBe(true);
 
   await app.press("label:Land a message");
@@ -44,5 +44,8 @@ test("on a phone the switch is a 44 point target and stays on screen", async () 
   expect(box!.width).toBeGreaterThanOrEqual(44);
   expect(box!.x).toBeGreaterThanOrEqual(0);
   expect(box!.x + box!.width).toBeLessThanOrEqual(390);
-  expect(composer!.y).toBeGreaterThanOrEqual(box!.y + box!.height - 1);
+  expect(box!.y).toBeGreaterThanOrEqual(composer!.y);
+  expect(box!.y + box!.height).toBeLessThanOrEqual(
+    composer!.y + composer!.height,
+  );
 });

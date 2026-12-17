@@ -1,4 +1,6 @@
 import { changeGoal, goalDetail, type Goal } from "./native-goal";
+import { StewardMenu } from "./members";
+import { rememberChatAgent } from "./last-chat-agent";
 import { SessionMenu } from "./native-actions";
 import {
   classic,
@@ -91,6 +93,7 @@ import { deliveries } from "./outbox";
 import { addressedIn, type Addressing } from "./addressing";
 
 interface ComposerProps {
+  agentPicker?: "leader" | "chat" | undefined;
   draft?: ReturnType<typeof openComposerDraft>;
   id: string;
   name: string;
@@ -221,6 +224,8 @@ function ComposerBody(
   const skin = Skin();
   // Desktop Windows has a white edit control above a separate command bar.
   // On a phone the editor and Send still share one field.
+  const compactRow = () => props.phone && !props.agentPicker;
+  const switching = signal(false);
   const separateBar = () => !props.phone && classic(skin());
   const field = () => ({
     borderWidth: border.hair,
@@ -669,6 +674,7 @@ function ComposerBody(
   );
   const commandMatches = () => filtered().slice(page(), page() + 6);
   const routingBlocked = () =>
+    switching() ||
     props.missingDirectory ||
     (props.type === "project" && !props.group && !props.leader) ||
     (namedOnly() && !target().ids.length) ||
@@ -1190,8 +1196,8 @@ function ComposerBody(
       >
         <View
           style={{
-            flexDirection: props.phone ? "row" : "column",
-            alignItems: props.phone ? "center" : "stretch",
+            flexDirection: compactRow() ? "row" : "column",
+            alignItems: compactRow() ? "center" : "stretch",
           }}
         >
           <chatText.Editor
@@ -1209,13 +1215,42 @@ function ComposerBody(
               right: props.phone ? space[4] : space[12],
             }}
             style={{
-              flex: props.phone ? 1 : undefined,
+              flex: compactRow() ? 1 : undefined,
               ...(separateBar() ? field() : {}),
             }}
           />
           <PromptComposerActions
             phone={props.phone}
-            height={props.phone ? phoneRowHeight : footHeight}
+            height={
+              props.phone
+                ? props.agentPicker
+                  ? control.touch
+                  : phoneRowHeight
+                : footHeight
+            }
+            beforeSend={
+              props.agentPicker ? (
+                <StewardMenu
+                  appearance="composer"
+                  phone={props.phone}
+                  conversationId={conversationId}
+                  members={props.members}
+                  current={props.leader}
+                  leader={props.agentPicker === "leader"}
+                  disabled={
+                    blocked() ||
+                    switching() ||
+                    props.writing ||
+                    !!outgoing().length
+                  }
+                  onSwitching={switching.set}
+                  onChosen={(id) => {
+                    if (props.agentPicker === "chat") rememberChatAgent(id);
+                    editor.focus();
+                  }}
+                />
+              ) : undefined
+            }
             separate={separateBar()}
             blocked={blocked()}
             routingBlocked={routingBlocked()}

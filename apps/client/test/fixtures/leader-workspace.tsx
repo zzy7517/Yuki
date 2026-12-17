@@ -453,7 +453,7 @@ const ops = [
   "conversations.setGlobalLeader",
   ...(direct ? ["conversations.openProjectChat"] : []),
   ...(address.includes("global-home")
-    ? ["conversations.ensureGlobalLeader"]
+    ? ["conversations.ensureGlobalLeader", "conversations.switchGlobalLeader"]
     : []),
   "collaboration.list",
   "collaboration.cancel",
@@ -795,6 +795,23 @@ function Fixture(props: { skin: PaletteId }) {
         ),
       }));
       globalLeader.set({ conversationId: of.id, agentId: "ada" });
+      sync();
+      return { globalLeader: globalLeader() } as T;
+    }
+    if (target === "conversations" && action === "switchGlobalLeader") {
+      const id = String(args.conversationId);
+      const agentId = String(args.agentId);
+      const current = made()[id] ?? pages[id]!;
+      const next = { ...current.info, stewardId: agentId, leaderId: agentId };
+      const members = [member(agentId)];
+      chats.update((all) =>
+        all.map((chat) => (chat.id === id ? summary(next, members) : chat)),
+      );
+      made.update((all) => ({
+        ...all,
+        [id]: { ...current, info: next, members },
+      }));
+      globalLeader.set({ conversationId: id, agentId });
       sync();
       return { globalLeader: globalLeader() } as T;
     }

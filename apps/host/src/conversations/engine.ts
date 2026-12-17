@@ -2035,6 +2035,7 @@ export class Engine {
   async appoint(
     conversationId: string,
     agentId: string | null,
+    mode: "interrupt" | "idleOnly" = "interrupt",
   ): Promise<ConversationRecord> {
     const conversation = this.#conversations.require(conversationId);
     const project = this.#projects.require(conversation.projectId);
@@ -2062,8 +2063,17 @@ export class Engine {
       // `agent_home`, so switching agents never leaves someone running in another agent's folder.
       if (project.kind === "agent_home" && next !== project.ownerAgentId)
         nextProject = this.#agents.ensureHome(next);
-      for (const member of this.#conversations.participants(conversationId))
-        await this.#halt(conversationId, member.agentId);
+      if (mode === "idleOnly") {
+        // No await between checking the binding, checking the lane and replacing the participant.
+        if (this.#timeline.active(conversationId).length)
+          throw new Refusal(
+            "leader_busy",
+            "Wait for the Leader to finish replying before switching.",
+          );
+      } else {
+        for (const member of this.#conversations.participants(conversationId))
+          await this.#halt(conversationId, member.agentId);
+      }
     }
     this.#conversations.setSteward(conversationId, agentId, {
       agentOf: (id) => this.#agents.get(id),

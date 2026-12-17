@@ -53,6 +53,7 @@ export function PromptComposerActions(props: {
   disabled: boolean;
   onSend: () => void;
   children?: JSX.Element;
+  beforeSend?: JSX.Element;
 }) {
   const c = colors();
   const size = () => (props.phone ? control.lg : control.sm);
@@ -94,7 +95,8 @@ export function PromptComposerActions(props: {
         />
       </If>
       {props.children}
-      <View style={{ flex: props.phone ? 0 : 1 }} />
+      <View style={{ flex: props.phone && !props.beforeSend ? 0 : 1 }} />
+      {props.beforeSend}
       <Button
         label={uiText("send")}
         icon={props.phone ? "arrowUp" : props.separate ? "send" : undefined}

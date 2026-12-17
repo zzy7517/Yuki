@@ -76,7 +76,6 @@ import {
 import { ConversationTimeline } from "./conversation-timeline";
 import { createConversationState } from "./conversation-state";
 import { InsertMessage } from "./insert-message";
-import { rememberChatAgent } from "./last-chat-agent";
 import { InviteAgents, StewardMenu } from "./members";
 import { QuestionDialog } from "./pending";
 import { ProjectNotices } from "./project-notices";
@@ -261,6 +260,14 @@ export function Conversation(props: {
       ?.conversationId === props.id;
   const globalHome = () =>
     door() && host.can("conversations.ensureGlobalLeader");
+  const agentPicker = () => {
+    if (!capabilities().chooseAgent) return undefined;
+    if (door())
+      return host.can("conversations.switchGlobalLeader")
+        ? "leader"
+        : undefined;
+    return leaderHost() || !messages().length ? "chat" : undefined;
+  };
   const directAgent = () =>
     props.access ? undefined : (info() ?? summary())?.directAgentId;
   const contactTitle = () => {
@@ -631,17 +638,13 @@ export function Conversation(props: {
   }
   const tools = () => (
     <>
-      {/* A free chat's agent can be switched, as the host says it may; on an older host any chat
-          that could address several had a steward to pick. A project's chats share their Leader,
-          who is changed in the project's settings. */}
-      {/* The global Leader's door keeps who it is with (the host refuses another: `global_leader_chat`). */}
-      <If when={leaderHost() ? capabilities().chooseAgent && !door() : group()}>
+      {/* Older hosts keep the steward in the header. */}
+      <If when={!leaderHost() && group()}>
         <StewardMenu
           appearance={inCaption() ? "caption" : "seat"}
           conversationId={props.id}
           members={members()}
           current={leaderId()}
-          label={leaderHost() ? uiText("switchAgent") : undefined}
         />
       </If>
       <If
@@ -1111,28 +1114,6 @@ export function Conversation(props: {
                 </View>
               </View>
             </If>
-            {/* Before the first message a chat of one can still change who answers. A
-                message on its way counts: the row leaves as the message goes out. */}
-            <If when={capabilities().chooseAgent && messages().length === 0}>
-              <View
-                style={{
-                  ...row,
-                  alignItems: "center",
-                  paddingHorizontal: space[16],
-                  paddingBottom: space[8],
-                  flexShrink: 0,
-                }}
-              >
-                <StewardMenu
-                  appearance="line"
-                  phone={phone()}
-                  conversationId={props.id}
-                  members={members()}
-                  current={leaderId()}
-                  onChosen={rememberChatAgent}
-                />
-              </View>
-            </If>
             <If when={questions().standalone.length}>
               <View style={{ gap: space[8], flexShrink: 0 }}>
                 <Each of={questions().standalone} key={(entry) => entry.id}>
@@ -1157,6 +1138,7 @@ export function Conversation(props: {
             <If when={capabilities().compose}>
               <Composer
                 draft={outbox}
+                agentPicker={agentPicker()}
                 id={props.id}
                 name={title()}
                 members={members()}
