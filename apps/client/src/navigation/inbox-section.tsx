@@ -109,6 +109,7 @@ export function InboxSection(props: {
   return (
     // No line under it: it is one of the sidebar's sections, and their group has one line.
     <View
+      testID="sidebar-inbox-section"
       style={{
         flexShrink: 1,
         minHeight:
