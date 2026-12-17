@@ -37,6 +37,7 @@
  * - A finished task's worktree, whose removal was asked while its machine was away, is asked for
  *   again as the machine is linked (`#lookAtWorktrees`): eta's one machine is never away.
  */
+import { isActiveRunStatus, isExecutingRunStatus } from "@eta/client-contracts";
 import type { TaskChats } from "./chats";
 import type { TaskLane as Lane } from "../conversations/queue";
 import { commentEntry } from "@eta/client-contracts";
@@ -389,11 +390,7 @@ export class TaskRunner implements TaskRuns {
     const run = this.#deps.runs.get(runId);
     if (run === undefined || run.taskId !== task.id)
       throw new Error(`no such run: ${runId}`);
-    if (
-      run.status !== "queued" &&
-      run.status !== "starting" &&
-      run.status !== "running"
-    )
+    if (!isActiveRunStatus(run.status))
       throw new Error("this run has already ended");
     this.#stop(run, "Stopped by the user.");
     return this.#deps.board.detail(task.id)!;
@@ -506,7 +503,7 @@ export class TaskRunner implements TaskRuns {
   active(taskId: string): boolean {
     return this.#deps.runs
       .openOf(taskId)
-      .some((run) => run.status === "starting" || run.status === "running");
+      .some((run) => isExecutingRunStatus(run.status));
   }
 
   /** Board-originated notes and answers have the same message format as chat input. */
@@ -545,9 +542,7 @@ export class TaskRunner implements TaskRuns {
       for (const run of open)
         this.#stop(run, "Stopped so a comment can start this work again.");
     } else if (delivery === "steer") {
-      const going = open.find(
-        (run) => run.status === "starting" || run.status === "running",
-      );
+      const going = open.find((run) => isExecutingRunStatus(run.status));
       const live = going && this.#live.get(going.id);
       if (live && !live.stopped) {
         if (await live.trySteer(input)) return;
@@ -613,8 +608,8 @@ export class TaskRunner implements TaskRuns {
     taskId: string,
     agentId: string | null = null,
   ): RunRecord | undefined {
-    return this.#openIn({ taskId, agentId }).find(
-      (run) => run.status === "starting" || run.status === "running",
+    return this.#openIn({ taskId, agentId }).find((run) =>
+      isExecutingRunStatus(run.status),
     );
   }
 
@@ -679,7 +674,7 @@ export class TaskRunner implements TaskRuns {
    * Throws what the model is told; `undone` completes the sentence.
    */
   requireGoing(run: RunRecord, undone: string): void {
-    const going = run.status === "starting" || run.status === "running";
+    const going = isExecutingRunStatus(run.status);
     if (going && this.#live.get(run.id)?.stopped === undefined) return;
     throw new Error(stopped(undone));
   }

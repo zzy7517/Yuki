@@ -28,6 +28,7 @@ const task = (number: number, title: string, change: Change = {}) =>
   }) as unknown as BoardTaskView;
 
 const tasks = [
+  task(8, "Never ran"),
   task(1, "Runs now", { runStatus: "running", runStartedAt: now - 60_000 }),
   task(2, "Stopped mid-way", {
     runStatus: "interrupted",

@@ -1,3 +1,4 @@
+import { executorOf, isExecutingRunStatus } from "@eta/client-contracts";
 import type {
   BoardTaskDetail,
   BoardTaskView,
@@ -54,8 +55,7 @@ export function MachineDetail(props: {
         .section<BoardTaskDetail>(`tasks.${item.id}`, "task")
         ?.runs.some(
           (run) =>
-            run.machineId === props.item.id &&
-            (run.status === "starting" || run.status === "running"),
+            run.machineId === props.item.id && isExecutingRunStatus(run.status),
         ),
     );
   /** "#12 · Bo · 8m": the task, who runs it here, and for how long. */
@@ -65,11 +65,10 @@ export function MachineDetail(props: {
       ?.runs.filter(
         (entry) =>
           entry.machineId === props.item.id &&
-          (entry.status === "starting" || entry.status === "running"),
+          isExecutingRunStatus(entry.status),
       )
       .at(-1);
-    const agentId =
-      run?.agentId ?? task.assigneeAgentId ?? task.createdBy.agentId;
+    const agentId = run?.agentId ?? executorOf(task);
     return [
       `#${task.number}`,
       host.people().find((agent) => agent.id === agentId)?.name,

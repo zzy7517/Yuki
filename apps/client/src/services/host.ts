@@ -577,6 +577,7 @@ export function createHost(options: HostOptions = {}) {
     can: (op: string) => state().ops.includes(op),
     names,
     agents: () => list<AgentView>("agents"),
+    primaryId,
     people: () =>
       list<AgentView>("agents").filter((agent) => !agent.systemRole),
     captain: () =>

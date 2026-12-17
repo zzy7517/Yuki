@@ -1,5 +1,5 @@
 import type { ConversationAccess } from "../chat/conversation-policy";
-import { isActiveRunStatus } from "./run-state";
+import { executorOf, isActiveRunStatus } from "@eta/client-contracts";
 import type {
   BoardTaskDetail,
   BoardTaskStatus,
@@ -60,8 +60,10 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   const changing = signal<BoardTaskStatus | undefined>(undefined);
   /** Why the last status change failed, under the status until the menu opens again. */
   const statusError = signal("");
-  const executor = () =>
-    host.agent(task()?.assigneeAgentId ?? task()?.createdBy.agentId);
+  const executor = () => {
+    const item = task();
+    return item && host.agent(executorOf(item));
+  };
   const access = (): ConversationAccess => {
     const item = task();
     if (!item?.executionConversationId)
@@ -82,7 +84,7 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
     if (!current) return [];
     const byId = new Map(host.tasks().map((item) => [item.id, item]));
     return [...byId.values()].filter((item) => {
-      if (!item.runStatus || !isActiveRunStatus(item.runStatus)) return false;
+      if (!isActiveRunStatus(item.runStatus)) return false;
       let next: BoardTaskView | undefined = item;
       while (next) {
         if (next.id === current.id) return true;

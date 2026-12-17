@@ -7,14 +7,15 @@ export interface AgentMachineRef {
   machineId?: string | null | undefined;
 }
 
-/** A runtime is bound to one machine. Stay permissive for incomplete rows. */
+/** General chats have no target machine. Project pickers use the same binding as mentions. */
 export function agentAllowedOnMachine(
   agent: AgentMachineRef,
   machineId: string | undefined,
+  primaryId: string | undefined,
 ): boolean {
-  if (agent.runtime === undefined) return true;
-  if (machineId === undefined) return true;
-  return agent.machineId === machineId;
+  return (
+    machineId === undefined || machineOfAgent(agent, primaryId) === machineId
+  );
 }
 
 /**
@@ -24,12 +25,13 @@ export function agentAllowedOnMachine(
 export function onlyOnMachineNote(
   agent: AgentMachineRef,
   targetMachineId: string | undefined,
-  machines: readonly Pick<MachineView, "id" | "name">[],
+  machines: readonly Pick<MachineView, "id" | "name" | "kind">[],
 ): string | undefined {
-  if (agentAllowedOnMachine(agent, targetMachineId)) return undefined;
-  const label = agent.machineId
-    ? (machines.find((m) => m.id === agent.machineId)?.name ?? agent.machineId)
-    : undefined;
+  const primaryId = machines.find((machine) => machine.kind === "primary")?.id;
+  if (agentAllowedOnMachine(agent, targetMachineId, primaryId))
+    return undefined;
+  const id = machineOfAgent(agent, primaryId);
+  const label = machines.find((machine) => machine.id === id)?.name ?? id;
   if (label === undefined)
     return localizedText("Pinned to another machine", "固定在其他机器");
   return localizedText(`Only on ${label}`, `仅限 ${label}`);

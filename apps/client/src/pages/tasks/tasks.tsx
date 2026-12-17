@@ -1,3 +1,4 @@
+import { executorOf } from "@eta/client-contracts";
 import type {
   AgentView,
   BoardTaskStatus,
@@ -133,9 +134,7 @@ export function Tasks(props: {
   };
   /** The agents that execute a task on the board, and the one picked, once each. */
   const executors = () => {
-    const ids = shown().map(
-      (task) => task.assigneeAgentId ?? task.createdBy.agentId,
-    );
+    const ids = shown().map(executorOf);
     if (executor()) ids.push(executor());
     return [...new Set(ids)].flatMap((id) => {
       const agent = id ? host.agent(id) : undefined;
@@ -147,8 +146,7 @@ export function Tasks(props: {
     const words = query().trim().toLowerCase();
     return shown().filter(
       (task) =>
-        (!executor() ||
-          (task.assigneeAgentId ?? task.createdBy.agentId) === executor()) &&
+        (!executor() || executorOf(task) === executor()) &&
         (!part() || task.parentId === part() || task.id === part()) &&
         inFilter(task) &&
         `${task.title} #${task.number}`.toLowerCase().includes(words),

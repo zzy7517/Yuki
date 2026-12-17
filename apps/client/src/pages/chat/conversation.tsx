@@ -66,7 +66,7 @@ import { conversationProjects, projectsOf } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
 import { useSshHosts } from "../../services/ssh-hosts";
 import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
-import { isActiveRunStatus } from "../tasks/run-state";
+import { isActiveRunStatus } from "@eta/client-contracts";
 import { flashQuestion } from "./question-card";
 import { Question, PendingStrip, pendingStripHeight } from "./approvals";
 import { CardKeys, type CardRef } from "./card-keys";
@@ -395,7 +395,6 @@ export function Conversation(props: {
       .filter(
         (task) =>
           task.conversationId === item.conversationId &&
-          task.runStatus !== null &&
           isActiveRunStatus(task.runStatus),
       );
   const questionSourceOf = (item: InteractionView) =>

@@ -288,13 +288,7 @@ const SELECT_TASK = `
            AS run_queue_reason
     FROM task t`;
 
-/**
- * The agent that executes a task: the assignee when one was named (a draft can be written on
- * someone else's behalf), else the maker. (eta's `executorOf`, MIT.)
- */
-export const executorOf = (
-  task: Pick<TaskRecord, "assigneeAgentId" | "createdBy">,
-): string | null => task.assigneeAgentId ?? task.createdBy.agentId;
+export { executorOf } from "@eta/client-contracts";
 
 /** The kinds that put a task away and bring it back: the only entries that do not bring it back. */
 const ARCHIVE_KINDS: readonly TaskActivityKind[] = ["archived", "unarchived"];
