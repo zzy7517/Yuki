@@ -453,6 +453,7 @@ const tasks: BoardTaskView[] = [
 ];
 
 const ops = [
+  ...(address.includes("sidebar") ? ["projects.add", "inbox.markRead"] : []),
   "projects.setLeader",
   "projects.update",
   "conversations.create",
@@ -523,7 +524,13 @@ function Fixture(props: { skin: PaletteId }) {
   const chats = signal<ConversationSummary[]>([
     summary(mainInfo, mainMembers, { unread: 3 }),
     summary(topicInfo, topicMembers),
-    summary(freeInfo, freeMembers),
+    summary(
+      freeInfo,
+      freeMembers,
+      address.includes("sidebar")
+        ? { preview: "Ready for\nreview.", unread: 4 }
+        : {},
+    ),
     // Older than "site" (which has `now`): "site" and its topic stay first in the sidebar, as
     // its tests read.
     summary(mainDuoInfo, [member("ada")], old),

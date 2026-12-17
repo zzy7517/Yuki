@@ -46,12 +46,14 @@ const headerHeight = space[32];
  * all there, in that same room.
  */
 export function InboxSection(props: {
+  height?: number;
   selected: boolean;
   taskId: string;
   onLocate?: (id: string) => void;
   onOpenTask: (id: string) => void;
   onConversation: (id: string) => void;
 }) {
+  const titleHeight = () => props.height ?? headerHeight;
   const host = useHost();
   const c = colors();
   const text = useText();
@@ -111,8 +113,8 @@ export function InboxSection(props: {
         flexShrink: 1,
         minHeight:
           folded() || (tree() && !items().length)
-            ? headerHeight
-            : headerHeight + rowHeight,
+            ? titleHeight()
+            : titleHeight() + rowHeight,
       }}
     >
       <View
@@ -120,7 +122,7 @@ export function InboxSection(props: {
           ...row,
           flexDirection: tree() ? "row-reverse" : "row",
           flexShrink: 0,
-          height: headerHeight,
+          height: titleHeight(),
           gap: space[4],
           backgroundColor: props.selected ? c().selected : "transparent",
           ...(tree()
@@ -152,7 +154,7 @@ export function InboxSection(props: {
           style={{
             ...row,
             flex: 1,
-            height: space[32],
+            height: titleHeight(),
             gap: tree() ? space[4] : space[8],
             borderRadius: tree() ? 0 : radius.md,
             cursor: "pointer",

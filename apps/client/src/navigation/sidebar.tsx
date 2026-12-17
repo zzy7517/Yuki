@@ -3,7 +3,7 @@ import type { Layout } from "../components";
 import type { ChatListProps } from "./chat-list";
 import type { Destination, Navigation } from "./routes";
 import { sectionsOf } from "./routes";
-import { Image, signal, View } from "nsh";
+import { signal, View, windowSize } from "nsh";
 import { useFocusArea } from "../app/focus-areas";
 import { paneWidth } from "../app/pane-width";
 import {
@@ -47,7 +47,7 @@ import { ChatList } from "./chat-list";
 import { classic, classicEdge, Skin } from "../components/window-style";
 import { NavIcon } from "./explorer";
 import { RailButton } from "./rail-controls";
-import logo from "../../assets/Yuki-Logo.png";
+import { YukiMark } from "./yuki-mark";
 
 /** A destination: a row in the wide sidebar, a cell in the tablet rail, a tab on a phone (the
  * tab bar's height inside its top border). */
@@ -66,29 +66,11 @@ const collapseButtonRightInset = -(control.md - icon.md) / 2;
 /** The portrait beside the name. A face does not read at the old ring's 12px. */
 const markSize = space[24];
 /**
- * The least the chat list keeps on a short window: its two tabs and two of its rows. What is
+ * Reserve the toolbar and project rows even when the inbox expands. What is
  * above it gives way first: the navigation's own items are fixed, and the inbox section among
  * them is the one part that shrinks (`InboxSection`), its rows scrolling inside what is left.
  */
 const chatListLeast = space[32] * 2 + space[48] * 2;
-
-/** The same picture as the application icon (`assets/Yuki-Logo.png`), clipped to a circle. */
-function Mark(props: { size: number; testID?: string }) {
-  return (
-    <Image
-      testID={props.testID}
-      src={logo}
-      fadeDuration={0}
-      accessibilityElementsHidden
-      style={{
-        width: props.size,
-        height: props.size,
-        flexShrink: 0,
-        borderRadius: radius.pill,
-      }}
-    />
-  );
-}
 
 export function NavItem(props: {
   item: Destination;
@@ -102,6 +84,7 @@ export function NavItem(props: {
   flush?: "row" | "top";
   /** One step down: the section rows under the wordmark, not Settings. */
   compact?: boolean;
+  compactHeight?: number;
   onPress: () => void;
 }) {
   const c = colors();
@@ -151,7 +134,7 @@ export function NavItem(props: {
           ? itemHeight.wide
           : wide()
             ? props.compact
-              ? space[32]
+              ? (props.compactHeight ?? space[32])
               : props.flush
                 ? space[32]
                 : itemHeight.wide
@@ -290,7 +273,20 @@ export function DesktopSidebar(
   const host = useHost();
   const skin = Skin();
   const chrome = WindowChrome();
-  // Captain, the tasks, the routines and the plugins are drawn where the host has them.
+  const sidebarWidth = () => props.fixedWidth ?? paneWidth("sidebar");
+  const leader = () => host.can("conversations.ensureGlobalLeader");
+  // Keep the pinned chat near the upper third by varying the real controls,
+  // never by leaving a blank spacer above it. The native title bar already
+  // provides part of that height on macOS.
+  const extra = () => {
+    if (!leader() || classic(skin())) return 0;
+    const available = windowSize().height - chrome().topInset;
+    return Math.max(
+      -space[4],
+      Math.min(space[12], Math.round((available - 768) / 32)),
+    );
+  };
+  const navigationHeight = () => space[32] + extra();
   const features = useFeatures();
   const locate = signal<{ id: string } | undefined>(undefined);
   const selectedChat = () => {
@@ -343,9 +339,7 @@ export function DesktopSidebar(
       onFocusIn={() => holdsFocus.set(true)}
       onFocusOut={() => holdsFocus.set(false)}
       style={{
-        width: props.collapsed
-          ? sizes.rail
-          : (props.fixedWidth ?? paneWidth("sidebar")),
+        width: props.collapsed ? sizes.rail : sidebarWidth(),
         height: "100%",
         flexShrink: 0,
         borderRightWidth: 1,
@@ -366,7 +360,7 @@ export function DesktopSidebar(
           style={{
             ...row,
             justifyContent: props.collapsed ? "center" : "space-between",
-            height: space[40],
+            height: space[40] + extra(),
             paddingHorizontal: props.collapsed ? space[4] : space[16],
             flexShrink: 0,
           }}
@@ -396,7 +390,7 @@ export function DesktopSidebar(
                 accessibilityLabel={PRODUCT}
                 style={{ ...row, alignItems: "center", gap: space[8] }}
               >
-                <Mark size={markSize} testID="sidebar-mark" />
+                <YukiMark size={markSize} testID="sidebar-mark" />
                 <Label variant="subtitle" weight={weight.strong} tone="ink">
                   {PRODUCT}
                 </Label>
@@ -448,6 +442,7 @@ export function DesktopSidebar(
                       layout="desktop"
                       flush="row"
                       compact
+                      compactHeight={navigationHeight()}
                       selected={props.page === item()[0]}
                       count={navCount(item()[0])}
                       onPress={() => props.onNavigate(item()[0])}
@@ -455,6 +450,7 @@ export function DesktopSidebar(
                   }
                 >
                   <InboxSection
+                    height={navigationHeight()}
                     selected={props.page === "pending"}
                     taskId={props.taskId}
                     onLocate={(id) => locate.set({ id })}
@@ -465,6 +461,7 @@ export function DesktopSidebar(
               }
             >
               <RailButton
+                size={control.md + Math.max(0, extra())}
                 label={text(item()[1])}
                 icon={item()[2]}
                 selected={props.page === item()[0]}
@@ -486,12 +483,15 @@ export function DesktopSidebar(
         style={{
           flexGrow: 1,
           flexShrink: props.collapsed ? 1 : 0,
-          flexBasis: props.collapsed ? 0 : chatListLeast,
+          flexBasis: props.collapsed
+            ? 0
+            : chatListLeast + (leader() ? space[64] : 0),
           minHeight: 0,
         }}
       >
         <ChatList
           layout="desktop"
+          width={sidebarWidth()}
           collapsed={props.collapsed}
           selected={selectedChat()}
           locate={locate()}

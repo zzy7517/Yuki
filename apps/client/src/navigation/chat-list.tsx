@@ -61,6 +61,7 @@ import {
   type ListDrag,
   ProjectHeading,
 } from "./project-folder";
+import { GlobalLeaderRow } from "./global-leader-row";
 import { GroupRow } from "./chat-list-rows";
 import { groupRowsDrag } from "./group-drag";
 import {
@@ -216,6 +217,8 @@ export function ChatList(
   const direct = () => hasProjectChats(host);
   const historical = (chat: ConversationSummary) => projectHistory(host, chat);
   const home = () => host.can("conversations.ensureGlobalLeader");
+  const leaderWidth = () =>
+    props.layout === "desktop" ? (props.width ?? sizes.sidebar) : undefined;
   const globalLeader = () =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
   const door = () => globalLeader()?.conversationId;
@@ -568,6 +571,7 @@ export function ChatList(
     };
     return (
       <GroupRow
+        leaderWidth={pinned(group().id) ? leaderWidth() : undefined}
         group={
           pinned(group().id)
             ? { ...group(), name: uiText("globalLeader") }
@@ -1062,14 +1066,27 @@ export function ChatList(
             <If
               when={host.conversation(door())}
               else={
-                <Button
-                  label={uiText("globalLeader")}
-                  icon="chat"
-                  iconOnly={props.collapsed}
-                  tone="ghost"
-                  size={phone() ? control.touch : control.md}
-                  onPress={() => props.onGlobalLeader?.()}
-                />
+                <If
+                  when={leaderWidth()}
+                  else={
+                    <Button
+                      label={uiText("globalLeader")}
+                      icon="chat"
+                      iconOnly={props.collapsed}
+                      tone="ghost"
+                      size={phone() ? control.touch : control.md}
+                      onPress={() => props.onGlobalLeader?.()}
+                    />
+                  }
+                >
+                  {(width) => (
+                    <GlobalLeaderRow
+                      width={width()}
+                      collapsed={props.collapsed}
+                      onPress={() => props.onGlobalLeader?.()}
+                    />
+                  )}
+                </If>
               }
             >
               {(chat) => rowOf(chat, false)}
