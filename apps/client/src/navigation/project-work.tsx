@@ -104,6 +104,7 @@ function ProjectTask(props: {
   };
   return (
     <View
+      testID={`project-task-${props.task.id}`}
       role="button"
       accessibilityLabel={title()}
       accessibilityHint={state()}

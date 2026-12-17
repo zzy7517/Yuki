@@ -1032,6 +1032,40 @@ test("a Leader with no session cannot clear an earlier participant's goal", asyn
   expect(app.value(input)).toBe("/goal clear");
 });
 
+test("desktop with a global Leader has no Chat nav and lists the two latest tasks before the task page is opened", async () => {
+  const app = await workspace({ address: "global-home-bound-sidebar" });
+  await app.waitFor("text:Hi.");
+  expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
+  expect(app.shows(side + "id:sidebar-recent-task-task-api")).toBe(true);
+  expect(app.shows(side + "id:sidebar-recent-task-task-topic")).toBe(true);
+  expect(app.shows(side + "id:sidebar-recent-task-task-main")).toBe(false);
+
+  await app.press(side + "label:Collapse tasks");
+  expect(app.shows(side + "id:sidebar-recent-task-task-api")).toBe(false);
+  await app.press(side + "label:Expand tasks");
+  await app.waitFor(side + "id:sidebar-recent-task-task-api");
+
+  await app.press(side + "id:sidebar-recent-task-task-api");
+  // Opening a task leaves the Leader chat. The list itself is not on screen
+  // beside the task on a desktop; the title brings that list back.
+  await app.waitUntil(
+    () =>
+      app.accessibility(side + "id:sidebar-recent-task-task-api")?.selected ===
+      true,
+  );
+  expect(app.shows("text:Hi.")).toBe(false);
+  await app.press(side + "label:Tasks");
+  await app.waitFor("label:Ship the header");
+  await app.press(side + "label:Leader");
+  await app.waitFor("text:Hi.");
+
+  await app.press("label:Collapse sidebar");
+  await app.waitFor("label:Expand sidebar");
+  expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
+  await app.press(side + "label:Tasks");
+  await app.waitFor("id:task-page");
+});
+
 test("home opens the existing Leader with its history, pinned once and protected from archive", async () => {
   const app = await workspace({ address: "global-home-bound" });
   await app.waitFor("text:Hi.");
@@ -1444,7 +1478,7 @@ test("desktop separates project, Leader and task levels while preserving the pin
   expect(app.shows("id:task-alert-board")).toBe(true);
   expect(app.shows("id:task-alert-task-topic")).toBe(true);
   expect(app.shows("id:task-alert-task-main")).toBe(false);
-  expect(app.shows(side + "label:#485 Layout")).toBe(false);
+  expect(app.shows("id:project-task-layout")).toBe(false);
   await app.press(lead);
   expect(app.shows(task)).toBe(false);
   expect(app.accessibility(lead)?.expanded).toBe(false);
