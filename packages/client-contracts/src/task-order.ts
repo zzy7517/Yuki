@@ -9,7 +9,11 @@
  * tasks take its first places, the queued ones the next, the rest the last, each in the order the
  * list had them. Web, mobile and the TUI all import it from here.
  */
-import type { BoardTaskStatus, TaskRunStatus } from "./tasks";
+import {
+  type BoardTaskStatus,
+  isExecutingRunStatus,
+  type TaskRunStatus,
+} from "./tasks";
 
 /** What the rule reads of a task. */
 interface TaskRunFacts {
@@ -19,7 +23,7 @@ interface TaskRunFacts {
 
 /** 0 while the newest run starts or runs, 1 while it is queued, 2 otherwise (none, or over). */
 export function taskRunRank(runStatus: TaskRunStatus | null): 0 | 1 | 2 {
-  if (runStatus === "running" || runStatus === "starting") return 0;
+  if (isExecutingRunStatus(runStatus)) return 0;
   if (runStatus === "queued") return 1;
   return 2;
 }

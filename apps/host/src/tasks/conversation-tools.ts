@@ -44,6 +44,7 @@ import {
   askedDelivery,
   COMMENT_DELIVERIES,
   INBOX_ITEM_KINDS,
+  isExecutingRunStatus,
   TASK_STATUSES,
 } from "@eta/client-contracts";
 import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
@@ -557,7 +558,7 @@ export function conversationTools(
         ? "does not run itself: its status is its subtasks'"
         : task.runStatus === null
           ? "never run"
-          : task.runStatus === "running" || task.runStatus === "starting"
+          : isExecutingRunStatus(task.runStatus)
             ? `run ${task.runStatus} since ${ago(task.runStartedAt, now)}`
             : task.runStatus === "queued"
               ? "run queued"

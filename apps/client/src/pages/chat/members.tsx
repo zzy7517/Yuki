@@ -154,7 +154,7 @@ export function StewardMenu(props: {
     for (const agent of host.people()) {
       // In a general (`agent_home`) chat, switching steward migrates the conversation to the
       // incoming agent's own `agent_home`, so all available agents are eligible.
-      if (!agentAllowedOnMachine(agent, machineId)) continue;
+      if (!agentAllowedOnMachine(agent, machineId, host.primaryId())) continue;
       add(agent.id);
     }
     return ids;
@@ -372,7 +372,10 @@ export function InviteAgents(props: {
     const machineId = projectMachineId();
     return selected().filter((id) => {
       const found = candidates().find((agent) => agent.id === id);
-      return found !== undefined && agentAllowedOnMachine(found, machineId);
+      return (
+        found !== undefined &&
+        agentAllowedOnMachine(found, machineId, host.primaryId())
+      );
     });
   };
   async function invite() {

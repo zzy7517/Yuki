@@ -125,7 +125,7 @@ export function TaskDraftDetail(props: {
         machines.length === 0
           ? true
           : machines.every((machineId) =>
-              agentAllowedOnMachine(entry, machineId),
+              agentAllowedOnMachine(entry, machineId, host.primaryId()),
             ),
       );
     const chosen = assignee();

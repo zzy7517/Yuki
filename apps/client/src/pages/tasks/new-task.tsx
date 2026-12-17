@@ -107,7 +107,9 @@ export function NewTask(props: {
     // The bot's own agent does not limit who does the task: anyone on that machine.
     return host
       .people()
-      .filter((entry) => agentAllowedOnMachine(entry, machineId));
+      .filter((entry) =>
+        agentAllowedOnMachine(entry, machineId, host.primaryId()),
+      );
   };
   const executor = () => {
     const candidates = eligiblePeople();

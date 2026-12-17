@@ -1,3 +1,4 @@
+import { executorOf, isExecutingRunStatus } from "@eta/client-contracts";
 import type { BoardTaskView } from "@eta/client-contracts";
 import { uiText } from "../../i18n";
 import type { createHost } from "../../services/host";
@@ -46,14 +47,9 @@ function runningFor(task: BoardTaskView) {
 /** What a card's line of a run asks of the host: the executor's machine, and how it is named. */
 type RunLineHost = Pick<ReturnType<typeof createHost>, "agent" | "names">;
 
-/**
- * Whether a task's run is under way by what the host says of it: one it says nothing of (a host
- * before `runStatus`, or a task that never ran) is not known to have ended. One queued is not under
- * way: it waits, and the card says so.
- */
+/** Older hosts omitted runStatus. Explicit null means the task has never run. */
 export function runUnderWay(task: BoardTaskView): boolean {
-  const status = task.runStatus;
-  return status == null || status === "starting" || status === "running";
+  return task.runStatus === undefined || isExecutingRunStatus(task.runStatus);
 }
 
 /**
@@ -68,12 +64,11 @@ export function runUnderWay(task: BoardTaskView): boolean {
  */
 export function runLine(task: BoardTaskView, host: RunLineHost): string {
   const status = task.runStatus;
-  // A host older than `runStatus`, and a run that has just begun, are the run's clock, not a state.
-  if (status == null || status === "starting" || status === "running")
-    return runningFor(task);
+  if (status === null) return uiText("taskInProgress");
+  if (runUnderWay(task)) return runningFor(task);
   // Why it waits is the board row's to say (`queueReason`), which an older host does not send.
   if (status === "queued" && task.queueReason === "machine_offline") {
-    const executor = task.assigneeAgentId ?? task.createdBy.agentId;
+    const executor = executorOf(task);
     const machineId = executor ? host.agent(executor)?.machineId : undefined;
     const machine = machineId ? host.names.machine?.(machineId) : undefined;
     if (machine) return uiText("taskQueuedForMachine", { machine });
