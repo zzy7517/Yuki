@@ -273,6 +273,10 @@ export function Conversation(props: {
     door() && host.can("conversations.ensureGlobalLeader");
   const agentPicker = () => {
     if (!capabilities().chooseAgent) return undefined;
+    if (directAgent())
+      return host.can("conversations.switchProjectAgent")
+        ? "project"
+        : undefined;
     if (door())
       return host.can("conversations.switchGlobalLeader")
         ? "leader"

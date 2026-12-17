@@ -69,6 +69,7 @@ export function StewardMenu(props: {
   appearance?: "seat" | "caption" | "composer";
   phone?: boolean;
   leader?: boolean;
+  projectChat?: boolean;
   disabled?: boolean;
   onSwitching?: (busy: boolean) => void;
   onChosen?: (agentId: string) => void;
@@ -84,29 +85,33 @@ export function StewardMenu(props: {
     if (props.disabled) return;
     if (agentId === activeSteward()) return;
     const previousAgentId = props.current;
-    const changeLeader =
-      props.leader && previousAgentId != null && agentId != null;
-    if (props.leader && !changeLeader) return;
+    const switchOp = props.projectChat
+      ? "switchProjectAgent"
+      : props.leader
+        ? "switchGlobalLeader"
+        : undefined;
+    if (switchOp && (previousAgentId == null || agentId == null)) return;
     const currentTurn = ++turn;
     pending.set(agentId);
     props.onSwitching?.(true);
-    const request = changeLeader
-      ? host.call("conversations", "switchGlobalLeader", {
-          conversationId: props.conversationId,
-          previousAgentId,
-          agentId,
-        })
-      : host.optimistic(props.conversationId, { stewardId: agentId }, () =>
-          host.call("conversations", "setSteward", {
+    const request =
+      switchOp && previousAgentId != null && agentId != null
+        ? host.call("conversations", switchOp, {
             conversationId: props.conversationId,
+            previousAgentId,
             agentId,
-          }),
-        );
+          })
+        : host.optimistic(props.conversationId, { stewardId: agentId }, () =>
+            host.call("conversations", "setSteward", {
+              conversationId: props.conversationId,
+              agentId,
+            }),
+          );
     void request
       .then(() => {
         if (turn !== currentTurn) return;
         if (agentId) props.onChosen?.(agentId);
-        if (props.leader) pending.set(undefined);
+        if (switchOp) pending.set(undefined);
         else
           setTimeout(() => {
             if (turn === currentTurn) pending.set(undefined);
@@ -132,7 +137,7 @@ export function StewardMenu(props: {
   // A chat of several picks a steward among the members it has, or none at all. A bot's one seat
   // can be handed to any agent this chat's machine allows, not only whoever sits in it now;
   // current members stay first, so the person already here is the first choice.
-  const plural = () => props.members.length > 1;
+  const plural = () => !props.projectChat && props.members.length > 1;
   const choices = () => {
     if (plural()) return props.members.map((member) => member.agentId);
     const conversation = host

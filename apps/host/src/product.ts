@@ -1810,10 +1810,21 @@ export function registerProduct(deps: ProductDeps): Product {
       moved([id]);
       return { conversation: conversationNow(id) };
     }),
+    op(wire, "conversations", "switchProjectAgent", async (args) => {
+      const id = editableChat(args.string("conversationId"));
+      const agentId = args.string("agentId");
+      await engine.switchProjectAgent(
+        id,
+        args.string("previousAgentId"),
+        agentId,
+      );
+      moved([id]);
+      return { conversation: conversationNow(id) };
+    }),
     op(wire, "conversations", "setSteward", async (args) => {
       const id = editableChat(args.string("conversationId"));
       const asked = engine.conversations.require(id);
-      // A project chat's recipient is fixed. A project Leader is set on the project itself.
+      // Legacy clients cannot supply the previous recipient required for a handoff.
       if (chatType(asked, projects.get(asked.projectId)) === "project")
         throw new Refusal(
           "leader_is_project_wide",
@@ -1942,8 +1953,7 @@ export function registerProduct(deps: ProductDeps): Product {
           "bad_args",
           "projectId is for the main chat: say main",
         );
-      // Only the project entry can be retargeted onto a new Leader. A chat already bound
-      // to an agent, Leader or Worker, keeps reaching that agent.
+      // Check the project entry here and the actual chat recipient at send time.
       const expected = args.optionalString("expectedLeaderId");
       if (
         main &&
@@ -1955,6 +1965,9 @@ export function registerProduct(deps: ProductDeps): Product {
           "Open the project to speak to its current Leader.",
         );
       return await engine.send({
+        expectedAgentId: main
+          ? expected
+          : args.optionalString("expectedAgentId"),
         ...(main
           ? { projectId: args.string("projectId"), main: true }
           : { conversationId: args.string("conversationId") }),

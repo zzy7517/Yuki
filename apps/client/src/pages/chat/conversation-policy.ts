@@ -51,7 +51,7 @@ export function conversationCapabilities(input: {
     group: given ? !access && given.address : !input.direct && legacyGroup,
     panel: !access,
     chooseAgent: given
-      ? !access && given.switchAgent
+      ? !access && !input.readOnly && given.switchAgent
       : // legacy
         !access && !input.direct && !captain && members === 1,
     history: !snapshot,

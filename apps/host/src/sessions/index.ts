@@ -2269,8 +2269,28 @@ export class Sessions {
       }
       return existing;
     }
+    const record = this.#newChat(agent, conversationId, cwd);
+    this.#store.transaction(() => {
+      this.#insert(record);
+      // A fresh session replaces the previous one only for this member.
+      this.#store.run(
+        "UPDATE participant SET session_id = ?, last_seq = 0 WHERE conversation_id = ? AND agent_id = ?",
+        record.id,
+        conversationId,
+        agent.id,
+      );
+    });
+    this.#show(record);
+    return record;
+  }
+
+  #newChat(
+    agent: AgentSnapshot,
+    conversationId: string,
+    cwd: string,
+  ): SessionRecord {
     const now = this.#now();
-    const record: SessionRecord = {
+    return {
       id: newId(),
       agentId: agent.id,
       conversationId,
@@ -2293,18 +2313,55 @@ export class Sessions {
       remoteSeq: null,
       chargedUsage: null,
     };
-    this.#store.transaction(() => {
-      this.#insert(record);
-      // A fresh session replaces the previous one only for this member.
-      this.#store.run(
-        "UPDATE participant SET session_id = ?, last_seq = 0 WHERE conversation_id = ? AND agent_id = ?",
-        record.id,
-        conversationId,
-        agent.id,
-      );
-    });
+  }
+
+  /** Open before changing the recipient. A provisional row is retired until
+   * commit, so failed launches and interrupted switches can never be resumed. */
+  async prepareHandoff(
+    agent: AgentSnapshot,
+    conversationId: string,
+    name: string,
+    cwd: string,
+    additionalDirectories: readonly string[],
+    commit: (id: string) => void,
+  ): Promise<void> {
+    const record = this.#newChat(agent, conversationId, cwd);
+    record.retired = true;
+    this.#insert(record);
+    let old: string[];
+    try {
+      await this.open(record, agent, name, {
+        hostQuestions: true,
+        additionalDirectories,
+      });
+      old = this.#store.transaction(() => {
+        commit(record.id);
+        // Only retire the private sessions. Project-wide sessions may still
+        // serve other topics and never have a conversation_id.
+        const rows = this.#store.all<Row>(
+          "UPDATE session SET retired = 1, updated_at = ? WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0 RETURNING id",
+          this.#now(),
+          conversationId,
+        );
+        this.#store.run(
+          "UPDATE session SET retired = 0 WHERE id = ?",
+          record.id,
+        );
+        return rows.map((row) => String(row.id));
+      });
+    } catch (error) {
+      const live = this.#live.get(record.id);
+      if (live) await this.#letGo(live);
+      throw error;
+    }
+    record.retired = false;
     this.#show(record);
-    return record;
+    for (const id of old) {
+      const live = this.#live.get(id);
+      if (live) void this.#letGo(live);
+      this.#hide(id);
+      this.#changed(id);
+    }
   }
 
   /**

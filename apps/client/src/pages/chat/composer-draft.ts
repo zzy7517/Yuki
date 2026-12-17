@@ -32,6 +32,7 @@ export interface Outgoing {
   id: string;
   text: string;
   expectedLeaderId?: string;
+  expectedAgentId?: string;
   mentions?: string[];
   attachments: AttachmentView[];
   blocks?: PasteRange[];
@@ -396,6 +397,9 @@ export async function drainOutbox(
           "send",
           {
             ...sendAddressOf(conversationId),
+            ...(message.expectedAgentId
+              ? { expectedAgentId: message.expectedAgentId }
+              : {}),
             ...(message.expectedLeaderId
               ? { expectedLeaderId: message.expectedLeaderId }
               : {}),

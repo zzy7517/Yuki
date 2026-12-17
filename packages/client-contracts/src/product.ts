@@ -335,7 +335,7 @@ export interface ChatAbilities {
   retry: boolean;
   /** A slash command goes to the runtime as itself. */
   slash: boolean;
-  /** Another agent can be chosen to answer (a free chat). */
+  /** Another agent can be chosen to answer (a free chat or project direct chat). */
   switchAgent: boolean;
   /** Other agents can be addressed in this chat. */
   address: boolean;
@@ -369,11 +369,13 @@ export interface ConversationSummary {
   type?: ConversationType;
   /** This chat is its project's main chat: the one a click on the project opens. */
   isMain?: boolean;
-  /** A project's direct chat always answers as this agent, even across Leader changes.
+  /** The current recipient of a direct project chat.
    * Absent on a historical topic, a free chat or a task. */
   directAgentId?: string;
+  /** Original project contact when a different agent has taken over this chat. */
+  projectEntryAgentId?: string;
   /**
-   * This chat keeps a context of its own: it was forked from a reply, and what its agent learns
+   * This chat keeps a context of its own: after a fork or a switch, what its agent learns
    * here is not shared with the project's other chats.
    */
   ownContext?: boolean;
@@ -412,9 +414,11 @@ export interface ConversationInfo {
   /** As `ConversationSummary` says of each. */
   type?: ConversationType;
   isMain?: boolean;
-  /** A project's direct chat always answers as this agent, even across Leader changes.
+  /** The current recipient of a direct project chat.
    * Absent on a historical topic, a free chat or a task. */
   directAgentId?: string;
+  /** Original project contact when a different agent has taken over this chat. */
+  projectEntryAgentId?: string;
   ownContext?: boolean;
   leaderId?: string | null;
   /** What can be done here, as the host decides. Absent from an older host. */
@@ -1518,6 +1522,8 @@ export interface ConversationArgs {
     text: string;
     /** For main: true, refuse a stale project outbox instead of delivering to a successor. */
     expectedLeaderId?: string;
+    /** Refuse delivery if another client switched this direct chat while the message was queued. */
+    expectedAgentId?: string;
     /** Only a historical project topic supports addressing other agents. A direct chat rejects a different recipient. */
     mentions?: string[];
     mode?: "queue" | "steer";
@@ -1603,6 +1609,12 @@ export interface ConversationArgs {
    * (`global_leader_required`). A remote agent always requires an explicit choice.
    */
   ensureGlobalLeader: { agentId?: string };
+  /** Switch a direct chat without changing the project Leader or contact entry. */
+  switchProjectAgent: {
+    conversationId: string;
+    previousAgentId: string;
+    agentId: string;
+  };
   /** Replace the agent in the existing Leader chat only if its binding still matches. */
   switchGlobalLeader: {
     conversationId: string;
@@ -1739,6 +1751,7 @@ export interface ConversationResults {
   retract: { retracted: boolean; message?: MessageView };
   resetContext: { cleared: number; conversations: string[] };
   ensureGlobalLeader: { globalLeader: GlobalLeaderView };
+  switchProjectAgent: { conversation: ConversationSummary };
   switchGlobalLeader: { globalLeader: GlobalLeaderView };
   setGlobalLeader: { globalLeader: GlobalLeaderView | null };
   answerAsk: { answered: boolean };

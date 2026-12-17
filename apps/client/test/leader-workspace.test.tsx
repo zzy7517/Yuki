@@ -1183,6 +1183,35 @@ test("tablet home stays reachable after switching to a project", async () => {
   await app.waitFor("text:Hi.");
 });
 
+test("project agent switch keeps the draft, history and chat address", async () => {
+  const app = await workspace({
+    address: "direct-project-switchable",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  await app.type(input, "Continue this work");
+  await app.press("id:conversation-composer >> label:Switch");
+  await app.waitFor("label:Ben");
+  await app.press("label:Ben");
+  await app.waitFor("id:composer-agent-picker >> text:Ben");
+  expect(
+    called(
+      app,
+      'call:conversations.switchProjectAgent {"conversationId":"main-site","previousAgentId":"ada","agentId":"ben"}',
+    ),
+  ).toBe(true);
+  expect(app.value(input)).toBe("Continue this work");
+  expect(app.shows("text:Looking at it now.")).toBe(true);
+  await app.press("label:Send");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'call:conversations.send {"conversationId":"main-site","expectedAgentId":"ben"',
+    ),
+  );
+  expect(called(app, "call:projects.setLeader")).toBe(false);
+});
+
 test("direct projects open the Leader without topic controls or a recipient picker", async () => {
   const app = await workspace({
     address: "direct-project",

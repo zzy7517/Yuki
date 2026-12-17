@@ -49,19 +49,14 @@ export interface ConversationRecord {
   nameGeneratedAt: number;
   goal: string;
   decided: string;
-  /**
-   * Who a message that names nobody went to when every chat chose its own: a free chat's agent
-   * still. In a project it is only a record now, of who the chat opened with: the project's
-   * Leader is who such a message goes to, in every chat of the project (`scope.ts`).
-   */
+  /** The active recipient in a free chat or a project direct chat after a handoff. */
   stewardId: string | null;
   /** This chat is its project's main chat: the one a click on the project opens. */
   main: boolean;
-  /** Fixed recipient. This id remains after the agent has been deleted. */
+  /** Stable project entry. The current recipient is resolved by directRecipient(). */
   directAgentId?: string;
   /**
-   * This chat's agent keeps a context of its own here. A chat forked from a reply is one; every
-   * other chat of a project shares what its agent learned in the project's other chats.
+   * A fork or a switched direct chat keeps its context separate from other chats.
    */
   ownContext: boolean;
   archived: boolean;
@@ -234,6 +229,16 @@ export class Conversations {
       agentId,
     );
     return id === undefined ? undefined : this.get(id);
+  }
+
+  /** Background coordination uses the agent's shared project context.
+   * A switched chat is private and may now be speaking to someone else. */
+  sharedDirectOf(
+    projectId: string,
+    agentId: string,
+  ): ConversationRecord | undefined {
+    const chat = this.directOf(projectId, agentId);
+    return chat?.ownContext ? undefined : chat;
   }
 
   /** The project's main chat, when it has one. */
@@ -713,6 +718,20 @@ export class Conversations {
    */
   directChat(conversationId: string): boolean {
     return this.participants(conversationId).length === 1;
+  }
+
+  /** Keep the unique project contact and main marker. From here on the
+   * conversation has a private session, even when switching back. */
+  switchProjectAgent(id: string, agentId: string): void {
+    this.#store.run("DELETE FROM participant WHERE conversation_id = ?", id);
+    const now = this.#now();
+    this.#insertMember(id, agentId, now);
+    this.#store.run(
+      "UPDATE conversation SET steward_id = ?, own_context = 1, updated_at = ? WHERE id = ?",
+      agentId,
+      now,
+      id,
+    );
   }
 
   /** Add members (all of them or none). The ones already in are left as they are. */

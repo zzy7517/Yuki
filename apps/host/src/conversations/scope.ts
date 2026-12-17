@@ -58,6 +58,14 @@ export function isSoloChat(
   return chatType(conversation, project) !== "task" || participants === 1;
 }
 
+/** The project contact remains stable. A handoff gives the chat its own
+ * context and steward. A deleted steward must never fall back to the contact. */
+export function directRecipient(
+  chat: Pick<ConversationRecord, "directAgentId" | "ownContext" | "stewardId">,
+): string | null {
+  return chat.ownContext ? chat.stewardId : (chat.directAgentId ?? null);
+}
+
 /**
  * The default recipient. Direct chats always keep their agent, even after a change of Leader.
  * Historical project topics follow the current Leader. This choice does not grant permissions.
@@ -65,13 +73,15 @@ export function isSoloChat(
 export function leaderOf(
   conversation: Pick<
     ConversationRecord,
-    "taskId" | "stewardId" | "directAgentId"
+    "taskId" | "stewardId" | "directAgentId" | "ownContext"
   >,
   project: Pick<ProjectRecord, "kind" | "leaderAgentId"> | undefined,
 ): string | null {
   const type = chatType(conversation, project);
   if (type === "project")
-    return conversation.directAgentId ?? project?.leaderAgentId ?? null;
+    return conversation.directAgentId
+      ? directRecipient(conversation)
+      : (project?.leaderAgentId ?? null);
   return conversation.stewardId;
 }
 
