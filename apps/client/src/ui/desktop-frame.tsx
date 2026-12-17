@@ -1,6 +1,7 @@
 import type { ResizeEdge, WindowRef } from "nsh/desktop";
 import type { ViewStyle } from "nsh";
-import { effect, Image, platform, View } from "nsh";
+import type { PaletteId } from "../components/palettes";
+import { context, effect, Image, platform, View } from "nsh";
 import { currentWindow, isAvailable } from "nsh/desktop";
 import { colors, row } from "../components/theme";
 import {
@@ -36,6 +37,38 @@ export function trafficLightWidth(win?: WindowRef) {
   // Keep the tools clear even before AppKit reports the title bar area.
   return win.titleBar().left || space[64];
 }
+
+export function trafficLightHeight(win?: WindowRef) {
+  if (!nativeWindowControls || !win || win.state()?.mode === "fullScreen")
+    return 0;
+  return win.titleBar().height || control.lg;
+}
+
+export function needsWindowCaption(skin: PaletteId, win?: WindowRef) {
+  return classic(skin) || (Boolean(win) && !nativeWindowControls);
+}
+
+export interface WindowChromeState {
+  /** Top headers and the sidebar header drag the window when no separate caption bar exists. */
+  drag: boolean;
+  /** Height of macOS's traffic-light row inside the left column when windowed/maximized. */
+  topInset: number;
+  /** Extra left inset for a top-edge header adjacent to a rail narrower than macOS's traffic lights. */
+  headerLeftInset: number;
+  /** Full width of macOS's traffic lights for full-width top overlays (e.g. reconnecting banner). */
+  trafficLights: number;
+}
+
+export const noWindowChrome: WindowChromeState = {
+  drag: false,
+  topInset: 0,
+  headerLeftInset: 0,
+  trafficLights: 0,
+};
+
+export const WindowChrome = context<() => WindowChromeState>(
+  () => noWindowChrome,
+);
 
 // Keep the frame choice independent of the skin. Restoring a removed frame at
 // runtime crashes AppKit. A hidden title bar keeps its traffic lights, native

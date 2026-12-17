@@ -1,4 +1,5 @@
 import type { Layout } from "../../components";
+import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
 import { TaskDetail } from "../tasks/task-detail";
 
 /**
@@ -12,12 +13,14 @@ export function PanelTask(props: {
   onTask: (id: string) => void;
 }) {
   return (
-    <TaskDetail
-      id={props.id}
-      layout={props.layout}
-      docked
-      onClose={props.onClose}
-      onTask={props.onTask}
-    />
+    <WindowChrome.Provider value={() => noWindowChrome}>
+      <TaskDetail
+        id={props.id}
+        layout={props.layout}
+        docked
+        onClose={props.onClose}
+        onTask={props.onTask}
+      />
+    </WindowChrome.Provider>
   );
 }

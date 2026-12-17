@@ -37,6 +37,7 @@ import { showToast, undoMs } from "../components/toast";
 import { inboxOpenUnread, inboxTrail } from "../services/inbox-trail";
 import { chatUnreadTotal, formatUnread, unreadCap } from "../services/unread";
 import { UnreadPill } from "../ui";
+import { WindowChrome } from "../ui/desktop-frame";
 import { InboxSection } from "./inbox-section";
 import { ChatList } from "./chat-list";
 import { classic, classicEdge, Skin } from "../components/window-style";
@@ -284,6 +285,7 @@ export function DesktopSidebar(
   const c = colors();
   const host = useHost();
   const skin = Skin();
+  const chrome = WindowChrome();
   // Captain, the tasks, the routines and the plugins are drawn where the host has them.
   const features = useFeatures();
   const locate = signal<{ id: string } | undefined>(undefined);
@@ -347,7 +349,15 @@ export function DesktopSidebar(
       }}
     >
       <If when={!classic(skin())}>
+        <If when={chrome().topInset > 0}>
+          <View
+            testID="sidebar-traffic-lights"
+            desktop={{ windowDrag: true }}
+            style={{ height: chrome().topInset, flexShrink: 0 }}
+          />
+        </If>
         <View
+          desktop={chrome().drag ? { windowDrag: true } : undefined}
           style={{
             ...row,
             justifyContent: props.collapsed ? "center" : "space-between",

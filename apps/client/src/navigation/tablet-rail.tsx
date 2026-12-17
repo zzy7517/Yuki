@@ -12,11 +12,13 @@ import { inboxOpenUnread } from "../services/inbox-trail";
 import { chatUnreadTotal } from "../services/unread";
 import { sectionsOf } from "./routes";
 import { InboxReadMenu, NavItem } from "./sidebar";
+import { WindowChrome } from "../ui/desktop-frame";
 
 export function TabletRail(props: Navigation) {
   const c = colors();
   const host = useHost();
   const features = useFeatures();
+  const chrome = WindowChrome();
   const check = () =>
     host.tasks().filter((task) => task.status === "in_review").length;
   const chats = () => chatUnreadTotal(host.conversations());
@@ -37,6 +39,13 @@ export function TabletRail(props: Navigation) {
         backgroundColor: c().surface,
       }}
     >
+      <If when={chrome().topInset > 0}>
+        <View
+          testID="rail-traffic-lights"
+          desktop={{ windowDrag: true }}
+          style={{ height: chrome().topInset, flexShrink: 0 }}
+        />
+      </If>
       <Each of={sectionsOf(features)}>
         {(item) => (
           <NavItem

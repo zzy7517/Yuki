@@ -3,6 +3,7 @@ import { Button, colors, Label, row } from "../../components";
 import { StatusDot } from "../../components/status-dot";
 import { control, layer, shadow, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { WindowChrome } from "../../ui/desktop-frame";
 /**
  * The strip that says the connection is down, over the top of the workspace (#380): it covers
  * what is under it for as long as it is there, and moves nothing in or out of place.
@@ -12,6 +13,7 @@ export function ReconnectingBanner(props: {
   onConnect: () => void;
 }) {
   const c = colors();
+  const chrome = WindowChrome();
   return (
     <View
       accessibilityLiveRegion="polite"
@@ -24,7 +26,8 @@ export function ReconnectingBanner(props: {
         boxShadow: shadow().float,
         ...row,
         paddingVertical: props.phone ? space[12] : space[8],
-        paddingHorizontal: space[16],
+        paddingLeft: space[16] + (props.phone ? 0 : chrome().trafficLights),
+        paddingRight: space[16],
         gap: space[8],
         backgroundColor: c().selected,
         borderBottomWidth: 1,

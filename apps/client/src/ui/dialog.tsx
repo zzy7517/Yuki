@@ -21,6 +21,7 @@ import {
 } from "../components/tokens";
 import { createDismissable } from "./behaviors";
 import { CloseButton } from "./button";
+import { noWindowChrome, WindowChrome } from "./desktop-frame";
 import { WindowCaption } from "./window-caption";
 import { Header } from "./header";
 import { Label } from "./text";
@@ -186,7 +187,8 @@ export function Modal(props: {
         ? color().sheetScrim
         : color().scrim;
   const panel = () => (
-    <Regular>
+    <WindowChrome.Provider value={() => noWindowChrome}>
+      <Regular>
       <View
         style={{
           ...fill,
@@ -297,7 +299,8 @@ export function Modal(props: {
         </If>
         {props.children}
       </View>
-    </Regular>
+      </Regular>
+    </WindowChrome.Provider>
   );
   if (focused)
     return (

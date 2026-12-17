@@ -39,12 +39,16 @@ import {
 } from "./src/components/element-picker";
 import { WindowTheme } from "./src/components/window-style";
 import { PRODUCT } from "./src/product";
-import { trafficLightWidth, useDesktopFrame } from "./src/ui/desktop-frame";
+import {
+  needsWindowCaption,
+  trafficLightHeight,
+  useDesktopFrame,
+} from "./src/ui/desktop-frame";
 import { WindowCaption } from "./src/ui/window-caption";
 import { NotificationHost } from "./src/components/notifications";
 import { settled } from "./src/components/pending";
 import { scrollbarTheme } from "./src/components/scrollbar";
-import { control, icon, space } from "./src/components/tokens";
+import { icon, space } from "./src/components/tokens";
 import { createLanguagePreference, LanguageSettings, uiText } from "./src/i18n";
 import { resumeComposerOutbox } from "./src/pages/chat/composer-draft";
 import { Connection, WorkspaceSkeleton } from "./src/pages/connection";
@@ -265,13 +269,13 @@ function App() {
                             which has no caption to clear the traffic lights. */}
                         <If
                           when={
-                            layout() === "phone" && trafficLightWidth(win) > 0
+                            layout() === "phone" && trafficLightHeight(win) > 0
                           }
                         >
                           <View
                             desktop={{ windowDrag: true }}
                             style={{
-                              height: win?.titleBar().height || control.lg,
+                              height: trafficLightHeight(win),
                               flexShrink: 0,
                             }}
                           />
@@ -285,11 +289,31 @@ function App() {
                           })}
                           else={
                             <View style={grow}>
-                              <If when={layout() !== "phone"}>
+                              <If
+                                when={
+                                  layout() !== "phone" &&
+                                  needsWindowCaption(paletteId(), win)
+                                }
+                              >
                                 <WindowCaption
                                   workspace
                                   win={win}
                                   title={PRODUCT}
+                                />
+                              </If>
+                              <If
+                                when={
+                                  layout() !== "phone" &&
+                                  !needsWindowCaption(paletteId(), win) &&
+                                  trafficLightHeight(win) > 0
+                                }
+                              >
+                                <View
+                                  desktop={{ windowDrag: true }}
+                                  style={{
+                                    height: trafficLightHeight(win),
+                                    flexShrink: 0,
+                                  }}
                                 />
                               </If>
                               <If

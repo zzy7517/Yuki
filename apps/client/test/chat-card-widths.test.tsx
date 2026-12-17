@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { control, sizes } from "../src/components/tokens";
 
 const fixture = "./fixtures/chat-card-widths.tsx";
 const taskCardLabel =
@@ -97,7 +98,7 @@ test("draft and task cards stay aligned when chat width changes in Settings", as
   app.dispose();
 });
 
-test("the status line hangs centered under the caption, and its text is not cut", async () => {
+test("the status line hangs centered under the top bar, and its text is not cut", async () => {
   const app = await open(fixture, {
     width: 1920,
     height: 1000,
@@ -106,13 +107,13 @@ test("the status line hangs centered under the caption, and its text is not cut"
   });
   await app.waitFor("id:island-capsule");
   await app.waitFor("text:eta");
-  const bar = app.layout("id:window-caption")!;
+  expect(app.shows("id:window-caption")).toBe(false);
   const status = app.layout("id:island-capsule")!;
   const mid = status.x + status.width / 2;
-  const windowMid = bar.x + bar.width / 2;
-  // The whole window, not the chat column and not the caption's trailing slot.
+  const windowMid = 1920 / 2;
+  // The whole window, not the chat column.
   expect(Math.abs(mid - windowMid)).toBeLessThan(8);
-  expect(status.y).toBeGreaterThanOrEqual(bar.y + bar.height);
+  expect(status.y).toBeGreaterThanOrEqual(sizes.header);
   expect(status.clipped).toBe(false);
   expect(status.height).toBeGreaterThanOrEqual(18);
   app.dispose();
@@ -163,8 +164,8 @@ test("classic windows change the frame without losing the chat or the settings d
   await app.press("id:window-caption >> label:Appearance");
   await app.waitFor("label:Mono");
   await app.press("label:Mono");
-  // Only the dialog's caption leaves with the classic skin.
-  await app.waitUntil(() => app.count("id:window-caption") === 1);
+  // Both the workspace caption and the dialog's caption leave with the classic skin.
+  await app.waitUntil(() => app.count("id:window-caption") === 0);
   expect(app.shows("label:Hide panel")).toBe(true);
   await app.press("label:Close");
   await app.waitFor("label:Task draft");
@@ -179,21 +180,23 @@ test("macOS keeps system controls when switching to classic skins and back", asy
     height: 800,
     locale: "en-US",
   });
-  const appearance = "id:window-caption >> label:Appearance";
-  await app.waitFor(appearance);
-  await app.press(appearance);
+  await app.waitFor("label:Settings");
+  await app.press("label:Settings");
+  await app.press("text:Appearance");
   for (const skin of ["Windows 98", "Windows XP", "Mono"]) {
     await app.waitFor(`label:${skin}`);
     await app.press(`label:${skin}`);
     await app.waitUntil(
-      () => app.count("id:window-caption") === (skin === "Mono" ? 1 : 2),
+      () => app.count("id:window-caption") === (skin === "Mono" ? 0 : 2),
     );
     expect(app.count("id:window-close")).toBe(0);
     expect(app.count("id:window-maximize")).toBe(0);
   }
   await app.press("label:Close");
   await app.waitFor("id:sidebar-mark");
-  expect(app.layout(appearance)!.clipped).toBe(false);
+  expect(app.count("id:window-caption")).toBe(0);
+  expect(app.layout("id:sidebar-mark")!.clipped).toBe(false);
+  expect(app.layout("id:sidebar-mark")!.y).toBeGreaterThanOrEqual(control.lg);
   app.dispose();
 });
 
@@ -208,14 +211,26 @@ for (const mode of ["normal", "maximized", "fullScreen"] as const) {
     });
     await app.waitFor("id:sidebar-mark");
     expect(app.window("main").state()?.mode).toBe(mode);
+    expect(app.count("id:window-caption")).toBe(0);
     for (const action of ["minimize", "maximize", "close"]) {
       expect(app.count(`id:window-${action}`)).toBe(0);
     }
-    const search = app.layout("id:window-caption >> label:Search")!;
-    if (mode === "fullScreen") expect(search.x).toBeLessThan(16);
-    else expect(search.x).toBeGreaterThan(48);
-    expect(search.x).toBeLessThan(app.layout("id:desktop-sidebar")!.width);
-    expect(search.clipped).toBe(false);
+    const mark = app.layout("id:sidebar-mark")!;
+    if (mode === "fullScreen") {
+      expect(app.shows("id:sidebar-traffic-lights")).toBe(false);
+      expect(mark.y).toBeLessThan(control.lg);
+    } else {
+      expect(app.shows("id:sidebar-traffic-lights")).toBe(true);
+      expect(mark.y).toBeGreaterThanOrEqual(control.lg);
+      expect(mark.clipped).toBe(false);
+      if (mode === "normal") {
+        await app.press("label:Collapse sidebar");
+        await app.waitFor("label:Expand sidebar");
+        const expand = app.layout("label:Expand sidebar")!;
+        expect(expand.y).toBeGreaterThanOrEqual(control.lg);
+        expect(expand.clipped).toBe(false);
+      }
+    }
     app.dispose();
   });
 }
@@ -277,7 +292,7 @@ for (const [id, platform] of [
 
 test("the caption does not repeat the sidebar's portrait and name", async () => {
   const app = await open(fixture, {
-    platform: "web",
+    platform: "linux",
     width: 1440,
     height: 900,
     locale: "en-US",
@@ -287,18 +302,28 @@ test("the caption does not repeat the sidebar's portrait and name", async () => 
   const bar = app.layout("id:window-caption")!;
   const mark = app.layout("id:sidebar-mark")!;
   const name = app.layout("id:desktop-sidebar >> text:Yuki")!;
-  const search = app.layout("id:window-caption >> label:Search")!;
   expect(app.shows("id:window-caption >> text:Yuki")).toBe(false);
+  expect(app.shows("id:window-caption >> label:Search")).toBe(false);
+  expect(app.shows("id:window-caption >> label:Appearance")).toBe(false);
+  expect(app.count("id:window-close")).toBe(1);
   expect(name.x).toBeGreaterThan(mark.x);
   expect(mark.y).toBeGreaterThanOrEqual(bar.y + bar.height - 1);
-  expect(search.x + search.width).toBeGreaterThan(bar.x + bar.width / 2);
-  expect(search.y).toBeGreaterThanOrEqual(bar.y);
-  expect(search.y + search.height).toBeLessThanOrEqual(bar.y + bar.height + 1);
   // Folded, the sidebar drops its wordmark, so the caption names the window again.
   await app.press("label:Collapse sidebar");
   await app.waitFor("id:window-caption >> text:Yuki");
   expect(app.shows("id:sidebar-mark")).toBe(false);
   app.dispose();
+
+  const webApp = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme: "eta://fixture?width=standard&theme=light",
+  });
+  await webApp.waitFor("id:sidebar-mark");
+  expect(webApp.count("id:window-caption")).toBe(0);
+  webApp.dispose();
 });
 
 test("phone keeps draft and task cards full column width", async () => {
