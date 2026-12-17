@@ -209,41 +209,57 @@ function InsertTrigger(props: {
   );
 }
 
+function attachmentsOf(message: MessageView): AttachmentView[] {
+  return Array.isArray(message.data.attachments)
+    ? (message.data.attachments as AttachmentView[])
+    : [];
+}
+
 function InsertedRows(props: {
   additions: MessageView[];
   leadingDivider: boolean;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
 }) {
+  const host = useHost();
   const c = colors();
   return (
     <Each of={props.additions} key={(addition) => addition.id}>
-      {(addition, index) => (
-        <View
-          style={{
-            gap: space[2],
-            ...(props.leadingDivider || index() > 0
-              ? {
-                  marginTop: space[8],
-                  paddingTop: space[8],
-                  borderTopWidth: 1,
-                  borderColor: c().border,
-                }
-              : {}),
-          }}
-        >
-          <Label variant="caption" tone="muted">
-            {uiText("inserted", {
-              clock: clock(addition().createdAt),
-            })}
-          </Label>
-          <chatText.View
-            text={props.textOf(addition())}
-            plugins={props.plugins}
-            label={uiText("insertedMessage")}
-          />
-        </View>
-      )}
+      {(addition, index) => {
+        const sender = () =>
+          addition().author !== "user"
+            ? (host.agent(addition().agentId)?.name ??
+              (addition().author === "captain" ? "Captain" : uiText("agent")))
+            : undefined;
+        return (
+          <View
+            style={{
+              gap: space[2],
+              ...(props.leadingDivider || index() > 0
+                ? {
+                    marginTop: space[8],
+                    paddingTop: space[8],
+                    borderTopWidth: 1,
+                    borderColor: c().border,
+                  }
+                : {}),
+            }}
+          >
+            <Label variant="caption" tone="muted">
+              {sender()
+                ? `${sender()} · ${uiText("inserted", { clock: clock(addition().createdAt) })}`
+                : uiText("inserted", {
+                    clock: clock(addition().createdAt),
+                  })}
+            </Label>
+            <chatText.View
+              text={props.textOf(addition())}
+              plugins={props.plugins}
+              label={uiText("insertedMessage")}
+            />
+          </View>
+        );
+      }}
     </Each>
   );
 }
@@ -312,61 +328,159 @@ function TurnSteps(props: {
   );
 }
 
-/** The words put into a reply while it was working, with the time they were sent. */
+/** The words (and attachments) put into a reply while it was working, with who sent them and when. */
 function SteeredInsert(props: {
-  message: MessageView;
+  message: () => MessageView;
   phone: boolean;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
 }) {
+  const host = useHost();
   const c = colors();
   const skin = Skin();
+  const pictureModes = PictureModes();
+  const rowWidth = signal(0);
+  const share = () => (props.phone ? bubbleShare.phone : bubbleShare.desktop);
+  const bubbleBorderAndPadding = () => 2 * (space[12] + border.hair);
+  const measured = () => rowWidth() > 0;
+  const lineRoom = () =>
+    measured()
+      ? Math.max(0, rowWidth() * share() - bubbleBorderAndPadding())
+      : 0;
+  const holdsChip = () => {
+    const message = props.message();
+    const compact = pictureModes.mode() !== "expanded";
+    return (
+      attachmentsOf(message).some(
+        (file) => compact || !isPictureType(file.contentType),
+      ) ||
+      !!pasteBlocksOf(message.data, message.text) ||
+      (compact && message.text.includes("!["))
+    );
+  };
+  const senderName = () =>
+    host.agent(props.message().agentId)?.name ??
+    (props.message().author === "captain" ? "Captain" : uiText("agent"));
+  const senderColor = () =>
+    faceColor(
+      host.agent(props.message().agentId)?.avatarSeed ??
+        props.message().agentId ??
+        "agent",
+      c().canvas,
+    );
   return (
-    <View
-      testID="steered-insert"
-      style={{
-        alignSelf: "stretch",
-        width: "100%",
-        maxWidth: "100%",
-        minWidth: 0,
-        alignItems: "flex-end",
-        gap: space[2],
-      }}
+    <If
+      when={props.message().author === "user"}
+      else={
+        <View
+          testID="steered-insert"
+          onLayout={({ bounds }) => rowWidth.set(bounds.size.width)}
+          style={{
+            alignSelf: "stretch",
+            width: "100%",
+            maxWidth: "100%",
+            minWidth: 0,
+            gap: space[4],
+            paddingVertical: space[4],
+          }}
+        >
+          <View
+            testID="steered-insert-meta"
+            style={{ ...row, minHeight: control.md, gap: space[8] }}
+          >
+            <If when={props.message().agentId}>
+              <AgentFace id={props.message().agentId} size={avatar.sm} />
+              <Label
+                variant="small"
+                weight={weight.medium}
+                lines={1}
+                style={{
+                  flexShrink: 1,
+                  ...(senderColor() ? { color: senderColor()! } : {}),
+                }}
+              >
+                {senderName()}
+              </Label>
+            </If>
+            <View
+              testID="steered-insert-time"
+              style={{ maxWidth: "100%", minWidth: 0 }}
+            >
+              <Label variant="caption" tone="muted" lines={1}>
+                {uiText("inserted", {
+                  clock: messageTime(props.message().createdAt, props.phone),
+                })}
+              </Label>
+            </View>
+          </View>
+          <View style={{ paddingHorizontal: space[2] }}>
+            <LineRoom.Provider
+              value={() =>
+                measured() ? Math.max(0, rowWidth() - space[4]) : 0
+              }
+            >
+              <chatText.View
+                text={props.textOf(props.message())}
+                plugins={props.plugins}
+                label={uiText("replyOf", { name: senderName() })}
+              />
+            </LineRoom.Provider>
+          </View>
+        </View>
+      }
     >
       <View
+        testID="steered-insert"
+        onLayout={({ bounds }) => rowWidth.set(bounds.size.width)}
         style={{
+          alignSelf: "stretch",
+          width: "100%",
           maxWidth: "100%",
           minWidth: 0,
-          borderWidth: 1,
-          borderColor: c().border,
-          borderRadius: corner(skin(), "xl"),
-          backgroundColor: props.phone ? c().selected : c().surface,
-          paddingVertical: space[8],
-          paddingHorizontal: space[12],
+          alignItems: "flex-end",
+          gap: space[2],
         }}
       >
-        <chatText.View
-          text={props.textOf(props.message)}
-          plugins={props.plugins}
-          label={uiText("insertedMessage")}
-        />
+        <View
+          style={{
+            maxWidth: props.phone ? bubbleWidth.phone : bubbleWidth.desktop,
+            minWidth:
+              measured() && holdsChip()
+                ? Math.min(
+                    chipMaxWidth + space[2] + bubbleBorderAndPadding(),
+                    rowWidth() * share(),
+                  )
+                : undefined,
+            borderWidth: 1,
+            borderColor: c().border,
+            borderRadius: corner(skin(), "xl"),
+            overflow: "hidden",
+            backgroundColor: props.phone ? c().selected : c().surface,
+            paddingVertical: space[8],
+            paddingHorizontal: space[12],
+          }}
+        >
+          <LineRoom.Provider value={lineRoom}>
+            <chatText.View
+              text={props.textOf(props.message())}
+              plugins={props.plugins}
+              label={uiText("insertedMessage")}
+            />
+          </LineRoom.Provider>
+        </View>
+        <View
+          testID="steered-insert-time"
+          style={{ maxWidth: "100%", minWidth: 0 }}
+        >
+          <Label variant="caption" tone="muted">
+            {uiText("inserted", {
+              clock: messageTime(props.message().createdAt, props.phone),
+            })}
+          </Label>
+        </View>
       </View>
-      <View
-        testID="steered-insert-time"
-        style={{ maxWidth: "100%", minWidth: 0 }}
-      >
-        <Label variant="caption" tone="muted">
-          {uiText("inserted", {
-            clock: messageTime(props.message.createdAt, props.phone),
-          })}
-        </Label>
-      </View>
-    </View>
+    </If>
   );
-}
-
-function pieceKey(piece: ProcessPiece): string {
-  return piece.type === "segment" ? piece.segment.id : `insert-${piece.index}`;
 }
 
 /**
@@ -381,6 +495,10 @@ function ProcessFlow(props: {
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
   segment: (segment: () => ProcessSegment) => JSX.Element;
 }) {
+  const pieceKey = (piece: ProcessPiece): string =>
+    piece.type === "segment"
+      ? piece.segment.id
+      : `insert-${props.inserts[piece.index]?.id ?? piece.index}`;
   return (
     <View style={{ gap: replyBlockGap, alignSelf: "stretch" }}>
       <Each of={props.pieces} key={pieceKey}>
@@ -394,18 +512,23 @@ function ProcessFlow(props: {
               : { id: "start", steps: [] };
           };
           if (piece().type === "insert") {
-            const item = piece();
-            const message =
-              item.type === "insert" ? props.inserts[item.index] : undefined;
-            return message ? (
-              <SteeredInsert
-                message={message}
-                phone={props.phone}
-                textOf={props.textOf}
-                plugins={props.plugins}
-              />
-            ) : (
-              <View />
+            const current = () => {
+              const item = piece();
+              return item.type === "insert"
+                ? props.inserts[item.index]
+                : undefined;
+            };
+            return (
+              <If when={current()} else={<View />}>
+                {(message) => (
+                  <SteeredInsert
+                    message={message}
+                    phone={props.phone}
+                    textOf={props.textOf}
+                    plugins={props.plugins}
+                  />
+                )}
+              </If>
             );
           }
           return props.segment(segment);
@@ -622,10 +745,7 @@ export function Message(props: {
           : uiText("working");
   /** The answer text: streams live as it arrives, or shows the final saved reply text. */
   const answer = () => replyAnswer(item(), streamingBlock()?.text);
-  const attached = () =>
-    Array.isArray(item().data.attachments)
-      ? (item().data.attachments as AttachmentView[])
-      : [];
+  const attached = () => attachmentsOf(item());
   /** The members as a message's text names them (`@label`), for its mentions. */
   const mentionRefs = () => {
     const named = props.members.map((member) => ({
@@ -637,12 +757,16 @@ export function Message(props: {
       label: mentionLabel(member, named),
     }));
   };
-  /** A sent message's text as kept: its folded pastes and mentions with it. */
-  const stored = (message: MessageView) => ({
-    text: message.text,
-    blocks: pasteBlocksOf(message.data, message.text),
-    mentions: mentionRefs(),
-  });
+  /** A sent message's text as kept: its folded pastes, mentions, and attachments with it. */
+  const stored = (message: MessageView) => {
+    const files = attachmentsOf(message);
+    return {
+      text: message.text,
+      blocks: pasteBlocksOf(message.data, message.text),
+      mentions: mentionRefs(),
+      ...(files.length ? { files } : {}),
+    };
+  };
   // A mention opens its member; a file saves, a picture opens.
   const shown = [shownMentions(props.onMember), shownFiles()];
   const stamp = () => messageTime(item().createdAt, props.phone);
@@ -734,12 +858,13 @@ export function Message(props: {
   const holdsChip = () => {
     const compact = pictureModes.mode() !== "expanded";
     const chipIn = (message: MessageView) =>
+      attachmentsOf(message).some(
+        (file) => compact || !isPictureType(file.contentType),
+      ) ||
       !!pasteBlocksOf(message.data, message.text) ||
       (compact && message.text.includes("!["));
     return (
-      attached().some((file) => compact || !isPictureType(file.contentType)) ||
-      chipIn(item()) ||
-      props.additions.some((addition) => chipIn(addition))
+      chipIn(item()) || props.additions.some((addition) => chipIn(addition))
     );
   };
   /** Stop was pressed and the host has not said the reply is stopping yet. */

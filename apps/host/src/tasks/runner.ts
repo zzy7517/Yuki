@@ -546,7 +546,10 @@ export class TaskRunner implements TaskRuns {
       const live = going && this.#live.get(going.id);
       if (live && !live.stopped) {
         if (await live.trySteer(input)) return;
+        if ("id" in input) this.#deps.engine.markNotJoined(input.id);
         if (live.stopped && live.stopped !== "closing") return;
+      } else if ("id" in input) {
+        this.#deps.engine.markNotJoined(input.id);
       }
     }
     if (!wake && !(delivery === "queue" && open.length)) return;

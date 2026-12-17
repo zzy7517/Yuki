@@ -1306,6 +1306,22 @@ export class Engine {
       )
         return false;
       this.#conversations.setSeen(conversation.id, agentId, prepared.seen);
+      // A board/tool comment steered into an active turn had no `joined` written at append time;
+      // record it once the steer lands so timelines place it at its steer boundary instead of the end.
+      const current = this.#timeline.get(input.id) ?? input;
+      const joined = Array.isArray(current.data.joined)
+        ? current.data.joined.filter(
+            (id): id is string => typeof id === "string" && id.length > 0,
+          )
+        : [];
+      if (!joined.includes(agentId)) {
+        this.#timeline.setData(input.id, {
+          ...current.data,
+          joined: [...joined, agentId],
+          woke: Array.isArray(current.data.woke) ? current.data.woke : [],
+        });
+        this.#changed([conversation.id]);
+      }
       return true;
     } catch (error) {
       this.#warn(
@@ -1313,6 +1329,14 @@ export class Engine {
       );
       return false;
     }
+  }
+
+  /** Record that a board/tool comment did not steer an active turn, distinguishing it from legacy rows. */
+  markNotJoined(messageId: string): void {
+    const current = this.#timeline.get(messageId);
+    if (!current || current.data.joined !== undefined) return;
+    this.#timeline.setData(messageId, { ...current.data, joined: [] });
+    this.#changed([current.conversationId]);
   }
 
   /** Prepare an incoming message for a live turn or its next scheduled run. */

@@ -1686,6 +1686,88 @@ describe("a task's run", () => {
     }
   });
 
+  it("records data.joined when a Leader comment steers a running task and joined: [] when steering misses", async () => {
+    const gate = latch();
+    const ada = model(async (turn, tools) => {
+      await holdsUntil(turn, gate);
+      await finishes("Done.")(turn, tools);
+    });
+    const { world, agent, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({
+        title: "Sidebar cleanup",
+        description: "Start.",
+      });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      const run = await runIs(world, made.id, "running");
+      await turnUnderWay(world, run.sessionId!);
+
+      await world.host.product.tasks.board.postMessage(
+        made.id,
+        "Additional Leader scope.",
+        { kind: "agent", agentId: "leader-1" },
+        { delivery: "steer" },
+      );
+
+      await until(
+        () =>
+          world
+            .timeline(chat)
+            .some(
+              (row) =>
+                row.author === "agent" &&
+                row.agentId === "leader-1" &&
+                Array.isArray(row.data.joined) &&
+                (row.data.joined as string[]).includes(agent.id),
+            ),
+        "Leader steered comment to record joined on timeline",
+      );
+      const leaderRow = world
+        .timeline(chat)
+        .find((row) => row.agentId === "leader-1")!;
+      expect(leaderRow.data).toMatchObject({ joined: [agent.id], woke: [] });
+      // Task activity strips joined/woke metadata cleanly.
+      const comment = logOf(world, made.id).find(
+        (entry) => entry.body === "Additional Leader scope.",
+      );
+      expect(comment?.data).toEqual({});
+
+      // Finish the run; a subsequent default-steer comment with no executing run records joined: [].
+      gate.open();
+      await runIs(world, made.id, "completed");
+      expect(ada.told[0]!.steered).toHaveLength(1);
+      expect(ada.told[0]!.steered[0]).toContain("Additional Leader scope.");
+      await world.host.product.tasks.board.postMessage(
+        made.id,
+        "Post-run Leader note.",
+        { kind: "agent", agentId: "leader-1" },
+        { wake: false, delivery: "steer" },
+      );
+      await until(
+        () =>
+          world
+            .timeline(chat)
+            .some(
+              (row) =>
+                row.text === "Post-run Leader note." &&
+                Array.isArray(row.data.joined),
+            ),
+        "post-run Leader note to record joined: []",
+      );
+      const afterRow = world
+        .timeline(chat)
+        .find((row) => row.text === "Post-run Leader note.")!;
+      expect(afterRow.data.joined).toEqual([]);
+    } finally {
+      gate.open();
+      await world.stop();
+    }
+  });
+
   it("keeps what was said on a task whose run waits for its dependency, and tells the run when it starts", async () => {
     const gates = [latch(), latch()];
     const ada = model(async (turn, tools) => {

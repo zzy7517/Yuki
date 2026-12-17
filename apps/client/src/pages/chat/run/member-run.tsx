@@ -1,4 +1,5 @@
 import type {
+  AttachmentView,
   LogBlock,
   MessageView,
   SessionViewSections,
@@ -180,6 +181,24 @@ export function MemberRun(props: {
       ? savedLog(props.reply, props.inserts ?? [])
       : logBlocks(rows(), stream()),
   );
+  const savedInsertMeta = computed(() => {
+    const map = new Map<
+      string,
+      { senderLabel?: string; attachments: AttachmentView[] }
+    >();
+    for (const insert of props.inserts ?? []) {
+      const attachments = Array.isArray(insert.data.attachments)
+        ? (insert.data.attachments as AttachmentView[])
+        : [];
+      const senderLabel =
+        insert.author !== "user"
+          ? (host.agent(insert.agentId)?.name ??
+            (insert.author === "captain" ? "Captain" : uiText("agent")))
+          : undefined;
+      map.set(insert.id, { senderLabel, attachments });
+    }
+    return map;
+  });
   const timing = computed(() =>
     transcriptTiming(rows(), stream(), running() ? now() : undefined),
   );
@@ -449,6 +468,8 @@ export function MemberRun(props: {
                 <TranscriptLine
                   session={props.session ?? ""}
                   block={block()}
+                  senderLabel={savedInsertMeta().get(block().id)?.senderLabel}
+                  attachments={savedInsertMeta().get(block().id)?.attachments}
                   firstTool={
                     index() === 0 || visible()[index() - 1]?.type !== "tool"
                   }

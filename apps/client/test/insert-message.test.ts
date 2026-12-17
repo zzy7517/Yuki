@@ -384,3 +384,208 @@ test("each replying member gets the inserts that joined their turn, in order", (
   expect(processInserts.get("r1")?.map((r) => r.id)).toEqual(["u2", "u3"]);
   expect(processInserts.get("r2")?.map((r) => r.id)).toEqual(["u2"]);
 });
+
+test("Leader comment with data.joined folds into the running task reply before later user steers", () => {
+  const u1 = msg("u1", { seq: 1, text: "Start #96", createdAt: 1000 });
+  const r1 = msg("r1", {
+    seq: 2,
+    author: "agent",
+    agentId: "cursor-devbox",
+    status: "working",
+    replyToId: "u1",
+    rootMessageId: "u1",
+    data: { taskRunId: "run-96" },
+    createdAt: 1000,
+    updatedAt: 2000,
+  });
+  const leader = msg("l1", {
+    seq: 3,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "done",
+    rootMessageId: "l1",
+    replyToId: null,
+    text: "Additional Leader scope",
+    data: { joined: ["cursor-devbox"], woke: [] },
+    createdAt: 1360,
+    updatedAt: 1360,
+  });
+  const u2 = msg("u2", {
+    seq: 4,
+    text: "Text steer 1",
+    data: { joined: ["cursor-devbox"], woke: [] },
+    createdAt: 2000,
+  });
+  const u3 = msg("u3", {
+    seq: 5,
+    text: "",
+    data: {
+      attachments: [
+        { id: "img1", name: "a.png", contentType: "image/png", size: 1200 },
+      ],
+      joined: ["cursor-devbox"],
+      woke: [],
+    },
+    createdAt: 2010,
+  });
+  const u4 = msg("u4", {
+    seq: 6,
+    text: "Text steer 2",
+    data: { joined: ["cursor-devbox"], woke: [] },
+    createdAt: 2020,
+  });
+
+  const live = indexInserts([u1, r1, leader, u2, u3, u4]);
+  expect(live.rows.map((r) => r.id)).toEqual(["u1", "r1"]);
+  expect(live.additions.size).toBe(0);
+  expect(live.processInserts.get("r1")?.map((r) => r.id)).toEqual([
+    "l1",
+    "u2",
+    "u3",
+    "u4",
+  ]);
+
+  const done = indexInserts([
+    u1,
+    { ...r1, status: "done", updatedAt: 2500 },
+    leader,
+    u2,
+    u3,
+    u4,
+  ]);
+  expect(done.rows.map((r) => r.id)).toEqual(["u1", "r1"]);
+  expect(done.processInserts.get("r1")?.map((r) => r.id)).toEqual([
+    "l1",
+    "u2",
+    "u3",
+    "u4",
+  ]);
+});
+
+test("legacy Leader task comment without data.joined folds when steering a task run, and stays top-level after completion or when queued/not joined", () => {
+  const u1 = msg("u1", { seq: 1, text: "Start #96", createdAt: 1000 });
+  const r1 = msg("r1", {
+    seq: 2,
+    author: "agent",
+    agentId: "cursor-devbox",
+    status: "working",
+    replyToId: "u1",
+    rootMessageId: "u1",
+    data: { taskRunId: "run-96" },
+    createdAt: 1000,
+    updatedAt: 2000,
+  });
+  const legacyLeader = msg("l1", {
+    seq: 3,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "done",
+    rootMessageId: "l1",
+    replyToId: null,
+    text: "Legacy steered instruction",
+    data: {},
+    createdAt: 1360,
+    updatedAt: 1360,
+  });
+  const u2 = msg("u2", {
+    seq: 4,
+    text: "Later user steer",
+    data: { joined: ["cursor-devbox"], woke: [] },
+    createdAt: 2000,
+  });
+
+  // While executing, legacy Leader comment folds ahead of user steer.
+  const live = indexInserts([u1, r1, legacyLeader, u2]);
+  expect(live.rows.map((r) => r.id)).toEqual(["u1", "r1"]);
+  expect(live.processInserts.get("r1")?.map((r) => r.id)).toEqual(["l1", "u2"]);
+
+  // After completion, later user steer (and saved steer count) still keep legacy Leader comment folded.
+  const finishedReply: MessageView = {
+    ...r1,
+    status: "done",
+    updatedAt: 2500,
+    data: {
+      taskRunId: "run-96",
+      process: [
+        { type: "thinking", text: "p1" },
+        { type: "steer" },
+        { type: "thinking", text: "p2" },
+        { type: "steer" },
+      ],
+    },
+  };
+  const postRunLeader = msg("l2", {
+    seq: 5,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "done",
+    rootMessageId: "l2",
+    replyToId: null,
+    text: "Post-run review note",
+    data: {},
+    createdAt: 3000,
+    updatedAt: 3000,
+  });
+  const finished = indexInserts([
+    u1,
+    finishedReply,
+    legacyLeader,
+    u2,
+    postRunLeader,
+  ]);
+  expect(finished.rows.map((r) => r.id)).toEqual(["u1", "r1", "l2"]);
+  expect(finished.processInserts.get("r1")?.map((r) => r.id)).toEqual([
+    "l1",
+    "u2",
+  ]);
+
+  // Explicit delivery: "queue", explicit joined: [], or executor's own note stay top-level.
+  const queuedLeader = msg("l-queued", {
+    seq: 3,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "done",
+    rootMessageId: "l-queued",
+    replyToId: null,
+    text: "Queued for next run",
+    data: { delivery: "queue" },
+    createdAt: 1360,
+  });
+  const missedLeader = msg("l-missed", {
+    seq: 4,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "done",
+    rootMessageId: "l-missed",
+    replyToId: null,
+    text: "Missed steer",
+    data: { joined: [] },
+    createdAt: 1400,
+  });
+  const selfNote = msg("self", {
+    seq: 5,
+    author: "agent",
+    agentId: "cursor-devbox",
+    status: "done",
+    rootMessageId: "self",
+    replyToId: null,
+    text: "Progress note",
+    data: {},
+    createdAt: 1450,
+  });
+  const nonSteered = indexInserts([
+    u1,
+    r1,
+    queuedLeader,
+    missedLeader,
+    selfNote,
+  ]);
+  expect(nonSteered.rows.map((r) => r.id)).toEqual([
+    "u1",
+    "r1",
+    "l-queued",
+    "l-missed",
+    "self",
+  ]);
+  expect(nonSteered.processInserts.size).toBe(0);
+});
