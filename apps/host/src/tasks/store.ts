@@ -140,6 +140,7 @@ interface TaskRow extends Row {
   workspace_mode: string;
   base_branch: string | null;
   parent_id: string | null;
+  runs_with_children: number;
   assignee_agent: string | null;
   worktree_path: string | null;
   worktree_branch: string | null;
@@ -220,6 +221,7 @@ const recordOf = (
   workspaceMode: row.workspace_mode as TaskWorkspaceMode,
   baseBranch: row.base_branch,
   parentId: row.parent_id,
+  ...(row.runs_with_children === 1 ? { runsWithChildren: true } : {}),
   assigneeAgentId: row.assignee_agent,
   worktreePath: row.worktree_path,
   worktreeBranch: row.worktree_branch,
@@ -670,6 +672,11 @@ export class TaskStore {
       taskId,
     );
     return row === undefined ? undefined : activityOf(row);
+  }
+
+  /** A delegating task keeps its own status even when the host restarts. */
+  retainExecutor(id: string): void {
+    this.#store.run("UPDATE task SET runs_with_children = 1 WHERE id = ?", id);
   }
 
   /** Make the task a subtask of another, or (null) of none. Checking it is the graph's. */

@@ -28,6 +28,7 @@ import {
   mentionLabel,
 } from "@eta/client-contracts/composer-target";
 import { routeMessage } from "@eta/client-contracts/routing";
+import { singleLeader } from "../../services/project-chats";
 import { isPendingMainChat } from "../../services/conversation-kind";
 import {
   computed,
@@ -788,6 +789,9 @@ function ComposerBody(
           {
             id: crypto.randomUUID(),
             text: sent.text,
+            ...(singleLeader(host) && props.type === "project" && props.leader
+              ? { expectedLeaderId: props.leader }
+              : {}),
             blocks: sent.blocks,
             mentions,
             attachments: sent.attachments,

@@ -9,6 +9,22 @@ import { addressableAgents } from "./conversation-kind";
 import type { useHost } from "./host";
 
 type Host = ReturnType<typeof useHost>;
+export const singleLeader = (host: Pick<Host, "section">) =>
+  host.section<boolean>("projects", "singleLeader") === true;
+export function coordinationMachines(host: Host, project?: ProjectView) {
+  if (!singleLeader(host) || !project?.leaderAgentId || !project.machineId)
+    return;
+  const leader = host.agent(project.leaderAgentId);
+  if (!leader) return;
+  const machines = host.list<MachineView>("machines");
+  const source =
+    leader.machineId ??
+    machines.find((machine) => machine.kind === "primary")?.id;
+  if (!source || source === project.machineId) return;
+  const nameOf = (id: string) =>
+    machines.find((machine) => machine.id === id)?.name ?? id;
+  return { leader: nameOf(source), project: nameOf(project.machineId) };
+}
 export const hasProjectChats = (host: Pick<Host, "can">) =>
   host.can("conversations.openProjectChat");
 
@@ -26,6 +42,7 @@ export function projectContacts(
   chats: ConversationSummary[],
 ): ProjectContact[] {
   if (
+    singleLeader(host) ||
     !hasProjectChats(host) ||
     project.archived ||
     project.kind === "agent_home" ||
@@ -63,12 +80,21 @@ export function projectChatTitle(host: Host, chat: ConversationSummary) {
 /** Missing agents keep their original timeline, never fall through to the new Leader. */
 export function projectHistory(
   host: Host,
-  chat: Pick<ConversationSummary, "type" | "directAgentId"> | undefined,
+  chat:
+    | Pick<
+        ConversationSummary,
+        "type" | "directAgentId" | "isMain" | "projectId"
+      >
+    | undefined,
 ) {
   return (
     hasProjectChats(host) &&
     chat?.type === "project" &&
-    (!chat.directAgentId ||
+    ((singleLeader(host) &&
+      (!chat.isMain ||
+        host.projects().find((one) => one.id === chat.projectId)
+          ?.leaderAgentId !== chat.directAgentId)) ||
+      !chat.directAgentId ||
       (!!host.state().targets.agents && !host.agent(chat.directAgentId)))
   );
 }

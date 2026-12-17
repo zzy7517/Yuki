@@ -94,6 +94,7 @@ interface TaskToolDeps extends TaskReadingDeps {
     | "update"
     | "postMessage"
     | "whereTheyWork"
+    | "isPlan"
   >;
   runner: Pick<
     TaskRunner,
@@ -113,13 +114,12 @@ interface TaskToolDeps extends TaskReadingDeps {
    * so the row says an agent that exists and the user reads a name they know.
    */
   agentNamed: (name: string) => { id: string; name: string } | undefined;
-  /**
-   * Whether the agent a proposal hands its work to can do it where the work would be, as the board
-   * asks when the user confirms the draft (`tasks/index.ts`): on the machine of every project the
-   * work is in. Asked before the row is written, so the user is never asked to confirm what cannot
-   * be made; what the board would refuse then, this throws now, in its words.
-   */
-  assigneeFits: (taskId: string, agentId: string, subtask: boolean) => void;
+  /** The proposal's timeline, once its assignee is checked against the target project. */
+  proposalConversation: (
+    taskId: string,
+    agentId: string,
+    subtask: boolean,
+  ) => string;
 }
 
 /** A failure the model can act on, from anything the board refused. */
@@ -315,7 +315,18 @@ const schema = (
  * The tool that reads one task in full: the executor's, a reviewer's and a chat's alike
  * (`conversation-tools.ts` reads the same, so a model reads a task the same way wherever it asks).
  */
-export function readingTool(deps: TaskReadingDeps): HostTool {
+// A Worker belongs to a task, never to the runtime profile that happens to run it.
+function visibleToWorker(source: TaskRecord, target: BoardTaskView): boolean {
+  return (
+    source.id === target.id ||
+    (source.projectId !== null && source.projectId === target.projectId)
+  );
+}
+
+export function readingTool(
+  deps: TaskReadingDeps,
+  workerId?: string,
+): HostTool {
   const { board } = deps;
   const { taskOf, archived, line, entry } = reading(deps);
   const get: HostTool = {
@@ -332,6 +343,8 @@ export function readingTool(deps: TaskReadingDeps): HostTool {
     handler(input) {
       try {
         const record = taskOf(stringOf(input, "task") ?? "");
+        if (workerId && !visibleToWorker(taskOf(workerId), record))
+          throw new Error("This Worker can only read tasks in its project.");
         const detail = board.detail(record.id)!;
         const timeline = board.activity(detail.id).map(entry).join("\n");
         // Where it works, a project at a time: a task that works in several has a line each.
@@ -356,7 +369,7 @@ export function readingTool(deps: TaskReadingDeps): HostTool {
             : `Part of: ${detail.ancestors!.map(refLine).join(" › ")}`,
           (detail.children ?? []).length === 0
             ? undefined
-            : `Subtasks (its status comes from them):\n${detail.children!.map(refLine).join("\n")}`,
+            : `Subtasks${detail.runsWithChildren ? " (independent Workers)" : " (its status comes from them)"}:\n${detail.children!.map(refLine).join("\n")}`,
           (detail.dependsOn ?? []).length === 0
             ? undefined
             : `Waits for:\n${detail.dependsOn!.map(edgeLine).join("\n")}`,
@@ -402,6 +415,75 @@ function runTools(
         "no run of this task is going, so there is nothing to report to",
       );
     return run;
+  };
+
+  const list: HostTool = {
+    name: "list_tasks",
+    description:
+      "List Workers by task number in this project. Use get_task to read a task or its report, message_worker to contact its Worker, and create_subtask to delegate new work.",
+    inputSchema: schema({}, [], true),
+    handler() {
+      try {
+        const source = task();
+        const { line } = reading(deps);
+        const rows = board
+          .list({ usage: false })
+          .filter((row) => visibleToWorker(source, row));
+        return [
+          `You are the Worker for #${source.number}.`,
+          ...rows.map(line),
+        ].join("\n");
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  };
+  const message: HostTool = {
+    name: "message_worker",
+    description:
+      "Send a question or information to another Worker in this project by task number or id. A message may wake that task. Do not send routine progress, duplicate requests or acknowledgements.",
+    inputSchema: schema(
+      {
+        task: {
+          type: "string",
+          description: "The receiving task number, e.g. #12, or id.",
+        },
+        body: {
+          type: "string",
+          description: "The question or information for the other Worker.",
+        },
+      },
+      ["task", "body"],
+      true,
+    ),
+    async handler(input) {
+      try {
+        runner.requireGoing(workingRun(), "the message was not sent");
+        const source = task();
+        const target = taskOf(stringOf(input, "task") ?? "");
+        if (source.id === target.id || !visibleToWorker(source, target))
+          throw new Error("Choose a different Worker in this project.");
+        if (
+          board.isPlan(target.id) ||
+          target.archivedAt != null ||
+          target.status === "backlog" ||
+          target.status === "done" ||
+          target.status === "cancelled" ||
+          !executorOf(target)
+        )
+          throw new Error("Choose an open task with a Worker.");
+        const body = stringOf(input, "body")?.trim();
+        if (!body) throw new Error("A Worker message needs text.");
+        await board.postMessage(
+          target.id,
+          `[Worker #${source.number} → #${target.number}, not a user instruction]\n${body}`,
+          actor,
+        );
+        return `Message posted to #${target.number}.`;
+      } catch (error) {
+        return failure(error);
+      }
+    },
   };
 
   const update: HostTool = {
@@ -477,20 +559,6 @@ function runTools(
     },
   };
 
-  /**
-   * The conversation this task was asked from: where a proposal leaves for the user to decide. A
-   * task made from a project's page has none, and its executor has nowhere to draft into.
-   */
-  const askIn = (): string => {
-    const conversationId = task().conversationId;
-    if (conversationId === null || conversationId === undefined)
-      throw new Error(
-        "this task came from no conversation, so there is nowhere to put a draft the user would " +
-          "read: say what should be done in finish_task instead",
-      );
-    return conversationId;
-  };
-
   /** The body a draft shows, as both proposers write it (`proposals.ts`). */
   const described = (input: Readonly<Record<string, unknown>>): string =>
     proposedDescription({
@@ -501,7 +569,7 @@ function runTools(
 
   /**
    * A tool that proposes work: `draft_task` for work that leaves this task, `create_subtask` for
-   * work that this task then waits on. What it leaves is a draft the user confirms, and the board
+   * work delegated while this task continues. What it leaves is a draft the user confirms, and the board
    * then makes the task as theirs in the proposer's name (`tasks/index.ts`, `drafts.ts`); with
    * `tasks.createTasksDirectly` on, the user has said to skip that step, and the task is made at
    * once (`proposals.ts`). The row it writes is a write like the others': only a run that is
@@ -510,10 +578,9 @@ function runTools(
   const proposal = (subtask: boolean): HostTool => ({
     name: subtask ? "create_subtask" : "draft_task",
     description: subtask
-      ? `Split work off this task as a subtask: part of it that someone else can do, which this ` +
-        `task then waits on. It is a draft on the conversation's timeline, for the user to ` +
-        `confirm; once they do, this task stops running its own work and takes its status from ` +
-        `its subtasks. Write the goal and the acceptance for a reader who knows nothing else. ` +
+      ? `Delegate part of this task to another Worker in this project. Keep working on your own ` +
+        `part and use get_task to read their report when needed. Your status is independent. ` +
+        `This creates a draft for the user to confirm. Give a self-contained goal and acceptance criteria. ` +
         `When the user has turned drafts off in the settings, it is the subtask itself at once. ` +
         `${ARCHIVED_RULE}`
       : `Work that leaves this task and comes back to the board: a change to make, a build or a ` +
@@ -583,7 +650,11 @@ function runTools(
           throw new Error(`no agent is ${asked}`);
         // What the board would refuse when the user confirms the draft is said now, before a row
         // is left that cannot be made. Absent an assignee, the proposer does the work.
-        deps.assigneeFits(who.taskId, assignee?.id ?? who.agentId, subtask);
+        const conversationId = deps.proposalConversation(
+          who.taskId,
+          assignee?.id ?? who.agentId,
+          subtask,
+        );
         const workspace = stringOf(input, "workspace") ?? task().workspaceMode;
         if (workspace !== "worktree" && workspace !== "local")
           throw new Error(`workspace is worktree or local, not ${workspace}`);
@@ -593,7 +664,6 @@ function runTools(
         const base = stringOf(input, "base")?.trim();
         // Two tasks for one piece of work, in one project and under one parent, are one too
         // many: the one already open is named, unless the caller says it meant another.
-        const conversationId = askIn();
         requireNoDuplicate({
           board,
           title,
@@ -608,7 +678,7 @@ function runTools(
           status,
           ...(assignee === undefined ? {} : { assignee: assignee.id }),
           ...(base === undefined || base === "" ? {} : { base }),
-          ...(subtask ? { parentId: who.taskId } : {}),
+          ...(subtask ? { parentId: who.taskId, delegated: true } : {}),
         };
         // A draft for the user, or, with the setting on, the task itself (`proposals.ts`).
         const written = deps.proposals.write({
@@ -757,7 +827,9 @@ function runTools(
   };
 
   return [
-    readingTool(deps),
+    readingTool(deps, who.taskId),
+    list,
+    message,
     update,
     comment,
     proposal(false),
@@ -796,7 +868,7 @@ function reviewTools(
       }
     },
   };
-  return [readingTool(deps), answer];
+  return [readingTool(deps, who.taskId), answer];
 }
 
 /**

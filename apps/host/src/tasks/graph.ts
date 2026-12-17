@@ -27,12 +27,12 @@ import { reviewedOrDone } from "./status";
  * - **An edge** says a task does not start before another is resolved. A task can wait for many,
  *   and many can wait for one.
  * - **Resolved** is the other task in review or done; an edge with `requireDone` takes done only.
- *   A parent's status is its subtasks' (`derive`), so waiting for a parent is waiting for all of
+ *   A manual plan's status is its subtasks' (`derive`), so waiting for a parent is waiting for all of
  *   its subtasks, the ones added later too.
  * - **Broken** is an edge whose task was cancelled: it will never resolve on its own, so the task
  *   that waits for it needs the user (remove the edge, or cancel the task).
  * - **A subtask inherits** what its parents wait for: a stage that waits for another holds all of
- *   its work back. A task with subtasks does not run itself.
+ *   its work back. A Worker that delegates keeps running.
  * - **No cycles**, counted the way the work really waits: a task waits for the subtasks of a parent
  *   it waits for, and for what its own parents wait for. So a subtask cannot wait for its own
  *   parent, and a parent cannot wait for its own subtask.
@@ -58,6 +58,7 @@ export interface GraphTask {
   workspaceMode: TaskWorkspaceMode;
   /** The task it is a subtask of. */
   parentId: string | null;
+  runsWithChildren?: boolean | undefined;
   /** The branch its worktree was made on in the first project (`workspace.ts`), if one was. */
   branch?: string | null | undefined;
   /** Every directory it works in, in its order, with the branch of its worktree there. */
@@ -181,7 +182,11 @@ export class TaskGraph {
     return this.#children.get(id) ?? [];
   }
 
-  /** Whether the task is a parent: it takes its status from its subtasks and does not run. */
+  /** Only plan parents derive their status from their children. Delegating Workers still run. */
+  derivesStatus(id: string): boolean {
+    return this.hasChildren(id) && !this.#tasks.get(id)?.runsWithChildren;
+  }
+
   hasChildren(id: string): boolean {
     return this.childrenOf(id).length > 0;
   }
@@ -215,13 +220,13 @@ export class TaskGraph {
   }
 
   /**
-   * The status a parent takes from its subtasks, or undefined for a task that has none. Cancelled
+   * The status of a plan, or undefined for a task that runs independently. Cancelled
    * subtasks are dropped work and do not count; with none left, the parent is blocked for the user
    * to decide (it is not cancelled itself, which would cancel what waits for it in turn).
    */
   derive(id: string): Derived | undefined {
     const children = this.childrenOf(id);
-    if (children.length === 0) return undefined;
+    if (!this.derivesStatus(id)) return undefined;
     const live: BoardTaskStatus[] = children
       .map((child) => child.status)
       .filter((status) => status !== "cancelled");
@@ -259,7 +264,7 @@ export class TaskGraph {
     return out;
   }
 
-  /** Where one edge stands. A parent's status is its subtasks', so it answers for them. */
+  /** Where one edge stands. A manual plan's status is its subtasks', so it answers for them. */
   stateOf(edge: GraphEdge): TaskDependencyState {
     const target = this.#tasks.get(edge.dependsOnId)!;
     if (target.status === "cancelled") return "cancelled";
@@ -373,7 +378,7 @@ export class TaskGraph {
   derivedBase(id: string, directoryId?: string | null): DerivedBase {
     const task = this.#tasks.get(id);
     const edges = this.dependenciesOf(id);
-    if (task === undefined || edges.length !== 1 || this.hasChildren(id))
+    if (task === undefined || edges.length !== 1 || this.derivesStatus(id))
       return { kind: "none" };
     const target = this.#tasks.get(edges[0]!.dependsOnId)!;
     const where = directoryId ?? task.workspaces?.[0]?.directoryId;
@@ -382,7 +387,7 @@ export class TaskGraph {
       where === undefined ||
       target.workspaceMode !== "worktree" ||
       !(target.workspaces ?? []).some((one) => one.directoryId === where) ||
-      this.hasChildren(target.id)
+      this.derivesStatus(target.id)
     )
       return { kind: "none" };
     return target.status === "done"
@@ -398,13 +403,11 @@ export class TaskGraph {
    */
   #waitsFor(id: string): string[] {
     const out = new Set<string>();
-    for (const edge of this.heldBy(id)) {
-      const below = this.descendantsOf(edge.dependsOnId).filter(
-        (t) => !this.hasChildren(t.id),
-      );
-      if (below.length === 0) out.add(edge.dependsOnId);
-      else for (const leaf of below) out.add(leaf.id);
-    }
+    const include = (target: string): void => {
+      if (!this.derivesStatus(target)) out.add(target);
+      else for (const child of this.childrenOf(target)) include(child.id);
+    };
+    for (const edge of this.heldBy(id)) include(edge.dependsOnId);
     return [...out];
   }
 

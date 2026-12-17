@@ -97,7 +97,8 @@ const desktopShapes: Record<BoardTaskStatus, string> = {
 export function taskNeedsAttention(task: BoardTaskView): boolean {
   return (
     !task.archivedAt &&
-    ((task.status === "in_review" && !task.subtasks?.total) ||
+    ((task.status === "in_review" &&
+      (!task.subtasks?.total || !!task.runsWithChildren)) ||
       (task.status === "blocked" &&
         !!task.waitingOn?.some((edge) => edge.state === "cancelled")))
   );

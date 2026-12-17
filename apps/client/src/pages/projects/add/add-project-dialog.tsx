@@ -51,6 +51,7 @@ import { placeFailure } from "../place-errors";
 import { projectFailure, type ProjectFailure } from "../project-failure";
 import { toastAddedMany, useAddProject } from "./added";
 import { LeaderField, leaderFieldHeight } from "./leader-field";
+import { singleLeader } from "../../../services/project-chats";
 import { hasLeader } from "../../../services/conversation-kind";
 import { rememberLeader, useProjectLeader } from "../../../services/leader";
 import { CloneStep } from "./clone-step";
@@ -117,7 +118,7 @@ export function AddProjectDialog(props: {
   const host = useHost();
   const phone = () => props.layout === "phone";
   /** This host makes a project with its Leader together: one is chosen as the project is. */
-  const withLeader = () => hasLeader(host);
+  const withLeader = () => hasLeader(host) && !singleLeader(host);
   /** The host chosen, as the picker names it (this computer by the primary machine's id). */
   const value = signal<string | undefined>(props.machineId);
   const choices = useHostChoices();

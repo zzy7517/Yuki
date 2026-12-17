@@ -856,18 +856,25 @@ export class Tasks {
     return found === undefined ? undefined : { id: found.id, name: found.name };
   }
 
-  /**
-   * Whether the agent a proposal hands its work to can do it where the work would be, asked of the
-   * board as it is asked when the user confirms the draft (`board.make`): any agent, on the machine
-   * of every project the work would be in, which is the parent's for a subtask and else the
-   * conversation's. The bot's chat does not limit who. Asked before the row is written, so the
-   * model hears the board's own refusal now, and the user is not asked to confirm a draft that
-   * cannot be made. Throws it.
-   */
-  #assigneeFits(taskId: string, agentId: string, subtask: boolean): void {
+  /** Validate a Worker proposal on its project's machine and return the timeline for its draft. */
+  #proposalConversation(
+    taskId: string,
+    agentId: string,
+    subtask: boolean,
+  ): string {
     const task = this.board.find(taskId);
     if (task === undefined) throw new Error(`no such task: ${taskId}`);
-    const conversationId = task.conversationId ?? undefined;
+    // A project-page task has no source chat. A task dispatched from the home
+    // Leader or another project must not delegate into its source's workspace.
+    const source = task.conversationId
+      ? this.#deps.conversations.get(task.conversationId)
+      : undefined;
+    const conversationId =
+      source && !source.archived && source.projectId === task.projectId
+        ? source.id
+        : this.#deps.engine.conversations.taskChatId(taskId);
+    if (!conversationId)
+      throw new Error("This task has no conversation to hold a proposal.");
     resolveAssignee(
       agentId,
       this.#deps.agents,
@@ -878,6 +885,7 @@ export class Tasks {
       conversationId,
     });
     this.#executorOn(agentId, projectId);
+    return conversationId;
   }
 
   /** What a task's timeline means for its inbox row, and tell whoever is looking. */
@@ -1207,8 +1215,8 @@ export class Tasks {
             runner: this.#runner,
             questions: this.#questions,
             agentNamed: (name) => this.#agentNamed(name),
-            assigneeFits: (id, agent, subtask) =>
-              this.#assigneeFits(id, agent, subtask),
+            proposalConversation: (id, agent, subtask) =>
+              this.#proposalConversation(id, agent, subtask),
           },
           { agentId, taskId },
         )
@@ -1335,7 +1343,7 @@ export class Tasks {
       !task ||
       !workable(task.status) ||
       task.archivedAt ||
-      task.children?.length ||
+      (task.children?.length && !task.runsWithChildren) ||
       !task.executionConversationId ||
       !this.#deps.engine.conversations.require(task.executionConversationId)
         .stewardId
@@ -1762,7 +1770,9 @@ export class Tasks {
               },
             ],
             conversationId,
-            ...(data.parentId === undefined ? {} : { parent: data.parentId }),
+            ...(data.parentId === undefined
+              ? {}
+              : { parent: data.parentId, delegated: data.delegated }),
             ...(targetProjectId === undefined
               ? {}
               : { projectId: targetProjectId }),

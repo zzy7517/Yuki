@@ -1336,3 +1336,33 @@ test("direct projects clear only the selected agent’s context and identify aff
     false,
   );
 });
+
+test("single Leader on desktop offers task rows and folded project history", async () => {
+  const app = await workspace({
+    address: "direct-project-single-leader-global-home-bound",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  await app.press(side + "label:Expand site");
+  await app.waitFor(side + "label:#480 Ship the header");
+  expect(app.shows(side + "label:Ben")).toBe(false);
+  expect(app.shows(side + "label:Chat history")).toBe(true);
+  expect(app.shows(side + "label:#482 Write the API")).toBe(false);
+  expect(app.shows(side + "label:#410 Backlog 0")).toBe(false);
+});
+test("single Leader on a phone opens the project chat and exposes active tasks", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    urlScheme: "eta://fixture/direct-project-single-leader/",
+  });
+  await app.waitFor("label:Expand site");
+  await app.press("label:Expand site");
+  await app.waitFor("label:#480 Ship the header");
+  expect(app.shows("label:Ben")).toBe(false);
+  expect(app.shows("label:Chat history")).toBe(true);
+  await app.press("label:site");
+  await app.waitFor("text:Looking at it now.");
+});

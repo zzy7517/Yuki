@@ -284,7 +284,10 @@ export function taskHint(task: BoardTaskView, tasks: BoardTaskView[]) {
       ? `${uiText("forYouToCheck2")} · ${uiText("taskLetGo", { count: dependents })}`
       : uiText("forYouToCheck2");
   }
-  if (task.status === "in_progress" && !task.subtasks?.total)
+  if (
+    task.status === "in_progress" &&
+    (!task.subtasks?.total || task.runsWithChildren)
+  )
     return runningFor(task);
   if (task.status === "cancelled") return uiText("taskDropped");
   return undefined;

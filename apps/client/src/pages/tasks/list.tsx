@@ -69,11 +69,14 @@ function phoneTaskGroup(task: BoardTaskView) {
     case "cancelled":
       return "Cancelled";
     case "in_progress":
-      return task.runStatus === "queued" && !task.subtasks?.total
+      return task.runStatus === "queued" &&
+        (!task.subtasks?.total || task.runsWithChildren)
         ? "Waiting for others"
         : "Running";
     case "todo":
-      return task.subtasks?.total ? "Running" : "Waiting for others";
+      return task.subtasks?.total && !task.runsWithChildren
+        ? "Running"
+        : "Waiting for others";
   }
 }
 
@@ -155,7 +158,9 @@ export function PhoneTaskList(props: {
                   const lead = () =>
                     `${[
                       `#${entry().number}`,
-                      entry().subtasks?.total ? undefined : owner(),
+                      entry().subtasks?.total && !entry().runsWithChildren
+                        ? undefined
+                        : owner(),
                     ]
                       .filter(Boolean)
                       .join(" · ")} · `;

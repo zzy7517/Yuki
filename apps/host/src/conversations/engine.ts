@@ -437,8 +437,15 @@ export class Engine {
     if (machines === undefined) return;
     const project = this.#projects.get(conversation.projectId);
     if (project === undefined) return;
-    if (project.machineId === machines.primaryId) return;
-    if (!machines.online(project.machineId)) throw offline(project.machineId);
+    const target =
+      conversation.directAgentId && conversation.main
+        ? this.#agents.get(conversation.directAgentId)
+        : undefined;
+    const machineId = target
+      ? (target.machineId ?? machines.primaryId)
+      : project.machineId;
+    if (machineId !== machines.primaryId && !machines.online(machineId))
+      throw offline(machineId);
   }
 
   /**
@@ -523,7 +530,14 @@ export class Engine {
           "This conversation has one recipient.",
           { agentId: other },
         );
-      this.#addressableIn(project, target);
+      // The home Leader can coordinate another machine’s tasks from its own machine.
+      // No other direct recipient can cross a machine boundary.
+      if (
+        !conversation.main ||
+        project.leaderAgentId !== target ||
+        !this.#projects.followsHome(project.id)
+      )
+        this.#addressableIn(project, target);
       return { targets: [target], named };
     }
     if (named.length > 0) {
@@ -770,6 +784,7 @@ export class Engine {
           project,
           directories,
           !chat || !!chat.directAgentId,
+          agent,
         );
         if (!turn.go()) return undefined;
         const gotten = this.#sessions.forTurn(agent, projectId, {
@@ -2179,6 +2194,7 @@ export class Engine {
         project,
         directories,
         !!conversation.directAgentId,
+        agent,
       );
       if (this.#timeline.get(replyId)?.status !== "queued" || this.#closing)
         return;
@@ -2697,7 +2713,21 @@ export class Engine {
     project: ProjectRecord,
     directories: readonly DirectoryRecord[],
     direct: boolean,
+    agent: AgentSnapshot,
   ) {
+    const machineId = agent.machineId ?? this.#machines?.primaryId;
+    if (machineId && machineId !== project.machineId) {
+      const home = this.#projects.homeOf(agent.id);
+      if (!home || home.machineId !== machineId)
+        throw agentOtherMachine(agent, project.machineId);
+      // This session is keyed by project, even though it starts in the Leader's home.
+      // Never resolve, link, or grant the other machine's paths to this runtime.
+      return {
+        cwd: this.#projects.requirePrimary(home).path,
+        additionalDirectories: [],
+        note: `[Coordination only. Your machine: ${machineId}. Project "${project.name}" (${project.id}) runs on machine ${project.machineId}. Your cwd is your own home, not the project. Do not use local files or shell for the project. Use task tools and assign work to a Worker on the project's machine.]\n\n`,
+      };
+    }
     if (direct && directories.length > 1) {
       const { cwd, links } = await this.#projectWorkspace(project);
       const lines = links.map(({ name, path }) => `- ${name} — ${path}`);

@@ -127,7 +127,9 @@ export class TaskProposals {
       {
         tasks: [this.#inputOf(data, agentId)],
         conversationId,
-        ...(data.parentId === undefined ? {} : { parent: data.parentId }),
+        ...(data.parentId === undefined
+          ? {}
+          : { parent: data.parentId, delegated: data.delegated }),
         ...(data.projectId === undefined ? {} : { projectId: data.projectId }),
         status: landingStatus(data, undefined),
         workspace: data.workspace,

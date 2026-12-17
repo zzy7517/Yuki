@@ -558,6 +558,20 @@ export function registerProduct(deps: ProductDeps): Product {
       : null;
   };
 
+  const syncLeader = () =>
+    projects.followHomeLeader(() => globalLeader()?.agentId ?? null);
+  // A pre-Leader installation keeps its existing routes until the first home
+  // selection. Explicitly clearing that selection also clears project routes.
+  if (settings.get("leader.globalChat") !== undefined) syncLeader();
+  const refreshLeader = () => {
+    const changed = new Set(syncLeader());
+    if (!changed.size) return;
+    wire.pushNow("projects");
+    for (const chat of engine.conversations.list()) {
+      if (changed.has(chat.projectId)) wire.pushNow(`conversations.${chat.id}`);
+    }
+    pushChats();
+  };
   const defaultAgent = () => settings.get("chat.defaultAgent");
   const channels = registerChannels({
     defaultAgent,
@@ -861,6 +875,7 @@ export function registerProduct(deps: ProductDeps): Product {
       wire,
       "projects",
       {
+        singleLeader: () => true,
         // Each with its main chat, when it has one: the chat a click on the project opens.
         list: () =>
           projects.views().map((view) => ({
@@ -1524,7 +1539,8 @@ export function registerProduct(deps: ProductDeps): Product {
         : current;
     projects.requirePrimary(project);
     const chosen = project.directories;
-    membersOn([project], [agentId]);
+    if (project.leaderAgentId !== agentId || !projects.followsHome(project.id))
+      membersOn([project], [agentId]);
     return engine.conversations.create(
       {
         directoryIds: chosen.map((one) => one.id),
@@ -1862,6 +1878,7 @@ export function registerProduct(deps: ProductDeps): Product {
         };
       });
       if (result.created) {
+        refreshLeader();
         engine.publishConversation(result.globalLeader.conversationId);
       }
       return { globalLeader: result.globalLeader };
@@ -1887,6 +1904,7 @@ export function registerProduct(deps: ProductDeps): Product {
       const createdHome = projects.homeOf(next.id) === undefined;
       membersOn([agents.ensureHome(next.id)], [next.id]);
       await engine.appoint(id, next.id, "idleOnly");
+      refreshLeader();
       if (createdHome) wire.pushNow("projects");
       wire.pushNow("channels");
       moved([id]);
@@ -1905,6 +1923,7 @@ export function registerProduct(deps: ProductDeps): Product {
           { conversationId: asked },
         );
       settings.set("leader.globalChat", asked);
+      refreshLeader();
       pushChats();
       return { globalLeader: globalLeader() };
     }),
@@ -1921,6 +1940,24 @@ export function registerProduct(deps: ProductDeps): Product {
         throw new Refusal(
           "bad_args",
           "projectId is for the main chat: say main",
+        );
+      // A stale tab cannot address a previous Leader after a switch.
+      const expected = args.optionalString("expectedLeaderId");
+      const chat = main
+        ? undefined
+        : engine.conversations.get(args.string("conversationId"));
+      const route = projectId ?? chat?.projectId;
+      if (
+        (expected &&
+          route &&
+          projects.require(route).leaderAgentId !== expected) ||
+        (chat?.directAgentId &&
+          !chat.main &&
+          projects.followsHome(chat.projectId))
+      )
+        throw new Refusal(
+          "leader_changed",
+          "Open the project to speak to its current Leader.",
         );
       return await engine.send({
         ...(main

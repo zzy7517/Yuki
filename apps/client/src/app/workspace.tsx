@@ -45,7 +45,11 @@ import { CommandPalette } from "../components/command-palette";
 import { useModels } from "../components/model-select";
 import { fade, fadeIn, motion, passing, pushed } from "../components/motion";
 import { projectsOf } from "../services/bindings";
-import { hasProjectChats, projectChatTitle } from "../services/project-chats";
+import {
+  hasProjectChats,
+  projectChatTitle,
+  singleLeader,
+} from "../services/project-chats";
 import { ChatList } from "../navigation/chat-list";
 import { setChatOpener } from "../services/chat-opener";
 import {
@@ -539,6 +543,8 @@ export function Workspace(props: {
    * there needs a steward to answer.
    */
   function createChat(projectId?: string) {
+    if (singleLeader(host))
+      return projectId ? openProject(projectId) : openGlobalLeader();
     if (projectId && hasLeader(host)) void newTopic(projectId);
     else openDirectChat(projectId);
   }
@@ -651,12 +657,13 @@ export function Workspace(props: {
         icon: "chat",
         run: openGlobalLeader,
       });
-    out.push({
-      id: "new-group",
-      label: text("newGroup"),
-      icon: "plus",
-      run: () => createChat(),
-    });
+    if (!singleLeader(host))
+      out.push({
+        id: "new-group",
+        label: text("newGroup"),
+        icon: "plus",
+        run: () => createChat(),
+      });
     return out;
   };
   const setup = signal(start.page === "onboard");
@@ -1089,6 +1096,7 @@ export function Workspace(props: {
               <ProjectMainChat
                 project={current()}
                 layout={props.layout}
+                onGlobalLeader={openGlobalLeader}
                 onCreated={(made) => mainChatMade(projectId, made)}
                 onTask={openChatTask}
                 onManageProject={toProjectSettings}
@@ -1137,7 +1145,11 @@ export function Workspace(props: {
               collapsed={desktopRail()}
               onToggleSidebar={explorer() ? toggleSidebar : undefined}
               createLabel={text("newGroup")}
-              onCreate={explorer() ? () => createChat() : undefined}
+              onCreate={
+                explorer() && !singleLeader(host)
+                  ? () => createChat()
+                  : undefined
+              }
               onSearch={() => palette.set(true)}
               onAppearance={() => showSettings("Appearance")}
             >
@@ -1166,6 +1178,7 @@ export function Workspace(props: {
                 onConversation={open}
                 onOpenContact={openContact}
                 onGlobalLeader={openGlobalLeader}
+                onOpenTask={openChatTask}
                 onCreate={createChat}
                 onArchived={leaveArchived}
                 onPalette={() => palette.set(true)}
@@ -1229,6 +1242,7 @@ export function Workspace(props: {
                   onConversation={open}
                   onOpenContact={openContact}
                   onGlobalLeader={openGlobalLeader}
+                  onOpenTask={openChatTask}
                   onCreate={createChat}
                   onArchived={leaveArchived}
                   onPalette={() => palette.set(true)}

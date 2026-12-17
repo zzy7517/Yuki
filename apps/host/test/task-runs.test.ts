@@ -2961,6 +2961,90 @@ describe("stopping", () => {
 /* ---------------------------------------------------------------- the host's tools */
 
 describe("the host's tools", () => {
+  it("routes a Worker message to a task, never another project or every task on the same profile", async () => {
+    const replies: { text: string; refused: boolean }[] = [];
+    const ada = model(
+      async (turn, tools) => {
+        await served(tools).call("finish_task", { summary: "First report." });
+        turn.say("Ready.");
+      },
+      async (turn, tools) => {
+        const mine = served(tools);
+        replies.push(await mine.call("list_tasks", {}));
+        replies.push(await mine.call("get_task", { task: "#1" }));
+        replies.push(await mine.call("get_task", { task: "#2" }));
+        replies.push(
+          await mine.call("message_worker", {
+            task: "#2",
+            body: "Not for another project.",
+          }),
+        );
+        replies.push(
+          await mine.call("message_worker", {
+            task: "#3",
+            body: "Not for myself.",
+          }),
+        );
+        replies.push(
+          await mine.call("message_worker", {
+            task: "#1",
+            body: "Which branch?",
+          }),
+        );
+        await mine.call("finish_task", { summary: "Asked." });
+        turn.say("Asked.");
+      },
+      async (turn, tools) => {
+        await served(tools).call("finish_task", { summary: "Replied." });
+        turn.say("Replied.");
+      },
+    );
+    const { world, agent, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const one = await task({ title: "Investigate" });
+      await page(world, one.id);
+      const a = await runIs(world, one.id, "completed");
+      const other = join(world.dataDir, "other-project");
+      mkdirSync(other);
+      const { project } = await world.project(other);
+      await world.call("tasks", "create", {
+        projectId: project.id,
+        status: "backlog",
+        tasks: [{ title: "Private project", assignee: agent.id }],
+      });
+      const three = await task({ title: "Prepare changes" });
+      await page(world, three.id);
+      const b = await runIs(world, three.id, "completed");
+      expect(b.sessionId).not.toBe(a.sessionId);
+      expect(replies.map((reply) => reply.refused)).toEqual([
+        false,
+        false,
+        true,
+        true,
+        true,
+        false,
+      ]);
+      expect(replies[0]?.text).toContain("Investigate");
+      expect(replies[0]?.text).not.toContain("Private project");
+      expect(replies[1]?.text).toContain("First report.");
+      expect(replies.at(-1)?.text).toContain("posted to #1");
+      await until(
+        () =>
+          logOf(world, one.id).some(
+            (entry) =>
+              entry.body?.includes("Worker #3") &&
+              entry.body.includes("Which branch?"),
+          ),
+        "the addressed Worker message",
+      );
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("serve the executor the board's tools, and a chat's session the ones it dispatches with", async () => {
     const said: { name: string; text: string; refused: boolean }[] = [];
     let listed: string[] = [];
@@ -3015,6 +3099,8 @@ describe("the host's tools", () => {
         "draft_task",
         "finish_task",
         "get_task",
+        "list_tasks",
+        "message_worker",
         "update_task",
       ]);
       expect(said.slice(1)).toEqual([
@@ -3468,7 +3554,142 @@ describe("the host's tools", () => {
     }
   }, 20_000);
 
-  it("makes a subtask of a draft, and the task it was split from waits on it", async () => {
+  it("puts a project-page Worker's draft on its own task without a project chat", async () => {
+    const results: { text: string; refused: boolean }[] = [];
+    const ada = model(async (turn, tools) => {
+      const mine = served(tools);
+      results.push(
+        await mine.call("create_subtask", {
+          title: "Check the fix",
+          goal: "Check it.",
+          acceptance: "Tests pass.",
+          status: "backlog",
+        }),
+      );
+      await mine.call("finish_task", { summary: "Ready." });
+      turn.say("Ready.");
+    });
+    const { world, project, agent } = await yard({
+      runtimes: [claude(ada.turn)],
+    });
+    try {
+      const { tasks } = await world.call<TaskResults["create"]>(
+        "tasks",
+        "create",
+        {
+          projectId: project.id,
+          tasks: [{ title: "Fix", assignee: agent.id }],
+        },
+      );
+      const parent = await page(world, tasks[0]!.id);
+      await runIs(world, parent.id, "completed");
+      expect(results[0]?.refused).toBe(false);
+      const conversationId = parent.executionConversationId!;
+      await world.follow(`conversations.${conversationId}`);
+      const draft = world
+        .timeline(conversationId)
+        .find((row) => row.kind === "task_draft");
+      expect(draft).toBeDefined();
+      const { task } = await world.call<TaskResults["confirmDraft"]>(
+        "tasks",
+        "confirmDraft",
+        {
+          conversationId,
+          messageId: draft!.id,
+          edits: { status: "backlog" },
+        },
+      );
+      expect(task).toMatchObject({
+        parentId: parent.id,
+        projectId: project.id,
+        status: "backlog",
+      });
+      expect(ada.told).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  }, 20_000);
+
+  it("keeps a delegating Worker executable after direct dispatch and restart, including with nested Workers", async () => {
+    const results: { text: string; refused: boolean }[] = [];
+    const delegate =
+      (title: string): Act =>
+      async (turn, tools) => {
+        const mine = served(tools);
+        results.push(
+          await mine.call("create_subtask", {
+            title,
+            goal: title,
+            acceptance: "Run tests.",
+            status: "backlog",
+          }),
+        );
+        results.push(
+          await mine.call("finish_task", {
+            summary: "Parent reported independently.",
+          }),
+        );
+        turn.say("Reported.");
+      };
+    const ada = model(
+      delegate("Child"),
+      delegate("Grandchild"),
+      finishes("Back on parent."),
+    );
+    const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
+    let next: World | undefined;
+    try {
+      await world.call("tasks", "setSettings", { createTasksDirectly: true });
+      const parent = await task({ title: "Parent" });
+      await page(world, parent.id);
+      const run = await runIs(world, parent.id, "completed");
+      const above = await taskIs(world, parent.id, "in_review");
+      expect(results.map((r) => r.refused)).toEqual([false, false]);
+      expect(above.runsWithChildren).toBe(true);
+      const child = await page(world, above.children![0]!.taskId);
+      expect(child.status).toBe("backlog");
+      await world.call("tasks", "update", { taskId: child.id, status: "todo" });
+      const childRun = await runIs(world, child.id, "completed");
+      expect(childRun.sessionId).not.toEqual(run.sessionId);
+      const nested = await taskIs(world, child.id, "in_review");
+      expect(nested.runsWithChildren).toBe(true);
+      expect(results.map((r) => r.refused)).toEqual([
+        false,
+        false,
+        false,
+        false,
+      ]);
+      const grandchild = await page(world, nested.children![0]!.taskId);
+      expect(grandchild.status).toBe("backlog");
+      await world.halt();
+      next = await World.start({
+        dataDir: world.dataDir,
+        runtimes: registryOf(claude(ada.turn)),
+      });
+      expect(await page(next, parent.id)).toMatchObject({
+        status: "in_review",
+        runsWithChildren: true,
+      });
+      expect(await page(next, child.id)).toMatchObject({
+        status: "in_review",
+        runsWithChildren: true,
+      });
+      await next.sendTask(parent.id, { text: "Please follow up." });
+      const again = await runIs(next, parent.id, "completed", 1);
+      expect(again.sessionId).toBe(run.sessionId);
+      await next.call("tasks", "update", {
+        taskId: parent.id,
+        status: "cancelled",
+      });
+      await taskIs(next, child.id, "cancelled");
+      expect((await page(next, grandchild.id)).status).toBe("cancelled");
+    } finally {
+      await next?.halt();
+      await world.stop();
+    }
+  }, 20_000);
+
+  it("keeps the parent Worker independent when confirming its draft later", async () => {
     const ada = model(async (turn, tools) => {
       const mine = served(tools);
       const made = await mine.call("create_subtask", {
@@ -3501,8 +3722,14 @@ describe("the host's tools", () => {
       expect(confirmed.task.parentId).toBe(parent.id);
       await page(world, confirmed.task.id);
       await runIs(world, confirmed.task.id, "completed");
-      // The task it was split from takes its status from its subtask.
       const above = await page(world, parent.id);
+      expect(above.runsWithChildren).toBe(true);
+      await world.call("tasks", "update", {
+        taskId: confirmed.task.id,
+        status: "done",
+      });
+      await taskIs(world, confirmed.task.id, "done");
+      expect(heldTask(world, parent.id)?.status).toBe("in_review");
       expect(above.children?.map((child) => child.taskId)).toEqual([
         confirmed.task.id,
       ]);

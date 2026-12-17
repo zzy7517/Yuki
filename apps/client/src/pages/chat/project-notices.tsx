@@ -9,7 +9,11 @@ import { border, control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
-import { hasProjectChats } from "../../services/project-chats";
+import {
+  coordinationMachines,
+  hasProjectChats,
+  singleLeader,
+} from "../../services/project-chats";
 import { rememberLeader } from "../../services/leader";
 
 /** The Leader picker's own width in a banner: a name and its arrow, not the banner's whole width. */
@@ -24,6 +28,7 @@ const pickerWidth = 220;
 export function ProjectNotices(props: {
   project: ProjectView;
   worker?: boolean;
+  onGlobalLeader?: (() => void) | undefined;
   layout: Layout;
   /** Opens the project's settings (its folders are linked there). */
   onManageProject?: ((projectId: string) => void) | undefined;
@@ -38,6 +43,23 @@ export function ProjectNotices(props: {
     props.project.directories.length === 0;
   return (
     <>
+      <If
+        when={
+          !props.worker && !noFolder()
+            ? coordinationMachines(host, props.project)
+            : undefined
+        }
+      >
+        {(machines) => (
+          <View
+            style={{ paddingHorizontal: space[16], paddingVertical: space[4] }}
+          >
+            <Label variant="caption" tone="muted">
+              {uiText("leaderCoordinates", machines())}
+            </Label>
+          </View>
+        )}
+      </If>
       <If when={noLeader()}>
         <Notice phone={phone()} testID="project-notice-leader">
           <View
@@ -52,17 +74,30 @@ export function ProjectNotices(props: {
             </Label>
             <Label variant="caption" lines={2}>
               {uiText(
-                hasProjectChats(host)
-                  ? "projectLeaderNeeded"
-                  : "leaderRequiredBody",
+                singleLeader(host)
+                  ? "homeLeaderNeeded"
+                  : hasProjectChats(host)
+                    ? "projectLeaderNeeded"
+                    : "leaderRequiredBody",
               )}
             </Label>
           </View>
-          <LeaderPicker
-            phone={phone()}
-            project={props.project}
-            onCreateAgent={props.onCreateAgent}
-          />
+          <If
+            when={singleLeader(host)}
+            else={
+              <LeaderPicker
+                phone={phone()}
+                project={props.project}
+                onCreateAgent={props.onCreateAgent}
+              />
+            }
+          >
+            <Button
+              label={uiText("globalLeaderEntry")}
+              size={phone() ? control.touch : control.sm}
+              onPress={() => props.onGlobalLeader?.()}
+            />
+          </If>
         </Notice>
       </If>
       <If when={noFolder()}>
