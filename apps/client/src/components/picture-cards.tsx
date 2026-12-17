@@ -48,6 +48,8 @@ export function PictureChip(props: {
       thumbnail={props.picture.src()}
       icon="file"
       detail={props.detail}
+      status={props.picture.failed() ? uiText("pictureFailed") : undefined}
+      tone={props.picture.failed() ? "red" : "ink"}
       cursor="zoom-in"
       tooltip={picturePreview(props.picture, PREVIEW_SIZE, PREVIEW_DELAY)}
       accessibilityLabel={props.label ?? openLabel(props.picture)}
@@ -88,7 +90,7 @@ export function PictureCards(props: {
                 width: width(),
                 flexShrink: 0,
                 borderWidth: 1,
-                borderColor: c().border,
+                borderColor: picture().failed() ? c().red : c().border,
                 backgroundColor: c().canvas,
                 cursor: "zoom-in",
               }}
@@ -96,18 +98,39 @@ export function PictureCards(props: {
               <View
                 style={{
                   height: CARD_PICTURE,
-                  backgroundColor: c().selected,
+                  backgroundColor: picture().failed()
+                    ? c().redFill
+                    : c().selected,
                   overflow: "hidden",
                 }}
               >
                 <If
                   when={picture().src()}
                   else={
-                    <SkeletonBar
-                      width="100%"
-                      height={CARD_PICTURE}
-                      borderless
-                    />
+                    <If
+                      when={picture().failed()}
+                      else={
+                        <SkeletonBar
+                          width="100%"
+                          height={CARD_PICTURE}
+                          borderless
+                        />
+                      }
+                    >
+                      <View
+                        style={{
+                          width: "100%",
+                          height: CARD_PICTURE,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          paddingHorizontal: space[8],
+                        }}
+                      >
+                        <Label variant="caption" tone="red">
+                          {uiText("pictureFailed")}
+                        </Label>
+                      </View>
+                    </If>
                   }
                 >
                   {(src) => (

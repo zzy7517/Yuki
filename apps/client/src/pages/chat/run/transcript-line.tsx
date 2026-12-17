@@ -1,21 +1,31 @@
-import type { LogBlock, RunImage, SessionImage } from "@eta/client-contracts";
+import type {
+  AttachmentView,
+  LogBlock,
+  RunImage,
+  SessionImage,
+} from "@eta/client-contracts";
 import type { Signal } from "nsh";
 import type { ShownPicture } from "../../../components/picture-cards";
+import { fileSize } from "@eta/client-contracts/composer-draft";
 import { fullOutputOf } from "@eta/client-contracts/tool-shape";
 import { computed, signal, View } from "nsh";
 import { Caption, colors, Label, Markdown, row } from "../../../components";
+import { SavedFileChip } from "../../../components/eta-editor/plugins/attachment";
 import { PictureCards, PictureChip } from "../../../components/picture-cards";
 import { Lightbox } from "../../../components/picture-viewer";
 import { space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { PictureModes } from "../../../services/picture-mode";
+import { isPicture, useAttachmentPictures } from "../../../services/pictures";
 import { ToolTraceStep } from "./tool-trace-step";
 import { ToolInput, ToolOutput } from "./tool-code";
 
 export function TranscriptLine(props: {
   session: string;
   block: LogBlock;
+  senderLabel?: string;
+  attachments?: AttachmentView[];
   firstTool: boolean;
   afterTool: boolean;
   phone: boolean;
@@ -74,7 +84,7 @@ export function TranscriptLine(props: {
                 props.block.type === "thinking"
                   ? uiText("runThinking")
                   : props.block.type === "user"
-                    ? uiText("runUser")
+                    ? (props.senderLabel ?? uiText("runUser"))
                     : uiText("runSummary")
               }
             />
@@ -90,6 +100,11 @@ export function TranscriptLine(props: {
           </If>
           <If when={images().length}>
             <TranscriptImages session={props.session} images={images} />
+          </If>
+          <If when={props.block.type === "user" && props.attachments?.length}>
+            <TranscriptAttachments
+              attachments={() => props.attachments ?? []}
+            />
           </If>
         </View>
       }
@@ -146,7 +161,7 @@ export function TranscriptLine(props: {
   );
 }
 
-type RunPictureState = Signal<{ src?: string }>;
+type RunPictureState = Signal<{ src?: string; failed?: boolean }>;
 
 // The pictures runs carried, as `data:` URLs by session, entry and index: those the view left out
 // are fetched once (`sessions.image`) and kept, so the preview and the lightbox show them at once.
@@ -156,7 +171,7 @@ function runPicture(session: string, image: RunImage) {
   const key = `${session}:${image.entryId}:${image.index}`;
   let state = runPictures.get(key);
   if (!state) {
-    state = signal<{ src?: string }>(
+    state = signal<{ src?: string; failed?: boolean }>(
       image.data ? { src: `data:${image.mimeType};base64,${image.data}` } : {},
     );
     runPictures.set(key, state);
@@ -199,7 +214,7 @@ function TranscriptImages(props: {
         detail: sizeLabel(image),
         caption: sizeLabel(image),
         src: () => state().src,
-        failed: () => false,
+        failed: () => state().failed === true,
         // Asked for once it is drawn, once each.
         load() {
           if (state().src || asked.has(key) || host.state().status !== "open")
@@ -217,8 +232,12 @@ function TranscriptImages(props: {
                   state.set({
                     src: `data:${image.mimeType};base64,${found.data}`,
                   });
+                else state.set({ failed: true });
               },
-              () => asked.delete(key),
+              () => {
+                asked.delete(key);
+                state.set({ failed: true });
+              },
             );
         },
       };
@@ -249,6 +268,67 @@ function TranscriptImages(props: {
         }
       >
         <PictureCards pictures={pictures()} onOpen={openAt} />
+      </If>
+      <Lightbox pictures={pictures} index={open} onIndex={open.set} />
+    </>
+  );
+}
+
+/** Attachments carried by a saved steered insert when the live session transcript is no longer held. */
+function TranscriptAttachments(props: { attachments: () => AttachmentView[] }) {
+  const modes = PictureModes();
+  const pictureOf = useAttachmentPictures();
+  const open = signal<number>();
+  const pictures = computed(() =>
+    props
+      .attachments()
+      .filter((file) => isPicture(file))
+      .map(
+        (file): ShownPicture => ({
+          name: file.name,
+          ...pictureOf(file),
+          caption: `${file.name} · ${fileSize(file.size)}`,
+        }),
+      ),
+  );
+  const others = computed(() =>
+    props.attachments().filter((file) => !isPicture(file)),
+  );
+  const openAt = (key: string) =>
+    open.set(pictures().findIndex((other) => other.key === key));
+  return (
+    <>
+      <If when={modes.mode() === "expanded" && pictures().length > 0}>
+        <PictureCards pictures={pictures()} onOpen={openAt} />
+      </If>
+      <If
+        when={
+          (modes.mode() !== "expanded" && pictures().length > 0) ||
+          others().length > 0
+        }
+      >
+        <View
+          style={{
+            ...row,
+            flexWrap: "wrap",
+            gap: space[4],
+            paddingTop: space[4],
+          }}
+        >
+          <If when={modes.mode() !== "expanded"}>
+            <Each of={pictures()} key={(picture) => picture.key}>
+              {(picture) => (
+                <PictureChip
+                  picture={picture()}
+                  onOpen={() => openAt(picture().key)}
+                />
+              )}
+            </Each>
+          </If>
+          <Each of={others()} key={(file) => file.id}>
+            {(file) => <SavedFileChip file={file()} />}
+          </Each>
+        </View>
       </If>
       <Lightbox pictures={pictures} index={open} onIndex={open.set} />
     </>

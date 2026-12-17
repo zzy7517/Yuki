@@ -165,6 +165,8 @@ function ShownFileChip(props: {
         icon={picture()?.src() ? undefined : "file"}
         thumbnail={picture()?.src()}
         detail={image() ? undefined : fileSize(props.file.size)}
+        status={picture()?.failed() ? uiText("pictureFailed") : undefined}
+        tone={picture()?.failed() ? "red" : "ink"}
         tooltip={(() => {
           const shown = picture();
           return shown ? picturePreview(shown, 248) : undefined;
