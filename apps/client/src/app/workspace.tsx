@@ -65,6 +65,7 @@ import { TabletRail } from "../navigation/tablet-rail";
 import { Attention } from "../services/attention";
 import { inboxTrail } from "../services/inbox-trail";
 import { Conversation } from "../pages/chat/conversation";
+import { GlobalLeaderHome } from "../pages/chat/global-leader-home";
 import { ConversationEmpty } from "../pages/chat/conversation-empty";
 import { Pending } from "../pages/chat/pending";
 import { ReconnectingBanner } from "../pages/connection/reconnecting-banner";
@@ -570,6 +571,12 @@ export function Workspace(props: {
     "mod+f6": () => areas.next(),
     "mod+shift+f6": () => areas.next(true),
   });
+  const hasGlobalHome = () => host.can("conversations.ensureGlobalLeader");
+  const globalLeader = () =>
+    host.section<GlobalLeaderView | null>("conversations", "globalLeader");
+  function openGlobalLeader() {
+    open(globalLeader()?.conversationId ?? "");
+  }
   /** What the palette runs: the pages, the pending list, the settings, and a new group. */
   const paletteCommands = (): PaletteCommand[] => {
     const out: PaletteCommand[] = [];
@@ -594,21 +601,19 @@ export function Workspace(props: {
       icon: "settings",
       run: () => showSettings(),
     });
-    // The global Leader's door, where the host has one: a way to it from anywhere (§4).
-    const door = host.section<GlobalLeaderView | null>(
-      "conversations",
-      "globalLeader",
-    );
-    if (door?.conversationId)
+    const door = globalLeader();
+    if (hasGlobalHome() || door)
       out.push({
         id: "global-leader",
-        label: `${uiText("globalLeaderEntry")} · ${
-          host.conversation(door.conversationId)?.name ??
-          host.agent(door.agentId)?.name ??
-          ""
-        }`,
+        label: hasGlobalHome()
+          ? uiText("globalLeader")
+          : `${uiText("globalLeaderEntry")} · ${
+              host.conversation(door?.conversationId)?.name ??
+              host.agent(door?.agentId)?.name ??
+              ""
+            }`,
         icon: "chat",
-        run: () => open(door.conversationId!),
+        run: openGlobalLeader,
       });
     out.push({
       id: "new-group",
@@ -856,6 +861,18 @@ export function Workspace(props: {
       host.state().status === "open"
     ) {
       checkedSetup = true;
+      // A phone opens home once. Back must still reveal the list.
+      if (
+        phone() &&
+        hasGlobalHome() &&
+        start.page === "chat" &&
+        !start.conversation &&
+        page() === "chat" &&
+        !settings() &&
+        !projectChat() &&
+        !conversation()
+      )
+        mobileOpen.set(true);
       if (
         start.page === "chat" &&
         !phone() &&
@@ -922,7 +939,12 @@ export function Workspace(props: {
       if (phone()) showConversation(false);
       if (!settings() && page() === "chat") link("chat", next?.id || undefined);
     }
-    if (!phone() && !conversation() && !projectChat()) {
+    if (conversation() || projectChat()) return;
+    if (hasGlobalHome()) {
+      // Stay on the requested chat or project if creation finishes after navigation.
+      const id = globalLeader()?.conversationId;
+      if (id && all.some((item) => item.id === id)) conversation.set(id);
+    } else if (!phone() && host.state().targets.conversations) {
       const first = all.find(
         (item) =>
           item.kind === "group" &&
@@ -957,12 +979,32 @@ export function Workspace(props: {
         <If
           when={conversationVisible()}
           else={
-            <ConversationEmpty
-              captain={false}
-              onCreate={() => createChat()}
-              onExpandList={listHidden() ? toggleList : undefined}
-              attachExpandList={attachListToggle}
-            />
+            <If
+              when={
+                hasGlobalHome() &&
+                globalLeader() === null &&
+                !setup() &&
+                !settings()
+              }
+              else={
+                <ConversationEmpty
+                  captain={false}
+                  onCreate={() => createChat()}
+                  onExpandList={listHidden() ? toggleList : undefined}
+                  attachExpandList={attachListToggle}
+                />
+              }
+            >
+              <GlobalLeaderHome
+                layout={props.layout}
+                onBack={phone() ? back : undefined}
+                onExpandList={listHidden() ? toggleList : undefined}
+                attachExpandList={attachListToggle}
+                onCreateAgent={(choose) =>
+                  createAgent(primaryMachineId(), (agent) => choose(agent.id))
+                }
+              />
+            </If>
           }
         >
           <Each of={[shownChat()]}>
@@ -1078,6 +1120,7 @@ export function Workspace(props: {
                   page() === "chat" && !settings() ? conversation() : ""
                 }
                 onConversation={open}
+                onGlobalLeader={openGlobalLeader}
                 onCreate={createChat}
                 onArchived={leaveArchived}
                 onPalette={() => palette.set(true)}
@@ -1138,6 +1181,7 @@ export function Workspace(props: {
                   layout={props.layout}
                   selected={conversation()}
                   onConversation={open}
+                  onGlobalLeader={openGlobalLeader}
                   onCreate={createChat}
                   onArchived={leaveArchived}
                   onPalette={() => palette.set(true)}
@@ -1452,12 +1496,19 @@ export function Workspace(props: {
                     p.kind === "agent_home" ? uiText("chatFreeFolder") : p.name,
                   ]),
               );
-              return host.conversations().map((one) => ({
-                id: one.id,
-                name: one.name,
-                projects: projectsOf(one).map((id) => names.get(id) ?? ""),
-                unread: one.archived ? 0 : one.unread,
-              }));
+              return host
+                .conversations()
+                .filter(
+                  (one) =>
+                    !hasGlobalHome() ||
+                    one.id !== globalLeader()?.conversationId,
+                )
+                .map((one) => ({
+                  id: one.id,
+                  name: one.name,
+                  projects: projectsOf(one).map((id) => names.get(id) ?? ""),
+                  unread: one.archived ? 0 : one.unread,
+                }));
             }}
             tasks={() => host.tasks()}
             commands={paletteCommands}

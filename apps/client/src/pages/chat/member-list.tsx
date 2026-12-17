@@ -5,7 +5,6 @@ import type {
   ConversationMemberUsage,
   ConversationUsage,
   GenerationRate,
-  GlobalLeaderView,
   MemberSpend,
   MemberView,
 } from "@eta/client-contracts";
@@ -26,7 +25,6 @@ import { EmptyState } from "../../components/empty-state";
 import { fade, motion, passing } from "../../components/motion";
 import { RollingNumber } from "../../components/rolling-number";
 import { StatusDot } from "../../components/status-dot";
-import { showToast } from "../../components/toast";
 import {
   avatar,
   control,
@@ -46,7 +44,7 @@ import {
   hitRateValue,
 } from "../../usage";
 import { useHost } from "../../services/host";
-import { problemText } from "../../services/problem-text";
+import { GlobalLeaderSetting } from "./global-leader-home";
 import { activeReply, memberStatus } from "./member-status";
 import { MemberStepsLedger, MemberStepsToggle } from "./member-steps";
 
@@ -94,72 +92,6 @@ function LeaderRow(props: { leaderId: string | null; onChange?: () => void }) {
           size={control.sm}
           onPress={() => props.onChange?.()}
         />
-      </If>
-    </View>
-  );
-}
-
-/**
- * A free chat as the global Leader's door: the one chat whose agent coordinates across
- * projects. Set and unset from here; which chat is the door is said while another one is.
- */
-function GlobalLeaderRow(props: {
-  info?: ConversationInfo;
-  global: GlobalLeaderView | null | undefined;
-}) {
-  const host = useHost();
-  const c = colors();
-  const busy = signal(false);
-  const mine = () => props.global?.conversationId === props.info?.id;
-  const entry = () => props.global?.conversationId;
-  const can = () => host.can("conversations.setGlobalLeader");
-  function set(conversationId: string | null) {
-    if (busy() || !can()) return;
-    busy.set(true);
-    void host
-      .call("conversations", "setGlobalLeader", { conversationId })
-      .catch((problem: unknown) => {
-        showToast({
-          title: uiText("globalLeaderFailed"),
-          body: problemText(problem, host.names),
-          tone: "red",
-        });
-      })
-      .finally(() => busy.set(false));
-  }
-  return (
-    <View
-      testID="global-leader-row"
-      style={{
-        paddingHorizontal: space[12],
-        paddingVertical: space[8],
-        gap: space[8],
-        borderBottomWidth: 1,
-        borderColor: c().border,
-      }}
-    >
-      <Label variant="caption" tone="muted">
-        {props.global
-          ? uiText("globalLeaderIs", {
-              name:
-                host.conversation(entry())?.name ??
-                host.agent(props.global?.agentId)?.name ??
-                uiText("agent"),
-            })
-          : uiText("globalLeaderEntry")}
-      </Label>
-      <If when={can()}>
-        <View>
-          <Button
-            label={uiText(mine() ? "globalLeaderUnset" : "globalLeaderSet")}
-            tone="ghost"
-            labelTone="muted"
-            size={control.sm}
-            busy={busy()}
-            disabled={!mine() && !host.conversation(props.info?.id)}
-            onPress={() => set(mine() ? null : (props.info?.id ?? null))}
-          />
-        </View>
       </If>
     </View>
   );
@@ -223,9 +155,6 @@ export function ConversationMembers(props: {
     props.group &&
     !leaderHost() &&
     projectOf(props.info?.projectId)?.kind !== "agent_home";
-  /** The global Leader's door, as the host has it (this version's host). */
-  const globalLeader = () =>
-    host.section<GlobalLeaderView | null>("conversations", "globalLeader");
   const convUsage = () =>
     props.info
       ? (host.section<ConversationUsage | null>(
@@ -319,7 +248,7 @@ export function ConversationMembers(props: {
         </If>
       </View>
       <If when={leaderHost() && free()}>
-        <GlobalLeaderRow info={props.info} global={globalLeader()} />
+        <GlobalLeaderSetting info={props.info} />
       </If>
       {/* What an agent learns here is known in the project's other topics too, except in a
           topic forked from a reply. */}

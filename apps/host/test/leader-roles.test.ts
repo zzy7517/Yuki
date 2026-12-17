@@ -12,7 +12,11 @@
  * The model is a script; what each of its turns is told is read back from the host.
  */
 import type { ScriptedTurn } from "@botiverse/oar/testing";
-import type { ProjectView, TaskResults } from "@eta/client-contracts";
+import type {
+  ConversationResults,
+  ProjectView,
+  TaskResults,
+} from "@eta/client-contracts";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -150,14 +154,12 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     const main = opened.message.conversationId;
     world.client.wire.subscribe(`conversations.${main}`);
     await world.settled(main, opened.replies.at(-1)!.id, "done");
-    // The same agent's free chat, set as the global Leader's door.
-    const { conversation: door } = await world.call<{
-      conversation: { id: string };
-    }>("conversations", "create", { agentIds: [ada] });
-    world.client.wire.subscribe(`conversations.${door.id}`);
-    await world.call("conversations", "setGlobalLeader", {
-      conversationId: door.id,
-    });
+    // The same agent's own global Leader chat.
+    const { globalLeader } = await world.call<
+      ConversationResults["ensureGlobalLeader"]
+    >("conversations", "ensureGlobalLeader", { agentId: ada });
+    const doorId = globalLeader.conversationId;
+    world.client.wire.subscribe(`conversations.${doorId}`);
 
     // What the latest turn in a chat was told, whole.
     const chatPrompt = () =>
@@ -165,7 +167,7 @@ describe("one agent as global Leader, project Leader and task executor", () => {
 
     // The door: the global Leader's view of every project, and none of what it knows as this
     // project's Leader.
-    await askIn(world, door.id, `remember this: ${DOOR_ONLY}`);
+    await askIn(world, doorId, `remember this: ${DOOR_ONLY}`);
     const inDoor = chatPrompt();
     expect(inDoor).toContain(DOOR_ONLY);
     expect(inDoor).toContain("[projects — you are the global Leader");
@@ -193,7 +195,7 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     const engine = world.host.product.engine;
     const sessionOf = (conversationId: string) =>
       engine.conversations.participant(conversationId, ada)?.sessionId;
-    const doorSession = sessionOf(door.id);
+    const doorSession = sessionOf(doorId);
     const context = world.host.product.sessions
       .instancesOf(project.id, ada)
       .map((one) => one.id);
@@ -306,7 +308,7 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     await askIn(world, second.id, "RAW");
     expect(chatPrompt()).toContain(`[project tasks — "${project.name}"`);
     expect(chatPrompt()).toContain("2 open: in progress 0, in review 2");
-    await askIn(world, door.id, "RAW");
+    await askIn(world, doorId, "RAW");
     const doorAfter = chatPrompt().split("\n")[0]!;
     expect(doorAfter).toContain(`"${project.name}" (led by Ada): 2 open`);
     expect(doorAfter).toContain("2 awaiting acceptance");
@@ -316,7 +318,7 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     // there; elsewhere, a worker that asks for a Leader's view is refused (leader-tasks.test.ts).
     await refused(
       world.send({
-        conversationId: door.id,
+        conversationId: doorId,
         text: "and you?",
         mentions: [cal],
       }),

@@ -19,6 +19,7 @@
  */
 import type {
   AgentFields,
+  GlobalLeaderView,
   MachineView,
   PlaceListing,
   PlaceRef,
@@ -525,26 +526,26 @@ export function registerProduct(deps: ProductDeps): Product {
     },
     nameOf: (agentId) => agents.get(agentId)?.name ?? "a deleted agent",
   });
-  /**
-   * The free chat that is the global Leader's door, and the agent it is with; none until one is
-   * chosen, and none while the chat chosen is gone or no longer a free chat's.
-   */
-  const globalLeader = (): {
-    conversationId: string;
-    agentId: string;
-  } | null => {
-    const stored = settings.get("leader.globalChat");
-    const id = typeof stored === "string" ? stored : null;
-    if (id === null) return null;
-    const chat = engine.conversations.get(id);
+  /** A live free chat with an ordinary agent. Old system chats and agents are never Leaders. */
+  const leaderEntry = (
+    chat: ConversationRecord | undefined,
+  ): GlobalLeaderView | null => {
     if (
       chat === undefined ||
-      chat.taskId !== undefined ||
+      chat.archived ||
+      chat.kind !== "group" ||
+      chatType(chat, projects.get(chat.projectId)) !== "free" ||
       chat.stewardId === null ||
-      projects.get(chat.projectId)?.kind !== "agent_home"
+      agents.get(chat.stewardId)?.systemRole !== null
     )
       return null;
-    return { conversationId: id, agentId: chat.stewardId };
+    return { conversationId: chat.id, agentId: chat.stewardId };
+  };
+  const globalLeader = (): GlobalLeaderView | null => {
+    const id = settings.get("leader.globalChat");
+    return typeof id === "string"
+      ? leaderEntry(engine.conversations.get(id))
+      : null;
   };
 
   const defaultAgent = () => settings.get("chat.defaultAgent");
@@ -1444,6 +1445,43 @@ export function registerProduct(deps: ProductDeps): Product {
 
   /* ---------------------------------------------------------------- conversations */
 
+  /** A free chat starts in its agent's own directory, including the global Leader's chat. */
+  const createFreeChat = (
+    agent: AgentSnapshot,
+    name?: string,
+    stewardId?: string | null,
+  ) => {
+    const project = agents.ensureHome(agent.id);
+    const directory = projects.requirePrimary(project);
+    membersOn([project], [agent.id]);
+    return engine.conversations.create(
+      {
+        directoryIds: [directory.id],
+        agentIds: [agent.id],
+        name,
+        stewardId,
+      },
+      { project, directories: [directory], agentOf },
+    );
+  };
+
+  /** Only on first setup: a stored null means the user deliberately cleared the entry.
+   * Never implicitly grant an SSH agent the cross-project view. */
+  const initialGlobalLeader = (): AgentSnapshot | undefined => {
+    if (settings.get("leader.globalChat") !== undefined) return undefined;
+    const local = agents
+      .list()
+      .filter(
+        (agent) =>
+          agent.systemRole === null &&
+          (agent.machineId ?? primary.id) === primary.id,
+      );
+    const preferred = defaultAgent();
+    return local.length === 1
+      ? local[0]
+      : local.find((agent) => agent.id === preferred);
+  };
+
   offs.push(
     op(wire, "conversations", "create", (args) => {
       const givenProjectId = args.optionalString("projectId")?.trim();
@@ -1509,9 +1547,11 @@ export function registerProduct(deps: ProductDeps): Product {
             throw new Refusal("one_agent", "a bot has one agent", {
               count: agentIds.length,
             });
-          const sole = agents.require(agentIds[0]!);
-          project = agents.ensureHome(sole.id);
-          directories = [projects.requirePrimary(project)];
+          return createFreeChat(
+            agents.require(agentIds[0]!),
+            args.optionalString("name"),
+            args.nullableString("stewardId"),
+          );
         }
         const inProject = project.kind === "project";
         // Who may be written to here has to run on the project's machine (`agent_other_machine`),
@@ -1594,7 +1634,7 @@ export function registerProduct(deps: ProductDeps): Product {
           {
             directoryIds: directories.map((one) => one.id),
             // In a project, the agents named are only a record of who the chat opens with.
-            agentIds: inProject ? agentIds : agentIds,
+            agentIds,
             name: args.optionalString("name"),
             stewardId: inProject ? null : named,
           },
@@ -1641,6 +1681,13 @@ export function registerProduct(deps: ProductDeps): Product {
     ),
     op(wire, "conversations", "update", (args) => {
       const id = editableChat(args.string("conversationId"));
+      const archived = args.optionalBoolean("archived");
+      if (archived && globalLeader()?.conversationId === id)
+        throw new Refusal(
+          "global_leader_chat",
+          "Change or unset the global Leader before archiving this chat.",
+          { conversationId: id },
+        );
       // The directories a topic works in, in their order (`ADR-0003`, `ADR-0004`): each one of the
       // chat's project, and at least one. Nothing that exists moves.
       if (args.raw("directoryIds") !== undefined) {
@@ -1671,12 +1718,8 @@ export function registerProduct(deps: ProductDeps): Product {
         name: args.optionalString("name"),
         goal: args.optionalString("goal"),
         decided: args.optionalString("decided"),
-        archived: args.optionalBoolean("archived"),
+        archived,
       });
-      // A chat put away is not a door: the global Leader's entry ends with it, where it was chosen.
-      // Said once the update stands: one that was refused above leaves the door as it was.
-      if (record.archived && globalLeader()?.conversationId === id)
-        settings.set("leader.globalChat", null);
       moved([id]);
       wire.pushNow("channels");
       return { conversation: views.summary(record) };
@@ -1763,25 +1806,47 @@ export function registerProduct(deps: ProductDeps): Product {
       moved([id]);
       return { conversation: conversationNow(id) };
     }),
+    // A second window opening the home page must get the same chat. The choice, creation and
+    // binding are a single write. Only setGlobalLeader can replace an existing entry.
+    op(wire, "conversations", "ensureGlobalLeader", (args) => {
+      const result = store.transaction(() => {
+        const existing = globalLeader();
+        if (existing) return { globalLeader: existing, created: false };
+        const requested = args.optionalString("agentId");
+        const agent =
+          requested === undefined
+            ? initialGlobalLeader()
+            : agents.require(requested);
+        if (!agent || agent.systemRole !== null)
+          throw new Refusal(
+            "global_leader_required",
+            "Choose an agent for the global Leader chat.",
+          );
+        const chat = createFreeChat(agent);
+        settings.set("leader.globalChat", chat.id);
+        return {
+          globalLeader: { conversationId: chat.id, agentId: agent.id },
+          created: true,
+        };
+      });
+      if (result.created) {
+        showConversation(result.globalLeader.conversationId);
+        listsMoved();
+      }
+      return { globalLeader: result.globalLeader };
+    }),
     /**
      * The free chat that is the global Leader's door, or none. The chat is not copied or moved:
      * it is the one it was, and its agent coordinates across projects from it.
      */
     op(wire, "conversations", "setGlobalLeader", (args) => {
       const asked = args.nullableString("conversationId") ?? null;
-      if (asked !== null) {
-        const chat = engine.conversations.require(asked);
-        if (
-          chatType(chat, projects.get(chat.projectId)) !== "free" ||
-          chat.stewardId === null
-        )
-          throw new Refusal(
-            "not_a_free_chat",
-            "The global Leader's door is a free chat with one agent.",
-            { conversationId: asked },
-          );
-        agents.require(chat.stewardId);
-      }
+      if (asked !== null && !leaderEntry(engine.conversations.require(asked)))
+        throw new Refusal(
+          "not_a_free_chat",
+          "The global Leader's door must be an unarchived free chat with one ordinary agent.",
+          { conversationId: asked },
+        );
       settings.set("leader.globalChat", asked);
       pushChats();
       return { globalLeader: globalLeader() };

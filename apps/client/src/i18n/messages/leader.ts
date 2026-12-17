@@ -210,6 +210,20 @@ export const leaderMessages = {
 
   /* ------------------------------------------------------ the global Leader */
   globalLeader: ["Global Leader", "全局 Leader"],
+  globalLeaderOpening: ["Opening Global Leader…", "正在打开全局 Leader…"],
+  globalLeaderChoose: ["Choose a Global Leader", "选择全局 Leader"],
+  globalLeaderScope: [
+    "Choose an agent for a dedicated chat. It can see tasks across all projects and coordinate with their Leaders.",
+    "选择一个智能体开启专属会话。它可以查看所有项目的任务，与你的项目 Leader 协作。",
+  ],
+  globalLeaderGreeting: [
+    "Ask about progress across projects or what needs your attention.",
+    "可以问我各个项目的进度，或有哪些事需要你决定。",
+  ],
+  globalLeaderAgent: [
+    "{{name}} is the Global Leader and coordinates work across projects.",
+    "{{name}} 是全局 Leader，负责协调各项目的工作。",
+  ],
   globalLeaderEntry: ["The global Leader's door", "全局 Leader 入口"],
   globalLeaderIs: [
     "The global Leader's door is “{{name}}”: its agent coordinates across projects.",

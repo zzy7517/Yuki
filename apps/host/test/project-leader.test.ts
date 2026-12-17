@@ -519,6 +519,102 @@ describe("a project and its Leader", () => {
     }
   });
 
+  const ensureLeader = (agentId?: string) =>
+    world.call<ConversationResults["ensureGlobalLeader"]>(
+      "conversations",
+      "ensureGlobalLeader",
+      { agentId },
+    );
+
+  it("opens one fresh global Leader chat across simultaneous calls and restarts", async () => {
+    world = await World.start({ runtimes: registryOf(CLAUDE) });
+    const { agent, conversation } = await world.freeChat();
+    const [first, second] = await Promise.all([ensureLeader(), ensureLeader()]);
+    const { conversationId, agentId } = first.globalLeader;
+    expect(second).toEqual(first);
+    expect(agentId).toBe(agent.id);
+    expect(conversationId).not.toBe(conversation.id);
+    expect(world.conversations()).toHaveLength(2);
+    expect(summaryOf(world, conversationId)).toMatchObject({
+      projectId: agent.homeProjectId,
+      type: "free",
+      stewardId: agent.id,
+    });
+    world.client.wire.subscribe(`conversations.${conversationId}`);
+    const sent = await world.send({ conversationId, text: "remember this" });
+    await world.settled(conversationId, sent.replies[0]!.id, "done");
+
+    await world.halt();
+    world = await World.start({
+      dataDir: world.dataDir,
+      runtimes: registryOf(CLAUDE),
+    });
+    const other = await world.agent("Other");
+    expect(await ensureLeader(other.id)).toEqual(first);
+    expect(world.conversations()).toHaveLength(2);
+    world.client.wire.subscribe(`conversations.${conversationId}`);
+    await until(
+      () =>
+        world.row(conversationId, sent.message.id)?.text === "remember this",
+      "the global Leader's history to be loaded",
+    );
+  });
+
+  it("requires a clear first choice and respects an explicitly cleared global Leader", async () => {
+    world = await World.start({ runtimes: registryOf(CLAUDE) });
+    await refused(ensureLeader(), "global_leader_required");
+    const ada = await world.agent("Ada");
+    const bob = await world.agent("Bob");
+    await refused(ensureLeader(), "global_leader_required");
+    await refused(ensureLeader("missing"), "unknown_agent");
+    expect(world.conversations()).toHaveLength(0);
+    await world.call("agents", "setDefault", { agentId: bob.id });
+    const first = await ensureLeader();
+    expect(first.globalLeader.agentId).toBe(bob.id);
+    await world.call("conversations", "setGlobalLeader", {
+      conversationId: null,
+    });
+    await refused(ensureLeader(), "global_leader_required");
+    const chosen = await ensureLeader(ada.id);
+    expect(chosen.globalLeader.agentId).toBe(ada.id);
+    expect(world.conversations()).toHaveLength(2);
+    await world.call("conversations", "setGlobalLeader", {
+      conversationId: first.globalLeader.conversationId,
+    });
+    expect(await ensureLeader()).toEqual(first);
+  });
+
+  it("excludes legacy system agents even if set as the default", async () => {
+    world = await World.start({ runtimes: registryOf(CLAUDE) });
+    const { agent, conversation } = await world.freeChat("Legacy");
+    world.host.store.run(
+      "UPDATE agent SET system_role = 'captain' WHERE id = ?",
+      agent.id,
+    );
+    await world.call("agents", "setDefault", { agentId: agent.id });
+    await refused(ensureLeader(), "global_leader_required");
+    await refused(ensureLeader(agent.id), "global_leader_required");
+    await refused(
+      world.call("conversations", "setGlobalLeader", {
+        conversationId: conversation.id,
+      }),
+      "not_a_free_chat",
+    );
+    const ada = await world.agent("Ada");
+    expect((await ensureLeader()).globalLeader.agentId).toBe(ada.id);
+  });
+
+  it("leaves no orphan chat if saving the global Leader fails", async () => {
+    world = await World.start({ runtimes: registryOf(CLAUDE) });
+    await world.agent("Ada");
+    world.host.store.run(`CREATE TRIGGER refuse_leader BEFORE INSERT ON setting
+      WHEN NEW.key = 'leader.globalChat' BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+    await expect(ensureLeader()).rejects.toThrow();
+    world.host.store.run("DROP TRIGGER refuse_leader");
+    await ensureLeader();
+    expect(world.conversations()).toHaveLength(1);
+  });
+
   it("keeps one free chat as the global Leader's door, apart from every project", async () => {
     world = await World.start({ runtimes: registryOf(CLAUDE) });
     const ada = await world.agent("Ada");
@@ -540,6 +636,7 @@ describe("a project and its Leader", () => {
       );
     await until(() => shown() !== undefined, "the door to be shown");
     expect(shown()).toEqual(set.globalLeader);
+    expect(await ensureLeader()).toEqual(set);
 
     // A project's chat is not a door.
     const project = await ledProject(world, ada.id);
@@ -574,15 +671,18 @@ describe("a project and its Leader", () => {
     await world.call("agents", "delete", { agentId: door.agent.id });
     expect(world.agents().map((agent) => agent.id)).toEqual([ada.id]);
 
-    // A door that is put away is closed with it.
+    // Only a live chat can become the global Leader's entry.
     const other = await world.freeChat("Hana");
-    await world.call("conversations", "setGlobalLeader", {
-      conversationId: other.conversation.id,
-    });
     await world.call("conversations", "update", {
       conversationId: other.conversation.id,
       archived: true,
     });
+    await refused(
+      world.call("conversations", "setGlobalLeader", {
+        conversationId: other.conversation.id,
+      }),
+      "not_a_free_chat",
+    );
     await until(() => shown() === null, "the door to be closed");
   });
 

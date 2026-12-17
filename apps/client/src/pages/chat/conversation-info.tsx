@@ -2,7 +2,6 @@ import type {
   ConversationInfo,
   ConversationMemberUsage,
   ConversationUsage,
-  GlobalLeaderView,
   MemberView,
 } from "@eta/client-contracts";
 import type { JSX } from "nsh";
@@ -35,11 +34,10 @@ import { formatLocale, uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { taskInProject } from "../../services/bindings";
 import { hasLeader, occupiedElsewhere } from "../../services/conversation-kind";
-import { problemText } from "../../services/problem-text";
+import { GlobalLeaderSetting } from "./global-leader-home";
 import { useFeatures } from "../../services/features";
 import { useLoadState } from "../../services/load-status";
 import { formatConversationUsageLine } from "../../usage";
-import { showToast } from "../../components/toast";
 import { statusName, TaskGlyph } from "../tasks/status";
 import { memberStatus } from "./member-status";
 import { SubtaskProgress, SubtaskToggle } from "./panel-tasks";
@@ -84,18 +82,6 @@ export function PhoneConversationInfo(props: {
     leaderHost() && projectChat() && id === props.leaderId;
   const leaderParticipated = () =>
     props.members.some((member) => isLeader(member.agentId));
-  const globalLeader = () =>
-    host.section<GlobalLeaderView | null>("conversations", "globalLeader");
-  const setGlobalLeader = (conversationId: string | null) =>
-    void host
-      .call("conversations", "setGlobalLeader", { conversationId })
-      .catch((problem: unknown) => {
-        showToast({
-          title: uiText("globalLeaderFailed"),
-          body: problemText(problem, host.names),
-          tone: "red",
-        });
-      });
   // The tasks are drawn where the host has them, and only then asked for.
   const features = useFeatures();
   const tasksLoad = useLoadState({
@@ -280,41 +266,7 @@ export function PhoneConversationInfo(props: {
             leaderHost() && free() && host.can("conversations.setGlobalLeader")
           }
         >
-          <View
-            style={{
-              paddingHorizontal: space[16],
-              paddingVertical: space[8],
-              gap: space[8],
-              borderBottomWidth: 1,
-              borderColor: c().border,
-            }}
-          >
-            <Label variant="caption" tone="muted">
-              {globalLeader()
-                ? uiText("globalLeaderIs", {
-                    name:
-                      host.conversation(globalLeader()?.conversationId)?.name ??
-                      host.agent(globalLeader()?.agentId)?.name ??
-                      uiText("agent"),
-                  })
-                : uiText("globalLeaderEntry")}
-            </Label>
-            <Button
-              label={uiText(
-                globalLeader()?.conversationId === props.id
-                  ? "globalLeaderUnset"
-                  : "globalLeaderSet",
-              )}
-              tone="ghost"
-              labelTone="muted"
-              size={control.sm}
-              onPress={() =>
-                setGlobalLeader(
-                  globalLeader()?.conversationId === props.id ? null : props.id,
-                )
-              }
-            />
-          </View>
+          <GlobalLeaderSetting info={props.info} phone />
         </If>
         <Each of={props.members} key={(member) => member.agentId}>
           {(member) => (

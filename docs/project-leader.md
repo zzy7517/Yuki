@@ -55,8 +55,10 @@
 
 - **项目 Leader**：`project.leader_agent_id`。项目里所有普通聊天共用；没点名的新消息都给它。
 - **自由聊天的智能体**：`conversation.steward_id`（老字段，自由聊天继续用它）。
-- **全局 Leader**：设置项 `leader.globalChat`，指向**一条已有的自由聊天**。这条聊天的智能体就是全局 Leader；
-  入口可以更换、取消，不复制聊天。
+- **全局 Leader** 拥有一条长期会话，主机用 `leader.globalChat` 保存它的 ID。首页优先复用已绑定的聊天和历史。
+  首次打开且从未绑定时，主机优先选本机默认智能体，或使用本机唯一的普通智能体。其他情况由用户选择。SSH 智能体必须显式选择。
+  主机在一个事务内新建独立的自由聊天并绑定，多个窗口同时打开也只建一条。打开首页不会发送消息或启动模型。
+  用户仍可在自由聊天的信息面板中更换或取消绑定。取消后保留原聊天，下次进入首页需手动选择。绑定期间不能归档或换掉该聊天的智能体。
 - Leader、Worker 是职责，不是新的智能体类型。同一个智能体可以同时是全局 Leader、多个项目的 Leader、任务的执行者，
   三种身份的上下文互不相通。
 
@@ -168,7 +170,8 @@ occupied:   () => { projectId: string; agentId: string; conversationId: string; 
 | `conversations.update`                                    | 多一个可选的 `directoryIds?: string[]`                                    | 改一条项目聊天工作的目录，顺序就是工作的顺序。每一项要是它所属项目的目录（否则 `directory_not_in_project`），至少一项（否则 `directories_incomplete`）；自由聊天没有可改的（`directory_not_in_project`）。在跑的一轮不挪窝，任务的工作树不动。回答之后推这条聊天的 target                    |
 | `conversations.send`                                      | 多一种寻址：`{ projectId, main: true, text, … }`（不给 `conversationId`） | **原子**：主聊天不存在就在写消息的同一个事务里建。任何校验不过（Leader 缺失、忙碌、没目录）什么都不建。回答同普通 `send`，`message.conversationId` 是主聊天的 id。主聊天被归档了之后又从项目发来消息：它**随这条消息恢复**（项目的门就是这一条聊天，不会另建第二条）；消息被拒时它留在归档里 |
 | `conversations.send` 的 `mentions`                        | 智能体 **ID** 数组，按 ID 去重                                            | 点名的对象不必是「成员」。给了 `mentions` 就只交给被点名的；无效 ID 整条拒绝，不回退到 Leader                                                                                                                                                                                                |
-| `conversations.setGlobalLeader` **新增**                  | `{ conversationId: string \| null }`                                      | `{ globalLeader: { conversationId, agentId } \| null }`。只能指向一条自由聊天                                                                                                                                                                                                                |
+| `conversations.ensureGlobalLeader`                        | `{ agentId?: string }`                                                    | `{ globalLeader: { conversationId, agentId } }`。已有绑定时始终复用，即使请求指定了其他智能体。                                                                                                                                                                                              |
+| `conversations.setGlobalLeader` **新增**                  | `{ conversationId: string \| null }`                                      | `{ globalLeader: { conversationId, agentId } \| null }`。仅接受未归档且属于普通智能体的自由聊天                                                                                                                                                                                              |
 | `conversations.resetContext`                              | `{ conversationId, scope?: "project" }`                                   | 共享上下文的项目聊天必须带 `scope: "project"`，否则拒绝 `shared_context_confirm` 并在 `params.conversations` 里列出会受影响的聊天 id（逗号分隔）                                                                                                                                             |
 | `collaboration.list` **新增**                             | `{ projectId?, conversationId?, taskId? }`                                | `{ requests: AgentRequestView[] }`，新的在前，最多 200 条；按项目、聊天或任务筛，它发出或收到的都算                                                                                                                                                                                          |
 | `collaboration.cancel` **新增**                           | `{ requestId }`                                                           | `{ request }`。人从项目页收回一条还没结束的请求（`queued` 或 `working`）：正在回答的那一轮被停掉，发起方被告知「已收回」。已经结束的拒绝 `request_finished`                                                                                                                                  |
@@ -197,7 +200,8 @@ occupied:   () => { projectId: string; agentId: string; conversationId: string; 
 | `project_has_no_directory` | 项目没有目录，发不了消息（原有码）                                 | `projectId`                                                        | 聊天页里提示「关联目录」                               |
 | `project_archived`         | 往已归档项目里发第一条消息、建主聊天                               | `projectId`                                                        | 「项目已归档」→ 去项目页恢复                           |
 | `leader_is_project_wide`   | 老客户端对项目聊天 `setSteward`                                    | —                                                                  | 升级提示                                               |
-| `global_leader_chat`       | 要换掉全局入口那条聊天的智能体，或删掉它                           | `conversationId`                                                   | 「先在设置里更换或取消全局 Leader」                    |
+| `global_leader_required`   | 首页无法自动选择智能体                                             | —                                                                  | 选择或创建全局 Leader                                  |
+| `global_leader_chat`       | 归档全局会话、替换或删除其智能体                                   | `conversationId`                                                   | 「先在设置里更换或取消全局 Leader」                    |
 | `not_a_free_chat`          | `setGlobalLeader` 指向的不是「有一位智能体的自由聊天」             | `conversationId`                                                   | 「请选一条自由聊天」                                   |
 | `agent_is_leader`          | 删除的智能体还是某些项目的 Leader                                  | `projects`（逗号分隔）                                             | 「先给这些项目改派 Leader」                            |
 | `shared_context`           | 对共享上下文的项目聊天做编辑重跑（`rewind`）                       | —                                                                  | 不给入口；提示「发一条新消息说明要改什么」             |
@@ -535,8 +539,9 @@ These are counts. An open task is not one that needs the person: the inbox's row
   已选收件人失效时保留选择，等用户明确移除。只要一位收件人在别处忙，就暂停整条消息的发送，并在有权查看时提供「打开话题」。
   手输的名字按最长完整匹配解析。管理已有目标的 `/goal` 命令只使用唯一目标的会话。没有对应会话时，输入框保留命令并提示重新选择。
   草稿和附件在失败时都保留。
-- **全局 Leader 的入口**（`pages/chat/members.tsx`、`conversation-info.tsx`）：一条自由聊天的信息面板里「设为全局 Leader 入口 / 取消」；
-  设了之后列表里那一行带「全局 Leader」说明；命令面板里有一条「全局 Leader 入口 · <名字>」，在哪儿都能一步进去。
+- **全局 Leader 会话** 是聊天首页，固定在聊天列表顶部，命令面板可以直达。手机首次进入首页后，可返回查看列表。
+  指向具体聊天、项目或任务的链接优先。若用户在创建期间打开了其他页面，创建完成后保持当前页面。
+  连接不支持 `conversations.ensureGlobalLeader` 的旧主机时，保留原有自由聊天入口和默认选中行为。
 - **请求**（`pages/chat/agent-request.tsx`）：时间线里两种行画成可展开的小卡；项目设置的「协作」一节列出这个项目发出和收到的请求
   （`collaboration` target，有变化就推）。还没结束的（排队中 / 处理中）卡片里有「取消请求」，发 `collaboration.cancel`，主机停掉正在回答的那一轮。
 - **清空上下文**（`pages/chat/reset-project-dialog.tsx`）：共享上下文的项目聊天必须带 `scope: "project"`。页面的和行菜单的「清空上下文…」

@@ -212,6 +212,38 @@ const fakeClaude = (lab: {
 };
 
 describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
+  it("requires an explicit choice to make an SSH agent the global Leader", async () => {
+    const lab = await yard({}, usual);
+    const { world, close } = lab;
+    try {
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const far = await farAgent(world, host.machineId);
+      await world.call("agents", "setDefault", { agentId: far.id });
+      const ensure = (agentId?: string) =>
+        world.call<ConversationResults["ensureGlobalLeader"]>(
+          "conversations",
+          "ensureGlobalLeader",
+          { agentId },
+        );
+      await refused(ensure(), "global_leader_required");
+      await lab.disconnect(host.id);
+      await lab.standing(host.id, "disconnected");
+      await refused(ensure(far.id), "machine_offline");
+      const local = await world.agent("Here");
+      expect((await ensure()).globalLeader.agentId).toBe(local.id);
+      await world.call("conversations", "setGlobalLeader", {
+        conversationId: null,
+      });
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      expect((await ensure(far.id)).globalLeader.agentId).toBe(far.id);
+    } finally {
+      await close();
+    }
+  });
+
   it("makes an agent there with its directory, reads a conversation's reply from there, and runs a task in a worktree made there", async () => {
     const lab = await yard({ runs: true }, usual);
     const { world, addProject, close } = lab;

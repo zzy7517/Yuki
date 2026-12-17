@@ -1626,7 +1626,14 @@ export interface ConversationArgs {
    */
   resetContext: { conversationId: string; scope?: "project" };
   /**
-   * The free chat that is the global Leader's door, or none. Only a free chat can be it; the chat
+   * Return the current global Leader chat, creating a new free chat only if no entry exists.
+   * On first setup use the local default or the only local agent if no agent was chosen.
+   * After clearing the entry, or without a clear local choice, require an explicit agent
+   * (`global_leader_required`). A remote agent always requires an explicit choice.
+   */
+  ensureGlobalLeader: { agentId?: string };
+  /**
+   * The free chat that is the global Leader's door, or none. Only a live free chat can be it; the chat
    * itself is not copied or moved.
    */
   setGlobalLeader: { conversationId: string | null };
@@ -1753,6 +1760,7 @@ export interface ConversationResults {
   retry: SendResult;
   retract: { retracted: boolean; message?: MessageView };
   resetContext: { cleared: number; conversations: string[] };
+  ensureGlobalLeader: { globalLeader: GlobalLeaderView };
   setGlobalLeader: { globalLeader: GlobalLeaderView | null };
   answerAsk: { answered: boolean };
   recall: { conversationId: string; recalled: boolean };
