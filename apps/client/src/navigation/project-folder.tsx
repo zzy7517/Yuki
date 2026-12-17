@@ -1,3 +1,5 @@
+import type { BoardTaskView } from "@eta/client-contracts";
+import { ProjectWorkSummary } from "./project-work";
 import { projectChatLocation } from "../services/project-chats";
 import type { ChatFolder } from "./project-tree";
 import type { groupRowsDrag } from "./group-drag";
@@ -103,6 +105,8 @@ export function ProjectHeading(props: {
   /** This host has the main chat: the row is it. */
   asChat: boolean;
   hasTopics: boolean;
+  /** Modern desktop projects with a dedicated LEAD row. */
+  work?: BoardTaskView[];
   direct?: boolean;
   phone?: boolean;
   /** The main chat's id, once the project has one: the row is selected while that chat is open,
@@ -172,26 +176,33 @@ export function ProjectHeading(props: {
       }}
     >
       {children}
-      <NavIcon
-        name={free() ? "chat" : "folder"}
-        size={icon.md}
-        tone={current() ? "ink" : "muted"}
-      />
+      <If when={!props.work}>
+        <NavIcon
+          name={free() ? "chat" : "folder"}
+          size={icon.md}
+          tone={current() ? "ink" : "muted"}
+        />
+      </If>
       <Label
-        variant="small"
-        weight={current() ? weight.medium : weight.regular}
-        tone={current() || props.unread > 0 ? "ink" : "mutedInk"}
+        variant={props.work ? "body" : "small"}
+        weight={
+          props.work && (props.open || current() || props.work.length)
+            ? weight.strong
+            : current()
+              ? weight.medium
+              : weight.regular
+        }
+        tone={props.work || current() || props.unread > 0 ? "ink" : "mutedInk"}
         lines={1}
         style={{ flex: 1, minWidth: 0 }}
       >
         {props.folder.name}
       </Label>
-      {/* Open, the row says the main chat itself is at work (a topic says its own); folded, how
-          many chats under it are. */}
-      <If when={live() && props.open && props.mainRunning}>
+      {/* In the desktop work tree the LEAD row shows main-chat activity. */}
+      <If when={!props.work && live() && props.open && props.mainRunning}>
         <RunningChats />
       </If>
-      <If when={(!live() || !props.open) && props.running > 0}>
+      <If when={(!live() || !props.open) && props.running > 0 && !props.work}>
         <RunningChats count={props.running} />
       </If>
       <If when={props.unread > 0}>
@@ -225,7 +236,11 @@ export function ProjectHeading(props: {
       onFocusOut={() => focused.set(false)}
       style={{
         ...row,
-        height: props.phone ? control.touch : space[32],
+        height: props.phone
+          ? control.touch
+          : props.work
+            ? space[32] + space[4]
+            : space[32],
         flexShrink: 0,
         ...(props.phone
           ? {
@@ -234,9 +249,12 @@ export function ProjectHeading(props: {
             }
           : {
               marginHorizontal: space[8],
-              marginVertical: space[1],
+              marginTop: props.work ? space[4] : space[1],
+              marginBottom: space[1],
               paddingLeft: space[4],
-              paddingRight: space[8] - (control.sm - icon.sm) / 2,
+              paddingRight: props.work
+                ? space[8]
+                : space[8] - (control.sm - icon.sm) / 2,
               borderRadius: radius.md,
             }),
         backgroundColor: current()
@@ -297,6 +315,15 @@ export function ProjectHeading(props: {
             onSelect={() => props.onManageProject?.(id())}
           />
         </ActionMenu>
+      </If>
+      <If when={props.work}>
+        {(tasks) => (
+          <ProjectWorkSummary
+            projectId={id()}
+            tasks={tasks()}
+            runningChats={props.open ? 0 : props.running}
+          />
+        )}
       </If>
     </View>
   );
