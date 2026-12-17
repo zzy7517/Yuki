@@ -1,7 +1,6 @@
 import {
   coordinationMachines,
   projectChatLocation,
-  projectSwitchAgents,
 } from "../../services/project-chats";
 import { SessionMenu } from "./native-actions";
 import { retryAction, type ConversationAccess } from "./conversation-policy";
@@ -207,8 +206,6 @@ export function Conversation(props: {
   onManageProject?: ((projectId: string) => void) | undefined;
   /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
   onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
-  /** Opens that agent's own chat in this project. Leader and Worker chats both use it. */
-  onOpenAgent?: (projectId: string, agentId: string) => void | Promise<void>;
 }) {
   const skin = Skin();
   const host = useHost();
@@ -267,13 +264,6 @@ export function Conversation(props: {
   const globalHome = () =>
     door() && host.can("conversations.ensureGlobalLeader");
   const agentPicker = () => {
-    if (
-      props.onOpenAgent &&
-      !historical() &&
-      directAgent() &&
-      host.can("conversations.openProjectChat")
-    )
-      return "project" as const;
     if (!capabilities().chooseAgent) return undefined;
     if (door())
       return host.can("conversations.switchGlobalLeader")
@@ -1160,19 +1150,6 @@ export function Conversation(props: {
               <Composer
                 draft={outbox}
                 agentPicker={agentPicker()}
-                switchAgents={
-                  project()
-                    ? projectSwitchAgents(host, project()!, directAgent()).map(
-                        (agent) => agent.id,
-                      )
-                    : []
-                }
-                onRelocate={(agentId) => {
-                  const projectId = project()?.id;
-                  if (!projectId || agentId === directAgent()) return;
-                  return props.onOpenAgent?.(projectId, agentId);
-                }}
-                main={isMain()}
                 id={props.id}
                 name={title()}
                 members={members()}

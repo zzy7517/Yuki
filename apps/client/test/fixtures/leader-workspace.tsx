@@ -642,13 +642,6 @@ function Fixture(props: { skin: PaletteId }) {
     if (target === "conversations" && action === "openProjectChat") {
       const agentId = String(args.agentId);
       const projectId = String(args.projectId);
-      const existing = chats().find(
-        (chat) =>
-          chat.projectId === projectId &&
-          chat.directAgentId === agentId &&
-          !chat.archived,
-      );
-      if (existing) return { conversation: existing } as T;
       const id = "worker-" + projectId + "-" + agentId;
       const of = info(
         id,

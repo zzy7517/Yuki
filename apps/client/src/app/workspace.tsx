@@ -484,24 +484,6 @@ export function Workspace(props: {
     const stillHere = () =>
       request === openingContact &&
       currentLocation().every((part, index) => part === from[index]);
-    const project = host.projects().find((entry) => entry.id === projectId);
-    const existing = host
-      .conversations()
-      .find(
-        (chat) =>
-          chat.projectId === projectId &&
-          chat.directAgentId === agentId &&
-          !chat.archived,
-      );
-    if (existing) {
-      if (stillHere()) open(existing.id);
-      return;
-    }
-    // The Leader's chat is created with its first message. Anyone else gets a chat now.
-    if (project?.leaderAgentId === agentId) {
-      if (stillHere()) openProject(projectId);
-      return;
-    }
     try {
       const result = await host.call("conversations", "openProjectChat", {
         projectId,
@@ -1100,7 +1082,6 @@ export function Workspace(props: {
                 onBack={phone() && page() === "chat" ? back : undefined}
                 onManageProject={toProjectSettings}
                 onCreateAgent={createLeaderAgent}
-                onOpenAgent={openContact}
               />
             )}
           </Each>
@@ -1120,7 +1101,6 @@ export function Workspace(props: {
                 onTask={openChatTask}
                 onManageProject={toProjectSettings}
                 onCreateAgent={createLeaderAgent}
-                onOpenAgent={openContact}
                 phoneStatus={inlineStatus() ? status : undefined}
                 onBack={phone() && page() === "chat" ? back : undefined}
                 onExpandList={listHidden() ? toggleList : undefined}
