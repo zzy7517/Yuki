@@ -1,5 +1,5 @@
 import type { ProjectView } from "@eta/client-contracts";
-import type { ViewRef } from "nsh";
+import type { JSX, ViewRef } from "nsh";
 import type { Layout } from "../../components";
 import { computed, signal, View, windowSize } from "nsh";
 import { useDesktopPanel } from "../../app/desktop-panel";
@@ -109,6 +109,7 @@ export function ProjectMainChat(props: {
   onCreated: (conversationId: string) => void;
   onManageProject?: ((projectId: string) => void) | undefined;
   onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
+  phoneStatus?: (() => JSX.Element) | undefined;
   onBack?: () => void;
   /** A tablet's list is folded away: the button that brings it back, before the title. */
   onExpandList?: () => void;
@@ -163,11 +164,14 @@ export function ProjectMainChat(props: {
             ) : undefined
           }
         >
+          <If when={!phone()}>
+            <View style={{ flex: 1 }} />
+          </If>
           <If when={features.tasks()}>
             <RailButton
               label={uiText("projectTasksLabel")}
               icon="tasks"
-              size={control.md}
+              size={phone() ? control.touch : control.md}
               iconSize={icon.md}
               expanded={desktop() ? panel.open() : allTasks()}
               onPress={() =>
@@ -179,13 +183,14 @@ export function ProjectMainChat(props: {
             <RailButton
               label={uiText("manageProject")}
               icon="settings"
-              size={control.md}
+              size={phone() ? control.touch : control.md}
               iconSize={icon.md}
               expanded={false}
               onPress={() => props.onManageProject?.(project().id)}
             />
           </If>
         </Header>
+        {props.phoneStatus?.()}
         <ProjectNotices
           project={project()}
           layout={props.layout}
@@ -203,7 +208,18 @@ export function ProjectMainChat(props: {
             backgroundColor: c().canvas,
           }}
         >
-          <If when={leader()}>{(id) => <ChatGreeting agentId={id()} />}</If>
+          <If when={leader()}>
+            {(id) => (
+              <ChatGreeting
+                agentId={id()}
+                directory={
+                  project().directories?.length === 0
+                    ? undefined
+                    : project().display
+                }
+              />
+            )}
+          </If>
         </View>
         <PendingOutgoing
           id={pendingMainChat(project().id)}
@@ -220,6 +236,7 @@ export function ProjectMainChat(props: {
           projectId={project().id}
           directoryId={project().directories?.[0]?.id}
           addressable={addressable()}
+          missingDirectory={project().directories?.length === 0}
           commandsEnabled={false}
           canAttach={false}
           writing={false}
@@ -234,6 +251,7 @@ export function ProjectMainChat(props: {
         <View
           style={{
             width: paneWidth("panel"),
+            backgroundColor: c().surface,
             borderLeftWidth: 1,
             borderColor: c().border,
             flexShrink: 0,

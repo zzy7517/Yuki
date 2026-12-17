@@ -7,8 +7,8 @@ export const leaderMessages = {
   leaderUnset: ["No Leader yet", "待指定 Leader"],
   leaderPick: ["Leader", "Leader"],
   leaderPickHint: [
-    "A message that names nobody goes to the project's Leader. Any agent that runs on the project's machine can be chosen.",
-    "没有点名的消息交给项目的 Leader。在项目所在的机器上能运行的智能体都可以选。",
+    "Choose an agent on this machine to receive messages by default.",
+    "从项目所在机器上选择智能体。未指定收件人时，消息默认发给 Leader。",
   ],
   leaderChange: ["Change Leader…", "更换 Leader…"],
   leaderChanged: ["{{name}} is the Leader now", "Leader 现在是 {{name}}"],
@@ -24,8 +24,8 @@ export const leaderMessages = {
     "这个项目还没有 Leader",
   ],
   leaderRequiredBody: [
-    "Choose one before the first message: a message that names nobody goes to them.",
-    "发第一条消息前先选一位：没有点名的消息都交给它。",
+    "Choose a default recipient here or @mention an agent in your message.",
+    "请选择默认收件人，或在消息中用 @ 指定智能体。",
   ],
   leaderChoose: ["Choose Leader", "选择 Leader"],
   leaderProjectWide: [
@@ -78,6 +78,8 @@ export const leaderMessages = {
   ],
 
   /* --------------------------------------------------------------- addressing */
+  recipientBusy: ["Busy", "忙碌"],
+  sendingTo: ["To {{names}}", "发给 {{names}}"],
   busyElsewhere: ["Working in “{{chat}}”", "在「{{chat}}」里工作"],
   recipientBusyLine: [
     "{{name}} is working in “{{chat}}”.",
@@ -125,19 +127,19 @@ export const leaderMessages = {
 
   /* ------------------------------------------------------- the context's scope */
   sharedContextNote: [
-    "The topics of this project share what {{name}} learns here.",
-    "同项目的多个话题共享 {{name}} 在这里的上下文。",
+    "Each agent keeps its own context across topics in this project.",
+    "同一智能体在项目的不同话题间共享上下文。",
   ],
   ownContextNote: [
     "This topic keeps a context of its own.",
-    "这个话题的上下文是它自己的。",
+    "这个话题使用独立上下文。",
   ],
   participantsHistory: ["Agents that took part", "参与过的智能体"],
   noParticipantsYet: [
     "No agent has replied here yet",
     "还没有智能体在这里回复过",
   ],
-  leaderChangeInSettings: ["Change in project settings", "在项目设置中更换"],
+  leaderChangeInSettings: ["Change Leader…", "更换 Leader…"],
   projectTasksLabel: ["Project tasks", "项目任务"],
   chatTasksLabel: ["Tasks of this chat", "本聊天任务"],
   resetProjectTitle: [
@@ -173,8 +175,8 @@ export const leaderMessages = {
   /* ---------------------------------------------------------- reports and asks */
   shareReports: ["Share recent task reports", "共享最近任务汇报"],
   shareReportsHint: [
-    "Agents working in this project are told, at the start of a turn of their own, of the task reports they have not seen. Nothing is woken for it.",
-    "在这个项目里干活的智能体开自己新一轮时，顺带得知它还没看过的任务汇报。不会为此唤醒谁。",
+    "Agents see unread project reports at the start of their next turn. Sharing won’t wake them up.",
+    "智能体开始下一轮工作时，会看到项目内未读的任务汇报。共享不会唤醒智能体。",
   ],
   collaboration: ["Collaboration", "协作"],
   projectReportsSection: ["Reports", "汇报"],

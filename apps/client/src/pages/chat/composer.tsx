@@ -121,6 +121,7 @@ interface ComposerProps {
   tablet: boolean;
   writing: boolean;
   blocked?: "archived" | "empty";
+  missingDirectory?: boolean;
   onResolveBlock?: () => void;
   phone: boolean;
   alignWithContent?: boolean;
@@ -659,16 +660,20 @@ function ComposerBody(
     ),
   );
   const commandMatches = () => filtered().slice(page(), page() + 6);
+  const routingBlocked = () =>
+    props.missingDirectory ||
+    (namedOnly() && !target().ids.length) ||
+    nameless().length > 0 ||
+    unavailable().length > 0 ||
+    !!occupied() ||
+    goalUnavailable();
   const sendable = () =>
     !limits.tooLong() &&
     !state().blank &&
     !state().uploading &&
     !state().failed &&
     !blocked() &&
-    !nameless().length &&
-    !unavailable().length &&
-    !occupied() &&
-    !goalUnavailable() &&
+    !routingBlocked() &&
     state().files <= MAX_ATTACHMENTS;
   const outgoing = () => store.value().outgoing;
   /**
@@ -1204,6 +1209,7 @@ function ComposerBody(
             height={props.phone ? phoneRowHeight : footHeight}
             separate={separateBar()}
             blocked={blocked()}
+            routingBlocked={routingBlocked()}
             composing={editor.composing()}
             canMention={!!props.group}
             onMention={() => {

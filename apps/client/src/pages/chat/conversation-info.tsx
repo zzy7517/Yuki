@@ -80,6 +80,10 @@ export function PhoneConversationInfo(props: {
   // flash on a project's chat).
   const free = () => props.info?.type === "free";
   const projectChat = () => !!props.info && !free();
+  const isLeader = (id: string) =>
+    leaderHost() && projectChat() && id === props.leaderId;
+  const leaderParticipated = () =>
+    props.members.some((member) => isLeader(member.agentId));
   const globalLeader = () =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
   const setGlobalLeader = (conversationId: string | null) =>
@@ -197,14 +201,7 @@ export function PhoneConversationInfo(props: {
             </View>
           )}
         </If>
-        <Section
-          label={uiText(
-            leaderHost() && projectChat() ? "participantsHistory" : "members",
-          )}
-          count={props.members.length}
-          first
-        />
-        <If when={leaderHost() && projectChat()}>
+        <If when={leaderHost() && projectChat() && !leaderParticipated()}>
           <InfoRow
             testID="info-leader-row"
             height={rowHeight.twoLine}
@@ -243,6 +240,26 @@ export function PhoneConversationInfo(props: {
               </If>
             </View>
           </InfoRow>
+        </If>
+        <Section
+          label={uiText(
+            leaderHost() && projectChat() ? "participantsHistory" : "members",
+          )}
+          count={props.members.length}
+          first
+        >
+          <View style={{ flex: 1 }} />
+          <If when={leaderParticipated() && props.onManageProject}>
+            <Button
+              label={uiText("leaderChangeInSettings")}
+              tone="ghost"
+              labelTone="muted"
+              size={control.sm}
+              onPress={() => props.onManageProject?.(props.info!.projectId)}
+            />
+          </If>
+        </Section>
+        <If when={leaderHost() && projectChat()}>
           <View
             style={{
               paddingHorizontal: space[16],
@@ -254,11 +271,6 @@ export function PhoneConversationInfo(props: {
             <Label variant="caption" tone="muted">
               {uiText(
                 props.info?.ownContext ? "ownContextNote" : "sharedContextNote",
-                {
-                  name: props.leaderId
-                    ? (host.agent(props.leaderId)?.name ?? uiText("agent"))
-                    : uiText("agent"),
-                },
               )}
             </Label>
           </View>
@@ -308,6 +320,7 @@ export function PhoneConversationInfo(props: {
           {(member) => (
             <MemberRow
               member={member()}
+              leader={isLeader(member().agentId)}
               elsewhere={elsewhere().get(member().agentId)}
               usage={
                 props.members.length > 1
@@ -441,6 +454,7 @@ export function PhoneConversationInfo(props: {
  * this chat (tokens, cost, cache hit), apart from the context reading.
  */
 function MemberRow(props: {
+  leader: boolean;
   member: MemberView;
   elsewhere: { name: string } | null | undefined;
   usage: ConversationMemberUsage | undefined;
@@ -450,7 +464,8 @@ function MemberRow(props: {
   const usage = useContextUsage(() => props.member.sessionId ?? undefined);
   const locale = formatLocale();
   const detail = () => {
-    const status = memberStatus(props.member.status, props.elsewhere);
+    const state = memberStatus(props.member.status, props.elsewhere);
+    const status = props.leader ? `${uiText("leader")} · ${state}` : state;
     const current = usage();
     return current
       ? `${status} · ${current.label === "N/A" ? current.detail : current.label}`

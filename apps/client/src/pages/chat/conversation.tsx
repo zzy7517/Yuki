@@ -111,6 +111,7 @@ function FollowTask(props: { id: string }) {
  * project's settings, which a press opens where the page has the way there.
  */
 function LeaderSeat(props: {
+  phone: boolean;
   id: string | null;
   caption?: boolean;
   onChange?: () => void;
@@ -151,7 +152,7 @@ function LeaderSeat(props: {
         cursor: props.onChange ? "pointer" : "default",
       }}
     >
-      <If when={props.id}>
+      <If when={props.phone ? null : props.id}>
         {(id) => <AgentFace id={id()} size={avatar.sm} />}
       </If>
       <Label
@@ -162,9 +163,11 @@ function LeaderSeat(props: {
       >
         {name()}
       </Label>
-      <Label variant="caption" tone="muted" lines={1}>
-        {uiText("leader")}
-      </Label>
+      <If when={props.id}>
+        <Label variant="caption" tone="muted" lines={1}>
+          {uiText("leader")}
+        </Label>
+      </If>
     </View>
   );
 }
@@ -178,6 +181,7 @@ export function Conversation(props: {
   questionRuns?: readonly { sessionId: string | null }[];
   caption?: Signal<(() => JSX.Element) | undefined>;
   captain?: boolean;
+  phoneStatus?: (() => JSX.Element) | undefined;
   onBack?: () => void;
   /** A tablet's group list is folded away: the button that brings it back, before the title. */
   onExpandList?: () => void;
@@ -626,6 +630,7 @@ export function Conversation(props: {
         }
       >
         <LeaderSeat
+          phone={phone()}
           id={leaderId()}
           caption={inCaption()}
           onChange={
@@ -839,6 +844,7 @@ export function Conversation(props: {
               {tools()}
             </Header>
           </If>
+          {props.phoneStatus?.()}
           {props.contextHeader?.()}
           <If when={phone() && props.captain && approvals().length}>
             <View
@@ -1106,6 +1112,11 @@ export function Conversation(props: {
                 group={group()}
                 type={info()?.type ?? summary()?.type}
                 addressable={addressable()}
+                missingDirectory={
+                  leaderHost() &&
+                  projectChat() &&
+                  project()?.directories?.length === 0
+                }
                 busy={busy()}
                 commandsEnabled={capabilities().commands}
                 directoryId={(info() ?? summary())?.directoryIds?.[0]}

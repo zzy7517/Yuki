@@ -323,12 +323,21 @@ export function ChatList(
   });
   const folded = computed(() => new Set(foldedProjects.get()));
   const folderOpen = (id: string) => !folded().has(id);
-  const canFold = () => folders().some((folder) => folderOpen(folder.id));
+  const mainOf = (folder: ChatFolder) =>
+    asChat() && folder.project
+      ? mainChatOf(folder.project, folder.chats)
+      : undefined;
+  const foldable = computed(() =>
+    folders().filter(
+      (folder) => folder.chats.length > (mainOf(folder) ? 1 : 0),
+    ),
+  );
+  const canFold = () => foldable().some((folder) => folderOpen(folder.id));
   const foldLabel = () =>
     uiText(canFold() ? "chatFoldProjects" : "chatExpandProjects");
   const toggleFolders = () =>
     foldProjects(
-      folders().map((folder) => folder.id),
+      foldable().map((folder) => folder.id),
       canFold(),
     );
   /** The phone retains its working section. */
@@ -368,6 +377,17 @@ export function ChatList(
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
   });
+  const phoneProject = (project: ProjectView, chat?: ConversationSummary) => {
+    if (chat && !mainChatOf(project, [chat])) return { topicOf: project.name };
+    const leader =
+      project.leaderAgentId &&
+      (host.agent(project.leaderAgentId)?.name ?? project.leaderAgentId);
+    return {
+      leader: leader
+        ? `${uiText("leader")} · ${leader}`
+        : uiText("leaderUnset"),
+    };
+  };
   const working = () => placed().working;
   const shownWorking = computed(() =>
     sectionFolded("working")
@@ -484,9 +504,15 @@ export function ChatList(
     };
     const projectId = () => chatFolderId(group(), projects());
     const projectName = () => projects().get(projectId())?.name ?? group().name;
+    const context = () => {
+      if (!phone() || !asChat()) return;
+      const project = projects().get(projectId());
+      return project ? phoneProject(project, group()) : undefined;
+    };
     return (
       <GroupRow
         group={group()}
+        project={context()}
         layout={props.layout}
         collapsed={props.collapsed}
         running={!phone() && running(group())}
@@ -559,10 +585,7 @@ export function ChatList(
     <Each of={folders()} key={(folder) => folder.id}>
       {(folder) => {
         const chats = () => folder().chats;
-        const main = () =>
-          asChat() && folder().project
-            ? mainChatOf(folder().project!, chats())
-            : undefined;
+        const main = () => mainOf(folder());
         const topics = () =>
           main() ? chats().filter((chat) => chat.id !== main()!.id) : chats();
         const ids = () => topics().map((chat) => chat.id);
@@ -583,6 +606,7 @@ export function ChatList(
               selected={props.selected}
               project={props.project}
               asChat={asChat()}
+              hasTopics={topics().length > 0}
               main={main()?.id}
               running={working()}
               mainRunning={main() ? running(main()!) : false}
@@ -678,6 +702,7 @@ export function ChatList(
             {(project) => (
               <GroupRow
                 group={waitingRow(project())}
+                project={phoneProject(project())}
                 layout={props.layout}
                 selected={props.project === project().id}
                 onPress={() => props.onOpenProject?.(project().id)}
@@ -799,7 +824,7 @@ export function ChatList(
                 when={props.collapsed}
                 else={
                   <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
-                    <If when={folders().length > 0}>
+                    <If when={foldable().length > 0}>
                       <Button
                         label={foldLabel()}
                         tooltip={foldLabel()}

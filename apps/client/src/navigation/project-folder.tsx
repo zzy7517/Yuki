@@ -12,7 +12,7 @@ import {
   Label,
   row,
 } from "../components";
-import { canHover } from "../components/menu";
+import { canHover, touchScreen } from "../components/menu";
 import { StatusDot } from "../components/status-dot";
 import { control, icon, opacity, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
@@ -20,7 +20,7 @@ import { hint, UnreadPill } from "../ui";
 import { NavIcon } from "./explorer";
 import { foldProjects } from "./group-sort-preference";
 import { freeChats } from "./project-tree";
-import { View } from "nsh";
+import { signal, View } from "nsh";
 
 /**
  * Making a chat. No project: a free chat with the default agent. With one: a topic of that
@@ -91,6 +91,7 @@ export function ProjectHeading(props: {
   project?: string;
   /** This host has the main chat: the row is it. */
   asChat: boolean;
+  hasTopics: boolean;
   /** The main chat's id, once the project has one: the row is selected while that chat is open,
    * or while the project's main chat is open before it has a chat (`project`). A topic of the
    * project open, the row is not: the topic's own row is. */
@@ -148,7 +149,7 @@ export function ProjectHeading(props: {
         flex: 1,
         minWidth: 0,
         cursor: draggable() ? "grab" : "pointer",
-        paddingRight: props.open ? 0 : (control.sm - icon.sm) / 2,
+        paddingRight: space[4],
         opacity:
           draggable() && props.drag.active() === id() ? opacity.muted : 1,
       }}
@@ -176,6 +177,10 @@ export function ProjectHeading(props: {
       </If>
     </View>
   );
+  const hovered = signal(false);
+  const focused = signal(false);
+  const showCreate = () =>
+    !live() || !canHover || touchScreen || current() || hovered() || focused();
   const topic = () => (
     <Button
       label={topicLabel()}
@@ -184,6 +189,7 @@ export function ProjectHeading(props: {
       iconOnly
       size={control.sm}
       iconSize={icon.sm}
+      style={{ opacity: showCreate() ? 1 : 0 }}
       iconTestID={`sidebar-new-topic-${id()}`}
       tone="ghost"
       onPress={() => props.onCreate(free() ? undefined : id())}
@@ -191,6 +197,10 @@ export function ProjectHeading(props: {
   );
   return (
     <View
+      onMouseEnter={() => hovered.set(true)}
+      onMouseLeave={() => hovered.set(false)}
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       style={{
         ...row,
         height: space[32],
@@ -210,7 +220,16 @@ export function ProjectHeading(props: {
           />,
         )}
       >
-        <FoldArrow open={props.open} name={props.folder.name} onPress={fold} />
+        <If
+          when={props.hasTopics}
+          else={<View style={{ width: control.sm, flexShrink: 0 }} />}
+        >
+          <FoldArrow
+            open={props.open}
+            name={props.folder.name}
+            onPress={fold}
+          />
+        </If>
         {face()}
       </If>
       {/* A project's row offers its topic folded or open; a heading that only folds, open. */}

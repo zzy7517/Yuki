@@ -510,6 +510,7 @@ These are counts. An open task is not one that needs the person: the inbox's row
 - **主聊天被归档了**：客户端按项目的 `mainConversationId` 打开原聊天，归档列表未加载时也能查看原历史。聊天页提供取消归档操作。直接向项目发送的请求仍由主机恢复原聊天（§3.2）。手机列表和折叠栏不画
   「首条消息之前」的行（否则第一条消息会落进被归档的聊天）。不另建第二条主聊天。
 - **侧栏**（`navigation/chat-list.tsx`、`chat-list-rows.tsx`）：展开的树里项目那一行**就是**主聊天（选中态、未读数都是它的），子行是其他话题；
+  只有存在子话题时才显示折叠箭头。手机列表在话题下方标明项目，空项目显示 Leader。
   折叠箭头、名字、「+ 新话题」、「… 项目操作」各有各的点击区域。折叠成窄条时（经典皮肤的窄树同）项目名下面一行是主聊天，
   或者「首条消息之前」的行，带着项目的菜单；其他话题是它下面的行。项目分组、折叠、最近活动排序、手动排序、拖拽、未读、收件箱定位都保留。
   指向别的聊天、任务、审批、收件箱、历史链接的导航照常，不被主聊天重定向吞掉。
@@ -525,11 +526,12 @@ These are counts. An open task is not one that needs the person: the inbox's row
 - **换 Leader、共享汇报**：聊天页头的「<名字> Leader」一块点开就是项目设置；项目设置页（`pages/projects/project-detail.tsx`）里能看、
   能换 Leader（`projects.setLeader`，主机随后推每条聊天的 target）、能切「共享最近任务汇报」（`projects.update { shareReports }`）。
   开着的那条聊天自己也从项目列表里读 `leaderAgentId`（`conversation-state.ts`）：在横幅、设置页或别的窗口里改了，座位、收件人、右栏立刻跟上。
-- **还没有 Leader**：聊天页上方一条提示，就地选一个（`pages/chat/project-notices.tsx`）；选好之前发不出去（主机拒绝 `leader_required`）。
+- **还没有 Leader**：聊天页上方一条提示，就地选一个（`pages/chat/project-notices.tsx`）；未指定收件人的消息会等到选好 Leader 才能发送，也可以直接用 `@` 指定收件人。项目没有工作目录时可以写草稿，关联目录后才能发送。
 - **输入框**（`pages/chat/composer.tsx`、`composer-recipients.tsx`、`addressing.ts`）：默认收件人是 Leader（`mentions: []`，换了 Leader 自动跟着）；
   `@` 出来的候选是**这个项目的机器上能用的全部智能体**（搜索、同名用「名字·id」区分、可多选、可取消）。一条消息点名谁，从编辑器的文档里读：
   选择器插进来的提及块，和当作词打出来的 `@名字`；代码块、行内代码、引用里、折叠的粘贴和附件里的不算。`@` 只管它所在的那一条消息，
   下一条没点名还是给 Leader；chip 上保存的选择才是之后几条消息的。点名打到了没有的人（从没有过、或已经删掉）就发不出去，
+  默认发给 Leader 时只显示选中态。收件人忙碌时仍保留姓名，选中后再说明所在话题。
   已选收件人失效时保留选择，等用户明确移除。只要一位收件人在别处忙，就暂停整条消息的发送，并在有权查看时提供「打开话题」。
   手输的名字按最长完整匹配解析。管理已有目标的 `/goal` 命令只使用唯一目标的会话。没有对应会话时，输入框保留命令并提示重新选择。
   草稿和附件在失败时都保留。
@@ -543,7 +545,9 @@ These are counts. An open task is not one that needs the person: the inbox's row
   才按自由聊天画（否则会先闪一下全局入口那一行）。
 - 首次发送前，可从桌面右栏或窄屏页头查看已有的**项目任务**。首次发送后，桌面右栏和手机对话信息使用相同范围。
   主聊天的「项目任务」是项目范围的，别的话题的「本聊天任务」只列当前来源（`pages/chat/panel-tasks.tsx`）；
-  「参与过的智能体」里 Leader 那一块写明「同项目的多个话题共享 <名字> 在这里的上下文」，点一下去项目设置里换。
+  Leader 参与过时直接在名字旁标注，尚未参与时单独显示在参与记录上方。两种情况都能去项目设置里更换。
+  同一智能体在项目的普通话题之间共享上下文，从回复分出的话题单独标明使用独立上下文。
+  未读浮条跳过当前可见的聊天，保留侧栏和列表的未读计数。手机聊天页给其他未读通知留出一行。
 - **测试**：`leader-workspace.test.tsx`（工作区的行为）、`leader-skins.test.tsx`（每套皮肤 × 桌面 / 平板 / 手机，折叠栏和经典皮肤的窄树）、
   `composer-leader.test.tsx`、`leader-settings.test.tsx`、`add-project-leader.test.tsx`、`leader.test.tsx`（文案和拒绝码）、
   `addressing.test.ts`、`leader-pick.test.ts`。

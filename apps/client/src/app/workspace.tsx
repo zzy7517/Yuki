@@ -941,6 +941,15 @@ export function Workspace(props: {
       ? (host.projects().find((entry) => entry.id === id) ?? undefined)
       : undefined;
   };
+  // In a phone chat, give the unread line space under the header so it never covers a
+  // project notice, the first message, or the button for choosing a Leader.
+  const viewingChat = () =>
+    hasLeader(host) &&
+    page() === "chat" &&
+    !settings() &&
+    (!phone() || mobileOpen());
+  const inlineStatus = () =>
+    phone() && viewingChat() && Boolean(pendingPage() || conversation());
   const chat = () => (
     <If
       when={pendingPage()}
@@ -976,6 +985,7 @@ export function Workspace(props: {
                 rail={props.chatRail}
                 taskId={task()}
                 onCloseTask={closeTask}
+                phoneStatus={inlineStatus() ? status : undefined}
                 onBack={phone() && page() === "chat" ? back : undefined}
                 onManageProject={toProjectSettings}
                 onCreateAgent={createLeaderAgent}
@@ -997,6 +1007,7 @@ export function Workspace(props: {
                 onTask={openChatTask}
                 onManageProject={toProjectSettings}
                 onCreateAgent={createLeaderAgent}
+                phoneStatus={inlineStatus() ? status : undefined}
                 onBack={phone() && page() === "chat" ? back : undefined}
                 onExpandList={listHidden() ? toggleList : undefined}
                 attachExpandList={attachListToggle}
@@ -1012,7 +1023,13 @@ export function Workspace(props: {
   const status = () => (
     <Island
       phone={phone()}
-      conversations={() => host.conversations()}
+      inline={inlineStatus()}
+      conversations={() => {
+        const chats = host.conversations();
+        // Keep unread counts intact. The open chat already has its own unread marker.
+        const visible = viewingChat() && !pendingPage() ? conversation() : "";
+        return visible ? chats.filter((chat) => chat.id !== visible) : chats;
+      }}
       inbox={() => host.list<InboxItemView>("inbox", "items")}
       onOpenConversation={open}
       onOpenTask={openTask}
@@ -1413,7 +1430,7 @@ export function Workspace(props: {
               );
             }}
           </If>
-          <If when={!islandInCaption()}>{status()}</If>
+          <If when={!islandInCaption() && !inlineStatus()}>{status()}</If>
           <If when={framed() && !nativeWindowControls ? win : undefined}>
             {(native) => <WindowResizeEdges win={native()} />}
           </If>

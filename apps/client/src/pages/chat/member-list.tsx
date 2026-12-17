@@ -54,11 +54,7 @@ import { MemberStepsLedger, MemberStepsToggle } from "./member-steps";
  * The project's Leader at the head of a project chat's members: every chat of the project
  * answers with them, so they are changed in the project's settings, not here.
  */
-function LeaderRow(props: {
-  leaderId: string | null;
-  info?: ConversationInfo;
-  onChange?: () => void;
-}) {
+function LeaderRow(props: { leaderId: string | null; onChange?: () => void }) {
   const host = useHost();
   const c = colors();
   const name = () =>
@@ -210,6 +206,10 @@ export function ConversationMembers(props: {
         : !projectOf(props.info.projectId)
       : false;
   const projectChat = () => !!props.info && !free();
+  const isLeader = (id: string) =>
+    leaderHost() && projectChat() && id === props.leaderId;
+  const leaderParticipated = () =>
+    props.members.some((member) => isLeader(member.agentId));
   function projectOf(id: string | undefined) {
     return id ? host.projects().find((entry) => entry.id === id) : undefined;
   }
@@ -265,6 +265,17 @@ export function ConversationMembers(props: {
     convUsage()?.members?.find((m) => m.agentId === agentId);
   return (
     <>
+      {/* Who answers by default, and where that is changed. */}
+      <If when={leaderHost() && projectChat() && !leaderParticipated()}>
+        <LeaderRow
+          leaderId={props.leaderId ?? null}
+          onChange={
+            props.onManageProject && props.info
+              ? () => props.onManageProject?.(props.info!.projectId)
+              : undefined
+          }
+        />
+      </If>
       <View
         style={{
           ...row,
@@ -288,6 +299,15 @@ export function ConversationMembers(props: {
             },
           )}
         </Label>
+        <If when={leaderParticipated() && props.onManageProject}>
+          <Button
+            label={uiText("leaderChangeInSettings")}
+            tone="ghost"
+            labelTone="muted"
+            size={control.sm}
+            onPress={() => props.onManageProject?.(props.info!.projectId)}
+          />
+        </If>
         <If when={canInvite()}>
           <Button
             label={uiText("invite2")}
@@ -298,18 +318,6 @@ export function ConversationMembers(props: {
           />
         </If>
       </View>
-      {/* Who answers by default, and where that is changed. */}
-      <If when={leaderHost() && projectChat()}>
-        <LeaderRow
-          leaderId={props.leaderId ?? null}
-          info={props.info}
-          onChange={
-            props.onManageProject && props.info
-              ? () => props.onManageProject?.(props.info!.projectId)
-              : undefined
-          }
-        />
-      </If>
       <If when={leaderHost() && free()}>
         <GlobalLeaderRow info={props.info} global={globalLeader()} />
       </If>
@@ -330,9 +338,6 @@ export function ConversationMembers(props: {
             <Label variant="caption" tone="muted">
               {uiText(
                 info().ownContext ? "ownContextNote" : "sharedContextNote",
-                {
-                  name: host.agent(props.leaderId)?.name ?? uiText("agent"),
-                },
               )}
             </Label>
           </View>
@@ -383,7 +388,10 @@ export function ConversationMembers(props: {
       </If>
       <Each of={props.members} key={(entry) => entry.agentId}>
         {(entry) => (
-          <View style={{ borderBottomWidth: 1, borderColor: c().border }}>
+          <View
+            testID={`participant-${entry().agentId}`}
+            style={{ borderBottomWidth: 1, borderColor: c().border }}
+          >
             <View
               style={{
                 ...row,
@@ -399,6 +407,11 @@ export function ConversationMembers(props: {
                   <Label lines={1} style={{ flexShrink: 1, minWidth: 0 }}>
                     {host.agent(entry().agentId)?.name ?? uiText("agent")}
                   </Label>
+                  <If when={isLeader(entry().agentId)}>
+                    <Label variant="caption" tone="muted">
+                      {uiText("leader")}
+                    </Label>
+                  </If>
                   <StatusDot
                     color={busy(entry()) ? c().blue : c().muted}
                     opacity={busy(entry()) ? 1 : 0.4}
@@ -425,9 +438,11 @@ export function ConversationMembers(props: {
                 <If
                   when={entry().sessionId}
                   else={
-                    <Label variant="caption" tone="muted" lines={1}>
-                      {uiText("memberNoConversation")}
-                    </Label>
+                    <If when={!leaderHost() || !projectChat()}>
+                      <Label variant="caption" tone="muted" lines={1}>
+                        {uiText("memberNoConversation")}
+                      </Label>
+                    </If>
                   }
                 >
                   {(session) => (

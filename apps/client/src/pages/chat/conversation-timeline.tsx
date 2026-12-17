@@ -20,6 +20,7 @@ import {
   colors,
   focusRing,
   grow,
+  Icon,
   Label,
   MessagesSkeleton,
   row,
@@ -734,7 +735,10 @@ export function ConversationTimeline(props: {
  * An empty chat before anything is said: the agent's face and who the chat is with. There is no
  * opener to suggest — an agent has no conversation-starter field.
  */
-export function ChatGreeting(props: { agentId: string }) {
+export function ChatGreeting(props: {
+  agentId: string;
+  directory?: string | undefined;
+}) {
   const host = useHost();
   const name = () => host.agent(props.agentId)?.name ?? uiText("agent");
   return (
@@ -755,6 +759,19 @@ export function ChatGreeting(props: { agentId: string }) {
       >
         {uiText("chatWithAgent", { name: name() })}
       </Label>
+      <If when={props.directory}>
+        <View style={{ ...row, gap: space[4], maxWidth: "100%" }}>
+          <Icon name="folder" size={icon.md} tone="muted" />
+          <Label
+            variant="small"
+            tone="muted"
+            lines={2}
+            style={{ flexShrink: 1, minWidth: 0 }}
+          >
+            {props.directory}
+          </Label>
+        </View>
+      </If>
     </View>
   );
 }

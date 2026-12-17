@@ -39,10 +39,12 @@ test("a project's chat opens on its Leader, and `@` names every agent of the pro
     expect(app.shows(`label:Mention ${offered}`)).toBe(true);
   // Captain is the host's own: not someone a project's chat can name.
   expect(app.shows("label:Mention Captain")).toBe(false);
-  // The picker says where Bo is, as its chip does.
+  // Only the picker spells out the location. The chip keeps Bo's name.
+  expect(app.shows(`${busyBo} >> text:Bo`)).toBe(true);
+  expect(app.shows(`${busyBo} >> text:Busy`)).toBe(true);
   expect(
     app.texts().filter((text) => text === "Working in “Pricing page”").length,
-  ).toBe(2);
+  ).toBe(1);
 
   // Picked, the mention comes with its space.
   await app.press("label:Mention Bo");
@@ -65,7 +67,7 @@ test("a chip can be chosen beside the Leader, dropped, and the Leader dropped to
   // The Leader's chip dropped: Bo alone, and the bar says so.
   await app.press("label:Ada");
   expect(app.accessibility("label:Ada")?.selected).toBe(false);
-  expect(app.texts()).toContain("Bo replies now");
+  expect(app.texts()).toContain("To Bo");
   await app.type(input, "hi");
   await app.press("label:Send");
   await app.waitUntil(() => sentLine(app) !== "");
@@ -101,7 +103,9 @@ test("two agents of one name are told apart in `@`, and the one picked is the on
 test("a busy Leader blocks default sends but not a message addressed to a free agent", async () => {
   const app = await fixture("leader-busy");
   await app.waitFor(input);
-  expect(app.shows("text:Working in “Pricing page”")).toBe(true);
+  expect(app.shows("label:Ada Working in “Pricing page” >> text:Ada")).toBe(
+    true,
+  );
   expect(
     app.accessibility("label:Ada Working in “Pricing page”")?.selected,
   ).toBe(true);
@@ -142,7 +146,7 @@ test("the first message of a project's main chat goes to the project, and the pa
   // Nobody took part yet: the Leader is the one addressed, and no file can go along (there is
   // no chat to attach to until the host makes one).
   expect(app.accessibility("label:Ada")?.selected).toBe(true);
-  expect(app.texts()).toContain("Ada replies now");
+  expect(app.texts()).not.toContain("Ada replies now");
   expect(app.shows("label:Attach files")).toBe(false);
   await app.type(input, "first words");
   await app.press("label:Send");
@@ -274,7 +278,7 @@ test("what the chips keep is the next message's; an `@` is one message's and lea
   );
   // Bo is still what the chips keep, and the next message is Bo's.
   expect(app.accessibility(bo)?.selected).toBe(true);
-  expect(app.texts()).toContain("Bo replies now");
+  expect(app.texts()).toContain("To Bo");
   await app.type(input, "and the rest");
   await app.press("label:Send");
   await app.waitUntil(

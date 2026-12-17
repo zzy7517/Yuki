@@ -3,6 +3,7 @@ import type { ConversationResults } from "@eta/client-contracts";
 import { Scroll, signal, View } from "nsh";
 import { Button, colors, Icon, Label, row } from "../../components";
 import { AgentFace } from "../../components/agent-face";
+import { hint } from "../../components/controls";
 import { shownWhile } from "../../components/pending";
 import { Spinner } from "../../components/spinner";
 import { StatusDot } from "../../components/status-dot";
@@ -100,6 +101,26 @@ export function ComposerRecipients(props: {
     props.everyone === true && props.mentions?.length === props.agents.length;
   const waiting = () =>
     !!props.waitsFor || !!props.occupied || props.unavailable;
+  const defaultRecipient = () =>
+    props.recipients.length === 1 && props.recipients[0] === props.leader;
+  const status = () => {
+    if (props.unavailable) return uiText("chooseWhoShouldReply");
+    if (props.occupied) {
+      const { name, chat } = props.occupied;
+      return chat
+        ? uiText("recipientBusyLine", { name, chat })
+        : uiText("agentBusyOneTitle", { names: name });
+    }
+    if (props.waitsFor)
+      return uiText("waitsUntilFinishes", { names: props.waitsFor });
+    if (!props.names) return uiText("chooseWhoShouldReply");
+    if (!props.everyone) return uiText("sendingTo", { names: props.names });
+    return uiText(
+      props.recipients.length > 1 ? "recipientsReply" : "recipientReplies",
+      { names: props.names },
+    );
+  };
+  const chipHeight = () => (props.phone ? control.touch : control.md);
   const runningIn = (id: string) =>
     props.running.find((entry) => entry.id === id);
   return (
@@ -115,7 +136,7 @@ export function ComposerRecipients(props: {
         style={{
           minWidth: 0,
           flex: props.phone ? undefined : 1,
-          height: control.md,
+          height: chipHeight(),
         }}
       >
         <Scroll
@@ -143,7 +164,7 @@ export function ComposerRecipients(props: {
                 hoverStyle={{ backgroundColor: c().selected }}
                 style={{
                   ...row,
-                  height: control.md,
+                  height: chipHeight(),
                   gap: space[4],
                   paddingLeft: space[8],
                   paddingRight: space[12],
@@ -185,7 +206,7 @@ export function ComposerRecipients(props: {
                 const selected = () => props.recipients.includes(id());
                 const running = () => !!runningIn(id());
                 const name = () => agent().name || uiText("agent");
-                // Working in another topic of this project: said in the chip, as the picker says it.
+                // Keep the name visible. The tooltip and the picker give the full location.
                 const busyIn = () => agent().busyIn;
                 // The chip keeps only its border; the button fills it, padding inside, so its
                 // hover reaches the border, and the chip's corner cuts it. A running reply's
@@ -195,14 +216,16 @@ export function ComposerRecipients(props: {
                   <View
                     style={{
                       ...row,
-                      height: control.md,
+                      height: chipHeight(),
                       paddingRight: running() ? space[4] : 0,
                       flexShrink: 0,
                       borderWidth: 1,
                       borderColor: selected() ? c().ink : c().border,
                       borderRadius: corner(skin(), "md"),
                       overflow: "hidden",
-                      backgroundColor: selected() ? c().canvas : "transparent",
+                      backgroundColor: selected()
+                        ? c().selected
+                        : "transparent",
                     }}
                   >
                     <View
@@ -211,6 +234,11 @@ export function ComposerRecipients(props: {
                         busyIn()
                           ? `${name()} ${uiText("busyElsewhere", { chat: busyIn() })}`
                           : name()
+                      }
+                      tooltip={
+                        busyIn()
+                          ? hint(uiText("busyElsewhere", { chat: busyIn() }), c)
+                          : undefined
                       }
                       accessibilityState={{ selected: selected() }}
                       onPress={() => props.onToggleRecipient(id())}
@@ -239,18 +267,17 @@ export function ComposerRecipients(props: {
                       >
                         {running()
                           ? uiText("memberWriting", { name: name() })
-                          : busyIn()
-                            ? uiText("busyElsewhere", { chat: busyIn() })
-                            : name()}
+                          : name()}
                       </Label>
+                      <If when={busyIn()}>
+                        <Label variant="caption" tone="blue">
+                          {uiText("recipientBusy")}
+                        </Label>
+                      </If>
                       <If when={running()}>
                         <StatusDot running color={c().blue} />
                       </If>
-                      <If
-                        when={
-                          !props.phone && !busyIn() && id() === props.leader
-                        }
-                      >
+                      <If when={!props.phone && id() === props.leader}>
                         <Label variant="caption" tone="muted">
                           {uiText("leader")}
                         </Label>
@@ -292,45 +319,31 @@ export function ComposerRecipients(props: {
           />
         </If>
       </View>
-      <View style={{ ...row, gap: space[4], flexShrink: 1, minWidth: 0 }}>
-        <StatusDot color={waiting() ? c().blue : c().green} />
-        <Label
-          style={{ flexShrink: 1, minWidth: 0 }}
-          lines={2}
-          variant="small"
-          tone={waiting() ? "blue" : "mutedInk"}
-        >
-          {props.unavailable
-            ? uiText("chooseWhoShouldReply")
-            : props.occupied
-              ? props.occupied.chat
-                ? uiText("recipientBusyLine", {
-                    name: props.occupied.name,
-                    chat: props.occupied.chat,
-                  })
-                : uiText("agentBusyOneTitle", { names: props.occupied.name })
-              : props.waitsFor
-                ? uiText("waitsUntilFinishes", { names: props.waitsFor })
-                : props.names
-                  ? uiText(
-                      props.recipients.length > 1
-                        ? "recipientsReply"
-                        : "recipientReplies",
-                      { names: props.names },
-                    )
-                  : uiText("chooseWhoShouldReply")}
-        </Label>
-        <If when={props.occupied?.topic}>
-          {(id) => (
-            <Button
-              size={control.sm}
-              tone="ghost"
-              label={uiText("openTopic")}
-              onPress={() => openChat(id())}
-            />
-          )}
-        </If>
-      </View>
+      <If when={waiting() || props.everyone || !defaultRecipient()}>
+        <View style={{ ...row, gap: space[4], flexShrink: 1, minWidth: 0 }}>
+          <If when={waiting() || props.everyone}>
+            <StatusDot color={waiting() ? c().blue : c().green} />
+          </If>
+          <Label
+            style={{ flexShrink: 1, minWidth: 0 }}
+            lines={2}
+            variant="small"
+            tone={waiting() ? "blue" : "mutedInk"}
+          >
+            {status()}
+          </Label>
+          <If when={props.occupied?.topic}>
+            {(id) => (
+              <Button
+                size={props.phone ? control.touch : control.sm}
+                tone="ghost"
+                label={uiText("openTopic")}
+                onPress={() => openChat(id())}
+              />
+            )}
+          </If>
+        </View>
+      </If>
     </View>
   );
 }

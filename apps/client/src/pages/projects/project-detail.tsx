@@ -69,7 +69,6 @@ const descriptionHeight = { page: 160, rail: 120 } as const;
 const propertyWidth = 64;
 const propertyHeight = 32;
 /** The Leader picker's width in the rail. */
-const pickerWidth = 220;
 
 const activityOf = (project: ProjectView) =>
   project.lastActivityAt ?? project.updatedAt;
@@ -407,18 +406,15 @@ export function ProjectDetail(props: {
           >
             <View
               style={{
-                ...row,
-                alignItems: "center",
                 gap: space[8],
                 paddingTop: space[4],
-                flexWrap: "wrap",
               }}
             >
               <LeaderSelect
                 value={project().leaderAgentId ?? undefined}
                 machineId={project().machineId}
                 disabled={changingLeader() || project().archived}
-                triggerStyle={{ width: pickerWidth, flexShrink: 0 }}
+                triggerStyle={{ width: "100%", minWidth: 0 }}
                 onChange={setLeader}
                 onCreateAgent={
                   props.onCreateAgent
@@ -429,10 +425,10 @@ export function ProjectDetail(props: {
                     : undefined
                 }
               />
+              <Label variant="caption" tone="muted">
+                {uiText("leaderPickHint")}
+              </Label>
             </View>
-            <Label variant="caption" tone="muted">
-              {uiText("leaderPickHint")}
-            </Label>
           </RailSection>
           <RailSection
             label={uiText("projectReportsSection")}
@@ -464,18 +460,48 @@ export function ProjectDetail(props: {
               </Label>
             </View>
           </RailSection>
-          <If when={host.can("collaboration.list")}>
-            <RailSection
-              label={uiText("collaboration")}
-              folded={isFolded("collaboration")}
-              onToggle={() => fold("collaboration")}
-            >
-              <CollaborationList
-                projectId={project().id}
-                layout={props.layout}
-              />
-            </RailSection>
+        </If>
+        <RailSection
+          label={uiText(
+            host.can("projects.addDirectory")
+              ? "workingDirectories"
+              : "projectResources",
+          )}
+          folded={isFolded("resources")}
+          onToggle={() => fold("resources")}
+        >
+          <If
+            when={host.can("projects.addDirectory")}
+            else={
+              <View style={{ paddingVertical: space[8], gap: space[4] }}>
+                <View style={{ ...row, alignItems: "center", gap: space[8] }}>
+                  <Icon
+                    name={project().git === true ? "gitBranch" : "folder"}
+                    size={icon.md}
+                    tone="muted"
+                  />
+                  <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
+                    {project().display}
+                  </Label>
+                </View>
+                <Label variant="caption" tone="muted" mono lines={1}>
+                  {project().path}
+                </Label>
+              </View>
+            }
+          >
+            <ProjectDirectories project={project()} phone={phone()} />
           </If>
+        </RailSection>
+
+        <If when={leaderHost() && host.can("collaboration.list")}>
+          <RailSection
+            label={uiText("collaboration")}
+            folded={isFolded("collaboration")}
+            onToggle={() => fold("collaboration")}
+          >
+            <CollaborationList projectId={project().id} layout={props.layout} />
+          </RailSection>
         </If>
         {/* How its tasks stand: on a host that has a board */}
         <If when={features.tasks()}>
@@ -603,39 +629,6 @@ export function ProjectDetail(props: {
               </View>
             </If>
           </View>
-        </RailSection>
-
-        <RailSection
-          label={uiText(
-            host.can("projects.addDirectory")
-              ? "workingDirectories"
-              : "projectResources",
-          )}
-          folded={isFolded("resources")}
-          onToggle={() => fold("resources")}
-        >
-          <If
-            when={host.can("projects.addDirectory")}
-            else={
-              <View style={{ paddingVertical: space[8], gap: space[4] }}>
-                <View style={{ ...row, alignItems: "center", gap: space[8] }}>
-                  <Icon
-                    name={project().git === true ? "gitBranch" : "folder"}
-                    size={icon.md}
-                    tone="muted"
-                  />
-                  <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
-                    {project().display}
-                  </Label>
-                </View>
-                <Label variant="caption" tone="muted" mono lines={1}>
-                  {project().path}
-                </Label>
-              </View>
-            }
-          >
-            <ProjectDirectories project={project()} phone={phone()} />
-          </If>
         </RailSection>
 
         {/* The skills it is given, from the host's library; on another machine, none from here */}

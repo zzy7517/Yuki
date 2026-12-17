@@ -66,7 +66,7 @@ test("a folder added as it is names its Leader: the field opens on the first age
   expect(app.shows("id:leader-field")).toBe(true);
   expect(leaderIs(app, "Ada")).toBe(true);
   expect(app.texts()).toContain(
-    "A message that names nobody goes to the project's Leader. Any agent that runs on the project's machine can be chosen.",
+    "Choose an agent on this machine to receive messages by default.",
   );
   // The picker offers the agents of this computer alone.
   await app.press("label:Leader");

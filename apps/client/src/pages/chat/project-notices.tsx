@@ -37,7 +37,13 @@ export function ProjectNotices(props: {
     <>
       <If when={noLeader()}>
         <Notice phone={phone()} testID="project-notice-leader">
-          <View style={{ flex: 1, minWidth: 0, gap: space[4] }}>
+          <View
+            style={{
+              flex: phone() ? undefined : 1,
+              minWidth: 0,
+              gap: space[4],
+            }}
+          >
             <Label variant="small" weight={weight.strong} lines={2}>
               {uiText("leaderRequiredTitle")}
             </Label>
@@ -46,6 +52,7 @@ export function ProjectNotices(props: {
             </Label>
           </View>
           <LeaderPicker
+            phone={phone()}
             project={props.project}
             onCreateAgent={props.onCreateAgent}
           />
@@ -53,7 +60,13 @@ export function ProjectNotices(props: {
       </If>
       <If when={noFolder()}>
         <Notice phone={phone()} testID="project-notice-folder">
-          <View style={{ flex: 1, minWidth: 0, gap: space[4] }}>
+          <View
+            style={{
+              flex: phone() ? undefined : 1,
+              minWidth: 0,
+              gap: space[4],
+            }}
+          >
             <Label variant="small" weight={weight.strong} lines={2}>
               {uiText("noFolderTitle")}
             </Label>
@@ -100,7 +113,9 @@ function Notice(props: {
         borderColor: c().warning,
       }}
     >
-      <Icon name="warning" tone="warningInk" size={control.sm} />
+      <If when={!props.phone}>
+        <Icon name="warning" tone="warningInk" size={control.sm} />
+      </If>
       {props.children}
     </View>
   );
@@ -108,6 +123,7 @@ function Notice(props: {
 
 /** The project's Leader, changed from the chat: saved at once, and remembered for the next project. */
 function LeaderPicker(props: {
+  phone: boolean;
   project: ProjectView;
   onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
 }) {
@@ -147,7 +163,11 @@ function LeaderPicker(props: {
       value={props.project.leaderAgentId ?? undefined}
       machineId={props.project.machineId}
       disabled={busy()}
-      triggerStyle={{ width: pickerWidth, flexShrink: 0 }}
+      triggerStyle={{
+        width: props.phone ? "100%" : pickerWidth,
+        maxWidth: "100%",
+        flexShrink: 0,
+      }}
       onChange={choose}
       onCreateAgent={
         props.onCreateAgent

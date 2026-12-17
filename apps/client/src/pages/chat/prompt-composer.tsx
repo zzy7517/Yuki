@@ -41,6 +41,8 @@ export function PromptComposerActions(props: {
   height: number;
   separate: boolean;
   blocked: boolean;
+  /** Still allow @ and editing while the project or addressee prevents sending. */
+  routingBlocked: boolean;
   composing: boolean;
   canMention: boolean;
   canAttach: boolean;
@@ -110,6 +112,7 @@ export function PromptComposerActions(props: {
         tone={props.separate ? "plain" : "primary"}
         dimDisabled={
           props.separate ||
+          props.routingBlocked ||
           props.uploading > 0 ||
           props.failed > 0 ||
           !!props.blocked
