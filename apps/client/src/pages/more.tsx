@@ -16,9 +16,10 @@ export function More(props: {
 }) {
   const text = useText();
   const features = useFeatures();
+  const c = colors();
   // Plugins and open PRs are listed where the host has them.
   return (
-    <View style={grow}>
+    <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header title={text("more")} layout={props.layout} />
       <If when={features.pullRequests()}>
         <MoreRow

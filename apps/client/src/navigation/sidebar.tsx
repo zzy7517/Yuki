@@ -37,7 +37,11 @@ import { showToast, undoMs } from "../components/toast";
 import { inboxOpenUnread, inboxTrail } from "../services/inbox-trail";
 import { chatUnreadTotal, formatUnread, unreadCap } from "../services/unread";
 import { UnreadPill } from "../ui";
-import { WindowChrome } from "../ui/desktop-frame";
+import {
+  chromeBackdrop,
+  chromeSurface,
+  WindowChrome,
+} from "../ui/desktop-frame";
 import { InboxSection } from "./inbox-section";
 import { ChatList } from "./chat-list";
 import { classic, classicEdge, Skin } from "../components/window-style";
@@ -332,6 +336,7 @@ export function DesktopSidebar(
       role="region"
       focusable
       accessibilityLabel={uiText("sidebarLabel")}
+      {...chromeBackdrop(skin())}
       ref={(node) => {
         sidebarNode = node;
       }}
@@ -345,7 +350,7 @@ export function DesktopSidebar(
         flexShrink: 0,
         borderRightWidth: 1,
         borderColor: c().border,
-        backgroundColor: c().surface,
+        backgroundColor: chromeSurface(skin(), c()),
       }}
     >
       <If when={!classic(skin())}>

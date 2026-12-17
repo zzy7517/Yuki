@@ -59,7 +59,14 @@ export function TaskWorkspace(props: {
     />
   );
   return (
-    <View style={{ ...grow, ...row, alignItems: "stretch" }}>
+    <View
+      style={{
+        ...grow,
+        ...row,
+        alignItems: "stretch",
+        backgroundColor: c().canvas,
+      }}
+    >
       <View
         style={
           props.taskId && props.layout === "tablet"

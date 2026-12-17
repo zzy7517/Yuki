@@ -25,6 +25,7 @@ import { hoverFade } from "../../components/motion";
 import { CloseButton } from "../../components/navigation-buttons";
 import { control, icon, shadow, space, weight } from "../../components/tokens";
 import { classic, corner, Skin } from "../../components/window-style";
+import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { useFeatures } from "../../services/features";
@@ -186,12 +187,16 @@ export function ConversationPanel(props: {
           role="region"
           focusable
           accessibilityLabel={uiText("panel")}
+          {...chromeBackdrop(skin(), !props.drawer)}
           ref={(node) => {
             panelNode = node;
           }}
           onFocusIn={() => holdsFocus.set(true)}
           onFocusOut={() => holdsFocus.set(false)}
-          style={{ ...grow, backgroundColor: c().surface }}
+          style={{
+            ...grow,
+            backgroundColor: chromeSurface(skin(), c(), !props.drawer),
+          }}
         >
           <GroupStatus waiting={waiting()} members={props.members} />
           <View
@@ -240,7 +245,7 @@ export function ConversationPanel(props: {
                   borderWidth: 1,
                   borderColor: c().border,
                   borderRadius: corner(skin(), "md"),
-                  backgroundColor: c().surface,
+                  backgroundColor: c().overlay,
                 }}
               >
                 <Each of={tabs()}>

@@ -100,7 +100,7 @@ const messages = {
     "A font installed on this computer.",
     "本机已安装的字体。",
   ],
-  shippedFont: ["Geist", "Geist"],
+  shippedFont: ["JetBrains Mono", "JetBrains Mono"],
   monoFont: ["Monospace font", "等宽字体"],
   monoFontHint: [
     "For code, paths and branch names.",

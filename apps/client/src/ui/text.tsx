@@ -10,6 +10,7 @@ import {
   Fonts,
   monoFontFamily,
   textFaces,
+  textSmoothing,
 } from "../components/theme";
 import { icon, opacity, space, tracking, weight } from "../components/tokens";
 
@@ -40,6 +41,7 @@ export function Label(props: {
         fontSize: face().size,
         lineHeight: face().line,
         fontWeight: props.weight ?? weight.regular,
+        fontSmoothing: textSmoothing(),
         color: color()[props.tone ?? "ink"],
         numberOfLines: props.lines,
         ...(props.tracking
