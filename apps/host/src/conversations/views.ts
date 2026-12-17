@@ -64,6 +64,7 @@ export class Views {
     ConversationSummary,
     | "type"
     | "directAgentId"
+    | "projectEntryAgentId"
     | "isMain"
     | "ownContext"
     | "leaderId"
@@ -89,8 +90,11 @@ export class Views {
       // An execution chat is the task's, opened through the task: no kind for the chat list.
       type: type === "task" ? undefined : type,
       isMain: inProject && conversation.main,
-      ...(conversation.directAgentId
-        ? { directAgentId: conversation.directAgentId }
+      ...(conversation.directAgentId && leaderId
+        ? { directAgentId: leaderId }
+        : {}),
+      ...(conversation.directAgentId && conversation.directAgentId !== leaderId
+        ? { projectEntryAgentId: conversation.directAgentId }
         : {}),
       ownContext: inProject && conversation.ownContext,
       leaderId,

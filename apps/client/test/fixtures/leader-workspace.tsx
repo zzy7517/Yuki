@@ -188,7 +188,14 @@ const info = (
   createdAt: 0,
   updatedAt: now,
   ...(direct && extra.isMain
-    ? { directAgentId: "ada", abilities: { ...abilities, address: false } }
+    ? {
+        directAgentId: "ada",
+        abilities: {
+          ...abilities,
+          address: false,
+          switchAgent: address.includes("switchable"),
+        },
+      }
     : {}),
   ...extra,
   ...(direct && extra.isMain && address.includes("non-main-direct")
@@ -455,6 +462,9 @@ const ops = [
   "conversations.commands",
   "conversations.setGlobalLeader",
   ...(direct ? ["conversations.openProjectChat"] : []),
+  ...(address.includes("switchable")
+    ? ["conversations.switchProjectAgent"]
+    : []),
   ...(address.includes("global-home")
     ? ["conversations.ensureGlobalLeader", "conversations.switchGlobalLeader"]
     : []),
@@ -813,11 +823,19 @@ function Fixture(props: { skin: PaletteId }) {
       sync();
       return { globalLeader: globalLeader() } as T;
     }
-    if (target === "conversations" && action === "switchGlobalLeader") {
+    if (
+      target === "conversations" &&
+      (action === "switchGlobalLeader" || action === "switchProjectAgent")
+    ) {
       const id = String(args.conversationId);
       const agentId = String(args.agentId);
       const current = made()[id] ?? pages[id]!;
-      const next = { ...current.info, stewardId: agentId, leaderId: agentId };
+      const next = {
+        ...current.info,
+        stewardId: agentId,
+        leaderId: agentId,
+        ...(action === "switchProjectAgent" ? { directAgentId: agentId } : {}),
+      };
       const members = [member(agentId)];
       chats.update((all) =>
         all.map((chat) => (chat.id === id ? summary(next, members) : chat)),
@@ -826,6 +844,10 @@ function Fixture(props: { skin: PaletteId }) {
         ...all,
         [id]: { ...current, info: next, members },
       }));
+      if (action === "switchProjectAgent") {
+        sync();
+        return { conversation: summary(next, members) } as T;
+      }
       globalLeader.set({ conversationId: id, agentId });
       sync();
       return { globalLeader: globalLeader() } as T;

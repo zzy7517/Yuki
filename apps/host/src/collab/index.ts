@@ -143,7 +143,7 @@ export class AgentCollaboration {
     try {
       const target = this.deps.agents.require(request.toAgentId);
       const project = this.deps.projects.require(request.toProjectId);
-      const direct = this.deps.engine.conversations.directOf(
+      const direct = this.deps.engine.conversations.sharedDirectOf(
         project.id,
         target.id,
       );

@@ -56,7 +56,7 @@ export function projectContacts(
   const byAgent = new Map(
     chats
       .filter((chat) => chat.directAgentId)
-      .map((chat) => [chat.directAgentId, chat]),
+      .map((chat) => [chat.projectEntryAgentId ?? chat.directAgentId, chat]),
   );
   return agents
     .filter((agent) => agent.id !== project.leaderAgentId)

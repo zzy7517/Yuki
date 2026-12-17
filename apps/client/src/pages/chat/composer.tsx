@@ -94,7 +94,7 @@ import { deliveries } from "./outbox";
 import { addressedIn, type Addressing } from "./addressing";
 
 interface ComposerProps {
-  agentPicker?: "leader" | "chat" | undefined;
+  agentPicker?: "leader" | "project" | "chat" | undefined;
   draft?: ReturnType<typeof openComposerDraft>;
   id: string;
   name: string;
@@ -789,6 +789,9 @@ function ComposerBody(
           {
             id: crypto.randomUUID(),
             text: sent.text,
+            ...(props.agentPicker === "project" && props.leader
+              ? { expectedAgentId: props.leader }
+              : {}),
             ...(singleLeader(host) &&
             isPendingMainChat(conversationId) &&
             props.leader
@@ -1243,6 +1246,7 @@ function ComposerBody(
                   members={props.members}
                   current={props.leader}
                   leader={props.agentPicker === "leader"}
+                  projectChat={props.agentPicker === "project"}
                   disabled={
                     blocked() ||
                     switching() ||

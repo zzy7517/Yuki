@@ -824,7 +824,7 @@ describe("a project and its Leader", () => {
       reset: "project",
       retry: true,
       slash: true,
-      switchAgent: false,
+      switchAgent: true,
       address: false,
     });
     await until(
@@ -1747,6 +1747,171 @@ describe("one direct chat per project agent", () => {
     return conversation;
   };
 
+  it("hands a project chat to a fresh session once, without moving the project or another chat", async () => {
+    const prompts: string[] = [];
+    const runtimes = registryOf(
+      CLAUDE,
+      runtimeOf("codex", (turn) => {
+        prompts.push(turn.input);
+        turn.say("Bob completed it");
+      }),
+    );
+    world = await World.start({ runtimes });
+    const ada = await world.agent("Ada");
+    const bob = await world.agent("Bob", "codex");
+    const project = await ledProject(world, ada.id);
+    const { id } = await open(project.id, ada.id);
+    const other = await open(project.id, bob.id);
+    const send = async (chat: string, text: string, agent: string) => {
+      const sent = await world.send({ conversationId: chat, text });
+      expect(sent.replies[0]?.agentId).toBe(agent);
+      await world.settled(chat, sent.replies[0]!.id, "done");
+      return world.session(chat, agent);
+    };
+    const change = (previousAgentId: string, agentId: string) =>
+      world.call<ConversationResults["switchProjectAgent"]>(
+        "conversations",
+        "switchProjectAgent",
+        { conversationId: id, previousAgentId, agentId },
+      );
+    const separate = await send(other.id, "private worker chat", bob.id);
+    const first = await send(id, "original request", ada.id);
+    const switched = await change(ada.id, bob.id);
+    expect(switched.conversation).toMatchObject({
+      id,
+      isMain: true,
+      leaderId: bob.id,
+      directAgentId: bob.id,
+      projectEntryAgentId: ada.id,
+      ownContext: true,
+    });
+    expect(projectOf(world, project.id)).toMatchObject({
+      leaderAgentId: ada.id,
+      mainConversationId: id,
+    });
+    await refused(change(ada.id, bob.id), "leader_changed");
+    await refused(
+      world.call("conversations", "send", {
+        conversationId: id,
+        expectedAgentId: ada.id,
+        text: "stale draft",
+      }),
+      "leader_changed",
+    );
+    await world.halt();
+    world = await World.start({ dataDir: world.dataDir, runtimes });
+    expect((await open(project.id, ada.id)).id).toBe(id);
+    expect((await open(project.id, bob.id)).id).toBe(other.id);
+    const second = await send(id, "carry on", bob.id);
+    expect(second).not.toBe(separate);
+    expect(
+      world.host.store.value("SELECT cwd FROM session WHERE id=?", second),
+    ).toBe(world.dataDir);
+    expect(prompts.at(-1)).toContain("<chat-history-summary>");
+    expect(prompts.at(-1)).toContain("original request");
+    expect(prompts.at(-1)).toContain("[Bash]");
+    expect(prompts.at(-1)).not.toContain("Let me look.");
+    expect(prompts.at(-1)).toContain("carry on");
+    expect(prompts.at(-1)).not.toContain("private worker chat");
+    expect(
+      world
+        .timeline(id)
+        .some((row) => row.text.includes("<chat-history-summary>")),
+    ).toBe(false);
+    expect(await send(id, "next", bob.id)).toBe(second);
+    expect(prompts.at(-1)).not.toContain("<chat-history-summary>");
+    await change(bob.id, ada.id);
+    expect(await send(id, "return", ada.id)).not.toBe(first);
+    await world.call("conversations", "resetContext", { conversationId: id });
+    await change(ada.id, bob.id);
+    expect(await send(id, "after clearing", bob.id)).not.toBe(second);
+    expect(prompts.at(-1)).not.toContain("original request");
+    expect(await send(other.id, "unaffected", bob.id)).toBe(separate);
+  });
+
+  it("keeps the old recipient, session and timeline if the new runtime fails to open", async () => {
+    const broken = runtimeOf("codex", (turn) => turn.say("unused"));
+    world = await World.start({
+      runtimes: registryOf(CLAUDE, {
+        ...broken,
+        session: async () => {
+          throw new Error("could not launch");
+        },
+      }),
+    });
+    const ada = await world.agent("Ada");
+    const bob = await world.agent("Bob", "codex");
+    const project = await ledProject(world, ada.id);
+    const { chatId, sent } = await toMain(world, project.id, "stay");
+    await world.settled(chatId, sent.replies[0]!.id, "done");
+    const before = await world.session(chatId, ada.id);
+    const history = world.timeline(chatId);
+    await refused(
+      world.call("conversations", "switchProjectAgent", {
+        conversationId: chatId,
+        previousAgentId: ada.id,
+        agentId: bob.id,
+      }),
+      "unavailable",
+    );
+    expect(world.timeline(chatId)).toEqual(history);
+    expect(summaryOf(world, chatId)?.leaderId).toBe(ada.id);
+    expect(await world.session(chatId, ada.id)).toBe(before);
+  });
+
+  it("refuses a stale switch when two clients hand off the same chat", async () => {
+    world = await World.start({ runtimes: registryOf(CLAUDE) });
+    const ada = await world.agent("Ada");
+    const bob = await world.agent("Bob");
+    const carol = await world.agent("Carol");
+    const project = await ledProject(world, ada.id);
+    const { id } = await open(project.id, ada.id);
+    const results = await Promise.allSettled(
+      [bob, carol].map((agent) =>
+        world.call("conversations", "switchProjectAgent", {
+          conversationId: id,
+          previousAgentId: ada.id,
+          agentId: agent.id,
+        }),
+      ),
+    );
+    expect(
+      results.filter((result) => result.status === "fulfilled"),
+    ).toHaveLength(1);
+    expect(
+      world.host.store.value(
+        "SELECT count(*) FROM session WHERE conversation_id = ? AND retired = 0",
+        id,
+      ),
+    ).toBe(1);
+    expect(
+      world.timeline(id).filter((row) => row.data.event === "agent_switched"),
+    ).toHaveLength(1);
+  });
+
+  it("refuses a switch while a project reply is in flight", async () => {
+    const hold = holding();
+    world = await World.start({ runtimes: registryOf(hold.runtime) });
+    const ada = await world.agent("Ada");
+    const bob = await world.agent("Bob");
+    const project = await ledProject(world, ada.id);
+    const { chatId, sent } = await toMain(world, project.id, "hold");
+    await world.settled(chatId, sent.replies[0]!.id, "working");
+    try {
+      await refused(
+        world.call("conversations", "switchProjectAgent", {
+          conversationId: chatId,
+          previousAgentId: ada.id,
+          agentId: bob.id,
+        }),
+        "leader_busy",
+      );
+      expect(summaryOf(world, chatId)?.leaderId).toBe(ada.id);
+    } finally {
+      hold.release();
+    }
+  });
+
   it("keeps one entry per agent across simultaneous opens, archival and Leader changes", async () => {
     world = await World.start({ runtimes: registryOf(CLAUDE) });
     const ada = await world.agent("Ada");
@@ -1836,7 +2001,7 @@ describe("one direct chat per project agent", () => {
     expect(info()).toMatchObject({
       directAgentId: bob.id,
       leaderId: bob.id,
-      abilities: { address: false, switchAgent: false },
+      abilities: { address: false, switchAgent: true },
     });
     await refused(
       world.send({

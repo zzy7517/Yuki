@@ -1,14 +1,76 @@
 /*
- * Every message of a chat, given to an agent who just took the seat.
+ * Free chats pass on every message. Project handoffs use a bounded excerpt.
  *
- * The page keeps the timeline. The new agent's session is empty: it never ran those turns, so the
- * only way the messages reach it is to be written into its first prompt, in order, in full.
- * Nothing is cut. A context clear stays a clear: messages at or before that divider were dropped
- * on purpose, and switching agents does not bring them back.
+ * The page keeps the timeline. The new agent sees earlier messages in its first
+ * prompt, in order, up to the most recent context clear when reading backwards.
  */
 import type { MessageView } from "@eta/client-contracts";
 import { clearsContext } from "./scope";
 import { IN_FLIGHT } from "./store";
+
+/** Switched project chats use a bounded transcript, separate from the user's
+ * next message. Never send hidden reasoning or raw tool payloads across agents. */
+export const SWITCH_HISTORY_ROWS = 80;
+const SWITCH_HISTORY_CHARS = 100_000;
+export function projectHandoff(
+  history: readonly MessageView[],
+  hasMore: boolean,
+  nameOf: (row: MessageView) => string,
+): string {
+  const header =
+    "<chat-history-summary>\nPrevious conversation, for background only. Follow the new request below.\n";
+  const footer = "\n</chat-history-summary>\n\n";
+  const omitted = "[Earlier chat history omitted]\n";
+  let left =
+    SWITCH_HISTORY_CHARS - header.length - footer.length - omitted.length;
+  const lines: string[] = [];
+  let hasMessage = false;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const row = history[i]!;
+    if (row.data.event === "context_cleared") {
+      hasMore = false;
+      break;
+    }
+    if (row.kind === "system" && row.data.event !== "agent_switched") continue;
+    const parts: string[] = [];
+    if (Array.isArray(row.data.process)) {
+      for (const step of row.data.process) {
+        if (step?.type === "text" && typeof step.text === "string")
+          parts.push(step.text);
+      }
+    }
+    if (Array.isArray(row.data.activity)) {
+      for (const call of row.data.activity) {
+        if (typeof call?.name !== "string") continue;
+        const path = call.input?.file_path ?? call.input?.path;
+        const file = typeof path === "string" ? " " + cut(path, 200) : "";
+        parts.push(
+          `[${call.name}${call.status === "failed" ? " failed" : ""}]${file}`,
+        );
+      }
+    }
+    parts.push(row.text);
+    const body = parts.filter(Boolean).join("\n");
+    if (!body) continue;
+    const line = `${nameOf(row)}: ${body}`;
+    if (line.length > left) {
+      if (!hasMessage && left > 64) {
+        const marker = "\n[Message truncated]\n";
+        const half = Math.floor((left - marker.length) / 2);
+        lines.push(line.slice(0, half) + marker + line.slice(-half));
+      }
+      hasMore = true;
+      break;
+    }
+    if (row.kind !== "system") hasMessage = true;
+    lines.push(line);
+    left -= line.length + 1;
+  }
+  if (!lines.length) return "";
+  return (
+    header + (hasMore ? omitted : "") + lines.reverse().join("\n") + footer
+  );
+}
 
 export interface Handoff {
   text: string;

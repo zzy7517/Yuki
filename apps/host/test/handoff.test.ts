@@ -1,6 +1,6 @@
 import type { MessageView } from "@eta/client-contracts";
 import { describe, expect, it } from "vitest";
-import { messageHandoff } from "../src/conversations/handoff";
+import { messageHandoff, projectHandoff } from "../src/conversations/handoff";
 
 function row(
   input: Partial<MessageView> & { id: string; seq: number },
@@ -124,4 +124,52 @@ describe("handing a conversation to the agent who just took the seat", () => {
       }),
     ).toBeUndefined();
   });
+});
+
+it("bounds switch history, omits private tool details, and honors a clear by the previous agent", () => {
+  const history = [
+    row({ id: "old", seq: 1, text: "old secret" }),
+    row({
+      id: "clear",
+      seq: 2,
+      kind: "system",
+      data: { event: "context_cleared", agents: ["ada"] },
+    }),
+    row({
+      id: "new",
+      seq: 3,
+      author: "agent",
+      agentId: "ada",
+      text: "visible",
+      thinking: "hidden",
+      data: {
+        process: [
+          { type: "text", text: "reading" },
+          { type: "thinking", text: "hidden" },
+        ],
+        activity: [
+          { name: "Read", input: { file_path: "alpha.ts" }, output: "secret" },
+        ],
+      },
+    }),
+  ];
+  const text = projectHandoff(history, true, nameOf);
+  expect(text).toContain("Ada: reading\n[Read] alpha.ts\nvisible");
+  expect(text).not.toMatch(/secret|hidden|omitted/);
+  const long = projectHandoff(
+    [
+      row({ id: "a", seq: 1, text: "start" + "a".repeat(120000) + "end" }),
+      row({
+        id: "b",
+        seq: 2,
+        kind: "system",
+        text: "Ada → Bob",
+        data: { event: "agent_switched" },
+      }),
+    ],
+    false,
+    nameOf,
+  );
+  expect(long.length).toBeLessThanOrEqual(100000);
+  expect(long).toMatch(/start.*\n.*truncated.*\n.*end/);
 });

@@ -142,7 +142,8 @@ export function ConversationMembers(props: {
   const leaderChat = () =>
     leaderHost() &&
     projectChat() &&
-    (!hasProjectChats(host) || props.info?.isMain === true);
+    (!hasProjectChats(host) ||
+      (props.info?.isMain === true && !props.info.projectEntryAgentId));
   const isLeader = (id: string) => leaderChat() && id === props.leaderId;
   const leaderParticipated = () =>
     props.members.some((member) => isLeader(member.agentId));
