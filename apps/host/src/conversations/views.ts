@@ -5,6 +5,7 @@
  * Ported from eta (`apps/eta/src/conversations/views.ts`, MIT; see VENDORED.md).
  */
 import type {
+  ChatAbilities,
   ConversationArgs,
   ConversationInfo,
   ConversationSummary,
@@ -12,6 +13,8 @@ import type {
   MemberView,
   TimelineSection,
 } from "@eta/client-contracts";
+import type { Projects } from "../projects";
+import { chatType, leaderOf } from "./scope";
 import type { Conversations, ConversationRecord, Timeline } from "./store";
 
 const PAGE_SIZE = 40;
@@ -20,15 +23,82 @@ const PAGE_BYTES = 512 * 1024;
 interface ViewDeps {
   conversations: Conversations;
   timeline: Timeline;
+  /** The project each chat is in: what kind of chat it is, and who answers in it. */
+  projects: Pick<Projects, "get">;
+  /** What can be done in a chat, as the engine decides it. */
+  abilities: (conversation: ConversationRecord) => ChatAbilities;
+  /**
+   * Where an agent is held in a project outside one chat, as the engine decides it (`Engine
+   * .busyElsewhere`): a reply in flight in another chat, or a turn answering a request of another
+   * agent. Absent, only the reply rows are read.
+   */
+  held?: (
+    projectId: string,
+    agentId: string,
+    exceptConversationId: string,
+  ) => { conversationId: string | null; name: string } | undefined;
 }
 
 export class Views {
   readonly #conversations: Conversations;
   readonly #timeline: Timeline;
+  readonly #projects: Pick<Projects, "get">;
+  readonly #abilities: ViewDeps["abilities"];
+  readonly #held: ViewDeps["held"];
 
   constructor(deps: ViewDeps) {
     this.#conversations = deps.conversations;
     this.#timeline = deps.timeline;
+    this.#projects = deps.projects;
+    this.#abilities = deps.abilities;
+    this.#held = deps.held;
+  }
+
+  /**
+   * What a chat is and who answers in it, read from the chat and its project (`scope.ts`): never
+   * from how many agents took part in it.
+   */
+  #placement(
+    conversation: ConversationRecord,
+  ): Pick<
+    ConversationSummary,
+    "type" | "isMain" | "ownContext" | "leaderId" | "stewardId" | "busy"
+  > {
+    const project = this.#projects.get(conversation.projectId);
+    const type = chatType(conversation, project);
+    const inProject = type === "project";
+    const leaderId = leaderOf(conversation, project);
+    // The Leader at work elsewhere in the project just now — a turn in another chat, or one
+    // answering a request of another agent, which speaks as the main chat: a message that names
+    // nobody is refused until they are free there (`agent_busy`), and the page says where they
+    // are. What the engine says stands; where it is not asked, the reply rows are read.
+    const elsewhere =
+      inProject && leaderId !== null
+        ? (this.#held?.(conversation.projectId, leaderId, conversation.id) ??
+          this.#timeline.busyElsewhere(
+            conversation.projectId,
+            leaderId,
+            conversation.id,
+          ))
+        : undefined;
+    return {
+      // An execution chat is the task's, opened through the task: no kind for the chat list.
+      type: type === "task" ? undefined : type,
+      isMain: inProject && conversation.main,
+      ownContext: inProject && conversation.ownContext,
+      leaderId,
+      // For a client older than `leaderId`: the same agent, so it shows who will answer.
+      stewardId: inProject ? leaderId : conversation.stewardId,
+      busy:
+        elsewhere === undefined || elsewhere.conversationId === null
+          ? null
+          : {
+              conversationId: elsewhere.conversationId,
+              name:
+                this.#conversations.get(elsewhere.conversationId)?.name ??
+                "another chat",
+            },
+    };
   }
 
   /** Where each member stands: its session, how far it has been shown, and what it has in flight. */
@@ -63,7 +133,7 @@ export class Views {
       name: conversation.name,
       nameSource: conversation.nameSource,
       archived: conversation.archived,
-      stewardId: conversation.stewardId,
+      ...this.#placement(conversation),
       participants: this.membersOf(conversation.id),
       lastSeq: conversation.lastSeq,
       readSeq: conversation.readSeq,
@@ -88,7 +158,8 @@ export class Views {
       goal: conversation.goal,
       decided: conversation.decided,
       archived: conversation.archived,
-      stewardId: conversation.stewardId,
+      ...this.#placement(conversation),
+      abilities: this.#abilities(conversation),
       readSeq: conversation.readSeq,
       lastSeq: conversation.lastSeq,
       createdAt: conversation.createdAt,

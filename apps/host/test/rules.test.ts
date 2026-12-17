@@ -1021,15 +1021,25 @@ describe("the rules of making a conversation", () => {
         name: "the-project",
       });
       const deps = { agentOf: world.agentOf };
-      // A conversation nobody is in would be an empty room.
+      // A conversation nobody is in would be an empty room — in a chat that has members, a free
+      // chat's.
+      const free = world.projects.require(ada.homeProjectId);
       expect(
         codeOf(() =>
           world.conversations.create(
-            { directoryIds: [code.id], agentIds: [] },
-            { ...deps, project: code, directories: [code.directories[0]!] },
+            { directoryIds: [free.id], agentIds: [] },
+            { ...deps, project: free, directories: [free.directories[0]!] },
           ),
         ),
       ).toBe("no_members");
+      // A project's chats have none to need: whoever is addressed is recorded when the message
+      // is, and the project's main chat is made before anyone is.
+      expect(
+        world.conversations.create(
+          { directoryIds: [code.id], agentIds: [] },
+          { ...deps, project: code, directories: [code.directories[0]!] },
+        ),
+      ).toMatchObject({ stewardId: null, main: false });
       expect(
         codeOf(() =>
           world.conversations.create(

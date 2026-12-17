@@ -4,6 +4,7 @@ import type {
   ConversationSummary,
   InteractionView,
   MemberStatus,
+  ProjectView,
 } from "@eta/client-contracts";
 import { expect, test } from "nsh/test";
 import {
@@ -13,6 +14,7 @@ import {
   sectionGroups,
   shownWhenFolded,
 } from "../src/navigation/group-sections";
+import { chatFolders } from "../src/navigation/project-tree";
 
 // The sidebar's groups: those with a member at work (or a task still running) under working,
 // and everyone else in one list in the chosen order. A question or a task to check does not
@@ -403,4 +405,57 @@ test("every mode leaves a quiet group in the list, and not under working", () =>
     expect(names(sections.working)).toEqual([]);
     expect(names(sections.rest)).toEqual(["Alone"]);
   }
+});
+
+test("on a host whose project row is the main chat, a project with no chat is a folder of its own", () => {
+  const project = (
+    id: string,
+    name: string,
+    extra: Partial<ProjectView> = {},
+  ): ProjectView => ({
+    id,
+    name,
+    machineId: "m-local",
+    path: `/workspace/${name}`,
+    display: `~/workspace/${name}`,
+    kind: "project",
+    ownerAgentId: null,
+    archived: false,
+    createdAt: 1,
+    updatedAt: 1,
+    ...extra,
+  });
+  // "site" has a chat; "api" and "lab" have none yet, and are listed for it; "gone" is archived.
+  const site = project("p-site", "site", { updatedAt: 1 });
+  const api = project("p-api", "api", { updatedAt: 5 });
+  const lab = project("p-lab", "lab", { updatedAt: 9 });
+  const gone = project("p-gone", "gone", { archived: true, updatedAt: 99 });
+  const projects = new Map(
+    [site, api, lab, gone].map((one) => [one.id, one] as const),
+  );
+  const quiet = [site, api, lab, gone];
+  const chats = [group("main", "site main", { projectId: "p-site" })];
+  const ids = (sort: "recent" | "manual" | "az", order: string[] = []) =>
+    chatFolders(chats, projects, sort, order, "Free", "?", quiet).map(
+      (folder) => folder.id,
+    );
+  // Without them (an older host, or a caller that passes none): only what has a chat.
+  expect(
+    chatFolders(chats, projects, "recent", [], "Free", "?").map(
+      (one) => one.id,
+    ),
+  ).toEqual(["p-site"]);
+  // Recent: the folders with chats in the order of their newest chat, then the quiet ones, the
+  // last touched first. An archived project is not listed.
+  expect(ids("recent")).toEqual(["p-site", "p-lab", "p-api"]);
+  // Manual: as arranged, the rest after them by name; A to Z: every folder by name.
+  expect(ids("manual", ["p-lab"])).toEqual(["p-lab", "p-api", "p-site"]);
+  expect(ids("az")).toEqual(["p-api", "p-lab", "p-site"]);
+  // A project that already has a chat is not listed twice.
+  const folders = chatFolders(chats, projects, "az", [], "Free", "?", quiet);
+  expect(
+    folders.find((one) => one.id === "p-site")?.chats.map((one) => one.id),
+  ).toEqual(["main"]);
+  expect(folders.find((one) => one.id === "p-api")?.chats).toEqual([]);
+  expect(folders.find((one) => one.id === "p-api")?.project).toBe(api);
 });

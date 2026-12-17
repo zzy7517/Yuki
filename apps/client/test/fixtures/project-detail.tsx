@@ -638,7 +638,7 @@ function Fixture(props: {
               newTask.set(true);
             }}
             onOpenConversation={(id) => openConversation.set(id)}
-            onNewGroup={(projectId) => newGroupIn.set(projectId)}
+            onNewTopic={(projectId) => newGroupIn.set(projectId)}
           />
         </View>
         <If when={newTask()}>

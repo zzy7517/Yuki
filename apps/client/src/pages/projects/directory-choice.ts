@@ -5,6 +5,12 @@ import { signal } from "nsh";
 export function createDirectoryChoice(
   project: () => ProjectView | undefined,
   scope?: () => string[] | undefined,
+  /**
+   * What is chosen before anything is ticked, among all of the project's folders (a topic's
+   * own), in the order given; a folder the project no longer has is left out. `scope` instead
+   * narrows the folders there are to choose among.
+   */
+  initial?: () => string[] | undefined,
 ) {
   const picked = signal<{ key: string; ids: string[] } | undefined>(undefined);
   const key = () => JSON.stringify([project()?.id, scope?.()]);
@@ -18,6 +24,10 @@ export function createDirectoryChoice(
   const ids = () => {
     const selection = picked();
     if (selection?.key === key()) return selection.ids;
+    // What was chosen to open on, when it says (a topic that has folders of its own).
+    const had = initial?.();
+    if (had !== undefined)
+      return had.filter((id) => options().some((d) => d.id === id));
     return (
       scope?.() ??
       options()

@@ -163,6 +163,7 @@ function IslandCard(props: {
  */
 export function Island(props: {
   phone: boolean;
+  inline?: boolean;
   conversations: () => readonly ConversationSummary[];
   inbox: () => readonly InboxItemView[];
   onOpenConversation: (id: string) => void;
@@ -216,17 +217,24 @@ export function Island(props: {
         testID="island"
         desktop={{ windowDrag: false }}
         style={
-          inCaption()
-            ? { flexShrink: 0 }
-            : {
-                position: "absolute",
-                top: insets().top + islandTop,
-                left: 0,
-                right: 0,
+          props.inline
+            ? {
                 alignItems: "center",
-                zIndex: layer.island,
-                pointerEvents: "box-none",
+                flexShrink: 0,
+                paddingVertical: view() ? space[4] : 0,
+                backgroundColor: c().canvas,
               }
+            : inCaption()
+              ? { flexShrink: 0 }
+              : {
+                  position: "absolute",
+                  top: insets().top + islandTop,
+                  left: 0,
+                  right: 0,
+                  alignItems: "center",
+                  zIndex: layer.island,
+                  pointerEvents: "box-none",
+                }
         }
       >
         <If when={view()}>
@@ -257,7 +265,11 @@ export function Island(props: {
                   style={{
                     ...row,
                     gap: space[8],
-                    maxWidth: inCaption() ? islandWidth : undefined,
+                    maxWidth: props.phone
+                      ? width()
+                      : inCaption()
+                        ? islandWidth
+                        : undefined,
                     // Classic stays a 24px control inside the bar, still taller
                     // than the 18px line. The float sizes to the line.
                     height: inCaption() ? control.sm : floatHeight(),
@@ -278,7 +290,12 @@ export function Island(props: {
                   }}
                 >
                   <StatusDot testID="island-mark" color={c().brand} />
-                  <Label variant="small" weight={weight.medium} lines={1}>
+                  <Label
+                    variant="small"
+                    weight={weight.medium}
+                    lines={1}
+                    style={{ flexShrink: 1, minWidth: 0 }}
+                  >
                     {lead()}
                   </Label>
                   <If

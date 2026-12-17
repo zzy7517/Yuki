@@ -183,6 +183,22 @@ export interface ProjectView {
   directories?: ProjectDirectoryView[];
   /** The id of the directory `path` names; null while the project has none. Absent from an older host. */
   primaryDirectoryId?: string | null;
+  /**
+   * The project's Leader: the agent a message that names nobody goes to, in every chat of the
+   * project. Null until one is chosen (a project that was made without one, or one whose old
+   * stewards could not be read as a single agent). Absent from a host older than this field.
+   */
+  leaderAgentId?: string | null;
+  /**
+   * Whether the project's agents are told, at the start of a turn of their own, of the task
+   * reports they have not seen. Off by default. Absent from an older host.
+   */
+  shareReports?: boolean;
+  /**
+   * The project's main chat: the one a click on the project opens, with the Leader. Null until
+   * its first message creates it. Absent from an older host.
+   */
+  mainConversationId?: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -281,6 +297,50 @@ export interface MemberView {
   activeReplyId?: string;
 }
 
+/**
+ * How a chat is placed. `project`: one of a project's chats — its main chat or a topic — where the
+ * project's Leader answers a message that names nobody and every chat of the project shares what
+ * an agent learned in the others. `free`: a chat with one agent in that agent's own directory,
+ * which is also where a chat platform's private messages land. Absent from an older host, which
+ * the page reads by where the chat is.
+ */
+export type ConversationType = "project" | "free";
+
+/** An agent that is working in another chat of the same project just now. */
+export interface BusyView {
+  /** The chat it works in: a page can take the person there. */
+  conversationId: string;
+  /** That chat's name. */
+  name: string;
+}
+
+/** An agent at work in one chat of a project: one row for each `(project, agent)` that is busy. */
+export interface OccupancyView {
+  projectId: string;
+  agentId: string;
+  conversationId: string;
+  status: MemberStatus;
+}
+
+/**
+ * What can be done in a chat, as the host decides it. A page reads these instead of guessing from
+ * how many agents took part.
+ */
+export interface ChatAbilities {
+  /** A message sent can be edited, and the reply run again from there. */
+  edit: boolean;
+  /** Clearing the context: of this chat alone, of every chat the agent shares it with, or not here. */
+  reset: "chat" | "project" | "none";
+  /** A failed reply can be run again by its id, without losing the transcript. */
+  retry: boolean;
+  /** A slash command goes to the runtime as itself. */
+  slash: boolean;
+  /** Another agent can be chosen to answer (a free chat). */
+  switchAgent: boolean;
+  /** Other agents can be addressed in this chat. */
+  address: boolean;
+}
+
 /** One row of the conversation list. */
 export interface ConversationSummary {
   id: string;
@@ -310,6 +370,19 @@ export interface ConversationSummary {
    * and a larger group wakes nobody.
    */
   stewardId: string | null;
+  /** How the chat is placed. Absent from an older host. */
+  type?: ConversationType;
+  /** This chat is its project's main chat: the one a click on the project opens. */
+  isMain?: boolean;
+  /**
+   * This chat keeps a context of its own: it was forked from a reply, and what its agent learns
+   * here is not shared with the project's other chats.
+   */
+  ownContext?: boolean;
+  /** Who a message that names nobody goes to: the project's Leader, or a free chat's agent. `stewardId` says the same, for an older client. */
+  leaderId?: string | null;
+  /** The Leader is working in another chat of this project just now: a message that names nobody is refused until it is free. */
+  busy?: BusyView | null;
   participants: MemberView[];
   lastSeq: number;
   readSeq: number;
@@ -338,10 +411,23 @@ export interface ConversationInfo {
   archived: boolean;
   /** A member, or null for none (see `ConversationSummary.stewardId`). */
   stewardId: string | null;
+  /** As `ConversationSummary` says of each. */
+  type?: ConversationType;
+  isMain?: boolean;
+  ownContext?: boolean;
+  leaderId?: string | null;
+  /** What can be done here, as the host decides. Absent from an older host. */
+  abilities?: ChatAbilities;
   readSeq: number;
   lastSeq: number;
   createdAt: number;
   updatedAt: number;
+}
+
+/** The free chat that is the global Leader's door: its agent coordinates across projects. */
+export interface GlobalLeaderView {
+  conversationId: string;
+  agentId: string;
 }
 
 /**
@@ -462,6 +548,17 @@ export interface ConversationSections {
   info: ConversationInfo;
   members: MemberView[];
   timeline: TimelineSection;
+}
+
+/** What the `conversations` target shows beside its list. */
+export interface ConversationListSections {
+  list: ConversationSummary[];
+  archiveCounts: { chat: number; group: number };
+  settings: ChatNamingSettings;
+  /** The free chat that is the global Leader's door, or none. Absent from an older host. */
+  globalLeader?: GlobalLeaderView | null;
+  /** Every agent at work in a chat of a project. Absent from an older host. */
+  occupied?: OccupancyView[];
 }
 
 /* ------------------------------------------------------------------ agents */
@@ -1204,6 +1301,7 @@ export interface ProjectArgs {
     path: string;
     machineId?: string;
     name?: string;
+    leaderAgentId?: string;
   };
   /**
    * A directory that is there, as "Add project" gives one (Yuki's own, after orca's
@@ -1214,7 +1312,12 @@ export interface ProjectArgs {
    * `name` names a new project only; one that is there already keeps its name, and comes back if
    * it was put away. Refused with `not_found` or `not_directory` when the path is not a directory.
    */
-  add: { path: string; machineId?: string; name?: string };
+  add: {
+    path: string;
+    machineId?: string;
+    name?: string;
+    leaderAgentId?: string;
+  };
   /**
    * A new project (Yuki's own, after orca's `repos:create`): a directory `name` under
    * `parent` (read by the machine's rules, and it must be a directory there), made a git
@@ -1226,7 +1329,12 @@ export interface ProjectArgs {
    * (`git_identity_missing`), nothing is left behind: only what the call made is taken away. The
    * host's words for each are in the error's message.
    */
-  createFresh: { parent: string; name: string; machineId?: string };
+  createFresh: {
+    parent: string;
+    name: string;
+    machineId?: string;
+    leaderAgentId?: string;
+  };
   /**
    * A new name, a description (what the user wrote for the agents; empty clears it), or putting
    * the project away and bringing it back. Putting one away takes it out of the lists and
@@ -1237,8 +1345,21 @@ export interface ProjectArgs {
     name?: string;
     description?: string;
     archived?: boolean;
+    /** Whether the project's agents are told of task reports they have not seen. */
+    shareReports?: boolean;
   };
-  createEmpty: { name: string; machineId?: string };
+  createEmpty: { name: string; machineId?: string; leaderAgentId?: string };
+  /**
+   * The project's Leader: who a message that names nobody goes to, in every chat of the project.
+   * The agent has to be one there is (`unknown_agent`) and to run on the project's machine
+   * (`agent_other_machine`); a project on an SSH host needs that host up (`machine_offline`).
+   * What was already accepted keeps who it was given to; this changes what comes next.
+   */
+  setLeader: {
+    projectId: string;
+    /** The agent, or null to leave the project with none: its chats then refuse a message that names nobody (`leader_required`). */
+    agentId: string | null;
+  };
   /**
    * A directory the project works in: one that is there (found as `add` finds one, the root of a
    * work tree standing in for a subdirectory), on the project's own machine
@@ -1302,6 +1423,7 @@ export interface ProjectResults {
   createFresh: { project: ProjectView; existed: boolean };
   update: { project: ProjectView };
   createEmpty: { project: ProjectView };
+  setLeader: { project: ProjectView };
   /** `existed` when the project already worked in that directory: it lists it once. */
   addDirectory: {
     project: ProjectView;
@@ -1356,8 +1478,24 @@ export interface ConversationArgs {
      */
     directoryIds?: string[];
     name?: string;
+    /**
+     * Agents this chat opens with a record of, so the first message has somewhere to say who
+     * answered. Nobody has to be named: any agent that can work in the project can be addressed
+     * in a project chat without being listed here.
+     */
     agentIds?: string[];
+    /**
+     * For a client older than this field: the agent a message that names nobody went to. In a
+     * project that has no Leader yet it names the Leader from now on; otherwise it is only a
+     * record of who took part.
+     */
     stewardId?: string | null;
+    /**
+     * The project's main chat: the one a click on the project opens. With this set, the chat that
+     * is the project's main chat is returned, and made if the project has none. Without it, the
+     * chat is one more topic of the project.
+     */
+    main?: boolean;
   };
   /**
    * Take back a message that is still waiting for a lane. False when it is no longer held: a lane
@@ -1375,6 +1513,14 @@ export interface ConversationArgs {
     goal?: string;
     decided?: string;
     archived?: boolean;
+    /**
+     * The directories a chat of a project works in, in their order: the first is where its next
+     * turn starts. Each has to be one of the chat's project (`directory_not_in_project`), and at
+     * least one is to be named (`directories_incomplete`). Nothing that exists moves: a turn under
+     * way keeps where it started, and a task keeps the workspace it has. Absent from a host before
+     * `projects.setLeader`, which leaves the chat's directories as they were.
+     */
+    directoryIds?: string[];
   };
   /** One agent, or several at once (all join or none do); never both fields. Joining is as a member is: on the project's machine (`agent_other_machine`). */
   invite:
@@ -1391,9 +1537,17 @@ export interface ConversationArgs {
    * changes the turn in flight; `queue` waits for that reply to end and gets one of its own.
    * `clientId` makes a retry the same message.
    */
-  send: {
-    conversationId: string;
+  /**
+   * Said in one chat (`conversationId`), or to a project's main chat (`projectId` with `main`),
+   * which is made in the same step as the message when the project has none: nothing is made when
+   * the message is refused.
+   */
+  send: (
+    | { conversationId: string; projectId?: never; main?: never }
+    | { projectId: string; main: true; conversationId?: never }
+  ) & {
     text: string;
+    /** The agents the message names, by id and in the order it named them. Anyone that can work in the chat's project can be named, listed as having taken part or not. Given, only they are written to; an id that is no agent (`unknown_mention`), or one on another machine (`agent_other_machine`), refuses the whole message. Left out, the message goes to the chat's Leader (`leaderId`). */
     mentions?: string[];
     mode?: "queue" | "steer";
     /**
@@ -1464,8 +1618,18 @@ export interface ConversationArgs {
     messageId: string;
     keepMessage?: boolean;
   };
-  /** Start every member over with a clean session, adding a `context_cleared` timeline divider. */
-  resetContext: { conversationId: string };
+  /**
+   * Start the agent over with a clean session, adding a `context_cleared` timeline divider. In a
+   * chat whose agent shares what it learned with the project's other chats, the context is all
+   * of theirs together: `scope: "project"` says that was said and agreed to, and without it the
+   * call is refused (`shared_context_confirm`) with the chats it would reach.
+   */
+  resetContext: { conversationId: string; scope?: "project" };
+  /**
+   * The free chat that is the global Leader's door, or none. Only a free chat can be it; the chat
+   * itself is not copied or moved.
+   */
+  setGlobalLeader: { conversationId: string | null };
   /** Slash names for a one-seat chat: the agent's commands, plus skills a person can run. A group gets none. */
   commands: { conversationId: string };
   dictation: {
@@ -1588,7 +1752,8 @@ export interface ConversationResults {
   rewind: SendResult;
   retry: SendResult;
   retract: { retracted: boolean; message?: MessageView };
-  resetContext: { cleared: number };
+  resetContext: { cleared: number; conversations: string[] };
+  setGlobalLeader: { globalLeader: GlobalLeaderView | null };
   answerAsk: { answered: boolean };
   recall: { conversationId: string; recalled: boolean };
   deliverNow: {

@@ -17,6 +17,7 @@
 import type { ChatNamingMode, ChatNamingSettings } from "@eta/client-contracts";
 import { CHAT_NAMING_MODES } from "@eta/client-contracts";
 import type { AgentSnapshot, Agents } from "../agents";
+import type { Projects } from "../projects";
 import type { SessionRecord, Sessions } from "../sessions";
 import type { RunEnd } from "../sessions/fold";
 import type { Settings } from "../settings";
@@ -29,6 +30,7 @@ import {
   namingPrompt,
   tidyTitle,
 } from "./naming";
+import { chatType } from "./scope";
 import type { ConversationRecord, Conversations, Timeline } from "./store";
 
 /** The setting's key: `ChatNamingSettings`; the default follows the native session. */
@@ -129,6 +131,8 @@ type Tidied =
 interface TitleDeps {
   conversations: Conversations;
   timeline: Timeline;
+  /** The project each chat is in: what kind of chat it is (`scope.ts`). */
+  projects: Pick<Projects, "get">;
   agents: Agents;
   /** A turn of the host's own, for the tidy (`Sessions.oneshot`). */
   sessions: Sessions;
@@ -145,6 +149,7 @@ interface TitleDeps {
 export class ChatTitles {
   readonly #conversations: Conversations;
   readonly #timeline: Timeline;
+  readonly #projects: Pick<Projects, "get">;
   readonly #agents: Agents;
   readonly #sessions: Sessions;
   readonly #settings: Pick<Settings, "get" | "set" | "transaction">;
@@ -158,6 +163,7 @@ export class ChatTitles {
   constructor(deps: TitleDeps) {
     this.#conversations = deps.conversations;
     this.#timeline = deps.timeline;
+    this.#projects = deps.projects;
     this.#agents = deps.agents;
     this.#sessions = deps.sessions;
     this.#settings = deps.settings;
@@ -168,11 +174,23 @@ export class ChatTitles {
   }
 
   #canName(chat: ConversationRecord): boolean {
+    if (chat.kind !== "group" || chat.taskId !== undefined) return false;
+    // A chat of a project is answered by whoever is addressed in it, one turn at a time, however
+    // many agents were named there over time (`scope.ts`); any other chat follows its runtime's
+    // title only while one agent is in it.
     return (
-      chat.kind === "group" &&
-      chat.taskId === undefined &&
+      chatType(chat, this.#projects.get(chat.projectId)) === "project" ||
       this.#conversations.directChat(chat.id)
     );
+  }
+
+  /**
+   * The chat a session's title names. A session is its chat's own; an instance of an agent's
+   * context in a project belongs to none (`SessionRecord.projectId`), and the runtime titles it
+   * for the turn it was asked in, so the title names the chat of the turn it was titled in.
+   */
+  static chatOf(record: SessionRecord): string | null {
+    return record.conversationId ?? record.spokeIn ?? null;
   }
 
   /** Leave the runtime free to name a single-member chat when following it. */
@@ -180,18 +198,24 @@ export class ChatTitles {
     if (
       record.purpose !== "chat" ||
       record.taskId !== null ||
-      record.conversationId === null ||
       namingSettings(this.#settings).mode !== "session"
     )
       return false;
-    const chat = this.#conversations.get(record.conversationId);
+    const id = ChatTitles.chatOf(record);
+    // An instance of a project's context that no turn spoke in yet: its titles are read, and
+    // name the chat of the turn that makes the runtime give them.
+    if (id === null) return record.projectId !== null;
+    const chat = this.#conversations.get(id);
     return (
       chat !== undefined && chat.nameSource !== "user" && this.#canName(chat)
     );
   }
 
   fromSession(record: SessionRecord, raw: string): void {
-    const id = record.conversationId;
+    // A turn woken for a request of another agent answers as a chat of the project, and its
+    // tools act for it; a title its runtime gives is not that chat's name to take.
+    if (this.#sessions.requestOf(record) !== null) return;
+    const id = ChatTitles.chatOf(record);
     if (id === null || !this.followsSession(record)) return;
     // Older hosts gave sessions "Agent · Chat" labels. Resuming can replay that label.
     const agent = this.#agents.get(record.agentId);
@@ -249,16 +273,17 @@ export class ChatTitles {
    * gets is asked for after it, out of the call's way. The chat as it reads with the title
    * written; the tidied one, when an agent was chosen and answers, is pushed later.
    *
-   * Refused, and nothing changed, for anything but a chat of one (the only kind named this way)
-   * and for a chat whose first message gives no title: nothing said in it yet, or a picture
-   * alone. Such a chat keeps the name it has, and where that name came from.
+   * Refused, and nothing changed, for anything but a chat this way names (`#canName`: a chat of
+   * one agent's, or any chat of a project) and for a chat whose first message gives no title:
+   * nothing said in it yet, or a picture alone. Such a chat keeps the name it has, and where that
+   * name came from.
    */
   regenerate(conversationId: string): ConversationRecord {
     const conversation = this.#conversations.require(conversationId);
     if (!this.#canName(conversation))
       throw new Refusal(
         "not_a_chat",
-        "only a chat of one is named after what is said in it",
+        "only a chat of one agent's, or a chat of a project, is named after what is said in it",
       );
     const first = this.#timeline.firstUserMessage(conversationId);
     const title = first === undefined ? undefined : deriveFromMessage(first);

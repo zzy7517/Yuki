@@ -5,7 +5,7 @@
  */
 import type { ConversationSummary } from "@eta/client-contracts";
 import { WireError } from "@eta/client-contracts/wire";
-import type { Point } from "nsh";
+import type { JSX, Point } from "nsh";
 import { signal, View } from "nsh";
 import { ActionItem, Button, Label, Modal, row } from "../components";
 import { FieldDialog } from "../components/field-dialog";
@@ -16,7 +16,14 @@ import { control, shadow, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
 import { useHost } from "../services/host";
 import { NotificationPreferences } from "../services/notification-preferences";
-import { problemText } from "../services/problem-text";
+import { logProblem, problemText } from "../services/problem-text";
+import { hasLeader, leaderOf } from "../services/conversation-kind";
+import { leaderRefusal } from "../services/leader-refusal";
+import {
+  namedList,
+  ResetProjectDialog,
+  resetRefusalText,
+} from "../pages/chat/reset-project-dialog";
 import { openReplies } from "./group-sections";
 
 const menuWidth = 188;
@@ -37,6 +44,10 @@ export function GroupMenu(props: {
   /** Archives the group: at once when no reply of its members is open, else after `ArchiveGroup` asked. */
   onArchive: () => void;
   onResetContext: () => void;
+  /** The chat works in folders of its own (a project's chat on this host): the way to change them. */
+  onDirectories?: () => void;
+  /** What stands first in the menu: a project's own choices, for its row in the rail. */
+  project?: JSX.Element;
 }) {
   const c = colors();
   const host = useHost();
@@ -50,7 +61,12 @@ export function GroupMenu(props: {
   const renamable = () =>
     host.can("conversations.regenerateName") &&
     props.group.kind === "group" &&
-    props.group.participants.length === 1;
+    // An older host named a chat of one by what was said in it. This one names only a chat
+    // whose context is its own (a free chat, a topic forked from a reply), never the main chat.
+    (props.group.type === undefined
+      ? props.group.participants.length === 1
+      : !props.group.isMain &&
+        (props.group.type === "free" || props.group.ownContext === true));
   /** Takes the chat's name from its content again: the host derives a title and tidies it once. */
   function regenerate() {
     props.onClose();
@@ -113,6 +129,7 @@ export function GroupMenu(props: {
         }
         trigger={<View style={{ width: 1, height: 1 }} />}
       >
+        {props.project}
         <ActionItem
           label={uiText("renameGroupMenu")}
           disabled={!editable()}
@@ -129,6 +146,12 @@ export function GroupMenu(props: {
           disabled={!editable()}
           onSelect={props.onResetContext}
         />
+        <If when={props.onDirectories}>
+          <ActionItem
+            label={uiText("topicDirectories")}
+            onSelect={() => props.onDirectories?.()}
+          />
+        </If>
         <ActionItem
           label={uiText(muted() ? "unmuteChat" : "muteChat")}
           onSelect={() => notes.setMuted(props.group.id, !muted())}
@@ -334,7 +357,16 @@ export function ArchiveGroup(props: {
   );
 }
 
-/** Asks before every member of a group starts over with an empty context. */
+/**
+ * Asks before a chat's context is cleared. In a project's chat (this host's version) what an
+ * agent learned is one context across the project's topics: the host refuses a bare clear with
+ * the topics it would reach (`shared_context_confirm`), the dialog then names every agent whose
+ * context the clearing reaches and every topic, and "Clear all" sends the clear again for the
+ * project. The call is read here itself, not through `host.action` (which only says a failure in
+ * the error bar and answers nothing): a refusal that asks for agreement keeps the dialog open
+ * with the scope shown, any other is said in the dialog, and it closes only once the context is
+ * cleared.
+ */
 export function ResetGroupContext(props: {
   group: ConversationSummary;
   phone?: boolean;
@@ -342,76 +374,132 @@ export function ResetGroupContext(props: {
 }) {
   const host = useHost();
   const busy = signal(false);
+  const failure = signal("");
   const running = () => openReplies(props.group);
-  async function reset() {
+  /**
+   * The other topics of the project the agents' context is shared with, when the host asks for
+   * them to be agreed to first: named in the dialog, and the clear goes out again for the project.
+   */
+  const shared = signal<string[] | undefined>(undefined);
+  /** A project's chat on this host: what its agents learned is one context across the topics. */
+  const projectChat = () => hasLeader(host) && props.group.type === "project";
+  /** Every agent whose context the clearing reaches: each that took part in the chat. */
+  const agents = () => {
+    const tookPart = props.group.participants.map((one) => one.agentId);
+    const leader = leaderOf(props.group);
+    return tookPart.length ? tookPart : leader ? [leader] : [];
+  };
+  const agentNames = () => agents().map((id) => host.agent(id)?.name ?? id);
+  async function reset(scope?: "project") {
     if (busy() || running() > 0) return;
     busy.set(true);
-    const result = await host.action(() =>
-      host.call("conversations", "resetContext", {
+    failure.set("");
+    let cleared = false;
+    try {
+      await host.call("conversations", "resetContext", {
         conversationId: props.group.id,
-      }),
-    );
-    busy.set(false);
-    if (result !== undefined) props.onClose();
+        ...(scope ? { scope } : {}),
+      });
+      cleared = true;
+    } catch (problem) {
+      logProblem(problem);
+      const refused = leaderRefusal(problem);
+      if (refused?.code === "shared_context_confirm")
+        shared.set(refused.conversations);
+      else failure.set(resetRefusalText(problem, host.names));
+    } finally {
+      busy.set(false);
+    }
+    if (!cleared) return;
+    showToast({ title: uiText("contextClearedToast") });
+    props.onClose();
   }
-  const body = () => (
-    <>
-      <Label variant="small" tone="muted">
-        {uiText("resetContextBody")}
-      </Label>
-      <If when={running() > 0}>
-        <Label variant="small" tone="warning">
-          {uiText("resetContextRunning")}
+  /** The first question: this chat's context, and that in a project's chat it is shared. */
+  const ask = () => {
+    const body = () => (
+      <>
+        <Label variant="small" tone="muted">
+          {uiText("resetContextBody")}
         </Label>
-      </If>
-    </>
-  );
-  const actions = (size: number) => (
-    <>
-      <Button
-        label={uiText("cancel")}
-        exit
-        size={size}
-        disabled={busy()}
-        onPress={props.onClose}
-      />
-      <Button
-        label={uiText("resetContextConfirm")}
-        tone="danger"
-        size={size}
-        busy={busy()}
-        disabled={running() > 0}
-        onPress={() => void reset()}
-      />
-    </>
-  );
-  return (
-    <Modal
-      title={uiText("resetContextTitle", { name: props.group.name })}
-      phone={props.phone}
-      sheet={props.phone}
-      plainSheetHeader={props.phone}
-      overPhoneNavigation
-      hideHeader={props.phone}
-      compact={!props.phone}
-      titleWeight={weight.regular}
-      dismissible={!busy()}
-      onClose={props.onClose}
-    >
-      <View style={{ paddingTop: space[8], gap: space[8] }}>
-        {body()}
-        <View
-          style={{
-            ...row,
-            gap: space[8],
-            justifyContent: "flex-end",
-            paddingTop: space[12],
-          }}
-        >
-          {actions(props.phone ? control.touch : control.md)}
+        <If when={projectChat()}>
+          <Label variant="small">
+            {uiText(
+              agents().length > 1 ? "resetSharedFirstMany" : "resetSharedFirst",
+              agents().length > 1
+                ? { names: namedList(agentNames()) }
+                : { name: namedList(agentNames()) },
+            )}
+          </Label>
+        </If>
+        <If when={failure()}>
+          <Label variant="small" tone="red">
+            {failure()}
+          </Label>
+        </If>
+        <If when={running() > 0}>
+          <Label variant="small" tone="warning">
+            {uiText("resetContextRunning")}
+          </Label>
+        </If>
+      </>
+    );
+    return (
+      <Modal
+        title={uiText("resetContextTitle", { name: props.group.name })}
+        phone={props.phone}
+        sheet={props.phone}
+        plainSheetHeader={props.phone}
+        overPhoneNavigation
+        hideHeader={props.phone}
+        compact={!props.phone}
+        titleWeight={weight.regular}
+        dismissible={!busy()}
+        onClose={props.onClose}
+      >
+        <View style={{ paddingTop: space[8], gap: space[8] }}>
+          {body()}
+          <View
+            style={{
+              ...row,
+              gap: space[8],
+              justifyContent: "flex-end",
+              paddingTop: space[12],
+            }}
+          >
+            <Button
+              label={uiText("cancel")}
+              exit
+              size={props.phone ? control.touch : control.md}
+              disabled={busy()}
+              onPress={props.onClose}
+            />
+            <Button
+              label={uiText("resetContextConfirm")}
+              tone="danger"
+              size={props.phone ? control.touch : control.md}
+              busy={busy()}
+              disabled={running() > 0}
+              onPress={() => void reset()}
+            />
+          </View>
         </View>
-      </View>
-    </Modal>
+      </Modal>
+    );
+  };
+  return (
+    <If when={shared() ? { topics: shared()! } : undefined} else={ask()}>
+      {(asked) => (
+        <ResetProjectDialog
+          agents={agents()}
+          topics={asked().topics}
+          phone={!!props.phone}
+          busy={busy()}
+          error={failure()}
+          onConfirm={() => void reset("project")}
+          onClose={props.onClose}
+        />
+      )}
+    </If>
   );
 }
 

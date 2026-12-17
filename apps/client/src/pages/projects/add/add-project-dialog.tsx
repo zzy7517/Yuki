@@ -4,6 +4,7 @@ import type {
   ProjectResults,
   SshHostView,
 } from "@eta/client-contracts";
+import type { JSX } from "nsh";
 import type { IconName } from "../../../components/icons";
 import type { Layout } from "../../../components";
 import { keymap } from "nsh";
@@ -46,9 +47,12 @@ import { useHostConnect } from "../../hosts/host-list";
 import { HostSelector } from "../../hosts/host-selector";
 import { SshDetailsDialog } from "../../settings/ssh/ssh-details-dialog";
 import { ForgetKeyLine } from "../../settings/ssh/forget-key";
-import { placeFailure } from "../../new-group/place-errors";
+import { placeFailure } from "../place-errors";
 import { projectFailure, type ProjectFailure } from "../project-failure";
 import { toastAddedMany, useAddProject } from "./added";
+import { LeaderField, leaderFieldHeight } from "./leader-field";
+import { hasLeader } from "../../../services/conversation-kind";
+import { rememberLeader, useProjectLeader } from "../../../services/leader";
 import { CloneStep } from "./clone-step";
 import { CreateStep } from "./create-step";
 import { FolderBrowser } from "./folder-browser";
@@ -107,9 +111,13 @@ export function AddProjectDialog(props: {
   empty?: boolean;
   onClose: () => void;
   onAdded: (id: string) => void;
+  /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
+  onCreateAgent?: (machineId: string | undefined) => void;
 }) {
   const host = useHost();
   const phone = () => props.layout === "phone";
+  /** This host makes a project with its Leader together: one is chosen as the project is. */
+  const withLeader = () => hasLeader(host);
   /** The host chosen, as the picker names it (this computer by the primary machine's id). */
   const value = signal<string | undefined>(props.machineId);
   const choices = useHostChoices();
@@ -191,8 +199,32 @@ export function AddProjectDialog(props: {
       (step() === "clone" || step() === "create") && picking()
         ? dialogHeight.browse
         : dialogHeight[step()];
-    return base + (panel() ? panelHeight : 0);
+    return (
+      base +
+      (panel() ? panelHeight : 0) +
+      (withLeader() ? leaderFieldHeight.desktop : 0)
+    );
   };
+  /**
+   * The project's Leader, chosen once for every way of adding here: the machine's agents, the
+   * last one chosen, or the first by name. None picked yet: the ways wait (and the picker
+   * offers the agent creator).
+   */
+  const leader = useProjectLeader(() => (remote() ? machineId() : undefined));
+  const leaderAgentId = () => (withLeader() ? leader.chosen() : undefined);
+  /** Whether a project can be made now: a Leader is picked, where the host has them. */
+  const leaderReady = () => !withLeader() || !!leader.chosen();
+  const leaderField = () =>
+    withLeader() ? (
+      <LeaderField
+        leader={leader}
+        machineId={place()}
+        phone={phone()}
+        onCreateAgent={
+          props.onCreateAgent ? () => props.onCreateAgent?.(place()) : undefined
+        }
+      />
+    ) : undefined;
   const title = () =>
     step() === "add"
       ? uiText("apStartTitle")
@@ -234,7 +266,7 @@ export function AddProjectDialog(props: {
     busy.set({ label });
     failure.set(undefined);
     try {
-      await adding.add(folder, machine, props.onAdded);
+      await adding.add(folder, machine, props.onAdded, leaderAgentId());
     } catch (problem) {
       busy.set(undefined);
       step.set("add");
@@ -307,12 +339,14 @@ export function AddProjectDialog(props: {
           {
             machineId: scan()!.machineId,
             path,
+            ...(leaderAgentId() ? { leaderAgentId: leaderAgentId() } : {}),
           },
         );
         first ??= result.project.id;
         count += 1;
       }
       toastAddedMany(count);
+      if (leaderAgentId()) rememberLeader(host, leaderAgentId());
       if (first !== undefined) props.onAdded(first);
       else busy.set(undefined);
     } catch (problem) {
@@ -375,18 +409,21 @@ export function AddProjectDialog(props: {
             connect={connect}
             choice={choice()}
             keeps={keeps()}
-            ready={ready()}
+            ready={ready() && leaderReady()}
             remote={remote()}
             busy={busy()}
             failure={failure()}
             active={active()}
             onWay={go}
+            leader={leaderField()}
           />
         </If>
         <If when={step() === "browse"}>
           <FolderBrowser
             machineId={place()}
             phone={phone()}
+            leading={leaderField()}
+            ready={leaderReady()}
             onPick={(folder) => void picked(folder)}
             onCancel={back}
           />
@@ -403,6 +440,8 @@ export function AddProjectDialog(props: {
             }}
             onRunning={cloning.set}
             onPicking={picking.set}
+            leading={leaderField()}
+            ready={leaderReady()}
             onCloned={(folder) =>
               void addFolder(folder, place(), uiText("apOpening"))
             }
@@ -416,6 +455,9 @@ export function AddProjectDialog(props: {
             hasBack={props.way === undefined || fromStart()}
             onBack={back}
             onPicking={picking.set}
+            leading={leaderField()}
+            ready={leaderReady()}
+            leaderAgentId={leaderAgentId()}
             onCreated={props.onAdded}
           />
         </If>
@@ -425,6 +467,8 @@ export function AddProjectDialog(props: {
             return (
               <NestedStep
                 phone={phone()}
+                leading={leaderField()}
+                ready={leaderReady()}
                 folder={found.folder}
                 repositories={found.found.repositories}
                 truncated={found.found.truncated}
@@ -685,6 +729,8 @@ function StartStep(props: {
   busy: Busy | undefined;
   failure: ProjectFailure | undefined;
   active: number;
+  /** The new project's Leader, drawn under the host. */
+  leader?: JSX.Element;
   onWay: (way: AddWay) => void;
 }) {
   const c = colors();
@@ -725,6 +771,7 @@ function StartStep(props: {
             onSettled={() => {}}
           />
         </View>
+        {props.leader}
         <If when={ssh() && !props.ready && props.keeps ? ssh() : undefined}>
           {(one) => (
             <ConnectionPanel
@@ -799,6 +846,9 @@ function NestedStep(props: {
   truncated: boolean;
   busy: Busy | undefined;
   failure: ProjectFailure | undefined;
+  /** The new projects' Leader, drawn above the list. */
+  leading?: JSX.Element;
+  ready?: boolean;
   onBack: () => void;
   onOpenFolder: () => void;
   onImport: (paths: string[]) => void;
@@ -828,6 +878,7 @@ function NestedStep(props: {
             gap: space[12],
           }}
         >
+          {props.leading}
           <Label variant="small" tone="mutedInk">
             {uiText(
               props.repositories.length === 1
@@ -960,7 +1011,7 @@ function NestedStep(props: {
         <Button
           label={uiText("apImportSeparately")}
           tone="primary"
-          disabled={none() || props.busy !== undefined}
+          disabled={none() || props.busy !== undefined || props.ready === false}
           busy={props.busy !== undefined}
           onPress={() => props.onImport(chosen().map((one) => one.path))}
         />

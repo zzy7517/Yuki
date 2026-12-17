@@ -25,7 +25,7 @@ import { shownWhile } from "../../../components/pending";
 import { control, opacity, space } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { follow, useHost } from "../../../services/host";
-import { failureText, placeFailure } from "../../new-group/place-errors";
+import { failureText, placeFailure } from "../place-errors";
 import { FolderBrowser, IconIconButton } from "./folder-browser";
 
 /** The repository's own name in a URL: the last of the path, without `.git`. */
@@ -77,6 +77,10 @@ export function CloneStep(props: {
   /** Hears whether the folder browser stands in for the form, which is taller. */
   onPicking?: (picking: boolean) => void;
   onCloned: (folder: PlaceRef) => void;
+  /** Drawn above the form: what the project is made with (its Leader). */
+  leading?: JSX.Element;
+  /** False while the form may be filled but not started (the project's Leader is not picked). */
+  ready?: boolean;
 }) {
   const host = useHost();
   const c = colors();
@@ -177,7 +181,8 @@ export function CloneStep(props: {
   const valid = () =>
     urlField.valid() &&
     parent().trim() !== "" &&
-    (!nameNeeded() || name().trim() !== "");
+    (!nameNeeded() || name().trim() !== "") &&
+    props.ready !== false;
 
   /** A name not taken in the folder, after the repository's own (which is): `name-2`, `name-3`… */
   async function freeName(base: string) {
@@ -300,6 +305,7 @@ export function CloneStep(props: {
             gap: space[16],
           }}
         >
+          {props.leading}
           <Label variant="small" tone="muted">
             {props.hostName
               ? uiText("apCloneHintHost", { name: props.hostName })

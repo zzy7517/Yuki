@@ -94,6 +94,8 @@ export interface Machine {
   addProject(input: {
     path: string;
     name?: string | undefined;
+    /** The project's Leader, when one was chosen as it was made; written if the project had none. */
+    leaderAgentId?: string | undefined;
   }): Promise<{ record: ProjectRecord; existed: boolean }>;
   /** A directory's files, relative to it, shallow ones first; `limit` stops the walk short. */
   files(
@@ -172,6 +174,9 @@ function here(deps: MachineDeps): Machine {
         // The directory as this machine spells it, read as its own path rules read it.
         path: await deps.places.directory(input.path),
         ...(input.name === undefined ? {} : { name: input.name }),
+        ...(input.leaderAgentId === undefined
+          ? {}
+          : { leaderAgentId: input.leaderAgentId }),
       }),
     workspace: workspaceFile,
     files: (path, limit, confined) =>
@@ -257,6 +262,9 @@ function there(
         path: found.root,
         repository: found.repository,
         ...(input.name === undefined ? {} : { name: input.name }),
+        ...(input.leaderAgentId === undefined
+          ? {}
+          : { leaderAgentId: input.leaderAgentId }),
       });
     },
     workspace: (op) => ssh.workspace(machineId, op),

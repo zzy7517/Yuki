@@ -77,6 +77,8 @@ export interface RefusalNames {
   agent?: (id: string) => RefusalAgent | undefined;
   machine?: (id: string) => string | undefined;
   project?: (id: string) => string | undefined;
+  /** A chat's name, for a refusal that takes the person to another topic (the Leader version). */
+  conversation?: (id: string) => string | undefined;
 }
 
 /** What the known runtimes are called, for one the machine has not named itself. */

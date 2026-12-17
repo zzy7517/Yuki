@@ -82,20 +82,16 @@ async function assertPhoneTimestamps(
     return { rowRect, titleRect, rect, ref };
   };
   /**
-   * On a phone the list is two tabs, a chat's (one member) and a group chat's (two or more). The
-   * second conversation is a group chat: it stands on the other tab, and is measured there.
+   * A chat of one and a chat of several read in one list on a phone: the list is no longer two
+   * tabs. The second conversation is a chat of several, and is measured where it stands, among
+   * the others.
    */
-  const otherTab = mode === "groups" ? 1 : -1;
-  const measured = rows.flatMap((row, i) =>
-    i === otherTab ? [] : [measure(row, stamps[i]!)],
-  );
-  if (otherTab >= 0) {
-    await app.press(locale === "zh-CN" ? "label:群聊" : "label:Group chats");
-    await app.waitFor(`label:${rows[otherTab]!.rowLabel}`);
-    // The chats are not mixed in with it.
-    expect(app.shows(`label:${rows[0]!.rowLabel}`)).toBe(false);
-    measured.push(measure(rows[otherTab]!, stamps[otherTab]!));
+  if (mode === "groups") {
+    expect(app.shows("label:群聊")).toBe(false);
+    expect(app.shows("label:Group chats")).toBe(false);
+    expect(app.count(`label:${rows[1]!.rowLabel}`)).toBe(1);
   }
+  const measured = rows.map((row, i) => measure(row, stamps[i]!));
 
   // Strictly one line (matches shortest timestamp height and unconstrained single-line reference).
   for (const { rect, ref } of measured) {
@@ -122,7 +118,7 @@ async function assertPhoneTimestamps(
 }
 
 for (const locale of ["zh-CN", "en-US"] as const) {
-  test(`phone GroupRow keeps timestamps on one line (${locale})`, async () => {
+  test(`phone chat rows keep timestamps on one line, chats and group chats alike (${locale})`, async () => {
     await assertPhoneTimestamps("groups", locale);
   });
 

@@ -1,4 +1,5 @@
 import type { MemberView, MessageView } from "@eta/client-contracts";
+import { WireError } from "@eta/client-contracts/wire";
 import {
   computed,
   mount,
@@ -10,7 +11,9 @@ import {
 } from "nsh";
 import { Button } from "../src/components";
 import { NotificationHost } from "../src/components/notifications";
-import { Composer } from "../src/pages/chat/composer";
+import { setChatOpener } from "../src/services/chat-opener";
+import { pendingMainChat } from "../src/services/conversation-kind";
+import { Composer, type AddressableAgent } from "../src/pages/chat/composer";
 import {
   discardOutgoing,
   openComposerDraft,
@@ -85,6 +88,33 @@ function Fixture() {
   const group = signal("alpha");
   const result = signal("");
   const held = signal<MessageView[]>([]);
+  // The Leader version's composer ("?leader"): the chat is a project's, `@` names every agent
+  // of the project's machine (`addressable`, Bo working in another topic just now), and the
+  // Leader is who a message that names nobody goes to. "?leader-busy": the Leader too is working
+  // in another topic. "?pending": a project's main chat before its first message, addressed to
+  // the project. "?refuse-busy": the host refuses a send with `agent_busy`. "?refuse-plain":
+  // any other failure. What a toast's "Open topic" opens, and the chat a first message made,
+  // are written out.
+  const url = UrlScheme.url() ?? "";
+  const leader = url.includes("leader") || url.includes("pending");
+  const opened = signal("");
+  setChatOpener((id) => opened.set(`opened ${id}`));
+  const removed = signal(false);
+  const addressable: AddressableAgent[] = [
+    {
+      id: "Ada",
+      name: "Ada",
+      ...(url.includes("leader-busy") ? { busyIn: "Pricing page" } : {}),
+    },
+    {
+      id: "Bo",
+      name: "Bo",
+      ...(url.includes("bo-busy") ? { busyIn: "Pricing page" } : {}),
+    },
+    { id: "Cyrus", name: "Cyrus" },
+    { id: "sam-3f9a1c2e", name: "Sam" },
+    { id: "sam-c0ffee12", name: "Sam" },
+  ];
   function queueOne() {
     held.set([
       {
@@ -161,6 +191,17 @@ function Fixture() {
           result.set("delivery failed");
           throw new Error("delivery failed");
         }
+        if (url.includes("refuse-busy")) {
+          throw new WireError("server", "Ada is working in another chat", {
+            code: "agent_busy",
+            params: {
+              agentId: "Ada",
+              conversationId: "topic-ada",
+              busy: "Ada",
+            },
+          });
+        }
+        if (url.includes("refuse-plain")) throw new Error("the host went away");
         resultBlocks.set(JSON.stringify(args.blocks));
         const sentFiles = (args.attachments as string[] | undefined) ?? [];
         resultFiles.set(
@@ -170,16 +211,26 @@ function Fixture() {
         );
         result.set(
           `sent ${JSON.stringify([
-            args.conversationId,
+            // A main chat before its first message is addressed to its project, not a chat.
+            args.conversationId ??
+              `main of ${String(args.projectId)} ${String(args.main)}`,
             args.text,
             args.mode,
             args.attachments,
-          ])}`,
+          ])}${leader ? ` mentions ${JSON.stringify(args.mentions)}` : ""}`,
         );
         // A taken send has `data`. Without it the client reads `data.held` and treats the
         // send as a failure, which is not what the host does.
-        return { message: { id: args.clientId, data: {} } };
+        return {
+          message: {
+            id: args.clientId,
+            data: {},
+            conversationId: args.conversationId ?? "new-main",
+          },
+        };
       }
+      if (action === "resetContext")
+        result.set(`reset ${JSON.stringify(args)}`);
       if (action === "recall") {
         held.set([]);
         return { recalled: !handedOn };
@@ -215,6 +266,9 @@ function Fixture() {
           label="Switch"
           onPress={() => group.set(group() === "alpha" ? "beta" : "alpha")}
         />
+        <If when={url.includes("remove-bo")}>
+          <Button label="Remove Bo" onPress={() => removed.set(true)} />
+        </If>
         <Button label="Finish upload" onPress={() => finishUpload?.()} />
         <Button label="Queue one" onPress={queueOne} />
         <Button
@@ -247,13 +301,47 @@ function Fixture() {
                   members={chatMembers}
                 />
                 <Composer
-                  id={id()}
+                  id={url.includes("pending") ? pendingMainChat("site") : id()}
                   name={id()}
-                  members={chatMembers}
+                  members={
+                    url.includes("pending")
+                      ? []
+                      : // The Leader working elsewhere is not answering here.
+                        url.includes("leader-busy")
+                        ? [
+                            {
+                              agentId: "Ada",
+                              sessionId: null,
+                              lastSeq: 0,
+                              status: "idle",
+                            },
+                          ]
+                        : chatMembers
+                  }
+                  leader={leader ? "Ada" : undefined}
+                  addressable={
+                    leader
+                      ? removed()
+                        ? addressable.filter((agent) => agent.id !== "Bo")
+                        : addressable
+                      : undefined
+                  }
+                  type={leader ? "project" : undefined}
+                  busy={
+                    url.includes("leader-busy")
+                      ? { conversationId: "topic-ada", name: "Pricing page" }
+                      : undefined
+                  }
+                  canAttach={!url.includes("pending")}
+                  onSent={
+                    url.includes("pending")
+                      ? (made) => opened.set(`made ${made}`)
+                      : undefined
+                  }
                   group
                   phone={windowSize().width < 600}
                   tablet={windowSize().width === 640}
-                  writing
+                  writing={!url.includes("pending")}
                   projectId="project"
                   held={held()}
                   quote={quote()}
@@ -265,6 +353,7 @@ function Fixture() {
         <Text>{result()}</Text>
         <Text>{resultBlocks()}</Text>
         <Text>{resultFiles()}</Text>
+        <Text>{opened()}</Text>
         <NotificationHost />
       </View>
     </Host.Provider>

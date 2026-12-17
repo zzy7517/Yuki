@@ -266,10 +266,10 @@ void Promise.all([
                   layout={resolvedLayout}
                   selected={chosen()}
                   onConversation={chosen.set}
-                  onCreate={(kind, projectId) => {
+                  onCreate={(projectId) => {
                     void Storage.setItem(
                       "created",
-                      kind + ":" + (projectId ?? ""),
+                      "topic:" + (projectId ?? ""),
                     );
                   }}
                   onArchived={noop}

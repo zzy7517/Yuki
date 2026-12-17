@@ -190,29 +190,34 @@ describe("following a session in the chat list", () => {
     }
   });
 
-  it("keeps a group's name when a member's runtime sends a title", async () => {
+  it("names a project's chat from the title of the turn in it, however many agents are recorded there", async () => {
     const p = puppet("claude");
     const one = await World.start({ runtimes: registryOf(p.runtime) });
     try {
       const ada = await one.agent("Ada");
       const bob = await one.agent("Bob");
       const { project } = await one.project();
-      const group = await one.conversation(project.id, [ada.id, bob.id]);
+      // Two agents are recorded in this chat of the project, and the turn is the Leader's. A
+      // project's chat is no group of members (`docs/project-leader.md` §1.1): while it follows
+      // its session, the title of the turn in it is the chat's.
+      const topic = await one.conversation(project.id, [ada.id, bob.id]);
       p.play((emit, send) => {
-        send(claudeTitle("Private session"));
+        send(claudeTitle("Typed errors"));
         emit({ kind: "text_delta", text: "Hello", messageId: "one" });
         emit({ kind: "turn_ended", outcome: { kind: "completed" } });
       });
-      const sent = await one.send({ conversationId: group.id, text: "Hi" });
-      await one.settled(group.id, sent.message.id, "done");
-      expect(one.conversations().find((c) => c.id === group.id)?.name).toBe(
-        group.name,
+      const sent = await one.send({ conversationId: topic.id, text: "Hi" });
+      await one.settled(topic.id, sent.message.id, "done");
+      await until(
+        () =>
+          one.conversations().find((c) => c.id === topic.id)?.name ===
+          "Typed errors",
+        "the session title",
       );
     } finally {
       await one.stop();
     }
   });
-
   it.each(["off", "derived", "refined"])(
     "respects an explicit %s setting",
     async (mode) => {

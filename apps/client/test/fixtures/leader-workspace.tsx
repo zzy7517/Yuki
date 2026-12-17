@@ -1,0 +1,803 @@
+import type {
+  AgentRequestView,
+  AgentView,
+  BoardTaskView,
+  ChatAbilities,
+  ConversationInfo,
+  ConversationSections,
+  ConversationSummary,
+  MachineView,
+  MemberView,
+  MessageView,
+  ProjectView,
+} from "@eta/client-contracts";
+import { WireError } from "@eta/client-contracts/wire";
+import type { Layout } from "../../src/components";
+import type { JSX } from "nsh";
+import {
+  colorScheme,
+  mount,
+  signal,
+  Storage,
+  Text,
+  UrlScheme,
+  View,
+  windowSize,
+} from "nsh";
+import { Button, palette, Palette } from "../../src/components";
+import type { PaletteId } from "../../src/components/palettes";
+import { WindowTheme } from "../../src/components/window-style";
+import { storedPalette } from "../../src/app/appearance-preferences";
+import { Workspace } from "../../src/app/workspace";
+import { createHost, Host } from "../../src/services/host";
+
+// The whole workspace on the Leader version's host (`docs/project-leader.md`): a project's row in
+// the sidebar is its main chat, its other chats are topics under it, and a chat has no members to
+// seat or remove. The layout is the one the window's width picks, as the app does. Opened on
+// `?conversation=<id>` (or `project:<id>`, a main chat that has no chat yet). Every call is
+// written out after it, as `call:<target>.<action> <args>`; so is the address bar (`at:`), so a
+// test can see where a step went. Nothing waits for a host: the calls answer from what they were
+// asked. With "fail-first" in the address, the first message of a main chat is refused once, as a
+// host that went away would be. (Read once, here: the app's own links change the address.)
+
+const now = Date.now();
+const primary = "m-local";
+const address = UrlScheme.url() ?? "";
+
+const agent = (
+  id: string,
+  name: string,
+  extra: Partial<AgentView> = {},
+): AgentView => ({
+  id,
+  name,
+  instructions: "",
+  persona: "",
+  runtime: "codex",
+  model: "fake:model",
+  thinkingLevel: null,
+  machineId: null,
+  plugins: [],
+  skippedPlugins: [],
+  systemRole: null,
+  avatarSeed: null,
+  avatarSeeds: [],
+  home: `/home/${id}`,
+  homeProjectId: "home-" + id,
+  status: "idle",
+  createdAt: 0,
+  updatedAt: 0,
+  ...extra,
+});
+const agents: AgentView[] = [
+  agent("captain", "Captain", { systemRole: "captain" }),
+  agent("ada", "Ada"),
+  agent("ben", "Ben"),
+  // Another machine: it cannot be named in a chat of a project on this computer.
+  agent("zed", "Zed", { machineId: "m-lab" }),
+];
+const machines = [
+  { id: primary, kind: "primary", name: "This computer", status: "online" },
+  { id: "m-lab", kind: "ssh", name: "lab", status: "online" },
+] as unknown as MachineView[];
+
+const directory = (id: string, path: string) => ({
+  id,
+  machineId: primary,
+  path,
+  display: "~" + path.slice(10),
+  name: path.split("/").pop()!,
+  git: true,
+  position: 0,
+  createdAt: 0,
+  updatedAt: 0,
+});
+const project = (
+  id: string,
+  extra: Partial<ProjectView> = {},
+): ProjectView => ({
+  id,
+  machineId: primary,
+  path: `/workspace/${id}`,
+  display: `~/workspace/${id}`,
+  name: id,
+  kind: "project",
+  ownerAgentId: null,
+  archived: false,
+  directories: [directory("dir-" + id, `/workspace/${id}`)],
+  leaderAgentId: "ada",
+  shareReports: false,
+  mainConversationId: null,
+  createdAt: 0,
+  updatedAt: 0,
+  ...extra,
+});
+
+/** What a project's chat lets a page do, and what a free chat does. */
+const projectAbilities: ChatAbilities = {
+  edit: false,
+  reset: "project",
+  retry: true,
+  slash: true,
+  switchAgent: false,
+  address: true,
+};
+const freeAbilities: ChatAbilities = {
+  edit: true,
+  reset: "chat",
+  retry: true,
+  slash: true,
+  switchAgent: true,
+  address: false,
+};
+
+const member = (
+  agentId: string,
+  status: MemberView["status"] = "idle",
+): MemberView => ({ agentId, sessionId: null, lastSeq: 2, status });
+const message = (
+  conversationId: string,
+  seq: number,
+  author: "user" | "agent" | "system",
+  agentId: string | null,
+  text: string,
+  extra: Partial<MessageView> = {},
+): MessageView => ({
+  id: `${conversationId}-${seq}`,
+  conversationId,
+  seq,
+  // A system row is a notice, not a message.
+  kind: author === "system" ? "system" : "message",
+  author,
+  agentId,
+  text,
+  thinking: "",
+  status: "done",
+  revision: 1,
+  rootMessageId: null,
+  replyToId: null,
+  mentions: [],
+  createdAt: now - 1000 + seq,
+  updatedAt: now - 1000 + seq,
+  data: {},
+  ...extra,
+});
+
+const info = (
+  id: string,
+  projectId: string,
+  name: string,
+  abilities: ChatAbilities,
+  type: "project" | "free",
+  extra: Partial<ConversationInfo> = {},
+): ConversationInfo => ({
+  id,
+  projectId,
+  kind: "group",
+  name,
+  goal: "",
+  decided: "",
+  archived: false,
+  stewardId: "ada",
+  type,
+  leaderId: "ada",
+  abilities,
+  readSeq: 2,
+  lastSeq: 2,
+  createdAt: 0,
+  updatedAt: now,
+  ...extra,
+});
+const summary = (
+  of: ConversationInfo,
+  participants: MemberView[],
+  extra: Partial<ConversationSummary> = {},
+): ConversationSummary => ({
+  id: of.id,
+  projectId: of.projectId,
+  kind: "group",
+  name: of.name,
+  archived: false,
+  stewardId: of.stewardId,
+  type: of.type,
+  isMain: of.isMain,
+  leaderId: of.leaderId,
+  participants,
+  lastSeq: of.lastSeq,
+  readSeq: of.readSeq,
+  unread: 0,
+  preview: "",
+  lastMessageAt: now,
+  createdAt: 0,
+  updatedAt: now,
+  ...extra,
+});
+const sections = (
+  of: ConversationInfo,
+  participants: MemberView[],
+  messages: MessageView[],
+): ConversationSections & Record<string, unknown> => ({
+  info: of,
+  members: participants,
+  timeline: { messages, hasMore: false, held: [] },
+});
+
+// The project "site" has its main chat (three unread) and a topic; "api" has no chat yet (its
+// first message makes it); "bare" has no Leader to answer; "loose" has no folder to work in.
+// "Ada" is a free chat. The main chat's timeline holds a request from another agent.
+const mainInfo = info(
+  "main-site",
+  "site",
+  "site main",
+  projectAbilities,
+  "project",
+  {
+    isMain: true,
+  },
+);
+const topicInfo = info(
+  "topic-site",
+  "site",
+  "Pricing page",
+  projectAbilities,
+  "project",
+);
+const freeInfo = info("free-ada", "home-ada", "Ada", freeAbilities, "free");
+// "duo" works in two folders: its topic works in the second alone. "legacy" has no Leader yet
+// and a topic that already exists; "gone" has its main chat put away.
+const mainDuoInfo = info(
+  "main-duo",
+  "duo",
+  "duo main",
+  projectAbilities,
+  "project",
+  {
+    isMain: true,
+  },
+);
+const topicDuoInfo = info(
+  "topic-duo",
+  "duo",
+  "On B only",
+  projectAbilities,
+  "project",
+  {
+    directoryIds: ["dir-b"],
+  },
+);
+const legacyInfo = info(
+  "topic-legacy",
+  "legacy",
+  "Legacy topic",
+  projectAbilities,
+  "project",
+  { stewardId: null, leaderId: null },
+);
+const goneInfo = info(
+  "main-gone",
+  "gone",
+  "gone main",
+  projectAbilities,
+  "project",
+  {
+    isMain: true,
+    archived: true,
+  },
+);
+const mainMembers = address.includes("new-leader")
+  ? [{ ...member("ben"), sessionId: "session-ben" }]
+  : [member("ada"), member("ben")];
+const topicMembers = [member("ben", "working")];
+const freeMembers = [member("ada")];
+const askRow = message("main-site", 3, "system", null, "", {
+  data: { event: "agent_request", requestId: "r1" },
+});
+
+const request: AgentRequestView = {
+  id: "r1",
+  kind: "consult",
+  status: "answered",
+  text: "What does the header chip do on hover?",
+  result: "It goes from muted to ink, with no fill.",
+  detail: null,
+  from: {
+    agentId: "ben",
+    projectId: "site",
+    conversationId: "topic-site",
+  },
+  to: {
+    agentId: "ada",
+    projectId: "site",
+    conversationId: "main-site",
+  },
+  task: null,
+  createdAt: now - 500,
+  updatedAt: now - 100,
+};
+// With "request-working" in the address: the Leader's delegation to Ben, whose turn is under way.
+const workingRequest: AgentRequestView = {
+  id: "r2",
+  kind: "delegate",
+  status: "working",
+  text: "Draft the pricing page's copy.",
+  result: null,
+  detail: null,
+  from: {
+    agentId: "ada",
+    projectId: "site",
+    conversationId: "main-site",
+  },
+  to: {
+    agentId: "ben",
+    projectId: "site",
+    conversationId: "topic-site",
+  },
+  task: null,
+  createdAt: now - 50,
+  updatedAt: now - 40,
+};
+
+/** The pages of the chats the host had when the workspace opened. */
+const pages: Record<string, ConversationSections & Record<string, unknown>> = {
+  "main-site": sections(mainInfo, mainMembers, [
+    message("main-site", 1, "user", null, "Check the header chip."),
+    message("main-site", 2, "agent", "ada", "Looking at it now."),
+    askRow,
+  ]),
+  "topic-site": sections(topicInfo, topicMembers, [
+    message("topic-site", 1, "user", null, "What should it cost?"),
+    message("topic-site", 2, "agent", "ben", "Working on it."),
+  ]),
+  "main-duo": sections(
+    mainDuoInfo,
+    [member("ada")],
+    [
+      message("main-duo", 1, "user", null, "Both folders, please."),
+      message("main-duo", 2, "agent", "ada", "On it."),
+    ],
+  ),
+  "topic-duo": sections(
+    topicDuoInfo,
+    [],
+    [message("topic-duo", 1, "user", null, "Only B here.")],
+  ),
+  "topic-legacy": sections(
+    legacyInfo,
+    [member("ben")],
+    [message("topic-legacy", 1, "user", null, "Who answers here?")],
+  ),
+  "main-gone": sections(goneInfo, [], []),
+  "free-ada": sections(freeInfo, freeMembers, [
+    message("free-ada", 1, "user", null, "Hello."),
+    message("free-ada", 2, "agent", "ada", "Hi."),
+  ]),
+};
+
+const task = (
+  id: string,
+  number: number,
+  title: string,
+  conversationId: string,
+  projectId: string | null,
+) =>
+  ({
+    id,
+    number,
+    title,
+    status: "in_progress",
+    createdBy: { kind: "agent", agentId: "ada" },
+    assigneeAgentId: "ada",
+    conversationId,
+    projectId,
+    runStatus: null,
+    comments: 0,
+    createdAt: now - 3000,
+    updatedAt: now - 3000,
+  }) as unknown as BoardTaskView;
+const tasks: BoardTaskView[] = [
+  task("task-main", 480, "Ship the header", "main-site", "site"),
+  task("task-topic", 481, "Price the page", "topic-site", "site"),
+  task("task-api", 482, "Write the API", "elsewhere", "api"),
+];
+
+const ops = [
+  "projects.setLeader",
+  "projects.update",
+  "conversations.create",
+  "conversations.send",
+  "conversations.update",
+  "conversations.resetContext",
+  "conversations.commands",
+  "conversations.setGlobalLeader",
+  "collaboration.list",
+  "collaboration.cancel",
+];
+const home: ProjectView = {
+  id: "home-ada",
+  machineId: primary,
+  path: "/home/ada",
+  display: "/home/ada",
+  name: "Ada",
+  kind: "agent_home",
+  ownerAgentId: "ada",
+  archived: false,
+  leaderAgentId: "ada",
+  createdAt: 0,
+  updatedAt: 0,
+};
+
+function Fixture(props: { skin: PaletteId }) {
+  const host = createHost();
+  const calls = signal<string[]>([]);
+  const url = signal(UrlScheme.url() ?? "");
+  UrlScheme.on("change", () => url.set(UrlScheme.url() ?? ""));
+  const projects = signal<ProjectView[]>([
+    project("site", { mainConversationId: "main-site" }),
+    project("api"),
+    project("bare", {
+      leaderAgentId: address.includes("two-empty") ? "ada" : null,
+    }),
+    project("loose", { directories: [], path: "", display: "", machineId: "" }),
+    project("duo", {
+      mainConversationId: "main-duo",
+      directories: [
+        { ...directory("dir-a", "/workspace/duo/a"), name: "a", position: 0 },
+        { ...directory("dir-b", "/workspace/duo/b"), name: "b", position: 1 },
+      ],
+    }),
+    project("legacy", { leaderAgentId: null }),
+    project("gone", { mainConversationId: "main-gone" }),
+    home,
+  ]);
+  /** A chat nothing happened in lately: after the ones something did. */
+  const old = { lastMessageAt: 0, updatedAt: 0 };
+  const chats = signal<ConversationSummary[]>([
+    summary(mainInfo, mainMembers, { unread: 3 }),
+    summary(topicInfo, topicMembers),
+    summary(freeInfo, freeMembers),
+    // Older than "site" (which has `now`): "site" and its topic stay first in the sidebar, as
+    // its tests read.
+    summary(mainDuoInfo, [member("ada")], old),
+    summary(topicDuoInfo, [], { ...old, directoryIds: ["dir-b"] }),
+    summary(legacyInfo, [member("ben")], {
+      ...old,
+      stewardId: null,
+      leaderId: null,
+    }),
+    ...(address.includes("cold-archive")
+      ? []
+      : [summary(goneInfo, [], { ...old, archived: true })]),
+  ]);
+  /** The pages of the chats the host made while the workspace was open. */
+  const made = signal<
+    Record<string, ConversationSections & Record<string, unknown>>
+  >({});
+  const globalLeader = signal<{
+    conversationId: string;
+    agentId: string;
+  } | null>(null);
+  /** The host's requests, newest first; one taken back stays in the list as cancelled. */
+  const requests = signal<AgentRequestView[]>(
+    address.includes("request-working") ? [workingRequest, request] : [request],
+  );
+  let failed = false;
+  let topics = 0;
+  let finishFirst: (() => void) | undefined;
+  /** The topics the host made while the workspace was open, by the call's order. */
+  const madeTopics = signal<string[]>([]);
+  const target = <T,>(sections: T) => ({ sections, revisions: {}, version: 1 });
+  const sync = () =>
+    host.state.update((state) => ({
+      ...state,
+      status: "open",
+      ops,
+      targets: {
+        ...state.targets,
+        agents: target({ list: agents }),
+        ...(address.includes("new-leader")
+          ? {
+              "sessions.session-ben": target({
+                liveFacts: { goals: true },
+                nativeGoal: { objective: "BEN goal", status: "active" },
+              }),
+            }
+          : {}),
+        machines: target({ list: machines }),
+        projects: target({ list: projects() }),
+        conversations: target({
+          list: chats(),
+          archiveCounts: { chat: 0, group: 0 },
+          settings: { mode: "session", agentId: null },
+          globalLeader: globalLeader(),
+          occupied: address.includes("busy-ben")
+            ? [
+                {
+                  projectId: "site",
+                  agentId: "ben",
+                  conversationId: "topic-site",
+                  status: "working",
+                },
+              ]
+            : [],
+        }),
+        ...Object.fromEntries(
+          Object.entries(pages).map(([id, one]) => [
+            `conversations.${id}`,
+            target(one),
+          ]),
+        ),
+        tasks: target({ list: tasks }),
+        collaboration: target({ list: requests() }),
+        ...Object.fromEntries(
+          Object.entries(made()).map(([id, one]) => [
+            "conversations." + id,
+            target(one),
+          ]),
+        ),
+      },
+    }));
+  sync();
+  host.address.set({ origin: "http://example.invalid" });
+  /** A chat the host made with a message: its row, its page, and (a main chat) the project's. */
+  function makeChat(
+    id: string,
+    projectId: string,
+    name: string,
+    isMain: boolean,
+    directoryIds?: string[],
+  ) {
+    const of = info(id, projectId, name, projectAbilities, "project", {
+      isMain,
+      directoryIds,
+    });
+    const members = isMain ? [member("ada")] : [];
+    chats.update((all) => [
+      ...all,
+      summary(of, members, { lastSeq: 0, directoryIds }),
+    ]);
+    if (isMain)
+      projects.update((all) =>
+        all.map((one) =>
+          one.id === projectId ? { ...one, mainConversationId: id } : one,
+        ),
+      );
+    made.update((all) => ({ ...all, [id]: sections(of, members, []) }));
+    sync();
+    return summary(of, members);
+  }
+  host.call = async <T,>(
+    target: string,
+    action: string,
+    payload?: unknown,
+  ): Promise<T> => {
+    calls.update((all) => [
+      ...all,
+      `call:${target}.${action} ${JSON.stringify(payload) ?? ""}`,
+    ]);
+    const args = (payload ?? {}) as Record<string, unknown>;
+    if (target === "conversations" && action === "create") {
+      // "refuse-topic": the project's folders were changed elsewhere since this list was read.
+      if (address.includes("refuse-topic"))
+        throw new WireError("server", "not a folder of this project", {
+          code: "directory_not_in_project",
+          params: {
+            directoryId: String(
+              (args.directoryIds as string[] | undefined)?.[0],
+            ),
+          },
+        });
+      // A host answers `directory_not_in_project` for a folder that is not the project's.
+      const known =
+        projects().find((one) => one.id === args.projectId)?.directories ?? [];
+      for (const id of (args.directoryIds as string[] | undefined) ?? [])
+        if (!known.some((one) => one.id === id))
+          throw new WireError("server", "not a folder of this project", {
+            code: "directory_not_in_project",
+            params: { directoryId: id },
+          });
+      const id = `new-topic${topics ? `-${topics + 1}` : ""}`;
+      topics++;
+      madeTopics.update((all) => [...all, id]);
+      return {
+        conversation: makeChat(
+          id,
+          String(args.projectId),
+          "New topic",
+          false,
+          (args.directoryIds as string[] | undefined) ?? [known[0]?.id],
+        ),
+      } as T;
+    }
+    if (target === "conversations" && action === "update") {
+      // This host takes a topic's folders ("keep-folders" in the address: one that does not).
+      const current = chats().find((one) => one.id === args.conversationId);
+      if (!current) throw new WireError("server", "no such chat");
+      const directories = Array.isArray(args.directoryIds)
+        ? address.includes("keep-folders")
+          ? current.directoryIds
+          : (args.directoryIds as string[])
+        : current.directoryIds;
+      const next = { ...current, directoryIds: directories };
+      chats.update((all) =>
+        all.map((one) => (one.id === current.id ? next : one)),
+      );
+      const page =
+        made()[current.id] ??
+        pages[current.id] ??
+        sections(
+          info(
+            current.id,
+            current.projectId,
+            current.name,
+            projectAbilities,
+            "project",
+          ),
+          [],
+          [],
+        );
+      made.update((all) => ({
+        ...all,
+        [current.id]: {
+          ...page,
+          info: { ...page.info, directoryIds: directories },
+        },
+      }));
+      sync();
+      return { conversation: next } as T;
+    }
+    if (target === "conversations" && action === "send" && args.main === true) {
+      if (address.includes("fail-first") && !failed) {
+        failed = true;
+        throw new WireError("server", "the host went away");
+      }
+      // "slow-first": the answer waits, as it would on a slow link.
+      if (address.includes("slow-first") && !failed) {
+        failed = true;
+        await new Promise<void>((resolve) => {
+          finishFirst = resolve;
+        });
+        if (address.includes("late-failure"))
+          throw new WireError("server", "late rejection");
+      }
+      makeChat(
+        "new-main",
+        String(args.projectId),
+        String(args.projectId) + " main",
+        true,
+      );
+      return {
+        message: { id: args.clientId, conversationId: "new-main", data: {} },
+      } as T;
+    }
+    if (
+      target === "projects" &&
+      (action === "setLeader" || action === "update")
+    ) {
+      const { projectId: _id, ...rest } = args;
+      const fields: Partial<ProjectView> =
+        action === "setLeader" ? { leaderAgentId: String(args.agentId) } : rest;
+      projects.update((all) =>
+        all.map((one) =>
+          one.id === args.projectId ? { ...one, ...fields } : one,
+        ),
+      );
+      sync();
+      return projects().find((one) => one.id === args.projectId) as T;
+    }
+    if (target === "conversations" && action === "setGlobalLeader") {
+      const door =
+        args.conversationId == null
+          ? null
+          : { conversationId: String(args.conversationId), agentId: "ada" };
+      globalLeader.set(door);
+      sync();
+      return { globalLeader: door } as T;
+    }
+    if (target === "conversations" && action === "resetContext") {
+      // Without the scope agreed to, the host names what the clear would reach.
+      if (args.scope !== "project")
+        throw new WireError("server", "Confirm the scope first", {
+          code: "shared_context_confirm",
+          params: {
+            conversations:
+              args.conversationId === "topic-legacy"
+                ? "topic-legacy"
+                : "main-site,topic-site",
+          },
+        });
+      // "reset-busy": an agent of the chat is at work in another topic of the project.
+      if (address.includes("reset-busy"))
+        throw new WireError(
+          "server",
+          "the agent is working in a chat of this project; stop it before clearing the context",
+          { code: "busy", params: { conversationId: "main-site" } },
+        );
+      return { cleared: 2, conversations: ["main-site", "topic-site"] } as T;
+    }
+    if (target === "collaboration" && action === "cancel") {
+      // Only a request that has not ended can be taken back.
+      const one = requests().find((entry) => entry.id === args.requestId);
+      if (!one || (one.status !== "queued" && one.status !== "working"))
+        throw new WireError("server", "This request has ended", {
+          code: "request_finished",
+          params: { requestId: String(args.requestId) },
+        });
+      const now = Date.now();
+      const taken = {
+        ...one,
+        status: "cancelled" as const,
+        detail: "cancelled from the project's page",
+        updatedAt: now,
+      };
+      requests.update((all) =>
+        all.map((entry) => (entry.id === one.id ? taken : entry)),
+      );
+      sync();
+      return { request: taken } as T;
+    }
+    if (target === "conversations" && action === "commands")
+      return { commands: [], status: "ok" } as T;
+    return {} as T;
+  };
+  const layout = (): Layout =>
+    windowSize().width < 600
+      ? "phone"
+      : windowSize().width < 1200
+        ? "tablet"
+        : "desktop";
+  const noop = () => {};
+  const skin = signal(props.skin);
+  const fonts = signal({ interface: "", mono: "" });
+  const tree = () => (
+    <Host.Provider value={host}>
+      <View style={{ flex: 1 }}>
+        <Workspace
+          layout={layout()}
+          theme="light"
+          onTheme={noop}
+          paletteId="default"
+          onPalette={noop}
+          chatWidth="wide"
+          onChatWidth={noop}
+          chatRail={false}
+          onChatRail={noop}
+          onFonts={noop}
+          onConnect={noop}
+        />
+      </View>
+      <Button
+        label="Elsewhere: api main"
+        onPress={() => makeChat("new-main", "api", "api main", true)}
+      />
+      <Button
+        label="Finish first message"
+        onPress={() => {
+          finishFirst?.();
+          finishFirst = undefined;
+        }}
+      />
+      <Text>{`at:${url()}`}</Text>
+      <Text>{calls().join("\n")}</Text>
+      <Text>{`topics:${madeTopics().join(",")}`}</Text>
+      <If when={address.includes("two-empty") ? made()["new-main"] : undefined}>
+        {(chat) => <Text>{`created:${chat().info.projectId}`}</Text>}
+      </If>
+    </Host.Provider>
+  );
+  // The skin storage names (`eta.appearance.palette`), as the app wears it. The default is what
+  // the app reads without a provider of its own. The tree is made where it is put: a provider is
+  // found through the place its children were made in.
+  return skin() === "default" ? (
+    tree()
+  ) : (
+    <Palette.Provider value={() => palette(colorScheme(), skin())}>
+      <WindowTheme paletteId={skin} fonts={fonts}>
+        {tree()}
+      </WindowTheme>
+    </Palette.Provider>
+  );
+}
+
+void Storage.getItem("eta.appearance.palette")
+  .catch(() => null)
+  .then((raw) => mount(() => <Fixture skin={storedPalette(raw)} />));

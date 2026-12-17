@@ -175,6 +175,7 @@ describe("native actions on a chat member", () => {
       ).rejects.toThrow();
       await world.call("conversations", "resetContext", {
         conversationId: conversation.id,
+        scope: "project",
       });
       await expect(
         world.call("sessions", "nativeActions", { session }),

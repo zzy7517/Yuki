@@ -2,9 +2,10 @@
  * What a woken agent is told.
  *
  * Ported from eta (`apps/eta/src/conversations/briefing.ts`, 0xfe-project/eta, MIT; see
- * VENDORED.md). Changed: nothing but this notice, and the files a row carries: eta said how many
- * a row had, and here `filesOf` says of each one where it is, or that it could not be handed over
- * (`Attachments.tell`).
+ * VENDORED.md). Changed: the files a row carries — eta said how many a row had, and here
+ * `filesOf` says of each one where it is, or that it could not be handed over (`Attachments.tell`)
+ * — and that a row saying the context was cleared is the boundary of the agents it cleared only
+ * (`clearsContext`): in a project's chat the same row is in every agent's timeline.
  *
  * An agent sees the conversation through its own session, and its session only heard what was
  * said *to* it. Everything else, the user's other messages and what the other agents answered,
@@ -17,6 +18,7 @@
  * for one put to itself.
  */
 import type { AttachmentView, MessageView } from "@eta/client-contracts";
+import { clearsContext } from "./scope";
 import { IN_FLIGHT } from "./store";
 
 /** The files a row carries, as the host keeps them in its `data` (`MessageView.data`). */
@@ -74,14 +76,17 @@ export function briefing(input: {
   const fresh = input.freshSession === true;
   const earlier: string[] = [];
   let seen = input.lastSeq;
-  // A `context_cleared` system row marks a hard context boundary: nothing at or before it is
-  // replayed into a session (even after a steward switch or rewind whose `lastSeq` started at 0).
+  // A `context_cleared` system row marks a hard context boundary for the agent being told:
+  // nothing at or before it is replayed into a session (even after a steward switch or rewind
+  // whose `lastSeq` started at 0). In a project's chat it is in every agent's timeline, and is
+  // the boundary of the agents it cleared only.
   let startIndex = 0;
   for (let i = 0; i < input.rows.length; i++) {
     const row = input.rows[i]!;
     if (
       row.kind === "system" &&
       row.data.event === "context_cleared" &&
+      clearsContext(row, input.me) &&
       row.seq < input.trigger.seq
     ) {
       startIndex = i + 1;
@@ -94,7 +99,11 @@ export function briefing(input: {
   // text would never be shown once it lands. Everything after it is shown now and shown again.
   let blocked = false;
   for (const row of activeRows) {
-    if (row.kind === "system" && row.data.event === "context_cleared") {
+    if (
+      row.kind === "system" &&
+      row.data.event === "context_cleared" &&
+      clearsContext(row, input.me)
+    ) {
       if (!blocked) seen = Math.max(seen, row.seq);
       continue;
     }

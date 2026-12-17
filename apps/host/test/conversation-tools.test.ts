@@ -135,6 +135,8 @@ const conversation: ConversationRecord = {
   goal: "",
   decided: "",
   stewardId: null,
+  main: false,
+  ownContext: false,
   archived: false,
   readSeq: 0,
   lastSeq: 0,

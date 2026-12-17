@@ -181,10 +181,10 @@ describe("a reply that could not run", () => {
       runtimes: registryOf(runtimeOf("claude", WAITING)),
     });
     try {
-      const ada = await world.agent("Ada");
       const bob = await world.agent("Bob");
-      const { project } = await world.project();
-      const conversation = await world.conversation(project.id, [ada.id]);
+      // A bot is a free chat with one agent. (A project's chats have no seat: who answers them
+      // is the project's Leader's to be.)
+      const { agent: ada, conversation } = await world.freeChat("Ada");
       await refused(
         world.call("conversations", "remove", {
           conversationId: conversation.id,
@@ -240,7 +240,7 @@ describe("a reply that could not run", () => {
     }
   });
 
-  it("a chat of several takes a member in, and a steward who answers nobody when there is none", async () => {
+  it("a project's chat takes another agent's part under a reply, its Leader changes without stopping anything, and with no Leader nobody answers nobody", async () => {
     const world = await World.start({
       runtimes: registryOf(runtimeOf("claude", WAITING)),
     });
@@ -255,7 +255,8 @@ describe("a reply that could not run", () => {
       });
       await world.settled(conversation.id, sent.replies[0]!.id, "working");
       const adaSession = await world.session(conversation.id, ada.id);
-      // A second member joins under the reply in flight: it goes on, in the chat it was in.
+      // A second agent is recorded as having taken part under the reply in flight: it goes on,
+      // in the chat it was in.
       const invited = await world.call<ConversationResults["invite"]>(
         "conversations",
         "invite",
@@ -264,15 +265,21 @@ describe("a reply that could not run", () => {
       expect(
         invited.conversation.participants.map((member) => member.agentId),
       ).toEqual([ada.id, bob.id]);
-      // The seat changes hands, and nobody is stopped or rebuilt for it.
-      const moved = await world.call<ConversationResults["setSteward"]>(
-        "conversations",
-        "setSteward",
-        { conversationId: conversation.id, agentId: bob.id },
-      );
-      expect(moved.conversation.stewardId).toBe(bob.id);
+      // The Leadership changes hands, and nobody is stopped or rebuilt for it: what was accepted
+      // stays with who it was given to.
+      await world.call("projects", "setLeader", {
+        projectId: project.id,
+        agentId: bob.id,
+      });
+      expect(
+        world.conversations().find((one) => one.id === conversation.id)
+          ?.stewardId,
+      ).toBe(bob.id);
       expect(world.row(conversation.id, sent.replies[0]!.id)?.status).toBe(
         "working",
+      );
+      expect(world.row(conversation.id, sent.replies[0]!.id)?.agentId).toBe(
+        ada.id,
       );
       expect(
         world.host.store.get<{ retired: number }>(
@@ -280,7 +287,12 @@ describe("a reply that could not run", () => {
           adaSession,
         )?.retired,
       ).toBe(0);
-      // Named, the member it names answers.
+      await world.settled(conversation.id, sent.replies[0]!.id, "working");
+      await world.call("conversations", "stop", {
+        conversationId: conversation.id,
+      });
+      await world.settled(conversation.id, sent.replies[0]!.id, "stopped");
+      // Named, the agent it names answers; the new Leader answers what names nobody.
       const toBob = await world.send({
         conversationId: conversation.id,
         text: "bob?",
@@ -288,24 +300,22 @@ describe("a reply that could not run", () => {
       });
       expect(toBob.replies.map((row) => row.agentId)).toEqual([bob.id]);
       await world.settled(conversation.id, toBob.replies[0]!.id, "working");
-      // The seat cleared: a message that names nobody wakes nobody, and says so.
-      await world.call<ConversationResults["setSteward"]>(
-        "conversations",
-        "setSteward",
-        { conversationId: conversation.id, agentId: null },
-      );
       await world.call("conversations", "stop", {
         conversationId: conversation.id,
       });
-      await world.settled(conversation.id, sent.replies[0]!.id, "stopped");
       await world.settled(conversation.id, toBob.replies[0]!.id, "stopped");
-      const anyone = await world.send({
-        conversationId: conversation.id,
-        text: "anyone?",
+      // No Leader at all: a message that names nobody wakes nobody — refused whole, nothing
+      // written — and says why.
+      await world.call("projects", "setLeader", {
+        projectId: project.id,
+        agentId: null,
       });
-      expect(anyone.replies).toEqual([]);
-      expect(anyone.joined).toEqual([]);
-      expect(anyone.nobody).toBe(true);
+      const rows = world.timeline(conversation.id).length;
+      await refused(
+        world.send({ conversationId: conversation.id, text: "anyone?" }),
+        "leader_required",
+      );
+      expect(world.timeline(conversation.id)).toHaveLength(rows);
     } finally {
       await world.stop();
     }
@@ -625,9 +635,14 @@ describe("the runtime's side of a conversation", () => {
       const after = await world.session(conversation.id, agent.id);
       expect(after).toBe(before);
 
-      // Taken away: it stops being anybody's steward, a chat it was alone in is put away, and
-      // its directory stays on disk as a project.
+      // Taken away: it stops being anybody's Leader, a chat it was alone in is put away, and its
+      // directory stays on disk as a project. An agent that leads a project is not deleted while
+      // it does: the project is left to wait for a choice first.
       const solo = await world.conversation(agent.homeProjectId, [agent.id]);
+      await world.call("projects", "setLeader", {
+        projectId: conversation.projectId,
+        agentId: null,
+      });
       await world.call("agents", "delete", { agentId: agent.id });
       expect(world.agents()).toEqual([]);
       expect(world.projects()).toContainEqual(
@@ -651,8 +666,8 @@ describe("the runtime's side of a conversation", () => {
         archived: true,
       });
       expect(
-        archive()?.find((one) => one.id === conversation.id)?.stewardId,
-      ).toBeNull();
+        archive()?.find((one) => one.id === conversation.id),
+      ).toMatchObject({ stewardId: null, leaderId: null });
       await refused(
         world.call("agents", "update", { agentId: agent.id, name: "Back" }),
         "unknown_agent",

@@ -40,6 +40,11 @@ const branchHeight = "50%";
 
 export function GroupRow(props: {
   group: ConversationSummary;
+  /** A phone has no tree to show a topic's parent. */
+  project?:
+    | { topicOf: string; leader?: never }
+    | { leader: string; topicOf?: never }
+    | undefined;
   selected: boolean;
   layout: Layout;
   collapsed?: boolean;
@@ -49,6 +54,8 @@ export function GroupRow(props: {
   locate?: { id: string };
   /** A row inside a project or archived section. */
   branch?: boolean;
+  /** What the chat is besides its name (the global Leader's door), said quietly after it. */
+  note?: string;
   /** A branch's guide goes on to a sibling under the same heading. */
   continues?: boolean;
   onPress: () => void;
@@ -107,6 +114,10 @@ export function GroupRow(props: {
   const c = colors();
   const phone = () => props.layout === "phone";
   const skin = Skin();
+  const preview = () =>
+    [props.project?.topicOf, props.group.preview || props.project?.leader]
+      .filter(Boolean)
+      .join(" · ");
   const tree = () => !phone() && classic(skin());
   const branched = () => tree() && Boolean(props.branch);
   const current = () => props.selected && !archived();
@@ -206,13 +217,24 @@ export function GroupRow(props: {
             flexShrink: 0,
           }}
         >
-          <Each of={people()}>
-            {(person, index) => (
-              <View style={{ marginLeft: index() ? -space[4] : 0 }}>
-                <AgentFace id={person().agentId} size={avatar.sm} />
-              </View>
-            )}
-          </Each>
+          <If
+            when={props.project?.leader || (props.project && !people().length)}
+            else={
+              <Each of={people()}>
+                {(person, index) => (
+                  <View style={{ marginLeft: index() ? -space[4] : 0 }}>
+                    <AgentFace id={person().agentId} size={avatar.sm} />
+                  </View>
+                )}
+              </Each>
+            }
+          >
+            <Icon
+              name={props.project?.leader ? "folder" : "chat"}
+              size={icon.lg}
+              tone="mutedInk"
+            />
+          </If>
         </View>
         <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
           <Label
@@ -222,9 +244,23 @@ export function GroupRow(props: {
           >
             {props.group.name}
           </Label>
-          <Label variant="caption" tone="muted" lines={1}>
-            {props.group.preview}
-          </Label>
+          <If when={preview() || props.note}>
+            <View style={{ ...row, gap: space[4] }}>
+              <Label
+                variant="caption"
+                tone="muted"
+                lines={1}
+                style={{ flex: 1 }}
+              >
+                {preview()}
+              </Label>
+              <If when={props.note}>
+                <Label variant="caption" tone="muted" lines={1}>
+                  {props.note}
+                </Label>
+              </If>
+            </View>
+          </If>
         </View>
         <If
           when={archived()}
@@ -240,14 +276,16 @@ export function GroupRow(props: {
                   />
                 )}
               </If>
-              <Label
-                variant="caption"
-                tone="muted"
-                lines={1}
-                style={{ textAlign: "right", flexShrink: 0 }}
-              >
-                {time()}
-              </Label>
+              <If when={!props.project || props.group.lastMessageAt}>
+                <Label
+                  variant="caption"
+                  tone="muted"
+                  lines={1}
+                  style={{ textAlign: "right", flexShrink: 0 }}
+                >
+                  {time()}
+                </Label>
+              </If>
               <RowChevron />
             </>
           }
@@ -275,6 +313,11 @@ export function GroupRow(props: {
           >
             {props.group.name}
           </Label>
+          <If when={props.note}>
+            <Label variant="caption" tone="muted" lines={1}>
+              {props.note}
+            </Label>
+          </If>
           <If when={props.linkedProjects}>
             <View
               accessibilityLabel={uiText("chatLinkedProjects", {

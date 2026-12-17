@@ -62,6 +62,7 @@ describe("handing a conversation to the agent who just took the seat", () => {
     });
     const trigger = row({ id: "now", seq: 121, text: "your turn" });
     const told = messageHandoff({
+      me: "bob",
       meName: "Bob",
       rows: [...rows, trigger],
       trigger,
@@ -82,6 +83,7 @@ describe("handing a conversation to the agent who just took the seat", () => {
   it("leaves out messages from before a context clear", () => {
     const trigger = row({ id: "now", seq: 4, text: "fresh" });
     const told = messageHandoff({
+      me: "ada",
       meName: "Ada",
       rows: [
         row({ id: "u", seq: 1, text: "old secret" }),
@@ -114,6 +116,7 @@ describe("handing a conversation to the agent who just took the seat", () => {
     const trigger = row({ id: "now", seq: 1, text: "hello" });
     expect(
       messageHandoff({
+        me: "ada",
         meName: "Ada",
         rows: [trigger],
         trigger,

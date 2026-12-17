@@ -1,6 +1,7 @@
 import type {
   AgentView,
   ConversationResults,
+  GlobalLeaderView,
   InboxItemView,
   MachineView,
 } from "@eta/client-contracts";
@@ -45,11 +46,14 @@ import { useModels } from "../components/model-select";
 import { fade, fadeIn, motion, passing, pushed } from "../components/motion";
 import { projectsOf } from "../services/bindings";
 import { ChatList } from "../navigation/chat-list";
+import { setChatOpener } from "../services/chat-opener";
 import {
-  chatListTab,
-  setChatListTab,
-  type ChatListKind,
-} from "../navigation/chat-list-tab";
+  hasLeader,
+  isPendingMainChat,
+  mainChatIdOf,
+  pendingMainChat,
+  pendingProjectId,
+} from "../services/conversation-kind";
 import { createFocusAreas, FocusAreas } from "./focus-areas";
 import { chatColumnCap } from "../pages/tasks/reading-column";
 import { desktopSidebarCollapsed } from "./appearance-preferences";
@@ -70,7 +74,9 @@ import {
   rememberChatAgent,
 } from "../pages/chat/last-chat-agent";
 import { directChatArgs, planDirectChat } from "../pages/chat/start-chat";
-import { NewGroup } from "../pages/new-group";
+import { handDraft } from "../pages/chat/composer-draft";
+import { ProjectMainChat } from "../pages/chat/project-main";
+import { TopicDirectoriesDialog } from "../pages/chat/topic-directories";
 import { Onboard } from "../pages/onboarding";
 import { PhoneHostSetup } from "../pages/onboarding/phone-host-setup";
 import { Projects } from "../pages/projects/projects";
@@ -89,6 +95,8 @@ import { requestedTemplate } from "../pages/templates/link";
 import { uiText, useText } from "../i18n";
 import { useFeatures } from "../services/features";
 import { machineRefusalText } from "../services/machine-refusal";
+import { problemText } from "../services/problem-text";
+import { rememberLeader } from "../services/leader";
 import { follow, useHost } from "../services/host";
 import { dismissTop, topDismissable } from "../ui/behaviors";
 import { backAction } from "./back";
@@ -128,7 +136,18 @@ export function Workspace(props: {
   const page = signal<Page>(
     start.page === "settings" || start.page === "onboard" ? "chat" : start.page,
   );
-  const conversation = signal(start.conversation);
+  /**
+   * A project's main chat that is open before it has a chat (the Leader version): the project's
+   * id, and `conversation` is empty meanwhile. The address says it as `project:<id>`.
+   */
+  const projectChat = signal(
+    isPendingMainChat(start.conversation)
+      ? pendingProjectId(start.conversation)
+      : "",
+  );
+  const conversation = signal(
+    isPendingMainChat(start.conversation) ? "" : start.conversation,
+  );
   const mobileOpen = signal(Boolean(start.conversation));
   const collapsed = signal(false);
   const settings = signal<SettingsSection | undefined>(
@@ -248,7 +267,9 @@ export function Workspace(props: {
       showToast({ title: uiText("taskUnavailable"), tone: "red" });
       return;
     }
-    const from = conversation();
+    const from = projectChat()
+      ? pendingMainChat(projectChat())
+      : conversation();
     showTasksPage();
     openTask(id);
     taskChat.set(from);
@@ -284,7 +305,9 @@ export function Workspace(props: {
     const was = task();
     const next = taskBackStack.pop() ?? "";
     if (!next && taskChat()) {
-      open(taskChat());
+      if (isPendingMainChat(taskChat()))
+        openProject(pendingProjectId(taskChat()));
+      else open(taskChat());
       return;
     }
     // A task opened from the inbox, closed on the page that keeps its own tasks, goes back to the
@@ -320,25 +343,32 @@ export function Workspace(props: {
       void (shown ? chatPush.enter() : chatPush.leave());
     mobileOpen.set(shown);
   }
-  const newGroup = signal(false);
-  /** Which scene the dialog opens on: a group chat. A chat no longer opens this dialog. */
-  const newGroupScene = signal<ChatListKind>("group");
-  /** Preselected by the project page or the sidebar folder. */
-  const newGroupProject = signal<string | undefined>(undefined);
-  /** A direct chat waiting on the agent list (or the machine list) before it can pick someone. */
-  const pendingDirect = signal<{ projectId?: string } | undefined>(undefined);
-  /** No agent on this machine: the creator, and the chat opens once the agent exists. */
-  const chatCreator = signal<
-    { machineId?: string; projectId?: string } | undefined
+  /** A free chat waiting on the agent list (or the machine list) before it can pick someone. */
+  const pendingDirect = signal(false);
+  /** No agent on this machine: the creator, and what asked for the agent goes on once it exists. */
+  const agentCreator = signal<
+    | {
+        machineId?: string;
+        onCreated: (agent: AgentView) => void;
+      }
+    | undefined
   >(undefined);
   const startingChat = signal(false);
+  /** Opens the agent creator on a machine; `onCreated` goes on with the agent it made. */
+  function createAgent(
+    machineId: string | undefined,
+    onCreated: (agent: AgentView) => void,
+  ) {
+    if (agentCreator()) return;
+    agentCreator.set({ machineId, onCreated });
+  }
+  const primaryMachineId = () =>
+    host.list<MachineView>("machines").find((one) => one.kind === "primary")
+      ?.id;
   function directInput(projectId?: string) {
     const project = projectId
       ? host.projects().find((entry) => entry.id === projectId)
       : undefined;
-    const primaryId = host
-      .list<MachineView>("machines")
-      .find((one) => one.kind === "primary")?.id;
     const known = (name: string) =>
       host.state().targets[name] !== undefined ||
       Boolean(host.state().missing[name]);
@@ -350,7 +380,7 @@ export function Workspace(props: {
       agents: host.people(),
       rememberedId: lastChatAgent(),
       projectMachineId: project?.machineId,
-      primaryId,
+      primaryId: primaryMachineId(),
       agentsKnown: known("agents"),
       machinesKnown,
     });
@@ -372,7 +402,6 @@ export function Workspace(props: {
         directChatArgs(agentId, projectId),
       );
       rememberChatAgent(agentId);
-      setChatListTab("chat");
       open(created.conversation.id);
     } catch (problem) {
       showToast({
@@ -386,45 +415,133 @@ export function Workspace(props: {
       startingChat.set(false);
     }
   }
+  /** The project a free chat (or, on an older host, a project's chat) waits to be opened in. */
+  const pendingProject = signal<string | undefined>(undefined);
   function openDirectChat(projectId?: string) {
-    if (startingChat() || chatCreator()) return;
+    if (startingChat() || agentCreator()) return;
     const plan = directInput(projectId);
     if (plan.kind === "wait") {
-      pendingDirect.set({ projectId });
+      pendingDirect.set(true);
+      pendingProject.set(projectId);
       return;
     }
-    pendingDirect.set(undefined);
+    pendingDirect.set(false);
     if (plan.kind === "need-agent") {
-      chatCreator.set({ machineId: plan.machineId, projectId });
+      createAgent(plan.machineId, (agent) => beginDirect(agent.id, projectId));
       return;
     }
     beginDirect(plan.agentId, projectId);
   }
   // A click that landed before the agent list arrived tries again once it has.
   effect(() => {
-    const pending = pendingDirect();
-    if (!pending) return;
+    if (!pendingDirect()) return;
     host.state();
     host.people();
-    const plan = directInput(pending.projectId);
+    const projectId = pendingProject();
+    const plan = directInput(projectId);
     if (plan.kind === "wait") return;
-    const projectId = pending.projectId;
     untracked(() => {
-      pendingDirect.set(undefined);
+      pendingDirect.set(false);
+      pendingProject.set(undefined);
       if (plan.kind === "need-agent")
-        chatCreator.set({ machineId: plan.machineId, projectId });
+        createAgent(plan.machineId, (agent) =>
+          beginDirect(agent.id, projectId),
+        );
       else beginDirect(plan.agentId, projectId);
     });
   });
-  function beginNew(scene: ChatListKind, projectId?: string) {
-    // A chat skips the wizard: one member, the default agent, and straight into the conversation.
-    if (scene === "chat") {
-      openDirectChat(projectId);
+  /**
+   * A new topic of a project, made at once: no members to pick, as anyone on the project's
+   * machine can be named in it. It works in the project's primary folder and opens. A project
+   * with several folders asks first which the topic works in (`TopicDirectoriesDialog`), the
+   * primary ticked first.
+   */
+  const startingTopic = signal(false);
+  /** The dialog on a topic's folders: one being made in a project with several folders, or one that exists. */
+  const topicFolders = signal<{ project?: string; topic?: string } | undefined>(
+    undefined,
+  );
+  async function newTopic(projectId: string) {
+    const project = host.projects().find((entry) => entry.id === projectId);
+    if (!project || startingTopic()) return;
+    if (host.state().ops.length > 0 && !host.can("conversations.create")) {
+      showToast({ title: uiText("groupsReadOnly"), tone: "red" });
       return;
     }
-    newGroupScene.set("group");
-    newGroupProject.set(projectId);
-    newGroup.set(true);
+    if ((project.directories?.length ?? 0) > 1) {
+      topicFolders.set({ project: projectId });
+      return;
+    }
+    startingTopic.set(true);
+    try {
+      const created = await host.call<ConversationResults["create"]>(
+        "conversations",
+        "create",
+        {
+          projectId,
+          directoryIds: project.directories?.length
+            ? [project.directories[0].id]
+            : undefined,
+        },
+      );
+      open(created.conversation.id);
+    } catch (problem) {
+      showToast({
+        title: uiText("chatDidNotOpen"),
+        body:
+          machineRefusalText(problem, host.names) ??
+          (problem instanceof Error ? problem.message : String(problem)),
+        tone: "red",
+      });
+    } finally {
+      startingTopic.set(false);
+    }
+  }
+  /**
+   * New chat: a free chat with the default agent, or (with a project) a topic of it. On an
+   * older host a project's "+" makes a chat with the default agent in it, as it did: a chat
+   * there needs a steward to answer.
+   */
+  function createChat(projectId?: string) {
+    if (projectId && hasLeader(host)) void newTopic(projectId);
+    else openDirectChat(projectId);
+  }
+  /**
+   * A project's name pressed: its main chat opens. Where the project has none yet (this host's
+   * version), the chat page opens on the Leader with the composer, and nothing is made until the
+   * first message; on an older host the project's page opens.
+   */
+  function openProject(projectId: string) {
+    if (!hasLeader(host)) {
+      manage({ id: projectId, n: Date.now() });
+      return;
+    }
+    const project = host.projects().find((entry) => entry.id === projectId);
+    if (!project) return;
+    const main = mainChatIdOf(project, host.conversations());
+    if (main) {
+      open(main);
+      return;
+    }
+    openTask("");
+    page.set("chat");
+    if (narrowTree()) narrowCollapsed.set(true);
+    projectChat.set(projectId);
+    conversation.set("");
+    showConversation(true);
+    link("chat", `project:${projectId}`);
+  }
+  /** A project's page, opened from wherever its settings are asked for. */
+  const managed = signal<{ id: string; n: number } | undefined>(undefined);
+  function manage(request: { id: string; n: number }) {
+    openTask("");
+    settings.set(undefined);
+    settingsPush.settle();
+    chatPush.settle();
+    page.set("projects");
+    mobileOpen.set(false);
+    link("projects");
+    managed.set(request);
   }
   /** The template gallery, open on a template id ("" for none in particular). */
   const templateGallery = signal<string | undefined>(undefined);
@@ -477,17 +594,27 @@ export function Workspace(props: {
       icon: "settings",
       run: () => showSettings(),
     });
+    // The global Leader's door, where the host has one: a way to it from anywhere (§4).
+    const door = host.section<GlobalLeaderView | null>(
+      "conversations",
+      "globalLeader",
+    );
+    if (door?.conversationId)
+      out.push({
+        id: "global-leader",
+        label: `${uiText("globalLeaderEntry")} · ${
+          host.conversation(door.conversationId)?.name ??
+          host.agent(door.agentId)?.name ??
+          ""
+        }`,
+        icon: "chat",
+        run: () => open(door.conversationId!),
+      });
     out.push({
       id: "new-group",
       label: text("newGroup"),
       icon: "plus",
-      run: () => beginNew("chat"),
-    });
-    out.push({
-      id: "new-group-chat",
-      label: text("newGroupChat"),
-      icon: "plus",
-      run: () => beginNew("group"),
+      run: () => createChat(),
     });
     return out;
   };
@@ -527,7 +654,13 @@ export function Workspace(props: {
         );
         setup.set(next.page === "onboard");
         settings.set(next.page === "settings" ? "Agents" : undefined);
-        conversation.set(next.conversation);
+        if (isPendingMainChat(next.conversation)) {
+          projectChat.set(pendingProjectId(next.conversation));
+          conversation.set("");
+        } else {
+          projectChat.set("");
+          conversation.set(next.conversation);
+        }
         showConversation(Boolean(next.conversation));
       }),
     );
@@ -574,11 +707,28 @@ export function Workspace(props: {
     );
   // The groups opened before this one, newest last: archiving the open group goes back to them.
   const previous: string[] = [];
+  /** The main chats whose page-draft was handed over in this run: asked of the storage once each. */
+  const handed = new Set<string>();
+  /**
+   * The main chat a project's page waited for exists, made here or from another window: that page
+   * gives way to the chat. Only the page moves: where it is what is shown the chat takes its
+   * place (the address with it); on another page, under the settings, or over the list on a
+   * phone, the chat is only the one the chat column shows when the person comes back to it. A
+   * task, another page and another chat stay as they are (§4: explicit navigation is not
+   * swallowed by the main chat).
+   */
+  function mainChatMade(projectId: string, made: string) {
+    if (projectChat() !== projectId) return;
+    projectChat.set("");
+    conversation.set(made);
+    if (page() === "chat" && (!phone() || mobileOpen())) link("chat", made);
+  }
   function open(id: string) {
     openTask("");
     page.set("chat");
     if (narrowTree()) narrowCollapsed.set(true);
     if (conversation() && conversation() !== id) previous.push(conversation());
+    projectChat.set("");
     conversation.set(id);
     showConversation(true);
     link("chat", id);
@@ -623,7 +773,34 @@ export function Workspace(props: {
     mobileOpen.set(false);
     link(next);
   }
+  setChatOpener(open);
   const activeId = () => conversation();
+  /**
+   * An agent made from a project's chat (where there was nobody to choose a Leader from): it
+   * becomes that project's Leader, and the one the next project opens with.
+   */
+  const makeLeader = (projectId: string | undefined, agent: AgentView) => {
+    if (!projectId) return;
+    void host
+      .call("projects", "setLeader", { projectId, agentId: agent.id })
+      .then(() => rememberLeader(host, agent))
+      .catch((problem: unknown) => {
+        showToast({
+          title: uiText("leaderChangeFailed"),
+          body: problemText(problem, host.names),
+          tone: "red",
+        });
+      });
+  };
+  /** The agent creator, for a project's chat whose machine has no agent to be its Leader. */
+  const createLeaderAgent = (machineId: string | undefined) =>
+    createAgent(machineId, (agent) =>
+      makeLeader(
+        projectChat() || host.conversation(conversation())?.projectId,
+        agent,
+      ),
+    );
+  const toProjectSettings = (id: string) => manage({ id, n: Date.now() });
   function leaveUnavailableChat() {
     const next = host
       .conversations()
@@ -688,10 +865,50 @@ export function Workspace(props: {
         setup.set(true);
     }
     const all = host.conversations();
+    /**
+     * The main chat a project's page waited for before its first message: the page gives way to
+     * that chat the moment the project names one (made here, or from another window), and to the
+     * list if the project is gone. What was kept under the page's name is the chat's own from
+     * then on (`handDraft`), whoever made the chat and wherever the person is.
+     */
+    const pending = projectChat();
+    const from = host.address()?.origin;
+    if (host.state().targets.projects && host.state().targets.conversations) {
+      for (const project of host.projects()) {
+        const made = mainChatIdOf(project, all);
+        if (!made || !from || handed.has(made)) continue;
+        handed.add(made);
+        void handDraft(from, pendingMainChat(project.id), made);
+      }
+    }
+    if (
+      pending &&
+      host.state().ops.length > 0 &&
+      host.state().targets.projects &&
+      !hasLeader(host)
+    ) {
+      // An older host has no main chat before a chat is: the address that asks for one opens the
+      // project's page instead, and says what is missing.
+      showToast({ title: uiText("upgradeForLeader"), tone: "warning" });
+      manage({ id: pending, n: Date.now() });
+    } else if (pending && host.state().targets.projects) {
+      const project = host.projects().find((entry) => entry.id === pending);
+      const made = project && mainChatIdOf(project, all);
+      if (made) mainChatMade(pending, made);
+      else if (!project || project.archived) {
+        projectChat.set("");
+        if (phone()) showConversation(false);
+        else if (!conversation()) link("chat");
+      }
+    }
     if (
       conversation() &&
       host.state().targets.conversations &&
-      !all.some((item) => item.id === conversation())
+      !all.some((item) => item.id === conversation()) &&
+      // Archived summaries are only subscribed while the archive is expanded.
+      !host
+        .projects()
+        .some((item) => item.mainConversationId === conversation())
     ) {
       const next = phone()
         ? undefined
@@ -705,7 +922,7 @@ export function Workspace(props: {
       if (phone()) showConversation(false);
       if (!settings() && page() === "chat") link("chat", next?.id || undefined);
     }
-    if (!phone() && !conversation()) {
+    if (!phone() && !conversation() && !projectChat()) {
       const first = all.find(
         (item) =>
           item.kind === "group" &&
@@ -715,49 +932,104 @@ export function Workspace(props: {
       if (first) conversation.set(first.id);
     }
   });
-  /** The open conversation, or the empty page. */
+  /** The project whose main chat is open before it has a chat, while the host lists that project
+   * (one the address names and the host has not is nothing, until the effect above sends the
+   * page elsewhere). */
+  const pendingPage = () => {
+    const id = projectChat();
+    return id
+      ? (host.projects().find((entry) => entry.id === id) ?? undefined)
+      : undefined;
+  };
+  // In a phone chat, give the unread line space under the header so it never covers a
+  // project notice, the first message, or the button for choosing a Leader.
+  const viewingChat = () =>
+    hasLeader(host) &&
+    page() === "chat" &&
+    !settings() &&
+    (!phone() || mobileOpen());
+  const inlineStatus = () =>
+    phone() && viewingChat() && Boolean(pendingPage() || conversation());
   const chat = () => (
     <If
-      when={conversationVisible()}
+      when={pendingPage()}
       else={
-        <ConversationEmpty
-          captain={false}
-          onCreate={() => beginNew(chatListTab())}
-          onExpandList={listHidden() ? toggleList : undefined}
-          attachExpandList={attachListToggle}
-        />
+        <If
+          when={conversationVisible()}
+          else={
+            <ConversationEmpty
+              captain={false}
+              onCreate={() => createChat()}
+              onExpandList={listHidden() ? toggleList : undefined}
+              attachExpandList={attachListToggle}
+            />
+          }
+        >
+          <Each of={[shownChat()]}>
+            {(id) => (
+              <Conversation
+                id={id()}
+                caption={explorer() ? chatCaption : undefined}
+                onReadDraft={() => mobileOpen.set(true)}
+                captain={false}
+                layout={props.layout}
+                onExpandList={listHidden() ? toggleList : undefined}
+                attachExpandList={attachListToggle}
+                onPending={() => navigate("pending")}
+                onTask={openTask}
+                onTaskPage={page() === "chat" ? openChatTask : undefined}
+                onAccessLost={leaveUnavailableChat}
+                onRelatedTask={openRelatedTask}
+                contentWidth={conversationWidth()}
+                alignComposer={narrowChat()}
+                rail={props.chatRail}
+                taskId={task()}
+                onCloseTask={closeTask}
+                phoneStatus={inlineStatus() ? status : undefined}
+                onBack={phone() && page() === "chat" ? back : undefined}
+                onManageProject={toProjectSettings}
+                onCreateAgent={createLeaderAgent}
+              />
+            )}
+          </Each>
+        </If>
       }
     >
-      <Each of={[shownChat()]}>
-        {(id) => (
-          <Conversation
-            id={id()}
-            caption={explorer() ? chatCaption : undefined}
-            onReadDraft={() => mobileOpen.set(true)}
-            captain={false}
-            layout={props.layout}
-            onExpandList={listHidden() ? toggleList : undefined}
-            attachExpandList={attachListToggle}
-            onPending={() => navigate("pending")}
-            onTask={openTask}
-            onTaskPage={page() === "chat" ? openChatTask : undefined}
-            onAccessLost={leaveUnavailableChat}
-            onRelatedTask={openRelatedTask}
-            contentWidth={conversationWidth()}
-            alignComposer={narrowChat()}
-            rail={props.chatRail}
-            taskId={task()}
-            onCloseTask={closeTask}
-            onBack={phone() && page() === "chat" ? back : undefined}
-          />
-        )}
-      </Each>
+      {(project) => (
+        <Each of={[project()]} key={(item) => item.id}>
+          {(current) => {
+            const projectId = current().id;
+            return (
+              <ProjectMainChat
+                project={current()}
+                layout={props.layout}
+                onCreated={(made) => mainChatMade(projectId, made)}
+                onTask={openChatTask}
+                onManageProject={toProjectSettings}
+                onCreateAgent={createLeaderAgent}
+                phoneStatus={inlineStatus() ? status : undefined}
+                onBack={phone() && page() === "chat" ? back : undefined}
+                onExpandList={listHidden() ? toggleList : undefined}
+                attachExpandList={attachListToggle}
+                contentWidth={conversationWidth()}
+                alignComposer={narrowChat()}
+              />
+            );
+          }}
+        </Each>
+      )}
     </If>
   );
   const status = () => (
     <Island
       phone={phone()}
-      conversations={() => host.conversations()}
+      inline={inlineStatus()}
+      conversations={() => {
+        const chats = host.conversations();
+        // Keep unread counts intact. The open chat already has its own unread marker.
+        const visible = viewingChat() && !pendingPage() ? conversation() : "";
+        return visible ? chats.filter((chat) => chat.id !== visible) : chats;
+      }}
       inbox={() => host.list<InboxItemView>("inbox", "items")}
       onOpenConversation={open}
       onOpenTask={openTask}
@@ -778,10 +1050,8 @@ export function Workspace(props: {
               wordmark={classic(skin()) || !sidebar() || desktopRail()}
               collapsed={desktopRail()}
               onToggleSidebar={explorer() ? toggleSidebar : undefined}
-              createLabel={text(
-                chatListTab() === "group" ? "newGroupChat" : "newGroup",
-              )}
-              onCreate={explorer() ? () => beginNew(chatListTab()) : undefined}
+              createLabel={text("newGroup")}
+              onCreate={explorer() ? () => createChat() : undefined}
               onSearch={() => palette.set(true)}
               onAppearance={() => showSettings("Appearance")}
             >
@@ -808,9 +1078,13 @@ export function Workspace(props: {
                   page() === "chat" && !settings() ? conversation() : ""
                 }
                 onConversation={open}
-                onCreate={beginNew}
+                onCreate={createChat}
                 onArchived={leaveArchived}
                 onPalette={() => palette.set(true)}
+                project={page() === "chat" && !settings() ? projectChat() : ""}
+                onOpenProject={openProject}
+                onManageProject={(id) => manage({ id, n: Date.now() })}
+                onTopicDirectories={(id) => topicFolders.set({ topic: id })}
                 collapsed={desktopRail()}
                 fixedWidth={narrowTree() ? narrowListWidth : undefined}
                 onToggle={toggleSidebar}
@@ -864,9 +1138,13 @@ export function Workspace(props: {
                   layout={props.layout}
                   selected={conversation()}
                   onConversation={open}
-                  onCreate={beginNew}
+                  onCreate={createChat}
                   onArchived={leaveArchived}
                   onPalette={() => palette.set(true)}
+                  project={page() === "chat" ? projectChat() : ""}
+                  onOpenProject={openProject}
+                  onManageProject={(id) => manage({ id, n: Date.now() })}
+                  onTopicDirectories={(id) => topicFolders.set({ topic: id })}
                   onFold={props.layout === "tablet" ? toggleList : undefined}
                   attachFold={attachListToggle}
                 />
@@ -908,8 +1186,19 @@ export function Workspace(props: {
                 <Projects
                   layout={props.layout}
                   taskId={task()}
+                  openProject={managed()}
                   onOpenConversation={open}
-                  onNewGroup={(projectId) => beginNew("chat", projectId)}
+                  onOpenProject={openProject}
+                  onNewTopic={newTopic}
+                  onCreateAgent={(machineId, made) =>
+                    createAgent(machineId, (agent) => {
+                      // An agent made where a new project had nobody to be its Leader: the
+                      // form's picker lists it as soon as it exists, and remembers it. One made
+                      // from a project's own settings is that project's Leader (`made`).
+                      rememberLeader(host, agent);
+                      made?.(agent);
+                    })
+                  }
                   onOpenTask={openTask}
                   onRelatedTask={openRelatedTask}
                   onCloseTask={closeTask}
@@ -1038,29 +1327,17 @@ export function Workspace(props: {
               );
             }}
           </If>
-          <If when={newGroup()}>
-            <NewGroup
-              layout={props.layout}
-              scene={newGroupScene()}
-              projectId={newGroupProject()}
-              onOpen={open}
-              onClose={() => {
-                newGroup.set(false);
-                newGroupProject.set(undefined);
-              }}
-            />
-          </If>
-          <If when={chatCreator()}>
+          <If when={agentCreator()}>
             {(pending) => (
               <AgentEditor
                 phone={phone()}
                 tablet={props.layout === "tablet"}
                 machineId={pending().machineId}
-                onClose={() => chatCreator.set(undefined)}
+                onClose={() => agentCreator.set(undefined)}
                 onCreated={(agent) => {
-                  const projectId = chatCreator()?.projectId;
-                  chatCreator.set(undefined);
-                  beginDirect(agent.id, projectId);
+                  const goOn = agentCreator()?.onCreated;
+                  agentCreator.set(undefined);
+                  goOn?.(agent);
                 }}
               />
             )}
@@ -1087,6 +1364,37 @@ export function Workspace(props: {
                 newTaskProject.set("");
               }}
             />
+          </If>
+          {/* The folders a topic works in, as it is made or as it exists (§7 scenario 4: one
+              topic on A+B, another on B alone). */}
+          <If when={topicFolders()}>
+            {(asked) => {
+              const topic = () => host.conversation(asked().topic ?? "");
+              const found = () =>
+                host
+                  .projects()
+                  .find(
+                    (entry) =>
+                      entry.id === (asked().project ?? topic()?.projectId),
+                  );
+              return (
+                <If
+                  when={
+                    found() ? { project: found()!, topic: topic() } : undefined
+                  }
+                >
+                  {(one) => (
+                    <TopicDirectoriesDialog
+                      project={one().project}
+                      topic={one().topic}
+                      phone={phone()}
+                      onClose={() => topicFolders.set(undefined)}
+                      onCreated={open}
+                    />
+                  )}
+                </If>
+              );
+            }}
           </If>
           <If
             when={
@@ -1122,7 +1430,7 @@ export function Workspace(props: {
               );
             }}
           </If>
-          <If when={!islandInCaption()}>{status()}</If>
+          <If when={!islandInCaption() && !inlineStatus()}>{status()}</If>
           <If when={framed() && !nativeWindowControls ? win : undefined}>
             {(native) => <WindowResizeEdges win={native()} />}
           </If>

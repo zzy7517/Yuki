@@ -1,6 +1,6 @@
 import type { NativeUsage } from "@yuki/runtimes";
 import type { Usage } from "@eta/client-contracts";
-import type { SessionRecord } from "../sessions";
+import { type SessionRecord, spokeIn } from "../sessions";
 import { usageBetween, type UsageDelta } from "../sessions/fold";
 import type { Store, Row } from "../store";
 import type { PriceCatalog } from "./pricing";
@@ -40,7 +40,7 @@ export function charge(
     entry.at,
     record.id,
     record.agentId,
-    record.conversationId,
+    spokeIn(record),
     record.taskId,
     entry.runId,
     record.runtime,

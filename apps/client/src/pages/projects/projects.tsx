@@ -1,5 +1,5 @@
 import { projectLocation } from "./directories";
-import type { ProjectView } from "@eta/client-contracts";
+import type { AgentView, ProjectView } from "@eta/client-contracts";
 import type { JSX, Signal, ViewStyle } from "nsh";
 import type { Layout } from "../../components";
 import type { EmptyAction } from "../../components/empty-state";
@@ -38,6 +38,7 @@ import { uiText, useText } from "../../i18n";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { sshHostOf, useSshHosts } from "../../services/ssh-hosts";
+import { hasLeader } from "../../services/conversation-kind";
 import { AddProjectDialog } from "./add/add-project-dialog";
 import { projectFailure } from "./project-failure";
 import { AddProjectMenu } from "./add/add-project-menu";
@@ -119,12 +120,38 @@ export function Projects(props: {
   onCreateTask: (projectId: string) => void;
   /** One of a project's groups opened, as the sidebar opens one. */
   onOpenConversation: (id: string) => void;
-  /** A group made in a project, from its page. */
-  onNewGroup: (projectId: string) => void;
+  /** A new topic of a project, made from its page. */
+  onNewTopic: (projectId: string) => void;
+  /** A project's main chat opened: a row pressed, or a project just made (the Leader version). */
+  onOpenProject?: (projectId: string) => void;
+  /** The project whose page is to open (its settings), and when that was asked. */
+  openProject?: { id: string; n: number } | undefined;
+  /**
+   * Opens the agent creator on a machine, where there is nobody to choose a Leader from; the
+   * agent it makes (`made`) is told to the picker that asked for it.
+   */
+  onCreateAgent?: (
+    machineId: string | undefined,
+    made?: (agent: AgentView) => void,
+  ) => void;
 }) {
   const host = useHost();
   /** The project whose page is open, by id. */
   const open = signal("");
+  /**
+   * A project entered: its main chat on this host's version, its page on an older one. The
+   * page (the project's settings) is reached from a row's menu either way.
+   */
+  const enter = (id: string) => {
+    if (props.onOpenProject && hasLeader(host)) props.onOpenProject(id);
+    else open.set(id);
+  };
+  const settings = (id: string) => open.set(id);
+  effect(() => {
+    const asked = props.openProject;
+    if (asked && host.projects().some((entry) => entry.id === asked.id))
+      open.set(asked.id);
+  });
   /** The dialog from the empty state, which opens on its start. */
   const adding = signal(false);
   const list = createProjectListState();
@@ -146,9 +173,11 @@ export function Projects(props: {
           <ProjectList
             layout={props.layout}
             list={list}
-            onOpen={open.set}
+            onOpen={enter}
+            onSettings={settings}
             onAdd={() => adding.set(true)}
-            onAdded={open.set}
+            onAdded={enter}
+            onCreateAgent={props.onCreateAgent}
           />
         }
       >
@@ -164,7 +193,9 @@ export function Projects(props: {
             onLeaveTasks={props.onLeaveTasks}
             onCreateTask={() => props.onCreateTask(project().id)}
             onOpenConversation={props.onOpenConversation}
-            onNewGroup={() => props.onNewGroup(project().id)}
+            onNewTopic={() => props.onNewTopic(project().id)}
+            onOpenMainChat={() => props.onOpenProject?.(project().id)}
+            onCreateAgent={props.onCreateAgent}
           />
         )}
       </If>
@@ -172,10 +203,11 @@ export function Projects(props: {
         <AddProjectDialog
           layout={props.layout}
           empty
+          onCreateAgent={props.onCreateAgent}
           onClose={() => adding.set(false)}
           onAdded={(id) => {
             adding.set(false);
-            open.set(id);
+            enter(id);
           }}
         />
       </If>
@@ -225,11 +257,22 @@ function createProjectListState() {
 function ProjectList(props: {
   layout: Layout;
   list: ReturnType<typeof createProjectListState>;
+  /** A project entered: its main chat, or (an older host) its page. */
   onOpen: (id: string) => void;
-  /** The dialog from the empty state: a project is added, and its page opened. */
+  /** A project's page (its settings), from a row's menu. */
+  onSettings: (id: string) => void;
+  /** The dialog from the empty state: a project is added, and entered. */
   onAdd: () => void;
-  /** A project added from the header's menu; its page is opened. */
+  /** A project added from the header's menu; it is entered. */
   onAdded: (id: string) => void;
+  /**
+   * Opens the agent creator on a machine, where there is nobody to choose a Leader from; the
+   * agent it makes (`made`) is told to the picker that asked for it.
+   */
+  onCreateAgent?: (
+    machineId: string | undefined,
+    made?: (agent: AgentView) => void,
+  ) => void;
 }) {
   const host = useHost();
   const text = useText();
@@ -675,6 +718,7 @@ function ProjectList(props: {
           iconSize={phone() ? icon.md : undefined}
           trigger={{ marginLeft: space[4] }}
           onAdded={props.onAdded}
+          onCreateAgent={props.onCreateAgent}
         />
       </Header>
       <If when={phone() && searching()}>
@@ -751,7 +795,14 @@ function ProjectList(props: {
             else={
               <If
                 when={!phone()}
-                else={<PhoneRows items={listed()} onOpen={props.onOpen} />}
+                else={
+                  <PhoneRows
+                    items={listed()}
+                    onOpen={props.onOpen}
+                    onSettings={props.onSettings}
+                    onArchive={(id, archived) => void archiveOne(id, archived)}
+                  />
+                }
               >
                 <ProjectTable
                   items={listed()}
@@ -767,6 +818,7 @@ function ProjectList(props: {
                   }}
                   onToggle={toggleSelected}
                   onOpen={props.onOpen}
+                  onSettings={props.onSettings}
                   onArchive={(id, archived) => void archiveOne(id, archived)}
                 />
               </If>
@@ -775,6 +827,7 @@ function ProjectList(props: {
             <ProjectBoard
               columns={groups()}
               onOpen={props.onOpen}
+              onSettings={props.onSettings}
               onArchive={(id, archived) => void archiveOne(id, archived)}
               selected={selected()}
               onToggle={toggleSelected}
@@ -1069,6 +1122,7 @@ function RowCheck(props: {
 /** A row's menu: what can be done to the project without opening it. */
 function RowMenu(props: {
   project: ProjectView;
+  onSettings: (id: string) => void;
   onArchive: (archived: boolean) => void;
 }) {
   const c = colors();
@@ -1085,6 +1139,10 @@ function RowMenu(props: {
         }}
         triggerHoverStyle={{ backgroundColor: c().selected }}
       >
+        <ActionItem
+          label={uiText("manageProject")}
+          onSelect={() => props.onSettings(props.project.id)}
+        />
         <If
           when={props.project.archived}
           else={
@@ -1147,6 +1205,7 @@ function ProjectTable(props: {
   onSort: (field: SortField) => void;
   onToggle: (id: string) => void;
   onOpen: (id: string) => void;
+  onSettings: (id: string) => void;
   onArchive: (id: string, archived: boolean) => void;
 }) {
   const c = colors();
@@ -1260,6 +1319,7 @@ function ProjectTable(props: {
       </View>
       <RowMenu
         project={project}
+        onSettings={props.onSettings}
         onArchive={(archived) => props.onArchive(project.id, archived)}
       />
     </View>
@@ -1346,81 +1406,114 @@ function ProjectTable(props: {
   );
 }
 
-/** The list on a phone: three lines in a row, and the tasks' bar under them. */
+/** The list on a phone: three lines in a row, the tasks' bar under them, and the row's menu. */
 function PhoneRows(props: {
   items: ProjectView[];
   onOpen: (id: string) => void;
+  onSettings: (id: string) => void;
+  onArchive: (id: string, archived: boolean) => void;
 }) {
+  const c = colors();
   return (
     <Each of={props.items} key={(entry) => entry.id}>
       {(entry) => {
         const project = () => entry();
         return (
-          <PressedRow
-            label={project().name}
-            faded={project().archived}
+          <View
             style={{
+              ...row,
               alignItems: "flex-start",
-              minHeight: rowHeight.phone,
-              paddingVertical: space[12],
+              borderBottomWidth: 1,
+              borderColor: c().border,
             }}
-            onPress={() => props.onOpen(project().id)}
           >
-            <View
+            <PressedRow
+              label={project().name}
+              faded={project().archived}
               style={{
-                width: icon.lg,
-                height: icon.lg,
-                alignItems: "center",
-                justifyContent: "center",
-                marginTop: space[2],
+                alignItems: "flex-start",
+                minHeight: rowHeight.phone,
+                paddingVertical: space[12],
+                flex: 1,
+                minWidth: 0,
+                borderBottomWidth: 0,
               }}
+              onPress={() => props.onOpen(project().id)}
             >
-              <Icon
-                name={project().git === true ? "gitBranch" : "folder"}
-                size={icon.lg}
-                tone="muted"
-              />
-            </View>
-            <View style={{ flex: 1, minWidth: 0, gap: space[4] }}>
-              <View style={{ ...row, gap: space[8], alignItems: "baseline" }}>
-                <Label weight={weight.strong} lines={1} style={{ flex: 1 }}>
-                  {project().name}
+              <View
+                style={{
+                  width: icon.lg,
+                  height: icon.lg,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  marginTop: space[2],
+                }}
+              >
+                <Icon
+                  name={project().git === true ? "gitBranch" : "folder"}
+                  size={icon.lg}
+                  tone="muted"
+                />
+              </View>
+              <View style={{ flex: 1, minWidth: 0, gap: space[4] }}>
+                <View style={{ ...row, gap: space[8], alignItems: "baseline" }}>
+                  <Label weight={weight.strong} lines={1} style={{ flex: 1 }}>
+                    {project().name}
+                  </Label>
+                  {/* The count; with no task at all, the bar below says it once. */}
+                  <If when={totalOf(project()) > 0}>
+                    <Label
+                      variant="caption"
+                      tone="muted"
+                      style={{ flexShrink: 0 }}
+                    >
+                      {`${doneOf(project())}/${totalOf(project())}`}
+                    </Label>
+                  </If>
+                </View>
+                <Label variant="small" tone="muted" mono lines={1}>
+                  {projectLocation(project())}
                 </Label>
-                {/* The count; with no task at all, the bar below says it once. */}
-                <If when={totalOf(project()) > 0}>
+                <View style={{ ...row, gap: space[4], alignItems: "center" }}>
                   <Label
                     variant="caption"
                     tone="muted"
-                    style={{ flexShrink: 0 }}
+                    lines={1}
+                    style={{ flexShrink: 1 }}
                   >
-                    {`${doneOf(project())}/${totalOf(project())}`}
+                    {[
+                      kindOf(project()),
+                      relativeTime(activityOf(project())),
+                      ...(project().archived ? [uiText("archivedLabel")] : []),
+                    ].join(" · ")}
                   </Label>
-                </If>
+                  <MachineCapsule project={project()} />
+                </View>
+                <TaskProgress
+                  total={totalOf(project())}
+                  done={doneOf(project())}
+                />
               </View>
-              <Label variant="small" tone="muted" mono lines={1}>
-                {projectLocation(project())}
-              </Label>
-              <View style={{ ...row, gap: space[4], alignItems: "center" }}>
-                <Label
-                  variant="caption"
-                  tone="muted"
-                  lines={1}
-                  style={{ flexShrink: 1 }}
-                >
-                  {[
-                    kindOf(project()),
-                    relativeTime(activityOf(project())),
-                    ...(project().archived ? [uiText("archivedLabel")] : []),
-                  ].join(" · ")}
-                </Label>
-                <MachineCapsule project={project()} />
-              </View>
-              <TaskProgress
-                total={totalOf(project())}
-                done={doneOf(project())}
+            </PressedRow>
+            {/* The row's menu: its own target, as a computer's row has it. */}
+            <View
+              style={{
+                width: column.menu,
+                height: column.menu,
+                marginTop: space[20],
+                marginRight: space[8],
+                flexShrink: 0,
+              }}
+            >
+              <RowMenu
+                project={project()}
+                onSettings={props.onSettings}
+                onArchive={(archived) =>
+                  props.onArchive(project().id, archived)
+                }
               />
             </View>
-          </PressedRow>
+          </View>
         );
       }}
     </Each>
@@ -1433,6 +1526,7 @@ function BoardCard(props: {
   selected: boolean;
   onToggle: (id: string) => void;
   onOpen: (id: string) => void;
+  onSettings: (id: string) => void;
   onArchive: (archived: boolean) => void;
 }) {
   const c = colors();
@@ -1520,7 +1614,11 @@ function BoardCard(props: {
             borderRadius: radius.sm,
           }}
         />
-        <RowMenu project={props.project} onArchive={props.onArchive} />
+        <RowMenu
+          project={props.project}
+          onSettings={props.onSettings}
+          onArchive={props.onArchive}
+        />
       </View>
     </View>
   );
@@ -1532,6 +1630,7 @@ function ProjectBoard(props: {
   selected: string[];
   onToggle: (id: string) => void;
   onOpen: (id: string) => void;
+  onSettings: (id: string) => void;
   onArchive: (id: string, archived: boolean) => void;
 }) {
   const c = colors();
@@ -1600,6 +1699,7 @@ function ProjectBoard(props: {
                         selected={props.selected.includes(project().id)}
                         onToggle={props.onToggle}
                         onOpen={props.onOpen}
+                        onSettings={props.onSettings}
                         onArchive={(archived) =>
                           props.onArchive(project().id, archived)
                         }

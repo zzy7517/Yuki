@@ -87,6 +87,8 @@ export function project(
     name: id,
     kind: "project",
     ownerAgentId: null,
+    leaderAgentId: null,
+    shareReports: false,
     archived: false,
     description: "",
     directories: [directory],

@@ -1,14 +1,17 @@
 import { corner, Skin } from "../../components/window-style";
-import type { ConversationResults, MemberView } from "@eta/client-contracts";
+import type { ConversationResults } from "@eta/client-contracts";
 import { Scroll, signal, View } from "nsh";
 import { Button, colors, Icon, Label, row } from "../../components";
 import { AgentFace } from "../../components/agent-face";
+import { hint } from "../../components/controls";
 import { shownWhile } from "../../components/pending";
 import { Spinner } from "../../components/spinner";
 import { StatusDot } from "../../components/status-dot";
 import { avatar, control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { openChat } from "../../services/chat-opener";
 import { useHost } from "../../services/host";
+import type { AddressableAgent } from "./composer";
 
 function StopMemberReply(props: {
   conversationId: string;
@@ -62,12 +65,20 @@ function StopMemberReply(props: {
 export function ComposerRecipients(props: {
   phone: boolean;
   tablet: boolean;
-  members: MemberView[];
-  steward?: string | null;
+  /** Who `@` can name in this chat, the Leader among them. */
+  agents: AddressableAgent[];
+  /** The Leader: the recipient while nobody else is named. */
+  leader?: string | null;
+  occupied?:
+    | { name: string; chat: string; topic?: string | undefined }
+    | undefined;
+  unavailable?: boolean;
+  /** "Everyone" (every agent of the chat) is a choice; it is not where anyone can be named. */
+  everyone?: boolean;
   mentions: string[] | null;
   recipients: string[];
-  /** The members whose reply is still running. */
-  running: string[];
+  /** The agents whose reply is running in this chat, with the reply to stop. */
+  running: { id: string; activeReplyId?: string | undefined }[];
   names: string;
   /** Busy recipients a new message would join (steer), by name. */
   waitsFor: string;
@@ -77,17 +88,41 @@ export function ComposerRecipients(props: {
 }) {
   const skin = Skin();
   const c = colors();
-  const host = useHost();
   const expanded = signal(false);
   const collapsed = () =>
-    props.tablet && props.members.length > 3 && !expanded();
+    props.tablet && props.agents.length > 3 && !expanded();
   // With no scrollbar, a right-edge fade says the row goes on: it shows
   // while chips are hidden past the right edge.
   const viewport = signal(0);
   const content = signal(0);
   const offset = signal(0);
   const more = () => content() - offset() - viewport() > 1;
-  const everyone = () => props.mentions?.length === props.members.length;
+  const everyone = () =>
+    props.everyone === true && props.mentions?.length === props.agents.length;
+  const waiting = () =>
+    !!props.waitsFor || !!props.occupied || props.unavailable;
+  const defaultRecipient = () =>
+    props.recipients.length === 1 && props.recipients[0] === props.leader;
+  const status = () => {
+    if (props.unavailable) return uiText("chooseWhoShouldReply");
+    if (props.occupied) {
+      const { name, chat } = props.occupied;
+      return chat
+        ? uiText("recipientBusyLine", { name, chat })
+        : uiText("agentBusyOneTitle", { names: name });
+    }
+    if (props.waitsFor)
+      return uiText("waitsUntilFinishes", { names: props.waitsFor });
+    if (!props.names) return uiText("chooseWhoShouldReply");
+    if (!props.everyone) return uiText("sendingTo", { names: props.names });
+    return uiText(
+      props.recipients.length > 1 ? "recipientsReply" : "recipientReplies",
+      { names: props.names },
+    );
+  };
+  const chipHeight = () => (props.phone ? control.touch : control.md);
+  const runningIn = (id: string) =>
+    props.running.find((entry) => entry.id === id);
   return (
     <View
       style={{
@@ -101,7 +136,7 @@ export function ComposerRecipients(props: {
         style={{
           minWidth: 0,
           flex: props.phone ? undefined : 1,
-          height: control.md,
+          height: chipHeight(),
         }}
       >
         <Scroll
@@ -116,61 +151,63 @@ export function ComposerRecipients(props: {
             style={{ ...row, gap: space[4] }}
             onLayout={(event) => content.set(event.bounds.size.width)}
           >
-            <View
-              role="button"
-              accessibilityLabel={uiText("everyone")}
-              accessibilityState={{ selected: everyone() }}
-              onPress={() =>
-                props.onChangeMentions(
-                  everyone()
-                    ? null
-                    : props.members.map((member) => member.agentId),
-                )
-              }
-              hoverStyle={{ backgroundColor: c().selected }}
-              style={{
-                ...row,
-                height: control.md,
-                gap: space[4],
-                paddingLeft: space[8],
-                paddingRight: space[12],
-                flexShrink: 0,
-                borderWidth: 1,
-                borderColor: c().border,
-                // A chip here is a control's box (DESIGN §7), its tick box a checkbox's.
-                borderRadius: corner(skin(), "md"),
-                cursor: "pointer",
-              }}
-            >
+            <If when={props.everyone}>
               <View
+                role="button"
+                accessibilityLabel={uiText("everyone")}
+                accessibilityState={{ selected: everyone() }}
+                onPress={() =>
+                  props.onChangeMentions(
+                    everyone() ? null : props.agents.map((agent) => agent.id),
+                  )
+                }
+                hoverStyle={{ backgroundColor: c().selected }}
                 style={{
                   ...row,
-                  justifyContent: "center",
-                  width: icon.md,
-                  height: icon.md,
+                  height: chipHeight(),
+                  gap: space[4],
+                  paddingLeft: space[8],
+                  paddingRight: space[12],
+                  flexShrink: 0,
                   borderWidth: 1,
-                  borderColor: c().strong,
-                  borderRadius: corner(skin(), "sm"),
-                  backgroundColor: c().canvas,
+                  borderColor: c().border,
+                  // A chip here is a control's box (DESIGN §7), its tick box a checkbox's.
+                  borderRadius: corner(skin(), "md"),
+                  cursor: "pointer",
                 }}
               >
-                <If when={everyone()}>
-                  <Icon name="check" size={icon.sm} />
-                </If>
+                <View
+                  style={{
+                    ...row,
+                    justifyContent: "center",
+                    width: icon.md,
+                    height: icon.md,
+                    borderWidth: 1,
+                    borderColor: c().strong,
+                    borderRadius: corner(skin(), "sm"),
+                    backgroundColor: c().canvas,
+                  }}
+                >
+                  <If when={everyone()}>
+                    <Icon name="check" size={icon.sm} />
+                  </If>
+                </View>
+                <Label variant="small" tone="mutedInk">
+                  {uiText("everyone")}
+                </Label>
               </View>
-              <Label variant="small" tone="mutedInk">
-                {uiText("everyone")}
-              </Label>
-            </View>
+            </If>
             <Each
-              of={collapsed() ? props.members.slice(0, 3) : props.members}
-              key={(member) => member.agentId}
+              of={collapsed() ? props.agents.slice(0, 3) : props.agents}
+              key={(agent) => agent.id}
             >
-              {(member) => {
-                const id = () => member().agentId;
+              {(agent) => {
+                const id = () => agent().id;
                 const selected = () => props.recipients.includes(id());
-                const running = () => props.running.includes(id());
-                const name = () => host.agent(id())?.name ?? uiText("agent");
+                const running = () => !!runningIn(id());
+                const name = () => agent().name || uiText("agent");
+                // Keep the name visible. The tooltip and the picker give the full location.
+                const busyIn = () => agent().busyIn;
                 // The chip keeps only its border; the button fills it, padding inside, so its
                 // hover reaches the border, and the chip's corner cuts it. A running reply's
                 // stop button sits beside the button, past its right padding (the old gap),
@@ -179,19 +216,30 @@ export function ComposerRecipients(props: {
                   <View
                     style={{
                       ...row,
-                      height: control.md,
+                      height: chipHeight(),
                       paddingRight: running() ? space[4] : 0,
                       flexShrink: 0,
                       borderWidth: 1,
                       borderColor: selected() ? c().ink : c().border,
                       borderRadius: corner(skin(), "md"),
                       overflow: "hidden",
-                      backgroundColor: selected() ? c().canvas : "transparent",
+                      backgroundColor: selected()
+                        ? c().selected
+                        : "transparent",
                     }}
                   >
                     <View
                       role="button"
-                      accessibilityLabel={name()}
+                      accessibilityLabel={
+                        busyIn()
+                          ? `${name()} ${uiText("busyElsewhere", { chat: busyIn() })}`
+                          : name()
+                      }
+                      tooltip={
+                        busyIn()
+                          ? hint(uiText("busyElsewhere", { chat: busyIn() }), c)
+                          : undefined
+                      }
                       accessibilityState={{ selected: selected() }}
                       onPress={() => props.onToggleRecipient(id())}
                       hoverStyle={{ backgroundColor: c().selected }}
@@ -212,38 +260,37 @@ export function ComposerRecipients(props: {
                       <Label
                         variant="small"
                         lines={1}
-                        tone={selected() ? "ink" : "mutedInk"}
+                        tone={
+                          selected() ? "ink" : busyIn() ? "muted" : "mutedInk"
+                        }
                         weight={selected() ? weight.strong : weight.regular}
                       >
                         {running()
                           ? uiText("memberWriting", { name: name() })
                           : name()}
                       </Label>
+                      <If when={busyIn()}>
+                        <Label variant="caption" tone="blue">
+                          {uiText("recipientBusy")}
+                        </Label>
+                      </If>
                       <If when={running()}>
                         <StatusDot running color={c().blue} />
                       </If>
-                      <If when={!props.phone && id() === props.steward}>
+                      <If when={!props.phone && id() === props.leader}>
                         <Label variant="caption" tone="muted">
-                          {uiText("steward")}
+                          {uiText("leader")}
                         </Label>
                       </If>
                     </View>
-                    <If when={running()}>
-                      <Each
-                        of={
-                          member().activeReplyId
-                            ? [member().activeReplyId!]
-                            : []
-                        }
-                      >
-                        {(replyId) => (
-                          <StopMemberReply
-                            conversationId={props.conversationId}
-                            messageId={replyId()}
-                            name={name()}
-                          />
-                        )}
-                      </Each>
+                    <If when={runningIn(id())?.activeReplyId}>
+                      {(replyId) => (
+                        <StopMemberReply
+                          conversationId={props.conversationId}
+                          messageId={replyId()}
+                          name={name()}
+                        />
+                      )}
                     </If>
                   </View>
                 );
@@ -251,7 +298,7 @@ export function ComposerRecipients(props: {
             </Each>
             <If when={collapsed()}>
               <Button
-                label={`+${props.members.length - 3}`}
+                label={`+${props.agents.length - 3}`}
                 size={control.md}
                 onPress={() => expanded.set(true)}
               />
@@ -272,21 +319,31 @@ export function ComposerRecipients(props: {
           />
         </If>
       </View>
-      <View style={{ ...row, gap: space[4] }}>
-        <StatusDot color={props.waitsFor ? c().blue : c().green} />
-        <Label variant="small" tone={props.waitsFor ? "blue" : "mutedInk"}>
-          {props.waitsFor
-            ? uiText("waitsUntilFinishes", { names: props.waitsFor })
-            : props.names
-              ? uiText(
-                  props.recipients.length > 1
-                    ? "recipientsReply"
-                    : "recipientReplies",
-                  { names: props.names },
-                )
-              : uiText("chooseWhoShouldReply")}
-        </Label>
-      </View>
+      <If when={waiting() || props.everyone || !defaultRecipient()}>
+        <View style={{ ...row, gap: space[4], flexShrink: 1, minWidth: 0 }}>
+          <If when={waiting() || props.everyone}>
+            <StatusDot color={waiting() ? c().blue : c().green} />
+          </If>
+          <Label
+            style={{ flexShrink: 1, minWidth: 0 }}
+            lines={2}
+            variant="small"
+            tone={waiting() ? "blue" : "mutedInk"}
+          >
+            {status()}
+          </Label>
+          <If when={props.occupied?.topic}>
+            {(id) => (
+              <Button
+                size={props.phone ? control.touch : control.sm}
+                tone="ghost"
+                label={uiText("openTopic")}
+                onPress={() => openChat(id())}
+              />
+            )}
+          </If>
+        </View>
+      </If>
     </View>
   );
 }

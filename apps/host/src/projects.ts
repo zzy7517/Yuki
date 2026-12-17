@@ -66,6 +66,14 @@ export interface ProjectRecord {
   name: string;
   kind: "project" | "agent_home";
   ownerAgentId: string | null;
+  /**
+   * The project's Leader, on a code project: who a message that names nobody goes to, in every
+   * chat of the project. Null until one is chosen. An agent's own directory has none: its chats
+   * go to the agent they are with.
+   */
+  leaderAgentId: string | null;
+  /** Whether the agents of the project are told, at the start of a turn of their own, of the task reports they have not seen. */
+  shareReports: boolean;
   archived: boolean;
   /** What the user wrote about the project, for the agents that work in it; "" is nothing. */
   description: string;
@@ -78,7 +86,7 @@ export interface ProjectRecord {
 }
 
 const COLUMNS =
-  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at";
+  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports";
 
 const DIRECTORY_COLUMNS = "id, machine_id, path, git, created_at, updated_at";
 
@@ -111,6 +119,8 @@ function recordOf(row: Row, directories: DirectoryRecord[]): ProjectRecord {
     name: row.name as string,
     kind: row.kind as ProjectRecord["kind"],
     ownerAgentId: (row.owner_agent_id as string | null) ?? null,
+    leaderAgentId: (row.leader_agent_id as string | null) ?? null,
+    shareReports: Number(row.share_reports) === 1,
     archived: Number(row.archived) === 1,
     description: (row.description as string | null) ?? "",
     directories,
@@ -561,17 +571,23 @@ export class Projects {
     path: string;
     name: string;
     git?: boolean | null;
+    leaderAgentId?: string | null | undefined;
   }): { record: ProjectRecord; existed: boolean } {
     const typed = this.at(input.machineId, input.path);
     if (typed !== undefined) {
       const known = this.projectOfDirectory(typed.id);
-      if (known !== undefined) return { record: known, existed: true };
+      if (known !== undefined)
+        return {
+          record: this.#withLeader(known, input.leaderAgentId),
+          existed: true,
+        };
       const record = this.#insertProject({
         machineId: input.machineId,
         name: input.name,
         kind: "project",
         ownerAgentId: null,
         description: "",
+        leaderAgentId: input.leaderAgentId,
       });
       this.#link(record.id, typed.id);
       return { record: this.require(record.id), existed: false };
@@ -582,6 +598,7 @@ export class Projects {
       kind: "project",
       ownerAgentId: null,
       description: "",
+      leaderAgentId: input.leaderAgentId,
     });
     this.#insertDirectory({
       id: newId(),
@@ -608,16 +625,22 @@ export class Projects {
     machineId: string;
     path: string;
     name?: string | undefined;
+    leaderAgentId?: string | null | undefined;
   }): Promise<{ record: ProjectRecord; existed: boolean }> {
     const { directory } = await this.#directoryAt(input);
     const known = this.projectOfDirectory(directory.id);
-    if (known !== undefined) return { record: known, existed: true };
+    if (known !== undefined)
+      return {
+        record: this.#withLeader(known, input.leaderAgentId),
+        existed: true,
+      };
     const record = this.#insertProject({
       machineId: directory.machineId,
       name: input.name?.trim() || basename(directory.path),
       kind: "project",
       ownerAgentId: null,
       description: "",
+      leaderAgentId: input.leaderAgentId,
     });
     this.#link(record.id, directory.id);
     return { record: this.require(record.id), existed: false };
@@ -636,6 +659,7 @@ export class Projects {
     path: string;
     repository: boolean;
     name?: string | undefined;
+    leaderAgentId?: string | null | undefined;
   }): { record: ProjectRecord; existed: boolean } {
     const directory = this.#remoteDirectoryAt({
       machineId: input.machineId,
@@ -643,13 +667,18 @@ export class Projects {
       repository: input.repository,
     });
     const known = this.projectOfDirectory(directory.id);
-    if (known !== undefined) return { record: known, existed: true };
+    if (known !== undefined)
+      return {
+        record: this.#withLeader(known, input.leaderAgentId),
+        existed: true,
+      };
     const record = this.#insertProject({
       machineId: input.machineId,
       name: input.name?.trim() || basename(directory.path),
       kind: "project",
       ownerAgentId: null,
       description: "",
+      leaderAgentId: input.leaderAgentId,
     });
     this.#link(record.id, directory.id);
     return { record: this.require(record.id), existed: false };
@@ -793,9 +822,11 @@ export class Projects {
       name?: string;
       description?: string;
       archived?: boolean;
+      shareReports?: boolean;
     },
   ): ProjectRecord {
     const current = this.require(id);
+    if (change.shareReports !== undefined) this.#checkEditable(current);
     const name = change.name?.trim();
     if (change.name !== undefined && name === "")
       throw new Refusal("name_required", "a project needs a name");
@@ -813,17 +844,71 @@ export class Projects {
       description: change.description ?? current.description,
       archived: change.archived ?? current.archived,
     };
+    const shareReports = change.shareReports ?? current.shareReports;
     if (
       next.name === current.name &&
       next.description === current.description &&
-      next.archived === current.archived
+      next.archived === current.archived &&
+      shareReports === current.shareReports
     )
       return current;
     this.#store.run(
-      "UPDATE project SET name = ?, description = ?, archived = ?, updated_at = ? WHERE id = ?",
+      "UPDATE project SET name = ?, description = ?, archived = ?, share_reports = ?, updated_at = ? WHERE id = ?",
       next.name,
       next.description,
       next.archived ? 1 : 0,
+      shareReports ? 1 : 0,
+      this.#now(),
+      id,
+    );
+    return this.require(id);
+  }
+
+  /**
+   * A project made with a Leader, or one that was there already: the Leader it was given is
+   * written when it had none, and one it had is kept, whoever is named now. The caller has
+   * already asked that the agent is one there is and runs where the project does.
+   */
+  #withLeader(
+    record: ProjectRecord,
+    leaderAgentId: string | null | undefined,
+  ): ProjectRecord {
+    if (
+      leaderAgentId === undefined ||
+      leaderAgentId === null ||
+      record.leaderAgentId !== null ||
+      record.kind !== "project" ||
+      record.leaderAgentId === leaderAgentId
+    )
+      return record;
+    this.#store.run(
+      "UPDATE project SET leader_agent_id = ?, updated_at = updated_at WHERE id = ?",
+      leaderAgentId,
+      record.id,
+    );
+    return { ...record, leaderAgentId };
+  }
+
+  /**
+   * The project's Leader: who a message that names nobody goes to, in every chat of the
+   * project. `check` is asked first and refuses what cannot be (an agent there is not, one that
+   * runs on another machine, a host that is away), so a refusal leaves the Leader as it was.
+   * What was already accepted keeps who it was given to; this changes what comes next.
+   */
+  setLeader(
+    id: string,
+    agentId: string | null,
+    check: (agentId: string, project: ProjectRecord) => void,
+  ): ProjectRecord {
+    const current = this.require(id);
+    this.#checkEditable(current);
+    // Null leaves the project with no Leader: a message that names nobody in its chats is
+    // refused until one is chosen, rather than answered by whoever was meant before.
+    if (agentId !== null) check(agentId, current);
+    if (current.leaderAgentId === agentId) return current;
+    this.#store.run(
+      "UPDATE project SET leader_agent_id = ?, updated_at = ? WHERE id = ?",
+      agentId,
       this.#now(),
       id,
     );
@@ -1096,7 +1181,11 @@ export class Projects {
 
   /* ---------------------------------------------------------------- reading */
 
-  createEmpty(machineId: string, name: string): ProjectRecord {
+  createEmpty(
+    machineId: string,
+    name: string,
+    leaderAgentId?: string | null | undefined,
+  ): ProjectRecord {
     if (!name.trim())
       throw new Refusal("name_required", "A project needs a name");
     return this.#insertProject({
@@ -1105,6 +1194,7 @@ export class Projects {
       kind: "project",
       ownerAgentId: null,
       description: "",
+      leaderAgentId,
     });
   }
 
@@ -1114,6 +1204,8 @@ export class Projects {
     kind: ProjectRecord["kind"];
     ownerAgentId: string | null;
     description: string;
+    /** Who a message that names nobody goes to in it; an agent's own directory has none. */
+    leaderAgentId?: string | null | undefined;
   }): ProjectRecord {
     const now = this.#now();
     const record: ProjectRecord = {
@@ -1122,6 +1214,9 @@ export class Projects {
       name: input.name,
       kind: input.kind,
       ownerAgentId: input.ownerAgentId,
+      leaderAgentId:
+        input.kind === "project" ? (input.leaderAgentId ?? null) : null,
+      shareReports: false,
       archived: false,
       description: input.description,
       directories: [],
@@ -1130,7 +1225,7 @@ export class Projects {
       updatedAt: now,
     };
     this.#store.run(
-      "INSERT INTO project (id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
+      "INSERT INTO project (id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0)",
       record.id,
       record.machineId,
       record.name,
@@ -1139,6 +1234,7 @@ export class Projects {
       record.description,
       record.createdAt,
       record.updatedAt,
+      record.leaderAgentId,
     );
     return record;
   }
@@ -1204,6 +1300,8 @@ export class Projects {
       name: record.name,
       kind: record.kind,
       ownerAgentId: record.ownerAgentId,
+      leaderAgentId: record.leaderAgentId,
+      shareReports: record.shareReports,
       archived: record.archived,
       // Not yet asked reads as no: the answer comes with the next list.
       git: primary?.git === true,

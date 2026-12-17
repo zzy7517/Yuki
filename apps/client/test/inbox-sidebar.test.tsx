@@ -48,11 +48,13 @@ test("with the rows in the sidebar the page asks which one to open, and a row op
   await app.waitFor("text:Tasks page");
 });
 
-test("opening a task from the inbox reveals its chat even across filters and collapsed projects", async () => {
+test("opening a task from the inbox reveals its chat under a collapsed project", async () => {
   const app = await window();
   await app.press("label:site");
-  await app.press("label:Groups");
   expect(app.shows("text:Design review")).toBe(false);
+  // There is one list: no chat-or-group tab is left to be switched for the chat's sake.
+  expect(app.shows("label:Chats")).toBe(false);
+  expect(app.shows("label:Groups")).toBe(false);
   await app.press(firstRow);
   await app.waitFor("text:Tasks page");
   await app.waitFor("text:Design review");
@@ -211,7 +213,7 @@ test("Captain's proposals and the routines' reports stay on the page while the r
 
 /** What the chat list has, and where Settings ends: the sidebar gives way before the chat list does. */
 function room(app: App, height: number) {
-  const chats = app.layout("text:Chats")!;
+  const chats = app.layout("id:chat-list-head")!;
   const settings = app.layout("label:Settings")!;
   return {
     chatList: settings.y - chats.y,

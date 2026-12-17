@@ -32,6 +32,9 @@ import { SshHostForm } from "../../settings/ssh/ssh-host-form";
 import { isHostChoice, useHostChoices } from "../../hosts/host-choices";
 import { HostList, hostRowHeight, useHostConnect } from "../../hosts/host-list";
 import { type AddWay, AddProjectDialog } from "./add-project-dialog";
+import { LeaderField } from "./leader-field";
+import { hasLeader } from "../../../services/conversation-kind";
+import { rememberLeader, useProjectLeader } from "../../../services/leader";
 
 /** The menu's width (orca's `w-60`): a name, and the host it adds on. */
 const menuWidth = 264;
@@ -71,21 +74,34 @@ export function AddProjectMenu(props: {
   size?: number;
   iconSize?: number;
   onAdded: (id: string) => void;
+  /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
+  onCreateAgent?: (machineId: string | undefined) => void;
 }) {
   const host = useHost();
+  /** This host makes a project with its Leader together: the empty one has a Leader to pick too. */
+  const withLeader = () => hasLeader(host);
   const empty = signal(false);
   const name = signal("");
   const busy = signal(false);
   const error = signal<string | undefined>(undefined);
+  const phone = () => props.layout === "phone";
+  /** The new project's Leader, among the agents of the host chosen for it. */
+  const leader = useProjectLeader(() => machineId());
+  const leaderReady = () => !withLeader() || !!leader.chosen();
   async function createEmpty() {
-    if (!name().trim() || busy()) return;
+    if (!name().trim() || busy() || !leaderReady()) return;
     busy.set(true);
     try {
       const { project } = await host.call<ProjectResults["createEmpty"]>(
         "projects",
         "createEmpty",
-        { name: name().trim(), machineId: machineId() },
+        {
+          name: name().trim(),
+          machineId: machineId(),
+          ...(withLeader() ? { leaderAgentId: leader.chosen()! } : {}),
+        },
       );
+      if (withLeader()) rememberLeader(host, leader.chosen());
       empty.set(false);
       props.onAdded(project.id);
     } catch (problem) {
@@ -104,7 +120,6 @@ export function AddProjectMenu(props: {
   const machineId = signal<string | undefined>(undefined);
   const adding = signal(false);
   const dialog = signal<AddWay | undefined>(undefined);
-  const phone = () => props.layout === "phone";
   const rise = () => menuMotion("end", reduceMotion());
   const thisComputer = () => choices()[0];
   const chosen = () =>
@@ -355,7 +370,22 @@ export function AddProjectMenu(props: {
           value={name()}
           phone={phone()}
           busy={busy()}
-          valid={!!name().trim()}
+          valid={!!name().trim() && leaderReady()}
+          description={
+            withLeader() ? (
+              <LeaderField
+                leader={leader}
+                machineId={machineId()}
+                phone={phone()}
+                disabled={busy()}
+                onCreateAgent={
+                  props.onCreateAgent
+                    ? () => props.onCreateAgent?.(machineId())
+                    : undefined
+                }
+              />
+            ) : undefined
+          }
           error={error()}
           onChange={name.set}
           onSave={() => void createEmpty()}
@@ -368,6 +398,7 @@ export function AddProjectMenu(props: {
             layout={props.layout}
             way={way()}
             machineId={machineId()}
+            onCreateAgent={props.onCreateAgent}
             onClose={() => dialog.set(undefined)}
             onAdded={(id) => {
               dialog.set(undefined);

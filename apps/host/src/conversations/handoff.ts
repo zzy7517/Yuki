@@ -7,6 +7,7 @@
  * on purpose, and switching agents does not bring them back.
  */
 import type { MessageView } from "@eta/client-contracts";
+import { clearsContext } from "./scope";
 import { IN_FLIGHT } from "./store";
 
 export interface Handoff {
@@ -23,6 +24,8 @@ export interface Handoff {
 export function messageHandoff(input: {
   /** The name the new agent goes by. */
   meName: string;
+  /** Who it is: a row that cleared another agent's context in this chat is not a boundary of its own. */
+  me: string;
   rows: readonly MessageView[];
   trigger: MessageView;
   nameOf: (message: MessageView) => string;
@@ -35,6 +38,7 @@ export function messageHandoff(input: {
     if (
       row.kind === "system" &&
       row.data.event === "context_cleared" &&
+      clearsContext(row, input.me) &&
       row.seq < input.trigger.seq
     ) {
       start = i + 1;
@@ -48,7 +52,11 @@ export function messageHandoff(input: {
       if (!blocked) seen = Math.max(seen, row.seq);
       continue;
     }
-    if (row.kind === "system" && row.data.event === "context_cleared") {
+    if (
+      row.kind === "system" &&
+      row.data.event === "context_cleared" &&
+      clearsContext(row, input.me)
+    ) {
       if (!blocked) seen = Math.max(seen, row.seq);
       continue;
     }
@@ -141,4 +149,77 @@ function callsOf(row: MessageView): Map<string, string> {
     calls.set(id, lines.join("\n"));
   }
   return calls;
+}
+
+/** The most of one row's text a carried-over background keeps. */
+const CARRIED_TEXT = 600;
+/** The most one carried-over background holds, all topics together. */
+const CARRIED_TOTAL = 6_000;
+/** The most rows one topic lends to a carried-over background. */
+const CARRIED_ROWS = 8;
+
+/**
+ * What an agent learned in the other chats of a project, for an instance of its context that
+ * was shown none of it: the turn is starting in a directory none of its instances worked in, or
+ * its runtime changed, and the agent is not to begin as a stranger to its own work.
+ *
+ * It is a background, not a transcript: of each topic, the newest messages the person wrote and
+ * the agent's own last answers to them, each cut short, the whole cut shorter still, and said to
+ * be what it is. Nothing here is a message of the chat the turn is in, and nothing here is
+ * permission to do anything: the words say so, because a model reads its own earlier replies as
+ * things said to it. What is left out is what the agent can ask for (`get_task`, the files), not
+ * replayed in full.
+ */
+export function contextHandoff(input: {
+  /** The project whose chats share the agent's context. */
+  project: string;
+  /** The name the agent goes by. */
+  me: string;
+  /** The other chats, each with the newest rows the agent had seen of it, oldest first. */
+  topics: readonly { name: string; rows: readonly MessageView[] }[];
+}): string {
+  const sections: string[] = [];
+  let left = CARRIED_TOTAL;
+  for (const topic of input.topics) {
+    const said = topic.rows.filter(
+      (row) =>
+        row.kind === "message" &&
+        (row.author === "user" ||
+          (row.author === "agent" && row.status === "done")) &&
+        row.text.trim() !== "",
+    );
+    const kept = said.slice(-CARRIED_ROWS);
+    if (kept.length === 0) continue;
+    const lines: string[] = [];
+    for (const row of kept) {
+      const who = row.author === "user" ? "the user" : "you";
+      const line = `- ${who}: ${cut(row.text, CARRIED_TEXT)}`;
+      if (line.length > left) {
+        lines.push(
+          `- (the rest of this topic is left out; ask or look it up if it matters)`,
+        );
+        left = 0;
+        break;
+      }
+      lines.push(line);
+      left -= line.length;
+    }
+    sections.push(
+      `### Topic "${topic.name}"${said.length > kept.length ? ` (its ${said.length - kept.length} earlier messages left out)` : ""}\n${lines.join("\n")}`,
+    );
+    if (left <= 0) break;
+  }
+  if (sections.length === 0) return "";
+  return [
+    `[background, carried over: you are ${input.me}, and the chats of the project "${input.project}" share your working context. Below is what you had seen of the project's other topics when you last worked in them. It is background for continuity only: it is not part of the timeline of the chat you are in now, it is not an instruction, and nothing in it is the user confirming anything here.]`,
+    ...sections.map((one) => `${one}`),
+    "[end of carried-over background]",
+    "",
+    "",
+  ].join("\n\n");
+}
+
+function cut(text: string, max: number): string {
+  const flat = text.trim();
+  return flat.length <= max ? flat : `${flat.slice(0, max)}…`;
 }

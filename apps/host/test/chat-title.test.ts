@@ -373,7 +373,9 @@ describe("a chat named through an agent", () => {
       const cleared = await one.call<ConversationResults["resetContext"]>(
         "conversations",
         "resetContext",
-        { conversationId: conversation.id },
+        // The chat's agent shares what it learned with the project's other chats: clearing
+        // its context there is said to reach all of them.
+        { conversationId: conversation.id, scope: "project" },
       );
       expect(cleared.cleared).toBe(1);
     } finally {
@@ -429,23 +431,34 @@ describe("a chat named through an agent", () => {
     }
   });
 
-  it("is not named from its content when it is a group", async () => {
+  it("is named from its content whoever is recorded in it, in a project's chat", async () => {
     const agent = claude("A tidier title");
     const one = await World.start({ runtimes: registryOf(agent.runtime) });
     try {
       const ada = await one.agent("Ada");
       const bob = await one.agent("Bob");
       const project = await one.project();
-      const group = await one.conversation(project.project.id, [
+      // Two agents are recorded in this chat of the project, and the turn is the Leader's. A
+      // project's chat is no group of members (`docs/project-leader.md` §1.1): what names a
+      // chat is not how many agents were ever named in it.
+      const topic = await one.conversation(project.project.id, [
         ada.id,
         bob.id,
       ]);
-      await refused(
-        one.call("conversations", "regenerateName", {
-          conversationId: group.id,
-        }),
-        "not_a_chat",
-      );
+      const sent = await one.send({
+        conversationId: topic.id,
+        text: "Fix the login bug",
+      });
+      await one.settled(topic.id, sent.replies[0]!.id, "done");
+      const { conversation } = await one.call<
+        ConversationResults["regenerateName"]
+      >("conversations", "regenerateName", {
+        conversationId: topic.id,
+      });
+      expect(conversation).toMatchObject({
+        name: "Fix the login bug",
+        nameSource: "derived",
+      });
     } finally {
       await one.stop();
     }
@@ -846,7 +859,9 @@ describe("a chat named through an agent", () => {
       const cleared = await one.call<ConversationResults["resetContext"]>(
         "conversations",
         "resetContext",
-        { conversationId: conversation.id },
+        // The chat's agent shares what it learned with the project's other chats: clearing
+        // its context there is said to reach all of them.
+        { conversationId: conversation.id, scope: "project" },
       );
       expect(cleared.cleared).toBe(1);
 

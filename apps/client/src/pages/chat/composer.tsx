@@ -9,7 +9,9 @@ import {
 } from "../../components/window-style";
 import { PromptComposerActions, AttachmentSummary } from "./prompt-composer";
 import type {
+  BusyView,
   ConversationResults,
+  ConversationType,
   MemberView,
   MessageView,
   ProjectResults,
@@ -24,6 +26,7 @@ import {
   mentionLabel,
 } from "@eta/client-contracts/composer-target";
 import { routeMessage } from "@eta/client-contracts/routing";
+import { isPendingMainChat } from "../../services/conversation-kind";
 import {
   computed,
   effect,
@@ -85,22 +88,40 @@ import { HeldMessages } from "./held-messages";
 import { activeReply } from "./member-status";
 
 import { deliveries } from "./outbox";
+import { addressedIn, type Addressing } from "./addressing";
 
 interface ComposerProps {
   draft?: ReturnType<typeof openComposerDraft>;
   id: string;
   name: string;
+  /** Who took part in this chat: their sessions, and whether each is answering here now. */
   members: MemberView[];
-  steward?: string | null;
+  /**
+   * Who a message that names nobody goes to: the project's Leader, or a free chat's agent
+   * (`leaderId`; `stewardId` says the same on an older host).
+   */
+  leader?: string | null;
+  /** Other agents can be addressed in this chat. */
   group: boolean;
   commandsEnabled?: boolean;
   /** The conversation's kind (`group` by default, `captain`): who a message goes to follows from it. */
   kind?: string;
   projectId?: string;
   directoryId?: string;
+  /** How the chat is placed, as the host says; an older host leaves it out. */
+  type?: ConversationType;
+  /**
+   * Everyone `@` can name in this chat: on this version's host, every agent that runs on the
+   * project's machine, whether or not it took part yet. Left out, only those who took part can be
+   * named (an older host, where a chat had members).
+   */
+  addressable?: AddressableAgent[];
+  /** The Leader is working in another chat of this project just now (as the chat's row says). */
+  busy?: BusyView | null;
   tablet: boolean;
   writing: boolean;
   blocked?: "archived" | "empty";
+  missingDirectory?: boolean;
   onResolveBlock?: () => void;
   phone: boolean;
   alignWithContent?: boolean;
@@ -115,6 +136,22 @@ interface ComposerProps {
   onRewind?: ((messageId: string, text: string) => void) | undefined;
   /** Clears the conversation's session context (used by `/clear` and `/new`). */
   onResetContext?: () => Promise<boolean>;
+  /**
+   * For a project's main chat before its first message (`id` is `pendingMainChat(projectId)`):
+   * told the chat the host made with a message, to open it. Files cannot be attached there
+   * until the chat exists (`canAttach` false).
+   */
+  onSent?: (conversationId: string) => void;
+  canAttach?: boolean;
+}
+
+/** An agent `@` can name in a chat, and where else it is working just now, if it is. */
+export interface AddressableAgent {
+  id: string;
+  name: string;
+  /** The name of the other chat of this project the agent is working in. */
+  busyIn?: string | undefined;
+  busyTopic?: string | undefined;
 }
 
 /** Quotes already put in a draft: a composer made again (the chat opened again) skips them. */
@@ -195,11 +232,15 @@ function ComposerBody(
   });
   const { store, origin } = props;
   const conversationId = props.id;
-  const flush = () => void drainOutbox(store, host, origin, conversationId);
+  const flush = () =>
+    void drainOutbox(store, host, origin, conversationId, (answer) =>
+      props.onSent?.(answer.message.conversationId),
+    );
   const { edit } = store;
   const offline = () => props.phone && host.disconnected();
   const blocked = () => !!props.blocked || offline();
 
+  /** Who took part: a name, and whether each is answering in this chat now. */
   const members = computed(() =>
     props.members.map((member) => ({
       id: member.agentId,
@@ -207,6 +248,25 @@ function ComposerBody(
       busy: activeReply(member.status),
     })),
   );
+  /**
+   * Who `@` can name, as `composerTarget` and `routeMessage` read a chat's "members": everyone
+   * that can work in the project on this host's version, else (an older host) whoever took part.
+   */
+  const addressable = computed((): AddressableAgent[] => {
+    if (props.addressable) return props.addressable;
+    return props.members.map((member) => ({
+      id: member.agentId,
+      name: host.agent(member.agentId)?.name ?? member.agentId,
+    }));
+  });
+  /** The Leader as the target's default recipient. */
+  const leader = () =>
+    props.leader
+      ? {
+          id: props.leader,
+          name: host.agent(props.leader)?.name ?? props.leader,
+        }
+      : undefined;
   const files = signal<string[]>([]);
   let filesAsked = false;
   function askFiles() {
@@ -225,6 +285,11 @@ function ComposerBody(
   function describe(item: MenuItem) {
     if (item.kind === "task") return item.label;
     if (item.kind === "file") return uiText("projectFile");
+    // Working in another chat of this project: said where it is, as the chip says it.
+    const elsewhere = addressable().find(
+      (agent) => agent.id === item.memberId,
+    )?.busyIn;
+    if (elsewhere) return uiText("busyElsewhere", { chat: elsewhere });
     return uiText(item.hint ? "memberWorking" : "askForAReply");
   }
 
@@ -238,11 +303,11 @@ function ComposerBody(
     store.states();
     out.refresh();
   });
-  /** The members as `@` names them, for reading a message's mentions back. */
+  /** The agents `@` names, for reading a message's mentions back. */
   const mentionRefs = () =>
-    members().map((member) => ({
-      id: member.id,
-      label: mentionLabel(member, members()),
+    addressable().map((agent) => ({
+      id: agent.id,
+      label: mentionLabel(agent, addressable()),
     }));
   // The chat's text (formatted, Markdown as you type; long pastes folded; code as code) with the
   // composer's own: the send keys, `@`, files, the draft, the length limit, quotes.
@@ -254,14 +319,17 @@ function ComposerBody(
         escape: () =>
           props.writing && out.state().blank ? stopConversation : undefined,
       }),
-      // A direct chat has one member: `@` offers the project's files and `#` the tasks there,
-      // not people.
+      // Where no other agent can be addressed, `@` offers the project's files and `#` the tasks
+      // there, not people.
       mention({
         members: props.group
           ? () =>
-              members().map((member) => ({
-                ...member,
-                name: mentionLabel(member, members()),
+              addressable().map((agent) => ({
+                id: agent.id,
+                name: mentionLabel(agent, addressable()),
+                busy: members().some(
+                  (member) => member.id === agent.id && member.busy,
+                ),
               }))
           : undefined,
         files,
@@ -278,6 +346,14 @@ function ComposerBody(
       out,
     ],
   });
+  // The page asked for the box to be emptied (a `/clear` agreed to after the host asked what it
+  // would reach).
+  let asks = untracked(() => store.clearing());
+  effect(() => {
+    if (store.clearing() === asks) return;
+    asks = store.clearing();
+    untracked(() => editor.clear());
+  });
   // F6 goes here to write: the composer is one of the places the keyboard stops.
   useFocusArea({
     id: "composer",
@@ -291,19 +367,69 @@ function ComposerBody(
     editor.revision();
     return out.text();
   });
-  const target = computed(() =>
-    composerTarget({
-      text: text(),
-      members: members(),
-      sticky: props.group ? store.value().sticky : undefined,
-      steward: props.steward
-        ? {
-            id: props.steward,
-            name: host.agent(props.steward)?.name ?? props.steward,
-          }
-        : undefined,
-    }),
+  /**
+   * On this host's version of a project's chat (`addressable` given) who the draft addresses is
+   * read from its document: an `@` is for the one message it is in, and what the chips keep is
+   * only a chip's own choice. An older host's is read from the Markdown (`composerTarget`), as
+   * before, where an `@` was kept for the next message too.
+   */
+  const namedOnly = () => props.group && props.addressable !== undefined;
+  const addressed = computed((): Addressing | undefined => {
+    editor.revision();
+    return namedOnly() ? addressedIn(editor.doc(), addressable()) : undefined;
+  });
+  // Keep invalid selections until the person removes them. Filtering them on
+  // a subscription update would turn a private choice into a default send.
+  const kept = () => {
+    const sticky = store.value().sticky;
+    return sticky && sticky !== "everyone" ? sticky : [];
+  };
+  const target = computed(() => {
+    const found = addressed();
+    if (found) {
+      const hold = kept();
+      const steward = leader();
+      // Who goes: those the words name, for this message alone; else those the chips keep; else
+      // the Leader, whom the host picks by itself (a new Leader just applies).
+      const named = found.ids.length ? found.ids : hold;
+      return {
+        kind: "members" as const,
+        ids: named.length ? named : steward ? [steward.id] : [],
+        mentions: named,
+        // What the chips keep is what they kept: an `@` in the words changes no choice.
+        sticky: hold.length ? hold : undefined,
+        nameless: found.nameless,
+      };
+    }
+    return {
+      ...composerTarget({
+        text: text(),
+        members: addressable(),
+        sticky: props.group ? store.value().sticky : undefined,
+        steward: leader(),
+      }),
+      nameless: [],
+    };
+  });
+  /** An `@name` in the words that names nobody: the message waits until it is fixed or taken out. */
+  const nameless = () => target().nameless;
+  const unavailable = computed(() =>
+    namedOnly()
+      ? kept().filter((id) => !addressable().some((agent) => agent.id === id))
+      : [],
   );
+  const occupied = computed(() => {
+    if (!namedOnly()) return undefined;
+    for (const agent of addressable()) {
+      if (!target().ids.includes(agent.id)) continue;
+      const chat =
+        agent.busyIn ??
+        (agent.id === props.leader ? props.busy?.name : undefined);
+      if (chat !== undefined)
+        return { name: agent.name, chat, topic: agent.busyTopic };
+    }
+    return undefined;
+  });
   const names = () =>
     target()
       .ids.map((id) => host.agent(id)?.name ?? id)
@@ -317,9 +443,9 @@ function ComposerBody(
   const delivery = signal<"steer" | "queue">("steer");
   const joining = () => {
     const targets = routeMessage(props.kind ?? "group", {
-      members: props.members.map((member) => member.agentId),
+      members: addressable().map((agent) => agent.id),
       mentions: props.group ? target().mentions : [],
-      steward: props.steward ?? null,
+      steward: props.leader ?? null,
     }).targets;
     return members().filter(
       (member) => member.busy && targets.includes(member.id),
@@ -370,7 +496,20 @@ function ComposerBody(
     );
   }
   const state = () => out.state();
-  /** A direct chat: `/clear` and `/new` stay here, and every other `/command` goes to the agent. */
+  /** Only a single resolved recipient can supply a session for local commands. */
+  const answering = () => {
+    if (namedOnly()) {
+      const ids = target().ids;
+      return ids.length === 1
+        ? props.members.find((member) => member.agentId === ids[0])
+        : undefined;
+    }
+    return (
+      props.members.find((member) => member.agentId === props.leader) ??
+      props.members[0]
+    );
+  };
+  /** The page enables commands. Older hosts only have them in a chat of one. */
   const slashHint = () =>
     (props.commandsEnabled ?? props.members.length === 1) &&
     !text().includes("\n") &&
@@ -381,7 +520,7 @@ function ComposerBody(
   let sequence = 0;
   let previous = "";
   effect(() => {
-    const id = props.members[0]?.agentId;
+    const id = answering()?.agentId;
     const agent = id ? host.agent(id) : undefined;
     const enabled =
       slashHint() &&
@@ -419,9 +558,15 @@ function ComposerBody(
   });
   const goalSession = () =>
     slashHint() && /^\/goal(?:\s|$)/i.test(text().trim())
-      ? (props.members[0]?.sessionId ?? undefined)
+      ? (answering()?.sessionId ?? undefined)
       : undefined;
   followSession(goalSession);
+  // Goal control acts directly on a session. Never pick a historical
+  // participant or send a control command as ordinary text to another agent.
+  const goalUnavailable = () =>
+    namedOnly() &&
+    /^\/goal(?:\s+(?:clear|pause|resume))?$/i.test(text().trim()) &&
+    !goalSession();
   const changingGoal = signal(false);
   // A live pause/clear must not queue behind the work it is meant to control.
   function controlGoal(command: string) {
@@ -457,7 +602,7 @@ function ComposerBody(
   const commandList = computed<ConversationResults["commands"]["commands"]>(
     () => {
       const entries = menu()?.commands ?? [];
-      const member = props.members[0];
+      const member = answering();
       const runtime = member && host.agent(member.agentId)?.runtime;
       if (
         (runtime !== "codex" && runtime !== "dsh") ||
@@ -515,12 +660,20 @@ function ComposerBody(
     ),
   );
   const commandMatches = () => filtered().slice(page(), page() + 6);
+  const routingBlocked = () =>
+    props.missingDirectory ||
+    (namedOnly() && !target().ids.length) ||
+    nameless().length > 0 ||
+    unavailable().length > 0 ||
+    !!occupied() ||
+    goalUnavailable();
   const sendable = () =>
     !limits.tooLong() &&
     !state().blank &&
     !state().uploading &&
     !state().failed &&
     !blocked() &&
+    !routingBlocked() &&
     state().files <= MAX_ATTACHMENTS;
   const outgoing = () => store.value().outgoing;
   /**
@@ -588,15 +741,23 @@ function ComposerBody(
     const slash =
       sent.attachments.length === 0 ? sent.text.trim().toLowerCase() : "";
     if (slash && controlGoal(slash)) return;
-    if (
-      (slash === "/clear" || slash === "/new") &&
-      (props.onResetContext ||
+    if (slash === "/clear" || slash === "/new") {
+      // A main chat before its first message has no context to clear, and no chat to clear it of.
+      if (isPendingMainChat(conversationId)) {
+        editor.clear();
+        editor.focus();
+        showToast({ title: uiText("nothingToClearYet") });
+        return;
+      }
+      if (
+        props.onResetContext ||
         (props.group &&
           (host.state().ops.length === 0 ||
-            host.can("conversations.resetContext"))))
-    ) {
-      void runSlashReset();
-      return;
+            host.can("conversations.resetContext")))
+      ) {
+        void runSlashReset();
+        return;
+      }
     }
     store.forget(
       host,
@@ -621,7 +782,10 @@ function ComposerBody(
           {
             kind: props.kind ?? "group",
             members: props.members,
-            steward: props.steward,
+            addressable: props.group
+              ? addressable().map((agent) => agent.id)
+              : undefined,
+            steward: props.leader,
           },
         ),
       ],
@@ -713,7 +877,11 @@ function ComposerBody(
     untracked(() => void handleRetracted(message));
   });
   function toggle(id: string) {
-    const selected = target().ids;
+    // On this host's version an `@` in the words is for one message and is not the chips' to
+    // change: while there is one, a chip changes only what the chips keep; with none, it changes
+    // who goes (the Leader, or those kept), as it always did.
+    const selected =
+      namedOnly() && addressed()?.ids.length ? kept() : target().ids;
     const next = selected.includes(id)
       ? selected.filter((entry) => entry !== id)
       : [...selected, id];
@@ -799,22 +967,38 @@ function ComposerBody(
         onSettled={() => editor.focus()}
       />
       {/* A bot has one agent: there is no one to choose, and no one to share with. */}
-      <If when={props.group && props.members.length > 1}>
+      <If
+        when={
+          props.group &&
+          (props.addressable
+            ? props.addressable.length > 0
+            : props.members.length > 1)
+        }
+      >
         <ComposerRecipients
           conversationId={props.id}
           phone={props.phone}
-          members={props.members}
-          steward={props.steward}
+          agents={addressable()}
+          leader={props.leader}
+          occupied={occupied()}
+          unavailable={!!unavailable().length || goalUnavailable()}
           tablet={props.tablet}
+          everyone={
+            // "Everyone" is everyone in the chat: a choice only where the chat's agents are
+            // exactly those who took part (an older host).
+            !props.addressable
+          }
           mentions={
             target().kind === "everyone"
-              ? props.members.map((member) => member.agentId)
+              ? addressable().map((agent) => agent.id)
               : null
           }
           recipients={target().ids}
-          running={members()
-            .filter((member) => member.busy)
-            .map((member) => member.id)}
+          running={props.members.flatMap((member) =>
+            activeReply(member.status)
+              ? [{ id: member.agentId, activeReplyId: member.activeReplyId }]
+              : [],
+          )}
           names={names()}
           waitsFor={waitsFor()}
           onChangeMentions={(mentions) =>
@@ -823,17 +1007,65 @@ function ComposerBody(
           onToggleRecipient={toggle}
         />
       </If>
+      <If when={unavailable().length}>
+        <View role="alert" style={{ ...row, gap: space[4] }}>
+          <Label
+            tone="warning"
+            variant="small"
+            style={{ flex: 1, minWidth: 0 }}
+          >
+            {uiText("recipientGone", {
+              names: unavailable()
+                .map((id) => host.agent(id)?.name ?? id)
+                .join(", "),
+            })}
+          </Label>
+          <Button
+            size={control.sm}
+            tone="ghost"
+            label={uiText("removeUnavailableRecipients")}
+            onPress={() => {
+              const remaining = kept().filter(
+                (id) => !unavailable().includes(id),
+              );
+              edit({ sticky: remaining.length ? remaining : undefined });
+            }}
+          />
+        </View>
+      </If>
+      <If when={goalUnavailable()}>
+        <Label tone="warning" variant="small">
+          {uiText("goalNeedsSession")}
+        </Label>
+      </If>
       <AttachmentSummary state={state()} />
       <If when={limits.tooLong()}>
         <Label tone="warning" variant="small">
           {uiText("composerTooLong")}
         </Label>
       </If>
+      {/* An `@name` that names nobody is not dropped (the Leader would then answer as if nobody
+          was named): it is said here, and the message waits. */}
+      <If when={nameless().length > 0}>
+        <View role="alert" testID="composer-nameless" style={{ gap: space[2] }}>
+          <Each of={nameless()} key={(one) => `${one.id ?? ""}@${one.label}`}>
+            {(one) => (
+              <Label tone="warning" variant="small">
+                {uiText(one().id ? "mentionGone" : "mentionUnknown", {
+                  name: one().label,
+                })}
+              </Label>
+            )}
+          </Each>
+        </View>
+      </If>
       <If
         when={
+          // Dictation is for a chat with the one agent that answers it.
           props.commandsEnabled &&
           !blocked() &&
           props.members.length === 1 &&
+          props.type !== "project" &&
           host.agent(props.members[0]!.agentId)?.runtime === "dsh" &&
           host.can("conversations.dictation")
             ? props.members[0]?.agentId
@@ -977,6 +1209,7 @@ function ComposerBody(
             height={props.phone ? phoneRowHeight : footHeight}
             separate={separateBar()}
             blocked={blocked()}
+            routingBlocked={routingBlocked()}
             composing={editor.composing()}
             canMention={!!props.group}
             onMention={() => {
@@ -989,7 +1222,9 @@ function ComposerBody(
                 },
               ]);
             }}
-            canAttach={takesFiles() && !hasSessionMenu()}
+            canAttach={
+              takesFiles() && !hasSessionMenu() && props.canAttach !== false
+            }
             onAttach={pickFiles}
             uploading={state().uploading}
             failed={state().failed}

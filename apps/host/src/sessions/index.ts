@@ -144,7 +144,17 @@ interface SessionTitles {
 export interface SessionRecord {
   id: string;
   agentId: string;
+  /**
+   * The conversation whose side this session is: a free chat's, an execution chat's, or a topic
+   * forked from a reply. Null for an instance of an agent's context in a project, which belongs
+   * to the project and the agent and to no one chat (`projectId`).
+   */
   conversationId: string | null;
+  /**
+   * The project whose context this session is an instance of, with `agentId`: what the agent
+   * learned in the project's chats, which every one of them shares. Null for a chat's own side.
+   */
+  projectId: string | null;
   /** Derived from the execution conversation, or the legacy owner during import. */
   taskId: string | null;
   purpose: SessionPurpose;
@@ -170,6 +180,12 @@ export interface SessionRecord {
    */
   remoteSeq: number | null;
   /**
+   * The chat the turn under way speaks in, for a session that is an instance of an agent's
+   * context in a project and so no chat's own: what it spends and what it changes is said of
+   * that chat (`spokeIn`). Not kept in the row; null for a chat's own session.
+   */
+  spokeIn?: string | null;
+  /**
    * Last persisted cumulative usage baseline (`{ root?, total? }`) so resuming after an idle
    * release or host restart does not re-bill historical turns.
    */
@@ -177,7 +193,7 @@ export interface SessionRecord {
   usageSeq?: number | null;
 }
 
-const COLUMNS = `id, agent_id, conversation_id,
+const COLUMNS = `id, agent_id, conversation_id, project_id,
    CASE WHEN conversation_id IS NULL THEN task_id
      ELSE (SELECT c.task_id FROM conversation c WHERE c.id = session.conversation_id) END AS task_id,
    purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage, usage_seq`;
@@ -250,6 +266,7 @@ function recordOf(row: Row): SessionRecord {
     id: row.id as string,
     agentId: row.agent_id as string,
     conversationId: (row.conversation_id as string | null) ?? null,
+    projectId: (row.project_id as string | null) ?? null,
     taskId: (row.task_id as string | null) ?? null,
     purpose: row.purpose as SessionPurpose,
     runtime: row.runtime as string,
@@ -564,6 +581,17 @@ export interface TurnOptions extends Omit<TurnOpen, "onAsk"> {
   verbatim?: boolean;
   /** Attribute usage to the scheduled run, when present. */
   taskRunId?: string | null;
+  /**
+   * The conversation this turn speaks in. A session an agent shares across a project's chats is
+   * opened once and used from each of them: its tools, its usage and whatever it posts are
+   * those of the chat of the turn under way, never of one opened earlier (`Live.chat`).
+   */
+  chat?: string;
+  /**
+   * The request of another agent this turn answers (`collab/`): the session's tools are given
+   * it, and only a turn that answers one has `answer_request`.
+   */
+  request?: string;
 }
 
 /**
@@ -571,6 +599,13 @@ export interface TurnOptions extends Omit<TurnOpen, "onAsk"> {
  * as it arrives and handed to `onCommit`; the turn's end is what `prompt` waits for.
  */
 export class Live {
+  /**
+   * The conversation the turn under way speaks in (`TurnOptions.chat`): what the host's tools
+   * served for this session resolve everything by. Null until a turn names one.
+   */
+  chat: string | null = null;
+  /** The directories besides its own the runtime was opened with: a turn with others reopens it. */
+  readonly directories: readonly string[];
   readonly nativeChildren = new NativeChildren();
   readonly children = new Children(() => {
     this.#onChange(this);
@@ -649,6 +684,13 @@ export class Live {
   #asking: string | undefined;
   /** Inputs held for a later turn, in the order they will run. */
   readonly #holds: Hold[] = [];
+  /**
+   * The process is being let go. A runtime delivers a held input as the next turn when the one
+   * under way is stopped, and stopping that turn is the first thing letting go does: none that
+   * starts now is begun here. What was held stays waiting for the host that starts after
+   * (`Engine.recover`), instead of a turn begun on a host that is going away and lost.
+   */
+  #releasing = false;
   /** Held turns, including ones that already finished, so the caller can still wait. */
   readonly #heldDone = new Map<string, Promise<RunOutcome>>();
   /** The turn that is delivering a held input, while one is. */
@@ -699,8 +741,11 @@ export class Live {
     images?: boolean | undefined;
     /** A question the runtime asks the person during a turn (`TurnOpen.onAsk`). */
     onAsk?: ((ask: ChatAsk | null) => void) | undefined;
+    /** The directories besides `cwd` the runtime opened with (`additionalDirectories`). */
+    directories?: readonly string[] | undefined;
   }) {
     this.record = options.record;
+    this.directories = [...(options.directories ?? [])];
     this.#tools = options.tools;
     this.session = options.session;
     this.resumed = options.resumed;
@@ -752,7 +797,9 @@ export class Live {
     if (cursor !== undefined && options.underWay === true)
       this.#rejoined = this.#outcome(this.#begin(options.taskRunId ?? null));
     // Claude Code's reading is in its turn's result frame: its frames are read, and before the
-    // events oar read out of them (observers hear a record in the order they came).
+    // events oar read out of them (observers hear a record in the order they came). An instance
+    // of an agent's context in a project is titled too: the title names the chat of the turn the
+    // runtime titled it in (`Titles.chatOf`), not whichever chat was open first.
     const onTitle =
       record.purpose === "chat" && record.taskId === null
         ? options.onTitle
@@ -1357,8 +1404,22 @@ export class Live {
     return turn;
   }
 
+  /**
+   * A held input that starts from now on is not begun here (`#releasing`), and what was held and
+   * never begun is let go: whoever waits for it is answered, and its rows are left as they are
+   * for the host that runs it (`Engine.recover`). Said when the host is going away, before the
+   * turn under way is stopped, since stopping it is what makes a runtime deliver what it holds.
+   */
+  releasing(): void {
+    this.#releasing = true;
+    for (const hold of [...this.#holds])
+      if (hold.turn === undefined)
+        this.#dropHold(hold.id, { end: { status: "aborted" }, rows: [] });
+  }
+
   /** Let the runtime's process go, after the turn under way (if any) is stopped, and its tools stop being served. */
   async release(): Promise<void> {
+    this.releasing();
     await this.children.close();
     const turn = this.#turn;
     if (turn !== undefined) {
@@ -1432,6 +1493,7 @@ export class Live {
     if (
       turn === undefined &&
       this.#holds.length > 0 &&
+      !this.#releasing &&
       HELD_KINDS.has(event.kind)
     ) {
       turn = this.#begin();
@@ -1735,6 +1797,8 @@ export class Sessions {
   readonly #pricing: PriceCatalog;
   readonly #onUsage: ((record: SessionRecord) => void) | undefined;
   readonly #live = new Map<string, Live>();
+  /** The host is going away: held inputs are begun in no session from here on, in this host. */
+  #closing = false;
   readonly #opening = new Map<string, Promise<Live>>();
   /** Processes being let go, by session: the next one waits for them. */
   readonly #lettingGo = new Map<string, Promise<void>>();
@@ -1751,11 +1815,31 @@ export class Sessions {
    * briefing asks on every wake. A failure is not kept — the machine may be reachable next time.
    */
   readonly #imageCap = new Map<string, boolean>();
-  /** One MCP provider for all conversations, including execution chats. */
+  /**
+   * The chat each session's turn under way speaks in (`TurnOptions.chat`), from before the
+   * session is opened: what the tools served for it resolve everything by. Kept by what the
+   * session is a turn of (`#turnOf`): an instance of an agent's context in a project by
+   * `(project, agent)`, since it is one session to the tools whichever record the runtime's lost
+   * session was replaced by (`#replace`); any other session by its record.
+   */
+  readonly #chats = new Map<string, string>();
+  /** The request of another agent the turn under way in a session answers (`TurnOptions.request`), kept the same way. */
+  readonly #requests = new Map<string, string>();
+  /**
+   * One MCP provider for all conversations, including execution chats. A session that is an
+   * instance of an agent's context in a project is given a reader of the chat of the turn under
+   * way in place of a conversation's id.
+   */
   readonly #conversationTools:
     | ((
         agentId: string,
-        conversationId: string,
+        conversationId: string | null,
+        scope?: {
+          /** The project whose chats share the session; a chat's own session has none. */
+          projectId?: string;
+          chat: () => string | null;
+          request: () => string | null;
+        },
       ) => Promise<TaskToolServer | undefined>)
     | undefined;
 
@@ -1776,7 +1860,13 @@ export class Sessions {
       conversationTools?:
         | ((
             agentId: string,
-            conversationId: string,
+            conversationId: string | null,
+            scope?: {
+              /** The project whose chats share the session; a chat's own session has none. */
+              projectId?: string;
+              chat: () => string | null;
+              request: () => string | null;
+            },
           ) => Promise<TaskToolServer | undefined>)
         | undefined;
     },
@@ -1918,7 +2008,223 @@ export class Sessions {
     return row === undefined ? undefined : recordOf(row);
   }
 
-  /** The session that holds an agent's side of a conversation now. */
+  /**
+   * Every instance of an agent's context in a project that is not retired: one for each
+   * directory a turn of the agent started in there.
+   */
+  instancesOf(projectId: string, agentId: string): SessionRecord[] {
+    return this.#store
+      .all<Row>(
+        `SELECT ${COLUMNS} FROM session WHERE project_id = ? AND agent_id = ? AND purpose = 'chat' AND retired = 0 ORDER BY created_at, id`,
+        projectId,
+        agentId,
+      )
+      .map(recordOf);
+  }
+
+  /** The instance of an agent's context in a project that its chats point at now, if there is one. */
+  contextOf(projectId: string, agentId: string): SessionRecord | undefined {
+    const id = this.#store.value<string>(
+      "SELECT session_id FROM agent_context WHERE project_id = ? AND agent_id = ?",
+      projectId,
+      agentId,
+    );
+    const record = id === undefined ? undefined : this.get(id);
+    return record === undefined || record.retired ? undefined : record;
+  }
+
+  /**
+   * The instance of an agent's context in a project that a turn starting in `cwd` works in.
+   *
+   * A context has one instance for each directory its turns started in, and one of them is the
+   * current one (`agent_context`). The turn takes the current one when it starts where that one
+   * does; else the instance that starts there, if there is one, and else a new one. Changing
+   * which is current moves every chat's mark across with it: each instance keeps, per chat, how
+   * far it was shown it (`session_seen`), and the chat's member row says the current one's.
+   *
+   * `marks` are the member rows of the agent in the project's ordinary chats, read when asked:
+   * how far the context got in each, and (`from`) the last row in it that started the agent's
+   * context over there. The member row is moved to the instance taken, as far as that instance
+   * was shown the chat, and never back past a clearing.
+   *
+   * What comes back in `carried` is, for each chat the context went on in without this instance
+   * (in the instance that left, or before this one was made), the rows the caller hands over as
+   * background: from where this instance had got in that chat to as far as the context got there.
+   * The caller tells the instance that much, once, and marks it told (`markTold`). Nothing is
+   * carried for a chat the context got no further in than this instance was shown.
+   *
+   * `conversationId` is the chat the turn is in, where the turn is in one. Of two instances that
+   * start in the same directory — what a migration leaves of an agent that had a session for each
+   * of two chats that start there, and nothing else does — the one that was shown that chat
+   * furthest is taken: the chat goes on where it got to in its own session, and nothing of it is
+   * told again to the other.
+   *
+   * `reason` says why an instance other than the current one was taken, for the log.
+   */
+  forTurn(
+    agent: AgentSnapshot,
+    projectId: string,
+    input: {
+      cwd: string;
+      conversationId?: string | undefined;
+      marks: () => readonly {
+        conversationId: string;
+        sessionId: string | null;
+        lastSeq: number;
+        /** The last row of the chat that started the agent's context over there; nothing of the chat at or before it is what the agent knows. */
+        from?: number | undefined;
+      }[];
+    },
+  ): {
+    record: SessionRecord;
+    carried: ReadonlyMap<string, { from: number; upTo: number }>;
+    reason: "current" | "another instance" | "new" | "new runtime";
+  } {
+    const instances = this.#store
+      .all<Row>(
+        `SELECT ${COLUMNS} FROM session WHERE project_id = ? AND agent_id = ? AND purpose = 'chat' AND retired = 0`,
+        projectId,
+        agent.id,
+      )
+      .map(recordOf);
+    // The agent answers on another runtime now: what it knew is kept as history and not resumed.
+    const stale = instances.filter((one) => one.runtime !== agent.runtime);
+    if (stale.length > 0) {
+      for (const one of stale) {
+        this.#store.run(
+          "UPDATE session SET retired = 1, updated_at = ? WHERE id = ?",
+          this.#now(),
+          one.id,
+        );
+        this.#hide(one.id);
+        this.#changed(one.id);
+      }
+      for (const one of [...this.#live.values()])
+        if (stale.some((gone) => gone.id === one.record.id))
+          void this.#letGo(one);
+    }
+    const live = instances.filter((one) => one.runtime === agent.runtime);
+    const currentId = this.#store.value<string>(
+      "SELECT session_id FROM agent_context WHERE project_id = ? AND agent_id = ?",
+      projectId,
+      agent.id,
+    );
+    const current = live.find((one) => one.id === currentId);
+    // How far an instance was shown the chat the turn is in. The current instance's mark on it is
+    // in the chat's member row until the instance leaves; another instance keeps it in `session_seen`.
+    const shown = (one: SessionRecord): number => {
+      const chat = input.conversationId;
+      if (chat === undefined) return 0;
+      return Math.max(
+        this.#store.value<number>(
+          "SELECT last_seq FROM session_seen WHERE session_id = ? AND conversation_id = ?",
+          one.id,
+          chat,
+        ) ?? 0,
+        one.id === currentId
+          ? (input.marks().find((mark) => mark.conversationId === chat)
+              ?.lastSeq ?? 0)
+          : 0,
+      );
+    };
+    // The instance for this directory: the one shown the chat furthest, then the current one,
+    // then the one last written to.
+    const startingHere = live.filter((one) => one.cwd === input.cwd);
+    const there = startingHere.sort(
+      (a, b) =>
+        shown(b) - shown(a) ||
+        (a.id === currentId
+          ? -1
+          : b.id === currentId
+            ? 1
+            : b.updatedAt - a.updatedAt),
+    )[0];
+    if (current !== undefined && current === there)
+      return { record: current, carried: new Map(), reason: "current" };
+    const now = this.#now();
+    const record: SessionRecord = there ?? {
+      id: newId(),
+      agentId: agent.id,
+      conversationId: null,
+      projectId,
+      taskId: null,
+      purpose: "chat",
+      runtime: agent.runtime,
+      nativeId: null,
+      cwd: input.cwd,
+      model: modelIdOf(agent.model),
+      retired: false,
+      createdAt: now,
+      updatedAt: now,
+      lastSeq: 0,
+      context: null,
+      remoteSeq: null,
+      chargedUsage: null,
+    };
+    const carried = new Map<string, { from: number; upTo: number }>();
+    this.#store.transaction(() => {
+      if (there === undefined) this.#insert(record);
+      const marks = input.marks();
+      // What the instance leaving was shown each chat stays with it, for a turn that goes back.
+      if (current !== undefined)
+        for (const mark of marks)
+          if (mark.sessionId === current.id)
+            this.#store.run(
+              "INSERT INTO session_seen (session_id, conversation_id, last_seq) VALUES (?, ?, ?) ON CONFLICT (session_id, conversation_id) DO UPDATE SET last_seq = excluded.last_seq",
+              current.id,
+              mark.conversationId,
+              mark.lastSeq,
+            );
+      for (const mark of marks) {
+        const told =
+          this.#store.value<number>(
+            "SELECT last_seq FROM session_seen WHERE session_id = ? AND conversation_id = ?",
+            record.id,
+            mark.conversationId,
+          ) ?? 0;
+        // How far this instance was shown the chat, and no further back than where the agent's
+        // context starts in it.
+        const shown = Math.max(told, mark.from ?? 0);
+        this.#store.run(
+          "UPDATE participant SET session_id = ?, last_seq = ? WHERE conversation_id = ? AND agent_id = ?",
+          record.id,
+          shown,
+          mark.conversationId,
+          agent.id,
+        );
+        // The context went on in that chat without this instance: what it got to there is handed
+        // over by the caller.
+        if (mark.lastSeq > shown)
+          carried.set(mark.conversationId, { from: shown, upTo: mark.lastSeq });
+      }
+      this.#store.run(
+        "INSERT INTO agent_context (project_id, agent_id, session_id) VALUES (?, ?, ?) ON CONFLICT (project_id, agent_id) DO UPDATE SET session_id = excluded.session_id",
+        projectId,
+        agent.id,
+        record.id,
+      );
+    });
+    if (there === undefined) this.#show(record);
+    this.#warn(
+      `[sessions] ${agent.name} in ${projectId}: ${there === undefined ? "a new context instance" : "another context instance"} for ${input.cwd}${current === undefined ? "" : ` (was ${current.cwd})`}`,
+    );
+    return {
+      record,
+      carried,
+      reason:
+        there === undefined
+          ? stale.length > 0
+            ? "new runtime"
+            : "new"
+          : "another instance",
+    };
+  }
+
+  /**
+   * The session that holds an agent's side of a conversation now.
+   * For a chat whose agent shares a context with the project's other chats, it is the context's
+   * current instance that the chat's member row points at.
+   */
   of(agentId: string, conversationId: string): SessionRecord | undefined {
     const row = this.#store.get<Row>(
       `SELECT ${COLUMNS} FROM session WHERE agent_id = ? AND conversation_id = ? AND purpose = 'chat' AND retired = 0
@@ -1949,6 +2255,8 @@ export class Sessions {
       existing.agentId === agent.id &&
       existing.purpose === "chat" &&
       existing.conversationId === conversationId &&
+      // An instance of a project's context is no chat's side (`AgentContext.forTurn`).
+      existing.projectId === null &&
       existing.runtime === agent.runtime
     ) {
       if (existing.taskId !== null && existing.cwd !== cwd) {
@@ -1966,6 +2274,7 @@ export class Sessions {
       id: newId(),
       agentId: agent.id,
       conversationId,
+      projectId: null,
       taskId:
         this.#store.value<string | null>(
           "SELECT task_id FROM conversation WHERE id = ?",
@@ -1996,6 +2305,28 @@ export class Sessions {
     });
     this.#show(record);
     return record;
+  }
+
+  /**
+   * An instance of a context was shown a chat up to `seq`: from then on it is told only what
+   * came after, in that chat as in the one it is working in. The chat's member row says the same
+   * while it points at this instance, so a turn in that chat starts from there and not from the
+   * beginning.
+   */
+  markTold(sessionId: string, conversationId: string, seq: number): void {
+    this.#store.run(
+      "INSERT INTO session_seen (session_id, conversation_id, last_seq) VALUES (?, ?, ?) ON CONFLICT (session_id, conversation_id) DO UPDATE SET last_seq = excluded.last_seq",
+      sessionId,
+      conversationId,
+      seq,
+    );
+    this.#store.run(
+      "UPDATE participant SET last_seq = ? WHERE session_id = ? AND conversation_id = ? AND last_seq < ?",
+      seq,
+      sessionId,
+      conversationId,
+      seq,
+    );
   }
 
   /**
@@ -2039,6 +2370,7 @@ export class Sessions {
       id: newId(),
       agentId: agent.id,
       conversationId: input.conversationId,
+      projectId: null,
       taskId: null,
       purpose: "naming",
       runtime: agent.runtime,
@@ -2138,11 +2470,23 @@ export class Sessions {
   ): Promise<Live> {
     const open = this.#live.get(record.id);
     if (open !== undefined) {
-      if (!open.gone) {
-        open.watchAsk(turn?.onAsk);
-        return open;
+      // The same conversation to the runtime, in other directories: a turn may only work where
+      // its own chat does, so the process is let go and the conversation opened again there.
+      if (
+        !open.gone &&
+        !sameDirectories(open.directories, turn?.additionalDirectories)
+      ) {
+        this.#warn(
+          `[sessions] the turn works in other directories; ${record.runtime} is opened again there`,
+        );
+        await this.#letGo(open);
+      } else {
+        if (!open.gone) {
+          open.watchAsk(turn?.onAsk);
+          return open;
+        }
+        await this.#letGo(open);
       }
-      await this.#letGo(open);
     }
     const opening = this.#opening.get(record.id);
     if (opening !== undefined) {
@@ -2161,6 +2505,7 @@ export class Sessions {
     ).finally(() => this.#opening.delete(record.id));
     this.#opening.set(record.id, started);
     const live = await started;
+    if (this.#closing) live.releasing();
     live.watchAsk(turn?.onAsk);
     return live;
   }
@@ -2186,7 +2531,18 @@ export class Sessions {
         images?: readonly InputImage[];
       } = {},
   ): Promise<RunOutcome & { record: SessionRecord }> {
+    // Said before the session is opened: its tools are served while it opens, and read it; and a
+    // title the runtime reports as it opens names this chat (`ChatTitles.chatOf`).
+    if (hooks.chat !== undefined) {
+      record.spokeIn = hooks.chat;
+      const open = this.#live.get(record.id);
+      if (open !== undefined) open.record.spokeIn = hooks.chat;
+    }
+    // Said before the session is opened too: its tools are served while it opens.
+    this.#speaksFor(record, hooks.chat, hooks.request);
     let first = await this.open(record, agent, name, hooks);
+    first.chat = hooks.chat ?? null;
+    first.record.spokeIn = hooks.chat ?? null;
     for (let attempt = 0; ; attempt++) {
       if (hooks.go !== undefined && !hooks.go())
         return { end: { status: "aborted" }, rows: [], record: first.record };
@@ -2240,8 +2596,55 @@ export class Sessions {
         if (!(error instanceof Gone) || attempt > 0) throw error;
         await this.#letGo(first);
         first = await this.open(record, agent, name, hooks);
+        first.chat = hooks.chat ?? null;
+        first.record.spokeIn = hooks.chat ?? null;
       }
     }
+  }
+
+  /**
+   * What the turn under way in a session speaks for — the chat (`TurnOptions.chat`), and the
+   * request of another agent it answers (`TurnOptions.request`) — is this turn's own and never
+   * the last turn's: a turn that names no chat and answers no request speaks for none. An
+   * instance of an agent's context answers from each of a project's chats, and for one request of
+   * another agent; a turn of it that is neither must not act for the chat or the request before.
+   */
+  #speaksFor(
+    record: SessionRecord,
+    chat: string | undefined,
+    request: string | undefined,
+  ): void {
+    const key = this.#turnOf(record);
+    if (chat === undefined) this.#chats.delete(key);
+    else this.#chats.set(key, chat);
+    if (request === undefined) this.#requests.delete(key);
+    else this.#requests.set(key, request);
+  }
+
+  /** What a session is a turn of, as its tools' readers are kept by it. */
+  #turnOf(record: SessionRecord): string {
+    return record.projectId === null || record.conversationId !== null
+      ? record.id
+      : `${record.projectId}\u0000${record.agentId}`;
+  }
+
+  /** The sessions open now that are instances of an agent's context in a project. */
+  openOf(projectId: string, agentId: string): string[] {
+    return [...this.#live.values()]
+      .filter(
+        (one) =>
+          one.record.projectId === projectId && one.record.agentId === agentId,
+      )
+      .map((one) => one.record.id);
+  }
+
+  /**
+   * Let go of what is open for a session, if anything is: its process ends and the runtime's
+   * conversation stays where the runtime keeps it, to be taken up by the next turn there.
+   */
+  async letGo(recordId: string): Promise<void> {
+    const live = this.#live.get(recordId);
+    if (live !== undefined) await this.#letGo(live);
   }
 
   /** The runtime session that is open for this one, while one is. */
@@ -2267,8 +2670,47 @@ export class Sessions {
   }
 
   #toolsFor(record: SessionRecord) {
-    if (record.purpose === "chat" && record.conversationId)
-      return this.#conversationTools?.(record.agentId, record.conversationId);
+    if (record.purpose !== "chat") return;
+    // What a turn of this session is about is read each time a tool asks, never taken from when
+    // the session was opened: the same session answers from each of a project's chats, and for
+    // one request of another agent.
+    const turn = {
+      chat: () => this.chatOf(record),
+      request: () => this.requestOf(record),
+    };
+    if (record.conversationId) {
+      // A chat's own session speaks in that chat whenever no turn says another: a task's run,
+      // which is served the task's tools by that chat, never names one.
+      const own = record.conversationId;
+      return this.#conversationTools?.(record.agentId, own, {
+        ...turn,
+        chat: () => this.chatOf(record) ?? own,
+      });
+    }
+    // An instance of an agent's context in a project: the tools are served once for it and
+    // read the chat of the turn under way each time they are asked, since the same session is
+    // used from each of the project's chats.
+    if (record.projectId)
+      return this.#conversationTools?.(record.agentId, null, {
+        projectId: record.projectId,
+        ...turn,
+      });
+  }
+
+  /**
+   * The conversation the turn under way in this session speaks in, if one does. Null for a
+   * session nobody is speaking in: a tool of it then has no chat to act for.
+   */
+  chatOf(record: SessionRecord): string | null {
+    return this.#chats.get(this.#turnOf(record)) ?? null;
+  }
+
+  /**
+   * The request of another agent the turn under way in this session answers, if one does: a tool
+   * of it then may answer it, and none other may.
+   */
+  requestOf(record: SessionRecord): string | null {
+    return this.#requests.get(this.#turnOf(record)) ?? null;
   }
 
   /**
@@ -2423,11 +2865,23 @@ export class Sessions {
       onStart?: (start: { runFrom: number; sessionId: string }) => void;
       onAsk?: (ask: ChatAsk | null) => void;
       origin?: InputOrigin;
+      /** The conversation the held turn will speak in (`TurnOptions.chat`). */
+      chat?: string;
     } = {},
     images: readonly InputImage[] = [],
   ): Promise<boolean> {
     const live = this.#live.get(recordId);
     if (live === undefined) return false;
+    if (hooks.chat !== undefined) {
+      live.chat = hooks.chat;
+      live.record.spokeIn = hooks.chat;
+    }
+    // The held turn speaks in the chat it is held for, and answers no request of another agent.
+    this.#speaksFor(
+      live.record,
+      hooks.chat ?? live.chat ?? undefined,
+      undefined,
+    );
     return await live.enqueue(text, holdId, hooks, images);
   }
 
@@ -2655,6 +3109,55 @@ export class Sessions {
   }
 
   /**
+   * Start an agent's context in a project over, every chat of the project's with it: what is
+   * open for it is let go, every instance of it is retired, and each chat's member row points at
+   * nothing until the agent's next turn there makes an instance. What was said in the chats
+   * stays where it is. Names the instances that were cleared.
+   */
+  async clearContext(projectId: string, agentId: string): Promise<string[]> {
+    await Promise.all(
+      [...this.#live.values()]
+        .filter(
+          (one) =>
+            one.record.projectId === projectId &&
+            one.record.agentId === agentId,
+        )
+        .map((one) => this.#letGo(one)),
+    );
+    const records = this.#store
+      .all<Row>(
+        `SELECT ${COLUMNS} FROM session WHERE project_id = ? AND agent_id = ? AND retired = 0`,
+        projectId,
+        agentId,
+      )
+      .map(recordOf);
+    this.#store.transaction(() => {
+      this.#store.run(
+        "UPDATE session SET retired = 1, updated_at = ? WHERE project_id = ? AND agent_id = ? AND retired = 0",
+        this.#now(),
+        projectId,
+        agentId,
+      );
+      this.#store.run(
+        "DELETE FROM agent_context WHERE project_id = ? AND agent_id = ?",
+        projectId,
+        agentId,
+      );
+      this.#store.run(
+        `UPDATE participant SET session_id = NULL
+          WHERE agent_id = ? AND session_id IS NOT NULL AND conversation_id IN (${SHARED_CHATS} AND c.project_id = ?)`,
+        agentId,
+        projectId,
+      );
+    });
+    for (const record of records) {
+      this.#hide(record.id);
+      this.#changed(record.id);
+    }
+    return records.map((record) => record.id);
+  }
+
+  /**
    * The agent answers on another runtime now: every side it holds starts over on it. What the
    * old sessions said stays where it is.
    *
@@ -2683,9 +3186,24 @@ export class Sessions {
       // goes back to the start with it: the new runtime's session was told nothing of what was
       // said here, so the member is shown the conversation again, its own replies among it.
       this.#store.run(
-        "UPDATE participant SET session_id = NULL, last_seq = 0 WHERE agent_id = ?",
+        `UPDATE participant SET session_id = NULL, last_seq = 0
+          WHERE agent_id = ? AND conversation_id NOT IN (${SHARED_CHATS})`,
         agentId,
       );
+      // In a project whose chats share the agent's context there is no session to point at until
+      // its next turn makes one. The mark stays: it is how far the agent was shown that chat, and
+      // the instance made next is told that much of the other chats as background.
+      this.#store.transaction(() => {
+        this.#store.run(
+          `UPDATE participant SET session_id = NULL
+            WHERE agent_id = ? AND session_id IS NOT NULL AND conversation_id IN (${SHARED_CHATS})`,
+          agentId,
+        );
+        this.#store.run(
+          "DELETE FROM agent_context WHERE agent_id = ?",
+          agentId,
+        );
+      });
     });
     for (const row of records) this.#hide(String(row.id));
     for (const record of records) this.#changed(record.id);
@@ -2738,6 +3256,17 @@ export class Sessions {
    * an SSH machine is let go of and not ended (`Live.detach`): it goes on there, and the host that
    * starts after takes it up again.
    */
+  /**
+   * The host is going away. Stopping the turn under way makes a runtime deliver what it holds as
+   * the next turn, so from here on no session begins a held input: it stays waiting, and the host
+   * that starts after runs it (`Engine.recover`). Said before anything is stopped, not only when
+   * the processes go, which is last.
+   */
+  closing(): void {
+    this.#closing = true;
+    for (const live of this.#live.values()) live.releasing();
+  }
+
   async closeAll(): Promise<void> {
     for (const [sessionId, owed] of [...this.#owed]) {
       this.#owed.delete(sessionId);
@@ -3100,6 +3629,7 @@ export class Sessions {
       tools,
       remote: remote !== null,
       images: options.images,
+      directories,
       ...(onAsk === undefined ? {} : { onAsk }),
       ...(remote === null
         ? {}
@@ -3385,6 +3915,8 @@ export class Sessions {
     const next: SessionRecord = {
       ...record,
       id: newId(),
+      // What the runtime's new conversation will be told, and for which chat, is not yet known.
+      spokeIn: null,
       nativeId: null,
       retired: false,
       createdAt: now,
@@ -3410,6 +3942,21 @@ export class Sessions {
           record.conversationId,
           record.agentId,
         );
+      // The instance of a context moves the same way: it is the context's current one now, and
+      // every chat of the project's mark on the agent starts over with it.
+      if (record.projectId !== null) {
+        this.#store.run(
+          "UPDATE agent_context SET session_id = ? WHERE session_id = ?",
+          next.id,
+          record.id,
+        );
+        this.#store.run(
+          "UPDATE participant SET session_id = ?, last_seq = 0 WHERE agent_id = ? AND session_id = ?",
+          next.id,
+          record.agentId,
+          record.id,
+        );
+      }
     });
     this.#hide(record.id);
     this.#show(next);
@@ -3435,10 +3982,11 @@ export class Sessions {
 
   #insert(record: SessionRecord): void {
     this.#store.run(
-      "INSERT INTO session (id, agent_id, conversation_id, purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO session (id, agent_id, conversation_id, project_id, purpose, runtime, native_id, cwd, model, retired, created_at, updated_at, last_seq, context_used, context_window, context_observed_at, context_model, context_compacted_at, context_reason, remote_seq, charged_usage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       record.id,
       record.agentId,
       record.conversationId,
+      record.projectId,
       record.purpose,
       record.runtime,
       record.nativeId,
@@ -3754,6 +4302,31 @@ function withInstructions(text: string, agent: AgentSnapshot): string {
   return instructions === ""
     ? text
     : `[instructions: hold for this whole conversation]\n${instructions}\n[/instructions]\n\n${text}`;
+}
+
+/** The ordinary chats of a code project: where an agent's context is the project's, not the chat's. */
+const SHARED_CHATS = `SELECT c.id FROM conversation c
+  JOIN project p ON p.id = c.project_id
+ WHERE c.task_id IS NULL AND p.kind = 'project' AND c.own_context = 0`;
+
+/** Whether an open session was opened with just these directories besides its own. */
+function sameDirectories(
+  opened: readonly string[],
+  asked: readonly string[] | undefined,
+): boolean {
+  const wanted = [...(asked ?? [])];
+  return (
+    opened.length === wanted.length &&
+    opened.every((one) => wanted.includes(one))
+  );
+}
+
+/**
+ * The chat a session's spending and changes are said of: its own, or — for an instance of an
+ * agent's context in a project, which is no chat's own — the one its turn under way speaks in.
+ */
+export function spokeIn(record: SessionRecord): string | null {
+  return record.spokeIn ?? record.conversationId;
 }
 
 function unavailable(

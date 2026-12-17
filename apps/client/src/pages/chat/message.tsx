@@ -745,11 +745,20 @@ export function Message(props: {
   /** Stop was pressed and the host has not said the reply is stopping yet. */
   const stopping = signal(false);
   const sendingNow = signal(false);
-  /** One person, one queued reply, and the runtime can take that input back. */
+  /**
+   * One queued reply, of the agent it is queued into, and the runtime can take that input back.
+   * That agent is the one whose running reply this message is held by; a chat of one (an older
+   * host's, which says no `activeReplyId`) has it as its only member.
+   */
   const canSendNow = () => {
-    if (props.members.length !== 1 || item().status !== "queued") return false;
-    const session = props.members[0]?.sessionId;
-    if (!session || item().replyToId === null) return false;
+    if (item().status !== "queued" || item().replyToId === null) return false;
+    const holder = props.members.find(
+      (member) => member.activeReplyId === item().replyToId,
+    );
+    const session = (
+      holder ?? (props.members.length === 1 ? props.members[0] : undefined)
+    )?.sessionId;
+    if (!session) return false;
     return (
       host.section<{ canWithdraw: boolean } | null>(
         `sessions.${session}`,

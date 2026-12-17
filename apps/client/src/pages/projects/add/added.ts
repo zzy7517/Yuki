@@ -8,6 +8,7 @@ import { untracked } from "nsh";
 import { showToast } from "../../../components/toast";
 import { uiText } from "../../../i18n";
 import { follow, useHost } from "../../../services/host";
+import { rememberLeader } from "../../../services/leader";
 import { useSshHosts } from "../../../services/ssh-hosts";
 
 /**
@@ -59,15 +60,23 @@ export function useAddProject() {
       host
         .list<MachineView>("machines")
         .some((one) => one.id === machineId && one.kind === "ssh"));
+  /**
+   * `leaderAgentId` is the project's Leader, as the form chose it: required where the host has
+   * the Leader, and the project and its Leader are made together or not at all. An older host
+   * takes the folder alone.
+   */
   async function add(
     folder: PlaceRef,
     machineId: string | undefined,
     onAdded: (id: string) => void,
+    leaderAgentId?: string,
   ) {
     const result = await host.call<ProjectResults["add"]>("projects", "add", {
       machineId,
       path: folder.path,
+      ...(leaderAgentId ? { leaderAgentId } : {}),
     });
+    if (leaderAgentId) rememberLeader(host, leaderAgentId);
     toastAdded(result.project, result.existed, remote(machineId));
     // Remembered as used, so that what is made new is offered beside it; nothing turns on this.
     if (host.can("places.remember"))

@@ -17,11 +17,13 @@ import type {
   MessageView,
   MemberStatus,
   MemberView,
+  OccupancyView,
 } from "@eta/client-contracts";
 import type { AgentSnapshot } from "../agents";
 import type { DirectoryRecord, ProjectRecord } from "../projects";
 import { type Row, type Store, newId } from "../store";
 import { Refusal } from "../wire";
+import { clearsContext } from "./scope";
 
 /** How many agent-to-agent mentions one user message may start, across every branch of replies. */
 export const WAKE_BUDGET = 5;
@@ -48,8 +50,19 @@ export interface ConversationRecord {
   nameGeneratedAt: number;
   goal: string;
   decided: string;
-  /** Who a message that names nobody goes to: a member, or none. */
+  /**
+   * Who a message that names nobody went to when every chat chose its own: a free chat's agent
+   * still. In a project it is only a record now, of who the chat opened with: the project's
+   * Leader is who such a message goes to, in every chat of the project (`scope.ts`).
+   */
   stewardId: string | null;
+  /** This chat is its project's main chat: the one a click on the project opens. */
+  main: boolean;
+  /**
+   * This chat's agent keeps a context of its own here. A chat forked from a reply is one; every
+   * other chat of a project shares what its agent learned in the project's other chats.
+   */
+  ownContext: boolean;
   archived: boolean;
   /** How far the user has read; the unread count is the distance past it. */
   readSeq: number;
@@ -71,7 +84,7 @@ interface ParticipantRecord {
 export type MessageRecord = MessageView;
 
 const CONVERSATION_COLUMNS =
-  "id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, archived, read_seq, last_seq, created_at, updated_at";
+  "id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at";
 
 const MESSAGE_COLUMNS =
   "id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at";
@@ -104,6 +117,8 @@ function conversationOf(
     goal: row.goal as string,
     decided: row.decided as string,
     stewardId: (row.steward_id as string | null) ?? null,
+    main: Number(row.main) === 1,
+    ownContext: Number(row.own_context) === 1,
     archived: Number(row.archived) === 1,
     readSeq: Number(row.read_seq),
     lastSeq: Number(row.last_seq),
@@ -146,7 +161,12 @@ function messageOfRow(row: Row): MessageRecord {
 interface NewConversation {
   /** The directories of the project it works in, the first one first; at least one. */
   directoryIds: readonly string[];
+  /** The agents the chat opens with a record of. Nobody has to be named. */
   agentIds: readonly string[];
+  /** This chat is its project's main chat. */
+  main?: boolean | undefined;
+  /** This chat's agent keeps a context of its own here (a chat forked from a reply). */
+  ownContext?: boolean | undefined;
   /**
    * Who a message that names nobody goes to: one of `agentIds`, or null for none. Left out, a
    * conversation of one has its only member answer, and one of several has no steward.
@@ -202,6 +222,15 @@ export class Conversations {
     );
   }
 
+  /** The project's main chat, when it has one. */
+  mainOf(projectId: string): ConversationRecord | undefined {
+    const id = this.#store.value<string>(
+      "SELECT id FROM conversation WHERE project_id = ? AND main = 1 AND task_id IS NULL",
+      projectId,
+    );
+    return id === undefined ? undefined : this.get(id);
+  }
+
   /** Execution conversations are opened only through their task. */
   list(archived?: boolean): ConversationRecord[] {
     // The links of every conversation in one read: `list` is asked often, and a read for each
@@ -220,7 +249,10 @@ export class Conversations {
       .map((row) => conversationOf(row, links.get(row.id as string) ?? []));
   }
 
-  /** The two folded sidebar headings need counts, without reading any previews. */
+  /**
+   * The two folded sidebar headings of an older client need counts, without reading any
+   * preview. A chat is counted as one of several there when more than one agent took part in it.
+   */
   archiveCounts() {
     const counts = { chat: 0, group: 0 };
     for (const row of this.#store.all<Row>(
@@ -249,6 +281,76 @@ export class Conversations {
   }
 
   /**
+   * The chat a message to a project's main chat is written in. The one there is, when there is
+   * one; else one that is not written yet, in the directories the project starts chats in. What
+   * is written is for `write` to do, in the transaction the first message is written in: the chat
+   * and the message are made together, nothing is made when the message is refused, and a main
+   * chat made by another client meanwhile is the one written to. `write` names the chat's id, and
+   * says with `made` whether this call is the one that made the chat.
+   */
+  mainChat(
+    projectId: string,
+    deps: {
+      project: ProjectRecord;
+      /** The directories the chat works in, the first one first; at least one. */
+      directories: readonly DirectoryRecord[];
+      agentOf: (agentId: string) => AgentSnapshot | undefined;
+    },
+  ): {
+    record: ConversationRecord;
+    write: () => { id: string; made: boolean };
+  } {
+    const existing = this.mainOf(projectId);
+    if (existing !== undefined)
+      return {
+        record: existing,
+        write: () => ({ id: existing.id, made: false }),
+      };
+    const draft = this.#draft(
+      {
+        directoryIds: deps.directories.map((one) => one.id),
+        agentIds: [],
+        main: true,
+      },
+      deps,
+    );
+    return {
+      record: draft,
+      write: () => {
+        const again = this.mainOf(projectId);
+        if (again !== undefined) return { id: again.id, made: false };
+        this.#insert(draft, deps, []);
+        return { id: draft.id, made: true };
+      },
+    };
+  }
+
+  /**
+   * The directories a chat works in, in their new order: the first is where its next turn starts.
+   * Nothing that exists moves: a turn under way keeps where it started, and a task keeps the
+   * workspace it has. The caller has asked that each is the chat's project's.
+   */
+  setDirectories(
+    conversationId: string,
+    directoryIds: readonly string[],
+  ): void {
+    this.#store.transaction(() => {
+      this.#store.run(
+        "DELETE FROM conversation_directory WHERE conversation_id = ?",
+        conversationId,
+      );
+      directoryIds.forEach((directoryId, position) =>
+        this.#store.run(
+          "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, ?)",
+          conversationId,
+          directoryId,
+          position,
+        ),
+      );
+    });
+  }
+
+  /**
    * Make a conversation in a project, working in some of its directories. `agentOf` says whether
    * an agent is there to be a member. The directories are kept in the order given: the first is
    * the one a member's session starts in.
@@ -264,14 +366,31 @@ export class Conversations {
       agentOf: (agentId: string) => AgentSnapshot | undefined;
     },
   ): ConversationRecord {
+    const record = this.#draft(input, deps);
+    this.#insert(record, deps, [...new Set(input.agentIds)]);
+    return record;
+  }
+
+  /** The conversation as it will be written, with everything refused that cannot be. */
+  #draft(
+    input: NewConversation,
+    deps: {
+      taskId?: string;
+      project: ProjectRecord;
+      directories: readonly DirectoryRecord[];
+      agentOf: (agentId: string) => AgentSnapshot | undefined;
+    },
+  ): ConversationRecord {
     const project = deps.project;
     const directories = deps.directories;
     const known = [...new Set(input.agentIds)];
     for (const id of known)
       if (deps.agentOf(id) === undefined)
         throw new Refusal("unknown_agent", `no agent is ${id}`, { id });
-    // A conversation nobody is in would be an empty room.
-    if (known.length === 0 && !deps.taskId)
+    // A conversation nobody is in would be an empty room. A project's chats have no members to
+    // need: whoever is addressed is recorded when the message is, and the project's main chat is
+    // made before anyone is.
+    if (known.length === 0 && !deps.taskId && project.kind !== "project")
       throw new Refusal(
         "no_members",
         "a conversation needs at least one member",
@@ -316,25 +435,40 @@ export class Conversations {
       goal: "",
       decided: "",
       stewardId,
+      main: input.main === true,
+      ownContext: input.ownContext === true,
       archived: false,
       readSeq: 0,
       lastSeq: 0,
       createdAt: now,
       updatedAt: now,
     };
+    return record;
+  }
+
+  /** Write a conversation and what it opens with. */
+  #insert(
+    record: ConversationRecord,
+    deps: { project: ProjectRecord },
+    agents: readonly string[],
+  ): void {
+    const project = deps.project;
+    const now = record.createdAt;
     this.#store.transaction(() => {
       this.#store.run(
-        "INSERT INTO conversation (id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, ?, 'group', ?, ?, 0, '', '', ?, 0, 0, 0, ?, ?)",
+        "INSERT INTO conversation (id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, ?, 'group', ?, ?, 0, '', '', ?, ?, ?, 0, 0, 0, ?, ?)",
         record.id,
         record.taskId ?? null,
         record.projectId,
         record.name,
         record.nameSource,
         record.stewardId,
+        record.main ? 1 : 0,
+        record.ownContext ? 1 : 0,
         record.createdAt,
         record.updatedAt,
       );
-      for (const agentId of known) this.#insertMember(record.id, agentId, now);
+      for (const agentId of agents) this.#insertMember(record.id, agentId, now);
       this.#store.run(
         "INSERT INTO conversation_project (conversation_id, project_id, position) VALUES (?, ?, 0)",
         record.id,
@@ -349,7 +483,6 @@ export class Conversations {
         ),
       );
     });
-    return record;
   }
 
   /**
@@ -482,6 +615,44 @@ export class Conversations {
     );
   }
 
+  /**
+   * Record that an agent takes part in a conversation: who was addressed here, for the history
+   * and the page. It is no leave to speak to it (any agent that can work here can be addressed,
+   * listed or not), and the row is where the agent's session and mark for the chat are kept.
+   */
+  touch(conversationId: string, agentId: string): ParticipantRecord {
+    const now = this.#now();
+    this.#store.run(
+      "INSERT OR IGNORE INTO participant (conversation_id, agent_id, session_id, last_seq, invited_at) VALUES (?, ?, NULL, 0, ?)",
+      conversationId,
+      agentId,
+      now,
+    );
+    return this.participant(conversationId, agentId)!;
+  }
+
+  /**
+   * Where an agent's context got to in each of a project's chats that share it: the main chat
+   * and its topics (`scope.ts`'s `ownsContext`). A topic forked from a reply keeps a context of
+   * its own and is not among them; nor is an execution chat of a task.
+   */
+  participantsOfProject(
+    projectId: string,
+    agentId: string,
+  ): ParticipantRecord[] {
+    return this.#store
+      .all<Row>(
+        `SELECT p.conversation_id, p.agent_id, p.session_id, p.last_seq, p.invited_at
+           FROM participant p
+           JOIN conversation c ON c.id = p.conversation_id
+          WHERE c.project_id = ? AND p.agent_id = ? AND c.task_id IS NULL AND c.own_context = 0
+          ORDER BY p.invited_at, p.rowid`,
+        projectId,
+        agentId,
+      )
+      .map(participantOf);
+  }
+
   participant(
     conversationId: string,
     agentId: string,
@@ -508,6 +679,10 @@ export class Conversations {
    * A chat of one member is a direct chat: that member answers every message, so a turn there is
    * the runtime's own (a slash command is run, not sent as words) and a person's words are marked
    * as theirs (`USER_ORIGIN`). A chat nobody has joined is not one.
+   *
+   * Kept for what reads an old database's chats by who is in them. What a chat is now is
+   * `scope.ts`'s to say (`chatType`), from the chat and its project: how many agents took part
+   * says nothing about it.
    */
   directChat(conversationId: string): boolean {
     return this.participants(conversationId).length === 1;
@@ -747,6 +922,19 @@ export class Conversations {
       "UPDATE participant SET last_seq = ? WHERE conversation_id = ?",
       Math.max(0, seq),
       conversationId,
+    );
+  }
+
+  /**
+   * Set one agent's mark in a chat to `seq` exactly (it may move back): a context cleared
+   * across a project's chats starts the agent over in each of them, at the divider written there.
+   */
+  setSeenExactly(conversationId: string, agentId: string, seq: number): void {
+    this.#store.run(
+      "UPDATE participant SET last_seq = ? WHERE conversation_id = ? AND agent_id = ?",
+      Math.max(0, seq),
+      conversationId,
+      agentId,
     );
   }
 
@@ -1138,6 +1326,113 @@ export class Timeline {
       conversationId,
     );
     return row === undefined ? undefined : messageOfRow(row);
+  }
+
+  /**
+   * The newest `size` rows of a conversation up to `seq`, oldest first: what a context carries
+   * over of a chat it was shown to that point.
+   */
+  upTo(
+    conversationId: string,
+    seq: number,
+    size: number,
+    after = 0,
+  ): MessageRecord[] {
+    return this.#store
+      .all<Row>(
+        `SELECT ${MESSAGE_COLUMNS} FROM message WHERE conversation_id = ? AND seq <= ? AND seq > ? ORDER BY seq DESC LIMIT ?`,
+        conversationId,
+        seq,
+        after,
+        size,
+      )
+      .map(messageOfRow)
+      .reverse();
+  }
+
+  /**
+   * The last row in a chat that started an agent's context over there: what the agent knows of
+   * the chat starts after it. Undefined when nothing cleared it.
+   */
+  clearedFor(
+    conversationId: string,
+    agentId: string,
+  ): MessageRecord | undefined {
+    return this.#store
+      .all<Row>(
+        `SELECT ${MESSAGE_COLUMNS} FROM message
+          WHERE conversation_id = ? AND kind = 'system' AND json_extract(data, '$.event') = 'context_cleared'
+          ORDER BY seq`,
+        conversationId,
+      )
+      .map(messageOfRow)
+      .filter((row) => clearsContext(row, agentId))
+      .at(-1);
+  }
+
+  /**
+   * Another chat of a project the agent has a turn under way in, or one accepted and waiting:
+   * the reply of its own in flight there that has been waiting longest. Undefined when the agent
+   * is free in every other chat of the project. An execution chat of a task is not looked at: a
+   * task's session is the task's, and does not hold the agent's context.
+   */
+  busyElsewhere(
+    projectId: string,
+    agentId: string,
+    exceptConversationId: string,
+  ): { conversationId: string; replyId: string } | undefined {
+    const row = this.#store.get<Row>(
+      `SELECT m.id, m.conversation_id FROM message m
+         JOIN conversation c ON c.id = m.conversation_id
+         JOIN project p ON p.id = c.project_id
+        WHERE p.id = ? AND m.agent_id = ? AND c.task_id IS NULL AND p.kind = 'project'
+          AND m.conversation_id <> ? AND m.status IN ${IN_FLIGHT_SQL}
+        ORDER BY m.created_at, m.rowid LIMIT 1`,
+      projectId,
+      agentId,
+      exceptConversationId,
+    );
+    return row === undefined
+      ? undefined
+      : {
+          conversationId: row.conversation_id as string,
+          replyId: row.id as string,
+        };
+  }
+
+  /**
+   * Every agent with a reply in flight in a chat, one for each chat: `(agent, chat)` and how it
+   * stands. `projectOf` names the project a chat's work holds an agent in, or undefined for a
+   * chat that does not (a free chat's, or a task's).
+   */
+  occupancies(
+    projectOf: (conversationId: string) => string | undefined,
+  ): OccupancyView[] {
+    const out: OccupancyView[] = [];
+    for (const row of this.active()) {
+      if (row.agentId === null || row.data.taskRunId !== undefined) continue;
+      const projectId = projectOf(row.conversationId);
+      if (projectId === undefined) continue;
+      const status =
+        row.status === "working" || row.status === "waiting_for_input"
+          ? row.status
+          : "queued";
+      const known = out.find(
+        (one) => one.projectId === projectId && one.agentId === row.agentId,
+      );
+      // One at work outranks one waiting; one waiting on the person outranks one working.
+      if (known === undefined || rank(status) > rank(known.status)) {
+        const next: OccupancyView = {
+          projectId,
+          agentId: row.agentId,
+          conversationId: row.conversationId,
+          status,
+        };
+        if (known === undefined) out.push(next);
+        else out[out.indexOf(known)] = next;
+      }
+    }
+    return out;
   }
 
   /** How many agent-to-agent wakes descend from a user row: what one message may start is capped. */

@@ -1,8 +1,8 @@
 import { expect, open, test } from "nsh/test";
 
-const fixture = "./fixtures/new-group.tsx";
+const fixture = "./fixtures/agent-machine.tsx";
 
-/** The agent creator, where a host keeps connections to its SSH hosts. */
+/** The agent creator, where a host keeps connections to its SSH hosts (`fixtures/agent-machine.tsx`). */
 async function creator(
   urlScheme = "eta://fixture/agent",
   locale: "en-US" | "zh-CN" = "en-US",
@@ -106,7 +106,7 @@ async function runtimeMenu(
   scheme: string,
   locale: "en-US" | "zh-CN" = "en-US",
 ) {
-  const app = await open("./fixtures/new-group.tsx", {
+  const app = await open("./fixtures/agent-machine.tsx", {
     width: 1440,
     height: 1000,
     locale,

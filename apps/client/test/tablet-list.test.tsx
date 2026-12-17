@@ -5,7 +5,8 @@ import { expect, open, test } from "nsh/test";
 // the tablet layout has them.
 
 const fixture = "./fixtures/tablet-list.tsx";
-const list = "label:New conversation";
+/** The new-chat button of the list's heading: it leaves with the list. */
+const list = "label:New chat";
 const fold = "label:Collapse sidebar";
 const unfold = "label:Expand sidebar";
 const composer = "id:conversation-composer";

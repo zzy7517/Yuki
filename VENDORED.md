@@ -286,7 +286,14 @@ file's header says what it took.
 - `src/access.ts` (the origin check, the token gate, the cookie) ←
   `packages/eta-server/src/access.ts`.
 - `src/wire.ts` (`op`, `publish`, `Refusal`) ← `apps/eta/src/wire.ts`.
-- `src/conversations/briefing.ts` ← `apps/eta/src/conversations/briefing.ts`.
+- `src/conversations/briefing.ts` ← `apps/eta/src/conversations/briefing.ts`. Changed for
+  [ADR-0004](docs/adr/0004-project-leader-shared-context.md): a "context cleared" divider starts
+  an agent over only when the divider names it (`data.agents`; one divider sits in every agent's
+  timeline of a project's chat), and the header's one line about a shared context is Yuki's own.
+- `src/tasks/conversation-tools.ts` — "ported in spirit" from eta's `conversationTools` (see its
+  header). Yuki's own since [ADR-0004](docs/adr/0004-project-leader-shared-context.md): the
+  `scope: "leading"` and `view: "open"` readings of `list_tasks`, the roles and occupations in
+  `list_agents` / `list_projects`, and the three tools of `src/collab/` it serves with.
 - `src/conversations/views.ts` ← `apps/eta/src/conversations/views.ts`.
 - `src/conversations/store.ts` ← the table shape and the reading rules of
   `apps/eta/src/conversations/{store,timeline}.ts`.

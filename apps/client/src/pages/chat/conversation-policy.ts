@@ -1,4 +1,4 @@
-import type { MessageView } from "@eta/client-contracts";
+import type { ChatAbilities, MessageView } from "@eta/client-contracts";
 import { activeReply } from "./member-status";
 
 /** An execution chat has its own id. Older notes only have a read-only task timeline. */
@@ -15,35 +15,69 @@ export function conversationCapabilities(input: {
   connected: boolean;
   retry: boolean;
   reset: boolean;
+  /**
+   * What the host says can be done in this chat (`ConversationInfo.abilities`), on this version's
+   * host. Given, it decides: a page does not go by how many agents took part. Absent on an older
+   * host, where the old rules stand (marked `legacy`).
+   */
+  abilities?: ChatAbilities | undefined;
 }) {
   const { access, members, captain, archived, connected } = input;
-  // Ordinary single-agent conversations also have wire kind "group".
-  const group = !access && input.kind === "group";
+  // Abilities are said of an ordinary chat; an execution chat or a read-only note has its own.
+  const given = access ? undefined : input.abilities;
+  // Ordinary single-agent conversations also have wire kind "group". (legacy)
+  const legacyGroup = !access && input.kind === "group";
   const snapshot = access?.kind === "snapshot";
   const compose =
     !access ||
     (access.kind === "task" && access.writable && members > 0 && !archived);
   const writable = compose && !archived && members > 0;
-  const rewrite = !access;
+  const rewrite = given ? !access && given.edit : !access;
+  const resetScope: ChatAbilities["reset"] = given
+    ? !access
+      ? given.reset
+      : "none"
+    : // legacy: clearing the context belongs to an ordinary chat that is not Captain's.
+      legacyGroup && !captain
+      ? "chat"
+      : "none";
   return {
-    group,
+    /** Other agents can be addressed in this chat (and so several may answer). */
+    group: given ? !access && given.address : legacyGroup,
     panel: !access,
-    chooseAgent: !access && !captain && members === 1,
+    chooseAgent: given
+      ? !access && given.switchAgent
+      : // legacy
+        !access && !captain && members === 1,
     history: !snapshot,
     compose,
     writable,
     rewrite,
     edit: rewrite && connected && !archived,
-    reset: group && !captain && input.reset,
-    commands: group && members === 1 && !captain && !archived && input.reset,
+    reset: given
+      ? !access && resetScope !== "none" && input.reset
+      : resetScope === "chat" && input.reset,
+    /** What clearing the context reaches: this chat, or every chat its agent shares it with. */
+    resetScope,
+    commands: given
+      ? !access && !archived && given.slash
+      : // legacy
+        legacyGroup && members === 1 && !captain && !archived && input.reset,
     retry:
       !connected || !writable
         ? "none"
-        : members === 1 && !captain && input.retry
-          ? "turn"
-          : rewrite
-            ? "rewind"
-            : "none",
+        : given
+          ? !access && given.retry
+            ? "turn"
+            : given.edit
+              ? "rewind"
+              : "none"
+          : // legacy
+            members === 1 && !captain && input.retry
+            ? "turn"
+            : rewrite
+              ? "rewind"
+              : "none",
     task: access?.kind === "task",
   } as const;
 }

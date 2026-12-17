@@ -13,13 +13,11 @@ import { mount, signal, Text, UrlScheme, View } from "nsh";
 import { Button } from "../../src/components";
 import { Proposal } from "../../src/pages/chat/approvals";
 import { InviteAgents } from "../../src/pages/chat/members";
-import { NewGroup } from "../../src/pages/new-group";
-import { ConversationMembers } from "../../src/pages/new-group/conversation-members";
+import { LeaderSelect } from "../../src/components/leader-select";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { AgentSetting } from "../../src/pages/settings/setting-row";
 import { NewTask } from "../../src/pages/tasks/new-task";
 import { TaskDetail } from "../../src/pages/tasks/task-detail";
-import { agentsOnMachine } from "../../src/services/agent-machine";
 import { createHost, Host } from "../../src/services/host";
 
 const now = Date.now();
@@ -409,61 +407,18 @@ function Fixture() {
   );
 }
 
-function MembersHarness() {
-  const dir = signal({
-    machineId: "m-primary",
-    path: "/work/studio-app",
-    display: "Studio App",
-    name: "Studio App",
-    projectId: "p-primary",
-  });
-  const agentIds = signal<string[]>(["a-ada"]);
+/** A project's Leader picked for a project on one machine, then on another. */
+function LeaderHarness() {
+  const machineId = signal<string | undefined>("m-primary");
+  const chosen = signal<string | undefined>(undefined);
   return (
     <View style={{ gap: 8 }}>
-      <Button
-        label="Pick studio"
-        onPress={() =>
-          dir.set({
-            machineId: "m-primary",
-            path: "/work/studio-app",
-            display: "Studio App",
-            name: "Studio App",
-            projectId: "p-primary",
-          })
-        }
-      />
-      <Button
-        label="Pick gpu-box"
-        onPress={() =>
-          dir.set({
-            machineId: "m-daemon",
-            path: "/work/gpu-job",
-            display: "GPU Job",
-            name: "GPU Job",
-            projectId: "p-daemon",
-          })
-        }
-      />
-      <ConversationMembers
-        agents={agentsOnMachine(agents, dir().machineId, "m-primary")}
-        machineId={dir().machineId}
-        several
-        projects={[{ name: dir().name, path: dir().display }]}
-        machineName={dir().machineId === "m-primary" ? "studio" : "gpu-box"}
-        name=""
-        onName={() => {}}
-        phone={false}
-        agentIds={agentIds()}
-        stewardId={agentIds()[0]}
-        onToggleAgent={(id) =>
-          agentIds.set(
-            agentIds().includes(id)
-              ? agentIds().filter((one) => one !== id)
-              : [...agentIds(), id],
-          )
-        }
-        onSteward={() => {}}
-        onNewAgent={() => {}}
+      <Button label="Pick studio" onPress={() => machineId.set("m-primary")} />
+      <Button label="Pick gpu-box" onPress={() => machineId.set("m-daemon")} />
+      <LeaderSelect
+        value={chosen()}
+        machineId={machineId()}
+        onChange={chosen.set}
       />
     </View>
   );
@@ -498,10 +453,8 @@ function Page(props: {
           <AgentSetting agent={extAgent} phone onPress={noop} />
           <Proposal operation={extProposal} />
         </View>
-      ) : props.page === "conv-members" ? (
-        <MembersHarness />
-      ) : props.page === "new-conv" ? (
-        <NewGroup layout="desktop" onClose={noop} onOpen={noop} />
+      ) : props.page === "leader" ? (
+        <LeaderHarness />
       ) : props.page === "invite" ? (
         <InviteAgents
           conversationId="c-primary"

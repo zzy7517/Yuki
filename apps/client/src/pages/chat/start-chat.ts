@@ -1,5 +1,5 @@
 import type { AgentMachineRef } from "../../services/agent-machine";
-import { agentsOnMachine } from "../../services/agent-machine";
+import { pickAgentForMachine } from "../../services/agent-machine";
 
 /** An agent a new chat can be handed to: a name to sort by, and where it runs. */
 interface DirectAgent extends AgentMachineRef {
@@ -19,14 +19,12 @@ export function pickDefaultAgent<T extends DirectAgent>(
   rememberedId: string | undefined,
   scope: { machineId: string | undefined; primaryId: string | undefined },
 ): T | undefined {
-  const sorted = agentsOnMachine(agents, scope.machineId, scope.primaryId).sort(
-    (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+  return pickAgentForMachine(
+    agents,
+    rememberedId,
+    scope.machineId,
+    scope.primaryId,
   );
-  if (rememberedId) {
-    const found = sorted.find((agent) => agent.id === rememberedId);
-    if (found) return found;
-  }
-  return sorted[0];
 }
 
 /** This computer when the chat names no project; the project's machine when it does. */
