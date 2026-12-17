@@ -273,6 +273,7 @@ export class TaskConversation {
     const { agent } = execution;
     const run = this.run;
     let lastAnswer = "";
+    let nudged = false;
     for (;;) {
       // A remote turn may have been taken up while a stop was arriving.
       // Let the engine stop and drain it before the run ends here.
@@ -295,7 +296,7 @@ export class TaskConversation {
             conversationId,
             agent.id,
             run.id,
-            { inputIds },
+            { inputIds, reopen: nudged },
           );
           if (!reserved)
             throw new Error("The execution conversation has no request.");
@@ -350,6 +351,7 @@ export class TaskConversation {
       const current = runs.get(run.id);
       if (current?.nudged !== true) {
         runs.nudged(run.id);
+        nudged = true;
         board.runEvent(run.taskId, { kind: "run_nudged", runId: run.id });
         prompt = reporting(execution.live.session.answerQuestion !== undefined);
         continue;

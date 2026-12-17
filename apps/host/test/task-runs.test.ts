@@ -845,7 +845,13 @@ describe("a task's execution chat", () => {
         expect(ada.told).toHaveLength(3);
         expect(ada.told[1]!.input).toBe(NUDGE);
         expect(ada.told[2]!.input).toBe(chatInput(made, "Only next"));
-        expect(original).toHaveLength(result === "reported" ? 2 : 3);
+        expect(original).toHaveLength(result === "reported" ? 1 : 2);
+        if (result === "reported")
+          expect(original[0]).toMatchObject({
+            text: "First.",
+            status: "done",
+            data: { taskReport: true },
+          });
         for (const row of original)
           expect(row).toMatchObject({
             replyToId: request.id,
@@ -1882,6 +1888,18 @@ describe("a task's run", () => {
       });
       expect(await taskIs(world, made.id, "in_review")).toMatchObject({
         runStatus: "completed",
+      });
+      const chat = world.host.product.tasks.board.detail(made.id)!
+        .executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      const replies = world
+        .timeline(chat)
+        .filter((row) => row.author === "agent");
+      expect(replies).toHaveLength(1);
+      expect(replies[0]).toMatchObject({
+        text: "Really done.",
+        status: "done",
+        data: { taskReport: true },
       });
     } finally {
       await world.stop();
@@ -4166,6 +4184,107 @@ describe("the host's tools", () => {
           actor: { kind: "agent", agentId: maker.id },
         }),
       );
+
+      // A follow-up turn in the same task does not spam duplicate task_result copies to the free chat.
+      await world.sendTask(again.id, { text: "One small tweak." });
+      await runIs(world, again.id, "completed", 2);
+      expect(
+        world
+          .timeline(conversation.id)
+          .filter((row) => row.data.event === "task_result"),
+      ).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("delivers Global Leader task results only when the task is marked done, not on finish_task or follow-up replies", async () => {
+    const ada = model(
+      finishes("Initial fix ready."),
+      finishes("PR created and merged."),
+    );
+    const { world, project, agent } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const opened = await world.call<{
+        globalLeader: { conversationId: string; agentId: string };
+      }>("conversations", "ensureGlobalLeader", { agentId: agent.id });
+      const doorId = opened.globalLeader.conversationId;
+      await world.follow(`conversations.${doorId}`);
+
+      const made = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          conversationId: doorId,
+          projectId: project.id,
+          tasks: [
+            {
+              title: "Fix chat timeline",
+              description: "Fix both bugs.",
+              assignee: agent.id,
+            },
+          ],
+        })
+      ).tasks[0]!;
+      await page(world, made.id);
+      await runIs(world, made.id, "completed", 0);
+      expect(await taskIs(world, made.id, "in_review")).toMatchObject({
+        runStatus: "completed",
+      });
+      // Moving to in_review via finish_task must NOT post to Global Leader chat yet.
+      expect(
+        world
+          .timeline(doorId)
+          .filter((row) => row.data.event === "task_result"),
+      ).toHaveLength(0);
+
+      // Follow-up reply in the task chat also must NOT post to Global Leader chat.
+      await world.sendTask(made.id, { text: "Create PR and merge." });
+      await runIs(world, made.id, "completed", 1);
+      expect(
+        world
+          .timeline(doorId)
+          .filter((row) => row.data.event === "task_result"),
+      ).toHaveLength(0);
+
+      // Marking the task done posts the single latest completion report to Global Leader chat.
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        status: "done",
+      });
+      await until(
+        () =>
+          world
+            .timeline(doorId)
+            .some(
+              (row) =>
+                row.data.event === "task_result" && row.data.taskId === made.id,
+            ),
+        "completion report to reach Global Leader chat",
+      );
+      const delivered = world
+        .timeline(doorId)
+        .filter((row) => row.data.event === "task_result");
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]!.text).toBe(
+        `#${made.number} Fix chat timeline\n\nPR created and merged.`,
+      );
+
+      // Reopening and marking done again without a new report does not duplicate the notice.
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        status: "in_review",
+      });
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        status: "done",
+      });
+      expect(
+        world
+          .timeline(doorId)
+          .filter((row) => row.data.event === "task_result"),
+      ).toHaveLength(1);
     } finally {
       await world.stop();
     }
