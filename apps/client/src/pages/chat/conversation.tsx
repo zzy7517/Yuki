@@ -321,10 +321,7 @@ export function Conversation(props: {
       info() ?? summary() ?? { projectId: "" },
       new Map(host.projects().map((one) => [one.id, one])),
     );
-  const isMain = () =>
-    directAgent() && project()
-      ? project()?.leaderAgentId === directAgent()
-      : (info()?.isMain ?? summary()?.isMain) === true;
+  const isMain = () => (info()?.isMain ?? summary()?.isMain) === true;
   /** Every agent that can be named here (a project's chat on this host): those on the project's
    * machine, each with the other topic of the project it works in just now, if it does. */
   const addressable = computed((): AddressableAgent[] | undefined => {
@@ -667,6 +664,7 @@ export function Conversation(props: {
       <If
         when={
           leaderHost() &&
+          !historical() &&
           (group() || (directAgent() && isMain())) &&
           projectChat() &&
           !capabilities().chooseAgent
@@ -1098,7 +1096,9 @@ export function Conversation(props: {
                 onEditMessage={capabilities().edit ? editMessage : undefined}
                 answering={
                   // This host says who answers; an older host's chat of one is read by its member.
-                  leaderHost() ? (leaderId() ?? undefined) : undefined
+                  leaderHost() && !historical()
+                    ? (leaderId() ?? undefined)
+                    : undefined
                 }
               />
             </View>

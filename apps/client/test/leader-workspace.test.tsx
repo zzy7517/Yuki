@@ -1292,6 +1292,7 @@ test("direct projects keep old transcripts readable without sending, and project
   await app.press(side + "label:Pricing page");
   await app.waitFor("text:Working on it.");
   expect(app.shows(input)).toBe(false);
+  expect(app.shows("label:Leader: Ada")).toBe(false);
   expect(
     app.shows(
       "text:This conversation is read-only. Open the project or choose an agent to continue.",
@@ -1370,4 +1371,48 @@ test("single Leader on a phone opens the project chat and exposes active tasks",
   expect(app.shows("label:Pricing page")).toBe(true);
   await app.press("label:site");
   await app.waitFor("text:Looking at it now.");
+});
+
+test("single Leader only attaches expectedLeaderId on pending main sends, not existing chats", async () => {
+  const app = await workspace({
+    address: "direct-project-single-leader-global-home-bound",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  await app.type(input, "Existing chat message");
+  await app.press("label:Send");
+  await app.waitUntil(() =>
+    calls(app).some((call) =>
+      call.startsWith('call:conversations.send {"conversationId":"main-site"'),
+    ),
+  );
+  const existingSend = calls(app).find((call) =>
+    call.startsWith('call:conversations.send {"conversationId":"main-site"'),
+  );
+  expect(existingSend).not.toContain('"expectedLeaderId"');
+
+  await app.press(side + "label:api");
+  await app.waitFor("text:Chat with Ada");
+  await app.type(input, "Pending main message");
+  await app.press("label:Send");
+  await app.waitUntil(() =>
+    calls(app).some((call) =>
+      call.startsWith('call:conversations.send {"projectId":"api","main":true'),
+    ),
+  );
+  const pendingSend = calls(app).find((call) =>
+    call.startsWith('call:conversations.send {"projectId":"api","main":true'),
+  );
+  expect(pendingSend).toContain('"expectedLeaderId":"ada"');
+});
+
+test("direct chat follows host isMain even when directAgentId matches project leaderAgentId", async () => {
+  const app = await workspace({
+    address: "direct-project-non-main-direct",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  expect(app.shows("text:site · Ada")).toBe(true);
+  expect(app.shows("label:Leader: Ada")).toBe(false);
+  expect(app.shows("label:Check the release")).toBe(false);
 });

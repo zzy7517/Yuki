@@ -789,7 +789,9 @@ function ComposerBody(
           {
             id: crypto.randomUUID(),
             text: sent.text,
-            ...(singleLeader(host) && props.type === "project" && props.leader
+            ...(singleLeader(host) &&
+            isPendingMainChat(conversationId) &&
+            props.leader
               ? { expectedLeaderId: props.leader }
               : {}),
             blocks: sent.blocks,

@@ -48,14 +48,12 @@ export function conversationCapabilities(input: {
       : "none";
   return {
     /** Other agents can be addressed in this chat (and so several may answer). */
-    group: !input.direct && (given ? !access && given.address : legacyGroup),
+    group: given ? !access && given.address : !input.direct && legacyGroup,
     panel: !access,
-    chooseAgent:
-      !input.direct &&
-      (given
-        ? !access && given.switchAgent
-        : // legacy
-          !access && !captain && members === 1),
+    chooseAgent: given
+      ? !access && given.switchAgent
+      : // legacy
+        !access && !input.direct && !captain && members === 1,
     history: !snapshot,
     compose,
     writable,

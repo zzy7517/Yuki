@@ -362,6 +362,54 @@ test("an execution chat keeps its own rules, and an older host its old ones", ()
   expect(legacyMany.resetScope).toBe("chat");
 });
 
+test("host abilities decide addressing and agent switching; direct only guards the pre-info fallback", () => {
+  // Host abilities win over `direct` once `info` arrives.
+  const historical = conversationCapabilities({
+    ...ordinary,
+    members: 2,
+    direct: true,
+    readOnly: true,
+    abilities: projectChat,
+  });
+  expect(historical.group).toBe(true);
+  expect(historical.chooseAgent).toBe(false);
+  expect(historical.compose).toBe(false);
+  expect(historical.writable).toBe(false);
+  expect(historical.rewrite).toBe(false);
+  expect(historical.reset).toBe(false);
+  expect(historical.commands).toBe(false);
+  expect(historical.retry).toBe("none");
+
+  const directWithAbilities = conversationCapabilities({
+    ...ordinary,
+    members: 1,
+    direct: true,
+    abilities: { ...projectChat, address: false, switchAgent: false },
+  });
+  expect(directWithAbilities.group).toBe(false);
+  expect(directWithAbilities.chooseAgent).toBe(false);
+
+  const freeWithDirectFlag = conversationCapabilities({
+    ...ordinary,
+    members: 1,
+    direct: true,
+    abilities: freeChat,
+  });
+  expect(freeWithDirectFlag.chooseAgent).toBe(true);
+
+  // Before `info` arrives (`abilities` absent), `direct` avoids flashing group/switch controls.
+  const preInfoDirect = conversationCapabilities({
+    ...ordinary,
+    members: 1,
+    direct: true,
+  });
+  expect(preInfoDirect.group).toBe(false);
+  expect(preInfoDirect.chooseAgent).toBe(false);
+  expect(preInfoDirect.rewrite).toBe(false);
+  expect(preInfoDirect.reset).toBe(false);
+  expect(preInfoDirect.commands).toBe(false);
+});
+
 /* -------------------------------------------------------------------- new tasks */
 
 test("a task can be filed in every chat of a project on this host; an older host wants two in it", () => {
