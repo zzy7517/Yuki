@@ -152,6 +152,11 @@ export interface SkillFoundView {
   name: string;
   description: string;
   in: SkillFoundPlace[];
+  /**
+   * The agents that already read it where it is: each of a runtime one of those folders belongs
+   * to, on the computer the library is on. They are always ticked when it is brought in.
+   */
+  has: string[];
 }
 
 /** A file of a skill's folder. */
@@ -240,9 +245,12 @@ export interface SkillLibraryArgs {
    * skipped. */
   install: { from: SkillFrom; keys: string[] };
   found: Record<string, never>;
-  /** The skill is copied into the library; what stood in the agents' folders goes to the
-   * originals (`<data dir>/skill-origins`), and a link to the library's copy stands where it was. */
-  importSkill: { key: string };
+  /**
+   * The skill is copied into the library; what stood in the agents' folders goes to the
+   * originals (`<data dir>/skill-origins`), and a link to the library's copy stands where it was.
+   * The agents that already read it (`has`) are ticked, and so is each of `agents`.
+   */
+  importSkill: { key: string; agents?: string[] };
   /** A skill's folder is made in the library, with a `SKILL.md` that says its name and what it
    * is for. */
   create: { name: string; description?: string };

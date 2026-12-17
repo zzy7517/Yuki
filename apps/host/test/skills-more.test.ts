@@ -57,6 +57,7 @@ interface Found {
   name: string;
   description: string;
   in: { where: string; path: string }[];
+  has: string[];
 }
 
 /** Run a test on a world of its own, and take the world away after it. */
@@ -334,6 +335,8 @@ describe("the skills the agents already have", () => {
             { where: "claude", path: join(w.root("claude"), "pdf") },
             { where: "codex", path: join(w.root("codex"), "pdf") },
           ],
+          // Ada reads Claude's folder and Bob Codex's; Rex's is elsewhere.
+          has: ["ada", "bob"],
         },
         {
           key: join(w.home, ".agents", "skills", "deploy"),
@@ -345,6 +348,8 @@ describe("the skills the agents already have", () => {
               path: join(w.home, ".agents", "skills", "deploy"),
             },
           ],
+          // No runtime's own folder: nobody is said to read it.
+          has: [],
         },
       ]);
       const got = await client.call<{ skill: Skill }>("importSkill", {
@@ -408,6 +413,45 @@ describe("the skills the agents already have", () => {
       });
       expect(got.skill.agents).toEqual([]);
       expect(realpathSync(at)).toBe(realpathSync(w.library(got.skill.id)));
+    }));
+
+  it("says which agents already read each; brought in, those are always ticked, and the agents asked for with them", async () =>
+    on(async (w) => {
+      w.agents.push(
+        agent("ada", "claude"),
+        // Lin's Claude is on another computer: it does not read this one's folders.
+        agent("lin", "claude", "m-lab"),
+        agent("bob", "codex"),
+        agent("rex", "vibe"),
+      );
+      const sheet = skillFolder(join(w.root("claude"), "sheet"), {
+        name: "sheet",
+        description: "spreadsheets",
+      });
+      const chart = skillFolder(join(w.root("claude"), "chart"), {
+        name: "chart",
+      });
+      const client = w.client();
+      const found = await client.call<{ skills: Found[] }>("found");
+      expect(found.skills.find((one) => one.name === "sheet")?.has).toEqual([
+        "ada",
+      ]);
+      // Rex is asked for: he is ticked, and Ada, who read it, stays ticked.
+      const some = await client.call<{ skill: Skill }>("importSkill", {
+        key: sheet,
+        agents: ["rex", "lin"],
+      });
+      expect(some.skill.agents).toEqual(["ada", "rex", "lin"]);
+      // Where it was, the link stands: Claude Code, which read it, goes on reading it.
+      expect(realpathSync(sheet)).toBe(realpathSync(w.library(some.skill.id)));
+      expect(w.origins()).toEqual([expect.stringMatching(/-claude-sheet$/)]);
+      // Asked for nobody else: only Ada, who read it. Her link stands all the same.
+      const none = await client.call<{ skill: Skill }>("importSkill", {
+        key: chart,
+        agents: [],
+      });
+      expect(none.skill.agents).toEqual(["ada"]);
+      expect(realpathSync(chart)).toBe(realpathSync(w.library(none.skill.id)));
     }));
 });
 

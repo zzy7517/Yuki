@@ -4,8 +4,9 @@ import { addedTexts, saidInDialog } from "./dialog-said";
 
 // A skin changes how the Skills pane looks, never what it says (docs/DESIGN.md §3): every
 // built-in skin lists the same skills with the same marks, opens a skill's dialog with the
-// same words and the same choices to press, shows the same under the pointer, and opens the
-// two dialogs that add with the same in them. Every skin in `paletteIds` is exercised, so
+// same words and the same choices to press, shows the same under the pointer, says who
+// already reads what the agents have of their own, opens the same picker, and opens the two
+// dialogs that add with the same in them. Every skin in `paletteIds` is exercised, so
 // another one is checked the day it is added.
 
 const fixture = "./fixtures/skill-library.tsx";
@@ -15,6 +16,7 @@ test("every built-in skin lists the same skills, says the same of one that is op
   const dialogs: Record<string, string[]> = {};
   const hovered: Record<string, unknown> = {};
   const adders: Record<string, string[]> = {};
+  const pickers: Record<string, unknown[]> = {};
   for (const skin of paletteIds) {
     const app = await open(fixture, {
       platform: "linux",
@@ -49,6 +51,25 @@ test("every built-in skin lists the same skills, says the same of one that is op
     await app.hover("label:deploy");
     await app.waitFor("id:skill-row-actions");
     hovered[skin] = app.accessibility("id:skill-row-actions");
+    // Who already reads what the agents have of their own, and the picker "Bring in" opens:
+    // the same rows, ticked the same, in every skin.
+    pickers[skin] = [
+      app.accessibility("role:text >> nth=0")?.label,
+      app.accessibility("role:text >> nth=1")?.label ?? "",
+    ];
+    await app.press("label:Bring in >> nth=0");
+    await app.waitFor("role:menu");
+    const opened = app.texts();
+    pickers[skin].push(
+      ...opened.slice(opened.indexOf("Who gets it")),
+      app.accessibility("role:menu >> label:Ada"),
+      app.accessibility("role:menu >> label:Lin"),
+      app.accessibility("role:menu >> label:Rex"),
+      app.accessibility("role:menu >> label:Zoe"),
+      app.layout("role:menu >> label:Bob")?.height,
+    );
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => !app.shows("role:menu"));
     // The two dialogs that add. The pointer stays on the row, so the page behind is the same
     // one in each skin.
     const page = app.texts();
@@ -68,5 +89,6 @@ test("every built-in skin lists the same skills, says the same of one that is op
     expect(dialogs[skin]).toEqual(dialogs[first]);
     expect(hovered[skin]).toEqual(hovered[first]);
     expect(adders[skin]).toEqual(adders[first]);
+    expect(pickers[skin]).toEqual(pickers[first]);
   }
 });

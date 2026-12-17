@@ -52,6 +52,12 @@ export const mcpMessages = {
   mcpFoundIn: ["In {{agents}}", "来自 {{agents}}"],
   mcpBringIn: ["Bring in", "带进来"],
   mcpBringAll: ["Bring all in", "全部带进来"],
+  // Said in the picker of an agent that already has it: its own runtime's file has it.
+  mcpHasOwn: [
+    "Already in {{runtime}}'s own configuration",
+    "{{runtime}} 自己的配置里就有",
+  ],
+  mcpNoneForAgent: ["{{agent}} has no server", "{{agent}} 没有服务器"],
   // Discover.
   mcpDiscover: ["Discover", "发现"],
   mcpSearchRegistry: ["Search the MCP Registry", "搜索 MCP 目录"],
@@ -152,6 +158,22 @@ export const mcpMessages = {
   ],
   // The library's own: shared by Skills.
   libraryEveryAgent: ["All", "全部"],
+  // What the agents already have (`settings/library/found.tsx`): who gets it as it is brought in.
+  libraryBringFor: ["Who gets it", "给谁用"],
+  libraryHasAgents: ["Already has it: {{agents}}", "已经有它：{{agents}}"],
+  libraryBrought: ["{{name}} is in the library now", "{{name}} 已带进来"],
+  libraryBroughtFor: [
+    "{{name}} is in the library now, for {{agents}}",
+    "{{name}} 已带进来，给 {{agents}}",
+  ],
+  libraryBroughtSome: ["{{count}} brought in", "带进来 {{count}} 个"],
+  // Picking several to bring in together.
+  libraryPick: ["Select", "选择"],
+  libraryPickAll: ["Select all", "全选"],
+  libraryPicked: ["{{count}} picked", "已选 {{count}} 项"],
+  // Whose rows the page shows.
+  libraryAgentFilter: ["All agents", "全部 Agent"],
+  libraryAgentFilterMenu: ["Filter by agent", "按智能体筛选"],
   discoverAdd: ["Add", "添加"],
   discoverFailed: ["Couldn't search. Try again", "没搜出来，再试一次"],
   discoverSearching: ["Searching…", "正在搜索…"],

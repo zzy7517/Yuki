@@ -45,7 +45,8 @@ import { createHost, Host } from "../../src/services/host";
 // folders cannot be walked, so no folder browser), `taken` (every name the library already
 // has), `missing` (the host names the library's calls but answers nothing for it),
 // `check-failed` / `check-gone` / `check-current` (what a look at a repository found),
-// `workspace` (the whole workspace over the same host, to reach Settings the way the user does).
+// `stubborn` (the skill in `~/.agents/skills` cannot be brought in), `workspace` (the whole
+// workspace over the same host, to reach Settings the way the user does).
 //
 // The host says hello with the library's own ops, `skills.add` to `skills.removeFromProject`,
 // and no `plugins` target: those `skills.*` ops are what once turned eta's plugin pages and
@@ -321,12 +322,17 @@ const foundSkills: SkillFoundView[] = [
       { where: "claude", path: "/home/dev/.claude/skills/pdf" },
       { where: "codex", path: "/home/dev/.codex/skills/pdf" },
     ],
+    // Read where it is by every agent of a runtime whose folder it is in, on this computer:
+    // Ada and Lin (Claude Code) and Bob (Codex). Zoe's Claude Code is on another computer.
+    has: ["ada", "lin", "bob"],
   },
   {
     key: "/home/dev/.agents/skills/lint",
     name: "lint",
     description: "",
     in: [{ where: "agents", path: "/home/dev/.agents/skills/lint" }],
+    // No runtime's own folder: nobody is said to read it.
+    has: [],
   },
 ];
 
@@ -855,6 +861,10 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
               "notFound",
               "that skill is not in the agents' folders now",
             );
+          // In `stubborn`, the one in `~/.agents/skills` cannot be brought in.
+          if (variant === "stubborn" && one.name === "lint")
+            return refuse("unavailable", "lint's folder could not be read");
+          // As the host does: those that already read it are ticked, and those asked for.
           const made = skill(
             `s-${one.name}`,
             one.name,
@@ -863,7 +873,14 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
               kind: "folder",
               path: one.key,
             },
-            { agents: ["ada", "bob"] },
+            {
+              agents: [
+                ...new Set([
+                  ...one.has,
+                  ...((input.agents as string[] | undefined) ?? []),
+                ]),
+              ],
+            },
           );
           skills = [...skills, made];
           draw();

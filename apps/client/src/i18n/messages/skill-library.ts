@@ -254,6 +254,12 @@ export const skillLibraryMessages = {
   ],
   libraryBringIn: ["Bring in", "带进来"],
   libraryBringAllIn: ["Bring all in", "全部带进来"],
+  // Said in the picker of an agent that already reads it.
+  libraryReadsIt: [
+    "Reads it in its own skills folder",
+    "本来就能在自己的技能目录里读到",
+  ],
+  libraryNoneForAgent: ["{{agent}} has no skill", "{{agent}} 没有技能"],
   librarySearchRegistry: ["Search skills.sh", "搜索 skills.sh"],
   libraryDiscoverNothing: [
     "Nothing listed. Search for what you need",

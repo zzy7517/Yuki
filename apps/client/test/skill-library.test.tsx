@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { control } from "../src/components/tokens";
 
 // Settings › Skills over the host of `fixtures/skill-library.tsx`: what the list says of each
 // skill; a skill's dialog (the agents ticked, with the whole list saved; where it is placed and
@@ -15,7 +16,8 @@ type Variant =
   | "missing"
   | "no-places"
   | "check-failed"
-  | "check-gone";
+  | "check-gone"
+  | "stubborn";
 
 async function page(
   options: {
@@ -62,8 +64,9 @@ const lit = (app: App, selector: string): boolean =>
 test("the list says what each skill is, where it came from and who is ticked, and marks what asks to be looked at", async () => {
   const app = await page();
   const texts = app.texts();
-  // Four, as the header counts them, with the two ways of adding beside it.
-  expect(texts.slice(2, 5)).toEqual(["Skills", "4", "New skill"]);
+  // Four, as the header counts them, with whose rows are shown and the two ways of adding
+  // beside it.
+  expect(texts.slice(2, 6)).toEqual(["Skills", "4", "All agents", "New skill"]);
   expect(texts).toContain(
     "Keep skills in one place and tick the agents whose new sessions read them",
   );
@@ -716,16 +719,40 @@ test("on a phone a skill's dialog is a page of its own, with the way back and th
   expect(app.layout("label:Where to look")!.height).toBe(44);
 });
 
-test("what the agents have of their own is listed under the library and brought in, one at a time or all at once", async () => {
+/** Whether a face on a found row is lit (its agent already reads it), as it is drawn. */
+const faceLit = (app: App, id: string): boolean =>
+  app.viewStyle(`id:${id}`)?.opacity === 1;
+/** Whether a menu row is ticked, as assistive technologies have it. */
+const ticked = (app: App, selector: string): boolean =>
+  String(app.accessibility(selector)?.checked) === "true";
+/** What the picker says, from its title. */
+const pickerSays = (app: App, length: number): string[] => {
+  const texts = app.texts();
+  return texts.slice(
+    texts.indexOf("Who gets it"),
+    texts.indexOf("Who gets it") + length,
+  );
+};
+/** What "In your agents" says, up to Discover. */
+const foundSays = (app: App): string[] => {
+  const texts = app.texts();
+  return texts.slice(
+    texts.indexOf("In your agents"),
+    texts.indexOf("Discover"),
+  );
+};
+const foundHint =
+  "Skills in the agents' own skills folders. Brought in, the library keeps it and a link stands where it was";
+
+test("what the agents have of their own is listed under the library, each saying who already reads it, and brought in one at a time or all at once", async () => {
   const app = await page();
   const texts = app.texts();
-  expect(
-    texts.slice(texts.indexOf("In your agents"), texts.indexOf("Discover")),
-  ).toEqual([
+  expect(foundSays(app)).toEqual([
     "In your agents",
     "2",
+    "Select",
     "Bring all in",
-    "Skills in the agents' own skills folders. Brought in, the library keeps it and a link stands where it was",
+    foundHint,
     "P",
     "pdf",
     "Read PDFs and answer questions about them",
@@ -738,20 +765,316 @@ test("what the agents have of their own is listed under the library and brought 
     "/home/dev/.agents/skills/lint",
     "Bring in",
   ]);
-  await app.press("label:Bring in >> nth=1");
-  await app.waitUntil(() =>
-    called(app, 'skills.importSkill {"key":"/home/dev/.agents/skills/lint"}'),
+  // Who already reads it is on each row, as the agents' faces: lit for those that read it and
+  // faded for the rest. Ada, Lin and Bob read `pdf`; Zoe's Claude Code is on another computer,
+  // and Rex's runtime has no folder here. Nobody's runtime folder holds `lint`.
+  expect(app.accessibility("role:text >> nth=0")?.label).toBe(
+    "Already has it: Ada, Lin, Bob",
   );
+  expect(app.accessibility("role:text >> nth=1")?.label ?? "").toBe("");
+  for (const id of ["ada", "lin", "bob"]) {
+    expect(faceLit(app, `skill-has-pdf-${id}`)).toBe(true);
+    expect(faceLit(app, `skill-has-lint-${id}`)).toBe(false);
+  }
+  expect(faceLit(app, "skill-has-pdf-rex")).toBe(false);
+  expect(faceLit(app, "skill-has-pdf-zoe")).toBe(false);
+  // Brought in as its menu opens: nobody else is asked for.
+  await app.press("label:Bring in >> nth=1");
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:Bring in");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'skills.importSkill {"key":"/home/dev/.agents/skills/lint","agents":[]}',
+    ),
+  );
+  await app.waitFor("text:lint is in the library now");
   // In the library now, and out from under it.
   await app.waitUntil(() => app.count("label:Bring in") === 1);
   await app.press("label:Bring all in");
   await app.waitUntil(() =>
     called(app, 'skills.importSkill {"key":"/home/dev/.claude/skills/pdf"}'),
   );
+  // Several as the host would have them: said as one.
+  await app.waitFor("text:1 brought in");
   await app.waitUntil(() => app.count("label:Bring all in") === 0);
   // The agents that read it are ticked, on its row.
   await app.waitUntil(() => lit(app, "id:skill-chip-s-pdf-bob"));
   expect(app.texts().slice(0, 5)).toContain("6");
+});
+
+test("Bring in asks first who gets it: those that already read it stand ticked and take no press; one that cannot be given it says why; a press ticks, and the last row brings it in for the ones ticked", async () => {
+  const app = await page();
+  await app.waitFor("label:Bring in");
+  // `lint` is in no runtime's own folder, so nobody is said to read it: Ada, Lin and Bob can be
+  // given it, and start unticked; Rex's runtime has no skills folder here and Zoe is on another
+  // machine, and each says so.
+  await app.press("label:Bring in >> nth=1");
+  await app.waitFor("role:menu");
+  expect(pickerSays(app, 9)).toEqual([
+    "Who gets it",
+    "Ada",
+    "Lin",
+    "Bob",
+    "Rex",
+    "No skills folder for this runtime",
+    "Zoe",
+    "On another machine",
+    "Bring in",
+  ]);
+  for (const name of ["Ada", "Lin", "Bob"]) {
+    expect(app.accessibility(`role:menu >> label:${name}`)).toMatchObject({
+      role: "menuitem",
+      checked: "false",
+      disabled: false,
+    });
+  }
+  expect(app.accessibility("role:menu >> label:Rex")).toMatchObject({
+    disabled: true,
+    description: "No skills folder for this runtime",
+  });
+  expect(app.accessibility("role:menu >> label:Zoe")).toMatchObject({
+    disabled: true,
+    description: "On another machine",
+  });
+  // Closed without its last row: nothing is brought in, and the tick is not kept.
+  await app.press("role:menu >> label:Ada");
+  expect(ticked(app, "role:menu >> label:Ada")).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  expect(count(app, "skills.importSkill")).toBe(0);
+  await app.press("label:Bring in >> nth=1");
+  await app.waitFor("role:menu");
+  expect(ticked(app, "role:menu >> label:Ada")).toBe(false);
+  // Ada is asked for: she is ticked, and the host says so.
+  await app.press("role:menu >> label:Ada");
+  await app.press("role:menu >> label:Bring in");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'skills.importSkill {"key":"/home/dev/.agents/skills/lint","agents":["ada"]}',
+    ),
+  );
+  await app.waitFor("text:lint is in the library now, for Ada");
+
+  // `pdf`: Ada, Lin and Bob already read it, and stay ticked whatever is asked; nothing else
+  // is ticked, so nothing else is asked for. What it ended ticked for is said.
+  await app.waitUntil(() => app.count("label:Bring in") === 1);
+  await app.press("label:Bring in");
+  await app.waitFor("role:menu");
+  const reads = "Reads it in its own skills folder";
+  expect(pickerSays(app, 12)).toEqual([
+    "Who gets it",
+    "Ada",
+    reads,
+    "Lin",
+    reads,
+    "Bob",
+    reads,
+    "Rex",
+    "No skills folder for this runtime",
+    "Zoe",
+    "On another machine",
+    "Bring in",
+  ]);
+  for (const name of ["Ada", "Lin", "Bob"])
+    expect(app.accessibility(`role:menu >> label:${name}`)).toMatchObject({
+      checked: "true",
+      disabled: true,
+      description: reads,
+    });
+  await app.press("role:menu >> label:Bring in");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'skills.importSkill {"key":"/home/dev/.claude/skills/pdf","agents":[]}',
+    ),
+  );
+  await app.waitFor("text:pdf is in the library now, for Ada, Lin, Bob");
+});
+
+test("Select picks several to bring in together, each as the host would have it; what could not be is said in the host's words, and with nothing left to pick in, picking is over", async () => {
+  const app = await page({ variant: "stubborn" });
+  await app.waitFor("label:Bring in");
+  await app.press("label:Select");
+  expect(foundSays(app).slice(0, 7)).toEqual([
+    "In your agents",
+    "2",
+    "Done",
+    foundHint,
+    "Select all",
+    "0 picked",
+    "Bring in",
+  ]);
+  expect(app.enabled("label:Bring in")).toBe(false);
+  await app.press("label:pdf");
+  await app.press("label:lint");
+  await app.waitUntil(() => app.texts().includes("2 picked"));
+  // Every row picked, "Select all" takes them all off, and puts them back.
+  expect(ticked(app, "label:Select all")).toBe(true);
+  await app.press("label:Select all");
+  await app.waitUntil(() => app.texts().includes("0 picked"));
+  expect(ticked(app, "label:pdf")).toBe(false);
+  await app.press("label:Select all");
+  await app.waitUntil(() => app.texts().includes("2 picked"));
+  await app.press("label:Bring in");
+  await app.waitUntil(() =>
+    called(app, 'skills.importSkill {"key":"/home/dev/.claude/skills/pdf"}'),
+  );
+  await app.waitUntil(() =>
+    called(app, 'skills.importSkill {"key":"/home/dev/.agents/skills/lint"}'),
+  );
+  await app.waitFor("text:1 brought in");
+  await app.waitFor("text:lint's folder could not be read");
+  // `pdf` came in as the host would have it: ticked for those who read it.
+  await app.waitUntil(() => lit(app, "id:skill-chip-s-pdf-lin"));
+  // The one that could not be is still there to pick, and nothing is picked.
+  await app.waitUntil(() => app.texts().includes("0 picked"));
+  expect(foundSays(app).slice(0, 4)).toEqual([
+    "In your agents",
+    "1",
+    "Done",
+    foundHint,
+  ]);
+  await app.press("label:Done");
+  expect(foundSays(app).slice(0, 4)).toEqual([
+    "In your agents",
+    "1",
+    "Select",
+    "Bring all in",
+  ]);
+
+  // With nothing left, picking ends by itself.
+  const all = await page();
+  await all.press("label:Select");
+  await all.press("label:Select all");
+  await all.press("label:Bring in");
+  await all.waitUntil(() => count(all, "skills.importSkill") === 2);
+  await all.waitFor("text:2 brought in");
+  await all.waitUntil(() => all.count("label:Done") === 0);
+  expect(all.count("label:Select")).toBe(0);
+  expect(all.texts().slice(0, 5)).toContain("6");
+});
+
+test("the page can show one agent's rows: the skills ticked for it and the ones it already reads; each choice says how many, and an agent with none says so", async () => {
+  const app = await page();
+  await app.waitFor("label:Bring in");
+  // Six rows: four of the library and two the agents already have.
+  await app.press("label:Filter by agent");
+  await app.waitFor("role:menu");
+  const menu = app.texts();
+  expect(menu.slice(menu.lastIndexOf("All agents"))).toEqual([
+    "All agents",
+    "6",
+    "Ada",
+    "3",
+    "Lin",
+    "1",
+    "Bob",
+    "2",
+    "Rex",
+    "0",
+    "Zoe",
+    "0",
+  ]);
+  // Picking, and then shown an agent: with no row of theirs to pick in, picking is over.
+  await app.press("label:Select");
+  await app.press("label:pdf");
+  await app.press("label:Filter by agent");
+  await app.waitFor("role:menu");
+  // Rex: nothing is ticked for it and it reads none, so the list says so and nothing is found.
+  await app.press("role:menu >> label:Rex");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  await app.waitFor("text:Rex has no skill");
+  expect(app.count("label:release-notes")).toBe(0);
+  expect(app.texts()).not.toContain("In your agents");
+  expect(app.count("label:Select all")).toBe(0);
+  // All the agents' again: the section is back, and not picking.
+  await app.press("label:Filter by agent");
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:All agents");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  expect(app.count("label:Done")).toBe(0);
+  expect(app.count("label:Select all")).toBe(0);
+  // Rex again, to look at his empty list.
+  await app.press("label:Filter by agent");
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:Rex");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  await app.waitFor("text:Rex has no skill");
+  // Nothing is counted where there is nothing.
+  const rex = app.texts();
+  expect(rex.slice(rex.indexOf("Skills"), rex.indexOf("Skills") + 2)).toEqual([
+    "Skills",
+    "Rex",
+  ]);
+  // Bob: one skill of the library is ticked for him, and he already reads `pdf`.
+  await app.press("label:Filter by agent");
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:Bob");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  const bob = app.texts();
+  expect(bob.slice(bob.indexOf("Skills"), bob.indexOf("Skills") + 3)).toEqual([
+    "Skills",
+    "1",
+    "Bob",
+  ]);
+  expect(bob.slice(0, bob.indexOf("Discover"))).toContain("In your agents");
+  expect(foundSays(app)[1]).toBe("1");
+  // Every agent's again.
+  await app.press("label:Filter by agent");
+  await app.waitFor("role:menu");
+  await app.press("role:menu >> label:All agents");
+  await app.waitUntil(() => !app.shows("role:menu"));
+  await app.waitUntil(
+    () => app.texts()[app.texts().indexOf("Skills") + 2] === "All agents",
+  );
+});
+
+test("on a phone the picker is a sheet from the bottom, titled, and every row is a finger's; picking has its bar there too", async () => {
+  const app = await page({ width: 390 });
+  await app.waitFor("label:Bring in");
+  // `pdf`, the first: three already read it, two cannot be given it.
+  await app.press("label:Bring in >> nth=0");
+  await app.waitFor("id:menu-grabber");
+  const reads = "Reads it in its own skills folder";
+  expect(pickerSays(app, 12)).toEqual([
+    "Who gets it",
+    "Ada",
+    reads,
+    "Lin",
+    reads,
+    "Bob",
+    reads,
+    "Rex",
+    "No skills folder for this runtime",
+    "Zoe",
+    "On another machine",
+    "Bring in",
+  ]);
+  const menu = app.layout("role:menu")!;
+  expect(menu.x).toBeGreaterThanOrEqual(0);
+  expect(menu.x + menu.width).toBeLessThanOrEqual(390);
+  for (const name of ["Ada", "Lin", "Bob", "Rex", "Zoe", "Bring in"]) {
+    const row = app.layout(`role:menu >> label:${name}`)!;
+    expect(row.height).toBeGreaterThanOrEqual(control.touch);
+    expect(row.x + row.width).toBeLessThanOrEqual(390);
+    // Every row is where a finger reaches: inside the sheet, which is on the screen.
+    expect(row.y).toBeGreaterThanOrEqual(0);
+    expect(row.y + row.height).toBeLessThanOrEqual(844);
+  }
+  // The row that cannot be ticked takes no press; Close brings nothing in.
+  expect(app.enabled("role:menu >> label:Rex")).toBe(false);
+  await app.press("label:Close");
+  await app.waitUntil(() => !app.shows("id:menu-grabber"));
+  expect(count(app, "skills.importSkill")).toBe(0);
+  // Picking: its bar is inside the screen.
+  await app.press("label:Select");
+  expect(app.layout("label:Done")!.x).toBeGreaterThan(0);
+  await app.press("label:Select all");
+  await app.press("label:Bring in");
+  await app.waitUntil(() => count(app, "skills.importSkill") === 2);
+  await app.waitUntil(() => app.count("label:Done") === 0);
 });
 
 test("a new skill is made from its name and what it is for, and opens in the editor; a name taken is refused there", async () => {
@@ -897,7 +1220,9 @@ test("says the same in Chinese", async () => {
     "新建技能",
     "添加技能",
     "智能体自己就有的",
+    "选择",
     "全部带进来",
+    "全部 Agent",
     "发现",
     "添加",
   ])
