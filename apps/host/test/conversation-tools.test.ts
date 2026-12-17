@@ -16,6 +16,7 @@ import type { AgentRecord } from "../src/agents";
 import type { ConversationRecord } from "../src/conversations/store";
 import type { ProjectRecord } from "../src/projects";
 import {
+  DISPATCH_INSTRUCTIONS,
   conversationTools,
   type ConversationToolDeps,
 } from "../src/tasks/conversation-tools";
@@ -841,5 +842,18 @@ describe("the tools of a chat session", () => {
       parentId: undefined,
       projectId: "p-web-2",
     });
+  });
+
+  it("guides Leaders to delegate execution to Workers with clear scope and acceptance", () => {
+    expect(DISPATCH_INSTRUCTIONS).toContain(
+      "delegate the execution to a Worker with draft_task instead of editing repository code yourself",
+    );
+    expect(DISPATCH_INSTRUCTIONS).toContain("clear scope boundaries");
+    const tools = conversationTools(depsOf({}), who);
+    const draft = tools.find((one) => one.name === "draft_task")!;
+    expect(draft.description).toContain("for a Worker to execute");
+    expect(draft.description).toContain(
+      "code changes, bug fixes, tests, deep investigation",
+    );
   });
 });

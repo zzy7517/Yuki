@@ -487,6 +487,7 @@ export function registerProduct(deps: ProductDeps): Product {
     // A host that starts again takes up the requests between agents it finds open.
     onRecover: () => collaboration.recover(),
     // A Leader's turn opens with where the tasks it sees stand (`ADR-0004`): counts only, said
+    globalLeader: () => globalLeader(),
     // by the role the agent has in this turn (`tasks/standing.ts`).
     overview: (who) => {
       const led = projectsLedBy(

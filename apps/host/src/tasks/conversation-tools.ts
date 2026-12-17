@@ -150,9 +150,15 @@ export interface ConversationToolDeps {
 
 /** The guidance the server gives with its tools, once per session. */
 export const DISPATCH_INSTRUCTIONS = [
-  "These tools are the task board of this host. Use them only when the user asks you " +
-    "to create a task, hand work to an agent, or follow one up: while you are talking, reading " +
-    "code or explaining, call none of them and no task appears.",
+  "These tools are the task board of this host. While you are only discussing, explaining, or " +
+    "answering a question, call none of them and no task appears. When you act as a Leader and " +
+    "the user asks for code changes, bug fixes, tests, or deep investigation, delegate the " +
+    "execution to a Worker with draft_task instead of editing repository code yourself, unless " +
+    "the user explicitly tells you to do it directly.",
+  "Write each task for a Worker who has none of this chat: state the goal, known facts and " +
+    "entry files in `decided`, concrete verifiable `acceptance` criteria, and clear scope " +
+    "boundaries (what to change and what not to touch). Keep tightly coupled changes in one " +
+    "task; split only when boundaries are clean, using `depends_on` for order.",
   "In a free chat, keep the current agent unless the user explicitly requests another. " +
     "Ask which code project to use if unclear, even if only one exists. If the machines differ, " +
     "ask the user to choose a compatible project or executor. Never substitute either silently. " +
@@ -161,9 +167,11 @@ export const DISPATCH_INSTRUCTIONS = [
     "machine each is on (required before draft_task when this chat is not bound to a project, or " +
     "when dispatching to another project); list_agents says which agents exist, where they run and " +
     "whether they can work in the target project, so you never guess a name; list_tasks and " +
-    "get_task say what is already open, so the same work is not dispatched twice. draft_task " +
-    "proposes the task, and its answer says whether it waits for the user as a draft or was " +
-    "created at once; comment_task answers on a task someone else is running.",
+    "get_task say what is already open, so the same work is not dispatched twice. Always check " +
+    "current tool output rather than relying on earlier chat memory, and refer to tasks by plain " +
+    "title as well as number when replying to the user. draft_task proposes the task, and its " +
+    "answer says whether it waits for the user as a draft or was created at once; comment_task " +
+    "follows up on an open task instead of creating a duplicate.",
   "Tell the user what the tool's answer says: a draft waits for them to confirm, and a task that " +
     "was created has a number, an assignee and a status. Never say that work has started when only " +
     "a draft was written.",
@@ -885,13 +893,15 @@ export function conversationTools(
   const draftTask: HostTool = {
     name: "draft_task",
     description:
-      "Propose work for a project: a task on the board, for an agent to do. Call it only " +
-      "when the user has asked for the work to be done or handed to an agent, never on your " +
-      "own to move a discussion along, and never for what you can look up here. Without " +
-      "assignee the work is yours. In a general chat (not bound to a project), pass `project` " +
-      "from list_projects. Its answer says whether it is a draft the user confirms or, " +
-      `when they have turned drafts off in the settings, the task itself. Write the goal and the ` +
-      "acceptance for a reader who knows nothing else.",
+      "Propose work for a project: a task on the board, for a Worker to execute in its own " +
+      "session and worktree. Call it when the user asks for code changes, bug fixes, tests, " +
+      "deep investigation, or work to be handed to an agent, never on your own just to move a " +
+      "casual discussion along, and never for quick lookups you can answer yourself. Without " +
+      "assignee the work is assigned to you as a separate Worker task. In a general chat (not " +
+      "bound to a project), pass `project` from list_projects. Its answer says whether it is a " +
+      "draft the user confirms or, when they have turned drafts off in the settings, the task " +
+      "itself. Write the goal, known facts/boundaries, and acceptance for a reader who knows " +
+      "nothing else.",
     inputSchema: schema(
       {
         title: {

@@ -11,6 +11,7 @@
  *
  * The model is a script; what each of its turns is told is read back from the host.
  */
+import type { Runtime, SessionOptions } from "@botiverse/oar";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
 import type {
   ConversationResults,
@@ -323,5 +324,88 @@ describe("one agent as global Leader, project Leader and task executor", () => {
       }),
       "not_addressable_here",
     );
+  }, 60000);
+
+  it("instructs project and global Leaders to delegate execution to Workers, without restricting Workers or ordinary free chats", async () => {
+    const opened: { cwd: string; system: string }[] = [];
+    const base = runtimeOf("claude", (said) => {
+      said.say("ok");
+    });
+    const recording: Runtime = {
+      ...base,
+      session: async (installation, options: SessionOptions, context) => {
+        opened.push({
+          cwd: options.cwd,
+          system: options.appendSystemPrompt ?? "",
+        });
+        return await base.session(installation, options, context);
+      },
+    };
+    world = await World.start({ runtimes: registryOf(recording) });
+    const ada = (await world.agent("Ada")).id;
+    const cal = (await world.agent("Cal")).id;
+    const repo = join(world.dataDir, "repo-delegate");
+    repository(repo);
+    const { project } = await world.call<{ project: ProjectView }>(
+      "projects",
+      "create",
+      { path: repo, leaderAgentId: ada },
+    );
+
+    // 1. Project Leader direct chat
+    const projectMain = await world.send({
+      projectId: project.id,
+      main: true,
+      text: "hello project",
+    });
+    world.client.wire.subscribe(
+      `conversations.${projectMain.message.conversationId}`,
+    );
+    await world.settled(
+      projectMain.message.conversationId,
+      projectMain.replies.at(-1)!.id,
+      "done",
+    );
+    const projectLeaderSystem = opened.at(-1)!.system;
+    expect(projectLeaderSystem).toContain("You are the project Leader.");
+    expect(projectLeaderSystem).toContain("Do not edit repository code");
+    expect(projectLeaderSystem).toContain("dispatch a Worker via draft_task");
+
+    // 2. Project Worker direct chat
+    const { conversation: workerChat } = await world.call<{
+      conversation: { id: string };
+    }>("conversations", "openProjectChat", {
+      projectId: project.id,
+      agentId: cal,
+    });
+    world.client.wire.subscribe(`conversations.${workerChat.id}`);
+    await askIn(world, workerChat.id, "hello worker");
+    const workerSystem = opened.at(-1)!.system;
+    expect(workerSystem).toContain("You are a worker in this project.");
+    expect(workerSystem).not.toContain("Do not edit repository code");
+
+    // 3. Global Leader door chat
+    const { globalLeader } = await world.call<
+      ConversationResults["ensureGlobalLeader"]
+    >("conversations", "ensureGlobalLeader", { agentId: ada });
+    world.client.wire.subscribe(`conversations.${globalLeader.conversationId}`);
+    await askIn(world, globalLeader.conversationId, "hello global leader");
+    const globalLeaderSystem = opened.at(-1)!.system;
+    expect(globalLeaderSystem).toContain(
+      "You are the global Leader across projects.",
+    );
+    expect(globalLeaderSystem).toContain(
+      "rather than editing repository code directly",
+    );
+
+    // 4. Ordinary free chat (not the global Leader door)
+    const { conversation: freeChat } = await world.call<{
+      conversation: { id: string };
+    }>("conversations", "create", { agentIds: [cal] });
+    world.client.wire.subscribe(`conversations.${freeChat.id}`);
+    await askIn(world, freeChat.id, "hello free chat");
+    const freeSystem = opened.at(-1)!.system;
+    expect(freeSystem).not.toContain("global Leader across projects");
+    expect(freeSystem).not.toContain("Do not edit repository code");
   }, 60000);
 });

@@ -20,7 +20,7 @@ export function reporting(native: boolean) {
   const ask = native
     ? "Use the built-in question tool for decisions. The answer resumes this turn."
     : "For decisions, ask_user pauses the task until the user answers.";
-  return `When finished, call finish_task once with your final answer. ${ask}`;
+  return `Make reversible implementation decisions yourself and keep moving; ask only for irreversible actions, conflicting requirements, or product/taste choices you cannot settle from the code or tests. When finished, call finish_task once with your final answer. ${ask}`;
 }
 
 /** One of the projects a task works in, as a run is told of it. */
