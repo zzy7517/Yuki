@@ -16,7 +16,7 @@ const schema = JSON.stringify(objectSchema);
 async function runningChat(runtime: Runtime) {
   const world = await World.start({ runtimes: registryOf(runtime) });
   try {
-    const { conversation, agent } = await world.chat("Ada", runtime.id);
+    const { conversation, agent } = await world.freeChat("Ada", runtime.id);
     const first = await world.send({
       conversationId: conversation.id,
       text: "First message",

@@ -44,6 +44,8 @@ import {
   markerRoot,
   markedRepository,
   prepareDeps,
+  prepareProjectWorkspace,
+  type ProjectWorkspace,
   prepareWorktree,
   removeDeadWorktree,
   scanNested,
@@ -99,6 +101,10 @@ interface Services {
     hooks: { emit?: (event: unknown) => void },
   ): Promise<MachinePlaceReply>;
   cancelPlace(callId: string): boolean;
+  projectWorkspace(
+    projectId: string,
+    directories: unknown,
+  ): Promise<ProjectWorkspace>;
   reposScan(path: unknown): Promise<NestedScan>;
   reposRoot(
     path: unknown,
@@ -294,6 +300,20 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       if (controller === undefined) return false;
       controller.abort();
       return true;
+    },
+    async projectWorkspace(projectId, raw) {
+      if (!Array.isArray(raw) || new Set(raw).size < 2)
+        throw badRequest("project.workspace requires at least two directories");
+      const directories = raw.map((path) => directory(path, "directory"));
+      try {
+        return await prepareProjectWorkspace(
+          paths.root,
+          projectId,
+          directories,
+        );
+      } catch (error) {
+        throw new Refused(ErrorCode.runtime_error, (error as Error).message);
+      }
     },
     async reposScan(raw) {
       const path = directory(raw, "path");

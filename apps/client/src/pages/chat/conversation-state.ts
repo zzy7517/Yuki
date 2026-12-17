@@ -8,6 +8,7 @@ import type {
 } from "@eta/client-contracts";
 import { cleanup, computed, effect, lifecycle, signal, untracked } from "nsh";
 import { follow, useHost } from "../../services/host";
+import { hasProjectChats, projectHistory } from "../../services/project-chats";
 import { leaderOf } from "../../services/conversation-kind";
 import { rowFocus } from "../../services/inbox-trail";
 import { shouldMarkRead } from "../../services/unread";
@@ -80,18 +81,16 @@ export function createConversationState(props: {
     host.section<MemberView[]>(target(), "members") ??
     summary()?.participants ??
     [];
-  /**
-   * Who a message that names nobody goes to. `stewardId` says the same, for an older host.
-   *
-   * A project's chat on this host reads it off the project's row: every chat of the project
-   * answers with the project's Leader, and the projects list is what `projects.setLeader` moves
-   * first, so a chat that is open takes in a new Leader as soon as either says so (the list or
-   * the chat's own facts), and keeps working when only the list moved.
-   */
+  // A direct chat stays with its agent across Leader changes. Older hosts route
+  // project messages through the Leader from the latest project list.
+  const historical = () =>
+    !props.access && projectHistory(host, info() ?? summary());
   const leaderId = () => {
     const current = info();
     const row = summary();
     const chat = current ?? row;
+    if (!props.access && chat?.type === "project" && hasProjectChats(host))
+      return historical() ? null : (chat.directAgentId ?? null);
     if (chat?.type === "project" && chat.projectId) {
       const leader = host
         .projects()
@@ -172,6 +171,9 @@ export function createConversationState(props: {
       reset:
         host.state().ops.length === 0 || host.can("conversations.resetContext"),
       abilities: info()?.abilities,
+      direct:
+        hasProjectChats(host) && (info() ?? summary())?.type === "project",
+      readOnly: historical(),
     }),
   );
   /*
@@ -506,6 +508,7 @@ export function createConversationState(props: {
     summary,
     members,
     leaderId,
+    historical,
     /** The Leader's busy state elsewhere, as the chat's row says it (the Leader version). */
     busy: () => summary()?.busy ?? null,
     timeline,

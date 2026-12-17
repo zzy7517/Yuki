@@ -1,3 +1,4 @@
+import { projectChatLocation } from "../../services/project-chats";
 import { SessionMenu } from "./native-actions";
 import { retryAction, type ConversationAccess } from "./conversation-policy";
 import { corner, Skin } from "../../components/window-style";
@@ -232,6 +233,7 @@ export function Conversation(props: {
     summary,
     members,
     leaderId,
+    historical,
     busy,
     timeline,
     outbox,
@@ -259,8 +261,21 @@ export function Conversation(props: {
       ?.conversationId === props.id;
   const globalHome = () =>
     door() && host.can("conversations.ensureGlobalLeader");
+  const directAgent = () =>
+    props.access ? undefined : (info() ?? summary())?.directAgentId;
+  const contactTitle = () => {
+    const id = directAgent();
+    if (!id || historical()) return undefined;
+    const name = host.agent(id)?.name ?? uiText("agent");
+    const title = project()?.name;
+    if (!title) return name;
+    return isMain()
+      ? title
+      : uiText("projectChatWith", { project: title, name });
+  };
   const title = () =>
     props.contextTitle ??
+    contactTitle() ??
     (globalHome() ? uiText("globalLeader") : undefined) ??
     info()?.name ??
     summary()?.name ??
@@ -288,7 +303,10 @@ export function Conversation(props: {
       info() ?? summary() ?? { projectId: "" },
       new Map(host.projects().map((one) => [one.id, one])),
     );
-  const isMain = () => (info()?.isMain ?? summary()?.isMain) === true;
+  const isMain = () =>
+    directAgent() && project()
+      ? project()?.leaderAgentId === directAgent()
+      : (info()?.isMain ?? summary()?.isMain) === true;
   /** Every agent that can be named here (a project's chat on this host): those on the project's
    * machine, each with the other topic of the project it works in just now, if it does. */
   const addressable = computed((): AddressableAgent[] | undefined => {
@@ -512,6 +530,8 @@ export function Conversation(props: {
   const resetFailure = signal("");
   /** Every agent whose context a clearing reaches: those that took part here (the host clears each of theirs across the project). */
   const resetAgents = () => {
+    const agent = directAgent();
+    if (agent) return [agent];
     const tookPart = members().map((member) => member.agentId);
     return tookPart.length ? tookPart : leaderId() ? [leaderId()!] : [];
   };
@@ -627,7 +647,7 @@ export function Conversation(props: {
       <If
         when={
           leaderHost() &&
-          group() &&
+          (group() || (directAgent() && isMain())) &&
           projectChat() &&
           !capabilities().chooseAgent
         }
@@ -738,7 +758,11 @@ export function Conversation(props: {
           <If
             when={
               (props.layout === "tablet" || (inCaption() && !panelOpen())) &&
-              panelAttention(host, props.id)
+              panelAttention(
+                host,
+                props.id,
+                directAgent() && isMain() ? project()?.id : undefined,
+              )
             }
           >
             <View
@@ -906,9 +930,16 @@ export function Conversation(props: {
             {(one) => <MachineLinkNote link={one()} what="talk" />}
           </If>
           {/* What the project lacks before a word can be sent: its Leader, a folder. */}
-          <If when={leaderHost() && projectChat() ? project() : undefined}>
+          <If
+            when={
+              leaderHost() && projectChat() && !historical()
+                ? project()
+                : undefined
+            }
+          >
             {(one) => (
               <ProjectNotices
+                worker={!!directAgent() && !isMain()}
                 project={one()}
                 layout={props.layout}
                 onManageProject={props.onManageProject}
@@ -955,6 +986,9 @@ export function Conversation(props: {
             <View testID="conversation-messages" style={grow}>
               <ConversationTimeline
                 globalLeader={globalHome()}
+                directory={
+                  directAgent() ? projectChatLocation(project()) : undefined
+                }
                 revealer={(fn) => {
                   reveal = fn;
                 }}
@@ -1104,6 +1138,20 @@ export function Conversation(props: {
                 <Each of={questions().standalone} key={(entry) => entry.id}>
                   {(entry) => <Question item={entry()} />}
                 </Each>
+              </View>
+            </If>
+            <If when={historical()}>
+              <View
+                style={{
+                  paddingVertical: space[12],
+                  paddingHorizontal: space[16],
+                  borderTopWidth: 1,
+                  borderColor: c().border,
+                }}
+              >
+                <Label variant="small" tone="muted">
+                  {uiText("projectHistoryHint")}
+                </Label>
               </View>
             </If>
             <If when={capabilities().compose}>
@@ -1311,6 +1359,7 @@ export function Conversation(props: {
         <If when={resetAsk() ? { topics: resetAsk()! } : undefined}>
           {(ask) => (
             <ResetProjectDialog
+              direct={!!directAgent()}
               agents={resetAgents()}
               topics={ask().topics}
               phone={phone()}

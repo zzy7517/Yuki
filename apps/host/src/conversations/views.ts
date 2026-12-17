@@ -62,16 +62,20 @@ export class Views {
     conversation: ConversationRecord,
   ): Pick<
     ConversationSummary,
-    "type" | "isMain" | "ownContext" | "leaderId" | "stewardId" | "busy"
+    | "type"
+    | "directAgentId"
+    | "isMain"
+    | "ownContext"
+    | "leaderId"
+    | "stewardId"
+    | "busy"
   > {
     const project = this.#projects.get(conversation.projectId);
     const type = chatType(conversation, project);
     const inProject = type === "project";
     const leaderId = leaderOf(conversation, project);
-    // The Leader at work elsewhere in the project just now — a turn in another chat, or one
-    // answering a request of another agent, which speaks as the main chat: a message that names
-    // nobody is refused until they are free there (`agent_busy`), and the page says where they
-    // are. What the engine says stands; where it is not asked, the reply rows are read.
+    // The recipient may be busy in a historical topic or answering another agent's request.
+    // Prefer the engine's occupancy record and fall back to reply rows.
     const elsewhere =
       inProject && leaderId !== null
         ? (this.#held?.(conversation.projectId, leaderId, conversation.id) ??
@@ -85,6 +89,9 @@ export class Views {
       // An execution chat is the task's, opened through the task: no kind for the chat list.
       type: type === "task" ? undefined : type,
       isMain: inProject && conversation.main,
+      ...(conversation.directAgentId
+        ? { directAgentId: conversation.directAgentId }
+        : {}),
       ownContext: inProject && conversation.ownContext,
       leaderId,
       // For a client older than `leaderId`: the same agent, so it shows who will answer.

@@ -33,6 +33,7 @@ import {
 import { formatLocale, uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { taskInProject } from "../../services/bindings";
+import { hasProjectChats } from "../../services/project-chats";
 import { hasLeader, occupiedElsewhere } from "../../services/conversation-kind";
 import { GlobalLeaderSetting } from "./global-leader-home";
 import { useFeatures } from "../../services/features";
@@ -78,8 +79,11 @@ export function PhoneConversationInfo(props: {
   // flash on a project's chat).
   const free = () => props.info?.type === "free";
   const projectChat = () => !!props.info && !free();
-  const isLeader = (id: string) =>
-    leaderHost() && projectChat() && id === props.leaderId;
+  const leaderChat = () =>
+    leaderHost() &&
+    projectChat() &&
+    (!hasProjectChats(host) || props.info?.isMain === true);
+  const isLeader = (id: string) => leaderChat() && id === props.leaderId;
   const leaderParticipated = () =>
     props.members.some((member) => isLeader(member.agentId));
   // The tasks are drawn where the host has them, and only then asked for.
@@ -187,7 +191,7 @@ export function PhoneConversationInfo(props: {
             </View>
           )}
         </If>
-        <If when={leaderHost() && projectChat() && !leaderParticipated()}>
+        <If when={leaderChat() && !leaderParticipated()}>
           <InfoRow
             testID="info-leader-row"
             height={rowHeight.twoLine}
@@ -229,7 +233,11 @@ export function PhoneConversationInfo(props: {
         </If>
         <Section
           label={uiText(
-            leaderHost() && projectChat() ? "participantsHistory" : "members",
+            props.info?.directAgentId
+              ? "projectAgent"
+              : leaderHost() && projectChat()
+                ? "participantsHistory"
+                : "members",
           )}
           count={props.members.length}
           first
@@ -245,7 +253,7 @@ export function PhoneConversationInfo(props: {
             />
           </If>
         </Section>
-        <If when={leaderHost() && projectChat()}>
+        <If when={!hasProjectChats(host) && leaderHost() && projectChat()}>
           <View
             style={{
               paddingHorizontal: space[16],

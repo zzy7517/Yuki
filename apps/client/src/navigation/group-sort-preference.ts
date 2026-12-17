@@ -113,11 +113,29 @@ export const foldedProjects = projectPreference(
   "yuki.sidebar.folded-projects.v1",
 );
 
-export function foldProjects(ids: readonly string[], fold: boolean) {
-  const next = new Set(foldedProjects.get());
-  for (const id of ids) {
-    if (fold) next.add(id);
-    else next.delete(id);
-  }
-  if (next.size !== foldedProjects.get().length) foldedProjects.set([...next]);
+// Projects can list every compatible agent. Start with only the Leader visible.
+export const expandedContacts = projectPreference(
+  "yuki.sidebar.expanded-contacts.v1",
+);
+
+export function foldProjects(
+  ids: readonly string[],
+  fold: boolean,
+  direct = false,
+) {
+  const update = (
+    preference: typeof foldedProjects,
+    selected: readonly string[],
+    add: boolean,
+  ) => {
+    if (!selected.length) return;
+    const next = new Set(preference.get());
+    for (const id of selected) {
+      if (add) next.add(id);
+      else next.delete(id);
+    }
+    if (next.size !== preference.get().length) preference.set([...next]);
+  };
+  if (direct) update(expandedContacts, ids.filter(Boolean), !fold);
+  update(foldedProjects, direct ? ids.filter((id) => !id) : ids, fold);
 }

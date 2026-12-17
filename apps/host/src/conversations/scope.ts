@@ -2,19 +2,14 @@
  * What a conversation is, and who answers in it: said once, from the conversation's own record
  * and its project's.
  *
- * Nothing here reads how many agents took part. A chat used to be a "direct chat" when one
- * agent was in it and a "group" when more were, and everything that followed (whether a slash
- * command runs as itself, who a message goes to, whether a reply can be retried) was read off
- * that count. A project's chats have no members now: whoever is addressed is recorded, and the
- * same agent can be in any number of the project's chats. So the count says nothing, and this
- * is where it is decided instead.
+ * New project chats are bound to an agent at creation. Historical topics retain their original
+ * routing. Participant records alone cannot distinguish the two kinds of conversations.
  */
 import type { ProjectRecord } from "../projects";
 import type { ConversationRecord } from "./store";
 
 /**
- * - `project`: a chat of a code project — its main chat, or one of its topics. A message that
- *   names nobody goes to the project's Leader.
+ * - `project`: a direct chat with the project's Leader or a worker, or a historical topic.
  * - `free`: a chat with one agent in that agent's own directory. A chat platform's private
  *   messages with that agent land here too.
  * - `task`: the execution chat of a task, where only its executor answers.
@@ -64,16 +59,19 @@ export function isSoloChat(
 }
 
 /**
- * Who a message that names nobody goes to. In a project that is the project's Leader, the same
- * in every chat of it (null until one is chosen); a free chat's is the agent it is with; an
- * execution chat's is its executor.
+ * The default recipient. Direct chats always keep their agent, even after a change of Leader.
+ * Historical project topics follow the current Leader. This choice does not grant permissions.
  */
 export function leaderOf(
-  conversation: Pick<ConversationRecord, "taskId" | "stewardId">,
+  conversation: Pick<
+    ConversationRecord,
+    "taskId" | "stewardId" | "directAgentId"
+  >,
   project: Pick<ProjectRecord, "kind" | "leaderAgentId"> | undefined,
 ): string | null {
   const type = chatType(conversation, project);
-  if (type === "project") return project?.leaderAgentId ?? null;
+  if (type === "project")
+    return conversation.directAgentId ?? project?.leaderAgentId ?? null;
   return conversation.stewardId;
 }
 

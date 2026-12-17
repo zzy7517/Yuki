@@ -69,13 +69,7 @@ async function newTopic(
   projectId: string,
   name: string,
 ): Promise<string> {
-  const { conversation } = await world.call<{ conversation: { id: string } }>(
-    "conversations",
-    "create",
-    { projectId, name },
-  );
-  world.client.wire.subscribe(`conversations.${conversation.id}`);
-  return conversation.id;
+  return (await world.legacyTopic(projectId, name)).id;
 }
 
 /** The task numbers a tool's answer lists (`- #12 [status] …`). */
@@ -186,27 +180,9 @@ async function stage(world: World): Promise<Staged> {
     { name: "Q", leaderAgentId: bob },
   );
   await world.call("projects", "addDirectory", { projectId: q.id, path: repo });
-  const main = (
-    await world.call<{ conversation: { id: string; name: string } }>(
-      "conversations",
-      "create",
-      { projectId: p.id, name: "Main" },
-    )
-  ).conversation;
-  const topic = (
-    await world.call<{ conversation: { id: string; name: string } }>(
-      "conversations",
-      "create",
-      { projectId: p.id, name: "Second topic" },
-    )
-  ).conversation;
-  const qTopic = (
-    await world.call<{ conversation: { id: string; name: string } }>(
-      "conversations",
-      "create",
-      { projectId: q.id, name: "Q's topic" },
-    )
-  ).conversation;
+  const main = await world.legacyTopic(p.id, "Main");
+  const topic = await world.legacyTopic(p.id, "Second topic");
+  const qTopic = await world.legacyTopic(q.id, "Q's topic");
   const free = (
     await world.call<{ conversation: { id: string; name: string } }>(
       "conversations",

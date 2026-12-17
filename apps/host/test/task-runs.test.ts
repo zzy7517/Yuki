@@ -722,12 +722,7 @@ describe("a task's execution chat", () => {
           .activity(made.id)
           .filter((e) => e.kind === "comment"),
       ).toMatchObject([{ body: "No configuration is needed.", data: {} }]);
-      expect(world.timeline(conversation.id)).toMatchObject([
-        {
-          text: "#1 Check the configuration\n\nNo configuration is needed.",
-          data: { event: "task_result", taskId: made.id },
-        },
-      ]);
+      expect(world.timeline(conversation.id)).toEqual([]);
     } finally {
       close.open();
       await world.stop();
@@ -957,7 +952,7 @@ describe("a task's execution chat", () => {
       await world.stop();
     }
   });
-  it("keeps the original MCP report in the source chat without reposting on import or restart", async () => {
+  it("keeps the report on the task through import and restart without posting to the project chat", async () => {
     const ada = model(finishes("Finished the work."));
     const runtimes = registryOf(claude(ada.turn));
     const { world, task, conversation } = await yard({
@@ -972,20 +967,8 @@ describe("a task's execution chat", () => {
       });
       const detail = await page(world, made.id);
       const run = await runIs(world, made.id, "completed");
-      await until(
-        () =>
-          world
-            .timeline(conversation.id)
-            .some((row) => row.data.event === "task_result"),
-        "the original MCP report",
-      );
       const reports = world.timeline(conversation.id);
-      expect(reports).toMatchObject([
-        {
-          text: "#1 Restore history\n\nFinished the work.",
-          data: { event: "task_result", taskId: made.id },
-        },
-      ]);
+      expect(reports).toEqual([]);
       // Simulate a pre-chat task with the original inline activity bodies and CLI transcript.
       world.host.store.run(
         `UPDATE task_activity SET body = (SELECT text FROM message WHERE id=message_id), message_id=NULL
@@ -1105,7 +1088,7 @@ describe("a task's execution chat", () => {
     }
   });
 
-  it("keeps the executor, streaming turn and follow-ups separate from the chat receiving the MCP report", async () => {
+  it("keeps the executor, streaming turn and follow-ups separate from the source project chat", async () => {
     const ada = model(
       async (turn, tools) => {
         turn.say("Working.");
@@ -1168,16 +1151,10 @@ describe("a task's execution chat", () => {
       expect(steered.joined).toEqual([agent.id]);
       await world.send(input);
       await runIs(world, made.id, "completed");
-      await until(
-        () =>
-          world
-            .timeline(conversation.id)
-            .some((m) => m.data.event === "task_result"),
-        "the MCP report",
+      expect(world.timeline(conversation.id)).toEqual([]);
+      expect(logOf(world, made.id)).toContainEqual(
+        expect.objectContaining({ body: "First pass." }),
       );
-      expect(world.timeline(conversation.id).map((m) => m.text)).toEqual([
-        "#1 Greet\n\nFirst pass.",
-      ]);
       expect(
         world.timeline(id).filter((m) => m.id === input.clientId),
       ).toHaveLength(1);
@@ -1348,14 +1325,7 @@ describe("a task's run", () => {
         actor: { kind: "agent", agentId: agent.id },
       });
       expect(log[6]).toMatchObject({ runId: run.id, body: null });
-      const posted = world
-        .timeline(conversation.id)
-        .find((row) => row.agentId === agent.id);
-      expect(posted).toMatchObject({
-        author: "agent",
-        text: "#1 Greet\n\nAdded hello.txt.",
-        data: { event: "task_result", taskId: made.id },
-      });
+      expect(world.timeline(conversation.id)).toEqual([]);
     } finally {
       looked.open();
       await world.stop();
@@ -1857,14 +1827,14 @@ describe("what a run reports back to the chat", () => {
       agentId,
     ) ?? null;
 
-  it("is told to the chat's own session, though the run was in a session of its own", async () => {
+  it("keeps the report out of the project chat and its next prompt", async () => {
     const ada = model(async (turn, tools) => {
       // A conversation's session is opened with the tools it dispatches work through; a run's
       // with its task's, which are the ones that report.
       if (!(await servesRun(tools))) turn.say("Here, and ready.");
       else await finishes("Added hello.txt.")(turn, tools);
     });
-    const { world, agent, conversation, task } = await yard({
+    const { world, conversation, task } = await yard({
       runtimes: [claude(ada.turn)],
     });
     try {
@@ -1881,22 +1851,14 @@ describe("what a run reports back to the chat", () => {
       expect(
         world
           .timeline(conversation.id)
-          .find((row) => row.data.event === "task_result"),
-      ).toMatchObject({
-        author: "agent",
-        agentId: agent.id,
-        text: "#1 Greet\n\nAdded hello.txt.",
-      });
-
-      // The chat's session never ran the task: the report is news even in its own agent's name.
+          .some((row) => row.data.event === "task_result"),
+      ).toBe(false);
       const asked = await world.send({
         conversationId: conversation.id,
         text: "how did the task go?",
       });
       await world.settled(conversation.id, asked.replies[0]!.id, "done");
-      expect(ada.told.at(-1)!.input).toContain(
-        "- you (Ada, task result): #1 Greet\n\nAdded hello.txt.",
-      );
+      expect(ada.told.at(-1)!.input).not.toContain("Added hello.txt.");
     } finally {
       await world.stop();
     }
@@ -1944,7 +1906,7 @@ describe("what a run reports back to the chat", () => {
         "the run's session to be retired",
       );
 
-      // The chat's next turn is told the conversation again, its own answer and the report among it.
+      // The chat's next turn is told the conversation again, including its own answer.
       const asked = await world.send({
         conversationId: conversation.id,
         text: "how did the task go?",
@@ -1954,11 +1916,11 @@ describe("what a run reports back to the chat", () => {
       expect(after).not.toBe(null);
       expect(after).not.toBe(chat);
       const told = ada.told.at(-1)!.input;
-      // A fresh direct chat receives the full handoff, including its task report.
+      // A fresh direct chat receives the full handoff, without task reports.
       expect(told).toContain("Every message of this conversation is below");
       expect(told).toContain("say hello when you can");
       expect(told).toContain("Ada:\nHere, and ready.");
-      expect(told).toContain("Ada:\n#1 Greet\n\nAdded hello.txt.");
+      expect(told).not.toContain("Added hello.txt.");
       expect(told).toContain("how did the task go?");
     } finally {
       held.open();
@@ -3826,7 +3788,7 @@ describe("the host's tools", () => {
     }
   }, 20_000);
 
-  it("wakes the agent that made a task to look at the result, when the board is set to react to results", async () => {
+  it("limits automatic follow-up to free chats when enabled", async () => {
     const ada = model(finishes("All said."));
     const grace = model(async (turn, tools) => {
       turn.say(
@@ -3834,7 +3796,7 @@ describe("the host's tools", () => {
           .text,
       );
     });
-    const { world, others, task } = await yard({
+    const { world, others, task, project, agent } = await yard({
       runtimes: [claude(ada.turn), codex(grace.turn)],
       others: [{ name: "Grace", runtime: "codex" }],
     });
@@ -3855,18 +3817,38 @@ describe("the host's tools", () => {
       expect(runsOf(world, agentMade.id)).toHaveLength(1);
       expect(grace.told).toEqual([]);
 
-      // On: the maker is woken in a lane of its own, and told to follow the result up.
+      // A legacy opt-in must not trigger automatic acceptance in a project.
       await world.call("tasks", "setSettings", { reactToResults: true });
-      const again = await task({ title: "Wave", description: "Wave goodbye." });
+      const another = await task({ title: "Wait", description: "Wait here." });
+      madeBy(world, another, maker);
+      await page(world, another.id);
+      await runIs(world, another.id, "completed");
+      expect(runsOf(world, another.id)).toHaveLength(1);
+      expect(grace.told).toEqual([]);
+
+      // Free chat delivery and its explicitly enabled review still work.
+      const { conversation } = await world.freeChat("Free");
+      const again = (
+        await world.call<TaskResults["create"]>("tasks", "create", {
+          conversationId: conversation.id,
+          projectId: project.id,
+          tasks: [
+            { title: "Wave", description: "Wave goodbye.", assignee: agent.id },
+          ],
+        })
+      ).tasks[0]!;
       madeBy(world, again, maker);
       await page(world, again.id);
       const run = await runIs(world, again.id, "completed", 0);
       const review = await runIs(world, again.id, "completed", 1);
+      expect(world.timeline(conversation.id)).toContainEqual(
+        expect.objectContaining({ text: "#3 Wave\n\nAll said." }),
+      );
       expect(review.agentId).toBe(maker.id);
       expect(review.sessionId).not.toBe(run.sessionId);
       expect(grace.told).toHaveLength(1);
       expect(grace.told[0]!.input).toBe(
-        `${reviewBrief(again, "Grace", "Ada", run.workspace!, "yuki/task-2", "Wave goodbye.")}\n\nThis is not a comment from the user. Ada finished its work on task #2, "Wave", and you made the task, so the result comes to you first. The user is often away: follow it up yourself.\n\n## Result (status: in review)\n\nAll said.\n\n## What to do\n\n- Read the work (get_task shows the task and its timeline) and check it against what the task asked.\n- If it is good, say so in the thread; mark the task done if you may.\n- If it is not, comment on the task what is missing: that carries the executor on.\n- Tell the user only what needs their decision.`,
+        `${reviewBrief(again, "Grace", "Ada", run.workspace!, "yuki/task-3", "Wave goodbye.")}\n\nThis is not a comment from the user. Ada finished its work on task #3, "Wave", and you made the task, so the result comes to you first. The user is often away: follow it up yourself.\n\n## Result (status: in review)\n\nAll said.\n\n## What to do\n\n- Read the work (get_task shows the task and its timeline) and check it against what the task asked.\n- If it is good, say so in the thread; mark the task done if you may.\n- If it is not, comment on the task what is missing: that carries the executor on.\n- Tell the user only what needs their decision.`,
       );
       expect(logOf(world, again.id)).toContainEqual(
         expect.objectContaining({
@@ -5225,7 +5207,7 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
 
       // One whose dependency works in the first directory alone starts there from its branch, and
       // in the other directory from that directory's own HEAD.
-      const onlyWeb = await world.conversation(web.id, [agent.id]);
+      const onlyWeb = await world.legacyTopic(web.id);
       const third = await made({
         conversationId: onlyWeb.id,
         tasks: [

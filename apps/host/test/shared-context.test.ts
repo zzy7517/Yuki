@@ -72,13 +72,7 @@ async function topic(
   name: string,
   directoryIds: readonly string[],
 ): Promise<ConversationSummary> {
-  const { conversation } = await world.call<ConversationResults["create"]>(
-    "conversations",
-    "create",
-    { projectId, name, directoryIds },
-  );
-  world.client.wire.subscribe(`conversations.${conversation.id}`);
-  return conversation;
+  return world.legacyTopic(projectId, name, directoryIds);
 }
 
 /* ---------------------------------------------------------------- one directory, two chats */

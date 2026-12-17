@@ -256,11 +256,7 @@ async function toMain(world: World, projectId: string, text: string) {
 }
 
 async function topic(world: World, projectId: string, name: string) {
-  const { conversation } = await world.call<{
-    conversation: ConversationSummary;
-  }>("conversations", "create", { projectId, name });
-  world.client.wire.subscribe(`conversations.${conversation.id}`);
-  return conversation;
+  return world.legacyTopic(projectId, name);
 }
 
 /** A project led by `ada`, one led by `bob`, and the first one's main chat said hello to. */
@@ -388,6 +384,7 @@ describe("agents asking other agents", () => {
     const p = await ledProject(world, ada.id);
     const main = await toMain(world, p.id, "hello");
 
+    const calTopic = await world.conversation(p.id, [cal.id]);
     // The Leader puts work to Cal, who takes it on.
     const handing = await world.send({
       conversationId: main,
@@ -417,12 +414,17 @@ describe("agents asking other agents", () => {
       to: { agentId: cal.id, projectId: p.id },
     });
 
-    // Cal, named in a topic, asks the Leader; the Leader's answer reaches him there.
-    const calTopic = await topic(world, p.id, "Cal's topic");
+    // Only the worker's direct chat receives the incoming request.
+    expect(folded(world, calTopic.id, "agent_request")).toHaveLength(1);
+    expect(folded(world, main, "agent_request")).toHaveLength(0);
+    expect(world.members(main).map((member) => member.agentId)).toEqual([
+      ada.id,
+    ]);
+
+    // Cal asks the Leader. The answer reaches Cal's own direct chat.
     const asking = await world.send({
       conversationId: calTopic.id,
       text: "ASK Ada consult : which branch? TOKEN W1",
-      mentions: [cal.id],
     });
     await world.settled(calTopic.id, asking.replies[0]!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: false });
@@ -442,7 +444,6 @@ describe("agents asking other agents", () => {
     const between = await world.send({
       conversationId: calTopic.id,
       text: "ASK Dee consult : help me? TOKEN X1",
-      mentions: [cal.id],
     });
     await world.settled(calTopic.id, between.replies.at(-1)!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: true });
@@ -757,13 +758,18 @@ describe("agents asking other agents", () => {
     const bob = await world.agent("Bob");
     const cal = await world.agent("Cal");
     const { p, q, main } = await twoProjects(world, ada.id, bob.id);
-    const workers = await topic(world, p.id, "Workers");
+    const { conversation: workers } = await world.call<{
+      conversation: ConversationSummary;
+    }>("conversations", "openProjectChat", {
+      projectId: p.id,
+      agentId: cal.id,
+    });
+    world.client.wire.subscribe(`conversations.${workers.id}`);
 
     // A worker of P does not ask Q's Leader.
     const worker = await world.send({
       conversationId: workers.id,
       text: `ASK Bob consult ${q.name} : over there?`,
-      mentions: [cal.id],
     });
     await world.settled(workers.id, worker.replies[0]!.id, "done");
     expect(model.calls.at(-1)).toMatchObject({ refused: true });

@@ -58,6 +58,7 @@ const followHold = 150;
 
 export function ConversationTimeline(props: {
   globalLeader?: boolean;
+  directory?: string;
   /** Every project the group is bound to, the first first, for the form that confirms a draft. */
   projectNames?: string[];
   title: string;
@@ -563,6 +564,7 @@ export function ConversationTimeline(props: {
               <ChatGreeting
                 agentId={greetingOf()!}
                 globalLeader={props.globalLeader}
+                directory={props.directory}
               />
             ) : (
               <EmptyState

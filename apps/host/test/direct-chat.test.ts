@@ -477,10 +477,12 @@ describe("a direct chat", () => {
       const ada = await world.agent("Ada");
       const bob = await world.agent("Bob");
       const project = await world.project();
-      const conversation = await world.conversation(project.project.id, [
-        ada.id,
-        bob.id,
-      ]);
+      const conversation = await world.legacyTopic(
+        project.project.id,
+        "Old topic",
+        undefined,
+        [ada.id, bob.id],
+      );
       const sent = await world.send({
         conversationId: conversation.id,
         text: "hello",
@@ -680,10 +682,12 @@ describe("a direct chat", () => {
         )?.children,
       ).toBe(0);
       const bob = await world.agent("Bob");
-      const group = await world.conversation(project.project.id, [
-        agent.id,
-        bob.id,
-      ]);
+      const group = await world.legacyTopic(
+        project.project.id,
+        "Old topic",
+        undefined,
+        [agent.id, bob.id],
+      );
       const refused = await world.call<{ landed: string; delivered: boolean }>(
         "conversations",
         "deliverNow",
@@ -739,10 +743,12 @@ describe("a direct chat", () => {
       });
       await world.settled(conversation.id, alone.replies[0]!.id, "done");
       const bob = await world.agent("Bob");
-      const group = await world.conversation(project.project.id, [
-        agent.id,
-        bob.id,
-      ]);
+      const group = await world.legacyTopic(
+        project.project.id,
+        "Old topic",
+        undefined,
+        [agent.id, bob.id],
+      );
       const sent = await world.send({
         conversationId: group.id,
         text: "hello group",
@@ -789,7 +795,11 @@ describe("a direct chat", () => {
           { name: "hidden", userInvocable: false },
         ]),
     };
-    const world = await World.start({ runtimes: registryOf(runtime) });
+    const other: Runtime = {
+      ...runtimeOf("codex", () => {}),
+      commands: async () => listed([{ name: "review", description: "Review" }]),
+    };
+    const world = await World.start({ runtimes: registryOf(runtime, other) });
     try {
       const { agent, project, conversation } = await world.chat();
       const query = (kind: string) =>
@@ -822,11 +832,22 @@ describe("a direct chat", () => {
         "compact",
         "ship",
       ]);
-      const bob = await world.agent("Bob");
-      const group = await world.conversation(project.project.id, [
-        agent.id,
-        bob.id,
+      const bob = await world.agent("Bob", "codex");
+      const worker = await world.conversation(project.project.id, [bob.id]);
+      const response = await world.call<{ commands: { name: string }[] }>(
+        "conversations",
+        "commands",
+        { conversationId: worker.id },
+      );
+      expect(response.commands.map((command) => command.name)).toEqual([
+        "review",
       ]);
+      const group = await world.legacyTopic(
+        project.project.id,
+        "Old topic",
+        undefined,
+        [agent.id, bob.id],
+      );
       // Bob took part in this chat too, and a slash command still goes to the project's Leader:
       // it is Ada's commands, not nobody's.
       const shared = await world.call<{ commands: { name: string }[] }>(
@@ -841,9 +862,7 @@ describe("a direct chat", () => {
       // A project with no Leader yet has nobody a command could go to.
       const elsewhere = mkdtempSync(join(tmpdir(), "yuki-unled-"));
       const leaderless = await world.project(elsewhere);
-      const { conversation: unled } = await world.call<
-        ConversationResults["create"]
-      >("conversations", "create", { projectId: leaderless.project.id });
+      const unled = await world.legacyTopic(leaderless.project.id);
       expect(
         await world.call<{ commands: { name: string }[] }>(
           "conversations",

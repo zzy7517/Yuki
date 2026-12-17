@@ -1,10 +1,11 @@
 import type { BoardTaskStatus, BoardTaskView } from "@eta/client-contracts";
-import { signal, View } from "nsh";
+import { computed, signal, View } from "nsh";
 import { colors, Icon, Label, row, Screen } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { dotSize, StatusDot } from "../../components/status-dot";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { hasProjectChats } from "../../services/project-chats";
 import { useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
 import { taskInProject } from "../../services/bindings";
@@ -109,6 +110,14 @@ const taskScopeLabel = (scope: TaskScope | undefined) =>
       ? "chatTasksLabel"
       : "tasks2";
 
+const progressOrder: BoardTaskStatus[] = [
+  "blocked",
+  "in_progress",
+  "in_review",
+  "todo",
+  "backlog",
+];
+
 /** The Context tab's Tasks section: open tasks, each parent folded over its subtasks. */
 export function ContextTasks(props: {
   tasks: BoardTaskView[];
@@ -123,83 +132,124 @@ export function ContextTasks(props: {
   const host = useHost();
   const c = colors();
   const load = useLoadState({ targets: () => ["tasks"] });
-  const open = () =>
+  const progress = () => props.scope === "project" && hasProjectChats(host);
+  const all = () => (progress() ? props.tasks : host.tasks());
+  const listed = computed(() => props.tasks.filter((task) => !task.archivedAt));
+  const open = computed(() =>
     taskRoots(
-      props.tasks.filter((task) => !closed(task)),
-      host.tasks(),
-    );
-  // The Tasks tab lists this group's unarchived tasks, closed ones included: offered when that is more than shown here.
-  const listed = () =>
-    taskRoots(
-      props.tasks.filter((task) => !task.archivedAt),
-      host.tasks(),
-    ).roots;
-  const shown = () =>
-    [...open().roots].sort((a, b) => a.number - b.number).slice(0, 6);
-  const rows = () => treeRows(shown(), open().revealed, host.tasks());
+      listed().filter((task) => !closed(task)),
+      all(),
+    ),
+  );
+  const shown = computed(() => {
+    const { roots } = open();
+    if (!progress())
+      return [...roots].sort((a, b) => a.number - b.number).slice(0, 6);
+    // Keep live work above the backlog even when the project has many older tasks.
+    const tasks = all();
+    return roots
+      .map((task) => ({
+        task,
+        rank: progressOrder.indexOf(task.status),
+        at: task.subtasks?.total ? latestChange(task, tasks) : task.updatedAt,
+      }))
+      .sort(
+        (a, b) =>
+          a.rank - b.rank || b.at - a.at || b.task.number - a.task.number,
+      )
+      .slice(0, 6)
+      .map((entry) => entry.task);
+  });
+  const rows = () => treeRows(shown(), open().revealed, all());
   return (
     <View>
       <SectionHeading
         label={uiText(taskScopeLabel(props.scope))}
         count={open().roots.length}
       >
-        <If when={listed().length > shown().length}>
+        <If when={taskRoots(listed(), all()).roots.length > shown().length}>
           <ViewAll label={uiText("tasksViewAll")} onPress={props.onViewAll} />
         </If>
       </SectionHeading>
       <Each of={rows()} key={(entry) => entry.task.id}>
         {(entry) => (
-          <View
-            role="button"
-            accessibilityLabel={entry().task.title}
-            onPress={() => props.onTask(entry().task.id)}
-            hoverStyle={{ backgroundColor: c().selected }}
-            style={{
-              ...row,
-              height: contextRowHeight,
-              // Under the parent's number: its mark and the gap, a step per level.
-              paddingLeft: space[12] + entry().depth * (icon.sm + space[8]),
-              paddingRight: space[12],
-              gap: space[8],
-              borderBottomWidth: 1,
-              borderColor: c().border,
-              cursor: "pointer",
-            }}
-          >
-            <TaskGlyph status={entry().task.status} size={icon.sm} />
-            <Label variant="caption" tone="muted" mono>
-              {`#${entry().task.number}`}
-            </Label>
-            <Label
-              variant="small"
-              weight={weight.medium}
-              lines={1}
-              style={{ flex: 1 }}
-            >
-              {entry().task.title}
-            </Label>
-            <If
-              when={entry().parent}
-              else={
-                <>
-                  <TaskStatus task={entry().task} />
-                  <Icon name="right" size={icon.sm} tone="muted" />
-                </>
-              }
-            >
-              <If
-                when={!entry().open && needingYou(entry().task, host.tasks())}
+          <If
+            when={progress()}
+            else={
+              <View
+                role="button"
+                accessibilityLabel={entry().task.title}
+                onPress={() => props.onTask(entry().task.id)}
+                hoverStyle={{ backgroundColor: c().selected }}
+                style={{
+                  ...row,
+                  height: contextRowHeight,
+                  // Under the parent's number: its mark and the gap, a step per level.
+                  paddingLeft: space[12] + entry().depth * (icon.sm + space[8]),
+                  paddingRight: space[12],
+                  gap: space[8],
+                  borderBottomWidth: 1,
+                  borderColor: c().border,
+                  cursor: "pointer",
+                }}
               >
-                <StatusDot color={c().warning} />
-              </If>
-              <SubtaskProgress task={entry().task} />
-              <SubtaskToggle
+                <TaskGlyph status={entry().task.status} size={icon.sm} />
+                <Label variant="caption" tone="muted" mono>
+                  {`#${entry().task.number}`}
+                </Label>
+                <Label
+                  variant="small"
+                  weight={weight.medium}
+                  lines={1}
+                  style={{ flex: 1 }}
+                >
+                  {entry().task.title}
+                </Label>
+                <If
+                  when={entry().parent}
+                  else={
+                    <>
+                      <TaskStatus task={entry().task} />
+                      <Icon name="right" size={icon.sm} tone="muted" />
+                    </>
+                  }
+                >
+                  <If
+                    when={
+                      !entry().open && needingYou(entry().task, host.tasks())
+                    }
+                  >
+                    <StatusDot color={c().warning} />
+                  </If>
+                  <SubtaskProgress task={entry().task} />
+                  <SubtaskToggle
+                    task={entry().task}
+                    open={entry().open}
+                    onToggle={() =>
+                      setParentOpen(entry().task.id, !entry().open)
+                    }
+                  />
+                </If>
+              </View>
+            }
+          >
+            <View style={{ paddingLeft: entry().depth * (icon.sm + space[8]) }}>
+              <TaskRow
                 task={entry().task}
-                open={entry().open}
-                onToggle={() => setParentOpen(entry().task.id, !entry().open)}
+                progress
+                toggle={
+                  entry().parent
+                    ? {
+                        open: entry().open,
+                        onToggle: () =>
+                          setParentOpen(entry().task.id, !entry().open),
+                      }
+                    : undefined
+                }
+                onPress={() => props.onTask(entry().task.id)}
               />
-            </If>
-          </View>
+            </View>
+          </If>
         )}
       </Each>
       <If when={!shown().length}>
@@ -492,6 +542,8 @@ function SubtaskRow(props: {
 }
 
 function TaskRow(props: {
+  /** Project Leader sidebar: status at a glance, usage details in the Tasks tab. */
+  progress?: boolean;
   task: BoardTaskView;
   /** A parent's fold, beside its progress. */
   toggle?: { open: boolean; onToggle: () => void } | undefined;
@@ -505,7 +557,9 @@ function TaskRow(props: {
   const changed = () =>
     taskTime({ ...task(), updatedAt: latestChange(task(), host.tasks()) });
   const waiting = () =>
-    props.toggle && !props.toggle.open ? needingYou(task(), host.tasks()) : 0;
+    !props.progress && props.toggle && !props.toggle.open
+      ? needingYou(task(), host.tasks())
+      : 0;
   const executor = () =>
     host.agent(task().assigneeAgentId ?? task().createdBy.agentId)?.name;
   // `taskTime`, not the routines' `runAgo`: a task's line says its own words ("Just now", "3 hours
@@ -573,7 +627,7 @@ function TaskRow(props: {
               {uiText("subtasksNeedYou", { count: waiting() })}
             </Label>
           </If>
-          <If when={usageShown() && cardUsage(task())}>
+          <If when={!props.progress && usageShown() && cardUsage(task())}>
             <Label
               variant="caption"
               tone="muted"
@@ -591,8 +645,11 @@ function TaskRow(props: {
           </If>
         </View>
       </View>
-      <If when={!task().subtasks?.total}>
+      <If when={!props.progress && !task().subtasks?.total}>
         <PanelRate task={task()} />
+      </If>
+      <If when={props.progress && !task().subtasks?.total}>
+        <TaskStatus task={task()} />
       </If>
       <If when={task().subtasks?.total}>
         <SubtaskProgress task={task()} width={dotSize} />
@@ -606,7 +663,7 @@ function TaskRow(props: {
           />
         )}
       </If>
-      <If when={!task().subtasks?.total}>
+      <If when={!props.progress && !task().subtasks?.total}>
         <If when={waitingFor()}>
           {(wait) => (
             <View

@@ -1618,7 +1618,7 @@ describe("the task board", () => {
 
       // A chat that names no directory works in the project's primary one alone: a chat of a
       // project is what it always was, one directory, one workspace.
-      const one = await world.conversation(web.id, [agent.id]);
+      const one = await world.legacyTopic(web.id);
       const [single] = (
         await make(world, {
           conversationId: one.id,

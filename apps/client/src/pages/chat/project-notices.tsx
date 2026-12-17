@@ -9,6 +9,7 @@ import { border, control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { problemText } from "../../services/problem-text";
+import { hasProjectChats } from "../../services/project-chats";
 import { rememberLeader } from "../../services/leader";
 
 /** The Leader picker's own width in a banner: a name and its arrow, not the banner's whole width. */
@@ -22,14 +23,16 @@ const pickerWidth = 220;
  */
 export function ProjectNotices(props: {
   project: ProjectView;
+  worker?: boolean;
   layout: Layout;
   /** Opens the project's settings (its folders are linked there). */
   onManageProject?: ((projectId: string) => void) | undefined;
   /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
   onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
 }) {
+  const host = useHost();
   const phone = () => props.layout === "phone";
-  const noLeader = () => props.project.leaderAgentId === null;
+  const noLeader = () => !props.worker && props.project.leaderAgentId === null;
   const noFolder = () =>
     props.project.directories !== undefined &&
     props.project.directories.length === 0;
@@ -48,7 +51,11 @@ export function ProjectNotices(props: {
               {uiText("leaderRequiredTitle")}
             </Label>
             <Label variant="caption" lines={2}>
-              {uiText("leaderRequiredBody")}
+              {uiText(
+                hasProjectChats(host)
+                  ? "projectLeaderNeeded"
+                  : "leaderRequiredBody",
+              )}
             </Label>
           </View>
           <LeaderPicker

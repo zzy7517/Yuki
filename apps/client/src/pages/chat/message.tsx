@@ -1482,6 +1482,10 @@ export function Message(props: {
               item().data.forkSession === memberSession() &&
               item().data.forkAnchor &&
               host.can("sessions.fork") &&
+              !(
+                host.can("conversations.openProjectChat") &&
+                host.conversation(item().conversationId)?.type === "project"
+              ) &&
               !host.conversation(item().conversationId)?.archived
                 ? memberSession()
                 : undefined

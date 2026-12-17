@@ -8,7 +8,7 @@ it("keeps archived summaries off the initial connection and publishes both direc
   try {
     const { conversation, agent } = await world.chat();
     const second = await world.agent("Bob");
-    const group = await world.conversation(conversation.projectId, [
+    const group = await world.legacyGroup(conversation.projectId, [
       agent.id,
       second.id,
     ]);

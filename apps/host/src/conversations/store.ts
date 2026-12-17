@@ -37,9 +37,8 @@ export interface ConversationRecord {
   /** The project it belongs to. */
   projectId: string;
   /**
-   * The directories of that project it works in, the first one first: the first is where its
-   * members' sessions start. The conversation keeps them: a project that names another primary
-   * directory moves nothing here.
+   * Direct chats follow the project's current order and link the directories in a shared
+   * workspace. Historical topics and execution chats keep their own selections.
    */
   directoryIds: string[];
   kind: "group" | "captain";
@@ -58,6 +57,8 @@ export interface ConversationRecord {
   stewardId: string | null;
   /** This chat is its project's main chat: the one a click on the project opens. */
   main: boolean;
+  /** Fixed recipient. This id remains after the agent has been deleted. */
+  directAgentId?: string;
   /**
    * This chat's agent keeps a context of its own here. A chat forked from a reply is one; every
    * other chat of a project shares what its agent learned in the project's other chats.
@@ -84,7 +85,7 @@ interface ParticipantRecord {
 export type MessageRecord = MessageView;
 
 const CONVERSATION_COLUMNS =
-  "id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at";
+  "id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at";
 
 const MESSAGE_COLUMNS =
   "id, conversation_id, seq, kind, author, agent_id, text, thinking, status, revision, mentions, root_message_id, reply_to_id, data, created_at, updated_at";
@@ -117,6 +118,9 @@ function conversationOf(
     goal: row.goal as string,
     decided: row.decided as string,
     stewardId: (row.steward_id as string | null) ?? null,
+    ...(typeof row.direct_agent_id === "string"
+      ? { directAgentId: row.direct_agent_id }
+      : {}),
     main: Number(row.main) === 1,
     ownContext: Number(row.own_context) === 1,
     archived: Number(row.archived) === 1,
@@ -165,6 +169,7 @@ interface NewConversation {
   agentIds: readonly string[];
   /** This chat is its project's main chat. */
   main?: boolean | undefined;
+  directAgentId?: string | undefined;
   /** This chat's agent keeps a context of its own here (a chat forked from a reply). */
   ownContext?: boolean | undefined;
   /**
@@ -196,7 +201,7 @@ export class Conversations {
     );
     if (row === undefined) return undefined;
     const links = this.#store.all<Row>(
-      "SELECT directory_id FROM conversation_directory WHERE conversation_id = ? ORDER BY position",
+      "SELECT directory_id FROM effective_conversation_directory WHERE conversation_id = ? ORDER BY position",
       id,
     );
     return conversationOf(
@@ -220,6 +225,15 @@ export class Conversations {
       "SELECT id FROM conversation WHERE task_id = ?",
       taskId,
     );
+  }
+
+  directOf(projectId: string, agentId: string): ConversationRecord | undefined {
+    const id = this.#store.value<string>(
+      "SELECT id FROM conversation WHERE project_id = ? AND direct_agent_id = ?",
+      projectId,
+      agentId,
+    );
+    return id === undefined ? undefined : this.get(id);
   }
 
   /** The project's main chat, when it has one. */
@@ -269,7 +283,7 @@ export class Conversations {
   #directoriesOf(filter: string): Map<string, string[]> {
     const out = new Map<string, string[]>();
     for (const link of this.#store.all<Row>(
-      `SELECT conversation_id, directory_id FROM conversation_directory WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id IS NULL${filter}) ORDER BY conversation_id, position`,
+      `SELECT conversation_id, directory_id FROM effective_conversation_directory WHERE conversation_id IN (SELECT id FROM conversation WHERE task_id IS NULL${filter}) ORDER BY conversation_id, position`,
     )) {
       const id = link.conversation_id as string;
       const directoryId = link.directory_id as string;
@@ -306,10 +320,18 @@ export class Conversations {
         record: existing,
         write: () => ({ id: existing.id, made: false }),
       };
+    const leader = deps.project.leaderAgentId;
+    if (leader === null)
+      throw new Refusal(
+        "leader_required",
+        "Choose a Leader before opening the main chat.",
+        { projectId },
+      );
     const draft = this.#draft(
       {
         directoryIds: deps.directories.map((one) => one.id),
         agentIds: [],
+        directAgentId: leader,
         main: true,
       },
       deps,
@@ -382,7 +404,9 @@ export class Conversations {
     },
   ): ConversationRecord {
     const project = deps.project;
-    const directories = deps.directories;
+    const directories = input.directAgentId
+      ? project.directories
+      : deps.directories;
     const known = [...new Set(input.agentIds)];
     for (const id of known)
       if (deps.agentOf(id) === undefined)
@@ -436,6 +460,7 @@ export class Conversations {
       decided: "",
       stewardId,
       main: input.main === true,
+      ...(input.directAgentId ? { directAgentId: input.directAgentId } : {}),
       ownContext: input.ownContext === true,
       archived: false,
       readSeq: 0,
@@ -456,13 +481,14 @@ export class Conversations {
     const now = record.createdAt;
     this.#store.transaction(() => {
       this.#store.run(
-        "INSERT INTO conversation (id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, ?, 'group', ?, ?, 0, '', '', ?, ?, ?, 0, 0, 0, ?, ?)",
+        "INSERT INTO conversation (id, task_id, project_id, kind, name, name_source, name_generated_at, goal, decided, steward_id, direct_agent_id, main, own_context, archived, read_seq, last_seq, created_at, updated_at) VALUES (?, ?, ?, 'group', ?, ?, 0, '', '', ?, ?, ?, ?, 0, 0, 0, ?, ?)",
         record.id,
         record.taskId ?? null,
         record.projectId,
         record.name,
         record.nameSource,
         record.stewardId,
+        record.directAgentId ?? null,
         record.main ? 1 : 0,
         record.ownContext ? 1 : 0,
         record.createdAt,
@@ -474,6 +500,7 @@ export class Conversations {
         record.id,
         project.id,
       );
+      if (record.directAgentId) return;
       record.directoryIds.forEach((directoryId, position) =>
         this.#store.run(
           "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, ?)",

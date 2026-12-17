@@ -55,6 +55,7 @@ export function resetRefusalText(
 export function ResetProjectDialog(props: {
   /** Every agent whose context is cleared, by id: those that took part in the chat. */
   agents: string[];
+  direct?: boolean;
   /** The chats the clearing reaches, the one it is asked of among them. */
   topics: string[];
   phone: boolean;
@@ -73,12 +74,16 @@ export function ResetProjectDialog(props: {
   const body = () => (
     <>
       <Label variant="small" tone="muted">
-        {uiText(
-          agents().length > 1 ? "resetProjectBodyMany" : "resetProjectBody",
-          {
-            ...(agents().length > 1 ? { names: names() } : { name: names() }),
-          },
-        )}
+        {props.direct
+          ? uiText("resetAgentBody")
+          : uiText(
+              agents().length > 1 ? "resetProjectBodyMany" : "resetProjectBody",
+              {
+                ...(agents().length > 1
+                  ? { names: names() }
+                  : { name: names() }),
+              },
+            )}
       </Label>
       <SmoothScroll style={{ maxHeight: topicsHeight }} scrollbar={false}>
         <View style={{ gap: space[4] }}>
@@ -118,7 +123,9 @@ export function ResetProjectDialog(props: {
   );
   return (
     <Modal
-      title={uiText("resetProjectTitle", { name: names() })}
+      title={uiText(props.direct ? "resetAgentTitle" : "resetProjectTitle", {
+        name: names(),
+      })}
       phone={props.phone}
       sheet={props.phone}
       plainSheetHeader={props.phone}

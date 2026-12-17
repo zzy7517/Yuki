@@ -1154,3 +1154,157 @@ test("tablet home stays reachable after switching to a project", async () => {
   await app.press("label:Global Leader");
   await app.waitFor("text:Hi.");
 });
+
+test("direct projects open the Leader without topic controls or a recipient picker", async () => {
+  const app = await workspace({
+    address: "direct-project",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  expect(app.shows(side + "label:New topic in site")).toBe(false);
+  expect(app.shows(side + "label:Pricing page")).toBe(false);
+  expect(app.shows(side + "label:Zed")).toBe(false);
+  expect(app.shows(side + "label:Captain")).toBe(false);
+  expect(app.shows("id:conversation-composer >> label:Ada")).toBe(false);
+  expect(app.shows("id:shared-context-note")).toBe(false);
+  await app.press(side + "label:Project actions >> nth=0");
+  await app.waitFor("label:Project settings…");
+  expect(app.shows("label:New topic in site")).toBe(false);
+  await app.keyboard.press("escape");
+  await app.press(side + "label:api");
+  await app.waitFor("text:Chat with Ada");
+  expect(app.shows("text:Project workspace · 2 directories")).toBe(true);
+  expect(app.shows("id:conversation-composer >> label:Ben")).toBe(false);
+  expect(called(app, "call:conversations.openProjectChat")).toBe(false);
+  await app.type(input, "@Ben is just text");
+  await app.press("label:Send");
+  await app.waitUntil(() =>
+    called(app, 'call:conversations.send {"projectId":"api","main":true'),
+  );
+  expect(
+    calls(app).find((c) => c.startsWith("call:conversations.send")),
+  ).not.toContain('"mentions":["ben"]');
+  expect(called(app, "call:conversations.create")).toBe(false);
+});
+
+test("direct projects show live work across the project in each Leader sidebar only", async () => {
+  const app = await workspace({
+    address: "direct-project",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  await app.waitFor("label:Check the release");
+  expect(app.shows("label:Ship the header")).toBe(true);
+  expect(app.shows("label:Price the page")).toBe(true);
+  expect(app.texts().some((text) => text.includes("#481 · Ben"))).toBe(true);
+  expect(app.shows("label:Write the API")).toBe(false);
+  expect(app.texts().indexOf("Check the release")).toBeLessThan(
+    app.texts().indexOf("Price the page"),
+  );
+  expect(app.texts().filter((text) => text === "Review the copy")).toHaveLength(
+    1,
+  );
+  expect(app.shows("label:Backlog 0")).toBe(false);
+  expect(app.texts()).toContain("1/2");
+  expect(app.texts()).toContain("Blocked");
+  expect(app.texts()).toContain("In progress");
+  expect(app.shows("label:Icons")).toBe(false);
+  await app.press("label:Show subtasks of Ship the header");
+  await app.waitFor("label:Icons");
+  expect(app.texts().some((text) => text.includes("#486 · Ben"))).toBe(true);
+  await app.press(side + "label:Expand site");
+  await app.press(side + "label:Ben >> nth=0");
+  await app.waitFor("text:Private chat with ben");
+  expect(app.shows("label:Check the release")).toBe(false);
+  expect(app.shows("label:Ship the header")).toBe(false);
+  await app.press(side + "label:api");
+  await app.waitFor("text:Chat with Ada");
+  await app.waitFor("label:Write the API");
+  expect(app.shows("label:Price the page")).toBe(false);
+  expect(called(app, "call:conversations.send")).toBe(false);
+});
+
+test("direct projects reuse one Worker chat, keep it separate from Leader and do not mention other agents", async () => {
+  const app = await workspace({
+    address: "direct-project",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  expect(app.shows(side + "label:Ben")).toBe(false);
+  await app.press(side + "label:Expand site");
+  const ben = side + "label:Ben >> nth=0";
+  await app.press(ben);
+  await app.waitFor("text:Private chat with ben");
+  expect(app.shows("text:site · Ben")).toBe(true);
+  expect(app.shows("label:Leader: Ben")).toBe(false);
+  expect(app.shows("label:Leader: Ada")).toBe(false);
+  expect(app.shows("id:conversation-composer >> label:Ada")).toBe(false);
+  await app.press(side + "label:site");
+  await app.waitFor("text:Looking at it now.");
+  await app.press(ben);
+  await app.waitFor("text:Private chat with ben");
+  expect(
+    calls(app).filter((c) =>
+      c.startsWith("call:conversations.openProjectChat"),
+    ),
+  ).toEqual([
+    'call:conversations.openProjectChat {"projectId":"site","agentId":"ben"}',
+  ]);
+  expect(called(app, "call:conversations.create")).toBe(false);
+});
+
+test("direct projects keep old transcripts readable without sending, and projects without Leaders require a choice", async () => {
+  const app = await workspace({
+    address: "direct-project",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  await app.press(side + "label:Expand site");
+  await app.press(side + "label:Chat history >> nth=0");
+  await app.press(side + "label:Pricing page");
+  await app.waitFor("text:Working on it.");
+  expect(app.shows(input)).toBe(false);
+  expect(
+    app.shows(
+      "text:This conversation is read-only. Open the project or choose an agent to continue.",
+    ),
+  ).toBe(true);
+  await app.press(side + "label:bare");
+  await app.waitFor("label:Choose Leader");
+  await app.type(input, "@Ben please help");
+  expect(app.enabled("label:Send")).toBe(false);
+  expect(called(app, "call:conversations.send")).toBe(false);
+});
+
+test("direct projects on a phone expose Workers under each project and retain Back navigation", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    urlScheme: "eta://fixture/direct-project/",
+  });
+  await app.waitFor("label:site");
+  await app.press("label:Expand site");
+  await app.press("label:Ben >> nth=0");
+  await app.waitFor("text:Private chat with ben");
+  await app.press("label:Back");
+  await app.waitFor("label:site");
+  await app.press("label:site");
+  await app.waitFor("text:Looking at it now.");
+});
+
+test("direct projects clear only the selected agent’s context and identify affected history", async () => {
+  const app = await workspace({
+    address: "direct-project",
+    conversation: "main-site",
+  });
+  await app.waitFor("text:Looking at it now.");
+  await app.press("label:New session");
+  await app.waitFor("text:Clear Ada’s project context?");
+  expect(app.shows("text:· Pricing page")).toBe(true);
+  await app.press("label:Cancel");
+  expect(calls(app).some((call) => call.includes('"scope":"project"'))).toBe(
+    false,
+  );
+});

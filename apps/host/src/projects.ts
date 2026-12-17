@@ -1,13 +1,13 @@
 /*
  * Projects: a piece of work, known by name, that works in one or more directories on one machine.
- * A conversation belongs to one project and starts in one of its directories; a task belongs to
+ * A direct chat uses the project workspace when there are multiple directories. A task belongs to
  * one project and works in some of its directories. What the user wrote about a project
  * (`description`) is told to the agents that work there.
  *
  * A directory is a place of its own (`directory`): a machine and a path, and whether git knows
  * it. One directory may be worked in by several projects (`project_directory`), each listing it
- * at a position of its own; position 0 is the project's primary directory, where its
- * conversations start and where a task made from the project's own page works. A project may
+ * at a position of its own; position 0 is the project's primary directory, where a task
+ * made from the project's own page works by default. A project may
  * list no directory for a while: its conversations and tasks then say what they need
  * (`project_has_no_directory`) instead of running somewhere arbitrary.
  *
@@ -67,9 +67,8 @@ export interface ProjectRecord {
   kind: "project" | "agent_home";
   ownerAgentId: string | null;
   /**
-   * The project's Leader, on a code project: who a message that names nobody goes to, in every
-   * chat of the project. Null until one is chosen. An agent's own directory has none: its chats
-   * go to the agent they are with.
+   * The Leader reached from the project's name. Worker chats retain their own agent.
+   * Null until a Leader is chosen and for agent homes.
    */
   leaderAgentId: string | null;
   /** Whether the agents of the project are told, at the start of a turn of their own, of the task reports they have not seen. */
@@ -79,7 +78,7 @@ export interface ProjectRecord {
   description: string;
   /** The directories it works in, in its order; the first is the primary one. May be empty. */
   directories: DirectoryRecord[];
-  /** The first of `directories`: where its conversations start; null when it lists none. */
+  /** The first of `directories`, or null when the project has none. */
   primary: DirectoryRecord | null;
   createdAt: number;
   updatedAt: number;
@@ -365,7 +364,7 @@ export class Projects {
       .map(directoryOf);
   }
 
-  /** A project's primary directory: where its conversations start. Undefined while it lists none. */
+  /** A project's primary directory. Undefined while it lists none. */
   primaryOf(projectId: string): DirectoryRecord | undefined {
     return this.#store
       .all<Row>(

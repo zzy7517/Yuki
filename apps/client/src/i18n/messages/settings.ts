@@ -309,6 +309,10 @@ export const settingsMessages = {
   ],
   taskFollowUp: ["Task follow-up", "任务跟进"],
   reactToResults: ["Review finished tasks", "任务完成后让负责人验收"],
+  reactToFreeResultsHint: [
+    "Only tasks started in free chats wake their creator for review.",
+    "仅自由聊天发起的任务会唤醒创建它的智能体验收。项目任务的汇报保留在任务详情里。",
+  ],
   reactToResultsHint: [
     "A finished task wakes the agent that made it to review the result.",
     "任务完成后叫醒创建它的负责人去验收结果。",

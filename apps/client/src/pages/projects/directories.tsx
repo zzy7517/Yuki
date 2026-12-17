@@ -13,6 +13,7 @@ import {
 } from "../../components";
 import { control, space, icon } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { hasProjectChats } from "../../services/project-chats";
 import { useHost } from "../../services/host";
 import { ConfirmDialog } from "../../ui";
 import { FolderBrowser } from "./add/folder-browser";
@@ -140,6 +141,11 @@ export function ProjectDirectories(props: {
   }
   return (
     <View style={{ gap: space[8], paddingVertical: space[8] }}>
+      <If when={dirs().length > 1 && hasProjectChats(host)}>
+        <Label variant="small" tone="muted">
+          {uiText("projectChatDirectories")}
+        </Label>
+      </If>
       <If when={!dirs().length}>
         <Label variant="small" tone="muted">
           {uiText("needProjectDirectory")}

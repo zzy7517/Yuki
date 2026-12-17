@@ -40,6 +40,7 @@ const branchHeight = "50%";
 
 export function GroupRow(props: {
   group: ConversationSummary;
+  history?: boolean;
   /** A phone has no tree to show a topic's parent. */
   project?:
     | { topicOf: string; leader?: never }
@@ -126,7 +127,22 @@ export function GroupRow(props: {
     archived() ? undefined : formatUnread(props.group.unread);
   const titleWeight = () =>
     unread() ? weight.strong : phone() ? weight.medium : weight.regular;
-  const people = () => props.group.participants.slice(0, 3);
+  const people = () =>
+    props.history
+      ? []
+      : props.group.directAgentId
+        ? [
+            {
+              agentId: props.group.directAgentId,
+              status:
+                props.group.participants.find(
+                  (one) => one.agentId === props.group.directAgentId,
+                )?.status ?? "idle",
+            },
+          ]
+        : props.group.participants.slice(0, 3);
+  const showTime = () =>
+    !props.group.directAgentId || !!props.group.lastMessageAt;
   const time = () => relativeTime(props.activityAt ?? activityOf(props.group));
   const restore = () => (
     <Button
@@ -276,7 +292,11 @@ export function GroupRow(props: {
                   />
                 )}
               </If>
-              <If when={!props.project || props.group.lastMessageAt}>
+              <If
+                when={
+                  showTime() && (!props.project || props.group.lastMessageAt)
+                }
+              >
                 <Label
                   variant="caption"
                   tone="muted"
@@ -295,7 +315,7 @@ export function GroupRow(props: {
       </If>
       <If when={!phone()}>
         <View style={{ ...row, gap: space[4] }}>
-          <If when={!tree()}>
+          <If when={!tree() || props.group.directAgentId}>
             <View style={row}>
               <Each of={people()}>
                 {(person) => (
@@ -337,7 +357,7 @@ export function GroupRow(props: {
               <If
                 when={props.running}
                 else={
-                  <If when={!tree()}>
+                  <If when={!tree() && showTime()}>
                     <Label variant="caption" tone="muted">
                       {time()}
                     </Label>
@@ -361,7 +381,7 @@ export function GroupRow(props: {
             )}
           </If>
         </View>
-        <If when={tree()}>
+        <If when={tree() && showTime()}>
           <Label variant="caption" tone="muted" lines={1}>
             {uiText("explorerLastMessage", { time: time() })}
           </Label>

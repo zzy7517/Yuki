@@ -441,10 +441,7 @@ describe("a chat named through an agent", () => {
       // Two agents are recorded in this chat of the project, and the turn is the Leader's. A
       // project's chat is no group of members (`docs/project-leader.md` §1.1): what names a
       // chat is not how many agents were ever named in it.
-      const topic = await one.conversation(project.project.id, [
-        ada.id,
-        bob.id,
-      ]);
+      const topic = await one.legacyGroup(project.project.id, [ada.id, bob.id]);
       const sent = await one.send({
         conversationId: topic.id,
         text: "Fix the login bug",
@@ -731,7 +728,7 @@ describe("a chat named through an agent", () => {
 
       // Picture-only chat with a manual name: refused, manual name and source untouched, no model call.
       const project = await one.project();
-      const picChat = await one.conversation(project.project.id, [ada.id]);
+      const picChat = await one.legacyTopic(project.project.id);
       await one.call("conversations", "attach", {
         conversationId: picChat.id,
         uploadId: "up-pic",

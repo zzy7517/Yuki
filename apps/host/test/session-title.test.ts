@@ -200,7 +200,7 @@ describe("following a session in the chat list", () => {
       // Two agents are recorded in this chat of the project, and the turn is the Leader's. A
       // project's chat is no group of members (`docs/project-leader.md` §1.1): while it follows
       // its session, the title of the turn in it is the chat's.
-      const topic = await one.conversation(project.id, [ada.id, bob.id]);
+      const topic = await one.legacyGroup(project.id, [ada.id, bob.id]);
       p.play((emit, send) => {
         send(claudeTitle("Typed errors"));
         emit({ kind: "text_delta", text: "Hello", messageId: "one" });

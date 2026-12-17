@@ -424,11 +424,7 @@ interface TasksDeps {
   dataDir: string;
   /** Where the worktrees and their dependency clones go: `<data dir>/worktrees` unless told otherwise. */
   worktreesDir: string;
-  /**
-   * A run's result goes where the task came from, in the executor's name, at every `finish_task`.
-   * (The setting to react to results says only whether the agent that made the task is woken to
-   * look at it: `runner.ts`, `#wakeMaker`.)
-   */
+  /** Copy the result to a free chat, in the executor’s name. */
   post: (input: {
     conversationId: string;
     agentId: string;
@@ -579,6 +575,12 @@ export class Tasks {
       conversations: deps.conversations,
       sessions: deps.sessions,
       runtimeLabel: deps.runtimeLabel,
+      isFreeChat: (id) => {
+        const source = deps.conversations.get(id);
+        return (
+          !!source && deps.projects.get(source.projectId)?.kind === "agent_home"
+        );
+      },
       post: deps.post,
       warn: deps.warn,
       reactToResults: () => boardSettings(deps.settings).reactToResults,
@@ -1122,7 +1124,7 @@ export class Tasks {
       const named = this.#deps.projects.get(project);
       return [
         `[project tasks — "${named?.name ?? project}": every open task of the project, whoever made it and whichever chat it came from. ${said}]`,
-        'These are counts. An open task is not one that needs the person: the inbox\'s rows are. Asked what is going on or what needs them, call list_tasks with view "open" and scope "leading" (it pages: pass the cursor it ends with), then get_task for one.',
+        'These are counts. An open task is not one that needs the person: the inbox\'s rows are. Asked what is going on or what needs them, call list_tasks with view "open" and scope "leading" (it pages: pass the cursor it ends with), then get_task for one. Task reports stay on the task timeline. Read them with get_task as needed.',
       ].join("\n");
     }
     const projects = this.#deps.projects

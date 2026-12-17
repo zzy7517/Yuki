@@ -1,7 +1,6 @@
 /*
  * A project and the directories it works in, as the host's public calls see them: a place has an
- * identity of its own (`directory`), a project works in several of them in its own order (the first
- * being where its chats start), a directory may be two projects', and a chat and a task pick the
+ * identity of its own (`directory`), a project works in several of them in its own order, a directory may be two projects', and a chat and a task pick the
  * ones they work in out of their project's.
  *
  * The migration that gets an old database here is `project-directories-migration.test.ts`; this is
@@ -18,6 +17,7 @@ import type {
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  realpathSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -26,6 +26,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { Projects } from "../src/projects";
 import { section, until } from "./client";
 import { CLAUDE, World, refused, registryOf, runtimeOf } from "./world";
 
@@ -350,9 +351,8 @@ describe("a project's directories", () => {
       ).rejects.toMatchObject({
         problem: {
           code: "directory_in_use",
-          // The chat that asked for the work, and the task's own execution chat, which is a
-          // conversation of the same project.
-          params: { conversations: 2, tasks: 1 },
+          // Only the execution chat pins its directories. Direct chats follow the project.
+          params: { conversations: 1, tasks: 1 },
         },
       });
       // Even a stale client trying to force this cannot redirect a live session.
@@ -382,58 +382,127 @@ describe("a project's directories", () => {
     }
   });
 
-  it("works in one directory, or the chat's several, and says so to the agent", {
-    timeout: 30_000,
-  }, async () => {
-    const told: { text: string; cwd: string | undefined }[] = [];
+  it("starts the Leader and Workers in one workspace with all live project paths", async () => {
+    const told: { text: string; cwd?: string; extra: readonly string[] }[] = [];
     const world = await World.start({
       runtimes: registryOf(
         runtimeOf("claude", (turn) => {
-          told.push({ text: turn.input, cwd: turn.options.cwd });
+          told.push({
+            text: turn.input,
+            cwd: turn.options.cwd,
+            extra: turn.options.additionalDirectories ?? [],
+          });
           turn.say("Noted.");
         }),
       ),
     });
     try {
       const { app, sdk, appDirectoryId } = await twoDirectories(world);
+      const appPath = join(world.dataDir, "app");
+      const sdkPath = join(world.dataDir, "sdk");
       const ada = await world.agent("Ada");
-      // A chat that names no directory starts in the project's primary one alone.
-      const plain = await world.call<ConversationResults["create"]>(
-        "conversations",
-        "create",
-        { projectId: app.id, agentIds: [ada.id] },
-      );
-      expect(plain.conversation.directoryIds).toEqual([appDirectoryId]);
-      // One that names both works in both, in the order it named them, and starts in the first.
-      const { conversation } = await world.call<ConversationResults["create"]>(
-        "conversations",
-        "create",
-        {
-          projectId: app.id,
-          directoryIds: [sdk.id, appDirectoryId],
-          agentIds: [ada.id],
-        },
-      );
-      expect(conversation).toMatchObject({
+      const ben = await world.agent("Ben");
+      await world.call("projects", "setLeader", {
         projectId: app.id,
-        directoryIds: [sdk.id, appDirectoryId],
+        agentId: ada.id,
       });
-      world.client.wire.subscribe(`conversations.${conversation.id}`);
       const sent = await world.send({
-        conversationId: conversation.id,
+        projectId: app.id,
+        main: true,
         text: "Where do you work?",
       });
-      await world.settled(conversation.id, sent.replies[0]!.id, "done");
-      expect(told[0]!.cwd).toBe(join(world.dataDir, "sdk"));
-      expect(told[0]!.text).toContain(
-        "[directories in this chat: 2. Your session starts in the first; the others are reached by their paths.]",
+      const leader = sent.message.conversationId;
+      world.client.wire.subscribe(`conversations.${leader}`);
+      await world.settled(leader, sent.replies[0]!.id, "done");
+      const { conversation: worker } = await world.call<
+        ConversationResults["openProjectChat"]
+      >("conversations", "openProjectChat", {
+        projectId: app.id,
+        agentId: ben.id,
+      });
+      world.client.wire.subscribe(`conversations.${worker.id}`);
+      const ask = async (conversationId: string) => {
+        const next = await world.send({
+          conversationId,
+          text: "Where do you work?",
+        });
+        await world.settled(conversationId, next.replies[0]!.id, "done");
+      };
+      await ask(worker.id);
+      expect(worker.directoryIds).toEqual([appDirectoryId, sdk.id]);
+      expect(told).toHaveLength(2);
+      const workspace = told[0]!.cwd!;
+      expect(workspace.startsWith(join(world.dataDir, "projects") + "/")).toBe(
+        true,
       );
-      expect(told[0]!.text).toContain(`- sdk — ${join(world.dataDir, "sdk")}`);
-      expect(told[0]!.text).toContain(`- app — ${join(world.dataDir, "app")}`);
+      for (const name of ["app", "sdk"])
+        expect(realpathSync(join(workspace, name))).toBe(
+          realpathSync(join(world.dataDir, name)),
+        );
+      for (const turn of told) {
+        expect(turn.cwd).toBe(workspace);
+        expect(turn.extra).toEqual([appPath, sdkPath]);
+        expect(turn.text).toContain(`[Project workspace: ${workspace}]`);
+        expect(turn.text).toContain(`- sdk — ${sdkPath}`);
+        expect(turn.text).toContain(`- app — ${appPath}`);
+      }
+      // A private request gets the same paths even before the Worker has a chat.
+      const cal = await world.agent("Cal");
+      const project = new Projects(world.host.store).require(app.id);
+      for (const agent of [ben, cal]) {
+        await world.host.product.engine.speakFor(
+          agent.id,
+          { project },
+          "Inspect the project",
+          { id: "request-" + agent.id, go: () => true },
+        );
+        expect(told.at(-1)).toMatchObject({
+          cwd: workspace,
+          extra: [appPath, sdkPath],
+        });
+        expect(told.at(-1)!.text).toContain(`- sdk — ${sdkPath}`);
+      }
+      expect(told).toHaveLength(4);
+      await refused(
+        world.call("conversations", "update", {
+          conversationId: worker.id,
+          directoryIds: [sdk.id],
+        }),
+        "project_directories",
+      );
+      await world.call("projects", "setPrimaryDirectory", {
+        projectId: app.id,
+        directoryId: sdk.id,
+      });
+      await ask(leader);
+      expect(told.at(-1)).toMatchObject({
+        cwd: workspace,
+        extra: [appPath, sdkPath],
+      });
+      await world.call("projects", "removeDirectory", {
+        projectId: app.id,
+        directoryId: appDirectoryId,
+      });
+      await ask(worker.id);
+      expect(told.at(-1)).toMatchObject({ cwd: sdkPath, extra: [] });
+      expect(told.at(-1)!.text).not.toContain("[Project workspace:");
+      await world.call("projects", "addDirectory", {
+        projectId: app.id,
+        path: appPath,
+      });
+      await ask(worker.id);
+      expect(told.at(-1)).toMatchObject({
+        cwd: workspace,
+        extra: [appPath, sdkPath],
+      });
+      for (const id of [leader, worker.id])
+        expect(
+          conversationsOf(world).find((one) => one.id === id)?.directoryIds,
+        ).toEqual([sdk.id, appDirectoryId]);
     } finally {
       await world.stop();
     }
-  });
+  }, 30000);
 
   it("runs a task in the second directory alone, keeps it across a restart, and tidies it when it is done", {
     timeout: 60_000,
@@ -611,15 +680,12 @@ describe("a project's directories", () => {
         }),
         "directory_other_machine",
       );
-      // A task works in the directories its chat works in, and in no others.
-      const { conversation } = await world.call<ConversationResults["create"]>(
-        "conversations",
-        "create",
-        {
-          projectId: app.id,
-          directoryIds: [appDirectoryId],
-          agentIds: [ada.id],
-        },
+      // A historical topic still restricts a task to its original selection.
+      const conversation = await world.legacyTopic(
+        app.id,
+        undefined,
+        [appDirectoryId],
+        [ada.id],
       );
       await refused(
         world.call("tasks", "create", {

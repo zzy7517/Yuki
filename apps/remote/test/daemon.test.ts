@@ -376,6 +376,7 @@ describe("the daemon", { timeout: 90_000 }, () => {
         "session.attach",
         "places.serve",
         "repos.scan",
+        "project.workspace",
         "git.run",
         "worktree.inspect",
         "worktree.leftovers",
@@ -882,6 +883,11 @@ describe("the daemon", { timeout: 90_000 }, () => {
       ErrorCode.bad_request,
     );
     await client.refuse("repos.root", { path: 7 }, ErrorCode.bad_request);
+    await client.refuse(
+      "project.workspace",
+      { projectId: "project", directories: [home, "../other"] },
+      ErrorCode.bad_request,
+    );
     const git = await client.ask<{
       code: number;
       stdout: string;

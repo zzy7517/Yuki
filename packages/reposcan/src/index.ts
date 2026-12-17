@@ -51,3 +51,7 @@ export {
   type WorktreeRemoval,
   type WorktreeTaking,
 } from "./cleanup";
+export {
+  prepareProjectWorkspace,
+  type ProjectWorkspace,
+} from "./project-workspace";

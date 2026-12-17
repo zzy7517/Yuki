@@ -1,4 +1,5 @@
 import type {
+  BoardTaskView,
   CaptainOperationView,
   ConversationInfo,
   MemberView,
@@ -60,14 +61,26 @@ export function waitingProposals(
     .sort((a, b) => a.createdAt - b.createdAt);
 }
 
+// The Leader panel already lists delivered work. Reserve the prompt area for decisions.
+const needsPrompt = (task: BoardTaskView, leaderPanel: boolean) =>
+  taskNeedsAttention(task) && !(leaderPanel && task.status === "in_review");
+
 /** How many things in a conversation wait for the user: the panel button's dot. */
-export function panelAttention(host: ReturnType<typeof useHost>, id: string) {
+export function panelAttention(
+  host: ReturnType<typeof useHost>,
+  id: string,
+  leaderProjectId?: string,
+) {
   return (
     host.pending().filter((entry) => entry.conversationId === id).length +
     host
       .tasks()
-      .filter((entry) => entry.conversationId === id)
-      .filter(taskNeedsAttention).length +
+      .filter((entry) =>
+        leaderProjectId
+          ? taskInProject(entry, leaderProjectId)
+          : entry.conversationId === id,
+      )
+      .filter((task) => needsPrompt(task, !!leaderProjectId)).length +
     waitingProposals(host, id).length
   );
 }
@@ -142,7 +155,10 @@ export function ConversationPanel(props: {
       .filter((entry) => entry.conversationId === props.id)
       .sort((a, b) => a.createdAt - b.createdAt);
   const proposals = () => waitingProposals(host, props.id);
-  const reviews = () => tasks().filter(taskNeedsAttention);
+  const reviews = () =>
+    tasks().filter((task) =>
+      needsPrompt(task, !!props.info?.directAgentId && !!props.isMain),
+    );
   /** The questions drawn here: where the host has them, in a group (Captain's are its
    * proposals). */
   const asks = () =>
