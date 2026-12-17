@@ -97,28 +97,29 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 | 名字                                                     | 用在哪                                         | 亮                                              | 暗                                              |
 | -------------------------------------------------------- | ---------------------------------------------- | ----------------------------------------------- | ----------------------------------------------- |
-| `canvas`                                                 | 页面                                           | `#fdfdfc`                                       | `#141413`                                       |
-| `input`                                                  | 输入框和聊天输入区                             | `#ffffff`                                       | `#181816`                                       |
-| `surface`                                                | 外壳、侧栏、顶栏、段头这些安静的面             | `#f6f5f2`                                       | `#0f0f0e`                                       |
-| `selected`                                               | 选中的行、chip、菜单项的底                     | `#ebe9e3`                                       | `#242320`                                       |
-| `selectedSoft`                                           | 列表里悬停或按下的一行                         | `#ebe9e380`                                     | `#24232080`                                     |
-| `ink`                                                    | 正文；也是正在输入的框、选中的 chip 的线       | `#1c1b18`                                       | `#f3f2ee`                                       |
-| `mutedInk`                                               | 要读的第二种文字（徽标里、图标）               | `#3d3b36`                                       | `#cbc9c1`                                       |
-| `muted`                                                  | 说明、时间、计数、占位符                       | `#605d56`                                       | `#a09e96`                                       |
-| `faint`                                                  | 更轻的东西：空闲的点、放下的箭头               | `#7a7770`                                       | `#828078`                                       |
-| `border`                                                 | 容器休息时的线：框、行、chip                   | `#e6e4dd`                                       | `#ffffff18`                                     |
-| `strong`                                                 | 悬停的容器的线；小控件（复选框、图标按钮）的线 | `#cfccc3`                                       | `#3c3b37`                                       |
-| `button` / `buttonInk`                                   | 主按钮的底和它上面的字                         | `#1c1b18` / `#fdfdfc`                           | `#f3f2ee` / `#141413`                           |
-| `brand`                                                  | 品牌色，只落在三处：主按钮、选中行、未读数     | `#1c1b18`                                       | `#f3f2ee`                                       |
-| `blue` / `blueFill`                                      | 信息、正在跑                                   | `#006cb5` / `#ebf3f9`                           | `#6fb8f0` / `#172531`                           |
-| `green` / `greenFill`                                    | 完成、通过                                     | `#0d7441` / `#ebf4ef`                           | `#57c08a` / `#16271d`                           |
-| `warning` / `warningInk` / `warningFill` / `warningLine` | 警告、待验收：标记、字、底、横条的线           | `#8f5900` / `#804f00` / `#f5efe2` / `#8f590066` | `#e3b15e` / `#e59e24` / `#2c261a` / `#e59e2466` |
-| `red` / `redFill`                                        | 危险、失败、阻塞。**只出现在确认里**（§12）    | `#b81f2b` / `#f7eaec`                           | `#ff707b` / `#341b1f`                           |
-| `ring`                                                   | 键盘焦点环                                     | `#75726a`                                       | `#8a8880`                                       |
-| `overlay`                                                | 盖在一块上的一层淡洗                           | `#1c1b1808`                                     | `#ffffff08`                                     |
-| `scrim`                                                  | 桌面对话框后面的幕                             | `#1c1b181e`                                     | `#0000004d`                                     |
-| `sheetScrim`                                             | 手机抽屉、平板抽屉和平板对话框后面的幕         | `#1c1b1829`                                     | `#00000099`                                     |
-| `highlight`                                              | 搜索命中的地方                                 | `#f5e6a8`                                       | `#4a3f14`                                       |
+| `canvas`                                                 | 页面                                           | `#fdfdfc`                                       | `#080809`                                       |
+| `input`                                                  | 输入框和聊天输入区                             | `#ffffff`                                       | `#0e0e10`                                       |
+| `surface`                                                | 外壳、侧栏、顶栏、段头这些安静的面             | `#f6f5f2`                                       | `#161619`                                       |
+| `chrome`                                                 | 桌面透明侧栏与顶栏背后的半透明烟熏玻璃底       | `#f6f5f2`                                       | `#131316a8`                                     |
+| `selected`                                               | 选中的行、chip、菜单项的底                     | `#ebe9e3`                                       | `#232328`                                       |
+| `selectedSoft`                                           | 列表里悬停或按下的一行                         | `#ebe9e380`                                     | `#ffffff14`                                     |
+| `ink`                                                    | 正文；也是正在输入的框、选中的 chip 的线       | `#1c1b18`                                       | `#fafafa`                                       |
+| `mutedInk`                                               | 要读的第二种文字（徽标里、图标）               | `#3d3b36`                                       | `#dadade`                                       |
+| `muted`                                                  | 说明、时间、计数、占位符                       | `#605d56`                                       | `#a0a0aa`                                       |
+| `faint`                                                  | 更轻的东西：空闲的点、放下的箭头               | `#7a7770`                                       | `#787882`                                       |
+| `border`                                                 | 容器休息时的线：框、行、chip                   | `#e6e4dd`                                       | `#ffffff20`                                     |
+| `strong`                                                 | 悬停的容器的线；小控件（复选框、图标按钮）的线 | `#cfccc3`                                       | `#45454f`                                       |
+| `button` / `buttonInk`                                   | 主按钮的底和它上面的字                         | `#1c1b18` / `#fdfdfc`                           | `#fafafa` / `#080809`                           |
+| `brand`                                                  | 品牌色，只落在三处：主按钮、选中行、未读数     | `#1c1b18`                                       | `#fafafa`                                       |
+| `blue` / `blueFill`                                      | 信息、正在跑                                   | `#006cb5` / `#ebf3f9`                           | `#68b5f8` / `#112233`                           |
+| `green` / `greenFill`                                    | 完成、通过                                     | `#0d7441` / `#ebf4ef`                           | `#4cc98a` / `#10241a`                           |
+| `warning` / `warningInk` / `warningFill` / `warningLine` | 警告、待验收：标记、字、底、横条的线           | `#8f5900` / `#804f00` / `#f5efe2` / `#8f590066` | `#e8b85c` / `#f0aa38` / `#261e10` / `#f0aa3866` |
+| `red` / `redFill`                                        | 危险、失败、阻塞。**只出现在确认里**（§12）    | `#b81f2b` / `#f7eaec`                           | `#ff6b78` / `#2d1418`                           |
+| `ring`                                                   | 键盘焦点环                                     | `#75726a`                                       | `#9898a2`                                       |
+| `overlay`                                                | 盖在一块上的一层淡洗                           | `#1c1b1808`                                     | `#ffffff0a`                                     |
+| `scrim`                                                  | 桌面对话框后面的幕                             | `#1c1b181e`                                     | `#00000066`                                     |
+| `sheetScrim`                                             | 手机抽屉、平板抽屉和平板对话框后面的幕         | `#1c1b1829`                                     | `#000000a6`                                     |
+| `highlight`                                              | 搜索命中的地方                                 | `#f5e6a8`                                       | `#453a12`                                       |
 | `chartInput` / `chartOutput` / `chartCacheWrite` / `chartCacheRead` | 用量堆叠柱图四系列（输入 / 输出 / 缓存写 / 缓存读；默认黑白和各皮肤经 `palettes.ts` `ofSet` 映射，已过亮暗对底和色盲校验） | `#257de0` / `#d95d1e` / `#00917a` / `#6a4ce2`   | `#338ced` / `#e76624` / `#00a888` / `#9887ef`   |
 
 规矩：
@@ -137,14 +138,11 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 4. 字体和分工
 
-两种声音（`components/theme.ts` 顶上的注释说了全部）：
+默认界面文字与机器文本统一使用 JetBrains Mono（Regular、Bold，共 187 KB，OFL，见 `VENDORED.md`），后面接系统等宽（`systemMono`）与系统中文（`systemCjk`），对应参考界面的清晰等宽质感（`components/theme.ts`）。
 
-- **人读的**用 Geist：随应用带三个字重（Regular、Medium、SemiBold，共 138 KB，OFL，见 `VENDORED.md`），后面接系统自己的无衬线，再接系统画中文的字（`systemFont`）。
-- **机器给出的名字**用 JetBrains Mono（Regular、Bold，共 187 KB，OFL），后面接系统的等宽（`monospaceFont`）：代码、路径、分支、哈希、任务编号、快捷键。`Label mono`、`Markdown` 的代码、编辑器走这一条。
+字体本身没有汉字：缺的字形一个一个从系统字体里来，所以拉丁字母与数字每台机器一致，中文各取系统黑体。等宽的连字（`=>`、`!=`、`->`）是开着的，nsh 没有关它的设置。
 
-两种字体都没有汉字：缺的字形一个一个从系统字体里来，所以拉丁字母每台机器一样，中文各是各系统的。等宽的连字（`=>`、`!=`、`->`）是开着的，nsh 没有关它的设置。
-
-**必须**：界面本身不用等宽（中文一句话里两种字、一种字重，读不成一体）；**应该**：只有机器文本才用 `mono`，一个名字、一句说明不是机器文本，哪怕它来自主机；`Appearance` 里两种字体都可以换成用户机器上装的（`Fonts` context），换字体只动 `theme.ts`，别处不碰字体名。嵌入的 widget（`pages/chat/widgets/`）是一份自己的文档，拿不到字体，画在系统字体里。
+`Appearance` 里界面字体与等宽字体都可以分别换成用户机器上装的（`Fonts` context），换字体只动 `theme.ts`，别处不碰字体名。嵌入的 widget（`pages/chat/widgets/`）是一份自己的文档，拿不到字体，画在系统字体里。
 
 ## 5. 字阶、行高、字重
 
@@ -673,6 +671,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 | 2026-12-15 | 右栏的「动态」页签删掉（已做） | 用户：「动态功能完全没有必要」。对话页右栏只剩「上下文」「任务」两个页签，打开时停在「上下文」。`pages/chat/panel-activity.tsx` 整个文件删掉（它算出来的那一页流水、它的单测 `test/panel-activity.test.ts` 一起），状态那一行和成员名的拼接搬进新文件 `pages/chat/panel-status.tsx`；`ConversationPanel` 不再收只为它传的 `rows` 和 `onReply`，`conversation.tsx` 的默认页签从「动态」换成「上下文」；`i18n/messages/chat.ts` 里只有它在用的十七条文案跟着删（`chatActivity`、`groupNoActivity`、`groupTurn*`、`groupTaskCreated*`、`groupRun*`、`groupDuration*`、`runTook`）。主机那头的任务流水（`tasks.<id>.activity`）留着：执行者的工具、归档理由和收件箱都还在读它，只是界面上不再有一页画出来。 | 用户说它没必要；状态一行和底部等你处理已经说清谁在跑、缺什么 | 想找回：从这次提交之前取回 `panel-activity.tsx`、它的单测和那十七条文案 |
 | 2026-12-16 | 对话右栏精简成员信息 | 成员行保留名字、状态和上下文占用，查询时间放进提示。单人聊天只显示整段对话的累计消耗，群聊再显示各成员消耗和管理菜单。有目标、步骤或原生子智能体时才显示对应内容。单聊从输入框用 `/goal` 设置目标，Codex 可用 `/goal --tokens 5000 <目标>` 指定预算。执行过程在对应回复查看，复制和分叉放在回复下方。只有运行时给了该回合的分叉标识，且回复仍属于当前会话，才显示分叉。临时提问放在输入框的「+」菜单，导出运行记录放在对话顶部的「…」菜单。 |
 | 2026-12-16 | 群聊右栏任务只列本群（已做） | 右栏「任务」页只列归属这个群的未归档任务（`conversationId` 等于这个群），执行者是谁都在。页签行上的「这个 bot / 所有 bot」和「需要你优先 / 最近更新」都拿掉，本机的 `eta.tasks-panel-sort.v1` 不再读。未完成的根任务合成一列：自己是待验收或阻塞，或者子任务里有这两种（`needingYou`），排在最上；同一档按最近更新从新到旧（父任务算上子任务）。待办和进行中留在这一列里，排在需要你的后面。已完成、已取消仍各自折在底下，默认折着，展开后也按最近更新。上下文页签里那份短列表、行上的执行者、点进任务、子任务折叠都不动。单聊仍不能挂任务。 | 任务 #93 | 从这次提交之前取回 `panel-sort.ts`、页签上的分段开关和排序菜单，以及 `tasks.ts` 里那几条文案 |
+| 2026-12-17 | 深色模式质感、字体与对比度升级（已做） | `theme.ts` 的 `dark` 换为黑曜石底（`canvas` `#080809`、`input` `#0e0e10`、`surface` `#161619`、`chrome` `#131316a8`、`selected` `#232328`）与高对比纯中性灰字色（`ink` `#fafafa`、`mutedInk` `#dadade`、`muted` `#a0a0aa`、`faint` `#787882`、`border` `#ffffff20`）；默认界面字体 `systemFont` 改为 `JetBrains Mono` + 系统等宽 + `systemCjk`（与 `monospaceFont` 同栈，`Appearance` 仍支持分别覆盖）；桌面非经典皮肤深色模式下，`App.tsx` 与 `desktop-frame.tsx` 开启透明窗口并使用 macOS `sidebar` / `behindWindow`、Windows `blur`、Linux `sidebar` 原生窗口材质让左右侧栏半透明而中间内容区保持实心纯黑；Web 与手机等无窗口材质场景回退 `surface` `#161619`。同时新增 `textSmoothing()` 在深色模式下为 `Label`、`Markdown`、`Field` 与编辑器开启 `fontSmoothing: "antialiased"`，浅色保持 `"auto"`。 | 用户对比参考图要求借鉴黑曜石中间栏、透明两侧栏、清晰等宽字体以及更高对比度的字色 hierarchy，并保留浅色模式与经典皮肤不变 | 还原 `theme.ts` `dark` 与字体栈、`palettes.ts`、`i18n/index.ts` `shippedFont`、`desktop-frame.tsx`、`App.tsx`、文本原语的 `fontSmoothing` 与各侧栏/中心区背景改动 |
 
 ## 18. 禁止项
 

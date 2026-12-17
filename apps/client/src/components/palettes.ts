@@ -33,7 +33,7 @@ export function mix(color: string, base: string, amount: number) {
  */
 function colors(
   f: ThemeColors,
-  scrims: Pick<Colors, "scrim" | "sheetScrim">,
+  extras: Pick<Colors, "scrim" | "sheetScrim" | "chrome">,
 ): Colors {
   const fill = (color: string) => mix(color, f.base, 0.15);
   const selected = f.surface0;
@@ -66,7 +66,7 @@ function colors(
     ring: f.overlay2,
     selectedSoft: `${selected}80`,
     overlay: `${f.text}08`,
-    ...scrims,
+    ...extras,
     highlight: mix(f.yellow, f.base, 0.35),
     chartInput: f.blue,
     chartOutput: f.peach,
@@ -75,15 +75,15 @@ function colors(
   };
 }
 
-function scrimsOf(t: ThemeColors, mode: "light" | "dark") {
+function modeExtras(t: ThemeColors, mode: "light" | "dark") {
   return mode === "light"
-    ? { scrim: "#0000001e", sheetScrim: `${t.text}29` }
-    : { scrim: "#00000048", sheetScrim: `${t.base}99` };
+    ? { scrim: "#0000001e", sheetScrim: `${t.text}29`, chrome: t.mantle }
+    : { scrim: "#00000048", sheetScrim: `${t.base}99`, chrome: `${t.mantle}a8` };
 }
 
 /** A `ThemeColors` set drawn as the palette of `mode`: what a theme of the user's own is. */
 export function ofSet(t: ThemeColors, mode: "light" | "dark"): Colors {
-  return colors(t, scrimsOf(t, mode));
+  return colors(t, modeExtras(t, mode));
 }
 
 type Mode = "light" | "dark";

@@ -9,6 +9,7 @@ import {
   inCompact,
   monoFontFamily,
   textFaces,
+  textSmoothing,
   textStyle,
 } from "./theme";
 import { weight } from "./tokens";
@@ -84,6 +85,7 @@ export function Markdown(props: {
           fontFamily: fontFamily(fonts().interface),
           fontSize: body().size,
           lineHeight: props.dense ? body().line : body().prose,
+          fontSmoothing: textSmoothing(),
           color: c().ink,
         },
         paragraph: { marginTop: 0, marginBottom: 0 },

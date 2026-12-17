@@ -62,7 +62,7 @@ export function PullRequests(props: { layout: Layout; phone?: boolean }) {
     }).format(new Date(at));
 
   return (
-    <View style={grow}>
+    <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header title={text("pr")} layout={props.layout} />
       <If when={!host.can("pullRequests.scan")}>
         <EmptyState

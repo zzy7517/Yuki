@@ -1,7 +1,8 @@
+import { setColorScheme } from "nsh";
 import { expect, test } from "nsh/test";
 import { storedPalette } from "../src/app/appearance-preferences";
 import { onlyMode, paletteIds } from "../src/components/palettes";
-import { palette } from "../src/components/theme";
+import { palette, textSmoothing } from "../src/components/theme";
 import { captionControls, captionStyle } from "../src/components/window-style";
 
 const modes = ["light", "dark"] as const;
@@ -14,8 +15,7 @@ test("Appearance offers just the neutral default and the two classic windows", (
   expect(storedPalette("local:local-paper")).toBe("local:local-paper");
 });
 
-test("default uses restrained warm-neutral Tone Sand surfaces and ink, in both modes", () => {
-  // Every neutral surface and line stays low-chroma warm sand (no saturated accent bleed).
+test("default uses restrained neutral surfaces and ink, with obsidian dark center over elevated chrome", () => {
   const channels = (hex: string) =>
     [1, 3, 5].map((at) => Number.parseInt(hex.slice(at, at + 2), 16));
   const neutrals = [
@@ -38,8 +38,31 @@ test("default uses restrained warm-neutral Tone Sand surfaces and ink, in both m
     for (const role of neutrals) {
       const [r, g, b] = channels(c[role]);
       const spread = Math.max(r, g, b) - Math.min(r, g, b);
-      expect([role, spread <= 12 && r >= b]).toEqual([role, true]);
+      // Light keeps Tone Sand warm-neutral; dark uses crisp neutral/obsidian.
+      expect([
+        mode,
+        role,
+        mode === "light" ? spread <= 12 && r >= b : spread <= 10,
+      ]).toEqual([mode, role, true]);
     }
+  }
+  const lightPalette = palette("light", "default");
+  expect(lightPalette.chrome).toBe(lightPalette.surface);
+  const darkPalette = palette("dark", "default");
+  expect(luminance(darkPalette.canvas)).toBeLessThan(
+    luminance(darkPalette.surface),
+  );
+  expect(darkPalette.chrome).toMatch(/^#[0-9a-f]{8}$/i);
+});
+
+test("textSmoothing uses antialiased in dark mode and auto in light mode", () => {
+  try {
+    setColorScheme("dark");
+    expect(textSmoothing()).toBe("antialiased");
+    setColorScheme("light");
+    expect(textSmoothing()).toBe("auto");
+  } finally {
+    setColorScheme("system");
   }
 });
 

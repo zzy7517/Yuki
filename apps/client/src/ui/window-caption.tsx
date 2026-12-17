@@ -17,6 +17,8 @@ import { useText } from "../i18n";
 import { Button } from "./button";
 import { Icon, Label } from "./text";
 import {
+  chromeBackdrop,
+  desktopTranslucent,
   nativeWindowControls,
   trafficLightWidth,
   WindowControls,
@@ -149,9 +151,13 @@ export function WindowCaption(props: {
     <View
       testID="window-caption"
       desktop={{ windowDrag: !!props.win }}
+      {...chromeBackdrop(skin(), !!props.workspace && !classicBar())}
       style={{
         ...row,
         ...captionStyle(skin(), c(), props.win?.state()?.focused ?? true),
+        ...(props.workspace && !classicBar() && desktopTranslucent(skin())
+          ? { backgroundColor: c().chrome }
+          : {}),
         flexShrink: 0,
         height: captionHeight(skin()),
         paddingLeft: space[8] + trafficLightWidth(props.win),

@@ -15,6 +15,7 @@ import {
   Fonts,
   Screen,
   textFaces,
+  textSmoothing,
   textStyle,
 } from "../components/theme";
 import { control, space, weight } from "../components/tokens";
@@ -174,6 +175,7 @@ export function Field(
         placeholderColor: props.compact ? color().faint : color().muted,
         backgroundColor: props.invalid ? color().redFill : color().input,
         fontFamily: fontFamily(fonts().interface),
+        fontSmoothing: textSmoothing(),
         ...textStyle(type(props.compact ? "small" : "body")),
         height: props.compact ? control.md : space[32],
         paddingHorizontal: space[8],

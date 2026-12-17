@@ -14,7 +14,13 @@ import { paneWidth } from "../../app/pane-width";
 import { useHost } from "../../services/host";
 import { uiText } from "../../i18n";
 import { LayoutSelect } from "../../ui";
-import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
+import {
+  chromeBackdrop,
+  chromeSurface,
+  noWindowChrome,
+  WindowChrome,
+} from "../../ui/desktop-frame";
+import { Skin } from "../../components/window-style";
 import { WorkspacePanel } from "./workspace-panel";
 
 type DockProps = {
@@ -28,6 +34,7 @@ type DockProps = {
 /** Only the right pane changes. The timeline, its history cursor and composer stay mounted. */
 export function WorkspaceDock(props: DockProps) {
   const c = colors();
+  const skin = Skin();
   const phone = () => props.layout === "phone";
   const content = () => (
     <Compact>
@@ -59,12 +66,13 @@ export function WorkspaceDock(props: DockProps) {
       }
     >
       <View
+        {...chromeBackdrop(skin())}
         style={{
           width: paneWidth("panel"),
           borderLeftWidth: 1,
           borderColor: c().border,
           flexShrink: 0,
-          backgroundColor: c().surface,
+          backgroundColor: chromeSurface(skin(), c()),
         }}
       >
         <WindowChrome.Provider value={() => noWindowChrome}>
@@ -147,7 +155,12 @@ function Projects(props: DockProps) {
           ]}
           key={(target) => JSON.stringify([host.address()?.origin, target])}
         >
-          {(target) => <WorkspacePanel target={target()} />}
+          {(target) => (
+            <WorkspacePanel
+              target={target()}
+              transparent={props.layout === "desktop"}
+            />
+          )}
         </Each>
       </If>
     </>

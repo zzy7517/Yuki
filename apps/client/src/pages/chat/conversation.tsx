@@ -5,6 +5,7 @@ import {
 import { SessionMenu } from "./native-actions";
 import { retryAction, type ConversationAccess } from "./conversation-policy";
 import { corner, Skin } from "../../components/window-style";
+import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import type {
   BoardTaskDetail,
   CaptainOperationView,
@@ -857,7 +858,7 @@ export function Conversation(props: {
   return (
     <CardKeys.Provider value={keysTaker}>
       <View style={{ ...row, ...grow, alignItems: "stretch" }}>
-        <View style={grow}>
+        <View style={{ ...grow, backgroundColor: c().canvas }}>
           <If when={!inCaption()}>
             <Header
               title={title()}
@@ -1265,12 +1266,13 @@ export function Conversation(props: {
               // stays on the panel.
               <View
                 testID="panel-strip"
+                {...chromeBackdrop(skin())}
                 style={{
                   width: control.md + border.hair,
                   flexShrink: 0,
                   borderLeftWidth: border.hair,
                   borderColor: c().border,
-                  backgroundColor: c().surface,
+                  backgroundColor: chromeSurface(skin(), c()),
                 }}
               >
                 <View style={{ paddingTop: space[32], alignItems: "center" }}>

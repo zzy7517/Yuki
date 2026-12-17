@@ -20,6 +20,8 @@ import {
 } from "../../components";
 import { RailButton } from "../../navigation/rail-controls";
 import { control, icon, space } from "../../components/tokens";
+import { Skin } from "../../components/window-style";
+import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import { uiText, useText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { Composer } from "./composer";
@@ -125,6 +127,7 @@ export function ProjectMainChat(props: {
 }) {
   const host = useHost();
   const c = colors();
+  const skin = Skin();
   const text = useText();
   const phone = () => props.layout === "phone";
   const project = () => props.project;
@@ -150,7 +153,7 @@ export function ProjectMainChat(props: {
   );
   return (
     <View style={{ ...row, ...grow, alignItems: "stretch" }}>
-      <View style={grow}>
+      <View style={{ ...grow, backgroundColor: c().canvas }}>
         <Header
           title={project().name}
           layout={props.layout}
@@ -262,9 +265,10 @@ export function ProjectMainChat(props: {
       </View>
       <If when={features.tasks() && desktop() && panel.open()}>
         <View
+          {...chromeBackdrop(skin())}
           style={{
             width: paneWidth("panel"),
-            backgroundColor: c().surface,
+            backgroundColor: chromeSurface(skin(), c()),
             borderLeftWidth: 1,
             borderColor: c().border,
             flexShrink: 0,

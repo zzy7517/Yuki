@@ -80,7 +80,7 @@ test("changing mode only updates previews that support it", async () => {
     app.viewStyle("label:Windows XP >> id:theme-preview")?.backgroundColor,
   ).toBe("#ece9d8ff");
   expect(app.viewStyle("label:Mono >> id:theme-preview")?.backgroundColor).toBe(
-    "#141413ff",
+    "#080809ff",
   );
   await app.press("label:Light");
   expect(app.viewStyle("label:Mono >> id:theme-preview")?.backgroundColor).toBe(

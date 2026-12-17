@@ -2,19 +2,18 @@ import { expect, test } from "nsh/test";
 import { monospaceFont, systemFont } from "../src/components/theme";
 import { createLanguagePreference, useText } from "../src/i18n";
 
-// What people read is drawn in the face the app ships, Geist (`theme.ts`), then what the system
-// has; what machines name, in the monospace face it ships, JetBrains Mono, then the system's.
-// Appearance says the same of its two empty font fields.
+// Interface and monospace surfaces both use JetBrains Mono (`theme.ts`) by default, followed by
+// system monospace and system CJK fallbacks. Appearance says the same of its two empty font fields.
 const language = createLanguagePreference();
 const text = useText();
 
-test("text is the shipped face, then the system's faces for Latin, then its Chinese ones", () => {
+test("interface stack uses JetBrains Mono, then system monospace and Chinese fallbacks", () => {
   const faces = systemFont.split(", ");
-  expect(faces[0]).toBe("Geist");
-  expect(faces[1]).toBe("-apple-system");
+  expect(faces[0]).toBe("JetBrains Mono");
+  expect(faces[1]).toBe("ui-monospace");
   expect(faces.at(-1)).toBe("sans-serif");
   expect(faces).toContain('"PingFang SC"');
-  expect(faces).not.toContain("JetBrains Mono");
+  expect(systemFont).toBe(monospaceFont);
 });
 
 test("what machines name is the shipped monospace face, then the system's monospace ones", () => {

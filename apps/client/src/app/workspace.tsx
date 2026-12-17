@@ -1357,7 +1357,14 @@ export function Workspace(props: {
                 />
               </If>
               <If when={page() === "pending"}>
-                <View style={{ ...row, ...grow, alignItems: "stretch" }}>
+                <View
+                  style={{
+                    ...row,
+                    ...grow,
+                    alignItems: "stretch",
+                    backgroundColor: c().canvas,
+                  }}
+                >
                   <View
                     style={
                       props.layout === "tablet" && task() && features.tasks()

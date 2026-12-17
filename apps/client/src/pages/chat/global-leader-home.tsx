@@ -30,6 +30,7 @@ export function GlobalLeaderHome(props: {
 }) {
   const host = useHost();
   const text = useText();
+  const c = colors();
   const busy = signal(false);
   const failure = signal("");
   const choose = signal(false);
@@ -61,7 +62,7 @@ export function GlobalLeaderHome(props: {
   });
   const phone = () => props.layout === "phone";
   return (
-    <View style={grow}>
+    <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header
         title={uiText("globalLeader")}
         layout={props.layout}

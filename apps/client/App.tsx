@@ -40,9 +40,11 @@ import {
 import { WindowTheme } from "./src/components/window-style";
 import { PRODUCT } from "./src/product";
 import {
+  desktopTranslucent,
   needsWindowCaption,
   trafficLightHeight,
   useDesktopFrame,
+  useWindowBackdrop,
 } from "./src/ui/desktop-frame";
 import { WindowCaption } from "./src/ui/window-caption";
 import { NotificationHost } from "./src/components/notifications";
@@ -248,6 +250,9 @@ function App() {
   const c = computed(() => palette(colorScheme(), paletteId()));
   // The connection and loading screens use the same frame as the workspace.
   const win = useDesktopFrame();
+  const translucent = () =>
+    layout() !== "phone" && desktopTranslucent(paletteId());
+  useWindowBackdrop(win, translucent);
   // The scroll bars are the app's own, redrawn in the palette's colours when it changes, and
   // with the corner its skin gives a pill.
   effect(() => Scrollbar.setTheme(scrollbarTheme(c(), paletteId())));
@@ -263,7 +268,11 @@ function App() {
                     <Screen.Provider value={layout}>
                       <SafeArea
                         testID="app-safe-area"
-                        style={{ backgroundColor: c().canvas }}
+                        style={{
+                          backgroundColor: translucent()
+                            ? "transparent"
+                            : c().canvas,
+                        }}
                       >
                         {/* A narrow desktop window can use the phone layout,
                             which has no caption to clear the traffic lights. */}
@@ -288,7 +297,9 @@ function App() {
                             settled: workspaceSettled(),
                           })}
                           else={
-                            <View style={grow}>
+                            <View
+                              style={{ ...grow, backgroundColor: c().canvas }}
+                            >
                               <If
                                 when={
                                   layout() !== "phone" &&

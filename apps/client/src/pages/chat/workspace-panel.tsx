@@ -19,7 +19,10 @@ import {
 import { createWorkspaceState, workspaceTabs } from "./workspace-state";
 
 /** One panel per bound project. Only task targets offer commit-all. */
-export function WorkspacePanel(props: { target: WorkspaceTarget }) {
+export function WorkspacePanel(props: {
+  target: WorkspaceTarget;
+  transparent?: boolean;
+}) {
   const host = useHost();
   const c = colors();
   const state = createWorkspaceState(props.target);
@@ -173,7 +176,11 @@ export function WorkspacePanel(props: { target: WorkspaceTarget }) {
     // tells the panel from the page beside it.
     <View
       testID="workspace-panel"
-      style={{ ...grow, minWidth: 0, backgroundColor: c().surface }}
+      style={{
+        ...grow,
+        minWidth: 0,
+        backgroundColor: props.transparent ? "transparent" : c().surface,
+      }}
     >
       <View style={{ paddingHorizontal: space[8], flexShrink: 0 }}>
         <If when={state.status() !== undefined}>

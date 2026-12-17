@@ -1,7 +1,8 @@
 import type { ResizeEdge, WindowRef } from "nsh/desktop";
-import type { ViewStyle } from "nsh";
+import type { ViewProps, ViewStyle } from "nsh";
 import type { PaletteId } from "../components/palettes";
-import { context, effect, Image, platform, View } from "nsh";
+import type { light } from "../components/theme";
+import { colorScheme, context, effect, Image, platform, View } from "nsh";
 import { currentWindow, isAvailable } from "nsh/desktop";
 import { colors, row } from "../components/theme";
 import {
@@ -82,6 +83,51 @@ export function useDesktopFrame(): WindowRef | undefined {
     else win.set({ frame: "none" });
   });
   return win;
+}
+
+export function desktopTranslucent(skin: PaletteId): boolean {
+  return isAvailable && colorScheme() === "dark" && !classic(skin);
+}
+
+export function useWindowBackdrop(
+  win: WindowRef | undefined,
+  translucent: () => boolean,
+) {
+  if (!win) return;
+  effect(() => {
+    const glass = translucent();
+    win.set({
+      transparent: glass,
+      backdrop: glass && platform.os === "linux" ? "sidebar" : "none",
+    });
+  });
+}
+
+export function chromeBackdrop(
+  skin: PaletteId,
+  enabled = true,
+): Pick<ViewProps, "macos" | "windows"> {
+  if (!enabled || !desktopTranslucent(skin)) return {};
+  return {
+    macos: {
+      backdrop: {
+        material: "sidebar",
+        blending: "behindWindow",
+        state: "followsWindowActiveState",
+      },
+    },
+    windows: {
+      backdrop: { material: "blur" },
+    },
+  };
+}
+
+export function chromeSurface(
+  skin: PaletteId,
+  c: typeof light,
+  enabled = true,
+): string {
+  return enabled && desktopTranslucent(skin) ? c.chrome : c.surface;
 }
 
 /** Let the OS handle each press, including snap layouts, zoom and close requests.

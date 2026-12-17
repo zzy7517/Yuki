@@ -7,6 +7,7 @@ import {
   Fonts,
   monoFontFamily,
   textFaces,
+  textSmoothing,
   textStyle,
 } from "../theme";
 import * as tokens from "../tokens";
@@ -52,6 +53,7 @@ export function baseText(
   return {
     color: theme.colors.ink,
     fontFamily: theme.font,
+    fontSmoothing: textSmoothing(),
     ...textStyle(theme.face(variant), "prose"),
   };
 }
@@ -118,6 +120,7 @@ const EDITOR_MARKS: Partial<Record<keyof TextParts, string>> = {
 const TEXT_KEYS = new Set([
   "color",
   "fontFamily",
+  "fontSmoothing",
   "fontSize",
   "fontWeight",
   "fontStyle",

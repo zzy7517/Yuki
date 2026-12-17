@@ -7,7 +7,7 @@ import { chosenEdge, palette } from "../src/components/theme";
 
 const fixture = "./fixtures/brand.tsx";
 const palettes = [
-  ["default", "#f3f2ee"],
+  ["default", "#fafafa"],
   ["xp", "#0046bb"],
   ["win98", "#000080"],
 ] as const;

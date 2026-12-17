@@ -30,6 +30,7 @@ import { EmptyState } from "../components/empty-state";
 import { canHover, MenuRule } from "../components/menu";
 import { control, icon, space, weight } from "../components/tokens";
 import { classic, Skin } from "../components/window-style";
+import { chromeBackdrop, chromeSurface } from "../ui/desktop-frame";
 import { uiText, useText } from "../i18n";
 import { follow, useHost } from "../services/host";
 import { useLoadState } from "../services/load-status";
@@ -903,6 +904,7 @@ export function ChatList(
   return (
     <Compact when={!phone()}>
       <View
+        {...chromeBackdrop(skin(), props.layout === "tablet")}
         style={{
           ...(phone() || props.layout === "desktop"
             ? grow
@@ -911,7 +913,11 @@ export function ChatList(
                 height: "100%",
                 flexShrink: 0,
               }),
-          backgroundColor: phone() ? c().canvas : c().surface,
+          backgroundColor: phone()
+            ? c().canvas
+            : props.layout === "desktop"
+              ? "transparent"
+              : chromeSurface(skin(), c()),
           borderRightWidth: props.layout === "tablet" ? 1 : 0,
           borderColor: c().border,
         }}
@@ -920,6 +926,7 @@ export function ChatList(
           <Header
             title={text("chat")}
             layout={props.layout}
+            background={phone() ? "canvas" : "none"}
             inset={phone() ? space[16] : space[12]}
             end={phone() ? space[4] : undefined}
           >

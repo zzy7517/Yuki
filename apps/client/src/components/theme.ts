@@ -2,15 +2,10 @@ import type { TextStyle, ViewStyle } from "nsh";
 import type { PaletteId } from "./palettes";
 import { setPalette } from "./palettes";
 import type { DensityName } from "./tokens";
-import { context } from "nsh";
-import geist from "../../assets/Geist-Regular.woff2";
-// Two families, five faces: an imported font registers under the family name and the weight
-// inside its file. Geist's Medium (500) and SemiBold (600) join the Regular above, as JetBrains
-// Mono's Bold (700) joins its Regular; so a `fontWeight` of 500 or 600 draws a face of its own
-// in the interface, and 600 draws Bold in monospace, never a bold the platform synthesizes.
-import "../../assets/Geist-Medium.woff2";
-import "../../assets/Geist-SemiBold.woff2";
+import { colorScheme, context } from "nsh";
 import jetbrains from "../../assets/JetBrainsMono-Regular.woff2";
+// JetBrains Mono's Bold (700) joins its Regular so a `fontWeight` of 600 draws Bold instead of a
+// bold the platform synthesizes.
 import "../../assets/JetBrainsMono-Bold.woff2";
 import { border, densities, focus } from "./tokens";
 
@@ -31,6 +26,7 @@ export const light = {
   canvas: "#fdfdfc",
   input: "#ffffff",
   surface: "#f6f5f2",
+  chrome: "#f6f5f2",
   selected: "#ebe9e3",
   ink: "#1c1b18",
   muted: "#605d56",
@@ -64,37 +60,38 @@ export const light = {
   chartCacheRead: "#6a4ce2",
 };
 
-/** The same, at night: warm charcoal canvas over a quieter shell, warm off-white ink. */
+/** Obsidian center over translucent smoked-glass chrome, with crisp high-contrast ink. */
 const dark: typeof light = {
-  canvas: "#141413",
-  input: "#181816",
-  surface: "#0f0f0e",
-  selected: "#242320",
-  ink: "#f3f2ee",
-  muted: "#a09e96",
-  mutedInk: "#cbc9c1",
-  faint: "#828078",
-  border: "#ffffff18",
-  strong: "#3c3b37",
-  button: "#f3f2ee",
-  buttonInk: "#141413",
-  brand: "#f3f2ee",
-  blue: "#6fb8f0",
-  blueFill: "#172531",
-  green: "#57c08a",
-  greenFill: "#16271d",
-  warning: "#e3b15e",
-  warningInk: "#e59e24",
-  warningFill: "#2c261a",
-  warningLine: "#e59e2466",
-  red: "#ff707b",
-  redFill: "#341b1f",
-  ring: "#8a8880",
-  selectedSoft: "#24232080",
-  overlay: "#ffffff08",
-  scrim: "#0000004d",
-  sheetScrim: "#00000099",
-  highlight: "#4a3f14",
+  canvas: "#080809",
+  input: "#0e0e10",
+  surface: "#161619",
+  chrome: "#131316a8",
+  selected: "#232328",
+  ink: "#fafafa",
+  muted: "#a0a0aa",
+  mutedInk: "#dadade",
+  faint: "#787882",
+  border: "#ffffff20",
+  strong: "#45454f",
+  button: "#fafafa",
+  buttonInk: "#080809",
+  brand: "#fafafa",
+  blue: "#68b5f8",
+  blueFill: "#112233",
+  green: "#4cc98a",
+  greenFill: "#10241a",
+  warning: "#e8b85c",
+  warningInk: "#f0aa38",
+  warningFill: "#261e10",
+  warningLine: "#f0aa3866",
+  red: "#ff6b78",
+  redFill: "#2d1418",
+  ring: "#9898a2",
+  selectedSoft: "#ffffff14",
+  overlay: "#ffffff0a",
+  scrim: "#00000066",
+  sheetScrim: "#000000a6",
+  highlight: "#453a12",
   // Dark-surface stepped chart series (all >= 3:1 vs dark canvas & surface, CVD Delta E >= 12.8).
   chartInput: "#338ced",
   chartOutput: "#e76624",
@@ -161,35 +158,24 @@ export const fill: ViewStyle = {
 };
 
 /*
- * What the app is drawn in: two voices.
+ * What the app is drawn in.
  *
- * What people read is set in Geist (three faces, Regular, Medium and SemiBold, 138 KB together),
- * and what machines name is set in JetBrains Mono (Regular and Bold, 187 KB): code, a path, a
- * branch, a hash, a shortcut. Both are under the SIL Open Font License (VENDORED.md). Neither
- * has Chinese, Chinese punctuation or emoji: a glyph the first face lacks comes from the system,
- * one at a time, from the system's own faces next, then from what the system draws Chinese with.
- * So Latin is the same on every machine, and Chinese is each system's.
- *
- * Geist has Latin in both of its ranges and the signs prose uses (728 codepoints). JetBrains
- * Mono has Latin, Greek and Cyrillic, arrows, box-drawing and the other signs of a terminal
- * (1,363 codepoints), and its code ligatures (`calt`) are on: `=>`, `!=`, `>=` and `->` are each
- * drawn as one glyph. nsh has no setting to turn them off.
- *
- * The interface itself is not monospace, as eta's was: in Chinese that is two faces in every
- * sentence, a monospace one for Latin and the system's for Han, and two weights (Regular and
- * Bold) for all of a page's hierarchy. A proportional face with three reads as one.
+ * The interface and monospace surfaces share JetBrains Mono (Regular and Bold, 187 KB, under the
+ * SIL Open Font License in VENDORED.md), matching the crisp technical look across labels, codes,
+ * paths, branches, hashes and shortcuts. It has Latin, Greek and Cyrillic, arrows, box-drawing
+ * and terminal signs (1,363 codepoints), and its code ligatures (`calt`) are on: `=>`, `!=`,
+ * `>=` and `->` are each drawn as one glyph. Neither has Chinese, Chinese punctuation or emoji:
+ * a glyph it lacks comes from the system's own monospace faces next, then from what the system
+ * draws Chinese with (`systemCjk`). Appearance still allows overriding interface and monospace
+ * fonts separately.
  *
  * To ship another face: put a font file that may be redistributed (with its licence) under
  * `assets/`, import it above as these are (`import face from "../../assets/<file>.woff2"` names
- * its family), and name that family first in `systemFont` or `defaultMonoFont`. Nothing else has
+ * its family), and name that family first in `systemFont` or `monospaceFont`. Nothing else has
  * to change, except the frame a widget is drawn in (`pages/chat/widgets/widget.tsx`): it is a
  * document of its own and cannot load a font itself. Nothing sends it the faces, so a widget is
  * drawn in the system's fonts.
  */
-
-/** The system's own face for Latin, by what it is called where it exists. */
-const systemSans =
-  '-apple-system, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
 
 /** The system's monospace faces, by what they are called where one exists. */
 const systemMono =
@@ -202,15 +188,13 @@ const systemMono =
 const systemCjk =
   '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif';
 
-/** The stack behind what people read: the shipped face, the system's (`systemSans`), then
- * `systemCjk`. */
-export const systemFont = `${geist}, ${systemSans}, ${systemCjk}`;
+/** The shipped monospace stack, shared by `systemFont` and `monospaceFont` unless overridden in
+ * Appearance. */
+export const monospaceFont = `${jetbrains}, ${systemMono}, ${systemCjk}`;
+
+export const systemFont = monospaceFont;
 
 const defaultFont = systemFont;
-
-/** The stack behind what machines name, where nothing was chosen in Appearance: the shipped
- * monospace face, the system's (`systemMono`), then `systemCjk`. */
-export const monospaceFont = `${jetbrains}, ${systemMono}, ${systemCjk}`;
 
 const defaultMonoFont = monospaceFont;
 
@@ -339,6 +323,11 @@ export function textStyle(face: TextFace, leading: "line" | "prose" = "line") {
   return { fontSize: face.size, lineHeight: face[leading] };
 }
 
+/** Grayscale antialiasing in dark mode prevents heavy subpixel stroke dilation on dark grounds. */
+export function textSmoothing(): TextStyle["fontSmoothing"] {
+  return colorScheme() === "dark" ? "antialiased" : "auto";
+}
+
 /** The text style of a grouped `Select`'s group header. NSH draws its own text there, so without
  * the style it falls back to the platform default font; this gives a group title the client's
  * interface font and a section label's colour and size (`Label variant="caption" tone="muted"`).
@@ -350,6 +339,7 @@ export function groupHeaderStyle(
 ): TextStyle {
   return {
     fontFamily: fontFamily(fonts.interface),
+    fontSmoothing: textSmoothing(),
     color: c.muted,
     fontSize: face.size,
     lineHeight: face.line,

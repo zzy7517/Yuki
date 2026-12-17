@@ -1,6 +1,6 @@
 import type { ViewRef } from "nsh";
 import { View } from "nsh";
-import { grow, Header } from "../../components";
+import { colors, grow, Header } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { control, icon, space } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
@@ -24,6 +24,7 @@ export function ConversationEmpty(props: {
 }) {
   const host = useHost();
   const text = useText();
+  const c = colors();
   const noCaptain = () =>
     host.state().ops.length > 0 && !host.can("captain.direct");
   const page = () => (
@@ -64,8 +65,11 @@ export function ConversationEmpty(props: {
     />
   );
   return (
-    <If when={props.onExpandList} else={page()}>
-      <View style={grow}>
+    <If
+      when={props.onExpandList}
+      else={<View style={{ ...grow, backgroundColor: c().canvas }}>{page()}</View>}
+    >
+      <View style={{ ...grow, backgroundColor: c().canvas }}>
         <Header
           title={text("chat")}
           layout="tablet"
