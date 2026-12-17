@@ -248,6 +248,13 @@ interface EngineDeps {
   /** Told after the rows a host that stopped left are taken up (`recover`): what is kept elsewhere is taken up too (`collab/`). */
   onRecover?: (() => void) | undefined;
   /**
+   * The global Leader's free chat, if one is bound (`ADR-0004`, `ADR-0005`): used to tell the
+   * agent in that door that it coordinates across projects rather than editing repos directly.
+   */
+  globalLeader?:
+    | (() => { conversationId: string; agentId: string } | null)
+    | undefined;
+  /**
    * The line a Leader is told at the top of each of its turns (`ADR-0004`, `tasks/standing.ts`):
    * counts of where the tasks of the projects it leads stand. Asked with the turn's own agent,
    * chat and project, and it says itself whether the agent is anybody's Leader there. Undefined
@@ -297,6 +304,19 @@ const ENDED: ReadonlySet<MessageStatus> = new Set([
   "failed",
   "stopped",
 ]);
+
+/** Standing role guidance given to a project's Leader: coordinate and delegate execution to Workers. */
+const PROJECT_LEADER_ROLE = [
+  "You are the project Leader. You coordinate work, set scope and acceptance criteria, dispatch execution to Workers, and track progress across all tasks of this project.",
+  "Do not edit repository code or run heavy multi-step investigations directly in this chat unless the user explicitly asks you to do it yourself.",
+  "Answer questions, discuss plans, check task status, and do quick read-only checks yourself; for code changes, bug fixes, tests, or deep investigation, check list_tasks first (follow up with comment_task if an open task already covers it) and otherwise dispatch a Worker via draft_task.",
+].join("\n");
+
+/** Standing role guidance given to the global Leader in its home door chat. */
+const GLOBAL_LEADER_ROLE = [
+  "You are the global Leader across projects. You coordinate work rather than editing repository code directly (unless the user explicitly asks you to).",
+  "Use list_projects and list_agents to pick the target project and a Worker on that project's machine, check list_tasks to avoid duplicates, and dispatch code changes, bug fixes, tests, or deep investigation via draft_task. If it is unclear which project a request belongs to, ask one short question first.",
+].join("\n");
 
 export class Engine {
   readonly #projectWorkspace: EngineDeps["projectWorkspace"];
@@ -355,6 +375,7 @@ export class Engine {
     | undefined;
   readonly #onCreated: ((conversationId: string) => void) | undefined;
   readonly #onRecover: (() => void) | undefined;
+  readonly #globalLeader: EngineDeps["globalLeader"];
   readonly #overview: EngineDeps["overview"];
   readonly #reports: EngineDeps["reports"];
   /** A direct chat's runtime question, by the reply that was running when it was asked. */
@@ -393,6 +414,7 @@ export class Engine {
     this.#onUserMessage = deps.onUserMessage;
     this.#onCreated = deps.onCreated;
     this.#onRecover = deps.onRecover;
+    this.#globalLeader = deps.globalLeader;
     this.#overview = deps.overview;
     this.#reports = deps.reports;
   }
@@ -3105,7 +3127,7 @@ export class Engine {
       const project = this.#projects.require(conversation.projectId);
       const role =
         project.leaderAgentId === agent.id
-          ? "You are the project Leader. You can see all tasks of this project."
+          ? PROJECT_LEADER_ROLE
           : "You are a worker in this project. Use list_projects to find its Leader.";
       return {
         ...agent,
@@ -3125,6 +3147,14 @@ export class Engine {
     const header = [
       `In this conversation you are ${agent.name}. The user, and the other members, address you by that name.`,
     ];
+    const door = this.#globalLeader?.() ?? null;
+    if (
+      door !== null &&
+      door.conversationId === conversation.id &&
+      door.agentId === agent.id
+    ) {
+      header.push(GLOBAL_LEADER_ROLE);
+    }
     if (others.length > 0) {
       const first = this.#agents.get(others[0]?.agentId ?? "")?.name ?? "Name";
       header.push(
@@ -3139,7 +3169,7 @@ export class Engine {
       const leader = project.leaderAgentId === agent.id;
       header.push(
         leader
-          ? `You are the Leader of the project "${project.name}": a message that names nobody in any of its chats is for you. As its Leader you see every task of the project, and the host checks that on each call: list_agents and list_projects say who leads now.`
+          ? `You are the Leader of the project "${project.name}": a message that names nobody in any of its chats is for you. ${PROJECT_LEADER_ROLE} The host checks that on each call: list_agents and list_projects say who leads now.`
           : `You are working in the project "${project.name}" because you were named; its Leader is whoever the project says, not you.`,
       );
       if (ownsContext(conversation, project))

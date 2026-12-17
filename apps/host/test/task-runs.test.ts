@@ -541,7 +541,7 @@ function reviewBrief(
 
 /** What a run that stops without reporting is told. */
 const REPORTING =
-  "When finished, call finish_task once with your final answer. For decisions, ask_user pauses the task until the user answers.";
+  "Make reversible implementation decisions yourself and keep moving; ask only for irreversible actions, conflicting requirements, or product/taste choices you cannot settle from the code or tests. When finished, call finish_task once with your final answer. For decisions, ask_user pauses the task until the user answers.";
 const NUDGE = REPORTING;
 
 /** What a run the restart left going is said to have ended with. */
