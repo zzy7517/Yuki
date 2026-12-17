@@ -26,6 +26,7 @@ import {
 } from "nsh";
 import { BackHandler } from "nsh/mobile";
 import { colors, fill, grow, keyboardShown, row, sizes } from "../components";
+import { space } from "../components/tokens";
 import {
   Skin,
   captionHeight,
@@ -35,9 +36,16 @@ import {
 import { WindowCaption } from "../ui/window-caption";
 import {
   nativeWindowControls,
+  needsWindowCaption,
+  noWindowChrome,
+  trafficLightHeight,
+  trafficLightWidth,
   useDesktopFrame,
+  WindowChrome,
+  type WindowChromeState,
   WindowResizeEdges,
 } from "../ui/desktop-frame";
+import { paneWidth } from "./pane-width";
 import { PRODUCT } from "../product";
 import { Island } from "../components/island";
 import { showToast } from "../components/toast";
@@ -130,7 +138,8 @@ export function Workspace(props: {
   const skin = Skin();
   const windowTitle = signal<string>(PRODUCT);
   // All skins share the workspace caption outside the phone layout.
-  const framed = () => props.layout !== "phone";
+  const framed = () =>
+    props.layout !== "phone" && needsWindowCaption(skin(), win);
   // The float is positioned against this view, the whole window. The caption's
   // trailing slot is only the space beside the title, so mounting the line
   // there puts it on the right and cuts it to the bar. Classic skins keep it
@@ -191,6 +200,27 @@ export function Workspace(props: {
   }
   const desktopRail = () =>
     sidebar() && (narrowTree() ? narrowCollapsed() : collapsed());
+  const leftColumnWidth = () => {
+    if (sidebar()) return desktopRail() ? sizes.rail : paneWidth("sidebar");
+    if (props.layout === "tablet") return sizes.rail;
+    return 0;
+  };
+  const chrome = (): WindowChromeState => {
+    if (framed() || props.layout === "phone" || !win || !nativeWindowControls)
+      return noWindowChrome;
+    const lights = trafficLightWidth(win);
+    const overlap = Math.max(0, lights - leftColumnWidth());
+    return {
+      drag: true,
+      topInset: trafficLightHeight(win),
+      headerLeftInset: overlap > 0 ? overlap + space[8] : 0,
+      trafficLights: lights,
+    };
+  };
+  const paneChrome = (): WindowChromeState => ({
+    ...chrome(),
+    headerLeftInset: 0,
+  });
   const toggleSidebar = () =>
     (narrowTree() ? narrowCollapsed : collapsed).set(!desktopRail());
   const narrowChat = () =>
@@ -1134,29 +1164,32 @@ export function Workspace(props: {
     swapIn(`${page()}|${conversation()}|${task()}`);
     return (
       <FocusAreas.Provider value={areas}>
-        <View style={{ ...grow, ...(framed() ? windowEdge(skin(), c()) : {}) }}>
-          <If when={framed()}>
-            <WindowCaption
-              workspace
-              win={win}
-              title={windowTitle()}
-              // The expanded sidebar already draws the portrait and the name.
-              wordmark={classic(skin()) || !sidebar() || desktopRail()}
-              collapsed={desktopRail()}
-              onToggleSidebar={explorer() ? toggleSidebar : undefined}
-              createLabel={text("newGroup")}
-              onCreate={
-                explorer() && !singleLeader(host)
-                  ? () => createChat()
-                  : undefined
-              }
-              onSearch={() => palette.set(true)}
-              onAppearance={() => showSettings("Appearance")}
-            >
-              <If when={chatCaption()}>{(render) => render()()}</If>
-              <If when={islandInCaption()}>{status()}</If>
-            </WindowCaption>
-          </If>
+        <WindowChrome.Provider value={chrome}>
+          <View style={{ ...grow, ...(framed() ? windowEdge(skin(), c()) : {}) }}>
+            <If when={framed()}>
+              <WindowCaption
+                workspace
+                win={win}
+                title={windowTitle()}
+                // The expanded sidebar already draws the portrait and the name.
+                wordmark={classic(skin()) || !sidebar() || desktopRail()}
+                collapsed={desktopRail()}
+                onToggleSidebar={explorer() ? toggleSidebar : undefined}
+                createLabel={text("newGroup")}
+                onCreate={
+                  explorer() && !singleLeader(host)
+                    ? () => createChat()
+                    : undefined
+                }
+                onSearch={classic(skin()) ? () => palette.set(true) : undefined}
+                onAppearance={
+                  classic(skin()) ? () => showSettings("Appearance") : undefined
+                }
+              >
+                <If when={chatCaption()}>{(render) => render()()}</If>
+                <If when={islandInCaption()}>{status()}</If>
+              </WindowCaption>
+            </If>
           <If
             when={
               host.disconnected() &&
@@ -1260,18 +1293,26 @@ export function Workspace(props: {
                   (!phone() || mobileOpen() || chatPush.leaving())
                 }
               >
-                <If when={phone() && page() === "chat"} else={chat()}>
-                  <View
-                    style={{
-                      ...fill,
-                      backgroundColor: c().canvas,
-                      ...chatPush.style(),
-                      pointerEvents: chatPush.leaving() ? "none" : "auto",
-                    }}
-                  >
-                    {chat()}
-                  </View>
-                </If>
+                <WindowChrome.Provider
+                  value={() =>
+                    props.layout === "tablet" && !sidebar() && !listHidden()
+                      ? paneChrome()
+                      : chrome()
+                  }
+                >
+                  <If when={phone() && page() === "chat"} else={chat()}>
+                    <View
+                      style={{
+                        ...fill,
+                        backgroundColor: c().canvas,
+                        ...chatPush.style(),
+                        pointerEvents: chatPush.leaving() ? "none" : "auto",
+                      }}
+                    >
+                      {chat()}
+                    </View>
+                  </If>
+                </WindowChrome.Provider>
               </If>
               <If when={page() === "tasks"}>
                 <TaskWorkspace
@@ -1342,12 +1383,14 @@ export function Workspace(props: {
                       props.layout === "tablet" && !!task() && features.tasks()
                     }
                   >
-                    <TaskDetail
-                      id={task()}
-                      layout="tablet"
-                      onClose={closeTask}
-                      onTask={openRelatedTask}
-                    />
+                    <WindowChrome.Provider value={paneChrome}>
+                      <TaskDetail
+                        id={task()}
+                        layout="tablet"
+                        onClose={closeTask}
+                        onTask={openRelatedTask}
+                      />
+                    </WindowChrome.Provider>
                   </If>
                 </View>
               </If>
@@ -1578,6 +1621,7 @@ export function Workspace(props: {
             onTask={openTask}
           />
         </View>
+        </WindowChrome.Provider>
       </FocusAreas.Provider>
     );
   };

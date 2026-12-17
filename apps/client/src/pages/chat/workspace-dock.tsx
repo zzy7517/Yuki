@@ -14,6 +14,7 @@ import { paneWidth } from "../../app/pane-width";
 import { useHost } from "../../services/host";
 import { uiText } from "../../i18n";
 import { LayoutSelect } from "../../ui";
+import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
 import { WorkspacePanel } from "./workspace-panel";
 
 type DockProps = {
@@ -66,7 +67,9 @@ export function WorkspaceDock(props: DockProps) {
           backgroundColor: c().surface,
         }}
       >
-        {content()}
+        <WindowChrome.Provider value={() => noWindowChrome}>
+          {content()}
+        </WindowChrome.Provider>
         <PaneHandle pane="panel" />
       </View>
     </If>

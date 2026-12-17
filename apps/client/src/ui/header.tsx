@@ -7,6 +7,7 @@ import { colors, row } from "../components/theme";
 import { control, icon, sizes, space, weight } from "../components/tokens";
 import { StatusDot } from "./badge";
 import { BackButton } from "./button";
+import { WindowChrome } from "./desktop-frame";
 import { Label } from "./text";
 
 export function Header(props: {
@@ -45,8 +46,12 @@ export function Header(props: {
   onBack?: () => void;
 }) {
   const color = colors();
+  const chrome = WindowChrome();
   const picker = pickerTarget("Header", "apps/client/src/ui/header.tsx");
   const phone = () => props.layout === "phone";
+  const drag = () => !phone() && !props.dialog && chrome().drag;
+  const extraLeft = () =>
+    !phone() && !props.dialog ? chrome().headerLeftInset : 0;
   const back = () => props.onBack !== undefined;
   // A phone top bar: 8pt insets around 40pt buttons, a `body` semibold title.
   const phoneBar = () => phone() && !props.compact && !props.dialog;
@@ -54,7 +59,8 @@ export function Header(props: {
     phone() ? (back() ? space[8] : space[16]) : space[24];
   const paddingLeft = () => {
     if (phone() && back()) return props.compact ? 0 : space[8];
-    return props.inset ?? fallbackInset();
+    const base = props.inset ?? fallbackInset();
+    return extraLeft() > 0 ? Math.max(base, extraLeft()) : base;
   };
   const titleVariant = (): TextVariant =>
     props.titleVariant ??
@@ -69,6 +75,7 @@ export function Header(props: {
     <View
       {...picker}
       web={{ element: "header" }}
+      desktop={drag() ? { windowDrag: true } : undefined}
       style={{
         ...row,
         flexShrink: 0,

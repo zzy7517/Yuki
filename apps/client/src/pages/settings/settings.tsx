@@ -16,6 +16,7 @@ import { classic, Skin } from "../../components/window-style";
 import { EmptyState } from "../../components/empty-state";
 import { ListSkeleton } from "../../components/loading-skeleton";
 import { CloseButton } from "../../components/navigation-buttons";
+import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
 import { control, icon, space } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -103,7 +104,7 @@ export function Settings(
     </>
   );
   const content = () => (
-    <>
+    <WindowChrome.Provider value={() => noWindowChrome}>
       <View style={{ ...row, ...grow, alignItems: "stretch" }}>
         <If when={!phone() || !section()}>
           <SettingsNavigation
@@ -284,7 +285,7 @@ export function Settings(
           />
         )}
       </If>
-    </>
+    </WindowChrome.Provider>
   );
   return (
     <If
