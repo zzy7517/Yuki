@@ -9,6 +9,14 @@ export const projectsMessages = {
   ],
   pickDirectory: ["Select at least one directory", "至少选择一个目录"],
   startDirectory: ["Start here", "起始目录"],
+  projectChatLocation: [
+    "Project workspace · {{count}} directories",
+    "项目工作空间 · {{count}} 个目录",
+  ],
+  projectChatDirectories: [
+    "The Leader and Workers share a workspace linked to these folders. Edits change the original files.",
+    "Leader 和 Worker 从同一个工作空间访问这些目录。通过链接修改文件会直接改动原文件。",
+  ],
   primaryDirectory: ["Primary", "主目录"],
   makePrimaryDirectory: ["Make primary", "设为主目录"],
   directoryMoveUp: ["Move up", "上移"],

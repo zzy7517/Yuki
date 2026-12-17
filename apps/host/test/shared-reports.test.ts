@@ -165,13 +165,7 @@ async function topic(
   projectId: string,
   name: string,
 ): Promise<string> {
-  const { conversation } = await world.call<{ conversation: { id: string } }>(
-    "conversations",
-    "create",
-    { projectId, name },
-  );
-  world.client.wire.subscribe(`conversations.${conversation.id}`);
-  return conversation.id;
+  return (await world.legacyTopic(projectId, name)).id;
 }
 
 /** Say something in a chat and give the reply's text, when it is done. */
@@ -295,13 +289,12 @@ describe("what a project shares of its agents' task reports", () => {
     expect(several).toContain(`[blocked] — reported by Cal`);
     expect(several).not.toContain("R2 fixed");
 
-    // The result was posted in the chat the work came from; Ada taking a turn there is given it
-    // there, as a message of Cal's, and not a second time as a report.
+    // Explicit sharing supplies the next turn with the digest, without a chat message.
     const rowsBefore = world.host.product.engine.timeline.after(work, 0).length;
     const fifth = await make(cal, "R5 wrote the release notes");
     await done(fifth.id);
     expect(world.host.product.engine.timeline.after(work, 0).length).toBe(
-      rowsBefore + 1,
+      rowsBefore,
     );
     // Nothing woke anybody for it: once the run's own reply ended, no reply is under way or
     // accepted anywhere.
@@ -313,12 +306,12 @@ describe("what a project shares of its agents' task reports", () => {
     );
     const inWork = await askIn(world, work, "RAW");
     expect(inWork).toContain("R5 wrote the release notes");
-    expect(inWork).not.toContain(HEADER);
+    expect(inWork).toContain(HEADER);
     expect(
       world.host.product.engine.timeline
         .after(work, 0)
         .filter((row) => row.data.event === "task_result"),
-    ).toHaveLength(5);
+    ).toHaveLength(0);
     expect(await askIn(world, main, "RAW")).not.toContain("R5 wrote");
 
     // A free chat of Ada's is told none of it, whatever the project shares.
@@ -460,10 +453,9 @@ describe("what a project shares of its agents' task reports", () => {
     // An agent's own report is not told to it; another project's is nobody's here.
     const mine = await make(ada, "MINE Ada's own report", { from: main });
     await done(mine.id);
-    // (It is posted in the main chat in her name, so her turn there reads it as a message: what
-    // it is not told is a report of another agent's.)
     const own = await askIn(world, main, "RAW");
     expect(own).not.toContain(HEADER);
+    expect(own).not.toContain("MINE Ada");
     const { project: other } = await world.call<{ project: ProjectView }>(
       "projects",
       "createEmpty",

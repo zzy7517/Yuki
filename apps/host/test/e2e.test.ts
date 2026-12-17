@@ -59,8 +59,7 @@ describe("a group of several directories", () => {
         },
       );
       world.client.wire.subscribe(`conversations.${conversation.id}`);
-      // The first directory is the one its members' sessions start in; the rest follow it, and
-      // the chat belongs to the one project they are of.
+      // The project keeps its directory order independently of the workspace links.
       expect(conversation).toMatchObject({
         projectId: web.id,
         projectIds: [web.id],
@@ -96,9 +95,8 @@ describe("a group of several directories", () => {
       });
       await world.settled(conversation.id, replies[0]!.id, "done");
       // What it is told of them comes first: which they are, and where each is.
-      expect(told[0]).toContain(
-        "[directories in this chat: 2. Your session starts in the first; the others are reached by their paths.]",
-      );
+      expect(told[0]).toContain("[Project workspace: ");
+      expect(told[0]).not.toContain("Your session starts in the first");
       expect(told[0]).toContain(`- web — ${web.path}`);
       expect(told[0]).toContain(`- api — ${directory.path}`);
 
@@ -110,7 +108,7 @@ describe("a group of several directories", () => {
       });
       expect(second.replies).toHaveLength(1);
       await world.settled(one.conversation.id, second.replies[0]!.id, "done");
-      expect(told[1]).not.toContain("directories in this chat");
+      expect(told[1]).not.toContain("[Project workspace:");
       expect(
         world.conversations().find((each) => each.id === one.conversation.id)
           ?.projectIds,
@@ -1223,7 +1221,16 @@ describe("a conversation", () => {
       const first = await world.agent("Ada");
       const second = await world.agent("Bob");
       const { project } = await world.project();
-      const conversation = await world.conversation(project.id, [first.id]);
+      await world.call("projects", "setLeader", {
+        projectId: project.id,
+        agentId: first.id,
+      });
+      const conversation = await world.legacyTopic(
+        project.id,
+        undefined,
+        undefined,
+        [first.id],
+      );
       // The bot's agent is who a message that names nobody goes to.
       expect(conversation.stewardId).toBe(first.id);
 
@@ -1282,7 +1289,16 @@ describe("a conversation", () => {
       const ada = await world.agent("Ada");
       const bob = await world.agent("Bob");
       const { project } = await world.project();
-      const conversation = await world.conversation(project.id, [ada.id]);
+      await world.call("projects", "setLeader", {
+        projectId: project.id,
+        agentId: ada.id,
+      });
+      const conversation = await world.legacyTopic(
+        project.id,
+        undefined,
+        undefined,
+        [ada.id],
+      );
       // The first agent an older client put in the chat is the project's Leader (`stewardId`
       // says what `leaderId` does, for a page that reads the old field).
       const leaderOf = () =>
@@ -1396,7 +1412,16 @@ describe("a conversation", () => {
       const ada = await world.agent("Ada");
       const bob = await world.agent("Bob");
       const { project } = await world.project();
-      const conversation = await world.conversation(project.id, [ada.id]);
+      await world.call("projects", "setLeader", {
+        projectId: project.id,
+        agentId: ada.id,
+      });
+      const conversation = await world.legacyTopic(
+        project.id,
+        undefined,
+        undefined,
+        [ada.id],
+      );
       const first = await world.send({
         conversationId: conversation.id,
         text: "hello",

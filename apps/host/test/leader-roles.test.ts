@@ -179,10 +179,7 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     expect(inProject).not.toContain("[projects —");
     // Another chat of the project is the same session at work, so what it learned in the first
     // it simply has in the second (nothing is said over again); still nothing of the door's.
-    const { conversation: second } = await world.call<{
-      conversation: { id: string };
-    }>("conversations", "create", { projectId: project.id, name: "Second" });
-    world.client.wire.subscribe(`conversations.${second.id}`);
+    const second = await world.legacyTopic(project.id, "Second");
     await askIn(world, second.id, "RAW");
     const inSecond = chatPrompt();
     expect(inSecond).not.toContain(DOOR_ONLY);
@@ -255,16 +252,16 @@ describe("one agent as global Leader, project Leader and task executor", () => {
       "[projects —",
     ])
       expect(runPrompt).not.toContain(word);
-    // Its report goes where the task came from, in its name, once.
+    expect(
+      board
+        .activity(task.id)
+        .some((entry) => entry.body?.includes("ROLES-REPORT-77")),
+    ).toBe(true);
     expect(
       world.host.product.engine.timeline
         .after(main, 0)
-        .filter(
-          (row) =>
-            row.data.event === "task_result" &&
-            row.text.includes("ROLES-REPORT-77"),
-        ),
-    ).toHaveLength(1);
+        .some((row) => row.data.event === "task_result"),
+    ).toBe(false);
 
     // Stop and retry are the run's own: a run stopped is interrupted, and the task runs again
     // and reports.
@@ -301,12 +298,14 @@ describe("one agent as global Leader, project Leader and task executor", () => {
       world.host.product.engine.timeline
         .after(main, 0)
         .filter((row) => row.data.event === "task_result"),
-    ).toHaveLength(2);
+    ).toHaveLength(0);
 
     // Both Leaders' lines say what the project holds, once it holds something: a task waiting
     // for acceptance, and the person's inbox row for it.
     await askIn(world, second.id, "RAW");
     expect(chatPrompt()).toContain(`[project tasks — "${project.name}"`);
+    expect(chatPrompt()).not.toContain("ROLES-REPORT-77");
+    expect(chatPrompt()).toContain("Task reports stay on the task timeline");
     expect(chatPrompt()).toContain("2 open: in progress 0, in review 2");
     await askIn(world, doorId, "RAW");
     const doorAfter = chatPrompt().split("\n")[0]!;

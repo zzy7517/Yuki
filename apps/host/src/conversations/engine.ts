@@ -17,15 +17,13 @@
  * - Nothing is held back. A message whose every reader is busy is a message of the conversation at
  *   once, with its replies queued behind those in flight. (eta writes it aside as `held` until a
  *   lane is free; the row ends in the same place either way.)
- * - An agent wakes another by naming it: `@Name` at the start of a line of its reply. eta gives
- *   agents a `mention` tool; a runtime reached through oar has its own tools and none of this
- *   host's, so the name in the text is the mention. The same wake budget caps it.
+ * - Historical topics can wake another agent with `@Name` at the start of a line of a reply.
+ *   Direct project chats only coordinate through explicit agent requests.
  *
  * And what a project is now (`scope.ts`, ADR-0004):
  *
- * - A project has one Leader, and a message in a project's chat that names nobody goes to them,
- *   in every chat of the project. Naming agents is by id, and anyone that can work in the project
- *   can be named without having been added: there is no membership to check.
+ * - A project opens its Leader's direct chat. Each worker has its own direct chat. Changing the
+ *   Leader changes which chat opens and preserves each chat's recipient and history.
  * - What an agent learned in one chat of a project it knows in the others: one context,
  *   `(project, agent)`, with an instance of the runtime's session for each directory its turns
  *   started in (`Sessions.forTurn`). So an agent works in one chat of a project at a time: a
@@ -53,6 +51,7 @@ import type {
   MessageView,
   SendResult,
 } from "@eta/client-contracts";
+import type { ProjectWorkspace } from "@yuki/reposcan";
 import { basename } from "node:path";
 import type { AgentSnapshot } from "../agents";
 import type { Attachments } from "../attachments";
@@ -194,6 +193,7 @@ interface SendInput {
 }
 
 interface EngineDeps {
+  projectWorkspace(project: ProjectRecord): Promise<ProjectWorkspace>;
   scheduleFor(
     conversation: ConversationRecord,
   ): ConversationSchedule | undefined;
@@ -299,6 +299,7 @@ const ENDED: ReadonlySet<MessageStatus> = new Set([
 ]);
 
 export class Engine {
+  readonly #projectWorkspace: EngineDeps["projectWorkspace"];
   readonly #scheduleFor: EngineDeps["scheduleFor"];
   readonly #store: Store;
   readonly #conversations: Conversations;
@@ -364,6 +365,7 @@ export class Engine {
   #closing = false;
 
   constructor(deps: EngineDeps) {
+    this.#projectWorkspace = deps.projectWorkspace;
     this.#scheduleFor = deps.scheduleFor;
     this.#store = deps.store;
     this.queue = new ConversationQueue(deps.store);
@@ -417,6 +419,11 @@ export class Engine {
     return this.#timeline;
   }
 
+  /** Publish once the transaction creating (or restoring) the chat has committed. */
+  publishConversation(conversationId: string): void {
+    this.#onCreated?.(conversationId);
+  }
+
   /* ---------------------------------------------------------------- send */
 
   /**
@@ -452,10 +459,10 @@ export class Engine {
         `${project.name} is put away: bring the project back before writing to it.`,
         { projectId },
       );
-    const primary = this.#projects.requirePrimary(project);
+    this.#projects.requirePrimary(project);
     return this.#conversations.mainChat(projectId, {
       project,
-      directories: [primary],
+      directories: project.directories,
       agentOf: (id) => this.#agents.get(id),
     });
   }
@@ -498,16 +505,27 @@ export class Engine {
   }
 
   /**
-   * Who a message in a project's chat wakes. The agents it names, by id and once each, when it
-   * names any: an id that is no agent's, or one that cannot work in the project, refuses the
-   * whole message rather than leaving it to someone else. Naming nobody, the project's Leader —
-   * and a project with none gets `leader_required` rather than a guess.
+   * A direct chat has exactly one recipient. Historical topics can address agents by id and
+   * otherwise default to the current project Leader. Any invalid recipient refuses the message.
    */
   #routeInProject(
+    conversation: ConversationRecord,
     project: ProjectRecord,
     mentions: readonly string[] | undefined,
   ): { targets: string[]; named: string[] } {
     const named = [...new Set(mentions ?? [])].filter((id) => id !== "");
+    if (conversation.directAgentId !== undefined) {
+      const target = conversation.directAgentId;
+      const other = named.find((id) => id !== target);
+      if (other)
+        throw new Refusal(
+          "not_addressable_here",
+          "This conversation has one recipient.",
+          { agentId: other },
+        );
+      this.#addressableIn(project, target);
+      return { targets: [target], named };
+    }
     if (named.length > 0) {
       for (const id of named) this.#addressableIn(project, id);
       return { targets: named, named };
@@ -525,8 +543,8 @@ export class Engine {
 
   /**
    * Where another chat of the same project has the agent: its turn under way there, or accepted
-   * and waiting; or its turn answering a request of another agent, which speaks as the project's
-   * main chat (and so is held nowhere else once that chat is excepted), or as no chat of the
+   * and waiting; or its turn answering a request of another agent, which speaks as its
+   * direct chat (and so is held nowhere else once that chat is excepted), or as no chat of the
    * project at all. An agent knows one thing across a project's chats, so it cannot be in two of
    * them at once. An execution chat of a task is not one: a task's session is its own.
    */
@@ -663,6 +681,8 @@ export class Engine {
     if (
       conversation === undefined ||
       agent === undefined ||
+      (conversation.directAgentId !== undefined &&
+        conversation.directAgentId !== agentId) ||
       conversation.archived
     )
       return undefined;
@@ -715,7 +735,7 @@ export class Engine {
    * A turn that no chat row shows: what answers a request from another agent (`collab/`). It is a
    * turn of the agent's context in the project — the instance that starts where the project does —
    * one at a time with whatever else the agent does in the project (`inContext`), whichever chat
-   * each was accepted in. A project with a main chat has it speak as that chat (`TurnOptions.chat`),
+   * each was accepted in. An agent with a direct chat speaks as that chat (`TurnOptions.chat`),
    * so its tools act for it — a task it proposes is that chat's, for the user to confirm there —
    * and it is that chat's turn too, one at a time with its replies there (`inSequence`); nothing
    * is written to the chat's timeline.
@@ -735,98 +755,61 @@ export class Engine {
     const chat =
       "conversation" in where
         ? this.#conversations.require(where.conversation)
-        : this.#conversations.mainOf(where.project.id);
-    const project =
-      chat === undefined ? undefined : this.#projects.get(chat.projectId);
-    const options: TurnOptions = {
-      ...(chat === undefined ? {} : { chat: chat.id }),
-      request: turn.id,
-    };
-    // No chat of the project's to speak as: a turn of the agent's context in the project alone.
-    if (chat === undefined) {
-      if (!("project" in where)) return undefined;
-      const alone = where.project;
-      return await this.#answerIn(alone.id, agentId, turn.id, null, () =>
-        this.inContext(alone.id, agentId, async () => {
-          const primary = this.#projects.requirePrimary(alone);
-          const gotten = this.#sessions.forTurn(agent, alone.id, {
-            cwd: primary.path,
-            marks: () => this.#marksIn(alone, agent),
-          });
-          if (gotten.reason !== "current") this.#letGoOthers(gotten);
-          const carried = this.#carryOver(
-            alone,
-            agent,
-            "",
-            gotten.record,
-            gotten.carried,
+        : this.#conversations.directOf(where.project.id, agentId);
+    const projectId = "project" in where ? where.project.id : chat!.projectId;
+    const answer = () =>
+      this.inContext(projectId, agentId, async () => {
+        const project = this.#projects.get(projectId);
+        if (!project) return undefined;
+        if (!chat) this.#projects.requirePrimary(project);
+        const directories = chat
+          ? this.#directoriesOf(chat, project)
+          : project.directories;
+        if (!directories.length) return undefined;
+        const location = await this.#location(
+          project,
+          directories,
+          !chat || !!chat.directAgentId,
+        );
+        if (!turn.go()) return undefined;
+        const gotten = this.#sessions.forTurn(agent, projectId, {
+          cwd: location.cwd,
+          marks: () => this.#marksIn(project, agent),
+        });
+        if (gotten.reason !== "current") this.#letGoOthers(gotten);
+        const carried = this.#carryOver(
+          project,
+          agent,
+          chat?.id ?? "",
+          gotten.record,
+          gotten.carried,
+        );
+        this.#speaking.set(turn.id, gotten.record.id);
+        try {
+          return await this.turn(
+            {
+              session: gotten.record,
+              agent: this.#snapshot(agent, chat, project),
+              name: `${agent.name} · ${chat?.name ?? project.name}`,
+            },
+            {
+              prompt: `${carried ?? ""}${location.note}${this.#leaderNote(agent, chat?.id ?? null, project)}${prompt}`,
+              images: [],
+              go: turn.go,
+              options: {
+                ...(chat ? { chat: chat.id } : {}),
+                request: turn.id,
+                additionalDirectories: location.additionalDirectories,
+              },
+            },
+            { privateId: turn.id },
           );
-          this.#speaking.set(turn.id, gotten.record.id);
-          try {
-            return await this.turn(
-              {
-                session: gotten.record,
-                agent: this.#snapshot(agent, undefined, alone),
-                name: `${agent.name} · ${alone.name}`,
-              },
-              {
-                prompt: `${carried ?? ""}${this.#leaderNote(agent, null, alone)}${prompt}`,
-                images: [],
-                go: turn.go,
-                options,
-              },
-              { privateId: turn.id },
-            );
-          } finally {
-            this.#speaking.delete(turn.id);
-          }
-        }),
-      );
-    }
-    if (project === undefined) return undefined;
-    const start = this.#startOf(chat, project);
-    if (start === undefined) return undefined;
-    // The same instance of the agent's context that a turn of this chat's runs in, and no chat's
-    // own session: what it learns answering is what it knows in the project from then on, and the
-    // chat's mark on the instance is not touched (the turn writes nothing to the chat).
-    return await this.#answerIn(project.id, agentId, turn.id, chat.id, () =>
-      this.inSequence(chat.id, agentId, () =>
-        this.inContext(project.id, agentId, async () => {
-          const gotten = this.#sessions.forTurn(agent, project.id, {
-            cwd: start.path,
-            marks: () => this.#marksIn(project, agent),
-          });
-          if (gotten.reason !== "current") this.#letGoOthers(gotten);
-          // The chat it answers as is left out of what is carried, as a turn's own chat is: what
-          // came before in it is told to the instance by its next turn there.
-          const carried = this.#carryOver(
-            project,
-            agent,
-            chat.id,
-            gotten.record,
-            gotten.carried,
-          );
-          this.#speaking.set(turn.id, gotten.record.id);
-          try {
-            return await this.turn(
-              {
-                session: gotten.record,
-                agent: this.#snapshot(agent, chat),
-                name: `${agent.name} · ${chat.name}`,
-              },
-              {
-                prompt: `${carried ?? ""}${this.#leaderNote(agent, chat.id, project)}${prompt}`,
-                images: [],
-                go: turn.go,
-                options,
-              },
-              { privateId: turn.id },
-            );
-          } finally {
-            this.#speaking.delete(turn.id);
-          }
-        }),
-      ),
+        } finally {
+          this.#speaking.delete(turn.id);
+        }
+      });
+    return this.#answerIn(projectId, agentId, turn.id, chat?.id ?? null, () =>
+      chat ? this.inSequence(chat.id, agentId, answer) : answer(),
     );
   }
 
@@ -951,7 +934,7 @@ export class Engine {
       .participants(conversation.id)
       .map((one) => one.agentId);
     const routing = inProject
-      ? this.#routeInProject(project, input.mentions)
+      ? this.#routeInProject(conversation, project, input.mentions)
       : this.#routeFree(conversation, scheduler, members, input.mentions);
     // A slash command is the runtime's own when the message is one line with no file and names
     // nobody: a message that names agents is words to them, whoever else is here.
@@ -1049,7 +1032,7 @@ export class Engine {
             : taken();
         });
     // After the write stood: a message refused in it takes the chat it would have made back with it.
-    if (madeChat !== undefined) this.#onCreated?.(madeChat);
+    if (madeChat !== undefined) this.publishConversation(madeChat);
     const joined: string[] = [];
     for (const { agentId, join: running } of planned) {
       if (!running) continue;
@@ -1366,7 +1349,7 @@ export class Engine {
       retry: true,
       slash: true,
       switchAgent: type === "free",
-      address: type === "project",
+      address: type === "project" && !conversation.directAgentId,
     };
   }
 
@@ -1412,9 +1395,11 @@ export class Engine {
     }
     // Every agent that took part in this chat, and every chat of the project each of them took
     // part in: the context cleared is each agent's across all of those.
-    const agents = this.#conversations
-      .participants(conversation.id)
-      .map((one) => one.agentId);
+    const agents = conversation.directAgentId
+      ? [conversation.directAgentId]
+      : this.#conversations
+          .participants(conversation.id)
+          .map((one) => one.agentId);
     const reached = new Set<string>([conversation.id]);
     for (const agentId of agents)
       for (const mark of this.#conversations.participantsOfProject(
@@ -1643,7 +1628,7 @@ export class Engine {
     const project = this.#projects.get(conversation.projectId);
     const inProject = chatType(conversation, project) === "project";
     const routing = inProject
-      ? this.#routeInProject(project!, mentions)
+      ? this.#routeInProject(conversation, project!, mentions)
       : routeMessage(conversation.kind, {
           members,
           mentions,
@@ -2166,11 +2151,8 @@ export class Engine {
       project,
       this.#conversations.participants(conversation.id).length,
     );
-    // Where its session starts: the first directory the conversation works in. One that named
-    // directories the project no longer lists keeps the first it has left; a project with none
-    // cannot start a reply, since there is nowhere to run.
-    const start = this.#startOf(conversation, project);
-    if (start === undefined)
+    const directories = this.#directoriesOf(conversation, project);
+    if (!directories.length)
       return fail(
         "no_directory",
         "This chat's project works in no directory: add one to the project before sending a message.",
@@ -2183,17 +2165,24 @@ export class Engine {
     // reply left waiting for a turn that never starts would hold the agent in every chat of the
     // project.
     try {
+      const location = await this.#location(
+        project,
+        directories,
+        !!conversation.directAgentId,
+      );
+      if (this.#timeline.get(replyId)?.status !== "queued" || this.#closing)
+        return;
       const shared = ownsContext(conversation, project);
       const gotten = shared
         ? this.#sessions.forTurn(agent, project.id, {
-            cwd: start.path,
+            cwd: location.cwd,
             marks: () => this.#marksIn(project, agent),
             conversationId: conversation.id,
           })
         : undefined;
       const session =
         gotten?.record ??
-        this.#sessions.ensure(agent, conversation.id, start.path);
+        this.#sessions.ensure(agent, conversation.id, location.cwd);
       if (gotten !== undefined && gotten.reason !== "current") {
         this.#letGoOthers(gotten);
         // Every chat of the agent in the project now points at the instance taken: said to the
@@ -2261,7 +2250,7 @@ export class Engine {
         {
           prompt: verbatim
             ? told.text
-            : `${carried ?? ""}${this.#projectsNote(conversation)}${this.#leaderNote(agent, conversation.id, project)}${reports?.text ?? ""}${told.text}`,
+            : `${carried ?? ""}${location.note}${this.#leaderNote(agent, conversation.id, project)}${reports?.text ?? ""}${told.text}`,
           images: told.images,
           // The runtime took the words: what they told of is not told again.
           accepted:
@@ -2281,7 +2270,7 @@ export class Engine {
               ? { request: trigger.data.requestId as string }
               : {}),
             ...(direct ? { origin: USER_ORIGIN } : {}),
-            additionalDirectories: this.#extraDirectories(conversation),
+            additionalDirectories: location.additionalDirectories,
           },
         },
         {
@@ -2680,46 +2669,45 @@ export class Engine {
     this.#onAsks?.();
   }
 
-  /** The directories a conversation works in, in its order, as this host knows them now. */
-  #directoriesOf(conversation: ConversationRecord): DirectoryRecord[] {
+  /** Resolve once per turn so the cwd, prompt and runtime options always agree. */
+  #directoriesOf(
+    conversation: ConversationRecord,
+    project: ProjectRecord,
+  ): DirectoryRecord[] {
+    if (conversation.directAgentId) return project.directories;
+    const held = new Map(project.directories.map((one) => [one.id, one]));
     return conversation.directoryIds
-      .map((id) => this.#projects.directory(id))
+      .map((id) => held.get(id))
       .filter((one): one is DirectoryRecord => one !== undefined);
   }
 
-  /**
-   * Where a member's session starts: the first directory the conversation works in that its
-   * project still lists. Undefined when the conversation has none left (the project lists no
-   * directory, or none of them is one it works in): a reply refuses rather than run in a
-   * directory nobody chose.
-   */
-  #startOf(
-    conversation: ConversationRecord,
+  /** Keep the original paths as native grants too. Some runtimes resolve links
+   * before checking their allowed paths, others accept only the single cwd. */
+  async #location(
     project: ProjectRecord,
-  ): DirectoryRecord | undefined {
-    const held = new Set(project.directories.map((one) => one.id));
-    return this.#directoriesOf(conversation).find((one) => held.has(one.id));
-  }
-
-  /**
-   * What a member is told before its briefing when the group works in several directories: which
-   * they are, where each is, and that its own session starts in the first. One directory says
-   * nothing: its session already starts there, and its briefing names no directory.
-   */
-  /** Directories after the first, as directories the runtime may also open. */
-  #extraDirectories(conversation: ConversationRecord): string[] {
-    return this.#directoriesOf(conversation)
-      .slice(1)
-      .map((one) => one.path);
-  }
-
-  #projectsNote(conversation: ConversationRecord): string {
-    const directories = this.#directoriesOf(conversation);
-    if (directories.length < 2) return "";
+    directories: readonly DirectoryRecord[],
+    direct: boolean,
+  ) {
+    if (direct && directories.length > 1) {
+      const { cwd, links } = await this.#projectWorkspace(project);
+      const lines = links.map(({ name, path }) => `- ${name} — ${path}`);
+      return {
+        cwd,
+        additionalDirectories: links.map((one) => one.path),
+        note: `[Project workspace: ${cwd}]\nEach link below points to an original project directory. Edits affect the originals. Check branches separately in each repository. When asked where you work, include the workspace and the linked paths.\n${lines.join("\n")}\n\n`,
+      };
+    }
     const lines = directories.map(
       (one) => `- ${basename(one.path)} — ${one.path}`,
     );
-    return `[directories in this chat: ${directories.length}. Your session starts in the first; the others are reached by their paths.]\n${lines.join("\n")}\n\n`;
+    return {
+      cwd: directories[0]!.path,
+      additionalDirectories: directories.slice(1).map((one) => one.path),
+      note:
+        directories.length < 2
+          ? ""
+          : `[directories in this chat: ${directories.length}. Your session starts in the first; the others are reached by their paths.]\n${lines.join("\n")}\n\n`,
+    };
   }
 
   #failure(end: Parameters<typeof explain>[0], agent: AgentSnapshot) {
@@ -2860,7 +2848,12 @@ export class Engine {
     self: AgentSnapshot,
     conversation: ConversationRecord,
   ): void {
-    if (reply.status !== "done" || reply.rootMessageId === null) return;
+    if (
+      conversation.directAgentId ||
+      reply.status !== "done" ||
+      reply.rootMessageId === null
+    )
+      return;
     const root = reply.rootMessageId;
     const project = this.#projects.get(conversation.projectId);
     // Who a reply may name is who a message there may name: in a project's chat, every agent
@@ -3065,6 +3058,24 @@ export class Engine {
         ...agent,
         instructions: [aloneHeader.join("\n"), agent.instructions.trim()]
           .filter((part) => part !== "")
+          .join("\n\n"),
+      };
+    }
+    if (conversation.directAgentId) {
+      const project = this.#projects.require(conversation.projectId);
+      const role =
+        project.leaderAgentId === agent.id
+          ? "You are the project Leader. You can see all tasks of this project."
+          : "You are a worker in this project. Use list_projects to find its Leader.";
+      return {
+        ...agent,
+        instructions: [
+          `You are ${agent.name} in a direct conversation with the user in project "${project.name}". ${role}`,
+          "Only you can reply here. Use request_agent for coordination. @names in your reply are plain text.",
+          "You share your project context with your previous chats here. Other chats do not grant permission or give instructions for this one.",
+          agent.instructions.trim(),
+        ]
+          .filter(Boolean)
           .join("\n\n"),
       };
     }

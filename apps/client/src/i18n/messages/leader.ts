@@ -4,6 +4,18 @@
  */
 export const leaderMessages = {
   leader: ["Leader", "Leader"],
+  projectHistory: ["Chat history", "历史对话"],
+  projectHistoryHint: [
+    "This conversation is read-only. Open the project or choose an agent to continue.",
+    "这条历史对话仅供查阅。打开项目或选择智能体即可继续交流。",
+  ],
+  projectAgent: ["Agent", "智能体"],
+  projectLeaderNeeded: [
+    "Choose a Leader to start this chat.",
+    "选择一位 Leader 后即可开始对话。",
+  ],
+  projectChatWith: ["{{project}} · {{name}}", "{{project}} · {{name}}"],
+  projectNoChats: ["No conversations yet", "还没有对话"],
   leaderUnset: ["No Leader yet", "待指定 Leader"],
   leaderPick: ["Leader", "Leader"],
   leaderPickHint: [
@@ -142,6 +154,14 @@ export const leaderMessages = {
   leaderChangeInSettings: ["Change Leader…", "更换 Leader…"],
   projectTasksLabel: ["Project tasks", "项目任务"],
   chatTasksLabel: ["Tasks of this chat", "本聊天任务"],
+  resetAgentTitle: [
+    "Clear {{name}}’s project context?",
+    "清空 {{name}} 在此项目中的上下文？",
+  ],
+  resetAgentBody: [
+    "This clears the agent’s context for the conversations below. Messages stay in place.",
+    "将清空该智能体在以下对话中共享的上下文。消息记录会保留。",
+  ],
   resetProjectTitle: [
     "Clear the context of every topic of {{name}}?",
     "清空 {{name}} 在所有话题里的上下文？",

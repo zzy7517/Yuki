@@ -11,6 +11,8 @@ export function conversationCapabilities(input: {
   kind: string | undefined;
   captain?: boolean | undefined;
   members: number;
+  direct?: boolean;
+  readOnly?: boolean;
   archived: boolean;
   connected: boolean;
   retry: boolean;
@@ -29,10 +31,13 @@ export function conversationCapabilities(input: {
   const legacyGroup = !access && input.kind === "group";
   const snapshot = access?.kind === "snapshot";
   const compose =
-    !access ||
-    (access.kind === "task" && access.writable && members > 0 && !archived);
+    !input.readOnly &&
+    (!access ||
+      (access.kind === "task" && access.writable && members > 0 && !archived));
   const writable = compose && !archived && members > 0;
-  const rewrite = given ? !access && given.edit : !access;
+  const rewrite =
+    !input.readOnly &&
+    (given ? !access && given.edit : !access && !input.direct);
   const resetScope: ChatAbilities["reset"] = given
     ? !access
       ? given.reset
@@ -43,26 +48,37 @@ export function conversationCapabilities(input: {
       : "none";
   return {
     /** Other agents can be addressed in this chat (and so several may answer). */
-    group: given ? !access && given.address : legacyGroup,
+    group: !input.direct && (given ? !access && given.address : legacyGroup),
     panel: !access,
-    chooseAgent: given
-      ? !access && given.switchAgent
-      : // legacy
-        !access && !captain && members === 1,
+    chooseAgent:
+      !input.direct &&
+      (given
+        ? !access && given.switchAgent
+        : // legacy
+          !access && !captain && members === 1),
     history: !snapshot,
     compose,
     writable,
     rewrite,
     edit: rewrite && connected && !archived,
-    reset: given
-      ? !access && resetScope !== "none" && input.reset
-      : resetScope === "chat" && input.reset,
+    reset:
+      !input.readOnly &&
+      (given
+        ? !access && resetScope !== "none" && input.reset
+        : !input.direct && resetScope === "chat" && input.reset),
     /** What clearing the context reaches: this chat, or every chat its agent shares it with. */
     resetScope,
-    commands: given
-      ? !access && !archived && given.slash
-      : // legacy
-        legacyGroup && members === 1 && !captain && !archived && input.reset,
+    commands:
+      !input.readOnly &&
+      (given
+        ? !access && !archived && given.slash
+        : // legacy
+          !input.direct &&
+          legacyGroup &&
+          members === 1 &&
+          !captain &&
+          !archived &&
+          input.reset),
     retry:
       !connected || !writable
         ? "none"

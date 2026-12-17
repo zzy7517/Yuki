@@ -1,10 +1,11 @@
+import { UnreadPill } from "../ui";
 import type {
   CaptainOperationView,
   ConversationSummary,
   GlobalLeaderView,
   ProjectView,
 } from "@eta/client-contracts";
-import type { Point, ViewRef } from "nsh";
+import type { JSX, Point, ViewRef } from "nsh";
 import type { Layout } from "../components";
 import type { GroupSortMode } from "./group-sort";
 import type { GroupSectionName } from "./group-sections";
@@ -40,6 +41,12 @@ import {
   mainChatOf,
   pendingMainChat,
 } from "../services/conversation-kind";
+import {
+  hasProjectChats,
+  projectContacts,
+  projectChatTitle,
+  projectHistory,
+} from "../services/project-chats";
 import { chatUnreadTotal } from "../services/unread";
 import {
   chatFolderId,
@@ -71,6 +78,7 @@ import {
   moveGroupTo,
 } from "./group-sort";
 import {
+  expandedContacts,
   foldedProjects,
   foldProjects,
   projectOrder,
@@ -148,6 +156,7 @@ export interface ChatListProps {
   selected: string;
   onConversation: (id: string) => void;
   onGlobalLeader?: () => void;
+  onOpenContact?: (projectId: string, agentId: string) => void;
   onCreate: CreateChat;
   /** A repeated jump to the same conversation still reveals its folder. */
   locate?: { id: string };
@@ -167,6 +176,7 @@ export interface ChatListProps {
 
 export function ChatList(
   props: ChatListProps & {
+    phoneStatus?: () => JSX.Element;
     width?: number;
     collapsed?: boolean;
     /** A tablet's list folds away: the button that does it, in the list's header. */
@@ -199,6 +209,8 @@ export function ChatList(
    * other topics. An older host lists every chat under its project, as before.
    */
   const asChat = () => hasLeader(host);
+  const direct = () => hasProjectChats(host);
+  const historical = (chat: ConversationSummary) => projectHistory(host, chat);
   const home = () => host.can("conversations.ensureGlobalLeader");
   const globalLeader = () =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
@@ -219,18 +231,21 @@ export function ChatList(
     // The project's main chat, open before it has a chat: its folder is shown open too.
     const pending = !item ? props.project : undefined;
     if (!item && !pending) return;
-    if (!phone() && !foldedProjects.loaded()) return;
-    const folder = phone()
-      ? ""
-      : item
-        ? chatFolderId(item, projects())
-        : pending;
+    if (direct() && !expandedContacts.loaded()) return;
+    if ((!phone() || direct()) && !foldedProjects.loaded()) return;
+    const folder =
+      phone() && !direct()
+        ? ""
+        : item
+          ? chatFolderId(item, projects())
+          : pending;
     const mark = JSON.stringify([id, folder]);
     if (mark === followed && lastJump === jump) return;
     followed = mark;
     lastJump = jump;
     untracked(() => {
-      if (!phone()) foldProjects([folder ?? ""], false);
+      if (direct() && (item?.isMain || pending)) return;
+      if (!phone() || direct()) foldProjects([folder ?? ""], false, direct());
     });
   });
   /** New chat: a free chat with the default agent; a topic, where a project is named. */
@@ -266,6 +281,8 @@ export function ChatList(
    */
   const titled = (chat: ConversationSummary) => {
     if (!asChat()) return chat;
+    if (chat.directAgentId)
+      return { ...chat, name: projectChatTitle(host, chat) };
     const project = projects().get(chatFolderId(chat, projects()));
     return project && mainChatOf(project, [chat])
       ? { ...chat, name: project.name }
@@ -331,14 +348,20 @@ export function ChatList(
     setGroupsSortMode("manual");
   });
   const folded = computed(() => new Set(foldedProjects.get()));
-  const folderOpen = (id: string) => !folded().has(id);
+  const expanded = computed(() => new Set(expandedContacts.get()));
+  const folderOpen = (id: string) =>
+    direct() && id ? expanded().has(id) : !folded().has(id);
   const mainOf = (folder: ChatFolder) =>
     asChat() && folder.project
       ? mainChatOf(folder.project, folder.chats)
       : undefined;
+  const contacts = (folder: ChatFolder) =>
+    folder.project ? projectContacts(host, folder.project, folder.chats) : [];
   const foldable = computed(() =>
     folders().filter(
-      (folder) => folder.chats.length > (mainOf(folder) ? 1 : 0),
+      (folder) =>
+        folder.chats.length > (mainOf(folder) ? 1 : 0) ||
+        contacts(folder).length > 0,
     ),
   );
   const canFold = () => foldable().some((folder) => folderOpen(folder.id));
@@ -348,6 +371,7 @@ export function ChatList(
     foldProjects(
       foldable().map((folder) => folder.id),
       canFold(),
+      direct(),
     );
   /** The phone retains its working section. */
   const placed = computed(() =>
@@ -431,7 +455,10 @@ export function ChatList(
   const searchingNow = () => !!query().trim();
   /** A project's chat on this host works in folders of its own: they are changed from its row's menu. */
   const hasFolders = (chat: ConversationSummary) =>
-    asChat() && chat.type === "project" && host.can("conversations.update");
+    asChat() &&
+    chat.type === "project" &&
+    !direct() &&
+    host.can("conversations.update");
   /** Chat drag stays inside its project and is available only in manual order. */
   const draggable = () =>
     groupsSortMode() === "manual" && canHover && !searchingNow();
@@ -510,7 +537,7 @@ export function ChatList(
     const projectId = () => chatFolderId(group(), projects());
     const projectName = () => projects().get(projectId())?.name ?? group().name;
     const context = () => {
-      if (!phone() || !asChat()) return;
+      if (!phone() || !asChat() || (direct() && !searchingNow())) return;
       const project = projects().get(projectId());
       return project ? phoneProject(project, group()) : undefined;
     };
@@ -521,6 +548,7 @@ export function ChatList(
             ? { ...group(), name: uiText("globalLeader") }
             : group()
         }
+        history={historical(group())}
         project={context()}
         layout={props.layout}
         collapsed={props.collapsed}
@@ -554,6 +582,7 @@ export function ChatList(
           {(open) => (
             <GroupMenu
               pinned={pinned(group().id)}
+              history={historical(group())}
               group={group()}
               at={open().at}
               onClose={() => menu.set(undefined)}
@@ -568,10 +597,12 @@ export function ChatList(
               project={
                 ofProject ? (
                   <>
-                    <ActionItem
-                      label={uiText("newTopicIn", { project: projectName() })}
-                      onSelect={choose(() => props.onCreate(projectId()))}
-                    />
+                    <If when={!direct()}>
+                      <ActionItem
+                        label={uiText("newTopicIn", { project: projectName() })}
+                        onSelect={choose(() => props.onCreate(projectId()))}
+                      />
+                    </If>
                     <If when={props.onManageProject}>
                       <ActionItem
                         label={uiText("manageProject")}
@@ -592,6 +623,97 @@ export function ChatList(
       </GroupRow>
     );
   };
+  /** Contacts without a chat are just navigation. Only an explicit press asks
+   * the host to open one. Old transcripts live under a separate disclosure. */
+  const projectRows = (folder: () => ChatFolder) => {
+    const people = computed(() => contacts(folder()));
+    const other = computed(() => {
+      const shown = new Set(people().map((person) => person.chat?.id));
+      return folder().chats.filter((one) => !one.isMain && !shown.has(one.id));
+    });
+    const expanded = signal(false);
+    const history = computed(() => other().filter(historical));
+    const historyUnread = computed(() => chatUnreadTotal(history()));
+    const selectedHistory = computed(
+      () => history().find((chat) => props.selected === chat.id)?.id,
+    );
+    effect(() => {
+      if (selectedHistory()) expanded.set(true);
+    });
+    return (
+      <>
+        <Each of={people()} key={(person) => person.agentId}>
+          {(person) => (
+            <If
+              when={person().chat}
+              else={
+                <GroupRow
+                  group={{
+                    ...waitingRow(folder().project!),
+                    id: `contact:${folder().id}:${person().agentId}`,
+                    name: person().name,
+                    directAgentId: person().agentId,
+                    stewardId: person().agentId,
+                  }}
+                  layout={props.layout}
+                  collapsed={props.collapsed}
+                  branch
+                  selected={false}
+                  onPress={() =>
+                    props.onOpenContact?.(folder().id, person().agentId)
+                  }
+                />
+              }
+            >
+              {(chat) =>
+                rowOf(() => ({ ...chat(), name: person().name }), false, {
+                  continues: () => false,
+                })
+              }
+            </If>
+          )}
+        </Each>
+        <Each
+          of={other().filter((one) => !historical(one))}
+          key={(chat) => chat.id}
+        >
+          {(chat) =>
+            rowOf(() => titled(chat()), false, { continues: () => false })
+          }
+        </Each>
+        <If when={history().length}>
+          <Disclosure.Root open={expanded} onOpenChange={expanded.set}>
+            <Disclosure.Trigger
+              label={uiText("projectHistory")}
+              style={{
+                height: phone() ? control.touch : headingHeight,
+                paddingHorizontal: space[16],
+              }}
+            >
+              <Label variant="small" tone="muted" style={grow}>
+                {uiText("projectHistory")}
+              </Label>
+              <If
+                when={!expanded() && historyUnread() > 0}
+                else={
+                  <Label variant="caption" tone="muted">
+                    {history().length}
+                  </Label>
+                }
+              >
+                <UnreadPill count={historyUnread()} roll />
+              </If>
+            </Disclosure.Trigger>
+          </Disclosure.Root>
+        </If>
+        <If when={expanded()}>
+          <Each of={history()} key={(chat) => chat.id}>
+            {(chat) => rowOf(chat, false, { continues: () => false })}
+          </Each>
+        </If>
+      </>
+    );
+  };
   /**
    * The projects, each a row with the other topics of it under it. On this host's version the
    * row is the project's main chat (its selected state and unread are the main chat's) and the
@@ -602,6 +724,7 @@ export function ChatList(
       {(folder) => {
         const chats = () => folder().chats;
         const main = () => mainOf(folder());
+        const byAgent = () => direct() && !!folder().project;
         const topics = () =>
           main() ? chats().filter((chat) => chat.id !== main()!.id) : chats();
         const ids = () => topics().map((chat) => chat.id);
@@ -622,7 +745,9 @@ export function ChatList(
               selected={props.selected}
               project={props.project}
               asChat={asChat()}
-              hasTopics={topics().length > 0}
+              direct={byAgent()}
+              phone={phone()}
+              hasTopics={topics().length > 0 || contacts(folder()).length > 0}
               main={main()?.id}
               running={working()}
               mainRunning={main() ? running(main()!) : false}
@@ -632,7 +757,10 @@ export function ChatList(
               onOpenProject={props.onOpenProject}
               onManageProject={props.onManageProject}
             />
-            <If when={folderOpen(folder().id)}>
+            <If when={folderOpen(folder().id) && byAgent()}>
+              {projectRows(folder)}
+            </If>
+            <If when={folderOpen(folder().id) && !byAgent()}>
               <Each of={topics()} key={(chat) => chat.id}>
                 {(chat, index) =>
                   rowOf(
@@ -688,14 +816,14 @@ export function ChatList(
           />
         </If>
         <Each of={topics()} key={(chat) => chat.id}>
-          {(chat) => rowOf(chat, false)}
+          {(chat) => rowOf(() => titled(chat()), false)}
         </Each>
       </>
     );
   };
   const sectionsView = () => (
     <>
-      <If when={phone()} else={projectTree()}>
+      <If when={phone() && !direct()} else={projectTree()}>
         <If when={working().length}>
           <SectionHeading
             section="working"
@@ -737,7 +865,8 @@ export function ChatList(
           <Each of={archived()} key={(group) => group.id}>
             {(group, index) => (
               <GroupRow
-                group={group()}
+                group={titled(group())}
+                history={historical(group())}
                 layout={props.layout}
                 branch
                 continues={index() + 1 < archived().length}
@@ -815,6 +944,7 @@ export function ChatList(
             </If>
           </Header>
         </If>
+        {props.phoneStatus?.()}
         <If when={searching()}>
           <Field
             label={text("searchConversations")}

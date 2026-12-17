@@ -34,6 +34,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
 import { type Client, connect, section, until } from "./client";
+import { Projects } from "../src/projects";
 import { startHost, type Host, type HostOptions } from "../src/host";
 
 export type Turn = (turn: ScriptedTurn) => void | Promise<void>;
@@ -261,6 +262,46 @@ export class World {
     return await this.call<ProjectResults["create"]>("projects", "create", {
       path,
     });
+  }
+
+  /** Historical project topic, imported directly. New clients cannot create one. */
+  async legacyTopic(
+    projectId: string,
+    name?: string,
+    directoryIds?: readonly string[],
+    participants: readonly string[] = [],
+    ownContext = false,
+  ) {
+    const projects = new Projects(this.host.store);
+    const project = projects.require(projectId);
+    const directories = projects.selection(projectId, directoryIds);
+    const { engine, views } = this.host.product;
+    const chat = engine.conversations.create(
+      {
+        directoryIds: directories.map((d) => d.id),
+        name,
+        agentIds: [],
+        ownContext,
+      },
+      { project, directories, agentOf: () => undefined },
+    );
+    for (const id of participants) engine.conversations.touch(chat.id, id);
+    engine.publishConversation(chat.id);
+    this.client.wire.subscribe(`conversations.${chat.id}`);
+    await until(
+      () => this.conversations().some((item) => item.id === chat.id),
+      "the historical chat to be listed",
+    );
+    return views.summary(chat);
+  }
+
+  /** The original multi-agent API also selected the first member as initial Leader. */
+  async legacyGroup(projectId: string, agentIds: string[]) {
+    await this.call("projects", "setLeader", {
+      projectId,
+      agentId: agentIds[0],
+    });
+    return this.legacyTopic(projectId, undefined, undefined, agentIds);
   }
 
   /** A conversation in a project with these members; the client follows its timeline. */

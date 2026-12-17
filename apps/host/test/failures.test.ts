@@ -248,7 +248,7 @@ describe("a reply that could not run", () => {
       const ada = await world.agent("Ada");
       const bob = await world.agent("Bob");
       const { project } = await world.project();
-      const conversation = await world.conversation(project.id, [ada.id]);
+      const conversation = await world.legacyGroup(project.id, [ada.id]);
       const sent = await world.send({
         conversationId: conversation.id,
         text: "hold on",
@@ -665,9 +665,10 @@ describe("the runtime's side of a conversation", () => {
       expect(archive()?.find((one) => one.id === solo.id)).toMatchObject({
         archived: true,
       });
+      // Its history stays bound to the deleted agent and cannot follow a new Leader.
       expect(
         archive()?.find((one) => one.id === conversation.id),
-      ).toMatchObject({ stewardId: null, leaderId: null });
+      ).toMatchObject({ directAgentId: agent.id, isMain: false });
       await refused(
         world.call("agents", "update", { agentId: agent.id, name: "Back" }),
         "unknown_agent",

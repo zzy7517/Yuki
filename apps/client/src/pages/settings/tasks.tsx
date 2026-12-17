@@ -20,6 +20,7 @@ import { EmptyState } from "../../components/empty-state";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { space } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { hasProjectChats } from "../../services/project-chats";
 import { useHost } from "../../services/host";
 import {
   SettingGroup,
@@ -136,7 +137,11 @@ export function TaskSettings() {
         <SettingGroup title={uiText("taskFollowUp")}>
           <SettingRow
             name={uiText("reactToResults")}
-            hint={uiText("reactToResultsHint")}
+            hint={uiText(
+              hasProjectChats(host)
+                ? "reactToFreeResultsHint"
+                : "reactToResultsHint",
+            )}
           >
             <ToggleSwitch
               label={uiText("reactToResults")}

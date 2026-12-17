@@ -122,6 +122,7 @@ export function Projects(props: {
   onOpenConversation: (id: string) => void;
   /** A new topic of a project, made from its page. */
   onNewTopic: (projectId: string) => void;
+  onOpenContact?: (projectId: string, agentId: string) => void;
   /** A project's main chat opened: a row pressed, or a project just made (the Leader version). */
   onOpenProject?: (projectId: string) => void;
   /** The project whose page is to open (its settings), and when that was asked. */
@@ -193,6 +194,7 @@ export function Projects(props: {
             onLeaveTasks={props.onLeaveTasks}
             onCreateTask={() => props.onCreateTask(project().id)}
             onOpenConversation={props.onOpenConversation}
+            onOpenContact={props.onOpenContact}
             onNewTopic={() => props.onNewTopic(project().id)}
             onOpenMainChat={() => props.onOpenProject?.(project().id)}
             onCreateAgent={props.onCreateAgent}

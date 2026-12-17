@@ -715,7 +715,7 @@ function runTools(
   const finish: HostTool = {
     name: "finish_task",
     description:
-      "Submit your final reply once. The summary appears in this chat and the source chat. Do not repeat it in a separate message.",
+      "Submit your final reply once. The summary stays on the task timeline for the project Leader to read with get_task. Do not repeat it in a separate message.",
     inputSchema: schema(
       {
         summary: {

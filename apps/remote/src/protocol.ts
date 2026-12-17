@@ -53,6 +53,7 @@ import type {
 } from "@eta/client-contracts";
 import type {
   Leftover,
+  ProjectWorkspace,
   Worktree,
   WorktreeFacts,
   WorktreeRemoval,
@@ -280,6 +281,12 @@ export interface Methods {
   readonly "repos.root": Method<
     { readonly path: string },
     { readonly root: string | null; readonly repository: boolean }
+  >;
+  /** Prepare the linked workspace on the same machine as the project. */
+  readonly "project.workspace": Method<
+    { readonly projectId: string; readonly directories: readonly string[] },
+    ProjectWorkspace,
+    typeof ErrorCode.runtime_error
   >;
   /** Git on the machine, for the host's own rules: what came of it, as it ended. */
   readonly "git.run": Method<

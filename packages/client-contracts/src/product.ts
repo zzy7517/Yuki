@@ -113,8 +113,8 @@ export const MAX_PROJECT_DESCRIPTION = 10_000;
  * One directory a project works in, as `ProjectView.directories` lists it. A directory has an
  * identity of its own (`id`), which is not the project's: one directory may be worked in by
  * several projects, and a project may work in several directories. The first of them is the
- * project's primary directory: where its conversations start and where a task made from the
- * project's own page works by default.
+ * project's primary directory, used by default for tasks created on the project page. Direct
+ * chats start in a linked workspace when there are multiple directories.
  */
 export interface ProjectDirectoryView {
   id: string;
@@ -176,16 +176,16 @@ export interface ProjectView {
    */
   lastActivityAt?: number;
   /**
-   * Every directory the project works in, in its own order, the primary one first: where its
-   * chats start and where its tasks work. Absent from a host older than this field, which the
+   * Every directory the project works in, in its own order, the primary one first.
+   * Absent from a host older than this field, which the
    * page reads as the one directory `path` and `machineId` name.
    */
   directories?: ProjectDirectoryView[];
   /** The id of the directory `path` names; null while the project has none. Absent from an older host. */
   primaryDirectoryId?: string | null;
   /**
-   * The project's Leader: the agent a message that names nobody goes to, in every chat of the
-   * project. Null until one is chosen (a project that was made without one, or one whose old
+   * The project's Leader, reached from the project's main entry. Worker chats retain their
+   * own recipient. Null until one is chosen (a project that was made without one, or one whose old
    * stewards could not be read as a single agent). Absent from a host older than this field.
    */
   leaderAgentId?: string | null;
@@ -298,9 +298,9 @@ export interface MemberView {
 }
 
 /**
- * How a chat is placed. `project`: one of a project's chats — its main chat or a topic — where the
- * project's Leader answers a message that names nobody and every chat of the project shares what
- * an agent learned in the others. `free`: a chat with one agent in that agent's own directory,
+ * A `project` chat is bound to one agent by `directAgentId`, or is a historical topic
+ * when the field is absent on a host with `openProjectChat`.
+ * A `free` chat is with one agent in that agent's own directory,
  * which is also where a chat platform's private messages land. Absent from an older host, which
  * the page reads by where the chat is.
  */
@@ -352,9 +352,8 @@ export interface ConversationSummary {
    */
   projectIds?: string[];
   /**
-   * The directories of its project its members work in, the first one first: the first is where
-   * their sessions start, the rest are paths they are told of. Absent from a host older than this
-   * field, which the page reads as the project's own directory (`projectId`).
+   * Direct chats follow project order and use a linked workspace for multiple directories.
+   * Older topics start in their first selected directory. Absent on older hosts.
    */
   directoryIds?: string[];
   kind: ConversationKind;
@@ -364,24 +363,23 @@ export interface ConversationSummary {
    */
   nameSource?: ChatNameSource;
   archived: boolean;
-  /**
-   * Who takes a user message that names nobody: one of the members, or null for none. Nobody is
-   * ever added to the conversation for it; with none, a group of one member gives it to that one
-   * and a larger group wakes nobody.
-   */
+  /** Default recipient for older clients. See `leaderId`. */
   stewardId: string | null;
   /** How the chat is placed. Absent from an older host. */
   type?: ConversationType;
   /** This chat is its project's main chat: the one a click on the project opens. */
   isMain?: boolean;
+  /** A project's direct chat always answers as this agent, even across Leader changes.
+   * Absent on a historical topic, a free chat or a task. */
+  directAgentId?: string;
   /**
    * This chat keeps a context of its own: it was forked from a reply, and what its agent learns
    * here is not shared with the project's other chats.
    */
   ownContext?: boolean;
-  /** Who a message that names nobody goes to: the project's Leader, or a free chat's agent. `stewardId` says the same, for an older client. */
+  /** Default recipient, including workers in their own chat. Project authority comes from `ProjectView.leaderAgentId`. */
   leaderId?: string | null;
-  /** The Leader is working in another chat of this project just now: a message that names nobody is refused until it is free. */
+  /** The recipient is working in another chat of this project just now: a message that names nobody is refused until it is free. */
   busy?: BusyView | null;
   participants: MemberView[];
   lastSeq: number;
@@ -414,6 +412,9 @@ export interface ConversationInfo {
   /** As `ConversationSummary` says of each. */
   type?: ConversationType;
   isMain?: boolean;
+  /** A project's direct chat always answers as this agent, even across Leader changes.
+   * Absent on a historical topic, a free chat or a task. */
+  directAgentId?: string;
   ownContext?: boolean;
   leaderId?: string | null;
   /** What can be done here, as the host decides. Absent from an older host. */
@@ -1446,11 +1447,14 @@ const CONVERSATION_ACTIONS = OPERATION_ACTIONS.conversations;
 type ConversationAction = (typeof CONVERSATION_ACTIONS)[number];
 
 export interface ConversationArgs {
+  /** Open or restore this agent's one chat in the project. It uses all project directories, primary first. */
+  openProjectChat: {
+    projectId: string;
+    agentId: string;
+  };
   /**
-   * A group needs at least one member. `stewardId` has to be one of them, or null for none; left
-   * out, it is the first member. Every member is to run on the project's machine
-   * (`agent_other_machine`), and a project on an SSH host needs that host up (`machine_offline`).
-   * The group's projects are all on one machine (`project_other_machine`).
+   * Create a free chat, or open the project's direct chat for the named agent. Project clients
+   * should use `openProjectChat`. Naming no agent selects the current project Leader.
    */
   create: {
     /**
@@ -1459,42 +1463,16 @@ export interface ConversationArgs {
      * agent's own `agent_home`.
      */
     projectId?: string;
-    /**
-     * Every project the group works in, the first one first, for a client older than
-     * `directoryIds`: each named project stands for its own primary directory, the first one
-     * first. A host maps them onto directories (`directoryIds`), so a second project is not
-     * dropped: the chat works in that project's primary directory too, and belongs to the first.
-     * Each has to be a project there is (`unknown_project`), on the same machine as the first
-     * (`project_other_machine`). When both are given, `projectId` is to be the first of them.
-     */
+    /** Older clients sent one project per directory. The first identifies the project. */
     projectIds?: string[];
-    /**
-     * The directories of that project the group works in, the first one first: the first is where
-     * its members' sessions start, the rest are paths they are told of. Absent is the project's
-     * primary directory alone. Each has to be one of the project's directories
-     * (`directory_not_in_project`) and on the project's machine. A project with no directory
-     * cannot start a chat (`project_has_no_directory`). The chat keeps these: changing the
-     * project's primary directory afterwards does not move it.
-     */
+    /** Legacy directory selection. Direct chats use all current directories of the project. */
     directoryIds?: string[];
     name?: string;
-    /**
-     * Agents this chat opens with a record of, so the first message has somewhere to say who
-     * answered. Nobody has to be named: any agent that can work in the project can be addressed
-     * in a project chat without being listed here.
-     */
+    /** At most one agent for a project chat (`one_agent`). Required for free chats. */
     agentIds?: string[];
-    /**
-     * For a client older than this field: the agent a message that names nobody went to. In a
-     * project that has no Leader yet it names the Leader from now on; otherwise it is only a
-     * record of who took part.
-     */
+    /** Older clients may supply the intended recipient here. Must agree with `agentIds`. */
     stewardId?: string | null;
-    /**
-     * The project's main chat: the one a click on the project opens. With this set, the chat that
-     * is the project's main chat is returned, and made if the project has none. Without it, the
-     * chat is one more topic of the project.
-     */
+    /** Require the recipient to be the current Leader. */
     main?: boolean;
   };
   /**
@@ -1513,16 +1491,10 @@ export interface ConversationArgs {
     goal?: string;
     decided?: string;
     archived?: boolean;
-    /**
-     * The directories a chat of a project works in, in their order: the first is where its next
-     * turn starts. Each has to be one of the chat's project (`directory_not_in_project`), and at
-     * least one is to be named (`directories_incomplete`). Nothing that exists moves: a turn under
-     * way keeps where it started, and a task keeps the workspace it has. Absent from a host before
-     * `projects.setLeader`, which leaves the chat's directories as they were.
-     */
+    /** Legacy topic directories. Direct project chats follow the project's directories. */
     directoryIds?: string[];
   };
-  /** One agent, or several at once (all join or none do); never both fields. Joining is as a member is: on the project's machine (`agent_other_machine`). */
+  /** Record participants in a legacy topic. Direct project chats refuse this call. */
   invite:
     | { conversationId: string; agentId: string; agentIds?: never }
     | { conversationId: string; agentIds: string[]; agentId?: never };
@@ -1531,13 +1503,10 @@ export interface ConversationArgs {
   /** A member of the group, or null for none. */
   setSteward: { conversationId: string; agentId: string | null };
   /**
-   * Say something. `mentions` are agent ids; a message that names nobody goes to the steward, or
-   * to the only member of a group without one (`nobody` in the result when it woke nobody).
+   * Send a message to the conversation's recipient.
    * `mode` is how it joins an agent that is already answering: `steer` (the default, ADR-0001)
    * changes the turn in flight; `queue` waits for that reply to end and gets one of its own.
    * `clientId` makes a retry the same message.
-   */
-  /**
    * Said in one chat (`conversationId`), or to a project's main chat (`projectId` with `main`),
    * which is made in the same step as the message when the project has none: nothing is made when
    * the message is refused.
@@ -1547,7 +1516,7 @@ export interface ConversationArgs {
     | { projectId: string; main: true; conversationId?: never }
   ) & {
     text: string;
-    /** The agents the message names, by id and in the order it named them. Anyone that can work in the chat's project can be named, listed as having taken part or not. Given, only they are written to; an id that is no agent (`unknown_mention`), or one on another machine (`agent_other_machine`), refuses the whole message. Left out, the message goes to the chat's Leader (`leaderId`). */
+    /** Only a historical project topic supports addressing other agents. A direct chat rejects a different recipient. */
     mentions?: string[];
     mode?: "queue" | "steer";
     /**
@@ -1746,6 +1715,7 @@ export interface HistoryResult {
 }
 
 export interface ConversationResults {
+  openProjectChat: { conversation: ConversationSummary };
   create: { conversation: ConversationSummary };
   setSettings: { settings: ChatNamingSettings };
   regenerateName: { conversation: ConversationSummary };

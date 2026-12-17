@@ -301,10 +301,7 @@ describe("a project's chat where two agents are recorded", () => {
       const project = await one.project();
       // How many agents were named in a project's chat says nothing about it
       // (`docs/project-leader.md` §1.1): it takes its name from what is said in it as any chat does.
-      const topic = await one.conversation(project.project.id, [
-        ada.id,
-        bob.id,
-      ]);
+      const topic = await one.legacyGroup(project.project.id, [ada.id, bob.id]);
       const sent = await one.send({
         conversationId: topic.id,
         text: "Fix the login bug",

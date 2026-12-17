@@ -43,6 +43,7 @@ import { createHost, Host } from "../../src/services/host";
 const now = Date.now();
 const primary = "m-local";
 const address = UrlScheme.url() ?? "";
+const direct = address.includes("direct-project");
 
 const agent = (
   id: string,
@@ -186,6 +187,9 @@ const info = (
   lastSeq: 2,
   createdAt: 0,
   updatedAt: now,
+  ...(direct && extra.isMain
+    ? { directAgentId: "ada", abilities: { ...abilities, address: false } }
+    : {}),
   ...extra,
 });
 const summary = (
@@ -201,6 +205,7 @@ const summary = (
   stewardId: of.stewardId,
   type: of.type,
   isMain: of.isMain,
+  directAgentId: of.directAgentId,
   leaderId: of.leaderId,
   participants,
   lastSeq: of.lastSeq,
@@ -284,9 +289,11 @@ const goneInfo = info(
     archived: true,
   },
 );
-const mainMembers = address.includes("new-leader")
-  ? [{ ...member("ben"), sessionId: "session-ben" }]
-  : [member("ada"), member("ben")];
+const mainMembers = direct
+  ? [member("ada")]
+  : address.includes("new-leader")
+    ? [{ ...member("ben"), sessionId: "session-ben" }]
+    : [member("ada"), member("ben")];
 const topicMembers = [member("ben", "working")];
 const freeMembers = [member("ada")];
 const askRow = message("main-site", 3, "system", null, "", {
@@ -395,9 +402,44 @@ const task = (
     updatedAt: now - 3000,
   }) as unknown as BoardTaskView;
 const tasks: BoardTaskView[] = [
-  task("task-main", 480, "Ship the header", "main-site", "site"),
-  task("task-topic", 481, "Price the page", "topic-site", "site"),
+  {
+    ...task("task-main", 480, "Ship the header", "main-site", "site"),
+    ...(direct ? { subtasks: { total: 2, done: 1 } } : {}),
+  },
+  {
+    ...task("task-topic", 481, "Price the page", "topic-site", "site"),
+    assigneeAgentId: direct ? "ben" : "ada",
+  },
   task("task-api", 482, "Write the API", "elsewhere", "api"),
+  ...(direct
+    ? [
+        {
+          ...task("board", 483, "Check the release", "", "site"),
+          conversationId: null,
+          status: "blocked" as const,
+          assigneeAgentId: "ben",
+        },
+        {
+          ...task("sent", 484, "Review the copy", "", "site"),
+          conversationId: null,
+          status: "in_review" as const,
+        },
+        {
+          ...task("layout", 485, "Layout", "main-site", "site"),
+          parentId: "task-main",
+          status: "done" as const,
+        },
+        {
+          ...task("icons", 486, "Icons", "main-site", "site"),
+          parentId: "task-main",
+          assigneeAgentId: "ben",
+        },
+        ...Array.from({ length: 6 }, (_, i) => ({
+          ...task("old-" + i, 410 + i, "Backlog " + i, "main-site", "site"),
+          status: "backlog" as const,
+        })),
+      ]
+    : []),
 ];
 
 const ops = [
@@ -409,6 +451,7 @@ const ops = [
   "conversations.resetContext",
   "conversations.commands",
   "conversations.setGlobalLeader",
+  ...(direct ? ["conversations.openProjectChat"] : []),
   ...(address.includes("global-home")
     ? ["conversations.ensureGlobalLeader"]
     : []),
@@ -436,7 +479,17 @@ function Fixture(props: { skin: PaletteId }) {
   UrlScheme.on("change", () => url.set(UrlScheme.url() ?? ""));
   const projects = signal<ProjectView[]>([
     project("site", { mainConversationId: "main-site" }),
-    project("api"),
+    project(
+      "api",
+      direct
+        ? {
+            directories: [
+              directory("dir-api", "/workspace/api"),
+              { ...directory("dir-sdk", "/workspace/sdk"), position: 1 },
+            ],
+          }
+        : {},
+    ),
     project("bare", {
       leaderAgentId: address.includes("two-empty") ? "ada" : null,
     }),
@@ -583,6 +636,34 @@ function Fixture(props: { skin: PaletteId }) {
       `call:${target}.${action} ${JSON.stringify(payload) ?? ""}`,
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
+    if (target === "conversations" && action === "openProjectChat") {
+      const agentId = String(args.agentId);
+      const projectId = String(args.projectId);
+      const id = "worker-" + projectId + "-" + agentId;
+      const of = info(
+        id,
+        projectId,
+        "Automatic title",
+        { ...projectAbilities, address: false },
+        "project",
+        {
+          stewardId: agentId,
+          leaderId: agentId,
+          directAgentId: agentId,
+        },
+      );
+      const peers = [member(agentId)];
+      const row = summary(of, peers);
+      chats.update((all) => [...all, row]);
+      made.update((all) => ({
+        ...all,
+        [id]: sections(of, peers, [
+          message(of.id, 1, "agent", agentId, "Private chat with " + agentId),
+        ]),
+      }));
+      sync();
+      return { conversation: row } as T;
+    }
     if (target === "conversations" && action === "create") {
       // "refuse-topic": the project's folders were changed elsewhere since this list was read.
       if (address.includes("refuse-topic"))

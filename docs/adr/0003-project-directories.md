@@ -1,6 +1,6 @@
 # ADR-0003 群聊和任务归属一个项目，工作目录可以有多个
 
-- 状态　Accepted
+- 状态　Accepted。项目单聊的工作空间见 [ADR-0005](0005-project-agent-chats.md)。
 - 日期　2026-12-16
 - 相关　[ADR-0002 任务执行会话](0002-task-conversations.md) · [项目与工作目录接口及迁移说明](../project-directories.md)
 

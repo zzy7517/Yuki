@@ -38,6 +38,7 @@ function useGroupsEditable() {
 export function GroupMenu(props: {
   /** Home has a fixed title and stays in the list until the Leader is unbound. */
   pinned?: boolean;
+  history?: boolean;
   group: ConversationSummary;
   /** Where it was asked for, in the row. */
   at: Point;
@@ -132,7 +133,9 @@ export function GroupMenu(props: {
         trigger={<View style={{ width: 1, height: 1 }} />}
       >
         {props.project}
-        <If when={!props.pinned}>
+        <If
+          when={!props.pinned && !props.group.directAgentId && !props.history}
+        >
           <ActionItem
             label={uiText("renameGroupMenu")}
             disabled={!editable()}
@@ -145,11 +148,13 @@ export function GroupMenu(props: {
             />
           </If>
         </If>
-        <ActionItem
-          label={uiText("resetContextMenu")}
-          disabled={!editable()}
-          onSelect={props.onResetContext}
-        />
+        <If when={!props.history}>
+          <ActionItem
+            label={uiText("resetContextMenu")}
+            disabled={!editable()}
+            onSelect={props.onResetContext}
+          />
+        </If>
         <If when={props.onDirectories}>
           <ActionItem
             label={uiText("topicDirectories")}
@@ -391,6 +396,7 @@ export function ResetGroupContext(props: {
   const projectChat = () => hasLeader(host) && props.group.type === "project";
   /** Every agent whose context the clearing reaches: each that took part in the chat. */
   const agents = () => {
+    if (props.group.directAgentId) return [props.group.directAgentId];
     const tookPart = props.group.participants.map((one) => one.agentId);
     const leader = leaderOf(props.group);
     return tookPart.length ? tookPart : leader ? [leader] : [];
@@ -427,7 +433,7 @@ export function ResetGroupContext(props: {
         <Label variant="small" tone="muted">
           {uiText("resetContextBody")}
         </Label>
-        <If when={projectChat()}>
+        <If when={projectChat() && !props.group.directAgentId}>
           <Label variant="small">
             {uiText(
               agents().length > 1 ? "resetSharedFirstMany" : "resetSharedFirst",
@@ -496,6 +502,7 @@ export function ResetGroupContext(props: {
     <If when={shared() ? { topics: shared()! } : undefined} else={ask()}>
       {(asked) => (
         <ResetProjectDialog
+          direct={!!props.group.directAgentId}
           agents={agents()}
           topics={asked().topics}
           phone={!!props.phone}

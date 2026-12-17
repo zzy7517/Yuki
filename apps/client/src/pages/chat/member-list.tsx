@@ -34,6 +34,7 @@ import {
   weight,
 } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
+import { hasProjectChats } from "../../services/project-chats";
 import { hasLeader, occupiedElsewhere } from "../../services/conversation-kind";
 import {
   exactTokens,
@@ -138,8 +139,11 @@ export function ConversationMembers(props: {
         : !projectOf(props.info.projectId)
       : false;
   const projectChat = () => !!props.info && !free();
-  const isLeader = (id: string) =>
-    leaderHost() && projectChat() && id === props.leaderId;
+  const leaderChat = () =>
+    leaderHost() &&
+    projectChat() &&
+    (!hasProjectChats(host) || props.info?.isMain === true);
+  const isLeader = (id: string) => leaderChat() && id === props.leaderId;
   const leaderParticipated = () =>
     props.members.some((member) => isLeader(member.agentId));
   function projectOf(id: string | undefined) {
@@ -195,7 +199,7 @@ export function ConversationMembers(props: {
   return (
     <>
       {/* Who answers by default, and where that is changed. */}
-      <If when={leaderHost() && projectChat() && !leaderParticipated()}>
+      <If when={leaderChat() && !leaderParticipated()}>
         <LeaderRow
           leaderId={props.leaderId ?? null}
           onChange={
@@ -218,11 +222,13 @@ export function ConversationMembers(props: {
         <Label variant="small" tone="muted">
           {uiText(
             // A project's chat keeps who took part as history; it has no members to count.
-            leaderHost() && projectChat()
-              ? "participantsHistory"
-              : props.members.length === 1
-                ? "oneConversationMember"
-                : "conversationMembers",
+            props.info?.directAgentId
+              ? "projectAgent"
+              : leaderHost() && projectChat()
+                ? "participantsHistory"
+                : props.members.length === 1
+                  ? "oneConversationMember"
+                  : "conversationMembers",
             {
               count: props.members.length,
             },
@@ -252,7 +258,13 @@ export function ConversationMembers(props: {
       </If>
       {/* What an agent learns here is known in the project's other topics too, except in a
           topic forked from a reply. */}
-      <If when={leaderHost() && projectChat() ? props.info : undefined}>
+      <If
+        when={
+          !hasProjectChats(host) && leaderHost() && projectChat()
+            ? props.info
+            : undefined
+        }
+      >
         {(info) => (
           <View
             testID="shared-context-note"
@@ -382,13 +394,18 @@ export function ConversationMembers(props: {
                         direct={
                           !props.info?.type
                             ? props.members.length === 1
-                            : free()
+                            : free() || !!props.info.directAgentId
                         }
                         memberUsage={memberUsageOf(entry().agentId)}
                       />
                       <NativeGoal
                         session={session()}
-                        archived={!!props.info?.archived}
+                        archived={
+                          !!props.info?.archived ||
+                          (hasProjectChats(host) &&
+                            projectChat() &&
+                            !props.info?.directAgentId)
+                        }
                       />
                       <MemberStepsToggle
                         session={session()}

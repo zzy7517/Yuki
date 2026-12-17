@@ -385,6 +385,14 @@ function ComposerBody(
     return sticky && sticky !== "everyone" ? sticky : [];
   };
   const target = computed(() => {
+    if (props.type === "project" && !props.group)
+      return {
+        kind: "members" as const,
+        ids: props.leader ? [props.leader] : [],
+        mentions: [],
+        sticky: undefined,
+        nameless: [],
+      };
     const found = addressed();
     if (found) {
       const hold = kept();
@@ -662,6 +670,7 @@ function ComposerBody(
   const commandMatches = () => filtered().slice(page(), page() + 6);
   const routingBlocked = () =>
     props.missingDirectory ||
+    (props.type === "project" && !props.group && !props.leader) ||
     (namedOnly() && !target().ids.length) ||
     nameless().length > 0 ||
     unavailable().length > 0 ||

@@ -203,8 +203,7 @@ interface TaskRunnerDeps extends ReportDelivery {
  * - **A run that starts the work waits for the task's dependencies** (its first run, a rerun:
  *   `waitsForDeps`). A comment's wake and a reviewer's answer do not.
  * - **A run ends with `finish_task`.** The executor calls it to say what it did: the task moves to
- *   review (or `blocked`), its summary is a comment, and the same words are posted in the
- *   conversation the task came from, as the agent. A run that goes quiet without it is reminded
+ *   review (or `blocked`) and its summary is kept on the task timeline. A run that goes quiet without it is reminded
  *   once, then fails. A failure and an interruption move the task's status not at all.
  * - **A run can ask the user** (`tasks/questions.ts`). `ask_user` puts the task in `blocked` and
  *   ends the run as a completed one. Native questions wait in the running turn.
@@ -216,7 +215,7 @@ interface TaskRunnerDeps extends ReportDelivery {
  *   is a prompt: it wakes the executor with another run, in the session the task already has, so it
  *   carries on from what it did rather than learning the project again. A task that is not worked
  *   on any more (`backlog`, `done`, `cancelled`) only records the comment.
- * - **Review.** When reactToResults is on, finish_task can ask the task's creator to
+ * - **Review.** In free chats with reactToResults enabled, finish_task can ask the task's creator to
  *   review the result. Chat input only reaches the executor.
  * - **Stopping.** Interrupting a run stops its session; so does moving the task to done or
  *   cancelled. A restart ends the runs it interrupted as failures that say so; queued runs wait.
@@ -687,7 +686,7 @@ export class TaskRunner implements TaskRuns {
 
   /**
    * The executor says it is done (or stuck). The summary becomes a comment, the task moves to
-   * review, and the same words are posted in the conversation the task came from, as the agent.
+   * review or blocked. Project chats do not receive a copy or wake the task creator.
    * Returns what to tell the model, or throws what it should hear as an error.
    */
   async submit(runId: string, submission: Submission): Promise<string> {

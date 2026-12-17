@@ -11,7 +11,8 @@ export interface Submission {
 
 export interface ReportDelivery {
   agents: { get(id: string): { name: string } | undefined };
-  /** The result goes where the task came from, in the executor's name. */
+  /** Only a free chat still receives a copy and can opt into follow-up. */
+  isFreeChat: (conversationId: string) => boolean;
   post: (input: {
     conversationId: string;
     agentId: string;
@@ -33,7 +34,7 @@ export function deliverReport(
   canReview: boolean,
 ) {
   const conversationId = task.originConversationId;
-  if (conversationId === null) return;
+  if (conversationId === null || !deps.isFreeChat(conversationId)) return;
   try {
     deps.post({
       conversationId,

@@ -319,17 +319,7 @@ async function topic(
   name: string,
   directoryIds?: string[],
 ) {
-  const { conversation } = await world.call<ConversationResults["create"]>(
-    "conversations",
-    "create",
-    {
-      projectId,
-      name,
-      ...(directoryIds === undefined ? {} : { directoryIds }),
-    },
-  );
-  world.client.wire.subscribe(`conversations.${conversation.id}`);
-  return conversation;
+  return world.legacyTopic(projectId, name, directoryIds);
 }
 
 /** One project led by Ada with its main chat said hello to, and the agents asked in the tests. */
@@ -687,13 +677,13 @@ describe("a topic forked from a reply", () => {
     const p = await ledProject(world, bob.id);
     const main = await toMain(world, p.id, "hello P");
     const instance = world.host.product.sessions.contextOf(p.id, bob.id)!;
-    const forked = await world.call<{ conversationId: string }>(
-      "sessions",
-      "fork",
-      { session: instance.id, name: "Branch" },
+    await refused(
+      world.call("sessions", "fork", { session: instance.id, name: "New" }),
+      "fork_unavailable",
     );
-    const branch = forked.conversationId;
-    world.client.wire.subscribe(`conversations.${branch}`);
+    const branch = (
+      await world.legacyTopic(p.id, "Branch", undefined, [bob.id], true)
+    ).id;
     const first = await world.send({
       conversationId: branch,
       text: "said in the branch",
@@ -742,14 +732,9 @@ describe("a topic forked from a reply", () => {
     const main = await toMain(world, p.id, "hello P");
     const r = await ledProject(world, cal.id, folder());
     await toMain(world, r.id, "hello R");
-    const instance = world.host.product.sessions.contextOf(p.id, bob.id)!;
-    const forked = await world.call<{ conversationId: string }>(
-      "sessions",
-      "fork",
-      { session: instance.id, name: "Branch" },
-    );
-    const branch = forked.conversationId;
-    world.client.wire.subscribe(`conversations.${branch}`);
+    const branch = (
+      await world.legacyTopic(p.id, "Branch", undefined, [bob.id], true)
+    ).id;
 
     // From the branch, Bob asks Cal, whose answer takes its time.
     const asking = await world.send({
@@ -807,14 +792,9 @@ describe("a topic forked from a reply", () => {
     const p = world.projects().find((one) => one.id === project.id)!;
     const [dirA, dirB] = (p.directories ?? []).map((one) => one.id);
     await toMain(world, p.id, "ALPHA is the convention");
-    const instance = world.host.product.sessions.contextOf(p.id, bob.id)!;
-    const forked = await world.call<{ conversationId: string }>(
-      "sessions",
-      "fork",
-      { session: instance.id, name: "Branch" },
-    );
-    const branch = forked.conversationId;
-    world.client.wire.subscribe(`conversations.${branch}`);
+    const branch = (
+      await world.legacyTopic(p.id, "Branch", undefined, [bob.id], true)
+    ).id;
     await say(world, branch, "FORKONLY words of the branch");
 
     // A topic that starts in the other directory gets another instance of the context, told what

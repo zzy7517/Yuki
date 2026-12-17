@@ -137,7 +137,7 @@ describe("the migration that pulls a project apart from a directory", () => {
       expect(
         db
           .prepare(
-            "SELECT conversation_id, directory_id, position FROM conversation_directory ORDER BY conversation_id, position",
+            "SELECT conversation_id, directory_id, position FROM effective_conversation_directory ORDER BY conversation_id, position",
           )
           .all(),
       ).toEqual([

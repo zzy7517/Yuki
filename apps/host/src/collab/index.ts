@@ -5,7 +5,7 @@
  * What one turn asks is a row (`AgentRequests`) before any turn is started, and the answer is a
  * row before the one who asked is woken. Between them the one asked has a turn of its own in the
  * project it answers for — its context there, one at a time with whatever else it does in the
- * project (`Engine.speakFor`) — and in no chat's timeline. A project with a main chat gets one
+ * project (`Engine.speakFor`) — and in no chat's timeline. The recipient's direct chat, when present, gets one
  * folded line saying a request arrived; the one who asked gets one folded line and a turn of its
  * own in the chat it asked from when the answer comes. Nothing here makes a chat, wakes an agent
  * that is working elsewhere, or waits on an answer.
@@ -143,16 +143,18 @@ export class AgentCollaboration {
     try {
       const target = this.deps.agents.require(request.toAgentId);
       const project = this.deps.projects.require(request.toProjectId);
-      const main = this.deps.engine.conversations.mainOf(project.id);
-      // The record where the person reads it: the project's main chat, when it has one. Nothing
-      // is made for it.
-      if (main !== undefined)
+      const direct = this.deps.engine.conversations.directOf(
+        project.id,
+        target.id,
+      );
+      // Keep the request in the recipient's own chat. Never create a chat to log a request.
+      if (direct !== undefined)
         this.deps.engine.note(
-          main.id,
+          direct.id,
           `${this.#asker(request)} asked ${target.name} (${request.kind}): ${clip(request.text)}`,
           { event: "agent_request", requestId: id },
         );
-      this.requests.placed(id, main?.id ?? null);
+      this.requests.placed(id, direct?.id ?? null);
       outcome = await this.deps.engine.speakFor(
         target.id,
         { project },

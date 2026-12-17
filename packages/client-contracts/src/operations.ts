@@ -75,6 +75,7 @@ export const OPERATION_ACTIONS = {
   channels: ["pair", "confirmPair", "add", "update", "remove", "setEnabled"],
   conversations: [
     "create",
+    "openProjectChat",
     "setSettings",
     "regenerateName",
     "tryTitle",

@@ -232,7 +232,10 @@ describe("the migration that gives a project one Leader and an agent one context
         ).integrity_check,
       ).toBe("ok");
       // The next start, with the migration as it ships, takes on that database as it would have.
-      expect(applyMigrations(db, shipped)).toEqual(["0038-project-leader"]);
+      expect(applyMigrations(db, shipped)).toEqual([
+        "0038-project-leader",
+        "0039-project-direct",
+      ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);
     } finally {
@@ -487,6 +490,85 @@ describe("the migration that gives a project one Leader and an agent one context
           .get(),
       ).toEqual({ n: 0 });
       expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("project direct conversations", () => {
+  it("keeps the matching main chat in preference to a topic and reuses each unique one-agent history", () => {
+    const db = oldHost();
+    try {
+      applyMigrations(db, shipped.slice(0, at("0039-project-direct")));
+      db.exec("UPDATE conversation SET main=1 WHERE id='c1'");
+      const was = counts(db);
+      applyMigrations(db, shipped);
+      expect(counts(db)).toEqual(was);
+      expect(
+        db
+          .prepare(
+            "SELECT id,direct_agent_id,main FROM conversation WHERE direct_agent_id IS NOT NULL ORDER BY id",
+          )
+          .all(),
+      ).toEqual([
+        { id: "c1", direct_agent_id: "ada", main: 1 },
+        { id: "d1", direct_agent_id: "ada", main: 0 },
+        { id: "d2", direct_agent_id: "bob", main: 0 },
+      ]);
+      db.exec("UPDATE project SET leader_agent_id='bob' WHERE id='p_two'");
+      expect(
+        db
+          .prepare(
+            "SELECT id FROM conversation WHERE project_id='p_two' AND main=1",
+          )
+          .get(),
+      ).toEqual({ id: "d2" });
+      expect(() =>
+        db.exec("UPDATE conversation SET direct_agent_id='ada' WHERE id='c2'"),
+      ).toThrow(/unique/i);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("leaves ambiguous, multi-agent, forked and channel-bound timelines as history", () => {
+    const db = oldHost();
+    try {
+      applyMigrations(db, shipped.slice(0, at("0039-project-direct")));
+      db.exec(`
+        UPDATE conversation SET main=1 WHERE id='d1';
+        INSERT INTO participant(conversation_id,agent_id,last_seq,invited_at) VALUES ('d1','bob',0,0);
+        UPDATE conversation SET own_context=1 WHERE id='d2';
+        UPDATE channel SET conversation_id='c1';
+        UPDATE channel_chat SET conversation_id='c2';
+      `);
+      const was = counts(db);
+      applyMigrations(db, shipped);
+      expect(counts(db)).toEqual(was);
+      expect(
+        db
+          .prepare(
+            "SELECT id FROM conversation WHERE main=1 OR direct_agent_id IS NOT NULL",
+          )
+          .all(),
+      ).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not pick a winner between two matching topics", () => {
+    const db = oldHost();
+    try {
+      applyMigrations(db, shipped);
+      expect(
+        db
+          .prepare(
+            "SELECT id FROM conversation WHERE project_id='p_one' AND direct_agent_id IS NOT NULL",
+          )
+          .all(),
+      ).toEqual([]);
     } finally {
       db.close();
     }

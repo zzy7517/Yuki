@@ -31,6 +31,10 @@ import {
 import { ChatGreeting } from "./conversation-timeline";
 import { Message } from "./message";
 import { deliveries, outgoingRow } from "./outbox";
+import {
+  hasProjectChats,
+  projectChatLocation,
+} from "../../services/project-chats";
 import { ProjectNotices } from "./project-notices";
 import {
   projectRecipients,
@@ -139,7 +143,9 @@ export function ProjectMainChat(props: {
     />
   );
   const leader = () => project().leaderAgentId ?? null;
-  const addressable = computed(() => projectRecipients(host, project()));
+  const addressable = computed(() =>
+    hasProjectChats(host) ? undefined : projectRecipients(host, project()),
+  );
   return (
     <View style={{ ...row, ...grow, alignItems: "stretch" }}>
       <View style={grow}>
@@ -213,9 +219,11 @@ export function ProjectMainChat(props: {
               <ChatGreeting
                 agentId={id()}
                 directory={
-                  project().directories?.length === 0
-                    ? undefined
-                    : project().display
+                  hasProjectChats(host)
+                    ? projectChatLocation(project())
+                    : project().directories?.length === 0
+                      ? undefined
+                      : project().display
                 }
               />
             )}
@@ -231,7 +239,7 @@ export function ProjectMainChat(props: {
           name={project().name}
           members={[]}
           leader={leader()}
-          group
+          group={!hasProjectChats(host)}
           type="project"
           projectId={project().id}
           directoryId={project().directories?.[0]?.id}

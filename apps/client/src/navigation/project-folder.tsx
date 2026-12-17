@@ -1,3 +1,4 @@
+import { projectChatLocation } from "../services/project-chats";
 import type { ChatFolder } from "./project-tree";
 import type { groupRowsDrag } from "./group-drag";
 import type { JSX } from "nsh";
@@ -45,6 +46,7 @@ export function RunningChats(props: { count?: number }) {
 
 /** The fold's arrow, a target of its own: the name beside it opens the chat, not the fold. */
 function FoldArrow(props: {
+  phone?: boolean;
   open: boolean;
   name: string;
   onPress: () => void;
@@ -64,8 +66,8 @@ function FoldArrow(props: {
       hoverStyle={{ backgroundColor: c().selected }}
       focusVisibleStyle={focusRing(c())}
       style={{
-        width: control.sm,
-        height: control.sm,
+        width: props.phone ? control.touch : control.sm,
+        height: props.phone ? control.touch : control.sm,
         alignItems: "center",
         justifyContent: "center",
         flexShrink: 0,
@@ -92,6 +94,8 @@ export function ProjectHeading(props: {
   /** This host has the main chat: the row is it. */
   asChat: boolean;
   hasTopics: boolean;
+  direct?: boolean;
+  phone?: boolean;
   /** The main chat's id, once the project has one: the row is selected while that chat is open,
    * or while the project's main chat is open before it has a chat (`project`). A topic of the
    * project open, the row is not: the topic's own row is. */
@@ -124,7 +128,7 @@ export function ProjectHeading(props: {
     uiText(free() || !props.asChat ? "chatNewInProject" : "newTopicIn", {
       project: props.folder.name,
     });
-  const fold = () => foldProjects([id()], props.open);
+  const fold = () => foldProjects([id()], props.open, props.direct);
   const face = (children?: JSX.Element) => (
     <View
       ref={(node) => props.drag.register(id(), node)}
@@ -135,7 +139,12 @@ export function ProjectHeading(props: {
           ? { selected: current() }
           : { expanded: props.open, selected: current() }
       }
-      tooltip={hint(props.folder.project?.display, c)}
+      tooltip={hint(
+        props.direct
+          ? projectChatLocation(props.folder.project)
+          : props.folder.project?.display,
+        c,
+      )}
       onPress={live() ? () => props.onOpenProject?.(id()) : fold}
       onPressDown={held.onPressDown}
       onPanStart={draggable() ? held.onPanStart : undefined}
@@ -203,7 +212,7 @@ export function ProjectHeading(props: {
       onFocusOut={() => focused.set(false)}
       style={{
         ...row,
-        height: space[32],
+        height: props.phone ? control.touch : space[32],
         flexShrink: 0,
         paddingRight: space[16] - (control.sm - icon.sm) / 2,
         backgroundColor: current() ? c().selected : "transparent",
@@ -225,6 +234,7 @@ export function ProjectHeading(props: {
           else={<View style={{ width: control.sm, flexShrink: 0 }} />}
         >
           <FoldArrow
+            phone={props.phone}
             open={props.open}
             name={props.folder.name}
             onPress={fold}
@@ -233,7 +243,7 @@ export function ProjectHeading(props: {
         {face()}
       </If>
       {/* A project's row offers its topic folded or open; a heading that only folds, open. */}
-      <If when={props.open || live()}>{topic()}</If>
+      <If when={!props.direct && (props.open || live())}>{topic()}</If>
       <If when={!free() && props.onManageProject}>
         <ActionMenu
           label={uiText("projectActions")}
@@ -241,16 +251,18 @@ export function ProjectHeading(props: {
           icon="more"
           iconSize={icon.sm}
           triggerStyle={{
-            minWidth: control.sm,
-            width: control.sm,
-            height: control.sm,
+            minWidth: props.phone ? control.touch : control.sm,
+            width: props.phone ? control.touch : control.sm,
+            height: props.phone ? control.touch : control.sm,
             paddingHorizontal: 0,
           }}
         >
-          <ActionItem
-            label={uiText("newTopicIn", { project: props.folder.name })}
-            onSelect={() => props.onCreate(id())}
-          />
+          <If when={!props.direct}>
+            <ActionItem
+              label={uiText("newTopicIn", { project: props.folder.name })}
+              onSelect={() => props.onCreate(id())}
+            />
+          </If>
           <ActionItem
             label={uiText("manageProject")}
             onSelect={() => props.onManageProject?.(id())}

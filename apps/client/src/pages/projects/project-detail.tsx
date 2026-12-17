@@ -47,6 +47,12 @@ import { ProjectSkills } from "./project-skills";
 import { LeaderSelect } from "../../components/leader-select";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { CollaborationList } from "../chat/agent-request";
+import {
+  hasProjectChats,
+  projectContacts,
+  projectChatTitle,
+  projectHistory,
+} from "../../services/project-chats";
 import { hasLeader } from "../../services/conversation-kind";
 import { rememberLeader } from "../../services/leader";
 import { problemText } from "../../services/problem-text";
@@ -97,6 +103,7 @@ export function ProjectDetail(props: {
   onOpenConversation: (id: string) => void;
   /** A topic made in this project, from its page. */
   onNewTopic: (projectId: string) => void;
+  onOpenContact?: (projectId: string, agentId: string) => void;
   /** The project's main chat opened (the Leader version's host). */
   onOpenMainChat?: (projectId: string) => void;
   /**
@@ -820,7 +827,8 @@ export function ProjectDetail(props: {
                 <ProjectGroups
                   phone={phone()}
                   groups={groups()}
-                  projectId={project().id}
+                  project={project()}
+                  onOpenContact={props.onOpenContact}
                   onOpen={props.onOpenConversation}
                   onNewGroup={() => props.onNewTopic(project().id)}
                 />
@@ -936,7 +944,8 @@ function PropertyRow(props: { label: string; value: string }) {
  */
 function ProjectGroups(props: {
   phone: boolean;
-  projectId: string;
+  project: ProjectView;
+  onOpenContact?: (projectId: string, agentId: string) => void;
   groups: ConversationSummary[];
   onOpen: (id: string) => void;
   onNewGroup: () => void;
@@ -944,6 +953,11 @@ function ProjectGroups(props: {
   const c = colors();
   const host = useHost();
   const leaderHost = () => hasLeader(host);
+  const direct = () => hasProjectChats(host);
+  const available = () =>
+    projectContacts(host, props.project, props.groups).filter(
+      (person) => !person.chat,
+    );
   return (
     <View
       style={{
@@ -955,18 +969,38 @@ function ProjectGroups(props: {
         paddingBottom: space[32],
       }}
     >
-      <View style={{ ...row, alignItems: "center", gap: space[8] }}>
-        <Button
-          label={uiText(leaderHost() ? "newTopic" : "projectNewGroup")}
-          tone="primary"
-          icon="plus"
-          size={props.phone ? control.touch : control.md}
-          onPress={props.onNewGroup}
-        />
-      </View>
-      <If when={props.groups.length === 0}>
+      <If when={!direct()}>
+        <View style={{ ...row, alignItems: "center", gap: space[8] }}>
+          <Button
+            label={uiText(leaderHost() ? "newTopic" : "projectNewGroup")}
+            tone="primary"
+            icon="plus"
+            size={props.phone ? control.touch : control.md}
+            onPress={props.onNewGroup}
+          />
+        </View>
+      </If>
+      <Each of={available()} key={(person) => person.agentId}>
+        {(person) => (
+          <Button
+            label={uiText("chatWithAgent", { name: person().name })}
+            icon="chat"
+            size={props.phone ? control.touch : control.md}
+            onPress={() =>
+              props.onOpenContact?.(props.project.id, person().agentId)
+            }
+          />
+        )}
+      </Each>
+      <If when={props.groups.length === 0 && !available().length}>
         <Label variant="small" tone="muted">
-          {uiText(leaderHost() ? "projectChatsEmpty" : "projectGroupsEmpty")}
+          {uiText(
+            direct()
+              ? "projectNoChats"
+              : leaderHost()
+                ? "projectChatsEmpty"
+                : "projectGroupsEmpty",
+          )}
         </Label>
       </If>
       <View style={{ borderWidth: 1, borderColor: c().border }}>
@@ -974,7 +1008,7 @@ function ProjectGroups(props: {
           {(one, index) => (
             <View
               role="button"
-              accessibilityLabel={one().name}
+              accessibilityLabel={projectChatTitle(host, one())}
               accessibilityDescription={one().preview}
               accessibilityState={{ disabled: one().archived }}
               onPress={() => props.onOpen(one().id)}
@@ -996,25 +1030,27 @@ function ProjectGroups(props: {
               <Icon name="folder" size={icon.md} tone="muted" />
               <View style={{ ...grow, minWidth: 0, gap: space[2] }}>
                 <Label weight={weight.strong} lines={1}>
-                  {one().name}
+                  {projectChatTitle(host, one())}
                 </Label>
                 <Label variant="small" tone="muted" lines={1}>
                   {one().preview || uiText("projectGroupsNoMessages")}
                 </Label>
               </View>
               <Label variant="caption" tone="muted" lines={1}>
-                {one().isMain
-                  ? uiText("mainChat")
-                  : // Who took part in a topic is history on this host's version, not a count of
-                    // members; an older host's chats have members.
-                    leaderHost()
-                    ? ""
-                    : uiText(
-                        one().participants.length === 1
-                          ? "projectGroupsMembersOne"
-                          : "projectGroupsMembers",
-                        { count: one().participants.length },
-                      )}
+                {projectHistory(host, one())
+                  ? uiText("projectHistory")
+                  : one().isMain
+                    ? uiText("mainChat")
+                    : // Who took part in a topic is history on this host's version, not a count of
+                      // members; an older host's chats have members.
+                      leaderHost()
+                      ? ""
+                      : uiText(
+                          one().participants.length === 1
+                            ? "projectGroupsMembersOne"
+                            : "projectGroupsMembers",
+                          { count: one().participants.length },
+                        )}
               </Label>
             </View>
           )}

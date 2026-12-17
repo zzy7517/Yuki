@@ -1,6 +1,6 @@
 # ADR-0004 项目只有一位 Leader，聊天是话题，智能体在一个项目里共用一份上下文
 
-- 状态　Accepted
+- 状态　Accepted。项目话题、点名路由和目录选择已由 [ADR-0005](0005-project-agent-chats.md) 取代。
 - 日期　2026-12-17
 - 相关　[ADR-0001 运行中默认 steering](0001-default-steer-while-running.md) · [ADR-0002 任务执行会话](0002-task-conversations.md) · [ADR-0003 项目与工作目录](0003-project-directories.md) · [接口、数据与不变量](../project-leader.md)
 

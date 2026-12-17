@@ -1676,6 +1676,15 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       respond(client, id, {
         cancelled: services.cancelPlace(text(params, "callId")),
       }),
+    "project.workspace": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.projectWorkspace(
+          text(params, "projectId"),
+          params.directories,
+        ),
+      ),
     "repos.scan": async (client, id, params) =>
       respond(client, id, await services.reposScan(params.path)),
     "repos.root": async (client, id, params) =>

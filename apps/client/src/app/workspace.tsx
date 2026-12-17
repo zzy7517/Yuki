@@ -45,6 +45,7 @@ import { CommandPalette } from "../components/command-palette";
 import { useModels } from "../components/model-select";
 import { fade, fadeIn, motion, passing, pushed } from "../components/motion";
 import { projectsOf } from "../services/bindings";
+import { hasProjectChats, projectChatTitle } from "../services/project-chats";
 import { ChatList } from "../navigation/chat-list";
 import { setChatOpener } from "../services/chat-opener";
 import {
@@ -462,7 +463,41 @@ export function Workspace(props: {
   const topicFolders = signal<{ project?: string; topic?: string } | undefined>(
     undefined,
   );
+  /** One chat per project and agent. A late answer cannot take over later navigation. */
+  let openingContact = 0;
+  const currentLocation = () => [
+    page(),
+    conversation(),
+    projectChat(),
+    task(),
+    settings(),
+    mobileOpen(),
+    managed()?.id,
+  ];
+  async function openContact(projectId: string, agentId: string) {
+    const request = ++openingContact;
+    const from = currentLocation();
+    const stillHere = () =>
+      request === openingContact &&
+      currentLocation().every((part, index) => part === from[index]);
+    try {
+      const result = await host.call("conversations", "openProjectChat", {
+        projectId,
+        agentId,
+      });
+      if (!stillHere()) return;
+      open(result.conversation.id);
+    } catch (problem) {
+      if (stillHere())
+        showToast({
+          title: uiText("chatDidNotOpen"),
+          body: problemText(problem, host.names),
+          tone: "red",
+        });
+    }
+  }
   async function newTopic(projectId: string) {
+    if (hasProjectChats(host)) return openProject(projectId);
     const project = host.projects().find((entry) => entry.id === projectId);
     if (!project || startingTopic()) return;
     if (host.state().ops.length > 0 && !host.can("conversations.create")) {
@@ -513,6 +548,7 @@ export function Workspace(props: {
    * first message; on an older host the project's page opens.
    */
   function openProject(projectId: string) {
+    openingContact++;
     if (!hasLeader(host)) {
       manage({ id: projectId, n: Date.now() });
       return;
@@ -729,6 +765,7 @@ export function Workspace(props: {
     if (page() === "chat" && (!phone() || mobileOpen())) link("chat", made);
   }
   function open(id: string) {
+    openingContact++;
     openTask("");
     page.set("chat");
     if (narrowTree()) narrowCollapsed.set(true);
@@ -970,8 +1007,15 @@ export function Workspace(props: {
     page() === "chat" &&
     !settings() &&
     (!phone() || mobileOpen());
+  const listStatus = () =>
+    phone() &&
+    page() === "chat" &&
+    !settings() &&
+    !mobileOpen() &&
+    hasProjectChats(host);
   const inlineStatus = () =>
-    phone() && viewingChat() && Boolean(pendingPage() || conversation());
+    listStatus() ||
+    (phone() && viewingChat() && Boolean(pendingPage() || conversation()));
   const chat = () => (
     <If
       when={pendingPage()}
@@ -1120,6 +1164,7 @@ export function Workspace(props: {
                   page() === "chat" && !settings() ? conversation() : ""
                 }
                 onConversation={open}
+                onOpenContact={openContact}
                 onGlobalLeader={openGlobalLeader}
                 onCreate={createChat}
                 onArchived={leaveArchived}
@@ -1173,6 +1218,7 @@ export function Workspace(props: {
                 }
               >
                 <ChatList
+                  phoneStatus={listStatus() ? status : undefined}
                   width={
                     windowSize().width < sizes.wideListAt
                       ? narrowListWidth
@@ -1181,6 +1227,7 @@ export function Workspace(props: {
                   layout={props.layout}
                   selected={conversation()}
                   onConversation={open}
+                  onOpenContact={openContact}
                   onGlobalLeader={openGlobalLeader}
                   onCreate={createChat}
                   onArchived={leaveArchived}
@@ -1233,6 +1280,7 @@ export function Workspace(props: {
                   openProject={managed()}
                   onOpenConversation={open}
                   onOpenProject={openProject}
+                  onOpenContact={openContact}
                   onNewTopic={newTopic}
                   onCreateAgent={(machineId, made) =>
                     createAgent(machineId, (agent) => {
@@ -1505,7 +1553,7 @@ export function Workspace(props: {
                 )
                 .map((one) => ({
                   id: one.id,
-                  name: one.name,
+                  name: projectChatTitle(host, one),
                   projects: projectsOf(one).map((id) => names.get(id) ?? ""),
                   unread: one.archived ? 0 : one.unread,
                 }));

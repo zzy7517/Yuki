@@ -21,6 +21,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -397,6 +398,18 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
           agentIds: [far.id],
         },
       );
+      world.client.wire.subscribe(`conversations.${conversation.id}`);
+      const sent = await world.send({
+        conversationId: conversation.id,
+        text: "Which repositories are linked?",
+      });
+      await world.settled(conversation.id, sent.replies[0]!.id, "done");
+      const cwd = world.core(await world.session(conversation.id, far.id))!
+        .cwd!;
+      expect(dirname(cwd)).toBe(join(lab.home, ".yuki-remote", "projects"));
+      expect(realpathSync(join(cwd, "repo"))).toBe(realpathSync(web.path));
+      expect(realpathSync(join(cwd, "api"))).toBe(realpathSync(api.path));
+      expect(existsSync(join(world.dataDir, "projects"))).toBe(false);
       const made = await world.call<TaskResults["create"]>("tasks", "create", {
         conversationId: conversation.id,
         tasks: [{ title: "Both", assignee: far.id }],
@@ -1047,7 +1060,9 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       const far = await farAgent(world, host.machineId);
       // The first chat of the project names the agent its Leader; the second is another chat of it.
       const main = await world.conversation(project.id, [far.id]);
-      const side = await world.conversation(project.id, [far.id]);
+      const side = await world.legacyTopic(project.id, "Earlier", undefined, [
+        far.id,
+      ]);
       const engine = world.host.product.engine;
       const working = await world.send({
         conversationId: main.id,
@@ -1745,6 +1760,13 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       await refused(
         world.call<ConversationResults["invite"]>("conversations", "invite", {
           conversationId: conversation.id,
+          agentId: ada.id,
+        }),
+        "one_agent",
+      );
+      await refused(
+        world.call("conversations", "openProjectChat", {
+          projectId: project.id,
           agentId: ada.id,
         }),
         "agent_other_machine",

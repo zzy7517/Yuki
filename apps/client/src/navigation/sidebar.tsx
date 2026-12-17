@@ -465,6 +465,7 @@ export function DesktopSidebar(
           selected={selectedChat()}
           locate={locate()}
           onConversation={props.onConversation}
+          onOpenContact={props.onOpenContact}
           onGlobalLeader={props.onGlobalLeader}
           onCreate={props.onCreate}
           onArchived={props.onArchived}
