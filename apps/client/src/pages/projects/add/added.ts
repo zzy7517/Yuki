@@ -76,7 +76,7 @@ export function useAddProject() {
       path: folder.path,
       ...(leaderAgentId ? { leaderAgentId } : {}),
     });
-    if (leaderAgentId) rememberLeader(leaderAgentId);
+    if (leaderAgentId) rememberLeader(host, leaderAgentId);
     toastAdded(result.project, result.existed, remote(machineId));
     // Remembered as used, so that what is made new is offered beside it; nothing turns on this.
     if (host.can("places.remember"))

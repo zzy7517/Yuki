@@ -6,9 +6,7 @@ import type {
   CaptainOperationView,
   GlobalLeaderView,
   InteractionView,
-  MachineView,
   MessageView,
-  OccupancyView,
   ProjectView,
 } from "@eta/client-contracts";
 import type { JSX, Signal, ViewRef } from "nsh";
@@ -91,7 +89,7 @@ import { RemoveMember } from "./remove-member";
 import { MemberInspect } from "./run/member-inspect";
 import { RunPanel } from "./run/run-panel";
 import {
-  addressableAgents,
+  projectRecipients,
   hasLeader,
   isProjectChat,
   leaderOf,
@@ -285,26 +283,7 @@ export function Conversation(props: {
   const addressable = computed((): AddressableAgent[] | undefined => {
     const one = project();
     if (!one || !leaderHost() || !capabilities().group) return undefined;
-    const busyAt = new Map(
-      (host.section<OccupancyView[]>("conversations", "occupied") ?? [])
-        .filter(
-          (at) => at.projectId === one.id && at.conversationId !== props.id,
-        )
-        .map((at) => [at.agentId, at.conversationId] as const),
-    );
-    return addressableAgents(
-      host.people(),
-      one.machineId,
-      host
-        .list<MachineView>("machines")
-        .find((machine) => machine.kind === "primary")?.id,
-    ).map((agent) => ({
-      id: agent.id,
-      name: agent.name,
-      busyIn: busyAt.has(agent.id)
-        ? (host.conversation(busyAt.get(agent.id))?.name ?? "")
-        : undefined,
-    }));
+    return projectRecipients(host, one, props.id);
   });
   // The requests between agents a timeline row may be about, kept current while the chat is open.
   follow(() => (host.can("collaboration.list") ? "collaboration" : undefined));

@@ -8,6 +8,7 @@ import { Spinner } from "../../components/spinner";
 import { StatusDot } from "../../components/status-dot";
 import { avatar, control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { openChat } from "../../services/chat-opener";
 import { useHost } from "../../services/host";
 import type { AddressableAgent } from "./composer";
 
@@ -67,8 +68,10 @@ export function ComposerRecipients(props: {
   agents: AddressableAgent[];
   /** The Leader: the recipient while nobody else is named. */
   leader?: string | null;
-  /** The Leader is working in another chat of this project: that chat's name. */
-  leaderBusyIn?: string;
+  occupied?:
+    | { name: string; chat: string; topic?: string | undefined }
+    | undefined;
+  unavailable?: boolean;
   /** "Everyone" (every agent of the chat) is a choice; it is not where anyone can be named. */
   everyone?: boolean;
   mentions: string[] | null;
@@ -84,7 +87,6 @@ export function ComposerRecipients(props: {
 }) {
   const skin = Skin();
   const c = colors();
-  const host = useHost();
   const expanded = signal(false);
   const collapsed = () =>
     props.tablet && props.agents.length > 3 && !expanded();
@@ -96,11 +98,8 @@ export function ComposerRecipients(props: {
   const more = () => content() - offset() - viewport() > 1;
   const everyone = () =>
     props.everyone === true && props.mentions?.length === props.agents.length;
-  /** The Leader alone is addressed, and is working in another topic of this project. */
-  const leaderBusy = () =>
-    !!props.leaderBusyIn &&
-    props.recipients.length === 1 &&
-    props.recipients[0] === props.leader;
+  const waiting = () =>
+    !!props.waitsFor || !!props.occupied || props.unavailable;
   const runningIn = (id: string) =>
     props.running.find((entry) => entry.id === id);
   return (
@@ -293,30 +292,44 @@ export function ComposerRecipients(props: {
           />
         </If>
       </View>
-      <View style={{ ...row, gap: space[4] }}>
-        <StatusDot
-          color={props.waitsFor || leaderBusy() ? c().blue : c().green}
-        />
+      <View style={{ ...row, gap: space[4], flexShrink: 1, minWidth: 0 }}>
+        <StatusDot color={waiting() ? c().blue : c().green} />
         <Label
+          style={{ flexShrink: 1, minWidth: 0 }}
+          lines={2}
           variant="small"
-          tone={props.waitsFor || leaderBusy() ? "blue" : "mutedInk"}
+          tone={waiting() ? "blue" : "mutedInk"}
         >
-          {props.waitsFor
-            ? uiText("waitsUntilFinishes", { names: props.waitsFor })
-            : leaderBusy() && props.leaderBusyIn
-              ? uiText("leaderBusyLine", {
-                  name: host.agent(props.leader)?.name ?? uiText("agent"),
-                  chat: props.leaderBusyIn,
-                })
-              : props.names
-                ? uiText(
-                    props.recipients.length > 1
-                      ? "recipientsReply"
-                      : "recipientReplies",
-                    { names: props.names },
-                  )
-                : uiText("chooseWhoShouldReply")}
+          {props.unavailable
+            ? uiText("chooseWhoShouldReply")
+            : props.occupied
+              ? props.occupied.chat
+                ? uiText("recipientBusyLine", {
+                    name: props.occupied.name,
+                    chat: props.occupied.chat,
+                  })
+                : uiText("agentBusyOneTitle", { names: props.occupied.name })
+              : props.waitsFor
+                ? uiText("waitsUntilFinishes", { names: props.waitsFor })
+                : props.names
+                  ? uiText(
+                      props.recipients.length > 1
+                        ? "recipientsReply"
+                        : "recipientReplies",
+                      { names: props.names },
+                    )
+                  : uiText("chooseWhoShouldReply")}
         </Label>
+        <If when={props.occupied?.topic}>
+          {(id) => (
+            <Button
+              size={control.sm}
+              tone="ghost"
+              label={uiText("openTopic")}
+              onPress={() => openChat(id())}
+            />
+          )}
+        </If>
       </View>
     </View>
   );

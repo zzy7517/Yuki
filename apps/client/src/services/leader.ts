@@ -7,50 +7,59 @@ import { effect, signal, Storage } from "nsh";
 import { agentsForMachine, pickAgentForMachine } from "./agent-machine";
 import { useHost } from "./host";
 
-/*
- * The Leader a new project opens with. It is chosen for the project's machine: an agent and the
- * project have to share one. The last choice made on this device is kept, so the next project
- * on the same machine opens on the same agent until another is chosen.
- */
-
-const key = "yuki.last-leader.v1";
-
-const remembered = signal<string | undefined>(undefined);
-let loaded = false;
-let chosen = false;
-
-function load() {
-  if (loaded) return;
-  loaded = true;
+// Agents and machine IDs belong to a host. Only the old, unscoped preference
+// is shared as a fallback, and the picker still validates it against candidates.
+const preferences = new Map<string, ReturnType<typeof createPreference>>();
+function createPreference(key: string) {
+  const read = signal<string | undefined>(undefined);
+  let chosen = false;
   void Storage.getItem(key)
-    .then((raw) => {
-      // A choice made before storage answered is newer than what it held.
-      if (chosen || !raw) return;
-      remembered.set(raw);
+    .then((value) => value ?? Storage.getItem("yuki.last-leader.v1"))
+    .then((id) => {
+      if (!chosen && id) read.set(id);
     })
     .catch(() => {});
+  return {
+    read,
+    choose(id: string) {
+      chosen = true;
+      read.set(id);
+      void Storage.setItem(key, id).catch(() => {});
+    },
+  };
 }
 
-// Read as the app starts, so a form opened later has it by then.
-try {
-  load();
-} catch {
-  // No storage in this environment (a unit test): a form opens on the first agent there.
+export function leaderPreference(
+  origin: string | undefined,
+  machineId: string | undefined,
+) {
+  const key = "yuki.last-leader.v2." + JSON.stringify([origin, machineId]);
+  let preference = preferences.get(key);
+  if (!preference) {
+    preference = createPreference(key);
+    preferences.set(key, preference);
+  }
+  return preference;
 }
 
-/** The agent last chosen as a Leader on this device, once the device has said, or nothing yet. */
-export function lastLeader(): string | undefined {
-  load();
-  return remembered();
+type Host = ReturnType<typeof useHost>;
+function primaryMachine(host: Host) {
+  return host
+    .list<MachineView>("machines")
+    .find((one) => one.kind === "primary")?.id;
 }
 
-/** Remember who was just made a Leader, or chosen to change one. */
-export function rememberLeader(id: string | undefined): void {
-  load();
-  if (!id) return;
-  chosen = true;
-  remembered.set(id);
-  void Storage.setItem(key, id).catch(() => {});
+export function rememberLeader(
+  host: Host,
+  choice: AgentView | string | undefined,
+): void {
+  if (!choice) return;
+  const agent = typeof choice === "string" ? host.agent(choice) : choice;
+  if (!agent) return;
+  leaderPreference(
+    host.address()?.origin,
+    agent.machineId ?? primaryMachine(host),
+  ).choose(agent.id);
 }
 
 /**
@@ -82,9 +91,7 @@ export function useProjectLeader(
   const chosen = signal<string | undefined>(undefined);
   /** Whether the person picked the one chosen (it stands), or it was picked for them. */
   const picked = signal(false);
-  const primaryId = () =>
-    host.list<MachineView>("machines").find((one) => one.kind === "primary")
-      ?.id;
+  const primaryId = () => primaryMachine(host);
   const candidates = () =>
     leaderCandidates(host.people(), machineId(), primaryId()).filter(
       (agent) => agent.id !== options.exclude?.(),
@@ -94,7 +101,10 @@ export function useProjectLeader(
   effect(() => {
     const list = candidates();
     const current = chosen();
-    const rememberedNow = lastLeader();
+    const rememberedNow = leaderPreference(
+      host.address()?.origin,
+      machineId() ?? primaryId(),
+    ).read();
     const arrived =
       rememberedNow !== undefined && rememberedNow !== lastRemembered;
     lastRemembered = rememberedNow;

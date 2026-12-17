@@ -79,9 +79,18 @@ export const leaderMessages = {
 
   /* --------------------------------------------------------------- addressing */
   busyElsewhere: ["Working in “{{chat}}”", "在「{{chat}}」里工作"],
-  leaderBusyLine: [
-    "{{name}} is working in “{{chat}}”. A message that names nobody is refused until they are free.",
-    "{{name}} 正在「{{chat}}」里工作。等它空出来，没点名的新消息才能发给它。",
+  recipientBusyLine: [
+    "{{name}} is working in “{{chat}}”.",
+    "{{name}} 正在「{{chat}}」里工作。",
+  ],
+  recipientGone: ["Unavailable recipients: {{names}}", "{{names}} 已不可用"],
+  removeUnavailableRecipients: [
+    "Remove unavailable recipients",
+    "移除不可用的收件人",
+  ],
+  goalNeedsSession: [
+    "Choose one agent with an existing session to manage a goal.",
+    "请选择一位已有会话的智能体来管理目标。",
   ],
   agentBusyTitle: [
     "{{names}} are working in another topic",

@@ -346,7 +346,7 @@ export function AddProjectDialog(props: {
         count += 1;
       }
       toastAddedMany(count);
-      if (leaderAgentId()) rememberLeader(leaderAgentId());
+      if (leaderAgentId()) rememberLeader(host, leaderAgentId());
       if (first !== undefined) props.onAdded(first);
       else busy.set(undefined);
     } catch (problem) {

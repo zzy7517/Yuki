@@ -126,7 +126,7 @@ export function ProjectDetail(props: {
         host.call("projects", "setLeader", { projectId: id, agentId }),
       )
       .then(() => {
-        rememberLeader(agentId);
+        rememberLeader(host, agentId);
         showToast({
           title: uiText("leaderChanged", {
             name: host.agent(agentId)?.name ?? agentId,

@@ -10,7 +10,7 @@ import type {
   MemberView,
 } from "@eta/client-contracts";
 import { displaySpend } from "@eta/client-contracts";
-import { effect, reduceMotion, signal, untracked, View } from "nsh";
+import { computed, effect, reduceMotion, signal, untracked, View } from "nsh";
 import {
   ActionItem,
   ActionMenu,
@@ -36,7 +36,7 @@ import {
   weight,
 } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
-import { hasLeader } from "../../services/conversation-kind";
+import { hasLeader, occupiedElsewhere } from "../../services/conversation-kind";
 import {
   exactTokens,
   formatConversationUsageLine,
@@ -192,6 +192,11 @@ export function ConversationMembers(props: {
 }) {
   const host = useHost();
   const c = colors();
+  const elsewhere = computed(() =>
+    occupiedElsewhere(host, props.info?.projectId, props.info?.id),
+  );
+  const busy = (member: MemberView) =>
+    activeReply(member.status) || elsewhere().has(member.agentId);
   const leaderHost = () => hasLeader(host);
   /**
    * This host says how the chat is placed; an older host's is read by where it sits. Until the
@@ -395,8 +400,8 @@ export function ConversationMembers(props: {
                     {host.agent(entry().agentId)?.name ?? uiText("agent")}
                   </Label>
                   <StatusDot
-                    color={activeReply(entry().status) ? c().blue : c().muted}
-                    opacity={activeReply(entry().status) ? 1 : 0.4}
+                    color={busy(entry()) ? c().blue : c().muted}
+                    opacity={busy(entry()) ? 1 : 0.4}
                   />
                   <Label
                     variant="caption"
@@ -404,7 +409,10 @@ export function ConversationMembers(props: {
                     lines={1}
                     style={{ flexShrink: 1, minWidth: 0 }}
                   >
-                    {memberStatus(entry().status)}
+                    {memberStatus(
+                      entry().status,
+                      elsewhere().get(entry().agentId),
+                    )}
                   </Label>
                   <If
                     when={

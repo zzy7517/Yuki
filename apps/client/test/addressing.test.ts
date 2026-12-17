@@ -175,3 +175,21 @@ test("a mention block whose agent cannot work in the project any more is said, w
     [{ label: "Bo", id: "bo" }],
   );
 });
+
+test("a full name wins over a shorter prefix and structured mentions in quoted lines do not address anyone", () => {
+  expect(
+    addressedIn(doc(paragraph(text("@Ada Lovelace check"))), [
+      ...members,
+      { id: "full", name: "Ada Lovelace" },
+    ]).ids,
+  ).toEqual(["full"]);
+  expect(
+    addressedIn(
+      doc(
+        paragraph(text("> "), mention("ada", "Ada")),
+        paragraph(text("@Bo check")),
+      ),
+      members,
+    ),
+  ).toEqual({ ids: ["bo"], nameless: [] });
+});

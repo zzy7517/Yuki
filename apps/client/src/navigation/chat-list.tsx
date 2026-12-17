@@ -36,6 +36,7 @@ import { Disclosure } from "../ui";
 import { projectsOf } from "../services/bindings";
 import {
   hasLeader,
+  mainChatIdOf,
   mainChatOf,
   pendingMainChat,
 } from "../services/conversation-kind";
@@ -291,7 +292,7 @@ export function ChatList(
    * go into the chat that is put away): the chat is brought back from Archived instead.
    */
   const awaiting = (project: ProjectView) =>
-    !mainChatOf(project, host.conversations());
+    !mainChatIdOf(project, host.conversations());
   const folders = computed(() =>
     chatFolders(
       arrangeGroups(live(), groupsSortMode(), groupsOrder(), recentAt),

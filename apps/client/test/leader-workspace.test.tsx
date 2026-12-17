@@ -173,6 +173,8 @@ test("a project with no chat yet keeps a row; the name opens the chat on its Lea
     app.accessibility("id:conversation-composer >> label:Ada")?.selected,
   ).toBe(true);
   // No chat was made by opening it.
+  expect(app.texts()).toContain("Project tasks 1");
+  expect(app.texts()).toContain("Write the API");
   expect(called(app, "call:conversations.create")).toBe(false);
   expect(called(app, "call:conversations.send")).toBe(false);
 
@@ -878,4 +880,124 @@ test("an address that names a main chat of a project the host has not is nothing
   const app = await workspace({ conversation: "project:nope" });
   await app.waitFor("text:Looking at it now.");
   expect(app.shows("text:Chat with Ada")).toBe(false);
+});
+
+test("on a phone the main chat includes project work from other topics and the first-send page already offers tasks", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 390,
+    height: 844,
+    locale: "en-US",
+  });
+  await app.waitFor("label:api");
+  await app.press("label:api");
+  await app.waitFor("label:Project tasks");
+  await app.press("label:Project tasks");
+  await app.waitFor("text:Write the API");
+  expect(called(app, "call:conversations.send")).toBe(false);
+
+  const chat = await open(fixture, {
+    platform: "web",
+    width: 390,
+    height: 844,
+    locale: "en-US",
+  });
+  await chat.waitFor("label:site");
+  await chat.press("label:site");
+  await chat.waitFor("label:Conversation info");
+  await chat.press("label:Conversation info");
+  await chat.waitFor("text:#481 Price the page");
+  expect(chat.shows("text:#480 Ship the header")).toBe(true);
+  expect(chat.shows("text:#482 Write the API")).toBe(false);
+});
+
+test("a main chat opens its archived history even before the archive list is subscribed", async () => {
+  const app = await workspace({
+    address: "cold-archive",
+    conversation: "project:gone",
+  });
+  await app.waitFor("text:gone main");
+  await app.waitFor("label:Unarchive");
+  expect(app.shows("id:project-main-outgoing")).toBe(false);
+  expect(called(app, "call:conversations.send")).toBe(false);
+});
+
+test("two projects without a main chat keep separate drafts and send to the visible project", async () => {
+  const app = await workspace({ address: "two-empty" });
+  await app.press(`${side}label:api`);
+  await app.waitFor(input);
+  await app.type(input, "for api");
+  await app.press(`${side}label:bare`);
+  await app.waitFor(input);
+  expect(app.value(input)).toBe("");
+  await app.type(input, "for bare");
+  await app.press("label:Send");
+  await app.waitUntil(() => called(app, "call:conversations.send"));
+  expect(
+    called(app, 'call:conversations.send {"projectId":"bare","main":true,'),
+  ).toBe(true);
+  await app.waitFor("text:bare main");
+  await app.press(`${side}label:api`);
+  await app.waitUntil(() => app.value(input) === "for api");
+});
+
+test("a first send completing after switching pending projects leaves the new draft in place", async () => {
+  const app = await workspace({ address: "two-empty-slow-first" });
+  await app.press(`${side}label:api`);
+  await app.waitFor(input);
+  await app.type(input, "first");
+  await app.press("label:Send");
+  await app.waitUntil(() => called(app, "call:conversations.send"));
+  await app.press(`${side}label:bare`);
+  await app.waitFor(input);
+  await app.type(input, "still for bare");
+  await app.press("label:Finish first message");
+  await app.waitFor("text:created:api");
+  expect(app.value(input)).toBe("still for bare");
+  expect(selected(app, `${side}label:bare`)).toBe(true);
+});
+
+test("a late first send failure can be recovered in the main chat another window created", async () => {
+  const app = await workspace({ address: "slow-first-late-failure" });
+  await app.press(`${side}label:api`);
+  await app.waitFor(input);
+  await app.type(input, "not delivered");
+  await app.press("label:Send");
+  await app.waitUntil(() => called(app, "call:conversations.send"));
+  await app.press("label:Elsewhere: api main");
+  await app.waitFor("text:api main");
+  await app.press("label:Finish first message");
+  await app.waitFor("label:Retry");
+  expect(app.texts()).toContain("not delivered");
+  expect(
+    calls(app).filter((line) => line.startsWith("call:conversations.send"))
+      .length,
+  ).toBe(1);
+  await app.press("label:Edit");
+  await app.waitUntil(() => app.value(input) === "not delivered");
+});
+
+test("blocked sends link to the occupied topic and leave the draft in the original chat", async () => {
+  const app = await workspace({ address: "busy-ben" });
+  await app.waitFor("text:Looking at it now.");
+  await app.type(input, "@Ben check");
+  expect(app.enabled("label:Send")).toBe(false);
+  await app.press("label:Open topic");
+  await app.waitUntil(
+    () => selected(app, `${side}label:Pricing page`) === true,
+  );
+  await app.press(`${side}label:site`);
+  await app.waitUntil(() => app.value(input) === "@Ben check");
+  expect(called(app, "call:conversations.send")).toBe(false);
+});
+
+test("a Leader with no session cannot clear an earlier participant's goal", async () => {
+  const app = await workspace({ address: "new-leader" });
+  await app.waitFor("text:Looking at it now.");
+  await app.type(input, "/goal clear");
+  expect(app.enabled("label:Send")).toBe(false);
+  await app.keyboard.press("enter");
+  expect(called(app, "call:sessions.clearGoal")).toBe(false);
+  expect(called(app, "call:conversations.send")).toBe(false);
+  expect(app.value(input)).toBe("/goal clear");
 });

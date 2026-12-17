@@ -99,13 +99,18 @@ function Fixture() {
   const leader = url.includes("leader") || url.includes("pending");
   const opened = signal("");
   setChatOpener((id) => opened.set(`opened ${id}`));
+  const removed = signal(false);
   const addressable: AddressableAgent[] = [
     {
       id: "Ada",
       name: "Ada",
       ...(url.includes("leader-busy") ? { busyIn: "Pricing page" } : {}),
     },
-    { id: "Bo", name: "Bo", busyIn: "Pricing page" },
+    {
+      id: "Bo",
+      name: "Bo",
+      ...(url.includes("bo-busy") ? { busyIn: "Pricing page" } : {}),
+    },
     { id: "Cyrus", name: "Cyrus" },
     { id: "sam-3f9a1c2e", name: "Sam" },
     { id: "sam-c0ffee12", name: "Sam" },
@@ -261,6 +266,9 @@ function Fixture() {
           label="Switch"
           onPress={() => group.set(group() === "alpha" ? "beta" : "alpha")}
         />
+        <If when={url.includes("remove-bo")}>
+          <Button label="Remove Bo" onPress={() => removed.set(true)} />
+        </If>
         <Button label="Finish upload" onPress={() => finishUpload?.()} />
         <Button label="Queue one" onPress={queueOne} />
         <Button
@@ -311,7 +319,13 @@ function Fixture() {
                         : chatMembers
                   }
                   leader={leader ? "Ada" : undefined}
-                  addressable={leader ? addressable : undefined}
+                  addressable={
+                    leader
+                      ? removed()
+                        ? addressable.filter((agent) => agent.id !== "Bo")
+                        : addressable
+                      : undefined
+                  }
                   type={leader ? "project" : undefined}
                   busy={
                     url.includes("leader-busy")

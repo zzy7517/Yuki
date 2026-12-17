@@ -3145,8 +3145,9 @@ export class Sessions {
       );
       this.#store.run(
         `UPDATE participant SET session_id = NULL
-          WHERE agent_id = ? AND session_id IS NOT NULL AND conversation_id IN (${SHARED_CHATS})`,
+          WHERE agent_id = ? AND session_id IS NOT NULL AND conversation_id IN (${SHARED_CHATS} AND c.project_id = ?)`,
         agentId,
+        projectId,
       );
     });
     for (const record of records) {

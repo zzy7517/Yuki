@@ -103,7 +103,9 @@ export function addressedIn(
   const scan = (text: string, start: number) => {
     const known = new Map<number, string>();
     for (const { id, label } of labels)
-      for (const offset of writtenAt(text, label)) known.set(offset, id);
+      for (const offset of writtenAt(text, label)) {
+        if (!known.has(offset)) known.set(offset, id);
+      }
     atWord.lastIndex = 0;
     for (let match = atWord.exec(text); match; match = atWord.exec(text)) {
       const label = match[1] ?? "";
@@ -120,6 +122,10 @@ export function addressedIn(
       case "blockquote":
         return;
       case DOC_NODES.mention: {
+        if (quoted || marksOf(node).includes("code")) {
+          at++;
+          return;
+        }
         const id = String(node.attrs?.id ?? "");
         const named: Named = {
           at,

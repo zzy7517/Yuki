@@ -229,6 +229,7 @@ function createDraft(key: string, legacyKey: string) {
     uploads,
     release,
     flushed: () => writes,
+    forwardFailures: undefined as (() => Promise<void>) | undefined,
     retain() {
       users++;
       cleanup(() => {
@@ -354,9 +355,17 @@ export function openComposerDraft(origin: string, conversationId: string) {
  * composer's from now on, and nothing is left where no page reads it again.
  */
 export function handDraft(origin: string, from: string, to: string) {
-  return getDraft(JSON.stringify([origin, to])).takeFrom(
-    getDraft(JSON.stringify([origin, from])),
-  );
+  const source = getDraft(JSON.stringify([origin, from]));
+  const destination = JSON.stringify([origin, to]);
+  // The old outbox owns in-flight sends until the host answers. A later failure
+  // belongs in the new chat even if it has since closed and released its draft.
+  source.forwardFailures = async () => {
+    const target = getDraft(destination);
+    await target.loaded;
+    await target.takeFrom(source);
+    target.release();
+  };
+  return getDraft(destination).takeFrom(source);
 }
 
 export async function drainOutbox(
@@ -429,6 +438,7 @@ export async function drainOutbox(
             item.id === message.id ? { ...item, failure } : item,
           ),
         });
+        await store.forwardFailures?.();
         sayBusyElsewhere(cause, host);
         return;
       }

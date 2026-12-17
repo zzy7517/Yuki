@@ -7,7 +7,7 @@ import type {
 } from "@eta/client-contracts";
 import type { JSX } from "nsh";
 import type { TextVariant } from "../../components";
-import { View } from "nsh";
+import { computed, View } from "nsh";
 import {
   Button,
   Caption,
@@ -33,7 +33,8 @@ import {
 } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { hasLeader } from "../../services/conversation-kind";
+import { taskInProject } from "../../services/bindings";
+import { hasLeader, occupiedElsewhere } from "../../services/conversation-kind";
 import { problemText } from "../../services/problem-text";
 import { useFeatures } from "../../services/features";
 import { useLoadState } from "../../services/load-status";
@@ -114,10 +115,25 @@ export function PhoneConversationInfo(props: {
     agentId: string,
   ): ConversationMemberUsage | undefined =>
     convUsage()?.members?.find((member) => member.agentId === agentId);
-  const tasks = () =>
-    host
+  const elsewhere = computed(() =>
+    occupiedElsewhere(host, props.info?.projectId, props.id),
+  );
+  const projectScope = () =>
+    props.info?.type === "project" && props.info.isMain
+      ? props.info.projectId
+      : undefined;
+  const tasks = () => {
+    const projectId = projectScope();
+    return host
       .tasks()
-      .filter((task) => task.conversationId === props.id && !task.archivedAt);
+      .filter(
+        (task) =>
+          !task.archivedAt &&
+          (projectId
+            ? taskInProject(task, projectId)
+            : task.conversationId === props.id),
+      );
+  };
   // Parents folded over their subtasks, as the Context tab lists them.
   const tree = () => {
     const { roots, revealed } = taskRoots(tasks(), host.tasks());
@@ -292,6 +308,7 @@ export function PhoneConversationInfo(props: {
           {(member) => (
             <MemberRow
               member={member()}
+              elsewhere={elsewhere().get(member().agentId)}
               usage={
                 props.members.length > 1
                   ? memberUsageOf(member().agentId)
@@ -302,7 +319,7 @@ export function PhoneConversationInfo(props: {
               }
             />
           )}
-        </Each>{" "}
+        </Each>
         <If when={!props.members.length}>
           <EmptyState
             size="row"
@@ -320,7 +337,16 @@ export function PhoneConversationInfo(props: {
           />
         </If>
         <If when={features.tasks()}>
-          <Section label={uiText("tasks2")} count={tree().count} />
+          <Section
+            label={uiText(
+              projectScope()
+                ? "projectTasksLabel"
+                : props.info?.type === "project"
+                  ? "chatTasksLabel"
+                  : "tasks2",
+            )}
+            count={tree().count}
+          />
           <If when={!tree().rows.length}>
             <EmptyState
               size="row"
@@ -416,6 +442,7 @@ export function PhoneConversationInfo(props: {
  */
 function MemberRow(props: {
   member: MemberView;
+  elsewhere: { name: string } | null | undefined;
   usage: ConversationMemberUsage | undefined;
   onInspect: (session: string) => void;
 }) {
@@ -423,7 +450,7 @@ function MemberRow(props: {
   const usage = useContextUsage(() => props.member.sessionId ?? undefined);
   const locale = formatLocale();
   const detail = () => {
-    const status = memberStatus(props.member.status);
+    const status = memberStatus(props.member.status, props.elsewhere);
     const current = usage();
     return current
       ? `${status} · ${current.label === "N/A" ? current.detail : current.label}`

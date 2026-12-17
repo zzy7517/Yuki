@@ -1006,6 +1006,8 @@ describe("one agent, one chat of a project at a time", () => {
     expect(said[0]).toContain("Nothing was kept");
     expect(world.timeline(other.id)).toEqual([]);
     expect(hold.turns).toBe(1);
+    // The platform reply and the subscription update arrive independently.
+    await until(() => row()?.droppedCount === 1, "channel drop published");
     expect(row()).toMatchObject({ status: "connected", droppedCount: 1 });
     expect(row()?.lastError).toBeNull();
     // Brought in again by the platform, it is not taken to the chat a second time.
@@ -1494,5 +1496,36 @@ describe("what one chat cannot do to a context the others share", () => {
     );
     hold.release();
     await world.settled(main, sent.replies[0]!.id, "done");
+  });
+
+  it("clears the participant session only in the requested project", async () => {
+    world = await World.start({ runtimes: registryOf(CLAUDE) });
+    const path = folder();
+    try {
+      const agent = await world.agent("Ada");
+      const p = await ledProject(world, agent.id);
+      const q = await ledProject(world, agent.id, path);
+      const first = await toMain(world, p.id, "hi P");
+      await world.settled(first.chatId, first.sent.replies[0]!.id, "done");
+      const second = await toMain(world, q.id, "hi Q");
+      await world.settled(second.chatId, second.sent.replies[0]!.id, "done");
+      const session = (chatId: string) =>
+        world.host.store.value(
+          "SELECT session_id FROM participant WHERE conversation_id=? AND agent_id=?",
+          chatId,
+          agent.id,
+        );
+      expect(session(first.chatId)).toBeTruthy();
+      const saved = session(second.chatId);
+      expect(saved).toBeTruthy();
+      await world.call("conversations", "resetContext", {
+        conversationId: first.chatId,
+        scope: "project",
+      });
+      expect(session(first.chatId)).toBeNull();
+      expect(session(second.chatId)).toBe(saved);
+    } finally {
+      rmSync(path, { force: true, recursive: true });
+    }
   });
 });

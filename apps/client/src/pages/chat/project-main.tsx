@@ -1,13 +1,28 @@
-import type { OccupancyView, ProjectView } from "@eta/client-contracts";
+import type { ProjectView } from "@eta/client-contracts";
 import type { ViewRef } from "nsh";
 import type { Layout } from "../../components";
-import { computed, View } from "nsh";
-import { grow, Header, row, colors } from "../../components";
+import { computed, signal, View, windowSize } from "nsh";
+import { useDesktopPanel } from "../../app/desktop-panel";
+import { paneWidth } from "../../app/pane-width";
+import { useFeatures } from "../../services/features";
+import { taskInProject } from "../../services/bindings";
+import { ContextTasks, TasksTab } from "./panel-tasks";
+import {
+  grow,
+  Header,
+  row,
+  colors,
+  Compact,
+  Modal,
+  PaneHandle,
+  SmoothScroll,
+  dialogWidth,
+} from "../../components";
 import { RailButton } from "../../navigation/rail-controls";
 import { control, icon, space } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { Composer, type AddressableAgent } from "./composer";
+import { Composer } from "./composer";
 import {
   discardOutgoing,
   openComposerDraft,
@@ -18,7 +33,7 @@ import { Message } from "./message";
 import { deliveries, outgoingRow } from "./outbox";
 import { ProjectNotices } from "./project-notices";
 import {
-  addressableAgents,
+  projectRecipients,
   pendingMainChat,
 } from "../../services/conversation-kind";
 
@@ -90,6 +105,7 @@ function PendingOutgoing(props: {
 export function ProjectMainChat(props: {
   project: ProjectView;
   layout: Layout;
+  onTask: (id: string) => void;
   onCreated: (conversationId: string) => void;
   onManageProject?: ((projectId: string) => void) | undefined;
   onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
@@ -105,31 +121,24 @@ export function ProjectMainChat(props: {
   const text = useText();
   const phone = () => props.layout === "phone";
   const project = () => props.project;
+  const features = useFeatures();
+  const panel = useDesktopPanel();
+  const desktop = () => props.layout === "desktop";
+  const allTasks = signal(false);
+  const showTask = (id: string) => {
+    allTasks.set(false);
+    props.onTask(id);
+  };
+  const taskList = () => (
+    <TasksTab
+      conversationId={pendingMainChat(project().id)}
+      projectId={project().id}
+      scope={desktop() ? "project" : undefined}
+      onTask={showTask}
+    />
+  );
   const leader = () => project().leaderAgentId ?? null;
-  /** Who `@` can name: every agent that runs on the project's machine, and where each works now. */
-  const addressable = computed((): AddressableAgent[] => {
-    const one = project();
-    const occupied =
-      host.section<OccupancyView[]>("conversations", "occupied") ?? [];
-    const busy = new Map(
-      occupied
-        .filter((at) => at.projectId === one.id)
-        .map((at) => [at.agentId, at.conversationId] as const),
-    );
-    return addressableAgents(
-      host.people(),
-      one.machineId,
-      host
-        .list<{ id: string; kind: string }>("machines")
-        .find((machine) => machine.kind === "primary")?.id,
-    ).map((agent) => ({
-      id: agent.id,
-      name: agent.name,
-      busyIn: busy.has(agent.id)
-        ? (host.conversation(busy.get(agent.id))?.name ?? undefined)
-        : undefined,
-    }));
-  });
+  const addressable = computed(() => projectRecipients(host, project()));
   return (
     <View style={{ ...row, ...grow, alignItems: "stretch" }}>
       <View style={grow}>
@@ -154,6 +163,18 @@ export function ProjectMainChat(props: {
             ) : undefined
           }
         >
+          <If when={features.tasks()}>
+            <RailButton
+              label={uiText("projectTasksLabel")}
+              icon="tasks"
+              size={control.md}
+              iconSize={icon.md}
+              expanded={desktop() ? panel.open() : allTasks()}
+              onPress={() =>
+                desktop() ? panel.set(!panel.open()) : allTasks.set(true)
+              }
+            />
+          </If>
           <If when={props.onManageProject}>
             <RailButton
               label={uiText("manageProject")}
@@ -209,6 +230,52 @@ export function ProjectMainChat(props: {
           onSent={props.onCreated}
         />
       </View>
+      <If when={features.tasks() && desktop() && panel.open()}>
+        <View
+          style={{
+            width: paneWidth("panel"),
+            borderLeftWidth: 1,
+            borderColor: c().border,
+            flexShrink: 0,
+          }}
+        >
+          <Compact>
+            <SmoothScroll style={grow} scrollbar={false}>
+              <If
+                when={allTasks()}
+                else={
+                  <ContextTasks
+                    tasks={host
+                      .tasks()
+                      .filter((task) => taskInProject(task, project().id))}
+                    projectId={project().id}
+                    scope="project"
+                    onTask={showTask}
+                    onViewAll={() => allTasks.set(true)}
+                  />
+                }
+              >
+                {taskList()}
+              </If>
+            </SmoothScroll>
+          </Compact>
+          <PaneHandle pane="panel" />
+        </View>
+      </If>
+      <If when={features.tasks() && !desktop() && allTasks()}>
+        <Modal
+          title={uiText("projectTasksLabel")}
+          width={dialogWidth.sm}
+          side={!phone()}
+          sheet={phone()}
+          overPhoneNavigation
+          height={phone() ? Math.max(0, windowSize().height - 104) : "100%"}
+          phone={phone()}
+          onClose={() => allTasks.set(false)}
+        >
+          <SmoothScroll style={grow}>{taskList()}</SmoothScroll>
+        </Modal>
+      </If>
     </View>
   );
 }

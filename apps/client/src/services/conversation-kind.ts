@@ -1,9 +1,12 @@
 import type {
   ConversationSummary,
   ConversationType,
+  MachineView,
+  OccupancyView,
   ProjectView,
 } from "@eta/client-contracts";
 import type { AgentView } from "@eta/client-contracts";
+import type { useHost } from "./host";
 import { agentsOnMachine } from "./agent-machine";
 import { projectsOf } from "./bindings";
 
@@ -68,6 +71,14 @@ export function leaderOf(chat: {
   return chat.leaderId !== undefined ? chat.leaderId : chat.stewardId;
 }
 
+/** The project's link still identifies an archived chat when its summary isn't subscribed. */
+export function mainChatIdOf(
+  project: Pick<ProjectView, "id" | "mainConversationId">,
+  chats: readonly ConversationSummary[],
+): string | undefined {
+  return project.mainConversationId ?? mainChatOf(project, chats)?.id;
+}
+
 /** A project's main chat among the chats' rows: the one the project names, else the one marked `isMain`. */
 export function mainChatOf(
   project: { id: string; mainConversationId?: string | null },
@@ -94,6 +105,44 @@ export function addressableAgents(
     machineId,
     primaryId,
   ).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+}
+
+/** Occupation is project-wide. A hidden topic still counts, without exposing a link. */
+export function occupiedElsewhere(
+  host: ReturnType<typeof useHost>,
+  projectId: string | undefined,
+  current?: string,
+) {
+  return new Map(
+    (host.section<OccupancyView[]>("conversations", "occupied") ?? [])
+      .filter(
+        (at) => at.projectId === projectId && at.conversationId !== current,
+      )
+      .map(
+        (at) =>
+          [at.agentId, host.conversation(at.conversationId) ?? null] as const,
+      ),
+  );
+}
+
+/** The same project has the same possible recipients before and after
+ * its first message. Only work in the current topic permits steering. */
+export function projectRecipients(
+  host: ReturnType<typeof useHost>,
+  project: ProjectView,
+  current?: string,
+) {
+  const busy = occupiedElsewhere(host, project.id, current);
+  const primary = host
+    .list<MachineView>("machines")
+    .find((item) => item.kind === "primary")?.id;
+  return addressableAgents(host.people(), project.machineId, primary).map(
+    ({ id, name }) => {
+      const topic = busy.get(id);
+      if (topic === undefined) return { id, name };
+      return { id, name, busyIn: topic?.name ?? "", busyTopic: topic?.id };
+    },
+  );
 }
 
 /**

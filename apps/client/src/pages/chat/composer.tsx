@@ -149,7 +149,8 @@ export interface AddressableAgent {
   id: string;
   name: string;
   /** The name of the other chat of this project the agent is working in. */
-  busyIn?: string;
+  busyIn?: string | undefined;
+  busyTopic?: string | undefined;
 }
 
 /** Quotes already put in a draft: a composer made again (the chat opened again) skips them. */
@@ -257,10 +258,6 @@ function ComposerBody(
       name: host.agent(member.agentId)?.name ?? member.agentId,
     }));
   });
-  /** The agent whose commands and session the composer reads: the Leader, else the one that took part. */
-  const answering = () =>
-    props.members.find((member) => member.agentId === props.leader) ??
-    props.members[0];
   /** The Leader as the target's default recipient. */
   const leader = () =>
     props.leader
@@ -380,12 +377,11 @@ function ComposerBody(
     editor.revision();
     return namedOnly() ? addressedIn(editor.doc(), addressable()) : undefined;
   });
-  /** What the chips keep: the agents chosen there that can still be named in this chat. */
+  // Keep invalid selections until the person removes them. Filtering them on
+  // a subscription update would turn a private choice into a default send.
   const kept = () => {
     const sticky = store.value().sticky;
-    return sticky && sticky !== "everyone"
-      ? sticky.filter((id) => addressable().some((agent) => agent.id === id))
-      : [];
+    return sticky && sticky !== "everyone" ? sticky : [];
   };
   const target = computed(() => {
     const found = addressed();
@@ -416,6 +412,23 @@ function ComposerBody(
   });
   /** An `@name` in the words that names nobody: the message waits until it is fixed or taken out. */
   const nameless = () => target().nameless;
+  const unavailable = computed(() =>
+    namedOnly()
+      ? kept().filter((id) => !addressable().some((agent) => agent.id === id))
+      : [],
+  );
+  const occupied = computed(() => {
+    if (!namedOnly()) return undefined;
+    for (const agent of addressable()) {
+      if (!target().ids.includes(agent.id)) continue;
+      const chat =
+        agent.busyIn ??
+        (agent.id === props.leader ? props.busy?.name : undefined);
+      if (chat !== undefined)
+        return { name: agent.name, chat, topic: agent.busyTopic };
+    }
+    return undefined;
+  });
   const names = () =>
     target()
       .ids.map((id) => host.agent(id)?.name ?? id)
@@ -482,8 +495,20 @@ function ComposerBody(
     );
   }
   const state = () => out.state();
-  /** Where slash commands are the agent's own: said by the page (`commandsEnabled`), else (an
-   * older host) a chat of one. `/clear` and `/new` stay here; every other `/command` goes to the agent. */
+  /** Only a single resolved recipient can supply a session for local commands. */
+  const answering = () => {
+    if (namedOnly()) {
+      const ids = target().ids;
+      return ids.length === 1
+        ? props.members.find((member) => member.agentId === ids[0])
+        : undefined;
+    }
+    return (
+      props.members.find((member) => member.agentId === props.leader) ??
+      props.members[0]
+    );
+  };
+  /** The page enables commands. Older hosts only have them in a chat of one. */
   const slashHint = () =>
     (props.commandsEnabled ?? props.members.length === 1) &&
     !text().includes("\n") &&
@@ -535,6 +560,12 @@ function ComposerBody(
       ? (answering()?.sessionId ?? undefined)
       : undefined;
   followSession(goalSession);
+  // Goal control acts directly on a session. Never pick a historical
+  // participant or send a control command as ordinary text to another agent.
+  const goalUnavailable = () =>
+    namedOnly() &&
+    /^\/goal(?:\s+(?:clear|pause|resume))?$/i.test(text().trim()) &&
+    !goalSession();
   const changingGoal = signal(false);
   // A live pause/clear must not queue behind the work it is meant to control.
   function controlGoal(command: string) {
@@ -635,6 +666,9 @@ function ComposerBody(
     !state().failed &&
     !blocked() &&
     !nameless().length &&
+    !unavailable().length &&
+    !occupied() &&
+    !goalUnavailable() &&
     state().files <= MAX_ATTACHMENTS;
   const outgoing = () => store.value().outgoing;
   /**
@@ -941,7 +975,8 @@ function ComposerBody(
           phone={props.phone}
           agents={addressable()}
           leader={props.leader}
-          leaderBusyIn={props.busy?.name}
+          occupied={occupied()}
+          unavailable={!!unavailable().length || goalUnavailable()}
           tablet={props.tablet}
           everyone={
             // "Everyone" is everyone in the chat: a choice only where the chat's agents are
@@ -966,6 +1001,37 @@ function ComposerBody(
           }
           onToggleRecipient={toggle}
         />
+      </If>
+      <If when={unavailable().length}>
+        <View role="alert" style={{ ...row, gap: space[4] }}>
+          <Label
+            tone="warning"
+            variant="small"
+            style={{ flex: 1, minWidth: 0 }}
+          >
+            {uiText("recipientGone", {
+              names: unavailable()
+                .map((id) => host.agent(id)?.name ?? id)
+                .join(", "),
+            })}
+          </Label>
+          <Button
+            size={control.sm}
+            tone="ghost"
+            label={uiText("removeUnavailableRecipients")}
+            onPress={() => {
+              const remaining = kept().filter(
+                (id) => !unavailable().includes(id),
+              );
+              edit({ sticky: remaining.length ? remaining : undefined });
+            }}
+          />
+        </View>
+      </If>
+      <If when={goalUnavailable()}>
+        <Label tone="warning" variant="small">
+          {uiText("goalNeedsSession")}
+        </Label>
       </If>
       <AttachmentSummary state={state()} />
       <If when={limits.tooLong()}>

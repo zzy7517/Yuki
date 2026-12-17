@@ -11,7 +11,14 @@ const memberStates: Record<string, Parameters<typeof uiText>[0]> = {
   stopping: "stopping",
 };
 
-export function memberStatus(status: string) {
+export function memberStatus(
+  status: string,
+  elsewhere?: { name: string } | null,
+) {
+  if (elsewhere !== undefined)
+    return elsewhere?.name
+      ? uiText("busyElsewhere", { chat: elsewhere.name })
+      : uiText("memberWorking");
   if (status === "idle") return uiText("idle");
   if (formatLocale() === "zh-CN" && Object.hasOwn(memberStates, status))
     return uiText(memberStates[status]!);

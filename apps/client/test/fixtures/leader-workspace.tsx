@@ -284,7 +284,9 @@ const goneInfo = info(
     archived: true,
   },
 );
-const mainMembers = [member("ada"), member("ben")];
+const mainMembers = address.includes("new-leader")
+  ? [{ ...member("ben"), sessionId: "session-ben" }]
+  : [member("ada"), member("ben")];
 const topicMembers = [member("ben", "working")];
 const freeMembers = [member("ada")];
 const askRow = message("main-site", 3, "system", null, "", {
@@ -432,7 +434,9 @@ function Fixture(props: { skin: PaletteId }) {
   const projects = signal<ProjectView[]>([
     project("site", { mainConversationId: "main-site" }),
     project("api"),
-    project("bare", { leaderAgentId: null }),
+    project("bare", {
+      leaderAgentId: address.includes("two-empty") ? "ada" : null,
+    }),
     project("loose", { directories: [], path: "", display: "", machineId: "" }),
     project("duo", {
       mainConversationId: "main-duo",
@@ -460,7 +464,9 @@ function Fixture(props: { skin: PaletteId }) {
       stewardId: null,
       leaderId: null,
     }),
-    summary(goneInfo, [], { ...old, archived: true }),
+    ...(address.includes("cold-archive")
+      ? []
+      : [summary(goneInfo, [], { ...old, archived: true })]),
   ]);
   /** The pages of the chats the host made while the workspace was open. */
   const made = signal<
@@ -488,6 +494,14 @@ function Fixture(props: { skin: PaletteId }) {
       targets: {
         ...state.targets,
         agents: target({ list: agents }),
+        ...(address.includes("new-leader")
+          ? {
+              "sessions.session-ben": target({
+                liveFacts: { goals: true },
+                nativeGoal: { objective: "BEN goal", status: "active" },
+              }),
+            }
+          : {}),
         machines: target({ list: machines }),
         projects: target({ list: projects() }),
         conversations: target({
@@ -495,7 +509,16 @@ function Fixture(props: { skin: PaletteId }) {
           archiveCounts: { chat: 0, group: 0 },
           settings: { mode: "session", agentId: null },
           globalLeader: globalLeader(),
-          occupied: [],
+          occupied: address.includes("busy-ben")
+            ? [
+                {
+                  projectId: "site",
+                  agentId: "ben",
+                  conversationId: "topic-site",
+                  status: "working",
+                },
+              ]
+            : [],
         }),
         ...Object.fromEntries(
           Object.entries(pages).map(([id, one]) => [
@@ -633,6 +656,8 @@ function Fixture(props: { skin: PaletteId }) {
         await new Promise<void>((resolve) => {
           finishFirst = resolve;
         });
+        if (address.includes("late-failure"))
+          throw new WireError("server", "late rejection");
       }
       makeChat(
         "new-main",
@@ -754,6 +779,9 @@ function Fixture(props: { skin: PaletteId }) {
       <Text>{`at:${url()}`}</Text>
       <Text>{calls().join("\n")}</Text>
       <Text>{`topics:${madeTopics().join(",")}`}</Text>
+      <If when={address.includes("two-empty") ? made()["new-main"] : undefined}>
+        {(chat) => <Text>{`created:${chat().info.projectId}`}</Text>}
+      </If>
     </Host.Provider>
   );
   // The skin storage names (`eta.appearance.palette`), as the app wears it. The default is what

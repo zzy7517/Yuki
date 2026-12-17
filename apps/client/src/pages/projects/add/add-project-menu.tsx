@@ -101,7 +101,7 @@ export function AddProjectMenu(props: {
           ...(withLeader() ? { leaderAgentId: leader.chosen()! } : {}),
         },
       );
-      if (withLeader()) rememberLeader(leader.chosen());
+      if (withLeader()) rememberLeader(host, leader.chosen());
       empty.set(false);
       props.onAdded(project.id);
     } catch (problem) {

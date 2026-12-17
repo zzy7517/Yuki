@@ -21,16 +21,17 @@ type App = Awaited<ReturnType<typeof fixture>>;
 /** What is written out of a send: where it went, its words, its mode, its files, who it named. */
 const sentLine = (app: App) =>
   app.texts().find((text) => text?.startsWith("sent ")) ?? "";
-const bo = "label:Bo Working in “Pricing page”";
+const bo = "label:Bo";
+const busyBo = "label:Bo Working in “Pricing page”";
 
 test("a project's chat opens on its Leader, and `@` names every agent of the project's machine, saying who works elsewhere", async () => {
-  const app = await fixture("leader");
+  const app = await fixture("leader-bo-busy");
   await app.waitFor(input);
   // The Leader is the chip first chosen; an agent in another topic says so in its chip.
   expect(app.accessibility("label:Ada")?.selected).toBe(true);
   expect(app.shows("text:Leader")).toBe(true);
-  expect(app.shows(bo)).toBe(true);
-  expect(app.accessibility(bo)?.selected).toBe(false);
+  expect(app.shows(busyBo)).toBe(true);
+  expect(app.accessibility(busyBo)?.selected).toBe(false);
 
   await app.type(input, "@");
   await app.waitFor("role:listbox");
@@ -47,11 +48,11 @@ test("a project's chat opens on its Leader, and `@` names every agent of the pro
   await app.press("label:Mention Bo");
   await app.type(input, "check");
   expect(app.shows("role:listbox")).toBe(false);
-  await app.press("label:Send");
-  await app.waitUntil(() => sentLine(app) !== "");
-  expect(sentLine(app)).toBe(
-    'sent ["alpha","@Bo check","steer",[]] mentions ["Bo"]',
-  );
+  expect(app.texts()).toContain("Bo is working in “Pricing page”.");
+  expect(app.enabled("label:Send")).toBe(false);
+  await app.keyboard.press("enter");
+  expect(sentLine(app)).toBe("");
+  expect(app.value(input)).toContain("check");
 });
 
 test("a chip can be chosen beside the Leader, dropped, and the Leader dropped too: what is left gets the message", async () => {
@@ -97,16 +98,24 @@ test("two agents of one name are told apart in `@`, and the one picked is the on
   );
 });
 
-test("the Leader working in another topic is said in the bar; a send refused for it is kept, with the way to that topic", async () => {
-  const app = await fixture("leader-busy-refuse-busy");
+test("a busy Leader blocks default sends but not a message addressed to a free agent", async () => {
+  const app = await fixture("leader-busy");
   await app.waitFor(input);
   expect(app.shows("text:Working in “Pricing page”")).toBe(true);
   expect(
     app.accessibility("label:Ada Working in “Pricing page”")?.selected,
   ).toBe(true);
-  expect(app.texts()).toContain(
-    "Ada is working in “Pricing page”. A message that names nobody is refused until they are free.",
-  );
+  expect(app.texts()).toContain("Ada is working in “Pricing page”.");
+  await app.type(input, "hello");
+  expect(app.enabled("label:Send")).toBe(false);
+  await app.clear(input);
+  await app.type(input, "@Cyrus check");
+  expect(app.enabled("label:Send")).toBe(true);
+});
+
+test("a race with a new occupation keeps the refused send with an action to open the topic", async () => {
+  const app = await fixture("leader-refuse-busy");
+  await app.waitFor(input);
 
   await app.type(input, "hello");
   await app.press("label:Send");
@@ -144,10 +153,10 @@ test("the first message of a project's main chat goes to the project, and the pa
 });
 
 test("on a phone the chips read the same, without the Leader's caption", async () => {
-  const app = await fixture("leader", 390);
+  const app = await fixture("leader-bo-busy", 390);
   await app.waitFor(input);
   expect(app.accessibility("label:Ada")?.selected).toBe(true);
-  expect(app.shows(bo)).toBe(true);
+  expect(app.shows(busyBo)).toBe(true);
   expect(app.shows("text:Leader")).toBe(false);
   await app.type(input, "@");
   await app.waitFor("role:listbox");
@@ -292,4 +301,46 @@ test("/clear and /new before a main chat's first message clear nothing and go no
   await app.waitUntil(() => app.value(input) === "");
   expect(sentLine(app)).toBe("");
   expect(app.texts().some((text) => text?.startsWith("reset "))).toBe(false);
+});
+
+test("one busy recipient blocks the whole selection until it is removed", async () => {
+  const app = await fixture("leader-bo-busy");
+  await app.waitFor(input);
+  await app.press(busyBo);
+  await app.type(input, "for both");
+  expect(app.enabled("label:Send")).toBe(false);
+  expect(app.texts()).toContain("Bo is working in “Pricing page”.");
+  await app.press(busyBo);
+  expect(app.enabled("label:Send")).toBe(true);
+});
+
+test("deleting one of several recipients never silently narrows the selection", async () => {
+  const app = await fixture("leader-remove-bo");
+  await app.waitFor(input);
+  await app.press(bo);
+  await app.type(input, "for Ada and Bo");
+  await app.press("label:Remove Bo");
+  expect(app.enabled("label:Send")).toBe(false);
+  await app.keyboard.press("enter");
+  expect(sentLine(app)).toBe("");
+  await app.press("label:Remove unavailable recipients");
+  await app.press("label:Send");
+  await app.waitUntil(() => sentLine(app) !== "");
+  expect(sentLine(app)).toContain('mentions ["Ada"]');
+});
+
+test("a deleted chip stays unresolved until explicitly removed, also when it was the only recipient", async () => {
+  const app = await fixture("leader-remove-bo");
+  await app.waitFor(input);
+  await app.press(bo);
+  await app.press("label:Ada");
+  await app.type(input, "for Bo");
+  await app.press("label:Remove Bo");
+  expect(app.enabled("label:Send")).toBe(false);
+  await app.keyboard.press("enter");
+  expect(sentLine(app)).toBe("");
+  await app.press("label:Remove unavailable recipients");
+  expect(app.value(input)).toBe("for Bo");
+  expect(app.accessibility("label:Ada")?.selected).toBe(true);
+  expect(app.enabled("label:Send")).toBe(true);
 });

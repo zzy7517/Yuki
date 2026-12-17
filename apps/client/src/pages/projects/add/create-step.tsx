@@ -218,7 +218,7 @@ export function CreateStep(props: {
             : {}),
         },
       );
-      if (props.leaderAgentId) rememberLeader(props.leaderAgentId);
+      if (props.leaderAgentId) rememberLeader(host, props.leaderAgentId);
       toastAdded(result.project, result.existed, props.hostName !== undefined);
       props.onCreated(result.project.id);
     } catch (problem) {

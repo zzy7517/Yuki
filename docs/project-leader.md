@@ -505,8 +505,9 @@ These are counts. An open task is not one that needs the person: the inbox's row
   直接显示 Leader 和输入框；第一条消息发 `conversations.send({ projectId, main: true })`，主机在同一个事务里建聊天（§3.2）。
   项目没有目录时这一页里给「关联目录」，不在别处执行。主聊天在别处被建出来时，只有正好停在这一页才跟过去，别的页面、打开的任务都不动
   （`mainChatMade`）。首条消息还在路上时又打的字、发不出去的那条、chip 的选择，聊天建出来后交给它自己的草稿（`composer-draft.ts`）。
+  首发页按项目 ID 独立挂载。切换项目会保留各自的草稿，迟到的发送结果仍归原项目。另一窗口先建好主聊天时，原请求只发送一次，失败后在主聊天提供重试、编辑和丢弃。
   老主机上点项目还是打开项目页，项目旁的「+」还是老办法建一条带默认智能体的聊天。
-- **主聊天被归档了**：展开的树里项目那一行打开的就是被归档的那条，从项目发消息时主机把它恢复（§3.2）；手机列表和折叠栏不画
+- **主聊天被归档了**：客户端按项目的 `mainConversationId` 打开原聊天，归档列表未加载时也能查看原历史。聊天页提供取消归档操作。直接向项目发送的请求仍由主机恢复原聊天（§3.2）。手机列表和折叠栏不画
   「首条消息之前」的行（否则第一条消息会落进被归档的聊天）。不另建第二条主聊天。
 - **侧栏**（`navigation/chat-list.tsx`、`chat-list-rows.tsx`）：展开的树里项目那一行**就是**主聊天（选中态、未读数都是它的），子行是其他话题；
   折叠箭头、名字、「+ 新话题」、「… 项目操作」各有各的点击区域。折叠成窄条时（经典皮肤的窄树同）项目名下面一行是主聊天，
@@ -529,7 +530,8 @@ These are counts. An open task is not one that needs the person: the inbox's row
   `@` 出来的候选是**这个项目的机器上能用的全部智能体**（搜索、同名用「名字·id」区分、可多选、可取消）。一条消息点名谁，从编辑器的文档里读：
   选择器插进来的提及块，和当作词打出来的 `@名字`；代码块、行内代码、引用里、折叠的粘贴和附件里的不算。`@` 只管它所在的那一条消息，
   下一条没点名还是给 Leader；chip 上保存的选择才是之后几条消息的。点名打到了没有的人（从没有过、或已经删掉）就发不出去，
-  输入框下面说明，不会转交给 Leader。在别处忙的标出来并说明在哪（`occupied`）；发送被拒时给「打开那个话题」（`services/chat-opener.ts`）。
+  已选收件人失效时保留选择，等用户明确移除。只要一位收件人在别处忙，就暂停整条消息的发送，并在有权查看时提供「打开话题」。
+  手输的名字按最长完整匹配解析。管理已有目标的 `/goal` 命令只使用唯一目标的会话。没有对应会话时，输入框保留命令并提示重新选择。
   草稿和附件在失败时都保留。
 - **全局 Leader 的入口**（`pages/chat/members.tsx`、`conversation-info.tsx`）：一条自由聊天的信息面板里「设为全局 Leader 入口 / 取消」；
   设了之后列表里那一行带「全局 Leader」说明；命令面板里有一条「全局 Leader 入口 · <名字>」，在哪儿都能一步进去。
@@ -539,7 +541,8 @@ These are counts. An open task is not one that needs the person: the inbox's row
   都先弹同一个对话框，列出会受影响的全部话题和智能体，同意了才发；老入口收到 `shared_context_confirm` 时也打开它，按主机列出的范围来。
 - **「单聊才有的行为」**读 `ConversationInfo.abilities`，不再按 `participants.length` 推断；一条聊天要等 `info` 说到 `type === "free"`
   才按自由聊天画（否则会先闪一下全局入口那一行）。
-- **右栏**：主聊天的「项目任务」是项目范围的，别的话题的「本聊天任务」只列当前来源（`pages/chat/panel-tasks.tsx`）；
+- 首次发送前，可从桌面右栏或窄屏页头查看已有的**项目任务**。首次发送后，桌面右栏和手机对话信息使用相同范围。
+  主聊天的「项目任务」是项目范围的，别的话题的「本聊天任务」只列当前来源（`pages/chat/panel-tasks.tsx`）；
   「参与过的智能体」里 Leader 那一块写明「同项目的多个话题共享 <名字> 在这里的上下文」，点一下去项目设置里换。
 - **测试**：`leader-workspace.test.tsx`（工作区的行为）、`leader-skins.test.tsx`（每套皮肤 × 桌面 / 平板 / 手机，折叠栏和经典皮肤的窄树）、
   `composer-leader.test.tsx`、`leader-settings.test.tsx`、`add-project-leader.test.tsx`、`leader.test.tsx`（文案和拒绝码）、
