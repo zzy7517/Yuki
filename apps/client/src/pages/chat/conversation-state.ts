@@ -81,17 +81,15 @@ export function createConversationState(props: {
     host.section<MemberView[]>(target(), "members") ??
     summary()?.participants ??
     [];
-  // A direct chat stays with its agent across Leader changes. Older hosts route
-  // project messages through the Leader from the latest project list.
   const historical = () =>
     !props.access && projectHistory(host, info() ?? summary());
   const leaderId = () => {
     const current = info();
     const row = summary();
     const chat = current ?? row;
-    if (!props.access && chat?.type === "project" && hasProjectChats(host))
-      return historical() ? null : (chat.directAgentId ?? null);
-    if (chat?.type === "project" && chat.projectId) {
+    // Older Leader hosts (before per-agent direct chats) route every project topic
+    // through the project's Leader, and `projects.setLeader` updates the project row first.
+    if (!hasProjectChats(host) && chat?.type === "project" && chat.projectId) {
       const leader = host
         .projects()
         .find((one) => one.id === chat.projectId)?.leaderAgentId;
@@ -171,8 +169,7 @@ export function createConversationState(props: {
       reset:
         host.state().ops.length === 0 || host.can("conversations.resetContext"),
       abilities: info()?.abilities,
-      direct:
-        hasProjectChats(host) && (info() ?? summary())?.type === "project",
+      direct: Boolean((info() ?? summary())?.directAgentId),
       readOnly: historical(),
     }),
   );

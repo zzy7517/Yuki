@@ -191,6 +191,9 @@ const info = (
     ? { directAgentId: "ada", abilities: { ...abilities, address: false } }
     : {}),
   ...extra,
+  ...(direct && extra.isMain && address.includes("non-main-direct")
+    ? { isMain: false }
+    : {}),
 });
 const summary = (
   of: ConversationInfo,
@@ -759,6 +762,15 @@ function Fixture(props: { skin: PaletteId }) {
       );
       return {
         message: { id: args.clientId, conversationId: "new-main", data: {} },
+      } as T;
+    }
+    if (target === "conversations" && action === "send") {
+      return {
+        message: {
+          id: args.clientId,
+          conversationId: String(args.conversationId),
+          data: {},
+        },
       } as T;
     }
     if (
