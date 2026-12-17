@@ -6,14 +6,10 @@ const fixture = "./fixtures/member-context.tsx";
 const ada = "Context 50% · 64,000 / 128,000 tokens";
 const bo = "Context 25% · 32,000 / 128,000 tokens";
 
-for (const [width, open_] of [
-  [1440, "label:Context"],
-  [834, "label:Panel"],
-] as const) {
+for (const width of [1440, 834] as const) {
   test(`a member row reads its context as a percentage, with no ring around the face, at ${width}px`, async () => {
     const app = await open(fixture, { width, height: 900, locale: "en-US" });
-    await app.press(open_);
-    if (width === 834) await app.press("label:Context");
+    if (width === 834) await app.press("label:Panel");
     expect(app.shows(`label:${ada}`)).toBe(true);
     expect(app.shows(`label:${bo}`)).toBe(true);
     expect(app.texts()).toContain("50%");
@@ -43,7 +39,6 @@ test("root readings change independently of billed tokens and of the other membe
     height: 900,
     locale: "en-US",
   });
-  await app.press("label:Context");
   expect(app.texts().join(" ")).toContain("in — · out — · cache —");
   expect(app.texts().join(" ")).toContain(
     "in 240.0k · out 0 · cache 1.0k (partial)",

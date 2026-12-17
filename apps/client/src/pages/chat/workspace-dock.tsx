@@ -159,6 +159,15 @@ function Projects(props: DockProps) {
             <WorkspacePanel
               target={target()}
               transparent={props.layout === "desktop"}
+              repos={props.ids.map((key) => ({
+                label: name(key),
+                target: {
+                  ...props.owner,
+                  ...(props.byDirectory
+                    ? { directoryId: key }
+                    : { projectId: key }),
+                },
+              }))}
             />
           )}
         </Each>

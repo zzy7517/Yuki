@@ -179,8 +179,7 @@ test("a project with no chat yet keeps a row; the name opens the chat on its Lea
     app.accessibility("id:conversation-composer >> label:Ada")?.selected,
   ).toBe(true);
   // No chat was made by opening it.
-  expect(app.texts()).toContain("Project tasks 1");
-  expect(app.texts()).toContain("Write the API");
+  expect(app.texts()).not.toContain("Project tasks 1");
   expect(called(app, "call:conversations.create")).toBe(false);
   expect(called(app, "call:conversations.send")).toBe(false);
 
@@ -197,7 +196,7 @@ test("a project with no chat yet keeps a row; the name opens the chat on its Lea
   ).toBe(true);
   // It is the chat's page now: its title, its panel, the project's row still selected.
   expect(app.accessibility("role:region[api main]")?.role).toBe("region");
-  expect(app.texts()).toContain("Project tasks 1");
+  expect(app.texts()).not.toContain("Project tasks 1");
   expect(selected(app, `${side}label:api`)).toBe(true);
   expect(called(app, "call:conversations.create")).toBe(false);
 });
@@ -314,19 +313,16 @@ test("a project's chat names its Leader in the header: no steward to pick, nobod
   expect(app.texts()).toContain("~/workspace/site");
 });
 
-test("the main chat's panel lists the tasks of the project; a topic's panel its own", async () => {
+test("the chat panel does not list tasks; those stay on the task list", async () => {
   const app = await workspace();
   await mainChat(app);
-  expect(app.texts()).toContain("Project tasks 2");
-  expect(app.shows("label:Ship the header")).toBe(true);
-  expect(app.shows("label:Price the page")).toBe(true);
-  expect(app.shows("label:Write the API")).toBe(false);
+  expect(app.texts()).not.toContain("Project tasks 2");
+  expect(app.shows("label:Ship the header")).toBe(false);
+  expect(app.shows("label:Price the page")).toBe(false);
   await app.press(`${side}label:Pricing page`);
   await app.waitFor("text:Working on it.");
-  expect(app.texts()).toContain("Tasks of this chat 1");
-  expect(app.texts()).not.toContain("Project tasks 2");
-  expect(app.shows("label:Price the page")).toBe(true);
-  expect(app.shows("label:Ship the header")).toBe(false);
+  expect(app.texts()).not.toContain("Tasks of this chat 1");
+  expect(app.shows("label:Price the page")).toBe(false);
 });
 
 test("a request between agents is a folded card in the timeline, opened in place", async () => {
@@ -921,9 +917,8 @@ test("on a phone the main chat includes project work from other topics and the f
   });
   await app.waitFor("label:api");
   await app.press("label:api");
-  await app.waitFor("label:Project tasks");
-  await app.press("label:Project tasks");
-  await app.waitFor("text:Write the API");
+  await app.waitFor("text:Chat with Ada");
+  expect(app.shows("label:Project tasks")).toBe(false);
   expect(called(app, "call:conversations.send")).toBe(false);
 
   const chat = await open(fixture, {
@@ -937,12 +932,12 @@ test("on a phone the main chat includes project work from other topics and the f
   await chat.waitFor("label:Conversation info");
   expect(chat.shows("id:island-capsule")).toBe(false);
   await chat.press("label:Conversation info");
-  await chat.waitFor("text:#481 Price the page");
+  await chat.waitFor("text:Leader · Idle");
   expect(chat.shows("id:info-leader-row")).toBe(false);
   expect(chat.shows("id:info-member-ada >> text:Leader · Idle")).toBe(true);
   expect(chat.shows("label:Change Leader…")).toBe(true);
-  expect(chat.shows("text:#480 Ship the header")).toBe(true);
-  expect(chat.shows("text:#482 Write the API")).toBe(false);
+  expect(chat.shows("text:#481 Price the page")).toBe(false);
+  expect(chat.shows("text:#480 Ship the header")).toBe(false);
 });
 
 test("a main chat opens its archived history even before the archive list is subscribed", async () => {
@@ -1244,39 +1239,23 @@ test("direct projects open the Leader without topic controls or a recipient pick
   expect(called(app, "call:conversations.create")).toBe(false);
 });
 
-test("direct projects show live work across the project in each Leader sidebar only", async () => {
+test("a direct project's chat does not list tasks in the side panel", async () => {
   const app = await workspace({
     address: "direct-project",
     conversation: "main-site",
   });
   await app.waitFor("text:Looking at it now.");
-  await app.waitFor("label:Check the release");
-  expect(app.shows("label:Ship the header")).toBe(true);
-  expect(app.shows("label:Price the page")).toBe(true);
-  expect(app.texts().some((text) => text.includes("#481 · Ben"))).toBe(true);
+  expect(app.shows("label:Check the release")).toBe(false);
+  expect(app.shows("label:Ship the header")).toBe(false);
+  expect(app.shows("label:Price the page")).toBe(false);
   expect(app.shows("label:Write the API")).toBe(false);
-  expect(app.texts().indexOf("Check the release")).toBeLessThan(
-    app.texts().indexOf("Price the page"),
-  );
-  expect(app.texts().filter((text) => text === "Review the copy")).toHaveLength(
-    1,
-  );
-  expect(app.shows("label:Backlog 0")).toBe(false);
-  expect(app.texts()).toContain("1/2");
-  expect(app.texts()).toContain("Blocked");
-  expect(app.texts()).toContain("In progress");
-  expect(app.shows("label:Icons")).toBe(false);
-  await app.press("label:Show subtasks of Ship the header");
-  await app.waitFor("label:Icons");
-  expect(app.texts().some((text) => text.includes("#486 · Ben"))).toBe(true);
   await app.press(side + "label:Expand site");
   await app.press(side + "label:Ben >> nth=0");
   await app.waitFor("text:Private chat with ben");
   expect(app.shows("label:Check the release")).toBe(false);
-  expect(app.shows("label:Ship the header")).toBe(false);
   await app.press(side + "label:api");
   await app.waitFor("text:Chat with Ada");
-  await app.waitFor("label:Write the API");
+  expect(app.shows("label:Write the API")).toBe(false);
   expect(app.shows("label:Price the page")).toBe(false);
   expect(called(app, "call:conversations.send")).toBe(false);
 });

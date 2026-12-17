@@ -1,36 +1,45 @@
 /*
- * The Changes tab's body: the files that changed, as a tree of the folders they are in, each
- * with git's letter for what happened to it and the lines it gained and lost. Where nothing
- * changed, it says what will come here; where the workspace is a plain folder it says that, and
- * the tab is there all the same — the panel keeps to its files then (`workspace-files.tsx`).
+ * The Changes tab: one flat row per changed file. The file's name leads, then a smaller path,
+ * then the lines it gained and lost. A folder is not a row. The files tab keeps its tree.
  */
-import type { WorkspaceChangeView } from "@eta/client-contracts";
+import type { ListedChange } from "./workspace-state";
 import { View } from "nsh";
-import { colors, focusRing, grow, Label, row } from "../../components";
+import {
+  colors,
+  focusRing,
+  grow,
+  Label,
+  row,
+  SmoothScroll,
+} from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { WorkspaceList } from "./workspace-list";
-import { space, weight } from "../../components/tokens";
+import { space } from "../../components/tokens";
+import { hint } from "../../ui/tooltip";
 import { uiText } from "../../i18n";
 import type { WorkspaceState } from "./workspace-state";
-import { baseName, changeLetter, changeTone, countsOf } from "./workspace-tree";
+import {
+  baseName,
+  changeCaption,
+  changeFullPath,
+  countsOf,
+} from "./workspace-tree";
 
-/** What opens a file: its path, and where a rename moved it from. */
-type Open = (path: string, from: string | null) => void;
-
-/** One changed file: git's letter for what happened to it, its name, and its lines. */
+/** One changed file: its name, the path behind it, and the lines it gained and lost. */
 function ChangeRow(props: {
-  change: WorkspaceChangeView;
-  depth: number;
-  onOpen: Open;
+  change: ListedChange;
+  onOpen: (change: ListedChange) => void;
 }) {
   const c = colors();
   const change = props.change;
   const counts = countsOf(change);
+  const full = changeFullPath(change.path, change.repo);
+  const caption = changeCaption(change.path, change.repo);
   return (
     <View
       role="button"
-      accessibilityLabel={change.path}
-      onPress={() => props.onOpen(change.path, change.from)}
+      accessibilityLabel={full}
+      tooltip={hint(full, c)}
+      onPress={() => props.onOpen(change)}
       hoverStyle={{ backgroundColor: c().selected }}
       focusVisibleStyle={focusRing(c())}
       style={{
@@ -38,73 +47,56 @@ function ChangeRow(props: {
         alignItems: "center",
         minHeight: space[32],
         gap: space[8],
-        paddingLeft: space[8] + Math.min(props.depth, 8) * space[16],
-        paddingRight: space[12],
+        paddingLeft: space[8],
+        paddingRight: space[8],
         cursor: "pointer",
       }}
     >
-      <Label
-        variant="small"
-        mono
-        weight={weight.strong}
-        tone={changeTone(change.change)}
-        style={{ width: space[12] }}
-      >
-        {changeLetter(change.change)}
-      </Label>
-      {/* A file's name, and where a move brought it from, are machine text: the mono face. */}
-      <Label
-        variant="small"
-        mono
-        lines={1}
-        style={{ flexShrink: 1, minWidth: 0 }}
-      >
+      <Label variant="small" lines={1} style={{ flexShrink: 1, minWidth: 0 }}>
         {baseName(change.path)}
       </Label>
-      <Label variant="caption" mono tone="muted" lines={1} style={{ flex: 1 }}>
-        {change.from === null ? "" : `← ${change.from}`}
-      </Label>
-      <Label variant="caption" tone="muted">
-        {uiText(
-          change.change === "conflicted"
-            ? "workspaceConflict"
-            : change.change === "untracked"
-              ? "workspaceNew"
-              : change.staged
-                ? change.unstaged
-                  ? "workspaceBoth"
-                  : "workspaceStaged"
-                : "workspaceUnstaged",
-        )}
-      </Label>
-      <Label variant="caption" mono tone="green" style={{ width: space[32] }}>
+      <View
+        style={{
+          flex: 1,
+          minWidth: 0,
+          overflow: "hidden",
+          flexDirection: "row",
+          justifyContent: "flex-end",
+        }}
+      >
+        <Label
+          variant="caption"
+          tone="muted"
+          lines={1}
+          style={{ flexShrink: 0 }}
+        >
+          {caption}
+        </Label>
+      </View>
+      <Label variant="caption" mono tone="green" style={{ flexShrink: 0 }}>
         {`+${counts.plus}`}
       </Label>
-      <Label variant="caption" mono tone="red" style={{ width: space[32] }}>
+      <Label variant="caption" mono tone="red" style={{ flexShrink: 0 }}>
         {`−${counts.minus}`}
       </Label>
     </View>
   );
 }
 
-/** The list of changed files, as a tree of their folders. */
+/** The list of changed files, one row each, across every checkout in scope. */
 function ChangedFiles(props: { state: WorkspaceState }) {
   const state = props.state;
   return (
-    <WorkspaceList
-      state={state}
-      tab="changes"
-      items={state.changes()}
-      render={(change, depth) => (
-        <ChangeRow change={change} depth={depth} onOpen={state.open} />
-      )}
-    >
+    <SmoothScroll style={{ ...grow, minHeight: 0 }} scrollbar={false}>
+      <Each of={state.changes()}>
+        {(change) => <ChangeRow change={change()} onOpen={state.openChange} />}
+      </Each>
       <If when={state.status()?.truncated}>
         <Label variant="caption" tone="muted" style={{ padding: space[8] }}>
           {uiText("workspaceMoreChanges")}
         </Label>
       </If>
-    </WorkspaceList>
+    </SmoothScroll>
   );
 }
 
@@ -116,7 +108,7 @@ export function ChangesPane(props: { state: WorkspaceState }) {
       when={state.changes().length > 0}
       else={
         <If
-          when={state.plain()}
+          when={state.gitless()}
           else={
             <EmptyState
               size="page"

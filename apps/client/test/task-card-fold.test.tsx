@@ -1,26 +1,21 @@
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/task-cards.tsx";
-const cardHead = "label:Task card #5 Write the changelog";
-const phoneCardHead = "label:Task #5 Write the changelog";
+const cardHead = "label:Task #5 Write the changelog";
 const draftHead = "label:Task draft";
 
-for (const [width, head] of [
-  [1440, cardHead],
-  [834, cardHead],
-  [390, phoneCardHead],
-] as const) {
+for (const width of [1440, 834, 390] as const) {
   test(`folds and unfolds a task card and a draft by pressing their head at ${width}px`, async () => {
     const app = await open(fixture, { width, height: 844, locale: "en-US" });
-    // A card starts open, a draft folded.
-    expect(app.texts()).toContain("Done");
+    // A card starts folded, as a draft does. The list is where a task is read.
+    expect(app.texts()).not.toContain("Done");
     expect(app.texts()).not.toContain("Wrap the footer links under 360px.");
 
-    await app.press(head);
-    expect(app.texts()).not.toContain("Done");
-    expect(app.texts()).toContain("Write the changelog");
-    await app.press(head);
+    await app.press(cardHead);
     expect(app.texts()).toContain("Done");
+    expect(app.texts()).toContain("Write the changelog");
+    await app.press(cardHead);
+    expect(app.texts()).not.toContain("Done");
 
     await app.press(draftHead);
     expect(app.texts()).toContain("Wrap the footer links under 360px.");
@@ -31,7 +26,7 @@ for (const [width, head] of [
     expect(app.texts()).toContain("Opened: ");
     await app.press("label:Open task #5");
     expect(app.texts()).toContain("Opened: task-5");
-    expect(app.texts()).toContain("Done");
+    expect(app.texts()).not.toContain("Done");
   });
 }
 
@@ -45,7 +40,7 @@ test("a fold the reader chose survives a reload, as on the web", async () => {
   await first.press(draftHead);
   const saved = first.storage();
   expect(JSON.parse(saved["eta.card-folds.v1"]!)).toEqual({
-    "card-1": 0,
+    "card-1": 1,
     "draft-1": 1,
   });
   first.dispose();
@@ -59,17 +54,17 @@ test("a fold the reader chose survives a reload, as on the web", async () => {
   await again.waitUntil(() =>
     again.texts().includes("Wrap the footer links under 360px."),
   );
-  expect(again.texts()).not.toContain("Done");
+  expect(again.texts()).toContain("Done");
 });
 
-test("cards nobody folded open as their defaults after a reload", async () => {
+test("cards nobody opened stay folded after a reload", async () => {
   const app = await open(fixture, {
     width: 1440,
     height: 844,
     locale: "en-US",
     storage: { "eta.card-folds.v1": JSON.stringify({ other: 0 }) },
   });
-  expect(app.texts()).toContain("Done");
+  expect(app.texts()).not.toContain("Done");
   expect(app.texts()).not.toContain("Wrap the footer links under 360px.");
 });
 

@@ -458,8 +458,14 @@ export function Conversation(props: {
   const noCachedMessages = () => offline() && !messages().length;
   function openTask(id: string) {
     workspace.set(false);
+    // The task list is where a task opens. The side panel does not keep a
+    // second copy of it.
+    if (props.onTaskPage) {
+      props.onTaskPage(id);
+      return;
+    }
     if (!capabilities().panel) {
-      (props.onTaskPage ?? props.onTask)(id);
+      props.onTask(id);
       return;
     }
     props.onTask(id);
@@ -741,7 +747,13 @@ export function Conversation(props: {
       >
         <SessionMenu kind="exportVoyage" members={members()} phone={phone()} />
       </If>
-      <If when={capabilities().panel && (!phone() || !props.captain)}>
+      {/* The desktop column already has this switch, on the panel and on the
+          strip it folds to. A second one in the caption sits against it. */}
+      <If
+        when={
+          capabilities().panel && (!phone() || !props.captain) && !panelColumn()
+        }
+      >
         <View testID="panel-header-toggle">
           <If
             when={props.layout === "desktop"}

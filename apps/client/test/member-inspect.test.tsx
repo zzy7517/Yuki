@@ -96,7 +96,6 @@ test("the sidebar keeps group controls without duplicating inspect or inventory"
     height: 900,
     locale: "en-US",
   });
-  await app.press("label:Context");
   expect(app.shows("label:Workspace capabilities")).toBe(false);
   expect(app.shows("label:Inspect")).toBe(false);
   await app.press("label:Actions for Ada");

@@ -31,7 +31,7 @@ function transcriptHasRoom(app: Awaited<ReturnType<typeof openAt>>) {
   expect(transcript!.height).toBeGreaterThan(100);
 }
 
-test("on a desktop the workspace is beside the chat: its branch, and the files that changed under their folder", async () => {
+test("on a desktop the workspace is beside the chat: its branch, and each changed file on one row", async () => {
   const app = await openAt("changes");
   await app.waitFor("label:src/login.ts");
   // The branch, and every changed file by its path.
@@ -43,13 +43,12 @@ test("on a desktop the workspace is beside the chat: its branch, and the files t
     "src/new.ts",
   ])
     expect(app.shows(`label:${path}`)).toBe(true);
-  // Folding a directory leaves its siblings in place.
+  // A file is one row: its name, then the directory, and no folder row to fold.
+  expect(app.texts()).toContain("login.ts");
   expect(app.texts()).toContain("src");
-  await app.press("label:src/");
-  await app.waitUntil(() => !app.shows("label:src/login.ts"));
-  expect(app.shows("label:README.md")).toBe(true);
-  await app.press("label:src/");
-  await app.waitFor("label:src/login.ts");
+  expect(app.shows("label:src/")).toBe(false);
+  expect(app.texts()).toContain("+2");
+  expect(app.texts()).toContain("−1");
   // On the right of the chat, not under it: the chat's own bar ends where the panel starts.
   const chatBar = app.layout("id:task-chat-context")!;
   const at = app.layout(panel)!;
@@ -295,14 +294,15 @@ for (const [layout, width] of [
 for (const scenario of ["home", "group"]) {
   test(`${scenario} opens the bound workspace without task commit and keeps a dirty file across closing`, async () => {
     const app = await openAt(scenario);
+    const file = scenario === "group" ? "Portal/src/login.ts" : "src/login.ts";
     await app.waitFor("id:chat-workspace-toggle");
     await app.press("id:chat-workspace-toggle");
-    await app.waitFor("label:src/login.ts");
+    await app.waitFor(`label:${file}`);
     expect(app.shows("label:Commit message")).toBe(false);
     expect(app.texts()).toContain(
       scenario === "home" ? "Agent directory" : "Portal",
     );
-    await app.press("label:src/login.ts");
+    await app.press(`label:${file}`);
     await app.waitFor("id:workspace-edit");
     await app.press("id:workspace-edit");
     await app.waitFor("label:File contents");
@@ -316,7 +316,9 @@ for (const scenario of ["home", "group"]) {
     await app.keyboard.press("mod+s");
     await app.waitFor("id:workspace-diff");
     expect(sent(app)).toContain(
-      "taskWorkspace.save src/login.ts, taskWorkspace.status, taskWorkspace.diff src/login.ts",
+      scenario === "group"
+        ? "taskWorkspace.save src/login.ts, taskWorkspace.status, taskWorkspace.status, taskWorkspace.diff src/login.ts"
+        : "taskWorkspace.save src/login.ts, taskWorkspace.status, taskWorkspace.diff src/login.ts",
     );
   });
 }
@@ -377,12 +379,38 @@ for (const kind of ["diff", "file"])
     expect(app.layout(prefix + "0")!.y).toBeLessThan(0);
   });
 
+test("changes list every checkout, including one where only the second has a change", async () => {
+  const app = await openAt("two");
+  await app.waitFor("label:api/rest/routers/abgroup_route.go");
+  expect(app.texts()).toContain("abgroup_route.go");
+  expect(app.texts()).toContain("api/rest/routers");
+  expect(app.texts()).toContain("+1");
+  expect(app.texts()).toContain("−1");
+  expect(app.shows("label:web/rest/routers/abgroup_route.go")).toBe(false);
+  expect(app.shows("id:workspace-not-git")).toBe(false);
+  await app.press("label:api/rest/routers/abgroup_route.go");
+  await app.waitFor("id:workspace-diff");
+  expect(sent(app)).toContain(
+    "taskWorkspace.diff api rest/routers/abgroup_route.go",
+  );
+});
+
+test("two checkouts with the same relative path stay distinct and open the checkout they came from", async () => {
+  const app = await openAt("twins");
+  await app.waitFor("label:web/src/login.ts");
+  await app.waitFor("label:api/src/login.ts");
+  expect(app.count("text:login.ts")).toBe(2);
+  await app.press("label:api/src/login.ts");
+  await app.waitFor("id:workspace-diff");
+  expect(sent(app)).toContain("taskWorkspace.diff api src/login.ts");
+});
+
 test("switching projects keeps unsaved copies of identical paths separate", async () => {
   const app = await openAt("group", 1024);
   await app.waitFor("id:chat-workspace-toggle");
   await app.press("id:chat-workspace-toggle");
-  await app.waitFor("label:src/login.ts");
-  await app.press("label:src/login.ts");
+  await app.waitFor("label:Portal/src/login.ts");
+  await app.press("label:Portal/src/login.ts");
   await app.waitFor("id:workspace-edit");
   await app.press("id:workspace-edit");
   await app.waitFor("label:File contents");
@@ -393,7 +421,7 @@ test("switching projects keeps unsaved copies of identical paths separate", asyn
   await app.press("text:Server");
   await app.waitFor("text:server");
   expect(app.shows("label:Unsaved · src/login.ts")).toBe(false);
-  await app.press("label:src/login.ts");
+  await app.press("label:Server/src/login.ts");
   await app.waitFor("id:workspace-edit");
   await app.press("id:workspace-edit");
   await app.waitFor("label:File contents");
