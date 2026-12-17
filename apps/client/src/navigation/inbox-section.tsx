@@ -20,7 +20,6 @@ import { NavIcon } from "./explorer";
 import { uiText, useText } from "../i18n";
 import { TaskGlyph } from "../pages/tasks/status";
 import { rowFocus, openFromInbox } from "../services/inbox-trail";
-import { inboxSecondLine } from "../services/inbox/detail";
 import { selectOpenRows } from "../services/inbox/order";
 import { inboxSectionFolded } from "../services/inbox/view";
 import { relativeTime, useHost } from "../services/host";
@@ -29,8 +28,8 @@ import { formatUnread } from "../services/unread";
 
 /** The most rows the section shows before "show more". The display setting will replace this. */
 const previewCount = 5;
-/** A two-line row in the sidebar. */
-const rowHeight = space[48];
+/** One line: the task's title. The note under it is not shown. */
+const rowHeight = space[40];
 /** The section's header, and the row of "show more" under its rows. */
 const headerHeight = space[32];
 
@@ -77,12 +76,6 @@ export function InboxSection(props: {
     return head;
   };
   const hidden = () => rows().length - visible().length;
-  const secondLine = (item: InboxItemView) =>
-    inboxSecondLine(
-      item,
-      host.agent(item.actorAgentId)?.name ?? "",
-      host.conversation(item.conversationId)?.name ?? "",
-    );
   const folded = () => inboxSectionFolded();
 
   function openRow(item: InboxItemView) {
@@ -237,7 +230,6 @@ export function InboxSection(props: {
               <SmoothScroll style={{ flexShrink: 1, minHeight: rowHeight }}>
                 <Each of={visible()} key={(item) => item.id}>
                   {(item) => {
-                    const line = () => secondLine(item());
                     const current = () =>
                       props.taskId !== "" && item().taskId === props.taskId;
                     return (
@@ -300,7 +292,7 @@ export function InboxSection(props: {
                             />
                           </If>
                         </View>
-                        <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
+                        <View style={{ flex: 1, minWidth: 0 }}>
                           <Label
                             variant="small"
                             lines={1}
@@ -311,13 +303,6 @@ export function InboxSection(props: {
                             {item().number == null
                               ? item().title
                               : `#${item().number} ${item().title}`}
-                          </Label>
-                          <Label
-                            variant="caption"
-                            lines={1}
-                            tone={line().woke ? "blue" : "muted"}
-                          >
-                            {line().text}
                           </Label>
                         </View>
                         <If when={item().unread}>

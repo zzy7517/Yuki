@@ -968,9 +968,10 @@ export function Message(props: {
     return host.projects().find((entry) => entry.id === id)?.name ?? id;
   };
   const card = () => isTaskCard() || item().kind === "task_draft";
-  // A draft is one folded line from the moment it exists; a card, which is here because the reader
-  // confirmed it, is open. Either way the reader's own choice stands, through a reload.
-  const cardIsOpen = () => cardOpen(item().id, isTaskCard());
+  // A draft and a task card are each one folded line until the reader opens
+  // them. The task list is where a task is read; the card is a way there.
+  // The reader's own choice stands, through a reload.
+  const cardIsOpen = () => cardOpen(item().id, false);
   const toggleCard = () => setCardOpen(item().id, !cardIsOpen());
   /** The draft's folded line, with and without a description to open to. */
   const draftHeadStyle = {

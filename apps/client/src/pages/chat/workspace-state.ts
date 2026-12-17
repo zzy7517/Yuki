@@ -1,6 +1,7 @@
 import type {
   WorkspaceTarget,
   WorkspaceDiffView,
+  WorkspaceChangeView,
   WorkspaceFileView,
   WorkspaceStatusView,
 } from "@eta/client-contracts";
@@ -10,6 +11,14 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { commitFailure, notGit, opensOnDiff } from "./workspace-policy";
 import { filterFiles } from "./workspace-tree";
+
+export type WorkspaceRepo = { target: WorkspaceTarget; label: string };
+
+/** One changed file, with the checkout it was read from. */
+export type ListedChange = WorkspaceChangeView & {
+  repo: string;
+  target: WorkspaceTarget;
+};
 
 export const workspaceTabs = [
   { value: "changes", label: "workspaceChangesTab" },
@@ -26,9 +35,17 @@ export function content(file: WorkspaceFileView) {
   return file.lines.join("\n") + (file.edit?.finalNewline ? "\n" : "");
 }
 
-export function createWorkspaceState(target: WorkspaceTarget) {
+export function createWorkspaceState(
+  target: WorkspaceTarget,
+  repos: readonly WorkspaceRepo[] = [],
+) {
   const host = useHost();
   const address = host.address()?.origin;
+  /** The checkout a file or a diff is read from. The files tab uses `target`. */
+  const asked = signal(target);
+  const listed = signal<ListedChange[] | undefined>(undefined);
+  const gitless = signal(false);
+  const many = () => repos.length > 1;
   const session = sessions.get(host) ?? new Map<string, Map<string, Draft>>();
   sessions.set(host, session);
   const tab = signal<WorkspaceTab>("changes");
@@ -91,11 +108,17 @@ export function createWorkspaceState(target: WorkspaceTarget) {
     ++openedTurn;
     ++treeTurn;
   });
-  const changes = () => status()?.changes ?? [];
+  const changes = (): ListedChange[] =>
+    listed() ??
+    (status()?.changes ?? []).map((change) => ({
+      ...change,
+      repo: "",
+      target,
+    }));
   const plain = () => notGit(status());
   const shown = computed(() => filterFiles(files() ?? [], query()));
   const listShown = () => opened() === undefined;
-  const scope = () => JSON.stringify([address, target, status()?.path]);
+  const scope = () => JSON.stringify([address, asked(), status()?.path]);
   const cache = () => session.get(scope());
   function update(value: string) {
     text.set(value);
@@ -112,22 +135,62 @@ export function createWorkspaceState(target: WorkspaceTarget) {
   async function read() {
     const mine = ++turn;
     reading.set(true);
+    const scopeRepos = repos.length > 1 ? repos : [{ target, label: "" }];
     try {
-      const answer = await host.call("taskWorkspace", "status", target);
+      const answers = await Promise.all(
+        scopeRepos.map(async (repo) => {
+          try {
+            const answer = await host.call(
+              "taskWorkspace",
+              "status",
+              repo.target,
+            );
+            if (!Array.isArray(answer?.changes))
+              throw new Error(uiText("workspaceFailed"));
+            return { repo, answer, problem: undefined as unknown };
+          } catch (problem) {
+            return { repo, answer: undefined, problem };
+          }
+        }),
+      );
       if (mine !== turn) return;
-      if (!Array.isArray(answer?.changes))
-        throw new Error(uiText("workspaceFailed"));
-      if (status() && status()?.path !== answer.path) {
+      const selected =
+        answers.find(
+          (row) => JSON.stringify(row.repo.target) === JSON.stringify(target),
+        ) ?? answers[0];
+      if (!selected?.answer) {
+        if (selected?.problem) failure.set(selected.problem);
+        listed.set(many() ? [] : undefined);
+        return;
+      }
+      if (status() && status()?.path !== selected.answer.path) {
         back();
         files.set(undefined);
         ++treeTurn;
         if (filesAsked) void readFiles();
       }
-      status.set(answer);
+      status.set(selected.answer);
       drafts.set([...(cache()?.keys() ?? [])]);
       failure.set(undefined);
-    } catch (problem) {
-      if (mine === turn) failure.set(problem);
+      gitless.set(
+        answers.some((row) => row.answer) &&
+          answers.every((row) => !row.answer || row.answer.isGit === false),
+      );
+      if (!many()) {
+        listed.set(undefined);
+        return;
+      }
+      const rows: ListedChange[] = [];
+      for (const row of answers) {
+        if (!row.answer || row.answer.isGit === false) continue;
+        for (const change of row.answer.changes)
+          rows.push({
+            ...change,
+            repo: row.repo.label,
+            target: row.repo.target,
+          });
+      }
+      listed.set(rows);
     } finally {
       if (mine === turn) reading.set(false);
     }
@@ -163,7 +226,7 @@ export function createWorkspaceState(target: WorkspaceTarget) {
     opened.set({ path, from });
     try {
       const answer = await host.call("taskWorkspace", "diff", {
-        ...target,
+        ...asked(),
         path,
         ...(from ? { from } : {}),
       });
@@ -174,6 +237,7 @@ export function createWorkspaceState(target: WorkspaceTarget) {
   }
 
   function open(path: string, from: string | null) {
+    asked.set(target);
     change.set(0);
     return opensOnDiff(status(), path)
       ? showDiff(
@@ -181,6 +245,11 @@ export function createWorkspaceState(target: WorkspaceTarget) {
           from ?? changes().find((c) => c.path === path)?.from ?? null,
         )
       : edit(path, 1);
+  }
+
+  function openChange(change: ListedChange) {
+    asked.set(change.target);
+    return showDiff(change.path, change.from);
   }
 
   async function edit(path: string, at: number) {
@@ -198,7 +267,7 @@ export function createWorkspaceState(target: WorkspaceTarget) {
     }
     try {
       const answer = await host.call("taskWorkspace", "file", {
-        ...target,
+        ...asked(),
         path,
       });
       if (mine !== openedTurn) return;
@@ -223,7 +292,7 @@ export function createWorkspaceState(target: WorkspaceTarget) {
     const before = text();
     try {
       const latest = await host.call("taskWorkspace", "file", {
-        ...target,
+        ...asked(),
         path: current.path,
       });
       if (mine !== openedTurn || before !== text()) return;
@@ -253,7 +322,7 @@ export function createWorkspaceState(target: WorkspaceTarget) {
     issue.set(undefined);
     try {
       const answer = await host.call("taskWorkspace", "save", {
-        ...target,
+        ...asked(),
         path,
         version: current.edit.version,
         text: sent,
@@ -279,7 +348,7 @@ export function createWorkspaceState(target: WorkspaceTarget) {
       issue.set(problem);
       try {
         const latest = await host.call("taskWorkspace", "file", {
-          ...target,
+          ...asked(),
           path,
         });
         if (mine === openedTurn) disk.set(latest);
@@ -356,6 +425,9 @@ export function createWorkspaceState(target: WorkspaceTarget) {
     readFiles,
     refresh,
     open,
+    openChange,
+    many,
+    gitless,
     commit,
     partial,
     edit,

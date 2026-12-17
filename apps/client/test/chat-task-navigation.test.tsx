@@ -128,7 +128,7 @@ test("a failed task chat retries its reply without rewinding history", async () 
 });
 
 for (const width of [1440, 1024, 390])
-  test(`task card opens its own single-agent chat and returns to the source (${width}px)`, async () => {
+  test(`task card opens its own single-agent chat and returns to the task list (${width}px)`, async () => {
     const app = await chat(
       [card, { text: report, data: result }],
       width,
@@ -148,7 +148,7 @@ for (const width of [1440, 1024, 390])
       conversationId: "execution",
       seq: 2,
     });
-    expect(app.shows("id:task-page")).toBe(false);
+    expect(app.shows("id:task-page")).toBe(width === 1024);
     await app.type("id:eta-editor", "Also update thumbnails");
     await app.press("label:Send");
     await app.waitUntil(() => !!app.storage().sent);
@@ -157,7 +157,8 @@ for (const width of [1440, 1024, 390])
     expect(sent.text).toBe("Also update thumbnails");
     expect(sent.mentions).toBe(undefined);
     await app.press("label:Back");
-    await app.waitFor(header);
+    await app.waitFor("id:task-page");
+    expect(app.shows(header)).toBe(false);
   });
 
 async function detail(app: App, number = 83) {
@@ -168,31 +169,24 @@ async function detail(app: App, number = 83) {
 
 for (const skin of paletteIds)
   for (const width of [1440, 1024, 390])
-    test(`report and folded card open the task page and return to chat (${skin}, ${width}px)`, async () => {
+    test(`report and folded card open the task page and return to the list (${skin}, ${width}px)`, async () => {
       const app = await chat(
         [card, { text: report, data: result }],
         width,
         skin,
       );
       await app.waitFor(header);
-      if (width === 1440) await app.hover(header);
+      if (width === 1440) {
+        await app.hover(header);
+        await app.press("label:Copy");
+        expect(app.clipboard()).toBe(report);
+      }
       expect(app.shows("label:Retry")).toBe(false);
       await app.press(header);
       await detail(app);
-      const back = "label:Back";
-      await app.press(back);
-      await app.waitFor(header);
-      await app.press(`label:${width < 600 ? "Task" : "Task card"} ${title}`);
-      expect(app.shows(header)).toBe(true);
-      expect(app.shows("text:Done")).toBe(false);
-      await app.press("label:Open task #83");
-      await detail(app);
-      await app.press(back);
-      await app.waitFor(header);
-      if (width === 1440) await app.hover(header);
-      await app.press("label:Copy");
-      expect(app.clipboard()).toBe(report);
-      expect(app.shows(header)).toBe(true);
+      await app.press("label:Back");
+      await app.waitFor("id:task-page");
+      expect(app.shows(header)).toBe(false);
       expect(app.storage().rewind).toBe(undefined);
     });
 

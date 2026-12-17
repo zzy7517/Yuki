@@ -172,7 +172,30 @@ function taskOf(scenario: string): BoardTaskDetail {
     artifacts: [],
     projectId: "p1",
     workspace: place,
-    workspaces: [{ projectId: "p1", ...place }],
+    workspaces:
+      scenario === "two" || scenario === "twins"
+        ? [
+            {
+              projectId: "p1",
+              directoryId: "web",
+              mode: "worktree" as const,
+              base: null,
+              path: "/w/web",
+              branch: "web",
+            },
+            {
+              projectId: "p1",
+              directoryId: "api",
+              mode: "worktree" as const,
+              base: null,
+              path: "/w/api",
+              branch: "api",
+            },
+          ]
+        : [{ projectId: "p1", ...place }],
+    ...(scenario === "two" || scenario === "twins"
+      ? { directoryIds: ["web", "api"] }
+      : {}),
     originConversationId: "group",
     runs: [],
   } as unknown as BoardTaskDetail;
@@ -273,6 +296,7 @@ function Fixture(props: {
       taskId?: string;
       conversationId?: string;
       projectId?: string;
+      directoryId?: string;
       text?: string;
     };
     if (
@@ -283,10 +307,44 @@ function Fixture(props: {
       throw new Error("Wrong workspace");
     sent.set([
       ...sent(),
-      `${target}.${action} ${call.path ?? call.message ?? ""}`.trim(),
+      `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
     if (target !== "taskWorkspace") return undefined;
     if (action === "status") {
+      if (scenario === "two" || scenario === "twins") {
+        const second = scope.directoryId === "api";
+        const shared = {
+          path: "src/login.ts",
+          from: null,
+          change: "modified" as const,
+          staged: false,
+          plus: second ? 4 : 1,
+          minus: second ? 2 : 1,
+        };
+        return {
+          isGit: true,
+          branch: second ? "api" : "web",
+          path: second ? "/w/api" : "/w/web",
+          changes:
+            scenario === "two" && !second
+              ? []
+              : scenario === "two"
+                ? [
+                    {
+                      path: "rest/routers/abgroup_route.go",
+                      from: null,
+                      change: "modified" as const,
+                      staged: false,
+                      plus: 1,
+                      minus: 1,
+                    },
+                  ]
+                : [shared],
+          plus: second ? 1 : 0,
+          minus: second ? 1 : 0,
+          truncated: false,
+        };
+      }
       if (scope.projectId === "p2")
         return { ...status, path: "/server", branch: "server" };
       if (scenario === "failed") throw new Error("the host is busy");

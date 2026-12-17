@@ -3,8 +3,8 @@ import { expect, open, test } from "nsh/test";
 const fixture = "./fixtures/captain-task-card.tsx";
 
 for (const [width, prefix] of [
-  [1440, "Task card"],
-  [834, "Task card"],
+  [1440, "Task"],
+  [834, "Task"],
   [390, "Task"],
 ] as const) {
   test(`renders Captain task_card, custom captainNote, legacy dispatch row, and deleted fallback at ${width}px`, async () => {
@@ -22,9 +22,10 @@ for (const [width, prefix] of [
     expect(texts).toContain("Bola takes Step B after Step A.");
     expect(texts).toContain("Verify deployment");
 
-    // (c) Legacy kind:"message" dispatch row renders as TaskSummary (open by default) without raw English string.
+    // (c) Legacy dispatch row renders as a folded task row, without the raw English string.
     expect(texts).toContain("Migrate old timeline");
-    expect(texts).toContain("Done");
+    expect(texts).toContain("Completed");
+    expect(texts).not.toContain("Done");
 
     // (d) Deleted task fallbacks (both new and legacy) render taskGone copy.
     expect(
@@ -48,10 +49,11 @@ for (const [width, prefix] of [
     expect(legacyHead.x).toBe(agentHead.x);
     expect(legacyHead.width).toBe(agentHead.width);
 
-    // Folding works on legacy dispatch cards just like task_card rows.
+    // Opening the row shows the run line; folding hides it again.
     await app.press(`label:${prefix} #103 Migrate old timeline`);
-    expect(app.texts()).toContain("Migrate old timeline");
+    expect(app.texts()).toContain("Done");
     await app.press(`label:${prefix} #103 Migrate old timeline`);
+    expect(app.texts()).not.toContain("Done");
 
     // Clicking each Captain task card (new, custom note, legacy) opens its task detail.
     await app.press("label:Open task #101");

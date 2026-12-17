@@ -26,7 +26,6 @@ test("only native children and the current goal appear in a single member sideba
     height: 900,
     locale: "en-US",
   });
-  await app.press("label:Context");
   await app.press("label:Subagents · 1");
   await app.waitFor("text:Native reply");
   expect(app.texts()).toContain("Completed · Background · mini");

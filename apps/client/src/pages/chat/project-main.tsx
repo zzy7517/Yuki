@@ -1,27 +1,10 @@
 import type { ProjectView } from "@eta/client-contracts";
 import type { JSX, ViewRef } from "nsh";
 import type { Layout } from "../../components";
-import { computed, signal, View, windowSize } from "nsh";
-import { useDesktopPanel } from "../../app/desktop-panel";
-import { paneWidth } from "../../app/pane-width";
-import { useFeatures } from "../../services/features";
-import { taskInProject } from "../../services/bindings";
-import { ContextTasks, TasksTab } from "./panel-tasks";
-import {
-  grow,
-  Header,
-  row,
-  colors,
-  Compact,
-  Modal,
-  PaneHandle,
-  SmoothScroll,
-  dialogWidth,
-} from "../../components";
+import { computed, View } from "nsh";
+import { grow, Header, row, colors } from "../../components";
 import { RailButton } from "../../navigation/rail-controls";
 import { control, icon, space } from "../../components/tokens";
-import { Skin } from "../../components/window-style";
-import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import { uiText, useText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { Composer } from "./composer";
@@ -127,26 +110,9 @@ export function ProjectMainChat(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const skin = Skin();
   const text = useText();
   const phone = () => props.layout === "phone";
   const project = () => props.project;
-  const features = useFeatures();
-  const panel = useDesktopPanel();
-  const desktop = () => props.layout === "desktop";
-  const allTasks = signal(false);
-  const showTask = (id: string) => {
-    allTasks.set(false);
-    props.onTask(id);
-  };
-  const taskList = () => (
-    <TasksTab
-      conversationId={pendingMainChat(project().id)}
-      projectId={project().id}
-      scope={desktop() ? "project" : undefined}
-      onTask={showTask}
-    />
-  );
   const leader = () => project().leaderAgentId ?? null;
   const addressable = computed(() =>
     hasProjectChats(host) ? undefined : projectRecipients(host, project()),
@@ -177,18 +143,6 @@ export function ProjectMainChat(props: {
         >
           <If when={!phone()}>
             <View style={{ flex: 1 }} />
-          </If>
-          <If when={features.tasks()}>
-            <RailButton
-              label={uiText("projectTasksLabel")}
-              icon="tasks"
-              size={phone() ? control.touch : control.md}
-              iconSize={icon.md}
-              expanded={desktop() ? panel.open() : allTasks()}
-              onPress={() =>
-                desktop() ? panel.set(!panel.open()) : allTasks.set(true)
-              }
-            />
           </If>
           <If when={props.onManageProject}>
             <RailButton
@@ -263,54 +217,6 @@ export function ProjectMainChat(props: {
           onSent={props.onCreated}
         />
       </View>
-      <If when={features.tasks() && desktop() && panel.open()}>
-        <View
-          {...chromeBackdrop(skin())}
-          style={{
-            width: paneWidth("panel"),
-            backgroundColor: chromeSurface(skin(), c()),
-            borderLeftWidth: 1,
-            borderColor: c().border,
-            flexShrink: 0,
-          }}
-        >
-          <Compact>
-            <SmoothScroll style={grow} scrollbar={false}>
-              <If
-                when={allTasks()}
-                else={
-                  <ContextTasks
-                    tasks={host
-                      .tasks()
-                      .filter((task) => taskInProject(task, project().id))}
-                    projectId={project().id}
-                    scope="project"
-                    onTask={showTask}
-                    onViewAll={() => allTasks.set(true)}
-                  />
-                }
-              >
-                {taskList()}
-              </If>
-            </SmoothScroll>
-          </Compact>
-          <PaneHandle pane="panel" />
-        </View>
-      </If>
-      <If when={features.tasks() && !desktop() && allTasks()}>
-        <Modal
-          title={uiText("projectTasksLabel")}
-          width={dialogWidth.sm}
-          side={!phone()}
-          sheet={phone()}
-          overPhoneNavigation
-          height={phone() ? Math.max(0, windowSize().height - 104) : "100%"}
-          phone={phone()}
-          onClose={() => allTasks.set(false)}
-        >
-          <SmoothScroll style={grow}>{taskList()}</SmoothScroll>
-        </Modal>
-      </If>
     </View>
   );
 }

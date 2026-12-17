@@ -1,5 +1,4 @@
 import type {
-  BoardTaskView,
   CaptainOperationView,
   ConversationInfo,
   MemberView,
@@ -29,21 +28,14 @@ import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { useFeatures } from "../../services/features";
-import { taskInProject } from "../../services/bindings";
-import { TaskGlyph, taskNeedsAttention } from "../tasks/status";
 import { Proposal, Question } from "./approvals";
 import { ConversationMembers } from "./member-list";
 import { GroupStatus } from "./panel-status";
-import { PanelTask } from "./panel-task";
-import { ContextTasks, TasksTab } from "./panel-tasks";
 import { SectionHeading } from "./section-heading";
 
 export type PanelTab = "Context" | "Tasks";
 
-const panelTabs = [
-  ["Context", "context", "chatContext"],
-  ["Tasks", "tasks", "tasks2"],
-] as const;
+const panelTabs = [["Context", "context", "chatContext"]] as const;
 
 /** How much of the panel what waits for the user may take at most; the rest stays the middle's. */
 const waitingMaxHeight = "50%";
@@ -64,26 +56,15 @@ export function waitingProposals(
     .sort((a, b) => a.createdAt - b.createdAt);
 }
 
-// The Leader panel already lists delivered work. Reserve the prompt area for decisions.
-const needsPrompt = (task: BoardTaskView, leaderPanel: boolean) =>
-  taskNeedsAttention(task) && !(leaderPanel && task.status === "in_review");
-
-/** How many things in a conversation wait for the user: the panel button's dot. */
+/** How many things in a conversation wait for the user: the panel button's dot.
+ * Tasks are not among them: the panel does not list tasks. */
 export function panelAttention(
   host: ReturnType<typeof useHost>,
   id: string,
-  leaderProjectId?: string,
+  _leaderProjectId?: string,
 ) {
   return (
     host.pending().filter((entry) => entry.conversationId === id).length +
-    host
-      .tasks()
-      .filter((entry) =>
-        leaderProjectId
-          ? taskInProject(entry, leaderProjectId)
-          : entry.conversationId === id,
-      )
-      .filter((task) => needsPrompt(task, !!leaderProjectId)).length +
     waitingProposals(host, id).length
   );
 }
@@ -127,29 +108,11 @@ export function ConversationPanel(props: {
   const skin = Skin();
   // A tab is drawn where the host has what fills it (the context's own parts likewise).
   const features = useFeatures();
-  const tabs = () =>
-    panelTabs.filter(([tab]) => tab !== "Tasks" || features.tasks());
+  const tabs = () => panelTabs;
   const panel = props.tab;
   const model = props.model;
   const savingModel = signal(false);
   const phone = () => props.layout === "phone";
-  /** The project whose tasks the main chat lists; another chat lists its own. */
-  /**
-   * A project's chat on this host's version: its tasks are the whole project's in the main chat,
-   * and only its own in a topic. A free chat's, or an older host's, are its own, as ever.
-   */
-  const scope = () =>
-    props.info?.type === "project"
-      ? props.isMain
-        ? "project"
-        : "chat"
-      : undefined;
-  const projectScope = () =>
-    scope() === "project" ? (props.info?.projectId ?? null) : null;
-  const tasks = () =>
-    projectScope()
-      ? host.tasks().filter((entry) => taskInProject(entry, projectScope()!))
-      : host.tasks().filter((entry) => entry.conversationId === props.id);
   /** The tablet drawer: tabs start at the left, the close button sits at the right. */
   const docked = () => props.drawer && !phone();
   /** The questions waiting in this conversation, oldest first: the first one takes the keys. */
@@ -159,16 +122,12 @@ export function ConversationPanel(props: {
       .filter((entry) => entry.conversationId === props.id)
       .sort((a, b) => a.createdAt - b.createdAt);
   const proposals = () => waitingProposals(host, props.id);
-  const reviews = () =>
-    tasks().filter((task) =>
-      needsPrompt(task, !!props.info?.directAgentId && !!props.isMain),
-    );
   /** The questions drawn here: where the host has them, in a group (Captain's are its
    * proposals). */
   const asks = () =>
     props.captain ? [] : features.pending() ? questions() : [];
   /** What waits for the user here, as the status line counts it and the bottom lists it. */
-  const waiting = () => asks().length + proposals().length + reviews().length;
+  const waiting = () => asks().length + proposals().length;
   return <PanelTabs />;
 
   function PanelTabs() {
@@ -199,219 +158,179 @@ export function ConversationPanel(props: {
           }}
         >
           <GroupStatus waiting={waiting()} members={props.members} />
-          <View
-            style={{
-              ...row,
-              justifyContent: docked()
-                ? "space-between"
-                : props.edge
-                  ? "flex-start"
-                  : "center",
-              gap: props.edge ? 0 : space[2],
-              paddingLeft: docked() ? space[12] : 0,
-              paddingRight: docked() ? space[8] : 0,
-              height: space[40],
-              flexShrink: 0,
-              borderBottomWidth: 1,
-              borderColor: c().border,
-            }}
-          >
-            <If when={props.edge}>
-              {(edge) => (
-                <View style={{ flexShrink: 0, marginLeft: space[4] }}>
-                  {edge()}
-                </View>
-              )}
-            </If>
+          <If when={!!props.edge || docked() || tabs().length > 1}>
             <View
-              style={
-                props.edge
-                  ? {
-                      ...row,
-                      flexGrow: 1,
-                      flexShrink: 1,
-                      minWidth: 0,
-                      justifyContent: "center",
-                    }
-                  : { ...row, flexShrink: 0 }
-              }
+              style={{
+                ...row,
+                justifyContent: docked()
+                  ? "space-between"
+                  : props.edge
+                    ? "flex-start"
+                    : "center",
+                gap: props.edge ? 0 : space[2],
+                paddingLeft: docked() ? space[12] : 0,
+                paddingRight: docked() ? space[8] : 0,
+                height: space[40],
+                flexShrink: 0,
+                borderBottomWidth: 1,
+                borderColor: c().border,
+              }}
             >
-              <View
-                style={{
-                  ...row,
-                  flexShrink: 0,
-                  gap: space[2],
-                  padding: space[2],
-                  borderWidth: 1,
-                  borderColor: c().border,
-                  borderRadius: corner(skin(), "md"),
-                  backgroundColor: c().overlay,
-                }}
-              >
-                <Each of={tabs()}>
-                  {(tab) => {
-                    const selected = () =>
-                      props.taskId
-                        ? tab()[0] === "Tasks"
-                        : panel() === tab()[0];
-                    return (
-                      <View
-                        role="button"
-                        accessibilityLabel={uiText(tab()[2])}
-                        accessibilityState={{ selected: selected() }}
-                        onPress={() => {
-                          panel.set(tab()[0]);
-                          if (props.taskId) props.onCloseTask();
-                        }}
-                        hoverStyle={{
-                          backgroundColor: selected()
-                            ? c().canvas
-                            : c().selectedSoft,
-                        }}
-                        focusVisibleStyle={focusRing(c(), "inset")}
-                        style={{
-                          ...row,
-                          gap: space[4],
-                          height: space[24],
-                          paddingHorizontal: space[12],
-                          borderRadius: corner(skin(), "sm"),
-                          cursor: "pointer",
-                          backgroundColor: selected()
-                            ? c().canvas
-                            : "transparent",
-                          boxShadow:
-                            selected() && !classic(skin())
-                              ? shadow().control
-                              : undefined,
-                          ...hoverFade(),
-                        }}
-                      >
-                        <Icon
-                          name={tab()[1]}
-                          size={icon.sm}
-                          tone={selected() ? "ink" : "muted"}
-                        />
-                        <If when={selected()}>
-                          <Label variant="small" weight={weight.medium}>
-                            {uiText(tab()[2])}
-                          </Label>
-                        </If>
-                      </View>
-                    );
-                  }}
-                </Each>
-              </View>
-            </View>
-            <If when={props.edge}>
-              <View style={{ width: control.md + space[4], flexShrink: 0 }} />
-            </If>
-            <If when={docked()}>
-              <CloseButton
-                iconSize={icon.sm}
-                style={{ backgroundColor: "transparent" }}
-                onPress={props.onCloseDrawer}
-              />
-            </If>
-          </View>
-          <If when={props.taskId}>
-            {(id) => (
-              // Keyed by the task: a related task opened from this one is a new detail, not this one renamed.
-              <Each of={[id()]}>
-                {(task) => (
-                  <PanelTask
-                    id={task()}
-                    layout={props.layout}
-                    onClose={props.onCloseTask}
-                    onTask={props.onRelatedTask}
-                  />
-                )}
-              </Each>
-            )}
-          </If>
-          <If when={!props.taskId}>
-            <SmoothScroll style={grow} scrollbar={false}>
-              <If when={props.captain && panel() === "Context"}>
-                <View
-                  style={{
-                    padding: space[12],
-                    gap: space[4],
-                    borderBottomWidth: 1,
-                    borderColor: c().border,
-                  }}
-                >
-                  <Caption text={uiText("captainModel")} />
-                  <View style={{ ...row, gap: space[8] }}>
-                    <View style={{ flex: 1 }}>
-                      <ModelSelect
-                        value={model() || host.captain()?.model || ""}
-                        onChange={model.set}
-                      />
-                    </View>
-                    <Button
-                      label={uiText("saveModel")}
-                      tone="primary"
-                      disabled={!model()}
-                      busy={savingModel()}
-                      onPress={() => {
-                        if (savingModel() || !model()) return;
-                        savingModel.set(true);
-                        void host
-                          .action(async () => {
-                            await host.call("captain", "setModel", {
-                              model: model(),
-                            });
-                            model.set("");
-                          })
-                          .finally(() => savingModel.set(false));
-                      }}
-                    />
+              <If when={props.edge}>
+                {(edge) => (
+                  <View style={{ flexShrink: 0, marginLeft: space[4] }}>
+                    {edge()}
                   </View>
-                  <Label variant="caption" tone="muted">
-                    {uiText("chooseTheModelUsedForCaptains")}
-                  </Label>
-                </View>
+                )}
               </If>
-              <If
-                when={
-                  features.tasks() && panel() === "Context" && !props.captain
+              <View
+                style={
+                  props.edge
+                    ? {
+                        ...row,
+                        flexGrow: 1,
+                        flexShrink: 1,
+                        minWidth: 0,
+                        justifyContent: "center",
+                      }
+                    : { ...row, flexShrink: 0 }
                 }
               >
-                <ContextTasks
-                  tasks={tasks()}
-                  projectId={projectScope() ?? undefined}
-                  scope={scope()}
-                  onTask={props.onTask}
-                  onViewAll={() => panel.set("Tasks")}
+                <If when={tabs().length > 1}>
+                  <View
+                    style={{
+                      ...row,
+                      flexShrink: 0,
+                      gap: space[2],
+                      padding: space[2],
+                      borderWidth: 1,
+                      borderColor: c().border,
+                      borderRadius: corner(skin(), "md"),
+                      backgroundColor: c().overlay,
+                    }}
+                  >
+                    <Each of={tabs()}>
+                      {(tab) => {
+                        const selected = () => panel() === tab()[0];
+                        return (
+                          <View
+                            role="button"
+                            accessibilityLabel={uiText(tab()[2])}
+                            accessibilityState={{ selected: selected() }}
+                            onPress={() => {
+                              panel.set(tab()[0]);
+                              if (props.taskId) props.onCloseTask();
+                            }}
+                            hoverStyle={{
+                              backgroundColor: selected()
+                                ? c().canvas
+                                : c().selectedSoft,
+                            }}
+                            focusVisibleStyle={focusRing(c(), "inset")}
+                            style={{
+                              ...row,
+                              gap: space[4],
+                              height: space[24],
+                              paddingHorizontal: space[12],
+                              borderRadius: corner(skin(), "sm"),
+                              cursor: "pointer",
+                              backgroundColor: selected()
+                                ? c().canvas
+                                : "transparent",
+                              boxShadow:
+                                selected() && !classic(skin())
+                                  ? shadow().control
+                                  : undefined,
+                              ...hoverFade(),
+                            }}
+                          >
+                            <Icon
+                              name={tab()[1]}
+                              size={icon.sm}
+                              tone={selected() ? "ink" : "muted"}
+                            />
+                            <If when={selected()}>
+                              <Label variant="small" weight={weight.medium}>
+                                {uiText(tab()[2])}
+                              </Label>
+                            </If>
+                          </View>
+                        );
+                      }}
+                    </Each>
+                  </View>
+                </If>
+              </View>
+              <If when={props.edge && tabs().length > 1}>
+                <View style={{ width: control.md + space[4], flexShrink: 0 }} />
+              </If>
+              <If when={docked()}>
+                <CloseButton
+                  iconSize={icon.sm}
+                  style={{ backgroundColor: "transparent" }}
+                  onPress={props.onCloseDrawer}
                 />
               </If>
-              <If when={panel() === "Tasks"}>
-                <TasksTab
-                  conversationId={props.id}
-                  projectId={projectScope() ?? undefined}
-                  scope={scope()}
-                  onTask={props.onTask}
-                />
-              </If>
-              <If when={panel() === "Context"}>
-                <ConversationMembers
-                  members={props.members}
-                  group={props.group}
-                  info={props.info}
-                  leaderId={props.leaderId}
-                  onManageProject={props.onManageProject}
-                  expandedSession={props.memberSteps}
-                  onToggleSteps={props.onToggleSteps}
-                  onInvite={props.onInvite}
-                  onRemove={props.onRemove}
-                />
-              </If>
-            </SmoothScroll>
+            </View>
           </If>
-          {/* Not while a task is open: its page has its own question card. At most half the
-              panel, so the middle keeps its room however much waits; what does not fit
-              scrolls inside. One card here takes the window's keys: the first question's, or
-              the first proposal's where no question waits. */}
-          <If when={waiting() > 0 && !props.taskId}>
+          <SmoothScroll style={grow} scrollbar={false}>
+            <If when={props.captain && panel() === "Context"}>
+              <View
+                style={{
+                  padding: space[12],
+                  gap: space[4],
+                  borderBottomWidth: 1,
+                  borderColor: c().border,
+                }}
+              >
+                <Caption text={uiText("captainModel")} />
+                <View style={{ ...row, gap: space[8] }}>
+                  <View style={{ flex: 1 }}>
+                    <ModelSelect
+                      value={model() || host.captain()?.model || ""}
+                      onChange={model.set}
+                    />
+                  </View>
+                  <Button
+                    label={uiText("saveModel")}
+                    tone="primary"
+                    disabled={!model()}
+                    busy={savingModel()}
+                    onPress={() => {
+                      if (savingModel() || !model()) return;
+                      savingModel.set(true);
+                      void host
+                        .action(async () => {
+                          await host.call("captain", "setModel", {
+                            model: model(),
+                          });
+                          model.set("");
+                        })
+                        .finally(() => savingModel.set(false));
+                    }}
+                  />
+                </View>
+                <Label variant="caption" tone="muted">
+                  {uiText("chooseTheModelUsedForCaptains")}
+                </Label>
+              </View>
+            </If>
+            <If when={panel() === "Context"}>
+              <ConversationMembers
+                members={props.members}
+                group={props.group}
+                info={props.info}
+                leaderId={props.leaderId}
+                onManageProject={props.onManageProject}
+                expandedSession={props.memberSteps}
+                onToggleSteps={props.onToggleSteps}
+                onInvite={props.onInvite}
+                onRemove={props.onRemove}
+              />
+            </If>
+          </SmoothScroll>
+          {/* At most half the panel, so the middle keeps its room however much waits. */}
+          <If when={waiting() > 0}>
             <View
               testID="panel-waiting"
               style={{
@@ -444,47 +363,6 @@ export function ConversationPanel(props: {
                         operation={op()}
                         keys={!asks().length && index() === 0}
                       />
-                    )}
-                  </Each>
-                  <If when={reviews().length}>
-                    <SectionHeading
-                      label={uiText("tasksToCheckCaption")}
-                      count={reviews().length}
-                    />
-                  </If>
-                  <Each of={reviews()} key={(item) => item.id}>
-                    {(item) => (
-                      <View
-                        role="button"
-                        accessibilityLabel={`#${item().number} ${item().title}`}
-                        onPress={() => props.onTask(item().id)}
-                        hoverStyle={{ backgroundColor: c().selected }}
-                        focusVisibleStyle={focusRing(c())}
-                        style={{
-                          ...row,
-                          minHeight: space[32],
-                          gap: space[8],
-                          paddingHorizontal: space[4],
-                          cursor: "pointer",
-                        }}
-                      >
-                        <TaskGlyph status={item().status} size={icon.md} />
-                        <Label
-                          variant="small"
-                          lines={1}
-                          style={{ flex: 1, minWidth: 0 }}
-                        >
-                          {`#${item().number} ${item().title}`}
-                        </Label>
-                        <Label
-                          variant="small"
-                          tone={item().status === "blocked" ? "ink" : "warning"}
-                        >
-                          {item().status === "blocked"
-                            ? uiText("decideAction")
-                            : uiText("reviewAction")}
-                        </Label>
-                      </View>
                     )}
                   </Each>
                 </View>

@@ -16,16 +16,21 @@ import {
   codeOf,
   workspaceProblem,
 } from "./workspace-policy";
-import { createWorkspaceState, workspaceTabs } from "./workspace-state";
+import {
+  createWorkspaceState,
+  workspaceTabs,
+  type WorkspaceRepo,
+} from "./workspace-state";
 
 /** One panel per bound project. Only task targets offer commit-all. */
 export function WorkspacePanel(props: {
   target: WorkspaceTarget;
   transparent?: boolean;
+  repos?: readonly WorkspaceRepo[];
 }) {
   const host = useHost();
   const c = colors();
-  const state = createWorkspaceState(props.target);
+  const state = createWorkspaceState(props.target, props.repos ?? []);
 
   /** Where the workspace is said to be: its branch, and the way to ask again. */
   function Head() {
@@ -47,21 +52,28 @@ export function WorkspacePanel(props: {
         <Label variant="small" mono lines={1} style={{ flex: 1, minWidth: 0 }}>
           {branchWords(state.status())}
         </Label>
-        <If when={!state.plain()}>
+        <If when={!state.plain() || state.many()}>
           <Label mono variant="caption">
             {String(state.changes().length) +
               (state.status()?.truncated ? "+" : "")}
           </Label>
-          <Label
-            mono
-            variant="caption"
-            tone="green"
-          >{`+${state.status()?.plus}`}</Label>
-          <Label
-            mono
-            variant="caption"
-            tone="red"
-          >{`−${state.status()?.minus}`}</Label>
+          <Label mono variant="caption" tone="green">{`+${
+            state.many()
+              ? state
+                  .changes()
+                  .reduce((sum, one) => sum + (one.plus < 0 ? 0 : one.plus), 0)
+              : state.status()?.plus
+          }`}</Label>
+          <Label mono variant="caption" tone="red">{`−${
+            state.many()
+              ? state
+                  .changes()
+                  .reduce(
+                    (sum, one) => sum + (one.minus < 0 ? 0 : one.minus),
+                    0,
+                  )
+              : state.status()?.minus
+          }`}</Label>
         </If>
         <Button
           label={uiText("workspaceRefresh")}

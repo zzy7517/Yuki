@@ -137,6 +137,19 @@ export function baseName(path: string): string {
   return path.slice(path.lastIndexOf("/") + 1);
 }
 
+/** The directory after the file name. A repo name leads when several checkouts are in scope. */
+export function changeCaption(path: string, repo = ""): string {
+  const slash = path.lastIndexOf("/");
+  const dir = slash > 0 ? path.slice(0, slash) : "";
+  if (!repo) return dir;
+  return dir ? `${repo}/${dir}` : repo;
+}
+
+/** The path a row names. The repo leads when the scope has more than one checkout. */
+export function changeFullPath(path: string, repo = ""): string {
+  return repo ? `${repo}/${path}` : path;
+}
+
 /** The lines added and taken away of one change, as a row shows them; `-` where git counts none. */
 export function countsOf(change: { plus: number; minus: number }): {
   plus: string;

@@ -21,7 +21,6 @@ import { AgentFace } from "../../components/agent-face";
 import { useContextUsage } from "../../components/context-ring";
 import { EmptyState } from "../../components/empty-state";
 import { CloseButton } from "../../components/navigation-buttons";
-import { StatusDot } from "../../components/status-dot";
 import {
   avatar,
   control,
@@ -32,23 +31,17 @@ import {
 } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { useHost } from "../../services/host";
-import { taskInProject } from "../../services/bindings";
 import { hasProjectChats } from "../../services/project-chats";
 import { hasLeader, occupiedElsewhere } from "../../services/conversation-kind";
 import { GlobalLeaderSetting } from "./global-leader-home";
-import { useFeatures } from "../../services/features";
-import { useLoadState } from "../../services/load-status";
 import { formatConversationUsageLine } from "../../usage";
-import { statusName, TaskGlyph } from "../tasks/status";
 import { memberStatus } from "./member-status";
-import { SubtaskProgress, SubtaskToggle } from "./panel-tasks";
-import { needingYou, setParentOpen, taskRoots, treeRows } from "./panel-tree";
 
 /**
- * A phone's conversation info sheet: the group's members and its tasks in one list.
+ * A phone's conversation info sheet: the group's members. Tasks stay on the task list.
  */
-/** A task's row, and a row with a second line (a member). */
-const rowHeight = { task: 48, twoLine: 52 } as const;
+/** A member's row, which has a second line. */
+const rowHeight = 52;
 /** Max width of a member's cumulative spend summary at the trailing end of its phone row. */
 const memberUsageWidth = 168;
 /** An empty section's card, in from the edge as the rows are, with room above and below it. */
@@ -87,11 +80,6 @@ export function PhoneConversationInfo(props: {
   const isLeader = (id: string) => leaderChat() && id === props.leaderId;
   const leaderParticipated = () =>
     props.members.some((member) => isLeader(member.agentId));
-  // The tasks are drawn where the host has them, and only then asked for.
-  const features = useFeatures();
-  const tasksLoad = useLoadState({
-    targets: () => (features.tasks() ? ["tasks"] : []),
-  });
   const c = colors();
   const convUsage = () =>
     host.section<ConversationUsage | null>(
@@ -113,34 +101,6 @@ export function PhoneConversationInfo(props: {
   const elsewhere = computed(() =>
     occupiedElsewhere(host, props.info?.projectId, props.id),
   );
-  const projectScope = () =>
-    props.info?.type === "project" && props.info.isMain
-      ? props.info.projectId
-      : undefined;
-  const tasks = () => {
-    const projectId = projectScope();
-    return host
-      .tasks()
-      .filter(
-        (task) =>
-          !task.archivedAt &&
-          (projectId
-            ? taskInProject(task, projectId)
-            : task.conversationId === props.id),
-      );
-  };
-  // Parents folded over their subtasks, as the Context tab lists them.
-  const tree = () => {
-    const { roots, revealed } = taskRoots(tasks(), host.tasks());
-    return {
-      count: roots.length,
-      rows: treeRows(
-        roots.sort((a, b) => a.number - b.number),
-        revealed,
-        host.tasks(),
-      ),
-    };
-  };
   return (
     <View style={grow}>
       <View
@@ -195,7 +155,7 @@ export function PhoneConversationInfo(props: {
         <If when={leaderChat() && !leaderParticipated()}>
           <InfoRow
             testID="info-leader-row"
-            height={rowHeight.twoLine}
+            height={rowHeight}
             title={
               props.leaderId
                 ? (host.agent(props.leaderId)?.name ?? props.leaderId)
@@ -310,71 +270,6 @@ export function PhoneConversationInfo(props: {
             style={infoEmpty}
           />
         </If>
-        <If when={features.tasks()}>
-          <Section
-            label={uiText(
-              projectScope()
-                ? "projectTasksLabel"
-                : props.info?.type === "project"
-                  ? "chatTasksLabel"
-                  : "tasks2",
-            )}
-            count={tree().count}
-          />
-          <If when={!tree().rows.length}>
-            <EmptyState
-              size="row"
-              status={tasksLoad.shown()}
-              loading={uiText("loadingTasks")}
-              error={{
-                title: uiText("tasksDidNotLoad"),
-                retry: tasksLoad.retry,
-                retrying: tasksLoad.retrying(),
-              }}
-              empty={{ title: uiText("noTasksYet") }}
-              style={infoEmpty}
-            />
-          </If>
-          <Each of={tree().rows} key={(entry) => entry.task.id}>
-            {(entry) => (
-              <InfoRow
-                height={rowHeight.task}
-                // Under the parent's title: its mark and the row's gap, a step per level.
-                indent={entry().depth * (icon.md + space[12])}
-                title={`#${entry().task.number} ${entry().task.title}`}
-                detail={
-                  entry().depth ? statusName(entry().task.status) : undefined
-                }
-                onPress={() => props.onTask(entry().task.id)}
-                trailing={
-                  entry().parent ? (
-                    <>
-                      <If
-                        when={
-                          !entry().open &&
-                          needingYou(entry().task, host.tasks())
-                        }
-                      >
-                        <StatusDot color={c().warning} />
-                      </If>
-                      <SubtaskProgress task={entry().task} />
-                      <SubtaskToggle
-                        task={entry().task}
-                        open={entry().open}
-                        size={control.touch}
-                        onToggle={() =>
-                          setParentOpen(entry().task.id, !entry().open)
-                        }
-                      />
-                    </>
-                  ) : undefined
-                }
-              >
-                <TaskGlyph status={entry().task.status} size={icon.md} />
-              </InfoRow>
-            )}
-          </Each>
-        </If>
       </SmoothScroll>
     </View>
   );
@@ -459,7 +354,7 @@ function MemberRow(props: {
   return (
     <InfoRow
       testID={`info-member-${props.member.agentId}`}
-      height={rowHeight.twoLine}
+      height={rowHeight}
       title={host.agent(props.member.agentId)?.name ?? uiText("agent")}
       titleVariant="body"
       detail={detail()}

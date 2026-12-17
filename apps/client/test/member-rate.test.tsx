@@ -9,7 +9,6 @@ test("a working member shows its output speed beside its status, an idle member 
     height: 900,
     locale: "en-US",
   });
-  await app.press("label:Context");
   const spoken = () => app.accessibility(rate)?.name ?? null;
   expect(spoken()).toBe("about 38 tok/s");
   expect(app.texts()).toContain("≈");
@@ -32,7 +31,6 @@ test("a long member name and the steps button never squeeze the speed", async ()
     height: 900,
     locale: "en-US",
   });
-  await app.press("label:Context");
   const shown = app.layout(rate)!;
   expect(app.texts()).toContain("Steps 39/39");
   expect(shown.hidden).toBe(false);

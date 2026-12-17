@@ -241,7 +241,7 @@ export function Tasks(props: {
     </>
   );
   return (
-    <View style={{ ...grow, backgroundColor: c().canvas }}>
+    <View testID="task-page" style={{ ...grow, backgroundColor: c().canvas }}>
       <If
         when={!props.condensed}
         else={

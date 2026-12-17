@@ -17,6 +17,8 @@ import {
 } from "../src/pages/chat/workspace-policy";
 import {
   baseName,
+  changeCaption,
+  changeFullPath,
   changeLetter,
   changeTone,
   countsOf,
@@ -235,6 +237,19 @@ const statusOf = (
     truncated: false,
     ...over,
   }) as WorkspaceStatusView;
+
+test("a change row names the file, and the repo when two checkouts share a path", () => {
+  expect(changeCaption("rest/routers/abgroup_route.go")).toBe("rest/routers");
+  expect(changeFullPath("rest/routers/abgroup_route.go")).toBe(
+    "rest/routers/abgroup_route.go",
+  );
+  expect(changeCaption("src/login.ts", "api")).toBe("api/src");
+  expect(changeCaption("README.md", "api")).toBe("api");
+  expect(changeFullPath("src/login.ts", "web")).toBe("web/src/login.ts");
+  expect(changeFullPath("src/login.ts", "api")).not.toBe(
+    changeFullPath("src/login.ts", "web"),
+  );
+});
 
 test("a plain folder is told by its status, and a host that says nothing of it is taken at that", () => {
   expect(notGit(undefined)).toBe(false);

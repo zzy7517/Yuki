@@ -18,30 +18,31 @@ const openAt = (scenario: string, width = 1440, locale = "en-US") =>
     urlScheme: `eta://fixture/${scenario}`,
   });
 
-test("the panel opens on Context: the group's state on top, no Pending tab, what waits at the bottom", async () => {
+test("the panel opens on the group's state, with no task list and what waits at the bottom", async () => {
   const app = await openAt("single");
-  await app.waitFor("label:Context");
-  expect(app.shows("label:Tasks")).toBe(true);
+  await app.waitFor("id:group-status");
+  expect(app.shows("label:Tasks")).toBe(false);
+  expect(app.shows("label:Context")).toBe(false);
   expect(app.count("label:Pending")).toBe(0);
   // The group's state is read instead of a run of lines: there is no Activity tab to open.
   expect(app.count("label:Activity")).toBe(0);
   const status = app.layout("id:group-status")!;
-  const tabs = app.layout("label:Context")!;
   const waiting = app.layout("id:panel-waiting")!;
-  expect(status.y).toBeLessThan(tabs.y);
-  // The middle keeps its room above the bottom, which stays whole on screen.
-  expect(tabs.y + tabs.height).toBeLessThan(waiting.y);
+  expect(status.y).toBeLessThan(waiting.y);
   expect(waiting.y + waiting.height).toBeLessThanOrEqual(1000);
-  // A question and a task to check.
-  expect(app.texts()).toContain("2 waiting for you");
-  expect(app.accessibility("id:group-status")?.name).toBe("2 waiting for you");
+  // A question waits. Tasks are not counted or listed here.
+  expect(app.texts()).toContain("1 waiting for you");
+  expect(app.accessibility("id:group-status")?.name).toBe("1 waiting for you");
+  expect(app.shows("label:Tasks to check")).toBe(false);
   // The panel lists what waits: the strip above the transcript does not point at it again.
   expect(app.count("label:Jump to question")).toBe(0);
 });
 
-test("in Chinese the panel's tabs read in Chinese, and its line says who is running", async () => {
+test("in Chinese the panel's line says who is running, and it has no task tab", async () => {
   const app = await openAt("quiet", 1440, "zh-CN");
-  await app.waitFor("label:上下文");
+  await app.waitFor("text:Ada 和 Grace 在跑");
+  expect(app.shows("label:上下文")).toBe(false);
+  expect(app.shows("label:任务")).toBe(false);
   expect(app.count("label:动态")).toBe(0);
   expect(app.count("label:Activity")).toBe(0);
   // Nothing waits: who is working. Ada is; Grace waits for input, which is still a turn.
@@ -61,7 +62,7 @@ test("the tablet's drawer shows the same panel, and its close button puts it awa
 test("a waiting question is answered in the panel, from its options, and goes", async () => {
   const app = await openAt("single");
   await app.waitFor(question);
-  expect(app.shows("id:panel-waiting >> text:Waiting for you 2")).toBe(true);
+  expect(app.shows("id:panel-waiting >> text:Waiting for you 1")).toBe(true);
   // One card of the question, in the panel: the transcript has none, its reply not being in it.
   expect(app.count(question)).toBe(1);
   await app.press("id:panel-waiting >> label:Postgres");
@@ -69,10 +70,7 @@ test("a waiting question is answered in the panel, from its options, and goes", 
     'text:Answered q1 {"kind":"selection","selections":["Postgres"]}',
   );
   expect(app.shows(question)).toBe(false);
-  // The task to check still waits.
-  expect(app.shows("text:Tasks to check 1")).toBe(true);
-  await app.press("id:panel-waiting >> label:#12 Implement the login API");
-  await app.waitFor("text:Opened task t12");
+  expect(app.shows("text:Tasks to check 1")).toBe(false);
 });
 
 test("with the panel closed the transcript's card takes the keys; open, the panel's card does and no strip points at it", async () => {
@@ -222,17 +220,16 @@ test("with the panel closed the transcript's proposal card takes the keys", asyn
 test("however much waits, the bottom of the panel takes no more than half of it", async () => {
   const app = await openAt("crowded");
   await app.waitFor("id:panel-waiting");
-  expect(app.texts()).toContain("Waiting for you 11");
+  expect(app.texts()).toContain("Waiting for you 5");
   expect(app.count("id:panel-waiting >> id:question-q1")).toBe(1);
-  expect(app.texts()).toContain("Tasks to check 6");
+  expect(app.texts()).not.toContain("Tasks to check 6");
   const waiting = app.layout("id:panel-waiting")!;
   const status = app.layout("id:group-status")!;
   // The panel runs from its status line to the bottom of the window.
   expect(waiting.height).toBeLessThanOrEqual((1000 - status.y) / 2 + 1);
   expect(waiting.y + waiting.height).toBeLessThanOrEqual(1000);
   // The middle keeps the rest, and the first question is whole inside the bottom.
-  const tabs = app.layout("label:Context")!;
-  expect(tabs.y + tabs.height).toBeLessThan(waiting.y);
+  expect(status.y + status.height).toBeLessThan(waiting.y);
   const first = app.layout("id:panel-waiting >> id:question-q1")!;
   expect(first.y).toBeGreaterThanOrEqual(waiting.y);
   expect(first.y + first.height).toBeLessThanOrEqual(
@@ -249,19 +246,14 @@ test("the desktop panel's edge button folds it to a strip and shares the header 
     urlScheme: "eta://fixture/single",
   } as const;
   const app = await open(fixture, options);
-  await app.waitFor("label:Context");
+  await app.waitFor("id:panel-edge");
   const edge = app.layout("id:panel-edge")!;
-  const tab = app.layout("label:Context")!;
-  const tasks = app.layout("label:Tasks")!;
   expect(edge.width).toBe(control.md);
   expect(edge.height).toBe(control.md);
   expect(edge.clipped).toBe(false);
-  expect(tab.clipped).toBe(false);
-  expect(tasks.clipped).toBe(false);
-  expect(edge.x + edge.width).toBeLessThanOrEqual(tab.x);
   expect(app.accessibility("id:panel-edge")?.label).toBe("Hide panel");
   expect(app.accessibility("id:panel-edge")?.expanded).toBe(true);
-  expect(app.shows("id:panel-header-toggle >> label:Hide panel")).toBe(true);
+  expect(app.shows("id:panel-header-toggle")).toBe(false);
   const y = edge.y;
   await app.press("id:panel-edge");
   await app.waitFor("id:panel-strip");
@@ -274,38 +266,35 @@ test("the desktop panel's edge button folds it to a strip and shares the header 
   expect(folded.clipped).toBe(false);
   expect(folded.x).toBeGreaterThanOrEqual(strip.x);
   expect(folded.x + folded.width).toBeLessThanOrEqual(strip.x + strip.width);
-  expect(app.shows("label:Context")).toBe(false);
   expect(app.shows("id:group-status")).toBe(false);
   expect(app.shows("label:Resize panel")).toBe(false);
   expect(app.accessibility("id:panel-edge")?.label).toBe("Show panel");
   expect(app.accessibility("id:panel-edge")?.expanded).toBe(false);
-  expect(app.shows("id:panel-header-toggle >> label:Show panel")).toBe(true);
+  expect(app.shows("id:panel-header-toggle")).toBe(false);
   expect(app.storage()["eta.panel.open"]).toBe("false");
-  await app.press("id:panel-header-toggle >> label:Show panel");
-  await app.waitFor("label:Context");
+  await app.press("id:panel-edge");
+  await app.waitFor("id:group-status");
   expect(app.shows("id:panel-strip")).toBe(false);
   expect(app.accessibility("id:panel-edge")?.label).toBe("Hide panel");
-  await app.press("id:panel-header-toggle >> label:Hide panel");
+  await app.press("id:panel-edge");
   await app.waitFor("id:panel-strip");
   const stored = app.storage();
   app.dispose();
   const again = await open(fixture, { ...options, storage: stored });
   await again.waitFor("id:panel-strip");
-  expect(again.shows("label:Context")).toBe(false);
+  expect(again.shows("id:group-status")).toBe(false);
   await again.press("id:panel-edge");
-  await again.waitFor("label:Context");
+  await again.waitFor("id:group-status");
   expect(again.storage()["eta.panel.open"]).toBe("true");
 });
 
-test("in Chinese the edge button reads 收起面板 and does not cover the tab", async () => {
+test("in Chinese the edge button reads 收起面板", async () => {
   const app = await openAt("quiet", 1440, "zh-CN");
-  await app.waitFor("label:上下文");
+  await app.waitFor("id:panel-edge");
   const edge = app.layout("id:panel-edge")!;
-  const tab = app.layout("label:上下文")!;
   expect(app.accessibility("id:panel-edge")?.label).toBe("收起面板");
-  expect(tab.clipped).toBe(false);
   expect(edge.clipped).toBe(false);
-  expect(edge.x + edge.width).toBeLessThanOrEqual(tab.x);
+  expect(app.shows("label:任务")).toBe(false);
 });
 
 for (const skin of ["win98", "xp"] as const) {
@@ -321,22 +310,20 @@ for (const skin of ["win98", "xp"] as const) {
     expect(app.shows("id:fixture-caption")).toBe(true);
     expect(app.shows("id:fixture-caption >> id:panel-edge")).toBe(false);
     expect(app.shows("id:panel-edge")).toBe(true);
-    expect(app.shows("label:Context")).toBe(false);
+    expect(app.shows("id:group-status")).toBe(false);
     expect(app.accessibility("id:panel-edge")?.label).toBe("Show panel");
-    expect(app.shows("id:fixture-caption >> label:Show panel")).toBe(true);
+    expect(app.shows("id:fixture-caption >> label:Show panel")).toBe(false);
+    expect(app.shows("id:fixture-caption >> label:Hide panel")).toBe(false);
     await app.press("id:panel-edge");
-    await app.waitFor("label:Context");
+    await app.waitFor("id:group-status");
     expect(app.shows("id:panel-strip")).toBe(false);
     expect(app.shows("id:fixture-caption >> id:panel-edge")).toBe(false);
     expect(app.shows("id:panel-edge")).toBe(true);
     expect(app.storage()["eta.panel.explorer.open"]).toBe("true");
     expect(app.storage()["eta.panel.open"]).toBe(undefined);
     const edge = app.layout("id:panel-edge")!;
-    const tab = app.layout("label:Context")!;
     expect(edge.clipped).toBe(false);
-    expect(tab.clipped).toBe(false);
-    expect(edge.x + edge.width).toBeLessThanOrEqual(tab.x);
-    await app.press("id:fixture-caption >> label:Hide panel");
+    await app.press("id:panel-edge");
     await app.waitFor("id:panel-strip");
     expect(app.accessibility("id:panel-edge")?.label).toBe("Show panel");
     expect(app.storage()["eta.panel.explorer.open"]).toBe("false");
@@ -350,9 +337,10 @@ test("a tablet drawer and a phone info page do not gain the panel edge button", 
   await tablet.press("label:Panel");
   await tablet.waitFor("label:Close");
   expect(tablet.shows("id:panel-edge")).toBe(false);
-  expect(tablet.shows("label:Context")).toBe(true);
+  expect(tablet.shows("id:group-status")).toBe(true);
+  expect(tablet.shows("label:Tasks")).toBe(false);
   await tablet.press("label:Close");
-  await tablet.waitUntil(() => !tablet.shows("label:Context"));
+  await tablet.waitUntil(() => !tablet.shows("id:group-status"));
 
   const phone = await openAt("single", 390);
   expect(phone.shows("id:panel-edge")).toBe(false);

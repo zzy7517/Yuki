@@ -376,7 +376,7 @@ export function TaskSummary(props: {
     ]
       .filter(Boolean)
       .join(" · ");
-  const kind = () => uiText(props.phone ? "taskKind" : "taskCard");
+  const kind = () => uiText("taskKind");
   const openTask = () =>
     uiText("taskCardOpenTask", { number: props.task.number });
   return (

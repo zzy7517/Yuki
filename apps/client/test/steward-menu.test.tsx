@@ -195,13 +195,9 @@ test("a general chat offers no way to invite: its agent's own directory is nobod
   // A chat in a project has the way in, for the agent who is to join it: on the panel's Context
   // tab, where its members are listed.
   const project = await openChat({});
-  await project.waitFor("label:Context");
-  await project.press("label:Context");
   await project.waitFor("label:Invite");
   // A general chat would be refused anyone: the way in is not offered at all.
   const home = await openChat({ home: "true" });
-  await home.waitFor("label:Context");
-  await home.press("label:Context");
   await home.waitFor("text:1 member");
   expect(home.shows("label:Invite")).toBe(false);
 });
