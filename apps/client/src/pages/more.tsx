@@ -1,33 +1,18 @@
 import type { Layout } from "../components";
 import type { IconName } from "../components/icons";
-import type { Page } from "../navigation/routes";
 import { View } from "nsh";
 import { colors, grow, Header, Icon, Label, row } from "../components";
 import { icon, space } from "../components/tokens";
 import { useText } from "../i18n";
-import { useFeatures } from "../services/features";
 
 const rowHeight = 56;
 
-export function More(props: {
-  layout: Layout;
-  onNavigate: (page: Page) => void;
-  onSettings: () => void;
-}) {
+export function More(props: { layout: Layout; onSettings: () => void }) {
   const text = useText();
-  const features = useFeatures();
   const c = colors();
-  // Plugins and open PRs are listed where the host has them.
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header title={text("more")} layout={props.layout} />
-      <If when={features.pullRequests()}>
-        <MoreRow
-          title={text("pr")}
-          icon="gitBranch"
-          onPress={() => props.onNavigate("pr")}
-        />
-      </If>
       <MoreRow
         title={text("settings")}
         icon="settings"

@@ -75,7 +75,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   // the right guide (above).
   const chatIcon = app.layout("id:sidebar-nav-icon-chat")!;
   const tasksIcon = app.layout("id:sidebar-nav-icon-tasks")!;
-  const prIcon = app.layout("id:sidebar-nav-icon-pr")!;
+  expect(app.shows("id:sidebar-nav-icon-pr")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-routines")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-plugins")).toBe(false);
   expect(app.shows("text:All")).toBe(false);
@@ -88,7 +88,6 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
     chatIcon,
     app.layout("id:sidebar-nav-icon-projects")!,
     tasksIcon,
-    prIcon,
     settingsIcon,
   ]) {
     expect(box).not.toBeNull();

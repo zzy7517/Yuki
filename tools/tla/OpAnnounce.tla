@@ -38,14 +38,14 @@ CONSTANTS
 Things == {
   (* Served today. *)
   "projectsPage", "sshHostsPage", "channelsPage", "tasksBoard", "inboxPending",
-  "workspacesPage", "pullRequestsPage", "mcpPage", "skillsSettings", "attachmentsButton" }
+  "workspacesPage", "mcpPage", "skillsSettings", "attachmentsButton" }
 
 \* The exact ops a `host.can(...)` asks about.
 NeedsOp ==
   [ projectsPage |-> {"projects.add"}, sshHostsPage |-> {"sshHosts.add"},
     channelsPage |-> {"channels.add"}, tasksBoard |-> {"tasks.list"},
     inboxPending |-> {"inbox.markRead"}, workspacesPage |-> {"workspaces.setSettings"},
-    pullRequestsPage |-> {"pullRequests.scan"}, mcpPage |-> {"mcp.add"},
+    mcpPage |-> {"mcp.add"},
     skillsSettings |-> {"skills.read"}, attachmentsButton |-> {"conversations.attach"} ]
 
 \* The targets a `served(...)` (or `has()`) asks about. Empty where the code asks `can` alone.
@@ -53,7 +53,7 @@ NeedsTarget ==
   [ projectsPage |-> {"projects"}, sshHostsPage |-> {"sshHosts"},
     channelsPage |-> {"channels"}, tasksBoard |-> {"tasks"},
     inboxPending |-> {"inbox"}, workspacesPage |-> {"workspaces"},
-    pullRequestsPage |-> {"pullRequests"}, mcpPage |-> {"mcp"},
+    mcpPage |-> {"mcp"},
     skillsSettings |-> {"skills"}, attachmentsButton |-> {"conversations"} ]
 
 \* `host.can(op)`: this exact name, from `hello.ops`. host.ts:528.

@@ -33,10 +33,6 @@ import type {
 } from "./product";
 import type { PlacesResults } from "./places";
 import type { SkillLibraryArgs, SkillLibraryResults } from "./skill-library";
-import type {
-  PullRequestsScanResult,
-  PullRequestsScanTaskResult,
-} from "./pull-requests";
 import type { TaskWorkspaceArgs, TaskWorkspaceResults } from "./task-workspace";
 import type {
   BoardTaskStatus,
@@ -157,7 +153,6 @@ export const OPERATION_ACTIONS = {
     "files",
     "scanNested",
   ],
-  pullRequests: ["scan", "scanTask"],
   skills: [
     "add",
     "remove",
@@ -264,12 +259,6 @@ export interface OperationResults extends UnknownResults {
   mcp: McpResults;
   places: PlacesResults;
   projects: ProjectResults;
-  pullRequests: {
-    /** One look at every tracked pull request. */
-    scan: PullRequestsScanResult;
-    /** One look at the task's own pull request. */
-    scanTask: PullRequestsScanTaskResult;
-  };
   sessions: {
     subagent: { id: string };
     exportVoyage: { path: string; count: number };
@@ -348,7 +337,6 @@ export interface OperationArgs extends UnknownArgs {
   mcp: McpArgs;
   places: PlaceArgs;
   projects: ProjectArgs;
-  pullRequests: PullRequestArgs;
   sessions: SessionArgs;
   skills: SkillLibraryArgs;
   sshHosts: SshHostArgs;
@@ -569,14 +557,6 @@ export interface AgentArgs {
     runtime?: string;
     ids?: boolean;
   };
-}
-
-/* ------------------------------------------------------------------ pull requests */
-
-/** A look at the pull requests of the tracked repositories, or at one task's own. */
-export interface PullRequestArgs {
-  scan: Record<string, never>;
-  scanTask: { taskId: string };
 }
 
 /* ------------------------------------------------------------------ sessions */

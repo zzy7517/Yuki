@@ -43,6 +43,33 @@ async function window(
   return app;
 }
 
+for (const width of [1440, 900, 390])
+  test(`old PR links fall back to chat with an older host (${width}px)`, async () => {
+    const app = await open(fixture, {
+      platform: "web",
+      width,
+      height: 900,
+      locale: "en-US",
+      urlScheme: "eta://fixture/pr?conversation=group",
+      storage: { messages: "[]", legacyPRs: "true" },
+    });
+    await app.waitFor("id:conversation-messages");
+    if (width === 390) {
+      await app.press("label:Back");
+      await app.press("label:More");
+      await app.waitFor("label:Settings");
+    }
+    expect(app.shows("label:PR")).toBe(false);
+    expect(app.shows("label:Inbox")).toBe(true);
+    expect(app.shows("label:Tasks")).toBe(true);
+    if (width === 1440) {
+      await app.keyboard.press("mod+k");
+      await app.waitFor("id:command-palette >> text:Tasks");
+      expect(app.shows("id:command-palette >> text:PR")).toBe(false);
+    }
+    expect(app.storage().prCall).toBe(undefined);
+  });
+
 test("on a tablet the inbox list stays beside the same task page", async () => {
   const app = await window(900, 800);
   await app.press("label:Inbox");

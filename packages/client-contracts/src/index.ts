@@ -33,7 +33,6 @@ export * from "./task-workspace";
 export * from "./tasks";
 export * from "./thinking";
 export * from "./workspaces";
-export * from "./pull-requests";
 export type * from "./types";
 export { SERVICE_PROTOCOL } from "./types";
 export * from "./usage";

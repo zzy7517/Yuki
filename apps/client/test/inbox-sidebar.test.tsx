@@ -249,10 +249,12 @@ test("on a short window the section gives way: the chat list keeps its room, and
   expect(app.shows("text:Show 25 more")).toBe(true);
   expect(room(app, 584).chatList).toBeGreaterThanOrEqual(150);
   expect(room(app, 584).bottom).toBeLessThanOrEqual(584);
-  // Not all five rows of the preview are whole: the fourth is cut by the room the section has.
+  // The fourth row now fits in the space freed by the retired navigation item.
   const more = app.layout("text:Show 25 more")!;
   const fourth = app.layout("label:#483 Row 4")!;
-  expect(fourth.y + fourth.height).toBeGreaterThan(more.y);
+  const fifth = app.layout("label:#484 Row 5")!;
+  expect(fourth.y + fourth.height).toBeLessThanOrEqual(more.y);
+  expect(fifth.y + fifth.height).toBeGreaterThan(more.y);
   // "Show more" puts every row in that same room; what is below keeps what it had.
   await app.press("label:Show 25 more");
   await app.waitFor("text:Show less");

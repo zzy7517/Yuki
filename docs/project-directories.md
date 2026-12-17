@@ -302,7 +302,7 @@ const { tasks } = await call("tasks", "create", {
 
 ## 7. 已核对的其他调用方
 
-- 项目描述、技能（`skills.addToProject` 等）、工作区文件（`projects.files`）、pull request 扫描、
+- 项目描述、技能（`skills.addToProject` 等）、工作区文件（`projects.files`）、
   worktree 清理：都按**路径**工作，路径取自目录（`directory.path`），没有跟着改语义。
 - 任务执行：worktree 目录名不变——任务第一份工作区是 `<worktrees>/task-N`，后面每一份是 `task-N-<目录 id 前 8 位>`；
   已有任务记住的路径（含迁移前的老路径，如 `<worktrees>/<项目 id>/task-N`）仍然是它的 worktree，不会被搬到新名字下。
