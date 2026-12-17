@@ -489,6 +489,15 @@ describe("the servers the runtimes have of their own", () => {
       command: "uvx",
       args: ["mcp-server-fetch"],
     });
+    // Each says which agents already have it, through their own runtime.
+    expect(Object.fromEntries(first.map((one) => [one.name, one.has]))).toEqual(
+      {
+        linear: ["ada"],
+        shared: ["ada", "bob"],
+        fetch: ["bob"],
+        keyed: ["ada"],
+      },
+    );
     // The values stay on the host: only the names come out.
     expect(JSON.stringify(first)).not.toContain("never-shown-value-9");
     expect(first.find((one) => one.name === "keyed")?.envNames).toEqual([
@@ -522,10 +531,15 @@ describe("the servers the runtimes have of their own", () => {
       agents: ["ada"],
     });
     expect(chosen.server.agents).toEqual(["ada"]);
-    // The keyed one's value came along, and is still nowhere a page looks.
+    // The keyed one's value came along, and is still nowhere a page looks. Asked for nobody,
+    // it is ticked for nobody, which is not the default.
     const keyed = first.find((one) => one.name === "keyed");
     if (keyed === undefined) throw new Error("keyed was not found");
-    await call(wire, "import", { key: keyed.key });
+    const nobody = await call<{ server: McpServerView }>(wire, "import", {
+      key: keyed.key,
+      agents: [],
+    });
+    expect(nobody.server.agents).toEqual([]);
     expect(named(wire, "keyed").envNames).toEqual(["TOKEN"]);
     expect(JSON.stringify(wire.snapshot("mcp"))).not.toContain(
       "never-shown-value-9",
@@ -723,4 +737,5 @@ interface McpFoundLike {
   args: string[];
   envNames: string[];
   from: { runtime: string; file: string }[];
+  has: string[];
 }
