@@ -494,6 +494,7 @@ export function DesktopSidebar(
           width={sidebarWidth()}
           collapsed={props.collapsed}
           selected={selectedChat()}
+          selectedTask={props.page === "tasks" ? props.taskId : undefined}
           locate={locate()}
           onConversation={props.onConversation}
           onOpenContact={props.onOpenContact}

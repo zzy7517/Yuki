@@ -61,6 +61,7 @@ import {
   type ListDrag,
   ProjectHeading,
 } from "./project-folder";
+import { ProjectWork } from "./project-work";
 import { GlobalLeaderRow } from "./global-leader-row";
 import { GroupRow } from "./chat-list-rows";
 import { groupRowsDrag } from "./group-drag";
@@ -183,6 +184,7 @@ export function ChatList(
   props: ChatListProps & {
     phoneStatus?: () => JSX.Element;
     width?: number;
+    selectedTask?: string;
     collapsed?: boolean;
     /** A tablet's list folds away: the button that does it, in the list's header. */
     onFold?: () => void;
@@ -383,13 +385,20 @@ export function ChatList(
     }
     return result;
   });
-  const hasWork = (id: string) => projectTasks().has(id);
+  const showProjectWork = (folder: ChatFolder) =>
+    props.layout === "desktop" &&
+    !explorer() &&
+    direct() &&
+    singleLeader(host) &&
+    !!folder.project;
+  const hasWork = (folder: ChatFolder) =>
+    showProjectWork(folder) || projectTasks().has(folder.id);
   const foldable = computed(() =>
     folders().filter(
       (folder) =>
         folder.chats.length > (mainOf(folder) ? 1 : 0) ||
         contacts(folder).length > 0 ||
-        hasWork(folder.id),
+        hasWork(folder),
     ),
   );
   const canFold = () => foldable().some((folder) => folderOpen(folder.id));
@@ -714,6 +723,7 @@ export function ChatList(
         const chats = () => folder().chats;
         const main = () => mainOf(folder());
         const byAgent = () => direct() && !!folder().project;
+        const tasks = () => projectTasks().get(folder().id) ?? [];
         const topics = () =>
           main() ? chats().filter((chat) => chat.id !== main()!.id) : chats();
         const ids = () => topics().map((chat) => chat.id);
@@ -735,11 +745,12 @@ export function ChatList(
               project={props.project}
               asChat={asChat()}
               direct={byAgent()}
+              work={showProjectWork(folder()) ? tasks() : undefined}
               phone={phone()}
               hasTopics={
                 topics().length > 0 ||
                 contacts(folder()).length > 0 ||
-                hasWork(folder().id)
+                hasWork(folder())
               }
               main={main()?.id}
               running={working()}
@@ -751,11 +762,21 @@ export function ChatList(
               onManageProject={props.onManageProject}
             />
             <If when={folderOpen(folder().id) && byAgent()}>
-              <If when={singleLeader(host)}>
-                <Each
-                  of={projectTasks().get(folder().id) ?? []}
-                  key={(task) => task.id}
-                >
+              <If when={showProjectWork(folder())}>
+                <ProjectWork
+                  project={folder().project!}
+                  tasks={tasks()}
+                  mainRunning={
+                    !!main()?.participants.some((person) =>
+                      memberWorking(person.status),
+                    )
+                  }
+                  selectedTask={props.selectedTask}
+                  onOpenTask={(id) => props.onOpenTask?.(id)}
+                />
+              </If>
+              <If when={singleLeader(host) && !showProjectWork(folder())}>
+                <Each of={tasks()} key={(task) => task.id}>
                   {(task) => (
                     <View
                       style={{

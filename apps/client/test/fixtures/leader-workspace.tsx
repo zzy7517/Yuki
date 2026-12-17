@@ -415,9 +415,11 @@ const tasks: BoardTaskView[] = [
   {
     ...task("task-main", 480, "Ship the header", "main-site", "site"),
     ...(direct ? { subtasks: { total: 2, done: 1 } } : {}),
+    ...(address.includes("work-tree") ? { runStatus: "running" as const } : {}),
   },
   {
     ...task("task-topic", 481, "Price the page", "topic-site", "site"),
+    ...(address.includes("work-tree") ? { runStatus: "failed" as const } : {}),
     assigneeAgentId: direct ? "ben" : "ada",
   },
   task("task-api", 482, "Write the API", "elsewhere", "api"),
