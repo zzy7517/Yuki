@@ -132,9 +132,10 @@ function SectionHeading(props: {
         label={`${label} ${props.count}`}
         style={{
           height: props.layout === "phone" ? sectionHeight : headingHeight,
+          marginTop: tree() || props.layout === "phone" ? 0 : space[4],
           paddingHorizontal: tree() ? space[12] : space[16],
           flexShrink: 0,
-          borderBottomWidth: tree() ? 0 : 1,
+          borderBottomWidth: props.layout === "phone" ? 1 : 0,
           borderColor: c().border,
         }}
       >

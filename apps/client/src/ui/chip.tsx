@@ -4,13 +4,14 @@ import { View } from "nsh";
 import { uiText } from "../i18n";
 import { touchSlop } from "../components/menu";
 import { colors, row } from "../components/theme";
-import { icon, radius, space, weight } from "../components/tokens";
+import { icon, space, weight } from "../components/tokens";
+import { corner, Skin } from "../components/window-style";
 import { createPressable } from "./behaviors";
 import { Icon, Label } from "./text";
 
 /**
  * Interactive or removable tag/chip built on `createPressable` (keyboard focus ring,
- * hover, and optional remove button).
+ * hover, and optional remove button). Follows Tone UI's neutral surface + semantic text/icon rule.
  */
 export function Chip(props: {
   label: string;
@@ -24,10 +25,12 @@ export function Chip(props: {
   onRemove?: () => void;
 }) {
   const c = colors();
+  const skin = Skin();
   const tone = () => props.tone ?? "neutral";
   const press = createPressable({
     label: () => props.accessibilityLabel ?? props.label,
     selected: () => props.selected,
+    hoverBackground: () => (props.selected ? c().selected : c().selectedSoft),
     onPress: props.onPress,
   });
   const removeName = () =>
@@ -35,27 +38,11 @@ export function Chip(props: {
   const removePress = createPressable({
     label: removeName,
     focusRingKind: "inset",
-    hoverBackground: () => c().border,
+    hoverBackground: () => c().selected,
     onPress: props.onRemove,
   });
-  const bg = () =>
-    tone() === "blue"
-      ? c().blueFill
-      : tone() === "warning"
-        ? c().warningFill
-        : tone() === "red"
-          ? c().redFill
-          : c().selected;
-  const borderColor = () =>
-    props.selected
-      ? c().ink
-      : tone() === "blue"
-        ? c().blue
-        : tone() === "warning"
-          ? c().warning
-          : tone() === "red"
-            ? c().red
-            : c().strong;
+  const bg = () => (props.selected ? c().selected : c().surface);
+  const borderColor = () => (props.selected ? c().ink : c().border);
   const textTone = () =>
     tone() === "blue"
       ? "blue"
@@ -63,7 +50,9 @@ export function Chip(props: {
         ? "warningInk"
         : tone() === "red"
           ? "red"
-          : "ink";
+          : props.selected
+            ? "ink"
+            : "mutedInk";
   return (
     <View
       style={{
@@ -74,7 +63,7 @@ export function Chip(props: {
         paddingRight: props.onRemove ? space[4] : space[8],
         borderWidth: 1,
         borderColor: borderColor(),
-        borderRadius: radius.sm,
+        borderRadius: corner(skin(), "md"),
         backgroundColor: bg(),
         flexShrink: 0,
         ...props.style,
@@ -135,6 +124,7 @@ export function Chip(props: {
           style={{
             width: space[16],
             height: space[16],
+            borderRadius: corner(skin(), "sm"),
             alignItems: "center",
             justifyContent: "center",
             cursor: "pointer",

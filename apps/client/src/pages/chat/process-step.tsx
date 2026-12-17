@@ -8,7 +8,7 @@ import {
   Markdown,
   SmoothScroll,
 } from "../../components";
-import { space, weight } from "../../components/tokens";
+import { border, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Disclosure } from "../../ui";
 import { ToolOutput } from "./run/tool-code";
@@ -49,7 +49,17 @@ export function ProcessStep(props: { value: RunBlock }) {
             onToggle={step().output ? toggle : undefined}
           />
           <If when={expanded() && step().output}>
-            <View style={{ padding: space[8], backgroundColor: c().surface }}>
+            <View
+              style={{
+                marginLeft: space[12],
+                marginBottom: space[8],
+                paddingLeft: space[8],
+                paddingRight: space[12],
+                paddingVertical: space[4],
+                borderLeftWidth: border.thick,
+                borderColor: c().border,
+              }}
+            >
               <ToolOutput text={step().output ?? ""} tone="muted" />
             </View>
           </If>

@@ -173,8 +173,8 @@ export function Composer(props: ComposerProps) {
   );
 }
 
-/** The editor's padding: with one line of body text it is 38 tall. */
-const editorPad = { top: space[8], bottom: space[8], left: space[12] };
+/** The editor's padding: comfortable inset inside the floating composer card. */
+const editorPad = { top: space[12], bottom: space[8], left: space[12] };
 /** The foot under the editor off phones (attach, Send). */
 const footHeight = space[32];
 /** A phone's box is one row, the editor beside its 32px buttons. */
@@ -206,7 +206,7 @@ function ComposerShell(props: { phone: boolean }) {
           height: height(),
           borderWidth: 1,
           borderColor: c().border,
-          borderRadius: corner(skin(), "lg"),
+          borderRadius: corner(skin(), "xl"),
           ...inputFace(skin(), c()),
         }}
       />
@@ -231,7 +231,7 @@ function ComposerBody(
   const field = () => ({
     borderWidth: border.hair,
     borderColor: c().border,
-    borderRadius: corner(skin(), "lg"),
+    borderRadius: corner(skin(), "xl"),
     backgroundColor: c().input,
     ...inputFace(skin(), c()),
     ...(editor.focused() ? inputFocus(skin(), c()) : {}),

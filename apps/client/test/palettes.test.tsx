@@ -14,11 +14,11 @@ test("Appearance offers just the neutral default and the two classic windows", (
   expect(storedPalette("local:local-paper")).toBe("local:local-paper");
 });
 
-test("mono is black, white and the greys between them, in both modes", () => {
-  // Every surface and line of it has the three channels equal: no hue stands in for a grey.
+test("default uses restrained warm-neutral Tone Sand surfaces and ink, in both modes", () => {
+  // Every neutral surface and line stays low-chroma warm sand (no saturated accent bleed).
   const channels = (hex: string) =>
-    [1, 3, 5].map((at) => hex.slice(at, at + 2));
-  const greys = [
+    [1, 3, 5].map((at) => Number.parseInt(hex.slice(at, at + 2), 16));
+  const neutrals = [
     "canvas",
     "surface",
     "selected",
@@ -35,9 +35,10 @@ test("mono is black, white and the greys between them, in both modes", () => {
   ] as const;
   for (const mode of modes) {
     const c = palette(mode, "default");
-    for (const role of greys) {
+    for (const role of neutrals) {
       const [r, g, b] = channels(c[role]);
-      expect([role, r === g && g === b]).toEqual([role, true]);
+      const spread = Math.max(r, g, b) - Math.min(r, g, b);
+      expect([role, spread <= 12 && r >= b]).toEqual([role, true]);
     }
   }
 });

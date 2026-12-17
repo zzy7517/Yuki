@@ -31,6 +31,16 @@
 | [Kanban Board](https://tonenote.chendahuang.com/r/tone/api/kanban-board.md) | [任务看板](../apps/client/src/pages/tasks/workspace-board.tsx) · [看板用例](../apps/client/test/tasks-project-filter.test.tsx) | 一次分列，列头带数量并可独立折叠。切换视图保留折叠状态，拖入时展开目标列。移动仍受任务规则约束 |
 | [Timeline](https://tonenote.chendahuang.com/r/tone/api/timeline.md) | [时间线条目](../apps/client/src/ui/timeline.tsx)用于[工作区清理记录](../apps/client/src/pages/settings/workspace-history.tsx) · [历史用例](../apps/client/test/workspaces.test.tsx) | 按时间查看清理耗时、删除数、保留数和失败数。详情保留每项结果与失败原因，浏览不会触发清理 |
 
+### 基础原语与视觉层对齐（Tone Sand · 90/9/1 · 去糖果盒）
+
+| Tone 参考 | 在 Yuki 中的落点 | 行为和边界 |
+| --- | --- | --- |
+| 暖中性色阶 & 暖墨影 | [主题色阶](../apps/client/src/components/theme.ts)、[阴影与 Token](../apps/client/src/components/tokens.ts) | 默认亮/暗模式改为低饱和暖中性 Tone Sand，WCAG 对比度全部由 [palettes.test.tsx](../apps/client/test/palettes.test.tsx) 锁定；经典 XP/Win98 保持独立 |
+| Callout / Alert（TONE-024） | [提示块](../apps/client/src/ui/callout.tsx)、[失败提示](../apps/client/src/pages/chat/message.tsx) | 去掉糖果色状态盒，统一为中性 `surface` + 发丝线 + 默认语义线性图标；移除聊天失败态的手写 `⚠` 字符改用 `WarningLine` |
+| Chip / Tag | [标签芯片](../apps/client/src/ui/chip.tsx) | 统一为中性表面 + `radius.md` 圆角 + 语义文字/图标，区分选中态与悬停态 |
+| Button / ConfirmDialog / ListRow / Card | [按钮](../apps/client/src/ui/button.tsx)、[确认框](../apps/client/src/ui/dialogs.tsx)、[列表行](../apps/client/src/ui/list-row.tsx)、[卡片](../apps/client/src/ui/surface.tsx) | 可点行与卡片悬停统一使用更轻的 `selectedSoft`，普通按钮静息边框收敛为 `border`，确认框取消按钮补齐 `exit` |
+| Toast / Tabs / 侧栏与聊天窗 | [提示条](../apps/client/src/components/toast.tsx)、[页签](../apps/client/src/ui/tabs.tsx)、[侧栏](../apps/client/src/navigation/sidebar.tsx)、[输入框](../apps/client/src/pages/chat/composer.tsx)、[推理面板](../apps/client/src/pages/chat/reasoning-panel.tsx) | 补齐圆角与三档灰度层次；现代侧栏改为内缩圆角行并保留 16px 左右参考线；聊天窗去顶栏/推理面板冗余边框并升级浮岛圆角 |
+
 ## 已在 nsh 里落地的规则
 
 这次覆盖客户端的共享组件和使用它们的页面。保留 Yuki 的主题和字体，视觉细节沿用 [客户端设计文档](DESIGN.md)。下表列出直接可复查的行为，后文保留调研时的问题和备选方案。

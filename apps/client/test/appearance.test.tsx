@@ -80,11 +80,11 @@ test("changing mode only updates previews that support it", async () => {
     app.viewStyle("label:Windows XP >> id:theme-preview")?.backgroundColor,
   ).toBe("#ece9d8ff");
   expect(app.viewStyle("label:Mono >> id:theme-preview")?.backgroundColor).toBe(
-    "#0a0a0aff",
+    "#141413ff",
   );
   await app.press("label:Light");
   expect(app.viewStyle("label:Mono >> id:theme-preview")?.backgroundColor).toBe(
-    "#ffffffff",
+    "#fdfdfcff",
   );
   expect(
     app.viewStyle("label:Windows XP >> id:theme-preview")?.backgroundColor,
@@ -209,7 +209,7 @@ test("the theme file is shown to copy, and the dialog closes", async () => {
   const app = await page();
   await app.press("label:Export theme");
   await app.waitFor("text:Export theme");
-  expect(app.texts().some((t) => t.includes('"base": "#ffffff"'))).toBe(true);
+  expect(app.texts().some((t) => t.includes('"base": "#fdfdfc"'))).toBe(true);
   // The dialog's own close is the way out.
   await app.press("label:Close");
   expect(app.count("text:Export theme")).toBe(1);

@@ -3,35 +3,29 @@ import type { IconName } from "../components/icons";
 import type { light } from "../components/theme";
 import { View } from "nsh";
 import { colors, row } from "../components/theme";
-import { icon, radius, space, weight } from "../components/tokens";
+import { icon, space, weight } from "../components/tokens";
+import { corner, Skin } from "../components/window-style";
 import { Icon, Label } from "./text";
 
 type CalloutTone = "info" | "success" | "warning" | "danger" | "neutral";
 
+/**
+ * Tone UI-aligned chromeless status surfaces (no heavy pastel status boxes):
+ * neutral `surface` ground with a hairline `border` and a semantic linear icon carrying the tone.
+ */
 const toneStyles: Record<
   CalloutTone,
   {
-    fill: keyof typeof light;
-    border: keyof typeof light;
     text: keyof typeof light;
     icon: keyof typeof light;
+    defaultIcon?: IconName;
   }
 > = {
-  info: { fill: "blueFill", border: "blue", text: "ink", icon: "blue" },
-  success: { fill: "greenFill", border: "green", text: "ink", icon: "green" },
-  warning: {
-    fill: "warningFill",
-    border: "warningLine",
-    text: "warningInk",
-    icon: "warning",
-  },
-  danger: { fill: "redFill", border: "red", text: "red", icon: "red" },
-  neutral: {
-    fill: "surface",
-    border: "border",
-    text: "ink",
-    icon: "mutedInk",
-  },
+  info: { text: "ink", icon: "blue", defaultIcon: "info" },
+  success: { text: "ink", icon: "green", defaultIcon: "check" },
+  warning: { text: "warningInk", icon: "warning", defaultIcon: "warning" },
+  danger: { text: "red", icon: "red", defaultIcon: "warning" },
+  neutral: { text: "ink", icon: "mutedInk" },
 };
 
 export function Callout(props: {
@@ -47,8 +41,10 @@ export function Callout(props: {
   style?: ViewStyle;
 }) {
   const c = colors();
+  const skin = Skin();
   const tone = () => props.tone ?? "neutral";
   const palette = () => toneStyles[tone()];
+  const glyph = () => props.icon ?? palette().defaultIcon;
   const isAlert = () =>
     props.alert ?? (tone() === "danger" || tone() === "warning");
   return (
@@ -61,16 +57,16 @@ export function Callout(props: {
         gap: space[8],
         paddingHorizontal: props.inline ? space[16] : space[12],
         paddingVertical: props.inline ? space[16] : space[8],
-        backgroundColor: props.inline ? undefined : c()[palette().fill],
+        backgroundColor: props.inline ? undefined : c().surface,
         borderWidth: props.inline ? 0 : 1,
-        borderColor: c()[palette().border],
-        borderRadius: radius.lg,
+        borderColor: c().border,
+        borderRadius: corner(skin(), "lg"),
         ...props.style,
       }}
     >
-      <If when={props.icon !== undefined}>
+      <If when={glyph() !== undefined}>
         <View style={{ height: space[16], justifyContent: "center" }}>
-          <Icon name={props.icon!} size={icon.sm} tone={palette().icon} />
+          <Icon name={glyph()!} size={icon.sm} tone={palette().icon} />
         </View>
       </If>
       <View style={{ flex: 1, minWidth: 0, gap: space[4] }}>

@@ -72,7 +72,7 @@ import { uiText } from "../../i18n";
 import { clock, follow, useHost } from "../../services/host";
 import { PictureModes } from "../../services/picture-mode";
 import { problemReason } from "../../services/problem-text";
-import { Card, Disclosure, Popover } from "../../ui";
+import { Card, Disclosure, Popover, WarningLine } from "../../ui";
 import { subtasksOf, TaskSummary } from "../tasks/status";
 import { AskCard } from "./ask";
 import { Proposal, Question } from "./approvals";
@@ -339,7 +339,7 @@ function SteeredInsert(props: {
           minWidth: 0,
           borderWidth: 1,
           borderColor: c().border,
-          borderRadius: corner(skin(), "lg"),
+          borderRadius: corner(skin(), "xl"),
           backgroundColor: props.phone ? c().selected : c().surface,
           paddingVertical: space[8],
           paddingHorizontal: space[12],
@@ -994,8 +994,8 @@ export function Message(props: {
                     )
                   : undefined,
               borderWidth: 1,
-              borderColor: c().border,
-              borderRadius: corner(skin(), "lg"),
+              borderColor: props.delivery?.failure ? c().red : c().border,
+              borderRadius: corner(skin(), "xl"),
               overflow: "hidden",
               ...(recessed() ? inputFace(skin(), c()) : {}),
               backgroundColor: props.delivery?.failure
@@ -1340,7 +1340,7 @@ export function Message(props: {
           {/* A failed reply says why, as a warning line, with Retry when available; its time is
            * in the row above, with its name. */}
           <View style={{ gap: space[8], paddingHorizontal: space[2] }}>
-            <Label tone="warning">{`⚠ ${failure()}`}</Label>
+            <WarningLine text={failure()} />
             <If when={props.onRetry}>
               <View style={row}>
                 <Button

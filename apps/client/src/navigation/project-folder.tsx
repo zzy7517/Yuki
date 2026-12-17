@@ -6,7 +6,6 @@ import {
   ActionItem,
   ActionMenu,
   Button,
-  chosenEdge,
   colors,
   focusRing,
   Icon,
@@ -14,8 +13,16 @@ import {
   row,
 } from "../components";
 import { canHover, touchScreen } from "../components/menu";
+import { hoverFade } from "../components/motion";
 import { StatusDot } from "../components/status-dot";
-import { control, icon, opacity, space, weight } from "../components/tokens";
+import {
+  control,
+  icon,
+  opacity,
+  radius,
+  space,
+  weight,
+} from "../components/tokens";
 import { uiText } from "../i18n";
 import { hint, UnreadPill } from "../ui";
 import { NavIcon } from "./explorer";
@@ -68,10 +75,12 @@ function FoldArrow(props: {
       style={{
         width: props.phone ? control.touch : control.sm,
         height: props.phone ? control.touch : control.sm,
+        borderRadius: radius.sm,
         alignItems: "center",
         justifyContent: "center",
         flexShrink: 0,
         cursor: "pointer",
+        ...hoverFade(),
       }}
     >
       <Icon name={props.open ? "down" : "right"} size={icon.sm} tone="muted" />
@@ -149,8 +158,7 @@ export function ProjectHeading(props: {
       onPressDown={held.onPressDown}
       onPanStart={draggable() ? held.onPanStart : undefined}
       onPanEnd={draggable() ? held.onPanEnd : undefined}
-      hoverStyle={{ backgroundColor: c().selected }}
-      focusVisibleStyle={focusRing(c())}
+      focusVisibleStyle={focusRing(c(), "inset")}
       style={{
         ...row,
         gap: space[4],
@@ -164,10 +172,15 @@ export function ProjectHeading(props: {
       }}
     >
       {children}
-      <NavIcon name={free() ? "chat" : "folder"} size={icon.md} />
+      <NavIcon
+        name={free() ? "chat" : "folder"}
+        size={icon.md}
+        tone={current() ? "ink" : "muted"}
+      />
       <Label
         variant="small"
-        weight={current() ? weight.strong : weight.regular}
+        weight={current() ? weight.medium : weight.regular}
+        tone={current() || props.unread > 0 ? "ink" : "mutedInk"}
         lines={1}
         style={{ flex: 1, minWidth: 0 }}
       >
@@ -214,9 +227,24 @@ export function ProjectHeading(props: {
         ...row,
         height: props.phone ? control.touch : space[32],
         flexShrink: 0,
-        paddingRight: space[16] - (control.sm - icon.sm) / 2,
-        backgroundColor: current() ? c().selected : "transparent",
-        ...chosenEdge(c(), current(), space[12]),
+        ...(props.phone
+          ? {
+              paddingLeft: space[12],
+              paddingRight: space[16] - (control.sm - icon.sm) / 2,
+            }
+          : {
+              marginHorizontal: space[8],
+              marginVertical: space[1],
+              paddingLeft: space[4],
+              paddingRight: space[8] - (control.sm - icon.sm) / 2,
+              borderRadius: radius.md,
+            }),
+        backgroundColor: current()
+          ? c().selected
+          : canHover && hovered()
+            ? c().selectedSoft
+            : "transparent",
+        ...hoverFade(),
       }}
     >
       <If
@@ -255,6 +283,7 @@ export function ProjectHeading(props: {
             width: props.phone ? control.touch : control.sm,
             height: props.phone ? control.touch : control.sm,
             paddingHorizontal: 0,
+            opacity: showCreate() ? 1 : 0,
           }}
         >
           <If when={!props.direct}>

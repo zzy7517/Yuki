@@ -21,8 +21,10 @@ import {
   SmoothScroll,
 } from "../../components";
 import { ModelSelect } from "../../components/model-select";
+import { hoverFade } from "../../components/motion";
 import { CloseButton } from "../../components/navigation-buttons";
-import { control, icon, space } from "../../components/tokens";
+import { control, icon, shadow, space, weight } from "../../components/tokens";
+import { classic, corner, Skin } from "../../components/window-style";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { useFeatures } from "../../services/features";
@@ -121,6 +123,7 @@ export function ConversationPanel(props: {
 }) {
   const host = useHost();
   const c = colors();
+  const skin = Skin();
   // A tab is drawn where the host has what fills it (the context's own parts likewise).
   const features = useFeatures();
   const tabs = () =>
@@ -234,7 +237,10 @@ export function ConversationPanel(props: {
                   flexShrink: 0,
                   gap: space[2],
                   padding: space[2],
-                  backgroundColor: c().selected,
+                  borderWidth: 1,
+                  borderColor: c().border,
+                  borderRadius: corner(skin(), "md"),
+                  backgroundColor: c().surface,
                 }}
               >
                 <Each of={tabs()}>
@@ -252,17 +258,27 @@ export function ConversationPanel(props: {
                           panel.set(tab()[0]);
                           if (props.taskId) props.onCloseTask();
                         }}
-                        hoverStyle={{ backgroundColor: c().canvas }}
-                        focusVisibleStyle={focusRing(c())}
+                        hoverStyle={{
+                          backgroundColor: selected()
+                            ? c().canvas
+                            : c().selectedSoft,
+                        }}
+                        focusVisibleStyle={focusRing(c(), "inset")}
                         style={{
                           ...row,
                           gap: space[4],
                           height: space[24],
                           paddingHorizontal: space[12],
+                          borderRadius: corner(skin(), "sm"),
                           cursor: "pointer",
                           backgroundColor: selected()
                             ? c().canvas
-                            : c().selected,
+                            : "transparent",
+                          boxShadow:
+                            selected() && !classic(skin())
+                              ? shadow().control
+                              : undefined,
+                          ...hoverFade(),
                         }}
                       >
                         <Icon
@@ -271,7 +287,9 @@ export function ConversationPanel(props: {
                           tone={selected() ? "ink" : "muted"}
                         />
                         <If when={selected()}>
-                          <Label variant="small">{uiText(tab()[2])}</Label>
+                          <Label variant="small" weight={weight.medium}>
+                            {uiText(tab()[2])}
+                          </Label>
                         </If>
                       </View>
                     );

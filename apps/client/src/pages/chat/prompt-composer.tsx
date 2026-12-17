@@ -65,8 +65,9 @@ export function PromptComposerActions(props: {
         backgroundColor: props.separate
           ? mix(c().input, c().canvas, 0.35)
           : undefined,
-        paddingLeft: props.phone ? 0 : space[4],
-        paddingRight: space[4],
+        paddingLeft: props.phone ? 0 : space[8],
+        paddingRight: props.phone ? space[4] : space[8],
+        paddingBottom: props.phone || props.separate ? 0 : space[4],
         gap: space[4],
       }}
     >
@@ -76,6 +77,7 @@ export function PromptComposerActions(props: {
           tooltip={uiText("attachFiles")}
           tone="ghost"
           labelTone="muted"
+          hoverTone="ink"
           size={size()}
           icon={props.separate ? "clip" : "plus"}
           iconOnly
@@ -89,6 +91,8 @@ export function PromptComposerActions(props: {
           accessibilityLabel={uiText("composerMention")}
           tooltip={uiText("composerMention")}
           tone="ghost"
+          labelTone="muted"
+          hoverTone="ink"
           size={size()}
           disabled={props.blocked || props.composing}
           onPress={props.onMention}
