@@ -63,6 +63,7 @@ import { onThisHost } from "../agent-files";
 import type { Attachments } from "../attachments";
 import type { Engine } from "../conversations/engine";
 import { TaskChats } from "./chats";
+import { deliverCompletion } from "./report";
 import { workable } from "./status";
 import type { ConversationRecord, Conversations } from "../conversations/store";
 import type { ConversationSchedule } from "../conversations/execution";
@@ -113,7 +114,7 @@ import { OpenPullRequests } from "./pull-requests";
 import { TaskWorkspace } from "./task-workspace";
 import { TaskInbox } from "./inbox";
 import { TaskQuestions } from "./questions";
-import { TaskStore } from "./store";
+import { executorOf, type TaskRecord, TaskStore } from "./store";
 import { TaskRunStore, viewOf as runViewOf } from "./runs";
 import { TaskRunner } from "./runner";
 import type { RunSessions } from "./conversation";
@@ -493,6 +494,7 @@ export class Tasks {
       // Whoever is to work in a project is to run on the machine it is on (`#executorOn`).
       executorFits: (agentId, projectId) =>
         this.#executorOn(agentId, projectId),
+      onCompleted: (task) => this.#onTaskCompleted(task),
     });
     // The setting is read at each proposal, not when a session opens: turning it on or off is in
     // effect for the next one, and no chat or run has to be opened again (`archiver.ts`).
@@ -577,10 +579,26 @@ export class Tasks {
       runtimeLabel: deps.runtimeLabel,
       isFreeChat: (id) => {
         const source = deps.conversations.get(id);
-        return (
-          !!source && deps.projects.get(source.projectId)?.kind === "agent_home"
-        );
+        if (
+          !source ||
+          deps.projects.get(source.projectId)?.kind !== "agent_home"
+        )
+          return false;
+        // Global Leader chats receive one completion notice when a task is marked `done`,
+        // not a copy on every Worker `finish_task` / follow-up reply.
+        return deps.globalLeader?.()?.conversationId !== id;
       },
+      alreadyDelivered: (conversationId, taskId) =>
+        Number(
+          deps.store.value<number>(
+            `SELECT COUNT(*) FROM message
+              WHERE conversation_id = ?
+                AND json_extract(data, '$.event') = 'task_result'
+                AND json_extract(data, '$.taskId') = ?`,
+            conversationId,
+            taskId,
+          ) ?? 0,
+        ) > 0,
       post: deps.post,
       warn: deps.warn,
       reactToResults: () => boardSettings(deps.settings).reactToResults,
@@ -2211,6 +2229,59 @@ export class Tasks {
       this.#runner.detach();
       for (const off of offs.reverse()) off();
     };
+  }
+
+  /** Post one completion notice to the Global Leader chat when a task it originated is marked `done`. */
+  #onTaskCompleted(task: TaskRecord): void {
+    const originId = task.originConversationId;
+    if (
+      originId === null ||
+      this.#deps.globalLeader?.()?.conversationId !== originId
+    )
+      return;
+    const chatId = this.#chats.id(task.id);
+    const latest = chatId
+      ? (this.#deps.store.get<{ agent_id: string | null; text: string }>(
+          `SELECT agent_id, text FROM message
+            WHERE conversation_id = ?
+              AND author = 'agent'
+              AND json_extract(data, '$.taskReport') = 1
+            ORDER BY seq DESC LIMIT 1`,
+          chatId,
+        ) ??
+        this.#deps.store.get<{ agent_id: string | null; text: string }>(
+          `SELECT agent_id, text FROM message
+            WHERE conversation_id = ?
+              AND author = 'agent'
+              AND status != 'failed'
+              AND trim(text) != ''
+            ORDER BY seq DESC LIMIT 1`,
+          chatId,
+        ))
+      : undefined;
+    const agentId =
+      latest?.agent_id ?? executorOf(task) ?? task.createdBy.agentId;
+    if (!agentId) return;
+    const summary = latest?.text?.trim() ?? "";
+    const text = summary
+      ? `#${task.number} ${task.title}\n\n${summary}`
+      : `#${task.number} ${task.title}`;
+    const lastPosted = this.#deps.store.get<{ text: string }>(
+      `SELECT text FROM message
+        WHERE conversation_id = ?
+          AND json_extract(data, '$.event') = 'task_result'
+          AND json_extract(data, '$.taskId') = ?
+        ORDER BY seq DESC LIMIT 1`,
+      originId,
+      task.id,
+    );
+    if (lastPosted?.text === text) return;
+    deliverCompletion(
+      { post: this.#deps.post, warn: this.#deps.warn },
+      task,
+      agentId,
+      summary,
+    );
   }
 }
 

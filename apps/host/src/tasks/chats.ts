@@ -218,12 +218,12 @@ export class TaskChats {
     return id ? timeline.get(id) : undefined;
   }
 
-  /** Reattach to a live reply or start a reminder for the same request. */
+  /** Reattach to a live reply or reopen the run's unreported reply on a reminder turn. */
   reserveReply(
     conversationId: string,
     agentId: string,
     runId: string,
-    phase: "queued" | { inputIds: readonly string[] },
+    phase: "queued" | { inputIds: readonly string[]; reopen?: boolean },
   ) {
     // At run_queued there is no earlier turn to search for. At turn
     // start (including SSH reattachment) the reserved row is authoritative.
@@ -235,10 +235,19 @@ export class TaskChats {
         : this.#lastReply(conversationId, runId);
     const trigger = this.#request(conversationId, previous);
     if (!trigger) return;
+    const reopened =
+      phase !== "queued" &&
+      phase.reopen === true &&
+      previous !== undefined &&
+      previous.status === "done" &&
+      previous.data.taskReport !== true
+        ? this.engine.timeline.reopen(previous.id)
+        : undefined;
     const reply =
-      previous && IN_FLIGHT.includes(previous.status)
+      reopened ??
+      (previous && IN_FLIGHT.includes(previous.status)
         ? previous
-        : this.engine.timeline.reply(conversationId, agentId, trigger);
+        : this.engine.timeline.reply(conversationId, agentId, trigger));
     this.engine.timeline.setData(reply.id, {
       ...reply.data,
       taskRunId: runId,
@@ -246,7 +255,11 @@ export class TaskChats {
         ? { inputIds: phase.inputIds }
         : {}),
     });
-    return { reply, seen: trigger.seq };
+    return {
+      reply,
+      seen: trigger.seq,
+      ...(reopened !== undefined ? { mergePrior: true } : {}),
+    };
   }
 
   /** Reserve the reply as soon as the scheduler queues the work, before opening

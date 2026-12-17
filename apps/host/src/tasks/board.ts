@@ -171,6 +171,8 @@ interface TaskBoardDeps {
    * executor as the user makes tasks, before anything is written.
    */
   executorFits?: ((agentId: string, projectId: string) => void) | undefined;
+  /** Called once a task transitions to `done`. */
+  onCompleted?: ((task: TaskRecord) => void) | undefined;
 }
 
 /** A task as the graph needs it. */
@@ -745,6 +747,7 @@ export class TaskBoard {
       if (after.status === "done" || after.status === "cancelled") {
         this.#runs?.stop(id, `The task is ${after.status}.`);
         this.#runs?.release(after);
+        if (after.status === "done") this.#deps.onCompleted?.(after);
       } else if (
         workable(after.status) &&
         !workable(before.status) &&
@@ -1382,8 +1385,11 @@ export class TaskBoard {
    */
   #derived(moved: readonly Moved[]): void {
     for (const { id, status } of moved)
-      if (status === "done")
+      if (status === "done") {
         this.#runs?.stop(id, "The task is done: all of its subtasks are.");
+        const doneTask = this.#deps.tasks.get(id);
+        if (doneTask !== undefined) this.#deps.onCompleted?.(doneTask);
+      }
     if (moved.length > 0) this.#graphChanged();
   }
 

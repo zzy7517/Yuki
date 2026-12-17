@@ -11,8 +11,10 @@ export interface Submission {
 
 export interface ReportDelivery {
   agents: { get(id: string): { name: string } | undefined };
-  /** Only a free chat still receives a copy and can opt into follow-up. */
+  /** Only a free chat still receives a copy on `finish_task` and can opt into follow-up. */
   isFreeChat: (conversationId: string) => boolean;
+  /** Whether a `task_result` for this task was already delivered to `conversationId`. */
+  alreadyDelivered?: (conversationId: string, taskId: string) => boolean;
   post: (input: {
     conversationId: string;
     agentId: string;
@@ -35,6 +37,7 @@ export function deliverReport(
 ) {
   const conversationId = task.originConversationId;
   if (conversationId === null || !deps.isFreeChat(conversationId)) return;
+  if (deps.alreadyDelivered?.(conversationId, task.id)) return;
   try {
     deps.post({
       conversationId,
@@ -66,4 +69,35 @@ export function deliverReport(
       `## What to do\n\n- Read the work (get_task shows the task and its timeline) and check it against what the task asked.\n- If it is good, say so in the thread; mark the task done if you may.\n- If it is not, comment on the task what is missing: that carries the executor on.\n- Tell the user only what needs their decision.`,
     ].join("\n\n"),
   };
+}
+
+/**
+ * Post a Global Leader task's completion summary once the task is marked `done`.
+ * Worker replies and follow-ups during execution/review stay on the task timeline
+ * rather than posting a copy to the Global Leader chat on every `finish_task`.
+ */
+export function deliverCompletion(
+  deps: Pick<ReportDelivery, "post" | "warn">,
+  task: TaskRecord,
+  executorId: string,
+  summary: string,
+): void {
+  const conversationId = task.originConversationId;
+  if (conversationId === null) return;
+  const body = summary.trim();
+  const text = body
+    ? `#${task.number} ${task.title}\n\n${body}`
+    : `#${task.number} ${task.title}`;
+  try {
+    deps.post({
+      conversationId,
+      agentId: executorId,
+      taskId: task.id,
+      text,
+    });
+  } catch (error) {
+    deps.warn(
+      `[tasks] task ${task.id} could not post its completion: ${messageOf(error)}`,
+    );
+  }
 }
