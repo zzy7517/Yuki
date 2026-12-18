@@ -2180,6 +2180,7 @@ export function registerProduct(deps: ProductDeps): Product {
           beforeSeq,
           afterSeq,
           aroundMessageId,
+          includeProcess: args.optionalBoolean("includeProcess"),
           limit: args.optionalInteger("limit"),
         });
       },

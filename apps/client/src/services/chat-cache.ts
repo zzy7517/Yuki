@@ -117,8 +117,32 @@ export function createChatCache(address: HostAddress) {
       delete snapshot.list;
       remaining = maxCharacters - JSON.stringify(snapshot).length;
     }
-    for (const chat of recent) {
-      const size = JSON.stringify(chat).length + 1;
+    for (let chat of recent) {
+      let size = JSON.stringify(chat).length + 1;
+      // Several task pages can fit in memory but exceed the disk preview
+      // budget together. Keep the answers and process order in preference
+      // to tool output. Only the serialized preview loses those details.
+      if (
+        size > remaining &&
+        chat.timeline?.messages.some((row) => row.data.taskRunId)
+      ) {
+        const messages = chat.timeline.messages.map((row) => {
+          const { activity } = row.data;
+          if (!row.data.taskRunId || !Array.isArray(activity)) return row;
+          return {
+            ...row,
+            data: {
+              ...row.data,
+              activity: activity.map((call) => ({
+                ...call,
+                output: undefined,
+              })),
+            },
+          };
+        });
+        chat = { ...chat, timeline: { ...chat.timeline, messages } };
+        size = JSON.stringify(chat).length + 1;
+      }
       if (size <= remaining) {
         snapshot.recent.push(chat);
         remaining -= size;

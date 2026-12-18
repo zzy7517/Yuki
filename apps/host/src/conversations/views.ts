@@ -11,6 +11,7 @@ import type {
   ConversationSummary,
   HistoryResult,
   MemberView,
+  MessageView,
   TimelineSection,
 } from "@eta/client-contracts";
 import type { Projects } from "../projects";
@@ -19,6 +20,52 @@ import type { Conversations, ConversationRecord, Timeline } from "./store";
 
 const PAGE_SIZE = 40;
 const PAGE_BYTES = 512 * 1024;
+const TASK_PAGE_BYTES = 2 * 1024 * 1024;
+
+/** Page rows are fresh copies. Keep the order, steer boundaries, folded
+ * call labels and inline widgets, but leave the process bodies in storage. */
+function foldTaskProcess(row: MessageView) {
+  const { activity, process, taskRunId } = row.data;
+  if (!taskRunId || row.author !== "agent") return;
+  if (!row.thinking && !Array.isArray(activity) && !Array.isArray(process))
+    return;
+  row.data.processDeferred = true;
+  if (row.thinking) row.thinking = "…";
+  if (Array.isArray(process))
+    row.data.process = process.map((step) =>
+      step?.type === "text" || step?.type === "thinking"
+        ? { type: step.type, text: "" }
+        : step,
+    );
+  if (Array.isArray(activity))
+    row.data.activity = activity.map((call) => {
+      if (!call || typeof call !== "object") return call;
+      const { id, name, status, input, details } = call;
+      // The collapsed line uses short commands, paths and search terms.
+      const label: Record<string, string> = {};
+      for (const key of [
+        "command",
+        "cmd",
+        "file_path",
+        "path",
+        "file",
+        "pattern",
+        "query",
+        "glob",
+        "url",
+      ]) {
+        if (typeof input?.[key] === "string")
+          label[key] = input[key].slice(0, 120);
+      }
+      return {
+        id,
+        name,
+        status,
+        input: label,
+        ...(name === "show_widget" ? { details } : {}),
+      };
+    });
+}
 
 interface ViewDeps {
   conversations: Conversations;
@@ -190,7 +237,13 @@ export class Views {
     request: Omit<ConversationArgs["history"], "conversationId">,
   ): HistoryResult {
     const size = Math.min(500, Math.max(1, request.limit ?? PAGE_SIZE));
-    let remaining = PAGE_BYTES;
+    const task = Boolean(this.#conversations.get(conversationId)?.taskId);
+    const budget = task ? TASK_PAGE_BYTES : PAGE_BYTES;
+    const detail =
+      request.includeProcess &&
+      request.aroundMessageId !== undefined &&
+      request.limit === 1;
+    let remaining = budget;
     const messages: HistoryResult["messages"] = [];
     const take = (
       direction: "before" | "after",
@@ -203,7 +256,8 @@ export class Views {
         count,
         direction,
         (row) => {
-          const first = remaining === PAGE_BYTES;
+          if (task && !detail) foldTaskProcess(row);
+          const first = remaining === budget;
           remaining -= Buffer.byteLength(JSON.stringify(row)) + 1;
           return first || remaining >= 0;
         },
