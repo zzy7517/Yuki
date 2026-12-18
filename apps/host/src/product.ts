@@ -93,7 +93,7 @@ import { shellQuote } from "./ssh/run";
 import { messageOf, newId, type Store } from "./store";
 import { Tasks } from "./tasks";
 import { TaskDrafts } from "./tasks/drafts";
-import { projectsLedBy } from "./tasks/standing";
+import { leaderRole, projectsLedBy } from "./tasks/standing";
 import { SharedReports } from "./tasks/shared-reports";
 import { registerChannels } from "./channels";
 import { UsageLedger } from "./usage";
@@ -563,6 +563,25 @@ export function registerProduct(deps: ProductDeps): Product {
       ? leaderEntry(engine.conversations.get(id))
       : null;
   };
+
+  sessions.useLeaderPolicy((record) => {
+    if (record.taskId !== null) return false;
+    const chat = record.conversationId
+      ? engine.conversations.get(record.conversationId)
+      : undefined;
+    if (chat?.taskId) return false;
+    const projectId = record.projectId ?? chat?.projectId;
+    return (
+      leaderRole(
+        {
+          agentId: record.agentId,
+          conversationId: record.conversationId,
+          project: projectId ? projects.get(projectId) : undefined,
+        },
+        globalLeader(),
+      ) !== undefined
+    );
+  });
 
   const syncLeader = () =>
     projects.followHomeLeader(() => globalLeader()?.agentId ?? null);
@@ -2406,13 +2425,13 @@ export function registerProduct(deps: ProductDeps): Product {
       "sessions",
       "structuredOutput",
       async (args) => {
-        const { source, agent } = sourceOf(args);
+        const { source, agent, chat } = sourceOf(args);
         const request = structuredRequest(args.string("schema"));
         const prompt = args.string("prompt");
         if (prompt.length > 64_000)
           throw new Refusal("question_too_long", "Prompt too long");
         const result = await sessions.oneshot(agent, {
-          conversationId: source.conversationId,
+          conversationId: chat.id,
           cwd: source.cwd,
           prompt,
           outputSchema: request.schema,
@@ -2492,6 +2511,7 @@ export function registerProduct(deps: ProductDeps): Product {
         const record = sessions.ensure(agent, child.id, source.cwd);
         await sessions.open(record, agent, name, {
           forkFrom: source.nativeId,
+          restrictFork: sessions.isLeader(source),
           ...(forkThrough ? { forkThrough } : {}),
           hostQuestions: true,
           additionalDirectories: chat.directoryIds

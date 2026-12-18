@@ -12,8 +12,8 @@
  * - In a project, anyone the project's chats can name may ask the project's Leader, and the Leader
  *   may ask any agent that can work in the project. One worker does not ask another: that is what
  *   the Leader is for.
- * - Across projects, only a Leader asks, and only a project's Leader is asked: the global Leader
- *   from the chat that is its door, and a project's Leader from its own project.
+ * - Across projects, project Leaders ask other Leaders. The global Leader can also ask
+ *   Workers directly from the chat that is its door.
  * - A turn that speaks as no chat of its project — one answering a request where the project has
  *   no main chat — asks nobody: an answer to it would have nowhere to come back to.
  * - Nothing goes to an agent that is working: a request for one that is busy elsewhere fails at
@@ -24,6 +24,7 @@ import type { HostTool, HostToolResult } from "@botiverse/oar/mcp";
 import type { Agents } from "../agents";
 import type { ConversationRecord } from "../conversations/store";
 import type { ProjectRecord } from "../projects";
+import { leaderRole } from "../tasks/standing";
 import { Refusal } from "../wire";
 import {
   type AgentRequest,
@@ -183,7 +184,7 @@ export function collaborationTools(
       "Use it when the user asks you to check with, consult or hand something to another agent, " +
       "and when an answer you owe needs what only they know. In this project, ask the project's " +
       "Leader; if you are the Leader you may ask any agent that works here. Across projects only " +
-      "a Leader asks a Leader: pass `project`. Nothing waits on it: your turn goes on, and the " +
+      "Leaders ask Leaders. From the global Leader door you may also ask Workers directly. Pass `project`. Nothing waits on it: your turn goes on, and the " +
       "answer arrives as a message from the host in this chat. The one you ask is not woken if " +
       "they are working on something else — the answer says so, and you can ask again later.",
     inputSchema: schema(
@@ -207,7 +208,7 @@ export function collaborationTools(
         project: {
           type: "string",
           description:
-            "The other agent's project, by id or name (list_projects). Required to ask another project's Leader; omitted to ask in this project",
+            "The other agent's project, by id or name (list_projects). Required from the global door or to ask another project's Leader; omitted to ask in this project",
         },
       },
       ["agent", "kind", "text"],
@@ -261,16 +262,11 @@ export function collaborationTools(
         const namedProject = stringOf(input, "project");
         if (namedProject !== undefined) {
           to = projectNamed(namedProject);
-          const door = deps.globalLeader();
-          const iAmGlobal =
-            chat !== undefined &&
-            door !== null &&
-            door.conversationId === chat.id &&
-            door.agentId === me;
-          if (
-            !(mine?.kind === "project" && mine.leaderAgentId === me) &&
-            !iAmGlobal
-          )
+          const role = leaderRole(
+            { agentId: me, project: mine, conversationId: chat.id },
+            deps.globalLeader(),
+          );
+          if (!role || mine?.archived)
             return said(
               mine?.kind === "project"
                 ? `only a project's Leader asks another project's Leader, and you are not one here. Ask this project's Leader${
@@ -284,7 +280,7 @@ export function collaborationTools(
             return said("that is this project: omit `project` to ask in it");
           if (to.archived)
             return said(`"${to.name}" is put away: nobody works in it`);
-          if (to.leaderAgentId !== target.id)
+          if (role !== "global" && to.leaderAgentId !== target.id)
             return said(
               to.leaderAgentId === null
                 ? `"${to.name}" has no Leader yet, so there is nobody there to ask: the user chooses one in the project's settings`
@@ -308,7 +304,7 @@ export function collaborationTools(
           where = "this project's";
         } else
           return said(
-            "this is not a project's chat: name the project whose Leader to ask (`project`, as list_projects names them)",
+            "this is not a project's chat: name the project whose Leader or Worker to ask (`project`, as list_projects names them)",
           );
         if (!deps.runsIn(target.id, to.id))
           return said(
@@ -404,7 +400,10 @@ export function collaborationTools(
           return said(
             "that request is finished already: nothing more is sent for it",
           );
-        if (open.toAgentId !== who.agentId)
+        if (
+          open.toAgentId !== who.agentId ||
+          open.toProjectId !== who.project()?.id
+        )
           return said("that request was not put to you");
         const answer = stringOf(input, "answer");
         if (answer === undefined || answer.length > MOST_TEXT)
@@ -462,7 +461,10 @@ export function collaborationTools(
           return said(
             "that request is finished already: there is nothing to take back",
           );
-        if (open.fromAgentId !== who.agentId)
+        if (
+          open.fromAgentId !== who.agentId ||
+          open.fromConversationId !== who.conversation()?.id
+        )
           return said("that request is not yours to take back");
         deps.cancel(open);
         return answered(

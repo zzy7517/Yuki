@@ -934,7 +934,7 @@ describe("the tools of a chat session", () => {
 
   it("guides Leaders to delegate execution to Workers with clear scope and acceptance", () => {
     expect(DISPATCH_INSTRUCTIONS).toContain(
-      "delegate the execution to a Worker with draft_task instead of editing repository code yourself",
+      "delegate the execution to a Worker with draft_task even if asked to do it yourself",
     );
     expect(DISPATCH_INSTRUCTIONS).toContain("clear scope boundaries");
     const tools = conversationTools(depsOf({}), who);

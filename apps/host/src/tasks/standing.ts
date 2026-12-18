@@ -85,6 +85,30 @@ export function ago(at: number | null | undefined, now: number): string {
   return `${Math.round(hours / 24)}d ago`;
 }
 
+interface Speaker {
+  agentId: string;
+  project: ProjectRecord | undefined;
+  conversationId: string | null;
+}
+type Door = { conversationId: string; agentId: string } | null;
+
+// Only for non-execution turns. A project can have a shared context with
+// no chat at all. Global authority always requires the exact door.
+export function leaderRole(
+  who: Speaker,
+  door: Door,
+): "project" | "global" | undefined {
+  if (who.project?.kind === "project")
+    return who.project.leaderAgentId === who.agentId ? "project" : undefined;
+  if (
+    door &&
+    door.agentId === who.agentId &&
+    door.conversationId === who.conversationId
+  )
+    return "global";
+  return undefined;
+}
+
 /**
  * The projects a turn's agent is the Leader for, by the role it has in that turn and no other:
  * the project of the chat it speaks in, or of a turn that speaks as none; or every active code
@@ -93,25 +117,14 @@ export function ago(at: number | null | undefined, now: number): string {
  * none in this turn.
  */
 export function projectsLedBy(
-  who: {
-    agentId: string;
-    /** The project the turn speaks for: its chat's, or the one a turn that speaks as no chat is in. */
-    project: ProjectRecord | undefined;
-    conversationId: string | null;
-  },
-  door: { conversationId: string; agentId: string } | null,
+  who: Speaker,
+  door: Door,
   projects: readonly ProjectRecord[],
 ): ProjectRecord[] | undefined {
-  const project = who.project;
-  if (project !== undefined && project.kind === "project")
-    return project.leaderAgentId === who.agentId && !project.archived
-      ? [project]
-      : undefined;
-  if (
-    door !== null &&
-    door.agentId === who.agentId &&
-    door.conversationId === who.conversationId
-  )
+  const role = leaderRole(who, door);
+  if (role === "project" && who.project && !who.project.archived)
+    return [who.project];
+  if (role === "global")
     return projects.filter((one) => one.kind === "project" && !one.archived);
   return undefined;
 }

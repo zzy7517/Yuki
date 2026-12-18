@@ -213,6 +213,59 @@ const fakeClaude = (lab: {
 };
 
 describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
+  it("sends Leader restrictions through SSH and refuses a Codex sandbox mismatch before prompting", async () => {
+    const lab = await yard({}, usual);
+    const { world, addProject, close } = lab;
+    try {
+      const bin = join(lab.dir, "bin");
+      mkdirSync(bin);
+      const fixture = join(
+        import.meta.dirname,
+        "../../remote/test/fixtures/unsafe-codex.mjs",
+      );
+      writeFileSync(
+        join(bin, "codex"),
+        `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`,
+        { mode: 0o755 },
+      );
+      lab.ssh.plan({ path: `${bin}:${process.env.PATH}` });
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { project } = await addProject(host.machineId, "~/repo");
+      const { agent } = await world.call<AgentResults["create"]>(
+        "agents",
+        "create",
+        { name: "Remote", runtime: "codex", machineId: host.machineId },
+      );
+      const chat = await world.conversation(project.id, [agent.id]);
+      const sent = await world.send({
+        conversationId: chat.id,
+        text: "edit it",
+      });
+      const reply = await world.settled(chat.id, sent.replies[0]!.id, "failed");
+      expect(reply.text).toContain("Leader read-only sandbox");
+      const launch = JSON.parse(
+        readFileSync(join(project.path, "codex-open.jsonl"), "utf8"),
+      );
+      expect(launch.method).toBe("thread/start");
+      expect(launch.args).toEqual(
+        expect.arrayContaining([
+          'sandbox_mode="read-only"',
+          "shell_tool",
+          "multi_agent",
+          "plugins",
+        ]),
+      );
+      expect(launch.params.config.mcp_servers.writer).toEqual({
+        enabled: false,
+      });
+      expect(launch.params.config.mcp_servers.yuki.args).toContain("--bridge");
+    } finally {
+      await close();
+    }
+  });
+
   it("coordinates a project on another machine only from the Leader's own home", async () => {
     const lab = await yard({}, usual);
     const { world, close, addProject } = lab;
@@ -304,7 +357,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       });
 
       // A conversation in the machine's project, and a reply read from its session.
-      const conversation = await world.conversation(project.id, [far.id]);
+      const conversation = await world.workerChat(project.id, far.id);
       const { replies } = await world.send({
         conversationId: conversation.id,
         text: "Say something from over there.",
@@ -420,16 +473,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         machineId: host.machineId,
       });
       const far = await farAgent(world, host.machineId);
-      const { conversation } = await world.call<ConversationResults["create"]>(
-        "conversations",
-        "create",
-        {
-          projectId: web.id,
-          directoryIds: [web.primaryDirectoryId!, api.id],
-          agentIds: [far.id],
-        },
-      );
-      world.client.wire.subscribe(`conversations.${conversation.id}`);
+      const conversation = await world.workerChat(web.id, far.id);
       const sent = await world.send({
         conversationId: conversation.id,
         text: "Which repositories are linked?",
@@ -1089,8 +1133,8 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       await lab.standing(host.id, "connected");
       const { project } = await addProject(host.machineId, "~/repo");
       const far = await farAgent(world, host.machineId);
-      // The first chat of the project names the agent its Leader; the second is another chat of it.
-      const main = await world.conversation(project.id, [far.id]);
+      // The same Worker is addressed directly and in a historical topic.
+      const main = await world.workerChat(project.id, far.id);
       const side = await world.legacyTopic(project.id, "Earlier", undefined, [
         far.id,
       ]);
@@ -1120,7 +1164,11 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         conversationId: main.id,
       });
       await refused(
-        world.send({ conversationId: side.id, text: "From the side." }),
+        world.send({
+          conversationId: side.id,
+          mentions: [far.id],
+          text: "From the side.",
+        }),
         "machine_offline",
       );
 
@@ -1130,7 +1178,11 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       await lab.standing(host.id, "connected");
       expect(statusOf()).toBe("working");
       await refused(
-        world.send({ conversationId: side.id, text: "From the side." }),
+        world.send({
+          conversationId: side.id,
+          mentions: [far.id],
+          text: "From the side.",
+        }),
         "agent_busy",
       );
       expect(world.timeline(side.id)).toEqual([]);
@@ -1149,6 +1201,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       expect(engine.busyAnywhere(project.id, far.id)).toBeUndefined();
       const next = await world.send({
         conversationId: side.id,
+        mentions: [far.id],
         text: "From the side.",
       });
       expect(next.replies).toHaveLength(1);
@@ -1176,7 +1229,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       const { project } = await addProject(host.machineId, "~/repo");
       const far = await farAgent(world, host.machineId);
       // A conversation on the machine, with the short turns; its session stays there, idle.
-      const chat = await world.conversation(project.id, [far.id]);
+      const chat = await world.workerChat(project.id, far.id);
       const { replies } = await world.send({
         conversationId: chat.id,
         text: "Say hello from over there.",
@@ -1244,7 +1297,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       const { project } = await addProject(host.machineId, "~/repo");
       const far = await farAgent(world, host.machineId);
       // A reply being written when its session is ended from the page: stopped, as by Stop.
-      const conversation = await world.conversation(project.id, [far.id]);
+      const conversation = await world.workerChat(project.id, far.id);
       const { replies } = await world.send({
         conversationId: conversation.id,
         text: "Take your time.",
@@ -1308,7 +1361,8 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       // The fake `claude` through oar's own Claude adapter: a conversation opened where it left
       // off is opened under the same session id on the machine, and numbered from 0 again.
       fakeClaude(lab);
-      longTurns(join(lab.home, "repo"), 40);
+      const trace = join(lab.dir, "leader-args");
+      longTurns(join(lab.home, "repo"), 40, { LOG: trace });
       const { host } = await lab.lab();
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
@@ -1436,6 +1490,15 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       expect(details.log).not.toMatch(
         /past the end|records did not come|\(error\)|connection failed/,
       );
+      const launches = readFileSync(trace, "utf8")
+        .split("\n")
+        .filter((line) => line.includes("start {") && line.includes('"-p"'));
+      expect(launches.length).toBeGreaterThanOrEqual(2);
+      for (const line of launches) {
+        expect(line).toContain("--restricted");
+        expect(line).toContain("--strict-mcp-config");
+        expect(line).not.toContain("--dangerously-skip-permissions");
+      }
     } finally {
       await close();
     }

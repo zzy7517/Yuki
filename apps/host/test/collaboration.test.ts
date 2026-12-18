@@ -57,6 +57,7 @@ interface Said {
  */
 function brain() {
   const calls: Said[] = [];
+  const restrictedAnswers: boolean[] = [];
   /** For `CHAIN`: the agents to ask, in order. Filled in once there are agents. */
   const order: string[] = [];
   let world: World | undefined;
@@ -83,6 +84,9 @@ function brain() {
     const input = said.input;
     const last = input.trimEnd().split("\n").at(-1) ?? "";
     if (input.includes("[request from another agent")) {
+      restrictedAnswers.push(
+        said.options.launchArgs?.includes("--restricted") === true,
+      );
       const hop = /chain (\S+)/.exec(input)?.[1];
       if (hop !== undefined) {
         const on = await chainOn(said, hop);
@@ -173,6 +177,7 @@ function brain() {
   };
   return {
     calls,
+    restrictedAnswers,
     order,
     runtime: runtimeOf("claude", turn),
     attach: (to: World) => (world = to),
@@ -279,6 +284,7 @@ describe("agents asking other agents", () => {
   afterEach(async () => {
     await world?.stop();
     model.calls.length = 0;
+    model.restrictedAnswers.length = 0;
   });
 
   it("carries a question from one project's Leader to another's and the answer back, with no person and no new chat", async () => {
@@ -751,7 +757,55 @@ describe("agents asking other agents", () => {
     ]);
   }, 20000);
 
-  it("lets only a Leader ask another project's Leader, and only its Leader is asked", async () => {
+  it.each(["consult", "delegate"])(
+    "returns a global %s directly from the selected project's Worker",
+    async (kind) => {
+      world = await World.start({ runtimes: registryOf(model.runtime) });
+      model.attach(world);
+      const door = await world.freeChat("Grace");
+      await world.call("conversations", "setGlobalLeader", {
+        conversationId: door.conversation.id,
+      });
+      const bob = await world.agent("Bob");
+      const cal = await world.agent("Cal");
+      const q = await ledProject(world, bob.id);
+      await world.call("projects", "setLeader", {
+        projectId: q.id,
+        agentId: bob.id,
+      });
+      const main = await toMain(world, q.id, "hello");
+      const id = door.conversation.id;
+      const sent = await world.send({
+        conversationId: id,
+        text: `ASK Cal ${kind} ${q.id} : direct TOKEN WX`,
+      });
+      await world.settled(id, sent.replies[0]!.id, "done");
+      await until(
+        () => saidIn(world, id).includes("GOT"),
+        "the answer in the global door",
+      );
+      const { requests } = await world.call<CollaborationResults["list"]>(
+        "collaboration",
+        "list",
+        { projectId: q.id },
+      );
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({
+        kind,
+        status: "answered",
+        result: "ANSWERED WX",
+        from: { conversationId: id, agentId: door.agent.id, projectId: null },
+        to: { projectId: q.id, agentId: cal.id },
+      });
+      expect(model.restrictedAnswers).toEqual([false]);
+      const replies = folded(world, id, "agent_request_result");
+      expect(replies).toHaveLength(1);
+      expect(replies[0]?.data.requestId).toBe(requests[0]?.id);
+      expect(saidIn(world, main)).toEqual(["ok: hello"]);
+    },
+  );
+
+  it("lets a project Leader ask another project's Leader but not its Worker", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
     model.attach(world);
     const ada = await world.agent("Ada");
@@ -866,6 +920,7 @@ describe("agents asking other agents", () => {
     });
     await world.settled(main, asked.replies[0]!.id, "done");
     const first = await requestIs(world, 0, "answered");
+    expect(model.restrictedAnswers).toEqual([true]);
     // Bob's turn tried six times to ask Cal, and was refused every time before anything was kept.
     const tries = model.calls.filter((one) =>
       one.text.includes("nowhere to go"),

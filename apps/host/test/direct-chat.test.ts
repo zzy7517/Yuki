@@ -190,7 +190,7 @@ describe("a direct chat", () => {
       expect(inputs[3]).not.toBe("/clear");
       // This runtime refuses host questions, so the tool stays off and the option is not sent.
       expect(opened[0]?.userQuestions).toBeUndefined();
-      expect(opened[0]?.disallowedTools).toEqual(["AskUserQuestion"]);
+      expect(opened[0]?.disallowedTools).toContain("AskUserQuestion");
     } finally {
       await world.stop();
     }
@@ -442,7 +442,8 @@ describe("a direct chat", () => {
         questions: [{ id: "Ship it?", question: "Ship it?", header: "Ship" }],
       });
       expect(opened[0]?.userQuestions).toBe("host");
-      expect(opened[0]?.disallowedTools).toBeUndefined();
+      expect(opened[0]?.disallowedTools).not.toContain("AskUserQuestion");
+      expect(opened[0]?.launchArgs).toContain("AskUserQuestion");
       const listed =
         section<InteractionView[]>(world.client, "inbox", "list") ?? [];
       expect(listed.some((item) => item.replyId === reply.id)).toBe(true);

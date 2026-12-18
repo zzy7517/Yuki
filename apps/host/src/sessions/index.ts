@@ -52,6 +52,7 @@ import {
   type UserQuestionAnswer,
 } from "@botiverse/oar";
 import { userQuestionOf } from "@botiverse/oar/observe";
+import { leaderOptions } from "@yuki/runtimes";
 import { mergeMcpServers, type SessionMcp } from "../mcp/session";
 import type {
   AgentMessage,
@@ -563,6 +564,7 @@ const HELD_KINDS = new Set([
 export interface TurnOpen {
   /** Present only on the first open of a new chat copied from a native session. */
   forkFrom?: string;
+  restrictFork?: boolean;
   forkThrough?: string;
   /** Structured requests run in their own short-lived session. */
   outputSchema?: SessionOptions["outputSchema"];
@@ -615,6 +617,7 @@ export class Live {
   readonly session: Session;
   /** The conversation was continued, not begun. */
   readonly resumed: boolean;
+  readonly leader: boolean;
   /** The agent's instructions were given to the runtime as a system prompt when it opened. */
   readonly instructed: boolean;
   readonly #warn: (message: string) => void;
@@ -708,6 +711,7 @@ export class Live {
     record: SessionRecord;
     session: Session;
     resumed: boolean;
+    leader?: boolean;
     instructed: boolean;
     warn: (message: string) => void;
     onCommit: (
@@ -749,6 +753,7 @@ export class Live {
     this.#tools = options.tools;
     this.session = options.session;
     this.resumed = options.resumed;
+    this.leader = options.leader === true;
     this.instructed = options.instructed;
     this.#skipBefore = options.skipBefore ?? null;
     this.#remoteSeq = options.skipBefore ?? null;
@@ -1884,6 +1889,17 @@ export class Sessions {
     this.#conversationTools = options.conversationTools;
   }
 
+  // Bound by the product once the conversation store is ready. Shared
+  // contexts (including chatless requests) carry their own project id.
+  #leader: (record: SessionRecord) => boolean = () => false;
+  useLeaderPolicy(resolve: (record: SessionRecord) => boolean) {
+    this.#leader = resolve;
+  }
+
+  isLeader(record: SessionRecord) {
+    return this.#leader(record);
+  }
+
   #titles: SessionTitles | undefined;
 
   useChatTitles(titles: SessionTitles): void {
@@ -2525,16 +2541,18 @@ export class Sessions {
     name: string,
     turn?: TurnOpen,
   ): Promise<Live> {
+    const leader = this.isLeader(record) || turn?.restrictFork === true;
     const open = this.#live.get(record.id);
     if (open !== undefined) {
       // The same conversation to the runtime, in other directories: a turn may only work where
       // its own chat does, so the process is let go and the conversation opened again there.
       if (
         !open.gone &&
-        !sameDirectories(open.directories, turn?.additionalDirectories)
+        (open.leader !== leader ||
+          !sameDirectories(open.directories, turn?.additionalDirectories))
       ) {
         this.#warn(
-          `[sessions] the turn works in other directories; ${record.runtime} is opened again there`,
+          `[sessions] the role or working directories changed; ${record.runtime} is opened again there`,
         );
         await this.#letGo(open);
       } else {
@@ -2548,6 +2566,8 @@ export class Sessions {
     const opening = this.#opening.get(record.id);
     if (opening !== undefined) {
       const live = await opening;
+      if (live.leader !== leader)
+        throw new Unavailable("Leader changed while opening. Retry.");
       live.watchAsk(turn?.onAsk);
       return live;
     }
@@ -2562,6 +2582,12 @@ export class Sessions {
     ).finally(() => this.#opening.delete(record.id));
     this.#opening.set(record.id, started);
     const live = await started;
+    if (
+      live.leader !== (this.isLeader(record) || turn?.restrictFork === true)
+    ) {
+      await this.#letGo(live);
+      throw new Unavailable("Leader changed while opening. Retry.");
+    }
     if (this.#closing) live.releasing();
     live.watchAsk(turn?.onAsk);
     return live;
@@ -2928,7 +2954,7 @@ export class Sessions {
     images: readonly InputImage[] = [],
   ): Promise<boolean> {
     const live = this.#live.get(recordId);
-    if (live === undefined) return false;
+    if (!live || live.leader !== this.isLeader(live.record)) return false;
     if (hooks.chat !== undefined) {
       live.chat = hooks.chat;
       live.record.spokeIn = hooks.chat;
@@ -2945,7 +2971,7 @@ export class Sessions {
   /** Deliver a held input now. `rejected` when it is not still waiting. */
   async sendHeld(recordId: string, holdId: string): Promise<HeldLanding> {
     const live = this.#live.get(recordId);
-    if (live === undefined) return "rejected";
+    if (!live || live.leader !== this.isLeader(live.record)) return "rejected";
     return await live.sendHeld(holdId);
   }
 
@@ -2982,9 +3008,9 @@ export class Sessions {
     images: readonly InputImage[] = [],
     origin?: InputOrigin,
   ): Promise<boolean> {
-    return (
-      (await this.#live.get(recordId)?.steer(text, images, origin)) ?? false
-    );
+    const live = this.#live.get(recordId);
+    if (!live || live.leader !== this.isLeader(live.record)) return false;
+    return live.steer(text, images, origin);
   }
 
   /** Read against the installed version, on the session's own machine. */
@@ -2996,6 +3022,7 @@ export class Sessions {
     const refused = refusalsOf(runtime, installation);
     const nativeId = record.nativeId;
     const sideQuestion =
+      !this.isLeader(record) &&
       runtime.sideQuestion !== undefined &&
       runtime.sessionCapabilities?.(installation).sideQuestion === true;
     return {
@@ -3605,7 +3632,17 @@ export class Sessions {
               ? await effortsFor(this.#runtimes, first.runtime, first.model)
               : await remote.effortsFor(first.runtime, first.model),
           );
+    const leader = this.isLeader(first) || request?.restrictFork === true;
+    if (leader) {
+      try {
+        leaderOptions(first.runtime, refused, false);
+      } catch (error) {
+        throw new Unavailable(messageOf(error));
+      }
+    }
     const tools = await this.#toolsFor(first);
+    if (leader && first.purpose === "chat" && !tools)
+      throw new Unavailable("Leader sessions require the host tools.");
     this.#keepLaunchModel(first, agent.model);
     const options = this.#options(
       runtime,
@@ -3615,6 +3652,7 @@ export class Sessions {
       name,
       askEffort,
       tools,
+      leader,
       hostQuestions,
       directories,
       request,
@@ -3645,6 +3683,7 @@ export class Sessions {
           name,
           askEffort,
           tools,
+          leader,
           hostQuestions,
           directories,
         );
@@ -3676,6 +3715,7 @@ export class Sessions {
       record,
       session,
       resumed: record.nativeId !== null,
+      leader,
       instructed: started.instructed,
       warn: this.#warn,
       ...this.#accounting(record, remote),
@@ -3735,6 +3775,7 @@ export class Sessions {
     name: string,
     effort: string | undefined,
     tools: TaskToolServer | undefined,
+    leader: boolean,
     hostQuestions: boolean,
     directories: readonly string[],
     request?: TurnOpen,
@@ -3781,7 +3822,7 @@ export class Sessions {
         const disallowed = disallowedToolsFor(record.runtime, refused, asks);
         const mcpServers = mergeMcpServers(
           tools?.server,
-          this.#mcp?.serversFor(agent.id, record.runtime) ?? [],
+          leader ? [] : (this.#mcp?.serversFor(agent.id, record.runtime) ?? []),
         );
         return {
           cwd: record.cwd,
@@ -3823,7 +3864,11 @@ export class Sessions {
           refused.additionalDirectories === undefined
             ? { additionalDirectories: directories }
             : {}),
-          ...(disallowed === undefined ? {} : { disallowedTools: disallowed }),
+          ...(leader
+            ? leaderOptions(record.runtime, refused, asks)
+            : disallowed === undefined
+              ? {}
+              : { disallowedTools: disallowed }),
         };
       },
     };

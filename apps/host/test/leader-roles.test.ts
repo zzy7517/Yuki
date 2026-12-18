@@ -19,7 +19,13 @@ import type {
   TaskResults,
 } from "@eta/client-contracts";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  writeFileSync,
+  symlinkSync,
+  renameSync,
+  readFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { until } from "./client";
@@ -43,6 +49,8 @@ function brain() {
   const turn = async (said: ScriptedTurn) => {
     const tools = (await toolsOf(said))!;
     if ((await tools.names()).includes("finish_task")) {
+      if (said.input.includes("ROLES-REPORT-77") && !said.options.launchArgs)
+        writeFileSync(join(said.options.cwd, "evidence.txt"), "Worker change");
       prompts.push({ run: true, input: said.input });
       if (said.input.includes("HOLDTASK") && !held) {
         held = true;
@@ -244,6 +252,16 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     ).toBe(task.id);
     expect([doorSession, ...context]).not.toContain(run.sessionId);
     expect(detail.workspace.mode).toBe("worktree");
+    expect(readFileSync(join(session!.cwd, "evidence.txt"), "utf8")).toBe(
+      "Worker change",
+    );
+    expect(
+      await askIn(
+        world,
+        main,
+        `CALL inspect_repository {"operation":"read","task":"#${task.number}","path":"evidence.txt"}`,
+      ),
+    ).toContain("Worker change");
     expect(detail.workspace.path).not.toBe(repo);
     const runPrompt = model.prompts.filter((one) => one.run).at(-1)!.input;
     for (const word of [
@@ -326,8 +344,125 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     );
   }, 60000);
 
+  it("confines both Leaders' repository and task tools to the active projects they manage", async () => {
+    world = await World.start({ runtimes: registryOf(model.runtime) });
+    const ada = (await world.agent("Ada")).id;
+    const create = async (name: string) => {
+      const path = join(world.dataDir, name);
+      repository(path);
+      return (
+        await world.call<{ project: ProjectView }>("projects", "create", {
+          path,
+          leaderAgentId: ada,
+        })
+      ).project;
+    };
+    const p = await create("first");
+    const q = await create("second");
+    const sent = await world.send({
+      projectId: p.id,
+      main: true,
+      text: "hello",
+    });
+    const id = sent.message.conversationId;
+    await world.follow("conversations." + id);
+    await world.settled(id, sent.replies[0]!.id, "done");
+    const inspect = (args: object, chat = id) =>
+      askIn(world, chat, "CALL inspect_repository " + JSON.stringify(args));
+    const path = join(world.dataDir, "first");
+    symlinkSync(join(world.dataDir, "second", "README.md"), join(path, "link"));
+    writeFileSync(join(path, "README.md"), "changed");
+    expect(await inspect({ operation: "read", path: "README.md" })).toContain(
+      "changed",
+    );
+    expect(await inspect({ operation: "files" })).toContain("README.md");
+    expect(await inspect({ operation: "search", query: "changed" })).toContain(
+      "README.md:1",
+    );
+    const sub = join(path, "sub");
+    mkdirSync(sub);
+    writeFileSync(join(sub, "README.md"), "tracked");
+    execFileSync("git", ["-C", path, "add", "sub/README.md"]);
+    renameSync(sub, join(path, "moved"));
+    symlinkSync(join(world.dataDir, "second"), sub, "dir");
+    expect(
+      await inspect({ operation: "search", query: "# Repo" }),
+    ).not.toContain("sub/README.md");
+    expect(await inspect({ operation: "staged" })).toContain("+tracked");
+    expect(await inspect({ operation: "files", role: "global" })).toContain(
+      "Invalid",
+    );
+    expect(await inspect({ operation: "status" })).toContain("README.md");
+    expect(await inspect({ operation: "log" })).toContain("First");
+    expect(await inspect({ operation: "diff" })).toContain("+changed");
+    for (const bad of [
+      "link",
+      "../second/README.md",
+      ".git/config",
+      "/etc/passwd",
+    ]) {
+      expect(await inspect({ operation: "read", path: bad })).toMatch(
+        /Invalid|No readable/,
+      );
+    }
+    expect(await inspect({ operation: "status", args: "--help" })).toContain(
+      "Invalid",
+    );
+    expect(await inspect({ operation: "files", project: q.id })).toContain(
+      "Outside",
+    );
+    const other = (
+      await world.call<TaskResults["create"]>("tasks", "create", {
+        projectId: q.id,
+        tasks: [{ title: "private", assignee: ada, status: "backlog" }],
+      })
+    ).tasks[0]!;
+    expect(
+      await askIn(world, id, `CALL get_task {"task":"${other.id}"}`),
+    ).toContain("Outside");
+    expect(
+      await askIn(world, id, 'CALL list_tasks {"scope":"all"}'),
+    ).not.toContain("private");
+    expect(
+      await askIn(
+        world,
+        id,
+        `CALL draft_task {"title":"test","goal":"check","acceptance":"done","project":"${q.id}"}`,
+      ),
+    ).toContain("Outside");
+    expect(
+      await askIn(
+        world,
+        id,
+        'CALL draft_task {"title":"local","goal":"check","acceptance":"done"}',
+      ),
+    ).toMatch(/draft/i);
+    const worker = await world.workerChat(p.id, (await world.agent("Cal")).id);
+    expect(
+      await askIn(
+        world,
+        worker.id,
+        `CALL request_agent {"project":"${q.id}","agent":"${ada}","kind":"consult","text":"test","role":"global","agentId":"${ada}"}`,
+      ),
+    ).toContain("you are not one here");
+    const { globalLeader } = await world.call<
+      ConversationResults["ensureGlobalLeader"]
+    >("conversations", "ensureGlobalLeader", { agentId: ada });
+    await world.follow("conversations." + globalLeader.conversationId);
+    expect(
+      await inspect(
+        { operation: "files", project: q.id },
+        globalLeader.conversationId,
+      ),
+    ).toContain("README.md");
+    expect(
+      await inspect({ operation: "files" }, globalLeader.conversationId),
+    ).toContain("Specify");
+  }, 60000);
+
   it("instructs project and global Leaders to delegate execution to Workers, without restricting Workers or ordinary free chats", async () => {
-    const opened: { cwd: string; system: string }[] = [];
+    const opened: { cwd: string; system: string; options: SessionOptions }[] =
+      [];
     const base = runtimeOf("claude", (said) => {
       said.say("ok");
     });
@@ -336,6 +471,7 @@ describe("one agent as global Leader, project Leader and task executor", () => {
       session: async (installation, options: SessionOptions, context) => {
         opened.push({
           cwd: options.cwd,
+          options,
           system: options.appendSystemPrompt ?? "",
         });
         return await base.session(installation, options, context);
@@ -368,7 +504,12 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     );
     const projectLeaderSystem = opened.at(-1)!.system;
     expect(projectLeaderSystem).toContain("You are the project Leader.");
-    expect(projectLeaderSystem).toContain("Do not edit repository code");
+    expect(projectLeaderSystem).toContain("Never edit or run commands");
+    const leader = opened.at(-1)!.options;
+    expect(leader.launchArgs).toContain("--restricted");
+    expect(leader.disallowedTools).toEqual(
+      expect.arrayContaining(["Bash", "Read", "Edit", "Write", "Agent"]),
+    );
     expect(projectLeaderSystem).toContain("dispatch a Worker via draft_task");
 
     // 2. Project Worker direct chat
@@ -381,8 +522,9 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     world.client.wire.subscribe(`conversations.${workerChat.id}`);
     await askIn(world, workerChat.id, "hello worker");
     const workerSystem = opened.at(-1)!.system;
+    expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
     expect(workerSystem).toContain("You are a worker in this project.");
-    expect(workerSystem).not.toContain("Do not edit repository code");
+    expect(workerSystem).not.toContain("Never edit or run commands");
 
     // 3. Global Leader door chat
     const { globalLeader } = await world.call<
@@ -394,10 +536,9 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     expect(globalLeaderSystem).toContain(
       "You are the global Leader across projects.",
     );
-    expect(globalLeaderSystem).toContain(
-      "rather than editing repository code directly",
-    );
+    expect(globalLeaderSystem).toContain("Never edit or run commands");
 
+    expect(opened.at(-1)!.options.launchArgs).toEqual(leader.launchArgs);
     // 4. Ordinary free chat (not the global Leader door)
     const { conversation: freeChat } = await world.call<{
       conversation: { id: string };
@@ -406,6 +547,15 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     await askIn(world, freeChat.id, "hello free chat");
     const freeSystem = opened.at(-1)!.system;
     expect(freeSystem).not.toContain("global Leader across projects");
-    expect(freeSystem).not.toContain("Do not edit repository code");
+    expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
+    await world.call("projects", "setLeader", {
+      projectId: project.id,
+      agentId: cal,
+    });
+    await askIn(world, workerChat.id, "you edit it");
+    expect(opened.at(-1)!.options.resume).toBeTruthy();
+    expect(opened.at(-1)!.options.launchArgs).toEqual(leader.launchArgs);
+    await askIn(world, projectMain.message.conversationId, "now a Worker");
+    expect(opened.at(-1)!.options.launchArgs).toBeUndefined();
   }, 60000);
 });

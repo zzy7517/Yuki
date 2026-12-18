@@ -952,9 +952,7 @@ describe("a conversation", () => {
     try {
       const agent = await world.agent("Ada", "cursor");
       const project = await world.project(world.dataDir);
-      const conversation = await world.conversation(project.project.id, [
-        agent.id,
-      ]);
+      const conversation = await world.workerChat(project.project.id, agent.id);
       const one = await world.send({
         conversationId: conversation.id,
         text: "what is this project?",

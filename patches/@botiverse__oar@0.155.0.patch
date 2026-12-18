@@ -1,0 +1,48 @@
+diff --git a/dist/runtimes/codex/session.js b/dist/runtimes/codex/session.js
+index e96799fffd26c3d9699653a13cbf71eb69152061..b4f788d441da9ca7f73b4b0963e233b8bc306f7a 100644
+--- a/dist/runtimes/codex/session.js
++++ b/dist/runtimes/codex/session.js
+@@ -62,6 +62,10 @@ export const codexSession = withSessionCredentials(async (installation, options,
+             const reply = await client.request(openMethod, effectiveOpenParams, markOpen);
+             return reply;
+         }, { version, serviceTier: options.serviceTier, resumeId: options.resume, through: options.fork?.through, ephemeral: options.ephemeral });
++        if (options.disallowedTools?.[0] === "yuki:leader" &&
++            (started.sandbox?.type !== "readOnly" || started.sandbox.networkAccess !== false || started.approvalPolicy !== "never")) {
++            throw new Error("Codex did not confirm the Leader read-only sandbox and approval policy");
++        }
+         const threadId = asRecord(started.thread)?.id;
+         if (typeof threadId !== "string") {
+             throw new TypeError("codex thread/start, thread/resume or thread/fork returned no thread id");
+diff --git a/dist/runtimes/codex/tool-denials.js b/dist/runtimes/codex/tool-denials.js
+index e9aa5738009fdf1d1d5e2d8444cd9f69440a3076..3db019bf1ceff34095298530b5842b9d694268e9 100644
+--- a/dist/runtimes/codex/tool-denials.js
++++ b/dist/runtimes/codex/tool-denials.js
+@@ -4,6 +4,7 @@ import { RESERVED_MCP_SERVER_NAMES } from "../../shared/mcp-servers.js";
+ /** No builtin deny channel in app-server. MCP names must identify a server
+  * and its native tool; the server is resolved against effective config. */
+ export function validateCodexToolDenials(options) {
++    if (options.disallowedTools?.length === 1 && options.disallowedTools[0] === "yuki:leader") return;
+     const unsupported = (options.disallowedTools ?? []).filter((name) => !/^mcp__[\w]+__.+$/u.test(name));
+     if (unsupported.length > 0) {
+         throw new UnsupportedOptionError("disallowedTools", `codex only filters MCP tools qualified as mcp__server__tool; built-in or unqualified names have no native deny channel: ${JSON.stringify(unsupported)}`);
+@@ -14,6 +15,20 @@ export function validateCodexToolDenials(options) {
+ export function codexToolDenialsConfig(options, effective) {
+     validateCodexToolDenials(options);
+     const configured = asRecord(effective.mcp_servers) ?? {};
++    if (options.disallowedTools?.[0] === "yuki:leader") {
++        // Config overrides merge by field. Disable every inherited entry before
++        // opening the thread and never merge credentials into the host bridge.
++        if (!asRecord(effective.mcp_servers) || Object.keys(configured).some(name => name === "yuki" || RESERVED_MCP_SERVER_NAMES.has(name))
++            || (options.mcpServers?.length ?? 0) > 1 || options.mcpServers?.some(server => server.name !== "yuki")) {
++            throw new UnsupportedOptionError("disallowedTools", "Leader requires an exclusive yuki MCP server and readable Codex configuration");
++        }
++        const args = options.launchArgs ?? [];
++        const disabled = args.flatMap((arg, i) => arg === "--disable" ? [args[i + 1]] : []);
++        if (!disabled.includes("shell_tool") || disabled.some(key => effective.features?.[key] !== false)) {
++            throw new UnsupportedOptionError("launchArgs", "Codex did not confirm Leader tool restrictions");
++        }
++        return Object.fromEntries(Object.keys(configured).map(name => [name, { enabled: false }]));
++    }
+     const servers = [...new Set([...Object.keys(configured), ...(options.mcpServers ?? []).map((server) => server.name)])];
+     const groups = new Map();
+     const unsupported = [];
