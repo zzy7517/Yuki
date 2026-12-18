@@ -208,7 +208,7 @@ export class TaskChats {
   }
 
   /** The last reply survives a restart. A later question can already be
-   * queued while the executor is finishing or being reminded to report. */
+   * queued while the executor is finishing. */
   #lastReply(conversationId: string, runId: string) {
     const id = this.store.value<string>(
       `SELECT id FROM message WHERE conversation_id = ? AND author = 'agent'
@@ -235,12 +235,12 @@ export class TaskChats {
     return id ? timeline.get(id) : undefined;
   }
 
-  /** Reattach to a live reply or reopen the run's unreported reply on a reminder turn. */
+  /** Reuse the reserved reply, including on SSH reattachment. */
   reserveReply(
     conversationId: string,
     agentId: string,
     runId: string,
-    phase: "queued" | { inputIds: readonly string[]; reopen?: boolean },
+    phase: "queued" | { inputIds: readonly string[] },
   ) {
     // At run_queued there is no earlier turn to search for. At turn
     // start (including SSH reattachment) the reserved row is authoritative.
@@ -252,19 +252,10 @@ export class TaskChats {
         : this.#lastReply(conversationId, runId);
     const trigger = this.#request(conversationId, previous);
     if (!trigger) return;
-    const reopened =
-      phase !== "queued" &&
-      phase.reopen === true &&
-      previous !== undefined &&
-      previous.status === "done" &&
-      previous.data.taskReport !== true
-        ? this.engine.timeline.reopen(previous.id)
-        : undefined;
     const reply =
-      reopened ??
-      (previous && IN_FLIGHT.includes(previous.status)
+      previous && IN_FLIGHT.includes(previous.status)
         ? previous
-        : this.engine.timeline.reply(conversationId, agentId, trigger));
+        : this.engine.timeline.reply(conversationId, agentId, trigger);
     this.engine.timeline.setData(reply.id, {
       ...reply.data,
       taskRunId: runId,
@@ -276,7 +267,6 @@ export class TaskChats {
     return {
       reply,
       seen: trigger.seq,
-      ...(reopened !== undefined ? { mergePrior: true } : {}),
     };
   }
 

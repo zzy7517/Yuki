@@ -2601,7 +2601,6 @@ export class Engine {
           reply: MessageRecord;
           agent: AgentSnapshot;
           seen: number;
-          mergePrior?: boolean;
         },
   ): Promise<RunOutcome & { failureText?: string }> {
     const { session, agent, name } = work;
@@ -2729,7 +2728,6 @@ export class Engine {
           target.agent,
           target.conversation,
           failure,
-          target.mergePrior === true,
         );
       return failure ? { ...outcome, failureText: failure.text } : outcome;
     } catch (error) {
@@ -2986,7 +2984,6 @@ export class Engine {
     agent: AgentSnapshot,
     conversation: ConversationRecord,
     failure?: ReturnType<typeof explain>,
-    mergePrior = false,
   ): void {
     const current = this.#timeline.get(reply.id);
     this.#dropAsk(reply.id);
@@ -3008,46 +3005,21 @@ export class Engine {
     // in the process along with the calls, never as another chat answer.
     if (reported && kept.text && kept.text !== current.text)
       kept.process.push({ type: "text", text: kept.text });
-    const mergedActivity = mergePrior
-      ? [
-          ...(Array.isArray(base.activity)
-            ? (base.activity as typeof kept.activity)
-            : []),
-          ...kept.activity.filter(
-            (call) =>
-              !Array.isArray(base.activity) ||
-              !(base.activity as { id?: unknown }[]).some(
-                (prev) => prev?.id === call.id,
-              ),
-          ),
-        ]
-      : kept.activity;
-    const mergedProcess = mergePrior
-      ? [
-          ...(Array.isArray(base.process)
-            ? (base.process as typeof kept.process)
-            : []),
-          ...kept.process,
-        ]
-      : kept.process;
-    const mergedThinking = mergePrior
-      ? [current.thinking, kept.thinking].filter(Boolean).join("\n\n")
-      : kept.thinking;
     const activity = {
-      ...(mergedActivity.length === 0 ? {} : { activity: mergedActivity }),
-      ...(mergedProcess.length === 0 ? {} : { process: mergedProcess }),
+      ...(kept.activity.length === 0 ? {} : { activity: kept.activity }),
+      ...(kept.process.length === 0 ? {} : { process: kept.process }),
     };
     if (reported) {
       this.#timeline.finish(reply.id, {
         status: "done",
-        thinking: mergedThinking,
+        thinking: kept.thinking,
         data: { ...base, ...activity },
       });
     } else if (this.#closing && outcome.end.status === "aborted") {
       this.#timeline.finish(reply.id, {
         status: "failed",
         text: kept.text || RESTART_TEXT,
-        thinking: mergedThinking,
+        thinking: kept.thinking,
         data: { ...base, ...activity, code: "restart" },
       });
     } else if (outcome.end.status === "failed") {
@@ -3057,7 +3029,7 @@ export class Engine {
       this.#timeline.finish(reply.id, {
         status: "failed",
         text: said.text,
-        thinking: mergedThinking,
+        thinking: kept.thinking,
         data: {
           ...base,
           ...activity,
@@ -3068,8 +3040,8 @@ export class Engine {
     } else {
       this.#timeline.finish(reply.id, {
         status: outcome.end.status === "aborted" ? "stopped" : "done",
-        text: kept.text || (mergePrior ? current.text : ""),
-        thinking: mergedThinking,
+        text: kept.text,
+        thinking: kept.thinking,
         data: { ...base, ...activity },
       });
       if (!scheduler && outcome.end.status === "completed") {

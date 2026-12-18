@@ -203,9 +203,9 @@ interface TaskRunnerDeps extends ReportDelivery {
  *   called by everything that can change the answer.
  * - **A run that starts the work waits for the task's dependencies** (its first run, a rerun:
  *   `waitsForDeps`). A comment's wake and a reviewer's answer do not.
- * - **A run ends with `finish_task`.** The executor calls it to say what it did: the task moves to
- *   review (or `blocked`) and its summary is kept on the task timeline. A run that goes quiet without it is reminded
- *   once, then fails. A failure and an interruption move the task's status not at all.
+ * - **A task report uses `finish_task`.** The executor calls it to say what it did: the task moves to
+ *   review (or `blocked`) and its summary is kept on the task timeline. An ordinary reply ends
+ *   just the run. Failure and interruption also leave the task status unchanged.
  * - **A run can ask the user** (`tasks/questions.ts`). `ask_user` puts the task in `blocked` and
  *   ends the run as a completed one. Native questions wait in the running turn.
  *   The answer to a durable question is delivered in the same session. The run's

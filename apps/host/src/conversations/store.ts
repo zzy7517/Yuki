@@ -1203,17 +1203,6 @@ export class Timeline {
     );
   }
 
-  /** Reopen an unreported finished reply back to `queued` so a reminder turn reuses the same row. */
-  reopen(id: string): MessageRecord | undefined {
-    const now = this.#now();
-    this.#store.run(
-      "UPDATE message SET status = 'queued', revision = revision + 1, updated_at = ? WHERE id = ? AND status = 'done'",
-      now,
-      id,
-    );
-    return this.get(id);
-  }
-
   /**
    * Change what kind of row this is, in the place it already has. An agent's draft becomes its
    * task's card when the user confirms it: the reader sees the same row turn into the task, at the

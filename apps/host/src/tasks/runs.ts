@@ -299,10 +299,6 @@ export class TaskRunStore {
     );
   }
 
-  nudged(id: string): void {
-    this.#store.run("UPDATE task_run SET nudged = 1 WHERE id = ?", id);
-  }
-
   /**
    * The run asked the user a question (`runner.ts`, at the `ask_user` that was written), or was
    * answered and goes on: the run it belongs to ends differently either way.
