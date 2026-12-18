@@ -1,5 +1,6 @@
 import type { App } from "nsh/test";
 import { expect, open, test } from "nsh/test";
+import { sizes } from "../src/components/tokens";
 
 // The workspace on the Leader version's host (`fixtures/leader-workspace.tsx`): a project's row
 // in the sidebar is its main chat, with the other topics of the project under it; a project with
@@ -1073,8 +1074,10 @@ test("desktop keeps the double-height Leader above the scrolling projects on sho
     expect(row.width).toBeGreaterThanOrEqual(270);
     expect(avatar.width).toBe(52);
     expect(avatar.clipped).toBe(false);
+    // The row is pinned under the inbox, so its center is not a fixed fraction of a
+    // taller window. It stays below the sidebar header and in the upper half.
+    expect(row.y).toBeGreaterThan(sizes.header);
     const center = (row.y + row.height / 2) / height;
-    expect(center).toBeGreaterThan(0.28);
     expect(center).toBeLessThan(0.48);
     const tools = app.layout("id:chat-list-head")!;
     expect(row.y - tools.y - tools.height).toBeLessThanOrEqual(12);

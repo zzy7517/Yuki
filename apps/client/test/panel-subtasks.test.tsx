@@ -90,15 +90,20 @@ test("Context tab: one row per parent, its subtasks and their statuses when open
   expect(texts).toContain("In review");
 });
 
-test("phone info sheet: subtasks fold under their parent", async () => {
+test("phone info sheet lists the conversation and not its tasks", async () => {
   const app = await show("phone", 390, 844);
-  await app.waitFor("text:#1 Ship the onboarding");
-  absent(
-    app.texts(),
-    subtasks.map((title, index) => `#${index + 2} ${title}`),
-  );
-  await app.press("label:Show subtasks of Ship the onboarding");
+  await app.waitFor("text:Website");
   const texts = app.texts();
-  expect(texts).toContain("#3 Build the screens");
-  expect(texts).toContain("In review");
+  expect(texts).toContain("~/srv/website");
+  expect(texts).toContain("Members");
+  expect(texts).toContain("No members yet");
+  // #112 took tasks off this sheet. Folding stays on the Tasks and Context tabs above.
+  absent(texts, [
+    "Ship the onboarding",
+    ...subtasks,
+    "Test on Android",
+    "Write the release notes",
+    "Move CI to new runners",
+  ]);
+  expect(app.shows("label:Show subtasks of Ship the onboarding")).toBe(false);
 });
