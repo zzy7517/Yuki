@@ -11,7 +11,12 @@
  * The checkout is a directory of the test's (`upgrade-lab.ts`), which the host is told by
  * `--checkout` to keep its eye on.
  */
-import { type ChildProcess, spawn } from "node:child_process";
+import {
+  type ChildProcess,
+  execFileSync,
+  spawn,
+  spawnSync,
+} from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -45,19 +50,35 @@ const runs: Run[] = [];
 const labs: Lab[] = [];
 /** The data directories of the runs, to go after them. */
 const gone: string[] = [];
-/** The processes under one, by `/proc` (the Linux the tests of this run on): what a run leaves when its end was cut short. */
+const hasProc = existsSync("/proc/self/stat");
+
+/** Descendants of a test supervisor, children before parents. */
 function under(pid: number): number[] {
   const children = new Map<number, number[]>();
-  for (const name of readdirSync("/proc")) {
-    if (!/^\d+$/.test(name)) continue;
-    try {
-      const stat = readFileSync(`/proc/${name}/stat`, "utf8");
-      const parent = Number(
-        stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1],
-      );
-      children.set(parent, [...(children.get(parent) ?? []), Number(name)]);
-    } catch {
-      // Gone meanwhile.
+  const add = (child: number, parent: number) => {
+    children.set(parent, [...(children.get(parent) ?? []), child]);
+  };
+  if (hasProc) {
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        const stat = readFileSync(`/proc/${name}/stat`, "utf8");
+        add(
+          Number(name),
+          Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]),
+        );
+      } catch {
+        // Gone meanwhile.
+      }
+    }
+  } else {
+    // macOS has no procfs. Only ask for numeric IDs across the process table.
+    const rows = execFileSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], {
+      encoding: "utf8",
+    });
+    for (const row of rows.split("\n")) {
+      const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(row);
+      if (match) add(Number(match[1]), Number(match[2]));
     }
   }
   const out: number[] = [];
@@ -70,21 +91,40 @@ function under(pid: number): number[] {
   walk(pid);
   return out;
 }
-/**
- * The hosts a stand-in that is a script left running (`ghost-pnpm`), by `/proc`: their pnpm is
- * gone, so they are under nobody. Known by the data directory each was told, so a pid that was
- * given to another process since is not taken for one.
- */
+/** Read only a recorded host's command. Its data directory can be far beyond column 80. */
+function commandLine(pid: number): string {
+  if (hasProc) {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " ");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+      throw error;
+    }
+  }
+  const result = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
+    encoding: "utf8",
+  });
+  if (result.error) throw result.error;
+  // ps exits with 1 and no rows when the process has already exited.
+  if (result.status === 1 && !result.stdout.trim() && !result.stderr.trim())
+    return "";
+  if (result.status !== 0)
+    throw new Error(`ps failed for pid ${pid}: ${result.stderr}`);
+  return result.stdout;
+}
+
+/** A host can outlive ghost-pnpm. Check the unique test directory before acting on a reused PID. */
 function leftBehind(one: Lab): number[] {
   return one
     .hosts()
-    .filter(({ pid, dataDir }) => {
-      try {
-        return readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(dataDir);
-      } catch {
-        return false;
-      }
-    })
+    .filter(
+      ({ pid, dataDir }) =>
+        Number.isSafeInteger(pid) &&
+        pid > 1 &&
+        dataDir !== "" &&
+        // The wrong-checkout fixture changes the checkout, but keeps this directory.
+        commandLine(pid).includes(`--data-dir ${dataDir} `),
+    )
     .map(({ pid }) => pid);
 }
 afterEach(async () => {
@@ -98,6 +138,11 @@ afterEach(async () => {
         run.ended,
         new Promise((resolve) => setTimeout(resolve, 20_000)),
       ]);
+      if (
+        run.supervisor.exitCode !== null ||
+        run.supervisor.signalCode !== null
+      )
+        continue;
       // Whatever is left (a host under a stand-in that did not hear): ended, not asked.
       for (const pid of under(run.supervisor.pid!))
         try {
@@ -430,6 +475,11 @@ describe("an update through the supervisor", () => {
     const run = await supervised(one);
     const was = run.port();
     expect(await up(was)).toBe(200);
+    // An empty result after shutdown is only meaningful if both lookups saw the live host.
+    const hosts = one.hosts();
+    expect(hosts).toHaveLength(1);
+    expect(under(run.supervisor.pid!)).toContain(hosts[0]!.pid);
+    expect(leftBehind(one)).toEqual([hosts[0]!.pid]);
     // A signal to the supervisor alone (a `kill`, a process manager), which that pnpm would
     // hear as nothing: the host is asked itself.
     run.supervisor.kill("SIGINT");
