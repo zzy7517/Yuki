@@ -98,7 +98,9 @@ export function createConversationState(props: {
     if (current) return leaderOf(current);
     return row ? leaderOf(row) : null;
   };
-  const timeline = () => host.section<TimelineSection>(target(), "timeline");
+  const timeline = computed(() =>
+    host.section<TimelineSection>(target(), "timeline"),
+  );
   // A preview is only for drawing. Read receipts, delivery and stopped-reply recovery
   // must wait for the live subscription.
   const cached = () =>
@@ -114,7 +116,6 @@ export function createConversationState(props: {
       return;
     const previous = savedTimeline;
     savedTimeline = live;
-    host.chatCache()?.rememberTimeline(props.id, live);
     if (!previous) return;
     const first = live.messages[0];
     const last = previous.messages.at(-1);
@@ -131,7 +132,15 @@ export function createConversationState(props: {
     }
     if (untracked(detached)) return;
     const prior = untracked(older);
-    if (!prior.length && untracked(atEnd) && !untracked(paging)) return;
+    // A task's tool results arrive on settlement and can push an entire
+    // previous turn out of the byte-limited tail, even at the bottom.
+    if (
+      props.access?.kind !== "task" &&
+      !prior.length &&
+      untracked(atEnd) &&
+      !untracked(paging)
+    )
+      return;
 
     // If the live window slides during reading or a page request, retain the rows
     // it drops. A reconnect may leave a gap: page forward before joining the tail.
@@ -147,6 +156,8 @@ export function createConversationState(props: {
     const prefix = [...prior, ...previous.messages].filter(
       (row) => row.seq < first.seq,
     );
+    if (props.access?.kind === "task" && !prior.length && prefix.length)
+      hasOlder.set(previous.hasMore);
     if (untracked(atEnd) && prefix.length > 80 && !untracked(paging)) {
       older.set(prefix.slice(-80));
       hasOlder.set(true);
@@ -495,6 +506,50 @@ export function createConversationState(props: {
       if (generation === generationAtStart) paging.set(false);
     }
   }
+  // Keep a contiguous preview of the same task rows the reader sees, even
+  // when the live page alone no longer reaches the previous report.
+  const previewSize = 40; // The host's usual page size before byte limits.
+  const maxBackfillPages = 4;
+  const preview = computed(() => {
+    const live = timeline();
+    if (!live || props.access?.kind === "snapshot") return;
+    if (props.access?.kind !== "task" || detached() || !older().length)
+      return live;
+    const rows = [...older().slice(-previewSize), ...live.messages];
+    return {
+      ...live,
+      messages: rows.slice(-previewSize),
+      hasMore: rows.length > previewSize || (hasOlder() ?? live.hasMore),
+    };
+  });
+  effect(() => {
+    const page = preview();
+    if (page) host.chatCache()?.rememberTimeline(props.id, page);
+  });
+
+  // A cold task subscription can start with just one tool-heavy reply.
+  // Backfill short pages through the normal history cursor. Bound automatic
+  // reads and leave retries after an error to "Load earlier messages".
+  let requestedBefore: number | undefined;
+  let pages = 0;
+  effect(() => {
+    if (props.access?.kind !== "task" || detached() || restore() || paging())
+      return;
+    const page = preview();
+    const first = page?.messages[0];
+    if (
+      !page?.hasMore ||
+      !first ||
+      page.messages.length >= previewSize ||
+      pages >= maxBackfillPages ||
+      first.seq === requestedBefore ||
+      host.state().status !== "open"
+    )
+      return;
+    requestedBefore = first.seq;
+    pages++;
+    untracked(() => void history());
+  });
   // New sends always return to the live tail.
   effect(() => {
     if (sending().length && detached()) forgetOlder();

@@ -2007,6 +2007,97 @@ describe("a task's run", () => {
     }
   });
 
+  it("keeps the original report in history when follow-up tools fill the live page", async () => {
+    const inspect = async (turn: ScriptedTurn) => {
+      for (let i = 0; i < 24; i++)
+        await turn.tool("inspect", "{}", () => "测".repeat(4000));
+    };
+    const closing = latch();
+    const followUp = latch();
+    const ada = model(
+      async (turn, tools) => {
+        await inspect(turn);
+        await served(tools).call("finish_task", { summary: "Ready." });
+        await waitFor(turn, closing.wait);
+        turn.say("Closing.");
+      },
+      async (turn) => {
+        await waitFor(turn, followUp.wait);
+        await inspect(turn);
+        turn.say("Yes.");
+      },
+      says("Only tests."),
+      finishes("Updated."),
+    );
+    const { world, task, conversation } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({ title: "Greet" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      await taskIs(world, made.id, "in_review");
+      const active = world.timeline(chat).find((row) => row.data.taskReport)!;
+      expect(active.text).toBe("Ready.");
+      closing.open();
+      const first = await runIs(world, made.id, "completed");
+      const report = world.row(chat, active.id)!;
+      expect(report).toMatchObject({
+        status: "done",
+        text: "Ready.",
+        data: { taskRunId: first.id, taskReport: true },
+      });
+      expect(report.revision).toBeGreaterThan(active.revision);
+      expect(report.data.process).toEqual(
+        expect.arrayContaining([{ type: "text", text: "Closing." }]),
+      );
+      const before = world.timeline(conversation.id);
+      await world.sendTask(made.id, { text: "Did you test?" });
+      await runIs(world, made.id, "running", 1);
+      expect(world.row(chat, report.id)).toEqual(report);
+      followUp.open();
+      await runIs(world, made.id, "completed", 1);
+      const live = world.timeline(chat);
+      expect(live.map((row) => row.text)).toEqual(["Did you test?", "Yes."]);
+      const prior = world.host.product.views.history(chat, {
+        beforeSeq: live[0]!.seq,
+      });
+      expect(prior.messages.at(-1)).toEqual(report);
+      await world.sendTask(made.id, { text: "What changed?" });
+      await runIs(world, made.id, "completed", 2);
+      expect(world.timeline(conversation.id)).toEqual(before);
+      expect(ada.told).toHaveLength(3);
+      await world.sendTask(made.id, { text: "Report again." });
+      await runIs(world, made.id, "completed", 3);
+      const { views } = world.host.product;
+      const reopened = views.timeline(chat);
+      const older = views.history(chat, {
+        beforeSeq: reopened.messages[0]!.seq,
+      });
+      const rows = [...older.messages, ...reopened.messages];
+      expect(rows.slice(1).map((row) => row.text)).toEqual([
+        "Ready.",
+        "Did you test?",
+        "Yes.",
+        "What changed?",
+        "Only tests.",
+        "Report again.",
+        "Updated.",
+      ]);
+      expect(rows.filter((row) => row.data.taskReport)).toEqual([
+        report,
+        expect.objectContaining({ text: "Updated." }),
+      ]);
+      expect(ada.told).toHaveLength(4);
+      expect(kindsOf(world, made.id)).not.toContain("run_nudged");
+    } finally {
+      closing.open();
+      followUp.open();
+      await world.stop();
+    }
+  });
+
   it("keeps consecutive follow-ups separate from the original report", async () => {
     const ada = model(finishes("Ready."), says("Yes."), says("Only tests."));
     const { world, task, conversation } = await yard({
