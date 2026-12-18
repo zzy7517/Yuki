@@ -6,8 +6,9 @@ import { createHost, Host } from "../../src/services/host";
 
 // A group's tasks with a parent among them, in the surface storage `surface` names: the Context
 // tab's Tasks section ("context"), the Tasks tab ("tasks", the default) or the phone's info sheet
-// ("phone"). #1 has three subtasks, one of them (#4) a parent too; #7 and #8 stand alone. #11 is
-// discussed in this group, but its parent #10 is another group's.
+// ("phone"). The phone sheet lists the conversation only; tasks stay on the task list (#112).
+// #1 has three subtasks, one of them (#4) a parent too; #7 and #8 stand alone. #11 is discussed
+// in this group, but its parent #10 is another group's.
 const now = Date.now();
 
 const task = (
