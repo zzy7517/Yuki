@@ -889,6 +889,11 @@ export class TaskRunner implements TaskRuns {
    * for, whose queue waits for its host to be linked, and whose session the host is a thin client
    * of (`agent-files.ts` says which machine is this one's).
    */
+  /** Whether a run's machine is an SSH host's, whose runs go on through a stop of the host. */
+  onAnotherMachine(machineId: string | null): boolean {
+    return this.#elsewhere(machineId);
+  }
+
   #elsewhere(machineId: string | null): machineId is string {
     return (
       machineId !== null && !onThisHost(this.#deps.machine().id, machineId)

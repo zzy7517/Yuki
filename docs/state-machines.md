@@ -95,7 +95,7 @@ mcp(12)          places(10)         projects(12)      sessions(15)       skills(
 sshHosts(13)     taskWorkspace(6)   tasks(20)         usage(3)           workspaces(4)
 ```
 
-没有的：`machines`、`providers`、`llm`、`plugins`、`upgrade`、`captain`、`routines`。
+没有的：`machines`、`providers`、`llm`、`plugins`、`captain`、`routines`。（`upgrade` 从 2026-12-18 起有了：`upgrade.check/start/cancel`，设置里的「更新」一节跟着它。）
 
 ### 门：客户端点名的 op 与结果
 
@@ -104,7 +104,7 @@ sshHosts(13)     taskWorkspace(6)   tasks(20)         usage(3)           workspa
 | 组       | 点名的 op                                                                                                                                            | 关掉的界面                                                                                                             |
 | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | 机器     | `machines.enroll`、`machines.install`、`machines.rename`、`machines.phoneLink`、`machines.upgrade`                                                   | AddMachine 整个对话框、PhonePairing、重命名、升级入口（machines.tsx:114/192/255/362/370/402，add-machine.tsx:419/443） |
-| 页面     | `plugins.setLevel`、`providers.logos`、`providers.setPrivateNetwork`、`llm.refresh`、`upgrade.check/cancel/start/setToken/setUpstream/setPrerelease` | 插件页（含 Skills/Market 两个 tab）、模型页、更新页（`routes.ts`、`overview.ts`）                                      |
+| 页面     | `plugins.setLevel`、`providers.logos`、`providers.setPrivateNetwork`、`llm.refresh`                                                                  | 插件页（含 Skills/Market 两个 tab）、模型页                                                                            |
 | 智能体   | `captain.direct`、`captain.setSetting`、`routines.create`、`routines.delete`、`skills.list`、`billing.startSourceSummaries`、`agents.runtimeAccount` | Captain 入口、定时任务页、插件页里的技能库                                                                             |
 | 机器目标 | `served("machines")` 为 **true**（machines 有 state，见 product.ts:599-606）                                                                         | 这一条很重要：`has("machines")` 说「有」，`can("machines.*")` 说「没有」，所以机器设置页本身在、按钮不在               |
 

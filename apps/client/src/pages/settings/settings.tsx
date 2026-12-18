@@ -39,7 +39,11 @@ import { SkillSettings } from "./skills/skill-list";
 import { TaskSettings } from "./tasks";
 import { UsageSettings } from "./usage";
 import { WorkspaceSettings } from "./workspaces";
-import { UpdateSettings } from "./updates/update";
+import {
+  checkForUpdates,
+  updateChecking,
+  UpdateSettings,
+} from "./updates/update";
 
 /** The Settings dialog off phones: its own two-column layout, wider than a form. */
 const settingsDialogWidth = 768;
@@ -101,6 +105,22 @@ export function Settings(
           onPress={() => agent.set("new")}
         />
       </If>
+      {/* Where the checkout stands is the host's to say: asked for, never pushed. */}
+      <If when={name === "Update"}>
+        <Button
+          label={
+            host.upgradeCheck()
+              ? uiText("updateCheckAgain")
+              : uiText("checkForUpdates")
+          }
+          size={actionSize()}
+          style={actionStyle()}
+          icon="refresh"
+          spinIcon
+          busy={updateChecking()}
+          onPress={() => void checkForUpdates(host)}
+        />
+      </If>
     </>
   );
   const content = () => (
@@ -125,13 +145,7 @@ export function Settings(
                   backIconSize={icon.md}
                 />
               </If>
-              <If
-                when={
-                  !ownHeader(current()) &&
-                  current() !== "Update" &&
-                  current() !== "Archived"
-                }
-              >
+              <If when={!ownHeader(current()) && current() !== "Archived"}>
                 <SectionHeader
                   title={sectionTitle(current())}
                   count={sectionCount(current())}

@@ -3,19 +3,25 @@ import type { IconName } from "../components/icons";
 import { View } from "nsh";
 import { colors, grow, Header, Icon, Label, row } from "../components";
 import { icon, space } from "../components/tokens";
-import { useText } from "../i18n";
+import { uiText, useText } from "../i18n";
+import { CornerMark } from "../components/corner-mark";
+import { useHost } from "../services/host";
 
 const rowHeight = 56;
 
 export function More(props: { layout: Layout; onSettings: () => void }) {
   const text = useText();
   const c = colors();
+  const host = useHost();
+  /** An update to bring, as the last check said: the mark on the way to Settings. */
+  const updateWaiting = () => host.upgradeCheck()?.available === true;
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header title={text("more")} layout={props.layout} />
       <MoreRow
         title={text("settings")}
         icon="settings"
+        dot={updateWaiting()}
         onPress={props.onSettings}
       />
     </View>
@@ -24,13 +30,17 @@ export function More(props: { layout: Layout; onSettings: () => void }) {
 function MoreRow(props: {
   title: string;
   icon: IconName;
+  /** Something waits behind this row (an update to bring): a mark on the icon, named for a reader. */
+  dot?: boolean;
   onPress: () => void;
 }) {
   const c = colors();
   return (
     <View
       role="button"
-      accessibilityLabel={props.title}
+      accessibilityLabel={
+        props.dot ? `${props.title}, ${uiText("updateAvailable")}` : props.title
+      }
       onPress={props.onPress}
       hoverStyle={{ backgroundColor: c().selected }}
       activeStyle={{ backgroundColor: c().selected }}
@@ -52,9 +62,13 @@ function MoreRow(props: {
           alignItems: "center",
           justifyContent: "center",
           flexShrink: 0,
+          position: "relative",
         }}
       >
         <Icon name={props.icon} size={icon.md} />
+        <If when={props.dot}>
+          <CornerMark color={c().warning} testID="more-settings-dot" />
+        </If>
       </View>
       <Label style={{ flex: 1 }}>{props.title}</Label>
       <Icon name="right" size={icon.md} />

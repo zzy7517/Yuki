@@ -13,7 +13,7 @@
  * this: whoever may read the socket may read a file, a draft's as well as a message's — this host
  * has one reader, and the id is the whole of what is asked.
  */
-import type { AttachmentView } from "@eta/client-contracts";
+import type { AttachmentView, UpgradeStatusView } from "@eta/client-contracts";
 import { isPictureType } from "@eta/client-contracts";
 import { readFile, stat } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
@@ -119,6 +119,10 @@ function disposition(name: string): string {
 export function createSite(options: {
   dir?: string | undefined;
   version: string;
+  /** The commit of the checkout this host runs from, as it was when it started; left out with none. */
+  commit?: string | undefined;
+  /** The upgrade under way, or how the last one ended (`upgrade/status.ts`); left out by a host that has none. */
+  upgradeStatus?: (() => UpgradeStatusView | undefined) | undefined;
   attachments?: SiteAttachments | undefined;
 }): Site {
   const root = options.dir === undefined ? undefined : resolve(options.dir);
@@ -188,12 +192,19 @@ export function createSite(options: {
       });
     if (url.pathname === "/version")
       return Response.json(
-        { name: "yuki", version: options.version },
+        {
+          name: "yuki",
+          version: options.version,
+          ...(options.commit === undefined ? {} : { commit: options.commit }),
+        },
         { headers: { "cache-control": "no-store" } },
       );
-    // A client lifted from eta asks this as it connects (is a host upgrade under way?). This host
-    // is started again to be upgraded, and has no upgrade to report: said as no content, which
-    // such a client reads as a host without the upgrade service, and asks no more.
+    // Whether an update is under way, or how the last one ended: read from the status file
+    // (`upgrade/status.ts`), which outlives the host that writes it. No content when there was
+    // none, which a client reads as nothing to wait for. The gate runs before this, and `/up` is
+    // the one path it lets through without a token; the page waiting out the restart gets by on
+    // what it already has (its token, or the cookie), both of which the next host keeps, as they
+    // come from the data directory.
     // A file a message carries: a picture as itself, anything else as bytes to save.
     const asked = ATTACHMENT_PATH.exec(url.pathname);
     if (asked !== null && options.attachments !== undefined) {
@@ -232,11 +243,19 @@ export function createSite(options: {
         },
       );
     }
-    if (url.pathname === "/upgrade/status")
-      return new Response(null, {
-        status: 204,
-        headers: { "cache-control": "no-store" },
-      });
+    // Whether an update is under way, or how the last one ended (`upgrade/status.ts`); nothing
+    // to say is an empty answer.
+    if (url.pathname === "/upgrade/status") {
+      const status = options.upgradeStatus?.();
+      return status === undefined
+        ? new Response(null, {
+            status: 204,
+            headers: { "cache-control": "no-store" },
+          })
+        : Response.json(status, {
+            headers: { "cache-control": "no-store" },
+          });
+    }
     if (root === undefined) return undefined;
 
     let relative: string;

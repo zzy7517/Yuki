@@ -5,6 +5,8 @@ import type {
   McpServerView,
   SshHostView,
   SkillView,
+  UpgradeCheckView,
+  UpgradeStatusView,
   WorkspaceSections,
 } from "@eta/client-contracts";
 import type { IconName } from "../../components/icons";
@@ -12,8 +14,8 @@ import type { Message } from "../../i18n";
 import type { Features } from "../../services/features";
 import type { AppearanceProps } from "./appearance";
 import { uiText, useText } from "../../i18n";
-import { clientUpdatable } from "../../services/client-update";
 import { useFeatures } from "../../services/features";
+import { standingOf } from "./updates/view-model";
 import { follow, useHost } from "../../services/host";
 import { createRuntimeListing } from "./runtimes/listing";
 import { type Given, inConflict } from "./skills/library";
@@ -41,12 +43,19 @@ export type SettingsSection = (typeof sections)[number][0];
 /**
  * The sections Settings lists. The ones that are the app's own are always there; the others where
  * the host has what they configure (`services/features`), as a host without model providers has no
- * model services to configure. A client that can update itself lists Update whatever the host has.
+ * model services to configure. Update is the host's too: listed where the checkout it runs
+ * from can be asked of (`upgrade.check`).
  */
 export const settingSectionsOf = (
   features: Pick<
     Features,
-    "mcp" | "skills" | "tasks" | "workspaces" | "sshHosts" | "channels"
+    | "mcp"
+    | "skills"
+    | "tasks"
+    | "workspaces"
+    | "sshHosts"
+    | "channels"
+    | "upgrade"
   >,
 ): (typeof sections)[number][] =>
   sections.filter(([name]) => {
@@ -65,11 +74,40 @@ export const settingSectionsOf = (
       case "Messaging":
         return features.channels();
       case "Update":
-        return clientUpdatable;
+        return features.upgrade();
       default:
         return true;
     }
   });
+
+/**
+ * What the phone's list says beside "Update": how many commits there are to bring, or why none
+ * can be from here. Nothing before the first check.
+ */
+export function updateSummary(
+  view: UpgradeCheckView | undefined,
+  status?: UpgradeStatusView | undefined,
+): { text: string; tone?: "warning" | "red" } {
+  const standing = standingOf(view, false, status);
+  switch (standing) {
+    case "behind":
+      return {
+        text:
+          view?.behind === 1
+            ? uiText("updateBehindOne")
+            : uiText("updateBehindCount", { count: view?.behind ?? 0 }),
+      };
+    case "up-to-date":
+      return { text: uiText("updateUpToDate") };
+    // A failure and a block are for the person to settle (§9), not only to look at.
+    case "failed":
+      return { text: uiText("updateCheckFailed"), tone: "red" };
+    case "blocked":
+      return { text: uiText("updateCannotHere"), tone: "red" };
+    default:
+      return { text: "" };
+  }
+}
 
 export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const host = useHost();
@@ -174,19 +212,8 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
         return {
           text: text(theme()),
         };
-      case "Update": {
-        const check = host.upgradeCheck();
-        if (!check) return { text: "" };
-        return {
-          text:
-            check.available && check.latest
-              ? uiText("settingsUpdateAvailable", {
-                  version: check.version,
-                  latest: check.latest,
-                })
-              : uiText("settingsUpdateUpToDate", { version: check.version }),
-        };
-      }
+      case "Update":
+        return updateSummary(host.upgradeCheck(), host.upgrade());
     }
   };
 

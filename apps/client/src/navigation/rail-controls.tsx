@@ -4,6 +4,8 @@ import { View } from "nsh";
 import { colors, focusRing, Label } from "../components";
 import { hoverFade } from "../components/motion";
 import { dotSize } from "../components/status-dot";
+import { CornerMark } from "../components/corner-mark";
+import { uiText } from "../i18n";
 import { control, icon, radius, space } from "../components/tokens";
 import { corner, Skin } from "../components/window-style";
 import { formatUnread } from "../services/unread";
@@ -25,6 +27,8 @@ export function RailButton(props: {
   selected?: boolean;
   expanded?: boolean;
   count?: number;
+  /** Something waits behind this destination (an update to bring): a mark on the icon, named for a reader. */
+  dot?: boolean;
   style?: ViewStyle;
   attach?: (node: ViewRef | null) => void;
   onPress: () => void;
@@ -36,7 +40,9 @@ export function RailButton(props: {
     <View
       testID={props.testID}
       role="button"
-      accessibilityLabel={props.label}
+      accessibilityLabel={
+        props.dot ? `${props.label}, ${uiText("updateAvailable")}` : props.label
+      }
       accessibilityHint={formatUnread(props.count ?? 0)}
       accessibilityState={{
         selected: props.selected,
@@ -75,6 +81,12 @@ export function RailButton(props: {
           tone={props.selected ? "ink" : "muted"}
           testID={props.iconTestID}
         />
+        <If when={props.dot}>
+          <CornerMark
+            color={c().warning}
+            {...(props.testID ? { testID: `${props.testID}-dot` } : {})}
+          />
+        </If>
         <If when={(props.count ?? 0) > 0}>
           {/* A line of the palette's own round the pill, where it sits over the icon. */}
           <UnreadPill

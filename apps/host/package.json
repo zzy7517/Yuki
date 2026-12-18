@@ -6,8 +6,9 @@
   "description": "The Yuki host: one process, one data directory; agents run through oar.",
   "license": "Apache-2.0",
   "scripts": {
-    "dev": "tsx watch src/main.ts",
-    "start": "node --import tsx src/main.ts",
+    "dev": "tsx watch src/main.ts --dev",
+    "start": "node supervisor.mjs",
+    "serve": "node --import tsx src/main.ts",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest --run"
   },

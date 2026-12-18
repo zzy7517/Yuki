@@ -18,7 +18,7 @@ import {
 } from "nsh";
 import { Scrollbar } from "nsh/base";
 import { createAppearancePreferences } from "./src/app/appearance-preferences";
-import { ClientUpdateNotice } from "./src/app/client-update-notice";
+import { UpgradeOverlay } from "./src/app/upgrade-overlay";
 import { Workspace } from "./src/app/workspace";
 import { showsWorkspace } from "./src/app/workspace-gate";
 import {
@@ -69,7 +69,6 @@ import {
   AttachmentFiles,
   createAttachmentFiles,
 } from "./src/services/attachment-files";
-import { clientUpdate } from "./src/services/client-update";
 import {
   addressFrom,
   createHost,
@@ -82,8 +81,12 @@ import {
   NotificationPreferences,
 } from "./src/services/notification-preferences";
 import { installRandomUUID } from "./src/services/random-uuid";
+import { checkForUpdates } from "./src/pages/settings/updates/update";
 
 const connectKey = "eta.host";
+
+/** How long after the host said hello the app looks for an update once: past its own start. */
+const updateLookMs = 60_000;
 
 function pairingAddress(
   url: string | null | undefined,
@@ -149,7 +152,6 @@ function App() {
   const offeredAddress = signal<HostAddress | undefined>(openedWith);
   const applicationVersion = appInfo().version ?? undefined;
   cleanup(() => host.start(null));
-  clientUpdate.start();
   if (initial) host.start(initial);
   if (!initial)
     void Storage.getItem(connectKey)
@@ -241,6 +243,15 @@ function App() {
         forcedConnect.set(true);
       }),
     );
+  // One look for an update, a minute after the host said hello, each run of the app: when there
+  // is one, the way to Settings carries a mark. Nothing is installed on its own.
+  let looked = false;
+  effect(() => {
+    if (looked || !host.can("upgrade.check")) return;
+    looked = true;
+    const timer = setTimeout(() => void checkForUpdates(host), updateLookMs);
+    return () => clearTimeout(timer);
+  });
   effect(() => {
     if (platform.os !== "web" && host.hasConnected() && host.address())
       void Storage.setItem(connectKey, JSON.stringify(host.address())).catch(
@@ -365,11 +376,12 @@ function App() {
                             }}
                           />
                         </If>
-                        <ClientUpdateNotice />
                         {/* Over whatever is open: the word ssh is waiting for, while an SSH
                           host is being connected from any page. */}
                         <SshPromptDialog phone={layout() === "phone"} />
                       </SafeArea>
+                      {/* The update under way, over everything: the host is away for part of it. */}
+                      <UpgradeOverlay layout={layout()} />
                       <NotificationHost />
                       <ElementPickerOverlay />
                       {attachmentFiles.writer()}

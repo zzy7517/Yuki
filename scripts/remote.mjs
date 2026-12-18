@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Yuki's remote program, bundled:  node scripts/remote.mjs build [--no-minify]
+ * Yuki's remote program, bundled:  node scripts/remote.mjs build [--no-minify] [--out <dir> [--as <dir>]]
  *
  * Two CommonJS files under `apps/remote/dist/`, so that a machine reached over ssh needs nothing
  * but a Node to run them:
@@ -39,14 +39,25 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import process from "node:process";
 
 const root = resolve(import.meta.dirname, "..");
 const app = join(root, "apps", "remote");
-const dist = join(app, "dist");
-const args = new Set(process.argv.slice(2));
+const argv = process.argv.slice(2);
+const args = new Set(argv);
 const minify = !args.has("--no-minify");
+/** `--out <dir>`: write the build elsewhere than `apps/remote/dist` (an update builds into a
+ *  directory beside it); `--as <dir>`: the directory the files will be in when they are used, which
+ *  is what `yuki-remote.meta.json` names (it names from the checkout's root). Both relative to it. */
+const option = (name, fallback) => {
+  const at = argv.indexOf(name);
+  return at < 0 || argv[at + 1] === undefined
+    ? fallback
+    : resolve(root, argv[at + 1]);
+};
+const dist = option("--out", join(app, "dist"));
+const asDir = option("--as", dist);
 
 /** Where esbuild is: the remote package's own devDependency, found from its manifest. */
 const esbuild = await import(
@@ -282,11 +293,11 @@ const packages = Object.entries(output?.inputs ?? {})
     return all;
   }, new Map());
 const meta = {
-  file: relative(root, outfile),
+  file: relative(root, join(asDir, basename(outfile))),
   bytes: bytes.length,
   sha256,
   relay: {
-    file: relative(root, relayOutfile),
+    file: relative(root, join(asDir, basename(relayOutfile))),
     bytes: relayBytes.length,
     sha256: relaySha256,
   },

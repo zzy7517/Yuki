@@ -24,6 +24,8 @@ export function lanAddresses(
 /** What the host knows of itself once it listens. */
 export interface Started {
   version: string;
+  /** The commit of the checkout running, shortly written; left out where there is none. */
+  commit?: string | undefined;
   /** Where a browser on this machine opens it. */
   url: string;
   port: number;
@@ -45,7 +47,7 @@ export function startupLines(
   addresses: readonly LanAddress[] = lanAddresses(),
 ): string[] {
   const lines = [
-    `Yuki ${started.version} is on ${started.url}${started.everywhere ? " and on every interface" : ""}   (data: ${started.dataDir})`,
+    `Yuki ${started.version}${started.commit === undefined ? "" : ` (${started.commit})`} is on ${started.url}${started.everywhere ? " and on every interface" : ""}   (data: ${started.dataDir})`,
   ];
   if (!started.webClient)
     lines.push(

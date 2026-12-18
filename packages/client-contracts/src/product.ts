@@ -1131,11 +1131,19 @@ export interface SshHostResults {
 
 /* ------------------------------------------------------------------ upgrade */
 
-/** Where a running upgrade is, in order. Until `stopping` the host goes on serving. */
+/**
+ * Where a running upgrade is, in order. The checkout is what is updated: the host runs from it,
+ * and so do the web client and the remote program it serves. Until `stopping` the host goes on
+ * serving.
+ */
 const UPGRADE_PHASES = [
-  "starting",
-  "downloading",
+  /** For work going on this machine that the restart would end (skipped with `force`). */
   "waiting",
+  /** `git fetch`, then the branch is fast-forwarded to its upstream. */
+  "fetching",
+  "installing",
+  /** The web client and the remote program, built into directories beside the old ones. */
+  "building",
   "stopping",
   "backing-up",
   "restarting",
@@ -1145,9 +1153,10 @@ const UPGRADE_PHASES = [
 export type UpgradePhase = (typeof UPGRADE_PHASES)[number];
 
 /**
- * How it ended: `failed` before the service was touched, `rolled-back` on the old build with its
- * database, `broken` when going back failed too and the service needs a person, `lost` when the
- * process doing it died.
+ * How it ended: `failed` before the host was stopped (the checkout is where it was, or put
+ * back), `rolled-back` on the old commit with its database, `broken` when going back failed too
+ * and the host needs a person, `cancelled` before the stop, `lost` when the process doing it
+ * died.
  */
 const UPGRADE_STATES = [
   "running",
@@ -1158,125 +1167,125 @@ const UPGRADE_STATES = [
   "cancelled",
   "lost",
 ] as const;
-type UpgradeState = (typeof UPGRADE_STATES)[number];
+export type UpgradeState = (typeof UPGRADE_STATES)[number];
 
-const UPGRADE_BUSY_KINDS = ["task", "routine", "reply"] as const;
-type UpgradeBusyKind = (typeof UPGRADE_BUSY_KINDS)[number];
+const UPGRADE_BUSY_KINDS = ["task", "reply"] as const;
+export type UpgradeBusyKind = (typeof UPGRADE_BUSY_KINDS)[number];
 
-/** One thing a restart would stop. A task has its number; `name` is its title, or the routine's or conversation's name. */
+/**
+ * One thing a restart would end on this machine: a task's run, or a reply being written. A task
+ * has its number; `name` is its title, or the conversation's name. Work on SSH hosts goes on
+ * there through a restart, so it is not listed.
+ */
 export interface UpgradeBusy {
   kind: UpgradeBusyKind;
   name: string;
   number?: number;
 }
 
-/** Bytes received and expected while downloading the release. */
-export interface UpgradeDownloadProgress {
-  received: number;
-  total?: number;
-}
-
-/** An upgrade, as the process doing it reports it: on disk, so it outlasts the host. */
+/**
+ * An upgrade, as the process doing it reports it: on disk, so it outlasts the host. `from` and
+ * `to` are commits.
+ */
 export interface UpgradeStatusView {
   id: string;
   state: UpgradeState;
   phase: UpgradePhase;
   from: string;
-  /** Known once the release is found. */
+  /** Known once the branch's upstream is fetched. */
   to?: string;
   startedAt: number;
   finishedAt?: number;
-  /** How far the download has got, in the `downloading` phase. */
-  download?: UpgradeDownloadProgress;
   /** What it is waiting for, in the `waiting` phase. */
   busy?: UpgradeBusy[];
   error?: string;
+  /** The last lines of what was done, the oldest first. */
   log: string[];
 }
 
-/** Why this host cannot upgrade itself from the page. */
-type UpgradeBlock =
-  | "source"
-  | "no-service"
-  /** The same, on Windows, where installing the service takes an Administrator. */
-  | "no-windows-service"
-  | "other-file";
+/**
+ * Why this checkout cannot be updated from the page. `dev` (the host runs under `pnpm dev`,
+ * which restarts it on every change) and `no-supervisor` (started without `pnpm start`) can
+ * still be checked: nothing else stops the update but the restart there is the person's.
+ */
+export type UpgradeBlock =
+  | "no-git"
+  | "detached"
+  | "no-upstream"
+  | "dirty"
+  | "ahead"
+  | "dev"
+  | "no-supervisor";
 
-/** Who says where releases come from: the host's environment, the user's setting, or the build. */
-type UpgradeUpstreamSource = "env" | "setting" | "build";
-
-/** The repository this host takes its releases from, which is whose code it would run. */
-interface UpgradeUpstreamView {
-  /** The one in use: `owner/name`, or an address. */
-  label: string;
-  source: UpgradeUpstreamSource;
-  /** What the user saved, in use or not. */
-  saved: string | null;
-  /** What this build follows with nothing saved. */
-  fallback: string;
+/**
+ * How the remote program on an SSH host stands against the build the checkout has now. It follows
+ * the host: the new build is put on the machine as the host connects to it again.
+ */
+export interface UpgradeRemoteView {
+  machineId: string;
+  /** What the list of SSH hosts calls it. */
+  name: string;
+  /**
+   * `current`: the build of this checkout. `pending`: an older one is kept for the sessions it
+   * has, and the new one is on the machine for the next connection. `older`: one of another
+   * build runs, and it is not said whether the new one is there. `offline`: not connected, so
+   * nothing is known.
+   */
+  state: "current" | "pending" | "older" | "offline";
 }
 
-/** Which token would read the upstream. The token itself never comes back from the host. */
-interface UpgradeTokenView {
-  /** The GitHub host it would go to; null for a server that only takes `ETA_RELEASES_TOKEN`. */
-  host: string | null;
-  /** Where it comes from: an environment variable, `gh`, or `Settings`; null with none. */
-  from: string | null;
-  /** The host the saved token is for, which may not be this one. */
-  saved: string | null;
-}
-
-/** What a newer release says it brings: its notes as written (Markdown), and its page. */
-interface UpgradeNotesView {
-  /** The start of the release's body; a long one is cut, the page has it all. */
-  text: string;
-  /** Its page on the website; null where the server gives none. */
-  url: string | null;
+/** One commit the update would bring. */
+export interface UpgradeCommit {
+  sha: string;
+  subject: string;
+  /** When it was made, as git writes it (ISO 8601). */
+  at: string;
 }
 
 export interface UpgradeCheckView {
-  /** This build. */
-  version: string;
-  /** The latest release on the channel (`prerelease`); null when it could not be found out. */
-  latest: string | null;
+  /** What is running: the checkout's commit, its branch and when the commit was made; the commit and the branch are null with no git. */
+  commit: string | null;
+  branch: string | null;
+  commitAt: string | null;
+  /** The branch's upstream, as it is after the fetch: null when it could not be found out. */
+  target: string | null;
+  targetAt: string | null;
+  behind: number;
+  ahead: number;
+  /** The commits behind, the oldest first, at most 30. */
+  commits: UpgradeCommit[];
   available: boolean;
-  /** Whether pre-releases count as upgrades too: the `upgrade.prerelease` setting. */
-  prerelease: boolean;
-  /**
-   * This build is a pre-release, pre-releases are off, and no full release is newer: nothing is
-   * offered until one is. Turning the switch off never goes back to an older full release.
-   */
-  heldOnPrerelease: boolean;
   blocked: UpgradeBlock | null;
-  /** What a restart would stop right now. */
+  /** What a block or a failed check says, in the host's words. */
+  reason: string | null;
+  /** The files with changes not committed, when `blocked` is `dirty`. */
+  dirty: string[];
+  /** What a restart would end right now. */
   busy: UpgradeBusy[];
-  upstream: UpgradeUpstreamView;
-  token: UpgradeTokenView;
-  /** The notes of `latest`, only when it is an upgrade (`available`) and says anything. */
-  notes: UpgradeNotesView | null;
+  /** The remote program on each SSH host, against the build this checkout has now. */
+  remotes: UpgradeRemoteView[];
+  /** Whether the host was started by its supervisor (`apps/host/supervisor.mjs`), which is what restarts it. */
+  supervised: boolean;
+  /**
+   * The web client the host was given (`--web-dir`): the person's own, which an update leaves
+   * alone for them to build again. Null when the client served is the checkout's own.
+   */
+  webDir: string | null;
+  checkedAt: number;
   error: string | null;
 }
 
 export interface UpgradeArgs {
   check: Record<string, never>;
-  /** `force` restarts over working agents instead of waiting for them. */
+  /** `force` restarts over work that is going on this machine instead of waiting for it. */
   start: { force?: boolean };
   cancel: Record<string, never>;
-  /** Save where releases come from; without `upstream`, go back to what the build follows. */
-  setUpstream: { upstream?: string };
-  /** Save a token for the upstream's host; without `token`, forget the one saved. */
-  setToken: { token?: string };
-  /** Let upgrades go to pre-releases, or only to full releases. */
-  setPrerelease: { prerelease: boolean };
 }
 
 export interface UpgradeResults {
   check: UpgradeCheckView;
   start: { id: string };
   cancel: { cancelled: boolean };
-  setUpstream: UpgradeUpstreamView;
-  setToken: { saved: string | null };
-  setPrerelease: { prerelease: boolean };
 }
 
 /* ------------------------------------------------------------------ projects */

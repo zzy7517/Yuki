@@ -564,6 +564,8 @@ export function createHost(options: HostOptions = {}) {
     optimistic,
     upgrade: upgrades.status,
     upgradeUnreachable: upgrades.unreachable,
+    upgradeOutcome: upgrades.outcome,
+    acknowledgeUpgrade: upgrades.acknowledge,
     upgradeCheck,
     checkUpgrade,
     watchUpgrade: upgrades.start,

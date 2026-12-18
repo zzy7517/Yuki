@@ -24,6 +24,11 @@ export interface Features {
   mcp: () => boolean;
   /** A message can carry files (`conversations.attach`). */
   attachments: () => boolean;
+  /**
+   * The host can be asked where its checkout stands beside its upstream (`upgrade.check`): the
+   * Update section of Settings, and the dot on the way to it.
+   */
+  upgrade: () => boolean;
 }
 
 export function useFeatures(): Features {
@@ -55,5 +60,6 @@ export function useFeatures(): Features {
     mcp: served("mcp"),
     attachments: () =>
       !host.everConnected() || host.can("conversations.attach"),
+    upgrade: () => !host.everConnected() || host.can("upgrade.check"),
   };
 }

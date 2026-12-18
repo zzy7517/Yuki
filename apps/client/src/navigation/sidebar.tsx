@@ -28,6 +28,7 @@ import {
   weight,
 } from "../components/tokens";
 import { uiText, useText } from "../i18n";
+import { CornerMark } from "../components/corner-mark";
 import { PRODUCT } from "../product";
 import { RollingNumber } from "../components/rolling-number";
 import { useFeatures } from "../services/features";
@@ -86,6 +87,8 @@ export function NavItem(props: {
   /** One step down: the section rows under the wordmark, not Settings. */
   compact?: boolean;
   compactHeight?: number;
+  /** Something waits behind this destination (an update to bring): a mark on the icon, named for a reader. */
+  dot?: boolean;
   onPress: () => void;
 }) {
   const c = colors();
@@ -116,7 +119,11 @@ export function NavItem(props: {
     <View
       {...picker}
       role="button"
-      accessibilityLabel={text(props.item[1])}
+      accessibilityLabel={
+        props.dot
+          ? `${text(props.item[1])}, ${uiText("updateAvailable")}`
+          : text(props.item[1])
+      }
       accessibilityState={{ selected: props.selected }}
       onPress={() => props.onPress()}
       onContextMenu={props.onContextMenu}
@@ -175,20 +182,49 @@ export function NavItem(props: {
         cursor: "pointer",
       }}
     >
-      <NavIcon
-        name={props.item[2]}
-        size={
-          wide()
-            ? props.compact
-              ? icon.sm
-              : icon.md
-            : phone()
-              ? icon.lg
-              : icon.md
+      <If
+        when={props.dot}
+        else={
+          <NavIcon
+            name={props.item[2]}
+            size={
+              wide()
+                ? props.compact
+                  ? icon.sm
+                  : icon.md
+                : phone()
+                  ? icon.lg
+                  : icon.md
+            }
+            tone={props.selected ? "ink" : "muted"}
+            testID={wide() ? `sidebar-nav-icon-${props.item[0]}` : undefined}
+          />
         }
-        tone={props.selected ? "ink" : "muted"}
-        testID={wide() ? `sidebar-nav-icon-${props.item[0]}` : undefined}
-      />
+      >
+        <View
+          style={{ position: "relative" }}
+          testID={`sidebar-nav-dot-${props.item[0]}`}
+        >
+          <NavIcon
+            name={props.item[2]}
+            size={
+              wide()
+                ? props.compact
+                  ? icon.sm
+                  : icon.md
+                : phone()
+                  ? icon.lg
+                  : icon.md
+            }
+            tone={props.selected ? "ink" : "muted"}
+            testID={wide() ? `sidebar-nav-icon-${props.item[0]}` : undefined}
+          />
+          <CornerMark
+            color={c().warning}
+            testID={`sidebar-nav-mark-${props.item[0]}`}
+          />
+        </View>
+      </If>
       <Label
         variant={wide() ? (props.compact ? "small" : "body") : "caption"}
         tone={props.selected ? "ink" : wide() ? "mutedInk" : "muted"}
@@ -272,6 +308,8 @@ export function DesktopSidebar(
   const text = useText();
   const c = colors();
   const host = useHost();
+  /** An update to bring, as the last check said: the mark on the way to Settings. */
+  const updateWaiting = () => host.upgradeCheck()?.available === true;
   const skin = Skin();
   const chrome = WindowChrome();
   const sidebarWidth = () => props.fixedWidth ?? paneWidth("sidebar");
@@ -547,6 +585,7 @@ export function DesktopSidebar(
               item={["settings", "settings", "settings"]}
               layout="desktop"
               flush="top"
+              dot={updateWaiting()}
               selected={props.page === "settings"}
               onPress={() => props.onNavigate("settings")}
             />
@@ -566,6 +605,7 @@ export function DesktopSidebar(
           <RailButton
             label={text("settings")}
             icon="settings"
+            dot={updateWaiting()}
             selected={props.page === "settings"}
             onPress={() => props.onNavigate("settings")}
           />
