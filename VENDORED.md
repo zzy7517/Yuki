@@ -397,13 +397,13 @@ such questions too: the questions an executor asks the user, which are this host
   a page reads git's own words alone.
 - `src/tasks/runner.ts` ← `apps/eta/src/tasks/runner.ts`. The rules are eta's: the queue and its
   reasons (three of the four: the one machine here is never away or offline), the two at once on a
-  machine, how a run ends and when it is reminded, how a comment reaches a run, the continuation
+  machine, how a run starts, how a comment reaches a run, the continuation
   against the rerun, a parent that does not run itself,
   the gate of dependencies, the worktree that stays, and the recovery after a restart. Of the
   three prompts (a first run, a continuation, an agent that was mentioned), the third is eta's
   word for word, and the first two differ in their reporting alone: how a run reports is this
-  host's wording, of three tools (`questions.ts`, below) where eta names two, and so is the
-  reminder. Changed: a run's session is this host's, a row owned by the task (`sessions/index.ts`) that is
+  host's wording, of three tools (`questions.ts`, below) where eta names two. An ordinary answer ends the run without
+  a reminder or a task report. Changed: a run's session is this host's, a row owned by the task (`sessions/index.ts`) that is
   opened on the agent's runtime through oar, and told the agent's standing instructions as a
   conversation's session is; one machine, so nothing is told of a run elsewhere; one sentence is
   added to the first and the continuation prompt, under "Where you work" (a worktree is a new

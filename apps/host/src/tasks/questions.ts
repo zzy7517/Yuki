@@ -410,8 +410,7 @@ export class TaskQuestions {
   /**
    * The question waiting on a task is over, saying why: the task moved, the run that asked
    * finished it or asked again, or the user answered in a comment. The run that asked is told,
-   * as an answer tells it: it is a run like any other again, so one still going that stops
-   * without reporting is reminded as any run is, not ended as one that asked.
+   * as an answer tells it: it is a run like any other again, no longer waiting for an answer.
    */
   cancelPendingOf(taskId: string, why: string): number {
     const pending = this.#pendingOf(taskId);

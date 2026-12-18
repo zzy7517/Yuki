@@ -26,7 +26,7 @@ VARIABLES
   chats,      (* how many execution chats this task was given; `ensure` makes at most one *)
   request,    (* whether the task request row was appended (mode "new") *)
   run,        (* "none" | "queued" | "over" — the run the board scheduled *)
-  reply,      (* "none" | "streaming" | "reported" | "failed" | "stopped" *)
+  reply,      (* "none" | "streaming" | "answered" | "reported" | "failed" | "stopped" *)
   reports,    (* how many rows a report was written into; one run reports once *)
   follow,     (* one further logical input, identified by clientId or failed reply id *)
   starts      (* number of turns started for that input *)
@@ -126,11 +126,11 @@ Reports ==
   /\ reply' = "reported" /\ reports' = 1
   /\ UNCHANGED <<task, page, chats, request, run>>
 
-\* The run ends without a report: the same row is ended as failed or stopped (`chats.ts`).
+\* An ordinary answer ends the run without a report, as do failure and interruption.
 RunEndedWithoutAReport ==
   /\ run = "queued"
   /\ reply = "streaming"
-  /\ run' = "over" /\ reply' \in {"failed", "stopped"}
+  /\ run' = "over" /\ reply' \in {"answered", "failed", "stopped"}
   /\ UNCHANGED <<task, page, chats, request, reports>>
 
 \* A run ends with no reserved row: one failed row is written, and only when the last row is not
@@ -178,12 +178,12 @@ OriginalSteps ==
   \/ RunQueued \/ RunOnANote \/ Reports \/ RunEndedWithoutAReport \/ RunEndedWithNoRow
   \/ RunEndedAfterAReport \/ RunOnANoteEnded \/ ReportWithNoRow \/ NoteAdded \/ Idle
 
-\* One logical message, either a follow-up while the reported turn drains, or a retry
+\* One logical message, a follow-up during or after a reply, or a retry
 \* after failure. A restart republishes the page without losing the queue or its identity.
 QueueInput ==
   /\ chats = 1 /\ follow = "absent"
   /\ \/ run = "queued" /\ reply = "reported"
-     \/ run = "over" /\ reply = "failed"
+     \/ run = "over" /\ reply \in {"answered", "failed"}
   /\ follow' = "queued"
   /\ UNCHANGED <<original, starts>>
 
@@ -239,7 +239,7 @@ OneStartPerInput == starts <= 1
 (* ----------------------------------------------------------------------------------------------
  * TEMPORAL: a queued run is not a trap.
  *)
-\* Whatever happens to it — a report, a failure, an interruption — a queued run reaches an end,
+\* Whatever happens to it — an answer, a report, a failure, an interruption — a queued run reaches an end,
 \* which is what lets a page stop saying it is working.
 AQueuedRunEnds == (run = "queued") ~> (run = "over")
 

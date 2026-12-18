@@ -10,12 +10,7 @@ import { Unavailable } from "../sessions";
 import { messageOf } from "../store";
 import { Refusal } from "../wire";
 import type { TaskBoard } from "./board";
-import {
-  reporting,
-  type TaskBriefing,
-  type Said,
-  type Where,
-} from "./briefing";
+import type { TaskBriefing, Said, Where } from "./briefing";
 import type { RunFailure, RunRecord, TaskRunStore } from "./runs";
 import type { TaskRecord } from "./store";
 
@@ -74,9 +69,7 @@ interface Dependencies {
 
 type Start = { where: Where[]; started: () => void } | { resume: true };
 
-/** One scheduled run can need multiple turns. The chat engine owns each
- * turn and its controls. Here we handle follow-ups, questions and the
- * one reminder when the executor stops without submitting a report. */
+/** Each scheduled run drives one turn, including any input steered into it. */
 export class TaskConversation {
   #execution?: Execution;
   inputStarted = false;
@@ -178,7 +171,7 @@ export class TaskConversation {
         }
       };
       if ("resume" in source)
-        return await this.#turns(execution, conversationId, "", [], []);
+        return await this.#turn(execution, conversationId, "", [], []);
       if (this.stopped) return { ended: { status: "interrupted" } };
       source.started();
       const inputs = engine.queue.inputs(conversationId, run.agentId);
@@ -209,7 +202,7 @@ export class TaskConversation {
         execution.live.session.answerQuestion !== undefined,
       );
       through = inputs.at(-1)?.seq;
-      return await this.#turns(
+      return await this.#turn(
         execution,
         conversationId,
         prompt,
@@ -262,108 +255,101 @@ export class TaskConversation {
     return { agent, name, session: live.record, live };
   }
 
-  async #turns(
+  async #turn(
     execution: Execution & { live: Live },
     conversationId: string,
     prompt: string,
     images: readonly InputImage[],
     inputIds: string[],
   ): Promise<{ ended: Ended }> {
-    const { board, runs, engine } = this.deps;
+    const { board, engine } = this.deps;
     const { agent } = execution;
     const run = this.run;
-    let lastAnswer = "";
-    let nudged = false;
-    for (;;) {
-      // A remote turn may have been taken up while a stop was arriving.
-      // Let the engine stop and drain it before the run ends here.
-      if (this.stopped !== undefined && !execution.resumed)
-        return { ended: { status: "interrupted" } };
-      let outcome;
-      try {
-        const input = {
-          prompt,
-          images,
-          options: { taskRunId: run.id, hostQuestions: run.agentId === null },
-          go: () =>
-            this.stopped === undefined &&
-            (!this.closing() || execution.resumed !== undefined),
-        };
-        outcome = await engine.inSequence(conversationId, agent.id, () => {
-          if (run.agentId !== null)
-            return engine.turn(execution, input, { privateId: run.id });
-          const reserved = this.deps.chats.reserveReply(
-            conversationId,
-            agent.id,
-            run.id,
-            { inputIds, reopen: nudged },
-          );
-          if (!reserved)
-            throw new Error("The execution conversation has no request.");
-          return engine.turn(execution, input, {
-            conversation: engine.conversations.require(conversationId),
-            agent,
-            ...reserved,
-          });
+    let replyId: string | undefined;
+    // A remote turn may have been taken up while a stop was arriving.
+    // Let the engine stop and drain it before the run ends here.
+    if (this.stopped !== undefined && !execution.resumed)
+      return { ended: { status: "interrupted" } };
+    let outcome;
+    try {
+      const input = {
+        prompt,
+        images,
+        options: { taskRunId: run.id, hostQuestions: run.agentId === null },
+        go: () =>
+          this.stopped === undefined &&
+          (!this.closing() || execution.resumed !== undefined),
+      };
+      outcome = await engine.inSequence(conversationId, agent.id, () => {
+        if (run.agentId !== null)
+          return engine.turn(execution, input, { privateId: run.id });
+        const reserved = this.deps.chats.reserveReply(
+          conversationId,
+          agent.id,
+          run.id,
+          { inputIds },
+        );
+        if (!reserved)
+          throw new Error("The execution conversation has no request.");
+        replyId = reserved.reply.id;
+        return engine.turn(execution, input, {
+          conversation: engine.conversations.require(conversationId),
+          agent,
+          ...reserved,
         });
-      } catch (error) {
-        return {
-          ended: this.#couldNotRun(
-            error,
-            run,
-            this.deps.runtimeLabel(agent.runtime, agent.machineId),
-          ),
-        };
-      }
-      const said = lastSaid(outcome.rows);
-      if (said.trim() !== "") lastAnswer = said;
-      if (this.stopped !== undefined || outcome.end.status === "aborted")
-        return { ended: { status: "interrupted" } };
-      if (outcome.end.status === "failed") {
-        return {
-          ended: {
-            status: "failed",
-            error: outcome.failureText ?? THE_RUN_FAILED,
-            failure: {
-              code: outcome.end.failure ?? "unknown",
-              retryable: false,
-            },
-          },
-        };
-      }
-      if (run.agentId !== null) {
-        // An answer that never went to the thread goes there now: what it said last is it.
-        if (!this.reported && lastAnswer.trim() !== "")
-          await board.postMessage(
-            run.taskId,
-            lastAnswer,
-            { kind: "agent", agentId: agent.id },
-            {
-              wake: false,
-              data: { taskRole: "reviewer" },
-            },
-          );
-        return { ended: { status: "completed" } };
-      }
-      if (this.reported) return { ended: { status: "completed" } };
-      // It asked the user and the turn ended: the run is done, and the task waits for them
-      // (`questions.ts` put it in `blocked`). Nothing is reminded, and nothing failed.
-      if (this.asked) return { ended: { status: "completed" } };
-      const current = runs.get(run.id);
-      if (current?.nudged !== true) {
-        runs.nudged(run.id);
-        nudged = true;
-        board.runEvent(run.taskId, { kind: "run_nudged", runId: run.id });
-        prompt = reporting(execution.live.session.answerQuestion !== undefined);
-        continue;
-      }
+      });
+    } catch (error) {
+      return {
+        ended: this.#couldNotRun(
+          error,
+          run,
+          this.deps.runtimeLabel(agent.runtime, agent.machineId),
+        ),
+      };
+    }
+    if (this.stopped !== undefined || outcome.end.status === "aborted")
+      return { ended: { status: "interrupted" } };
+    if (outcome.end.status === "failed") {
       return {
         ended: {
           status: "failed",
-          error: "The run ended without calling finish_task.",
+          error: outcome.failureText ?? THE_RUN_FAILED,
+          failure: {
+            code: outcome.end.failure ?? "unknown",
+            retryable: false,
+          },
         },
       };
     }
+    if (run.agentId !== null) {
+      const lastAnswer = lastSaid(outcome.rows);
+      // An answer that never went to the thread goes there now: what it said last is it.
+      if (!this.reported && lastAnswer.trim() !== "")
+        await board.postMessage(
+          run.taskId,
+          lastAnswer,
+          { kind: "agent", agentId: agent.id },
+          {
+            wake: false,
+            data: { taskRole: "reviewer" },
+          },
+        );
+      return { ended: { status: "completed" } };
+    }
+    // A reply ends the run. Only an explicit report changes the task to
+    // review or sends a summary. Check the settled text, not tool output.
+    if (
+      this.reported ||
+      this.asked ||
+      (replyId && engine.timeline.get(replyId)?.text.trim())
+    )
+      return { ended: { status: "completed" } };
+    return {
+      ended: {
+        status: "failed",
+        error: "The run ended without a reply or a task report.",
+      },
+    };
   }
 
   /**

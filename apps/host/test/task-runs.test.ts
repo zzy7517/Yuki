@@ -176,7 +176,7 @@ function served(tools: Tools | undefined): Tools {
   return tools;
 }
 
-/** Says something and stops, without reporting: the run is reminded, and fails if it does so again. */
+/** Replies in the task chat without submitting a report. */
 const says =
   (text: string): Act =>
   async (turn) => {
@@ -539,10 +539,9 @@ function reviewBrief(
   ].join("\n\n");
 }
 
-/** What a run that stops without reporting is told. */
+/** Only the first brief explains the reporting tools. */
 const REPORTING =
-  "Make reversible implementation decisions yourself and keep moving; ask only for irreversible actions, conflicting requirements, or product/taste choices you cannot settle from the code or tests. When finished, call finish_task once with your final answer. For decisions, ask_user pauses the task until the user answers.";
-const NUDGE = REPORTING;
+  "When the work is ready for review, call finish_task once with your summary. For decisions, ask_user pauses the task until the user answers.";
 
 /** What a run the restart left going is said to have ended with. */
 const REMEMBERED = "The host restarted before this run finished.";
@@ -808,15 +807,15 @@ describe("a task's execution chat", () => {
     }
   }, 30000);
 
-  it.each(["reported", "failed"])(
-    "keeps a %s reminder tied to the original request when another message is queued",
+  it.each(["reported", "ordinary"])(
+    "keeps a %s reply tied to the original request when another message is queued",
     async (result) => {
       const gate = latch();
-      const ada = model(
-        async (turn) => holdsUntil(turn, gate),
-        result === "reported" ? finishes("First.") : says("No report."),
-        finishes("Second."),
-      );
+      const ada = model(async (turn, tools) => {
+        await holdsUntil(turn, gate);
+        if (result === "reported") await finishes("First.")(turn, tools);
+        else turn.say("No report.");
+      }, finishes("Second."));
       const { world, task } = await yard({
         runtimes: [claude(ada.turn)],
         plain: true,
@@ -833,19 +832,13 @@ describe("a task's execution chat", () => {
           mode: "queue",
         });
         gate.open();
-        await runIs(
-          world,
-          made.id,
-          result === "reported" ? "completed" : "failed",
-          0,
-        );
+        await runIs(world, made.id, "completed", 0);
         const next = await runIs(world, made.id, "completed", 1);
         const rows = world.timeline(chat);
         const original = rows.filter((row) => row.data.taskRunId === first.id);
-        expect(ada.told).toHaveLength(3);
-        expect(ada.told[1]!.input).toBe(NUDGE);
-        expect(ada.told[2]!.input).toBe(chatInput(made, "Only next"));
-        expect(original).toHaveLength(result === "reported" ? 1 : 2);
+        expect(ada.told).toHaveLength(2);
+        expect(ada.told[1]!.input).toBe(chatInput(made, "Only next"));
+        expect(original).toHaveLength(1);
         if (result === "reported")
           expect(original[0]).toMatchObject({
             text: "First.",
@@ -1982,57 +1975,86 @@ describe("a task's run", () => {
     }
   });
 
-  it("reminds a run that stops without finish_task once, then fails it", async () => {
-    const ada = model(says("I believe I am done."), says("Nothing more."));
+  it("keeps an ordinary reply local without prompting again or submitting the task", async () => {
+    const ada = model(says("I found the cause."));
     const { world, conversation, task } = await yard({
       runtimes: [claude(ada.turn)],
     });
     try {
       const made = await task({ title: "Greet", description: "Say hello." });
-      await page(world, made.id);
-      const failed = await runIs(world, made.id, "failed");
-      expect(failed).toMatchObject({
-        nudged: true,
-        error: "The run ended without calling finish_task.",
-      });
-      expect(ada.told.map((told) => told.input)).toEqual([
-        brief(made, conversation, failed.workspace!, "yuki/task-1"),
-        NUDGE,
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      const run = await runIs(world, made.id, "completed");
+      expect(run).toMatchObject({ nudged: false, error: null });
+      expect(ada.told.map((entry) => entry.input)).toEqual([
+        brief(made, conversation, run.workspace!, "yuki/task-1"),
       ]);
-      expect(kindsOf(world, made.id)).toContain("run_nudged");
-      // A failure moves the task's status not at all.
+      expect(kindsOf(world, made.id)).not.toContain("run_nudged");
+      const replies = world
+        .timeline(chat)
+        .filter((row) => row.author === "agent");
+      expect(replies).toHaveLength(1);
+      expect(replies[0]).toMatchObject({
+        status: "done",
+        text: "I found the cause.",
+      });
+      expect(replies[0]?.data.taskReport).toBeUndefined();
       expect(await taskIs(world, made.id, "in_progress")).toMatchObject({
-        runStatus: "failed",
+        runStatus: "completed",
       });
     } finally {
       await world.stop();
     }
   });
 
-  it("ends well a run that reports after the reminder", async () => {
-    const ada = model(says("Done, I think."), finishes("Really done."));
+  it("keeps consecutive follow-ups separate from the original report", async () => {
+    const ada = model(finishes("Ready."), says("Yes."), says("Only tests."));
+    const { world, task, conversation } = await yard({
+      runtimes: [claude(ada.turn)],
+    });
+    try {
+      const made = await task({ title: "Greet" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      await runIs(world, made.id, "completed");
+      const before = world.timeline(conversation.id).map((row) => row.id);
+      for (const [index, text] of [
+        "Did you test?",
+        "What changed?",
+      ].entries()) {
+        await world.sendTask(made.id, { text });
+        await runIs(world, made.id, "completed", index + 1);
+      }
+      const replies = world
+        .timeline(chat)
+        .filter((row) => row.author === "agent");
+      expect(replies.map((row) => row.text)).toEqual([
+        "Ready.",
+        "Yes.",
+        "Only tests.",
+      ]);
+      expect(replies.filter((row) => row.data.taskReport)).toHaveLength(1);
+      expect(world.timeline(conversation.id).map((row) => row.id)).toEqual(
+        before,
+      );
+      expect(ada.told).toHaveLength(3);
+      expect(kindsOf(world, made.id)).not.toContain("run_nudged");
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("fails an empty reply without a second turn", async () => {
+    const ada = model(says("   "));
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
     try {
       const made = await task({ title: "Greet" });
       await page(world, made.id);
-      expect(await runIs(world, made.id, "completed")).toMatchObject({
-        nudged: true,
+      expect(await runIs(world, made.id, "failed")).toMatchObject({
+        nudged: false,
+        error: "The run ended without a reply or a task report.",
       });
-      expect(await taskIs(world, made.id, "in_review")).toMatchObject({
-        runStatus: "completed",
-      });
-      const chat = world.host.product.tasks.board.detail(made.id)!
-        .executionConversationId!;
-      await world.follow(`conversations.${chat}`);
-      const replies = world
-        .timeline(chat)
-        .filter((row) => row.author === "agent");
-      expect(replies).toHaveLength(1);
-      expect(replies[0]).toMatchObject({
-        text: "Really done.",
-        status: "done",
-        data: { taskReport: true },
-      });
+      expect(ada.told).toHaveLength(1);
     } finally {
       await world.stop();
     }
@@ -2741,7 +2763,6 @@ describe("the queue", () => {
           status: "done",
           replyToId: reserved.replyToId,
         });
-        // The old run's reminder ("stopped without finish_task") is a turn too, but about no task.
         expect(
           tasksTold(ada)
             .filter((number) => !Number.isNaN(number))
@@ -5399,8 +5420,8 @@ describe("how a run says it ended", () => {
       "The task is archived.",
       "The task is done: all of its subtasks are.",
       "The task is cancelled with #12.",
-      // Ended without reporting, or under a restart.
-      "The run ended without calling finish_task.",
+      // Ended without any reply, or under a restart.
+      "The run ended without a reply or a task report.",
       REMEMBERED,
     ];
     for (const sentence of said) expect(reads(sentence), sentence).toBe(true);
@@ -6849,7 +6870,7 @@ describe("a task's question to the user", () => {
     }
   }, 30_000);
 
-  it("reminds a run that read the answer in a comment and then stopped, as it reminds any run", async () => {
+  it("keeps the reply after an inline answer without prompting again", async () => {
     const held = latch();
     let asked = false;
     let under: ScriptedTurn | undefined;
@@ -6864,7 +6885,7 @@ describe("a task's question to the user", () => {
       await waitFor(turn, held.wait);
       // It read the comment and stopped, without reporting.
       turn.say("Noted.");
-    }, says("Noted."));
+    });
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
     try {
       const made = await task({ title: "Greet", description: "Say hello." });
@@ -6880,18 +6901,17 @@ describe("a task's question to the user", () => {
         "the comment to reach the run",
       );
       held.open();
-      // The question is over, so the run is one like any other again: stopping without
-      // finish_task is reminded once, then fails. It is not a run that asked.
-      const run = await runIs(world, made.id, "failed");
-      expect(run.error).toBe("The run ended without calling finish_task.");
+      const run = await runIs(world, made.id, "completed");
+      expect(run.nudged).toBe(false);
+      expect(ada.told).toHaveLength(1);
       expect(questionsOf(world, made.id).map((one) => one.status)).toEqual([
         "canceled",
       ]);
-      expect(logOf(world, made.id)).toContainEqual(
+      expect(logOf(world, made.id)).not.toContainEqual(
         expect.objectContaining({ kind: "run_nudged", runId: run.id }),
       );
       expect(await taskIs(world, made.id, "blocked")).toMatchObject({
-        runStatus: "failed",
+        runStatus: "completed",
       });
     } finally {
       held.open();
