@@ -1,4 +1,8 @@
-import type { ConversationSummary, ProjectView } from "@eta/client-contracts";
+import type {
+  BoardTaskView,
+  ConversationSummary,
+  ProjectView,
+} from "@eta/client-contracts";
 import { projectsOf } from "../services/bindings";
 import { compareGroupNames, type GroupSortMode } from "./group-sort";
 
@@ -21,12 +25,8 @@ export function chatFolderId(
 }
 
 /**
- * Chats arrive sorted, so in recent mode each project first appears at its latest chat.
- *
- * `quiet` names projects that have no chat yet: on a host whose project row is the project's
- * main chat, such a project keeps its row (it opens the chat page before there is a chat). Each
- * stands as a folder of its own; in recent order they follow the folders with chats, the one
- * touched last first, and in the other orders they sort by their name like any.
+ * Chats arrive in their own order. The desktop project tree also receives the board:
+ * a project in `quiet` can have active tasks before it has its first chat.
  */
 export function chatFolders(
   chats: readonly ConversationSummary[],
@@ -36,6 +36,7 @@ export function chatFolders(
   freeLabel: string,
   unknownLabel: string,
   quiet: readonly ProjectView[] = [],
+  tasks?: readonly BoardTaskView[],
 ): ChatFolder[] {
   const folders = new Map<string, ChatFolder>();
   for (const chat of chats) {
@@ -75,6 +76,34 @@ export function chatFolders(
         a.id.localeCompare(b.id)
       );
     });
+  } else if (tasks) {
+    // A task started by the global Leader belongs to its project, regardless of
+    // which conversation it came from. Metadata changes don't count as messages.
+    const latest = new Map<string, number>();
+    for (const { id, chats } of result) {
+      for (const chat of chats)
+        if (chat.lastMessageAt != null)
+          latest.set(id, Math.max(latest.get(id) ?? 0, chat.lastMessageAt));
+    }
+    for (const task of tasks) {
+      const id = task.projectId;
+      if (!id || task.archivedAt != null) continue;
+      latest.set(
+        id,
+        Math.max(
+          latest.get(id) ?? 0,
+          task.createdAt,
+          task.runStartedAt ?? 0,
+          task.lastActivityAt ?? task.updatedAt,
+        ),
+      );
+    }
+    result.sort(
+      (a, b) =>
+        (latest.get(b.id) ?? 0) - (latest.get(a.id) ?? 0) ||
+        compareGroupNames(a.name, b.name) ||
+        a.id.localeCompare(b.id),
+    );
   } else {
     const touched = (folder: ChatFolder) =>
       folder.project?.lastActivityAt ?? folder.project?.updatedAt ?? 0;

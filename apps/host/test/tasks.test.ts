@@ -488,6 +488,7 @@ describe("the task board", () => {
 
       const at = expect.any(Number);
       const mine = {
+        lastActivityAt: at,
         createdBy: { kind: "user", agentId: null },
         assigneeAgentId: agent.id,
         conversationId: conversation.id,
@@ -2073,6 +2074,24 @@ describe("the task board", () => {
       expect(
         (await board(world, 4)).find((t) => t.id === first!.id),
       ).toMatchObject({ comments: 2 });
+
+      // Worktree maintenance touches the task row without adding to its timeline.
+      const last = world.host.product.tasks.board.activity(first!.id).at(-1)!;
+      expect(last.kind).toBe("comment");
+      world.host.store.run(
+        "UPDATE task SET updated_at = ? WHERE id = ?",
+        last.createdAt + 1000,
+        first!.id,
+      );
+      const refreshed = await world.call<TaskResults["list"]>(
+        "tasks",
+        "list",
+        {},
+      );
+      expect(refreshed.tasks.find((t) => t.id === first!.id)).toMatchObject({
+        updatedAt: last.createdAt + 1000,
+        lastActivityAt: last.createdAt,
+      });
 
       // Where it is discussed moves, or is unlinked; where it came from does not.
       await expect(

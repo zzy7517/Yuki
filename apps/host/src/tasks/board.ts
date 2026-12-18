@@ -281,6 +281,7 @@ const viewOf = (task: TaskRecord, graph: TaskGraph): BoardTaskView => ({
   comments: task.comments,
   createdAt: task.createdAt,
   updatedAt: task.updatedAt,
+  lastActivityAt: task.lastActivityAt,
   archivedAt: task.archivedAt ?? null,
   archivedBy: task.archivedBy ?? null,
 });

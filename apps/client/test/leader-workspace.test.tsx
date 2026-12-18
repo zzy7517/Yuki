@@ -1553,3 +1553,19 @@ test("direct chat follows host isMain even when directAgentId matches project le
   expect(app.shows("label:Leader: Ada")).toBe(false);
   expect(app.shows("label:Check the release")).toBe(false);
 });
+
+test("recent projects put a new task from the global Leader above an old project chat", async () => {
+  const app = await workspace({
+    address: "direct-project-single-leader-global-home-bound-recent-projects",
+  });
+  const order = () =>
+    app.texts().filter((name) => ["api", "site", "duo", "bare"].includes(name));
+  expect(order()).toEqual(["api", "site", "duo", "bare"]);
+  await app.press("label:Progress on B");
+  expect(order()).toEqual(["duo", "api", "site", "bare"]);
+  await app.press("label:Refresh metadata");
+  expect(order()).toEqual(["duo", "api", "site", "bare"]);
+  expect(app.layout(side + "label:Leader")!.y).toBeLessThan(
+    app.layout(side + "label:duo")!.y,
+  );
+});
