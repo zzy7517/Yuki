@@ -20,7 +20,7 @@ test("ask aside lives with attachments and never sends to the chat", async () =>
   await app.waitFor("text:Aside What?");
   expect(app.texts().join(" ")).not.toContain("conversations.send");
 });
-test("only native children and the current goal appear in a single member sidebar", async () => {
+test("native children and the current goal expand from the composer status bar", async () => {
   const app = await open(fixture, {
     width: 1440,
     height: 900,
@@ -33,6 +33,8 @@ test("only native children and the current goal appear in a single member sideba
   expect(app.shows("label:Session actions")).toBe(false);
   expect(app.shows("label:Actions for Ada")).toBe(false);
   expect(app.shows("label:Set goal")).toBe(false);
+  await app.press("label:Goal");
+  await app.waitFor("label:Pause");
   await app.press("label:Pause");
   expect(app.texts().join(" ")).toContain("sessions.setGoal first paused");
 });

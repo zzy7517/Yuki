@@ -1,5 +1,4 @@
 import type {
-  AgentRuntimeInfo,
   AgentView,
   ConversationInfo,
   ConversationSummary,
@@ -18,46 +17,10 @@ import { createHost, Host } from "../../src/services/host";
 
 const now = Date.now();
 
-const codexRuntime: AgentRuntimeInfo = {
-  id: "codex",
-  label: "Codex",
-  status: "available",
-  models: [
-    {
-      id: "gpt-5.2",
-      name: "GPT-5.2",
-      default: true,
-      efforts: ["low", "medium", "high", "xhigh"],
-    },
-    {
-      id: "gpt-5.1-codex",
-      name: "GPT-5.1 Codex",
-      default: false,
-      efforts: ["low", "medium", "high"],
-    },
-    { id: "gpt-5.1-mini", name: "GPT-5.1 Mini", default: false, efforts: [] },
-    {
-      id: "o3",
-      name: "o3",
-      default: false,
-      efforts: ["low", "medium", "high"],
-    },
-    {
-      id: "o4-mini",
-      name: "o4-mini",
-      default: false,
-      efforts: ["low", "medium", "high"],
-    },
-    { id: "gpt-4.1", name: "GPT-4.1", default: false, efforts: [] },
-    { id: "gpt-4.1-mini", name: "GPT-4.1 Mini", default: false, efforts: [] },
-  ],
-};
-
 function makeAgent(
   id: string,
   name: string,
   model: string | null,
-  thinkingLevel: AgentView["thinkingLevel"],
   status: AgentView["status"] = "idle",
 ): AgentView {
   return {
@@ -67,7 +30,7 @@ function makeAgent(
     persona: "",
     runtime: "codex",
     model,
-    thinkingLevel,
+    thinkingLevel: null,
     machineId: null,
     plugins: [],
     skippedPlugins: [],
@@ -89,8 +52,8 @@ function Fixture() {
   const url = `${rawUrl} ${query}`;
   const isRunning = url.includes("running");
   const isEmptyMetrics = url.includes("empty-metrics");
-  const isReadonly = url.includes("readonly");
   const isHighContext = url.includes("high-context");
+  const withDetails = url.includes("details");
   const isDark = url.includes("dark");
   const skin: PaletteId = url.includes("win98")
     ? "win98"
@@ -104,91 +67,20 @@ function Fixture() {
   host.address.set({ origin: "http://example.invalid" });
 
   const activeConv = signal<"conv-a" | "conv-b">("conv-a");
+  const activeAgentA = signal<"ada" | "bo">("ada");
+  const boReplied = signal(false);
   const running = signal(isRunning);
   const calls = signal<string[]>([]);
   const desktopPanel = useDesktopPanel();
   desktopPanel.set(initialPanelOpen);
 
-  const agentAda = signal<AgentView>(
-    makeAgent(
-      "ada",
-      "Ada",
-      "codex:gpt-5.2",
-      "high",
-      isRunning ? "working" : "idle",
-    ),
+  const agentAda = makeAgent(
+    "ada",
+    "Ada",
+    "codex:gpt-5.2",
+    isRunning ? "working" : "idle",
   );
-  const agentBo = signal<AgentView>(
-    makeAgent("bo", "Bo", "codex:gpt-5.1-codex", "medium", "idle"),
-  );
-
-  const infoA: ConversationInfo = {
-    id: "conv-a",
-    projectId: "proj-1",
-    kind: "group",
-    name: "Setsuna 输入区优化",
-    goal: "",
-    decided: "",
-    archived: false,
-    stewardId: "ada",
-    directAgentId: "ada",
-    type: "project",
-    isMain: true,
-    abilities: {
-      edit: true,
-      reset: "chat",
-      retry: true,
-      slash: true,
-      switchAgent: true,
-      address: false,
-    },
-    readSeq: 2,
-    lastSeq: 2,
-    createdAt: now - 300_000,
-    updatedAt: now - 5_000,
-  };
-  const infoB: ConversationInfo = {
-    ...infoA,
-    id: "conv-b",
-    name: "后端接口排查",
-    isMain: false,
-    stewardId: "bo",
-    directAgentId: "bo",
-  };
-
-  const usageA: ConversationUsage = {
-    conversationId: "conv-a",
-    requests: 12,
-    input: 2_100_000,
-    output: 180_000,
-    cacheRead: 111_800_000,
-    cacheWrite: 120_000,
-    reasoning: 42_000,
-    total: 114_200_000,
-    cost: 1.285,
-    unpriced: 0,
-    unpricedTokens: 0,
-    cacheReportedPrompt: 114_000_000,
-    cacheReportedRead: 111_720_000,
-    cacheSavings: 14.2,
-    members: [
-      {
-        agentId: "ada",
-        requests: 12,
-        input: 2_100_000,
-        output: 180_000,
-        cacheRead: 111_800_000,
-        cacheWrite: 120_000,
-        reasoning: 42_000,
-        total: 114_200_000,
-        cost: 1.285,
-        unpriced: 0,
-        cacheReportedPrompt: 114_000_000,
-        cacheReportedRead: 111_720_000,
-        cacheSavings: 14.2,
-      },
-    ],
-  };
+  const agentBo = makeAgent("bo", "Bo", "codex:gpt-5.1-codex", "idle");
 
   const englishSample = url.includes("en-sample");
   const messagesA = (busy: boolean): MessageView[] => [
@@ -200,8 +92,8 @@ function Fixture() {
       author: "user",
       agentId: null,
       text: englishSample
-        ? "Optimize the Setsuna chat composer with Tone UI so key controls and session telemetry stay visible even when the right sidebar is closed."
-        : "帮我看下当前聊天输入区的 Tone UI 适配方案，关掉右侧栏时也能看到关键指标和模型配置。",
+        ? "Optimize the Setsuna chat composer with Tone UI so key agent controls and session telemetry stay visible even when the right sidebar is closed."
+        : "帮我看下当前聊天输入区的 Tone UI 适配方案，关掉右侧栏时也能看到当前智能体的关键指标和常用操作。",
       thinking: "",
       status: "done",
       revision: 1,
@@ -221,11 +113,11 @@ function Fixture() {
       agentId: "ada",
       text: busy
         ? englishSample
-          ? "Reviewing composer actions, model & thinking switcher, and narrow-width telemetry folding across skins..."
-          : "正在梳理现有输入区操作、模型切换和会话指标，先核对各端布局与窄屏折叠规则…"
+          ? "Reviewing composer actions, agent switcher, and narrow-width telemetry folding across skins..."
+          : "正在梳理输入区操作、智能体切换和会话指标，先核对各端布局与窄屏折叠规则…"
         : englishSample
-          ? "Updated the composer with Tone UI primitives: attachments and frequent actions sit on the bottom-left, model & thinking switcher and Send/Stop on the bottom-right, and a compact telemetry strip below shows speed, tokens, cache hit rate, and context ring."
-          : "已按 Tone UI 规范完成输入区结构梳理：框内左下角聚合附件与高频动作，右下角放置模型/思考强度切换与发送/停止按钮，框下以紧凑次要信息行展示速度、Token、缓存命中与上下文占比。",
+          ? "Updated the composer with Tone UI primitives: attachments and agent switching sit on the bottom-left, Send/Stop on the bottom-right, and a compact telemetry strip below shows the active agent's speed, tokens, cache hit rate, and context ring."
+          : "已按 Tone UI 规范完成输入区优化：框内左下角聚合附件与智能体切换，右下角放置发送/停止按钮，框下以紧凑次要信息行展示当前智能体的速度、Token、缓存命中、上下文占比与会话详情。",
       thinking: "",
       status: busy ? "working" : "done",
       revision: 2,
@@ -246,7 +138,7 @@ function Fixture() {
       kind: "message",
       author: "user",
       agentId: null,
-      text: "检查一下会话 B 的模型和指标切换。",
+      text: "检查一下会话 B 的智能体和指标切换。",
       thinking: "",
       status: "done",
       revision: 1,
@@ -261,19 +153,67 @@ function Fixture() {
 
   function syncState() {
     const busy = running();
+    const chosen = activeAgentA();
     const ada = {
-      ...agentAda(),
-      status: (busy ? "working" : "idle") as AgentView["status"],
+      ...agentAda,
+      status: (busy && chosen === "ada"
+        ? "working"
+        : "idle") as AgentView["status"],
     };
-    const bo = agentBo();
+    const bo = { ...agentBo };
+
+    const infoA: ConversationInfo = {
+      id: "conv-a",
+      projectId: "proj-1",
+      kind: "group",
+      name: "Setsuna 输入区优化",
+      goal: "",
+      decided: "",
+      archived: false,
+      stewardId: chosen,
+      directAgentId: chosen,
+      type: "project",
+      isMain: true,
+      abilities: {
+        edit: true,
+        reset: "chat",
+        retry: true,
+        slash: true,
+        switchAgent: true,
+        address: false,
+      },
+      readSeq: 2,
+      lastSeq: 2,
+      createdAt: now - 300_000,
+      updatedAt: now - 5_000,
+    };
+    const infoB: ConversationInfo = {
+      ...infoA,
+      id: "conv-b",
+      name: "后端接口排查",
+      isMain: false,
+      stewardId: "bo",
+      directAgentId: "bo",
+    };
+
     const membersA: MemberView[] = [
       {
         agentId: "ada",
         sessionId: "sess-ada",
         lastSeq: 2,
-        status: busy ? "working" : "idle",
-        ...(busy ? { activeReplyId: "m2" } : {}),
+        status: busy && chosen === "ada" ? "working" : "idle",
+        ...(busy && chosen === "ada" ? { activeReplyId: "m2" } : {}),
       },
+      ...(boReplied()
+        ? [
+            {
+              agentId: "bo",
+              sessionId: "sess-bo-a",
+              lastSeq: 3,
+              status: "idle" as const,
+            },
+          ]
+        : []),
     ];
     const membersB: MemberView[] = [
       {
@@ -283,14 +223,63 @@ function Fixture() {
         status: "idle",
       },
     ];
+
+    const adaMemberUsage = {
+      agentId: "ada",
+      requests: 12,
+      input: 2_100_000,
+      output: 180_000,
+      cacheRead: 111_800_000,
+      cacheWrite: 120_000,
+      reasoning: 42_000,
+      total: 114_200_000,
+      cost: 1.285,
+      unpriced: 0,
+      cacheReportedPrompt: 114_000_000,
+      cacheReportedRead: 111_720_000,
+      cacheSavings: 14.2,
+    };
+    const boMemberUsage = {
+      agentId: "bo",
+      requests: 1,
+      input: 10_000,
+      output: 2_000,
+      cacheRead: 0,
+      cacheWrite: 0,
+      reasoning: null,
+      total: 12_000,
+      cost: 0.03,
+      unpriced: 0,
+      cacheReportedPrompt: 0,
+      cacheReportedRead: 0,
+      cacheSavings: 0,
+    };
+    const usageA: ConversationUsage = {
+      conversationId: "conv-a",
+      requests: adaMemberUsage.requests + (boReplied() ? 1 : 0),
+      input: adaMemberUsage.input + (boReplied() ? boMemberUsage.input : 0),
+      output: adaMemberUsage.output + (boReplied() ? boMemberUsage.output : 0),
+      cacheRead: adaMemberUsage.cacheRead,
+      cacheWrite: adaMemberUsage.cacheWrite,
+      reasoning: adaMemberUsage.reasoning,
+      total: adaMemberUsage.total + (boReplied() ? boMemberUsage.total : 0),
+      cost: adaMemberUsage.cost + (boReplied() ? boMemberUsage.cost : 0),
+      unpriced: 0,
+      unpricedTokens: 0,
+      cacheReportedPrompt: adaMemberUsage.cacheReportedPrompt,
+      cacheReportedRead: adaMemberUsage.cacheReportedRead,
+      cacheSavings: adaMemberUsage.cacheSavings,
+      members: boReplied() ? [adaMemberUsage, boMemberUsage] : [adaMemberUsage],
+    };
+
     const summaryA: ConversationSummary = {
       id: infoA.id,
       projectId: infoA.projectId,
       kind: infoA.kind,
       name: infoA.name,
       archived: false,
-      stewardId: "ada",
-      directAgentId: "ada",
+      stewardId: chosen,
+      directAgentId: chosen,
       type: "project",
       isMain: true,
       participants: membersA,
@@ -316,26 +305,19 @@ function Fixture() {
     host.state.update((state) => ({
       ...state,
       status: "open",
-      ops: isReadonly
-        ? [
-            "conversations.openProjectChat",
-            "conversations.send",
-            "conversations.stop",
-            "conversations.read",
-          ]
-        : [
-            "agents.update",
-            "agents.runtimes",
-            "conversations.openProjectChat",
-            "conversations.send",
-            "conversations.stop",
-            "conversations.read",
-            "conversations.attach",
-            "conversations.commands",
-            "conversations.resetContext",
-            "conversations.switchProjectAgent",
-            "sessions.resync",
-          ],
+      ops: [
+        "conversations.openProjectChat",
+        "conversations.send",
+        "conversations.stop",
+        "conversations.read",
+        "conversations.attach",
+        "conversations.commands",
+        "conversations.resetContext",
+        "conversations.switchProjectAgent",
+        "sessions.resync",
+        "sessions.setGoal",
+        "sessions.clearGoal",
+      ],
       targets: {
         ...state.targets,
         agents: {
@@ -412,6 +394,60 @@ function Fixture() {
                   runId: "run-1",
                   observation: "live",
                 },
+            ...(withDetails
+              ? {
+                  tasks: [
+                    {
+                      id: "step-1",
+                      content: "Audit composer layout",
+                      status: "completed",
+                    },
+                    {
+                      id: "step-2",
+                      content: "Verify narrow viewport",
+                      status: "in_progress",
+                    },
+                  ],
+                  nativeChildren: [
+                    {
+                      id: "child-1",
+                      name: "UI verifier",
+                      status: "completed",
+                      background: true,
+                      model: "mini",
+                      summary: "Checked 4 skins",
+                    },
+                  ],
+                  nativeGoal: {
+                    objective: "Ship Tone composer",
+                    status: "active",
+                    turns: 2,
+                    maxTurns: 10,
+                    tokens: 18_000,
+                    maxTokens: 100_000,
+                  },
+                }
+              : {}),
+          },
+        },
+        "sessions.sess-bo-a": {
+          version: 1,
+          revisions: {},
+          sections: {
+            model: { id: bo.model ?? "gpt-5.1-codex" },
+            rate: { tokensPerSec: 48, basis: "measured" },
+            context: {
+              session: "sess-bo-a",
+              source: "oar",
+              model: bo.model ?? "codex:gpt-5.1-codex",
+              used: 16_000,
+              window: 200_000,
+              observedAt: now,
+              compactedAt: null,
+              reason: null,
+              runId: "run-3",
+              observation: "live",
+            },
           },
         },
         "sessions.sess-bo": {
@@ -449,27 +485,11 @@ function Fixture() {
       ...prev,
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
-    if (target === "agents" && action === "runtimes") {
-      return { runtimes: [codexRuntime] };
-    }
-    if (target === "agents" && action === "update") {
-      const id = String(args?.agentId ?? "");
-      const patch = (prev: AgentView): AgentView => ({
-        ...prev,
-        ...(args && "model" in args
-          ? { model: (args.model as string | null) ?? null }
-          : {}),
-        ...(args && "thinkingLevel" in args
-          ? {
-              thinkingLevel:
-                (args.thinkingLevel as AgentView["thinkingLevel"]) ?? null,
-            }
-          : {}),
-      });
-      if (id === "ada") agentAda.update(patch);
-      if (id === "bo") agentBo.update(patch);
+    if (target === "conversations" && action === "switchProjectAgent") {
+      const next = String(args?.agentId ?? "ada") as "ada" | "bo";
+      activeAgentA.set(next);
       syncState();
-      return { agent: id === "bo" ? agentBo() : agentAda() };
+      return { agentId: next };
     }
     if (target === "conversations" && action === "stop") {
       running.set(false);
@@ -493,6 +513,9 @@ function Fixture() {
           { name: "compact", description: "Compact conversation history" },
         ],
       };
+    }
+    if (target === "sessions" && action === "setGoal") {
+      return { ok: true };
     }
     if (target === "sessions" && action === "resync") {
       return { session: String(args?.session ?? "") };
@@ -535,6 +558,13 @@ function Fixture() {
                     label="Toggle running"
                     onPress={() => {
                       running.set(!running());
+                      syncState();
+                    }}
+                  />
+                  <Button
+                    label="Record Bo reply"
+                    onPress={() => {
+                      boReplied.set(true);
                       syncState();
                     }}
                   />

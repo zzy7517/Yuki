@@ -4,7 +4,7 @@ const fixture = "./fixtures/composer-tone.tsx";
 const input = "id:eta-editor";
 const composer = "id:conversation-composer";
 
-test("desktop with right sidebar closed shows model switcher, tokens, cache hit and context ring, and survives panel toggling", async () => {
+test("desktop with right sidebar closed shows agent switcher, speed, current-agent usage, cache hit and context ring, and right panel does not duplicate agent cards", async () => {
   const app = await open(fixture, {
     width: 1280,
     height: 820,
@@ -12,21 +12,21 @@ test("desktop with right sidebar closed shows model switcher, tokens, cache hit 
     platform: "web",
     urlScheme: "eta://fixture/idle",
   });
-  await app.waitFor("id:composer-model-switcher");
   await app.waitFor("id:composer-status-bar");
 
-  // Sidebar is closed initially, yet key controls & telemetry are visible right in the composer.
+  // Sidebar is closed initially, yet agent switcher & telemetry are visible right in the composer.
   expect(app.shows("id:panel-strip")).toBe(true);
-  expect(app.shows("id:composer-model-switcher >> text:gpt-5.2")).toBe(true);
-  expect(app.shows("id:composer-model-switcher >> text:高")).toBe(true);
+  expect(app.shows("id:composer-agent-picker")).toBe(true);
   expect(app.shows("id:composer-metric-rate")).toBe(true);
   expect(app.texts()).toContain("114.2M tok · $1.285 · 缓存命中 98%");
   expect(app.shows("id:composer-metric-context >> text:64%")).toBe(true);
 
-  // Toggle right sidebar open and back closed: composer stays aligned without overlap.
+  // Toggle right sidebar open: no duplicate member usage card, composer stays aligned without overlap.
   await app.press("id:panel-edge");
   await app.waitFor("id:group-status");
   expect(app.shows("id:composer-status-bar")).toBe(true);
+  expect(app.shows("id:participant-ada")).toBe(false);
+  expect(app.texts()).not.toContain("聊天累计");
   const openBox = app.layout(composer)!;
   expect(openBox.x + openBox.width).toBeLessThanOrEqual(1280);
 
@@ -35,7 +35,7 @@ test("desktop with right sidebar closed shows model switcher, tokens, cache hit 
   expect(app.shows("id:composer-status-bar")).toBe(true);
 });
 
-test("model switcher searches models, updates model and thinking level, and reconciles unsupported effort", async () => {
+test("switching agent resets in-chat usage and metrics to the new agent without carrying old agent usage", async () => {
   const app = await open(fixture, {
     width: 1280,
     height: 820,
@@ -43,42 +43,65 @@ test("model switcher searches models, updates model and thinking level, and reco
     platform: "web",
     urlScheme: "eta://fixture/idle",
   });
-  await app.waitFor("id:composer-model-switcher");
+  await app.waitFor("id:composer-metric-usage");
+  expect(app.texts()).toContain("114.2M tok · $1.285 · 缓存命中 98%");
+  expect(app.shows("id:composer-metric-context >> text:64%")).toBe(true);
 
-  // Open model switcher -> lazy loads runtime models (>6 triggers SearchField).
-  await app.press("id:composer-model-switcher");
-  await app.waitFor("label:搜索模型");
-  await app.waitFor("id:composer-thinking-section");
-
-  // Change thinking level directly to 超高 (xhigh).
-  await app.press("id:composer-thinking-section >> label:超高");
-  await app.waitUntil(() =>
-    app
-      .texts()
-      .join("\n")
-      .includes('agents.update {"agentId":"ada","thinkingLevel":"xhigh"}'),
-  );
-  expect(app.shows("id:composer-model-switcher >> text:超高")).toBe(true);
-
-  // Search for GPT-5.1 Mini (which declares no efforts) -> reconciles thinkingLevel back to null.
-  await app.type("label:搜索模型", "Mini");
-  await app.waitFor("label:GPT-5.1 Mini");
-  await app.press("label:GPT-5.1 Mini");
+  // Switch active agent from Ada to Bo via the composer agent picker.
+  await app.press("id:composer-agent-picker");
+  await app.waitFor("label:Bo");
+  await app.press("label:Bo");
   await app.waitUntil(() =>
     app
       .texts()
       .join("\n")
       .includes(
-        'agents.update {"agentId":"ada","model":"codex:gpt-5.1-mini","thinkingLevel":null}',
+        'conversations.switchProjectAgent {"conversationId":"conv-a","previousAgentId":"ada","agentId":"bo"}',
       ),
   );
-  expect(app.shows("id:composer-model-switcher >> text:GPT-5.1 Mini")).toBe(
-    true,
-  );
-  expect(app.shows("id:composer-model-switcher >> text:超高")).toBe(false);
+
+  // Before Bo has any usage or session, Ada's old usage/context/rate must not appear in-chat.
+  expect(app.shows("id:composer-metric-usage")).toBe(false);
+  expect(app.shows("id:composer-metric-context")).toBe(false);
+  expect(app.shows("id:composer-metric-rate")).toBe(false);
+
+  // Once Bo replies, only Bo's own usage and context show up (Ada's 114.2M stays out of chat bar).
+  await app.press("label:Record Bo reply");
+  await app.waitFor("id:composer-metric-usage");
+  expect(app.texts()).toContain("12.0k tok · $0.0300");
+  expect(app.texts()).not.toContain("114.2M tok · $1.285 · 缓存命中 98%");
+  expect(app.shows("id:composer-metric-context >> text:8%")).toBe(true);
 });
 
-test("running state shows primary stop on empty draft, inline stop plus send while typing, and locks model switching", async () => {
+test("active session steps, subagents, and native goal expand from the composer status bar", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 820,
+    locale: "en-US",
+    platform: "web",
+    urlScheme: "eta://fixture/details",
+  });
+  await app.waitFor("id:composer-status-bar");
+
+  await app.press("label:Steps 1/2");
+  await app.waitFor("id:composer-tray-steps");
+  expect(app.texts()).toContain("Audit composer layout");
+
+  await app.press("label:Subagents · 1");
+  await app.waitFor("id:composer-tray-subagents");
+  expect(app.texts()).toContain("UI verifier");
+  expect(app.texts()).toContain("Completed · Background · mini");
+
+  await app.press("label:Goal");
+  await app.waitFor("id:composer-tray-goal");
+  expect(app.texts()).toContain("Goal: Ship Tone composer");
+  await app.press("label:Pause");
+  await app.waitUntil(() =>
+    app.texts().join("\n").includes('"status":"paused"'),
+  );
+});
+
+test("running state shows primary stop on empty draft, inline stop plus send while typing, and locks agent switching", async () => {
   const app = await open(fixture, {
     width: 1280,
     height: 820,
@@ -86,10 +109,10 @@ test("running state shows primary stop on empty draft, inline stop plus send whi
     platform: "web",
     urlScheme: "eta://fixture/running",
   });
-  await app.waitFor("id:composer-model-switcher");
+  await app.waitFor("id:composer-status-bar");
 
-  // Model switcher is disabled while replying.
-  expect(app.enabled("id:composer-model-switcher")).toBe(false);
+  // Agent switcher is disabled while replying.
+  expect(app.enabled("id:composer-agent-picker")).toBe(false);
 
   // Empty draft while running -> primary button is Stop reply (no Send button).
   expect(app.shows(`${composer} >> label:停止回复`)).toBe(true);
@@ -113,28 +136,27 @@ test("running state shows primary stop on empty draft, inline stop plus send whi
       .join("\n")
       .includes('conversations.stop {"conversationId":"conv-a"}'),
   );
-  // Once stopped, model switcher unlocks and Send returns.
-  await app.waitUntil(() => app.enabled("id:composer-model-switcher"));
+  // Once stopped, agent switcher unlocks and Send returns.
+  await app.waitUntil(() => app.enabled("id:composer-agent-picker"));
   expect(app.shows(`${composer} >> label:发送`)).toBe(true);
 });
 
-test("missing metrics hide the status bar instead of fabricating zeros, and read-only hosts render a non-interactive model label", async () => {
+test("missing metrics hide the status bar instead of fabricating zeros", async () => {
   const app = await open(fixture, {
     width: 1280,
     height: 820,
     locale: "en-US",
     platform: "web",
-    urlScheme: "eta://fixture/empty-metrics-readonly",
+    urlScheme: "eta://fixture/empty-metrics",
   });
-  await app.waitFor("id:composer-model-readonly");
-  expect(app.shows("id:composer-model-switcher")).toBe(false);
+  await app.waitFor(composer);
   expect(app.shows("id:composer-status-bar")).toBe(false);
   expect(app.shows("id:composer-metric-context")).toBe(false);
   expect(app.shows("id:composer-metric-usage")).toBe(false);
   expect(app.shows("id:composer-metric-rate")).toBe(false);
 });
 
-test("switching conversations updates drafts, active model and metrics cleanly", async () => {
+test("switching conversations updates drafts, active agent and metrics cleanly", async () => {
   const app = await open(fixture, {
     width: 1280,
     height: 820,
@@ -142,18 +164,18 @@ test("switching conversations updates drafts, active model and metrics cleanly",
     platform: "web",
     urlScheme: "eta://fixture/idle",
   });
-  await app.waitFor("id:composer-model-switcher >> text:gpt-5.2");
+  await app.waitFor("id:composer-metric-context >> text:64%");
   await app.type(input, "草稿 A");
   await app.press("label:Switch chat");
 
-  await app.waitFor("id:composer-model-switcher >> text:gpt-5.1-codex");
-  expect(app.shows("id:composer-model-switcher >> text:中")).toBe(true);
-  expect(app.shows("id:composer-metric-context >> text:12%")).toBe(true);
+  await app.waitFor("id:composer-metric-context >> text:12%");
+  expect(app.shows(`${composer} >> text:Bo`)).toBe(true);
   expect(app.shows("id:composer-metric-usage")).toBe(false);
   expect(app.value(input)).not.toContain("草稿 A");
 
   await app.press("label:Switch chat");
-  await app.waitFor("id:composer-model-switcher >> text:gpt-5.2");
+  await app.waitFor("id:composer-metric-context >> text:64%");
+  expect(app.shows(`${composer} >> text:Ada`)).toBe(true);
   expect(app.value(input)).toContain("草稿 A");
 });
 
@@ -174,13 +196,13 @@ test("narrow phone viewport folds secondary cache and cost details and keeps all
 
     const actionsBox = app.layout("id:composer-actions")!;
     const statusBox = app.layout("id:composer-status-bar")!;
-    const modelBox = app.layout("id:composer-model-switcher")!;
+    const switchBox = app.layout("id:composer-agent-picker")!;
     const sendBox = app.layout(`${composer} >> label:发送`)!;
-    for (const box of [actionsBox, statusBox, modelBox, sendBox]) {
+    for (const box of [actionsBox, statusBox, switchBox, sendBox]) {
       expect(box.x).toBeGreaterThanOrEqual(0);
       expect(box.x + box.width).toBeLessThanOrEqual(390);
     }
-    expect(modelBox.x + modelBox.width).toBeLessThanOrEqual(sendBox.x + 1);
+    expect(switchBox.x + switchBox.width).toBeLessThanOrEqual(sendBox.x + 1);
   }
 });
 

@@ -1,4 +1,10 @@
-import type { ConversationUsage, GenerationRate } from "@eta/client-contracts";
+import type {
+  ConversationMemberUsage,
+  ConversationUsage,
+  GenerationRate,
+  NativeChildView,
+  StoredTask,
+} from "@eta/client-contracts";
 import { MAX_ATTACHMENTS } from "@eta/client-contracts";
 import { type JSX, View } from "nsh";
 import { Button, colors, Icon, Label, row } from "../../components";
@@ -19,6 +25,11 @@ import {
   hitRateValue,
   tokens,
 } from "../../usage";
+import {
+  ComposerSessionPills,
+  type SessionDetailKind,
+} from "./composer-session-details";
+import type { Goal } from "./native-goal";
 
 /** Individual files keep their retry and remove controls in the editor. */
 export function AttachmentSummary(props: {
@@ -53,8 +64,8 @@ export function AttachmentSummary(props: {
 /**
  * Unified composer action bar adapted from Tone UI `TonePromptComposer`
  * (`/r/tone/api/prompt-composer.md`). Left side hosts frequent input controls
- * (+ attach/more, @ mention, agent picker, send mode); right side hosts model &
- * thinking switcher plus the primary circular Send / Stop button.
+ * (+ attach/more, @ mention, agent picker, send mode); right side hosts the
+ * primary circular Send / Stop button.
  */
 export function PromptComposerActions(props: {
   phone: boolean;
@@ -76,7 +87,6 @@ export function PromptComposerActions(props: {
   onSend: () => void;
   onStop?: () => void;
   children?: JSX.Element;
-  beforeSend?: JSX.Element;
 }) {
   const c = colors();
   const skin = Skin();
@@ -151,7 +161,6 @@ export function PromptComposerActions(props: {
           flexShrink: 1,
         }}
       >
-        {props.beforeSend}
         <If when={inlineStop()}>
           <Button
             label={uiText("composerStopReply")}
@@ -211,7 +220,22 @@ export function PromptComposerActions(props: {
   );
 }
 
-function usageBreakdownTooltip(u: ConversationUsage): string {
+type ScopedUsage = Pick<
+  ConversationUsage | ConversationMemberUsage,
+  | "requests"
+  | "input"
+  | "output"
+  | "cacheRead"
+  | "cacheWrite"
+  | "total"
+  | "cost"
+  | "unpriced"
+  | "cacheReportedPrompt"
+  | "cacheReportedRead"
+  | "cacheSavings"
+>;
+
+function usageBreakdownTooltip(u: ScopedUsage): string {
   const locale = formatLocale();
   const lines = [
     uiText("usageBreakdown", {
@@ -248,16 +272,21 @@ function contextMetricTone(fraction: number): "muted" | "warning" | "red" {
 
 /**
  * Compact secondary telemetry strip beneath the composer card.
- * Shows only available conversation/session metrics (generation rate, cumulative
- * tokens & cache hit rate, context ring percentage) and folds secondary details
- * on narrow widths without fabricating missing data.
+ * Shows only the current active agent's available metrics (generation rate, tokens &
+ * cache hit rate, context ring percentage) plus active session details (steps, subagents,
+ * native goal) and folds secondary details on narrow widths without fabricating missing data.
  */
 export function ComposerStatusBar(props: {
   conversationId: string;
+  /** Current active agent in this conversation; usage is scoped strictly to it so switching agents starts fresh in chat while global usage keeps history. */
+  agentId?: string | undefined;
   contextSessionId?: string | undefined;
   rateSessionId?: string | undefined;
-  workingLabel?: string | undefined;
+  /** True while the active agent is generating. */
+  writing?: boolean;
   narrow: boolean;
+  expandedDetail?: SessionDetailKind | null;
+  onToggleDetail?: (kind: SessionDetailKind) => void;
 }) {
   const host = useHost();
   const c = colors();
@@ -291,19 +320,37 @@ export function ComposerStatusBar(props: {
     return current;
   };
 
-  const validUsage = () => {
+  const validUsage = (): ScopedUsage | undefined => {
     const current =
       host.section<ConversationUsage | null>(
         `conversations.${props.conversationId}`,
         "usage",
       ) ?? undefined;
-    if (!current || (current.total <= 0 && current.requests <= 0)) {
+    if (!current) return undefined;
+    // Scope strictly to the active agent when per-member usage is present so switching
+    // agents never carries the previous agent's usage forward in the chat bar.
+    const scoped: ScopedUsage | undefined =
+      props.agentId && current.members && current.members.length > 0
+        ? current.members.find((m) => m.agentId === props.agentId)
+        : current;
+    if (!scoped || (scoped.total <= 0 && scoped.requests <= 0)) {
       return undefined;
     }
-    return current;
+    return scoped;
   };
 
-  const usageSummary = (u: ConversationUsage) => {
+  const hasSessionDetails = () => {
+    const sid = props.contextSessionId;
+    if (!sid || !props.onToggleDetail) return false;
+    const target = `sessions.${sid}`;
+    const steps = host.list<StoredTask>(target, "tasks");
+    const children =
+      host.section<NativeChildView[]>(target, "nativeChildren") ?? [];
+    const goal = host.section<Goal | null>(target, "nativeGoal");
+    return steps.length > 0 || children.length > 0 || !!goal;
+  };
+
+  const usageSummary = (u: ScopedUsage) => {
     const parts = [uiText("usageTok", { count: tokens(u.total) })];
     if (!props.narrow) {
       if (u.cost !== null && u.cost > 0) {
@@ -319,7 +366,10 @@ export function ComposerStatusBar(props: {
     return parts.join(" · ");
   };
 
-  const visible = () => Boolean(validRate() || validUsage() || validContext());
+  const visible = () =>
+    Boolean(
+      validRate() || validUsage() || validContext() || hasSessionDetails(),
+    );
   const [rateBefore, rateAfter] = uiText("memberRate", {
     rate: "\u0000",
   }).split("\u0000");
@@ -332,6 +382,7 @@ export function ComposerStatusBar(props: {
         style={{
           ...row,
           justifyContent: "center",
+          flexWrap: "wrap",
           gap: props.narrow ? space[8] : space[12],
           paddingTop: space[2],
           paddingHorizontal: space[8],
@@ -359,14 +410,6 @@ export function ComposerStatusBar(props: {
                 )}
                 style={{ ...row, gap: space[4], flexShrink: 0 }}
               >
-                <If when={props.workingLabel && !props.narrow}>
-                  <Label variant="caption" tone="muted" lines={1}>
-                    {props.workingLabel}
-                  </Label>
-                  <Label variant="caption" tone="muted">
-                    ·
-                  </Label>
-                </If>
                 <View
                   accessibilityElementsHidden
                   style={{ ...row, flexShrink: 0 }}
@@ -446,6 +489,16 @@ export function ComposerStatusBar(props: {
               </View>
             );
           }}
+        </If>
+        <If when={props.onToggleDetail}>
+          {(toggle) => (
+            <ComposerSessionPills
+              sessionId={props.contextSessionId}
+              active={props.expandedDetail ?? null}
+              narrow={props.narrow}
+              onToggle={toggle()}
+            />
+          )}
         </If>
       </View>
     </If>

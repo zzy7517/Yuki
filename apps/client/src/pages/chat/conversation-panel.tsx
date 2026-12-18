@@ -326,6 +326,7 @@ export function ConversationPanel(props: {
                 onToggleSteps={props.onToggleSteps}
                 onInvite={props.onInvite}
                 onRemove={props.onRemove}
+                hasOtherContent={Boolean(props.captain || waiting() > 0)}
               />
             </If>
           </SmoothScroll>

@@ -14,7 +14,10 @@ import {
   AttachmentSummary,
   ComposerStatusBar,
 } from "./prompt-composer";
-import { ComposerModelSwitcher } from "./model-switcher";
+import {
+  ComposerSessionTray,
+  type SessionDetailKind,
+} from "./composer-session-details";
 import type {
   BusyView,
   ConversationResults,
@@ -932,7 +935,7 @@ function ComposerBody(
   const pickFiles = () => void host.action(() => files$.pick(editor));
   /** Files go with a message where the host takes them (`conversations.attach`). */
   const takesFiles = useFeatures().attachments;
-  /** Single resolved agent for the model switcher and session metrics. */
+  /** Single resolved agent for session metrics and details. */
   const activeAgentId = computed(() => {
     if (namedOnly()) {
       const ids = target().ids;
@@ -941,16 +944,9 @@ function ComposerBody(
     }
     return props.leader ?? props.members[0]?.agentId ?? undefined;
   });
-  const activeAgent = computed(() => {
-    const id = activeAgentId();
-    return id ? host.agent(id) : undefined;
-  });
   const activeMember = computed(() => {
     const id = activeAgentId();
-    if (id) {
-      const matched = props.members.find((m) => m.agentId === id);
-      if (matched) return matched;
-    }
+    if (id) return props.members.find((m) => m.agentId === id);
     return props.members.find((m) => activeReply(m.status)) ?? props.members[0];
   });
   const workingMember = computed(() =>
@@ -958,25 +954,16 @@ function ComposerBody(
   );
   const contextSessionId = () => activeMember()?.sessionId ?? undefined;
   const rateSessionId = () =>
-    (workingMember() ?? activeMember())?.sessionId ?? undefined;
-  const sessionModel = () => {
-    const sid = contextSessionId();
-    return sid
-      ? host.section<{ id: string }>(`sessions.${sid}`, "model")?.id
-      : undefined;
-  };
-  const modelAgent = computed(() => {
-    if (props.kind === "captain") return undefined;
-    const agent = activeAgent();
-    if (!agent || agent.systemRole === "captain" || !agent.runtime)
-      return undefined;
-    return agent;
+    activeMember()?.sessionId ??
+    (props.writing ? workingMember()?.sessionId : undefined) ??
+    undefined;
+  const expandedDetail = signal<SessionDetailKind | null>(null);
+  effect(() => {
+    contextSessionId();
+    expandedDetail.set(null);
   });
-  const workingLabel = () => {
-    if (props.members.length <= 1) return undefined;
-    const working = workingMember();
-    return working ? host.agent(working.agentId)?.name : undefined;
-  };
+  const toggleDetail = (kind: SessionDetailKind) =>
+    expandedDetail.set(expandedDetail() === kind ? null : kind);
   return (
     <View
       testID="conversation-composer"
@@ -1252,6 +1239,12 @@ function ComposerBody(
           </Each>
         </View>
       </If>
+      <ComposerSessionTray
+        sessionId={contextSessionId()}
+        kind={expandedDetail()}
+        archived={props.blocked === "archived"}
+        onClose={() => expandedDetail.set(null)}
+      />
       <View
         accessibilityState={{ disabled: offline() }}
         style={{
@@ -1296,23 +1289,6 @@ function ComposerBody(
                 : separateBar()
                   ? classicFootHeight
                   : footHeight
-            }
-            beforeSend={
-              <If when={modelAgent()}>
-                {(agent) => (
-                  <ComposerModelSwitcher
-                    agent={agent()}
-                    sessionModel={sessionModel()}
-                    phone={props.phone}
-                    compact={narrow()}
-                    disabled={
-                      blocked() || switching() || props.missingDirectory
-                    }
-                    busy={props.writing || agent().status !== "idle"}
-                    onChanged={() => editor.focus()}
-                  />
-                )}
-              </If>
             }
             separate={separateBar()}
             blocked={blocked()}
@@ -1396,10 +1372,13 @@ function ComposerBody(
       </View>
       <ComposerStatusBar
         conversationId={conversationId}
+        agentId={activeAgentId()}
         contextSessionId={contextSessionId()}
         rateSessionId={rateSessionId()}
-        workingLabel={workingLabel()}
+        writing={props.writing}
         narrow={narrow()}
+        expandedDetail={expandedDetail()}
+        onToggleDetail={toggleDetail}
       />
     </View>
   );

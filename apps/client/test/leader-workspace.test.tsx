@@ -281,7 +281,7 @@ test("a project with no Leader says so in its chat, where one is chosen; one wit
   expect(app.shows("role:option[Ada]")).toBe(false);
 });
 
-test("a project's chat names its Leader in the header: no steward to pick, nobody to invite or remove, and who took part is history", async () => {
+test("a project's chat names its Leader in the header: no steward to pick, nobody to invite or remove, and the header opens project settings", async () => {
   const app = await workspace();
   await mainChat(app);
   expect(app.texts()).toContain("Leader");
@@ -291,17 +291,8 @@ test("a project's chat names its Leader in the header: no steward to pick, nobod
   // shown here, not even for a moment before the chat's own facts arrive.
   expect(app.accessibility("role:button[Leader: Ada]")?.role).toBe("button");
   expect(app.shows("id:global-leader-row")).toBe(false);
-  expect(app.shows("id:shared-context-note")).toBe(true);
   // No edit-and-rerun: what is shared across the topics cannot be rewritten from here.
   expect(app.shows("label:Edit")).toBe(false);
-  // The panel: who took part, the Leader marked once, and where that is changed.
-  expect(app.texts()).toContain("Agents that took part");
-  expect(app.texts()).toContain("Change Leader…");
-  expect(app.texts()).toContain(
-    "Each agent keeps its own context across topics in this project.",
-  );
-  expect(app.texts()).toContain("Ada");
-  expect(app.texts()).toContain("Ben");
   // Nothing in the chat's page invites, removes, seats or unseats anybody.
   expect(
     spoken(app).filter(
@@ -310,7 +301,7 @@ test("a project's chat names its Leader in the header: no steward to pick, nobod
         /invite|remove|steward|make leader|member/i.test(label),
     ),
   ).toEqual([]);
-  await app.press("label:Change Leader…");
+  await app.press("role:button[Leader: Ada]");
   await app.waitFor("label:Open main chat");
   expect(app.texts()).toContain("~/workspace/site");
 });
@@ -414,7 +405,6 @@ test("a free chat keeps its agent switch, offers nobody to `@`, and says whether
   await app.press(`${side}label:Ada`);
   await app.waitFor("text:Hi.");
   expect(app.shows("label:Switch")).toBe(true);
-  expect(app.texts()).toContain("1 member");
   // Its message can be edited and run again.
   expect(app.shows("label:Edit")).toBe(true);
   await app.type(input, "@");
@@ -620,8 +610,6 @@ test("a Leader chosen in the banner of an existing topic reaches that open chat 
   expect(app.accessibility("label:Ben")?.selected).toBe(true);
   expect(app.shows("id:project-notice-leader")).toBe(false);
   expect(app.shows("id:leader-row")).toBe(false);
-  expect(app.shows("id:participant-ben >> text:Leader")).toBe(true);
-  expect(app.shows("id:participant-ada >> text:Leader")).toBe(false);
 });
 
 test("with the sidebar folded to its rail a project is a row still: its main chat under the project's name, or the page before the first message, with the project's menu", async () => {
@@ -881,13 +869,13 @@ test("the global Leader's door is marked in the list, and opens from the command
   await app.waitFor("text:Hi.");
 });
 
-test("a topic nobody answered in says so under who took part", async () => {
+test("a topic nobody answered in shows the quiet panel empty state and hides empty composer metrics", async () => {
   const app = await workspace();
   await app.waitFor("text:Looking at it now.");
   await app.press(`${side}label:On B only`);
   await app.waitFor("text:Only B here.");
-  expect(app.texts()).toContain("Agents that took part");
-  expect(app.texts()).toContain("No agent has replied here yet");
+  expect(app.texts()).toContain("Nothing is waiting for you");
+  expect(app.shows("id:composer-status-bar")).toBe(false);
   expect(app.texts()).not.toContain("No members yet");
 });
 
@@ -938,10 +926,8 @@ test("on a phone the main chat includes project work from other topics and the f
   await chat.waitFor("label:Conversation info");
   expect(chat.shows("id:island-capsule")).toBe(false);
   await chat.press("label:Conversation info");
-  await chat.waitFor("text:Leader · Idle");
+  await chat.waitFor("text:Nothing is waiting for you");
   expect(chat.shows("id:info-leader-row")).toBe(false);
-  expect(chat.shows("id:info-member-ada >> text:Leader · Idle")).toBe(true);
-  expect(chat.shows("label:Change Leader…")).toBe(true);
   expect(chat.shows("text:#481 Price the page")).toBe(false);
   expect(chat.shows("text:#480 Ship the header")).toBe(false);
 });

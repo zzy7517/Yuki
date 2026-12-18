@@ -1,9 +1,9 @@
 import { expect, open, test } from "nsh/test";
 
 const fixture = "./fixtures/member-rate.tsx";
-const rate = "id:rate:s-ada";
+const rate = "id:composer-metric-rate";
 
-test("a working member shows its output speed beside its status, an idle member none", async () => {
+test("active agent shows its output speed in the composer status bar and hides it when no rate is reported", async () => {
   const app = await open(fixture, {
     width: 1440,
     height: 900,
@@ -21,11 +21,9 @@ test("a working member shows its output speed beside its status, an idle member 
   await app.press("label:First estimate");
   expect(spoken()).toBe("about 7 tok/s");
   expect(app.texts()).toContain("≈");
-  await app.press("label:Run ends");
-  expect(app.count(rate)).toBe(0);
 });
 
-test("a long member name and the steps button never squeeze the speed", async () => {
+test("steps pill beside the speed never squeezes or clips the output rate in the composer bar", async () => {
   const app = await open(fixture, {
     width: 1440,
     height: 900,
