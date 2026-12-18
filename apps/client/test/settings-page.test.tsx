@@ -1,0 +1,69 @@
+import { expect, open, test } from "nsh/test";
+
+const fixture = "./fixtures/chat-card-widths.tsx";
+const page = "id:settings-page";
+const back = `${page} >> label:Back`;
+
+test("desktop settings fill the window and keep the section on resize", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.waitFor("label:Task draft");
+  await app.press("label:Settings");
+  await app.waitFor(back);
+  function checkPage(width: number, height: number) {
+    const settings = app.layout(page)!;
+    expect(settings.width).toBe(width);
+    expect(settings.height).toBe(height);
+    const button = app.layout(back)!;
+    expect(button.x).toBeLessThan(32);
+    expect(button.y).toBeLessThan(32);
+    expect(button.clipped).toBe(false);
+  }
+
+  checkPage(1440, 900);
+  // Only the navigation keeps a fixed width. The agent row takes the rest.
+  const agent = `${page} >> label:Ada >> nth=0`;
+  expect(app.layout(agent)!.x).toBe(192);
+  expect(app.layout(agent)!.width).toBe(1440 - 192);
+  await app.setViewport(1280, 800);
+  checkPage(1280, 800);
+  expect(app.layout(agent)!.width).toBe(1280 - 192);
+  await app.press("label:Appearance");
+  await app.waitFor("label:Windows XP");
+  expect(app.layout("label:Conversation rail")!.clipped).toBe(false);
+
+  await app.setViewport(1280, 520);
+  checkPage(1280, 520);
+  expect(app.accessibility("label:Appearance")?.selected).toBe(true);
+  await app.scroll(`${page} >> label:Agents`, 600);
+  expect(app.layout("label:Appearance")!.clipped).toBe(false);
+  await app.scroll("label:Windows XP", 900);
+  expect(app.layout("label:Conversation rail")!.clipped).toBe(false);
+  await app.press(back);
+  await app.waitFor("label:Task draft");
+  expect(app.shows(page)).toBe(false);
+  app.dispose();
+});
+
+test("Escape leaves an editor before it leaves desktop settings", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+  });
+  await app.waitFor("label:Task draft");
+  await app.press("label:Settings");
+  await app.press("label:New");
+  await app.waitFor("role:dialog >> nth=1");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("role:dialog") === 0);
+  expect(app.shows(back)).toBe(true);
+  await app.keyboard.press("escape");
+  await app.waitFor("label:Task draft");
+  app.dispose();
+});

@@ -1,5 +1,6 @@
 import type { Layout } from "../../src/components";
 import { Screen } from "../../src/components";
+import { NotificationHost } from "../../src/components/notifications";
 import { mount, Text, UrlScheme, View, windowSize } from "nsh";
 import { Settings } from "../../src/pages/settings/settings";
 import { SshPromptDialog } from "../../src/pages/settings/ssh/ssh-prompt-dialog";
@@ -43,6 +44,7 @@ function Fixture() {
             onClose={noop}
           />
         </View>
+        <NotificationHost />
       </Screen.Provider>
       {/* Drawn once over everything, as the app draws it (`App.tsx`). */}
       <SshPromptDialog phone={layout() === "phone"} />
