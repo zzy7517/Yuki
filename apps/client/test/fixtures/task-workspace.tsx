@@ -31,6 +31,10 @@ import { createHost, Host } from "../../src/services/host";
  * "refused"                the workspace reads, but the host will not make the commit;
  * "unmade"                 the task has not started: there is no worktree yet;
  * "plain"                  the task works in `local`, in a folder that is no repository.
+ * "big"                    as many lines as the host previews, and as many diff rows as it sends;
+ *                          a name with "Read" in it is not writable, one with "Wide" has a line
+ *                          far wider than the panel; "bigSlow" answers the big file 300 ms late
+ *                          and the plain one at once.
  *
  * Every call is written to the "Sent:" line.
  */
@@ -129,6 +133,88 @@ const policyDiff: WorkspaceDiffView = {
   ],
   plus: 1,
   minus: 0,
+};
+
+/**
+ * As many lines as the host previews a file at (`apps/host/src/tasks/workspace-files.ts`), and as
+ * many rows as it sends of a diff (`workspace-git.ts`): what a reader opens most slowly, and what
+ * `task-workspace-perf.test.tsx` measures.
+ */
+export const bigLineCount = 8000;
+export const bigDiffRows = 2500;
+
+const bigLine = (i: number) =>
+  `  const row${i} = { at: ${i}, label: "line ${i}" };`;
+
+/** The wide line, far longer than the panel is wide, in the middle of those lines. */
+const wideLine = `  const wide = "${"a".repeat(4000)}";`;
+
+function bigFile(path: string, options: { edit: boolean; wide?: boolean }) {
+  const lines = Array.from({ length: bigLineCount }, (_, i) => bigLine(i));
+  if (options.wide) lines[bigLineCount / 2] = wideLine;
+  return {
+    path,
+    kind: "text" as const,
+    lines,
+    truncated: false,
+    ...(options.edit ? { edit: { version: "big-1", finalNewline: true } } : {}),
+  };
+}
+
+function bigDiff(path: string): WorkspaceDiffView {
+  const rows = bigDiffRows / 5;
+  const hunks = Array.from({ length: 5 }, (_, hunk) => ({
+    oldStart: hunk * 1000 + 1,
+    oldLines: rows,
+    newStart: hunk * 1000 + 1,
+    newLines: rows,
+    heading: `hunk ${hunk}`,
+    lines: Array.from({ length: rows }, (_, i) => ({
+      kind: (i % 10 === 3 ? "del" : i % 10 === 7 ? "add" : "context") as
+        | "del"
+        | "add"
+        | "context",
+      text: bigLine(hunk * 1000 + i),
+    })),
+  }));
+  return {
+    path,
+    from: null,
+    change: "modified",
+    binary: false,
+    truncated: false,
+    hunks,
+    plus: 250,
+    minus: 250,
+  };
+}
+
+/** Two changes, one of them read as a diff and as words, for the switch from one to the other. */
+const bigStatus: WorkspaceStatusView = {
+  isGit: true,
+  branch: "yuki/task-2",
+  path: "/w/task-2",
+  changes: [
+    {
+      path: "src/big.ts",
+      from: null,
+      change: "modified",
+      staged: false,
+      plus: 250,
+      minus: 250,
+    },
+    {
+      path: "src/small.ts",
+      from: null,
+      change: "modified",
+      staged: false,
+      plus: 1,
+      minus: 0,
+    },
+  ],
+  plus: 251,
+  minus: 250,
+  truncated: false,
 };
 
 /** The folder of the "plain" scenario, as the host says of it: no repository, so no branch. */
@@ -314,6 +400,39 @@ function Fixture(props: {
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
     if (target !== "taskWorkspace") return undefined;
+    if (scenario.startsWith("big")) {
+      // "bigSlow" answers the big file's diff 300 ms late and the plain file at once: two
+      // reads of one panel whose answers come back out of order.
+      const slow = scenario === "bigSlow" && call.path === "src/big.ts";
+      if (slow) await new Promise((done) => setTimeout(done, 300));
+      if (action === "status") return bigStatus;
+      if (action === "tree")
+        return {
+          files: ["src/big.ts", "src/plain.ts", "src/small.ts"],
+          truncated: false,
+        };
+      if (action === "diff")
+        return call.path === "src/big.ts"
+          ? bigDiff(call.path)
+          : { ...loginDiff, path: call.path! };
+      if (action === "file") {
+        // `src/plain.ts` is in no change: it opens as words, as wide as a file preview gets.
+        if (call.path === "src/plain.ts")
+          return bigFile(call.path, {
+            edit: !scenario.includes("Read"),
+            wide: scenario.includes("Wide"),
+          });
+        return {
+          path: call.path!,
+          kind: "text",
+          lines: ["export const small = true;"],
+          truncated: false,
+          ...(scenario.includes("Read")
+            ? {}
+            : { edit: { version: "small-1", finalNewline: false } }),
+        };
+      }
+    }
     if (
       scenario === "compare" &&
       (action === "status" || action === "setComparison")

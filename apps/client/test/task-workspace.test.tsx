@@ -24,6 +24,14 @@ const sent = (app: Awaited<ReturnType<typeof openAt>>) =>
 
 const panel = "id:workspace-panel";
 
+/** A row of a diff or of a file is drawn, inside the 900 points a test's screen is tall. */
+async function inView(app: Awaited<ReturnType<typeof openAt>>, id: string) {
+  await app.waitUntil(() => {
+    const row = app.layout(id);
+    return row !== null && row.y >= 0 && row.y < 900;
+  });
+}
+
 /** The chat's transcript has room of its own, whatever is beside it. */
 function transcriptHasRoom(app: Awaited<ReturnType<typeof openAt>>) {
   const transcript = app.layout("id:conversation-messages");
@@ -360,24 +368,41 @@ test("folder expansion survives filtering, with matching subfolders revealed", a
   expect(app.shows("label:src/lib/nested.ts")).toBe(false);
 });
 
-for (const kind of ["diff", "file"])
-  test(`scroll all the way down a long ${kind}`, async () => {
-    const app = await openAt("long", 390);
-    await app.waitFor("id:task-workspace-toggle");
-    await app.press("id:task-workspace-toggle");
-    await app.waitFor("label:Files");
-    if (kind === "file") await app.press("label:Files");
-    const path = kind === "file" ? "src/util.ts" : "src/login.ts";
-    await app.waitFor("label:" + path);
-    await app.press("label:" + path);
-    const prefix =
-      kind === "file" ? "id:workspace-file-line-" : "id:workspace-line-";
-    await app.waitFor(prefix + "0");
-    await app.waitUntil(() => app.layout(prefix + "179")!.y > 900);
-    await app.scroll(prefix + "0", 10000);
-    await app.waitUntil(() => app.layout(prefix + "179")!.y < 900);
-    expect(app.layout(prefix + "0")!.y).toBeLessThan(0);
-  });
+test("scroll all the way down a long file", async () => {
+  const app = await openAt("long", 390);
+  await app.waitFor("id:task-workspace-toggle");
+  await app.press("id:task-workspace-toggle");
+  await app.waitFor("label:Files");
+  await app.press("label:Files");
+  await app.waitFor("label:src/util.ts");
+  await app.press("label:src/util.ts");
+  await app.waitFor("id:workspace-file-line-0");
+  // 180 rows, of which the list draws the ones near the viewport: the last one is not drawn
+  // until the reader scrolls to it.
+  expect(app.shows("id:workspace-file-line-179")).toBe(false);
+  await app.scroll("id:workspace-file", 10000);
+  // The rows moved with them, down to the file's last line: no blank pane at the end.
+  await app.waitUntil(() => app.shows("id:workspace-file-line-179"));
+});
+
+test("scroll all the way down a long diff", async () => {
+  const app = await openAt("long", 390);
+  await app.waitFor("id:task-workspace-toggle");
+  await app.press("id:task-workspace-toggle");
+  await app.waitFor("label:src/login.ts");
+  await app.press("label:src/login.ts");
+  await app.waitFor("id:workspace-line-0");
+  // 180 rows of diff, of which the list draws the ones near the viewport: the last row, the
+  // change at the end of the file, is not drawn until the reader gets to it.
+  expect(app.shows("id:workspace-line-179")).toBe(false);
+  await app.scroll("id:workspace-diff", 10000);
+  // Its rows are a press away from the editor, which the test engine cannot drag: the panel's
+  // own step down to the next change takes the reader to the end of the file.
+  await app.press("text:↓");
+  await app.waitFor("text:2/2");
+  // The end of the file is drawn there, and in view: no blank pane at the bottom.
+  await inView(app, "id:workspace-line-179");
+});
 
 test("changes list every checkout, including one where only the second has a change", async () => {
   const app = await openAt("two");
@@ -441,15 +466,18 @@ test("move between changes, jump to the last line and return to that change", as
   await app.waitFor("text:1/2");
   await app.keyboard.press("f7");
   await app.waitFor("text:2/2");
-  await app.waitUntil(() => app.layout("id:workspace-line-179")!.y < 900);
+  // The change they jumped to is drawn, and in view: its last row is the file's 180th line.
+  await inView(app, "id:workspace-line-179");
   await app.press("id:workspace-edit");
   await app.waitFor("label:File contents");
   await app.press("label:Diff");
   await app.waitFor("text:2/2");
-  await app.waitUntil(() => app.layout("id:workspace-line-179")!.y < 900);
+  // Back on the diff, on the change: its rows are drawn again, at the same place.
+  await inView(app, "id:workspace-line-179");
   await app.keyboard.press("shift+f7");
   await app.waitFor("text:1/2");
-  await app.waitUntil(() => app.layout("id:workspace-line-0")!.y > 0);
+  // And the change before it, whose rows are above it in the file.
+  await inView(app, "id:workspace-line-0");
 });
 
 test("returning from a file keeps the directory and the list position", async () => {

@@ -37,6 +37,68 @@ export function content(file: WorkspaceFileView) {
   return file.lines.join("\n") + (file.edit?.finalNewline ? "\n" : "");
 }
 
+/*
+ * What the panel last read, so opening a file or a diff it read before paints in the frame the
+ * reader clicks in: the rows are drawn from here first, and the host is still asked, so a change
+ * on disk replaces them at once. A reading is kept under everything that decides what it reads —
+ * the host, the checkout, the path, the committed snapshot and what it is compared against — so a
+ * hit is the same file and never another; saving, or reading again, drops the ones it changes.
+ * Deliberately memory-only, bounded: the rows of a few files, not a session's whole reading.
+ */
+type Reading = { diff?: WorkspaceDiffView; file?: WorkspaceFileView };
+const READINGS_MAX = 24;
+
+/**
+ * Whether an answer is the one already drawn, row for row: the host sends a fresh value each
+ * time, and drawing it again would rebuild every row on screen to say what was said before.
+ */
+function sameDiff(a: WorkspaceDiffView | undefined, b: WorkspaceDiffView) {
+  if (!a || a.path !== b.path || a.from !== b.from || a.change !== b.change)
+    return false;
+  if (a.binary !== b.binary || a.truncated !== b.truncated) return false;
+  if (a.plus !== b.plus || a.minus !== b.minus) return false;
+  if (a.hunks.length !== b.hunks.length) return false;
+  for (let h = 0; h < a.hunks.length; h++) {
+    const one = a.hunks[h]!;
+    const other = b.hunks[h]!;
+    if (
+      one.oldStart !== other.oldStart ||
+      one.newStart !== other.newStart ||
+      one.oldLines !== other.oldLines ||
+      one.newLines !== other.newLines ||
+      one.heading !== other.heading ||
+      one.lines.length !== other.lines.length
+    )
+      return false;
+    for (let i = 0; i < one.lines.length; i++) {
+      const line = one.lines[i]!;
+      const pair = other.lines[i]!;
+      if (line.kind !== pair.kind || line.text !== pair.text) return false;
+    }
+  }
+  return true;
+}
+
+/** The same, of a file's words. */
+function sameFile(a: WorkspaceFileView | undefined, b: WorkspaceFileView) {
+  if (
+    !a ||
+    a.path !== b.path ||
+    a.kind !== b.kind ||
+    a.truncated !== b.truncated
+  )
+    return false;
+  if ((a.edit?.version ?? "") !== (b.edit?.version ?? "")) return false;
+  if (Boolean(a.edit) !== Boolean(b.edit)) return false;
+  if (a.lines.length !== b.lines.length) return false;
+  for (let i = 0; i < a.lines.length; i++)
+    if (a.lines[i] !== b.lines[i]) return false;
+  return true;
+}
+const readings = new WeakMap<object, Map<string, Reading>>();
+/** Where the reader's eyes were in each of them: the row at the top of its list. */
+const places = new WeakMap<object, Map<string, number>>();
+
 export function createWorkspaceState(
   target: WorkspaceTarget,
   repos: readonly WorkspaceRepo[] = [],
@@ -151,6 +213,39 @@ export function createWorkspaceState(
   const listShown = () => opened() === undefined;
   const scope = () => JSON.stringify([address, asked(), activeStatus()?.path]);
   const cache = () => session.get(scope());
+  const readCache = readings.get(host) ?? new Map<string, Reading>();
+  readings.set(host, readCache);
+  const readPlaces = places.get(host) ?? new Map<string, number>();
+  places.set(host, readPlaces);
+  /** The file exactly: from which host, which checkout, and against which snapshot. */
+  const keyOf = (path: string, committed: string | null, from: string | null) =>
+    JSON.stringify([address, asked(), path, committed, from]);
+  const openedKey = () => {
+    const at = opened();
+    return at ? keyOf(at.path, at.committed ?? null, at.from ?? null) : "";
+  };
+  /** The file an answer was read for: what the panel draws before it asks again. */
+  function remember(key: string, reading: Reading) {
+    readCache.delete(key);
+    readCache.set(key, reading);
+    while (readCache.size > READINGS_MAX)
+      readCache.delete(readCache.keys().next().value!);
+  }
+  /** A file whose bytes changed under its reading: the next opening reads it anew. */
+  function forget(path: string) {
+    for (const key of [...readCache.keys()])
+      if ((JSON.parse(key) as unknown[])[2] === path) readCache.delete(key);
+  }
+  /** The row at the top of the file that is open: where its reader's eyes are. */
+  const place = () => readPlaces.get(openedKey());
+  function rememberPlace(row: number) {
+    const key = openedKey();
+    if (!key || readPlaces.get(key) === row) return;
+    readPlaces.delete(key);
+    readPlaces.set(key, row);
+    while (readPlaces.size > READINGS_MAX)
+      readPlaces.delete(readPlaces.keys().next().value!);
+  }
   function update(value: string) {
     text.set(value);
     const base = file();
@@ -279,6 +374,11 @@ export function createWorkspaceState(
     review.set(group);
     const mine = openedTurn;
     opened.set({ path, from, ...(committed ? { committed } : {}) });
+    const key = keyOf(path, committed ?? null, from);
+    // What this file's diff was when it was last read is on screen in this frame; the answer
+    // still comes, and replaces it if the file changed under it.
+    const known = readCache.get(key)?.diff;
+    if (known) diff.set(known);
     try {
       const answer = await host.call("taskWorkspace", "diff", {
         ...asked(),
@@ -286,7 +386,11 @@ export function createWorkspaceState(
         ...(committed ? { committed } : {}),
         ...(from ? { from } : {}),
       });
-      if (mine === openedTurn) diff.set(answer);
+      if (mine !== openedTurn) return;
+      // The rows on screen are this answer already: keep the ones drawn, and their place.
+      if (sameDiff(known, answer)) return;
+      remember(key, { ...readCache.get(key), diff: answer });
+      diff.set(answer);
     } catch (problem) {
       if (mine === openedTurn) openedFailure.set(problem);
     }
@@ -309,15 +413,20 @@ export function createWorkspaceState(
   async function edit(path: string, at: number) {
     clearOpened();
     const mine = openedTurn;
+    const from = working(path)?.from ?? null;
     line.set(at);
-    opened.set({
-      path,
-      from: working(path)?.from ?? null,
-    });
+    opened.set({ path, from });
+    const key = keyOf(path, null, from);
     const draft = cache()?.get(path);
+    const known = readCache.get(key)?.file;
     if (draft) {
       text.set(draft.text);
       file.set(draft.base);
+    } else if (known) {
+      // The words of the last reading, drawn at once: the editor opens on them, and the
+      // answer below replaces them if the file changed.
+      text.set(content(known));
+      file.set(known);
     }
     try {
       const answer = await host.call("taskWorkspace", "file", {
@@ -332,6 +441,8 @@ export function createWorkspaceState(
         }
         return;
       }
+      remember(key, { ...readCache.get(key), file: answer });
+      if (sameFile(known, answer)) return;
       text.set(content(answer));
       file.set(answer);
     } catch (problem) {
@@ -355,6 +466,8 @@ export function createWorkspaceState(
         issue.set(uiText("workspaceCannotReload"));
         return;
       }
+      forget(current.path);
+      remember(openedKey(), { file: latest });
       file.set(latest);
       update(content(latest));
       disk.set(undefined);
@@ -382,6 +495,8 @@ export function createWorkspaceState(
         text: sent,
       });
       if (!answer.edit) throw new Error(uiText("workspaceReadOnly"));
+      // What was read before the write is not what is on disk now.
+      forget(path);
       // Never erase newer edits, including those made after this panel was remounted.
       if (entries && entries.get(path) === pending) entries.delete(path);
       if (!alive) return;
@@ -442,6 +557,9 @@ export function createWorkspaceState(
       });
       if (!alive) return;
       words.set("");
+      // HEAD moved: the diffs against it are not the ones read before.
+      readCache.clear();
+      readPlaces.clear();
       showToast({ title: uiText("workspaceCommitted", { hash: made.commit }) });
       await read();
     } catch (problem) {
@@ -505,5 +623,7 @@ export function createWorkspaceState(
     split,
     reload,
     showDiff,
+    place,
+    rememberPlace,
   };
 }

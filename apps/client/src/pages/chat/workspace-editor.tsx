@@ -17,7 +17,7 @@ import { FailureLine } from "./workspace-failure";
 import { opensOnDiff, workspaceProblem } from "./workspace-policy";
 import type { WorkspaceState } from "./workspace-state";
 
-function Preview(props: { file: WorkspaceFileView }) {
+function Preview(props: { file: WorkspaceFileView; state?: WorkspaceState }) {
   return (
     <>
       <Label variant="small" tone="muted" style={{ padding: space[8] }}>
@@ -32,7 +32,7 @@ function Preview(props: { file: WorkspaceFileView }) {
         )}
       </Label>
       <If when={props.file.kind === "text"}>
-        <WorkspaceFile file={props.file} />
+        <WorkspaceFile file={props.file} state={props.state} />
       </If>
     </>
   );
@@ -46,10 +46,16 @@ export function WorkspaceEditor(props: { state: WorkspaceState }) {
   const comparing = signal(false);
   const path = () => state.file()!.path;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // The line this editor was opened on, once it has taken the reader there: a file of 8000
+  // lines is split and walked once, not on every render of every keystroke.
+  let taken = "";
   cleanup(() => clearTimeout(timer));
   keymap.bind("mod+s", () => void state.save(), { when: "always" });
   return (
-    <If when={state.file()?.edit} else={<Preview file={state.file()!} />}>
+    <If
+      when={state.file()?.edit}
+      else={<Preview file={state.file()!} state={state} />}
+    >
       <View
         style={{
           ...row,
@@ -142,13 +148,15 @@ export function WorkspaceEditor(props: { state: WorkspaceState }) {
         }}
         style={{ flex: 1, minHeight: 0, fontFamily: monoFontFamily(fonts()) }}
         inputRef={(node) => {
-          if (state.line() <= 1) return;
+          const at = state.line();
+          if (at <= 1 || taken === path() + "#" + at) return;
+          taken = path() + "#" + at;
           timer = setTimeout(() => {
             const lines = state.text().split("\n");
-            const index = Math.min(state.line(), lines.length) - 1;
-            const start = lines
-              .slice(0, index)
-              .reduce((n, s) => n + s.length + 1, 0);
+            const index = Math.min(at, lines.length) - 1;
+            let start = 0;
+            for (let line = 0; line < index; line++)
+              start += lines[line]!.length + 1;
             node.focus();
             node.setSelection(start, start);
           }, 50);
