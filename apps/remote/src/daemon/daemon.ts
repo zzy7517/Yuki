@@ -63,8 +63,15 @@ import type {
   Session,
   SessionOptions,
 } from "@botiverse/oar";
-import type { MachinePlaceOp } from "@eta/client-contracts";
+import type {
+  MachinePlaceOp,
+  RustSessionActivation,
+} from "@eta/client-contracts";
 import type { ProjectFilesOp } from "../project-files";
+import {
+  resolveRustSessionEnv,
+  rustAccelerationPromptNote,
+} from "../rust-acceleration";
 import {
   encodeFrame,
   encodeJson,
@@ -779,7 +786,70 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       command: process.execPath,
       args: [selfPath(), "mcp", "--bridge", entry.bridgeId, "--root", at.root],
     }));
-    const options = machineOptions(given, bridged);
+    const baseOptions: SessionOptions = machineOptions(given, bridged);
+    const rustReq = params.rustAcceleration as
+      | { enabled?: boolean; includePromptHint?: boolean }
+      | undefined;
+    let rustActivation: RustSessionActivation = { status: "off" };
+    let options: SessionOptions = baseOptions;
+    let rustEnvInjected = false;
+    if (rustReq?.enabled === true) {
+      const installation = params.installation as oar.AvailableInstallation;
+      const refused =
+        runtime.sessionCapabilities === undefined
+          ? (runtime.refusedSessionOptions ?? {})
+          : (oar.installedSessionCapabilities(runtime as never, installation)
+              .refusedSessionOptions ?? {});
+      if (refused.env !== undefined) {
+        rustActivation = {
+          status: "runtime_unsupported",
+          reason: refused.env,
+        };
+      } else {
+        const resolved = await resolveRustSessionEnv({
+          toolRoot: at.rustCargoFork,
+          env: process.env,
+        });
+        if (!resolved.ok) {
+          rustActivation = {
+            status: "missing",
+            reason: resolved.reason,
+          };
+        } else {
+          rustEnvInjected = true;
+          rustActivation = {
+            status: "active",
+            version: resolved.version,
+            binaryPath: resolved.binaryPath,
+            pathShadowed: resolved.pathShadowed,
+            loginShellCargoPath: resolved.loginShellCargoPath,
+          };
+          const note =
+            rustReq.includePromptHint !== false &&
+            refused.appendSystemPrompt === undefined &&
+            (resolved.pathShadowed || runtimeId === "codex")
+              ? rustAccelerationPromptNote(
+                  resolved.binaryPath,
+                  resolved.pathShadowed,
+                )
+              : undefined;
+          options = {
+            ...baseOptions,
+            env: {
+              ...resolved.env,
+              ...(baseOptions.env ?? {}),
+            },
+            ...(note === undefined
+              ? {}
+              : {
+                  appendSystemPrompt: baseOptions.appendSystemPrompt
+                    ? `${baseOptions.appendSystemPrompt}\n\n${note}`
+                    : note,
+                }),
+          };
+        }
+      }
+    }
     // The bridges are the daemon's from here, before the CLI starts: its MCP server (this program)
     // may ask for its bridge while the session is still being opened, as one that is resumed waits
     // for the CLI's own readbacks, and a CLI that starts its servers first waits for theirs.
@@ -797,7 +867,32 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     const began = Date.now();
     let session: Session;
     try {
-      session = await runtime.session(params.installation as never, options);
+      try {
+        session = await runtime.session(params.installation as never, options);
+      } catch (error) {
+        if (
+          rustEnvInjected &&
+          baseOptions.env === undefined &&
+          error instanceof oar.UnsupportedOptionError &&
+          error.option === "env"
+        ) {
+          log(
+            "session",
+            "runtime refused env for Rust acceleration; retrying without it",
+            { hostId, runtimeId, message: error.message },
+          );
+          rustActivation = {
+            status: "runtime_unsupported",
+            reason: error.message,
+          };
+          session = await runtime.session(
+            params.installation as never,
+            baseOptions,
+          );
+        } else {
+          throw error;
+        }
+      }
     } catch (error) {
       // Nothing was opened for the bridges: a server that asked for one already is told so.
       for (const each of mcp) {
@@ -884,6 +979,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           placement: session.placement,
           members: membersOf(entry),
           lastSeq: entry.ring.lastSeq,
+          rustAcceleration: rustActivation,
         };
       },
     };
@@ -1700,6 +1796,42 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     "worktree.inspect": worktrees("worktree.inspect"),
     "worktree.leftovers": worktrees("worktree.leftovers"),
     "worktree.removeDead": worktrees("worktree.removeDead"),
+    "rust.status": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.rustStatus(params.checkLatest === true),
+      ),
+    "rust.install": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.rustInstall(
+          typeof params.version === "string" ? params.version : undefined,
+        ),
+      ),
+    "rust.update": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.rustUpdate(
+          typeof params.version === "string" ? params.version : undefined,
+        ),
+      ),
+    "rust.rollback": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.rustRollback(
+          typeof params.version === "string" ? params.version : undefined,
+        ),
+      ),
+    "rust.uninstall": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.rustUninstall(params.removeCache === true),
+      ),
   };
 
   const onRequest = async (

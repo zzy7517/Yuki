@@ -82,7 +82,10 @@ import {
   type SessionOptions,
   type SessionResources,
 } from "@botiverse/oar";
-import type { AgentRuntimeInfo } from "@eta/client-contracts";
+import type {
+  AgentRuntimeInfo,
+  RustSessionActivation,
+} from "@eta/client-contracts";
 import {
   ErrorCode,
   type Attached,
@@ -749,6 +752,7 @@ export class RemoteRuntimes {
   /** A `fresh` ask bumps this so an older probe cannot write over the new one. */
   readonly #tokens = new Map<string, number>();
   readonly #pending = new Map<string, Promise<AgentRuntimeInfo>>();
+  readonly #rustActivations = new Map<string, RustSessionActivation>();
 
   constructor(
     readonly machineId: string,
@@ -789,6 +793,11 @@ export class RemoteRuntimes {
   /** A mirror the host holds for a session of the machine, when it holds one. */
   mirrorOf(sessionId: string): Mirror | undefined {
     return this.#mirrors.get(sessionId);
+  }
+
+  /** Whether Rust build acceleration took effect when the remote daemon opened `sessionId`. */
+  rustActivationOf(sessionId: string): RustSessionActivation | undefined {
+    return this.#rustActivations.get(sessionId);
   }
 
   /** Told when the machine says a session is over there (ended from its page, its process gone, or what it kept of it lost); what it returns stops that. */
@@ -1011,6 +1020,12 @@ export class RemoteRuntimes {
     installation: AvailableInstallation,
     given: SessionOptions,
     hostId: string,
+    extra?: {
+      readonly rustAcceleration?: {
+        readonly enabled: boolean;
+        readonly includePromptHint?: boolean;
+      };
+    },
   ): Promise<Session> {
     const program = this.require();
     // The host's tools do not cross: what crosses is a bridge name, which the machine turns into a
@@ -1043,6 +1058,9 @@ export class RemoteRuntimes {
           installation,
           options,
           mcp: bridges.map(({ name, bridgeId }) => ({ name, bridgeId })),
+          ...(extra?.rustAcceleration === undefined
+            ? {}
+            : { rustAcceleration: extra.rustAcceleration }),
         },
         180_000,
       );
@@ -1079,6 +1097,11 @@ export class RemoteRuntimes {
       started.sessionId,
       bridges.map(({ bridgeId }) => bridgeId),
     );
+    if (started.rustAcceleration !== undefined) {
+      this.#rustActivations.set(started.sessionId, started.rustAcceleration);
+    } else {
+      this.#rustActivations.delete(started.sessionId);
+    }
     if (this.held(started.sessionId)) return await this.#anew(started);
     program.adopt(started.sessionId, started.hostId, false, null);
     const mirror = this.hold(started.sessionId);

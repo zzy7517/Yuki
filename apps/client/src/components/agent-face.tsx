@@ -144,35 +144,3 @@ export function AgentFace(props: {
     </If>
   );
 }
-
-/**
- * The user's own face ("Me"): two eyes on a neutral disc. The routine report's feedback thread draws it.
- * @public
- */
-export function UserFace(props: { size?: number }) {
-  const c = colors();
-  const size = () => props.size ?? 20;
-  const eye = (left: number) => ({
-    position: "absolute" as const,
-    left: size() * left,
-    top: size() * 0.4,
-    width: Math.max(1, Math.round(size() * 0.12)),
-    height: Math.max(1, Math.round(size() * 0.2)),
-    backgroundColor: c().ink,
-  });
-  return (
-    <View
-      accessibilityElementsHidden
-      style={{
-        width: size(),
-        height: size(),
-        borderRadius: size() / 2,
-        backgroundColor: c().strong,
-        flexShrink: 0,
-      }}
-    >
-      <View style={eye(0.3)} />
-      <View style={eye(0.58)} />
-    </View>
-  );
-}

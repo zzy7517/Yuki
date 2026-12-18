@@ -25,8 +25,10 @@
  */
 import {
   MAX_PROJECT_DESCRIPTION,
+  RUST_ACCELERATION_MODES,
   type ProjectDirectoryView,
   type ProjectView,
+  type RustAccelerationMode,
 } from "@eta/client-contracts";
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, sep } from "node:path";
@@ -73,6 +75,8 @@ export interface ProjectRecord {
   leaderAgentId: string | null;
   /** Whether the agents of the project are told, at the start of a turn of their own, of the task reports they have not seen. */
   shareReports: boolean;
+  /** Project-level Rust build acceleration override: inherit host setting, enable, or disable. */
+  rustAcceleration: RustAccelerationMode;
   archived: boolean;
   /** What the user wrote about the project, for the agents that work in it; "" is nothing. */
   description: string;
@@ -85,7 +89,7 @@ export interface ProjectRecord {
 }
 
 const COLUMNS =
-  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports";
+  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports, rust_acceleration";
 
 const DIRECTORY_COLUMNS = "id, machine_id, path, git, created_at, updated_at";
 
@@ -120,6 +124,11 @@ function recordOf(row: Row, directories: DirectoryRecord[]): ProjectRecord {
     ownerAgentId: (row.owner_agent_id as string | null) ?? null,
     leaderAgentId: (row.leader_agent_id as string | null) ?? null,
     shareReports: Number(row.share_reports) === 1,
+    rustAcceleration:
+      row.rust_acceleration === "enabled" ||
+      row.rust_acceleration === "disabled"
+        ? row.rust_acceleration
+        : "inherit",
     archived: Number(row.archived) === 1,
     description: (row.description as string | null) ?? "",
     directories,
@@ -230,6 +239,10 @@ interface ProjectsOptions {
   git?: string;
   /** What a directory is to git; the machine's git is asked unless a test answers. */
   probe?: Probe;
+}
+
+function isRustAccelerationMode(value: string): value is RustAccelerationMode {
+  return RUST_ACCELERATION_MODES.some((mode) => mode === value);
 }
 
 export class Projects {
@@ -845,10 +858,22 @@ export class Projects {
       description?: string;
       archived?: boolean;
       shareReports?: boolean;
+      rustAcceleration?: string;
     },
   ): ProjectRecord {
     const current = this.require(id);
-    if (change.shareReports !== undefined) this.#checkEditable(current);
+    if (
+      change.shareReports !== undefined ||
+      change.rustAcceleration !== undefined
+    )
+      this.#checkEditable(current);
+    const requested = change.rustAcceleration;
+    if (requested !== undefined && !isRustAccelerationMode(requested)) {
+      throw new Refusal(
+        "invalid_rust_acceleration",
+        `rustAcceleration must be one of ${RUST_ACCELERATION_MODES.join(", ")}`,
+      );
+    }
     const name = change.name?.trim();
     if (change.name !== undefined && name === "")
       throw new Refusal("name_required", "a project needs a name");
@@ -867,19 +892,22 @@ export class Projects {
       archived: change.archived ?? current.archived,
     };
     const shareReports = change.shareReports ?? current.shareReports;
+    const rustAcceleration = requested ?? current.rustAcceleration;
     if (
       next.name === current.name &&
       next.description === current.description &&
       next.archived === current.archived &&
-      shareReports === current.shareReports
+      shareReports === current.shareReports &&
+      rustAcceleration === current.rustAcceleration
     )
       return current;
     this.#store.run(
-      "UPDATE project SET name = ?, description = ?, archived = ?, share_reports = ?, updated_at = ? WHERE id = ?",
+      "UPDATE project SET name = ?, description = ?, archived = ?, share_reports = ?, rust_acceleration = ?, updated_at = ? WHERE id = ?",
       next.name,
       next.description,
       next.archived ? 1 : 0,
       shareReports ? 1 : 0,
+      rustAcceleration,
       this.#now(),
       id,
     );
@@ -1242,6 +1270,7 @@ export class Projects {
           ? (input.leaderAgentId ?? this.#homeLeader())
           : null,
       shareReports: false,
+      rustAcceleration: "inherit",
       archived: false,
       description: input.description,
       directories: [],
@@ -1328,6 +1357,7 @@ export class Projects {
       ownerAgentId: record.ownerAgentId,
       leaderAgentId: record.leaderAgentId,
       shareReports: record.shareReports,
+      rustAcceleration: record.rustAcceleration,
       archived: record.archived,
       // Not yet asked reads as no: the answer comes with the next list.
       git: primary?.git === true,

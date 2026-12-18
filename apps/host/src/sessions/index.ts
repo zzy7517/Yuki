@@ -61,12 +61,15 @@ import type {
   ContextReading,
   GenerationRate,
   MemberSpend,
+  RustSessionActivation,
   ThinkingLevel,
   TranscriptSection,
   Usage,
   ViewCore,
   ViewMessageRow,
 } from "@eta/client-contracts";
+import { rustAccelerationPromptNote } from "@yuki/remote/rust-acceleration";
+import type { ProjectRustResolution } from "../rust-acceleration";
 import type { AgentSnapshot } from "../agents";
 import type { Wire } from "../pipe/wire-service";
 import { charge, reconcileRequests } from "../usage/requests";
@@ -515,6 +518,8 @@ interface Kept {
   endTurnProcessesOnAbort: boolean;
   /** Extra project directories, when the runtime accepts them. */
   additionalDirectories: boolean;
+  /** Session-level environment overrides (e.g. Rust build acceleration), when the runtime accepts them. */
+  env: boolean;
 }
 
 /** Where a held input landed when it was asked to go now. */
@@ -607,6 +612,10 @@ export class Live {
   chat: string | null = null;
   /** The directories besides its own the runtime was opened with: a turn with others reopens it. */
   readonly directories: readonly string[];
+  /** Signature of the Rust acceleration setting/binary this process was opened with. */
+  readonly rustSignature: string;
+  /** Actual Rust acceleration status observed when this session process opened. */
+  readonly rustActivation: RustSessionActivation;
   readonly nativeChildren = new NativeChildren();
   readonly children = new Children(() => {
     this.#onChange(this);
@@ -750,9 +759,13 @@ export class Live {
     onAsk?: ((ask: ChatAsk | null) => void) | undefined;
     /** The directories besides `cwd` the runtime opened with (`additionalDirectories`). */
     directories?: readonly string[] | undefined;
+    rustSignature?: string | undefined;
+    rustActivation?: RustSessionActivation | undefined;
   }) {
     this.record = options.record;
     this.directories = [...(options.directories ?? [])];
+    this.rustSignature = options.rustSignature ?? "off";
+    this.rustActivation = options.rustActivation ?? { status: "off" };
     this.#tools = options.tools;
     this.session = options.session;
     this.resumed = options.resumed;
@@ -1866,6 +1879,10 @@ export class Sessions {
         },
       ) => Promise<TaskToolServer | undefined>)
     | undefined;
+  readonly #rustAcceleration:
+    | ((record: SessionRecord) => Promise<ProjectRustResolution>)
+    | undefined;
+  readonly #rustActivations = new Map<string, RustSessionActivation>();
 
   constructor(
     store: Store,
@@ -1893,6 +1910,10 @@ export class Sessions {
             },
           ) => Promise<TaskToolServer | undefined>)
         | undefined;
+      /** Resolve optional per-session Rust build acceleration (huacnlee/cargo) for `record`. */
+      rustAcceleration?:
+        | ((record: SessionRecord) => Promise<ProjectRustResolution>)
+        | undefined;
     },
   ) {
     this.#store = store;
@@ -1906,6 +1927,22 @@ export class Sessions {
     this.#pricing = options.pricing ?? new PriceCatalog();
     this.#onUsage = options.onUsage;
     this.#conversationTools = options.conversationTools;
+    this.#rustAcceleration = options.rustAcceleration;
+  }
+
+  /** Actual Rust acceleration status observed for `sessionId` when it last opened. */
+  rustActivationOf(sessionId: string): RustSessionActivation | undefined {
+    return (
+      this.#live.get(sessionId)?.rustActivation ??
+      this.#rustActivations.get(sessionId)
+    );
+  }
+
+  async #resolveRust(record: SessionRecord): Promise<ProjectRustResolution> {
+    if (record.purpose === "naming" || this.#rustAcceleration === undefined) {
+      return { desired: false, signature: "off" };
+    }
+    return await this.#rustAcceleration(record);
   }
 
   // Bound by the product once the conversation store is ready. Shared
@@ -2562,17 +2599,21 @@ export class Sessions {
     turn?: TurnOpen,
   ): Promise<Live> {
     const leader = this.isLeader(record) || turn?.restrictFork === true;
+    const rust = await this.#resolveRust(record);
     const open = this.#live.get(record.id);
     if (open !== undefined) {
-      // The same conversation to the runtime, in other directories: a turn may only work where
-      // its own chat does, so the process is let go and the conversation opened again there.
+      // The same conversation to the runtime, in other directories or under a changed Rust
+      // toolchain configuration: release the old process and reopen/resume with the new one.
       if (
         !open.gone &&
         (open.leader !== leader ||
-          !sameDirectories(open.directories, turn?.additionalDirectories))
+          !sameDirectories(open.directories, turn?.additionalDirectories) ||
+          open.rustSignature !== rust.signature)
       ) {
         this.#warn(
-          `[sessions] the role or working directories changed; ${record.runtime} is opened again there`,
+          open.rustSignature !== rust.signature
+            ? `[sessions] Rust build acceleration configuration changed; ${record.runtime} is opened again with the updated toolchain`
+            : `[sessions] the role or working directories changed; ${record.runtime} is opened again there`,
         );
         await this.#letGo(open);
       } else {
@@ -2598,6 +2639,7 @@ export class Sessions {
       turn?.hostQuestions === true,
       turn?.onAsk,
       turn?.additionalDirectories ?? [],
+      rust,
       turn,
     ).finally(() => this.#opening.delete(record.id));
     this.#opening.set(record.id, started);
@@ -3618,6 +3660,7 @@ export class Sessions {
     hostQuestions: boolean,
     onAsk: ((ask: ChatAsk | null) => void) | undefined,
     directories: readonly string[],
+    rust: ProjectRustResolution,
     request?: TurnOpen,
   ): Promise<Live> {
     // A process being let go still holds the conversation: the next one waits for it to be gone.
@@ -3678,10 +3721,15 @@ export class Sessions {
       leader,
       hostQuestions,
       directories,
+      rust,
       request,
     );
     let record = first;
-    let started: { session: Session; instructed: boolean };
+    let started: {
+      session: Session;
+      instructed: boolean;
+      rustActivation: RustSessionActivation;
+    };
     try {
       try {
         started = await this.#startSession(
@@ -3690,6 +3738,7 @@ export class Sessions {
           options,
           askEffort,
           record,
+          rust,
         );
       } catch (error) {
         if (record.nativeId === null || !isUnlistedResume(error))
@@ -3709,6 +3758,7 @@ export class Sessions {
           leader,
           hostQuestions,
           directories,
+          rust,
         );
         started = await this.#startSession(
           runtime,
@@ -3716,6 +3766,7 @@ export class Sessions {
           afresh,
           askEffort,
           record,
+          rust,
         );
       }
     } catch (error) {
@@ -3750,6 +3801,8 @@ export class Sessions {
       remote: remote !== null,
       images: options.images,
       directories,
+      rustSignature: rust.signature,
+      rustActivation: started.rustActivation,
       ...(onAsk === undefined ? {} : { onAsk }),
       ...(remote === null
         ? {}
@@ -3765,6 +3818,7 @@ export class Sessions {
       record.id,
     );
     this.#live.set(record.id, live);
+    this.#rustActivations.set(record.id, started.rustActivation);
     this.#changed(record.id);
     if (live.resumed) await this.reconcile(record, null, remote, session);
     // A resumed session may already have a goal. The report arrives as `goal_changed`.
@@ -3801,12 +3855,16 @@ export class Sessions {
     leader: boolean,
     hostQuestions: boolean,
     directories: readonly string[],
+    rust: ProjectRustResolution,
     request?: TurnOpen,
   ): {
     build: (kept: Kept) => SessionOptions;
     instructed: boolean;
     /** Whether a prompt on this runtime may carry images. */
     images: boolean;
+    initialRustActivation: RustSessionActivation;
+    /** Whether `env` was added solely for optional Rust acceleration (safe to drop on refusal). */
+    canDropRustEnv: boolean;
   } {
     const refused = refusalsOf(runtime, installation);
     // A task's session that would be opened without its tools could never report: it is not opened.
@@ -3830,9 +3888,55 @@ export class Sessions {
       refused.name === undefined && !this.#titles?.followsSession(record)
         ? sessionName(name)
         : undefined;
+    // Resolve local Rust acceleration activation up front; remote sessions resolve on the SSH host.
+    let localRustEnv: Readonly<Record<string, string>> | undefined;
+    let localRustNote: string | undefined;
+    let initialRustActivation: RustSessionActivation = { status: "off" };
+    if (rust.desired && !(runtime instanceof ThinRuntime)) {
+      if (refused.env !== undefined) {
+        initialRustActivation = {
+          status: "runtime_unsupported",
+          reason: refused.env,
+        };
+        this.#warn(
+          `[sessions] ${record.runtime} does not support session env (${refused.env}); opening without Rust build acceleration`,
+        );
+      } else if (!rust.local?.ok) {
+        initialRustActivation = {
+          status: "missing",
+          reason:
+            rust.local?.reason ??
+            "huacnlee/cargo is not installed on this host",
+        };
+        this.#warn(
+          `[sessions] Rust build acceleration requested but unavailable: ${initialRustActivation.reason}`,
+        );
+      } else {
+        localRustEnv = rust.local.env;
+        initialRustActivation = {
+          status: "active",
+          version: rust.local.version,
+          binaryPath: rust.local.binaryPath,
+          pathShadowed: rust.local.pathShadowed,
+          loginShellCargoPath: rust.local.loginShellCargoPath,
+        };
+        if (
+          record.purpose !== "naming" &&
+          refused.appendSystemPrompt === undefined &&
+          (rust.local.pathShadowed || record.runtime === "codex")
+        ) {
+          localRustNote = rustAccelerationPromptNote(
+            rust.local.binaryPath,
+            rust.local.pathShadowed,
+          );
+        }
+      }
+    }
     return {
       instructed,
       images: declaredImages(runtime, installation),
+      initialRustActivation,
+      canDropRustEnv: localRustEnv !== undefined && !leader,
       build: (kept) => {
         const model = modelForLaunch(record.model, agent.model);
         // SSH tasks can be reattached after a restart. Keep their questions
@@ -3847,6 +3951,21 @@ export class Sessions {
           tools?.server,
           leader ? [] : (this.#mcp?.serversFor(agent.id, record.runtime) ?? []),
         );
+        const leaderExtra = leader
+          ? leaderOptions(record.runtime, refused, asks)
+          : undefined;
+        const env =
+          kept.env && localRustEnv !== undefined
+            ? { ...localRustEnv, ...(leaderExtra?.env ?? {}) }
+            : leaderExtra?.env;
+        const systemParts = [
+          ...(kept.appendSystemPrompt && instructed ? [instructions] : []),
+          ...(kept.appendSystemPrompt && kept.env && localRustNote !== undefined
+            ? [localRustNote]
+            : []),
+        ];
+        const appendSystemPrompt =
+          systemParts.length > 0 ? systemParts.join("\n\n") : undefined;
         return {
           cwd: record.cwd,
           ...(model === null ? {} : { model }),
@@ -3866,9 +3985,7 @@ export class Sessions {
           // Told on every open, continued or not: a continued conversation that is not told keeps
           // the words only until its next compaction, and then forgets them — unless the runtime
           // declares the saved ones stay (`keeps`), or answered that it would not take them.
-          ...(kept.appendSystemPrompt && instructed
-            ? { appendSystemPrompt: instructions }
-            : {}),
+          ...(appendSystemPrompt === undefined ? {} : { appendSystemPrompt }),
           ...(label === undefined ? {} : { name: label }),
           ...(mcpServers.length === 0 ? {} : { mcpServers }),
           ...(asks ? { userQuestions: "host" as const } : {}),
@@ -3887,11 +4004,12 @@ export class Sessions {
           refused.additionalDirectories === undefined
             ? { additionalDirectories: directories }
             : {}),
-          ...(leader
-            ? leaderOptions(record.runtime, refused, asks)
+          ...(leaderExtra !== undefined
+            ? leaderExtra
             : disallowed === undefined
               ? {}
               : { disallowedTools: disallowed }),
+          ...(env === undefined ? {} : { env }),
         };
       },
     };
@@ -3910,15 +4028,37 @@ export class Sessions {
       build: (kept: Kept) => SessionOptions;
       /** Whether the instructions were this open's to give at all. */
       instructed: boolean;
+      initialRustActivation: RustSessionActivation;
+      canDropRustEnv: boolean;
     },
     effort: string | undefined,
     record: SessionRecord,
-  ): Promise<{ session: Session; instructed: boolean }> {
+    rust: ProjectRustResolution,
+  ): Promise<{
+    session: Session;
+    instructed: boolean;
+    rustActivation: RustSessionActivation;
+  }> {
     // On an SSH machine the session is the machine's, opened for this record of it by name.
+    const remoteRust =
+      rust.desired && runtime instanceof ThinRuntime
+        ? {
+            rustAcceleration: {
+              enabled: true,
+              includePromptHint: record.purpose !== "naming",
+            },
+          }
+        : undefined;
     const open =
       runtime instanceof ThinRuntime
         ? (built: SessionOptions) =>
-            runtime.runtimes.open(runtime, installation, built, record.id)
+            runtime.runtimes.open(
+              runtime,
+              installation,
+              built,
+              record.id,
+              remoteRust,
+            )
         : (built: SessionOptions) => runtime.session(installation, built);
     const kept: Kept = {
       effort: true,
@@ -3927,14 +4067,48 @@ export class Sessions {
       goals: true,
       endTurnProcessesOnAbort: true,
       additionalDirectories: true,
+      env: true,
     };
+    let rustActivation = options.initialRustActivation;
     for (;;) {
       try {
+        const session = await open(options.build(kept));
+        if (runtime instanceof ThinRuntime) {
+          rustActivation =
+            runtime.runtimes.rustActivationOf(session.id) ??
+            (rust.desired
+              ? {
+                  status: "missing",
+                  reason:
+                    "Remote daemon did not report Rust build acceleration status.",
+                }
+              : { status: "off" });
+        }
         return {
-          session: await open(options.build(kept)),
+          session,
           instructed: options.instructed && kept.appendSystemPrompt,
+          rustActivation,
         };
       } catch (error) {
+        // The runtime does not accept session-level env overrides: fall back to the default
+        // toolchain cleanly without failing the session, and record the refusal honestly.
+        // Never drop `env` when it carries mandatory Leader launch restrictions (`!canDropRustEnv`).
+        const refusedEnv =
+          options.canDropRustEnv &&
+          kept.env &&
+          error instanceof UnsupportedOptionError &&
+          error.option === "env";
+        if (refusedEnv) {
+          kept.env = false;
+          rustActivation = {
+            status: "runtime_unsupported",
+            reason: error.message,
+          };
+          this.#warn(
+            `[sessions] ${record.runtime} refused session env; opening without Rust build acceleration`,
+          );
+          continue;
+        }
         // The model does not take the level (its list was stale, or it said nothing): the turn runs
         // on the model's own default rather than not at all.
         const refusedEffort =

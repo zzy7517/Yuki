@@ -4,11 +4,12 @@
 
 客户端观感、组件与文案的决定仍写在 [`docs/DESIGN.md`](../DESIGN.md) §17。两边交叉时，在 §17 的那一行链到这里的编号。
 
-| 编号                                          | 标题                                                              | 状态                                            |
-| --------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------- |
-| [0001](0001-default-steer-while-running.md)   | 群聊与任务聊天：运行中默认 steering                               | Accepted                                        |
-| [0002](0002-task-conversations.md)            | 任务与普通单聊共用会话执行流程                                    | Accepted                                        |
-| [0003](0003-project-directories.md)           | 群聊和任务归属一个项目，工作目录可以有多个                        | Accepted；其中「群聊 / 单聊」的分法被 0004 取代 |
-| [0004](0004-project-leader-shared-context.md) | 项目只有一位 Leader，聊天是话题，智能体在一个项目里共用一份上下文 | Accepted。单聊规则见 0005                       |
-| [0005](0005-project-agent-chats.md)           | 项目内每位智能体一条单聊，使用项目的全部目录                      | Accepted                                        |
-| [0006](0006-desktop-sidebar-tasks.md)         | 桌面侧栏以全局 Leader 代替「聊天」，收件箱默认展示两条            | Accepted                                        |
+| 编号                                             | 标题                                                                  | 状态                                            |
+| ------------------------------------------------ | --------------------------------------------------------------------- | ----------------------------------------------- |
+| [0001](0001-default-steer-while-running.md)      | 群聊与任务聊天：运行中默认 steering                                   | Accepted                                        |
+| [0002](0002-task-conversations.md)               | 任务与普通单聊共用会话执行流程                                        | Accepted                                        |
+| [0003](0003-project-directories.md)              | 群聊和任务归属一个项目，工作目录可以有多个                            | Accepted；其中「群聊 / 单聊」的分法被 0004 取代 |
+| [0004](0004-project-leader-shared-context.md)    | 项目只有一位 Leader，聊天是话题，智能体在一个项目里共用一份上下文     | Accepted。单聊规则见 0005                       |
+| [0005](0005-project-agent-chats.md)              | 项目内每位智能体一条单聊，使用项目的全部目录                          | Accepted                                        |
+| [0006](0006-desktop-sidebar-tasks.md)            | 桌面侧栏以全局 Leader 代替「聊天」，收件箱默认展示两条                | Accepted                                        |
+| [0007](0007-rust-worktree-build-acceleration.md) | Rust 跨 Worktree 构建加速：私有目录托管 `huacnlee/cargo` 与会话级注入 | Accepted                                        |

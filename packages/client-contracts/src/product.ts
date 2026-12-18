@@ -17,6 +17,7 @@ import type { ChatAnswer } from "./ask";
 import type { ThinkingLevel } from "./data";
 import type { DaemonInstall } from "./link";
 import { OPERATION_ACTIONS } from "./operations";
+import type { RustAccelerationMode } from "./rust-acceleration";
 
 /* ------------------------------------------------------------------ views */
 
@@ -194,6 +195,12 @@ export interface ProjectView {
    * reports they have not seen. Off by default. Absent from an older host.
    */
   shareReports?: boolean;
+  /**
+   * Project-level Rust build acceleration override (`inherit` follows its host,
+   * `enabled` forces it on when installed, `disabled` forces stock Cargo).
+   * Absent from an older host.
+   */
+  rustAcceleration?: RustAccelerationMode;
   /**
    * The project's main chat: the one a click on the project opens, with the Leader. Null until
    * its first message creates it. Absent from an older host.
@@ -1365,6 +1372,8 @@ export interface ProjectArgs {
     archived?: boolean;
     /** Whether the project's agents are told of task reports they have not seen. */
     shareReports?: boolean;
+    /** Project-level Rust build acceleration mode: inherit host setting, enable, or disable. */
+    rustAcceleration?: RustAccelerationMode;
   };
   createEmpty: { name: string; machineId?: string; leaderAgentId?: string };
   /**

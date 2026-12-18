@@ -25,6 +25,7 @@ export * from "./providers";
 export * from "./routines";
 export * from "./run";
 export * from "./runtime-inventory";
+export * from "./rust-acceleration";
 export * from "./skill-files";
 export * from "./skill-library";
 export * from "./system-notice";
