@@ -478,6 +478,12 @@ function runTools(
           target.id,
           `[Worker #${source.number} → #${target.number}, not a user instruction]\n${body}`,
           actor,
+          {
+            data: {
+              taskRole: "worker",
+              sourceTaskNumber: source.number,
+            },
+          },
         );
         return `Message posted to #${target.number}.`;
       } catch (error) {
@@ -541,7 +547,8 @@ function runTools(
     }),
     async handler(input) {
       try {
-        runner.requireGoing(workingRun(), "the comment was not posted");
+        const run = workingRun();
+        runner.requireGoing(run, "the comment was not posted");
         const archived = archivedNotice.before(who.taskId);
         // Your own comment is not sent back to you, and does not wake the task either.
         await board.postMessage(
@@ -550,6 +557,10 @@ function runTools(
           actor,
           {
             deliver: false,
+            data: {
+              taskRole: "executor",
+              progressForRunId: run.id,
+            },
           },
         );
         return `Commented on #${taskOf(who.taskId).number}.${archived?.after() ?? ""}`;

@@ -1,7 +1,12 @@
-import type { MemberView, MessageView } from "@eta/client-contracts";
+import type {
+  GlobalLeaderView,
+  MemberView,
+  MessageView,
+} from "@eta/client-contracts";
 import type { JSX, ListRef, ViewRef } from "nsh";
 import type { ReadingPosition } from "../../services/chat-cache";
 import type { DeliveryActions } from "./composer-delivery";
+import type { TaskRoleContext } from "./task-role";
 import { isCaptainOutcome } from "@eta/client-contracts";
 import {
   cleanup,
@@ -69,6 +74,12 @@ export function ConversationTimeline(props: {
   additions: Map<string, MessageView[]>;
   /** Inserts drawn between a reply's processes, by that reply's id. */
   processInserts?: Map<string, MessageView[]>;
+  /** Mid-run executor progress reports drawn in true chronological order, by reply id. */
+  processProgress?: Map<string, MessageView[]>;
+  /** Map from folded message id (insert or progress note) to the visible row id that holds it. */
+  foldedTo?: Map<string, string>;
+  /** Task role context (executor and leader ids), when rendered inside a task conversation. */
+  taskContext?: TaskRoleContext;
   /** The reader's messages on their way, by row id: the rows at the end not taken by the host yet. */
   deliveries?: Map<string, { failure?: string } & DeliveryActions>;
   /**
@@ -168,6 +179,28 @@ export function ConversationTimeline(props: {
     props.rows.filter((message) => !isCaptainOutcome(message)),
   );
   const sameFailures = computed(() => sameFailureAsNext(rows()));
+  const taskContext = computed((): TaskRoleContext | undefined => {
+    if (props.taskContext !== undefined) return props.taskContext;
+    const taskReply = rows().find(
+      (message) =>
+        typeof message.data.taskRunId === "string" ||
+        typeof message.data.taskRole === "string",
+    );
+    if (!taskReply) return undefined;
+    const globalLeader = host.section<GlobalLeaderView | null>(
+      "conversations",
+      "globalLeader",
+    );
+    const leaderIds = [
+      globalLeader?.agentId,
+      ...host.projects().map((one) => one.leaderAgentId),
+    ].filter((id): id is string => typeof id === "string" && id.length > 0);
+    return {
+      isTask: true,
+      executorId: props.members[0]?.agentId ?? taskReply.agentId ?? null,
+      leaderIds: [...new Set(leaderIds)],
+    };
+  });
   // The owning conversation is keyed by id. Always read the current row. Once it is a task card
   // (confirmed here, whose row update may come before the reply, or in another window) the form
   // has nothing left to confirm and closes; the card itself is the way to the task.
@@ -305,11 +338,15 @@ export function ConversationTimeline(props: {
     const target = props.target;
     locating = id;
     untracked(async () => {
-      if (!rows().some((row) => row.id === id)) await props.locate?.(id);
+      const resolveRowId = (targetId: string) =>
+        props.foldedTo?.get(targetId) ?? targetId;
+      if (!rows().some((row) => row.id === resolveRowId(id)))
+        await props.locate?.(id);
       setTimeout(() => {
         if (disposed || target !== props.target || locating !== id) return;
         locating = undefined;
-        const index = rows().findIndex((row) => row.id === id);
+        const resolved = resolveRowId(id);
+        const index = rows().findIndex((row) => row.id === resolved);
         if (index >= 0) {
           props.onAtEnd?.(false);
           transcriptList?.scrollToIndex({
@@ -599,6 +636,8 @@ export function ConversationTimeline(props: {
                   registerAction={registerAction}
                   additions={props.additions.get(message().id) ?? []}
                   inserts={props.processInserts?.get(message().id) ?? []}
+                  progress={props.processProgress?.get(message().id) ?? []}
+                  taskContext={taskContext()}
                   canInsert={
                     host.state().status === "open" &&
                     props.writable !== false &&

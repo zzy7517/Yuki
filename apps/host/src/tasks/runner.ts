@@ -662,7 +662,7 @@ export class TaskRunner implements TaskRuns {
       task.id,
       body,
       { kind: "agent", agentId },
-      { wake: false },
+      { wake: false, data: { taskRole: "reviewer" } },
     );
     live.reported = true;
     this.#deps.runs.reported(run.id);

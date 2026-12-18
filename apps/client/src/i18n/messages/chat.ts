@@ -476,6 +476,8 @@ export const chatMessages = {
   yourMessage: ["Your message", "你的消息"],
   insertedMessage: ["Inserted message", "插话"],
   replyOf: ["{{name}}'s reply", "{{name}} 的回复"],
+  taskRoleLeader: ["Leader", "Leader"],
+  taskRoleExecutor: ["Executor", "执行者"],
   saveFile: ["Save {{name}} · {{size}}", "保存 {{name}} · {{size}}"],
   fileSaved: ["Saved {{name}}", "已保存 {{name}}"],
   fileSaveFailed: ["Couldn't save {{name}}", "无法保存 {{name}}"],

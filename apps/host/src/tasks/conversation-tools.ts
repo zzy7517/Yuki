@@ -1105,17 +1105,43 @@ export function conversationTools(
     ),
     async handler(input) {
       try {
-        conversation();
+        const chat = conversation();
         const task = taskOf(stringOf(input, "task") ?? "");
         const body = stringOf(input, "body") ?? "";
         if (body.trim() === "") throw new Error("a comment needs some text");
         const asked = askedDelivery(stringOf(input, "delivery"));
         const archived = archivedNotice.before(task.id);
+        const currentProject = deps.projects.get(chat.projectId);
+        const door = deps.globalLeader?.() ?? null;
+        const led = projectsLedBy(
+          {
+            agentId: who.agentId,
+            project: currentProject,
+            conversationId: chat.id,
+          },
+          door,
+          deps.projects.list(),
+        );
+        const taskProject =
+          task.projectId === null
+            ? undefined
+            : deps.projects.get(task.projectId);
+        const isLeader =
+          (door !== null &&
+            door.agentId === who.agentId &&
+            door.conversationId === chat.id) ||
+          (led !== undefined &&
+            (task.projectId === null ||
+              led.some((one) => one.id === task.projectId))) ||
+          taskProject?.leaderAgentId === who.agentId;
         await board.postMessage(
           task.id,
           body,
           { kind: "agent", agentId: who.agentId },
-          { delivery: asked },
+          {
+            delivery: asked,
+            ...(isLeader ? { data: { taskRole: "leader" } } : {}),
+          },
         );
         return `Commented on #${task.number} in your name${asked === "steer" ? "" : ` (${asked})`}.${archived?.after() ?? ""}`;
       } catch (error) {

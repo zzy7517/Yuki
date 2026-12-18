@@ -79,6 +79,7 @@ import {
   waitingProposals,
 } from "./conversation-panel";
 import { ConversationTimeline } from "./conversation-timeline";
+import type { TaskRoleContext } from "./task-role";
 import { createConversationState } from "./conversation-state";
 import { InsertMessage } from "./insert-message";
 import { InviteAgents, StewardMenu } from "./members";
@@ -327,6 +328,27 @@ export function Conversation(props: {
       new Map(host.projects().map((one) => [one.id, one])),
     );
   const isMain = () => (info()?.isMain ?? summary()?.isMain) === true;
+  const taskContext = computed((): TaskRoleContext | undefined => {
+    if (!props.access) return undefined;
+    const taskProject = project();
+    const globalLeader = host.section<GlobalLeaderView | null>(
+      "conversations",
+      "globalLeader",
+    );
+    const leaderIds = [
+      taskProject?.leaderAgentId,
+      globalLeader?.agentId,
+    ].filter((id): id is string => typeof id === "string" && id.length > 0);
+    return {
+      isTask: true,
+      executorId:
+        members()[0]?.agentId ??
+        info()?.stewardId ??
+        summary()?.stewardId ??
+        null,
+      leaderIds: [...new Set(leaderIds)],
+    };
+  });
   /** Every agent that can be named here (a project's chat on this host): those on the project's
    * machine, each with the other topic of the project it works in just now, if it does. */
   const addressable = computed((): AddressableAgent[] | undefined => {
@@ -1047,6 +1069,9 @@ export function Conversation(props: {
                 rows={indexed().rows}
                 additions={indexed().additions}
                 processInserts={indexed().processInserts}
+                processProgress={indexed().processProgress}
+                foldedTo={indexed().foldedTo}
+                taskContext={taskContext()}
                 deliveries={deliveryRows()}
                 sendingId={ownNewest()}
                 recipients={indexed().recipients}

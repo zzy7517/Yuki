@@ -1774,6 +1774,138 @@ describe("a task's run", () => {
     }
   });
 
+  it("tags executor progress comments, user steers, and same-ID Leader steers with stable roles and reply ids without disrupting execution", async () => {
+    const afterFirstReport = latch();
+    const afterBothSteers = latch();
+    const ada = model(async (turn, tools) => {
+      const first = await served(tools).call("comment_task", {
+        body: "Initial report from executor.",
+      });
+      expect(first.refused).toBe(false);
+      afterFirstReport.open();
+      await see(
+        turn,
+        () => turn.steered.length >= 2,
+        "user and same-ID Leader steers",
+      );
+      const second = await served(tools).call("comment_task", {
+        body: "Second report after steers.",
+      });
+      expect(second.refused).toBe(false);
+      afterBothSteers.open();
+      await finishes("Final summary after optimization.")(turn, tools);
+    });
+    const { world, agent, task } = await yard({
+      runtimes: [claude(ada.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({
+        title: "Investigate slow queries",
+        description: "Check Prometheus metrics.",
+      });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      const run = await runIs(world, made.id, "running");
+      await turnUnderWay(world, run.sessionId!);
+      await afterFirstReport.wait;
+
+      const replyRow = world
+        .timeline(chat)
+        .find((row) => row.data.taskRunId === run.id)!;
+      expect(replyRow.data).toMatchObject({
+        taskRunId: run.id,
+        taskRole: "executor",
+      });
+
+      const firstReportRow = world
+        .timeline(chat)
+        .find((row) => row.text === "Initial report from executor.")!;
+      expect(firstReportRow.agentId).toBe(agent.id);
+      expect(firstReportRow.data).toMatchObject({
+        taskRole: "executor",
+        progressForRunId: run.id,
+        progressForReplyId: replyRow.id,
+      });
+      expect(firstReportRow.data.joined).toBeUndefined();
+
+      // User inserts a follow-up question while the run keeps working.
+      const userSteer = await world.send({
+        conversationId: chat,
+        text: "Why did this happen? Can you optimize it?",
+      });
+      expect(userSteer.joined).toEqual([agent.id]);
+      expect(userSteer.message.data).toMatchObject({
+        joined: [agent.id],
+        joinedReplies: { [agent.id]: replyRow.id },
+        woke: [],
+      });
+
+      // Same-ID Leader inserts an instruction; the task continues executing without restarting.
+      await world.host.product.tasks.board.postMessage(
+        made.id,
+        "Expand scope to worktree optimization and tests.",
+        { kind: "agent", agentId: agent.id },
+        { delivery: "steer", data: { taskRole: "leader" } },
+      );
+
+      await afterBothSteers.wait;
+      await runIs(world, made.id, "completed");
+
+      const timeline = world.timeline(chat);
+      const leaderRow = timeline.find(
+        (row) =>
+          row.text === "Expand scope to worktree optimization and tests.",
+      )!;
+      const secondReportRow = timeline.find(
+        (row) => row.text === "Second report after steers.",
+      )!;
+      const doneReply = timeline.find((row) => row.id === replyRow.id)!;
+
+      // Same agent ID on all agent rows, but cleanly differentiated by taskRole & reply links.
+      expect(leaderRow.agentId).toBe(agent.id);
+      expect(leaderRow.data).toMatchObject({
+        taskRole: "leader",
+        joined: [agent.id],
+        joinedReplies: { [agent.id]: replyRow.id },
+        woke: [],
+      });
+      expect(secondReportRow.agentId).toBe(agent.id);
+      expect(secondReportRow.data).toMatchObject({
+        taskRole: "executor",
+        progressForRunId: run.id,
+        progressForReplyId: replyRow.id,
+      });
+      expect(doneReply.status).toBe("done");
+      expect(doneReply.text).toBe("Final summary after optimization.");
+      expect(doneReply.data).toMatchObject({
+        taskRunId: run.id,
+        taskRole: "executor",
+        taskReport: true,
+      });
+      expect(firstReportRow.seq).toBeLessThan(userSteer.message.seq);
+      expect(userSteer.message.seq).toBeLessThan(leaderRow.seq);
+      expect(leaderRow.seq).toBeLessThan(secondReportRow.seq);
+      expect(ada.told).toHaveLength(1);
+      expect(ada.told[0]!.steered).toHaveLength(2);
+
+      // Task activity strips internal timeline/routing metadata cleanly.
+      const activity = logOf(world, made.id);
+      expect(
+        activity.find((e) => e.body === "Initial report from executor.")?.data,
+      ).toEqual({});
+      expect(
+        activity.find(
+          (e) => e.body === "Expand scope to worktree optimization and tests.",
+        )?.data,
+      ).toEqual({});
+    } finally {
+      afterFirstReport.open();
+      afterBothSteers.open();
+      await world.stop();
+    }
+  });
+
   it("keeps what was said on a task whose run waits for its dependency, and tells the run when it starts", async () => {
     const gates = [latch(), latch()];
     const ada = model(async (turn, tools) => {

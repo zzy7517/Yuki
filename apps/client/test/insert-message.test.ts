@@ -580,12 +580,222 @@ test("legacy Leader task comment without data.joined folds when steering a task 
     missedLeader,
     selfNote,
   ]);
+  // Queued/missed Leader notes stay top-level for the next run; the executor's mid-run progress
+  // note folds into r1's progress list (never into processInserts).
   expect(nonSteered.rows.map((r) => r.id)).toEqual([
     "u1",
     "r1",
     "l-queued",
     "l-missed",
-    "self",
   ]);
   expect(nonSteered.processInserts.size).toBe(0);
+  expect(nonSteered.processProgress.get("r1")?.map((r) => r.id)).toEqual([
+    "self",
+  ]);
+});
+
+test("Task #105 sequence: same-ID executor progress notes never hijack user/Leader steers from the running reply", () => {
+  const u1 = msg("u1", {
+    seq: 1,
+    text: "Check cocome slow queries",
+    createdAt: 1000,
+  });
+  const r1 = msg("r1", {
+    seq: 2,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "working",
+    replyToId: "u1",
+    rootMessageId: "u1",
+    data: { taskRunId: "run-105", taskRole: "executor" },
+    createdAt: 1000,
+    updatedAt: 2000,
+  });
+  const c1 = msg("c1", {
+    seq: 3,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "done",
+    rootMessageId: "c1",
+    replyToId: null,
+    text: "Initial report",
+    data: {
+      taskRole: "executor",
+      progressForRunId: "run-105",
+      progressForReplyId: "r1",
+    },
+    createdAt: 1060,
+    updatedAt: 1060,
+  });
+  const u2 = msg("u2", {
+    seq: 4,
+    author: "user",
+    text: "Why did this happen? Can you optimize it?",
+    data: { joined: ["xiaowan"], joinedReplies: { xiaowan: "r1" }, woke: [] },
+    createdAt: 1120,
+    updatedAt: 1120,
+  });
+  const l1 = msg("l1", {
+    seq: 5,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "done",
+    rootMessageId: "l1",
+    replyToId: null,
+    text: "Leader follow-up instruction",
+    data: {
+      taskRole: "leader",
+      joined: ["xiaowan"],
+      joinedReplies: { xiaowan: "r1" },
+      woke: [],
+    },
+    createdAt: 1125,
+    updatedAt: 1125,
+  });
+  const c2 = msg("c2", {
+    seq: 6,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "done",
+    rootMessageId: "c2",
+    replyToId: null,
+    text: "Second progress report",
+    data: {
+      taskRole: "executor",
+      progressForRunId: "run-105",
+      progressForReplyId: "r1",
+    },
+    createdAt: 1180,
+    updatedAt: 1180,
+  });
+
+  // 1. Live with explicit host metadata.
+  const live = indexInserts([u1, r1, c1, u2, l1, c2]);
+  expect(live.rows.map((r) => r.id)).toEqual(["u1", "r1"]);
+  expect(live.additions.size).toBe(0);
+  expect(live.processInserts.get("r1")?.map((r) => r.id)).toEqual(["u2", "l1"]);
+  expect(live.processProgress.get("r1")?.map((r) => r.id)).toEqual([
+    "c1",
+    "c2",
+  ]);
+  expect(live.processInserts.has("c1")).toBe(false);
+  expect(live.foldedTo.get("c1")).toBe("r1");
+  expect(live.foldedTo.get("c2")).toBe("r1");
+  expect(live.recipients.get("u1")).toEqual(["xiaowan"]);
+
+  // 2. Legacy historical DB shape (no taskRole, no progressFor*, no joinedReplies).
+  const legacyLive = indexInserts([
+    u1,
+    { ...r1, data: { taskRunId: "run-105" } },
+    { ...c1, data: {} },
+    { ...u2, data: { joined: ["xiaowan"], woke: [] } },
+    { ...l1, data: { joined: ["xiaowan"], woke: [] } },
+    { ...c2, data: {} },
+  ]);
+  expect(legacyLive.rows.map((r) => r.id)).toEqual(["u1", "r1"]);
+  expect(legacyLive.processInserts.get("r1")?.map((r) => r.id)).toEqual([
+    "u2",
+    "l1",
+  ]);
+  expect(legacyLive.processProgress.get("r1")?.map((r) => r.id)).toEqual([
+    "c1",
+    "c2",
+  ]);
+  expect(legacyLive.processInserts.has("c1")).toBe(false);
+
+  // 3. After run-105 finishes, a post-run Leader comment and a second run stay separate.
+  const r1Done: MessageView = {
+    ...r1,
+    status: "done",
+    text: "Final summary",
+    updatedAt: 1240,
+    data: { taskRunId: "run-105", taskRole: "executor", taskReport: true },
+  };
+  const postLeader = msg("l2", {
+    seq: 7,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "done",
+    rootMessageId: "l2",
+    replyToId: null,
+    text: "Post-run Leader review",
+    data: { taskRole: "leader", joined: [] },
+    createdAt: 1300,
+    updatedAt: 1300,
+  });
+  const u3 = msg("u3", {
+    seq: 8,
+    author: "user",
+    text: "Please apply the index fix",
+    data: { woke: ["xiaowan"], joined: [] },
+    createdAt: 1350,
+  });
+  const r2 = msg("r2", {
+    seq: 9,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "working",
+    replyToId: "u3",
+    rootMessageId: "u3",
+    data: { taskRunId: "run-106", taskRole: "executor" },
+    createdAt: 1351,
+    updatedAt: 1360,
+  });
+  const c3 = msg("c3", {
+    seq: 10,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "done",
+    rootMessageId: "c3",
+    replyToId: null,
+    text: "Run 2 progress",
+    data: {
+      taskRole: "executor",
+      progressForRunId: "run-106",
+      progressForReplyId: "r2",
+    },
+    createdAt: 1360,
+  });
+  const l3 = msg("l3", {
+    seq: 11,
+    author: "agent",
+    agentId: "xiaowan",
+    status: "done",
+    rootMessageId: "l3",
+    replyToId: null,
+    text: "Run 2 Leader steer",
+    data: {
+      taskRole: "leader",
+      joined: ["xiaowan"],
+      joinedReplies: { xiaowan: "r2" },
+      woke: [],
+    },
+    createdAt: 1365,
+  });
+  const twoRuns = indexInserts([
+    u1,
+    r1Done,
+    c1,
+    u2,
+    l1,
+    c2,
+    postLeader,
+    u3,
+    r2,
+    c3,
+    l3,
+  ]);
+  expect(twoRuns.rows.map((r) => r.id)).toEqual(["u1", "r1", "l2", "u3", "r2"]);
+  expect(twoRuns.processInserts.get("r1")?.map((r) => r.id)).toEqual([
+    "u2",
+    "l1",
+  ]);
+  expect(twoRuns.processProgress.get("r1")?.map((r) => r.id)).toEqual([
+    "c1",
+    "c2",
+  ]);
+  expect(twoRuns.processInserts.get("r2")?.map((r) => r.id)).toEqual(["l3"]);
+  expect(twoRuns.processProgress.get("r2")?.map((r) => r.id)).toEqual(["c3"]);
+  expect(twoRuns.recipients.has("u1")).toBe(false);
+  expect(twoRuns.recipients.get("u3")).toEqual(["xiaowan"]);
 });

@@ -1010,6 +1010,11 @@ export class Engine {
         this.attachmentOwner(conversation),
         files,
       );
+      const plannedReplies = Object.fromEntries(
+        planned.flatMap((target) =>
+          target.join ? [[target.agentId, target.join.replyId] as const] : [],
+        ),
+      );
       return this.#timeline.append({
         id,
         conversationId: conversation.id,
@@ -1027,6 +1032,9 @@ export class Engine {
           joined: planned
             .filter((target) => target.join)
             .map((target) => target.agentId),
+          ...(Object.keys(plannedReplies).length === 0
+            ? {}
+            : { joinedReplies: plannedReplies }),
           // The files it carries, as the page draws them and as its readers are told.
           ...(carried.length === 0 ? {} : { attachments: carried }),
           // Where the sender's folded pastes sit in `text`, kept as sent and never read.
@@ -1090,9 +1098,13 @@ export class Engine {
     // After the write stood: a message refused in it takes the chat it would have made back with it.
     if (madeChat !== undefined) this.publishConversation(madeChat);
     const joined: string[] = [];
+    const joinedReplies: Record<string, string> = {};
     for (const { agentId, join: running } of planned) {
       if (!running) continue;
-      if (await this.trySteer(running, message, agentId)) joined.push(agentId);
+      if (await this.trySteer(running, message, agentId)) {
+        joined.push(agentId);
+        joinedReplies[agentId] = running.replyId;
+      }
     }
     // A steer that did not land falls back to a reply of the agent's own, behind the turn. The
     // turn may have ended while the steer was tried, and another chat of the project may have
@@ -1113,8 +1125,8 @@ export class Engine {
       : [];
     if (falls.length !== 0)
       this.#store.transaction(() => {
-        this.#timeline.setData(message.id, {
-          ...message.data,
+        const nextData: Record<string, unknown> = {
+          ...(this.#timeline.get(message.id)?.data ?? message.data),
           woke: planned
             .filter(
               (target) =>
@@ -1123,7 +1135,11 @@ export class Engine {
             )
             .map((target) => target.agentId),
           joined,
-        });
+        };
+        if (Object.keys(joinedReplies).length > 0)
+          nextData.joinedReplies = joinedReplies;
+        else delete nextData.joinedReplies;
+        this.#timeline.setData(message.id, nextData);
         for (const { agentId } of falls)
           if (!taken.includes(agentId)) reserve(message, agentId, true);
       });
@@ -1307,17 +1323,28 @@ export class Engine {
         return false;
       this.#conversations.setSeen(conversation.id, agentId, prepared.seen);
       // A board/tool comment steered into an active turn had no `joined` written at append time;
-      // record it once the steer lands so timelines place it at its steer boundary instead of the end.
+      // record it (and the exact reply id it steered) once the steer lands so timelines place it
+      // at its steer boundary instead of the end.
       const current = this.#timeline.get(input.id) ?? input;
       const joined = Array.isArray(current.data.joined)
         ? current.data.joined.filter(
             (id): id is string => typeof id === "string" && id.length > 0,
           )
         : [];
-      if (!joined.includes(agentId)) {
+      const joinedReplies =
+        typeof current.data.joinedReplies === "object" &&
+        current.data.joinedReplies !== null &&
+        !Array.isArray(current.data.joinedReplies)
+          ? { ...(current.data.joinedReplies as Record<string, string>) }
+          : {};
+      const needsJoined = !joined.includes(agentId);
+      const needsReply = joinedReplies[agentId] !== running.replyId;
+      if (needsJoined || needsReply) {
+        joinedReplies[agentId] = running.replyId;
         this.#timeline.setData(input.id, {
           ...current.data,
-          joined: [...joined, agentId],
+          joined: needsJoined ? [...joined, agentId] : joined,
+          joinedReplies,
           woke: Array.isArray(current.data.woke) ? current.data.woke : [],
         });
         this.#changed([conversation.id]);

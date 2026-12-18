@@ -531,6 +531,94 @@ describe("the tools of a chat session", () => {
     }
   });
 
+  it("tags comment_task with taskRole: leader when called by the project Leader or global Leader, even with same agent id as executor", async () => {
+    const tasks = [
+      taskOf({
+        number: 105,
+        title: "Slow queries",
+        assigneeAgentId: "ada",
+        projectId: "notes",
+        conversationId: null,
+      }),
+    ];
+    // 1. Project Leader commenting on a task whose executor is the same agent ("ada").
+    const projectLeaderDeps = depsOf({
+      tasks,
+      projects: [{ ...project, leaderAgentId: "ada" } as ProjectRecord],
+    });
+    const projectLeaderTools = conversationTools(projectLeaderDeps, {
+      agentId: "ada",
+      conversationId: "chat",
+    });
+    const r1 = await call(projectLeaderTools, "comment_task", {
+      task: "#105",
+      body: "Expand scope to worktree.",
+    });
+    expect(r1.refused).toBe(false);
+    expect(projectLeaderDeps.comments[0]?.options).toMatchObject({
+      delivery: "steer",
+      data: { taskRole: "leader" },
+    });
+
+    // 2. Global Leader in its door chat commenting on a task in another project (same agent id).
+    const homeProject = {
+      ...project,
+      id: "home-ada",
+      name: "Ada",
+      kind: "agent_home",
+      ownerAgentId: "ada",
+      leaderAgentId: null,
+    } as unknown as ProjectRecord;
+    const doorConversation: ConversationRecord = {
+      ...conversation,
+      id: "door",
+      projectId: "home-ada",
+    };
+    const globalLeaderDeps = {
+      ...depsOf({
+        tasks,
+        projects: [
+          { ...project, leaderAgentId: "other" } as ProjectRecord,
+          homeProject,
+        ],
+        conversation: doorConversation,
+      }),
+      globalLeader: () => ({ conversationId: "door", agentId: "ada" }),
+    };
+    const globalLeaderTools = conversationTools(globalLeaderDeps, {
+      agentId: "ada",
+      conversationId: "door",
+    });
+    const r2 = await call(globalLeaderTools, "comment_task", {
+      task: "#105",
+      body: "Global Leader direction.",
+    });
+    expect(r2.refused).toBe(false);
+    expect(globalLeaderDeps.comments[0]?.options).toMatchObject({
+      delivery: "steer",
+      data: { taskRole: "leader" },
+    });
+
+    // 3. Non-Leader agent does not receive taskRole: leader.
+    const nonLeaderDeps = depsOf({
+      tasks,
+      projects: [{ ...project, leaderAgentId: "other" } as ProjectRecord],
+    });
+    const nonLeaderTools = conversationTools(nonLeaderDeps, {
+      agentId: "ada",
+      conversationId: "chat",
+    });
+    const r3 = await call(nonLeaderTools, "comment_task", {
+      task: "#105",
+      body: "Regular peer note.",
+    });
+    expect(r3.refused).toBe(false);
+    expect(
+      (nonLeaderDeps.comments[0]?.options as { data?: unknown } | undefined)
+        ?.data,
+    ).toBeUndefined();
+  });
+
   it("say nothing may be proposed in a conversation that is archived", async () => {
     const deps = depsOf({});
     const archived: ConversationRecord = { ...conversation, archived: true };

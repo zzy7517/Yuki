@@ -1,8 +1,8 @@
-import type { RunBlock } from "@eta/client-contracts";
+import type { MessageView, RunBlock } from "@eta/client-contracts";
 
-/** One thinking process of a reply: the steps since it began, or since the last insert. */
+/** One thinking process of a reply: the steps since it began, or since the last insert or progress note. */
 export interface ProcessSegment {
-  /** Stable for the life of the segment: `"start"`, or the steer that opened it. */
+  /** Stable for the life of the segment: `"start"`, the steer that opened it, or the progress note after which it resumed. */
   id: string;
   steps: RunBlock[];
 }
@@ -78,5 +78,115 @@ export function processPieces(
   if (last?.type === "segment" && last.segment.steps.length === 0)
     pieces.splice(pieces.length - 1, 0, ...extra);
   else pieces.push(...extra);
+  return pieces;
+}
+
+/** A process segment, a steered insert, or an executor mid-run progress report, in true event order. */
+export type RunFlowPiece =
+  | { type: "segment"; segment: ProcessSegment }
+  | { type: "insert"; message: MessageView }
+  | { type: "progress"; message: MessageView };
+
+function isCommentTaskCall(step: RunBlock): boolean {
+  if (step.type !== "tool" || step.status === "failed") return false;
+  const bare = step.name.split("__").at(-1) ?? step.name;
+  return bare === "comment_task";
+}
+
+/**
+ * Interleave a reply's process steps with steered inserts and mid-run executor progress notes
+ * (`comment_task`) in strict chronological `(seq, id)` order.
+ *
+ * - Each `steer` boundary emits the next steer insert (first flushing any earlier progress notes
+ *   whose `comment_task` tool call was missing or truncated from the step list).
+ * - Each non-failed `comment_task` tool call closes its segment and emits the next progress note,
+ *   opening a new segment for whatever the executor runs afterwards.
+ * - Every insert and progress note is emitted exactly once in strict timeline order.
+ * - While the reply is active (`keepEmptyTail`), a trailing live segment stays at the bottom after
+ *   any progress note so active progress and Stop stay visible where work continues.
+ */
+export function runFlowPieces(
+  steps: readonly RunBlock[],
+  inserts: readonly MessageView[],
+  progress: readonly MessageView[],
+  keepEmptyTail: boolean,
+): RunFlowPiece[] {
+  const events: (
+    | { type: "insert"; message: MessageView }
+    | { type: "progress"; message: MessageView }
+  )[] = [
+    ...inserts.map((message) => ({ type: "insert" as const, message })),
+    ...progress.map((message) => ({ type: "progress" as const, message })),
+  ].sort(
+    (a, b) =>
+      a.message.seq - b.message.seq ||
+      (a.message.id < b.message.id ? -1 : a.message.id > b.message.id ? 1 : 0),
+  );
+
+  const pieces: RunFlowPiece[] = [];
+  let segment: ProcessSegment = { id: "start", steps: [] };
+  let eventAt = 0;
+
+  const flushSegment = () => {
+    if (segment.steps.length > 0) pieces.push({ type: "segment", segment });
+  };
+
+  for (const step of steps) {
+    if (step.type === "steer") {
+      // Never let a steer leap ahead of an earlier progress note (lower seq).
+      while (eventAt < events.length && events[eventAt]!.type === "progress") {
+        flushSegment();
+        const note = events[eventAt++]!;
+        pieces.push(note);
+        segment = { id: `after-progress-${note.message.id}`, steps: [] };
+      }
+      flushSegment();
+      if (eventAt < events.length && events[eventAt]!.type === "insert") {
+        pieces.push(events[eventAt++]!);
+      }
+      segment = { id: step.id, steps: [] };
+      continue;
+    }
+    segment.steps.push(step);
+    if (
+      isCommentTaskCall(step) &&
+      eventAt < events.length &&
+      events[eventAt]!.type === "progress"
+    ) {
+      flushSegment();
+      const note = events[eventAt++]!;
+      pieces.push(note);
+      segment = { id: `after-progress-${note.message.id}`, steps: [] };
+    }
+  }
+
+  if (eventAt >= events.length) {
+    if (segment.steps.length > 0 || keepEmptyTail)
+      pieces.push({ type: "segment", segment });
+    return pieces;
+  }
+
+  const extra = events.slice(eventAt);
+  const lastExtra = extra.at(-1);
+  if (segment.steps.length > 0) {
+    pieces.push({ type: "segment", segment }, ...extra);
+    if (keepEmptyTail && lastExtra?.type === "progress") {
+      pieces.push({
+        type: "segment",
+        segment: { id: `after-progress-${lastExtra.message.id}`, steps: [] },
+      });
+    }
+  } else {
+    pieces.push(...extra);
+    if (keepEmptyTail) {
+      pieces.push({
+        type: "segment",
+        segment:
+          lastExtra?.type === "progress"
+            ? { id: `after-progress-${lastExtra.message.id}`, steps: [] }
+            : segment,
+      });
+    }
+  }
   return pieces;
 }

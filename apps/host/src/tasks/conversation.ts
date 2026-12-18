@@ -340,6 +340,7 @@ export class TaskConversation {
             { kind: "agent", agentId: agent.id },
             {
               wake: false,
+              data: { taskRole: "reviewer" },
             },
           );
         return { ended: { status: "completed" } };
