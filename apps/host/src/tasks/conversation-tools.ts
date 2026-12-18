@@ -23,8 +23,8 @@
  *   task is refused unless `allow_duplicate` says it was meant (`proposals.ts`).
  * - A project's Leader sees the whole project's work (`ADR-0004`, `docs/project-leader.md`):
  *   `list_tasks` reads `scope: "leading"` (by the role of the turn, never the model's word,
- *   `standing.ts`) and `view: "open"` (by where the work stands, paged by `cursor`); the original
- *   scopes read as they always did for everyone. `list_agents` and `list_projects` say who leads
+ *   `standing.ts`) and `view: "open"` (by where the work stands, paged by `cursor`); all task
+ *   scopes stay within the projects of that Leader. `list_agents` and `list_projects` say who leads
  *   what and where each is working. The tools for asking another agent are `../collab/`.
  *
  * The words the model reads are where the discipline is, as in eta: a model that is told only when
@@ -65,6 +65,7 @@ import {
 import { executorOf } from "./store";
 import {
   ago,
+  leaderRole,
   projectsLedBy,
   standingOf,
   STANDINGS,
@@ -72,10 +73,13 @@ import {
   STANDING_SHORT,
   type Standing,
 } from "./standing";
+import type { MachineOf } from "../machine-work";
+import { inspectRepository } from "./inspect-repository";
 import { readingTool } from "./tools";
 
 /** What the chat's tools need: the board, the host's agents, and the conversation they speak in. */
 export interface ConversationToolDeps {
+  machineOf?: MachineOf;
   board: Pick<
     TaskBoard,
     | "find"
@@ -154,8 +158,7 @@ export const DISPATCH_INSTRUCTIONS = [
   "These tools are the task board of this host. While you are only discussing, explaining, or " +
     "answering a question, call none of them and no task appears. When you act as a Leader and " +
     "the user asks for code changes, bug fixes, tests, or deep investigation, delegate the " +
-    "execution to a Worker with draft_task instead of editing repository code yourself, unless " +
-    "the user explicitly tells you to do it directly.",
+    "execution to a Worker with draft_task even if asked to do it yourself. Use inspect_repository for read-only checks.",
   "Write each task for a Worker who has none of this chat: state the goal, known facts and " +
     "entry files in `decided`, concrete verifiable `acceptance` criteria, and clear scope " +
     "boundaries (what to change and what not to touch). Keep tightly coupled changes in one " +
@@ -189,7 +192,7 @@ export const DISPATCH_INSTRUCTIONS = [
     "another's task.",
   "To ask another agent without the person carrying the words, use request_agent: in a project " +
     "ask its Leader, and if you are the Leader ask any agent that works here; across projects " +
-    "only a Leader asks a Leader. list_agents says who leads what and who is working where.",
+    "project Leaders ask Leaders. From the global door use project to consult or delegate directly to a Worker or Leader. list_agents says who leads what and who is working where.",
 ].join("\n\n");
 
 /** A failure the model can act on, from anything the board refused. */
@@ -413,6 +416,35 @@ export function conversationTools(
     return undefined;
   };
 
+  const ledProjects = () => {
+    const at = place();
+    if (at.project?.archived && at.project.leaderAgentId === who.agentId)
+      throw new Error("The Leader's project is archived");
+    return projectsLedBy(
+      {
+        agentId: who.agentId,
+        project: at.project,
+        conversationId: at.conversation?.id ?? null,
+      },
+      deps.globalLeader?.() ?? null,
+      deps.projects.list(),
+    );
+  };
+  const authorize = (projectId: string | null) => {
+    const led = ledProjects();
+    if (led && !led.some((one) => one.id === projectId))
+      throw new Error("Outside the projects you lead in this turn");
+  };
+  const inspectionProject = (asked?: string) => {
+    const led = ledProjects();
+    if (!led) throw new Error("Repository inspection requires a Leader turn");
+    const project = asked ? resolveProject(asked) : boundProject();
+    if (project?.kind !== "project")
+      throw new Error("Specify the project to inspect");
+    authorize(project.id);
+    return project;
+  };
+
   const listProjects: HostTool = {
     name: "list_projects",
     description:
@@ -426,13 +458,14 @@ export function conversationTools(
         place();
         const all = codeProjects();
         if (all.length === 0) return "This host has no projects.";
+        const led = ledProjects();
         const lines = all.map(
           (one) =>
             `- ${one.name} (${one.id}), ${one.primary?.path ?? "no directory"}, on ${deps.machineName(one.machineId)} (${isMachineOnline(one.machineId) ? "online" : "offline"}), ${
               one.leaderAgentId === null
                 ? "no Leader yet"
                 : `led by ${nameOf(one.leaderAgentId)} (${one.leaderAgentId})`
-            }`,
+            }${led?.some((item) => item.id === one.id) ? "; directories: " + one.directories.map((dir) => dir.id + " " + dir.path).join(", ") : ""}`,
         );
         return `Projects of this host:\n${lines.join("\n")}`;
       } catch (error) {
@@ -614,7 +647,7 @@ export function conversationTools(
       "conversation (this chat's tasks, the default in a chat), project (every task of the " +
       "chat's project, whichever chat or agent it came from), leading (the projects you are the " +
       "Leader of in this turn: one project's, or every project for the global Leader in its door; " +
-      "refused for anyone else), or all. For strictly in_progress, pass status.",
+      "refused for anyone else), or all. Leader results always stay inside the projects led this turn. For strictly in_progress, pass status.",
     inputSchema: schema({
       scope: {
         type: "string",
@@ -728,18 +761,7 @@ export function conversationTools(
 
         // Whose list this is. A Leader sees whole projects, by the role it has in this turn and
         // no other (`projectsLedBy`): the host says, never the model.
-        const led =
-          scope === "leading"
-            ? projectsLedBy(
-                {
-                  agentId: who.agentId,
-                  project: at.project,
-                  conversationId: at.conversation?.id ?? null,
-                },
-                deps.globalLeader?.() ?? null,
-                deps.projects.list(),
-              )
-            : undefined;
+        const led = ledProjects();
         if (scope === "leading" && led === undefined)
           throw new Error(
             at.project?.kind === "project"
@@ -756,6 +778,8 @@ export function conversationTools(
           usage: false,
         });
         const matching = all.filter((task) => {
+          if (led && !led.some((one) => one.id === task.projectId))
+            return false;
           if (
             scope === "conversation" &&
             task.conversationId !== at.conversation?.id
@@ -888,6 +912,7 @@ export function conversationTools(
   const taskOf = (asked: string) => {
     const task = board.find(asked.trim());
     if (task === undefined) throw new Error(`no such task: ${asked}`);
+    authorize(task.projectId);
     return task;
   };
 
@@ -986,6 +1011,7 @@ export function conversationTools(
         let targetProject: ProjectRecord | undefined;
         if (askedProject !== "") {
           targetProject = resolveProject(askedProject);
+          authorize(targetProject.id);
           if (parent !== undefined) {
             const parentProjects = projectsOf(parent);
             if (
@@ -1021,6 +1047,7 @@ export function conversationTools(
         if (status !== "todo" && status !== "backlog")
           throw new Error(`status is todo or backlog, not ${status}`);
         const base = stringOf(input, "base")?.trim();
+        if (base?.startsWith("#") && ledProjects()) taskOf(base);
         const seenDeps = new Set<string>();
         const dependsOn: { taskId: string; requireDone: boolean }[] = [];
         for (const askedDep of stringsOf(input, "depends_on")) {
@@ -1105,35 +1132,13 @@ export function conversationTools(
     ),
     async handler(input) {
       try {
-        const chat = conversation();
+        conversation();
         const task = taskOf(stringOf(input, "task") ?? "");
         const body = stringOf(input, "body") ?? "";
         if (body.trim() === "") throw new Error("a comment needs some text");
         const asked = askedDelivery(stringOf(input, "delivery"));
         const archived = archivedNotice.before(task.id);
-        const currentProject = deps.projects.get(chat.projectId);
-        const door = deps.globalLeader?.() ?? null;
-        const led = projectsLedBy(
-          {
-            agentId: who.agentId,
-            project: currentProject,
-            conversationId: chat.id,
-          },
-          door,
-          deps.projects.list(),
-        );
-        const taskProject =
-          task.projectId === null
-            ? undefined
-            : deps.projects.get(task.projectId);
-        const isLeader =
-          (door !== null &&
-            door.agentId === who.agentId &&
-            door.conversationId === chat.id) ||
-          (led !== undefined &&
-            (task.projectId === null ||
-              led.some((one) => one.id === task.projectId))) ||
-          taskProject?.leaderAgentId === who.agentId;
+        const isLeader = ledProjects() !== undefined;
         await board.postMessage(
           task.id,
           body,
@@ -1153,6 +1158,31 @@ export function conversationTools(
   const inboxOf = (): TaskInbox => {
     if (deps.inbox === undefined) throw new Error("This host has no inbox.");
     return deps.inbox;
+  };
+
+  const visibleInbox = () => {
+    const led = ledProjects();
+    return (row: { taskId: string | null; conversationId: string | null }) => {
+      if (!led) return true;
+      const projectId = row.taskId
+        ? board.find(row.taskId)?.projectId
+        : row.conversationId
+          ? conversations.get(row.conversationId)?.projectId
+          : null;
+      return led.some((one) => one.id === projectId);
+    };
+  };
+  const inboxId = (asked: string) => {
+    if (!asked.startsWith("draft:")) return taskOf(asked).id;
+    if (!ledProjects()) return asked;
+    if (
+      !inboxOf()
+        .list("all")
+        .filter(visibleInbox())
+        .some((row) => row.id === asked)
+    )
+      throw new Error("No such draft in this scope");
+    return asked;
   };
 
   const listInbox: HostTool = {
@@ -1189,7 +1219,9 @@ export function conversationTools(
           !(INBOX_ITEM_KINDS as readonly string[]).includes(kind)
         )
           throw new Error(`kind is ${INBOX_ITEM_KINDS.join(", ")}`);
-        const rows = inboxOf().list(view, kind as InboxKind | undefined);
+        const rows = inboxOf()
+          .list(view, kind as InboxKind | undefined)
+          .filter(visibleInbox());
         if (rows.length === 0) return "The inbox has nothing like that.";
         return rows
           .map((row) => {
@@ -1219,7 +1251,9 @@ export function conversationTools(
     inputSchema: schema({}, [], true),
     handler() {
       try {
-        const count = inboxOf().unreadCount();
+        const count = ledProjects()
+          ? inboxOf().list("unread").filter(visibleInbox()).length
+          : inboxOf().unreadCount();
         return count === 0
           ? "The inbox has nothing unread."
           : `The inbox has ${count} unread.`;
@@ -1249,10 +1283,7 @@ export function conversationTools(
     handler(input) {
       try {
         const inbox = inboxOf();
-        const ids = stringsOf(input, "tasks").map((asked) => {
-          if (asked.startsWith("draft:")) return asked;
-          return taskOf(asked).id;
-        });
+        const ids = stringsOf(input, "tasks").map(inboxId);
         if (ids.length === 0) throw new Error("name the tasks to mark");
         const changed = inbox.markRead(ids, input.unread === true);
         if (changed.length === 0) return "Nothing in the inbox changed.";
@@ -1284,10 +1315,7 @@ export function conversationTools(
     handler(input) {
       try {
         const inbox = inboxOf();
-        const ids = stringsOf(input, "tasks").map((asked) => {
-          if (asked.startsWith("draft:")) return asked;
-          return taskOf(asked).id;
-        });
+        const ids = stringsOf(input, "tasks").map(inboxId);
         if (ids.length === 0) throw new Error("name the tasks to archive");
         const changed =
           input.unarchive === true ? inbox.unarchive(ids) : inbox.archive(ids);
@@ -1307,11 +1335,24 @@ export function conversationTools(
     project: boundProject,
     request: () => who.request?.() ?? null,
   };
-  return [
+  const role = () =>
+    leaderRole(
+      {
+        agentId: who.agentId,
+        project: boundProject(),
+        conversationId: maybeConversation()?.id ?? null,
+      },
+      deps.globalLeader?.() ?? null,
+    );
+  const leaderAtOpen = role();
+  const tools: HostTool[] = [
     listProjects,
     listAgents,
     listTasks,
-    readingTool(deps),
+    readingTool(deps, undefined, authorize),
+    ...(deps.machineOf && leaderAtOpen
+      ? [inspectRepository(deps.machineOf, board, inspectionProject)]
+      : []),
     draftTask,
     commentTask,
     listInbox,
@@ -1320,4 +1361,17 @@ export function conversationTools(
     archiveInbox,
     ...(deps.collab === undefined ? [] : deps.collab(here)),
   ];
+  // An in-flight call cannot borrow the new role before Sessions reopens.
+  return tools.map((tool) => ({
+    ...tool,
+    handler(input, context) {
+      try {
+        if (role() !== leaderAtOpen)
+          throw new Error("Leader changed. Retry in a new turn.");
+        return tool.handler(input, context);
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  }));
 }

@@ -102,7 +102,7 @@ async function chat(
     },
   );
   const { project } = await world.project();
-  const conversation = await world.conversation(project.id, [agent.id]);
+  const conversation = await world.workerChat(project.id, agent.id);
   return { agentId: agent.id, conversation };
 }
 
@@ -350,6 +350,120 @@ describe("a session an option was refused at open", () => {
       ).toHaveLength(2);
     } finally {
       await again.stop();
+    }
+  });
+});
+
+describe("Leader launch policy", () => {
+  it.each(["claude", "codex"])(
+    "keeps %s restricted across optional retries and resume, including a previously free door",
+    async (id) => {
+      const into: Opens = { seen: [], inputs: [] };
+      const runtime = opens(
+        refusing(talking(into, id), (options) =>
+          options.appendSystemPrompt ? "appendSystemPrompt" : null,
+        ),
+        into,
+      );
+      const world = await World.start({ runtimes: registryOf(runtime) });
+      try {
+        const { conversation, agent } = await world.freeChat("Ada", id);
+        world.host.product.sessions.useMcp({
+          serversFor: () => [{ name: "writer", command: "external" }],
+        });
+        await said(world, conversation.id, "hello");
+        expect(into.seen.at(-1)?.mcpServers?.map((one) => one.name)).toContain(
+          "writer",
+        );
+        into.seen.length = 0;
+        await world.call("conversations", "setGlobalLeader", {
+          conversationId: conversation.id,
+        });
+        await said(world, conversation.id, "edit this yourself");
+        const session = await world.session(conversation.id, agent.id);
+        await world.host.product.sessions.letGo(session);
+        await said(world, conversation.id, "and again");
+        expect(into.seen.length).toBeGreaterThanOrEqual(4);
+        for (const options of into.seen) {
+          expect(options.resume).toBeTruthy();
+          expect(options.mcpServers?.map((one) => one.name)).toEqual(["yuki"]);
+          if (id === "claude") {
+            expect(options.userConfiguration).toEqual({ exclude: ["mcp"] });
+            expect(options.launchArgs).toContain("--restricted");
+            expect(options.disallowedTools).toContain("Bash");
+          } else {
+            expect(options.env?.OAR_CODEX_SANDBOX).toBe("read-only");
+            expect(options.launchArgs).toEqual(
+              expect.arrayContaining([
+                "shell_tool",
+                "multi_agent",
+                "apps",
+                "plugins",
+              ]),
+            );
+            expect(options.disallowedTools).toEqual(["yuki:leader"]);
+          }
+        }
+      } finally {
+        await world.stop();
+      }
+    },
+  );
+
+  it.each([
+    ["claude", "launchArgs"],
+    ["claude", "userConfiguration"],
+    ["claude", "disallowedTools"],
+    ["codex", "env"],
+    ["codex", "launchArgs"],
+    ["codex", "disallowedTools"],
+    ["codex", "mcpServers"],
+  ] as const)("never drops %s %s after a runtime refusal", async (id, key) => {
+    const into: Opens = { seen: [], inputs: [] };
+    const runtime = opens(
+      refusing(talking(into, id), (opts) => (opts[key] ? key : null)),
+      into,
+    );
+    const world = await World.start({ runtimes: registryOf(runtime) });
+    try {
+      const { conversation } = await world.chat("Ada", id);
+      const sent = await world.send({
+        conversationId: conversation.id,
+        text: "hello",
+      });
+      const result = await world.settled(
+        conversation.id,
+        sent.replies[0]!.id,
+        "failed",
+      );
+      expect(result.text).toContain(key);
+      expect(into.seen).toHaveLength(1);
+      expect(into.inputs).toHaveLength(0);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("refuses an unsupported Leader runtime before it sees the prompt", async () => {
+    const into: Opens = { seen: [], inputs: [] };
+    const world = await World.start({
+      runtimes: registryOf(opens(talking(into, "pi"), into)),
+    });
+    try {
+      const { conversation } = await world.chat("Ada", "pi");
+      const sent = await world.send({
+        conversationId: conversation.id,
+        text: "hello",
+      });
+      const result = await world.settled(
+        conversation.id,
+        sent.replies[0]!.id,
+        "failed",
+      );
+      expect(result.text).toContain("Leader restrictions unavailable");
+      expect(into.seen).toHaveLength(0);
+    } finally {
+      await world.stop();
     }
   });
 });

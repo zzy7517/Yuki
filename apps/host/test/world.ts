@@ -304,6 +304,15 @@ export class World {
     return this.legacyTopic(projectId, undefined, undefined, agentIds);
   }
 
+  /** Open a Worker directly without making it the project's initial Leader. */
+  async workerChat(projectId: string, agentId: string) {
+    const { conversation } = await this.call<
+      ConversationResults["openProjectChat"]
+    >("conversations", "openProjectChat", { projectId, agentId });
+    this.client.wire.subscribe(`conversations.${conversation.id}`);
+    return conversation;
+  }
+
   /** A conversation in a project with these members; the client follows its timeline. */
   async conversation(
     projectId: string,

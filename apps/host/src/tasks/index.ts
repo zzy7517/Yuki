@@ -1227,6 +1227,7 @@ export class Tasks {
           {
             ...shared,
             agents: this.#deps.agents,
+            machineOf: this.#deps.machineOf,
             projects: this.#deps.projects,
             conversations: this.#deps.conversations,
             primary: this.#deps.primary,

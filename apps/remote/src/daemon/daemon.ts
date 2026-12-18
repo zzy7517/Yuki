@@ -88,7 +88,7 @@ import {
   shapeOf,
   type RefusalShape,
 } from "./errors";
-import { PERMISSIONS } from "./permissions";
+import { machineOptions } from "./permissions";
 import { leftOut, Ring } from "./records";
 import { makeServices } from "./services";
 import { Writer } from "./writer";
@@ -781,12 +781,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       command: process.execPath,
       args: [selfPath(), "mcp", "--bridge", entry.bridgeId, "--root", at.root],
     }));
-    // How agents may act there is the daemon's one constant, over whatever the host sends (`permissions.ts`).
-    const options: SessionOptions = {
-      ...given,
-      ...PERMISSIONS,
-      mcpServers: [...(given.mcpServers ?? []), ...bridged],
-    };
+    const options = machineOptions(given, bridged);
     // The bridges are the daemon's from here, before the CLI starts: its MCP server (this program)
     // may ask for its bridge while the session is still being opened, as one that is resumed waits
     // for the CLI's own readbacks, and a CLI that starts its servers first waits for theirs.

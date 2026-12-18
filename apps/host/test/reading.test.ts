@@ -505,7 +505,7 @@ describe("a member's session, as a client reads it over the wire", () => {
     const p = puppet();
     const world = await World.start({ runtimes: registryOf(p.runtime) });
     try {
-      const { agent, conversation } = await world.chat("Ada", "pi");
+      const { agent, conversation } = await world.freeChat("Ada", "pi");
       const turn = gate();
       p.play(async (emit) => {
         await turn.held;
@@ -604,7 +604,7 @@ describe("a member's session, as a client reads it over the wire", () => {
     let conversationId = "";
     let agentId = "";
     try {
-      const { agent, conversation } = await world.chat("Ada", "pi");
+      const { agent, conversation } = await world.freeChat("Ada", "pi");
       conversationId = conversation.id;
       agentId = agent.id;
       p.play((emit) => {

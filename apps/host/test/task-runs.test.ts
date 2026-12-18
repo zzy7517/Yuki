@@ -3603,6 +3603,7 @@ describe("the host's tools", () => {
         "draft_task",
         "get_task",
         "inbox_unread",
+        "inspect_repository",
         "list_agents",
         "list_inbox",
         "list_projects",

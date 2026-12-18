@@ -200,6 +200,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  '@botiverse/oar@0.155.0': 70aa9286e89207a63550b2e9e3795ee7d6e5cae5802943490c987a52f9b14be6
+
 importers:
 
   .:
@@ -227,7 +230,7 @@ importers:
     dependencies:
       '@botiverse/oar':
         specifier: 0.155.0
-        version: 0.155.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        version: 0.155.0(patch_hash=70aa9286e89207a63550b2e9e3795ee7d6e5cae5802943490c987a52f9b14be6)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@eta/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
@@ -252,7 +255,7 @@ importers:
     dependencies:
       '@botiverse/oar':
         specifier: 0.155.0
-        version: 0.155.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        version: 0.155.0(patch_hash=70aa9286e89207a63550b2e9e3795ee7d6e5cae5802943490c987a52f9b14be6)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@eta/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
@@ -286,7 +289,7 @@ importers:
     dependencies:
       '@botiverse/oar':
         specifier: 0.155.0
-        version: 0.155.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        version: 0.155.0(patch_hash=70aa9286e89207a63550b2e9e3795ee7d6e5cae5802943490c987a52f9b14be6)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@eta/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
@@ -398,7 +401,7 @@ importers:
     dependencies:
       '@botiverse/oar':
         specifier: 0.155.0
-        version: 0.155.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
+        version: 0.155.0(patch_hash=70aa9286e89207a63550b2e9e3795ee7d6e5cae5802943490c987a52f9b14be6)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)
       '@eta/client-contracts':
         specifier: '*'
         version: link:../client-contracts
@@ -2658,7 +2661,7 @@ snapshots:
       - zod
     optional: true
 
-  '@botiverse/oar@0.155.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)':
+  '@botiverse/oar@0.155.0(patch_hash=70aa9286e89207a63550b2e9e3795ee7d6e5cae5802943490c987a52f9b14be6)(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.0)(zod@4.6.7)':
     dependencies:
       '@agentclientprotocol/sdk': 1.9.0(zod@4.6.7)
       cross-spawn: 7.1.2

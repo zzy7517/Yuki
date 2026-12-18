@@ -21,3 +21,5 @@ allowBuilds:
   dprint: false
   esbuild: false
   protobufjs: false
+patchedDependencies:
+  '@botiverse/oar@0.155.0': patches/@botiverse__oar@0.155.0.patch

@@ -97,7 +97,7 @@ import {
   type ReplyOf,
   type Started,
 } from "@yuki/remote/protocol";
-import { rowOf, RUNTIME_UNNAMED } from "@yuki/runtimes";
+import { isLeaderLaunch, rowOf, RUNTIME_UNNAMED } from "@yuki/runtimes";
 import { Refusal } from "../wire";
 import { RemoteProgram, RemoteRefusal } from "./remote";
 
@@ -1032,6 +1032,10 @@ export class RemoteRuntimes {
           ? (error.data as { sessionId?: unknown } | undefined)?.sessionId
           : undefined;
       if (typeof open !== "string") throw error;
+      if (isLeaderLaunch(given))
+        throw new Error(
+          "Cannot verify Leader permissions on an existing SSH process. Close that session and retry.",
+        );
       const named = new Map<
         string,
         { url: string; headers: Readonly<Record<string, string>> }

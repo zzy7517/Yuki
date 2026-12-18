@@ -326,6 +326,7 @@ function visibleToWorker(source: TaskRecord, target: BoardTaskView): boolean {
 export function readingTool(
   deps: TaskReadingDeps,
   workerId?: string,
+  authorize?: (projectId: string | null) => void,
 ): HostTool {
   const { board } = deps;
   const { taskOf, archived, line, entry } = reading(deps);
@@ -343,6 +344,7 @@ export function readingTool(
     handler(input) {
       try {
         const record = taskOf(stringOf(input, "task") ?? "");
+        authorize?.(record.projectId);
         if (workerId && !visibleToWorker(taskOf(workerId), record))
           throw new Error("This Worker can only read tasks in its project.");
         const detail = board.detail(record.id)!;

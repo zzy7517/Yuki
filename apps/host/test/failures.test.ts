@@ -116,7 +116,7 @@ describe("a reply that could not run", () => {
     const p = puppet("pi");
     const world = await World.start({ runtimes: registryOf(p.runtime) });
     try {
-      const { conversation } = await world.chat("Ada", "pi");
+      const { conversation } = await world.freeChat("Ada", "pi");
       for (const [failure, extra, text] of said) {
         const own = `failed: exceeded retry limit, last status: 429 Too Many Requests, request id: ${failure}`;
         p.play((emit) => {
