@@ -856,11 +856,18 @@ export class TaskBoard {
       deliver?: boolean;
       wake?: boolean;
       delivery?: CommentDelivery;
+      data?: Record<string, unknown>;
     } = {},
   ): Promise<void> {
     if (!text.trim()) throw new Error("a comment needs some text");
     const message = this.recordMessage(id, actor, () =>
-      this.#deps.chats.append(id, text, actor, options.delivery ?? "steer"),
+      this.#deps.chats.append(
+        id,
+        text,
+        actor,
+        options.delivery ?? "steer",
+        options.data,
+      ),
     );
     if (options.deliver !== false && message.data.delivery !== "record")
       await this.#runs?.receive(id, message, options.wake !== false);

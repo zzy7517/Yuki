@@ -158,11 +158,16 @@ export class TaskChats {
           (row) =>
             row.data.taskRunId === runId && row.agentId === actor.agentId,
         );
-    if (!reply) return this.append(taskId, summary, actor, "steer").id;
+    if (!reply)
+      return this.append(taskId, summary, actor, "steer", {
+        taskRole: "executor",
+        taskReport: true,
+        progressForRunId: runId,
+      }).id;
     timeline.finish(reply.id, {
       status: reply.status,
       text: summary,
-      data: { ...reply.data, taskReport: true },
+      data: { ...reply.data, taskRole: "executor", taskReport: true },
     });
     return reply.id;
   }
@@ -173,11 +178,23 @@ export class TaskChats {
     text: string,
     actor: TaskActor,
     delivery: CommentDelivery,
+    extra?: Record<string, unknown>,
   ) {
     const conversationId = this.ensure(taskId);
     if (!conversationId)
       throw new Error("This task has no execution conversation.");
     const id = newId();
+    const data: Record<string, unknown> = { ...(extra ?? {}) };
+    if (
+      typeof data.progressForRunId === "string" &&
+      data.progressForReplyId === undefined
+    ) {
+      const activeReply = this.engine.timeline
+        .active(conversationId)
+        .find((row) => row.data.taskRunId === data.progressForRunId);
+      if (activeReply !== undefined) data.progressForReplyId = activeReply.id;
+    }
+    if (delivery !== "steer") data.delivery = delivery;
     return this.engine.timeline.append({
       id,
       conversationId,
@@ -186,7 +203,7 @@ export class TaskChats {
       agentId: actor.agentId,
       text,
       rootMessageId: id,
-      data: delivery === "steer" ? {} : { delivery },
+      data,
     });
   }
 
@@ -251,6 +268,7 @@ export class TaskChats {
     this.engine.timeline.setData(reply.id, {
       ...reply.data,
       taskRunId: runId,
+      taskRole: "executor",
       ...(phase !== "queued" && phase.inputIds.length
         ? { inputIds: phase.inputIds }
         : {}),
@@ -300,6 +318,7 @@ export class TaskChats {
             createdAt: event.createdAt,
             data: {
               taskRunId: event.runId,
+              taskRole: "executor",
               ...(last?.data.inputIds ? { inputIds: last.data.inputIds } : {}),
             },
           });

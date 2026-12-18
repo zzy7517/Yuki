@@ -786,7 +786,7 @@ export class TaskStore {
         `SELECT a.id, a.task_id, a.run_id, a.kind, a.actor, a.actor_agent, a.created_at,
           COALESCE(m.text, a.body) AS body,
           CASE WHEN json_extract(m.data, '$.taskReport') = 1 THEN '{}'
-               ELSE COALESCE(json_remove(m.data, '$.joined', '$.blocks', '$.woke'), a.data) END AS data
+               ELSE COALESCE(json_remove(m.data, '$.joined', '$.joinedReplies', '$.blocks', '$.woke', '$.taskRole', '$.progressForRunId', '$.progressForReplyId', '$.sourceTaskNumber'), a.data) END AS data
          FROM task_activity a LEFT JOIN message m ON m.id = a.message_id
          WHERE a.task_id = ? ORDER BY a.rowid`,
         taskId,

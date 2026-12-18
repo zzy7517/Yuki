@@ -12,7 +12,8 @@ import type {
 import type { JSX, ViewRef } from "nsh";
 import type { TextSelection } from "../../components/eta-editor";
 import type { DeliveryActions } from "./composer-delivery";
-import type { ProcessPiece, ProcessSegment } from "./process-segments";
+import type { ProcessSegment, RunFlowPiece } from "./process-segments";
+import type { TaskMessageRole, TaskRoleContext } from "./task-role";
 import {
   askOf,
   captainProposalOf,
@@ -82,7 +83,12 @@ import { DeliveryLine } from "./composer-delivery";
 import { replyAnswer } from "./conversation-policy";
 import { activeReply } from "./member-status";
 import { messageTime } from "./message-time";
-import { processPieces } from "./process-segments";
+import { runFlowPieces } from "./process-segments";
+import {
+  resolveTaskMessageRole,
+  senderWithRole,
+  taskRoleLabel,
+} from "./task-role";
 import { ProcessStep } from "./process-step";
 import { ReasoningPanel } from "./reasoning-panel";
 import { createReveal, hiddenUntilRevealed } from "./reveal";
@@ -215,9 +221,47 @@ function attachmentsOf(message: MessageView): AttachmentView[] {
     : [];
 }
 
+function SenderIdentity(props: {
+  agentId: string;
+  name: () => string;
+  role?: () => TaskMessageRole | undefined;
+  color?: () => string | undefined;
+}) {
+  const roleText = () => taskRoleLabel(props.role?.());
+  return (
+    <>
+      <AgentFace id={props.agentId} size={avatar.sm} />
+      <View style={{ ...row, flexShrink: 1, minWidth: 0 }}>
+        <Label
+          variant="small"
+          weight={weight.medium}
+          lines={1}
+          style={{
+            flexShrink: 1,
+            minWidth: 0,
+            ...(props.color?.() ? { color: props.color()! } : {}),
+          }}
+        >
+          {props.name()}
+        </Label>
+        <If when={roleText()}>
+          {(label) => (
+            <View testID="sender-role" style={{ flexShrink: 0 }}>
+              <Label variant="caption" tone="muted" lines={1}>
+                {`${uiText("stepSeparator")}${label()}`}
+              </Label>
+            </View>
+          )}
+        </If>
+      </View>
+    </>
+  );
+}
+
 function InsertedRows(props: {
   additions: MessageView[];
   leadingDivider: boolean;
+  taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
 }) {
@@ -226,11 +270,16 @@ function InsertedRows(props: {
   return (
     <Each of={props.additions} key={(addition) => addition.id}>
       {(addition, index) => {
-        const sender = () =>
-          addition().author !== "user"
-            ? (host.agent(addition().agentId)?.name ??
-              (addition().author === "captain" ? "Captain" : uiText("agent")))
-            : undefined;
+        const sender = () => {
+          if (addition().author === "user") return undefined;
+          const base =
+            host.agent(addition().agentId)?.name ??
+            (addition().author === "captain" ? "Captain" : uiText("agent"));
+          const role = resolveTaskMessageRole(addition(), props.taskContext, {
+            steered: true,
+          });
+          return senderWithRole(base, role);
+        };
         return (
           <View
             style={{
@@ -267,6 +316,7 @@ function InsertedRows(props: {
 function InsertedBlock(props: {
   additions: MessageView[];
   phone: boolean;
+  taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
 }) {
@@ -288,6 +338,7 @@ function InsertedBlock(props: {
         <InsertedRows
           additions={props.additions}
           leadingDivider={false}
+          taskContext={props.taskContext}
           textOf={props.textOf}
           plugins={props.plugins}
         />
@@ -297,25 +348,30 @@ function InsertedBlock(props: {
 }
 
 /**
- * What a finished reply did on its way, one gray line per thinking process: an insert starts
- * another, and the words that did sit between the two. Each call is its verb and its object
- * ("Read config.json · Ran pnpm test"), folded. Opened, it is that process's steps, and the way
- * to the whole run.
+ * What a finished reply did on its way, one gray line per thinking process: an insert or progress
+ * report starts another, and the words that did sit between the two. Each call is its verb and its
+ * object ("Read config.json · Ran pnpm test"), folded. Opened, it is that process's steps, and the
+ * way to the whole run.
  */
 function TurnSteps(props: {
-  steps: RunBlock[];
-  inserts: MessageView[];
+  pieces: RunFlowPiece[];
   phone: boolean;
+  taskContext?: TaskRoleContext;
+  initialSpeaker: () => FlowSpeaker;
+  renderResumedHeader: (stamp?: string) => JSX.Element;
+  initialStamp: () => string;
   onViewMore: () => void;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
 }) {
-  const pieces = () => processPieces(props.steps, props.inserts.length, false);
   return (
     <ProcessFlow
-      pieces={pieces()}
-      inserts={props.inserts}
+      pieces={props.pieces}
       phone={props.phone}
+      taskContext={props.taskContext}
+      initialSpeaker={props.initialSpeaker}
+      renderResumedHeader={props.renderResumedHeader}
+      initialStamp={props.initialStamp}
       textOf={props.textOf}
       plugins={props.plugins}
       segment={(segment) => (
@@ -328,10 +384,83 @@ function TurnSteps(props: {
   );
 }
 
+/** A mid-run progress report posted by the task executor via `comment_task`, rendered in true event order. */
+function ProgressReport(props: {
+  message: () => MessageView;
+  phone: boolean;
+  taskContext?: TaskRoleContext;
+  textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
+  plugins: Parameters<typeof chatText.View>[0]["plugins"];
+}) {
+  const host = useHost();
+  const c = colors();
+  const rowWidth = signal(0);
+  const measured = () => rowWidth() > 0;
+  const senderName = () =>
+    host.agent(props.message().agentId)?.name ?? uiText("agent");
+  const senderRole = () =>
+    resolveTaskMessageRole(props.message(), props.taskContext, {
+      progress: true,
+    });
+  const senderColor = () =>
+    faceColor(
+      host.agent(props.message().agentId)?.avatarSeed ??
+        props.message().agentId ??
+        "agent",
+      c().canvas,
+    );
+  const accessibleSender = () => senderWithRole(senderName(), senderRole());
+  return (
+    <View
+      testID="progress-report"
+      onLayout={({ bounds }) => rowWidth.set(bounds.size.width)}
+      style={{
+        alignSelf: "stretch",
+        width: "100%",
+        maxWidth: "100%",
+        minWidth: 0,
+        gap: space[4],
+        paddingVertical: space[4],
+      }}
+    >
+      <View
+        testID="progress-report-meta"
+        style={{ ...row, minHeight: control.md, gap: space[8] }}
+      >
+        <If when={props.message().agentId}>
+          {(agentId) => (
+            <SenderIdentity
+              agentId={agentId()}
+              name={senderName}
+              role={senderRole}
+              color={senderColor}
+            />
+          )}
+        </If>
+        <Label variant="caption" tone="muted" lines={1}>
+          {messageTime(props.message().createdAt, props.phone)}
+        </Label>
+      </View>
+      <View style={{ paddingHorizontal: space[2] }}>
+        <LineRoom.Provider
+          value={() => (measured() ? Math.max(0, rowWidth() - space[4]) : 0)}
+        >
+          <chatText.View
+            text={props.textOf(props.message())}
+            plugins={props.plugins}
+            label={uiText("replyOf", { name: accessibleSender() })}
+          />
+        </LineRoom.Provider>
+      </View>
+    </View>
+  );
+}
+
 /** The words (and attachments) put into a reply while it was working, with who sent them and when. */
 function SteeredInsert(props: {
   message: () => MessageView;
   phone: boolean;
+  taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
 }) {
@@ -361,6 +490,10 @@ function SteeredInsert(props: {
   const senderName = () =>
     host.agent(props.message().agentId)?.name ??
     (props.message().author === "captain" ? "Captain" : uiText("agent"));
+  const senderRole = () =>
+    resolveTaskMessageRole(props.message(), props.taskContext, {
+      steered: true,
+    });
   const senderColor = () =>
     faceColor(
       host.agent(props.message().agentId)?.avatarSeed ??
@@ -368,6 +501,7 @@ function SteeredInsert(props: {
         "agent",
       c().canvas,
     );
+  const accessibleSender = () => senderWithRole(senderName(), senderRole());
   return (
     <If
       when={props.message().author === "user"}
@@ -389,18 +523,14 @@ function SteeredInsert(props: {
             style={{ ...row, minHeight: control.md, gap: space[8] }}
           >
             <If when={props.message().agentId}>
-              <AgentFace id={props.message().agentId} size={avatar.sm} />
-              <Label
-                variant="small"
-                weight={weight.medium}
-                lines={1}
-                style={{
-                  flexShrink: 1,
-                  ...(senderColor() ? { color: senderColor()! } : {}),
-                }}
-              >
-                {senderName()}
-              </Label>
+              {(agentId) => (
+                <SenderIdentity
+                  agentId={agentId()}
+                  name={senderName}
+                  role={senderRole}
+                  color={senderColor}
+                />
+              )}
             </If>
             <View
               testID="steered-insert-time"
@@ -422,7 +552,7 @@ function SteeredInsert(props: {
               <chatText.View
                 text={props.textOf(props.message())}
                 plugins={props.plugins}
-                label={uiText("replyOf", { name: senderName() })}
+                label={uiText("replyOf", { name: accessibleSender() })}
               />
             </LineRoom.Provider>
           </View>
@@ -483,28 +613,47 @@ function SteeredInsert(props: {
   );
 }
 
+type FlowSpeaker = "none" | "executor" | "user" | "agent-insert";
+
+function speakerOfPiece(piece: RunFlowPiece | undefined): FlowSpeaker {
+  if (!piece) return "none";
+  if (piece.type === "segment" || piece.type === "progress") return "executor";
+  return piece.message.author === "user" ? "user" : "agent-insert";
+}
+
+function needsExecutorHeader(previous: FlowSpeaker, isTask: boolean): boolean {
+  if (previous === "none" || previous === "agent-insert") return true;
+  return previous === "user" && isTask;
+}
+
 /**
- * One reply's processes, with each insert between the process it ended and the one it started.
- * Stop stays on the latest process: an insert is not one.
+ * One reply's processes, with each steered insert and mid-run progress report in true event order.
+ * Stop stays on the latest process: an insert or progress report is not one.
  */
 function ProcessFlow(props: {
-  pieces: ProcessPiece[];
-  inserts: MessageView[];
+  pieces: RunFlowPiece[];
   phone: boolean;
+  taskContext?: TaskRoleContext;
+  initialSpeaker: () => FlowSpeaker;
+  initialStamp: () => string;
+  renderResumedHeader: (stamp?: string) => JSX.Element;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
   segment: (segment: () => ProcessSegment) => JSX.Element;
 }) {
-  const pieceKey = (piece: ProcessPiece): string =>
+  const pieceKey = (piece: RunFlowPiece): string =>
     piece.type === "segment"
-      ? piece.segment.id
-      : `insert-${props.inserts[piece.index]?.id ?? piece.index}`;
+      ? `seg-${piece.segment.id}`
+      : piece.type === "progress"
+        ? `progress-${piece.message.id}`
+        : `insert-${piece.message.id}`;
+  const isTask = () => props.taskContext?.isTask === true;
   return (
     <View style={{ gap: replyBlockGap, alignSelf: "stretch" }}>
       <Each of={props.pieces} key={pieceKey}>
-        {(piece) => {
-          // Which kind a key has does not change. The steps do: read them through the piece
-          // signal, or the process keeps the list it mounted with.
+        {(piece, index) => {
+          // Which kind a key has does not change. The steps/messages do: read them through the
+          // piece signal, or the process keeps the list it mounted with.
           const segment = (): ProcessSegment => {
             const item = piece();
             return item.type === "segment"
@@ -514,9 +663,7 @@ function ProcessFlow(props: {
           if (piece().type === "insert") {
             const current = () => {
               const item = piece();
-              return item.type === "insert"
-                ? props.inserts[item.index]
-                : undefined;
+              return item.type === "insert" ? item.message : undefined;
             };
             return (
               <If when={current()} else={<View />}>
@@ -524,6 +671,7 @@ function ProcessFlow(props: {
                   <SteeredInsert
                     message={message}
                     phone={props.phone}
+                    taskContext={props.taskContext}
                     textOf={props.textOf}
                     plugins={props.plugins}
                   />
@@ -531,7 +679,41 @@ function ProcessFlow(props: {
               </If>
             );
           }
-          return props.segment(segment);
+          if (piece().type === "progress") {
+            const current = () => {
+              const item = piece();
+              return item.type === "progress" ? item.message : undefined;
+            };
+            return (
+              <If when={current()} else={<View />}>
+                {(message) => (
+                  <ProgressReport
+                    message={message}
+                    phone={props.phone}
+                    taskContext={props.taskContext}
+                    textOf={props.textOf}
+                    plugins={props.plugins}
+                  />
+                )}
+              </If>
+            );
+          }
+          const prevSpeaker = (): FlowSpeaker => {
+            const i = index();
+            if (i <= 0) return props.initialSpeaker();
+            return speakerOfPiece(props.pieces[i - 1]);
+          };
+          const showHeader = () => needsExecutorHeader(prevSpeaker(), isTask());
+          const headerStamp = () =>
+            prevSpeaker() === "none" ? props.initialStamp() : undefined;
+          return (
+            <View style={{ gap: replyBlockGap, alignSelf: "stretch" }}>
+              <If when={showHeader()}>
+                {props.renderResumedHeader(headerStamp())}
+              </If>
+              {props.segment(segment)}
+            </View>
+          );
         }}
       </Each>
     </View>
@@ -599,6 +781,10 @@ export function Message(props: {
   additions: MessageView[];
   /** Inserts that cut this reply, in the order they were sent. Drawn between its processes. */
   inserts?: MessageView[];
+  /** Mid-run progress notes posted by this reply's executor, drawn in true chronological order. */
+  progress?: MessageView[];
+  /** Task role context (executor and leader ids), when rendered inside a task conversation. */
+  taskContext?: TaskRoleContext;
   canInsert: boolean;
   onInsert: () => void;
   /** The insert popover under this message or card is open. */
@@ -663,6 +849,7 @@ export function Message(props: {
     const items = reviewItemsOf(item());
     return items.length ? items : undefined;
   };
+  const stopping = signal(false);
   let previousId: string | undefined;
   effect(() => {
     const id = item().id;
@@ -670,10 +857,19 @@ export function Message(props: {
       process.set(false);
       processOpen.set({});
       minAnswerHeight.set(0);
+      stopping.set(false);
     }
     previousId = id;
   });
   const active = () => activeReply(item().status);
+  effect(() => {
+    if (!active()) stopping.set(false);
+  });
+  const replyName = () =>
+    host.agent(item().agentId)?.name ??
+    (item().author === "captain" ? "Captain" : uiText("agent"));
+  const replyRole = () => resolveTaskMessageRole(item(), props.taskContext);
+  const accessibleReplyName = () => senderWithRole(replyName(), replyRole());
   /** The row's actions (insert, copy) show on hover, on focus inside, and always where
    * the pointer cannot hover or the layout is narrow (reveal.ts). */
   const reveal = createReveal({ narrow: () => props.phone });
@@ -720,9 +916,11 @@ export function Message(props: {
     streamingBlock() ? steps().slice(0, -1) : steps();
   /** Inserts that cut this reply, in the order the steers arrived. */
   const inserts = () => props.inserts ?? [];
-  /** An insert ends the process underway. Its words sit between the two, matched in that order. */
+  /** Mid-run progress reports posted by this reply's executor, in the order they were posted. */
+  const progressNotes = () => props.progress ?? [];
+  /** An insert or progress note ends the process underway. Its words sit between the two in seq order. */
   const pieces = () =>
-    processPieces(processSteps(), inserts().length, active());
+    runFlowPieces(processSteps(), inserts(), progressNotes(), active());
   const lastSegmentId = () => {
     const list = pieces();
     for (let index = list.length - 1; index >= 0; index--) {
@@ -734,6 +932,34 @@ export function Message(props: {
   /** Steps across every thinking process; an insert is the boundary, not a step. */
   const stepCount = () =>
     processSteps().filter((step) => step.type !== "steer").length;
+  const hasFlow = () =>
+    active() ||
+    stepCount() > 0 ||
+    inserts().length > 0 ||
+    progressNotes().length > 0;
+  /** Suppress the top header if the very first piece is an insert or progress report (which renders
+   * its own header) so there is never a blank header above it. */
+  const showTopHeader = () => {
+    if (!hasFlow()) return true;
+    const first = pieces()[0];
+    return first === undefined || first.type === "segment";
+  };
+  const speakerBeforeAnswer = (): FlowSpeaker => {
+    if (!hasFlow()) return showTopHeader() ? "executor" : "none";
+    const last = pieces().at(-1);
+    return last ? speakerOfPiece(last) : showTopHeader() ? "executor" : "none";
+  };
+  const showAnswerHeader = () =>
+    needsExecutorHeader(
+      speakerBeforeAnswer(),
+      props.taskContext?.isTask === true,
+    );
+  const answerHeaderStamp = () => {
+    if (speakerBeforeAnswer() === "none") return stamp();
+    return !active() && item().updatedAt > 0
+      ? messageTime(item().updatedAt, props.phone)
+      : undefined;
+  };
   /** What the process still at work says before its first step. */
   const liveStatus = () =>
     item().status === "queued"
@@ -867,8 +1093,6 @@ export function Message(props: {
       chipIn(item()) || props.additions.some((addition) => chipIn(addition))
     );
   };
-  /** Stop was pressed and the host has not said the reply is stopping yet. */
-  const stopping = signal(false);
   const sendingNow = signal(false);
   /**
    * One queued reply, of the agent it is queued into, and the runtime can take that input back.
@@ -1146,6 +1370,7 @@ export function Message(props: {
               <InsertedRows
                 additions={props.additions}
                 leadingDivider={true}
+                taskContext={props.taskContext}
                 textOf={stored}
                 plugins={shown}
               />
@@ -1317,6 +1542,7 @@ export function Message(props: {
             <InsertedBlock
               additions={props.additions}
               phone={props.phone}
+              taskContext={props.taskContext}
               textOf={stored}
               plugins={shown}
             />
@@ -1353,50 +1579,79 @@ export function Message(props: {
         {/* Who said it and when. Copy and fork follow the reply. The actions
          * show on hover, always on touch and in a narrow layout, and the keyboard reaches
          * them (reveal.ts); a failed reply has its own retry under why it failed. */}
-        <View
-          testID="reply-meta"
-          style={{ ...row, minHeight: control.md, gap: space[8] }}
-        >
-          <If when={!props.captain && item().agentId}>
-            <AgentFace id={item().agentId} size={avatar.sm} />
-            <Label
-              variant="small"
-              weight={weight.medium}
-              lines={1}
-              style={{
-                flexShrink: 1,
-                ...(nameColor() ? { color: nameColor()! } : {}),
-              }}
-            >
-              {host.agent(item().agentId)?.name ??
-                (item().author === "captain" ? "Captain" : uiText("agent"))}
+        <If when={showTopHeader()}>
+          <View
+            testID="reply-meta"
+            style={{ ...row, minHeight: control.md, gap: space[8] }}
+          >
+            <If when={!props.captain ? item().agentId : undefined}>
+              {(agentId) => (
+                <SenderIdentity
+                  agentId={agentId()}
+                  name={replyName}
+                  role={replyRole}
+                  color={nameColor}
+                />
+              )}
+            </If>
+            <Label variant="caption" tone="muted" lines={1}>
+              {stamp()}
             </Label>
-          </If>
-          <Label variant="caption" tone="muted" lines={1}>
-            {stamp()}
-          </Label>
-          <View style={grow} />
-          <If when={props.canInsert || props.inserting}>
-            <View style={hiddenUntilRevealed(actionsShown())}>
-              <InsertTrigger
-                canInsert={props.canInsert}
-                inserting={props.inserting}
-                align="end"
-                onInsert={props.onInsert}
-                onInsertClose={props.onInsertClose}
-                insertPanel={props.insertPanel}
-              />
-            </View>
-          </If>
-        </View>
+            <View style={grow} />
+            <If when={props.canInsert || props.inserting}>
+              <View style={hiddenUntilRevealed(actionsShown())}>
+                <InsertTrigger
+                  canInsert={props.canInsert}
+                  inserting={props.inserting}
+                  align="end"
+                  onInsert={props.onInsert}
+                  onInsertClose={props.onInsertClose}
+                  insertPanel={props.insertPanel}
+                />
+              </View>
+            </If>
+          </View>
+        </If>
         <If
           when={active()}
           else={
-            <If when={stepCount() || inserts().length > 0}>
+            <If
+              when={
+                stepCount() > 0 ||
+                inserts().length > 0 ||
+                progressNotes().length > 0
+              }
+            >
               <TurnSteps
-                steps={processSteps()}
-                inserts={inserts()}
+                pieces={pieces()}
                 phone={props.phone}
+                taskContext={props.taskContext}
+                initialSpeaker={() => (showTopHeader() ? "executor" : "none")}
+                initialStamp={stamp}
+                renderResumedHeader={(headerStamp) => (
+                  <View
+                    testID="reply-resumed-meta"
+                    style={{ ...row, minHeight: control.md, gap: space[8] }}
+                  >
+                    <If when={!props.captain ? item().agentId : undefined}>
+                      {(agentId) => (
+                        <SenderIdentity
+                          agentId={agentId()}
+                          name={replyName}
+                          role={replyRole}
+                          color={nameColor}
+                        />
+                      )}
+                    </If>
+                    <If when={headerStamp}>
+                      {(text) => (
+                        <Label variant="caption" tone="muted" lines={1}>
+                          {text()}
+                        </Label>
+                      )}
+                    </If>
+                  </View>
+                )}
                 onViewMore={() => process.set(true)}
                 textOf={stored}
                 plugins={shown}
@@ -1404,14 +1659,57 @@ export function Message(props: {
             </If>
           }
         >
-          {/* An insert starts a new thinking process, and its words sit between the two. The
-           * latest stays open and keeps Stop; its 176px body is reserved from the start (unless
-           * the reader closes it) so the first step does not jump the streaming answer. A process
-           * the insert left behind starts closed. */}
+          {/* An insert or progress report starts a new thinking process, and its words sit
+           * between the two. The latest stays open and keeps Stop; its 176px body is reserved
+           * from the start (unless the reader closes it) so the first step does not jump the
+           * streaming answer. A process left behind starts closed. */}
           <ProcessFlow
             pieces={pieces()}
-            inserts={inserts()}
             phone={props.phone}
+            taskContext={props.taskContext}
+            initialSpeaker={() => (showTopHeader() ? "executor" : "none")}
+            initialStamp={stamp}
+            renderResumedHeader={(headerStamp) => (
+              <View
+                testID="reply-resumed-meta"
+                style={{ ...row, minHeight: control.md, gap: space[8] }}
+              >
+                <If when={!props.captain ? item().agentId : undefined}>
+                  {(agentId) => (
+                    <SenderIdentity
+                      agentId={agentId()}
+                      name={replyName}
+                      role={replyRole}
+                      color={nameColor}
+                    />
+                  )}
+                </If>
+                <If when={headerStamp}>
+                  {(text) => (
+                    <Label variant="caption" tone="muted" lines={1}>
+                      {text()}
+                    </Label>
+                  )}
+                </If>
+                <View style={grow} />
+                <If
+                  when={
+                    !showTopHeader() && (props.canInsert || props.inserting)
+                  }
+                >
+                  <View style={hiddenUntilRevealed(actionsShown())}>
+                    <InsertTrigger
+                      canInsert={props.canInsert}
+                      inserting={props.inserting}
+                      align="end"
+                      onInsert={props.onInsert}
+                      onInsertClose={props.onInsertClose}
+                      insertPanel={props.insertPanel}
+                    />
+                  </View>
+                </If>
+              </View>
+            )}
             textOf={stored}
             plugins={shown}
             segment={(segment) => (
@@ -1460,6 +1758,36 @@ export function Message(props: {
                 {uiText("processViewMore")}
               </Label>
             </View>
+          </View>
+        </If>
+        <If
+          when={
+            showAnswerHeader() &&
+            ((item().status === "failed" && !review()) ||
+              (!review() && Boolean(answer())))
+          }
+        >
+          <View
+            testID="reply-resumed-meta"
+            style={{ ...row, minHeight: control.md, gap: space[8] }}
+          >
+            <If when={!props.captain ? item().agentId : undefined}>
+              {(agentId) => (
+                <SenderIdentity
+                  agentId={agentId()}
+                  name={replyName}
+                  role={replyRole}
+                  color={nameColor}
+                />
+              )}
+            </If>
+            <If when={answerHeaderStamp()}>
+              {(text) => (
+                <Label variant="caption" tone="muted" lines={1}>
+                  {text()}
+                </Label>
+              )}
+            </If>
           </View>
         </If>
         <If when={item().status === "failed" && !review()}>
@@ -1535,7 +1863,7 @@ export function Message(props: {
                     plugins={shown}
                     streaming={active()}
                     label={uiText("replyOf", {
-                      name: host.agent(item().agentId)?.name ?? uiText("agent"),
+                      name: accessibleReplyName(),
                     })}
                     onSelectionChange={(event) =>
                       props.onSelectionChange?.(event, reply)
@@ -1561,6 +1889,7 @@ export function Message(props: {
               <InsertedBlock
                 additions={props.additions}
                 phone={props.phone}
+                taskContext={props.taskContext}
                 textOf={stored}
                 plugins={shown}
               />
@@ -1663,6 +1992,7 @@ export function Message(props: {
           <InsertedBlock
             additions={props.additions}
             phone={props.phone}
+            taskContext={props.taskContext}
             textOf={stored}
             plugins={shown}
           />
@@ -1671,7 +2001,7 @@ export function Message(props: {
       <If when={process()}>
         <RunPanel
           title={uiText("processOf", {
-            name: host.agent(item().agentId)?.name ?? uiText("agent"),
+            name: accessibleReplyName(),
           })}
           phone={props.phone}
           onClose={() => process.set(false)}
@@ -1682,6 +2012,7 @@ export function Message(props: {
             phone={props.phone}
             reply={item()}
             inserts={inserts()}
+            taskContext={props.taskContext}
             onClose={() => process.set(false)}
           />
         </RunPanel>

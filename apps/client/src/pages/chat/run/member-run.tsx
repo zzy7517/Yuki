@@ -41,6 +41,11 @@ import { clock, followSession, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { activeReply } from "../member-status";
 import {
+  resolveTaskMessageRole,
+  senderWithRole,
+  type TaskRoleContext,
+} from "../task-role";
+import {
   replyRun,
   runDuration,
   runInView,
@@ -98,6 +103,8 @@ export function MemberRun(props: {
   reply?: MessageView;
   /** Inserts that cut this reply, in order, for a saved log whose steers keep no words. */
   inserts?: MessageView[];
+  /** Task role context, when opened from a task conversation. */
+  taskContext?: TaskRoleContext;
   /** Tabs drawn in the header row before Expand and Close, off a phone (the member's Inspect). */
   tabs?: JSX.Element;
   onClose: () => void;
@@ -190,15 +197,27 @@ export function MemberRun(props: {
       const attachments = Array.isArray(insert.data.attachments)
         ? (insert.data.attachments as AttachmentView[])
         : [];
-      const senderLabel =
+      const baseName =
         insert.author !== "user"
           ? (host.agent(insert.agentId)?.name ??
             (insert.author === "captain" ? "Captain" : uiText("agent")))
           : undefined;
+      const role =
+        insert.author !== "user"
+          ? resolveTaskMessageRole(insert, props.taskContext, { steered: true })
+          : undefined;
+      const senderLabel =
+        baseName !== undefined ? senderWithRole(baseName, role) : undefined;
       map.set(insert.id, { senderLabel, attachments });
     }
     return map;
   });
+  const headerName = () => {
+    const base = host.agent(props.agentId)?.name ?? uiText("agent");
+    if (!props.reply) return base;
+    const role = resolveTaskMessageRole(props.reply, props.taskContext);
+    return senderWithRole(base, role);
+  };
   const timing = computed(() =>
     transcriptTiming(rows(), stream(), running() ? now() : undefined),
   );
@@ -272,7 +291,7 @@ export function MemberRun(props: {
         >
           <AgentFace id={props.agentId} size={avatar.sm} />
           <Label variant="small" weight={weight.regular} lines={1}>
-            {host.agent(props.agentId)?.name ?? uiText("agent")}
+            {headerName()}
           </Label>
           <If when={props.phone}>
             <Label
