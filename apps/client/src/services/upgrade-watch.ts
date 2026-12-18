@@ -42,6 +42,7 @@ function isUpgradeStatus(value: unknown): value is UpgradeStatusView {
     typeof state.startedAt === "number" &&
     states.includes(state.state ?? "") &&
     phases.includes(state.phase ?? "") &&
+    (state.failedPhase === undefined || phases.includes(state.failedPhase)) &&
     Array.isArray(state.log)
   );
 }
@@ -63,6 +64,7 @@ async function readUpgradeStatus(
       redirect: "error",
       signal,
     });
+    if (response.status === 204) return { status: null };
     if (!response.ok) return response.status >= 500 ? "unavailable" : "unknown";
     if (!response.headers.get("content-type")?.includes("application/json"))
       return "unknown";
@@ -123,6 +125,9 @@ export function createUpgradeWatch() {
       if (followed !== next.id) outcome.set(undefined);
       followed = next.id;
     } else if (followed === next.id && followed !== undefined) {
+      // Consume this run once. Idle polls still update Settings, but must not
+      // restart navigation or reopen an outcome the user already dismissed.
+      followed = undefined;
       outcome.set(next);
     }
   }

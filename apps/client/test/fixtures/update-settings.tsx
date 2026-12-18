@@ -15,7 +15,8 @@ import { createHost, Host } from "../../src/services/host";
 // Settings › Update as it stands in each of its states, and the update's own screen. Storage
 // `layout` is `phone`, `tablet`, or `desktop` (default `desktop`);
 // `eta.appearance.palette` picks the skin (default `default`); `standing` is `up-to-date`,
-// `behind`, `failed`, `blocked`, or `none` (nothing checked); `page` is `settings` or `overlay`;
+// `behind`, `failed`, `blocked`, or `none` (nothing checked); `page` is `settings`, `overlay`,
+// or `watch` (poll the stub network);
 // for the overlay, `phase` and `state` (a state other than `running` is shown as how the update
 // that was followed ended), `unreachable` (`1`: the host is away), and `error` (any word).
 
@@ -153,7 +154,9 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
     return {};
   }) as typeof host.call;
   const page = stored.page || "settings";
-  if (page === "settings") {
+  if (page === "watch") {
+    host.watchUpgrade({ origin: "http://example.invalid" });
+  } else if (page === "settings") {
     if (stored.standing !== "none")
       host.upgradeCheck.set(views[stored.standing ?? "up-to-date"]);
   } else {
@@ -189,7 +192,7 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
               <If when={page === "settings"}>
                 <UpdateSettings layout={resolved} />
               </If>
-              <If when={page === "overlay"}>
+              <If when={page !== "settings"}>
                 <UpgradeOverlay layout={resolved} />
               </If>
               <View testID="sent">

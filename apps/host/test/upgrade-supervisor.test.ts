@@ -375,6 +375,7 @@ describe("an update through the supervisor", () => {
     });
     const end = await settled(run);
     expect(end).toMatchObject({ id, state: "rolled-back", from: first });
+    expect(end.failedPhase).toBe("restarting");
     expect(end.error).toContain("did not hold");
     const now = await nextPort(run, was);
     expect(now).toBe(was);
@@ -435,6 +436,7 @@ describe("an update through the supervisor", () => {
     });
     const end = await settled(run);
     expect(end).toMatchObject({ id, state: "rolled-back", from: first });
+    expect(end.failedPhase).toBe("verifying");
     expect(end.error).toContain("it says it runs");
     expect(end.log.join("\n")).not.toContain("ending it");
     // The host that was not asked for is gone before anything is put back: the old one has the
