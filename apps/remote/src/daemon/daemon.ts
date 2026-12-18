@@ -1592,6 +1592,15 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         id,
         await services.admin(text(params, "runtimeId"), params.request),
       ),
+    "runtime.accountUsage": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.accountUsage(
+          text(params, "runtimeId"),
+          params.timeoutMs,
+        ),
+      ),
     "runtime.authStatus": async (client, id, params) =>
       respond(
         client,

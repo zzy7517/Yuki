@@ -202,6 +202,16 @@ export interface Methods {
     import("@eta/client-contracts").RuntimeAdminResult,
     typeof ErrorCode.unknown_runtime
   >;
+  /**
+   * One runtime's own plan allowance, read on the machine that holds its sign-in: a snapshot with
+   * its pools and windows (`AccountRead` in `@yuki/runtimes`), or that this machine cannot be asked.
+   * Nothing is written there, and no sign-in is renewed.
+   */
+  readonly "runtime.accountUsage": Method<
+    { readonly runtimeId: string; readonly timeoutMs?: number },
+    import("@yuki/runtimes").AccountRead,
+    typeof ErrorCode.unknown_runtime
+  >;
   readonly "runtime.authStatus": Method<
     {
       readonly runtimeId: string;

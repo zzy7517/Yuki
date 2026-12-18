@@ -69,6 +69,7 @@ import {
 } from "./projects";
 import type { RustAccelerationService } from "./rust-acceleration";
 import {
+  accountUsageOf,
   RUNTIME_UNNAMED,
   RuntimeAdmin,
   adminRequest,
@@ -100,6 +101,7 @@ import { SharedReports } from "./tasks/shared-reports";
 import { registerChannels } from "./channels";
 import { UsageLedger } from "./usage";
 import { PriceCatalog } from "./usage/pricing";
+import { SourceFailure, SubscriptionUsage } from "./subscription";
 import { op, publish, Refusal } from "./wire";
 import type { Wire } from "./pipe/wire-service";
 
@@ -835,6 +837,34 @@ export function registerProduct(deps: ProductDeps): Product {
       }
     },
   });
+  // Plan allowances, read where each source's sign-in is: this machine's own clients here, and a
+  // machine that runs the remote program's there (`runtime.accountUsage` over the connection).
+  const subscription = new SubscriptionUsage(
+    {
+      machines: () => [primary.id, ...ssh.machineViews().map((one) => one.id)],
+      read: async (machineId, source, timeoutMs) => {
+        if (machineId !== primary.id) {
+          try {
+            const remote = ssh.requireRuntimes(machineId);
+            if (!remote.get(source)) return { kind: "no_reader" };
+            return await remote.rpc(
+              "runtime.accountUsage",
+              { runtimeId: source, timeoutMs },
+              timeoutMs + 5_000,
+            );
+          } catch {
+            // Not linked, its program not running, or the answer never came: nothing of another
+            // machine's stands in for it, and nothing of it is used for this one.
+            throw new SourceFailure("machine_offline");
+          }
+        }
+        const runtime = runtimes.seats.get(source)?.runtime;
+        if (runtime === undefined) return { kind: "no_reader" };
+        return await accountUsageOf(runtime, { timeoutMs });
+      },
+    },
+    { now: deps.now },
+  );
   if (deps.usageHook !== undefined) {
     deps.usageHook.onUsage = (record) => {
       wire.push("usage");
@@ -892,6 +922,7 @@ export function registerProduct(deps: ProductDeps): Product {
   };
   offs.push(
     usage.register(wire, { timer: deps.timer }),
+    subscription.register(wire),
     publish(wire, "agents", { list: agentViews }, { eager: true }),
     // This machine, and the SSH hosts: each online while the remote program runs on it.
     publish(

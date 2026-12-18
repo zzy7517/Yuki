@@ -1,0 +1,285 @@
+/*
+ * The `subscription` target: what each machine's own clients say is left of their plans, kept here
+ * so a page never asks a vendor on a repaint.
+ *
+ * Four sources (`subscription-usage.ts` in `@eta/client-contracts`): Antigravity, Cursor, Codex and
+ * Claude Code. Each is read on the machine that holds its sign-in — this host's own, or the remote
+ * program's on an SSH host — so neither machine's credentials are ever used for the other, and a
+ * reading of one machine is never served for another (the cache is keyed by both).
+ *
+ * Reading is bounded five ways:
+ *
+ * - A reading stands `SUBSCRIPTION_STANDS_MS`; an unforced refresh inside it answers from the cache
+ *   without asking anything.
+ * - No source on a machine is asked twice inside `SUBSCRIPTION_FLOOR_MS`, forced or not: the floor
+ *   is what a person clicking refresh twice cannot cross.
+ * - One ask at a time per source and machine: whoever asks while one is under way waits for that
+ *   answer instead of starting a second (`native-usage`'s cost, times a vendor's page).
+ * - A read is given `READ_TIMEOUT_MS`, and answered `timeout` past `TIMEOUT_GRACE_MS` whatever the
+ *   reader does, so a hung CLI cannot hold the target forever.
+ * - A failed ask keeps the pools of the last one, and says why it did not move (`SubscriptionReading`
+ *   in the contract): a bar does not empty for a transient failure, and `sampledAt` says how old it
+ *   is. A source that has nothing to read (`unavailable`) keeps nothing.
+ */
+import {
+  isSubscriptionSource,
+  SUBSCRIPTION_FLOOR_MS,
+  SUBSCRIPTION_SOURCES,
+  SUBSCRIPTION_STANDS_MS,
+  type SubscriptionFailureReason,
+  type SubscriptionMachine,
+  type SubscriptionReading,
+  type SubscriptionSource,
+} from "@eta/client-contracts";
+import type { AccountRead } from "@yuki/runtimes";
+import type { Wire } from "../pipe/wire-service";
+import { op, publish, Refusal } from "../wire";
+import { subscriptionReadingOf } from "./reading";
+
+/** What one ask of a source is given, as oar's own readers bound themselves under it. */
+export const READ_TIMEOUT_MS = 30_000;
+/** The most grace past it: the ask is over whatever the reader is still doing. */
+const TIMEOUT_GRACE_MS = 2_000;
+
+/** A failure a route names, so the reading says why without carrying any runtime's text. */
+export class SourceFailure extends Error {
+  readonly reason: SubscriptionFailureReason;
+
+  constructor(reason: SubscriptionFailureReason) {
+    super(reason);
+    this.name = "SourceFailure";
+    this.reason = reason;
+  }
+}
+
+/** How the module reaches the machines: what it may show, and how one source of one is asked. */
+export interface SubscriptionRoute {
+  /** Every machine whose readings this host keeps, this one first. */
+  machines: () => readonly string[];
+  /** One source of one machine, asked where its sign-in is. Throws `SourceFailure` to say why. */
+  read: (
+    machineId: string,
+    source: SubscriptionSource,
+    timeoutMs: number,
+  ) => Promise<AccountRead>;
+}
+
+interface Kept {
+  reading: SubscriptionReading;
+  /** When the ask that produced it began (epoch ms): what the floor is counted from. */
+  askedAt: number;
+}
+
+export class SubscriptionUsage {
+  readonly #route: SubscriptionRoute;
+  readonly #now: () => number;
+  readonly #timeoutMs: number;
+  readonly #kept = new Map<string, Kept>();
+  readonly #flights = new Map<string, Promise<SubscriptionReading>>();
+
+  constructor(
+    route: SubscriptionRoute,
+    options: {
+      now?: (() => number) | undefined;
+      timeoutMs?: number | undefined;
+    } = {},
+  ) {
+    this.#route = route;
+    this.#now = options.now ?? Date.now;
+    this.#timeoutMs = options.timeoutMs ?? READ_TIMEOUT_MS;
+  }
+
+  /** What the cache holds, one entry per machine and per source; it asks nothing. */
+  machines(): SubscriptionMachine[] {
+    return this.#route.machines().map((machineId) => ({
+      machineId,
+      readings: SUBSCRIPTION_SOURCES.map(
+        (source) =>
+          this.#kept.get(key(machineId, source))?.reading ?? idle(source),
+      ),
+    }));
+  }
+
+  /**
+   * Ask one machine's sources again — the one named, or all four. `force` crosses the time a
+   * reading stands, and not the floor between two asks.
+   */
+  async refresh(args: {
+    machineId: string;
+    source?: SubscriptionSource | undefined;
+    force?: boolean | undefined;
+  }): Promise<SubscriptionMachine> {
+    const machineId = args.machineId;
+    if (!this.#route.machines().includes(machineId)) {
+      throw new Refusal("unknown_machine", "No such machine", { machineId });
+    }
+    const sources =
+      args.source === undefined ? SUBSCRIPTION_SOURCES : [args.source];
+    await Promise.all(
+      sources.map((source) =>
+        this.#ask(machineId, source, args.force === true),
+      ),
+    );
+    const view = this.machines().find((one) => one.machineId === machineId);
+    return view ?? { machineId, readings: sources.map(idle) };
+  }
+
+  /** Publish the target and what it answers. Returns a teardown function. */
+  register(wire: Wire): () => void {
+    const offs: Array<() => void> = [
+      publish(wire, "subscription", { list: () => this.machines() }),
+      op(
+        wire,
+        "subscription",
+        "refresh",
+        async (args) => {
+          const machineId = args.string("machineId");
+          const wanted = args.optionalString("source");
+          if (wanted !== undefined && !isSubscriptionSource(wanted)) {
+            throw new Refusal("unknown_source", "No such subscription source", {
+              source: wanted,
+            });
+          }
+          const view = await this.refresh({
+            machineId,
+            ...(wanted === undefined ? {} : { source: wanted }),
+            force: args.optionalBoolean("force") ?? false,
+          });
+          wire.pushNow("subscription");
+          return view;
+        },
+        { unordered: true },
+      ),
+    ];
+    return () => {
+      for (const off of offs) off();
+    };
+  }
+
+  async #ask(
+    machineId: string,
+    source: SubscriptionSource,
+    force: boolean,
+  ): Promise<SubscriptionReading> {
+    const id = key(machineId, source);
+    const flight = this.#flights.get(id);
+    if (flight !== undefined) return await flight;
+    const askedAt = this.#now();
+    const kept = this.#kept.get(id);
+    if (
+      kept !== undefined &&
+      askedAt - kept.askedAt <
+        (force ? SUBSCRIPTION_FLOOR_MS : SUBSCRIPTION_STANDS_MS)
+    ) {
+      return kept.reading;
+    }
+    const run = this.#take(machineId, source, askedAt, kept?.reading);
+    this.#flights.set(id, run);
+    try {
+      return await run;
+    } finally {
+      this.#flights.delete(id);
+    }
+  }
+
+  async #take(
+    machineId: string,
+    source: SubscriptionSource,
+    askedAt: number,
+    previous: SubscriptionReading | undefined,
+  ): Promise<SubscriptionReading> {
+    let reading: SubscriptionReading;
+    try {
+      const read = await within(
+        this.#route.read(machineId, source, this.#timeoutMs),
+        this.#timeoutMs + graceOf(this.#timeoutMs),
+      );
+      reading =
+        read.kind === "failed"
+          ? failed(source, read.reason, this.#now(), previous)
+          : subscriptionReadingOf(source, read, this.#now());
+    } catch (error) {
+      reading = failed(source, reasonOf(error), this.#now(), previous);
+    }
+    this.#kept.set(key(machineId, source), { reading, askedAt });
+    return reading;
+  }
+}
+
+/** A source this machine has not been asked about yet: no reading, and not a reading of 0. */
+function idle(source: SubscriptionSource): SubscriptionReading {
+  return { source, status: "idle", pools: [], rateLimited: false };
+}
+
+/**
+ * A failed ask: the last reading stands, with why it stopped moving. A source there is nothing to
+ * read on keeps nothing, so a machine that signed out does not go on showing another's allowance.
+ */
+function failed(
+  source: SubscriptionSource,
+  reason: SubscriptionFailureReason,
+  at: number,
+  previous: SubscriptionReading | undefined,
+): SubscriptionReading {
+  const kept = previous?.status === "ok" ? previous : undefined;
+  return {
+    source,
+    status: "error",
+    pools: kept?.pools ?? [],
+    readAt: at,
+    rateLimited: kept?.rateLimited ?? false,
+    reason,
+    ...(kept?.sampledAt === undefined ? {} : { sampledAt: kept.sampledAt }),
+    ...(kept?.plan === undefined ? {} : { plan: kept.plan }),
+  };
+}
+
+/** Why an ask failed, from what the route threw; nothing of the error's own words is kept. */
+function reasonOf(error: unknown): SubscriptionFailureReason {
+  if (error instanceof SourceFailure) return error.reason;
+  const reason = (error as { reason?: unknown } | null)?.reason;
+  if (
+    reason === "rate_limited" ||
+    reason === "unreadable" ||
+    reason === "timeout" ||
+    reason === "provider_error" ||
+    reason === "machine_offline" ||
+    reason === "unknown"
+  ) {
+    return reason;
+  }
+  // A machine the host has no runtime of that name for is not a failed read of a real one.
+  const code = (error as { problem?: { code?: unknown } } | null)?.problem
+    ?.code;
+  return code === "unknown_runtime" ? "unknown" : "provider_error";
+}
+
+/** How far past a read's time its answer may still arrive: a tenth of it, never more than the cap. */
+function graceOf(timeoutMs: number): number {
+  return Math.min(TIMEOUT_GRACE_MS, Math.max(1, timeoutMs / 10));
+}
+
+/** A promise that settles by `at` whatever the work behind it does, so an ask cannot hang. */
+function within<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new SourceFailure("timeout")),
+      timeoutMs,
+    );
+    timer.unref?.();
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function key(machineId: string, source: SubscriptionSource): string {
+  return `${machineId}\u0000${source}`;
+}

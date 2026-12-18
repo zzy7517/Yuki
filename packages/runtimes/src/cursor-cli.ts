@@ -38,6 +38,7 @@ import {
   SteerIdleError,
   type CursorHookSession,
 } from "./cursor-hooks";
+import { cursorAccountUsage } from "./cursor-account-usage";
 import {
   createSessionKernel,
   sealSession,
@@ -118,6 +119,8 @@ export const cursorRuntime = defineRuntime(
     }).skills,
     installation,
     listModels,
+    // The plan's two pools, from the sign-in the CLI keeps here: read only, no turn spent.
+    accountUsage: cursorAccountUsage,
     session: openSession,
   },
   { execution: "process" },
