@@ -24,6 +24,7 @@ import { relativeTime, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { problemText } from "../../../services/problem-text";
 import { emptyStyle, SectionHeader } from "../section";
+import { RustAccelerationPanel } from "../rust-acceleration-panel";
 import { MachineDetail, machineSystem } from "./machine-detail";
 import { RemoveMachine } from "./machine-dialogs";
 
@@ -71,12 +72,12 @@ function MachineRow(props: {
       <StatusDot
         color={
           props.item.status === "offline"
-              ? c().strong
-              : props.item.status === "pending" ||
-                  props.item.build === "outdated" ||
-                  props.item.build === "updating"
-                ? c().warning
-                : c().green
+            ? c().strong
+            : props.item.status === "pending" ||
+                props.item.build === "outdated" ||
+                props.item.build === "updating"
+              ? c().warning
+              : c().green
         }
       />
       <Label variant="small" tone="mutedInk">
@@ -297,6 +298,16 @@ export function Machines(props: {
             />
           )}
         </Each>
+        <If when={visible().find((item) => item.kind === "primary")}>
+          {(primary) => (
+            <RustAccelerationPanel
+              machineId={primary().id}
+              machineName={primary().name}
+              online={primary().status === "online"}
+              phone={phone()}
+            />
+          )}
+        </If>
       </SmoothScroll>
       <If when={machine()}>
         {(item) => (

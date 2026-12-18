@@ -25,6 +25,7 @@ import type {
   PlaceRef,
   PlaceResolved,
   ProjectView,
+  RustAccelerationMode,
   ThinkingLevel,
 } from "@eta/client-contracts";
 import { isThinkingLevel, parseChatAnswer } from "@eta/client-contracts";
@@ -66,6 +67,7 @@ import {
   type ProjectRecord,
   type Projects,
 } from "./projects";
+import type { RustAccelerationService } from "./rust-acceleration";
 import {
   RUNTIME_UNNAMED,
   RuntimeAdmin,
@@ -170,6 +172,8 @@ interface ProductDeps {
   pricing?: PriceCatalog | undefined;
   /** The SSH hosts, whose folders are walked and added as projects. */
   ssh: SshHosts;
+  /** Optional per-host Rust build acceleration (huacnlee/cargo). */
+  rustAcceleration: RustAccelerationService;
 }
 
 export interface Product {
@@ -1335,6 +1339,9 @@ export function registerProduct(deps: ProductDeps): Product {
         description: args.optionalString("description"),
         archived: args.optionalBoolean("archived"),
         shareReports: args.optionalBoolean("shareReports"),
+        rustAcceleration: args.optionalString("rustAcceleration") as
+          | RustAccelerationMode
+          | undefined,
       });
       // Turned on: what was reported before is not news. Turned off, nothing more is told, and
       // what agents were already told is not taken back (`tasks/shared-reports.ts`).
@@ -2612,6 +2619,90 @@ export function registerProduct(deps: ProductDeps): Product {
           );
         return image;
       },
+      { unordered: true },
+    ),
+  );
+
+  offs.push(
+    deps.rustAcceleration.register(),
+    op(
+      wire,
+      "rustAcceleration",
+      "status",
+      async (args) => ({
+        host: await deps.rustAcceleration.status(
+          args.nullableString("machineId"),
+          { checkLatest: args.optionalBoolean("checkLatest") === true },
+        ),
+      }),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "rustAcceleration",
+      "setEnabled",
+      async (args) => {
+        const enabled = args.optionalBoolean("enabled");
+        if (enabled === undefined) {
+          throw new Refusal(
+            "invalid_args",
+            "rustAcceleration.setEnabled needs enabled (true or false)",
+          );
+        }
+        return {
+          host: await deps.rustAcceleration.setEnabled(
+            args.nullableString("machineId"),
+            enabled,
+          ),
+        };
+      },
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "rustAcceleration",
+      "install",
+      async (args) => ({
+        host: await deps.rustAcceleration.install(
+          args.nullableString("machineId"),
+          args.optionalString("version"),
+        ),
+      }),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "rustAcceleration",
+      "update",
+      async (args) =>
+        await deps.rustAcceleration.update(
+          args.nullableString("machineId"),
+          args.optionalString("version"),
+        ),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "rustAcceleration",
+      "rollback",
+      async (args) => ({
+        host: await deps.rustAcceleration.rollback(
+          args.nullableString("machineId"),
+          args.optionalString("version"),
+        ),
+      }),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "rustAcceleration",
+      "uninstall",
+      async (args) => ({
+        host: await deps.rustAcceleration.uninstall(
+          args.nullableString("machineId"),
+          args.optionalBoolean("removeCache") === true,
+        ),
+      }),
       { unordered: true },
     ),
   );

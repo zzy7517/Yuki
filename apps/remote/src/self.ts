@@ -31,6 +31,8 @@ export interface Paths {
   readonly logs: string;
   /** A task's worktrees: `worktrees/task-<N>`, as the host's data directory has them. */
   readonly worktrees: string;
+  /** Yuki-managed huacnlee/cargo binaries (`tools/cargo-fork`), isolated from ~/.cargo/bin. */
+  readonly rustCargoFork: string;
   readonly socket: string;
   readonly pidFile: string;
 }
@@ -44,6 +46,7 @@ export function paths(overrideRoot?: string): Paths {
     run: join(root, "run"),
     logs: join(root, "logs"),
     worktrees: join(root, "worktrees"),
+    rustCargoFork: join(root, "tools", "cargo-fork"),
     socket: join(root, "run", `agent-${PROTOCOL}.sock`),
     pidFile: join(root, "run", `agent-${PROTOCOL}.pid`),
   };

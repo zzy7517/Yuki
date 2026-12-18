@@ -4,10 +4,13 @@ import type {
   BoardTaskStatus,
   ConversationSummary,
   ProjectView,
+  RustAccelerationMode,
+  RustAccelerationResults,
+  RustHostStatusView,
 } from "@eta/client-contracts";
 import type { Layout } from "../../components";
 import { MAX_PROJECT_DESCRIPTION, TASK_STATUSES } from "@eta/client-contracts";
-import { effect, signal, View } from "nsh";
+import { cleanup, effect, signal, View } from "nsh";
 import {
   ActionItem,
   ActionMenu,
@@ -168,6 +171,119 @@ export function ProjectDetail(props: {
         });
       })
       .finally(() => sharing.set(false));
+  }
+  /** Optional Rust cross-worktree build acceleration override for this project. */
+  const savingRust = signal(false);
+  const rustHostLocal = signal<RustHostStatusView | undefined>(undefined);
+  const rustSupported = () => host.can("rustAcceleration.status");
+  follow(() => (rustSupported() ? "rustAcceleration" : undefined));
+  const rustHost = (): RustHostStatusView | undefined => {
+    const hosts = host.section<Record<string, RustHostStatusView>>(
+      "rustAcceleration",
+      "hosts",
+    );
+    return hosts?.[project().machineId] ?? rustHostLocal();
+  };
+  let projectAlive = true;
+  cleanup(() => {
+    projectAlive = false;
+  });
+  effect(() => {
+    const machineId = project().machineId;
+    if (!rustSupported()) return;
+    let current = true;
+    cleanup(() => {
+      current = false;
+    });
+    void host
+      .call<RustAccelerationResults["status"]>("rustAcceleration", "status", {
+        machineId,
+        checkLatest: false,
+      })
+      .then(
+        (result) => {
+          if (current && projectAlive) rustHostLocal.set(result.host);
+        },
+        () => undefined,
+      );
+  });
+  const rustMode = (): RustAccelerationMode =>
+    project().rustAcceleration ?? "inherit";
+  const rustModeLabel = (mode: RustAccelerationMode): string => {
+    switch (mode) {
+      case "enabled":
+        return uiText("projectRustAccelEnabled");
+      case "disabled":
+        return uiText("projectRustAccelDisabled");
+      default:
+        return uiText("projectRustAccelInherit");
+    }
+  };
+  const rustEffectiveText = (): {
+    text: string;
+    tone: "muted" | "warning" | "green";
+  } => {
+    const mode = rustMode();
+    if (mode === "disabled") {
+      return {
+        text: uiText("projectRustAccelEffectiveDisabledByProject"),
+        tone: "muted",
+      };
+    }
+    const status = rustHost();
+    if (!status) {
+      return {
+        text: uiText("projectRustAccelEffectiveLoading"),
+        tone: "muted",
+      };
+    }
+    if (!status.online) {
+      return {
+        text: uiText("projectRustAccelEffectiveOffline"),
+        tone: "muted",
+      };
+    }
+    if (!status.probe?.supported) {
+      return {
+        text: uiText("projectRustAccelEffectiveUnsupported"),
+        tone: "warning",
+      };
+    }
+    if (mode === "inherit" && !status.enabled) {
+      return {
+        text: uiText("projectRustAccelEffectiveDisabledByHost"),
+        tone: "muted",
+      };
+    }
+    if (!status.probe.installed || !status.probe.activeVersion) {
+      return {
+        text: uiText("projectRustAccelEffectiveNotInstalled"),
+        tone: "warning",
+      };
+    }
+    return {
+      text: uiText("projectRustAccelEffectiveActive", {
+        version: status.probe.activeVersion,
+      }),
+      tone: "green",
+    };
+  };
+  function setRustAcceleration(rustAcceleration: RustAccelerationMode) {
+    const id = project().id;
+    if (savingRust() || rustAcceleration === rustMode()) return;
+    savingRust.set(true);
+    void host
+      .optimistic(id, { rustAcceleration }, () =>
+        host.call("projects", "update", { projectId: id, rustAcceleration }),
+      )
+      .catch((problem: unknown) => {
+        showToast({
+          title: uiText("saveFailed"),
+          body: problemText(problem, host.names),
+          tone: "red",
+        });
+      })
+      .finally(() => savingRust.set(false));
   }
   /** The SSH host the project is on, when it is not on this machine. */
   const sshHosts = useSshHosts();
@@ -468,6 +584,68 @@ export function ProjectDetail(props: {
               <Label variant="caption" tone="muted">
                 {uiText("shareReportsHint")}
               </Label>
+            </View>
+          </RailSection>
+        </If>
+        <If when={rustSupported() && project().kind === "project"}>
+          <RailSection
+            label={uiText("projectRustAccelSection")}
+            folded={isFolded("rustAcceleration")}
+            onToggle={() => fold("rustAcceleration")}
+          >
+            <View style={{ paddingTop: space[4], gap: space[8] }}>
+              <View
+                testID="project-rust-acceleration"
+                style={{
+                  ...row,
+                  alignItems: "center",
+                  gap: space[12],
+                  minHeight: propertyHeight,
+                }}
+              >
+                <Label variant="small" lines={1} style={{ flex: 1 }}>
+                  {uiText("projectRustAccelMode")}
+                </Label>
+                <ActionMenu
+                  label={uiText("projectRustAccelSection")}
+                  value={rustModeLabel(rustMode())}
+                  disabled={savingRust() || project().archived}
+                >
+                  <ActionItem
+                    label={uiText("projectRustAccelInherit")}
+                    checked={rustMode() === "inherit"}
+                    onSelect={() => setRustAcceleration("inherit")}
+                  />
+                  <ActionItem
+                    label={uiText("projectRustAccelEnabled")}
+                    checked={rustMode() === "enabled"}
+                    onSelect={() => setRustAcceleration("enabled")}
+                  />
+                  <ActionItem
+                    label={uiText("projectRustAccelDisabled")}
+                    checked={rustMode() === "disabled"}
+                    onSelect={() => setRustAcceleration("disabled")}
+                  />
+                </ActionMenu>
+              </View>
+              <Label variant="caption" tone={rustEffectiveText().tone}>
+                {rustEffectiveText().text}
+              </Label>
+              <If
+                when={
+                  rustEffectiveText().tone === "green" &&
+                  rustHost()?.probe?.pathShadowed
+                }
+              >
+                <Callout
+                  tone="warning"
+                  inline
+                  title={uiText("rustAccelPathShadowTitle")}
+                  description={uiText("rustAccelPathShadowDesc", {
+                    path: rustHost()?.probe?.loginShellCargoPath ?? "cargo",
+                  })}
+                />
+              </If>
             </View>
           </RailSection>
         </If>

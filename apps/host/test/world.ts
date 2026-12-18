@@ -180,6 +180,8 @@ export interface WorldOptions {
   namingTimeoutMs?: number | undefined;
   /** How SSH hosts are reached; a test hands in a fake `ssh` and a config directory of its own. */
   ssh?: HostOptions["ssh"];
+  /** Optional Rust acceleration test overrides forwarded to `startHost`. */
+  rustAcceleration?: HostOptions["rustAcceleration"];
 }
 
 /** A host on a scratch directory, with one client on it, and what the host said to its log. */
@@ -221,6 +223,9 @@ export class World {
         ? {}
         : { namingTimeoutMs: options.namingTimeoutMs }),
       ...(options.ssh === undefined ? {} : { ssh: options.ssh }),
+      ...(options.rustAcceleration === undefined
+        ? {}
+        : { rustAcceleration: options.rustAcceleration }),
     });
     const client = connect(`${host.url.replace("http://", "ws://")}/ws`);
     await client.greeted;

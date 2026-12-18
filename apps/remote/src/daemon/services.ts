@@ -23,6 +23,7 @@ import type {
   MachinePlaceOp,
   MachinePlaceReply,
   NestedScan,
+  RustHostProbe,
 } from "@eta/client-contracts";
 import { Places } from "@eta/places";
 import { createRequire } from "node:module";
@@ -61,6 +62,14 @@ import {
 } from "../project-files";
 import { runProgram } from "../run";
 import { offered, RuntimeAdmin, type Registry } from "@yuki/runtimes";
+import {
+  detectRustAcceleration,
+  installRustAcceleration,
+  rollbackRustAcceleration,
+  RustAccelerationError,
+  uninstallRustAcceleration,
+  updateRustAcceleration,
+} from "../rust-acceleration";
 import type { Paths } from "../self";
 import { badRequest, Refused } from "./errors";
 import { ErrorCode } from "../protocol";
@@ -144,6 +153,13 @@ interface Services {
   authStatus(runtimeId: string, installation: unknown): Promise<unknown>;
   /** What the daemon has under way for `daemon.status`. */
   placesRunning(): string[];
+  rustStatus(checkLatest?: boolean): Promise<RustHostProbe>;
+  rustInstall(version?: string): Promise<RustHostProbe>;
+  rustUpdate(
+    version?: string,
+  ): Promise<{ probe: RustHostProbe; changed: boolean }>;
+  rustRollback(version?: string): Promise<RustHostProbe>;
+  rustUninstall(removeCache?: boolean): Promise<RustHostProbe>;
 }
 
 interface ServiceOptions {
@@ -536,5 +552,75 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       );
     },
     placesRunning: () => [...running.keys()],
+    async rustStatus(checkLatest) {
+      try {
+        return await detectRustAcceleration({
+          toolRoot: paths.rustCargoFork,
+          checkLatest,
+        });
+      } catch (error) {
+        if (error instanceof RustAccelerationError)
+          throw new Refused(ErrorCode.runtime_error, error.message, {
+            code: error.code,
+          });
+        throw error;
+      }
+    },
+    async rustInstall(version) {
+      try {
+        return await installRustAcceleration({
+          toolRoot: paths.rustCargoFork,
+          version,
+        });
+      } catch (error) {
+        if (error instanceof RustAccelerationError)
+          throw new Refused(ErrorCode.runtime_error, error.message, {
+            code: error.code,
+          });
+        throw error;
+      }
+    },
+    async rustUpdate(version) {
+      try {
+        return await updateRustAcceleration({
+          toolRoot: paths.rustCargoFork,
+          version,
+        });
+      } catch (error) {
+        if (error instanceof RustAccelerationError)
+          throw new Refused(ErrorCode.runtime_error, error.message, {
+            code: error.code,
+          });
+        throw error;
+      }
+    },
+    async rustRollback(version) {
+      try {
+        return await rollbackRustAcceleration({
+          toolRoot: paths.rustCargoFork,
+          version,
+        });
+      } catch (error) {
+        if (error instanceof RustAccelerationError)
+          throw new Refused(ErrorCode.runtime_error, error.message, {
+            code: error.code,
+          });
+        throw error;
+      }
+    },
+    async rustUninstall(removeCache) {
+      try {
+        return await uninstallRustAcceleration({
+          toolRoot: paths.rustCargoFork,
+          removeCache,
+        });
+      } catch (error) {
+        if (error instanceof RustAccelerationError)
+          throw new Refused(ErrorCode.runtime_error, error.message, {
+            code: error.code,
+          });
+        throw error;
+      }
+    },
   };
 }
