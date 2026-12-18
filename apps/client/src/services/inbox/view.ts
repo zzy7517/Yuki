@@ -1,4 +1,4 @@
 import { signal } from "nsh";
 
-/** The sidebar's inbox section is folded: its header stays, and its rows are the page's list. */
-export const inboxSectionFolded = signal(true);
+/** The sidebar's inbox starts open on its two newest rows. Folding is by hand. */
+export const inboxSectionFolded = signal(false);

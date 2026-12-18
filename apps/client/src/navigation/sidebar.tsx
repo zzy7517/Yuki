@@ -43,7 +43,6 @@ import {
   WindowChrome,
 } from "../ui/desktop-frame";
 import { InboxSection } from "./inbox-section";
-import { TasksSection } from "./tasks-section";
 import { ChatList } from "./chat-list";
 import { classic, classicEdge, Skin } from "../components/window-style";
 import { NavIcon } from "./explorer";
@@ -291,9 +290,13 @@ export function DesktopSidebar(
   const features = useFeatures();
   // The pinned Leader is already the chat. A second Chat row only repeats it,
   // and an empty slot where that row was is the same. A host without the
-  // Leader keeps the row: that is still how its chats are opened.
+  // Leader keeps the row: that is still how its chats are opened. Tasks are
+  // not a row here: the inbox shows the two newest, and the full list is the
+  // palette's (the phone and the tablet keep their own Tasks entry).
   const destinations = () =>
-    sectionsOf(features).filter(([page]) => page !== "chat" || !leader());
+    sectionsOf(features).filter(
+      ([page]) => page !== "tasks" && (page !== "chat" || !leader()),
+    );
   const locate = signal<{ id: string } | undefined>(undefined);
   const selectedChat = () => {
     if (props.selected) return props.selected;
@@ -443,29 +446,16 @@ export function DesktopSidebar(
                 <If
                   when={item()[0] === "pending"}
                   else={
-                    <If
-                      when={item()[0] === "tasks"}
-                      else={
-                        <NavItem
-                          item={item()}
-                          layout="desktop"
-                          flush="row"
-                          compact
-                          compactHeight={navigationHeight()}
-                          selected={props.page === item()[0]}
-                          count={navCount(item()[0])}
-                          onPress={() => props.onNavigate(item()[0])}
-                        />
-                      }
-                    >
-                      <TasksSection
-                        height={navigationHeight()}
-                        selected={props.page === "tasks"}
-                        taskId={props.taskId}
-                        onOpenList={() => props.onNavigate("tasks")}
-                        onOpenTask={(id) => props.onOpenTask?.(id)}
-                      />
-                    </If>
+                    <NavItem
+                      item={item()}
+                      layout="desktop"
+                      flush="row"
+                      compact
+                      compactHeight={navigationHeight()}
+                      selected={props.page === item()[0]}
+                      count={navCount(item()[0])}
+                      onPress={() => props.onNavigate(item()[0])}
+                    />
                   }
                 >
                   <InboxSection

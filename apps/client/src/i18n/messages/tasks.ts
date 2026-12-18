@@ -396,8 +396,6 @@ export const tasksMessages = {
   keepIt: ["Keep it", "先不取消"],
   loadingTask: ["Loading task…", "正在加载任务…"],
   loadingTasks: ["Loading tasks…", "正在加载任务…"],
-  sidebarTasksFold: ["Collapse tasks", "收起任务"],
-  sidebarTasksExpand: ["Expand tasks", "展开任务"],
   newTask: ["New task", "新建任务"],
   noExecutorsYet: ["No agent has a task yet", "还没有智能体在执行任务"],
   noParentTasksYet: ["No task has subtasks yet", "还没有带子任务的任务"],
