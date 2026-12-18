@@ -61,7 +61,7 @@ for (const width of [1440, 900, 390])
     }
     expect(app.shows("label:PR")).toBe(false);
     expect(app.shows("label:Inbox")).toBe(true);
-    expect(app.shows("label:Tasks")).toBe(true);
+    expect(app.shows("label:Tasks")).toBe(width !== 1440);
     if (width === 1440) {
       await app.keyboard.press("mod+k");
       await app.waitFor("id:command-palette >> text:Tasks");

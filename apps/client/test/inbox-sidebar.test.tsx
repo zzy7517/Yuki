@@ -225,7 +225,7 @@ test("show more keeps the chat list its room, and Settings and its own way back 
   for (const height of [1100, 900, 760]) {
     const app = await window(height, true);
     await app.waitFor(firstRow);
-    await app.press("label:Show 25 more");
+    await app.press("label:Show 28 more");
     await app.waitFor("text:Show less");
     for (const kept of [
       "label:Settings",
@@ -246,18 +246,13 @@ test("show more keeps the chat list its room, and Settings and its own way back 
 test("on a short window the section gives way: the chat list keeps its room, and Settings stays on the window", async () => {
   const app = await window(584, true);
   await app.waitFor(firstRow);
-  expect(app.shows("text:Show 25 more")).toBe(true);
+  expect(app.shows("text:Show 28 more")).toBe(true);
   expect(room(app, 584).chatList).toBeGreaterThanOrEqual(150);
   expect(room(app, 584).bottom).toBeLessThanOrEqual(584);
-  // The tasks preview uses the room a retired nav item had freed. Three
-  // inbox rows fit above Show more; the fourth runs past it.
-  const more = app.layout("text:Show 25 more")!;
-  const third = app.layout("label:#482 Row 3")!;
-  const fourth = app.layout("label:#483 Row 4")!;
-  expect(third.y + third.height).toBeLessThanOrEqual(more.y);
-  expect(fourth.y + fourth.height).toBeGreaterThan(more.y);
-  // "Show more" puts every row in that same room; what is below keeps what it had.
-  await app.press("label:Show 25 more");
+  // Two rows, then Show more. The third is not drawn until it is asked for.
+  expect(app.shows("label:#481 Row 2")).toBe(true);
+  expect(app.shows("label:#482 Row 3")).toBe(false);
+  await app.press("label:Show 28 more");
   await app.waitFor("text:Show less");
   expect(room(app, 584).chatList).toBeGreaterThanOrEqual(150);
   expect(room(app, 584).bottom).toBeLessThanOrEqual(584);

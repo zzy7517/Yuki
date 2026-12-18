@@ -671,8 +671,10 @@ test("a main chat made elsewhere moves nothing that is on screen: another page s
   await app.waitFor("text:Looking at it now.");
   await app.press(`${side}label:api`);
   await app.waitFor("text:Chat with Ada");
-  // The Tasks page meanwhile.
-  await app.press(`${side}label:Tasks`);
+  // The tasks page meanwhile. The desktop sidebar has no Tasks row; the palette does.
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.press("id:command-palette >> text:Tasks");
   await app.waitFor("label:Ship the header");
   const before = app.texts().find((text) => text?.startsWith("at:"));
   // Another window sends the project's first message.
@@ -1032,38 +1034,15 @@ test("a Leader with no session cannot clear an earlier participant's goal", asyn
   expect(app.value(input)).toBe("/goal clear");
 });
 
-test("desktop with a global Leader has no Chat nav and lists the two latest tasks before the task page is opened", async () => {
+test("desktop with a global Leader has no Chat or Tasks nav", async () => {
   const app = await workspace({ address: "global-home-bound-sidebar" });
   await app.waitFor("text:Hi.");
   expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
-  expect(app.shows(side + "id:sidebar-recent-task-task-api")).toBe(true);
-  expect(app.shows(side + "id:sidebar-recent-task-task-topic")).toBe(true);
-  expect(app.shows(side + "id:sidebar-recent-task-task-main")).toBe(false);
-
-  await app.press(side + "label:Collapse tasks");
-  expect(app.shows(side + "id:sidebar-recent-task-task-api")).toBe(false);
-  await app.press(side + "label:Expand tasks");
-  await app.waitFor(side + "id:sidebar-recent-task-task-api");
-
-  await app.press(side + "id:sidebar-recent-task-task-api");
-  // Opening a task leaves the Leader chat. The list itself is not on screen
-  // beside the task on a desktop; the title brings that list back.
-  await app.waitUntil(
-    () =>
-      app.accessibility(side + "id:sidebar-recent-task-task-api")?.selected ===
-      true,
-  );
-  expect(app.shows("text:Hi.")).toBe(false);
-  await app.press(side + "label:Tasks");
-  await app.waitFor("label:Ship the header");
-  await app.press(side + "label:Leader");
-  await app.waitFor("text:Hi.");
-
+  expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
   await app.press("label:Collapse sidebar");
   await app.waitFor("label:Expand sidebar");
-  expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
-  await app.press(side + "label:Tasks");
-  await app.waitFor("id:task-page");
+  expect(app.shows(side + "label:Chat")).toBe(false);
+  expect(app.shows(side + "label:Tasks")).toBe(false);
 });
 
 test("home opens the existing Leader with its history, pinned once and protected from archive", async () => {

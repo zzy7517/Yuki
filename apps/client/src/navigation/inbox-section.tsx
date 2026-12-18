@@ -26,8 +26,8 @@ import { relativeTime, useHost } from "../services/host";
 import { useLoadState } from "../services/load-status";
 import { formatUnread } from "../services/unread";
 
-/** The most rows the section shows before "show more". The display setting will replace this. */
-const previewCount = 5;
+/** The rows shown before "show more". The display setting will replace this. */
+const previewCount = 2;
 /** One line: the task's title. The note under it is not shown. */
 const rowHeight = space[40];
 /** The section's header, and the row of "show more" under its rows. */
@@ -60,7 +60,7 @@ export function InboxSection(props: {
   const expanded = signal(false);
   const skin = Skin();
   const tree = () => classic(skin());
-  const limit = () => (tree() ? 3 : previewCount);
+  const limit = () => previewCount;
   const load = useLoadState({ targets: () => ["inbox"] });
   const items = () => host.list<InboxItemView>("inbox", "items");
   const now = () => Date.now();

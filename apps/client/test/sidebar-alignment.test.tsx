@@ -74,7 +74,8 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   // chat-or-group tabs that stood there are gone with the two lists, and its tools all end on
   // the right guide (above).
   const chatIcon = app.layout("id:sidebar-nav-icon-chat")!;
-  const tasksIcon = app.layout("id:sidebar-nav-icon-tasks")!;
+  const inboxIcon = app.layout("id:sidebar-nav-icon-pending")!;
+  expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-pr")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-routines")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-plugins")).toBe(false);
@@ -87,7 +88,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
     mark,
     chatIcon,
     app.layout("id:sidebar-nav-icon-projects")!,
-    tasksIcon,
+    inboxIcon,
     settingsIcon,
   ]) {
     expect(box).not.toBeNull();
@@ -142,7 +143,7 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
   for (const box of [
     app.layout("id:sidebar-mark")!,
     app.layout("id:sidebar-nav-icon-chat")!,
-    app.layout("id:sidebar-nav-icon-tasks")!,
+    app.layout("id:sidebar-nav-icon-pending")!,
     app.layout("id:sidebar-nav-icon-settings")!,
   ]) {
     expect(box).not.toBeNull();
