@@ -61,7 +61,7 @@ test("desktop keeps its own sidebar toggle and has no list button of its own", a
   expect(app.count(unfold)).toBe(1);
   expect(app.shows(fold)).toBe(false);
   // The expand button replaces the wordmark in the sidebar's top row.
-  expect(app.layout(unfold)!.y).toBeLessThan(app.layout("label:Chat")!.y);
+  expect(app.layout(unfold)!.y).toBeLessThan(app.layout("label:Projects")!.y);
 });
 
 test("phone has neither button", async () => {

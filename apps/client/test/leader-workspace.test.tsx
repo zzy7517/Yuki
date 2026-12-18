@@ -685,8 +685,10 @@ test("a main chat made elsewhere moves nothing that is on screen: another page s
   expect(app.shows("text:api main")).toBe(false);
   expect(app.shows("text:Chat with Ada")).toBe(false);
   expect(app.texts().find((text) => text?.startsWith("at:"))).toBe(before);
-  // Back to the chat column: it is the project's main chat now, not the page that waited for it.
-  await app.press(`${side}label:Chat`);
+  // Back to the chat column via the command palette: it is the project's main chat now, not the page that waited for it.
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.press("id:command-palette >> text:Chat");
   await app.waitFor("text:api main");
   expect(selected(app, `${side}label:api`)).toBe(true);
 });
