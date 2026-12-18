@@ -1,5 +1,7 @@
 # Rust 跨 Worktree 构建加速（huacnlee/cargo）
 
+> 架构决策与硬约束见 [ADR-0007](adr/0007-rust-worktree-build-acceleration.md)。
+
 Yuki（原 Setsuna）支持按主机可选开启基于 [`huacnlee/cargo`](https://github.com/huacnlee/cargo) 的 Rust 跨 Git Worktree 构建加速，用于减少多个 Worker 在同一 Rust 仓库不同 worktree 下重复编译依赖与本地 crate 的耗时和磁盘占用。
 
 ## 设计原则与隔离边界
