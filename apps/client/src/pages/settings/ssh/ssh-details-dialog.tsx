@@ -26,6 +26,7 @@ import {
   dotSize,
   StatusDot,
 } from "../../../ui";
+import { RustAccelerationPanel } from "../rust-acceleration-panel";
 
 /** Recent lines visible before expanding the full log. */
 const logPreviewLines = 8;
@@ -533,6 +534,12 @@ export function SshDetailsDialog(props: {
             </If>
           </If>
         </View>
+        <RustAccelerationPanel
+          machineId={props.item.machineId}
+          machineName={props.item.name}
+          online={sshUp(props.item)}
+          phone={phone()}
+        />
       </View>
     </Modal>
   );

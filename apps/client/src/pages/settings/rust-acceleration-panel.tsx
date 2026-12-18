@@ -1,0 +1,505 @@
+import type {
+  RustAccelerationResults,
+  RustHostStatusView,
+} from "@eta/client-contracts";
+import { cleanup, effect, signal, View } from "nsh";
+import { Button, colors, Label, row } from "../../components";
+import { showToast } from "../../components/toast";
+import { ToggleSwitch } from "../../components/toggle-switch";
+import { control, space, weight } from "../../components/tokens";
+import { uiText } from "../../i18n";
+import { follow, useHost } from "../../services/host";
+import { problemText } from "../../services/problem-text";
+import { Callout, ConfirmDialog, Descriptions, StatusDot } from "../../ui";
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0
+    ? `${Math.round(value)} B`
+    : `${value.toFixed(1)} ${units[unit]}`;
+}
+
+function statusMeta(
+  view: RustHostStatusView | undefined,
+  online: boolean,
+): {
+  label: string;
+  tone: "green" | "warning" | "muted" | "red";
+} {
+  if (!online || view?.effectiveStatus === "offline") {
+    return { label: uiText("rustAccelStatusOffline"), tone: "muted" };
+  }
+  switch (view?.effectiveStatus) {
+    case "active":
+      return { label: uiText("rustAccelStatusActive"), tone: "green" };
+    case "disabled":
+      return { label: uiText("rustAccelStatusDisabled"), tone: "muted" };
+    case "not_installed":
+      return { label: uiText("rustAccelStatusNotInstalled"), tone: "muted" };
+    case "unsupported":
+      return { label: uiText("rustAccelStatusUnsupported"), tone: "warning" };
+    default:
+      return { label: uiText("rustAccelChecking"), tone: "muted" };
+  }
+}
+
+/**
+ * Per-host management panel for optional Rust build acceleration (huacnlee/cargo).
+ * Used for both the local primary machine (`MachineDetail` / `Machines`) and each SSH host
+ * (`SshDetailsDialog`), keeping each host strictly isolated.
+ */
+export function RustAccelerationPanel(props: {
+  machineId: string;
+  machineName: string;
+  online: boolean;
+  phone?: boolean;
+}) {
+  const host = useHost();
+  const c = colors();
+  const busy = signal<
+    "" | "detect" | "toggle" | "install" | "update" | "rollback" | "uninstall"
+  >("");
+  const localView = signal<RustHostStatusView | undefined>(undefined);
+  const failure = signal<string | undefined>(undefined);
+  const confirmUninstall = signal(false);
+
+  const supportedByHost = () => host.can("rustAcceleration.status");
+  follow(() => (supportedByHost() ? "rustAcceleration" : undefined));
+
+  const view = (): RustHostStatusView | undefined => {
+    const hosts = host.section<Record<string, RustHostStatusView>>(
+      "rustAcceleration",
+      "hosts",
+    );
+    return hosts?.[props.machineId] ?? localView();
+  };
+
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+
+  async function refresh(checkLatest = false) {
+    if (!supportedByHost() || busy() !== "") return;
+    busy.set("detect");
+    failure.set(undefined);
+    try {
+      const result = await host.call<RustAccelerationResults["status"]>(
+        "rustAcceleration",
+        "status",
+        { machineId: props.machineId, checkLatest },
+      );
+      if (alive) localView.set(result.host);
+    } catch (problem) {
+      if (alive) failure.set(problemText(problem, host.names));
+    } finally {
+      if (alive) busy.set("");
+    }
+  }
+
+  // Probe once when mounted or when the host comes online.
+  effect(() => {
+    const machineId = props.machineId;
+    const online = props.online;
+    if (!supportedByHost()) return;
+    let current = true;
+    cleanup(() => {
+      current = false;
+    });
+    void host
+      .call<RustAccelerationResults["status"]>("rustAcceleration", "status", {
+        machineId,
+        checkLatest: false,
+      })
+      .then(
+        (result) => {
+          if (current && alive) localView.set(result.host);
+        },
+        (problem) => {
+          if (current && alive && online)
+            failure.set(problemText(problem, host.names));
+        },
+      );
+  });
+
+  async function toggle(enabled: boolean) {
+    if (busy() !== "") return;
+    busy.set("toggle");
+    failure.set(undefined);
+    try {
+      const result = await host.call<RustAccelerationResults["setEnabled"]>(
+        "rustAcceleration",
+        "setEnabled",
+        { machineId: props.machineId, enabled },
+      );
+      if (alive) localView.set(result.host);
+    } catch (problem) {
+      if (alive) failure.set(problemText(problem, host.names));
+    } finally {
+      if (alive) busy.set("");
+    }
+  }
+
+  async function install() {
+    if (busy() !== "") return;
+    busy.set("install");
+    failure.set(undefined);
+    try {
+      const result = await host.call<RustAccelerationResults["install"]>(
+        "rustAcceleration",
+        "install",
+        { machineId: props.machineId },
+      );
+      if (alive) localView.set(result.host);
+      if (result.host.probe?.activeVersion) {
+        showToast({
+          title: uiText("rustAccelInstalledToast", {
+            version: result.host.probe.activeVersion,
+          }),
+          tone: "green",
+        });
+      }
+    } catch (problem) {
+      if (alive) failure.set(problemText(problem, host.names));
+    } finally {
+      if (alive) busy.set("");
+    }
+  }
+
+  async function update() {
+    if (busy() !== "") return;
+    busy.set("update");
+    failure.set(undefined);
+    try {
+      const result = await host.call<RustAccelerationResults["update"]>(
+        "rustAcceleration",
+        "update",
+        { machineId: props.machineId },
+      );
+      if (alive) localView.set(result.host);
+      showToast({
+        title: result.changed
+          ? uiText("rustAccelUpdatedToast", {
+              version: result.host.probe?.activeVersion ?? "",
+            })
+          : uiText("rustAccelAlreadyLatestToast"),
+        tone: result.changed ? "green" : "blue",
+      });
+    } catch (problem) {
+      if (alive) failure.set(problemText(problem, host.names));
+    } finally {
+      if (alive) busy.set("");
+    }
+  }
+
+  async function rollback() {
+    if (busy() !== "") return;
+    busy.set("rollback");
+    failure.set(undefined);
+    try {
+      const result = await host.call<RustAccelerationResults["rollback"]>(
+        "rustAcceleration",
+        "rollback",
+        { machineId: props.machineId },
+      );
+      if (alive) localView.set(result.host);
+      if (result.host.probe?.activeVersion) {
+        showToast({
+          title: uiText("rustAccelRolledBackToast", {
+            version: result.host.probe.activeVersion,
+          }),
+          tone: "blue",
+        });
+      }
+    } catch (problem) {
+      if (alive) failure.set(problemText(problem, host.names));
+    } finally {
+      if (alive) busy.set("");
+    }
+  }
+
+  async function uninstall() {
+    if (busy() !== "") return;
+    busy.set("uninstall");
+    failure.set(undefined);
+    try {
+      const result = await host.call<RustAccelerationResults["uninstall"]>(
+        "rustAcceleration",
+        "uninstall",
+        { machineId: props.machineId },
+      );
+      if (alive) {
+        localView.set(result.host);
+        confirmUninstall.set(false);
+      }
+      showToast({
+        title: uiText("rustAccelUninstalledToast"),
+        tone: "blue",
+      });
+    } catch (problem) {
+      if (alive) failure.set(problemText(problem, host.names));
+    } finally {
+      if (alive) busy.set("");
+    }
+  }
+
+  const probe = () => view()?.probe ?? null;
+  const meta = () => statusMeta(view(), props.online);
+  const canToggle = () =>
+    props.online &&
+    busy() === "" &&
+    Boolean(probe()?.supported) &&
+    (view()?.enabled === true || Boolean(probe()?.installed));
+
+  const managedText = () => {
+    const p = probe();
+    if (!p) return "—";
+    if (!p.installed || !p.activeVersion)
+      return uiText("rustAccelStatusNotInstalled");
+    const parts = [`v${p.activeVersion}`];
+    if (p.updateAvailable && p.latestVersion) {
+      parts.push(
+        uiText("rustAccelUpdateAvailable", { version: p.latestVersion }),
+      );
+    } else if (p.latestVersion) {
+      parts.push(uiText("rustAccelUpToDate"));
+    }
+    if (p.previousVersion) {
+      parts.push(
+        uiText("rustAccelPreviousVersion", { version: p.previousVersion }),
+      );
+    }
+    return parts.join(" · ");
+  };
+
+  const officialText = () => {
+    const off = probe()?.official;
+    if (!off) return "—";
+    if (!off.cargoVersion && !off.rustupVersion)
+      return uiText("rustAccelOfficialMissing");
+    return [off.cargoVersion, off.rustupVersion].filter(Boolean).join(" · ");
+  };
+
+  const cacheText = () => {
+    const cache = probe()?.cache;
+    if (!cache) return "—";
+    if (!cache.exists || cache.totalBytes === 0)
+      return uiText("rustAccelCacheEmpty");
+    return uiText("rustAccelCacheBreakdown", {
+      total: formatBytes(cache.totalBytes),
+      shared: formatBytes(cache.sharedDepsBytes),
+      count: cache.projectCount,
+      projects: formatBytes(cache.projectsBytes),
+    });
+  };
+
+  return (
+    <If when={supportedByHost()}>
+      <View
+        testID={`rust-accel-panel-${props.machineId}`}
+        style={{
+          padding: space[16],
+          gap: space[12],
+          borderTopWidth: 1,
+          borderColor: c().border,
+        }}
+      >
+        <View style={{ ...row, alignItems: "center", gap: space[8] }}>
+          <Label weight={weight.strong} style={{ flex: 1 }}>
+            {uiText("rustAccelTitle")}
+          </Label>
+          <View style={{ ...row, alignItems: "center", gap: space[4] }}>
+            <StatusDot color={c()[meta().tone]} />
+            <Label variant="small" tone="mutedInk">
+              {meta().label}
+            </Label>
+          </View>
+        </View>
+        <Label variant="small" tone="muted">
+          {uiText("rustAccelSubtitle")}
+        </Label>
+
+        <If
+          when={props.online}
+          else={
+            <Callout
+              tone="neutral"
+              inline
+              title={uiText("rustAccelStatusOffline")}
+              description={uiText("rustAccelOfflineHint")}
+            />
+          }
+        >
+          <View
+            style={{
+              ...row,
+              alignItems: "center",
+              gap: space[12],
+              paddingVertical: space[4],
+            }}
+          >
+            <View style={{ flex: 1, gap: space[2] }}>
+              <Label variant="small" weight={weight.medium}>
+                {uiText("rustAccelEnable")}
+              </Label>
+              <Label variant="caption" tone="muted">
+                {uiText("rustAccelEnableHint")}
+              </Label>
+            </View>
+            <ToggleSwitch
+              label={uiText("rustAccelEnable")}
+              checked={view()?.enabled === true}
+              disabled={!canToggle()}
+              onChange={(checked) => void toggle(checked)}
+            />
+          </View>
+
+          <If when={probe()}>
+            <Descriptions
+              layout={props.phone ? "vertical" : "horizontal"}
+              items={[
+                {
+                  label: uiText("rustAccelManagedVersion"),
+                  value: managedText(),
+                },
+                {
+                  label: uiText("rustAccelOfficialToolchain"),
+                  value: officialText(),
+                },
+                {
+                  label: uiText("rustAccelCacheUsage"),
+                  value: cacheText(),
+                },
+              ]}
+            />
+          </If>
+
+          <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
+            <Button
+              label={
+                busy() === "detect"
+                  ? uiText("rustAccelChecking")
+                  : uiText("rustAccelDetect")
+              }
+              size={control.sm}
+              tone="plain"
+              disabled={busy() !== ""}
+              onPress={() => void refresh(true)}
+            />
+            <If when={probe()?.supported && !probe()?.installed}>
+              <Button
+                label={
+                  busy() === "install"
+                    ? uiText("rustAccelInstalling")
+                    : uiText("rustAccelInstall")
+                }
+                size={control.sm}
+                tone="primary"
+                disabled={busy() !== ""}
+                onPress={() => void install()}
+              />
+            </If>
+            <If when={probe()?.supported && probe()?.installed}>
+              <Button
+                label={
+                  busy() === "update"
+                    ? uiText("rustAccelUpdating")
+                    : uiText("rustAccelUpdate")
+                }
+                size={control.sm}
+                tone={probe()?.updateAvailable ? "primary" : "plain"}
+                disabled={busy() !== ""}
+                onPress={() => void update()}
+              />
+            </If>
+            <If when={probe()?.previousVersion}>
+              {(prev) => (
+                <Button
+                  label={
+                    busy() === "rollback"
+                      ? uiText("rustAccelRollingBack")
+                      : uiText("rustAccelRollback", { version: prev() })
+                  }
+                  size={control.sm}
+                  tone="plain"
+                  disabled={busy() !== ""}
+                  onPress={() => void rollback()}
+                />
+              )}
+            </If>
+            <If when={probe()?.installed}>
+              <Button
+                label={
+                  busy() === "uninstall"
+                    ? uiText("rustAccelUninstalling")
+                    : uiText("rustAccelUninstall")
+                }
+                size={control.sm}
+                tone="ghost"
+                disabled={busy() !== ""}
+                onPress={() => confirmUninstall.set(true)}
+              />
+            </If>
+          </View>
+
+          <If when={probe() && !probe()!.supported}>
+            <Callout
+              tone="warning"
+              inline
+              title={uiText("rustAccelStatusUnsupported")}
+              description={probe()!.unsupportedReason ?? undefined}
+            />
+          </If>
+
+          <If when={probe()?.pathShadowed}>
+            <Callout
+              tone="warning"
+              inline
+              title={uiText("rustAccelPathShadowTitle")}
+              description={uiText("rustAccelPathShadowDesc", {
+                path: probe()?.loginShellCargoPath ?? "cargo",
+              })}
+            />
+          </If>
+
+          <If when={failure() ?? view()?.error ?? undefined}>
+            {(text) => (
+              <Callout
+                tone="danger"
+                inline
+                title={uiText("rustAccelActionFailed")}
+                description={text()}
+              />
+            )}
+          </If>
+
+          <Label variant="caption" tone="muted">
+            {uiText("rustAccelCaveatNote")}
+          </Label>
+        </If>
+
+        <If when={confirmUninstall()}>
+          <ConfirmDialog
+            title={uiText("rustAccelUninstallTitle", {
+              name: props.machineName,
+            })}
+            description={uiText("rustAccelUninstallDesc")}
+            confirmLabel={uiText("rustAccelUninstall")}
+            tone="danger"
+            phone={props.phone === true}
+            busy={busy() === "uninstall"}
+            onConfirm={() => void uninstall()}
+            onClose={() => confirmUninstall.set(false)}
+          />
+        </If>
+      </View>
+    </If>
+  );
+}

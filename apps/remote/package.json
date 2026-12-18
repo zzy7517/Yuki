@@ -9,7 +9,8 @@
     ".": "./src/index.ts",
     "./protocol": "./src/protocol.ts",
     "./workspace-file": "./src/workspace-file.ts",
-    "./project-files": "./src/project-files.ts"
+    "./project-files": "./src/project-files.ts",
+    "./rust-acceleration": "./src/rust-acceleration.ts"
   },
   "scripts": {
     "build": "node ../../scripts/remote.mjs build",

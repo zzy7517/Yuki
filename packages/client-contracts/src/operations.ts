@@ -34,6 +34,10 @@ import type {
   UpgradeResults,
 } from "./product";
 import type { PlacesResults } from "./places";
+import type {
+  RustAccelerationArgs,
+  RustAccelerationResults,
+} from "./rust-acceleration";
 import type { SkillLibraryArgs, SkillLibraryResults } from "./skill-library";
 import type { TaskWorkspaceArgs, TaskWorkspaceResults } from "./task-workspace";
 import type {
@@ -155,6 +159,14 @@ export const OPERATION_ACTIONS = {
     "files",
     "scanNested",
   ],
+  rustAcceleration: [
+    "status",
+    "setEnabled",
+    "install",
+    "update",
+    "rollback",
+    "uninstall",
+  ],
   skills: [
     "add",
     "remove",
@@ -271,6 +283,7 @@ export interface OperationResults extends UnknownResults {
   mcp: McpResults;
   places: PlacesResults;
   projects: ProjectResults;
+  rustAcceleration: RustAccelerationResults;
   sessions: {
     subagent: { id: string };
     exportVoyage: { path: string; count: number };
@@ -350,6 +363,7 @@ export interface OperationArgs extends UnknownArgs {
   mcp: McpArgs;
   places: PlaceArgs;
   projects: ProjectArgs;
+  rustAcceleration: RustAccelerationArgs;
   sessions: SessionArgs;
   skills: SkillLibraryArgs;
   sshHosts: SshHostArgs;

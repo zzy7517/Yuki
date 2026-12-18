@@ -50,6 +50,8 @@ import type {
   MachinePlaceOp,
   MachinePlaceReply,
   NestedScan,
+  RustHostProbe,
+  RustSessionActivation,
 } from "@eta/client-contracts";
 import type {
   Leftover,
@@ -340,6 +342,32 @@ export interface Methods {
     { readonly removed: true },
     typeof ErrorCode.runtime_error
   >;
+  /** Optional Rust cross-worktree build acceleration (huacnlee/cargo) managed on this machine. */
+  readonly "rust.status": Method<
+    { readonly checkLatest?: boolean },
+    RustHostProbe,
+    typeof ErrorCode.runtime_error
+  >;
+  readonly "rust.install": Method<
+    { readonly version?: string },
+    RustHostProbe,
+    typeof ErrorCode.runtime_error
+  >;
+  readonly "rust.update": Method<
+    { readonly version?: string },
+    { readonly probe: RustHostProbe; readonly changed: boolean },
+    typeof ErrorCode.runtime_error
+  >;
+  readonly "rust.rollback": Method<
+    { readonly version?: string },
+    RustHostProbe,
+    typeof ErrorCode.runtime_error
+  >;
+  readonly "rust.uninstall": Method<
+    { readonly removeCache?: boolean },
+    RustHostProbe,
+    typeof ErrorCode.runtime_error
+  >;
 }
 
 /** A method of the protocol: one of the names in `Methods`. */
@@ -476,6 +504,8 @@ export interface Started {
   readonly placement: Session["placement"];
   readonly members: Members;
   readonly lastSeq: number;
+  /** Whether Rust build acceleration actually took effect on this execution machine. */
+  readonly rustAcceleration?: RustSessionActivation;
 }
 
 /** What `session.attach` answers: the same of a session the host takes up again, and how far its records were replayed. */
@@ -593,6 +623,11 @@ export type SessionOpening = {
     readonly name: string;
     readonly bridgeId: string;
   }[];
+  /** Ask the execution machine to resolve and inject its private huacnlee/cargo env for this session. */
+  readonly rustAcceleration?: {
+    readonly enabled: boolean;
+    readonly includePromptHint?: boolean;
+  };
 };
 
 /** What `worktree.create` takes: a task's worktree, under the machine's root unless one is named. */

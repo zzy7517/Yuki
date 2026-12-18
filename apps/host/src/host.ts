@@ -29,6 +29,11 @@ import { Machines } from "./machines";
 import { createWire } from "./pipe/wire-service";
 import { type PipeServer, servePipe } from "./pipe/serve";
 import { Projects } from "./projects";
+import {
+  RustAccelerationService,
+  type LocalRustOptions,
+} from "./rust-acceleration";
+import { Settings } from "./settings";
 import { offered } from "@yuki/runtimes";
 import {
   type AgentPlacementsHook,
@@ -148,6 +153,8 @@ export interface HostOptions {
         busy?: (() => UpgradeBusy[]) | undefined;
       }
     | undefined;
+  /** Optional local Rust acceleration overrides (e.g. custom downloader/env in tests). */
+  rustAcceleration?: LocalRustOptions | undefined;
 }
 
 export interface Host {
@@ -162,6 +169,8 @@ export interface Host {
   readonly product: Product;
   /** The SSH hosts (`ssh/hosts.ts`): their machines, and the remote program on them. */
   readonly ssh: SshHosts;
+  /** Optional per-host Rust build acceleration (huacnlee/cargo). */
+  readonly rustAcceleration: RustAccelerationService;
   /** The update of the checkout (`upgrade/`): what it says, and the one under way. */
   readonly upgrade: Upgrader;
   /**
@@ -314,6 +323,36 @@ export async function startHost(options: HostOptions): Promise<Host> {
   const pricing = new PriceCatalog({
     cachePath: join(dataDir, "pricing-cache.json"),
   });
+  const rustAcceleration = new RustAccelerationService({
+    dataDir,
+    primary,
+    settings: new Settings(store),
+    ssh,
+    wire,
+    localOptions: options.rustAcceleration,
+  });
+  const projectIdForSession = (record: {
+    projectId: string | null;
+    conversationId: string | null;
+    taskId: string | null;
+  }): string | null => {
+    if (record.projectId !== null) return record.projectId;
+    if (record.conversationId !== null) {
+      const row = store.get<{ project_id: string | null }>(
+        "SELECT project_id FROM conversation WHERE id = ?",
+        record.conversationId,
+      );
+      if (row?.project_id) return row.project_id;
+    }
+    if (record.taskId !== null) {
+      const row = store.get<{ project_id: string | null }>(
+        "SELECT project_id FROM task WHERE id = ?",
+        record.taskId,
+      );
+      if (row?.project_id) return row.project_id;
+    }
+    return null;
+  };
   const sessions = new Sessions(store, {
     wire,
     runtimes,
@@ -326,6 +365,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
     onUsage: (record) => usageHook.onUsage(record),
     conversationTools: (agentId, conversationId, scope) =>
       conversationTools.serve(agentId, conversationId, scope),
+    rustAcceleration: async (record) => {
+      const pid = projectIdForSession(record);
+      const project = pid === null ? null : (projects.get(pid) ?? null);
+      return await rustAcceleration.resolveForProject(project);
+    },
   });
   // A session ended from an SSH host's page has its turn stopped first, as a Stop does, so that
   // the session's going does not end it as failed (the board is told of the same for a run).
@@ -366,6 +410,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     usageHook,
     pricing,
     ssh,
+    rustAcceleration,
   });
   // Replies a process that went away left in flight are ended, as interrupted. (Runs of tasks
   // were too, by the board when it registered, save those on SSH machines, which go on there and
@@ -567,6 +612,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
     store,
     product,
     ssh,
+    rustAcceleration,
     skills,
     upgrade,
     clients: () => pipe.clients,

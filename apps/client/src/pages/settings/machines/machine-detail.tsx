@@ -23,6 +23,7 @@ import { follow, relativeTime, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { TaskGlyph } from "../../tasks/status";
 import { EntityRow, leadingBoxWidth, SectionHeader } from "../section";
+import { RustAccelerationPanel } from "../rust-acceleration-panel";
 import { SettingRow } from "../setting-row";
 import { RemoveMachine } from "./machine-dialogs";
 import { machineStatus } from "./machines";
@@ -271,6 +272,14 @@ export function MachineDetail(props: {
           <Label tone="red" variant="small" style={{ padding: space[16] }}>
             {problemText(props.item.updateError ?? "")}
           </Label>
+        </If>
+        <If when={props.item.kind === "primary"}>
+          <RustAccelerationPanel
+            machineId={props.item.id}
+            machineName={props.item.name}
+            online={props.item.status === "online"}
+            phone={props.phone}
+          />
         </If>
       </SmoothScroll>
       <If when={removing()}>
