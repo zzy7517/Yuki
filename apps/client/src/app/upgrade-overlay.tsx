@@ -1,14 +1,13 @@
 import type { JSX } from "nsh";
 import type { Layout } from "../components";
 import type { UpgradeStatusView } from "@eta/client-contracts";
-import { effect, signal, View } from "nsh";
+import { effect, host as pageHost, platform, signal, View } from "nsh";
 import { Button, colors, grow, Label, row } from "../components";
 import { textFaces } from "../components/theme";
 import { Spinner } from "../components/spinner";
 import { StatusDot } from "../components/status-dot";
 import { control, icon, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
-import { platform } from "nsh";
 import {
   busyName,
   shortCommit,
@@ -32,12 +31,6 @@ const columnWidth = 480;
 /** A tick of the clock while something is shown. */
 const tickMs = 1_000;
 
-/** Loads the page again, on the web: the host serves the new version's files from now on. */
-function reloadPage(): void {
-  const page = globalThis as { location?: { reload?: () => void } };
-  page.location?.reload?.();
-}
-
 /** `m:ss` since `from`. */
 function elapsed(from: number, now: number): string {
   const seconds = Math.max(0, Math.floor((now - from) / 1000));
@@ -53,11 +46,15 @@ const CANCELLABLE: readonly string[] = [
   "building",
 ];
 
-/** The step a failure is marked on: where it stopped, or the check when the new host did not hold. */
-function failedStep(status: UpgradeStatusView): number {
-  return status.state === "rolled-back" || status.state === "broken"
-    ? STEPS.length - 1
-    : stepOf(status.phase);
+function stepState(status: UpgradeStatusView, index: number) {
+  const { state, phase, failedPhase } = status;
+  if (state === "done") return index <= stepOf(phase) ? "done" : "pending";
+  // An older supervisor did not record whether startup or verification failed.
+  if (phase === "rolling-back" && !failedPhase) return "pending";
+  const current = stepOf(failedPhase ?? phase);
+  if (index < current && phase !== "rolling-back") return "done";
+  if (index !== current || state === "cancelled") return "pending";
+  return state === "running" && phase !== "rolling-back" ? "running" : "failed";
 }
 
 /** What the screen is about: the update under way, or how the one followed ended. */
@@ -93,19 +90,39 @@ export function UpgradeOverlay(props: { layout: Layout }) {
     const timer = setInterval(() => clock.set(Date.now()), tickMs);
     return () => clearInterval(timer);
   });
-  // The new host holds: the page takes the new version by itself (a native app has its own).
+  const needsReload = () => {
+    const result = outcome();
+    return (
+      platform.os === "web" &&
+      result?.state === "done" &&
+      result.to !== undefined &&
+      result.to !== result.from
+    );
+  };
+  const manual = signal(false);
   effect(() => {
-    if (outcome()?.state !== "done" || platform.os !== "web") return;
-    const timer = setTimeout(reloadPage, tickMs);
-    return () => clearTimeout(timer);
+    manual.set(false);
+    if (!needsReload()) return;
+    const result = outcome()!;
+    const fallback = () => {
+      if (outcome() === result) manual.set(true);
+    };
+    const timer = setTimeout(() => {
+      void pageHost.call("reloadAfterUpgrade", result.id).then((accepted) => {
+        if (!accepted) fallback();
+      }, fallback);
+    }, tickMs);
+    // The browser may decline navigation even after accepting the call.
+    const timeout = setTimeout(fallback, 5 * tickMs);
+    return () => {
+      clearTimeout(timer);
+      clearTimeout(timeout);
+    };
   });
 
   const at = () => about();
   const from = () => shortCommit(at()?.from);
   const to = () => shortCommit(at()?.to ?? at()?.from);
-  const current = () =>
-    running() ? stepOf(at()?.phase ?? "verifying") : STEPS.length;
-  const failedAt = () => (running() ? -1 : failedStep(outcome() ?? at()!));
   const title = (): string => {
     if (running())
       return rollingBack()
@@ -113,9 +130,11 @@ export function UpgradeOverlay(props: { layout: Layout }) {
         : uiText("updateScreenTitle");
     switch (at()?.state) {
       case "done":
-        return uiText("updateDoneTitle", { commit: to() });
+        return at()?.from === at()?.to
+          ? uiText("updateUpToDate")
+          : uiText("updateDoneTitle", { commit: to() });
       case "failed":
-        return uiText("updateFailedTitlePlain");
+        return uiText("updateFailedStatus");
       case "rolled-back":
         return uiText("updateRolledBackScreenTitle", { commit: to() });
       case "cancelled":
@@ -131,13 +150,18 @@ export function UpgradeOverlay(props: { layout: Layout }) {
   const body = (): string => {
     switch (at()?.state) {
       case "done":
-        return uiText("updateDoneBody");
+        if (!needsReload()) return "";
+        return manual()
+          ? uiText("updateManualReload")
+          : uiText("updateDoneBody");
+      case "failed":
+        return uiText("updateFailedBody");
       case "rolled-back":
         return uiText("updateRolledBackScreenBody", { from: from() });
       case "cancelled":
         return uiText("updateCancelledBody", { commit: from() });
       case "lost":
-        return uiText("updateLostBody", { commit: from() });
+        return uiText("updateLostBody");
       case "broken":
         return `${uiText("updateBrokenBody", { to: to(), from: from() })} ${uiText("updateBrokenNext")}`;
       default:
@@ -160,10 +184,12 @@ export function UpgradeOverlay(props: { layout: Layout }) {
   const log = () => at()?.log.slice(-LOG_LINES) ?? [];
   const under = (): string => {
     if (!running()) return body();
-    if (away())
-      return uiText("updateStillTrying", {
-        elapsed: elapsed(goneSince() ?? Date.now(), clock()),
-      });
+    if (away()) {
+      const since = goneSince() ?? Date.now();
+      // If both hosts are down, even the rollback result cannot reach this page.
+      if (clock() - since >= 5 * 60_000) return uiText("updateScreenSlowSub");
+      return uiText("updateStillTrying", { elapsed: elapsed(since, clock()) });
+    }
     return uiText("updateScreenSub");
   };
   const canCancel = () =>
@@ -195,9 +221,11 @@ export function UpgradeOverlay(props: { layout: Layout }) {
           <Label weight={weight.strong} variant="body">
             {title()}
           </Label>
-          <Label variant="body" tone="muted">
-            {under()}
-          </Label>
+          <If when={under() !== ""}>
+            <Label variant="body" tone="muted">
+              {under()}
+            </Label>
+          </If>
           <If when={detail() !== ""}>
             <View testID="upgrade-detail">
               <Label variant="small" tone="mutedInk" lines={3}>
@@ -209,20 +237,24 @@ export function UpgradeOverlay(props: { layout: Layout }) {
             <Each of={STEPS} key={(entry) => entry[0]}>
               {(entry) => {
                 const index = STEPS.indexOf(entry());
-                // A way back is drawn as none done: everything is being undone.
-                const done = () =>
-                  running()
-                    ? index < current() && !rollingBack()
-                    : index < failedAt();
-                const now = () => running() && index === current();
-                const failed = () => !running() && index === failedAt();
+                const state = () => stepState(at()!, index);
+                const done = () => state() === "done";
+                const now = () => state() === "running";
                 const mark = (): JSX.Element => {
-                  if (failed()) return <StatusDot color={c().red} failed />;
+                  if (state() === "failed")
+                    return (
+                      <StatusDot
+                        testID={`upgrade-failed-${entry()[0]}`}
+                        color={c().red}
+                        failed
+                      />
+                    );
                   if (done())
-                    return rollingBack() ? (
-                      <StatusDot color={c().faint} />
-                    ) : (
-                      <StatusDot color={c().green} />
+                    return (
+                      <StatusDot
+                        testID={`upgrade-done-${entry()[0]}`}
+                        color={c().green}
+                      />
                     );
                   if (!now()) return <StatusDot color={c().faint} />;
                   return away() ? (
@@ -284,18 +316,16 @@ export function UpgradeOverlay(props: { layout: Layout }) {
                 }
               />
             </If>
-            <If when={!running()}>
+            <If when={!running() && (!needsReload() || manual())}>
               <Button
                 label={
-                  at()?.state === "done"
-                    ? uiText("updateReload")
-                    : uiText("backToYuki")
+                  needsReload() ? uiText("updateReload") : uiText("backToYuki")
                 }
                 tone="primary"
                 size={phone() ? control.touch : control.md}
                 onPress={() => {
-                  if (at()?.state === "done" && platform.os === "web")
-                    reloadPage();
+                  if (needsReload())
+                    void pageHost.call("reloadAfterUpgrade").catch(() => {});
                   else host.acknowledgeUpgrade();
                 }}
               />

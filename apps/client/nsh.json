@@ -13,9 +13,11 @@
   },
   "schemes": ["eta"],
   "web": {
-    "base": "/"
+    "base": "/",
+    "host": "web-host.js"
   },
   "capabilities": {
+    "host": ["reloadAfterUpgrade"],
     "network": {
       "hosts": ["*"]
     },

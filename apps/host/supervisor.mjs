@@ -179,6 +179,8 @@ function statusOf(dataDir) {
         ...status,
         state: "running",
         phase,
+        // A rollback overwrites the phase that failed. Keep it for the progress screen.
+        ...(phase === "rolling-back" ? { failedPhase: status.phase } : {}),
         owner: "supervisor",
         pid: process.pid,
         log,

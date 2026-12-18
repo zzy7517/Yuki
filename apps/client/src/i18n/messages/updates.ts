@@ -111,8 +111,8 @@ export const updatesMessages = {
     "主机恢复后，这个窗口会自动重新连接。{{elapsed}}",
   ],
   updateScreenSlowSub: [
-    "The host hasn't answered for 5 minutes",
-    "主机已经 5 分钟没有响应",
+    "The host hasn't answered for 5 minutes. Still reconnecting. Check the host terminal for the update result.",
+    "主机已超过 5 分钟没有响应，仍在尝试重连。请查看启动主机的终端，确认更新结果。",
   ],
   updateStillTrying: [
     "Still trying to reconnect · {{elapsed}}",
@@ -125,11 +125,15 @@ export const updatesMessages = {
     "The page is about to load the new version.",
     "页面马上换成新版本。",
   ],
+  updateManualReload: [
+    "The host updated, but this page hasn't switched. Choose Reload or refresh this tab in your browser.",
+    "主机已更新，当前页面未能自动切换。请点「重新加载」，或用浏览器刷新当前标签页。",
+  ],
   updateReload: ["Reload", "重新加载"],
   updateFailedStatus: ["Update failed", "更新失败"],
-  updateFailedTitlePlain: [
-    "The update failed. Nothing changed",
-    "更新失败，主机没有任何改动",
+  updateFailedBody: [
+    "Check the error below before trying the update again.",
+    "请先根据下方错误排查原因，再尝试更新。",
   ],
   updateRolledBackStatus: ["Went back to {{commit}}", "已退回 {{commit}}"],
   updateRolledBackScreenTitle: [
@@ -137,8 +141,8 @@ export const updatesMessages = {
     "没能更新到 {{commit}}",
   ],
   updateRolledBackScreenBody: [
-    "Yuki went back to {{from}} and restored its data from the backup. Nothing you had is lost.",
-    "Yuki 已退回 {{from}}，并从备份恢复了数据，原有内容没有丢失。",
+    "Yuki went back to {{from}}. Check the error below before trying again.",
+    "Yuki 已退回 {{from}}。请先根据下方错误排查原因，再尝试更新。",
   ],
   updateCancelledStatus: ["Update cancelled", "更新已取消"],
   updateCancelledBody: [
@@ -148,8 +152,8 @@ export const updatesMessages = {
   updateLostStatus: ["Update interrupted", "更新被中断"],
   updateLostTitle: ["The update stopped partway", "更新中途停止了"],
   updateLostBody: [
-    "The process doing it ended before it finished. The host is running {{commit}}; check again before trying once more.",
-    "执行更新的进程没做完就退出了。主机当前运行的是 {{commit}}，再试之前先检查一次。",
+    "The update process stopped. Check the current version before trying again.",
+    "更新进程已退出。请先检查主机当前版本，再决定是否重试。",
   ],
   updateBrokenStatus: ["Needs a hand", "需要人工处理"],
   updateBrokenTitle: ["The host needs a hand", "主机需要人工处理"],
@@ -159,8 +163,8 @@ export const updatesMessages = {
   ],
   updateWhatToDo: ["What to do", "怎么办"],
   updateBrokenNext: [
-    "The terminal the host was started in says what happened, with the commands to run by hand. The data from before the update is in the backups folder of the host's data directory.",
-    "启动主机的终端里写着发生了什么和要手动运行的命令。更新前的数据在主机数据目录的 backups 文件夹里。",
+    "Check the host terminal for recovery instructions. Confirm that a backup exists before restoring any data.",
+    "请查看启动主机的终端中的恢复说明。在恢复数据前，先确认备份是否存在。",
   ],
   backToYuki: ["Back to Yuki", "回到 Yuki"],
   busyTaskUpdate: ["Task #{{number}} {{name}}", "任务 #{{number}} {{name}}"],

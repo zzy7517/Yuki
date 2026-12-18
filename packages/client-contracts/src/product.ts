@@ -1191,6 +1191,8 @@ export interface UpgradeStatusView {
   id: string;
   state: UpgradeState;
   phase: UpgradePhase;
+  /** Where the update failed before rolling back. Older supervisors omit it. */
+  failedPhase?: UpgradePhase;
   from: string;
   /** Known once the branch's upstream is fetched. */
   to?: string;
