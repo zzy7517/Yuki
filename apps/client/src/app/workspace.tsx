@@ -559,8 +559,11 @@ export function Workspace(props: {
    * there needs a steward to answer.
    */
   function createChat(projectId?: string) {
-    if (singleLeader(host))
-      return projectId ? openProject(projectId) : openGlobalLeader();
+    if (singleLeader(host)) {
+      if (projectId) return openProject(projectId);
+      openDirectChat();
+      return;
+    }
     if (projectId && hasLeader(host)) void newTopic(projectId);
     else openDirectChat(projectId);
   }
@@ -635,7 +638,9 @@ export function Workspace(props: {
   function openGlobalLeader() {
     open(globalLeader()?.conversationId ?? "");
   }
-  /** What the palette runs: the pages, the pending list, the settings, and a new group. */
+  const createChatLabel = () =>
+    singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
+  /** What the palette runs: the pages, the pending list, the settings, and a new chat. */
   const paletteCommands = (): PaletteCommand[] => {
     const out: PaletteCommand[] = [];
     // A phone has the pending list on its own tab, and the page is already showing there.
@@ -673,13 +678,12 @@ export function Workspace(props: {
         icon: "chat",
         run: openGlobalLeader,
       });
-    if (!singleLeader(host))
-      out.push({
-        id: "new-group",
-        label: text("newGroup"),
-        icon: "plus",
-        run: () => createChat(),
-      });
+    out.push({
+      id: "new-group",
+      label: createChatLabel(),
+      icon: "plus",
+      run: () => createChat(),
+    });
     return out;
   };
   const setup = signal(start.page === "onboard");
@@ -790,6 +794,8 @@ export function Workspace(props: {
   function open(id: string) {
     openingContact++;
     openTask("");
+    settings.set(undefined);
+    settingsPush.settle();
     page.set("chat");
     if (narrowTree()) narrowCollapsed.set(true);
     if (conversation() && conversation() !== id) previous.push(conversation());
@@ -1163,12 +1169,8 @@ export function Workspace(props: {
                 wordmark={classic(skin()) || !sidebar() || desktopRail()}
                 collapsed={desktopRail()}
                 onToggleSidebar={explorer() ? toggleSidebar : undefined}
-                createLabel={text("newGroup")}
-                onCreate={
-                  explorer() && !singleLeader(host)
-                    ? () => createChat()
-                    : undefined
-                }
+                createLabel={createChatLabel()}
+                onCreate={explorer() ? () => createChat() : undefined}
                 onSearch={classic(skin()) ? () => palette.set(true) : undefined}
                 onAppearance={
                   classic(skin()) ? () => showSettings("Appearance") : undefined

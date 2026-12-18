@@ -493,63 +493,106 @@ function Fixture(props: { skin: PaletteId }) {
   const calls = signal<string[]>([]);
   const url = signal(UrlScheme.url() ?? "");
   UrlScheme.on("change", () => url.set(UrlScheme.url() ?? ""));
-  const projects = signal<ProjectView[]>([
-    project("site", { mainConversationId: "main-site" }),
-    project(
-      "api",
-      direct
-        ? {
+  const noProjects = address.includes("no-projects");
+  const savedFreeInfo = info(
+    "saved-free",
+    "home-ada",
+    "Morning ideas",
+    freeAbilities,
+    "free",
+  );
+  const projects = signal<ProjectView[]>(
+    noProjects
+      ? [home]
+      : [
+          project("site", { mainConversationId: "main-site" }),
+          project(
+            "api",
+            direct
+              ? {
+                  directories: [
+                    directory("dir-api", "/workspace/api"),
+                    { ...directory("dir-sdk", "/workspace/sdk"), position: 1 },
+                  ],
+                }
+              : {},
+          ),
+          project("bare", {
+            leaderAgentId: address.includes("two-empty") ? "ada" : null,
+          }),
+          project("loose", {
+            directories: [],
+            path: "",
+            display: "",
+            machineId: "",
+          }),
+          project("duo", {
+            mainConversationId: "main-duo",
             directories: [
-              directory("dir-api", "/workspace/api"),
-              { ...directory("dir-sdk", "/workspace/sdk"), position: 1 },
+              {
+                ...directory("dir-a", "/workspace/duo/a"),
+                name: "a",
+                position: 0,
+              },
+              {
+                ...directory("dir-b", "/workspace/duo/b"),
+                name: "b",
+                position: 1,
+              },
             ],
-          }
-        : {},
-    ),
-    project("bare", {
-      leaderAgentId: address.includes("two-empty") ? "ada" : null,
-    }),
-    project("loose", { directories: [], path: "", display: "", machineId: "" }),
-    project("duo", {
-      mainConversationId: "main-duo",
-      directories: [
-        { ...directory("dir-a", "/workspace/duo/a"), name: "a", position: 0 },
-        { ...directory("dir-b", "/workspace/duo/b"), name: "b", position: 1 },
-      ],
-    }),
-    project("legacy", { leaderAgentId: null }),
-    project("gone", { mainConversationId: "main-gone" }),
-    home,
-  ]);
+          }),
+          project("legacy", { leaderAgentId: null }),
+          project("gone", { mainConversationId: "main-gone" }),
+          home,
+        ],
+  );
   /** A chat nothing happened in lately: after the ones something did. */
   const old = { lastMessageAt: 0, updatedAt: 0 };
-  const chats = signal<ConversationSummary[]>([
-    summary(mainInfo, mainMembers, { unread: 3 }),
-    summary(topicInfo, topicMembers),
-    summary(
-      freeInfo,
-      freeMembers,
-      address.includes("sidebar")
-        ? { preview: "Ready for\nreview.", unread: 4 }
-        : {},
-    ),
-    // Older than "site" (which has `now`): "site" and its topic stay first in the sidebar, as
-    // its tests read.
-    summary(mainDuoInfo, [member("ada")], old),
-    summary(topicDuoInfo, [], { ...old, directoryIds: ["dir-b"] }),
-    summary(legacyInfo, [member("ben")], {
-      ...old,
-      stewardId: null,
-      leaderId: null,
-    }),
-    ...(address.includes("cold-archive")
-      ? []
-      : [summary(goneInfo, [], { ...old, archived: true })]),
-  ]);
+  const chats = signal<ConversationSummary[]>(
+    noProjects
+      ? [
+          summary(freeInfo, freeMembers),
+          ...(address.includes("saved-free")
+            ? [summary(savedFreeInfo, freeMembers, { preview: "Saved reply." })]
+            : []),
+        ]
+      : [
+          summary(mainInfo, mainMembers, { unread: 3 }),
+          summary(topicInfo, topicMembers),
+          summary(
+            freeInfo,
+            freeMembers,
+            address.includes("sidebar")
+              ? { preview: "Ready for\nreview.", unread: 4 }
+              : {},
+          ),
+          // Older than "site" (which has `now`): "site" and its topic stay first in the sidebar, as
+          // its tests read.
+          summary(mainDuoInfo, [member("ada")], old),
+          summary(topicDuoInfo, [], { ...old, directoryIds: ["dir-b"] }),
+          summary(legacyInfo, [member("ben")], {
+            ...old,
+            stewardId: null,
+            leaderId: null,
+          }),
+          ...(address.includes("cold-archive")
+            ? []
+            : [summary(goneInfo, [], { ...old, archived: true })]),
+        ],
+  );
   /** The pages of the chats the host made while the workspace was open. */
   const made = signal<
     Record<string, ConversationSections & Record<string, unknown>>
-  >({});
+  >(
+    address.includes("saved-free")
+      ? {
+          "saved-free": sections(savedFreeInfo, freeMembers, [
+            message("saved-free", 1, "user", null, "Earlier thought."),
+            message("saved-free", 2, "agent", "ada", "Saved reply."),
+          ]),
+        }
+      : {},
+  );
   const globalLeader = signal<{
     conversationId: string;
     agentId: string;
@@ -565,6 +608,7 @@ function Fixture(props: { skin: PaletteId }) {
   );
   let failed = false;
   let topics = 0;
+  let freeCreated = 0;
   let finishFirst: (() => void) | undefined;
   /** The topics the host made while the workspace was open, by the call's order. */
   const madeTopics = signal<string[]>([]);
@@ -572,16 +616,18 @@ function Fixture(props: { skin: PaletteId }) {
   // Two tasks from the same global chat. Only one project has a chat of its own.
   const recent = address.includes("recent-projects");
   const work = signal(
-    recent
-      ? [
-          {
-            ...task("api", 482, "Write the API", "free-ada", "api"),
-            createdAt: now + 1000,
-            updatedAt: now + 1000,
-          },
-          task("duo", 483, "Review B", "free-ada", "duo"),
-        ]
-      : tasks,
+    noProjects
+      ? []
+      : recent
+        ? [
+            {
+              ...task("api", 482, "Write the API", "free-ada", "api"),
+              createdAt: now + 1000,
+              updatedAt: now + 1000,
+            },
+            task("duo", 483, "Review B", "free-ada", "duo"),
+          ]
+        : tasks,
   );
   const sync = () =>
     host.state.update((state) => ({
@@ -704,6 +750,34 @@ function Fixture(props: { skin: PaletteId }) {
       return { conversation: row } as T;
     }
     if (target === "conversations" && action === "create") {
+      if (!args.projectId && !args.directoryIds) {
+        const agentId =
+          (args.agentIds as string[] | undefined)?.[0] ??
+          String(args.stewardId ?? "ada");
+        const person = agents.find((entry) => entry.id === agentId);
+        const id = `free-chat-${++freeCreated}`;
+        const label =
+          typeof args.name === "string" && args.name.trim()
+            ? args.name.trim()
+            : (person?.name ?? agentId);
+        const of = info(id, `home-${agentId}`, label, freeAbilities, "free", {
+          stewardId: agentId,
+          leaderId: agentId,
+          lastSeq: 0,
+          readSeq: 0,
+        });
+        const peers = [member(agentId)];
+        const row = summary(of, peers, {
+          lastSeq: 0,
+          readSeq: 0,
+          lastMessageAt: null,
+          updatedAt: now + freeCreated * 100,
+        });
+        chats.update((all) => [row, ...all]);
+        made.update((all) => ({ ...all, [id]: sections(of, peers, []) }));
+        sync();
+        return { conversation: row } as T;
+      }
       // "refuse-topic": the project's folders were changed elsewhere since this list was read.
       if (address.includes("refuse-topic"))
         throw new WireError("server", "not a folder of this project", {
@@ -798,10 +872,59 @@ function Fixture(props: { skin: PaletteId }) {
       } as T;
     }
     if (target === "conversations" && action === "send") {
+      const id = String(args.conversationId);
+      const current = made()[id];
+      if (current && current.info.type === "free") {
+        const sentText = String(args.text ?? "").trim();
+        const existing = current.timeline.messages;
+        const seq = (existing.at(-1)?.seq ?? 0) + 1;
+        const stewardId = current.info.stewardId ?? "ada";
+        const replyText = `Reply: ${sentText}`;
+        const nextMessages = [
+          ...existing,
+          message(id, seq, "user", null, sentText, {
+            id: String(args.clientId ?? `${id}-${seq}`),
+          }),
+          message(id, seq + 1, "agent", stewardId, replyText),
+        ];
+        const nextName =
+          existing.length === 0 && sentText ? sentText : current.info.name;
+        const nextInfo = {
+          ...current.info,
+          name: nextName,
+          lastSeq: seq + 1,
+          readSeq: seq + 1,
+          updatedAt: now + seq * 100,
+        };
+        made.update((all) => ({
+          ...all,
+          [id]: {
+            ...current,
+            info: nextInfo,
+            timeline: { ...current.timeline, messages: nextMessages },
+          },
+        }));
+        chats.update((all) =>
+          all.map((chat) =>
+            chat.id === id
+              ? {
+                  ...chat,
+                  name: nextName,
+                  preview: replyText,
+                  lastSeq: seq + 1,
+                  readSeq: seq + 1,
+                  lastMessageAt: now + seq * 100,
+                  updatedAt: now + seq * 100,
+                }
+              : chat,
+          ),
+        );
+        sync();
+      }
       return {
         message: {
           id: args.clientId,
-          conversationId: String(args.conversationId),
+          conversationId: id,
           data: {},
         },
       } as T;
