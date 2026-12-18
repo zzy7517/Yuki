@@ -520,9 +520,10 @@ export class Tasks {
       ...(deps.now === undefined ? {} : { now: deps.now }),
     });
     // A task's workspace as its chat's panel reads it (`task-workspace.ts`): what git says of
-    // the directory its runs work in, asked of the machine that directory is on. Nothing of it
-    // is kept: every answer is read as it is asked for.
+    // the directory its runs work in, asked of the machine that directory is on. Only the
+    // comparison choice persists across requests.
     this.#workspacePanel = new TaskWorkspace({
+      settings: deps.settings,
       chat: (id) => {
         const chat = deps.conversations.get(id);
         return (
@@ -2072,7 +2073,16 @@ export class Tasks {
           this.#workspacePanel.status(
             workspaceOwner(args),
             panelDirectory(args),
+            args.optionalBoolean("refreshRemote"),
           ),
+      ),
+
+      op(wire, "taskWorkspace", "setComparison", (args) =>
+        this.#workspacePanel.setComparison(
+          workspaceOwner(args),
+          panelDirectory(args),
+          args.optionalString("branch"),
+        ),
       ),
 
       op(
@@ -2085,6 +2095,7 @@ export class Tasks {
             args.string("path"),
             args.optionalString("from"),
             panelDirectory(args),
+            args.optionalString("committed"),
           ),
       ),
 

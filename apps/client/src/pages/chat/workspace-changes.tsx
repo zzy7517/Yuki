@@ -3,8 +3,12 @@
  * then the lines it gained and lost. A folder is not a row. The files tab keeps its tree.
  */
 import type { ListedChange } from "./workspace-state";
+import type { WorkspaceComparison } from "@eta/client-contracts";
+import { LayoutSelect } from "../../ui";
 import { View } from "nsh";
 import {
+  Button,
+  Icon,
   colors,
   focusRing,
   grow,
@@ -13,7 +17,7 @@ import {
   SmoothScroll,
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
-import { space } from "../../components/tokens";
+import { control, icon, space, weight } from "../../components/tokens";
 import { hint } from "../../ui/tooltip";
 import { uiText } from "../../i18n";
 import type { WorkspaceState } from "./workspace-state";
@@ -33,12 +37,36 @@ function ChangeRow(props: {
   const change = props.change;
   const counts = countsOf(change);
   const full = changeFullPath(change.path, change.repo);
+  const stage = change.committed
+    ? uiText("workspaceBranchChanges")
+    : uiText(
+        change.change === "untracked"
+          ? "workspaceNew"
+          : change.change === "conflicted"
+            ? "workspaceConflict"
+            : change.staged
+              ? change.unstaged
+                ? "workspaceBoth"
+                : "workspaceStaged"
+              : "workspaceUnstaged",
+      );
+  const mark = {
+    modified: "M",
+    added: "A",
+    renamed: "R",
+    deleted: "D",
+    untracked: "?",
+    conflicted: "U",
+  }[change.change];
   const caption = changeCaption(change.path, change.repo);
   return (
     <View
       role="button"
-      accessibilityLabel={full}
-      tooltip={hint(full, c)}
+      accessibilityLabel={change.committed ? stage + " · " + full : full}
+      tooltip={hint(
+        stage + " · " + (change.from ? change.from + " → " : "") + full,
+        c,
+      )}
       onPress={() => props.onOpen(change)}
       hoverStyle={{ backgroundColor: c().selected }}
       focusVisibleStyle={focusRing(c())}
@@ -52,6 +80,11 @@ function ChangeRow(props: {
         cursor: "pointer",
       }}
     >
+      <Icon
+        name="file"
+        tone={change.staged ? "green" : "muted"}
+        size={icon.md}
+      />
       <Label variant="small" lines={1} style={{ flexShrink: 1, minWidth: 0 }}>
         {baseName(change.path)}
       </Label>
@@ -61,83 +94,311 @@ function ChangeRow(props: {
           minWidth: 0,
           overflow: "hidden",
           flexDirection: "row",
-          justifyContent: "flex-end",
+          justifyContent: "flex-start",
         }}
       >
         <Label
           variant="caption"
           tone="muted"
           lines={1}
-          style={{ flexShrink: 0 }}
+          style={{ flexShrink: 1 }}
         >
           {caption}
         </Label>
       </View>
-      <Label variant="caption" mono tone="green" style={{ flexShrink: 0 }}>
-        {`+${counts.plus}`}
-      </Label>
-      <Label variant="caption" mono tone="red" style={{ flexShrink: 0 }}>
-        {`−${counts.minus}`}
+      <If when={change.staged}>
+        <Label variant="caption" tone="muted">
+          {stage}
+        </Label>
+      </If>
+      <If when={change.plus > 0}>
+        <Label variant="caption" mono tone="green" style={{ flexShrink: 0 }}>
+          {`+${counts.plus}`}
+        </Label>
+      </If>
+      <If when={change.minus > 0}>
+        <Label variant="caption" mono tone="red" style={{ flexShrink: 0 }}>
+          {`−${counts.minus}`}
+        </Label>
+      </If>
+      <Label
+        mono
+        variant="caption"
+        tone={mark === "D" ? "red" : mark === "A" ? "green" : "warning"}
+      >
+        {mark}
       </Label>
     </View>
   );
 }
 
-/** The list of changed files, one row each, across every checkout in scope. */
-function ChangedFiles(props: { state: WorkspaceState }) {
-  const state = props.state;
+const states = {
+  merged: "workspaceMerged",
+  ahead: "workspaceAhead",
+  same: "workspaceSame",
+  diverged: "workspaceDiverged",
+  equivalent: "workspaceEquivalent",
+  missing: "workspaceMissing",
+  detached: "workspaceDetached",
+  unborn: "workspaceUnborn",
+  unrelated: "workspaceUnrelated",
+  error: "workspaceCompareError",
+} as const;
+
+type Section = ReturnType<WorkspaceState["sections"]>[number];
+
+function Baseline(props: {
+  section: Section;
+  comparison: WorkspaceComparison;
+  state: WorkspaceState;
+}) {
+  const { section, comparison: info, state } = props;
+  const target = section.repo.target;
+  const failed = info.freshness === "failed";
+  const name = info.target ?? uiText("workspaceSelectBranch");
   return (
-    <SmoothScroll style={{ ...grow, minHeight: 0 }} scrollbar={false}>
-      <Each of={state.changes()}>
-        {(change) => <ChangeRow change={change()} onOpen={state.openChange} />}
-      </Each>
-      <If when={state.status()?.truncated}>
-        <Label variant="caption" tone="muted" style={{ padding: space[8] }}>
-          {uiText("workspaceMoreChanges")}
+    <View style={{ paddingHorizontal: space[8], gap: space[4] }}>
+      <View style={{ ...row, alignItems: "center", gap: space[8] }}>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <LayoutSelect
+            accessibilityLabel={uiText("workspaceBaseline")}
+            searchable={info.branches.length > 10}
+            searchPlaceholder={uiText("search")}
+            searchAccessibilityLabel={uiText("search")}
+            cover={false}
+            disabled={
+              state.reading() || (!info.custom && !info.branches.length)
+            }
+            items={[
+              { value: "", title: uiText("workspaceAutomatic") },
+              ...info.branches.map((value) => ({ value, title: value })),
+            ]}
+            value={info.custom ? (info.target ?? "") : ""}
+            onChange={({ value }) =>
+              void state.read({ target, branch: value ?? "" })
+            }
+            trigger={
+              <View
+                style={{
+                  ...row,
+                  alignItems: "center",
+                  gap: space[4],
+                  minHeight: control.md,
+                }}
+              >
+                <Label variant="caption" tone="muted">
+                  {uiText("workspaceBaseline")}
+                </Label>
+                <Label variant="small" mono lines={1} style={{ flexShrink: 1 }}>
+                  {name}
+                </Label>
+                <Icon name="down" size={icon.sm} tone="muted" />
+              </View>
+            }
+          />
+        </View>
+        <Button
+          label={uiText("workspaceFetch")}
+          tone="ghost"
+          size={control.sm}
+          disabled={state.reading()}
+          onPress={() => void state.read({ target, fetch: true })}
+        />
+      </View>
+      <Label variant="caption" tone={failed ? "warning" : "muted"}>
+        {(info.targetOid?.slice(0, 8) ?? "") +
+          "  " +
+          uiText(
+            failed
+              ? "workspaceFetchFailed"
+              : info.freshness === "fetched"
+                ? "workspaceFetched"
+                : "workspaceCached",
+          )}
+      </Label>
+      <If when={!failed}>
+        <Label
+          variant="caption"
+          tone={
+            info.state === "merged"
+              ? "green"
+              : info.committed
+                ? "muted"
+                : "warning"
+          }
+        >
+          {uiText(states[info.state])}
         </Label>
       </If>
-    </SmoothScroll>
+    </View>
   );
 }
 
-/** The Changes tab: the files that changed, or that there are none to show. */
+function Group(props: {
+  state: WorkspaceState;
+  section: Section;
+  committed: boolean;
+}) {
+  const { state, section, committed } = props;
+  const items = committed ? section.committed : section.working;
+  const truncated = committed
+    ? section.answer?.comparison?.committed?.truncated
+    : section.answer?.truncated;
+  const label =
+    uiText(committed ? "workspaceBranchChanges" : "workspaceWorking") +
+    " " +
+    items.length +
+    (truncated ? "+" : "");
+  const key = JSON.stringify([section.repo.target, committed]);
+  const open = () => state.expanded(key);
+  return (
+    <View>
+      <View
+        style={{
+          ...row,
+          alignItems: "center",
+          paddingHorizontal: space[8],
+          minHeight: space[32],
+        }}
+      >
+        <View
+          role="button"
+          accessibilityLabel={label}
+          onPress={() => state.toggle(key, !open())}
+          style={{
+            ...row,
+            flex: 1,
+            alignItems: "center",
+            gap: space[4],
+            minHeight: space[32],
+            cursor: "pointer",
+          }}
+        >
+          <Icon name={open() ? "down" : "right"} size={icon.sm} tone="muted" />
+          <Label variant="small" weight={weight.strong} tone="muted">
+            {label}
+          </Label>
+        </View>
+        <If when={items.length > 0}>
+          <Button
+            label={uiText("workspaceViewAll")}
+            tone="ghost"
+            size={control.sm}
+            onPress={() =>
+              void state.openChange(items[0]!, { items, index: 0 })
+            }
+          />
+        </If>
+      </View>
+      <If when={open()}>
+        <Each of={items}>
+          {(change) => (
+            <ChangeRow change={change()} onOpen={state.openChange} />
+          )}
+        </Each>
+        <If when={truncated}>
+          <Label variant="caption" tone="muted" style={{ padding: space[8] }}>
+            {uiText("workspaceMoreChanges")}
+          </Label>
+        </If>
+      </If>
+    </View>
+  );
+}
+
+function Repository(props: { state: WorkspaceState; section: Section }) {
+  const { section, state } = props;
+  const c = colors();
+  const info = section.answer?.comparison;
+  return (
+    <View
+      style={{
+        paddingVertical: space[8],
+        gap: space[4],
+        borderBottomWidth: 1,
+        borderColor: c().border,
+      }}
+    >
+      <If when={state.many() || !section.answer}>
+        <View
+          style={{
+            ...row,
+            paddingHorizontal: space[8],
+            gap: space[8],
+            alignItems: "center",
+          }}
+        >
+          <Label
+            variant="small"
+            weight={weight.strong}
+            lines={1}
+            style={{ flexShrink: 1 }}
+          >
+            {section.repo.label}
+          </Label>
+          <Icon name="gitBranch" size={icon.sm} tone="muted" />
+          <Label variant="small" mono lines={1} style={{ flexShrink: 1 }}>
+            {section.answer?.branch ??
+              (section.answer ? "HEAD" : uiText("workspaceUnavailable"))}
+          </Label>
+        </View>
+      </If>
+      <If when={info}>
+        <Baseline state={state} section={section} comparison={info!} />
+      </If>
+      <If when={section.answer}>
+        <Group state={state} section={section} committed={false} />
+        <If when={info?.committed}>
+          <Group state={state} section={section} committed />
+        </If>
+      </If>
+    </View>
+  );
+}
+
 export function ChangesPane(props: { state: WorkspaceState }) {
   const state = props.state;
   return (
     <If
-      when={state.changes().length > 0}
+      when={!state.gitless()}
       else={
-        <If
-          when={state.gitless()}
-          else={
-            <EmptyState
-              size="page"
-              status="empty"
-              loading={null}
-              error={null}
-              empty={{
-                title: uiText("workspaceNoChanges"),
-                description: uiText("workspaceNoChangesHint"),
-              }}
-            />
-          }
-        >
+        <EmptyState
+          testID="workspace-not-git"
+          size="page"
+          status="empty"
+          loading={null}
+          error={null}
+          announce
+          empty={{
+            title: uiText("workspaceNotRepository"),
+            description: uiText("workspaceNotRepositoryHint"),
+          }}
+        />
+      }
+    >
+      <If
+        when={state
+          .sections()
+          .some((s) => s.answer?.comparison || s.working.length || !s.answer)}
+        else={
           <EmptyState
-            testID="workspace-not-git"
             size="page"
             status="empty"
             loading={null}
             error={null}
-            announce
             empty={{
-              title: uiText("workspaceNotRepository"),
-              description: uiText("workspaceNotRepositoryHint"),
+              title: uiText("workspaceNoChanges"),
+              description: uiText("workspaceNoChangesHint"),
             }}
           />
-        </If>
-      }
-    >
-      <ChangedFiles state={state} />
+        }
+      >
+        <SmoothScroll style={{ ...grow, minHeight: 0 }} scrollbar={false}>
+          <Each of={state.sections().filter((s) => s.answer?.isGit !== false)}>
+            {(section) => <Repository state={state} section={section()} />}
+          </Each>
+        </SmoothScroll>
+      </If>
     </If>
   );
 }

@@ -50,12 +50,12 @@ export function WorkspacePanel(props: {
           tone="muted"
         />
         <Label variant="small" mono lines={1} style={{ flex: 1, minWidth: 0 }}>
-          {branchWords(state.status())}
+          {branchWords(state.activeStatus() ?? state.status())}
         </Label>
-        <If when={!state.plain() || state.many()}>
+        <If when={state.listShown() && (!state.plain() || state.many())}>
           <Label mono variant="caption">
             {String(state.changes().length) +
-              (state.status()?.truncated ? "+" : "")}
+              (state.sections().some((s) => s.answer?.truncated) ? "+" : "")}
           </Label>
           <Label mono variant="caption" tone="green">{`+${
             state.many()
@@ -197,10 +197,10 @@ export function WorkspacePanel(props: {
       <View style={{ paddingHorizontal: space[8], flexShrink: 0 }}>
         <If when={state.status() !== undefined}>
           <Label mono variant="caption" tone="muted" lines={1}>
-            {state.status()?.path}
+            {state.activeStatus()?.path}
           </Label>
           <Head />
-          <If when={!state.plain()}>
+          <If when={!state.plain() && state.listShown()}>
             <Label
               variant="caption"
               tone="muted"

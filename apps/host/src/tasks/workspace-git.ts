@@ -60,7 +60,7 @@ export interface StatusEntry {
 }
 
 /** The most changes one status answers with; past it the rest are not listed. */
-const CHANGES_MAX = 1000;
+export const CHANGES_MAX = 1000;
 
 /** The most files whose new lines are counted in one look; past it the rest read as uncounted. */
 const UNCOUNTED_MAX = 200;
@@ -487,7 +487,7 @@ function readStatus(out: string): {
     const told = records[0]!.slice(3);
     if (told.startsWith("No commits yet on "))
       branch = told.slice("No commits yet on ".length).trim();
-    else if (told.startsWith("HEAD")) branch = null;
+    else if (told === "HEAD" || told.startsWith("HEAD ")) branch = null;
     else branch = told.split("...")[0]!.split(" ")[0]!;
     first = 1;
   }
@@ -540,7 +540,10 @@ function changeOf(letters: string): WorkspaceChangeKind {
  * notes are not read. A rename's answer holds two files, the one that left and the one that
  * arrived: both are read as one.
  */
-function readDiff(path: string, out: string): WorkspaceDiffView | undefined {
+export function readDiff(
+  path: string,
+  out: string,
+): WorkspaceDiffView | undefined {
   const hunks: WorkspaceDiffHunk[] = [];
   let plus = 0;
   let minus = 0;
@@ -614,7 +617,7 @@ function readDiff(path: string, out: string): WorkspaceDiffView | undefined {
       text: text.length > LINE_CHARS_MAX ? text.slice(0, LINE_CHARS_MAX) : text,
     });
   }
-  if (!seen || (hunks.length === 0 && !binary)) return undefined;
+  if (!seen) return undefined;
   return {
     path,
     from,

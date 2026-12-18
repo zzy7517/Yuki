@@ -18,6 +18,13 @@ export function OpenedFile(props: { state: WorkspaceState }) {
   const state = props.state;
   const at = state.opened;
   const problem = state.openedFailure;
+  function move(offset: number) {
+    const group = state.review();
+    if (!group) return;
+    const { items } = group;
+    const index = (group.index + offset + items.length) % items.length;
+    void state.openChange(items[index]!, { items, index });
+  }
   return (
     <View style={{ ...grow, minHeight: 0 }}>
       <View
@@ -51,6 +58,50 @@ export function OpenedFile(props: { state: WorkspaceState }) {
         </Label>
         <If when={state.diff()}>{(one) => <DiffCounts view={one()} />}</If>
       </View>
+      <If when={state.review() || at()?.committed || state.diff()}>
+        <View
+          style={{
+            ...row,
+            alignItems: "center",
+            paddingHorizontal: space[12],
+            gap: space[4],
+          }}
+        >
+          <Label variant="caption" tone="muted" lines={1} style={{ flex: 1 }}>
+            {uiText(
+              at()?.committed ? "workspaceBranchChanges" : "workspaceWorking",
+            ) +
+              (at()?.committed
+                ? " · " + state.activeStatus()?.comparison?.target
+                : "")}
+          </Label>
+          <If when={state.review()}>
+            {(group) => (
+              <>
+                <Button
+                  label={uiText("workspacePrevFile")}
+                  icon="arrowLeft"
+                  iconOnly
+                  tone="ghost"
+                  size={control.sm}
+                  onPress={() => move(-1)}
+                />
+                <Label variant="caption" mono>
+                  {group().index + 1 + "/" + group().items.length}
+                </Label>
+                <Button
+                  label={uiText("workspaceNextFile")}
+                  icon="arrowRight"
+                  iconOnly
+                  tone="ghost"
+                  size={control.sm}
+                  onPress={() => move(1)}
+                />
+              </>
+            )}
+          </If>
+        </View>
+      </If>
       <Label
         variant="caption"
         mono
@@ -58,7 +109,7 @@ export function OpenedFile(props: { state: WorkspaceState }) {
         lines={1}
         style={{ paddingHorizontal: space[12], paddingBottom: space[4] }}
       >
-        {at()?.path}
+        {(at()?.from ? at()?.from + " → " : "") + at()?.path}
       </Label>
       <If
         when={

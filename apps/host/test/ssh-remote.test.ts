@@ -26,6 +26,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
+  AgentResults,
+  WorkspaceStatusView,
+  WorkspaceDiffView,
   CloneView,
   NestedScan,
   PlaceCapabilities,
@@ -711,6 +714,74 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       await lab.close();
     }
   });
+
+  it("compares a remote project and opens committed changes through the workspace wire", async () => {
+    const lab = await yard({}, usual);
+    try {
+      const { world } = lab;
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const repo = join(lab.home, "repo");
+      const git = (...args: string[]) =>
+        execFileSync("git", [
+          "-C",
+          repo,
+          "-c",
+          "user.name=Tests",
+          "-c",
+          "user.email=tests@example.org",
+          ...args,
+        ]);
+      git("remote", "add", "origin", repo);
+      git("fetch", "-q", "origin");
+      git("switch", "-qc", "topic");
+      writeFileSync(join(repo, "README.md"), "committed\n");
+      git("commit", "-qam", "change");
+      writeFileSync(join(repo, "README.md"), "disk\n");
+      const { project } = await lab.addProject(host.machineId, "~/repo");
+      const { agent } = await world.call<AgentResults["create"]>(
+        "agents",
+        "create",
+        { machineId: host.machineId, name: "Far", runtime: "scripted" },
+      );
+      const chat = await world.conversation(project.id, [agent.id]);
+      const target = {
+        conversationId: chat.id,
+        directoryId: project.primaryDirectoryId,
+      };
+      const selected = await world.call<WorkspaceStatusView>(
+        "taskWorkspace",
+        "setComparison",
+        { ...target, branch: "origin/main" },
+      );
+      expect(selected.comparison?.custom).toBe(true);
+      const status = await world.call<WorkspaceStatusView>(
+        "taskWorkspace",
+        "status",
+        { ...target, refreshRemote: true },
+      );
+      expect(status.comparison).toMatchObject({
+        state: "ahead",
+        freshness: "fetched",
+      });
+      const diff = await world.call<WorkspaceDiffView>(
+        "taskWorkspace",
+        "diff",
+        {
+          ...target,
+          path: "README.md",
+          committed: status.comparison?.committed?.snapshot,
+        },
+      );
+      expect(diff.hunks[0]?.lines.map((line) => line.text)).toEqual([
+        "# Repo",
+        "committed",
+      ]);
+    } finally {
+      await lab.close();
+    }
+  }, 30000);
 
   it("runs git there and makes a task's worktree, as the host does here", async () => {
     const lab = await yard({}, usual);

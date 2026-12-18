@@ -173,7 +173,7 @@ function taskOf(scenario: string): BoardTaskDetail {
     projectId: "p1",
     workspace: place,
     workspaces:
-      scenario === "two" || scenario === "twins"
+      scenario === "two" || scenario === "twins" || scenario === "compare"
         ? [
             {
               projectId: "p1",
@@ -193,7 +193,7 @@ function taskOf(scenario: string): BoardTaskDetail {
             },
           ]
         : [{ projectId: "p1", ...place }],
-    ...(scenario === "two" || scenario === "twins"
+    ...(scenario === "two" || scenario === "twins" || scenario === "compare"
       ? { directoryIds: ["web", "api"] }
       : {}),
     originConversationId: "group",
@@ -221,6 +221,7 @@ function Fixture(props: {
     scenario === "edit" ||
     scenario === "offline" ||
     scenario === "conflict";
+  const choices = new Map<string, string>();
   let saved = "";
   let conflict = false;
   const sent = signal<string[]>([]);
@@ -298,6 +299,9 @@ function Fixture(props: {
       projectId?: string;
       directoryId?: string;
       text?: string;
+      committed?: string;
+      branch?: string;
+      refreshRemote?: boolean;
     };
     if (
       target === "taskWorkspace" &&
@@ -310,7 +314,80 @@ function Fixture(props: {
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
     if (target !== "taskWorkspace") return undefined;
+    if (
+      scenario === "compare" &&
+      (action === "status" || action === "setComparison")
+    ) {
+      const id = scope.directoryId!;
+      if (action === "setComparison") choices.set(id, scope.branch ?? "");
+      const web = id === "web";
+      const target =
+        choices.get(id) || (web ? "origin/main" : "origin/release");
+      const changes = web ? status.changes.slice(1) : [];
+      const committed = web
+        ? [
+            status.changes[1]!,
+            {
+              ...status.changes[3]!,
+              path: "src/auth/session.ts",
+              change: "added" as const,
+            },
+          ]
+        : [];
+      return {
+        ...status,
+        path: "/w/" + id,
+        branch: "feature/login",
+        changes,
+        comparison: {
+          target,
+          custom: !!choices.get(id),
+          branches: [
+            "origin/main",
+            "origin/release",
+            "origin/dev",
+            ...Array.from(
+              { length: 20 },
+              (_, index) => "origin/feature/" + index,
+            ),
+          ],
+          state: web ? "ahead" : "merged",
+          targetOid: web ? "5b3f1d09" : "c09281fa",
+          freshness: scope.refreshRemote ? "fetched" : "cached",
+          committed: {
+            snapshot: id + "@" + target,
+            changes: committed,
+            truncated: false,
+          },
+        },
+      } satisfies WorkspaceStatusView;
+    }
     if (action === "status") {
+      if (scenario === "squash" || scenario === "missing") {
+        const missing = scenario === "missing";
+        return {
+          ...status,
+          changes: missing ? status.changes : [],
+          plus: missing ? status.plus : 0,
+          minus: missing ? status.minus : 0,
+          comparison: {
+            target: "origin/topic",
+            custom: true,
+            branches: missing ? [] : ["origin/topic"],
+            state: missing ? "missing" : "equivalent",
+            freshness: scope.refreshRemote ? "failed" : "cached",
+            ...(missing
+              ? {}
+              : {
+                  committed: {
+                    snapshot: "squash",
+                    changes: [status.changes[1]!],
+                    truncated: false,
+                  },
+                }),
+          },
+        } satisfies WorkspaceStatusView;
+      }
       if (scenario === "two" || scenario === "twins") {
         const second = scope.directoryId === "api";
         const shared = {
@@ -382,6 +459,17 @@ function Fixture(props: {
         throw new WireError("server", "not_a_repository", {
           code: "not_a_repository",
         });
+      if (scope.committed)
+        return {
+          ...loginDiff,
+          path: call.path,
+          hunks: [
+            {
+              ...loginDiff.hunks[0],
+              lines: [{ kind: "add", text: scope.committed + " " + call.path }],
+            },
+          ],
+        };
       if (saved)
         return {
           ...loginDiff,

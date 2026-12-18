@@ -231,7 +231,15 @@ export const OPERATION_ACTIONS = {
     "setSettings",
     "workspaceFor",
   ],
-  taskWorkspace: ["status", "diff", "file", "tree", "save", "commit"],
+  taskWorkspace: [
+    "status",
+    "setComparison",
+    "diff",
+    "file",
+    "tree",
+    "save",
+    "commit",
+  ],
   /** The checkout the host runs from (`product.ts`): checked, brought forward, and ended. */
   upgrade: ["check", "start", "cancel"],
   usage: ["refreshPricing", "setCustomPrice", "deleteCustomPrice"],

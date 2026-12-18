@@ -97,6 +97,7 @@ export function commitFailure(problem: unknown): string {
  * none; else what went wrong.
  */
 export function openedFailure(problem: unknown): string {
+  if (codeOf(problem) === "stale_comparison") return uiText("workspaceStale");
   return codeOf(problem) === "no_such_change"
     ? uiText("workspaceNoChange")
     : workspaceProblem(problem);

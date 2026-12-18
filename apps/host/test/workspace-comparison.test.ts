@@ -1,0 +1,232 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, it, expect } from "vitest";
+import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { Settings } from "../src/settings";
+import { Store } from "../src/store";
+import type { Machine } from "../src/machine-work";
+import { TaskWorkspace } from "../src/tasks/task-workspace";
+import { gitHere } from "../src/tasks/workspace";
+
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync(
+    "git",
+    [
+      "-C",
+      cwd,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.org",
+      ...args,
+    ],
+    { encoding: "utf8" },
+  ).trim();
+let root: string, web: string, work: string, api: string;
+let db: ReturnType<typeof openDatabase>;
+const chat = { conversationId: "portal" };
+function start() {
+  db = openDatabase(join(root, "settings.sqlite"));
+  applyMigrations(
+    db,
+    loadMigrations(join(import.meta.dirname, "../src/migrations")),
+  );
+  const directories = [
+    { id: "web", machineId: "local", path: web },
+    { id: "api", machineId: "ssh", path: api },
+  ];
+  return new TaskWorkspace({
+    settings: new Settings(new Store(db)),
+    tasks: () => [
+      {
+        id: "task",
+        projectId: "portal",
+        workspaceMode: "worktree",
+        workspaces: [{ directoryId: "web", path: work }],
+      },
+    ],
+    chat: (id) => ({
+      projectId: id,
+      kind: "group",
+      members: ["ada"],
+      directoryIds: ["web", "api"],
+    }),
+    projects: () =>
+      ["portal", "other"].map((id) => ({
+        id,
+        machineId: "local",
+        directories,
+      })),
+    primaryId: "local",
+    warn: () => undefined,
+    machineOf: () => ({ git: gitHere("git").ask }) as Machine,
+  });
+}
+let panel: TaskWorkspace;
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "setsuna-comparison-"));
+  web = join(root, "web");
+  api = join(root, "api");
+  work = join(root, "task");
+  for (const dir of [web, api]) {
+    git(root, "init", "-q", "-b", "main", dir);
+    writeFileSync(join(dir, "a"), "first\n");
+    writeFileSync(join(dir, "new"), "original\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "base");
+    git(dir, "branch", "release");
+    git(dir, "remote", "add", "origin", dir);
+    git(dir, "fetch", "-q", "origin");
+    git(dir, "remote", "set-head", "origin", "main");
+  }
+  git(web, "worktree", "add", "-qb", "topic", work);
+  panel = start();
+});
+afterEach(() => {
+  db.close();
+  rmSync(root, { recursive: true, force: true });
+});
+const status = async (refresh = false) =>
+  (await panel.status("task", "web", refresh)).comparison!;
+function commit(dir: string, file: string, body: string) {
+  writeFileSync(join(dir, file), body + "\n");
+  git(dir, "add", ".");
+  git(dir, "commit", "-qm", body);
+}
+it("persists independent project and directory choices across a SQLite reopen and linked worktrees", async () => {
+  expect((await panel.status(chat, "web")).comparison?.state).toBe("same");
+  await panel.setComparison(chat, "web", "origin/release");
+  await panel.setComparison(chat, "api", "origin/main");
+  expect(
+    (await panel.status({ conversationId: "other" }, "web")).comparison,
+  ).toMatchObject({ custom: false, target: "origin/main" });
+  db.close();
+  panel = start();
+  expect(await status()).toMatchObject({
+    custom: true,
+    target: "origin/release",
+  });
+  expect((await panel.status(chat, "api")).comparison).toMatchObject({
+    custom: true,
+    target: "origin/main",
+  });
+  await expect(
+    panel.setComparison(chat, "web", "--upload-pack=bad"),
+  ).rejects.toThrow();
+  git(web, "update-ref", "-d", "refs/remotes/origin/release");
+  expect(await status()).toMatchObject({
+    state: "missing",
+    target: "origin/release",
+  });
+  expect(await status(true)).toMatchObject({
+    freshness: "fetched",
+    target: "origin/release",
+  });
+  await panel.setComparison("task", "web");
+  expect((await panel.status(chat, "web")).comparison).toMatchObject({
+    custom: false,
+    target: "origin/main",
+  });
+  expect(git(work, "branch", "--show-current")).toBe("topic");
+  expect(
+    git(work, "for-each-ref", "--format=%(upstream)", "refs/heads/topic"),
+  ).toBe("");
+});
+it("separates both diffs of one file, excludes target-only files and verifies a merge even with dirty files", async () => {
+  writeFileSync(join(work, "a"), "draft\n");
+  expect((await status()).committed?.changes).toEqual([]);
+  commit(work, "a", "committed");
+  expect((await panel.status("task")).changes).toEqual([]);
+  git(work, "mv", "new", "renamed");
+  git(work, "commit", "-qm", "rename");
+  commit(web, "other", "only on target");
+  expect((await status()).state).toBe("ahead");
+  const before = await status(true);
+  expect(before).toMatchObject({ state: "diverged", freshness: "fetched" });
+  expect(before.committed?.changes).toMatchObject([
+    { path: "a", plus: 1, minus: 1 },
+    { path: "renamed", from: "new", change: "renamed", plus: 0, minus: 0 },
+  ]);
+  writeFileSync(join(work, "a"), "staged\n");
+  git(work, "add", "a");
+  writeFileSync(join(work, "a"), "disk\n");
+  expect((await panel.status("task")).changes[0]).toMatchObject({
+    staged: true,
+    unstaged: true,
+  });
+  const token = before.committed!.snapshot;
+  expect(
+    (await panel.diff("task", "renamed", undefined, "web", token)).change,
+  ).toBe("renamed");
+  const read = async (committed?: string) =>
+    (
+      await panel.diff("task", "a", undefined, "web", committed)
+    ).hunks[0]?.lines.map((line) => line.text);
+  expect(await read()).toEqual(["committed", "disk"]);
+  expect(await read(token)).toEqual(["first", "committed"]);
+  git(web, "merge", "-q", "--no-edit", "topic");
+  expect(await status(true)).toMatchObject({
+    state: "merged",
+    committed: { changes: [] },
+  });
+  await expect(read(token)).rejects.toThrow();
+  git(web, "remote", "set-url", "origin", join(root, "offline"));
+  expect(await status(true)).toMatchObject({
+    freshness: "failed",
+    state: "error",
+  });
+});
+it("handles fast forward, empty commits, detached HEAD and disjoint histories", async () => {
+  git(work, "commit", "--allow-empty", "-qm", "empty");
+  expect(await status()).toMatchObject({
+    state: "ahead",
+    committed: { changes: [] },
+  });
+  git(web, "merge", "-q", "--ff-only", "topic");
+  expect((await status(true)).state).toBe("merged");
+  git(work, "switch", "-q", "--detach");
+  expect((await status()).state).toBe("detached");
+  git(work, "switch", "-q", "--orphan", "other");
+  expect((await status()).state).toBe("unborn");
+  commit(work, "file", "unrelated");
+  expect((await status()).state).toBe("unrelated");
+});
+it("treats a squash with an identical tree as a hint only", async () => {
+  commit(work, "a", "step one");
+  commit(work, "a", "step two");
+  git(web, "merge", "--squash", "topic");
+  git(web, "commit", "-qm", "squash");
+  expect(await status(true)).toMatchObject({
+    state: "equivalent",
+    committed: { changes: [{ path: "a" }] },
+  });
+});
+
+it("discovers new choices and refuses to certify a deleted remote tip from stale refs", async () => {
+  git(web, "branch", "candidate");
+  expect((await status()).branches).not.toContain("origin/candidate");
+  expect((await status(true)).branches).toContain("origin/candidate");
+  await panel.setComparison("task", "web", "origin/candidate");
+  git(web, "branch", "-d", "candidate");
+  expect(await status(true)).toMatchObject({
+    freshness: "failed",
+    state: "error",
+    target: "origin/candidate",
+  });
+});
+
+it("keeps a rebased copy on a diverged target unverified", async () => {
+  commit(work, "a", "change");
+  git(web, "branch", "copy", "topic");
+  commit(web, "other", "target only");
+  git(web, "switch", "-q", "copy");
+  git(web, "rebase", "-q", "main");
+  git(web, "switch", "-q", "main");
+  git(web, "merge", "--ff-only", "-q", "copy");
+  expect(await status(true)).toMatchObject({
+    state: "diverged",
+    committed: { changes: [{ path: "a" }] },
+  });
+});

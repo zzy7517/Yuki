@@ -86,6 +86,19 @@ it("addresses either workspace for saving, keeping project commits task-only", (
   };
   const legacy: Args["status"] = { taskId: "task" };
   expect(OPERATION_ACTIONS.taskWorkspace).toContain("save");
+  expect(OPERATION_ACTIONS.taskWorkspace).toContain("setComparison");
+  const choose: Args["setComparison"] = {
+    conversationId: "c",
+    directoryId: "d",
+    branch: "origin/dev",
+  };
+  const review: Args["diff"] = {
+    taskId: "t",
+    directoryId: "d",
+    path: "a",
+    committed: "snapshot",
+  };
+  expect(choose.directoryId).toBe(review.directoryId);
   expect(save.text).toBe("");
   expect(legacy.taskId).toBe("task");
   // @ts-expect-error A conversation cannot commit a whole checkout.

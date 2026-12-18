@@ -222,7 +222,8 @@ export function WorkspaceDiff(props: {
     wide() && state.split() ? "split" : state.wrap() ? "wrap" : "normal";
   const deleted = () =>
     view.change === "deleted" ||
-    state.changes().find((one) => one.path === view.path)?.change === "deleted";
+    state.activeStatus()?.changes.find((one) => one.path === view.path)
+      ?.change === "deleted";
   const unified = reviewRows(view, false);
   const { count } = unified;
   const current = () => Math.min(state.change(), Math.max(0, count - 1));
@@ -409,7 +410,13 @@ export function WorkspaceDiff(props: {
         <More text={uiText("workspaceDiffTooBig")} />
       </If>
       <If when={!view.binary && !count && !deleted() && !view.truncated}>
-        <More text={uiText("workspaceNoChange")} />
+        <More
+          text={uiText(
+            state.opened()?.committed
+              ? "workspaceMetadata"
+              : "workspaceNoChange",
+          )}
+        />
       </If>
       <If when={!view.binary}>
         <View
