@@ -328,17 +328,21 @@ export function ChatList(
    */
   const awaiting = (project: ProjectView) =>
     !mainChatIdOf(project, host.conversations());
-  const folders = computed(() =>
-    chatFolders(
-      arrangeGroups(live(), groupsSortMode(), groupsOrder(), recentAt),
+  const folders = computed(() => {
+    const mode = groupsSortMode();
+    return chatFolders(
+      arrangeGroups(live(), mode, groupsOrder(), recentAt),
       projects(),
-      groupsSortMode(),
+      mode,
       projectOrder.get(),
       uiText("chatFreeFolder"),
       uiText("chatUnknownFolder"),
       quiet(),
-    ),
-  );
+      mode === "recent" && props.layout === "desktop" && singleLeader(host)
+        ? host.tasks()
+        : undefined,
+    );
+  });
   const projectIds = () =>
     folders()
       .map((folder) => folder.id)

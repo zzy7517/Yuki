@@ -569,6 +569,20 @@ function Fixture(props: { skin: PaletteId }) {
   /** The topics the host made while the workspace was open, by the call's order. */
   const madeTopics = signal<string[]>([]);
   const target = <T,>(sections: T) => ({ sections, revisions: {}, version: 1 });
+  // Two tasks from the same global chat. Only one project has a chat of its own.
+  const recent = address.includes("recent-projects");
+  const work = signal(
+    recent
+      ? [
+          {
+            ...task("api", 482, "Write the API", "free-ada", "api"),
+            createdAt: now + 1000,
+            updatedAt: now + 1000,
+          },
+          task("duo", 483, "Review B", "free-ada", "duo"),
+        ]
+      : tasks,
+  );
   const sync = () =>
     host.state.update((state) => ({
       ...state,
@@ -612,7 +626,7 @@ function Fixture(props: { skin: PaletteId }) {
             target(one),
           ]),
         ),
-        tasks: target({ list: tasks }),
+        tasks: target({ list: work() }),
         collaboration: target({ list: requests() }),
         ...Object.fromEntries(
           Object.entries(made()).map(([id, one]) => [
@@ -953,6 +967,40 @@ function Fixture(props: { skin: PaletteId }) {
           finishFirst = undefined;
         }}
       />
+      <If when={recent}>
+        <Button
+          label="Progress on B"
+          onPress={() => {
+            work.update((all) =>
+              all.map((t) =>
+                t.id === "duo"
+                  ? {
+                      ...t,
+                      comments: 1,
+                      lastActivityAt: now + 2000,
+                      updatedAt: now + 2000,
+                    }
+                  : t,
+              ),
+            );
+            sync();
+          }}
+        />
+        <Button
+          label="Refresh metadata"
+          onPress={() => {
+            projects.update((all) =>
+              [...all].reverse().map((p) => ({ ...p, updatedAt: now + 3000 })),
+            );
+            chats.update((all) =>
+              all.map((c) =>
+                c.id === "main-site" ? { ...c, updatedAt: now + 3000 } : c,
+              ),
+            );
+            sync();
+          }}
+        />
+      </If>
       <If when={address.includes("global-home-wait")}>
         <Button label="Finish global chat" onPress={() => finishHome?.()} />
       </If>

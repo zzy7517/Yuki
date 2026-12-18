@@ -150,6 +150,7 @@ interface TaskRow extends Row {
   archived_at: number | null;
   archived_by: string | null;
   comments: number;
+  last_activity_at: number | null;
 }
 
 interface ActivityRow extends Row {
@@ -241,6 +242,7 @@ const recordOf = (
   comments: row.comments,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
+  lastActivityAt: row.last_activity_at ?? row.created_at,
   archivedAt: row.archived_at,
   archivedBy: row.archived_by,
 });
@@ -276,6 +278,7 @@ const activityOf = (row: ActivityRow): TaskActivityView => {
  */
 const SELECT_TASK = `
   SELECT t.*,
+         (SELECT MAX(a.created_at) FROM task_activity a WHERE a.task_id = t.id) AS last_activity_at,
          (SELECT COUNT(*) FROM task_activity a WHERE a.task_id = t.id AND a.kind = 'comment') AS comments,
          (SELECT r.status FROM task_run r
            WHERE r.task_id = t.id AND r.agent_id IS NULL ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)

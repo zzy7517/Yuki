@@ -407,24 +407,25 @@ test("every mode leaves a quiet group in the list, and not under working", () =>
   }
 });
 
+const project = (
+  id: string,
+  name: string,
+  extra: Partial<ProjectView> = {},
+): ProjectView => ({
+  id,
+  name,
+  machineId: "m-local",
+  path: `/workspace/${name}`,
+  display: `~/workspace/${name}`,
+  kind: "project",
+  ownerAgentId: null,
+  archived: false,
+  createdAt: 1,
+  updatedAt: 1,
+  ...extra,
+});
+
 test("on a host whose project row is the main chat, a project with no chat is a folder of its own", () => {
-  const project = (
-    id: string,
-    name: string,
-    extra: Partial<ProjectView> = {},
-  ): ProjectView => ({
-    id,
-    name,
-    machineId: "m-local",
-    path: `/workspace/${name}`,
-    display: `~/workspace/${name}`,
-    kind: "project",
-    ownerAgentId: null,
-    archived: false,
-    createdAt: 1,
-    updatedAt: 1,
-    ...extra,
-  });
   // "site" has a chat; "api" and "lab" have none yet, and are listed for it; "gone" is archived.
   const site = project("p-site", "site", { updatedAt: 1 });
   const api = project("p-api", "api", { updatedAt: 5 });
@@ -458,4 +459,68 @@ test("on a host whose project row is the main chat, a project with no chat is a 
   ).toEqual(["main"]);
   expect(folders.find((one) => one.id === "p-api")?.chats).toEqual([]);
   expect(folders.find((one) => one.id === "p-api")?.project).toBe(api);
+});
+
+test("recent projects use the newest message or task event, breaking ties by project name and id", () => {
+  const rows = [
+    project("z", "Zulu"),
+    project("b", "Alpha"),
+    project("a", "Alpha"),
+    project("empty", "Empty", { lastActivityAt: now + 20 }),
+    project("quiet", "Quiet", { updatedAt: now + 30 }),
+  ];
+  const projects = new Map(rows.map((p) => [p.id, p] as const));
+  const chats = [
+    group("draft", "Draft", {
+      projectId: "quiet",
+      lastMessageAt: null,
+      updatedAt: now + 50,
+    }),
+    group("old", "Old", {
+      projectId: "z",
+      lastMessageAt: now - 1,
+      updatedAt: now + 10,
+    }),
+    group("new", "New", { projectId: "z" }),
+    group("free", "Free", { projectId: "", lastMessageAt: now + 60 }),
+  ];
+  const tasks = [
+    task("t1", "leader", {
+      projectId: "a",
+      status: "done",
+      updatedAt: now + 40,
+      lastActivityAt: now,
+    }),
+    task("t2", "leader", {
+      projectId: "b",
+      runStatus: "running",
+      runStartedAt: now,
+    }),
+    task("t3", "leader", {
+      projectId: "empty",
+      archivedAt: now + 10,
+      updatedAt: now + 10,
+    }),
+  ];
+  const ids = (work: BoardTaskView[]) =>
+    chatFolders(chats, projects, "recent", [], "Free", "?", rows, work).map(
+      (folder) => folder.id,
+    );
+  expect(ids(tasks)).toEqual(["a", "b", "z", "empty", "quiet", ""]);
+  expect(
+    ids([
+      ...tasks,
+      task("t4", null, { projectId: "quiet", runStartedAt: now + 1 }),
+    ]),
+  ).toEqual(["quiet", "a", "b", "z", "empty", ""]);
+  expect(
+    ids([
+      ...tasks,
+      task("t5", "leader", {
+        projectId: "z",
+        status: "done",
+        lastActivityAt: now + 2,
+      }),
+    ]),
+  ).toEqual(["z", "a", "b", "empty", "quiet", ""]);
 });
