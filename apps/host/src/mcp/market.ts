@@ -605,7 +605,7 @@ export class Market {
     return null;
   }
 
-  async #ask(q: string, catalog: readonly Launch[]): Promise<MarketAnswer> {
+  async #ask(q: string, _catalog: readonly Launch[]): Promise<MarketAnswer> {
     const own = FEATURED.map(featuredView).filter(
       (server) => scoreOf(server, q) >= 0 || q === "",
     );

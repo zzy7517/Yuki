@@ -44,8 +44,8 @@ export function parseSshHostInput(rawInput: string): ParsedHost | null {
 
   return {
     host: parsed.host,
-    username,
-    port: parsed.port,
+    ...(username !== undefined ? { username } : {}),
+    ...(parsed.port !== undefined ? { port: parsed.port } : {}),
     ...(parsed.invalidPort === true ? { invalidPort: true } : {}),
   };
 }
@@ -57,13 +57,18 @@ function parseSshUrl(input: string): ParsedHost | null {
     // URL retains IPv6 brackets; ssh and DNS need bare addresses.
     const host = url.hostname.replace(/^\[|\]$/g, "");
     const port = url.port ? parsePort(url.port) : undefined;
+    const username = decodeSshUrlUsername(url.username);
     if (url.port && port === undefined)
       return {
         host,
-        username: decodeSshUrlUsername(url.username),
+        ...(username !== undefined ? { username } : {}),
         invalidPort: true,
       };
-    return { host, username: decodeSshUrlUsername(url.username), port };
+    return {
+      host,
+      ...(username !== undefined ? { username } : {}),
+      ...(port !== undefined ? { port } : {}),
+    };
   } catch {
     return parseSshUrlWithInvalidPort(input);
   }
@@ -83,9 +88,10 @@ function parseSshUrlWithInvalidPort(input: string): ParsedHost | null {
   const port = parsePort(match[3]!);
   if (port !== undefined) return null;
 
+  const username = decodeSshUrlUsername(match[1] ?? "");
   return {
     host,
-    username: decodeSshUrlUsername(match[1] ?? ""),
+    ...(username !== undefined ? { username } : {}),
     invalidPort: true,
   };
 }

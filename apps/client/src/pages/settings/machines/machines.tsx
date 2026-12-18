@@ -71,12 +71,12 @@ function MachineRow(props: {
       <StatusDot
         color={
           props.item.status === "offline"
-              ? c().strong
-              : props.item.status === "pending" ||
-                  props.item.build === "outdated" ||
-                  props.item.build === "updating"
-                ? c().warning
-                : c().green
+            ? c().strong
+            : props.item.status === "pending" ||
+                props.item.build === "outdated" ||
+                props.item.build === "updating"
+              ? c().warning
+              : c().green
         }
       />
       <Label variant="small" tone="mutedInk">

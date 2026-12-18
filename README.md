@@ -144,7 +144,7 @@ pnpm dev:client                                 # 客户端 dev server → http:
 ## 测试与检查
 
 ```sh
-pnpm check          # 类型检查：主机 tsc + 客户端 nsh check
+pnpm check          # 提交门：类型检查、dprint check、lint:client、单测（oxlint 已装上，还没接进这道门）
 pnpm test           # vitest：主机、远端程序与五个包（60 个文件，787 个用例；对着实验环境的 2 个文件、14 个用例没有环境变量时跳过）
 pnpm test:client    # 客户端：nsh test（1282 个用例，约 58 秒）
 pnpm format         # dprint

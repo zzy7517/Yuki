@@ -67,7 +67,7 @@ function argumentsOf(value: unknown): Record<string, unknown> {
 
 /** What a model is told a server is for: its name and, where anything says, what it is for. */
 function lineOf(
-  catalog: Catalog,
+  _catalog: Catalog,
   checks: Checks,
   servers: readonly McpRow[],
 ): string {
@@ -121,7 +121,7 @@ async function listed(
   };
 }
 
-function onDemand(tools: readonly ListedTool[], said: string): unknown[] {
+function onDemand(_tools: readonly ListedTool[], said: string): unknown[] {
   return [
     {
       name: "find_tools",

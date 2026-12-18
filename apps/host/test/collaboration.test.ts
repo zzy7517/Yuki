@@ -386,7 +386,7 @@ describe("agents asking other agents", () => {
     model.attach(world);
     const ada = await world.agent("Ada");
     const cal = await world.agent("Cal");
-    const dee = await world.agent("Dee");
+    await world.agent("Dee");
     const p = await ledProject(world, ada.id);
     const main = await toMain(world, p.id, "hello");
 
@@ -724,7 +724,7 @@ describe("agents asking other agents", () => {
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const { q, main, qMain } = await twoProjects(world, ada.id, bob.id, true);
+    const { q, main } = await twoProjects(world, ada.id, bob.id, true);
     const asking = await world.send({
       conversationId: main,
       text: `ASK Bob consult ${q.name} : answer, then go on ANSWER THEN WAIT TOKEN H1`,
@@ -909,10 +909,10 @@ describe("agents asking other agents", () => {
     model.attach(world);
     const ada = await world.agent("Ada");
     const bob = await world.agent("Bob");
-    const cal = await world.agent("Cal");
+    await world.agent("Cal");
     // Q has no main chat: its Leader's turn that answers Ada speaks as no chat and writes nowhere,
     // so nothing asked from it could be brought back to it.
-    const { p, q, main } = await twoProjects(world, ada.id, bob.id);
+    const { q, main } = await twoProjects(world, ada.id, bob.id);
 
     const asked = await world.send({
       conversationId: main,
@@ -952,7 +952,7 @@ describe("agents asking other agents", () => {
     const bob = await world.agent("Bob");
     const cal = await world.agent("Cal");
     // Q has its main chat, so Bob's turn that answers Ada speaks as a chat, and may ask Cal.
-    const { main, q, qMain } = await twoProjects(world, ada.id, bob.id, true);
+    const { main, q } = await twoProjects(world, ada.id, bob.id, true);
     const r = await ledProject(world, cal.id);
     await toMain(world, r.id, "hello R");
 

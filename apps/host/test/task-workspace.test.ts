@@ -489,7 +489,7 @@ describe("one file's words", () => {
 
 /** The git of a folder that is no repository: every question of a repository it refuses. */
 const noRepository = async (
-  args: readonly string[],
+  _args: readonly string[],
   _cwd: string,
   what: string,
 ): Promise<GitReply> => refused(`fatal: not a git repository (${what})`);

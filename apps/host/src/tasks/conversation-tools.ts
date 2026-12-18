@@ -328,8 +328,6 @@ export function conversationTools(
   };
   const nameOf = (agentId: string): string =>
     deps.agentOf(agentId)?.name ?? "a deleted agent";
-  /** The directories this chat works in, in its order. */
-  const directoryIds = (): string[] => [...conversation().directoryIds];
   /** The project this chat belongs to — or the one a turn that speaks as no chat speaks for. */
   const boundProject = (): ProjectRecord | undefined => {
     const found = maybeConversation();
