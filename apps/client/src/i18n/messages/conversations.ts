@@ -20,6 +20,7 @@ export const conversationsMessages = {
     "这个连接不能修改聊天。",
   ],
   chatFreeFolder: ["Free chats", "自由聊天"],
+  newFreeChat: ["New free chat", "新建自由聊天"],
   chatUnknownFolder: ["Unavailable project", "项目暂不可用"],
   chatNewInProject: ["New chat in {{project}}", "在「{{project}}」中新建聊天"],
   chatLinkedProjects: ["Also linked to {{names}}", "同时关联 {{names}}"],

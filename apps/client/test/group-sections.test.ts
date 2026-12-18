@@ -524,3 +524,21 @@ test("recent projects use the newest message or task event, breaking ties by pro
     ]),
   ).toEqual(["z", "a", "b", "empty", "quiet", ""]);
 });
+
+test("chats marked type free stay in the Free chats folder even before their agent_home project arrives", () => {
+  const freeChat = group("free-1", "Ada", {
+    projectId: "home-ada",
+    type: "free",
+  });
+  const folders = chatFolders(
+    [freeChat],
+    new Map(),
+    "recent",
+    [],
+    "Free chats",
+    "Unavailable project",
+  );
+  expect(folders.map((folder) => [folder.id, folder.name])).toEqual([
+    ["", "Free chats"],
+  ]);
+});

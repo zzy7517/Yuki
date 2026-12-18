@@ -685,8 +685,10 @@ test("a main chat made elsewhere moves nothing that is on screen: another page s
   expect(app.shows("text:api main")).toBe(false);
   expect(app.shows("text:Chat with Ada")).toBe(false);
   expect(app.texts().find((text) => text?.startsWith("at:"))).toBe(before);
-  // Back to the chat column: it is the project's main chat now, not the page that waited for it.
-  await app.press(`${side}label:Chat`);
+  // Back to the chat column via the command palette: it is the project's main chat now, not the page that waited for it.
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.press("id:command-palette >> text:Chat");
   await app.waitFor("text:api main");
   expect(selected(app, `${side}label:api`)).toBe(true);
 });
@@ -1568,4 +1570,177 @@ test("recent projects put a new task from the global Leader above an old project
   expect(app.layout(side + "label:Leader")!.y).toBeLessThan(
     app.layout(side + "label:duo")!.y,
   );
+});
+
+test("single Leader desktop creates independent free chats without overwriting Leader or projects", async () => {
+  const app = await workspace({
+    address: "direct-project-single-leader-global-home-bound-sidebar",
+  });
+  await app.waitFor("text:Hi.");
+  // ADR-0006 navigation invariants remain intact.
+  expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
+  expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
+  expect(selected(app, side + "label:Leader")).toBe(true);
+  expect(app.shows(side + "label:Free chats")).toBe(false);
+  expect(app.shows(side + "label:New free chat")).toBe(true);
+  // Creating a free chat from the sidebar "+" opens a separate chat under Free chats.
+  await app.press(side + "label:New free chat");
+  await app.waitFor("text:Chat with Ada");
+  expect(
+    called(
+      app,
+      'call:conversations.create {"agentIds":["ada"],"stewardId":"ada"}',
+    ),
+  ).toBe(true);
+  expect(called(app, "call:conversations.ensureGlobalLeader")).toBe(false);
+  expect(app.shows(side + "label:Free chats")).toBe(true);
+  expect(selected(app, side + "label:Leader")).toBe(false);
+  expect(selected(app, side + "label:Ada")).toBe(true);
+
+  // Sending a message persists in this free chat without creating projects or tasks.
+  await app.type(input, "Brainstorm release notes");
+  await app.press("label:Send");
+  await app.waitFor("text:Reply: Brainstorm release notes");
+  expect(
+    calls(app).some((call) =>
+      call.startsWith(
+        'call:conversations.send {"conversationId":"free-chat-1"',
+      ),
+    ),
+  ).toBe(true);
+  expect(called(app, "call:projects.create")).toBe(false);
+  expect(called(app, "call:tasks.create")).toBe(false);
+
+  // Switching away to Leader and to a project preserves both histories, and returning continues the free chat.
+  await app.press(side + "label:Leader");
+  await app.waitFor("text:Hi.");
+  expect(selected(app, side + "label:Leader")).toBe(true);
+  await app.press(side + "label:site");
+  await app.waitFor("text:Looking at it now.");
+  expect(selected(app, side + "label:site")).toBe(true);
+  await app.press(side + "label:Brainstorm release notes");
+  await app.waitFor("text:Reply: Brainstorm release notes");
+  expect(selected(app, side + "label:Brainstorm release notes")).toBe(true);
+
+  const createdCount = () =>
+    calls(app).filter((call) => call.startsWith("call:conversations.create"))
+      .length;
+
+  // Repeated creation from the sidebar "+", Free chats "+", and command palette each make distinct chats.
+  await app.press(side + "label:New free chat");
+  await app.waitFor("text:Chat with Ada");
+  expect(createdCount()).toBe(2);
+  await app.type(input, "Second standalone note");
+  await app.press("label:Send");
+  await app.waitFor("text:Reply: Second standalone note");
+  expect(
+    calls(app).some((call) =>
+      call.startsWith(
+        'call:conversations.send {"conversationId":"free-chat-2"',
+      ),
+    ),
+  ).toBe(true);
+  expect(app.shows(side + "label:Brainstorm release notes")).toBe(true);
+  expect(app.shows(side + "label:Second standalone note")).toBe(true);
+
+  await app.press(side + "label:New chat in Free chats");
+  await app.waitFor("text:Chat with Ada");
+  expect(createdCount()).toBe(3);
+
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.type("label:Search or run a command", "free");
+  await app.press("id:command-palette >> text:New free chat");
+  await app.waitFor("text:Chat with Ada");
+  expect(createdCount()).toBe(4);
+
+  // Collapsed sidebar rail also exposes New free chat and still keeps Chat/Tasks nav absent.
+  await app.press("label:Collapse sidebar");
+  await app.waitFor("label:Expand sidebar");
+  expect(app.shows(side + "label:Chat")).toBe(false);
+  expect(app.shows(side + "label:Tasks")).toBe(false);
+  expect(app.shows(side + "label:New free chat")).toBe(true);
+  await app.press(side + "label:New free chat");
+  await app.waitUntil(() => createdCount() === 5);
+});
+
+test("free chats work with no project context and survive refresh to continue the conversation", async () => {
+  const fresh = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme:
+      "eta://fixture/leader-direct-project-single-leader-global-home-bound-no-projects/",
+  });
+  await fresh.waitFor("text:Hi.");
+  expect(fresh.shows(side + "label:site")).toBe(false);
+  expect(fresh.shows(side + "label:New free chat")).toBe(true);
+  await fresh.press(side + "label:New free chat");
+  await fresh.waitFor("text:Chat with Ada");
+  await fresh.type(input, "No project needed");
+  await fresh.press("label:Send");
+  await fresh.waitFor("text:Reply: No project needed");
+  await fresh.press(side + "label:Leader");
+  await fresh.waitFor("text:Hi.");
+  await fresh.press(side + "label:No project needed");
+  await fresh.waitFor("text:Reply: No project needed");
+  expect(called(fresh, "call:projects.")).toBe(false);
+  expect(called(fresh, "call:tasks.")).toBe(false);
+  fresh.dispose();
+
+  // Simulating a refresh on the saved free chat URL reopens the same chat with history and lets the user continue.
+  const reloaded = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+    urlScheme:
+      "eta://fixture/leader-direct-project-single-leader-global-home-bound-no-projects-saved-free/?conversation=saved-free",
+  });
+  await reloaded.waitFor("text:Saved reply.");
+  expect(selected(reloaded, side + "label:Morning ideas")).toBe(true);
+  expect(selected(reloaded, side + "label:Leader")).toBe(false);
+  await reloaded.type(input, "Follow up after reload");
+  await reloaded.press("label:Send");
+  await reloaded.waitFor("text:Reply: Follow up after reload");
+  expect(reloaded.shows("text:Earlier thought.")).toBe(true);
+  expect(reloaded.shows("text:Saved reply.")).toBe(true);
+  reloaded.dispose();
+});
+
+test("single Leader tablet and phone expose a single New free chat action", async () => {
+  const tablet = await open(fixture, {
+    platform: "web",
+    width: 1024,
+    height: 768,
+    locale: "en-US",
+    urlScheme: "eta://fixture/direct-project-single-leader-global-home-bound/",
+  });
+  await tablet.waitFor("text:Hi.");
+  expect(tablet.count("label:New free chat")).toBe(1);
+  await tablet.press("label:New free chat");
+  await tablet.waitFor("text:Chat with Ada");
+  expect(
+    called(
+      tablet,
+      'call:conversations.create {"agentIds":["ada"],"stewardId":"ada"}',
+    ),
+  ).toBe(true);
+  tablet.dispose();
+
+  const phone = await open(fixture, {
+    platform: "web",
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    urlScheme: "eta://fixture/direct-project-single-leader-global-home-bound/",
+  });
+  await phone.waitFor("text:Hi.");
+  await phone.press("label:Back");
+  await phone.waitFor("label:New free chat");
+  expect(phone.count("label:New free chat")).toBe(1);
+  await phone.press("label:New free chat");
+  await phone.waitFor("text:Chat with Ada");
+  phone.dispose();
 });

@@ -2,7 +2,6 @@ import type { Point, ViewRef } from "nsh";
 import type { Layout } from "../components";
 import type { ChatListProps } from "./chat-list";
 import type { Destination, Navigation } from "./routes";
-import { sectionsOf } from "./routes";
 import { signal, View, windowSize } from "nsh";
 import { useFocusArea } from "../app/focus-areas";
 import { paneWidth } from "../app/pane-width";
@@ -36,7 +35,7 @@ import { useHost } from "../services/host";
 import type { InboxItemView } from "@eta/client-contracts";
 import { showToast, undoMs } from "../components/toast";
 import { inboxOpenUnread, inboxTrail } from "../services/inbox-trail";
-import { chatUnreadTotal, formatUnread, unreadCap } from "../services/unread";
+import { formatUnread, unreadCap } from "../services/unread";
 import { UnreadPill } from "../ui";
 import {
   chromeBackdrop,
@@ -72,6 +71,12 @@ const markSize = space[24];
  * them is the one part that shrinks (`InboxSection`), its rows scrolling inside what is left.
  */
 const chatListLeast = space[32] * 2 + space[48] * 2;
+
+/** Desktop sidebar keeps Projects and Inbox above the always-visible chat list (ADR-0006). */
+const desktopSections: Destination[] = [
+  ["projects", "projects", "folder"],
+  ["pending", "pending", "bell"],
+];
 
 export function NavItem(props: {
   item: Destination;
@@ -326,14 +331,13 @@ export function DesktopSidebar(
   };
   const navigationHeight = () => space[32] + extra();
   const features = useFeatures();
-  // The pinned Leader is already the chat. A second Chat row only repeats it,
-  // and an empty slot where that row was is the same. A host without the
-  // Leader keeps the row: that is still how its chats are opened. Tasks are
-  // not a row here: the inbox shows the two newest, and the full list is the
-  // palette's (the phone and the tablet keep their own Tasks entry).
+  // Desktop sidebar never renders Chat or Tasks nav rows: the chat list stands directly below,
+  // and the full Tasks list lives in the command palette (phone and tablet keep their own entries).
   const destinations = () =>
-    sectionsOf(features).filter(
-      ([page]) => page !== "tasks" && (page !== "chat" || !leader()),
+    desktopSections.filter(
+      ([page]) =>
+        (page === "projects" && features.projects()) ||
+        (page === "pending" && features.pending()),
     );
   const locate = signal<{ id: string } | undefined>(undefined);
   const selectedChat = () => {
@@ -348,11 +352,9 @@ export function DesktopSidebar(
     );
   };
   const navCount = (page: string) =>
-    page === "chat"
-      ? chatUnreadTotal(host.conversations())
-      : page === "pending"
-        ? inboxOpenUnread(host.list<InboxItemView>("inbox", "items"))
-        : 0;
+    page === "pending"
+      ? inboxOpenUnread(host.list<InboxItemView>("inbox", "items"))
+      : 0;
   const inboxMenu = signal<Point | undefined>(undefined);
   let focusToggle = false;
   let sidebarNode: ViewRef | undefined;

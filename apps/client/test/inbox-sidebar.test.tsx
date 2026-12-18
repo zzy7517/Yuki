@@ -191,8 +191,8 @@ test("the collapsed sidebar bell keeps right-click Mark all as read", async () =
 
 test("the section's title folds and unfolds it, and is not a way to the page", async () => {
   const app = await window();
-  // Away from the inbox: the nav's own Chat row.
-  await app.press("label:Chat");
+  // Away from the inbox: navigate to Projects from the desktop sidebar.
+  await app.press("label:Projects");
   await app.waitUntil(() => !app.shows("text:Select a notification"));
   // The title folds the section: the rows leave, and the page stays where it was.
   await app.press("id:desktop-sidebar >> label:Inbox");

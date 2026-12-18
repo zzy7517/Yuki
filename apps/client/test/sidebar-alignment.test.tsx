@@ -73,7 +73,7 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
   // project-path line after PR #58). The list's heading has nothing at its left any more: the
   // chat-or-group tabs that stood there are gone with the two lists, and its tools all end on
   // the right guide (above).
-  const chatIcon = app.layout("id:sidebar-nav-icon-chat")!;
+  expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
   const inboxIcon = app.layout("id:sidebar-nav-icon-pending")!;
   expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
   expect(app.shows("id:sidebar-nav-icon-pr")).toBe(false);
@@ -86,7 +86,6 @@ test("desktop sidebar aligns every trailing control and compact section nav icon
 
   for (const box of [
     mark,
-    chatIcon,
     app.layout("id:sidebar-nav-icon-projects")!,
     inboxIcon,
     settingsIcon,
@@ -140,9 +139,11 @@ test("desktop sidebar keeps trailing controls aligned in zh-CN locale", async ()
     expect(Math.abs(rightEdge(box) - rightGuide)).toBeLessThanOrEqual(1);
   }
 
+  expect(app.shows("id:sidebar-nav-icon-chat")).toBe(false);
+  expect(app.shows("id:sidebar-nav-icon-tasks")).toBe(false);
   for (const box of [
     app.layout("id:sidebar-mark")!,
-    app.layout("id:sidebar-nav-icon-chat")!,
+    app.layout("id:sidebar-nav-icon-projects")!,
     app.layout("id:sidebar-nav-icon-pending")!,
     app.layout("id:sidebar-nav-icon-settings")!,
   ]) {

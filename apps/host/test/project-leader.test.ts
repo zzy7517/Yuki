@@ -805,6 +805,95 @@ describe("a project and its Leader", () => {
     await until(() => shown() === null, "the door to be closed");
   });
 
+  it("creates independent free chats alongside an active global Leader without projects or tasks", async () => {
+    world = await World.start({ runtimes: registryOf(CLAUDE) });
+    const ada = await world.agent("Ada");
+    const leader = (await ensureLeader(ada.id)).globalLeader;
+    world.client.wire.subscribe(`conversations.${leader.conversationId}`);
+    const leaderTurn = await world.send({
+      conversationId: leader.conversationId,
+      text: "Leader note",
+    });
+    await world.settled(
+      leader.conversationId,
+      leaderTurn.replies[0]!.id,
+      "done",
+    );
+
+    const first = await world.call<ConversationResults["create"]>(
+      "conversations",
+      "create",
+      { agentIds: [ada.id], stewardId: ada.id },
+    );
+    const second = await world.call<ConversationResults["create"]>(
+      "conversations",
+      "create",
+      { agentIds: [ada.id], stewardId: ada.id },
+    );
+    expect(first.conversation.type).toBe("free");
+    expect(second.conversation.type).toBe("free");
+    expect(first.conversation.id).not.toBe(leader.conversationId);
+    expect(second.conversation.id).not.toBe(leader.conversationId);
+    expect(second.conversation.id).not.toBe(first.conversation.id);
+    expect(
+      world.projects().filter((project) => project.kind === "project"),
+    ).toEqual([]);
+    expect(world.host.store.all("SELECT id FROM task")).toEqual([]);
+    expect((await ensureLeader()).globalLeader).toEqual(leader);
+
+    world.client.wire.subscribe(`conversations.${first.conversation.id}`);
+    const freeTurn = await world.send({
+      conversationId: first.conversation.id,
+      text: "Standalone free chat message",
+    });
+    await world.settled(first.conversation.id, freeTurn.replies[0]!.id, "done");
+    expect(world.host.store.all("SELECT id FROM task")).toEqual([]);
+    expect(
+      world.projects().filter((project) => project.kind === "project"),
+    ).toEqual([]);
+
+    // Restarting the host preserves the global Leader and both free chats with their separate histories.
+    await world.halt();
+    world = await World.start({
+      dataDir: world.dataDir,
+      runtimes: registryOf(CLAUDE),
+    });
+    expect((await ensureLeader()).globalLeader).toEqual(leader);
+    world.client.wire.subscribe(`conversations.${first.conversation.id}`);
+    world.client.wire.subscribe(`conversations.${leader.conversationId}`);
+    await until(
+      () =>
+        world
+          .timeline(first.conversation.id)
+          .some((row) => row.text === "Standalone free chat message"),
+      "free chat history after restart",
+    );
+    await until(
+      () =>
+        world
+          .timeline(leader.conversationId)
+          .some((row) => row.text === "Leader note"),
+      "leader history after restart",
+    );
+    expect(
+      world
+        .timeline(leader.conversationId)
+        .some((row) => row.text === "Standalone free chat message"),
+    ).toBe(false);
+
+    const followUp = await world.send({
+      conversationId: first.conversation.id,
+      text: "Continuing after restart",
+    });
+    await world.settled(first.conversation.id, followUp.replies[0]!.id, "done");
+    expect(
+      world
+        .timeline(first.conversation.id)
+        .filter((row) => row.author === "user")
+        .map((row) => row.text),
+    ).toEqual(["Standalone free chat message", "Continuing after restart"]);
+  });
+
   it("says what can be done in each kind of chat, and where an agent is working", async () => {
     const hold = holding();
     world = await World.start({ runtimes: registryOf(hold.runtime) });

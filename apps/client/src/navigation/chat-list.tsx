@@ -259,8 +259,10 @@ export function ChatList(
   });
   /** New chat: a free chat with the default agent; a topic, where a project is named. */
   const create = () => props.onCreate();
-  const headerCreateLabel = () => text("newGroup");
-  const listCreateLabel = () => text("newGroup");
+  const createLabel = () =>
+    singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
+  const headerCreateLabel = () => createLabel();
+  const listCreateLabel = () => createLabel();
   /** The live groups (`kind` is `group`: Captain's own row is elsewhere). */
   const live = () =>
     host
@@ -975,17 +977,16 @@ export function ChatList(
             <If when={phone()}>
               <View>{sortMenu()}</View>
             </If>
-            <If when={!singleLeader(host)}>
-              <Button
-                label={headerCreateLabel()}
-                icon="plus"
-                iconOnly
-                tone={phone() ? "ghost" : "plain"}
-                size={phone() ? control.touch : undefined}
-                iconSize={phone() ? icon.md : undefined}
-                onPress={create}
-              />
-            </If>
+            <Button
+              label={headerCreateLabel()}
+              tooltip={phone() ? undefined : headerCreateLabel()}
+              icon="plus"
+              iconOnly
+              tone={phone() ? "ghost" : "plain"}
+              size={phone() ? control.touch : undefined}
+              iconSize={phone() ? icon.md : undefined}
+              onPress={create}
+            />
             <If when={props.onFold}>
               <RailButton
                 label={text("collapseSidebar")}
@@ -1049,9 +1050,10 @@ export function ChatList(
                         iconTestID="sidebar-palette-icon"
                         onPress={() => props.onPalette()}
                       />
-                      <If when={!singleLeader(host)}>
+                      <If when={props.layout === "desktop"}>
                         <Button
                           label={listCreateLabel()}
+                          tooltip={listCreateLabel()}
                           icon="plus"
                           iconOnly
                           tone="ghost"
@@ -1069,13 +1071,11 @@ export function ChatList(
                   </View>
                 }
               >
-                <If when={!singleLeader(host)}>
-                  <RailButton
-                    label={listCreateLabel()}
-                    icon="plus"
-                    onPress={create}
-                  />
-                </If>
+                <RailButton
+                  label={listCreateLabel()}
+                  icon="plus"
+                  onPress={create}
+                />
               </If>
             </If>
           </View>

@@ -20,6 +20,7 @@ export function chatFolderId(
   chat: ConversationSummary,
   projects: ReadonlyMap<string, ProjectView>,
 ): string {
+  if (chat.type === "free") return freeChats;
   const id = projectsOf(chat)[0] ?? freeChats;
   return projects.get(id)?.kind === "agent_home" ? freeChats : id;
 }
