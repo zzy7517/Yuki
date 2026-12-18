@@ -645,17 +645,10 @@ export function Workspace(props: {
   }
   const createChatLabel = () =>
     singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
-  /** What the palette runs: the pages, the pending list, the settings, and a new chat. */
+  /** What the palette runs: the pages the host has, settings, and a new chat.
+   * Inbox is one of those pages (`sectionsOf`), not a second command beside it. */
   const paletteCommands = (): PaletteCommand[] => {
     const out: PaletteCommand[] = [];
-    // A phone has the pending list on its own tab, and the page is already showing there.
-    if (!phone() && page() !== "pending")
-      out.push({
-        id: "page:pending",
-        label: uiText("pending"),
-        icon: "bell",
-        run: () => navigate("pending"),
-      });
     for (const [target, name, icon] of sectionsOf(features))
       out.push({
         id: `page:${target}`,

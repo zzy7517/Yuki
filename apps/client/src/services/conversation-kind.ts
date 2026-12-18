@@ -165,17 +165,3 @@ export function sendAddressOf(
     ? { projectId: pendingProjectId(id), main: true }
     : { conversationId: id };
 }
-
-/**
- * Where a chat works, for an agent that answers in it: the machine of its first project, or this
- * computer (`primaryId`) for a free chat, where each agent's own directory is.
- */
-export function machineOfChat(
-  chat: Placed,
-  projects: ReadonlyMap<string, ProjectView>,
-): string | undefined {
-  const project = projects.get(projectsOf(chat)[0] ?? "");
-  return project && project.kind !== "agent_home"
-    ? project.machineId
-    : undefined;
-}

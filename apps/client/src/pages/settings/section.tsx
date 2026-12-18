@@ -1,8 +1,7 @@
 import type { ImageAsset, JSX, ViewRef, ViewStyle } from "nsh";
-import { Image, View, windowSize } from "nsh";
+import { Image, View } from "nsh";
 import {
   ActionMenu,
-  Button,
   colors,
   focusRing,
   Icon,
@@ -13,7 +12,6 @@ import { canHover } from "../../components/menu";
 import { hoverFade } from "../../components/motion";
 import { StatusDot } from "../../components/status-dot";
 import { control, icon, space, weight } from "../../components/tokens";
-import { uiText } from "../../i18n";
 import { logoSource } from "../../components/model-logos";
 
 export { SectionHeader, WarningLine } from "../../ui";
@@ -83,33 +81,6 @@ export function StatusLine(props: { status: EntityStatus }) {
         {props.status.label}
       </Label>
     </View>
-  );
-}
-
-/** A 12px warning line under an entity's name. */
-/**
- * The back arrow before a pane's title: a bare 16px ArrowLeft in muted ink in the dialog, a 14px
- * one in ink on the tablet page (the app's tablet range, as in components/modal.tsx).
- */
-export function PaneBack(props: {
-  label?: string;
-  disabled?: boolean;
-  onPress: () => void;
-}) {
-  const tablet = () => windowSize().width < 1200;
-  return (
-    <Button
-      label={props.label ?? uiText("back")}
-      icon="arrowLeft"
-      iconOnly
-      tone="ghost"
-      iconSize={icon.md}
-      labelTone={tablet() ? "ink" : "mutedInk"}
-      size={control.sm}
-      disabled={props.disabled}
-      style={{ paddingHorizontal: 0 }}
-      onPress={props.onPress}
-    />
   );
 }
 
