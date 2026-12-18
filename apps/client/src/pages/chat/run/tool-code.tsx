@@ -1,12 +1,5 @@
 import { View } from "nsh";
-import {
-  colors,
-  Fonts,
-  Label,
-  monoFontFamily,
-  SmoothScroll,
-  textFaces,
-} from "../../../components";
+import { colors, Label, SmoothScroll, textFaces } from "../../../components";
 import { codeText } from "../../../components/eta-editor";
 
 /** Tools whose input, given as a string, is a shell command line. */
@@ -74,16 +67,13 @@ export function ToolInput(props: { name: string; input: unknown }) {
 /** A tool call's output: in the monospace face, wrapped as it was, not highlighted (it is often
  * prose). */
 export function ToolOutput(props: { text: string; tone?: "ink" | "muted" }) {
-  const fonts = Fonts();
   const type = textFaces();
   return (
     <Label
       variant="small"
+      mono
       tone={props.tone}
-      style={{
-        fontFamily: monoFontFamily(fonts()),
-        lineHeight: type("small").prose,
-      }}
+      style={{ lineHeight: type("small").prose }}
     >
       {props.text}
     </Label>

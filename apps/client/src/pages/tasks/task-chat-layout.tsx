@@ -1,7 +1,7 @@
 import type { JSX } from "nsh";
 import type { TaskDetailState } from "./task-detail-state";
 import type { Layout } from "../../components";
-import { signal, View } from "nsh";
+import { computed, signal, View } from "nsh";
 import { workspacesOf } from "../../services/bindings";
 import { Button, colors, grow, Label, row } from "../../components";
 import { AgentFace } from "../../components/agent-face";
@@ -40,23 +40,25 @@ export function TaskChatLayout(props: {
   };
   const workspaceShown = () =>
     workspaceOpen() && !props.docked && workspaceToRead() !== undefined;
-  const workspace = () => {
+  const workspace = computed(() => {
     const item = state.task();
-    if (!item?.workspace) return "";
+    if (!item?.workspace) return { label: "", mono: false };
+    if (item.workspace.branch != null)
+      return { label: item.workspace.branch, mono: true };
+    if (item.workspace.mode === "worktree")
+      return { label: uiText("draftWorktree"), mono: false };
     const project = host.projects().find((p) => p.id === item.projectId);
-    return (
-      item.workspace.branch ??
-      (item.workspace.mode === "worktree"
-        ? uiText("draftWorktree")
-        : project?.name || project?.path || "")
-    );
-  };
+    return {
+      label: project?.name || project?.path || "",
+      mono: !project?.name,
+    };
+  });
   const header = () => (
     <View
       testID="task-chat-context"
       style={{
         ...row,
-        gap: space[8],
+        gap: props.layout === "phone" ? space[4] : space[8],
         paddingHorizontal: space[16],
         paddingVertical: space[8],
         borderBottomWidth: 1,
@@ -71,11 +73,12 @@ export function TaskChatLayout(props: {
       </Label>
       <Label
         variant="caption"
+        mono={workspace().mono}
         tone="muted"
         lines={1}
         style={{ flex: 1, minWidth: 0 }}
       >
-        {workspace()}
+        {workspace().label}
       </Label>
       <If when={!workspaceToRead()}>
         <Label variant="caption" tone="muted" style={{ flexShrink: 1 }}>
