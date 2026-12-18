@@ -26,7 +26,7 @@ function expectSymmetricEmptyRow(
   return { section, topGap, bottomGap, emptyTop };
 }
 
-test("Context panel task empty states have symmetric vertical padding matching members", async () => {
+test("Context panel task empty states have symmetric vertical padding and members panel renders quiet empty state", async () => {
   const app = await open(fixture, {
     width: 1440,
     height: 900,
@@ -53,12 +53,8 @@ test("Context panel task empty states have symmetric vertical padding matching m
     app.shows("id:context-tasks-no-open >> label:View all tasks >> nth=1"),
   ).toBe(false);
 
-  const membersEmpty = expectSymmetricEmptyRow(
-    app,
-    "context-members-empty",
-    "text:No members yet",
-  );
-
-  expect(tasksEmpty.section.height).toBe(membersEmpty.section.height);
-  expect(noOpen.section.height).toBe(membersEmpty.section.height);
+  expect(tasksEmpty.section.height).toBe(noOpen.section.height);
+  expect(
+    app.shows("id:context-members-empty >> text:Nothing is waiting for you"),
+  ).toBe(true);
 });

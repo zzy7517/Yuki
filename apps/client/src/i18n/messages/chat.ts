@@ -525,4 +525,16 @@ export const chatMessages = {
     "定时任务「{{name}}」发来汇报",
   ],
   captainDispatchedTo: ["assigned to {{name}}", "指派给 {{name}}"],
+  composerStopReply: ["Stop reply", "停止回复"],
+  composerStopReplyShortcut: ["Stop reply (Esc)", "停止回复 (Esc)"],
+  composerStatusBarLabel: ["Conversation metrics", "当前会话指标"],
+  composerContextLabel: ["Context {{percent}}", "上下文 {{percent}}"],
+  composerCacheHitCompact: ["Cache hit {{rate}}", "缓存命中 {{rate}}"],
+  composerSubagentsPill: ["Subagents · {{count}}", "子智能体 · {{count}}"],
+  composerSubagentsRunningPill: [
+    "Subagents · {{count}} · {{running}} running",
+    "子智能体 · {{count}} · {{running}} 个运行中",
+  ],
+  composerGoalPill: ["Goal", "目标"],
+  composerInspectAgent: ["Inspect session", "查看会话详情"],
 } as const;

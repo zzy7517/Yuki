@@ -29,6 +29,7 @@ export function SessionMenu(props: {
   phone: boolean;
   disabled?: boolean;
   attach?: () => void;
+  resetContext?: () => void;
 }) {
   const host = useHost();
   const selected = signal<string>();
@@ -69,6 +70,12 @@ export function SessionMenu(props: {
             />
           )}
         </Each>
+        <If when={props.resetContext}>
+          <ActionItem
+            label={uiText("clearContextAction")}
+            onSelect={() => props.resetContext?.()}
+          />
+        </If>
       </ActionMenu>
       <If
         when={

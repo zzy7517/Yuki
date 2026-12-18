@@ -3,16 +3,17 @@ import type {
   ConversationUsage,
   MemberView,
 } from "@eta/client-contracts";
-import { mount, View, windowSize } from "nsh";
+import { mount, signal, View, windowSize } from "nsh";
 import type { Layout } from "../../src/components";
-import { Screen } from "../../src/components";
+import { Button, Screen } from "../../src/components";
+import { PhoneConversationInfo } from "../../src/pages/chat/conversation-info";
+import { ConversationMembers } from "../../src/pages/chat/member-list";
+import { ComposerStatusBar } from "../../src/pages/chat/prompt-composer";
+import { createHost, Host } from "../../src/services/host";
 
 function layoutOf(width: number): Layout {
   return width >= 1200 ? "desktop" : width >= 600 ? "tablet" : "phone";
 }
-import { PhoneConversationInfo } from "../../src/pages/chat/conversation-info";
-import { ConversationMembers } from "../../src/pages/chat/member-list";
-import { createHost, Host } from "../../src/services/host";
 
 const now = Date.now();
 
@@ -95,6 +96,7 @@ const convUsage: ConversationUsage = {
 
 function Fixture() {
   const host = createHost();
+  const activeAgent = signal<"ada" | "bo" | "cy">("ada");
   host.state.update((state) => ({
     ...state,
     status: "open",
@@ -107,6 +109,7 @@ function Fixture() {
           list: [
             { id: "ada", name: "Ada", model: "claude:claude-opus-5" },
             { id: "bo", name: "Bo", model: "custom:local-ft" },
+            { id: "cy", name: "Cy", model: "claude:claude-sonnet-4" },
           ],
         },
       },
@@ -171,39 +174,61 @@ function Fixture() {
     },
   }));
   const layout = () => layoutOf(windowSize().width);
+  const activeSession = () =>
+    activeAgent() === "ada"
+      ? "sess-ada"
+      : activeAgent() === "bo"
+        ? "sess-bo"
+        : undefined;
   const noop = () => {};
   return (
     <Host.Provider value={host}>
       <Screen.Provider value={layout}>
-        <If
-          when={layout() === "phone"}
-          else={
-            <View style={{ width: 400, flex: 1 }}>
-              <ConversationMembers
-                members={layout() === "tablet" ? members.slice(0, 1) : members}
-                group
-                info={info}
-                expandedSession=""
-                onToggleSteps={noop}
-                onInvite={noop}
-                onRemove={noop}
-              />
-            </View>
-          }
-        >
-          <PhoneConversationInfo
-            id={info.id}
-            name={info.name}
-            projects={["Yuki"]}
-            members={layout() === "tablet" ? members.slice(0, 1) : members}
-            onClose={noop}
-            onInspect={noop}
-            onTask={noop}
+        <View style={{ flex: 1, gap: 8 }}>
+          <View style={{ flexDirection: "row", gap: 4 }}>
+            <Button label="Use Ada" onPress={() => activeAgent.set("ada")} />
+            <Button label="Use Bo" onPress={() => activeAgent.set("bo")} />
+            <Button label="Use Cy" onPress={() => activeAgent.set("cy")} />
+          </View>
+          <ComposerStatusBar
+            conversationId={info.id}
+            agentId={activeAgent()}
+            contextSessionId={activeSession()}
+            rateSessionId={activeSession()}
+            narrow={layout() === "phone"}
           />
-        </If>
+          <If
+            when={layout() === "phone"}
+            else={
+              <View style={{ width: 400, flex: 1 }}>
+                <ConversationMembers
+                  members={members}
+                  group
+                  info={info}
+                  leaderId={activeAgent()}
+                  expandedSession=""
+                  onToggleSteps={noop}
+                  onInvite={noop}
+                  onRemove={noop}
+                />
+              </View>
+            }
+          >
+            <PhoneConversationInfo
+              id={info.id}
+              name={info.name}
+              projects={["Yuki"]}
+              members={members}
+              leaderId={activeAgent()}
+              onClose={noop}
+              onInspect={noop}
+              onTask={noop}
+            />
+          </If>
+        </View>
       </Screen.Provider>
     </Host.Provider>
   );
 }
 
-mount(() => <Fixture />);
+mount(Fixture);

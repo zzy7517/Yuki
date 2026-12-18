@@ -1,0 +1,238 @@
+import { expect, open, test } from "nsh/test";
+
+const fixture = "./fixtures/composer-tone.tsx";
+const input = "id:eta-editor";
+const composer = "id:conversation-composer";
+
+test("desktop with right sidebar closed shows agent switcher, speed, current-agent usage, cache hit and context ring, and right panel does not duplicate agent cards", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 820,
+    locale: "zh-CN",
+    platform: "web",
+    urlScheme: "eta://fixture/idle",
+  });
+  await app.waitFor("id:composer-status-bar");
+
+  // Sidebar is closed initially, yet agent switcher & telemetry are visible right in the composer.
+  expect(app.shows("id:panel-strip")).toBe(true);
+  expect(app.shows("id:composer-agent-picker")).toBe(true);
+  expect(app.shows("id:composer-metric-rate")).toBe(true);
+  expect(app.texts()).toContain("114.2M tok · $1.285 · 缓存命中 98%");
+  expect(app.shows("id:composer-metric-context >> text:64%")).toBe(true);
+
+  // Toggle right sidebar open: no duplicate member usage card, composer stays aligned without overlap.
+  await app.press("id:panel-edge");
+  await app.waitFor("id:group-status");
+  expect(app.shows("id:composer-status-bar")).toBe(true);
+  expect(app.shows("id:participant-ada")).toBe(false);
+  expect(app.texts()).not.toContain("聊天累计");
+  const openBox = app.layout(composer)!;
+  expect(openBox.x + openBox.width).toBeLessThanOrEqual(1280);
+
+  await app.press("id:panel-edge");
+  await app.waitFor("id:panel-strip");
+  expect(app.shows("id:composer-status-bar")).toBe(true);
+});
+
+test("switching agent resets in-chat usage and metrics to the new agent without carrying old agent usage", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 820,
+    locale: "zh-CN",
+    platform: "web",
+    urlScheme: "eta://fixture/idle",
+  });
+  await app.waitFor("id:composer-metric-usage");
+  expect(app.texts()).toContain("114.2M tok · $1.285 · 缓存命中 98%");
+  expect(app.shows("id:composer-metric-context >> text:64%")).toBe(true);
+
+  // Switch active agent from Ada to Bo via the composer agent picker.
+  await app.press("id:composer-agent-picker");
+  await app.waitFor("label:Bo");
+  await app.press("label:Bo");
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .join("\n")
+      .includes(
+        'conversations.switchProjectAgent {"conversationId":"conv-a","previousAgentId":"ada","agentId":"bo"}',
+      ),
+  );
+
+  // Before Bo has any usage or session, Ada's old usage/context/rate must not appear in-chat.
+  expect(app.shows("id:composer-metric-usage")).toBe(false);
+  expect(app.shows("id:composer-metric-context")).toBe(false);
+  expect(app.shows("id:composer-metric-rate")).toBe(false);
+
+  // Once Bo replies, only Bo's own usage and context show up (Ada's 114.2M stays out of chat bar).
+  await app.press("label:Record Bo reply");
+  await app.waitFor("id:composer-metric-usage");
+  expect(app.texts()).toContain("12.0k tok · $0.0300");
+  expect(app.texts()).not.toContain("114.2M tok · $1.285 · 缓存命中 98%");
+  expect(app.shows("id:composer-metric-context >> text:8%")).toBe(true);
+});
+
+test("active session steps, subagents, and native goal expand from the composer status bar", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 820,
+    locale: "en-US",
+    platform: "web",
+    urlScheme: "eta://fixture/details",
+  });
+  await app.waitFor("id:composer-status-bar");
+
+  await app.press("label:Steps 1/2");
+  await app.waitFor("id:composer-tray-steps");
+  expect(app.texts()).toContain("Audit composer layout");
+
+  await app.press("label:Subagents · 1");
+  await app.waitFor("id:composer-tray-subagents");
+  expect(app.texts()).toContain("UI verifier");
+  expect(app.texts()).toContain("Completed · Background · mini");
+
+  await app.press("label:Goal");
+  await app.waitFor("id:composer-tray-goal");
+  expect(app.texts()).toContain("Goal: Ship Tone composer");
+  await app.press("label:Pause");
+  await app.waitUntil(() =>
+    app.texts().join("\n").includes('"status":"paused"'),
+  );
+});
+
+test("running state shows primary stop on empty draft, inline stop plus send while typing, and locks agent switching", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 820,
+    locale: "zh-CN",
+    platform: "web",
+    urlScheme: "eta://fixture/running",
+  });
+  await app.waitFor("id:composer-status-bar");
+
+  // Agent switcher is disabled while replying.
+  expect(app.enabled("id:composer-agent-picker")).toBe(false);
+
+  // Empty draft while running -> primary button is Stop reply (no Send button).
+  expect(app.shows(`${composer} >> label:停止回复`)).toBe(true);
+  expect(app.shows(`${composer} >> label:发送`)).toBe(false);
+
+  // Typing a draft keeps inline Stop reply AND shows Send for steer/queue.
+  await app.type(input, "补充一条要求");
+  expect(app.shows(`${composer} >> label:发送`)).toBe(true);
+  expect(app.shows(`${composer} >> label:停止回复`)).toBe(true);
+  await app.press(`${composer} >> label:发送`);
+  await app.waitUntil(() =>
+    app.texts().join("\n").includes('"text":"补充一条要求"'),
+  );
+
+  // After draft clears, Stop reply is primary again and stops the conversation.
+  await app.waitFor(`${composer} >> label:停止回复`);
+  await app.press(`${composer} >> label:停止回复`);
+  await app.waitUntil(() =>
+    app
+      .texts()
+      .join("\n")
+      .includes('conversations.stop {"conversationId":"conv-a"}'),
+  );
+  // Once stopped, agent switcher unlocks and Send returns.
+  await app.waitUntil(() => app.enabled("id:composer-agent-picker"));
+  expect(app.shows(`${composer} >> label:发送`)).toBe(true);
+});
+
+test("missing metrics hide the status bar instead of fabricating zeros", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 820,
+    locale: "en-US",
+    platform: "web",
+    urlScheme: "eta://fixture/empty-metrics",
+  });
+  await app.waitFor(composer);
+  expect(app.shows("id:composer-status-bar")).toBe(false);
+  expect(app.shows("id:composer-metric-context")).toBe(false);
+  expect(app.shows("id:composer-metric-usage")).toBe(false);
+  expect(app.shows("id:composer-metric-rate")).toBe(false);
+});
+
+test("switching conversations updates drafts, active agent and metrics cleanly", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 820,
+    locale: "zh-CN",
+    platform: "web",
+    urlScheme: "eta://fixture/idle",
+  });
+  await app.waitFor("id:composer-metric-context >> text:64%");
+  await app.type(input, "草稿 A");
+  await app.press("label:Switch chat");
+
+  await app.waitFor("id:composer-metric-context >> text:12%");
+  expect(app.shows(`${composer} >> text:Bo`)).toBe(true);
+  expect(app.shows("id:composer-metric-usage")).toBe(false);
+  expect(app.value(input)).not.toContain("草稿 A");
+
+  await app.press("label:Switch chat");
+  await app.waitFor("id:composer-metric-context >> text:64%");
+  expect(app.shows(`${composer} >> text:Ada`)).toBe(true);
+  expect(app.value(input)).toContain("草稿 A");
+});
+
+test("narrow phone viewport folds secondary cache and cost details and keeps all controls inside bounds across skins", async () => {
+  for (const variant of ["idle", "idle-dark", "idle-xp", "idle-win98"]) {
+    const app = await open(fixture, {
+      width: 390,
+      height: 844,
+      locale: "zh-CN",
+      platform: "web",
+      urlScheme: `eta://fixture/${variant}`,
+    });
+    await app.waitFor("id:composer-status-bar");
+    // Narrow width folds cache hit rate and cost, keeping total tokens and context %.
+    expect(app.shows("id:composer-metric-usage >> text:114.2M tok")).toBe(true);
+    expect(app.shows("id:composer-metric-usage >> text:缓存命中")).toBe(false);
+    expect(app.shows("id:composer-metric-context >> text:64%")).toBe(true);
+
+    const actionsBox = app.layout("id:composer-actions")!;
+    const statusBox = app.layout("id:composer-status-bar")!;
+    const switchBox = app.layout("id:composer-agent-picker")!;
+    const sendBox = app.layout(`${composer} >> label:发送`)!;
+    for (const box of [actionsBox, statusBox, switchBox, sendBox]) {
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(390);
+    }
+    expect(switchBox.x + switchBox.width).toBeLessThanOrEqual(sendBox.x + 1);
+  }
+});
+
+test("slash commands, IME composition guard, and multi-line drafts continue working in the upgraded composer", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 820,
+    locale: "zh-CN",
+    platform: "web",
+    urlScheme: "eta://fixture/idle",
+  });
+  await app.waitFor(input);
+
+  // Slash command list opens and inserts cleanly.
+  await app.type(input, "/cl");
+  await app.waitFor("label:/clear");
+  await app.press("label:/clear");
+  expect(app.value(input)).toContain("/clear");
+  await app.clear(input);
+
+  // IME composing Enter does not send; Shift+Enter adds a newline.
+  await app.type(input, "第一行");
+  await app.compose(input, "zhongwen");
+  await app.keyboard.press("enter");
+  expect(app.texts().join("\n")).not.toContain("conversations.send");
+  await app.compose(input, "");
+  await app.keyboard.press("shift+enter");
+  await app.type(input, "第二行");
+  await app.keyboard.press("enter");
+  await app.waitUntil(() =>
+    app.texts().join("\n").includes('"text":"第一行\\n第二行"'),
+  );
+});

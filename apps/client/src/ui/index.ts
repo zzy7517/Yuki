@@ -20,6 +20,11 @@ export { createFieldValidation, Field, FormField } from "./input";
 export { ListRow, SectionHeader } from "./list-row";
 export { ActionItem, ActionMenu, ActionSub } from "./menu";
 export { Popover } from "./popover";
+export {
+  ProgressRing,
+  type ProgressRingSize,
+  type ProgressRingTone,
+} from "./progress-ring";
 export { SearchField } from "./search-field";
 export { LayoutSelect, ModelSelect, useModels } from "./select";
 export {

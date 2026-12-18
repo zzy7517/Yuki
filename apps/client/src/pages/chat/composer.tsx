@@ -9,7 +9,15 @@ import {
   inputFocus,
   Skin,
 } from "../../components/window-style";
-import { PromptComposerActions, AttachmentSummary } from "./prompt-composer";
+import {
+  PromptComposerActions,
+  AttachmentSummary,
+  ComposerStatusBar,
+} from "./prompt-composer";
+import {
+  ComposerSessionTray,
+  type SessionDetailKind,
+} from "./composer-session-details";
 import type {
   BusyView,
   ConversationResults,
@@ -175,10 +183,11 @@ export function Composer(props: ComposerProps) {
 
 /** The editor's padding: comfortable inset inside the floating composer card. */
 const editorPad = { top: space[12], bottom: space[8], left: space[12] };
-/** The foot under the editor off phones (attach, Send). */
-const footHeight = space[32];
-/** A phone's box is one row, the editor beside its 32px buttons. */
-const phoneRowHeight = space[40];
+/** The foot under the editor: modern floating card vs classic separate bar. */
+const footHeight = space[40];
+const classicFootHeight = space[32];
+/** Width below which the secondary status row folds cost & cache details into tooltips. */
+const narrowStatusAt = 520;
 
 /** The box while the saved draft loads: its outline at the empty box's height, so the layout
  * does not jump. */
@@ -188,9 +197,14 @@ function ComposerShell(props: { phone: boolean }) {
   const type = textFaces();
   // Match the inset field's two edges even before the draft has loaded.
   const height = () =>
+    type("body").prose +
+    editorPad.top +
+    editorPad.bottom +
     (props.phone
-      ? phoneRowHeight
-      : type("body").prose + editorPad.top + editorPad.bottom + footHeight) +
+      ? control.touch
+      : classic(skin())
+        ? classicFootHeight
+        : footHeight) +
     2 * (skin() === "win98" ? border.thick : border.hair);
   return (
     <View
@@ -224,9 +238,11 @@ function ComposerBody(
   const c = colors();
   const skin = Skin();
   // Desktop Windows has a white edit control above a separate command bar.
-  // On a phone the editor and Send still share one field.
-  const compactRow = () => props.phone && !props.agentPicker;
   const switching = signal(false);
+  const composerWidth = signal<number | undefined>(undefined);
+  const narrow = () =>
+    props.phone ||
+    (composerWidth() !== undefined && composerWidth()! < narrowStatusAt);
   const separateBar = () => !props.phone && classic(skin());
   const field = () => ({
     borderWidth: border.hair,
@@ -919,9 +935,39 @@ function ComposerBody(
   const pickFiles = () => void host.action(() => files$.pick(editor));
   /** Files go with a message where the host takes them (`conversations.attach`). */
   const takesFiles = useFeatures().attachments;
+  /** Single resolved agent for session metrics and details. */
+  const activeAgentId = computed(() => {
+    if (namedOnly()) {
+      const ids = target().ids;
+      if (ids.length === 1) return ids[0];
+      return ids.length === 0 ? (props.leader ?? undefined) : undefined;
+    }
+    return props.leader ?? props.members[0]?.agentId ?? undefined;
+  });
+  const activeMember = computed(() => {
+    const id = activeAgentId();
+    if (id) return props.members.find((m) => m.agentId === id);
+    return props.members.find((m) => activeReply(m.status)) ?? props.members[0];
+  });
+  const workingMember = computed(() =>
+    props.members.find((m) => activeReply(m.status) && m.sessionId),
+  );
+  const contextSessionId = () => activeMember()?.sessionId ?? undefined;
+  const rateSessionId = () =>
+    activeMember()?.sessionId ??
+    (props.writing ? workingMember()?.sessionId : undefined) ??
+    undefined;
+  const expandedDetail = signal<SessionDetailKind | null>(null);
+  effect(() => {
+    contextSessionId();
+    expandedDetail.set(null);
+  });
+  const toggleDetail = (kind: SessionDetailKind) =>
+    expandedDetail.set(expandedDetail() === kind ? null : kind);
   return (
     <View
       testID="conversation-composer"
+      onLayout={(event) => composerWidth.set(event.bounds.size.width)}
       style={{
         position: "relative",
         // design-value: order inside the conversation, so the composer's popovers draw over the transcript
@@ -1193,6 +1239,12 @@ function ComposerBody(
           </Each>
         </View>
       </If>
+      <ComposerSessionTray
+        sessionId={contextSessionId()}
+        kind={expandedDetail()}
+        archived={props.blocked === "archived"}
+        onClose={() => expandedDetail.set(null)}
+      />
       <View
         accessibilityState={{ disabled: offline() }}
         style={{
@@ -1205,8 +1257,8 @@ function ComposerBody(
       >
         <View
           style={{
-            flexDirection: compactRow() ? "row" : "column",
-            alignItems: compactRow() ? "center" : "stretch",
+            flexDirection: "column",
+            alignItems: "stretch",
           }}
         >
           <chatText.Editor
@@ -1221,10 +1273,9 @@ function ComposerBody(
             }
             padding={{
               ...editorPad,
-              right: props.phone ? space[4] : space[12],
+              right: space[12],
             }}
             style={{
-              flex: compactRow() ? 1 : undefined,
               ...(separateBar() ? field() : {}),
             }}
           />
@@ -1234,37 +1285,17 @@ function ComposerBody(
               props.phone
                 ? props.agentPicker
                   ? control.touch
-                  : phoneRowHeight
-                : footHeight
-            }
-            beforeSend={
-              props.agentPicker ? (
-                <StewardMenu
-                  appearance="composer"
-                  phone={props.phone}
-                  conversationId={conversationId}
-                  members={props.members}
-                  current={props.leader}
-                  leader={props.agentPicker === "leader"}
-                  projectChat={props.agentPicker === "project"}
-                  disabled={
-                    blocked() ||
-                    switching() ||
-                    props.writing ||
-                    !!outgoing().length
-                  }
-                  onSwitching={switching.set}
-                  onChosen={(id) => {
-                    if (props.agentPicker === "chat") rememberChatAgent(id);
-                    editor.focus();
-                  }}
-                />
-              ) : undefined
+                  : footHeight
+                : separateBar()
+                  ? classicFootHeight
+                  : footHeight
             }
             separate={separateBar()}
             blocked={blocked()}
             routingBlocked={routingBlocked()}
             composing={editor.composing()}
+            writing={props.writing}
+            blank={state().blank && state().files === 0}
             canMention={!!props.group}
             onMention={() => {
               if (blocked() || editor.composing()) return;
@@ -1284,6 +1315,7 @@ function ComposerBody(
             failed={state().failed}
             disabled={!sendable()}
             onSend={send}
+            onStop={props.writing ? stopConversation : undefined}
           >
             <If when={hasSessionMenu()}>
               <SessionMenu
@@ -1291,11 +1323,43 @@ function ComposerBody(
                 members={props.members}
                 phone={props.phone}
                 disabled={blocked() || editor.composing()}
-                attach={takesFiles() ? pickFiles : undefined}
+                attach={
+                  takesFiles() && props.canAttach !== false
+                    ? pickFiles
+                    : undefined
+                }
+                resetContext={
+                  props.onResetContext && !props.writing
+                    ? () => void runSlashReset()
+                    : undefined
+                }
+              />
+            </If>
+            <If when={props.agentPicker}>
+              <StewardMenu
+                appearance="composer"
+                phone={props.phone}
+                conversationId={conversationId}
+                members={props.members}
+                current={props.leader}
+                leader={props.agentPicker === "leader"}
+                projectChat={props.agentPicker === "project"}
+                disabled={
+                  blocked() ||
+                  switching() ||
+                  props.writing ||
+                  !!outgoing().length
+                }
+                onSwitching={switching.set}
+                onChosen={(id) => {
+                  if (props.agentPicker === "chat") rememberChatAgent(id);
+                  editor.focus();
+                }}
               />
             </If>
             <If when={joining().length > 0}>
               <SendMode
+                phone={props.phone}
                 value={delivery()}
                 name={joining()
                   .map((member) => member.name)
@@ -1306,6 +1370,16 @@ function ComposerBody(
           </PromptComposerActions>
         </View>
       </View>
+      <ComposerStatusBar
+        conversationId={conversationId}
+        agentId={activeAgentId()}
+        contextSessionId={contextSessionId()}
+        rateSessionId={rateSessionId()}
+        writing={props.writing}
+        narrow={narrow()}
+        expandedDetail={expandedDetail()}
+        onToggleDetail={toggleDetail}
+      />
     </View>
   );
 }
@@ -1314,6 +1388,7 @@ const sendModeWidth = 280;
 
 /** Steer into the reply that is running, or hold the message for the turn after it. */
 function SendMode(props: {
+  phone?: boolean;
   value: "steer" | "queue";
   name: string;
   onChange: (next: "steer" | "queue") => void;
@@ -1329,6 +1404,12 @@ function SendMode(props: {
       truncateValue
       sheetTitle={uiText("sendModeLabel")}
       popupWidth={sendModeWidth}
+      triggerStyle={{
+        height: props.phone ? control.lg : control.md,
+        borderWidth: 0,
+        paddingHorizontal: space[8],
+        gap: space[4],
+      }}
     >
       <View
         style={{

@@ -1,24 +1,8 @@
-import type {
-  ConversationInfo,
-  ConversationMemberUsage,
-  ConversationUsage,
-  MemberView,
-} from "@eta/client-contracts";
+import type { ConversationInfo, MemberView } from "@eta/client-contracts";
 import type { JSX } from "nsh";
-import type { TextVariant } from "../../components";
-import { computed, View } from "nsh";
-import {
-  Button,
-  Caption,
-  colors,
-  grow,
-  Icon,
-  Label,
-  row,
-  SmoothScroll,
-} from "../../components";
+import { View } from "nsh";
+import { colors, grow, Icon, Label, row, SmoothScroll } from "../../components";
 import { AgentFace } from "../../components/agent-face";
-import { useContextUsage } from "../../components/context-ring";
 import { EmptyState } from "../../components/empty-state";
 import { CloseButton } from "../../components/navigation-buttons";
 import {
@@ -29,78 +13,48 @@ import {
   space,
   weight,
 } from "../../components/tokens";
-import { formatLocale, uiText } from "../../i18n";
+import { uiText } from "../../i18n";
+import { hasLeader } from "../../services/conversation-kind";
 import { useHost } from "../../services/host";
-import { hasProjectChats } from "../../services/project-chats";
-import { hasLeader, occupiedElsewhere } from "../../services/conversation-kind";
 import { GlobalLeaderSetting } from "./global-leader-home";
-import { formatConversationUsageLine } from "../../usage";
-import { memberStatus } from "./member-status";
 
-/**
- * A phone's conversation info sheet: the group's members. Tasks stay on the task list.
- */
-/** A member's row, which has a second line. */
 const rowHeight = 52;
-/** Max width of a member's cumulative spend summary at the trailing end of its phone row. */
-const memberUsageWidth = 168;
-/** An empty section's card, in from the edge as the rows are, with room above and below it. */
 const infoEmpty = {
   paddingHorizontal: space[16],
   paddingVertical: space[12],
 };
 
+/**
+ * A phone's conversation info sheet.
+ * Active agent controls, speed, usage, and context live directly around the composer;
+ * this sheet keeps conversation-level settings and session inspection.
+ */
 export function PhoneConversationInfo(props: {
   id: string;
   name: string;
-  /** Where the group works: one line a project, in its order. */
   projects: string[];
   members: MemberView[];
-  /** The chat as the host says of it (this version's host). */
   info?: ConversationInfo;
-  /** Who a message that names nobody goes to. */
   leaderId?: string | null;
-  /** Opens a project's settings, where its Leader is changed. */
   onManageProject?: (projectId: string) => void;
   onClose: () => void;
   onInspect: (value: { id: string; session: string }) => void;
   onTask: (id: string) => void;
 }) {
   const host = useHost();
-  const leaderHost = () => hasLeader(host);
-  // Not taken for a free chat until the chat's own facts arrive (the Leader version's rows would
-  // flash on a project's chat).
-  const free = () => props.info?.type === "free";
-  const projectChat = () => !!props.info && !free();
-  const leaderChat = () =>
-    leaderHost() &&
-    projectChat() &&
-    (!hasProjectChats(host) ||
-      (props.info?.isMain === true && !props.info.projectEntryAgentId));
-  const isLeader = (id: string) => leaderChat() && id === props.leaderId;
-  const leaderParticipated = () =>
-    props.members.some((member) => isLeader(member.agentId));
   const c = colors();
-  const convUsage = () =>
-    host.section<ConversationUsage | null>(
-      `conversations.${props.id}`,
-      "usage",
-    ) ?? undefined;
-  const usageLabels = () => ({
-    tok: (count: string) => uiText("usageTok", { count }),
-    unpriced: (count: string) => uiText("usageUnpricedCount", { count }),
-    cacheHit: (rate: string) => uiText("usageCacheHitShort", { rate }),
-    locale: formatLocale(),
-  });
-  const convUsageLine = (u: ConversationUsage) =>
-    formatConversationUsageLine(u, usageLabels());
-  const memberUsageOf = (
-    agentId: string,
-  ): ConversationMemberUsage | undefined =>
-    convUsage()?.members?.find((member) => member.agentId === agentId);
-  const elsewhere = computed(() =>
-    occupiedElsewhere(host, props.info?.projectId, props.id),
-  );
+  const leaderHost = () => hasLeader(host);
+  const free = () => props.info?.type === "free";
+  const showGlobalLeader = () =>
+    leaderHost() && free() && host.can("conversations.setGlobalLeader");
+  const activeAgentId = () =>
+    props.info?.directAgentId ?? props.leaderId ?? props.members[0]?.agentId;
+  const activeMember = () => {
+    const id = activeAgentId();
+    return id
+      ? props.members.find((member) => member.agentId === id)
+      : props.members[0];
+  };
   return (
     <View style={grow}>
       <View
@@ -110,6 +64,8 @@ export function PhoneConversationInfo(props: {
           paddingLeft: space[16],
           paddingRight: space[8],
           flexShrink: 0,
+          borderBottomWidth: 1,
+          borderColor: c().border,
         }}
       >
         <View style={{ flex: 1, minWidth: 0 }}>
@@ -131,266 +87,65 @@ export function PhoneConversationInfo(props: {
         />
       </View>
       <SmoothScroll style={grow} scrollbar={false}>
-        <If when={convUsage()}>
-          {(u) => (
-            <View
-              style={{
-                ...row,
-                justifyContent: "space-between",
-                paddingHorizontal: space[16],
-                paddingVertical: space[8],
-                borderBottomWidth: 1,
-                borderColor: c().border,
-              }}
-            >
-              <Label variant="caption" tone="muted">
-                {uiText("usageChatTotal")}
-              </Label>
-              <Label variant="caption" tone="muted" lines={1}>
-                {convUsageLine(u())}
-              </Label>
-            </View>
-          )}
-        </If>
-        <If when={leaderChat() && !leaderParticipated()}>
-          <InfoRow
-            testID="info-leader-row"
-            height={rowHeight}
-            title={
-              props.leaderId
-                ? (host.agent(props.leaderId)?.name ?? props.leaderId)
-                : uiText("leaderUnset")
-            }
-            titleVariant="body"
-            detail={uiText("leader")}
-            trailing={
-              props.onManageProject ? (
-                <Button
-                  label={uiText("leaderChangeInSettings")}
-                  tone="ghost"
-                  labelTone="muted"
-                  size={control.sm}
-                  onPress={() =>
-                    props.onManageProject?.(props.info?.projectId ?? "")
-                  }
-                />
-              ) : undefined
-            }
-          >
-            <View
-              style={{
-                width: space[32],
-                height: space[32],
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
-            >
-              <If when={props.leaderId}>
-                {(id) => <AgentFace id={id()} size={avatar.md} />}
-              </If>
-            </View>
-          </InfoRow>
-        </If>
-        <Section
-          label={uiText(
-            props.info?.directAgentId
-              ? "projectAgent"
-              : leaderHost() && projectChat()
-                ? "participantsHistory"
-                : "members",
-          )}
-          count={props.members.length}
-          first
-        >
-          <View style={{ flex: 1 }} />
-          <If when={leaderParticipated() && props.onManageProject}>
-            <Button
-              label={uiText("leaderChangeInSettings")}
-              tone="ghost"
-              labelTone="muted"
-              size={control.sm}
-              onPress={() => props.onManageProject?.(props.info!.projectId)}
-            />
-          </If>
-        </Section>
-        <If when={!hasProjectChats(host) && leaderHost() && projectChat()}>
-          <View
-            style={{
-              paddingHorizontal: space[16],
-              paddingVertical: space[8],
-              borderBottomWidth: 1,
-              borderColor: c().border,
-            }}
-          >
-            <Label variant="caption" tone="muted">
-              {uiText(
-                props.info?.ownContext ? "ownContextNote" : "sharedContextNote",
-              )}
-            </Label>
-          </View>
-        </If>
-        <If
-          when={
-            leaderHost() && free() && host.can("conversations.setGlobalLeader")
-          }
-        >
+        <If when={showGlobalLeader()}>
           <GlobalLeaderSetting info={props.info} phone />
         </If>
-        <Each of={props.members} key={(member) => member.agentId}>
+        <If
+          when={activeMember()?.sessionId ? activeMember() : undefined}
+          else={
+            <If when={!showGlobalLeader()}>
+              <EmptyState
+                size="row"
+                status="empty"
+                loading={null}
+                error={null}
+                empty={{
+                  title: uiText("nothingIsWaitingForYou"),
+                  description: uiText("nothingIsWaitingForYouDescription"),
+                }}
+                style={infoEmpty}
+              />
+            </If>
+          }
+        >
           {(member) => (
-            <MemberRow
-              member={member()}
-              leader={isLeader(member().agentId)}
-              elsewhere={elsewhere().get(member().agentId)}
-              usage={
-                props.members.length > 1
-                  ? memberUsageOf(member().agentId)
-                  : undefined
+            <InfoRow
+              testID={`info-member-${member().agentId}`}
+              height={rowHeight}
+              title={host.agent(member().agentId)?.name ?? uiText("agent")}
+              detail={uiText("composerInspectAgent")}
+              onPress={() =>
+                props.onInspect({
+                  id: member().agentId,
+                  session: member().sessionId!,
+                })
               }
-              onInspect={(session) =>
-                props.onInspect({ id: member().agentId, session })
-              }
-            />
+            >
+              <View
+                style={{
+                  width: space[32],
+                  height: space[32],
+                  alignItems: "center",
+                  justifyContent: "center",
+                  flexShrink: 0,
+                }}
+              >
+                <AgentFace id={member().agentId} size={avatar.md} />
+              </View>
+            </InfoRow>
           )}
-        </Each>
-        <If when={!props.members.length}>
-          <EmptyState
-            size="row"
-            status="empty"
-            loading={null}
-            error={null}
-            empty={{
-              title: uiText(
-                leaderHost() && projectChat()
-                  ? "noParticipantsYet"
-                  : "noMembersYet",
-              ),
-            }}
-            style={infoEmpty}
-          />
         </If>
       </SmoothScroll>
     </View>
-  );
-
-  function Section(section: {
-    label: string;
-    count: number;
-    first?: boolean;
-    children?: JSX.Element;
-  }) {
-    return (
-      <View
-        style={{
-          ...row,
-          height: space[32],
-          gap: space[4],
-          paddingHorizontal: space[16],
-          flexShrink: 0,
-          backgroundColor: c().selected,
-          borderTopWidth: section.first ? 1 : 0,
-          borderBottomWidth: section.first ? 0 : 1,
-          borderColor: c().border,
-        }}
-      >
-        <Caption text={section.label} />
-        <Label variant="caption" tone="muted">
-          {section.count}
-        </Label>
-        {section.children}
-      </View>
-    );
-  }
-}
-
-/**
- * A member in the sheet: its face, its status with how full its context is beside it in words
- * (there is no ring to read on a phone, and no hover to ask), and what it has spent so far in
- * this chat (tokens, cost, cache hit), apart from the context reading.
- */
-function MemberRow(props: {
-  leader: boolean;
-  member: MemberView;
-  elsewhere: { name: string } | null | undefined;
-  usage: ConversationMemberUsage | undefined;
-  onInspect: (session: string) => void;
-}) {
-  const host = useHost();
-  const usage = useContextUsage(() => props.member.sessionId ?? undefined);
-  const locale = formatLocale();
-  const detail = () => {
-    const state = memberStatus(props.member.status, props.elsewhere);
-    const status = props.leader ? `${uiText("leader")} · ${state}` : state;
-    const current = usage();
-    return current
-      ? `${status} · ${current.label === "N/A" ? current.detail : current.label}`
-      : status;
-  };
-  const spent = () => {
-    const mu = props.usage;
-    if (mu === undefined || mu.requests === 0) return undefined;
-    return `${uiText("usageSpendLabel")} ${formatConversationUsageLine(mu, {
-      tok: (count: string) => uiText("usageTok", { count }),
-      unpriced: (count: string) => uiText("usageUnpricedCount", { count }),
-      cacheHit: (rate: string) => uiText("usageCacheHitShort", { rate }),
-      locale,
-    })}`;
-  };
-  const trailing = () => {
-    const text = spent();
-    if (text === undefined) return undefined;
-    return (
-      <Label
-        variant="caption"
-        tone="muted"
-        lines={1}
-        style={{ maxWidth: memberUsageWidth }}
-      >
-        {text}
-      </Label>
-    );
-  };
-  return (
-    <InfoRow
-      testID={`info-member-${props.member.agentId}`}
-      height={rowHeight}
-      title={host.agent(props.member.agentId)?.name ?? uiText("agent")}
-      titleVariant="body"
-      detail={detail()}
-      trailing={trailing()}
-      onPress={
-        props.member.sessionId
-          ? () => props.onInspect(props.member.sessionId!)
-          : undefined
-      }
-    >
-      <View
-        style={{
-          width: space[32],
-          height: space[32],
-          alignItems: "center",
-          justifyContent: "center",
-          flexShrink: 0,
-        }}
-      >
-        <AgentFace id={props.member.agentId} size={avatar.md} />
-      </View>
-    </InfoRow>
   );
 }
 
 function InfoRow(props: {
   height: number;
   title: string;
-  titleVariant?: TextVariant;
   detail?: string;
   children: JSX.Element;
   onPress?: () => void;
-  /** How far in it starts, for a subtask under its parent. */
-  indent?: number;
-  /** In place of the chevron. */
-  trailing?: JSX.Element | undefined;
   testID?: string;
 }) {
   const c = colors();
@@ -405,7 +160,7 @@ function InfoRow(props: {
         ...row,
         height: props.height,
         gap: space[12],
-        paddingLeft: space[16] + (props.indent ?? 0),
+        paddingLeft: space[16],
         paddingRight: space[12],
         flexShrink: 0,
         borderBottomWidth: 1,
@@ -415,7 +170,7 @@ function InfoRow(props: {
     >
       {props.children}
       <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-        <Label variant={props.titleVariant ?? "small"} lines={1}>
+        <Label variant="body" lines={1}>
           {props.title}
         </Label>
         <If when={props.detail}>
@@ -424,18 +179,9 @@ function InfoRow(props: {
           </Label>
         </If>
       </View>
-      <If
-        when={props.trailing}
-        else={
-          <View style={{ opacity: opacity.disabled }}>
-            <Icon name="right" size={icon.md} />
-          </View>
-        }
-      >
-        <View style={{ ...row, gap: space[8], flexShrink: 0 }}>
-          {props.trailing}
-        </View>
-      </If>
+      <View style={{ opacity: opacity.disabled }}>
+        <Icon name="right" size={icon.md} />
+      </View>
     </View>
   );
 }
