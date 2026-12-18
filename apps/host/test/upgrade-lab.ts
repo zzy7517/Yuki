@@ -193,8 +193,8 @@ export function lab(): Lab {
           .split("\n")
           .filter((line) => line !== "")
           .map((line) => {
-            const [pid, dataDir] = line.split(" ");
-            return { pid: Number(pid), dataDir: dataDir ?? "" };
+            const [pid, ...parts] = line.split(" ");
+            return { pid: Number(pid), dataDir: parts.join(" ") };
           });
       } catch {
         return [];
