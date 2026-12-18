@@ -28,6 +28,8 @@ export interface WorkspaceChangeView {
  * what Git says of it.
  */
 export interface WorkspaceStatusView {
+  /** Omitted by older hosts and for plain folders. Working changes remain separate. */
+  comparison?: WorkspaceComparison;
   /**
    * Whether the workspace is inside a Git repository. Where it is not (a plain folder a `local`
    * task works in) there is no branch and nothing changed, and the panel keeps to its files,
@@ -45,6 +47,32 @@ export interface WorkspaceStatusView {
   minus: number;
   /** More files changed than were listed; the rest are not shown. */
   truncated: boolean;
+}
+
+export interface WorkspaceComparison {
+  branches: string[];
+  target: string | null;
+  custom: boolean;
+  freshness: "cached" | "fetched" | "failed";
+  /** A result about the selected remote-tracking snapshot only. */
+  state:
+    | "merged"
+    | "same"
+    | "ahead"
+    | "diverged"
+    | "equivalent"
+    | "missing"
+    | "detached"
+    | "unborn"
+    | "unrelated"
+    | "error";
+  targetOid?: string;
+  /** Present only when the committed range was read successfully. */
+  committed?: {
+    snapshot: string;
+    changes: WorkspaceChangeView[];
+    truncated: boolean;
+  };
 }
 
 /** One line of a diff: a line both sides have, one added, or one taken away. */
@@ -117,8 +145,10 @@ export type WorkspaceTarget = (
 ) & { directoryId?: string; projectId?: string };
 
 export interface TaskWorkspaceArgs {
-  status: WorkspaceTarget;
-  diff: WorkspaceTarget & { path: string; from?: string };
+  status: WorkspaceTarget & { refreshRemote?: boolean };
+  /** Omit branch to reset to the automatic baseline. */
+  setComparison: WorkspaceTarget & { branch?: string };
+  diff: WorkspaceTarget & { path: string; from?: string; committed?: string };
   file: WorkspaceTarget & { path: string };
   tree: WorkspaceTarget;
   save: WorkspaceTarget & { path: string; version: string; text: string };
@@ -133,6 +163,7 @@ export interface TaskWorkspaceArgs {
 /** What the `taskWorkspace` calls answer. */
 export interface TaskWorkspaceResults {
   status: WorkspaceStatusView;
+  setComparison: WorkspaceStatusView;
   diff: WorkspaceDiffView;
   file: WorkspaceFileView;
   save: WorkspaceFileView;

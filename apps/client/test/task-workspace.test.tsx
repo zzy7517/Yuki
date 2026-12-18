@@ -489,3 +489,62 @@ test("a failed write and offline reread keep the draft when opening another file
   await app.waitFor("text:Unsaved");
   expect(app.shows("label:File contents")).toBe(true);
 });
+
+test("comparison groups fold independently and review both versions of the same path", async () => {
+  const app = await openAt("compare");
+  await app.waitFor("label:Committed 2");
+  expect(app.shows("label:Uncommitted 3")).toBe(true);
+  expect(app.shows("label:Committed 0")).toBe(true);
+  expect(app.texts()).toContain("Merged · target contains HEAD");
+  expect(app.count("text:login.ts")).toBe(2);
+  await app.press("label:Committed 2");
+  await app.waitUntil(() => app.count("text:login.ts") === 1);
+  await app.press("label:Uncommitted 3");
+  await app.waitUntil(() => app.count("text:login.ts") === 0);
+  await app.press("label:View all >> nth=1");
+  await app.waitFor("text:web@origin/main src/login.ts");
+  await app.press("label:Next file");
+  await app.waitFor("text:web@origin/main src/auth/session.ts");
+  await app.press("id:workspace-back");
+  await app.press("label:Uncommitted 3");
+  await app.press("label:web/src/login.ts");
+  await app.waitFor("text:const user = await check(req.body.user);");
+});
+
+test("comparison branch selection, fetch and reset affect only one checkout", async () => {
+  const app = await openAt("compare");
+  await app.waitFor("text:origin/main");
+  await app.press("text:origin/main");
+  await app.waitFor("text:origin/dev");
+  await app.press("text:origin/dev");
+  await app.waitUntil(() =>
+    sent(app).includes("taskWorkspace.setComparison web"),
+  );
+  await app.waitFor("text:origin/dev");
+  expect(app.texts()).toContain("origin/release");
+  await app.press("label:Committed · web/src/login.ts");
+  await app.waitFor("text:web@origin/dev src/login.ts");
+  await app.press("id:workspace-back");
+  await app.press("label:Fetch remote >> nth=0");
+  await app.waitUntil(() => app.texts().some((s) => s.includes("Fetched")));
+  await app.press("text:origin/dev");
+  await app.press("text:Reset to automatic");
+  await app.waitFor("text:origin/main");
+  expect(app.texts()).toContain("origin/release");
+});
+
+test("comparison never offers to commit a squash and keeps local changes on a failed fetch", async () => {
+  const clean = await openAt("squash");
+  await clean.waitFor("label:Committed 1");
+  expect(clean.texts()).toContain("Identical trees · squash/rebase unverified");
+  expect(clean.shows("label:Commit message")).toBe(false);
+  const app = await openAt("missing");
+  await app.waitFor("text:Remote ref unavailable");
+  expect(app.shows("label:Committed 0")).toBe(false);
+  await app.press("label:Fetch remote");
+  await app.waitUntil(() =>
+    app.texts().some((s) => s.includes("Fetch failed")),
+  );
+  expect(app.shows("label:src/login.ts")).toBe(true);
+  expect(app.shows("label:Commit message")).toBe(true);
+});

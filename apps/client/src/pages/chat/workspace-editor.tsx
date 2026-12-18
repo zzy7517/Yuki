@@ -66,7 +66,7 @@ export function WorkspaceEditor(props: { state: WorkspaceState }) {
         >
           {state.dirty() ? uiText("workspaceDirty") : "UTF-8"}
         </Label>
-        <If when={opensOnDiff(state.status(), path())}>
+        <If when={opensOnDiff(state.activeStatus(), path())}>
           <Button
             label={uiText("workspaceReview")}
             tone="ghost"

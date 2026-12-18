@@ -13,6 +13,12 @@ import type {
   WorkspaceStatusView,
 } from "@eta/client-contracts";
 import { executorOf } from "@eta/client-contracts";
+import type { Settings } from "../settings";
+import {
+  compareCheckout,
+  committedDiff,
+  remoteRefs,
+} from "./workspace-comparison";
 import type { MachineOf } from "../machine-work";
 import { Refusal } from "../wire";
 import { listFiles, readWorkspaceFile } from "./workspace-files";
@@ -31,6 +37,7 @@ interface TaskWithWorkspaces {
   assigneeAgentId?: string | null;
   createdBy?: { agentId: string | null };
   projectId: string | null;
+  baseBranch?: string | null;
   workspaceMode: "worktree" | "local";
   workspaces: readonly {
     directoryId: string;
@@ -46,6 +53,8 @@ interface ProjectOnMachine {
   ownerAgentId?: string | null;
   directories: readonly { id: string; machineId: string; path: string }[];
 }
+
+type BoundCheckout = Checkout & { key: string; base: string | null };
 
 type Owner = string | { conversationId: string };
 
@@ -72,6 +81,7 @@ function checked(reply: WorkspaceReply) {
 }
 
 export interface TaskWorkspaceDeps {
+  settings?: Pick<Settings, "get" | "set">;
   chat?: (id: string) => Chat | undefined;
   machineForAgent?: (id: string) => string | undefined;
   tasks: () => TaskWithWorkspaces[];
@@ -102,8 +112,27 @@ export class TaskWorkspace {
   async status(
     taskId: Owner,
     directoryId?: string,
+    refreshRemote = false,
   ): Promise<WorkspaceStatusView> {
     const where = await this.#where(taskId, directoryId);
+    return this.#status(where, refreshRemote);
+  }
+
+  async setComparison(owner: Owner, directoryId?: string, branch?: string) {
+    const where = await this.#where(owner, directoryId);
+    const settings = this.#deps.settings;
+    if (!settings || where.repository === false)
+      throw new Refusal("not_a_repository", "No repository here");
+    if (branch !== undefined && !(await remoteRefs(where)).refs.has(branch))
+      throw new Refusal("bad_args", "Unknown remote branch");
+    settings.set(where.key, branch ?? null);
+    return this.#status(where, false);
+  }
+
+  async #status(
+    where: BoundCheckout,
+    refreshRemote: boolean,
+  ): Promise<WorkspaceStatusView> {
     if (where.repository === false)
       return {
         path: where.path,
@@ -114,7 +143,16 @@ export class TaskWorkspace {
         minus: 0,
         truncated: false,
       };
-    return readCheckoutStatus(where);
+    const status = await readCheckoutStatus(where);
+    if (status.isGit) {
+      status.comparison = await compareCheckout(
+        where,
+        status.branch,
+        this.#deps.settings?.get(where.key),
+        refreshRemote,
+      );
+    }
+    return status;
   }
 
   /**
@@ -126,12 +164,20 @@ export class TaskWorkspace {
     path: string,
     from?: string,
     directoryId?: string,
+    committed?: string,
   ): Promise<WorkspaceDiffView> {
     insidePath(path);
     if (from !== undefined) insidePath(from);
     const where = await this.#where(taskId, directoryId);
     if (where.repository === false)
       throw new Refusal("not_a_repository", "No repository here");
+    if (committed !== undefined)
+      return committedDiff(
+        where,
+        this.#deps.settings?.get(where.key),
+        committed,
+        path,
+      );
     const head = await readCheckoutDiff(where, path, from);
     if (head !== undefined) return head;
     // Nothing against HEAD: either the file is new to git, or nothing changed. The one path's
@@ -284,7 +330,7 @@ export class TaskWorkspace {
     };
   }
 
-  async #where(owner: Owner, directoryId?: string): Promise<Checkout> {
+  async #where(owner: Owner, directoryId?: string): Promise<BoundCheckout> {
     const projects = this.#deps.projects();
     const projectOf = (id: string | null | undefined) =>
       id === null || id === undefined
@@ -299,6 +345,7 @@ export class TaskWorkspace {
     let directory: { id: string; machineId: string; path: string };
     let path: string;
     let agents: string[];
+    let base: string | null = null;
     const same = (one: ProjectOnMachine | undefined, id: string) =>
       one !== undefined && one.directories.some((held) => held.id === id);
     if (typeof owner === "string") {
@@ -321,6 +368,7 @@ export class TaskWorkspace {
         !same(holder, id)
       )
         throw unavailable();
+      if (id === first) base = task.baseBranch ?? null;
       project = holder;
       directory = found;
       const agent = executorOf(task);
@@ -368,7 +416,9 @@ export class TaskWorkspace {
       throw unavailable();
     const machine = this.#deps.machineOf(directory.machineId);
     const scope = JSON.stringify([owner, directory.id, directory.machineId]);
-    const where: Checkout = {
+    const where: BoundCheckout = {
+      key: "workspace.compare." + JSON.stringify([project.id, directory.id]),
+      base,
       scope,
       path,
       machine,

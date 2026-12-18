@@ -13,6 +13,7 @@ import type {
   ProjectResults,
   ProjectView,
   TaskResults,
+  WorkspaceStatusView,
 } from "@eta/client-contracts";
 import { execFileSync } from "node:child_process";
 import {
@@ -878,3 +879,60 @@ describe("a project's directories", () => {
     }
   });
 });
+
+it("retains comparison branches across host restart and isolates a shared checkout by project", async () => {
+  const options = { runtimes: registryOf(CLAUDE), taskRuns: false };
+  let world = await World.start(options);
+  try {
+    const { app, sdkProject, sdk, appDirectoryId } =
+      await twoDirectories(world);
+    for (const path of [app.path, sdk.path]) {
+      git(path, "branch", "release");
+      git(path, "remote", "add", "origin", path);
+      git(path, "fetch", "-q", "origin");
+      git(path, "remote", "set-head", "origin", "main");
+    }
+    const agent = await world.agent("Ada");
+    const chat = await world.legacyTopic(
+      app.id,
+      "Review",
+      [appDirectoryId, sdk.id],
+      [agent.id],
+    );
+    const other = await world.conversation(sdkProject.id, [agent.id]);
+    const first = { conversationId: chat.id, directoryId: appDirectoryId };
+    const second = { conversationId: chat.id, directoryId: sdk.id };
+    const shared = { conversationId: other.id, directoryId: sdk.id };
+    const read = async (target: typeof first) =>
+      (await world.call<WorkspaceStatusView>("taskWorkspace", "status", target))
+        .comparison;
+    await world.call("taskWorkspace", "setComparison", {
+      ...first,
+      branch: "origin/main",
+    });
+    await world.call("taskWorkspace", "setComparison", {
+      ...second,
+      branch: "origin/release",
+    });
+    expect(await read(shared)).toMatchObject({
+      custom: false,
+      target: "origin/main",
+    });
+    await world.halt();
+    world = await World.start({ ...options, dataDir: world.dataDir });
+    expect(await read(second)).toMatchObject({
+      custom: true,
+      target: "origin/release",
+    });
+    expect(await read(first)).toMatchObject({
+      custom: true,
+      target: "origin/main",
+    });
+    expect(await read(shared)).toMatchObject({
+      custom: false,
+      target: "origin/main",
+    });
+  } finally {
+    await world.stop();
+  }
+}, 15000);

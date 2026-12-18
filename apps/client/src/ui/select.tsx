@@ -70,6 +70,7 @@ export function LayoutSelect(
   },
 ) {
   const c = colors();
+  const skin = Skin();
   const type = textFaces();
   const fonts = Fonts();
   const layout = Screen();
@@ -230,6 +231,34 @@ export function LayoutSelect(
     >
       <Select
         {...props}
+        popupStyle={{
+          minWidth: props.menuWidth ?? menuWidth,
+          maxHeight: popupHeight,
+          backgroundColor: c().canvas,
+          borderWidth: 1,
+          borderColor: c().strong,
+          borderRadius: corner(skin(), "lg"),
+          overflow: "hidden",
+          boxShadow: skin() === "win98" ? undefined : shadow().popover,
+          ...(props.popupStyle as ViewStyle | undefined),
+        }}
+        itemStyle={{
+          color: c().ink,
+          fontFamily: fontFamily(fonts().interface),
+          fontSize: type("small").size,
+          paddingHorizontal: space[8],
+          minHeight: control.lg,
+          ...itemStyle(),
+        }}
+        searchStyle={{
+          color: c().ink,
+          placeholderColor: c().muted,
+          paddingHorizontal: space[8],
+          height: searchHeight,
+          borderBottomWidth: 1,
+          borderColor: c().border,
+          ...(props.searchStyle as TextStyle | undefined),
+        }}
         groupStyle={{
           ...groupHeaderStyle(type("caption"), fonts(), c()),
           ...(props.groupStyle as TextStyle | undefined),

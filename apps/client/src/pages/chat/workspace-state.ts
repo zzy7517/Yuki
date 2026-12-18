@@ -16,6 +16,7 @@ export type WorkspaceRepo = { target: WorkspaceTarget; label: string };
 
 /** One changed file, with the checkout it was read from. */
 export type ListedChange = WorkspaceChangeView & {
+  committed?: string;
   repo: string;
   target: WorkspaceTarget;
 };
@@ -29,6 +30,7 @@ export type WorkspaceState = ReturnType<typeof createWorkspaceState>;
 
 // Deliberately memory-only. A switch of chat, file, project, or layout can unmount the panel.
 // Keep the original version with each draft, even if reopening finds different bytes.
+type Review = { items: ListedChange[]; index: number };
 type Draft = { base: WorkspaceFileView; text: string };
 const sessions = new WeakMap<object, Map<string, Map<string, Draft>>>();
 export function content(file: WorkspaceFileView) {
@@ -43,15 +45,48 @@ export function createWorkspaceState(
   const address = host.address()?.origin;
   /** The checkout a file or a diff is read from. The files tab uses `target`. */
   const asked = signal(target);
-  const listed = signal<ListedChange[] | undefined>(undefined);
+  const scopeRepos = repos.length > 1 ? repos : [{ target, label: "" }];
+  const same = (a: WorkspaceTarget, b: WorkspaceTarget) =>
+    JSON.stringify(a) === JSON.stringify(b);
+  const checkouts = signal<
+    {
+      repo: WorkspaceRepo;
+      answer: WorkspaceStatusView | undefined;
+      problem: unknown;
+    }[]
+  >([]);
+  const sections = computed(() =>
+    checkouts().map(({ repo, answer }) => {
+      const committed = answer?.comparison?.committed;
+      const files = (
+        rows: WorkspaceChangeView[],
+        snapshot?: string,
+      ): ListedChange[] =>
+        rows.map((change) => ({
+          ...change,
+          repo: repo.label,
+          target: repo.target,
+          ...(snapshot ? { committed: snapshot } : {}),
+        }));
+      return {
+        repo,
+        answer,
+        working: files(answer?.changes ?? []),
+        committed: files(committed?.changes ?? [], committed?.snapshot),
+      };
+    }),
+  );
+  const activeStatus = () =>
+    checkouts().find((one) => same(one.repo.target, asked()))?.answer;
+  const review = signal<Review | undefined>(undefined);
   const gitless = signal(false);
   const many = () => repos.length > 1;
   const session = sessions.get(host) ?? new Map<string, Map<string, Draft>>();
   sessions.set(host, session);
   const tab = signal<WorkspaceTab>("changes");
-  const opened = signal<{ path: string; from: string | null } | undefined>(
-    undefined,
-  );
+  const opened = signal<
+    { path: string; from: string | null; committed?: string } | undefined
+  >(undefined);
   const diff = signal<WorkspaceDiffView | undefined>(undefined);
   const file = signal<WorkspaceFileView | undefined>(undefined);
   const status = signal<WorkspaceStatusView | undefined>(undefined);
@@ -108,17 +143,13 @@ export function createWorkspaceState(
     ++openedTurn;
     ++treeTurn;
   });
-  const changes = (): ListedChange[] =>
-    listed() ??
-    (status()?.changes ?? []).map((change) => ({
-      ...change,
-      repo: "",
-      target,
-    }));
-  const plain = () => notGit(status());
+  const changes = computed(() => sections().flatMap((one) => one.working));
+  const working = (path: string) =>
+    activeStatus()?.changes.find((c) => c.path === path);
+  const plain = () => notGit(activeStatus() ?? status());
   const shown = computed(() => filterFiles(files() ?? [], query()));
   const listShown = () => opened() === undefined;
-  const scope = () => JSON.stringify([address, asked(), status()?.path]);
+  const scope = () => JSON.stringify([address, asked(), activeStatus()?.path]);
   const cache = () => session.get(scope());
   function update(value: string) {
     text.set(value);
@@ -132,19 +163,32 @@ export function createWorkspaceState(
     drafts.set([...entries.keys()]);
   }
 
-  async function read() {
+  async function read(
+    request?:
+      | { target: WorkspaceTarget; fetch: true }
+      | { target: WorkspaceTarget; branch: string },
+  ) {
     const mine = ++turn;
     reading.set(true);
-    const scopeRepos = repos.length > 1 ? repos : [{ target, label: "" }];
     try {
       const answers = await Promise.all(
-        scopeRepos.map(async (repo) => {
+        scopeRepos.map(async (repo, index) => {
+          // A selection or fetch belongs to one checkout. Preserve the other
+          // snapshots, including their individual network failures.
+          const previous = checkouts()[index];
+          if (request && previous && !same(request.target, repo.target))
+            return previous;
           try {
-            const answer = await host.call(
-              "taskWorkspace",
-              "status",
-              repo.target,
-            );
+            const answer =
+              request && "branch" in request
+                ? await host.call("taskWorkspace", "setComparison", {
+                    ...repo.target,
+                    ...(request.branch ? { branch: request.branch } : {}),
+                  })
+                : await host.call("taskWorkspace", "status", {
+                    ...repo.target,
+                    ...(request ? { refreshRemote: true } : {}),
+                  });
             if (!Array.isArray(answer?.changes))
               throw new Error(uiText("workspaceFailed"));
             return { repo, answer, problem: undefined as unknown };
@@ -154,13 +198,26 @@ export function createWorkspaceState(
         }),
       );
       if (mine !== turn) return;
+      checkouts.set(answers);
       const selected =
-        answers.find(
-          (row) => JSON.stringify(row.repo.target) === JSON.stringify(target),
-        ) ?? answers[0];
+        answers.find((row) => same(row.repo.target, target)) ?? answers[0];
       if (!selected?.answer) {
         if (selected?.problem) failure.set(selected.problem);
-        listed.set(many() ? [] : undefined);
+        if (!answers.some((row) => row.answer)) {
+          status.set(undefined);
+          return;
+        }
+        // Keep other checkouts available without redirecting commits to them.
+        status.set({
+          path: "",
+          branch: null,
+          isGit: false,
+          changes: [],
+          plus: 0,
+          minus: 0,
+          truncated: false,
+        });
+        gitless.set(false);
         return;
       }
       if (status() && status()?.path !== selected.answer.path) {
@@ -174,23 +231,8 @@ export function createWorkspaceState(
       failure.set(undefined);
       gitless.set(
         answers.some((row) => row.answer) &&
-          answers.every((row) => !row.answer || row.answer.isGit === false),
+          answers.every((row) => row.answer?.isGit === false),
       );
-      if (!many()) {
-        listed.set(undefined);
-        return;
-      }
-      const rows: ListedChange[] = [];
-      for (const row of answers) {
-        if (!row.answer || row.answer.isGit === false) continue;
-        for (const change of row.answer.changes)
-          rows.push({
-            ...change,
-            repo: row.repo.label,
-            target: row.repo.target,
-          });
-      }
-      listed.set(rows);
     } finally {
       if (mine === turn) reading.set(false);
     }
@@ -211,7 +253,14 @@ export function createWorkspaceState(
   }
 
   function back() {
+    clearOpened();
+    asked.set(target);
+    drafts.set([...(cache()?.keys() ?? [])]);
+  }
+
+  function clearOpened() {
     ++openedTurn;
+    review.set(undefined);
     opened.set(undefined);
     diff.set(undefined);
     file.set(undefined);
@@ -220,14 +269,21 @@ export function createWorkspaceState(
     disk.set(undefined);
   }
 
-  async function showDiff(path: string, from: string | null) {
-    back();
+  async function showDiff(
+    path: string,
+    from: string | null,
+    committed?: string,
+    group?: Review,
+  ) {
+    clearOpened();
+    review.set(group);
     const mine = openedTurn;
-    opened.set({ path, from });
+    opened.set({ path, from, ...(committed ? { committed } : {}) });
     try {
       const answer = await host.call("taskWorkspace", "diff", {
         ...asked(),
         path,
+        ...(committed ? { committed } : {}),
         ...(from ? { from } : {}),
       });
       if (mine === openedTurn) diff.set(answer);
@@ -240,25 +296,23 @@ export function createWorkspaceState(
     asked.set(target);
     change.set(0);
     return opensOnDiff(status(), path)
-      ? showDiff(
-          path,
-          from ?? changes().find((c) => c.path === path)?.from ?? null,
-        )
+      ? showDiff(path, from ?? working(path)?.from ?? null)
       : edit(path, 1);
   }
 
-  function openChange(change: ListedChange) {
-    asked.set(change.target);
-    return showDiff(change.path, change.from);
+  function openChange(item: ListedChange, group?: Review) {
+    asked.set(item.target);
+    change.set(0);
+    return showDiff(item.path, item.from, item.committed, group);
   }
 
   async function edit(path: string, at: number) {
-    back();
+    clearOpened();
     const mine = openedTurn;
     line.set(at);
     opened.set({
       path,
-      from: changes().find((c) => c.path === path)?.from ?? null,
+      from: working(path)?.from ?? null,
     });
     const draft = cache()?.get(path);
     if (draft) {
@@ -338,11 +392,8 @@ export function createWorkspaceState(
       }
       await read();
       if (filesAsked) void readFiles();
-      if (mine === openedTurn && !dirty() && opensOnDiff(status(), path))
-        await showDiff(
-          path,
-          changes().find((c) => c.path === path)?.from ?? null,
-        );
+      if (mine === openedTurn && !dirty() && working(path))
+        await showDiff(path, working(path)?.from ?? null);
     } catch (problem) {
       if (mine !== openedTurn) return;
       issue.set(problem);
@@ -368,7 +419,12 @@ export function createWorkspaceState(
     const at = opened();
     if (at && mine === openedTurn && !saving() && !failure()) {
       if (file()) void edit(at.path, line());
-      else void showDiff(at.path, at.from);
+      else {
+        const committed = at.committed
+          ? (activeStatus()?.comparison?.committed?.snapshot ?? at.committed)
+          : undefined;
+        void showDiff(at.path, at.from, committed);
+      }
     }
   }
 
@@ -400,6 +456,9 @@ export function createWorkspaceState(
     if (tab() === "files" && !filesAsked) void untracked(readFiles);
   });
   return {
+    sections,
+    activeStatus,
+    review,
     offsets,
     expanded,
     toggle,
