@@ -138,11 +138,13 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 4. 字体和分工
 
-默认界面文字与机器文本统一使用 JetBrains Mono（Regular、Bold，共 187 KB，OFL，见 `VENDORED.md`），后面接系统等宽（`systemMono`）与系统中文（`systemCjk`），对应参考界面的清晰等宽质感（`components/theme.ts`）。
+侧栏、标题、消息、输入框共用比例字体 Geist（400、500、600）。行内代码、代码块、分支、路径、diff 行号、工作区编辑器和命令输出使用 JetBrains Mono（400、700）。两族共约 325 KB，均为仓库已有的 OFL 字体，来源见 [VENDORED.md](../VENDORED.md)。[同一段对话的改前改后截图和选型依据](design/fonts/README.md)。
 
-字体本身没有汉字：缺的字形一个一个从系统字体里来，所以拉丁字母与数字每台机器一致，中文各取系统黑体。等宽的连字（`=>`、`!=`、`->`）是开着的，nsh 没有关它的设置。
+外观设置分别保存界面和等宽字体。由 `components/window-style.tsx` 的 `WindowTheme` 选择界面首选项，再由 `components/theme.ts` 统一补齐两条字体栈。缺字按字形回退。
 
-`Appearance` 里界面字体与等宽字体都可以分别换成用户机器上装的（`Fonts` context），换字体只动 `theme.ts`，别处不碰字体名。嵌入的 widget（`pages/chat/widgets/`）是一份自己的文档，拿不到字体，画在系统字体里。
+- 界面首选用户指定的字体。未指定时，XP 先用 Tahoma，98 先用 MS Sans Serif。接着依次尝试 Geist、`-apple-system`、BlinkMacSystemFont、Segoe UI、Roboto、系统中文、`system-ui`、`sans-serif`。
+- 等宽依次尝试用户指定的等宽字体、JetBrains Mono、`ui-monospace`、Cascadia Mono、SF Mono、Menlo、Consolas、Liberation Mono、DejaVu Sans Mono、Noto Sans Mono、系统中文、`monospace`。保留 JetBrains Mono 的代码连字。
+- 两处的系统中文顺序都是 PingFang SC、Hiragino Sans GB、Microsoft YaHei、Noto Sans CJK SC、Noto Sans SC、Source Han Sans SC。emoji 由平台补字，图标仍用原来的图形资源。嵌入的 widget 只收到字体栈，依赖本机安装的字体。
 
 ## 5. 字阶、行高、字重
 
@@ -549,6 +551,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - 搜不到东西的空状态只有一个按钮（§13）：项目页同时有搜索词、筛选和范围时，先给「清除搜索」，清了以后才给下一个（筛选、范围的控件一直在工具栏里）。
 
 ## 17. 决定记录
+
+**2026-12-18 · 界面与代码重新分用两族字体。** 界面与正文用 Geist，机器文本保留 JetBrains Mono。沿用 12 月 17 日的深色抗锯齿规则和两项字体偏好，见 §4 和[截图对照](design/fonts/README.md)。
 
 **2026-12-18 · 桌面侧栏去掉重复的「聊天」和「任务」入口，收件箱默认展示两条。** 见 [ADR-0006](adr/0006-desktop-sidebar-tasks.md)。
 

@@ -3,6 +3,9 @@ import type { PaletteId } from "./palettes";
 import { setPalette } from "./palettes";
 import type { DensityName } from "./tokens";
 import { colorScheme, context } from "nsh";
+import geist from "../../assets/Geist-Regular.woff2";
+import "../../assets/Geist-Medium.woff2";
+import "../../assets/Geist-SemiBold.woff2";
 import jetbrains from "../../assets/JetBrainsMono-Regular.woff2";
 // JetBrains Mono's Bold (700) joins its Regular so a `fontWeight` of 600 draws Bold instead of a
 // bold the platform synthesizes.
@@ -157,53 +160,27 @@ export const fill: ViewStyle = {
   left: 0,
 };
 
-/*
- * What the app is drawn in.
- *
- * The interface and monospace surfaces share JetBrains Mono (Regular and Bold, 187 KB, under the
- * SIL Open Font License in VENDORED.md), matching the crisp technical look across labels, codes,
- * paths, branches, hashes and shortcuts. It has Latin, Greek and Cyrillic, arrows, box-drawing
- * and terminal signs (1,363 codepoints), and its code ligatures (`calt`) are on: `=>`, `!=`,
- * `>=` and `->` are each drawn as one glyph. Neither has Chinese, Chinese punctuation or emoji:
- * a glyph it lacks comes from the system's own monospace faces next, then from what the system
- * draws Chinese with (`systemCjk`). Appearance still allows overriding interface and monospace
- * fonts separately.
- *
- * To ship another face: put a font file that may be redistributed (with its licence) under
- * `assets/`, import it above as these are (`import face from "../../assets/<file>.woff2"` names
- * its family), and name that family first in `systemFont` or `monospaceFont`. Nothing else has
- * to change, except the frame a widget is drawn in (`pages/chat/widgets/widget.tsx`): it is a
- * document of its own and cannot load a font itself. Nothing sends it the faces, so a widget is
- * drawn in the system's fonts.
- */
-
-/** The system's monospace faces, by what they are called where one exists. */
-const systemMono =
-  'ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", monospace';
-
-/**
- * What a system draws Chinese with when the face before it has none: a face on each system
- * (macOS, Windows, then the ones Linux distributions install), and the system's own last.
- */
+// nsh registers the imported faces under their family names. Both families lack Han glyphs.
+// Name CJK faces before the final monospace fallback to avoid serif glyphs on Windows
+// in Chinese code. Leave emoji and missing glyphs to the platform.
 const systemCjk =
-  '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif';
+  '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC"';
+const systemSans = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto';
+const systemMono =
+  'ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono"';
 
-/** The shipped monospace stack, shared by `systemFont` and `monospaceFont` unless overridden in
- * Appearance. */
-export const monospaceFont = `${jetbrains}, ${systemMono}, ${systemCjk}`;
+/** Interface and running text share the three weights used by the type scale. */
+export const systemFont = `${geist}, ${systemSans}, ${systemCjk}, system-ui, sans-serif`;
 
-export const systemFont = monospaceFont;
-
-const defaultFont = systemFont;
-
-const defaultMonoFont = monospaceFont;
+/** Keep code, paths and aligned numbers independent of the interface preference. */
+export const monospaceFont = `${jetbrains}, ${systemMono}, ${systemCjk}, monospace`;
 
 export const Fonts = context<() => { interface: string; mono: string }>(() => ({
   interface: "",
   mono: "",
 }));
 
-export function fontFamily(family: string, fallback = defaultFont) {
+export function fontFamily(family: string, fallback = systemFont) {
   if (!family.trim()) return fallback;
   return `${JSON.stringify(family.trim())}, ${fallback}`;
 }
@@ -212,7 +189,7 @@ export function fontFamily(family: string, fallback = defaultFont) {
  * setting, `monospaceFont`. It does not follow the interface font: what is set in monospace is
  * so for its width, and the interface font may not have one. */
 export function monoFontFamily(fonts: { mono: string }) {
-  return fontFamily(fonts.mono, defaultMonoFont);
+  return fontFamily(fonts.mono, monospaceFont);
 }
 
 export type Layout = "desktop" | "tablet" | "phone";

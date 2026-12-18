@@ -1,27 +1,50 @@
 import { expect, test } from "nsh/test";
-import { monospaceFont, systemFont } from "../src/components/theme";
+import {
+  fontFamily,
+  monoFontFamily,
+  monospaceFont,
+  systemFont,
+} from "../src/components/theme";
 import { createLanguagePreference, useText } from "../src/i18n";
 
-// Interface and monospace surfaces both use JetBrains Mono (`theme.ts`) by default, followed by
-// system monospace and system CJK fallbacks. Appearance says the same of its two empty font fields.
 const language = createLanguagePreference();
 const text = useText();
 
-test("interface stack uses JetBrains Mono, then system monospace and Chinese fallbacks", () => {
-  const faces = systemFont.split(", ");
-  expect(faces[0]).toBe("JetBrains Mono");
-  expect(faces[1]).toBe("ui-monospace");
-  expect(faces.at(-1)).toBe("sans-serif");
-  expect(faces).toContain('"PingFang SC"');
-  expect(systemFont).toBe(monospaceFont);
+test("running text has proportional faces and code keeps its own monospace stack", () => {
+  const ui = systemFont.split(", ");
+  const mono = monospaceFont.split(", ");
+  expect(ui[0]).toBe("Geist");
+  expect(ui).not.toContain("JetBrains Mono");
+  expect(ui.at(-1)).toBe("sans-serif");
+  expect(mono[0]).toBe("JetBrains Mono");
+  expect(mono).not.toContain("Geist");
+  expect(mono.at(-1)).toBe("monospace");
 });
 
-test("what machines name is the shipped monospace face, then the system's monospace ones", () => {
-  const faces = monospaceFont.split(", ");
-  expect(faces[0]).toBe("JetBrains Mono");
-  expect(faces[1]).toBe("ui-monospace");
-  expect(faces.at(-1)).toBe("sans-serif");
-  expect(faces).toContain('"PingFang SC"');
+test("Chinese faces precede generic fallback in both stacks", () => {
+  for (const [stack, generic] of [
+    [systemFont, "system-ui"],
+    [monospaceFont, "monospace"],
+  ] as const) {
+    const faces = stack.split(", ");
+    for (const cjk of [
+      '"PingFang SC"',
+      '"Microsoft YaHei"',
+      '"Noto Sans CJK SC"',
+      '"Noto Sans SC"',
+    ]) {
+      expect(faces.indexOf(cjk)).toBeGreaterThan(0);
+      expect(faces.indexOf(cjk)).toBeLessThan(faces.indexOf(generic));
+    }
+  }
+});
+
+test("Appearance prepends each local family only to its own defaults", () => {
+  const prefs = { interface: "  Local UI ", mono: "Local Mono" };
+  expect(fontFamily(prefs.interface)).toBe(`"Local UI", ${systemFont}`);
+  expect(monoFontFamily(prefs)).toBe(`"Local Mono", ${monospaceFont}`);
+  expect(fontFamily(" ")).toBe(systemFont);
+  expect(monoFontFamily({ mono: "" })).toBe(monospaceFont);
 });
 
 test("Appearance names each shipped face, in both languages, as what an empty field means", () => {

@@ -102,6 +102,8 @@ export function Widget(props: {
   effect(() => {
     if (!ready()) return;
     const theme = c();
+    // The frame receives family names, not the app's font files. It uses locally installed
+    // faces and the same system fallbacks as the app.
     const sans = fontFamily(fonts().interface);
     const mono = monoFontFamily(fonts());
     const themeKey = JSON.stringify([theme, sans, mono]);
@@ -155,10 +157,6 @@ export function Widget(props: {
       text?: unknown;
     } | null;
     if (message?.token !== token) return;
-    // The frame is a document of its own and cannot load the app's JetBrains Mono (`theme.ts`):
-    // nothing sends it the face, so it is drawn in the system's fonts, as the app was before it
-    // shipped one. The stack it is given names JetBrains Mono first, so a system that has that
-    // font installed draws the widget in it too.
     if (message.kind === "ready") {
       clearTimeout(startup);
       problem.set(false);

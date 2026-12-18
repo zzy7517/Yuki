@@ -85,7 +85,12 @@ function ChangeRow(props: {
         tone={change.staged ? "green" : "muted"}
         size={icon.md}
       />
-      <Label variant="small" lines={1} style={{ flexShrink: 1, minWidth: 0 }}>
+      <Label
+        variant="small"
+        mono
+        lines={1}
+        style={{ flexShrink: 1, minWidth: 0 }}
+      >
         {baseName(change.path)}
       </Label>
       <View
@@ -99,6 +104,7 @@ function ChangeRow(props: {
       >
         <Label
           variant="caption"
+          mono
           tone="muted"
           lines={1}
           style={{ flexShrink: 1 }}
