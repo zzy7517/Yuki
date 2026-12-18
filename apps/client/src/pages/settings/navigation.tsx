@@ -103,7 +103,10 @@ export function SettingsNavigation(props: {
                 <View style={{ flex: 1 }} />
                 <View style={{ ...row, gap: space[4] }}>
                   <If when={props.summary(item()[0]).tone}>
-                    <StatusDot color={c()[props.summary(item()[0]).tone!]} />
+                    <StatusDot
+                      color={c()[props.summary(item()[0]).tone!]}
+                      failed={props.summary(item()[0]).tone === "red"}
+                    />
                   </If>
                   <Label variant="small" tone={summaryTone(item()[0])}>
                     {props.summary(item()[0]).text}

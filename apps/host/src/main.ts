@@ -16,7 +16,10 @@ interface Flags {
   worktreesDir?: string | undefined;
   webDir?: string | undefined;
   tokenFile?: string | undefined;
+  checkout?: string | undefined;
   allowOrigins: string[];
+  /** `pnpm dev`: the host is started again on every change. */
+  dev: boolean;
   help: boolean;
   version: boolean;
 }
@@ -28,21 +31,32 @@ interface Flags {
  */
 const FORCE_MS = 30_000;
 
+/** A commit as a person names it. */
+const short = (commit: string): string => commit.slice(0, 7);
+
 const HELP = `Yuki host ${VERSION}: agents on runtimes (Claude Code, Codex, ...), in conversations.
+The host is started by its supervisor ("pnpm start"), which is what lets it update itself.
 
   --port <n>            the port to listen on (default ${DEFAULT_PORT}; 0 takes any free one)
   --host <addr>         the interface to listen on (default 127.0.0.1; beyond loopback the token gate is on)
   --data-dir <dir>      where everything is kept (default ~/.yuki)
   --worktrees-dir <dir> where the task worktrees and their dependency clones go (default <data-dir>/worktrees)
   --web-dir <dir>       a built web client to serve at / (default: apps/client/dist/<name> in this checkout)
+  --checkout <dir>      the working tree to check for updates (default: the one this host runs from)
   --allow-origin <url>  another origin that may open the socket (repeatable; the dev page's)
   --token-file <file>   the access token's file (default <data-dir>/access-token)
+  --dev                 under "pnpm dev": the checkout can be checked for updates, not updated
   --version
   --help`;
 
 /** The flags, or what was wrong with them. */
 function parse(argv: readonly string[]): Flags | string {
-  const flags: Flags = { allowOrigins: [], help: false, version: false };
+  const flags: Flags = {
+    allowOrigins: [],
+    dev: false,
+    help: false,
+    version: false,
+  };
   const words: Record<string, string> = {};
   const one = {
     "--port": "port",
@@ -51,6 +65,7 @@ function parse(argv: readonly string[]): Flags | string {
     "--worktrees-dir": "worktreesDir",
     "--web-dir": "webDir",
     "--token-file": "tokenFile",
+    "--checkout": "checkout",
   } as const;
   for (let at = 0; at < argv.length; at++) {
     const word = argv[at] ?? "";
@@ -60,6 +75,10 @@ function parse(argv: readonly string[]): Flags | string {
     }
     if (word === "--version" || word === "-v") {
       flags.version = true;
+      continue;
+    }
+    if (word === "--dev") {
+      flags.dev = true;
       continue;
     }
     const equals = word.indexOf("=");
@@ -85,7 +104,9 @@ function parse(argv: readonly string[]): Flags | string {
     worktreesDir: words.worktreesDir,
     webDir: words.webDir,
     tokenFile: words.tokenFile,
+    checkout: words.checkout,
     allowOrigins: flags.allowOrigins,
+    dev: flags.dev,
     help: flags.help,
     version: flags.version,
   };
@@ -136,7 +157,15 @@ async function main(): Promise<number> {
     ...(webDir === undefined ? {} : { webDir }),
     ...(parsed.tokenFile === undefined ? {} : { tokenFile: parsed.tokenFile }),
     allowOrigins: parsed.allowOrigins,
+    upgrade: {
+      dev: parsed.dev,
+      ...(parsed.checkout === undefined ? {} : { root: parsed.checkout }),
+      // The web client given is the person's own: an update does not build over it.
+      ...(parsed.webDir === undefined ? {} : { webDir: parsed.webDir }),
+    },
   });
+  // What the checkout was when this started: the disk may move under the process (an update).
+  const commit = await host.upgrade.commit();
   const everywhere = parsed.hostname === "0.0.0.0" || parsed.hostname === "::";
 
   let stopping: Promise<void> | undefined;
@@ -170,6 +199,7 @@ async function main(): Promise<number> {
   process.on("SIGHUP", stop);
   for (const line of startupLines({
     version: VERSION,
+    ...(commit === null ? {} : { commit: short(commit) }),
     url: host.url,
     port: host.port,
     dataDir: host.dataDir,

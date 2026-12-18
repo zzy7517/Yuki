@@ -4,14 +4,18 @@ import { signal, Storage, untracked } from "nsh";
 
 const activeInterval = 600;
 const idleInterval = 20_000;
-// The worker can wait two minutes for the new service, then two more for rollback, so a Host away
-// for five minutes is not normal: the restart screen says so then and offers another host. The
-// upgrade is only given up on (and the app goes back to reconnecting as usual) well after that.
+// The supervisor can wait two minutes for the new host, then two more for the way back, so a
+// Host away for five minutes is not normal: the update screen says so then. The upgrade is only
+// given up on (and the app goes back to reconnecting as usual) well after that.
 const restartWindow = 30 * 60_000;
+// The contract's (`UpgradePhase`, `UpgradeState` in `@eta/client-contracts`), written out: what
+// comes over plain HTTP is checked here, and a name either list lacks reads as a host without
+// the upgrade at all.
 const phases = [
-  "starting",
-  "downloading",
   "waiting",
+  "fetching",
+  "installing",
+  "building",
   "stopping",
   "backing-up",
   "restarting",
@@ -42,8 +46,9 @@ function isUpgradeStatus(value: unknown): value is UpgradeStatusView {
   );
 }
 
-// Browsers send the Host's same-origin session cookie. Native pairings use the
-// same bearer as their socket, and a redirect must not carry that credential away.
+// Browsers send the Host's same-origin session cookie when the Host is gated, and nothing when
+// it is not (the loopback host has no cookie and asks no token). A redirect must not carry a
+// credential away.
 async function readUpgradeStatus(
   address: HostAddress,
   signal: AbortSignal,
@@ -86,7 +91,7 @@ interface Probe {
 }
 
 function storageKey(address: HostAddress): string | undefined {
-  const key = `eta.upgrade-restart:${address.origin}`;
+  const key = `yuki.upgrade-restart:${address.origin}`;
   if (!address.token) return key;
   try {
     const fingerprint = crypto
@@ -104,6 +109,23 @@ export function createUpgradeWatch() {
   const status = signal<UpgradeStatusView>();
   const unreachable = signal(false);
   let current: Probe | undefined;
+  // The upgrade this app is following: the one it saw running, in this run of the app or as the
+  // page came back during it. Its end is kept apart (`outcome`): a status that ended long ago,
+  // read by the idle asking, is the Update page's to show and never a screen of its own.
+  let followed: string | undefined;
+  /** How the upgrade that was followed ended, until the user puts it away. */
+  const outcome = signal<UpgradeStatusView>();
+
+  function taken(next: UpgradeStatusView | undefined): void {
+    status.set(next);
+    if (next === undefined) return;
+    if (next.state === "running") {
+      if (followed !== next.id) outcome.set(undefined);
+      followed = next.id;
+    } else if (followed === next.id && followed !== undefined) {
+      outcome.set(next);
+    }
+  }
 
   function forget(probe: Probe) {
     if (probe.key) void Storage.removeItem(probe.key).catch(() => {});
@@ -128,7 +150,7 @@ export function createUpgradeWatch() {
       }
       probe.seenAt = hint.seenAt;
       probe.savedAt = hint.seenAt;
-      status.set(hint.status);
+      taken(hint.status);
       refresh();
     } catch {
       // A bad or unavailable preference must not interfere with connecting.
@@ -172,19 +194,19 @@ export function createUpgradeWatch() {
         previous?.state === "running" &&
         Date.now() - probe.seenAt >= restartWindow
       ) {
-        status.set(undefined);
+        taken(undefined);
         forget(probe);
       }
     } else {
       probe.answered = true;
       if (reply === "unknown") {
         probe.supported = false;
-        status.set(undefined);
+        taken(undefined);
         forget(probe);
       } else {
         probe.supported = true;
         probe.seenAt = Date.now();
-        status.set(reply.status ?? undefined);
+        taken(reply.status ?? undefined);
         if (reply.status?.state === "running")
           remember(probe, reply.status, previous);
         else if (probe.savedAt || !previous) forget(probe);
@@ -231,6 +253,8 @@ export function createUpgradeWatch() {
         }
       : undefined;
     status.set(undefined);
+    outcome.set(undefined);
+    followed = undefined;
     unreachable.set(false);
     if (current) {
       void restore(current);
@@ -238,5 +262,15 @@ export function createUpgradeWatch() {
     }
   }
 
-  return { status, unreachable, start, refresh };
+  return {
+    status,
+    unreachable,
+    start,
+    refresh,
+    /** The upgrade being followed, while there is one. */
+    following: () => followed,
+    outcome,
+    /** The user has seen how the followed upgrade ended. */
+    acknowledge: () => outcome.set(undefined),
+  };
 }

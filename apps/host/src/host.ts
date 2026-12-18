@@ -16,10 +16,11 @@
  */
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import type { Runtime } from "@botiverse/oar";
+import type { UpgradeBusy, UpgradeRemoteView } from "@eta/client-contracts";
 import { createAccess } from "./access";
 import { Agents } from "./agents";
 import { applyMigrations, type DB, loadMigrations, openDatabase } from "./db";
@@ -39,6 +40,14 @@ import {
 import { startMcp, type McpService } from "./mcp";
 import { Sessions } from "./sessions";
 import { type SkillsService, startSkills } from "./skills";
+import {
+  registerUpgrade,
+  remoteStanding,
+  supervisorFromEnv,
+  type UpgradeDirs,
+  type UpgradeTimings,
+  Upgrader,
+} from "./upgrade";
 import { PriceCatalog } from "./usage/pricing";
 import type { Timings } from "./ssh/connection";
 import { SshHosts, type RemoteHostOptions } from "./ssh/hosts";
@@ -48,6 +57,13 @@ export const VERSION = "0.1.0";
 
 /** The port the host listens on when none is given (eta's clients look for `8787`). */
 export const DEFAULT_PORT = 8788;
+
+/**
+ * The checkout the host runs from: the root of the working tree this file is in. It is what
+ * `/version` names and an update moves forward; a test hands in another.
+ */
+export const checkoutRoot = (): string =>
+  resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
 export interface HostOptions {
   /** Everything the host keeps is in this directory. */
@@ -106,6 +122,32 @@ export interface HostOptions {
         remote?: RemoteHostOptions | undefined;
       }
     | undefined;
+  /**
+   * The update of the checkout (`upgrade/`): whether this is `pnpm dev`, and what a test hands
+   * in for the supervisor and the directories. Left out, the checkout is this file's own, and
+   * the supervisor is the one the environment names (`supervisorFromEnv`).
+   */
+  upgrade?:
+    | {
+        /** The host runs under `pnpm dev`: an update can be checked, not started. */
+        dev?: boolean | undefined;
+        root?: string | undefined;
+        git?: string | undefined;
+        pnpm?: string | undefined;
+        /** As if the supervisor had started it: a test's stand-in for it. */
+        supervisor?: { url: string; token: string } | undefined;
+        timings?: Partial<UpgradeTimings> | undefined;
+        dirs?: UpgradeDirs | undefined;
+        /** What the hand-off ends in instead of the process ending: a test's. */
+        exit?: (() => Promise<void>) | undefined;
+        /** More for the environment of the programs run. */
+        env?: NodeJS.ProcessEnv | undefined;
+        /** The web client was given by hand (`--web-dir`): the person's own, which an update leaves alone. */
+        webDir?: string | undefined;
+        /** What a restart would end, as a test says: by default the runs and replies under way on this machine. */
+        busy?: (() => UpgradeBusy[]) | undefined;
+      }
+    | undefined;
 }
 
 export interface Host {
@@ -120,6 +162,8 @@ export interface Host {
   readonly product: Product;
   /** The SSH hosts (`ssh/hosts.ts`): their machines, and the remote program on them. */
   readonly ssh: SshHosts;
+  /** The update of the checkout (`upgrade/`): what it says, and the one under way. */
+  readonly upgrade: Upgrader;
   /**
    * The library of skills (`skills/`). Undefined when it could not be started: the host is up
    * all the same, and the library's page says the host has none.
@@ -127,7 +171,11 @@ export interface Host {
   readonly skills: SkillsService | undefined;
   /** How many clients are connected. */
   clients(): number;
-  /** Stop every reply and every run, let the runtimes go, close the port, and close the database. */
+  /**
+   * Stop every reply and every run, let the runtimes go, close the port, and close the database.
+   * An update under way is ended first, the checkout put back; asked of again, it is the same
+   * stop (the one under way), never a second.
+   */
   stop(): Promise<void>;
 }
 
@@ -140,6 +188,20 @@ export async function startHost(options: HostOptions): Promise<Host> {
     ((message: string) =>
       console.error(`${new Date().toISOString()} ${message}`));
   const hostname = options.hostname ?? "127.0.0.1";
+  // Read once, and out of the environment: the agents this host starts would else carry them.
+  const supervisor = supervisorFromEnv();
+  // The supervisor is told at once which process this is: a stop asks the host itself, as a pnpm
+  // that is a script (Corepack's `bin/pnpm.mjs`) ends at a signal without a word to the host.
+  if (supervisor !== undefined)
+    void fetch(new URL("/hello", supervisor.url), {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${supervisor.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ pid: process.pid }),
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => undefined);
   // What the pipe has to say. It is eta's, and says so: here it is this host's own. And a client
   // may follow a target this host does not have (a client lifted from eta follows Captain's, the
   // tasks' and the providers' before it knows): it is answered that the target is missing, which
@@ -309,6 +371,59 @@ export async function startHost(options: HostOptions): Promise<Host> {
   // were too, by the board when it registered, save those on SSH machines, which go on there and
   // are read again as the machines are linked.)
   product.recover();
+  // The update of the checkout (`upgrade/`), before the port: `/version` says what commit is
+  // running, read now, since the disk moves under this process during an update.
+  const upgrade: Upgrader = new Upgrader({
+    root: options.upgrade?.root ?? checkoutRoot(),
+    dataDir,
+    ...(options.upgrade?.dev === undefined ? {} : { dev: options.upgrade.dev }),
+    ...(options.upgrade?.git === undefined ? {} : { git: options.upgrade.git }),
+    ...(options.upgrade?.pnpm === undefined
+      ? {}
+      : { pnpm: options.upgrade.pnpm }),
+    ...(options.upgrade?.supervisor === undefined && supervisor === undefined
+      ? {}
+      : { supervisor: options.upgrade?.supervisor ?? supervisor }),
+    ...(options.upgrade?.timings === undefined
+      ? {}
+      : { timings: options.upgrade.timings }),
+    ...(options.upgrade?.dirs === undefined
+      ? {}
+      : { dirs: options.upgrade.dirs }),
+    ...(options.upgrade?.env === undefined ? {} : { env: options.upgrade.env }),
+    ...(options.upgrade?.webDir === undefined
+      ? {}
+      : { webDir: options.upgrade.webDir }),
+    warn,
+    busy: options.upgrade?.busy ?? (() => product.interruptible()),
+    // The remote program on each SSH host against the build this checkout has: as its connection
+    // says of it (a daemon of an older build kept for the sessions it has says so).
+    remotes: async (): Promise<UpgradeRemoteView[]> => {
+      const build = upgrade.remoteBuild();
+      return ssh.list().map((record) => {
+        const view = ssh.view(record);
+        const connection = view.connection;
+        return {
+          machineId: view.machineId,
+          name: view.name,
+          state: remoteStanding(
+            connection?.program,
+            connection?.remote?.version,
+            build,
+          ),
+        };
+      });
+    },
+    // The hand-off's end: the host's own stop, then the process'. A test hands in its own.
+    exit:
+      options.upgrade?.exit ??
+      (async () => {
+        await stop();
+        process.exit(0);
+      }),
+  });
+  registerUpgrade(wire, upgrade);
+  const commit = await upgrade.commit();
   // Uploads a draft never sent, and chunks a stop left behind: a look at startup, and the sweep's
   // own cut decides what is old enough (`DRAFT_ATTACHMENT_TTL`).
   void product.attachments
@@ -358,6 +473,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
   const site = createSite({
     ...(options.webDir === undefined ? {} : { dir: options.webDir }),
     version: VERSION,
+    ...(commit === null ? {} : { commit }),
+    // Whether an update is under way, or how the last one ended (`upgrade/status.ts`).
+    upgradeStatus: () => upgrade.status(),
     // The files messages carry are served by the module that keeps them (`attachments.ts`).
     attachments: { read: (id) => product.attachments.read(id) },
   });
@@ -379,6 +497,22 @@ export async function startHost(options: HostOptions): Promise<Host> {
     db.close();
     throw error;
   }
+  // The supervisor that started this host is told it is up, and what it runs: what an update's
+  // verification waits for. Not waited for, and not fatal when it cannot be told.
+  if (supervisor !== undefined)
+    void fetch(new URL("/ready", supervisor.url), {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${supervisor.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ commit, port: pipe.port }),
+      signal: AbortSignal.timeout(5_000),
+    }).catch((error: unknown) =>
+      warn(
+        `[upgrade] the supervisor could not be told the host is up: ${messageOf(error)}`,
+      ),
+    );
   // Now that the port is up, the disk is brought to agree with the library of skills: a link
   // the user took away is made again, a folder they put in its place is said. It is not waited
   // for, and it cannot fail the start: what could not be placed is on the view.
@@ -390,25 +524,21 @@ export async function startHost(options: HostOptions): Promise<Host> {
     hostname === "0.0.0.0" || hostname === "::" ? "127.0.0.1" : hostname;
   const url = `http://${shown.includes(":") ? `[${shown}]` : shown}:${pipe.port}`;
 
-  return {
-    port: pipe.port,
-    url,
-    dataDir,
-    token: access.token,
-    tokenFile: access.tokenFile,
-    store,
-    product,
-    ssh,
-    skills,
-    clients: () => pipe.clients,
-    async stop(): Promise<void> {
+  // The stop, once. Asked of again while under way (a signal twice, or the update's hand-off and
+  // a signal) it is the stop under way, never a second.
+  let stopping: Promise<void> | undefined;
+  const stop = (): Promise<void> =>
+    (stopping ??= (async () => {
       // The ssh first, and now: its masters are in sessions of their own (`ssh/run.ts`) and
       // nothing after this asks a machine anything (a run on one goes on there, `tasks/runner.ts`),
       // so however this process ends before the rest is done, they are down (`ssh/hosts.ts` takes
-      // them at `exit` too). Then the runs and the replies, so each keeps what it said and none
-      // is left going when the port closes; then the port, so nobody is left waiting on it.
+      // them at `exit` too). Then an update under way is ended where its step is and the checkout
+      // put back, which may take a while; then the runs and the replies, so each keeps what it
+      // said and none is left going when the port closes; then the port, so nobody is left
+      // waiting on it.
       product.channels.stop();
       ssh.halt();
+      await upgrade.halt();
       await product.tasks
         .detach()
         .catch((error: unknown) => warn(`[host] ${String(error)}`));
@@ -426,6 +556,20 @@ export async function startHost(options: HostOptions): Promise<Host> {
       product.dispose();
       wire.dispose();
       db.close();
-    },
+    })());
+
+  return {
+    port: pipe.port,
+    url,
+    dataDir,
+    token: access.token,
+    tokenFile: access.tokenFile,
+    store,
+    product,
+    ssh,
+    skills,
+    upgrade,
+    clients: () => pipe.clients,
+    stop,
   };
 }

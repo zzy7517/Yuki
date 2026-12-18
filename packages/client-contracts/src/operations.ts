@@ -30,6 +30,8 @@ import type {
   ProjectArgs,
   ProjectResults,
   SshHostResults,
+  UpgradeArgs,
+  UpgradeResults,
 } from "./product";
 import type { PlacesResults } from "./places";
 import type { SkillLibraryArgs, SkillLibraryResults } from "./skill-library";
@@ -230,6 +232,8 @@ export const OPERATION_ACTIONS = {
     "workspaceFor",
   ],
   taskWorkspace: ["status", "diff", "file", "tree", "save", "commit"],
+  /** The checkout the host runs from (`product.ts`): checked, brought forward, and ended. */
+  upgrade: ["check", "start", "cancel"],
   usage: ["refreshPricing", "setCustomPrice", "deleteCustomPrice"],
   workspaces: ["scan", "setSettings", "runNow", "remove"],
 } as const;
@@ -295,6 +299,7 @@ export interface OperationResults extends UnknownResults {
     setCustomPrice: CustomModelPrice;
     deleteCustomPrice: { removed: boolean };
   };
+  upgrade: UpgradeResults;
   workspaces: {
     scan: WorkspacesScanResult;
     setSettings: WorkspacesSetSettingsResult;
@@ -342,6 +347,7 @@ export interface OperationArgs extends UnknownArgs {
   sshHosts: SshHostArgs;
   tasks: TaskArgs;
   taskWorkspace: TaskWorkspaceArgs;
+  upgrade: UpgradeArgs;
   usage: UsageArgs;
   workspaces: WorkspaceArgs;
 }

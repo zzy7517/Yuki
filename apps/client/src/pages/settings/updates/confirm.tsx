@@ -1,0 +1,176 @@
+import type { UpgradeCheckView } from "@eta/client-contracts";
+import type { JSX } from "nsh";
+import { signal, View } from "nsh";
+import { row } from "../../../components";
+import { control, space, weight } from "../../../components/tokens";
+import { uiText } from "../../../i18n";
+import { useHost } from "../../../services/host";
+import { problemText } from "../../../services/problem-text";
+import { Button, Label, Modal } from "../../../ui";
+import { busyCounts, busyName, shortCommit } from "./view-model";
+
+/*
+ * The question before "Update and restart": what the restart would end on this computer, and
+ * the two ways on: wait for that work (the loud one), or restart over it now. What runs on SSH
+ * hosts goes on there, and is said so here.
+ */
+
+/** How many of the things a restart would end are named; the rest are counted. */
+const NAMED = 4;
+
+export function UpdateConfirm(props: {
+  view: UpgradeCheckView;
+  phone: boolean;
+  onClose: () => void;
+}) {
+  const host = useHost();
+  const busy = signal(false);
+  const problem = signal<string | undefined>(undefined);
+  const underWay = () => props.view.busy;
+  const counts = () => busyCounts(underWay());
+  const named = () => underWay().slice(0, NAMED);
+  const target = () => shortCommit(props.view.target);
+
+  async function start(force: boolean): Promise<void> {
+    if (busy()) return;
+    busy.set(true);
+    problem.set(undefined);
+    try {
+      await host.call<{ id: string }>("upgrade", "start", { force });
+      // The status file says `running` now: read it at once, and the app's own screen takes over.
+      host.refreshUpgrade();
+      props.onClose();
+    } catch (error) {
+      problem.set(problemText(error, host.names));
+    } finally {
+      busy.set(false);
+    }
+  }
+
+  const body = (): JSX.Element => (
+    <>
+      <If when={underWay().length > 0}>
+        <Label weight={weight.strong} variant="small">
+          {uiText("theRestartWouldStop")}
+        </Label>
+        <Each of={named()}>
+          {(item) => (
+            <Label variant="small" tone="mutedInk" lines={2}>
+              {busyName(item(), uiText)}
+            </Label>
+          )}
+        </Each>
+        <If when={underWay().length > named().length}>
+          <Label variant="small" tone="mutedInk">
+            {uiText("updateBusyCount", counts())}
+          </Label>
+        </If>
+      </If>
+      <Label variant="small" tone="muted">
+        {uiText("updateRemoteKeepsOn")}
+      </Label>
+      <Label variant="small" tone="muted">
+        {uiText("updateHostAway")}
+      </Label>
+      <Label variant="small" tone="muted">
+        {uiText("updateNothingLost")}
+      </Label>
+      <If when={problem()}>
+        <Label variant="small" tone="red">
+          {problem()}
+        </Label>
+      </If>
+    </>
+  );
+
+  const wait = (): JSX.Element => (
+    <Button
+      label={uiText("updateWhenTheyFinish")}
+      tone="primary"
+      size={props.phone ? control.touch : control.md}
+      busy={busy()}
+      onPress={() => void start(false)}
+    />
+  );
+  const now = (): JSX.Element => (
+    <Button
+      label={uiText("restartNow")}
+      tone={underWay().length > 0 ? "plain" : "primary"}
+      size={props.phone ? control.touch : control.md}
+      disabled={busy()}
+      onPress={() => void start(true)}
+    />
+  );
+  const cancel = (): JSX.Element => (
+    <Button
+      label={uiText("cancel")}
+      size={props.phone ? control.touch : control.md}
+      exit
+      disabled={busy()}
+      onPress={props.onClose}
+    />
+  );
+  return (
+    <Modal
+      title={uiText("updateConfirmTitle", { commit: target() })}
+      phone={props.phone}
+      sheet={props.phone}
+      plainSheetHeader={props.phone}
+      overPhoneNavigation
+      hideHeader={props.phone}
+      compact={!props.phone}
+      modalFocus
+      dismissible={!busy()}
+      onClose={props.onClose}
+    >
+      <If
+        when={props.phone}
+        else={
+          <View style={{ paddingTop: space[8], gap: space[8] }}>
+            {body()}
+            <View
+              style={{
+                ...row,
+                gap: space[8],
+                justifyContent: "flex-end",
+                paddingTop: space[12],
+              }}
+            >
+              {cancel()}
+              <If when={underWay().length > 0}>{wait()}</If>
+              {now()}
+            </View>
+          </View>
+        }
+      >
+        <View
+          style={{
+            ...row,
+            height: control.touch,
+            paddingLeft: space[16],
+            paddingRight: space[8],
+          }}
+        >
+          <Label style={{ flex: 1 }}>
+            {uiText("updateConfirmTitle", { commit: target() })}
+          </Label>
+        </View>
+        <View style={{ paddingHorizontal: space[16], gap: space[8] }}>
+          {body()}
+        </View>
+        {/* Cancel is first in the tree; drawn last (column-reverse), as the sheet draws it. */}
+        <View
+          style={{
+            padding: space[16],
+            gap: space[8],
+            flexDirection: "column-reverse",
+          }}
+        >
+          {cancel()}
+          <If when={underWay().length > 0}>{wait()}</If>
+          {now()}
+        </View>
+      </If>
+    </Modal>
+  );
+}

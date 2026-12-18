@@ -250,6 +250,8 @@ describe("the host's port, as a stranger and as someone let in", () => {
       expect(await version.json()).toEqual({
         name: "yuki",
         version: expect.any(String),
+        // The commit of the checkout this host runs from (the tests run in the working tree).
+        commit: expect.stringMatching(/^[0-9a-f]{40}$/),
       });
 
       // A socket with no token is refused before it is opened.

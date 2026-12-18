@@ -41,7 +41,7 @@ import { AgentCollaboration, type AgentRequest } from "./collab";
 import type { ConversationRecord } from "./conversations/store";
 import { dictate, validRecording } from "@yuki/runtimes";
 import { ThinRuntime } from "./ssh/runtimes";
-import type { DictationInput } from "@eta/client-contracts";
+import type { DictationInput, UpgradeBusy } from "@eta/client-contracts";
 import { readList, readSlash } from "./conversations/inventory";
 import {
   ChatTitles,
@@ -186,6 +186,11 @@ export interface Product {
   usage: UsageLedger;
   /** End the replies a process that went away left in flight, and say so where they were. */
   recover(): void;
+  /**
+   * What a stop of the host ends on this machine right now (`upgrade/`): the task runs and the
+   * replies under way here. Work on SSH hosts goes on there and is not listed.
+   */
+  interruptible(): UpgradeBusy[];
   /** The chat-platform accounts. Stopped before the replies, so a reply is not sent back as the host goes. */
   channels: { stop(): void };
   dispose(): void;
@@ -2624,6 +2629,32 @@ export function registerProduct(deps: ProductDeps): Product {
     usage,
     recover(): void {
       engine.recover();
+    },
+    interruptible(): UpgradeBusy[] {
+      const onThisMachine = (machineId: string | null): boolean =>
+        machineId === null || machineId === primary.id;
+      const tasksAtWork: UpgradeBusy[] = tasks.localRuns().flatMap((run) => {
+        const task = tasks.board.find(run.taskId);
+        return task === undefined
+          ? []
+          : [{ kind: "task" as const, name: task.title, number: task.number }];
+      });
+      // A reply of a task's own is its run's, counted above. One whose agent is on an SSH host
+      // goes on there: the host lets its session go and reads the rest when it is back.
+      const replies = engine.timeline
+        .active()
+        .filter((row) => row.author === "agent" && row.status !== "stopping")
+        .flatMap((row) => {
+          const conversation = engine.conversations.get(row.conversationId);
+          if (
+            conversation === undefined ||
+            conversation.taskId !== undefined ||
+            !onThisMachine(agents.get(row.agentId ?? "")?.machineId ?? null)
+          )
+            return [];
+          return [{ kind: "reply" as const, name: conversation.name }];
+        });
+      return [...tasksAtWork, ...replies];
     },
     channels,
     dispose(): void {

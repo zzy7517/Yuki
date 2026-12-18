@@ -1316,6 +1316,17 @@ export class Tasks {
   }
 
   /**
+   * The runs starting or going on this machine, which a stop of the host ends (`upgrade/`
+   * asks). Those on SSH hosts go on there through a stop, and are not here.
+   */
+  localRuns(): { taskId: string; machineId: string | null }[] {
+    return this.#runs
+      .open()
+      .filter((run) => !this.#runner.onAnotherMachine(run.machineId))
+      .map((run) => ({ taskId: run.taskId, machineId: run.machineId }));
+  }
+
+  /**
    * Show the board and answer its actions. What it returns takes both away, and stops the
    * archiver and the runner.
    */

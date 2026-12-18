@@ -83,11 +83,10 @@ function Fixture(props: { mode: string }) {
                 const status: UpgradeStatusView = {
                   id: "u-host",
                   state: "running",
-                  phase: "downloading",
+                  phase: "fetching",
                   from: "0.9.0",
                   to: "0.9.1",
                   startedAt: Date.now(),
-                  download: { received: 100_000_000, total: 200_000_000 },
                   log: [],
                 };
                 host.upgrade.set(status);

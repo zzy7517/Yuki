@@ -182,14 +182,14 @@ repository (the routines pages are the base for the scheduled work in `todo.md`,
 on again when a host serves it), so a search for "task" or "agent" lands in it: this is the list,
 with the key that keeps each part out.
 
-| Key           | What a host would have to serve        | What is left out                                                            | Where it is                                                                                                                                                                |
-| ------------- | -------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `captain`     | `captain.*`                            | Captain's card and page, its review, its share of Pending                   | `src/navigation/captain.tsx`, `src/navigation/captain-context-ring.tsx`, `src/pages/chat/captain-review.tsx`, parts of `src/pages/chat/{conversation,message,pending}.tsx` |
-| `routines`    | `routines.*`                           | The Routines section and its editor                                         | `src/pages/routines/` (9 files)                                                                                                                                            |
-| `plugins`     | `plugins.*`                            | The Plugins section, the market, the plugin and skill editors of eta's      | `src/pages/plugins/` (26 files), `src/pages/settings/plugins.tsx`, `src/pages/settings/agents/plugins.tsx`                                                                 |
-| `models`      | `providers.*`, `llm.*`                 | Model services, model sources, a provider's detail, an agent's model fields | `src/pages/settings/models/` (9 files), `src/i18n/messages/model-sources.ts`                                                                                               |
-| `upgrade`     | `upgrade.*`                            | Update, the host's and the app's                                            | `src/pages/settings/updates/` (11 files)                                                                                                                                   |
-| `attachments` | `conversations.attach`, `tasks.attach` | The shared composer and the task description editor                         | parts of `src/pages/chat/composer.tsx`, `src/pages/tasks/description-box.tsx`                                                                                              |
+| Key           | What a host would have to serve        | What is left out                                                                                                                   | Where it is                                                                                                                                                                |
+| ------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `captain`     | `captain.*`                            | Captain's card and page, its review, its share of Pending                                                                          | `src/navigation/captain.tsx`, `src/navigation/captain-context-ring.tsx`, `src/pages/chat/captain-review.tsx`, parts of `src/pages/chat/{conversation,message,pending}.tsx` |
+| `routines`    | `routines.*`                           | The Routines section and its editor                                                                                                | `src/pages/routines/` (9 files)                                                                                                                                            |
+| `plugins`     | `plugins.*`                            | The Plugins section, the market, the plugin and skill editors of eta's                                                             | `src/pages/plugins/` (26 files), `src/pages/settings/plugins.tsx`, `src/pages/settings/agents/plugins.tsx`                                                                 |
+| `models`      | `providers.*`, `llm.*`                 | Model services, model sources, a provider's detail, an agent's model fields                                                        | `src/pages/settings/models/` (9 files), `src/i18n/messages/model-sources.ts`                                                                                               |
+| `upgrade`     | `upgrade.*`                            | Update of the checkout the host runs from (its page and the screen of the update under way); the app updating itself was taken out | `src/pages/settings/updates/` (3 files), `src/app/upgrade-overlay.tsx`, `src/services/upgrade-watch.ts`                                                                    |
+| `attachments` | `conversations.attach`, `tasks.attach` | The shared composer and the task description editor                                                                                | parts of `src/pages/chat/composer.tsx`, `src/pages/tasks/description-box.tsx`                                                                                              |
 
 **MCP servers.** The host keeps one catalog (`mcp`, `src/pages/settings/mcp/`): a name, a stdio
 command or an http/sse URL, whether it is on, and which agents receive it. The page adds, edits,
@@ -271,8 +271,8 @@ migration, not a find and replace:
 - the `eta.*` storage keys of the client (`eta.language.v1`, …);
 - the header the phone app sends its token in (`X-Eta-Token`), which the host also reads;
 - `icon.iconset/`, `dmg/` and `dmg.json`, which are still eta's artwork and names;
-- the first-run and update flows of the native apps, which still name eta's host binary
-  (`eta-host`, `eta-bootstrap`) and eta's release channel.
+- the first-run flow of the native apps, which still names eta's host binary (`eta-host`,
+  `eta-bootstrap`).
 
 ### Ported into the host (`apps/host`)
 

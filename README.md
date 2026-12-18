@@ -53,7 +53,7 @@
 ```sh
 pnpm install
 pnpm build:web     # 打包网页客户端 → apps/client/dist/Yuki
-pnpm start         # 主机：http://127.0.0.1:8788 ，数据在 ~/.yuki
+pnpm start         # 主机（外面带一个监督进程）：http://127.0.0.1:8788 ，数据在 ~/.yuki
 ```
 
 在这台机器的浏览器里打开 **http://127.0.0.1:8788** 即可。人在别的机器上时见[从其他设备访问](#从其他设备访问)。
@@ -68,6 +68,24 @@ pnpm start         # 主机：http://127.0.0.1:8788 ，数据在 ~/.yuki
 | `--token-file <file>`  | 令牌文件；给了它，即使在回环地址上也要令牌                            |
 | `--web-dir <dir>`      | 要在 `/` 上提供的网页客户端，默认本仓库里 `apps/client/dist/<名字>`   |
 | `--allow-origin <url>` | 允许打开这条 WebSocket 的另一个来源（开发时客户端 dev server 的地址） |
+
+`pnpm start` 跑的是 `apps/host/supervisor.mjs`：它把主机作为子进程在终端前台运行（主机的输出照常打到终端，Ctrl-C 照常停），并在主机更新时负责重启它（见下面「更新」）。主机自己也可以直接起：`pnpm --filter @yuki/host serve`，只是这样起来的主机不能从页面更新。
+
+### 更新
+
+主机从这份检出里运行，网页客户端和远端程序也都从它打出来，所以更新就是把这份检出快进到它分支的上游。设置里有一节「更新」：写着当前在哪个提交、落后几个、都是些什么改动，一个「更新并重启」。不自动安装：启动一分钟后在后台检查一次，有更新只在设置入口点一个点。
+
+点「更新并重启」之后：
+
+1. 等在这台机器上正在跑的活（任务、写到一半的回复），默认最多 10 分钟；确认框里可以选「现在重启」。SSH 主机上的运行不受影响，重连后接着读。
+2. 拉取：`git fetch`，然后 `git merge --ff-only`。只快进，不合并、不变基。
+3. 装依赖：`pnpm install --frozen-lockfile`。
+4. 打包：网页客户端和远端程序打到各自旁边的 `.upgrade-next`，再用新代码跑一次主机的 `--version`。
+5. 主机自己停下；监督进程把新的构建换上、备份数据库（`<数据目录>/backups/`，留最近 3 份）、起新的主机，新主机 2 分钟内应答、报的提交号对得上再撑 5 秒才算成。新主机起不来就回到原来的提交和原来的数据库；回滚也失败时终端里写着旧提交、备份文件和要手动运行的命令。
+
+前四步里任何一步失败，旧主机一直在服务，检出回到原来的提交、依赖重装一遍。主机停下之后不能取消。进度写在 `<数据目录>/upgrade-status.json`，页面靠它画步骤。
+
+要求：这份检出一个分支上、有上游、没有未提交的改动、没有未推送的提交，主机由 `pnpm start` 启动。`pnpm dev`（改动即重启）下只能检查，不能更新；给了 `--web-dir` 时网页目录是你自己的，更新不动它，要自己重新打包。远端程序跟着一起换：主机重启后留着的 SSH 连接自己回来，那台机器上没有活着的会话就当场换成新的构建，有活就等下次连接。拉取用 git 自己的配置（你给 git 设的 `core.sshCommand` 照用），但不等你输密码：要密码的拉取直接失败。
 
 关于 nsh：客户端用 nsh `0.9.0` 构建。Linux x64 和 macOS（Apple 芯片、Intel）上如果机器没有 nsh，`scripts/nsh.mjs` 会从 nsh 的 release 下载固定版本到 `.tools/` 并校验 sha256；nsh 的 Linux 二进制需要 glibc 2.35，系统更旧时它在 Docker 容器里跑（`debian:trixie-slim`，只借用它的 C 库）。macOS 上的下载和校验核对过，构建本身还没有在 Mac 上跑过。其他平台按 nsh 自己的方式安装，或用 `NSH=<nsh 路径>` 指定。0.8 起原生端的 `WebSocket` 要 `nsh.json` 里开 `features: ["websocket"]`（客户端连主机就用它）；系统分享面板从 `nsh` 移到了 `nsh-extra` 这个 Rust nshm（`nsh add nsh-extra --features share`），本项目只做 TSX，所以保存的文件写进应用存储（`\${dataDir}/saved-files`），等原生打包接回来时再换成 `nsh-extra` 的 `Share`（见 `apps/client/src/services/file-saver.tsx` 的注释）。没有分享面板可以交付，手机和平板上就没有能取到文件的地方：那里的「保存文件」（消息里的文件）直接关掉了（`canSaveFiles()`），按一下只说一句不能保存。
 
@@ -121,7 +139,7 @@ pnpm dev:client                                 # 客户端 dev server → http:
 | 网页                                           | `pnpm build:web`                                     | 已验证，主机直接在 `/` 上提供                 |
 | iOS / Android / macOS / Windows / Linux / 鸿蒙 | `pnpm --filter @yuki/client package --target <目标>` | **未验证**：需要 Xcode / Android SDK 等工具链 |
 
-原生打包前还要补的事：eta 原脚本里给原生包做的暂存（各平台图标、签名、发布）没有移植，原稿在 `scripts/vendor/nsh-client.ts`；原生端的首次运行与更新流程仍指向 eta 的主机程序和发布渠道。在那之前，手机上用浏览器打开主机的网页地址即可（响应式布局）。
+原生打包前还要补的事：eta 原脚本里给原生包做的暂存（各平台图标、签名、发布）没有移植，原稿在 `scripts/vendor/nsh-client.ts`；原生端的首次运行流程仍指向 eta 的主机程序。在那之前，手机上用浏览器打开主机的网页地址即可（响应式布局）。
 
 ## 测试与检查
 
@@ -160,7 +178,7 @@ pnpm format         # dprint
 - **Mistral Vibe 经 ACP 接入，有几处和别的方式不同**：机器上要有 `vibe-acp`（用 `vibe` 装的时候就带着它；只有 `vibe` 没有它时，这一行报「这个构建没有 ACP」）。ACP 只能读工作区信任、不能授予：项目目录（或它里面的 worktree）不在用户的 `~/.vibe/trusted_folders.toml` 里时，那台机器上的 Vibe 会话不加载项目的 `.vibe/config.toml` 和项目 `AGENTS.md`——和用户自己在一个没信任的目录里跑 `vibe` 一样。模型与思考档来自 `session/new` 报的选项，报不出来就不列（自己不猜）。一个会话一个常驻子进程，空闲回收时先在协议里 `session/close` 再退出；同一个会话同一时刻只能被一个进程持有，主机被 `SIGKILL` 留下的锁下一次能自己解开。图片仍声明不收（`images: false`，主机不送，带图的输入适配器自己仍拒）。压缩事件、`session/set_title`、macOS/Windows 和别的版本都没验。
 - **上下文读数**：Claude Code 在带工具调用的回合里没有可用读数，成员行显示 N/A（与 eta 的行为一致）；单次调用的回合有读数。Mistral Vibe 每一步都报（`usage_update` 里的已用与窗口），所以它的回合也有读数。
 - **原生端**：没有打包验证，见上面「多端」。
-- **仍是 eta 的东西**：`eta://` 链接 scheme、客户端 `eta.*` 存储键、`X-Eta-Token` 请求头、`icon.iconset/` 与 `dmg*` 里的图标和名字、原生端的首次运行/更新流程。它们是线上格式或已存下的键，改名是一次迁移。
+- **仍是 eta 的东西**：`eta://` 链接 scheme、客户端 `eta.*` 存储键、`X-Eta-Token` 请求头、`icon.iconset/` 与 `dmg*` 里的图标和名字、原生端的首次运行流程。它们是线上格式或已存下的键，改名是一次迁移。
 - **改过一次名字**：包名、bundle id（`dev.yuki.client`）、数据目录 `~/.yuki`、库 `yuki.sqlite`、远端目录 `~/.yuki-remote` 和 `YUKI_*` 环境变量都是新的。旧机器用 `node scripts/migrate-to-yuki.mjs` 搬一次：`--dry-run` 先看它要动什么，主机停着再跑；两边都有同一个目录时它不合并，只报出来。已连过的 SSH 主机上的旧目录不用搬，下次连接把远端程序放进新目录，旧目录留给人自己删。库里记下的那台机器上的智能体家目录，主机启动时改写成 `~/.yuki-remote`。
 - **只有单主机、单用户**，没有部署方案（systemd、镜像）。
 - **界面字体随系统而变。** 拉丁字母是自带的 Geist（正文）和 JetBrains Mono（机器文本），各处一样；中文和 emoji 没有带，显示成各系统自己的字体。连字只在机器文本里开着（见「界面字体」）。这几份字体首次加载多出约 325 KB。打包后的目录 17.5 MB，其中大头是 nsh 运行时，浏览器只取压缩过的一份；内容带哈希的文件缓存一年。
