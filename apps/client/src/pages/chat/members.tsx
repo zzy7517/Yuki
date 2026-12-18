@@ -204,7 +204,7 @@ export function StewardMenu(props: {
     <MenuFrame
       scroll
       disabled={props.disabled}
-      align={inComposer() ? "end" : "start"}
+      align="start"
       onOpenChange={open.set}
       popupStyle={{
         width: menuWidth,
@@ -226,8 +226,8 @@ export function StewardMenu(props: {
             }
             style={{
               ...row,
-              height: props.phone ? control.touch : control.sm,
-              minWidth: 0,
+              height: props.phone ? control.touch : control.md,
+              minWidth: props.phone ? control.touch : 0,
               maxWidth: menuWidth,
               flexShrink: 1,
               paddingHorizontal: space[8],

@@ -19,9 +19,15 @@ for (const width of [1440, 834] as const) {
     expect(face.height).toBe(avatar.lg);
     // Each of the three members has its face in such a slot, the one without a session too.
     expect(app.count("id:member-face")).toBe(3);
-    // A member with no session has nothing to measure.
+    // A member with no session has nothing to measure; the composer also surfaces the active member's context.
     expect(app.texts()).toContain("no conversation with it yet");
-    expect(app.texts().filter((text) => /^\d+%$/.test(text))).toHaveLength(2);
+    expect(app.shows("id:participant-ada >> text:50%")).toBe(true);
+    expect(app.shows("id:participant-bo >> text:25%")).toBe(true);
+    expect(
+      app.shows("id:participant-cy >> text:no conversation with it yet"),
+    ).toBe(true);
+    expect(app.shows("id:composer-metric-context >> text:50%")).toBe(true);
+    expect(app.texts().filter((text) => /^\d+%$/.test(text))).toHaveLength(3);
   });
 }
 
