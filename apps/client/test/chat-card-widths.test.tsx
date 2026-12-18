@@ -90,7 +90,7 @@ test("draft and task cards stay aligned when chat width changes in Settings", as
     await app.press("label:Chat content width");
     await app.waitFor(`label:${choice}`);
     await app.press(`label:${choice}`);
-    await app.press("label:Close");
+    await app.press("id:settings-page >> label:Back");
     await app.waitFor("label:Task draft");
     assertAligned(app, taskCardLabel, expectedWidth);
   }
@@ -118,7 +118,7 @@ test("the status line hangs centered under the top bar, and its text is not cut"
   app.dispose();
 });
 
-test("classic windows change the frame without losing the chat or the settings dialog", async () => {
+test("classic windows change the frame without losing the chat or the settings page", async () => {
   const app = await open(fixture, {
     platform: "web",
     width: 1280,
@@ -130,16 +130,16 @@ test("classic windows change the frame without losing the chat or the settings d
   await app.press("label:Settings");
   await app.press("text:Appearance");
   await app.press("label:Windows XP");
-  await app.waitUntil(() => app.count("id:window-caption") === 2);
-  const current = "role:dialog >> label:Appearance";
-  const other = "role:dialog >> label:Notifications";
+  await app.waitUntil(() => app.count("id:window-caption") === 1);
+  const current = "id:settings-page >> label:Appearance";
+  const other = "id:settings-page >> label:Notifications";
   await app.hover(other);
   expect(app.accessibility(current)?.selected).toBe(true);
   expect(app.accessibility(other)?.selected).toBe(false);
   expect(app.layout(current)!.clipped).toBe(false);
   await app.press("label:Windows 98");
   expect(app.layout(current)!.clipped).toBe(false);
-  await app.press("label:Close");
+  await app.press("id:settings-page >> label:Back");
   await app.waitFor("label:Task draft");
   await app.waitUntil(() => app.count("id:window-caption") === 1);
   const bar = app.layout("id:window-caption")!;
@@ -163,11 +163,11 @@ test("classic windows change the frame without losing the chat or the settings d
   await app.press("id:window-caption >> label:Appearance");
   await app.waitFor("label:Mono");
   await app.press("label:Mono");
-  // Both the workspace caption and the dialog's caption leave with the classic skin.
+  // The workspace caption leaves with the classic skin.
   await app.waitUntil(() => app.count("id:window-caption") === 0);
-  expect(app.shows("label:Hide panel")).toBe(true);
-  await app.press("label:Close");
+  await app.press("id:settings-page >> label:Back");
   await app.waitFor("label:Task draft");
+  expect(app.shows("label:Hide panel")).toBe(true);
   expect(app.shows("id:eta-editor >> text:Keep this draft")).toBe(true);
   app.dispose();
 });
@@ -186,12 +186,12 @@ test("macOS keeps system controls when switching to classic skins and back", asy
     await app.waitFor(`label:${skin}`);
     await app.press(`label:${skin}`);
     await app.waitUntil(
-      () => app.count("id:window-caption") === (skin === "Mono" ? 0 : 2),
+      () => app.count("id:window-caption") === (skin === "Mono" ? 0 : 1),
     );
     expect(app.count("id:window-close")).toBe(0);
     expect(app.count("id:window-maximize")).toBe(0);
   }
-  await app.press("label:Close");
+  await app.press("id:settings-page >> label:Back");
   await app.waitFor("id:sidebar-mark");
   expect(app.count("id:window-caption")).toBe(0);
   expect(app.layout("id:sidebar-mark")!.clipped).toBe(false);

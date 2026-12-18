@@ -12,10 +12,9 @@ import {
   SmoothScroll,
 } from "../../components";
 import { onlyMode } from "../../components/palettes";
-import { classic, Skin } from "../../components/window-style";
 import { EmptyState } from "../../components/empty-state";
 import { ListSkeleton } from "../../components/loading-skeleton";
-import { CloseButton } from "../../components/navigation-buttons";
+import { createDismissable } from "../../ui/behaviors";
 import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
 import { control, icon, space } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
@@ -45,10 +44,6 @@ import {
   UpdateSettings,
 } from "./updates/update";
 
-/** The Settings dialog off phones: its own two-column layout, wider than a form. */
-const settingsDialogWidth = 768;
-const settingsDialogHeight = 576;
-
 export function Settings(
   props: AppearanceProps & {
     initial: SettingsSection;
@@ -63,7 +58,9 @@ export function Settings(
 ) {
   const host = useHost();
   const c = colors();
-  const skin = Skin();
+  const chrome = WindowChrome();
+  if (props.layout === "desktop")
+    createDismissable({ onDismiss: props.onClose });
   const text = useText();
   const sectionTitle = (name: SettingsSection) =>
     text(sections.find(([key]) => key === name)![2]);
@@ -303,23 +300,34 @@ export function Settings(
   );
   return (
     <If
-      when={props.layout !== "tablet"}
+      when={phone()}
       else={
-        <View style={{ ...grow, backgroundColor: c().canvas }}>
+        <View
+          testID="settings-page"
+          style={{ ...grow, backgroundColor: c().canvas }}
+        >
           <Header
             title={text("settings")}
-            layout="tablet"
+            layout={props.layout}
             background="canvas"
-            inset={space[16]}
+            inset={
+              props.layout === "desktop"
+                ? Math.max(space[16], chrome().trafficLights + space[8])
+                : space[16]
+            }
             leading={
               <Button
                 label={text("back")}
                 icon="arrowLeft"
-                iconOnly
+                iconOnly={props.layout === "tablet"}
                 tone="ghost"
                 iconSize={icon.md}
                 size={control.sm}
-                style={{ paddingHorizontal: 0 }}
+                style={
+                  props.layout === "tablet"
+                    ? { paddingHorizontal: 0 }
+                    : undefined
+                }
                 onPress={props.onClose}
               />
             }
@@ -330,43 +338,19 @@ export function Settings(
     >
       <Modal
         title={text("settings")}
-        phone={phone()}
-        phonePage={phone()}
-        hideHeader={phone() || !classic(skin())}
-        width={settingsDialogWidth}
-        height={phone() ? "100%" : settingsDialogHeight}
-        modalFocus
+        phone
+        phonePage
+        hideHeader
+        height="100%"
         onClose={props.onClose}
       >
-        <If
-          when={!phone() && !classic(skin())}
-          else={
-            <If when={phone() && !section()}>
-              <Header
-                title={text("settings")}
-                layout="phone"
-                onBack={props.onClose}
-                backIconSize={icon.md}
-              />
-            </If>
-          }
-        >
-          {/* The design's header: title at 11, a bare 16px X ending 11 from the edge. */}
+        <If when={!section()}>
           <Header
             title={text("settings")}
-            layout="desktop"
-            dialog
-            inset={space[12]}
-            end={space[12]}
-          >
-            <View style={grow} />
-            <CloseButton
-              size={control.sm}
-              iconSize={icon.md}
-              style={{ paddingHorizontal: 0 }}
-              onPress={props.onClose}
-            />
-          </Header>
+            layout="phone"
+            onBack={props.onClose}
+            backIconSize={icon.md}
+          />
         </If>
         {content()}
       </Modal>

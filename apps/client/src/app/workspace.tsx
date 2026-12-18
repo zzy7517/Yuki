@@ -14,6 +14,7 @@ import type { ChatWidth, Theme } from "../pages/settings/appearance";
 import type { SettingsSection } from "../pages/settings/overview";
 import {
   cleanup,
+  computed,
   effect,
   keymap,
   platform,
@@ -170,6 +171,10 @@ export function Workspace(props: {
         : "Agents"
       : undefined,
   );
+  // swapIn reads the layout while mounting the workspace. Only a breakpoint
+  // change should remount it and reset the current settings section.
+  const layout = computed(() => props.layout);
+  const desktopSettings = () => layout() === "desktop" && !!settings();
   // Classic chat uses one sidebar instead of a rail plus a separate chat
   // list: the project tree stays the classic windows' own. Keep the tablet
   // drawer and other pages' tablet navigation.
@@ -230,7 +235,7 @@ export function Workspace(props: {
   });
   const conversationWidth = () => chatColumnCap(props.chatWidth, narrowChat());
   const task = signal("");
-  const phone = () => props.layout === "phone";
+  const phone = () => layout() === "phone";
   const pane = passing();
   /**
    * On a desktop or a tablet the page, the chat or the task taking the place of another fades
@@ -832,7 +837,8 @@ export function Workspace(props: {
     if (id) open(id);
   }
   function navigate(next: Page) {
-    openTask("");
+    // Desktop settings cover the task. Back should return to it.
+    if (next !== "settings" || props.layout !== "desktop") openTask("");
     if (next === "settings") {
       showSettings();
       return;
@@ -1160,7 +1166,10 @@ export function Workspace(props: {
           <View
             style={{ ...grow, ...(framed() ? windowEdge(skin(), c()) : {}) }}
           >
-            <If when={framed()}>
+            <If when={framed() && desktopSettings()}>
+              <WindowCaption workspace win={win} title={PRODUCT} />
+            </If>
+            <If when={framed() && !desktopSettings()}>
               <WindowCaption
                 workspace
                 win={win}
@@ -1189,7 +1198,16 @@ export function Workspace(props: {
             >
               <ReconnectingBanner phone={phone()} onConnect={props.onConnect} />
             </If>
-            <View style={{ ...row, ...grow, alignItems: "stretch" }}>
+            {/* Keep the current page and its draft mounted for Back. */}
+            <View
+              accessibilityElementsHidden={desktopSettings()}
+              style={{
+                ...row,
+                ...grow,
+                alignItems: "stretch",
+                display: desktopSettings() ? "none" : "flex",
+              }}
+            >
               <If when={sidebar()}>
                 <DesktopSidebar
                   page={desktopRail() && settings() ? "settings" : page()}
@@ -1434,10 +1452,7 @@ export function Workspace(props: {
                       pointerEvents: settingsPush.leaving() ? "none" : "auto",
                       zIndex: paneOrder.settings,
                       left: props.layout === "tablet" ? sizes.rail : 0,
-                      top:
-                        props.layout === "tablet" && framed()
-                          ? captionHeight(skin())
-                          : 0,
+                      top: framed() ? captionHeight(skin()) : 0,
                       bottom: phoneTabs() ? sizes.phoneNav : 0,
                     }}
                   >
@@ -1577,7 +1592,11 @@ export function Workspace(props: {
                 );
               }}
             </If>
-            <If when={!islandInCaption() && !inlineStatus()}>{status()}</If>
+            <If
+              when={!desktopSettings() && !islandInCaption() && !inlineStatus()}
+            >
+              {status()}
+            </If>
             <If when={framed() && !nativeWindowControls ? win : undefined}>
               {(native) => <WindowResizeEdges win={native()} />}
             </If>

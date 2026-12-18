@@ -1068,7 +1068,7 @@ test("in Chinese", async () => {
   await app.waitFor("label:测试连接");
   for (const text of ["编辑…", "详情…", "移除…"])
     expect(app.texts()).toContain(text);
-  await app.press("label:box 的操作");
+  await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("label:移除…"));
 
   // The word ssh waits for, in Chinese too.

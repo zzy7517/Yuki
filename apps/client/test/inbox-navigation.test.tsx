@@ -108,6 +108,17 @@ test("on a desktop with the sidebar expanded a sidebar row opens the task page, 
   );
 });
 
+test("Back from desktop settings returns to the open task", async () => {
+  const app = await window(1440, 900, "default", "web");
+  await app.press(`id:desktop-sidebar >> ${rowA}`);
+  await app.waitUntil(() => showing(app, 481));
+  await app.press("label:Settings");
+  await app.waitFor("id:settings-page");
+  await app.press("id:settings-page >> label:Back");
+  await app.waitUntil(() => showing(app, 481));
+  app.dispose();
+});
+
 test("on a desktop with the sidebar collapsed, closing the task returns to the inbox", async () => {
   const app = await window(1440, 900);
   await app.press("label:Collapse sidebar");
