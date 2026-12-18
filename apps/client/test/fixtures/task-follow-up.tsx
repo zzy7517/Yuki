@@ -1,5 +1,5 @@
 import type { MessageView } from "@eta/client-contracts";
-import { mount, signal, UrlScheme, View, windowSize } from "nsh";
+import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { Button, Palette, palette, Screen } from "../../src/components";
 import { Skin } from "../../src/components/window-style";
 import { Conversation } from "../../src/pages/chat/conversation";
@@ -63,6 +63,8 @@ function Fixture() {
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
   const cache = createChatCache(host.address()!);
+  const deferred = url.includes("deferred");
+  const requests = signal(0);
   const offline = url.includes("offline");
   const saved = signal(false);
   const open = signal(!offline);
@@ -74,10 +76,23 @@ function Fixture() {
   } else cache.identify("fixture");
   host.chatCache = () => cache;
 
-  // The tool output saved on settlement pushes the first turn past the page byte limit.
+  // Model both old pages that shrink on settlement and new pages with a folded process.
   function publish(end: number, working = false) {
-    const first = url.includes("reopen") ? 6 : end >= 4 && !working ? 2 : 0;
+    const first = url.includes("reopen")
+      ? 6
+      : !deferred && end >= 4 && !working
+        ? 2
+        : 0;
     const messages = rows.slice(first, end);
+    if (deferred)
+      messages[1] = {
+        ...rows[1]!,
+        data: {
+          ...rows[1]!.data,
+          processDeferred: true,
+          process: [{ type: "tool", id: "call" }],
+        },
+      };
     if (working)
       messages[messages.length - 1] = {
         ...rows[3]!,
@@ -119,7 +134,39 @@ function Fixture() {
     args?: unknown,
   ): Promise<T> => {
     if (target === "conversations" && op === "history") {
-      const { beforeSeq } = args as { beforeSeq: number };
+      const { beforeSeq, aroundMessageId, limit, includeProcess } = args as {
+        beforeSeq: number;
+        aroundMessageId?: string;
+        limit?: number;
+        includeProcess?: boolean;
+      };
+      if (includeProcess && aroundMessageId === "m2" && limit === 1) {
+        requests.set(requests() + 1);
+        const full = rows[1]!;
+        return {
+          conversationId: chat,
+          hasMore: true,
+          messages: [
+            {
+              ...full,
+              revision:
+                url.includes("stale") && requests() === 1 ? 2 : full.revision,
+              data: {
+                ...full.data,
+                activity: [
+                  {
+                    id: "call",
+                    name: "inspect",
+                    input: {},
+                    status: "completed",
+                    output: "Configuration verified.",
+                  },
+                ],
+              },
+            },
+          ],
+        } as T;
+      }
       return {
         conversationId: chat,
         messages: rows.slice(beforeSeq - 3, beforeSeq - 1),
@@ -160,6 +207,9 @@ function Fixture() {
                 />
                 <Button label="Switch" onPress={() => open.set(!open())} />
               </View>
+              <If when={deferred}>
+                <Text>{`Process requests: ${requests()}`}</Text>
+              </If>
               <If when={open()}>
                 <Conversation
                   id={chat}

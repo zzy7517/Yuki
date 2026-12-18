@@ -89,6 +89,7 @@ import {
   senderWithRole,
   taskRoleLabel,
 } from "./task-role";
+import { createTaskProcess } from "./task-process";
 import { ProcessStep } from "./process-step";
 import { ReasoningPanel } from "./reasoning-panel";
 import { createReveal, hiddenUntilRevealed } from "./reveal";
@@ -354,6 +355,7 @@ function InsertedBlock(props: {
  * way to the whole run.
  */
 function TurnSteps(props: {
+  detail: ReturnType<typeof createTaskProcess>;
   pieces: RunFlowPiece[];
   phone: boolean;
   taskContext?: TaskRoleContext;
@@ -376,6 +378,7 @@ function TurnSteps(props: {
       plugins={props.plugins}
       segment={(segment) => (
         <TurnSegment
+          detail={props.detail}
           steps={() => segment().steps}
           onViewMore={props.onViewMore}
         />
@@ -721,13 +724,18 @@ function ProcessFlow(props: {
 }
 
 function TurnSegment(props: {
+  detail: ReturnType<typeof createTaskProcess>;
   steps: () => RunBlock[];
   onViewMore: () => void;
 }) {
   const c = colors();
   const line = () => callsLine(props.steps());
   return (
-    <Disclosure.Root>
+    <Disclosure.Root
+      onOpenChange={(open) => {
+        if (open) void props.detail.load();
+      }}
+    >
       <Disclosure.Trigger
         label={uiText("turnSteps")}
         style={{
@@ -750,27 +758,48 @@ function TurnSegment(props: {
       <Disclosure.Content
         style={{ gap: space[4], paddingVertical: space[4], ...grow }}
       >
-        <Each of={props.steps()} key={(step) => step.id}>
-          {(step) => <ProcessStep value={step()} />}
-        </Each>
-        <View
-          role="button"
-          accessibilityLabel={uiText("processViewMore")}
-          onPress={props.onViewMore}
-          hoverStyle={{ backgroundColor: c().selected }}
-          focusVisibleStyle={focusRing(c())}
-          style={{
-            ...row,
-            alignSelf: "flex-start",
-            minHeight: control.md,
-            paddingHorizontal: space[12],
-            cursor: "pointer",
-          }}
+        <If
+          when={props.detail.deferred()}
+          else={
+            <>
+              <Each of={props.steps()} key={(step) => step.id}>
+                {(step) => <ProcessStep value={step()} />}
+              </Each>
+              <View
+                role="button"
+                accessibilityLabel={uiText("processViewMore")}
+                onPress={props.onViewMore}
+                hoverStyle={{ backgroundColor: c().selected }}
+                focusVisibleStyle={focusRing(c())}
+                style={{
+                  ...row,
+                  alignSelf: "flex-start",
+                  minHeight: control.md,
+                  paddingHorizontal: space[12],
+                  cursor: "pointer",
+                }}
+              >
+                <Label variant="caption" tone="muted">
+                  {uiText("processViewMore")}
+                </Label>
+              </View>
+            </>
+          }
         >
-          <Label variant="caption" tone="muted">
-            {uiText("processViewMore")}
-          </Label>
-        </View>
+          <If
+            when={props.detail.loading()}
+            else={
+              <Button
+                label={uiText("retry")}
+                onPress={() => void props.detail.load()}
+              />
+            }
+          >
+            <Label variant="small" tone="muted">
+              {uiText("stepLoading")}
+            </Label>
+          </If>
+        </If>
       </Disclosure.Content>
     </Disclosure.Root>
   );
@@ -834,6 +863,7 @@ export function Message(props: {
   /** Downward-only minimum height reservation while the answer streams so height never jumps up. */
   const minAnswerHeight = signal(0);
   const item = () => props.item;
+  const detail = createTaskProcess(item);
   let action: ViewRef | undefined;
   let reply: ViewRef | undefined;
   effect(() => {
@@ -893,7 +923,7 @@ export function Message(props: {
   follow(target);
   const steps = () => {
     const id = target();
-    if (!id) return savedSteps(item());
+    if (!id) return savedSteps(detail.reply());
     const from = runFromOf(item().data);
     // The row says it is working before the runtime has taken the briefing, and says where the
     // run starts in the session only then. Until it does, the newest rows in the session are the
@@ -1623,6 +1653,7 @@ export function Message(props: {
               }
             >
               <TurnSteps
+                detail={detail}
                 pieces={pieces()}
                 phone={props.phone}
                 taskContext={props.taskContext}
@@ -2010,7 +2041,7 @@ export function Message(props: {
             session={memberSession()}
             agentId={item().agentId ?? ""}
             phone={props.phone}
-            reply={item()}
+            reply={detail.reply()}
             inserts={inserts()}
             taskContext={props.taskContext}
             onClose={() => process.set(false)}

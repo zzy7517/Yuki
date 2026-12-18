@@ -20,6 +20,7 @@ import type {
   BoardTaskView,
   ConversationResults,
   ConversationSummary,
+  HistoryResult,
   InboxResponse,
   InboxResults,
   InboxItemView,
@@ -2007,10 +2008,14 @@ describe("a task's run", () => {
     }
   });
 
-  it("keeps the original report in history when follow-up tools fill the live page", async () => {
+  it("keeps tool-heavy task replies together and loads the original process only on demand", async () => {
     const inspect = async (turn: ScriptedTurn) => {
       for (let i = 0; i < 24; i++)
-        await turn.tool("inspect", "{}", () => "测".repeat(4000));
+        await turn.tool(
+          "inspect",
+          JSON.stringify({ path: "config.json", body: "Only in details." }),
+          () => "测".repeat(4000),
+        );
     };
     const closing = latch();
     const followUp = latch();
@@ -2049,9 +2054,29 @@ describe("a task's run", () => {
         data: { taskRunId: first.id, taskReport: true },
       });
       expect(report.revision).toBeGreaterThan(active.revision);
-      expect(report.data.process).toEqual(
+      expect(report.data.processDeferred).toBe(true);
+      expect(JSON.stringify(report)).not.toContain("测".repeat(10));
+      expect(JSON.stringify(report)).not.toContain("Closing.");
+      expect(JSON.stringify(report)).not.toContain("Only in details.");
+      expect(JSON.stringify(report)).toContain("config.json");
+      const history = (args: object) =>
+        world.call<HistoryResult>("conversations", "history", {
+          conversationId: chat,
+          ...args,
+        });
+      const details = () =>
+        history({ aroundMessageId: report.id, limit: 1, includeProcess: true });
+      const full = (await details()).messages[0]!;
+      expect(full).toEqual(world.host.product.engine.timeline.get(report.id));
+      expect(full.data.process).toEqual(
         expect.arrayContaining([{ type: "text", text: "Closing." }]),
       );
+      expect(full.data.activity).toHaveLength(24);
+      expect(JSON.stringify(full)).toContain("测".repeat(4000));
+      expect(JSON.stringify(full)).toContain("Only in details.");
+      expect(
+        (await history({ aroundMessageId: report.id })).messages.at(-1),
+      ).toEqual(report);
       const before = world.timeline(conversation.id);
       await world.sendTask(made.id, { text: "Did you test?" });
       await runIs(world, made.id, "running", 1);
@@ -2059,23 +2084,24 @@ describe("a task's run", () => {
       followUp.open();
       await runIs(world, made.id, "completed", 1);
       const live = world.timeline(chat);
-      expect(live.map((row) => row.text)).toEqual(["Did you test?", "Yes."]);
-      const prior = world.host.product.views.history(chat, {
-        beforeSeq: live[0]!.seq,
-      });
-      expect(prior.messages.at(-1)).toEqual(report);
+      expect(live.slice(1).map((row) => row.text)).toEqual([
+        "Ready.",
+        "Did you test?",
+        "Yes.",
+      ]);
+      expect(live[1]).toEqual(report);
+      expect(
+        (await history({ beforeSeq: live[2]!.seq })).messages.at(-1),
+      ).toEqual(report);
+      expect((await details()).messages).toEqual([full]);
       await world.sendTask(made.id, { text: "What changed?" });
       await runIs(world, made.id, "completed", 2);
       expect(world.timeline(conversation.id)).toEqual(before);
       expect(ada.told).toHaveLength(3);
       await world.sendTask(made.id, { text: "Report again." });
       await runIs(world, made.id, "completed", 3);
-      const { views } = world.host.product;
-      const reopened = views.timeline(chat);
-      const older = views.history(chat, {
-        beforeSeq: reopened.messages[0]!.seq,
-      });
-      const rows = [...older.messages, ...reopened.messages];
+      const rows = (await history({})).messages;
+      expect((await details()).messages).toEqual([full]);
       expect(rows.slice(1).map((row) => row.text)).toEqual([
         "Ready.",
         "Did you test?",
@@ -2091,6 +2117,22 @@ describe("a task's run", () => {
       ]);
       expect(ada.told).toHaveLength(4);
       expect(kindsOf(world, made.id)).not.toContain("run_nudged");
+      // Task pages can carry over 512 KiB of actual text, but still page at 2 MiB.
+      const { engine, views } = world.host.product;
+      const append = () =>
+        engine.timeline.append({
+          conversationId: chat,
+          author: "user",
+          kind: "message",
+          text: "字".repeat(300_000),
+        });
+      const large = [append(), append(), append()];
+      expect(views.timeline(chat).messages.map((row) => row.id)).toEqual(
+        large.slice(1).map((row) => row.id),
+      );
+      expect(
+        views.history(chat, { beforeSeq: large[1]!.seq }).messages.at(-1)?.id,
+      ).toBe(large[0]!.id);
     } finally {
       closing.open();
       followUp.open();
