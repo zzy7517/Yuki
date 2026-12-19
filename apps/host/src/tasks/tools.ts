@@ -39,6 +39,7 @@ import type {
   TaskDependencyView,
   TaskDraftData,
   TaskRefView,
+  TaskVerificationSection,
 } from "@eta/client-contracts";
 import {
   archivedEntry,
@@ -69,6 +70,7 @@ import {
 } from "./proposals";
 import type { TaskRunner } from "./runner";
 import { executorOf, type TaskRecord } from "./store";
+import type { TaskVerifications } from "./verifications";
 
 /** The MCP server the task tools are served under: what a runtime builds its spellings from. */
 export const TOOLS_SERVER = "yuki";
@@ -81,6 +83,9 @@ export const TOOLS_SERVER = "yuki";
 interface TaskReadingDeps {
   board: Pick<TaskBoard, "find" | "detail" | "activity" | "list">;
   agentOf: (agentId: string) => { name: string } | undefined;
+  verificationOf?:
+    | ((taskId: string) => TaskVerificationSection | undefined)
+    | undefined;
 }
 
 /** What the tools need: the board's rules, the runner's, and a name for an agent. */
@@ -100,6 +105,9 @@ interface TaskToolDeps extends TaskReadingDeps {
     TaskRunner,
     "workingRunOf" | "requireGoing" | "submit" | "answer"
   >;
+  verifications?:
+    | Pick<TaskVerifications, "runChecks" | "sectionOf">
+    | undefined;
   agentOf: (agentId: string) => { name: string } | undefined;
   /**
    * Where a proposal goes: the conversation's timeline, as a draft the user confirms or, when the
@@ -384,7 +392,18 @@ export function readingTool(
           away === undefined
             ? ""
             : `\nArchived: ${away}. Changing or commenting on it brings it back onto the board.`;
-        return `${line(detail)}${archivedPart}\nWorks in ${where}.\n\n${detail.description}\n\n${graph.length === 0 ? "" : `${graph.join("\n\n")}\n\n`}Runs:\n${runs === "" ? "(none)" : runs}\n\nTimeline:\n${timeline}`;
+        const verification = deps.verificationOf?.(detail.id);
+        const showVerification =
+          verification !== undefined &&
+          (verification.configuredChecks.length > 0 ||
+            verification.history.length > 0);
+        const verificationPart = !showVerification
+          ? ""
+          : `\nVerification: [${verification.evaluation.status}] (${verification.evaluation.reason})` +
+            `${verification.evaluation.verifiedHead ? `, verified HEAD ${verification.evaluation.verifiedHead.slice(0, 12)}` : ""}` +
+            `${verification.evaluation.currentHead ? `, current HEAD ${verification.evaluation.currentHead.slice(0, 12)}` : ""}` +
+            `${verification.evaluation.clean === false ? " (dirty working tree)" : ""}`;
+        return `${line(detail)}${archivedPart}\nWorks in ${where}.${verificationPart}\n\n${detail.description}\n\n${graph.length === 0 ? "" : `${graph.join("\n\n")}\n\n`}Runs:\n${runs === "" ? "(none)" : runs}\n\nTimeline:\n${timeline}`;
       } catch (error) {
         return failure(error);
       }
@@ -795,6 +814,70 @@ function runTools(
     },
   };
 
+  const verify: HostTool = {
+    name: "verify_task",
+    description:
+      "Run the user-configured project verification checks in this task's workspace on the execution machine. " +
+      "Only checks configured by the user on the project can run; arbitrary commands and self-reported exit codes are refused.",
+    inputSchema: schema(
+      {
+        checkIds: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional ids of project-configured checks to run; omit to run all enabled checks.",
+        },
+      },
+      [],
+      true,
+    ),
+    async handler(input) {
+      try {
+        for (const key of Object.keys(input)) {
+          if (key !== "checkIds") {
+            throw new Error(
+              `verify_task only accepts checkIds configured on the project; "${key}" is refused (arbitrary commands and self-reported results are not accepted).`,
+            );
+          }
+        }
+        const run = workingRun();
+        runner.requireGoing(run, "verification was not run");
+        if (!deps.verifications) {
+          throw new Error(
+            "Independent verification is unavailable on this host.",
+          );
+        }
+        let checkIds: string[] | undefined;
+        if (input.checkIds !== undefined) {
+          if (
+            !Array.isArray(input.checkIds) ||
+            !input.checkIds.every((id) => typeof id === "string")
+          ) {
+            throw new Error("verify_task checkIds must be a list of strings");
+          }
+          checkIds = input.checkIds.map((id) => id.trim()).filter(Boolean);
+        }
+        const on = task();
+        const { section, batch } = await deps.verifications.runChecks({
+          taskId: on.id,
+          runId: run.id,
+          actor,
+          ...(checkIds === undefined ? {} : { checkIds }),
+        });
+        const lines = batch.records.map(
+          (rec) =>
+            `- ${rec.checkName}: ${rec.outcome}${rec.exitCode === null ? "" : ` (exit ${String(rec.exitCode)})`}${rec.changedDuringRun ? " [workspace changed during check]" : ""}${rec.after?.head ? ` at ${rec.after.head.slice(0, 12)}` : ""}${rec.summary ? `\n  ${rec.summary.replace(/\n/g, "\n  ")}` : ""}`,
+        );
+        return [
+          `Verification [${section.evaluation.status}] (${section.evaluation.reason}) for #${String(on.number)}:`,
+          ...lines,
+        ].join("\n");
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  };
+
   const finish: HostTool = {
     name: "finish_task",
     description:
@@ -811,11 +894,28 @@ function runTools(
           description:
             "Use in_review for completed work (default) or blocked for an external obstacle.",
         },
+        selfReportedChecks: {
+          type: "string",
+          description:
+            "Optional note of checks you ran yourself. Recorded only as executor self-report, never as independent verification; prefer verify_task when project checks are configured.",
+        },
       },
       ["summary"],
+      true,
     ),
     async handler(input) {
       try {
+        for (const key of Object.keys(input)) {
+          if (
+            key !== "summary" &&
+            key !== "status" &&
+            key !== "selfReportedChecks"
+          ) {
+            throw new Error(
+              `finish_task does not accept "${key}"; self-reported or arbitrary check fields cannot mark independent verification.`,
+            );
+          }
+        }
         const summary = stringOf(input, "summary");
         if (summary === undefined)
           throw new Error("finish_task needs a summary");
@@ -824,9 +924,20 @@ function runTools(
           throw new Error(
             `finish_task status is in_review or blocked, not ${JSON.stringify(input.status)}`,
           );
+        const selfReportedChecks = stringOf(input, "selfReportedChecks");
+        if (
+          input.selfReportedChecks !== undefined &&
+          selfReportedChecks === undefined
+        ) {
+          throw new Error("finish_task selfReportedChecks must be a string");
+        }
         const run = workingRun();
         runner.requireGoing(run, "there is nothing to report");
-        const said = await runner.submit(run.id, { summary, status });
+        const said = await runner.submit(run.id, {
+          summary,
+          status,
+          ...(selfReportedChecks === undefined ? {} : { selfReportedChecks }),
+        });
         // The report is in, so a question the run asked before it went on to finish the task is
         // over: the task is not waiting for the user any more (`R2` in `questions.ts`). Only
         // once the report is in: one that is refused leaves the question standing, since the task
@@ -848,6 +959,7 @@ function runTools(
     proposal(false),
     proposal(true),
     ask,
+    verify,
     finish,
   ];
 }

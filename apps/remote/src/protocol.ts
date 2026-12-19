@@ -61,6 +61,7 @@ import type {
   WorktreeRemoval,
 } from "@yuki/reposcan";
 import type { ProjectFilesOp } from "./project-files";
+import type { CheckRunResult } from "./check-runner";
 
 /** The protocol's major version: a daemon of another one is not spoken to. */
 export const PROTOCOL = 1;
@@ -314,6 +315,15 @@ export interface Methods {
       readonly limitMs?: number;
     },
     GitRun
+  >;
+  /** Run a user-configured project check command inside a task workspace on this machine. */
+  readonly "check.run": Method<
+    {
+      readonly command: string;
+      readonly cwd: string;
+      readonly timeoutMs?: number;
+    },
+    CheckRunResult
   >;
   /** A task's worktree on the machine, made by the rules the host applies here (`@yuki/reposcan`). */
   readonly "worktree.create": Method<

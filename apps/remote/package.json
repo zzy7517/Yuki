@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./protocol": "./src/protocol.ts",
+    "./check-runner": "./src/check-runner.ts",
     "./workspace-file": "./src/workspace-file.ts",
     "./project-files": "./src/project-files.ts",
     "./rust-acceleration": "./src/rust-acceleration.ts"

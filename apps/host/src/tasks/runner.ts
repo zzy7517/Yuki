@@ -73,6 +73,7 @@ import type { TaskBoard, TaskRuns } from "./board";
 import type { RunRecord, TaskRunStore } from "./runs";
 import { type Worktree, WorktreeFailure } from "./workspace";
 import type { WorkspaceCleanup } from "./cleanup";
+import type { TaskVerifications } from "./verifications";
 
 /** What a run says when the agent that is to execute the task is not in the registry. */
 function executorGoneText(task: {
@@ -146,6 +147,12 @@ interface TaskRunnerDeps extends ReportDelivery {
     WorkspaceCleanup,
     "releaseTask" | "run" | "taking" | "schedule"
   >;
+  verifications?:
+    | Pick<
+        TaskVerifications,
+        "recordSelfReport" | "afterSubmit" | "invalidateObservation"
+      >
+    | undefined;
   runs: TaskRunStore;
   agents: { get(agentId: string): AgentSnapshot | undefined };
   /** The files a comment carries, as its readers are told of them (`Attachments.tell`). */
@@ -702,6 +709,18 @@ export class TaskRunner implements TaskRuns {
     const executor: TaskActor = { kind: "agent", agentId: executorId };
     const summary = submission.summary.trim();
     if (summary === "") throw new Error("finish_task needs a summary");
+    if (
+      submission.selfReportedChecks !== undefined &&
+      submission.selfReportedChecks.trim() !== ""
+    ) {
+      await this.#deps.verifications?.recordSelfReport({
+        taskId: task.id,
+        runId: run.id,
+        agentId: executorId,
+        note: submission.selfReportedChecks,
+      });
+    }
+    await this.#deps.verifications?.afterSubmit(task.id).catch(() => undefined);
     this.#deps.board.report(task.id, run.id, summary, executor);
     // A manual plan takes its status from the children. A delegating Worker reports independently.
     const split = this.#deps.board.isPlan(task.id);
@@ -1231,6 +1250,7 @@ export class TaskRunner implements TaskRuns {
       where,
       started: () => {
         const cwd = where[0]!.cwd;
+        this.#deps.verifications?.invalidateObservation(task.id);
         runs.running(run.id);
         if (
           !reviewing &&

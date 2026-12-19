@@ -1,4 +1,5 @@
 import { ProjectDirectories } from "./directories";
+import { ProjectVerificationChecks } from "./verification-checks";
 import type {
   AgentView,
   BoardTaskStatus,
@@ -647,6 +648,15 @@ export function ProjectDetail(props: {
                 />
               </If>
             </View>
+          </RailSection>
+        </If>
+        <If when={host.can("tasks.verify") && project().kind === "project"}>
+          <RailSection
+            label={uiText("projectChecksSection")}
+            folded={isFolded("verificationChecks")}
+            onToggle={() => fold("verificationChecks")}
+          >
+            <ProjectVerificationChecks project={project()} phone={phone()} />
           </RailSection>
         </If>
         <RailSection

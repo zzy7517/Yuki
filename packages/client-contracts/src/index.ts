@@ -34,6 +34,7 @@ export * from "./task-order";
 export * from "./task-workspace";
 export * from "./tasks";
 export * from "./thinking";
+export * from "./verification";
 export * from "./workspaces";
 export type * from "./types";
 export { SERVICE_PROTOCOL } from "./types";

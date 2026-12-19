@@ -90,6 +90,8 @@ export function project(
     leaderAgentId: null,
     shareReports: false,
     rustAcceleration: "inherit",
+    verificationChecks: [],
+    verificationChecksVersion: 0,
     archived: false,
     description: "",
     directories: [directory],

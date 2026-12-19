@@ -21,6 +21,7 @@ import { usageMessages } from "./usage";
 import { inboxMessages } from "./inbox";
 import { islandMessages } from "./island";
 import { leaderMessages } from "./leader";
+import { verificationMessages } from "./verification";
 
 /**
  * The words of the client, one file per part of it. A key belongs to one of them:
@@ -51,6 +52,7 @@ export const messageGroups = [
   inboxMessages,
   islandMessages,
   leaderMessages,
+  verificationMessages,
 ] as const;
 
 /** A union of objects as the one object spreading each of them into it makes. */

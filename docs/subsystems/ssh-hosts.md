@@ -18,7 +18,7 @@
 
 1. 用户点连接。`SshHosts` 起一条没有命令的 `ssh -N` 主连接（`run.ts`）。要口令时经 askpass 问到页面上，答案不落盘。
 2. 连上之后 `deploy.ts` 按阶段把远端程序放到 `~/.yuki-remote/versions/`，核对哈希，再脱离这条 SSH 会话启动守护进程。
-3. 之后的目录、仓库和 worktree 由守护进程在那台机器上答，规则与本机同一份 `@yuki/reposcan`。
+3. 之后的目录、仓库、worktree 和任务验收检查（`check.run`，`apps/remote/src/check-runner.ts`）由守护进程在那台机器上答，git 与目录规则与本机同一份 `@yuki/reposcan`。
 4. 在那边建的智能体，会话在那边开。主机这边的 `ThinRuntime` 只转发，`--version` 和安装情况都在那边问。
 5. 点断开不打断正在跑的会话。主机自己停时先收掉它起的 ssh 主连接。
 
@@ -26,11 +26,11 @@
 
 - 参数以数组传给 `ssh`。远端脚本是 `sh -c` 加逐字引号。`ProxyCommand` 和 `Match exec` 仍会由登录 shell 在本机执行，所以只接受用户自己看得懂的配置。
 - 密码和私钥内容不写入主机状态，也不进日志。
-- 别的机器上的智能体不能进这台机器的项目（`agent_other_machine`）。主机没连着时不开工（`machine_offline`）。
+- 别的机器上的智能体不能进这台机器的项目（`agent_other_machine`）。主机没连着时不开工（`machine_offline`），已有的任务验证也会因无法确认远端工作区标为过期；尚未带上 `"check.run"` 能力的旧远端程序返回 `remote_unsupported`。
 - 远端程序的环境在守护进程里再探一次登录 shell，不把 SSH 会话变量带进去。
 
 ## 现有验证命令
 
 - 不起真 ssh 的：`apps/host/test/ssh.test.ts`、`ssh-connection.test.ts`、`ssh-agents.test.ts`、`ssh-remote.test.ts`（`pnpm test` 会跑到）。
 - 对着实验 sshd 的：`apps/host/test/ssh.lab.test.ts`、`ssh.remote.lab.test.ts`。没有 `YUKI_SSH_LAB` / `YUKI_REMOTE_LAB` 时跳过。
-- 远端程序自己：`apps/remote/test/`。
+- 远端程序自己：`apps/remote/test/`（含 `check-runner.test.ts`）。

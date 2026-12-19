@@ -4,9 +4,12 @@ import type {
   BoardTaskDetail,
   BoardTaskStatus,
   BoardTaskView,
+  TaskResults,
+  TaskVerificationSection,
 } from "@eta/client-contracts";
 import type { Layout } from "../../components";
-import { effect, signal } from "nsh";
+import { cleanup, effect, signal } from "nsh";
+import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { follow, useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
@@ -19,6 +22,74 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   const target = () => `tasks.${props.id}`;
   follow(target);
   const task = () => host.section<BoardTaskDetail>(target(), "task");
+  const verificationSection = () =>
+    host.section<TaskVerificationSection>(target(), "verification");
+  const localVerification = signal<TaskVerificationSection | undefined>(
+    undefined,
+  );
+  const verification = () => localVerification() ?? verificationSection();
+  const verifyingChecks = signal(false);
+
+  let alive = true;
+  cleanup(() => {
+    alive = false;
+  });
+
+  // Sync localVerification only when the host actually pushes a new verification section object.
+  let lastPushed: TaskVerificationSection | undefined;
+  effect(() => {
+    const pushed = verificationSection();
+    if (pushed && pushed !== lastPushed) {
+      lastPushed = pushed;
+      localVerification.set(undefined);
+    }
+  });
+
+  function refreshVerification() {
+    if (!host.can("tasks.verify")) return;
+    void host
+      .call<TaskResults["checkVerification"]>("tasks", "checkVerification", {
+        taskId: props.id,
+      })
+      .then(
+        (res) => {
+          if (alive) localVerification.set(res.verification);
+        },
+        () => undefined,
+      );
+  }
+
+  // Re-probe workspace state only when task identity, status, run status, updatedAt, or project check version changes.
+  let lastProbeKey = "";
+  effect(() => {
+    const current = task();
+    if (!current || !host.can("tasks.verify")) return;
+    const checksVer = verificationSection()?.projectChecksVersion ?? -1;
+    const key = `${props.id}:${current.status}:${current.runStatus ?? ""}:${String(current.updatedAt)}:${String(checksVer)}`;
+    if (key === lastProbeKey) return;
+    lastProbeKey = key;
+    refreshVerification();
+  });
+
+  async function runVerification(checkIds?: string[]) {
+    if (verifyingChecks() || !host.can("tasks.verify")) return;
+    verifyingChecks.set(true);
+    try {
+      const res = await host.call<TaskResults["verify"]>("tasks", "verify", {
+        taskId: props.id,
+        ...(checkIds ? { checkIds } : {}),
+      });
+      if (alive) localVerification.set(res.verification);
+    } catch (problem: unknown) {
+      showToast({
+        title: uiText("verificationFailedToast"),
+        body: problemText(problem, host.names),
+        tone: "red",
+      });
+    } finally {
+      if (alive) verifyingChecks.set(false);
+    }
+  }
 
   const load = useLoadState({
     targets: () => [target()],
@@ -125,6 +196,10 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   }
   return {
     task,
+    verification,
+    verifyingChecks,
+    refreshVerification,
+    runVerification,
     load,
     gone,
     retryStatus,

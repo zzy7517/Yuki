@@ -18,6 +18,10 @@ import type { ThinkingLevel } from "./data";
 import type { DaemonInstall } from "./link";
 import { OPERATION_ACTIONS } from "./operations";
 import type { RustAccelerationMode } from "./rust-acceleration";
+import type {
+  ProjectVerificationCheck,
+  ProjectVerificationCheckInput,
+} from "./verification";
 
 /* ------------------------------------------------------------------ views */
 
@@ -201,6 +205,13 @@ export interface ProjectView {
    * Absent from an older host.
    */
   rustAcceleration?: RustAccelerationMode;
+  /**
+   * User-configured trusted verification checks for tasks in this project.
+   * Absent from an older host.
+   */
+  verificationChecks?: ProjectVerificationCheck[];
+  /** Monotonic revision of `verificationChecks`; incremented whenever checks change. */
+  verificationChecksVersion?: number;
   /**
    * The project's main chat: the one a click on the project opens, with the Leader. Null until
    * its first message creates it. Absent from an older host.
@@ -1396,6 +1407,8 @@ export interface ProjectArgs {
     shareReports?: boolean;
     /** Project-level Rust build acceleration mode: inherit host setting, enable, or disable. */
     rustAcceleration?: RustAccelerationMode;
+    /** Replace the project's trusted verification checks; only user calls may modify this. */
+    verificationChecks?: ProjectVerificationCheckInput[];
   };
   createEmpty: { name: string; machineId?: string; leaderAgentId?: string };
   /**

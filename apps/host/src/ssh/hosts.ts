@@ -800,6 +800,58 @@ export class SshHosts {
     }
   }
 
+  /** Whether independent verification checks can run on this SSH machine right now. */
+  checkCapability(
+    machineId: string,
+  ): "ready" | "offline" | "remote_unsupported" {
+    const record = this.byMachine(machineId);
+    if (record === undefined) return "offline";
+    const link = this.#links.get(record);
+    if (link.status !== "connected") return "offline";
+    const program = link.program;
+    if (program === null) return "remote_unsupported";
+    return program.hello.capabilities.includes("check.run")
+      ? "ready"
+      : "remote_unsupported";
+  }
+
+  /** Run a user-configured project verification check inside a task workspace on the SSH machine. */
+  async runCheck(
+    machineId: string,
+    params: { command: string; cwd: string; timeoutMs: number },
+  ): Promise<import("@yuki/remote/check-runner").CheckRunResult> {
+    const record = this.requireMachine(machineId);
+    const link = this.#links.get(record);
+    if (link.status !== "connected") {
+      throw new Refusal(
+        "machine_offline",
+        "That SSH host is not connected right now.",
+        { machineId },
+      );
+    }
+    const program = link.program;
+    if (program === null || !program.hello.capabilities.includes("check.run")) {
+      throw new Refusal(
+        "remote_unsupported",
+        "The remote program on that SSH host does not support independent verification checks yet. Reconnect the SSH host to update it.",
+        { machineId },
+      );
+    }
+    try {
+      return await program.request(
+        "check.run",
+        params,
+        params.timeoutMs + 15_000,
+      );
+    } catch (error) {
+      const mapped = this.#unreached(error);
+      if (mapped instanceof Refusal && mapped.problem.code === "offline") {
+        throw new Refusal("machine_offline", mapped.message, { machineId });
+      }
+      throw mapped;
+    }
+  }
+
   /** Run the entire version check and write on the host that owns the file. */
   async workspace(machineId: string, op: WorkspaceOp): Promise<WorkspaceReply> {
     return (await this.#place(

@@ -27,6 +27,7 @@ import {
   usageText,
   useLiveRate,
 } from "./usage";
+import { VerificationBadge } from "./verification-view";
 
 /** A task's row in the phone's list and in the tablet's. */
 const phoneRowHeight = 56;
@@ -225,6 +226,22 @@ export function PhoneTaskList(props: {
                           >
                             {state()}
                           </Label>
+                          <If
+                            when={
+                              entry().status === "in_review" &&
+                              host.can("tasks.verify")
+                                ? entry().verification
+                                : undefined
+                            }
+                          >
+                            {(brief) => (
+                              <View
+                                style={{ marginLeft: space[8], flexShrink: 0 }}
+                              >
+                                <VerificationBadge brief={brief()} compact />
+                              </View>
+                            )}
+                          </If>
                         </View>
                       </View>
                       <PhoneRowEnd

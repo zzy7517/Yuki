@@ -1801,6 +1801,18 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             : { limitMs: Number(params.limitMs) }),
         }),
       ),
+    "check.run": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await services.checkRun({
+          command: String(params.command ?? ""),
+          cwd: String(params.cwd ?? ""),
+          ...(params.timeoutMs === undefined
+            ? {}
+            : { timeoutMs: Number(params.timeoutMs) }),
+        }),
+      ),
     "worktree.create": worktrees("worktree.create"),
     "worktree.remove": worktrees("worktree.remove"),
     "worktree.list": worktrees("worktree.list"),

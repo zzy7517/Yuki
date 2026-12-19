@@ -25,6 +25,7 @@ import type {
   PlaceListing,
   PlaceRef,
   PlaceResolved,
+  ProjectVerificationCheckInput,
   ProjectView,
   ThinkingLevel,
 } from "@eta/client-contracts";
@@ -1507,17 +1508,80 @@ export function registerProduct(deps: ProductDeps): Product {
       const archived = args.optionalBoolean("archived");
       const shareReports = args.optionalBoolean("shareReports");
       const rustAcceleration = args.optionalString("rustAcceleration");
+      const rawChecks = args.raw("verificationChecks");
+      let verificationChecks: ProjectVerificationCheckInput[] | undefined;
+      if (rawChecks !== undefined) {
+        if (!Array.isArray(rawChecks)) {
+          throw new TypeError(
+            "projects.update: verificationChecks must be a list",
+          );
+        }
+        verificationChecks = rawChecks.map((entry, index) => {
+          if (
+            typeof entry !== "object" ||
+            entry === null ||
+            Array.isArray(entry)
+          ) {
+            throw new TypeError(
+              `projects.update: verificationChecks[${String(index)}] must be an object`,
+            );
+          }
+          const rec = entry as Record<string, unknown>;
+          if (typeof rec.name !== "string") {
+            throw new TypeError(
+              `projects.update: verificationChecks[${String(index)}].name must be a string`,
+            );
+          }
+          if (typeof rec.command !== "string") {
+            throw new TypeError(
+              `projects.update: verificationChecks[${String(index)}].command must be a string`,
+            );
+          }
+          if (rec.id !== undefined && typeof rec.id !== "string") {
+            throw new TypeError(
+              `projects.update: verificationChecks[${String(index)}].id must be a string`,
+            );
+          }
+          if (rec.enabled !== undefined && typeof rec.enabled !== "boolean") {
+            throw new TypeError(
+              `projects.update: verificationChecks[${String(index)}].enabled must be a boolean`,
+            );
+          }
+          if (
+            rec.timeoutMs !== undefined &&
+            typeof rec.timeoutMs !== "number"
+          ) {
+            throw new TypeError(
+              `projects.update: verificationChecks[${String(index)}].timeoutMs must be a number`,
+            );
+          }
+          return {
+            ...(rec.id === undefined ? {} : { id: rec.id }),
+            name: rec.name,
+            command: rec.command,
+            ...(rec.enabled === undefined ? {} : { enabled: rec.enabled }),
+            ...(rec.timeoutMs === undefined
+              ? {}
+              : { timeoutMs: rec.timeoutMs }),
+          };
+        });
+      }
       const project = projects.update(id, {
         ...(name !== undefined ? { name } : {}),
         ...(description !== undefined ? { description } : {}),
         ...(archived !== undefined ? { archived } : {}),
         ...(shareReports !== undefined ? { shareReports } : {}),
         ...(rustAcceleration !== undefined ? { rustAcceleration } : {}),
+        ...(verificationChecks !== undefined ? { verificationChecks } : {}),
       });
       // Turned on: what was reported before is not news. Turned off, nothing more is told, and
       // what agents were already told is not taken back (`tasks/shared-reports.ts`).
       if (!before.shareReports && project.shareReports)
         settings.set(`reports.since.${project.id}`, deps.now?.() ?? Date.now());
+      if (
+        before.verificationChecksVersion !== project.verificationChecksVersion
+      )
+        tasks.notifyProjectVerification(project.id);
       projectMoved();
       return { project: projects.view(project) };
     }),

@@ -252,6 +252,8 @@ export const OPERATION_ACTIONS = {
     "removeDependency",
     "setSettings",
     "workspaceFor",
+    "verify",
+    "checkVerification",
   ],
   taskWorkspace: [
     "status",
@@ -514,6 +516,18 @@ export interface TaskArgs {
   };
   /** Where a task made here would work: its parent's or its conversation's own. */
   workspaceFor: { parent?: string; conversationId?: string };
+  /** Run user-configured project verification checks in the task's workspace(s). */
+  verify: {
+    taskId: string;
+    checkIds?: string[];
+    directoryId?: string;
+  };
+  /** Re-probe the task's workspace code state without running checks or modifying disk/db. */
+  checkVerification: {
+    taskId: string;
+    requiredCheckIds?: string[];
+    requireClean?: boolean;
+  };
 }
 
 /* ------------------------------------------------------------------ inbox */

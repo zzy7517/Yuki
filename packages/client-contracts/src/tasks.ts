@@ -22,6 +22,11 @@
  * `TaskStatus` already mean the session's todo items.
  */
 import type { AttachmentView, MessageView, TimelineSection } from "./product";
+import type {
+  TaskVerificationBatchView,
+  TaskVerificationBrief,
+  TaskVerificationSection,
+} from "./verification";
 
 /* ------------------------------------------------------------------ views */
 
@@ -252,6 +257,11 @@ export interface BoardTaskView {
    * without subtasks (and from an older host).
    */
   usageWithSubtasks?: TaskUsageBrief | null;
+  /**
+   * Summary of the task's independent verification state, for board cards, task rows, and pending
+   * review. Absent from an older host.
+   */
+  verification?: TaskVerificationBrief;
 }
 
 /** A task's usage, as a card or a list row says it. */
@@ -910,6 +920,11 @@ export interface TaskDetailSections {
    * not run, or its run made no steps. Read only. Absent from an older host.
    */
   steps?: TaskStepView[];
+  /**
+   * Independent verification status, configured project checks, and historical batches.
+   * Absent from an older host.
+   */
+  verification?: TaskVerificationSection;
 }
 
 /* ------------------------------------------------------------------ steps */
@@ -1072,4 +1087,12 @@ export interface TaskResults {
   attach: { attachment: AttachmentView | null };
   unattach: { removed: boolean };
   attachment: { contentType: string; data: string };
+  verify: {
+    task: BoardTaskDetail;
+    verification: TaskVerificationSection;
+    batch: TaskVerificationBatchView;
+  };
+  checkVerification: {
+    verification: TaskVerificationSection;
+  };
 }

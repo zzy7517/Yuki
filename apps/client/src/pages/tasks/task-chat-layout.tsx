@@ -12,6 +12,7 @@ import { StewardMenu } from "../chat/members";
 import { WorkspaceDock } from "../chat/workspace-dock";
 import { workspaceOf } from "../chat/workspace-policy";
 import { StatusSelect } from "./status-select";
+import { TaskVerificationBar } from "./verification-view";
 
 /** Keyed by conversation so a different task starts with its own workspace and panel state. */
 export function TaskChatLayout(props: {
@@ -70,100 +71,133 @@ export function TaskChatLayout(props: {
       .projects()
       .find((p) => p.id === task.projectId && p.kind === "project");
   };
+  const showVerificationBar = () => {
+    if (!host.can("tasks.verify")) return undefined;
+    const item = state.task();
+    const sec = state.verification();
+    if (!item || !sec) return undefined;
+    if (
+      item.status === "in_review" ||
+      sec.configuredChecks.length > 0 ||
+      sec.history.length > 0
+    ) {
+      return sec;
+    }
+    return undefined;
+  };
   const header = () => (
-    <View
-      testID="task-chat-context"
-      style={{
-        ...row,
-        gap: props.layout === "phone" ? space[4] : space[8],
-        paddingHorizontal: space[16],
-        paddingVertical: space[8],
-        borderBottomWidth: 1,
-        borderColor: c().border,
-      }}
-    >
-      <If
-        when={cancelledProject()}
-        else={
-          <>
-            <If when={state.executor()}>
-              {(agent) => <AgentFace id={agent().id} size={icon.md} />}
-            </If>
-            <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
-              {state.executor()?.name}
-            </Label>
-          </>
-        }
+    <>
+      <View
+        testID="task-chat-context"
+        style={{
+          ...row,
+          gap: props.layout === "phone" ? space[4] : space[8],
+          paddingHorizontal: space[16],
+          paddingVertical: space[8],
+          borderBottomWidth: 1,
+          borderColor: c().border,
+        }}
       >
-        {(project) => (
-          <StewardMenu
-            appearance="composer"
-            phone={state.phone()}
-            conversationId={state.task()?.executionConversationId ?? ""}
-            current={state.executor()?.id}
-            members={[]}
-            taskProject={project()}
-          />
-        )}
-      </If>
-      <Label
-        variant="caption"
-        mono={workspace().mono}
-        tone="muted"
-        lines={1}
-        style={{ flex: 1, minWidth: 0 }}
-      >
-        {workspace().label}
-      </Label>
-      <If when={!workspaceToRead()}>
-        <Label variant="caption" tone="muted" style={{ flexShrink: 1 }}>
-          {uiText("workspaceUnmade")}
+        <If
+          when={cancelledProject()}
+          else={
+            <>
+              <If when={state.executor()}>
+                {(agent) => <AgentFace id={agent().id} size={icon.md} />}
+              </If>
+              <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
+                {state.executor()?.name}
+              </Label>
+            </>
+          }
+        >
+          {(project) => (
+            <StewardMenu
+              appearance="composer"
+              phone={state.phone()}
+              conversationId={state.task()?.executionConversationId ?? ""}
+              current={state.executor()?.id}
+              members={[]}
+              taskProject={project()}
+            />
+          )}
+        </If>
+        <Label
+          variant="caption"
+          mono={workspace().mono}
+          tone="muted"
+          lines={1}
+          style={{ flex: 1, minWidth: 0 }}
+        >
+          {workspace().label}
         </Label>
-      </If>
-      <If when={state.task()}>
-        {(item) => (
-          <If
-            when={item().archivedAt}
-            else={
-              <>
-                <If when={!props.docked && workspaceToRead() !== undefined}>
+        <If when={!workspaceToRead()}>
+          <Label variant="caption" tone="muted" style={{ flexShrink: 1 }}>
+            {uiText("workspaceUnmade")}
+          </Label>
+        </If>
+        <If when={state.task()}>
+          {(item) => (
+            <If
+              when={item().archivedAt}
+              else={
+                <>
+                  <If when={!props.docked && workspaceToRead() !== undefined}>
+                    <Button
+                      label={uiText("workspacePanel")}
+                      icon="sidebar"
+                      iconOnly
+                      tone="ghost"
+                      size={control.md}
+                      iconSize={icon.md}
+                      iconTestID="task-workspace-toggle"
+                      expanded={workspaceOpen()}
+                      onPress={() => workspaceChosen.set(!workspaceOpen())}
+                    />
+                  </If>
+                  <StatusSelect
+                    item={item()}
+                    state={state}
+                    compact
+                    align="end"
+                  />
                   <Button
-                    label={uiText("workspacePanel")}
-                    icon="sidebar"
+                    label={uiText("archive")}
+                    icon="archive"
                     iconOnly
                     tone="ghost"
                     size={control.md}
-                    iconSize={icon.md}
-                    iconTestID="task-workspace-toggle"
-                    expanded={workspaceOpen()}
-                    onPress={() => workspaceChosen.set(!workspaceOpen())}
+                    onPress={() => state.archive.set(true)}
                   />
-                </If>
-                <StatusSelect item={item()} state={state} compact align="end" />
-                <Button
-                  label={uiText("archive")}
-                  icon="archive"
-                  iconOnly
-                  tone="ghost"
-                  size={control.md}
-                  onPress={() => state.archive.set(true)}
-                />
-              </>
-            }
-          >
-            <Button
-              label={uiText("unarchive")}
-              size={control.md}
-              onPress={() =>
-                void host.action(() =>
-                  host.call("tasks", "unarchive", { taskId: props.id }),
-                )
+                </>
               }
-            />
-          </If>
+            >
+              <Button
+                label={uiText("unarchive")}
+                size={control.md}
+                onPress={() =>
+                  void host.action(() =>
+                    host.call("tasks", "unarchive", { taskId: props.id }),
+                  )
+                }
+              />
+            </If>
+          )}
+        </If>
+      </View>
+      <If when={showVerificationBar()}>
+        {(sec) => (
+          <TaskVerificationBar
+            section={sec()}
+            phone={state.phone()}
+            archived={Boolean(state.task()?.archivedAt)}
+            runningAction={state.verifyingChecks()}
+            onRunChecks={(ids) => void state.runVerification(ids)}
+            onRefresh={() => state.refreshVerification()}
+          />
         )}
       </If>
-    </View>
+    </>
   );
 
   return (

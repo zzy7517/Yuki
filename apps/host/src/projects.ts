@@ -24,9 +24,16 @@
  * (`list`), so they come back when the host is added again.
  */
 import {
+  DEFAULT_CHECK_TIMEOUT_MS,
+  MAX_CHECK_COMMAND_LENGTH,
+  MAX_CHECK_NAME_LENGTH,
+  MAX_PROJECT_CHECKS,
   MAX_PROJECT_DESCRIPTION,
+  MAX_CHECK_TIMEOUT_MS,
   RUST_ACCELERATION_MODES,
   type ProjectDirectoryView,
+  type ProjectVerificationCheck,
+  type ProjectVerificationCheckInput,
   type ProjectView,
   type RustAccelerationMode,
 } from "@eta/client-contracts";
@@ -77,6 +84,12 @@ export interface ProjectRecord {
   shareReports: boolean;
   /** Project-level Rust build acceleration override: inherit host setting, enable, or disable. */
   rustAcceleration: RustAccelerationMode;
+  /** User-configured trusted verification checks for tasks in this project. */
+  verificationChecks: ProjectVerificationCheck[];
+  /** Monotonic version incremented whenever `verificationChecks` changes. */
+  verificationChecksVersion: number;
+  /** True when the stored `verification_checks` JSON could not be parsed cleanly (fail-closed). */
+  verificationChecksCorrupted?: boolean | undefined;
   archived: boolean;
   /** What the user wrote about the project, for the agents that work in it; "" is nothing. */
   description: string;
@@ -89,7 +102,7 @@ export interface ProjectRecord {
 }
 
 const COLUMNS =
-  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports, rust_acceleration";
+  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports, rust_acceleration, verification_checks, verification_checks_version";
 
 const DIRECTORY_COLUMNS = "id, machine_id, path, git, created_at, updated_at";
 
@@ -115,7 +128,143 @@ function directoryOf(row: Row): DirectoryRecord {
   };
 }
 
+function parseStoredChecks(raw: unknown): {
+  checks: ProjectVerificationCheck[];
+  corrupted: boolean;
+} {
+  if (raw === null || raw === undefined)
+    return { checks: [], corrupted: false };
+  if (typeof raw !== "string") return { checks: [], corrupted: true };
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return { checks: [], corrupted: true };
+    const checks: ProjectVerificationCheck[] = [];
+    for (const item of parsed) {
+      if (typeof item !== "object" || item === null || Array.isArray(item))
+        return { checks: [], corrupted: true };
+      const rec = item as Record<string, unknown>;
+      if (
+        typeof rec.id !== "string" ||
+        rec.id.trim() === "" ||
+        typeof rec.name !== "string" ||
+        rec.name.trim() === "" ||
+        typeof rec.command !== "string" ||
+        rec.command.trim() === ""
+      ) {
+        return { checks: [], corrupted: true };
+      }
+      const timeout =
+        typeof rec.timeoutMs === "number" &&
+        Number.isInteger(rec.timeoutMs) &&
+        rec.timeoutMs >= 500 &&
+        rec.timeoutMs <= MAX_CHECK_TIMEOUT_MS
+          ? rec.timeoutMs
+          : DEFAULT_CHECK_TIMEOUT_MS;
+      checks.push({
+        id: rec.id,
+        name: rec.name,
+        command: rec.command,
+        enabled: rec.enabled !== false,
+        timeoutMs: timeout,
+      });
+    }
+    return { checks, corrupted: false };
+  } catch {
+    return { checks: [], corrupted: true };
+  }
+}
+
+function normalizeChecksInput(
+  inputs: readonly ProjectVerificationCheckInput[],
+): ProjectVerificationCheck[] {
+  if (inputs.length > MAX_PROJECT_CHECKS) {
+    throw new Refusal(
+      "too_many_checks",
+      `A project can configure at most ${String(MAX_PROJECT_CHECKS)} verification checks.`,
+      { max: MAX_PROJECT_CHECKS },
+    );
+  }
+  const seenIds = new Set<string>();
+  return inputs.map((raw) => {
+    const name = raw.name.trim();
+    if (name === "")
+      throw new Refusal(
+        "check_name_required",
+        "Each verification check needs a name.",
+      );
+    if (name.length > MAX_CHECK_NAME_LENGTH)
+      throw new Refusal(
+        "check_name_too_long",
+        `A verification check name is at most ${String(MAX_CHECK_NAME_LENGTH)} characters.`,
+        { max: MAX_CHECK_NAME_LENGTH },
+      );
+    const command = raw.command.trim();
+    if (command === "" || command.includes("\u0000"))
+      throw new Refusal(
+        "check_command_required",
+        "Each verification check needs a command.",
+      );
+    if (command.length > MAX_CHECK_COMMAND_LENGTH)
+      throw new Refusal(
+        "check_command_too_long",
+        `A verification check command is at most ${String(MAX_CHECK_COMMAND_LENGTH)} characters.`,
+        { max: MAX_CHECK_COMMAND_LENGTH },
+      );
+    const givenId = raw.id?.trim();
+    if (givenId !== undefined && givenId.length > 80)
+      throw new Refusal(
+        "invalid_check_id",
+        "Verification check id is too long.",
+      );
+    const id = givenId && givenId !== "" ? givenId : newId();
+    if (seenIds.has(id))
+      throw new Refusal(
+        "duplicate_check_id",
+        `Duplicate verification check id: ${id}`,
+      );
+    seenIds.add(id);
+    const timeoutMs =
+      raw.timeoutMs === undefined ? DEFAULT_CHECK_TIMEOUT_MS : raw.timeoutMs;
+    if (
+      !Number.isInteger(timeoutMs) ||
+      timeoutMs < 1_000 ||
+      timeoutMs > MAX_CHECK_TIMEOUT_MS
+    ) {
+      throw new Refusal(
+        "invalid_check_timeout",
+        `Verification check timeout must be an integer between 1000 and ${String(MAX_CHECK_TIMEOUT_MS)} ms.`,
+      );
+    }
+    return {
+      id,
+      name,
+      command,
+      enabled: raw.enabled !== false,
+      timeoutMs,
+    };
+  });
+}
+
+function sameChecks(
+  left: readonly ProjectVerificationCheck[],
+  right: readonly ProjectVerificationCheck[],
+): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((a, index) => {
+    const b = right[index];
+    return (
+      b !== undefined &&
+      a.id === b.id &&
+      a.name === b.name &&
+      a.command === b.command &&
+      a.enabled === b.enabled &&
+      a.timeoutMs === b.timeoutMs
+    );
+  });
+}
+
 function recordOf(row: Row, directories: DirectoryRecord[]): ProjectRecord {
+  const parsedChecks = parseStoredChecks(row.verification_checks);
   return {
     id: row.id as string,
     machineId: row.machine_id as string,
@@ -129,6 +278,9 @@ function recordOf(row: Row, directories: DirectoryRecord[]): ProjectRecord {
       row.rust_acceleration === "disabled"
         ? row.rust_acceleration
         : "inherit",
+    verificationChecks: parsedChecks.checks,
+    verificationChecksVersion: Number(row.verification_checks_version ?? 0),
+    ...(parsedChecks.corrupted ? { verificationChecksCorrupted: true } : {}),
     archived: Number(row.archived) === 1,
     description: (row.description as string | null) ?? "",
     directories,
@@ -859,12 +1011,14 @@ export class Projects {
       archived?: boolean;
       shareReports?: boolean;
       rustAcceleration?: string;
+      verificationChecks?: readonly ProjectVerificationCheckInput[];
     },
   ): ProjectRecord {
     const current = this.require(id);
     if (
       change.shareReports !== undefined ||
-      change.rustAcceleration !== undefined
+      change.rustAcceleration !== undefined ||
+      change.verificationChecks !== undefined
     )
       this.#checkEditable(current);
     const requested = change.rustAcceleration;
@@ -874,6 +1028,14 @@ export class Projects {
         `rustAcceleration must be one of ${RUST_ACCELERATION_MODES.join(", ")}`,
       );
     }
+    const nextChecks =
+      change.verificationChecks === undefined
+        ? undefined
+        : normalizeChecksInput(change.verificationChecks);
+    const checksChanged =
+      nextChecks !== undefined &&
+      (current.verificationChecksCorrupted === true ||
+        !sameChecks(nextChecks, current.verificationChecks));
     const name = change.name?.trim();
     if (change.name !== undefined && name === "")
       throw new Refusal("name_required", "a project needs a name");
@@ -898,19 +1060,35 @@ export class Projects {
       next.description === current.description &&
       next.archived === current.archived &&
       shareReports === current.shareReports &&
-      rustAcceleration === current.rustAcceleration
+      rustAcceleration === current.rustAcceleration &&
+      !checksChanged
     )
       return current;
-    this.#store.run(
-      "UPDATE project SET name = ?, description = ?, archived = ?, share_reports = ?, rust_acceleration = ?, updated_at = ? WHERE id = ?",
-      next.name,
-      next.description,
-      next.archived ? 1 : 0,
-      shareReports ? 1 : 0,
-      rustAcceleration,
-      this.#now(),
-      id,
-    );
+    if (checksChanged && nextChecks !== undefined) {
+      this.#store.run(
+        "UPDATE project SET name = ?, description = ?, archived = ?, share_reports = ?, rust_acceleration = ?, verification_checks = ?, verification_checks_version = ?, updated_at = ? WHERE id = ?",
+        next.name,
+        next.description,
+        next.archived ? 1 : 0,
+        shareReports ? 1 : 0,
+        rustAcceleration,
+        JSON.stringify(nextChecks),
+        current.verificationChecksVersion + 1,
+        this.#now(),
+        id,
+      );
+    } else {
+      this.#store.run(
+        "UPDATE project SET name = ?, description = ?, archived = ?, share_reports = ?, rust_acceleration = ?, updated_at = ? WHERE id = ?",
+        next.name,
+        next.description,
+        next.archived ? 1 : 0,
+        shareReports ? 1 : 0,
+        rustAcceleration,
+        this.#now(),
+        id,
+      );
+    }
     return this.require(id);
   }
 
@@ -1271,6 +1449,8 @@ export class Projects {
           : null,
       shareReports: false,
       rustAcceleration: "inherit",
+      verificationChecks: [],
+      verificationChecksVersion: 0,
       archived: false,
       description: input.description,
       directories: [],
@@ -1358,6 +1538,8 @@ export class Projects {
       leaderAgentId: record.leaderAgentId,
       shareReports: record.shareReports,
       rustAcceleration: record.rustAcceleration,
+      verificationChecks: record.verificationChecks,
+      verificationChecksVersion: record.verificationChecksVersion,
       archived: record.archived,
       // Not yet asked reads as no: the answer comes with the next list.
       git: primary?.git === true,

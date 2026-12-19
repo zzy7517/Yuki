@@ -33,6 +33,7 @@ import type {
   TaskDependencyView,
   TaskRefView,
   TaskUsageBrief,
+  TaskVerificationBrief,
   TaskWaitView,
   TaskWorkspaceMode,
 } from "@eta/client-contracts";
@@ -155,6 +156,7 @@ interface TaskBoardDeps {
   usageBrief?:
     | ((taskId: string, includeSubtasks: boolean) => TaskUsageBrief | null)
     | undefined;
+  verificationBrief?: ((task: TaskRecord) => TaskVerificationBrief) | undefined;
   tasks: TaskStore;
   /** The files a comment carries: the ones it claims, and the ones it has already. */
   attachments: Attachments;
@@ -360,6 +362,9 @@ export class TaskBoard {
         const withSub = this.#deps.usageBrief(task.id, true);
         if (own !== null) view.usage = own;
         if (withSub !== null) view.usageWithSubtasks = withSub;
+      }
+      if (this.#deps.verificationBrief !== undefined) {
+        view.verification = this.#deps.verificationBrief(task);
       }
       return view;
     });
@@ -1568,6 +1573,9 @@ export class TaskBoard {
     const executionConversationId = this.#deps.chats.id(task.id);
     return {
       ...viewOf(task, graph),
+      ...(this.#deps.verificationBrief === undefined
+        ? {}
+        : { verification: this.#deps.verificationBrief(task) }),
       ...(executionConversationId ? { executionConversationId } : {}),
       description,
       ...(descriptionAttachments.length === 0

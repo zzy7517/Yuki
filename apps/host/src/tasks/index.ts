@@ -116,6 +116,7 @@ import { TaskRunner } from "./runner";
 import type { RunSessions } from "./conversation";
 import { gitHere } from "./workspace";
 import { taskTools, TOOLS_SERVER } from "./tools";
+import { TaskVerifications } from "./verifications";
 
 const run = promisify(execFile);
 
@@ -415,6 +416,7 @@ interface TasksDeps {
         | "noteMachine"
         | "probe"
         | "list"
+        | "checkCapability"
       >
     | undefined;
   /** The host's data directory. */
@@ -436,6 +438,7 @@ interface TasksDeps {
 
 export class Tasks {
   readonly board: TaskBoard;
+  readonly verifications: TaskVerifications;
   readonly #chats: TaskChats;
   readonly #deps: TasksDeps;
   readonly #isRepository: (path: string) => Promise<boolean>;
@@ -470,6 +473,24 @@ export class Tasks {
     const ssh = deps.ssh;
     // A session ended from the SSH host's page stops the run that works in it, as the user stopped it.
     ssh?.onStopSession((sessionId) => this.#runner.sessionEnded(sessionId));
+    this.verifications = new TaskVerifications({
+      store: deps.store,
+      tasks,
+      projects: deps.projects,
+      machineOf: deps.machineOf,
+      primaryMachineId: deps.primary.id,
+      ...(ssh === undefined
+        ? {}
+        : {
+            sshStanding: (machineId) => ssh.standing(machineId),
+            sshCheckCapability: (machineId) => ssh.checkCapability(machineId),
+          }),
+      onChange: (taskId) => {
+        deps.wire.pushNow("tasks");
+        deps.wire.pushNow(`tasks.${taskId}`);
+      },
+      ...(deps.now === undefined ? {} : { now: deps.now }),
+    });
     this.board = new TaskBoard({
       chats: this.#chats,
       store: deps.store,
@@ -480,6 +501,7 @@ export class Tasks {
           includeSubtasks,
           deps.pricing,
         ),
+      verificationBrief: (task) => this.verifications.briefOf(task),
       tasks,
       runs,
       conversations: deps.conversations,
@@ -510,8 +532,10 @@ export class Tasks {
       settled: () => this.#runner.pump(),
       hasChildren: (taskId) => tasks.hasChildren(taskId),
       letGo: (taskId) => deps.sessions.letGoTask(taskId),
-      clearWorktree: (taskId, directoryId) =>
-        tasks.clearWorktree(taskId, directoryId),
+      clearWorktree: (taskId, directoryId) => {
+        tasks.clearWorktree(taskId, directoryId);
+        this.verifications.invalidateObservation(taskId);
+      },
       settings: deps.settings,
       store: deps.store,
       localRoot: deps.worktreesDir,
@@ -553,6 +577,7 @@ export class Tasks {
       // Handed the worktrees' cleanup as it is built: a finished task's worktree is the rules'
       // to take away, not this file's (`runner.ts`).
       cleanup: this.#cleanup,
+      verifications: this.verifications,
       runs,
       agents: deps.agents,
       attachments: deps.attachments,
@@ -1209,6 +1234,7 @@ export class Tasks {
       board: this.board,
       agentOf: (id: string) => this.#deps.agents.get(id),
       proposals: this.#proposals,
+      verificationOf: (id: string) => this.verifications.sectionOf(id),
     };
     const taskId = conversation?.taskId;
     const tools = taskId
@@ -1216,6 +1242,7 @@ export class Tasks {
           {
             ...shared,
             runner: this.#runner,
+            verifications: this.verifications,
             questions: this.#questions,
             agentNamed: (name) => this.#agentNamed(name),
             proposalConversation: (id, agent, subtask) =>
@@ -1339,6 +1366,15 @@ export class Tasks {
       wire.push(`tasks.${id}`);
     }
     wire.push("tasks");
+  }
+
+  /** Push updated verification views when a project's configured checks change. */
+  notifyProjectVerification(projectId: string): void {
+    const wire = this.#deps.wire;
+    for (const task of this.board.list({ archived: "include" })) {
+      if (task.projectId === projectId) wire.pushNow(`tasks.${task.id}`);
+    }
+    wire.pushNow("tasks");
   }
 
   /** Push updated usage to the board and every task target (after catalog refresh or custom price change). */
@@ -1502,6 +1538,7 @@ export class Tasks {
         activity: () => board.activity(id),
         usage: () =>
           computeTaskUsage(this.#deps.store, id, true, this.#deps.pricing),
+        verification: () => this.verifications.sectionOf(id)!,
       });
       shown.set(id, () => {
         closeTask();
@@ -1542,6 +1579,22 @@ export class Tasks {
         },
         { eager: true },
       ),
+      ...(this.#deps.ssh === undefined
+        ? []
+        : [
+            this.#deps.ssh.onChange(() => {
+              wire.push("tasks");
+              for (const task of board.list({ archived: "include" })) {
+                const project =
+                  task.projectId == null
+                    ? undefined
+                    : this.#deps.projects.get(task.projectId);
+                if (project && !this.#onThisHost(project.machineId)) {
+                  wire.push(`tasks.${task.id}`);
+                }
+              }
+            }),
+          ]),
       board.onChange(({ taskId, kind }) => {
         if (kind === "created") show(taskId, "new");
         if (kind === "removed") {
@@ -2063,6 +2116,58 @@ export class Tasks {
         },
       ),
 
+      op(
+        wire,
+        "tasks",
+        "verify",
+        async (args): Promise<TaskResults["verify"]> => {
+          const taskId = args.string("taskId");
+          const rawCheckIds = args.raw("checkIds");
+          const checkIds =
+            rawCheckIds === undefined ? undefined : args.strings("checkIds");
+          const directoryId = args.optionalString("directoryId");
+          const { section, batch } = await this.verifications.runChecks({
+            taskId,
+            actor: USER,
+            ...(checkIds === undefined ? {} : { checkIds }),
+            ...(directoryId === undefined ? {} : { directoryId }),
+          });
+          const detail = board.detail(taskId);
+          if (detail === undefined) {
+            throw new Refusal("unknown_task", `no task is ${taskId}`, {
+              id: taskId,
+            });
+          }
+          return {
+            task: detail,
+            verification: section,
+            batch,
+          };
+        },
+        { unordered: true },
+      ),
+
+      op(
+        wire,
+        "tasks",
+        "checkVerification",
+        async (args): Promise<TaskResults["checkVerification"]> => {
+          const taskId = args.string("taskId");
+          const rawRequired = args.raw("requiredCheckIds");
+          const requiredCheckIds =
+            rawRequired === undefined
+              ? undefined
+              : args.strings("requiredCheckIds");
+          const requireClean = args.optionalBoolean("requireClean");
+          const verification = await this.verifications.evaluateLive(taskId, {
+            ...(requiredCheckIds === undefined ? {} : { requiredCheckIds }),
+            ...(requireClean === undefined ? {} : { requireClean }),
+          });
+          return { verification };
+        },
+        { unordered: true },
+      ),
+
       // The worktrees of every machine and the rules that take them away (`cleanup.ts`). Eager, so
       // a page draws the list and the settings from `hello`; what a worktree holds is asked by a
       // scan (`workspaces.scan`), which pushes the list as each machine answers.
@@ -2179,27 +2284,36 @@ export class Tasks {
           this.#workspacePanel.tree(workspaceOwner(args), panelDirectory(args)),
       ),
 
-      op(wire, "taskWorkspace", "save", (args) => {
+      op(wire, "taskWorkspace", "save", async (args) => {
         const text = args.optionalString("text");
         if (text === undefined) throw new Refusal("bad_args", "Missing text");
-        return this.#workspacePanel.save(
-          workspaceOwner(args),
+        const owner = workspaceOwner(args);
+        const saved = await this.#workspacePanel.save(
+          owner,
           args.string("path"),
           args.string("version"),
           text,
           panelDirectory(args),
         );
+        if (typeof owner === "string") {
+          void this.verifications.evaluateLive(owner).catch(() => undefined);
+        }
+        return saved;
       }),
       op(
         wire,
         "taskWorkspace",
         "commit",
-        (args): Promise<TaskWorkspaceResults["commit"]> =>
-          this.#workspacePanel.commit(
-            args.string("taskId"),
+        async (args): Promise<TaskWorkspaceResults["commit"]> => {
+          const taskId = args.string("taskId");
+          const committed = await this.#workspacePanel.commit(
+            taskId,
             args.string("message"),
             panelDirectory(args),
-          ),
+          );
+          void this.verifications.evaluateLive(taskId).catch(() => undefined);
+          return committed;
+        },
       ),
 
       // The user answers a question a task's executor asked. What it means for the task and for

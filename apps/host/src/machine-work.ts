@@ -16,6 +16,10 @@ import {
   type WorkspaceOp,
   type WorkspaceReply,
 } from "@yuki/remote/workspace-file";
+import {
+  runVerificationCheck,
+  type CheckRunResult,
+} from "@yuki/remote/check-runner";
 import type { MachinePlaceOp } from "@eta/client-contracts";
 import type { PathRules } from "@eta/places";
 import type { NestedScan } from "@eta/client-contracts";
@@ -115,6 +119,14 @@ export interface Machine {
    * machine whose own program fills a worktree as it makes it.
    */
   deps(wanted: DepsWanted): Promise<void>;
+  /** Whether independent verification checks can run on this machine right now. */
+  checkCapability?(): "ready" | "offline" | "remote_unsupported";
+  /** Run a user-configured project verification check inside a task workspace on this machine. */
+  runCheck?(input: {
+    command: string;
+    cwd: string;
+    timeoutMs: number;
+  }): Promise<CheckRunResult>;
 }
 
 /** The machine an id names, as a rule asks it (`machineAt`). */
@@ -201,6 +213,8 @@ function here(deps: MachineDeps): Machine {
         warn: deps.warn,
       });
     },
+    checkCapability: () => "ready",
+    runCheck: (input) => runVerificationCheck(input),
   };
 }
 
@@ -308,5 +322,7 @@ function there(
     // The program makes the worktree and fills it before it answers (`ssh/hosts.ts`,
     // `worktree`), by the same rules and in its own time.
     deps: async () => undefined,
+    checkCapability: () => ssh.checkCapability(machineId),
+    runCheck: (input) => ssh.runCheck(machineId, input),
   };
 }

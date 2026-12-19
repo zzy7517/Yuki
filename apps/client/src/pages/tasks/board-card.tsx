@@ -28,6 +28,7 @@ import {
 } from "./facts";
 import { progressColor, SubtreeGlyph, TaskGlyph, tones } from "./status";
 import { UsageLine } from "./usage";
+import { VerificationBadge } from "./verification-view";
 
 export function BoardCard(props: {
   task: BoardTaskView;
@@ -327,6 +328,19 @@ export function BoardCard(props: {
           <Label lines={4} weight={weight.medium}>
             {props.task.title}
           </Label>
+          <If
+            when={
+              !isParent() &&
+              props.task.status === "in_review" &&
+              host.can("tasks.verify")
+                ? props.task.verification
+                : undefined
+            }
+          >
+            {(brief) => (
+              <VerificationBadge brief={brief()} compact={tablet()} />
+            )}
+          </If>
           <If when={isParent()}>
             <View style={{ ...row, gap: space[2], height: space[4] }}>
               <Each of={children()} key={(task) => task.id}>

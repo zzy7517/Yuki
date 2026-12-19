@@ -3590,6 +3590,7 @@ describe("the host's tools", () => {
         "list_tasks",
         "message_worker",
         "update_task",
+        "verify_task",
       ]);
       expect(said.slice(1)).toEqual([
         {

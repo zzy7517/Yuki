@@ -7,6 +7,8 @@ export interface Submission {
   summary: string;
   /** Where the task goes: to review (the work is done) or `blocked` (the user must act). */
   status: Extract<TaskRecord["status"], "in_review" | "blocked">;
+  /** Optional executor self-report of checks it claims to have run (never treated as independent verification). */
+  selfReportedChecks?: string | undefined;
 }
 
 export interface ReportDelivery {

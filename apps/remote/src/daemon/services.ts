@@ -62,6 +62,7 @@ import {
   walkProjectFiles,
 } from "../project-files";
 import { runProgram } from "../run";
+import { runVerificationCheck, type CheckRunResult } from "../check-runner";
 import {
   accountUsageOf,
   magpieCards,
@@ -127,6 +128,11 @@ interface Services {
     path: unknown,
   ): Promise<{ root: string | null; repository: boolean }>;
   git(git: GitRun): Promise<GitAnswer>;
+  checkRun(input: {
+    readonly command: string;
+    readonly cwd: string;
+    readonly timeoutMs?: number | undefined;
+  }): Promise<CheckRunResult>;
   /**
    * A task's worktree on this machine, by the rules of `@yuki/reposcan` as the host applies
    * them on its own: `worktree.create`, `worktree.remove`, `worktree.list`, and what the cleanup
@@ -383,6 +389,17 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
         missing: run.missing,
         ms: run.ms,
       };
+    },
+    async checkRun(ask) {
+      const command = typeof ask.command === "string" ? ask.command.trim() : "";
+      if (command === "") throw badRequest("check.run needs a command");
+      const cwd = directory(ask.cwd, "cwd");
+      return await runVerificationCheck({
+        command,
+        cwd,
+        ...(ask.timeoutMs === undefined ? {} : { timeoutMs: ask.timeoutMs }),
+        env: process.env,
+      });
     },
     async worktree(method, params) {
       const root =

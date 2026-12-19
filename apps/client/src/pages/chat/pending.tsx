@@ -56,6 +56,7 @@ import {
 import { inboxSectionFolded } from "../../services/inbox/view";
 import { useLoadState } from "../../services/load-status";
 import { TaskGlyph } from "../tasks/status";
+import { VerificationBadge } from "../tasks/verification-view";
 import { Proposal, Question } from "./approvals";
 
 /** What an inbox call that moves rows answers: the rows it changed, so the client can undo it. */
@@ -423,6 +424,18 @@ export function Pending(props: {
                       {detailOf(item())}
                     </Label>
                   </View>
+                  <If
+                    when={
+                      item().kind === "review" &&
+                      item().taskId &&
+                      host.can("tasks.verify")
+                        ? host.tasks().find((t) => t.id === item().taskId)
+                            ?.verification
+                        : undefined
+                    }
+                  >
+                    {(brief) => <VerificationBadge brief={brief()} compact />}
+                  </If>
                   <If when={!phone() && hovered() === item().id}>
                     <Button
                       label={uiText("inboxOpen")}
