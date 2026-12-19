@@ -1034,6 +1034,7 @@ export class RemoteRuntimes {
     given: SessionOptions,
     hostId: string,
     extra?: {
+      readonly runtimeLibrary?: boolean;
       readonly rustAcceleration?: {
         readonly enabled: boolean;
         readonly includePromptHint?: boolean;
@@ -1070,6 +1071,7 @@ export class RemoteRuntimes {
           placement: runtime.placement,
           installation,
           options,
+          runtimeLibrary: extra?.runtimeLibrary === true,
           mcp: bridges.map(({ name, bridgeId }) => ({ name, bridgeId })),
           ...(extra?.rustAcceleration === undefined
             ? {}

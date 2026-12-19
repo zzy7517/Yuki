@@ -1056,6 +1056,16 @@ function stale(dist: string, root: string): boolean {
   };
   for (const part of [
     "apps/remote/src",
+    "apps/host/src/mcp",
+    "apps/host/src/skills",
+    "apps/host/src/pipe",
+    "apps/host/src/git.ts",
+    "apps/host/src/store.ts",
+    "apps/host/src/wire.ts",
+    "apps/host/src/migrations/0025-mcp-catalog.sql",
+    "apps/host/src/migrations/0026-skill-library.sql",
+    "apps/host/src/migrations/0034-mcp-about.sql",
+    "packages/client-wire-proto/src",
     "apps/remote/package.json",
     "patches",
     "pnpm-lock.yaml",

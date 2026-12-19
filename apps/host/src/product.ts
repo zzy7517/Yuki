@@ -1284,6 +1284,28 @@ export function registerProduct(deps: ProductDeps): Product {
       }),
       { unordered: true },
     ),
+    op(
+      wire,
+      "agents",
+      "library",
+      async (args) => {
+        const machineId = args.string("machineId");
+        const target = args.string("target");
+        if (target !== "skills" && target !== "mcp")
+          throw new Error("Unknown library");
+        const action = args.optionalString("action");
+        return ssh.requireRuntimes(machineId).rpc(
+          "runtime.library",
+          {
+            machineId,
+            target,
+            ...(action ? { action, input: args.raw("input") } : {}),
+          },
+          120_000,
+        );
+      },
+      { unordered: true },
+    ),
     op(wire, "conversations", "setLeaderInstructions", (args) => {
       const instructions = args.string("instructions").trim();
       settings.set("leader.instructions", instructions);

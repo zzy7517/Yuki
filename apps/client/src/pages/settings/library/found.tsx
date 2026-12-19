@@ -1,6 +1,6 @@
 import type { JSX, ViewStyle } from "nsh";
 import { effect, signal, untracked, View } from "nsh";
-import { AgentFace } from "../../../components/agent-face";
+import { TargetFace } from "./agent-chips";
 import { hoverFade } from "../../../components/motion";
 import {
   canHover,
@@ -14,7 +14,6 @@ import {
 } from "../../../components/menu";
 import { colors, focusRing, grow, row } from "../../../components/theme";
 import {
-  avatar,
   border,
   control,
   icon,
@@ -110,7 +109,7 @@ export function AgentFaces(props: {
       <Each of={props.agents} key={(one) => one.id}>
         {(one) => (
           <FaceBox testID={props.testID?.(one().id)} lit={mine().has(one().id)}>
-            <AgentFace id={one().id} size={avatar.sm} />
+            <TargetFace id={one().id} />
           </FaceBox>
         )}
       </Each>
@@ -196,7 +195,7 @@ function AgentRow(props: {
       onSelect={props.onToggle}
     >
       <FaceBox testID={props.testID} lit={props.ticked}>
-        <AgentFace id={props.agent.id} size={avatar.sm} />
+        <TargetFace id={props.agent.id} />
       </FaceBox>
       <View style={{ flex: 1, minWidth: 0, gap: space[1] }}>
         <Label
@@ -454,15 +453,21 @@ export function AgentFilter(props: {
   onChange: (id: string | undefined) => void;
 }) {
   const chosen = () => props.agents.find((one) => one.id === props.value());
-  const every = uiText("libraryAgentFilter");
+  const every = uiText(
+    props.agents.some((one) => one.id.startsWith("runtime:"))
+      ? "libraryAgentFilterRuntime"
+      : "libraryAgentFilter",
+  );
   return (
     <ActionMenu
-      label={uiText("libraryAgentFilterMenu")}
+      label={uiText(
+        props.agents.some((one) => one.id.startsWith("runtime:"))
+          ? "libraryAgentFilterMenuRuntime"
+          : "libraryAgentFilterMenu",
+      )}
       value={chosen() === undefined ? every : chosen()!.name}
       leading={
-        chosen() === undefined ? undefined : (
-          <AgentFace id={chosen()!.id} size={avatar.sm} />
-        )
+        chosen() === undefined ? undefined : <TargetFace id={chosen()!.id} />
       }
       valueTone="ink"
       truncateValue

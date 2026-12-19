@@ -12,6 +12,11 @@ import { machineOfAgent } from "../../../services/agent-machine";
 import { runtimeName } from "../../../services/machine-refusal";
 import { uiText } from "../../../i18n";
 
+export type LibraryTarget = Pick<
+  AgentView,
+  "id" | "name" | "machineId" | "runtime"
+> & { legacy?: readonly string[] };
+
 /** A key of the client's words. */
 export type MessageKey = Parameters<typeof uiText>[0];
 
@@ -167,7 +172,7 @@ export const conflictLabel = (conflict: SkillConflict): string =>
 
 /** The machine an agent is on, as the library counts it: the one it is pinned to, else this computer; where the machines are not known yet, the library's own. */
 export function agentMachine(
-  agent: AgentView,
+  agent: LibraryTarget,
   primaryId: string | undefined,
   roots: SkillRootsView | undefined,
 ): string {
@@ -179,7 +184,7 @@ export function agentMachine(
  * runtime has no skills folder here (the host's `roots`); undefined where it can.
  */
 export function tickBlocked(
-  agent: AgentView,
+  agent: LibraryTarget,
   roots: SkillRootsView | undefined,
   primaryId: string | undefined,
 ): MessageKey | undefined {
@@ -193,11 +198,11 @@ export function tickBlocked(
 
 /** The agents that are not ticked for a skill but read it all the same: each shares a runtime and a machine with a ticked one, so their skills folder is the ticked agent's. */
 export function alsoReading(
-  agents: readonly AgentView[],
+  agents: readonly LibraryTarget[],
   tickedIds: readonly string[],
   roots: SkillRootsView | undefined,
   primaryId: string | undefined,
-): AgentView[] {
+): LibraryTarget[] {
   const ticked = agents.filter((agent) => tickedIds.includes(agent.id));
   return agents.filter(
     (agent) =>

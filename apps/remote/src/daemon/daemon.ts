@@ -42,7 +42,8 @@ import type { WorkspaceOp } from "../workspace-file";
  * one a turn speaks to), and a server that ends takes no bridge with it. What the CLI starts next
  * asks for the same id and is served on it, until the session's end closes it for good.
  */
-import { nativeUsage } from "@yuki/runtimes";
+import { machineLibrary } from "./library";
+import { nativeUsage, isLeaderLaunch } from "@yuki/runtimes";
 import { execFile } from "node:child_process";
 import {
   appendFile,
@@ -406,6 +407,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     kernel,
   });
 
+  const library = machineLibrary(at.root, (message) => {
+    void log("library", message);
+  });
   const entries = new Map<string, Entry>();
   const bridges = new Map<string, Bridge>();
   const clients = new Set<Client>();
@@ -781,11 +785,15 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     const mcp = (params.mcp ?? []) as { name: string; bridgeId: string }[];
     // The host's tools come back over the bridge: a stdio MCP server the CLI starts, which is this program.
     // It is told the root the daemon was, so that it finds this daemon's socket and not the default one's.
-    const bridged = mcp.map((entry) => ({
+    const bridged: import("@botiverse/oar").McpServer[] = mcp.map((entry) => ({
       name: entry.name,
       command: process.execPath,
       args: [selfPath(), "mcp", "--bridge", entry.bridgeId, "--root", at.root],
     }));
+    if (params.runtimeLibrary === true && !isLeaderLaunch(given)) {
+      const catalog = await library.servers(runtimeId);
+      bridged.push(...catalog);
+    }
     const baseOptions: SessionOptions = machineOptions(given, bridged);
     const rustReq = params.rustAcceleration as
       | { enabled?: boolean; includePromptHint?: boolean }
@@ -1584,6 +1592,14 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         id,
         await services.models(text(params, "runtimeId"), params.installation),
       ),
+    "runtime.library": async (client, id, params) =>
+      respond(
+        client,
+        id,
+        await library.request(
+          params as unknown as import("@eta/client-contracts").LibraryRequest,
+        ),
+      ),
     "runtime.admin": async (client, id, params) =>
       respond(
         client,
@@ -2060,6 +2076,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       live: liveSessions().length,
     });
     services.closeAdmin();
+    await library.stop();
     // Every session is the daemon's: oar's dispose ends the CLI's process group.
     await Promise.allSettled(
       liveSessions().map((entry) => entry.session.dispose()),

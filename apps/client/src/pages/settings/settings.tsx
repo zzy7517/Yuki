@@ -28,7 +28,7 @@ import { AgentEditor } from "./agents/editor";
 import { Appearance } from "./appearance";
 import { ArchiveSettings } from "./archive";
 import { Machines } from "./machines/machines";
-import { McpSettings } from "./mcp/server-list";
+import { MachineLibrary } from "./library/machine-library";
 import { MemoryPage } from "./memory";
 import { ChatSettings } from "./chats";
 import { SettingsHostPicker } from "./host-picker";
@@ -43,7 +43,7 @@ import { RuntimeList } from "./runtimes/runtime-list";
 import { ChannelsSettings } from "./channels/channels";
 import { emptyStyle, SectionHeader } from "./section";
 import { AgentSetting } from "./setting-row";
-import { SkillSettings } from "./skills/skill-list";
+
 import { TaskSettings } from "./tasks";
 import { UsageSettings } from "./usage";
 import { WorkspaceSettings } from "./workspaces";
@@ -235,13 +235,19 @@ export function Settings(
                 />
               </If>
               <If when={current() === "MCP servers"}>
-                <McpSettings
+                <MachineLibrary
+                  target="mcp"
+                  scope={scope}
+                  listing={runtimes}
                   layout={props.layout}
                   onBack={() => section.set(undefined)}
                 />
               </If>
               <If when={current() === "Skills"}>
-                <SkillSettings
+                <MachineLibrary
+                  target="skills"
+                  scope={scope}
+                  listing={runtimes}
                   layout={props.layout}
                   onBack={() => section.set(undefined)}
                 />

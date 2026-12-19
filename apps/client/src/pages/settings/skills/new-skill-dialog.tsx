@@ -68,7 +68,11 @@ export function NewSkillDialog(props: {
         <FormField label={uiText("libraryNewDescription")}>
           <Field
             label={uiText("libraryNewDescription")}
-            placeholder={uiText("libraryNewDescriptionPlaceholder")}
+            placeholder={uiText(
+              host.can("agents.library")
+                ? "libraryNewDescriptionPlaceholderRuntime"
+                : "libraryNewDescriptionPlaceholder",
+            )}
             value={description()}
             onChange={(value) => description.set(value)}
             onSubmit={() => void make()}

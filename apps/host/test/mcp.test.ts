@@ -152,6 +152,35 @@ afterEach(async () => {
 });
 
 describe("MCP catalog", () => {
+  it("uses runtime assignments for new bindings and keeps local commands off SSH", async () => {
+    const wire = createWire();
+    const mcp = await startMcp({
+      store: database(),
+      wire,
+      primary: "here",
+      agents: {
+        list: () => [],
+        get: (id) => ({
+          runtime: id === "other" ? "claude" : "codex",
+          machineId: id === "remote" ? "there" : null,
+        }),
+      },
+    });
+    running.push(mcp);
+    await call(wire, "add", {
+      name: "docs",
+      transport: "stdio",
+      command: "docs",
+      agents: ["runtime:codex"],
+    });
+    for (const id of ["first", "later"])
+      expect(mcp.serversFor(id, "codex").map((server) => server.name)).toEqual([
+        "yuki-mcp",
+      ]);
+    expect(mcp.serversFor("other", "claude")).toEqual([]);
+    expect(mcp.serversFor("remote", "codex")).toEqual([]);
+  });
+
   it("gives a server only to the agents it is ticked for, beside the task tools", async () => {
     const wire = createWire();
     const clock = new ManualClock();

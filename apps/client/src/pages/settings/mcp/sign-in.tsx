@@ -102,7 +102,11 @@ export function SignInBox(props: { id: string }) {
             <Label variant="small" tone={refused() ? "red" : "muted"} lines={3}>
               {refused()
                 ? (server()?.signIn as { detail: string }).detail
-                : uiText("mcpSignInHint")}
+                : uiText(
+                    host.can("agents.library")
+                      ? "mcpSignInHintRuntime"
+                      : "mcpSignInHint",
+                  )}
             </Label>
             <If when={waiting()}>
               <>
@@ -163,7 +167,11 @@ export function SignInBox(props: { id: string }) {
       <If when={confirming()}>
         <ConfirmDialog
           title={uiText("mcpConfirmSignOut", { server: server()?.name ?? "" })}
-          description={uiText("mcpSignOutHint")}
+          description={uiText(
+            host.can("agents.library")
+              ? "mcpSignOutHintRuntime"
+              : "mcpSignOutHint",
+          )}
           confirmLabel={uiText("signOut")}
           tone="danger"
           phone={phone()}

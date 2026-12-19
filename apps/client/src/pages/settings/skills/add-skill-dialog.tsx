@@ -39,6 +39,7 @@ const ALL_CHOSEN = 3;
  * so and left out (docs/DESIGN.md §17).
  */
 export function AddSkillDialog(props: {
+  machineId?: string | undefined;
   phone: boolean;
   /** The skill to open once it is added, when one was. */
   onAdded: (skills: SkillView[]) => void;
@@ -248,7 +249,7 @@ export function AddSkillDialog(props: {
     >
       <If when={browsing()} else={form()}>
         <FolderBrowser
-          machineId={undefined}
+          machineId={props.machineId}
           phone={props.phone}
           start={where().trim() === "" ? undefined : where().trim()}
           confirmLabel={uiText("apChooseFolder")}

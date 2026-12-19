@@ -341,6 +341,11 @@ export class Library {
   ): Wanted[] {
     const ticked = new Map<string, string[]>();
     for (const agentId of row.agents) {
+      if (agentId.startsWith("runtime:")) {
+        const runtime = agentId.slice(8);
+        ticked.set(runtime, [...(ticked.get(runtime) ?? []), agentId]);
+        continue;
+      }
       const agent = agents.get(agentId);
       if (agent === undefined) continue;
       if ((agent.machineId ?? this.deps.primary) !== this.deps.primary)
@@ -530,7 +535,9 @@ export class Library {
     const id = row.id;
     // An agent that is no more is ticked for nothing.
     const live = row.agents.filter(
-      (agentId) => this.deps.agents.get(agentId) !== undefined,
+      (agentId) =>
+        agentId.startsWith("runtime:") ||
+        this.deps.agents.get(agentId) !== undefined,
     );
     const current =
       live.length === row.agents.length
@@ -1019,7 +1026,12 @@ export class Library {
     const folder = this.folderOf(row.id);
     const readers = this.readersOf(one);
     const agents = [
-      ...readers,
+      ...readers.filter(
+        (id) =>
+          !asked?.some(
+            (key) => key === "runtime:" + this.deps.agents.get(id)?.runtime,
+          ),
+      ),
       ...(asked ?? []).filter((id) => !readers.includes(id)),
     ];
     const after = this.#catalog.setAgents(row.id, agents);
@@ -1326,7 +1338,9 @@ export class Library {
       this.#catalog.require(id);
       // Ids of agents that are not are dropped, and one named twice is ticked once.
       const agents = [...new Set(args.strings("agents"))].filter(
-        (agentId) => this.deps.agents.get(agentId) !== undefined,
+        (agentId) =>
+          agentId.startsWith("runtime:") ||
+          this.deps.agents.get(agentId) !== undefined,
       );
       const after = this.#catalog.setAgents(id, agents);
       this.#worn.delete(id);

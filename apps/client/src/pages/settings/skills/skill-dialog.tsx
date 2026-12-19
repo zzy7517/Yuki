@@ -1,5 +1,5 @@
+import { assignedTo, withoutTarget } from "../library/agent-chips";
 import type {
-  AgentView,
   ProjectView,
   SkillRootsView,
   SkillView,
@@ -57,7 +57,7 @@ type At = "" | "agents" | "resolve" | "check" | "update" | "remove";
 export function SkillDialog(props: {
   skill: SkillView;
   phone: boolean;
-  agents: AgentView[];
+  agents: import("./library").LibraryTarget[];
   roots: SkillRootsView | undefined;
   /** This computer, as the machines list names it. */
   primaryId: string | undefined;
@@ -154,7 +154,7 @@ export function SkillDialog(props: {
   }
 
   const agentName = (id: string) =>
-    props.agents.find((agent) => agent.id === id)?.name ?? id;
+    props.agents.find((agent) => assignedTo(agent, [id]))?.name ?? id;
   const also = () =>
     alsoReading(props.agents, skill().agents, props.roots, props.primaryId);
   /** The skills given to each project, by the project's id. */
@@ -280,7 +280,9 @@ export function SkillDialog(props: {
       </View>
 
       {/* Who reads it */}
-      <SettingGroup title={text("agents")}>
+      <SettingGroup
+        title={text(host.can("agents.library") ? "runtimes" : "agents")}
+      >
         <SettingCell>
           <View
             style={{
@@ -298,7 +300,7 @@ export function SkillDialog(props: {
                   <View style={{ gap: space[2], paddingBottom: space[4] }}>
                     <CheckControl
                       label={agent().name}
-                      checked={skill().agents.includes(agent().id)}
+                      checked={assignedTo(agent(), skill().agents)}
                       size={icon.md}
                       disabled={working() || blocked() !== undefined}
                       // A row of its own: the box, then the name beside it.
@@ -312,7 +314,7 @@ export function SkillDialog(props: {
                         void setAgents(
                           checked
                             ? [...skill().agents, agent().id]
-                            : skill().agents.filter((id) => id !== agent().id),
+                            : withoutTarget(agent(), skill().agents),
                         )
                       }
                     >
@@ -353,7 +355,11 @@ export function SkillDialog(props: {
               tone="muted"
               style={{ paddingTop: space[4] }}
             >
-              {uiText("libraryAgentsHint")}
+              {uiText(
+                host.can("agents.library")
+                  ? "libraryAgentsHintRuntime"
+                  : "libraryAgentsHint",
+              )}
             </Label>
             <If when={failure()}>{(why) => <Failure failure={why()} />}</If>
           </View>
@@ -366,7 +372,11 @@ export function SkillDialog(props: {
           <SettingCell>
             <View style={{ padding: space[16] }}>
               <Label variant="small" tone="muted">
-                {uiText("libraryNotPlaced")}
+                {uiText(
+                  host.can("agents.library")
+                    ? "libraryNotPlacedRuntime"
+                    : "libraryNotPlaced",
+                )}
               </Label>
             </View>
           </SettingCell>
@@ -534,7 +544,11 @@ export function SkillDialog(props: {
       <If when={confirming() === "remove"}>
         <ConfirmDialog
           title={uiText("libraryRemoveTitle", { name: skill().name })}
-          description={uiText("libraryRemoveBody")}
+          description={uiText(
+            host.can("agents.library")
+              ? "libraryRemoveBodyRuntime"
+              : "libraryRemoveBody",
+          )}
           confirmLabel={uiText("libraryRemove")}
           tone="danger"
           phone={phone()}

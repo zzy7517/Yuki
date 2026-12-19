@@ -11,7 +11,7 @@ import {
 import { canHover } from "../../components/menu";
 import { hoverFade } from "../../components/motion";
 import { StatusDot } from "../../components/status-dot";
-import { control, icon, space, weight } from "../../components/tokens";
+import { control, icon, radius, space, weight } from "../../components/tokens";
 import { logoSource } from "../../components/model-logos";
 
 export { SectionHeader, WarningLine } from "../../ui";
@@ -251,8 +251,29 @@ export function EntityRow(props: {
   );
 }
 
+/** Small library rows use a transport or skill symbol when no brand is available. */
+export function LibraryGlyph(props: { kind: "terminal" | "globe" | "book" }) {
+  const c = colors();
+  return (
+    <View
+      style={{
+        width: space[24],
+        height: space[24],
+        alignItems: "center",
+        justifyContent: "center",
+        borderRadius: radius.sm,
+        backgroundColor: c().selected,
+        flexShrink: 0,
+      }}
+    >
+      <Icon name={props.kind} size={icon.md} tone="mutedInk" />
+    </View>
+  );
+}
+
 /** A logo at 60% of the box size, or the name's first letter. */
 export function LetterBox(props: {
+  bare?: boolean;
   name: string;
   size?: number;
   logo?: string | ImageAsset | undefined;
@@ -267,7 +288,7 @@ export function LetterBox(props: {
         flexShrink: 0,
         alignItems: "center",
         justifyContent: "center",
-        borderWidth: 1,
+        borderWidth: props.bare ? 0 : 1,
         borderColor: c().strong,
       }}
     >
@@ -284,8 +305,8 @@ export function LetterBox(props: {
             src={logoSource(logo(), c().ink)}
             fadeDuration={0}
             style={{
-              width: Math.round(size() * 0.6),
-              height: Math.round(size() * 0.6),
+              width: props.bare ? size() : Math.round(size() * 0.6),
+              height: props.bare ? size() : Math.round(size() * 0.6),
             }}
           />
         )}

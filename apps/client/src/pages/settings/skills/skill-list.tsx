@@ -1,5 +1,4 @@
 import type {
-  AgentView,
   MachineView,
   SkillFoundView,
   SkillMarketView,
@@ -27,7 +26,7 @@ import {
   SearchField,
 } from "../../../ui";
 import { createPressable } from "../../../ui/behaviors";
-import { AgentChips, type ChipAgent } from "../library/agent-chips";
+import { AgentChips, assignedTo, type ChipAgent } from "../library/agent-chips";
 import { Discover, type DiscoverItem } from "../library/discover";
 import {
   AgentFaces,
@@ -35,7 +34,7 @@ import {
   BringInMenu,
   PickBar,
 } from "../library/found";
-import { emptyStyle, LetterBox, SectionHeader } from "../section";
+import { emptyStyle, LetterBox, LibraryGlyph, SectionHeader } from "../section";
 import { AddSkillDialog } from "./add-skill-dialog";
 import { skillFailure } from "./failure";
 import { type Given, marksOf, sourceShort, tickBlocked } from "./library";
@@ -83,7 +82,13 @@ const placesOf = (one: SkillFoundView): string =>
  * brought in: who gets it is chosen as it is, and several can be picked to come in together.
  * The page can show one agent's rows. Then what skills.sh lists, to be added.
  */
-export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
+export function SkillSettings(props: {
+  machineId?: string | undefined;
+  picker?: import("nsh").JSX.Element | undefined;
+  targets?: import("../skills/library").LibraryTarget[] | undefined;
+  layout: Layout;
+  onBack: () => void;
+}) {
   const host = useHost();
   const text = useText();
   follow(() => "skills");
@@ -108,7 +113,7 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
   const taking = signal<readonly string[]>([]);
   const skills = () => host.list<SkillView>("skills");
   const load = useLoadState({ targets: () => ["skills"] });
-  const agents = () => host.people();
+  const agents = () => props.targets ?? host.people();
   const roots = () => host.section<SkillRootsView>("skills", "roots");
   /** What the projects are given: a skill's marks count a conflict in a project's folder too. */
   const given = () => host.section<Given>("skills", "projects");
@@ -170,7 +175,17 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
     untracked(
       () =>
         void host.call("skills", "found", {}).then(
-          (result) => found.set(result.skills),
+          (result) =>
+            found.set(
+              props.targets
+                ? result.skills.map((one) => ({
+                    ...one,
+                    has: one.in
+                      .filter((place) => place.where !== "agents")
+                      .map((place) => "runtime:" + place.where),
+                  }))
+                : result.skills,
+            ),
           () => undefined,
         ),
     );
@@ -179,7 +194,11 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
   // ones it already reads in a folder of its own. Searched and chosen at once.
   const whose = signal<string | undefined>(undefined);
   const theirs = (ids: readonly string[]): boolean =>
-    whose() === undefined || ids.includes(whose() ?? "");
+    whose() === undefined ||
+    assignedTo(
+      agents().find((target) => target.id === whose()),
+      ids,
+    );
   const shown = () =>
     skills().filter((one) => matches(one) && theirs(one.agents));
   const foundShown = () => found().filter((one) => theirs(one.has));
@@ -194,8 +213,14 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
     skills().filter((one) => theirs(one.agents)).length;
   /** How many rows are an agent's: the skills ticked for it, and the ones it already reads. */
   const rowsOf = (id: string | undefined): number =>
-    skills().filter((one) => id === undefined || one.agents.includes(id))
-      .length +
+    skills().filter(
+      (one) =>
+        id === undefined ||
+        assignedTo(
+          agents().find((target) => target.id === id),
+          one.agents,
+        ),
+    ).length +
     found().filter((one) => id === undefined || one.has.includes(id)).length;
   /** The one line of the list when nothing is shown: the search's doing, or the agent's. */
   const nothing = (): string =>
@@ -224,7 +249,11 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
   const importOne = (one: SkillFoundView, given?: string[]) =>
     host.call("skills", "importSkill", {
       key: one.key,
-      ...(given === undefined ? {} : { agents: given }),
+      ...(props.targets
+        ? { agents: [...new Set([...one.has, ...(given ?? [])])] }
+        : given === undefined
+          ? {}
+          : { agents: given }),
     });
   /**
    * Brought in with the agents chosen in its menu; the host says which it ended ticked for
@@ -365,16 +394,22 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
 
   return (
     <View style={grow}>
-      <Header
-        title={text("skills")}
-        onBack={phone() ? props.onBack : undefined}
-      />
+      <If when={phone() || !props.targets}>
+        <Header
+          title={text("skills")}
+          onBack={phone() ? props.onBack : undefined}
+        >
+          {props.picker}
+        </Header>
+      </If>
       <SmoothScroll style={grow}>
         <View style={{ paddingBottom: space[24] }}>
           <SectionHeader
             title={text("skills")}
             count={whoseOf() || undefined}
-            description={uiText("libraryHint")}
+            description={uiText(
+              host.can("agents.library") ? "libraryHintRuntime" : "libraryHint",
+            )}
             phone={phone()}
           >
             <If when={!phone()}>
@@ -490,7 +525,11 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
                   }}
                   empty={{
                     title: uiText("libraryEmptyTitle"),
-                    description: uiText("libraryEmptyHint"),
+                    description: uiText(
+                      host.can("agents.library")
+                        ? "libraryEmptyHintRuntime"
+                        : "libraryEmptyHint",
+                    ),
                   }}
                 />
               </View>
@@ -503,6 +542,7 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
                 <Each of={shown()} key={(item) => item.id}>
                   {(item) => (
                     <SkillRow
+                      targets={agents()}
                       item={item()}
                       given={given()}
                       canTick={canWrite()}
@@ -526,9 +566,17 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
           <If when={foundShown().length > 0}>
             <View style={{ paddingTop: space[16] }}>
               <SectionHeader
-                title={uiText("libraryInAgents")}
+                title={uiText(
+                  host.can("agents.library")
+                    ? "libraryInAgentsRuntime"
+                    : "libraryInAgents",
+                )}
                 count={foundShown().length}
-                description={uiText("libraryInAgentsHint")}
+                description={uiText(
+                  host.can("agents.library")
+                    ? "libraryInAgentsHintRuntime"
+                    : "libraryInAgentsHint",
+                )}
                 phone={phone()}
               >
                 <If
@@ -644,6 +692,7 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
       </SmoothScroll>
       <If when={adding()}>
         <AddSkillDialog
+          machineId={props.machineId}
           phone={phone()}
           onAdded={(added) => {
             adding.set(false);
@@ -700,7 +749,11 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
         {(one) => (
           <ConfirmDialog
             title={uiText("libraryRemoveTitle", { name: one().name })}
-            description={uiText("libraryRemoveBody")}
+            description={uiText(
+              host.can("agents.library")
+                ? "libraryRemoveBodyRuntime"
+                : "libraryRemoveBody",
+            )}
             confirmLabel={uiText("libraryRemove")}
             tone="danger"
             phone={phone()}
@@ -724,6 +777,7 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
  * and who is ticked for it. Under the pointer: updated, removed. Pressed: opened.
  */
 function SkillRow(props: {
+  targets: readonly ChipAgent[];
   item: SkillView;
   /** What the projects are given, for the marks. */
   given: Given | undefined;
@@ -790,99 +844,133 @@ function SkillRow(props: {
       }}
     >
       <View
-        role="button"
-        accessibilityLabel={item().name}
-        accessibilityState={pressed.accessibilityState()}
-        onMouseEnter={pressed.onMouseEnter}
-        onMouseLeave={pressed.onMouseLeave}
-        onPress={pressed.press}
-        hoverStyle={pressed.hoverStyle()}
-        focusVisibleStyle={pressed.focusVisibleStyle()}
+        hoverStyle={canHover ? { backgroundColor: c().selected } : undefined}
         style={{
-          ...row,
-          alignItems: "center",
-          gap: space[8],
-          paddingHorizontal: space[12],
-          paddingTop: space[8],
+          flexDirection:
+            props.targets.some((one) => one.id.startsWith("runtime:")) &&
+            !touchScreen
+              ? "row"
+              : "column",
+          alignItems: "stretch",
         }}
       >
-        <LetterBox name={item().name} />
-        <Label
-          mono
-          weight={weight.medium}
-          tone={item().missing ? "muted" : "ink"}
-          lines={1}
-          style={{ flexShrink: 1 }}
-        >
-          {item().name}
-        </Label>
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <SkillMarks marks={marks()} />
-        </View>
-        <If when={canHover && hovered()}>
+        <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
           <View
-            testID="skill-row-actions"
+            role="button"
+            accessibilityLabel={item().name}
+            accessibilityState={pressed.accessibilityState()}
+            onMouseEnter={pressed.onMouseEnter}
+            onMouseLeave={pressed.onMouseLeave}
+            onPress={pressed.press}
+            focusVisibleStyle={pressed.focusVisibleStyle()}
             style={{
               ...row,
-              gap: space[4],
-              width: actionsWidth,
-              justifyContent: "flex-end",
+              alignItems: "center",
+              gap: space[8],
+              paddingHorizontal: space[12],
+              paddingTop: space[8],
             }}
           >
-            <If when={item().update?.state === "available" && !item().missing}>
-              <Button
-                label={uiText("update")}
-                icon="refresh"
-                iconOnly
-                size={control.sm}
-                iconSize={icon.md}
-                busy={updating()}
-                onPress={() => void update()}
-              />
+            <If
+              when={host.can("agents.library")}
+              else={<LetterBox name={item().name} />}
+            >
+              <LibraryGlyph kind="book" />
             </If>
-            <Button
-              label={uiText("libraryRemove")}
-              icon="trash"
-              iconOnly
-              size={control.sm}
-              iconSize={icon.md}
-              onPress={props.onRemove}
+            <Label
+              mono={!host.can("agents.library")}
+              weight={weight.medium}
+              tone={item().missing ? "muted" : "ink"}
+              lines={1}
+              style={{ flexShrink: 1 }}
+            >
+              {item().name}
+            </Label>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <SkillMarks marks={marks()} />
+            </View>
+            <If when={canHover && hovered()}>
+              <View
+                testID="skill-row-actions"
+                style={{
+                  ...row,
+                  gap: space[4],
+                  width: actionsWidth,
+                  justifyContent: "flex-end",
+                }}
+              >
+                <If
+                  when={item().update?.state === "available" && !item().missing}
+                >
+                  <Button
+                    label={uiText("update")}
+                    icon="refresh"
+                    iconOnly
+                    size={control.sm}
+                    iconSize={icon.md}
+                    busy={updating()}
+                    onPress={() => void update()}
+                  />
+                </If>
+                <Button
+                  label={uiText("libraryRemove")}
+                  icon="trash"
+                  iconOnly
+                  size={control.sm}
+                  iconSize={icon.md}
+                  onPress={props.onRemove}
+                />
+              </View>
+            </If>
+          </View>
+          <View
+            style={{
+              paddingLeft: under,
+              paddingRight: space[12],
+              paddingBottom: space[8],
+              gap: space[4],
+            }}
+          >
+            <If
+              when={item().description}
+              else={
+                <Label variant="small" tone="muted" lines={1}>
+                  {uiText("libraryNoDescription")}
+                </Label>
+              }
+            >
+              <Label variant="small" tone="mutedInk" lines={2}>
+                {item().description}
+              </Label>
+            </If>
+            <Label variant="small" tone="muted" lines={1}>
+              {sourceShort(item().source)}
+            </Label>
+          </View>
+        </View>
+        <If when={props.targets.length > 0}>
+          <View
+            style={{
+              justifyContent: "center",
+              paddingLeft: space[8],
+              paddingRight: space[12],
+              paddingVertical: space[4],
+            }}
+          >
+            <AgentChips
+              agents={props.targets}
+              compact={props.targets.some((one) =>
+                one.id.startsWith("runtime:"),
+              )}
+              ticked={agents()}
+              blocked={props.whyBlocked}
+              disabled={!props.canTick || item().missing}
+              all
+              id={(agent) => `skill-chip-${item().id}-${agent}`}
+              onChange={tickNow}
             />
           </View>
         </If>
-      </View>
-      <View
-        style={{
-          paddingLeft: under,
-          paddingRight: space[12],
-          paddingBottom: space[8],
-          gap: space[4],
-        }}
-      >
-        <If
-          when={item().description}
-          else={
-            <Label variant="small" tone="muted" lines={1}>
-              {uiText("libraryNoDescription")}
-            </Label>
-          }
-        >
-          <Label variant="small" tone="mutedInk" lines={2}>
-            {item().description}
-          </Label>
-        </If>
-        <Label variant="small" tone="muted" lines={1}>
-          {sourceShort(item().source)}
-        </Label>
-        <AgentChips
-          agents={host.people()}
-          ticked={agents()}
-          blocked={props.whyBlocked}
-          disabled={!props.canTick || item().missing}
-          all
-          id={(agent) => `skill-chip-${item().id}-${agent}`}
-          onChange={tickNow}
-        />
       </View>
     </View>
   );

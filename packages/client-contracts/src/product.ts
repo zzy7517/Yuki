@@ -811,6 +811,7 @@ export interface AgentFields {
 
 /** Valid requests from a client. The server still validates untrusted JSON at runtime. */
 interface AgentArgs {
+  library: import("./operations").LibraryRequest;
   resolveRuntime: Pick<AgentFields, "machineId" | "model" | "thinkingLevel"> & {
     runtime: AgentRuntime;
   };
@@ -843,6 +844,7 @@ interface AgentArgs {
   runtimeAdmin: RuntimeAdminArgs;
 }
 export interface AgentResults {
+  library: import("./operations").LibraryReply;
   resolveRuntime: { agent: AgentView };
   setDefault: { agentId: string | null };
   create: { agent: AgentView };

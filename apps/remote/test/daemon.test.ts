@@ -307,6 +307,36 @@ const saidOf = (one: Daemon, sessionId: string, words: string): string[] =>
     );
 
 describe("the daemon", { timeout: 90_000 }, () => {
+  it("owns a runtime library on the machine across host connections", async () => {
+    const one = await daemon();
+    const first = await Client.open(one.paths.socket);
+    const params = { target: "mcp", machineId: "build" };
+    await first.ask("runtime.library", {
+      ...params,
+      action: "add",
+      input: {
+        name: "build-tools",
+        transport: "stdio",
+        command: "build-tools",
+        agents: ["runtime:scripted"],
+        env: { TOKEN: "private-value" },
+      },
+    });
+    first.end();
+    const second = await Client.open(one.paths.socket);
+    const reply = await second.ask("runtime.library", params);
+    expect(reply).toMatchObject({
+      sections: {
+        list: [{ name: "build-tools", agents: ["runtime:scripted"] }],
+      },
+    });
+    expect(JSON.stringify(reply)).not.toContain("private-value");
+    expect(
+      await second.ask("runtime.library", { ...params, target: "skills" }),
+    ).toMatchObject({ sections: { list: [], roots: { machineId: "build" } } });
+    second.end();
+  });
+
   it("projects native usage on the SSH machine even after the session is gone", async () => {
     const dir = mkdtempSync(join(tmpdir(), "native-usage-"));
     dirs.push(dir);

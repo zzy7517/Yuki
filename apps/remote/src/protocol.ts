@@ -194,6 +194,10 @@ export interface Methods {
     ListModelsResult,
     typeof ErrorCode.unknown_runtime
   >;
+  readonly "runtime.library": Method<
+    import("@eta/client-contracts").LibraryRequest,
+    import("@eta/client-contracts").LibraryReply
+  >;
   readonly "runtime.admin": Method<
     {
       readonly runtimeId: string;
@@ -643,6 +647,7 @@ export type ControlCall<O extends ControlOp> = Control & { readonly op: O };
 
 /** What `session.start` takes: a session for one of the host's, on one of the machine's runtimes. */
 export type SessionOpening = {
+  readonly runtimeLibrary?: boolean;
   readonly hostId: string;
   readonly runtimeId: string;
   readonly placement?: "auto" | "shared" | "isolated";

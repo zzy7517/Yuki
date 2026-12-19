@@ -442,6 +442,9 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
       ...state,
       status: "open",
       ops: [
+        ...(variant === "machines"
+          ? ["agents.library", "agents.runtimes"]
+          : []),
         "skills.add",
         "skills.remove",
         "skills.read",
@@ -478,7 +481,20 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
       targets: {
         ...state.targets,
         agents: list(agents),
-        machines: list([machine]),
+        machines: list([
+          machine,
+          ...(variant === "machines"
+            ? [
+                {
+                  ...machine,
+                  id: "m2",
+                  name: "Build machine",
+                  kind: "ssh",
+                  status: "online",
+                },
+              ]
+            : []),
+        ]),
         projects: list([project]),
         conversations: list([group]),
         ...(variant === "missing"
@@ -512,6 +528,22 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
         `${target}.${action} ${JSON.stringify(args ?? {})}`,
       ]);
       const input = (args ?? {}) as Record<string, unknown>;
+      if (target === "agents" && action === "runtimes")
+        return {
+          runtimes: [
+            { id: "codex", label: "Codex", status: "available", models: [] },
+          ],
+        } as T;
+      if (target === "agents" && action === "library")
+        return {
+          sequence: 1,
+          sections: {
+            list: [{ ...skills[0], name: "remote-notes", agents: [] }],
+            projects: {},
+            roots: { ...roots, machineId: "m2" },
+          },
+          result: { skills: [] },
+        } as T;
       if (target === "places") {
         if (action === "capabilities")
           return {
@@ -1014,7 +1046,7 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
           <Screen.Provider value={layout}>
             <Host.Provider value={host}>
               <If
-                when={variant === "workspace"}
+                when={variant === "workspace" || variant === "machines"}
                 else={
                   <View style={{ flex: 1 }}>
                     <FeatureLine />
