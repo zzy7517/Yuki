@@ -22,6 +22,7 @@
     "**/*.gen.ts",
     "packages/TOBEREFR/eta-plugin-akhook/presets",
     "**/*-lock.json",
+    "pnpm-lock.yaml",
     "bun.lock",
     "**/uv.lock",
     "**/var",

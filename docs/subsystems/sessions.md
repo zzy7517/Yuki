@@ -1,0 +1,33 @@
+# 会话引擎
+
+## 职责与边界
+
+会话引擎把一条聊天或一次任务运行变成 oar 上的一段 CLI 会话：开、喂、收回事件、停、主机重启后接着读。主机不写自己的 agent loop。模型看到的工具由主机挂上，运行时自己的工具由 oar 的适配器交给 CLI。
+
+不在这一页里的：任务什么时候排队（[任务](tasks.md)）、SSH 机器上进程是谁起的（[SSH 主机](ssh-hosts.md)）、oar 哪些能力有界面（[oar 接入](../oar-coverage.md)）。
+
+## 事实来源
+
+- 会话记录、开一轮、停一轮：`Sessions`、`Live`（`apps/host/src/sessions/index.ts`）。用途是 `SessionPurpose`（`chat`、`task`、`naming`）。
+- 事件折进时间线：`apps/host/src/sessions/fold.ts`。
+- 失败时给人看的那句话：`apps/host/src/sessions/failure.ts`。
+- 禁掉运行时自带的、会把问题问到没人的地方的工具：`disallowedToolsFor`（同文件 `sessions/index.ts`）。
+- 聊天这一侧何时把一句用户的话送进会话：`apps/host/src/conversations/engine.ts`。
+
+## 主要运行路径
+
+1. 聊天或任务需要一个执行者时，`Sessions` 按智能体的运行时和机器打开会话。本机用装在这台机器上的 CLI；SSH 主机用 `ThinRuntime`，进程在那边。
+2. `Live` 把用户输入交给 oar，把运行时事件交给 `fold.ts`。运行中再来的输入按已接受的 steering 规则送（见 [ADR-0001](../adr/0001-default-steer-while-running.md)）。
+3. 任务会话额外挂上主机工具。`finish_task` / `ask_user` 的结果写回任务，不由会话引擎决定任务状态机。
+4. 主机停止时，本机会话收场；SSH 主机上的会话不在这里杀掉，重启后从转录接着读。
+
+## 约束
+
+- 给人看的失败原因是一句英文，不含状态码和堆栈。运行时原话留在日志和该行的 `error` 里。
+- 声明不接受主机工具的运行时，轮到它执行任务时才失败，时间线上留一句说明。
+- 空闲会话会被收掉。收一个会话不取消同一台机器上另一个会话里的任务运行。
+
+## 现有验证命令
+
+- `pnpm test` 覆盖会话的开、停、折叠和任务运行（`apps/host/test/task-runs.test.ts` 以及聊天相关的 host 测试）。运行时用 oar 的脚本化实现，不起真实的模型进程。
+- 客户端不验证会话引擎。界面只画主机已经推过来的时间线。
