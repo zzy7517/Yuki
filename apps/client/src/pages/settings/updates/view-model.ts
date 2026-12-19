@@ -5,6 +5,7 @@ import type {
   UpgradePhase,
   UpgradeStatusView,
 } from "@eta/client-contracts";
+import { appInfo } from "nsh";
 import { formatLocale, uiText } from "../../../i18n";
 
 /*
@@ -154,4 +155,38 @@ export function shownCommits(
   const commits = view?.commits ?? [];
   const listed = commits.slice(0, most);
   return { listed, more: Math.max(0, (view?.behind ?? 0) - listed.length) };
+}
+
+/** The running code's own metadata, independent of the host's checkout. */
+export function appVersion(): string {
+  const { version, build } = appInfo();
+  const name = version
+    ? uiText("updateApp", { version })
+    : uiText("updateAppUnknown");
+  return build == null ? name : `${name} · ${uiText("updateBuild", { build })}`;
+}
+
+export function nativeUpdateNote(): string {
+  return uiText(appInfo().development ? "updateDevelopment" : "updateNative");
+}
+
+/** The host also finishes with done when a second fetch found nothing to install. */
+export function verifiedUpdate(status: UpgradeStatusView): boolean {
+  return (
+    status.state === "done" &&
+    status.phase === "verifying" &&
+    !status.failedPhase &&
+    !status.error &&
+    !!status.from.trim() &&
+    !!status.to?.trim() &&
+    status.to !== status.from
+  );
+}
+
+export function completionText(status: UpgradeStatusView): string {
+  if (verifiedUpdate(status))
+    return uiText("updateDoneTitle", { commit: shortCommit(status.to) });
+  return status.from && status.from === status.to
+    ? uiText("updateUpToDate")
+    : uiText("updateUnconfirmed");
 }

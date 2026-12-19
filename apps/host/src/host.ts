@@ -467,8 +467,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
         process.exit(0);
       }),
   });
-  registerUpgrade(wire, upgrade);
   const commit = await upgrade.commit();
+  registerUpgrade(wire, upgrade, commit);
   // Uploads a draft never sent, and chunks a stop left behind: a look at startup, and the sweep's
   // own cut decides what is old enough (`DRAFT_ATTACHMENT_TTL`).
   void product.attachments

@@ -41,11 +41,7 @@ import { SkillSettings } from "./skills/skill-list";
 import { TaskSettings } from "./tasks";
 import { UsageSettings } from "./usage";
 import { WorkspaceSettings } from "./workspaces";
-import {
-  checkForUpdates,
-  updateChecking,
-  UpdateSettings,
-} from "./updates/update";
+import { checkForUpdates, UpdateSettings } from "./updates/update";
 
 export function Settings(
   props: AppearanceProps & {
@@ -117,7 +113,7 @@ export function Settings(
           style={actionStyle()}
           icon="refresh"
           spinIcon
-          busy={updateChecking()}
+          busy={host.upgradeChecking()}
           onPress={() => void checkForUpdates(host)}
         />
       </If>

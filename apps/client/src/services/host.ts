@@ -212,7 +212,10 @@ export function createHost(options: HostOptions = {}) {
   const failures = signal(0);
   const paused = signal(false);
   const lastOnline = signal<number | null>(null);
-  const upgrades = createUpgradeWatch();
+  const upgrades = createUpgradeWatch(recheckUpgrade);
+  const upgradeChecking = signal(false);
+  let checkGeneration = 0;
+  let recheckPending = false;
   const upgradeCheck = signal<UpgradeCheckView>();
   let wire: Wire | undefined;
   const subscriptionWire = signal<Wire | undefined>(undefined);
@@ -284,6 +287,13 @@ export function createHost(options: HostOptions = {}) {
     void cache?.flush();
     cache = undefined;
     if (!options.keepWorkspace) everConnected.set(false);
+    const previous = untracked(address);
+    if (
+      !next ||
+      previous?.origin !== next.origin ||
+      previous.token !== next.token
+    )
+      recheckPending = false;
     address.set(next);
     state.set(initialWireState());
     error.set("");
@@ -292,7 +302,7 @@ export function createHost(options: HostOptions = {}) {
     failures.set(0);
     paused.set(false);
     hasConnected.set(false);
-    upgradeCheck.set(undefined);
+    resetUpgradeCheck();
     upgrades.start(next);
     if (!next) {
       subscriptionWire.set(undefined);
@@ -336,8 +346,10 @@ export function createHost(options: HostOptions = {}) {
           hasConnected.set(true);
           everConnected.set(true);
           failures.set(0);
-          if (untracked(state).ops.includes("upgrade.check"))
+          if (untracked(state).ops.includes("upgrade.check")) {
             upgrades.refresh();
+            if (recheckPending) recheckUpgrade();
+          }
         },
         dropped: upgrades.refresh,
         attemptFailed: () => {
@@ -515,10 +527,40 @@ export function createHost(options: HostOptions = {}) {
     }
   }
 
+  function resetUpgradeCheck() {
+    checkGeneration++;
+    upgradeChecking.set(false);
+    upgradeCheck.set(undefined);
+  }
+
+  // HTTP can report the result on either side of hello. Wait for both, even
+  // if the user has already dismissed the result. Never replay upgrade.start.
+  function recheckUpgrade() {
+    resetUpgradeCheck();
+    const connection = untracked(state);
+    recheckPending =
+      connection.status !== "open" ||
+      untracked(upgrades.status)?.state === "running";
+    if (wire && !recheckPending && connection.ops.includes("upgrade.check"))
+      void action(checkUpgrade);
+  }
+
   async function checkUpgrade() {
-    const activeWire = wire;
-    const result = await call<UpgradeCheckView>("upgrade", "check", {});
-    if (wire === activeWire) upgradeCheck.set(result);
+    if (
+      untracked(upgradeChecking) ||
+      untracked(upgrades.status)?.state === "running"
+    )
+      return;
+    const generation = checkGeneration;
+    upgradeChecking.set(true);
+    try {
+      const result = await call<UpgradeCheckView>("upgrade", "check", {});
+      if (generation === checkGeneration) upgradeCheck.set(result);
+    } catch (problem) {
+      if (generation === checkGeneration) throw problem;
+    } finally {
+      if (generation === checkGeneration) upgradeChecking.set(false);
+    }
   }
 
   const archiveCounts = () =>
@@ -567,7 +609,10 @@ export function createHost(options: HostOptions = {}) {
     upgradeOutcome: upgrades.outcome,
     acknowledgeUpgrade: upgrades.acknowledge,
     upgradeCheck,
+    upgradeChecking,
     checkUpgrade,
+    recheckUpgrade,
+    followUpgrade: upgrades.follow,
     watchUpgrade: upgrades.start,
     refreshUpgrade: upgrades.refresh,
     retry: () => {

@@ -3,14 +3,14 @@ import { paletteIds } from "../src/components/palettes";
 
 // Settings › Update: what it says in each of its states, and that it says the same in every
 // skin and every layout (docs/DESIGN.md §3: a skin changes how it looks, never what it lists).
-// The one action, "Update and restart", is behind a question that names what the restart would
+// The one action, "Update and restart host", is behind a question that names what the restart would
 // end.
 
 const fixture = "./fixtures/update-settings.tsx";
 
 /** What the section says in each state: the words every skin and layout must show. */
 const words: Record<string, string[]> = {
-  "up-to-date": ["main · a1b2c3d", "Up to date"],
+  "up-to-date": ["main · a1b2c3d", "No new commits"],
   behind: [
     "main · a1b2c3d",
     "3 new commits",
@@ -66,7 +66,7 @@ for (const [layout, width, height] of [
         }
         orders[skin] = texts.filter((line) => words[standing]!.includes(line));
         // The action is offered only where an update can be brought.
-        expect(app.shows("label:Update and restart")).toBe(
+        expect(app.shows("label:Update and restart host")).toBe(
           standing === "behind",
         );
         app.dispose();
@@ -86,10 +86,10 @@ test("behind: the question names what the restart would end, and the answer star
     clock: {},
     storage: { page: "settings", layout: "desktop", standing: "behind" },
   });
-  await app.waitFor("label:Update and restart");
+  await app.waitFor("label:Update and restart host");
   expect(app.shows("id:sent")).toBe(true);
-  await app.press("label:Update and restart");
-  await app.waitFor("text:Update to b2c3d4e and restart?");
+  await app.press("label:Update and restart host");
+  await app.waitFor("text:Update the host to b2c3d4e and restart it?");
   // What would be stopped, named; what goes on, said so.
   expect(app.shows("text:Task #7 Tidy the inbox")).toBe(true);
   expect(app.shows("text:Reply Standup")).toBe(true);
@@ -106,7 +106,9 @@ test("behind: the question names what the restart would end, and the answer star
     'upgrade.start {"force":true}',
   );
   // The question is gone.
-  expect(app.shows("text:Update to b2c3d4e and restart?")).toBe(false);
+  expect(app.shows("text:Update the host to b2c3d4e and restart it?")).toBe(
+    false,
+  );
 });
 
 test("behind: waiting for the work starts the update without force", async () => {
@@ -118,9 +120,9 @@ test("behind: waiting for the work starts the update without force", async () =>
     clock: {},
     storage: { page: "settings", layout: "desktop", standing: "behind" },
   });
-  await app.waitFor("label:Update and restart");
-  await app.press("label:Update and restart");
-  await app.waitFor("text:Update to b2c3d4e and restart?");
+  await app.waitFor("label:Update and restart host");
+  await app.press("label:Update and restart host");
+  await app.waitFor("text:Update the host to b2c3d4e and restart it?");
   await app.press("label:Wait for them, then restart");
   await app.waitUntil(() =>
     app.texts().some((line) => line.includes("upgrade.start")),
@@ -128,4 +130,22 @@ test("behind: waiting for the work starts the update without force", async () =>
   expect(app.texts().find((line) => line.includes("upgrade.start"))).toBe(
     'upgrade.start {"force":false}',
   );
+});
+
+test("macOS: distinguish the app, the connected host and a legacy checkout", async () => {
+  const app = await open(fixture, {
+    platform: "macos",
+    locale: "zh-CN",
+    clock: {},
+    storage: { page: "connected" },
+    network: { "*/upgrade/status": { status: 204 } },
+  });
+  await app.waitFor("id:update-checkout");
+  expect(app.texts()).toContain("应用版本 0.1.0 · 构建号 1");
+  expect(app.texts()).toContain("http://fixture.invalid");
+  expect(app.texts().join(" ")).not.toContain("private-token");
+  expect(app.texts()).toContain("无法确认主机正在运行的提交");
+  expect(app.shows("text:/主机检出 · main · a1b2c3d/")).toBe(true);
+  await app.press("label:更新并重启主机");
+  await app.waitFor("text:将主机更新到 b2c3d4e 并重启？");
 });

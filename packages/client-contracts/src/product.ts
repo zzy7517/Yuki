@@ -1254,7 +1254,9 @@ export interface UpgradeCommit {
 }
 
 export interface UpgradeCheckView {
-  /** What is running: the checkout's commit, its branch and when the commit was made; the commit and the branch are null with no git. */
+  /** The process's startup commit, as in /version. Older hosts omit it. */
+  runningCommit?: string | null;
+  /** The checkout on disk at check time, which may have moved since startup. */
   commit: string | null;
   branch: string | null;
   commitAt: string | null;

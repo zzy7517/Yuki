@@ -1,10 +1,12 @@
 import type { UpgradeCheckView } from "@eta/client-contracts";
 import type { JSX } from "nsh";
 import { signal, View } from "nsh";
+import { showToast } from "../../../components/toast";
 import { row } from "../../../components";
 import { control, space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
+import { refusalCode } from "../../../services/leader-refusal";
 import { problemText } from "../../../services/problem-text";
 import { Button, Label, Modal } from "../../../ui";
 import { busyCounts, busyName, shortCommit } from "./view-model";
@@ -36,11 +38,18 @@ export function UpdateConfirm(props: {
     busy.set(true);
     problem.set(undefined);
     try {
-      await host.call<{ id: string }>("upgrade", "start", { force });
-      // The status file says `running` now: read it at once, and the app's own screen takes over.
-      host.refreshUpgrade();
+      const { id } = await host.call<{ id: string }>("upgrade", "start", {
+        force,
+      });
+      host.followUpgrade(id);
       props.onClose();
     } catch (error) {
+      if (refusalCode(error) === "upgrade_up_to_date") {
+        props.onClose();
+        showToast({ title: uiText("updateUpToDate") });
+        host.recheckUpgrade();
+        return;
+      }
       problem.set(problemText(error, host.names));
     } finally {
       busy.set(false);

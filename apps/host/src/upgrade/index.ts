@@ -848,9 +848,16 @@ async function clearIndexLock(git: GitRun): Promise<void> {
 }
 
 /** Registers the update on the wire: the three calls of the `upgrade` target. */
-export function registerUpgrade(wire: Wire, upgrader: Upgrader): () => void {
+export function registerUpgrade(
+  wire: Wire,
+  upgrader: Upgrader,
+  runningCommit: string | null,
+): () => void {
   const off = [
-    op(wire, "upgrade", "check", async () => upgrader.check()),
+    op(wire, "upgrade", "check", async () => ({
+      ...(await upgrader.check()),
+      runningCommit,
+    })),
     op(wire, "upgrade", "start", async (args) =>
       upgrader.start(args.optionalBoolean("force") === true),
     ),

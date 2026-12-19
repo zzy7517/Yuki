@@ -10,6 +10,9 @@ import { control, icon, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
 import {
   busyName,
+  completionText,
+  nativeUpdateNote,
+  verifiedUpdate,
   shortCommit,
   STEPS,
   stepOf,
@@ -48,7 +51,10 @@ const CANCELLABLE: readonly string[] = [
 
 function stepState(status: UpgradeStatusView, index: number) {
   const { state, phase, failedPhase } = status;
-  if (state === "done") return index <= stepOf(phase) ? "done" : "pending";
+  if (state === "done") {
+    if (verifiedUpdate(status)) return "done";
+    return phase === "fetching" && index <= stepOf(phase) ? "done" : "pending";
+  }
   // An older supervisor did not record whether startup or verification failed.
   if (phase === "rolling-back" && !failedPhase) return "pending";
   const current = stepOf(failedPhase ?? phase);
@@ -93,10 +99,7 @@ export function UpgradeOverlay(props: { layout: Layout }) {
   const needsReload = () => {
     const result = outcome();
     return (
-      platform.os === "web" &&
-      result?.state === "done" &&
-      result.to !== undefined &&
-      result.to !== result.from
+      platform.os === "web" && result !== undefined && verifiedUpdate(result)
     );
   };
   const manual = signal(false);
@@ -128,11 +131,10 @@ export function UpgradeOverlay(props: { layout: Layout }) {
       return rollingBack()
         ? uiText("updateScreenRollingBack", { commit: from() })
         : uiText("updateScreenTitle");
-    switch (at()?.state) {
+    const result = at();
+    switch (result?.state) {
       case "done":
-        return at()?.from === at()?.to
-          ? uiText("updateUpToDate")
-          : uiText("updateDoneTitle", { commit: to() });
+        return completionText(result);
       case "failed":
         return uiText("updateFailedStatus");
       case "rolled-back":
@@ -148,9 +150,14 @@ export function UpgradeOverlay(props: { layout: Layout }) {
     }
   };
   const body = (): string => {
-    switch (at()?.state) {
+    const result = at();
+    switch (result?.state) {
       case "done":
-        if (!needsReload()) return "";
+        if (!verifiedUpdate(result))
+          return result.to && result.to === result.from
+            ? ""
+            : uiText("updateVerifyHost");
+        if (!needsReload()) return nativeUpdateNote();
         return manual()
           ? uiText("updateManualReload")
           : uiText("updateDoneBody");

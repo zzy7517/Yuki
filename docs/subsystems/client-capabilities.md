@@ -20,6 +20,14 @@
 2. `useFeatures` 和各页的 `host.can("…")` 决定导航、按钮和设置节在不在。
 3. 用户的操作经 `host.call` 发给主机。主机没登记的操作，客户端不应画出入口。
 
+## 更新与重连
+
+「设置 → 更新」由 `upgrade.check` 控制。[更新说明](../../README.md#更新)列出更新范围和核验步骤。[registerUpgrade](../../apps/host/src/upgrade/index.ts) 返回的 [UpgradeCheckView](../../packages/client-contracts/src/product.ts) 中，`runningCommit` 与 [startHost](../../apps/host/src/host.ts) 交给 `/version` 和监督进程的启动提交相同，旧主机缺字段或值为空时显示未知。`commit` 表示检查时磁盘上的检出。原生应用另用 nsh 的 `appInfo()` 显示运行代码的版本与构建号。
+
+[createUpgradeWatch](../../apps/client/src/services/upgrade-watch.ts) 跟踪看到正在运行的更新，也跟踪 `upgrade.start` 返回的 ID，以免漏掉第一次轮询前已结束的更新。跟踪到终态时，[createHost](../../apps/client/src/services/host.ts) 作废旧检查，连接已恢复就重新检查，否则等到下一次有能力的 hello。首次读到的历史结果只供设置显示。两次轮询之间若出现新的终态，也会补查一次，不弹窗或发起更新。
+
+[UpgradeOverlay](../../apps/client/src/app/upgrade-overlay.tsx) 和设置共用[结果判定](../../apps/client/src/pages/settings/updates/view-model.ts)。提交相同表示没有新提交。只有主机在验证阶段报告完成且提交确实变化时，网页才请求自动刷新。原生应用不重载。
+
 ## 约束
 
 - 生产代码里的能力来自 hello，不来自客户端常量。
@@ -30,4 +38,5 @@
 
 - `pnpm test` 中的 `apps/host/test/architecture-boundaries.test.ts`（客户端源码不得出现自己写的 `ops` 数组）。
 - `pnpm test:client`（nsh）和 `pnpm lint:client`。
+- 更新：`apps/host/test/upgrade-check.test.ts`、`apps/client/test/update-settings.test.tsx`、`apps/client/test/upgrade-overlay.test.tsx`。
 - 契约：`packages/client-contracts/test/wire.test.ts`。

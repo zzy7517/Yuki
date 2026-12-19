@@ -198,6 +198,17 @@ describe("upgrade.check", () => {
     // What says what is running: the commit the host started on.
     const version = await readJson(`${host.url}/version`);
     expect(version).toEqual({ name: "yuki", version: "0.1.0", commit: first });
+    // Fast-forward the files while the original process is still serving.
+    git(one.checkout, "merge", "--ff-only", second);
+    const client = connect(`${host.url.replace(/^http/, "ws")}/ws`);
+    await client.greeted;
+    const after = await client.wire.call<UpgradeCheckView>(
+      "upgrade",
+      "check",
+      {},
+    );
+    client.close();
+    expect(after).toMatchObject({ commit: second, runningCommit: first });
     rmSync(other, { recursive: true, force: true });
     rmSync(one.dir, { recursive: true, force: true });
   });
