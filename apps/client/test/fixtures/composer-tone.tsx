@@ -315,6 +315,9 @@ function Fixture() {
         "conversations.resetContext",
         "conversations.switchProjectAgent",
         "sessions.resync",
+        ...(withDetails
+          ? (["sessions.breakdown", "sessions.stopTask"] as const)
+          : []),
         "sessions.setGoal",
         "sessions.clearGoal",
       ],
@@ -514,8 +517,31 @@ function Fixture() {
         ],
       };
     }
+    if (target === "sessions" && action === "breakdown") {
+      return {
+        breakdown: url.includes("empty")
+          ? null
+          : {
+              tokens: 128000,
+              contextWindow: 200000,
+              categories: [
+                { name: "System prompt", kind: "used", tokens: 120000 },
+                {
+                  name: "Memory files",
+                  kind: "used",
+                  tokens: 8000,
+                  items: [{ name: "AGENTS.md", tokens: 8000 }],
+                },
+                { name: "MCP tools", kind: "deferred", tokens: 500 },
+                { name: "Free space", kind: "free", tokens: 72000 },
+              ],
+            },
+      };
+    }
+    if (target === "sessions" && action === "stopTask")
+      return { stopped: true };
     if (target === "sessions" && action === "setGoal") {
-      return { ok: true };
+      return { set: true };
     }
     if (target === "sessions" && action === "resync") {
       return { session: String(args?.session ?? "") };

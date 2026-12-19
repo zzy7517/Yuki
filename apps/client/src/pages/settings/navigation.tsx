@@ -1,10 +1,18 @@
 import { classic, corner, Skin } from "../../components/window-style";
-import { View } from "nsh";
-import { colors, grow, Icon, Label, row, SmoothScroll } from "../../components";
+import { computed, View } from "nsh";
+import {
+  colors,
+  focusRing,
+  grow,
+  Icon,
+  Label,
+  row,
+  SmoothScroll,
+} from "../../components";
 import { StatusDot } from "../../components/status-dot";
 import { chosenEdge } from "../../components/theme";
-import { control, icon, space } from "../../components/tokens";
-import { useText } from "../../i18n";
+import { control, icon, space, weight } from "../../components/tokens";
+import { uiText, useText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import {
   settingSectionsOf,
@@ -12,7 +20,28 @@ import {
   type useSettingsOverview,
 } from "./overview";
 
-/** Settings' section list: its column off phones and a row. */
+const groups = {
+  Agents: "settingsExecution",
+  "MCP servers": "settingsExecution",
+  Skills: "settingsExecution",
+  Machines: "settingsConnections",
+  Runtimes: "settingsConnections",
+  "SSH hosts": "settingsConnections",
+  Messaging: "settingsConnections",
+  Chats: "settingsWork",
+  Tasks: "settingsWork",
+  Workspaces: "settingsWork",
+  Usage: "settingsExecution",
+  Archived: "settingsWork",
+  Notifications: "settingsPreferences",
+  Appearance: "settingsPreferences",
+  Update: "settingsPreferences",
+} as const satisfies Record<SettingsSection, string>;
+
+export function settingsGroup(name: SettingsSection) {
+  return uiText(groups[name]);
+}
+
 const navWidth = 192;
 const navRow = 32;
 const phoneNavRow = 48;
@@ -27,6 +56,13 @@ export function SettingsNavigation(props: {
   const text = useText();
   // The sections the host has (`settingSectionsOf` leaves out the rest), read as the host says.
   const features = useFeatures();
+  const available = computed(() => {
+    const items = settingSectionsOf(features);
+    return [...new Set(Object.values(groups))].flatMap((group) => {
+      const entries = items.filter(([name]) => groups[name] === group);
+      return entries.length ? [{ group, entries }] : [];
+    });
+  });
   // The design writes warnings in the warning ink and errors in muted ink
   // next to a red square: red is only for the mark.
   const summaryTone = (section: SettingsSection) => {
@@ -42,6 +78,7 @@ export function SettingsNavigation(props: {
           ? grow
           : {
               width: navWidth,
+              backgroundColor: classic(skin()) ? c().canvas : c().surface,
               flexShrink: 0,
               borderRightWidth: 1,
               borderColor: c().border,
@@ -55,66 +92,99 @@ export function SettingsNavigation(props: {
           gap: props.phone || classic(skin()) ? 0 : space[2],
         }}
       >
-        <Each of={settingSectionsOf(features)}>
-          {(item) => (
-            <View
-              role="button"
-              accessibilityLabel={text(item()[2])}
-              accessibilityState={{ selected: props.current === item()[0] }}
-              onPress={() => props.onSelect(item()[0])}
-              hoverStyle={{ backgroundColor: c().selected }}
-              style={{
-                ...row,
-                height: props.phone
-                  ? phoneNavRow
-                  : classic(skin())
-                    ? control.md
-                    : navRow,
-                paddingHorizontal: props.phone ? space[16] : space[12],
-                gap: props.phone ? space[12] : space[8],
-                // Inset in its column off a phone, so it has a corner; a phone's rows run edge to edge.
-                borderRadius: props.phone ? 0 : corner(skin(), "md"),
-                borderBottomWidth: props.phone ? 1 : 0,
-                borderColor: c().border,
-                ...(!props.phone && classic(skin())
-                  ? chosenEdge(c(), props.current === item()[0], space[12])
-                  : {}),
-                backgroundColor:
-                  props.current === item()[0] ? c().selected : c().canvas,
-                cursor: "pointer",
-              }}
-            >
-              <Icon
-                name={item()[1]}
-                tone={
-                  !props.phone && props.current === item()[0] ? "ink" : "muted"
-                }
-              />
-              <Label
-                tone={
-                  props.phone || props.current === item()[0]
-                    ? "ink"
-                    : "mutedInk"
-                }
+        <Each of={available()} key={(entry) => entry.group}>
+          {(group) => (
+            <>
+              <View
+                style={{
+                  paddingHorizontal: props.phone ? space[16] : space[12],
+                  paddingTop: space[12],
+                  paddingBottom: space[4],
+                }}
               >
-                {text(item()[2])}
-              </Label>
-              <If when={props.phone}>
-                <View style={{ flex: 1 }} />
-                <View style={{ ...row, gap: space[4] }}>
-                  <If when={props.summary(item()[0]).tone}>
-                    <StatusDot
-                      color={c()[props.summary(item()[0]).tone!]}
-                      failed={props.summary(item()[0]).tone === "red"}
+                <Label variant="caption" tone="muted" weight={weight.medium}>
+                  {uiText(group().group)}
+                </Label>
+              </View>
+              <Each of={group().entries} key={(item) => item[0]}>
+                {(item) => (
+                  <View
+                    role="button"
+                    accessibilityLabel={text(item()[2])}
+                    accessibilityState={{
+                      selected: props.current === item()[0],
+                    }}
+                    onPress={() => props.onSelect(item()[0])}
+                    focusVisibleStyle={focusRing(c(), "inset")}
+                    hoverStyle={{ backgroundColor: c().selectedSoft }}
+                    style={{
+                      ...row,
+                      height: props.phone
+                        ? phoneNavRow
+                        : classic(skin())
+                          ? control.md
+                          : navRow,
+                      paddingHorizontal: props.phone ? space[16] : space[12],
+                      gap: props.phone ? space[12] : space[8],
+                      // Inset in its column off a phone, so it has a corner; a phone's rows run edge to edge.
+                      borderRadius: props.phone ? 0 : corner(skin(), "md"),
+                      borderBottomWidth: props.phone ? 1 : 0,
+                      borderColor: c().border,
+                      ...(!props.phone && classic(skin())
+                        ? chosenEdge(
+                            c(),
+                            props.current === item()[0],
+                            space[12],
+                          )
+                        : {}),
+                      backgroundColor:
+                        props.current === item()[0] ? c().selected : undefined,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <Icon
+                      name={item()[1]}
+                      tone={
+                        !props.phone && props.current === item()[0]
+                          ? "ink"
+                          : "muted"
+                      }
                     />
-                  </If>
-                  <Label variant="small" tone={summaryTone(item()[0])}>
-                    {props.summary(item()[0]).text}
-                  </Label>
-                </View>
-                <Icon name="right" tone="muted" size={icon.md} />
-              </If>
-            </View>
+                    <Label
+                      weight={
+                        props.current === item()[0]
+                          ? weight.medium
+                          : weight.regular
+                      }
+                      lines={1}
+                      style={{ flexShrink: 1, minWidth: 0 }}
+                      tone={
+                        props.phone || props.current === item()[0]
+                          ? "ink"
+                          : "mutedInk"
+                      }
+                    >
+                      {text(item()[2])}
+                    </Label>
+                    <If when={props.phone}>
+                      <View style={{ flex: 1 }} />
+                      <View style={{ ...row, gap: space[4] }}>
+                        <If when={props.summary(item()[0]).tone}>
+                          <StatusDot
+                            color={c()[props.summary(item()[0]).tone!]}
+                            failed={props.summary(item()[0]).tone === "red"}
+                          />
+                        </If>
+                        <Label variant="small" tone={summaryTone(item()[0])}>
+                          {props.summary(item()[0]).text}
+                        </Label>
+                      </View>
+                      <Icon name="right" tone="muted" size={icon.md} />
+                    </If>
+                  </View>
+                )}
+              </Each>
+            </>
           )}
         </Each>
       </View>

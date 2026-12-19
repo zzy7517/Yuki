@@ -14,10 +14,8 @@ import {
   AttachmentSummary,
   ComposerStatusBar,
 } from "./prompt-composer";
-import {
-  ComposerSessionTray,
-  type SessionDetailKind,
-} from "./composer-session-details";
+import { ComposerSessionTray } from "./composer-session-details";
+import { useSessionDetails, type SessionDetailKind } from "./session-details";
 import type {
   BusyView,
   ConversationResults,
@@ -957,8 +955,14 @@ function ComposerBody(
     activeMember()?.sessionId ??
     (props.writing ? workingMember()?.sessionId : undefined) ??
     undefined;
+  const details = useSessionDetails(
+    conversationId,
+    activeAgentId,
+    contextSessionId,
+  );
   const expandedDetail = signal<SessionDetailKind | null>(null);
   effect(() => {
+    activeAgentId();
     contextSessionId();
     expandedDetail.set(null);
   });
@@ -1240,7 +1244,7 @@ function ComposerBody(
         </View>
       </If>
       <ComposerSessionTray
-        sessionId={contextSessionId()}
+        details={details}
         kind={expandedDetail()}
         archived={props.blocked === "archived"}
         onClose={() => expandedDetail.set(null)}
@@ -1371,11 +1375,8 @@ function ComposerBody(
         </View>
       </View>
       <ComposerStatusBar
-        conversationId={conversationId}
-        agentId={activeAgentId()}
-        contextSessionId={contextSessionId()}
+        details={details}
         rateSessionId={rateSessionId()}
-        writing={props.writing}
         narrow={narrow()}
         expandedDetail={expandedDetail()}
         onToggleDetail={toggleDetail}

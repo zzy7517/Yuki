@@ -39,4 +39,10 @@ test("a command line given as a string shows as code, copied as it is", async ()
   expect(app.texts().join("")).toContain("grep");
   await app.press("id:tool-input >> label:Copy code");
   expect(app.clipboard()).toBe("ls -la | grep notes");
+  expect(app.texts()).toContain("exit 0");
+  await app.press("label:Copy Output");
+  expect(app.clipboard()).toBe("notes.md");
+  await app.press("label:Input and output (JSON)");
+  await app.press("label:Copy JSON");
+  expect(JSON.parse(app.clipboard() ?? "{}").output).toBe("notes.md");
 });

@@ -1,4 +1,9 @@
 export const settingsMessages = {
+  settingsLanguageAndFonts: ["Language and fonts", "语言与字体"],
+  settingsExecution: ["Agents and tools", "智能体与工具"],
+  settingsConnections: ["Connections", "连接"],
+  settingsWork: ["Workspace", "工作区"],
+  settingsPreferences: ["Preferences", "偏好设置"],
   privateNetwork: ["Private network", "私有网络"],
   privateNetworkSubtitle: [
     "web_fetch does not reach private networks unless listed here",

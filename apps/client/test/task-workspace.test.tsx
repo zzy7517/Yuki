@@ -118,6 +118,13 @@ test("a long line stays on one line, as wide as its words", async () => {
   expect(kept.height).toBe(above.height);
   // It runs on past the widest the panel can be dragged to.
   expect(kept.width).toBeGreaterThan(720);
+  await app.press("text:Wrap");
+  await app.waitUntil(
+    () => (app.layout("id:workspace-line-1")?.height ?? 0) > above.height,
+  );
+  expect(app.layout("id:workspace-line-1")!.width).toBeLessThanOrEqual(
+    app.layout(panel)!.width,
+  );
 });
 
 test("the Files tab lists every file, and narrows them by what is typed", async () => {
@@ -533,6 +540,8 @@ test("comparison groups fold independently and review both versions of the same 
   await app.waitFor("text:web@origin/main src/login.ts");
   await app.press("label:Next file");
   await app.waitFor("text:web@origin/main src/auth/session.ts");
+  await app.press("label:login.ts  +2 −1");
+  await app.waitFor("text:web@origin/main src/login.ts");
   await app.press("id:workspace-back");
   await app.press("label:Uncommitted 3");
   await app.press("label:web/src/login.ts");
@@ -653,4 +662,22 @@ test("scrolling a diff before jumping to a change preserves the jumped change ac
   await app.press("text:Wrap");
   await inView(app, "id:workspace-line-179");
   expect(app.texts()).toContain("diff row 179");
+});
+
+test("folded diff jumps to the same change in each view and can reveal the skipped lines", async () => {
+  const app = await openAt("longEdit", 1024);
+  await app.waitFor("id:task-workspace-toggle");
+  await app.press("id:task-workspace-toggle");
+  await app.press("label:src/login.ts");
+  await app.waitFor("text:1/2");
+  await app.press("label:Fold context");
+  await app.waitFor("label:Show 174 hidden lines");
+  await app.keyboard.press("f7");
+  await app.waitFor("text:2/2");
+  await app.press("label:Split");
+  await inView(app, "id:workspace-right-179");
+  await app.press("label:Unified");
+  await inView(app, "id:workspace-line-179");
+  await app.press("label:Show 174 hidden lines");
+  expect(app.shows("label:Show 174 hidden lines")).toBe(false);
 });

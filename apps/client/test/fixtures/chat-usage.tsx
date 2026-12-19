@@ -8,6 +8,7 @@ import type { Layout } from "../../src/components";
 import { Button, Screen } from "../../src/components";
 import { PhoneConversationInfo } from "../../src/pages/chat/conversation-info";
 import { ConversationMembers } from "../../src/pages/chat/member-list";
+import { useSessionDetails } from "../../src/pages/chat/session-details";
 import { ComposerStatusBar } from "../../src/pages/chat/prompt-composer";
 import { createHost, Host } from "../../src/services/host";
 
@@ -181,6 +182,18 @@ function Fixture() {
         ? "sess-bo"
         : undefined;
   const noop = () => {};
+  function StatusBar() {
+    const details = useSessionDetails(info.id, activeAgent, activeSession);
+    return (
+      <ComposerStatusBar
+        details={details}
+        rateSessionId={activeSession()}
+        narrow={layout() === "phone"}
+        expandedDetail={null}
+        onToggleDetail={noop}
+      />
+    );
+  }
   return (
     <Host.Provider value={host}>
       <Screen.Provider value={layout}>
@@ -190,13 +203,7 @@ function Fixture() {
             <Button label="Use Bo" onPress={() => activeAgent.set("bo")} />
             <Button label="Use Cy" onPress={() => activeAgent.set("cy")} />
           </View>
-          <ComposerStatusBar
-            conversationId={info.id}
-            agentId={activeAgent()}
-            contextSessionId={activeSession()}
-            rateSessionId={activeSession()}
-            narrow={layout() === "phone"}
-          />
+          <StatusBar />
           <If
             when={layout() === "phone"}
             else={

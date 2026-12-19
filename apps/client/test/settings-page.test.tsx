@@ -34,6 +34,8 @@ test("desktop settings fill the window and keep the section on resize", async ()
   expect(app.layout(agent)!.width).toBe(1280 - 192);
   await app.press("label:Appearance");
   await app.waitFor("label:Windows XP");
+  expect(app.count("text:Preferences")).toBe(2);
+  expect(app.shows("text:Agents and tools")).toBe(true);
   expect(app.layout("label:Conversation rail")!.clipped).toBe(false);
 
   await app.setViewport(1280, 520);

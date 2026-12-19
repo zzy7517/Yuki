@@ -1,133 +1,103 @@
 import type { StoredTask, TaskStatus } from "@eta/client-contracts";
-import { View } from "nsh";
-import { Button, colors, focusRing, Label, row } from "../../components";
-import { control, icon, space } from "../../components/tokens";
+import { signal, View } from "nsh";
+import { Button, Label, row } from "../../components";
+import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { follow, useHost } from "../../services/host";
+import { useHost } from "../../services/host";
+import { Meter } from "../../ui/meter";
+import { TaskGlyph } from "../tasks/status";
 
-const statuses: Record<
+const statuses = {
+  pending: { glyph: "todo", label: "pending" },
+  in_progress: { glyph: "in_progress", label: "taskInProgress" },
+  completed: { glyph: "done", label: "taskCompleted" },
+  cancelled: { glyph: "cancelled", label: "taskCancelled" },
+} as const satisfies Record<
   TaskStatus,
-  { mark: string; label: Parameters<typeof uiText>[0] }
-> = {
-  pending: { mark: "·", label: "pending" },
-  in_progress: { mark: "▸", label: "taskInProgress" },
-  completed: { mark: "✓", label: "taskCompleted" },
-  cancelled: { mark: "×", label: "taskCancelled" },
-};
+  { glyph: string; label: Parameters<typeof uiText>[0] }
+>;
 
-export function MemberStepsToggle(props: {
+/** The runtime owns the plan. Only a running step can be stopped. */
+export function AgentPlan(props: {
   session: string;
-  open: boolean;
-  onToggle: () => void;
+  steps: StoredTask[];
+  completed: number;
+  archived: boolean;
 }) {
   const host = useHost();
-  const target = () => `sessions.${props.session}`;
-  follow(target);
-  const steps = () => host.list<StoredTask>(target(), "tasks");
-  const count = () =>
-    steps().filter((step) => step.status === "completed").length;
-  const caption = () =>
-    uiText("stepCount", { completed: count(), total: steps().length });
-  const c = colors();
-  return (
-    <If when={steps().length}>
-      <View
-        role="button"
-        accessibilityLabel={caption()}
-        accessibilityState={{ expanded: props.open }}
-        onPress={props.onToggle}
-        focusVisibleStyle={focusRing(c(), "inset")}
-        hoverStyle={{ backgroundColor: c().selected }}
-        style={{
-          ...row,
-          height: space[24],
-          paddingHorizontal: space[8],
-          flexShrink: 0,
-          borderWidth: 1,
-          borderColor: props.open ? c().ink : c().border,
-          backgroundColor: c().canvas,
-          cursor: "pointer",
-        }}
-      >
-        <Label variant="caption" tone={props.open ? "ink" : "muted"}>
-          {caption()}
-        </Label>
-      </View>
-    </If>
-  );
-}
-
-export function MemberStepsLedger(props: { session: string }) {
-  const host = useHost();
-  const c = colors();
-  const target = () => `sessions.${props.session}`;
-  const steps = () => host.section<StoredTask[]>(target(), "tasks");
   const online = () => host.state().status === "open";
   return (
-    <If when={steps()?.length}>
-      <View
-        style={{
-          paddingHorizontal: space[12],
-          paddingVertical: space[4],
-          backgroundColor: c().surface,
-        }}
-      >
-        <If when={!online()}>
-          <View style={{ ...row, gap: space[8] }}>
-            <Label variant="caption" tone="muted" style={{ flex: 1 }}>
-              {uiText("runReconnectStatus")}
-            </Label>
-            <Button
-              label={uiText("retry")}
-              tone="ghost"
-              onPress={host.reconnect}
-            />
-          </View>
-        </If>
-        <Each of={steps() ?? []} key={(step) => step.id}>
-          {(step) => (
-            <View
-              role="text"
-              accessible
-              accessibilityLabel={`${uiText(statuses[step().status].label)} · ${step().content}`}
-              style={{ ...row, height: space[24], gap: space[4] }}
-            >
-              <View
-                style={{
-                  ...row,
-                  justifyContent: "center",
-                  width: icon.md,
-                  height: icon.md,
-                  borderWidth: 1,
-                  borderColor: c().border,
-                  backgroundColor: c().canvas,
-                }}
-              >
-                <Label variant="caption">{statuses[step().status].mark}</Label>
+    <View style={{ gap: space[4] }}>
+      <Meter
+        value={props.completed}
+        max={props.steps.length}
+        tone="ink"
+        linear
+      />
+      <If when={!online()}>
+        <View style={{ ...row, gap: space[8] }}>
+          <Label variant="caption" tone="muted" style={{ flex: 1 }}>
+            {uiText("runReconnectStatus")}
+          </Label>
+          <Button
+            label={uiText("retry")}
+            tone="ghost"
+            onPress={host.reconnect}
+          />
+        </View>
+      </If>
+      <Each of={props.steps} key={(step) => step.id}>
+        {(step) => {
+          const status = () => statuses[step().status];
+          const active = () => step().status === "in_progress";
+          const busy = signal(false);
+          function stop() {
+            if (busy() || !active()) return;
+            const args = { session: props.session, taskId: step().id };
+            busy.set(true);
+            void host
+              .action(() => host.call("sessions", "stopTask", args))
+              .finally(() => busy.set(false));
+          }
+          return (
+            <View style={{ ...row, minHeight: control.md, gap: space[8] }}>
+              <TaskGlyph status={status().glyph} />
+              <View selectable style={{ flex: 1, minWidth: 0 }}>
+                <Label
+                  variant="small"
+                  weight={active() ? weight.medium : weight.regular}
+                  tone={
+                    step().status === "completed" ||
+                    step().status === "cancelled"
+                      ? "muted"
+                      : "ink"
+                  }
+                >
+                  {step().content}
+                </Label>
               </View>
-              <Label variant="small" lines={1} style={{ flex: 1, minWidth: 0 }}>
-                {step().content}
+              <Label variant="caption" tone={active() ? "blue" : "muted"}>
+                {uiText(status().label)}
               </Label>
-              <If when={step().status === "in_progress"}>
+              <If
+                when={
+                  active() && !props.archived && host.can("sessions.stopTask")
+                }
+              >
                 <Button
                   label={uiText("stop")}
                   tone="ghost"
                   size={control.sm}
                   labelVariant="caption"
-                  onPress={() =>
-                    void host.action(() =>
-                      host.call("sessions", "stopTask", {
-                        session: props.session,
-                        taskId: step().id,
-                      }),
-                    )
-                  }
+                  disabled={!online()}
+                  busy={busy()}
+                  onPress={stop}
                 />
               </If>
             </View>
-          )}
-        </Each>
-      </View>
-    </If>
+          );
+        }}
+      </Each>
+    </View>
   );
 }

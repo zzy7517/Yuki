@@ -1,0 +1,406 @@
+import type { ToolBlock } from "@eta/client-contracts";
+import { fullOutputOf } from "@eta/client-contracts/tool-shape";
+import { commandOf } from "@eta/client-contracts";
+import { computed, openUrl, Scroll, View } from "nsh";
+import { colors, focusRing, Icon, Label, row } from "../../../components";
+import { control, icon, space, weight } from "../../../components/tokens";
+import { uiText } from "../../../i18n";
+import { Badge } from "../../../ui/badge";
+import { CopyButton } from "../../../ui/copy-button";
+import { Disclosure } from "../../../ui/disclosure";
+import { toolKind } from "./run-timing";
+import { serialize, ToolInput, ToolOutput } from "./tool-code";
+
+type Fields = Record<string, unknown>;
+function fields(value: unknown): value is Fields {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function string(value: unknown) {
+  return typeof value === "string" ? value : undefined;
+}
+function webUrl(value: unknown) {
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value))
+    return undefined;
+  try {
+    const url = new URL(value);
+    return url.hostname && !url.username && !url.password
+      ? url.href
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function toolIcon(tool: ToolBlock, name: string) {
+  const data = fields(tool.details) ? tool.details : {};
+  if (tool.images?.length || /screenshot/i.test(name)) return "globe";
+  if (data.sqlResult || /sql/i.test(name)) return "database";
+  if (data.searchResults || /search/i.test(name)) return "search";
+  return (
+    { read: "file", edit: "pencil", shell: "terminal", tool: "plug" } as const
+  )[toolKind(name, tool.input)];
+}
+
+type SqlCell = string | number | boolean | null;
+interface Table {
+  columns: string[];
+  rows: SqlCell[][];
+  rowCount?: number;
+}
+function isTable(data: unknown): data is Table {
+  if (!fields(data)) return false;
+  const { columns } = data;
+  return (
+    Array.isArray(columns) &&
+    columns.length > 0 &&
+    columns.every((column) => typeof column === "string") &&
+    Array.isArray(data.rows) &&
+    data.rows.every(
+      (line) =>
+        Array.isArray(line) &&
+        line.length === columns.length &&
+        line.every(
+          (cell) =>
+            cell === null ||
+            ["number", "string", "boolean"].includes(typeof cell),
+        ),
+    ) &&
+    (data.rowCount === undefined ||
+      (typeof data.rowCount === "number" &&
+        Number.isSafeInteger(data.rowCount) &&
+        data.rowCount >= data.rows.length))
+  );
+}
+
+const previewRows = 50;
+const cellWidth = 144;
+const previewHeight = 208;
+function SqlTable(props: { data: Table }) {
+  const c = colors();
+  const rows = computed(() => [
+    props.data.columns,
+    ...props.data.rows.slice(0, previewRows),
+  ]);
+  return (
+    <View style={{ gap: space[4] }}>
+      <Scroll horizontal>
+        <Scroll style={{ maxHeight: previewHeight }}>
+          <View selectable>
+            <Each of={rows()} key="index">
+              {(line, index) => (
+                <View
+                  style={{
+                    ...row,
+                    alignItems: "stretch",
+                    backgroundColor: index() === 0 ? c().selected : c().canvas,
+                    paddingVertical: space[4],
+                  }}
+                >
+                  <Each of={line()} key="index">
+                    {(cell) => (
+                      <Label
+                        mono
+                        variant="caption"
+                        weight={index() === 0 ? weight.medium : weight.regular}
+                        tone={cell() === null ? "muted" : "ink"}
+                        style={{
+                          width: cellWidth,
+                          paddingHorizontal: space[8],
+                        }}
+                      >
+                        {cell() === null ? "NULL" : String(cell())}
+                      </Label>
+                    )}
+                  </Each>
+                </View>
+              )}
+            </Each>
+          </View>
+        </Scroll>
+      </Scroll>
+      <Label variant="caption" tone="muted">
+        {uiText("toolSqlSize", {
+          rows: props.data.rowCount ?? props.data.rows.length,
+          cols: props.data.columns.length,
+        })}
+      </Label>
+      <If when={props.data.rows.length > previewRows}>
+        <Label variant="caption" tone="muted">
+          {uiText("toolTruncated")}
+        </Label>
+      </If>
+    </View>
+  );
+}
+
+interface Hit {
+  title: string;
+  url?: string;
+  domain?: string;
+  snippet?: string;
+}
+function isHit(value: unknown): value is Hit {
+  return (
+    fields(value) &&
+    typeof value.title === "string" &&
+    [value.url, value.domain, value.snippet].every(
+      (field) => field === undefined || typeof field === "string",
+    )
+  );
+}
+function SearchResults(props: { hits: Hit[] }) {
+  const c = colors();
+  return (
+    <View style={{ gap: space[4] }}>
+      <Label variant="caption" tone="muted">
+        {uiText("toolHits", { count: props.hits.length })}
+      </Label>
+      <Each of={props.hits.slice(0, previewRows)} key="index">
+        {(hit) => {
+          const url = () => webUrl(hit().url);
+          return (
+            <View style={{ gap: space[2], paddingVertical: space[4] }}>
+              <If
+                when={url()}
+                else={
+                  <Label variant="small" weight={weight.medium}>
+                    {hit().title}
+                  </Label>
+                }
+              >
+                {(href) => (
+                  <View
+                    role="link"
+                    accessibilityLabel={hit().title}
+                    accessibilityDescription={href()}
+                    onPress={() => void openUrl(href())}
+                    focusVisibleStyle={focusRing(c(), "inset")}
+                    style={{
+                      ...row,
+                      gap: space[4],
+                      cursor: "pointer",
+                      minHeight: control.sm,
+                    }}
+                  >
+                    <Label
+                      variant="small"
+                      tone="blue"
+                      weight={weight.medium}
+                      lines={2}
+                      style={{ flexShrink: 1 }}
+                    >
+                      {hit().title}
+                    </Label>
+                    <Icon name="external" size={icon.sm} tone="blue" />
+                  </View>
+                )}
+              </If>
+              <If when={url()}>
+                {(href) => (
+                  <Label variant="caption" mono tone="muted" lines={1}>
+                    {new URL(href()).hostname}
+                  </Label>
+                )}
+              </If>
+              <If when={hit().snippet}>
+                {(text) => (
+                  <Label variant="small" tone="muted" lines={2}>
+                    {text()}
+                  </Label>
+                )}
+              </If>
+            </View>
+          );
+        }}
+      </Each>
+      <If when={props.hits.length > previewRows}>
+        <Label variant="caption" tone="muted">
+          {uiText("toolTruncated")}
+        </Label>
+      </If>
+    </View>
+  );
+}
+
+/** Tool-specific views are derived only after expansion. Keep raw results available for copying. */
+export function ToolResult(props: {
+  tool: ToolBlock;
+  output?: string;
+  compact?: boolean;
+}) {
+  const tool = () => props.tool;
+  const data = computed(() => {
+    const details = tool().details;
+    if (
+      fields(details) &&
+      (details.sqlResult ||
+        details.searchResults ||
+        details.rows ||
+        details.results)
+    )
+      return details;
+    const raw = props.output;
+    if (raw && raw.length <= 64000 && /^\s*[\[{]/.test(raw)) {
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (fields(parsed)) return parsed;
+        if (Array.isArray(parsed) && /search/i.test(tool().name))
+          return { searchResults: parsed };
+      } catch {
+        /* A partial stream may not yet be JSON. */
+      }
+    }
+    return {};
+  });
+  const table = computed(() => {
+    const value = data().sqlResult ?? data();
+    return isTable(value) ? value : undefined;
+  });
+  const hits = computed(() => {
+    const value = data().searchResults ?? data().results;
+    return Array.isArray(value) && value.every(isHit) ? value : undefined;
+  });
+  const exitCode = () => {
+    const d = tool().details;
+    return fields(d) &&
+      typeof d.exitCode === "number" &&
+      Number.isSafeInteger(d.exitCode)
+      ? d.exitCode
+      : undefined;
+  };
+  const command = () => commandOf(tool().input);
+  const input = () => {
+    const value = tool().input;
+    return fields(value) ? value : {};
+  };
+  const query = () => string(input().query) ?? string(input().searchQuery);
+  const url = () => webUrl(input().url);
+  const copyLabel = () => uiText("copyBlock", { name: uiText("runOutput") });
+  const structured = () => table() || hits();
+  return (
+    <>
+      <If when={props.tool.images?.length && url()}>
+        {(href) => (
+          <Label variant="caption" mono lines={1} tone="muted">
+            {href()}
+          </Label>
+        )}
+      </If>
+      <If
+        when={
+          command() ||
+          (structured() && query()) ||
+          (!props.compact && tool().input !== undefined)
+        }
+      >
+        <ToolInput
+          name={command() ? "bash" : tool().name}
+          input={
+            command() ?? (structured() ? query() : undefined) ?? tool().input
+          }
+        />
+      </If>
+      <If when={table()}>{(value) => <SqlTable data={value()} />}</If>
+      <If when={hits()}>{(value) => <SearchResults hits={value()} />}</If>
+      <If when={fullOutputOf(tool()) !== undefined}>
+        <View selectable>
+          <Label variant="caption" tone="muted">
+            {[uiText("toolTruncated"), fullOutputOf(tool())]
+              .filter(Boolean)
+              .join(" · ")}
+          </Label>
+        </View>
+      </If>
+      <If when={props.output || exitCode() !== undefined}>
+        <View
+          style={{ ...row, justifyContent: "space-between", gap: space[8] }}
+        >
+          <Badge
+            size="caption"
+            label={uiText("runOutput")}
+            tone={tool().status === "failed" ? "red" : "neutral"}
+          />
+          <View style={{ flex: 1 }} />
+          <If when={exitCode() !== undefined}>
+            <Badge
+              size="caption"
+              label={uiText("toolExit", { code: exitCode() ?? 0 })}
+              textTone={exitCode() === 0 ? "green" : "red"}
+            />
+          </If>
+          <If when={props.output}>
+            {(text) => (
+              <CopyButton
+                value={text}
+                label={copyLabel()}
+                tooltip={copyLabel()}
+                iconOnly
+                size={control.sm}
+                tone="ghost"
+                labelTone="muted"
+              />
+            )}
+          </If>
+        </View>
+        <If when={structured() ? undefined : props.output}>
+          {(text) => (
+            <Scroll style={{ maxHeight: previewHeight }}>
+              <View selectable>
+                <ToolOutput
+                  text={text()}
+                  tone={props.compact ? "muted" : "ink"}
+                />
+              </View>
+            </Scroll>
+          )}
+        </If>
+      </If>
+    </>
+  );
+}
+
+export function ToolPayload(props: { tool: ToolBlock }) {
+  const limit = 64000;
+  return (
+    <Disclosure.Root>
+      <Disclosure.Trigger
+        label={uiText("toolPayload")}
+        style={{ minHeight: control.md }}
+      />
+      <Disclosure.Content>
+        <PayloadBody tool={props.tool} limit={limit} />
+      </Disclosure.Content>
+    </Disclosure.Root>
+  );
+}
+function PayloadBody(props: { tool: ToolBlock; limit: number }) {
+  const text = computed(() =>
+    serialize({
+      input: props.tool.input,
+      output: props.tool.output,
+      details: props.tool.details,
+    }),
+  );
+  return (
+    <>
+      <View style={{ ...row, justifyContent: "flex-end" }}>
+        <If when={text().length > props.limit}>
+          <Label variant="caption" tone="muted">
+            {uiText("toolTruncated")}
+          </Label>
+        </If>
+        <CopyButton
+          value={text}
+          label={uiText("toolCopyJson")}
+          size={control.sm}
+          tone="ghost"
+        />
+      </View>
+      <Scroll style={{ maxHeight: previewHeight }}>
+        <View selectable>
+          <ToolOutput text={text().slice(0, props.limit)} />
+        </View>
+      </Scroll>
+    </>
+  );
+}

@@ -3,8 +3,8 @@ import type {
   MessageView,
   ViewMessageRow,
 } from "@eta/client-contracts";
-import { mount, signal, View, windowSize } from "nsh";
-import { Button } from "../../src/components";
+import { colorScheme, mount, signal, View, windowSize } from "nsh";
+import { Button, Palette, palette } from "../../src/components";
 import { MemberRun } from "../../src/pages/chat/run/member-run";
 import { RunPanel } from "../../src/pages/chat/run/run-panel";
 import { createHost, Host } from "../../src/services/host";
@@ -57,6 +57,7 @@ const rows = [
   row(5, {
     role: "toolResult",
     toolCallId: "t2",
+    details: { exitCode: 0 },
     content: [{ type: "text", text: "notes.md" }],
     isError: false,
   }),
@@ -115,26 +116,28 @@ function Fixture() {
         ? "tablet"
         : "desktop";
   return (
-    <Host.Provider value={host}>
-      <View>
-        <Button label="View process" onPress={() => open.set(true)} />
-        <If when={open()}>
-          <RunPanel
-            title="Bo"
-            phone={layout() === "phone"}
-            onClose={() => open.set(false)}
-          >
-            <MemberRun
-              session="s-task"
-              agentId="bo"
-              reply={reply}
+    <Palette.Provider value={() => palette(colorScheme())}>
+      <Host.Provider value={host}>
+        <View>
+          <Button label="View process" onPress={() => open.set(true)} />
+          <If when={open()}>
+            <RunPanel
+              title="Bo"
               phone={layout() === "phone"}
               onClose={() => open.set(false)}
-            />
-          </RunPanel>
-        </If>
-      </View>
-    </Host.Provider>
+            >
+              <MemberRun
+                session="s-task"
+                agentId="bo"
+                reply={reply}
+                phone={layout() === "phone"}
+                onClose={() => open.set(false)}
+              />
+            </RunPanel>
+          </If>
+        </View>
+      </Host.Provider>
+    </Palette.Provider>
   );
 }
 mount(Fixture);

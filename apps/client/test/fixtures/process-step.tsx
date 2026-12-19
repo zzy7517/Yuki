@@ -27,6 +27,27 @@ const steps: RunBlock[] = [
     input: { command: "ls -la" },
     status: "completed",
   },
+  {
+    type: "tool",
+    id: "s4",
+    name: "web_search",
+    input: { query: "docs" },
+    output: JSON.stringify({
+      searchResults: [
+        { title: "Documentation", url: "https://example.org/docs" },
+        { title: "Unsafe URL", url: "javascript:alert(0)" },
+      ],
+    }),
+    status: "completed",
+  },
+  {
+    type: "tool",
+    id: "s5",
+    name: "sql",
+    input: { query: "select name from users" },
+    details: { sqlResult: { columns: ["name"], rows: [["Ada"], [null]] } },
+    status: "completed",
+  },
 ];
 
 function Fixture() {

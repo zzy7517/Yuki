@@ -175,7 +175,7 @@ function ToggleRow(props: {
   set: (checked: boolean) => void;
 }) {
   return (
-    <SettingRow name={props.title} hint={props.hint} wide>
+    <SettingRow name={props.title} hint={props.hint}>
       <ToggleSwitch
         label={props.title}
         checked={props.checked}
@@ -290,7 +290,9 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
             </If>
             <If when={!fixedMode()}>
               <Segmented
-                height={phone ? control.lg : control.sm}
+                subtle
+                boldActive
+                height={phone ? control.lg : control.md}
                 value={props.theme}
                 onChange={props.onTheme}
                 options={[
@@ -343,9 +345,11 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
           {tiles()}
         </View>
       </View>
-      <If when={language}>
-        {(setting) => (
-          <SettingGroup>
+      <SettingGroup
+        title={language ? uiText("settingsLanguageAndFonts") : text("fonts")}
+      >
+        <If when={language}>
+          {(setting) => (
             <ChoiceRow
               title={text("language")}
               choices={languageChoices}
@@ -362,10 +366,8 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
               }
               set={setting().set}
             />
-          </SettingGroup>
-        )}
-      </If>
-      <SettingGroup title={text("fonts")}>
+          )}
+        </If>
         <FontRow kind="interface" onFonts={props.onFonts} />
         <FontRow kind="mono" onFonts={props.onFonts} />
       </SettingGroup>

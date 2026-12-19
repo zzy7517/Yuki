@@ -8,14 +8,12 @@ import {
   Markdown,
   SmoothScroll,
 } from "../../components";
-import { border, space, weight } from "../../components/tokens";
+import { space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Disclosure } from "../../ui";
-import { ToolOutput } from "./run/tool-code";
-import { ToolTraceStep } from "./run/tool-trace-step";
+import { ToolCallCard } from "./run/tool-trace-step";
 
 export function ProcessStep(props: { value: RunBlock }) {
-  const c = colors();
   const tool = () => (props.value.type === "tool" ? props.value : undefined);
   // A list recycles a step's view for another step: what was opened is kept
   // for the step it was opened on.
@@ -41,29 +39,12 @@ export function ProcessStep(props: { value: RunBlock }) {
       }
     >
       {(step) => (
-        <View>
-          <ToolTraceStep
-            compact
-            tool={step()}
-            expanded={expanded()}
-            onToggle={step().output ? toggle : undefined}
-          />
-          <If when={expanded() && step().output}>
-            <View
-              style={{
-                marginLeft: space[12],
-                marginBottom: space[8],
-                paddingLeft: space[8],
-                paddingRight: space[12],
-                paddingVertical: space[4],
-                borderLeftWidth: border.thick,
-                borderColor: c().border,
-              }}
-            >
-              <ToolOutput text={step().output ?? ""} tone="muted" />
-            </View>
-          </If>
-        </View>
+        <ToolCallCard
+          compact
+          tool={step()}
+          expanded={expanded()}
+          onToggle={toggle}
+        />
       )}
     </If>
   );
