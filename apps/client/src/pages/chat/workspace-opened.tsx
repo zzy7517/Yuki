@@ -7,16 +7,34 @@ import { Button, grow, Icon, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
-import { WorkspaceAnnotationBox } from "./workspace-annotation-box";
-import { WorkspaceEditor } from "./workspace-editor";
-import { DiffCounts, WorkspaceDiff } from "./workspace-diff";
+import {
+  type AnnotationState,
+  WorkspaceAnnotationBox,
+} from "./workspace-annotation-box";
+import { type EditorState, WorkspaceEditor } from "./workspace-editor";
+import { DiffCounts, type DiffState, WorkspaceDiff } from "./workspace-diff";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { openedFailure } from "./workspace-policy";
 import type { WorkspaceState } from "./workspace-state";
 import { Segmented } from "../../ui/tabs";
 import { baseName, countsOf } from "./workspace-tree";
 
-export function OpenedFile(props: { state: WorkspaceState }) {
+export type OpenedState = DiffState &
+  EditorState &
+  AnnotationState &
+  Pick<
+    WorkspaceState,
+    | "activeStatus"
+    | "back"
+    | "diff"
+    | "file"
+    | "openChange"
+    | "opened"
+    | "openedFailure"
+    | "review"
+  >;
+
+export function OpenedFile(props: { state: OpenedState }) {
   const state = props.state;
   const at = state.opened;
   const problem = state.openedFailure;
@@ -172,7 +190,7 @@ export function OpenedFile(props: { state: WorkspaceState }) {
       <If when={state.diff()}>
         {(one) => <WorkspaceDiff view={one()} state={state} />}
       </If>
-      <If when={state.file() === undefined}>
+      <If when={at()?.mode === "diff"}>
         <WorkspaceAnnotationBox state={state} />
       </If>
       {/* A new jump can reuse the same cached file. Give it a fresh initial position. */}

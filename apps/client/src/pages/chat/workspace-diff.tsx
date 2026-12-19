@@ -31,6 +31,24 @@ import {
 } from "./workspace-annotation";
 import { countsOf } from "./workspace-tree";
 
+export type FileViewState = Pick<
+  WorkspaceState,
+  "opened" | "place" | "rememberPlace"
+>;
+export type DiffState = FileViewState &
+  Pick<
+    WorkspaceState,
+    | "activeStatus"
+    | "annotateCurrent"
+    | "annotation"
+    | "canAnnotateDiff"
+    | "change"
+    | "edit"
+    | "pickDiffLine"
+    | "split"
+    | "wrap"
+  >;
+
 /*
  * One file's diff, and one file's words, as the workspace panel shows them: a line of the file
  * to a row, with the old and the new line numbers at its left, a row that arrived on green and
@@ -521,7 +539,7 @@ const splitAt = 520;
 
 export function WorkspaceDiff(props: {
   view: WorkspaceDiffView;
-  state: WorkspaceState;
+  state: DiffState;
 }) {
   const { state } = props;
   const view = () => props.view;
@@ -761,7 +779,7 @@ export function WorkspaceDiff(props: {
  * the next time the view is opened, and given to the list it is drawn in as the row it opens at.
  */
 function keeper(
-  state: WorkspaceState | undefined,
+  state: FileViewState | undefined,
   kind: () => WorkspacePlaceKind,
 ) {
   let list: ListRef | undefined;
@@ -795,7 +813,7 @@ function keeper(
 /** One view's rows in one mode: the scroller around them, its sideways range, and the list. */
 function Lines(props: {
   view: () => WorkspaceDiffView;
-  state: WorkspaceState;
+  state: DiffState;
   drawing: () => Drawing;
   split: boolean;
   wrap: boolean;
@@ -1128,13 +1146,13 @@ function Lines(props: {
  */
 export function WorkspaceFile(props: {
   file: WorkspaceFileView;
-  state?: WorkspaceState;
+  state?: FileViewState;
 }) {
   const file = () => props.file;
   // The code's width, once its widest line is laid out, and the words themselves.
   const code = signal(0);
   const place = keeper(props.state, () => "file");
-  const citedLine = props.state?.opened()?.file?.line;
+  const citedLine = props.state?.opened()?.line;
   let listNode: ListRef | undefined;
   const glide = wheelScroll((offset, animated) =>
     listNode?.scrollToOffset({ offset, animated }),

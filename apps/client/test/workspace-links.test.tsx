@@ -188,3 +188,19 @@ test("invalid references never become a workspace path", () => {
   ])
     expect(fileReference(value)).toBe(undefined);
 });
+
+test("refresh keeps a reference in edit mode even before typing", async () => {
+  const app = await chat("edit", "[Login](src/login.ts)");
+  await app.waitFor("text:Login");
+  await app.press("text:Login");
+  await app.waitFor("id:workspace-file");
+  await app.press("id:workspace-panel >> label:Edit");
+  await app.waitFor("label:File contents");
+  await app.press("id:workspace-refresh");
+  await app.waitUntil(
+    () =>
+      app.texts().join(" ").split("taskWorkspace.file src/login.ts").length >=
+      3,
+  );
+  expect(app.shows("label:File contents")).toBe(true);
+});

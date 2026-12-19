@@ -52,8 +52,8 @@ export const updatesMessages = {
     "应用 {{version}} 和主机都在运行 {{commit}}。",
   ],
   macUnsaved: [
-    "Save workspace files and finish pending messages and uploads first.",
-    "请先保存工作区文件，处理未完成的消息和上传。",
+    "Save workspace files, send or cancel annotations, and finish pending messages and uploads first.",
+    "请先保存工作区文件，发送或取消批注，并处理未完成的消息和上传。",
   ],
   macReadOnly: [
     "Install a writable copy of Yuki and try again.",

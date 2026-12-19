@@ -12,14 +12,31 @@ import {
 import { control, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { ConfirmDialog, Field } from "../../ui";
-import { WorkspaceFile } from "./workspace-diff";
+import { type FileViewState, WorkspaceFile } from "./workspace-diff";
 import { FailureLine } from "./workspace-failure";
 import { opensOnDiff, workspaceProblem } from "./workspace-policy";
 import type { WorkspaceState } from "./workspace-state";
 
+export type EditorState = FileViewState &
+  Pick<
+    WorkspaceState,
+    | "activeStatus"
+    | "dirty"
+    | "disk"
+    | "file"
+    | "issue"
+    | "reload"
+    | "save"
+    | "saving"
+    | "showDiff"
+    | "startEditing"
+    | "text"
+    | "update"
+  >;
+
 function Preview(props: {
   file: WorkspaceFileView;
-  state?: WorkspaceState;
+  state?: FileViewState;
   onEdit?: () => void;
 }) {
   return (
@@ -63,14 +80,12 @@ function Preview(props: {
   );
 }
 
-export function WorkspaceEditor(props: { state: WorkspaceState }) {
+export function WorkspaceEditor(props: { state: EditorState }) {
   const { state } = props;
   const fonts = Fonts();
   const layout = Screen();
   const confirm = signal(false);
   const comparing = signal(false);
-  // References open on numbered lines. A draft already in progress resumes in the editor.
-  const preview = signal(state.opened()?.file?.preview && !state.dirty());
   const path = () => state.file()!.path;
   let timer: ReturnType<typeof setTimeout> | undefined;
   // The line this editor was opened on, once it has taken the reader there: a file of 8000
@@ -80,12 +95,12 @@ export function WorkspaceEditor(props: { state: WorkspaceState }) {
   keymap.bind("mod+s", () => void state.save(), { when: "always" });
   return (
     <If
-      when={state.file()?.edit && !preview()}
+      when={state.file()?.edit && state.opened()?.mode === "edit"}
       else={
         <Preview
           file={state.file()!}
           state={state}
-          onEdit={() => preview.set(false)}
+          onEdit={state.startEditing}
         />
       }
     >
@@ -181,7 +196,7 @@ export function WorkspaceEditor(props: { state: WorkspaceState }) {
         }}
         style={{ flex: 1, minHeight: 0, fontFamily: monoFontFamily(fonts()) }}
         inputRef={(node) => {
-          const at = state.opened()?.file?.line ?? 1;
+          const at = state.opened()?.line ?? 1;
           const token = `${path()}#${at}#${state.file()?.edit?.version ?? ""}`;
           if (at <= 1 || taken === token) return;
           taken = token;

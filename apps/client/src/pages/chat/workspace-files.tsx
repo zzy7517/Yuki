@@ -9,10 +9,22 @@ import { EmptyState } from "../../components/empty-state";
 import { icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { baseName } from "./workspace-tree";
-import { WorkspaceList } from "./workspace-list";
+import { type ListState, WorkspaceList } from "./workspace-list";
 import { Field } from "../../ui";
 import { failedWords, readingWords } from "./workspace-failure";
 import type { WorkspaceState } from "./workspace-state";
+
+export type FilesState = ListState &
+  Pick<
+    WorkspaceState,
+    | "files"
+    | "filesFailure"
+    | "open"
+    | "partial"
+    | "query"
+    | "readFiles"
+    | "shown"
+  >;
 
 /** One file of the workspace's tree, by its path from the root. */
 function PathRow(props: {
@@ -47,7 +59,7 @@ function PathRow(props: {
 }
 
 /** The Files tab: the workspace's files, narrowed by what was typed. */
-export function FilesPane(props: { state: WorkspaceState }) {
+export function FilesPane(props: { state: FilesState }) {
   const state = props.state;
   return (
     <View style={{ ...grow, minHeight: 0 }}>

@@ -46,7 +46,7 @@
 
 [createMacUpdate](../../apps/client/src/services/mac-update.ts) 只接受本机用户确认。先让 nsh 验证更新清单和归档，再读取主机状态。主机已在目标提交时跳过主机更新，否则等待本次 ID 的已验证终态和重连后的检查。主机错误保留完整结果界面。应用已经是发布版时用它内置的提交核对主机。切换主机、取消本机安装或等待超时都会解除自动重开的请求。
 
-[App](../../apps/client/App.tsx) 在更新和重开前检查内存中的[工作区草稿](../workspace/README.md)和[输入框写入及上传](../../apps/client/src/pages/chat/composer-draft.ts)。安装前只在本机记录主机来源、预期版本和提交。新进程连接后只核对一次，不重放安装或重启。安装失败允许单独补装应用，已验证的主机继续运行。
+[App](../../apps/client/App.tsx) 在更新和重开前检查内存中的[工作区文件草稿和未发送的批注](../workspace/README.md#遇到外部修改)和[输入框写入及上传](../../apps/client/src/pages/chat/composer-draft.ts)。安装前只在本机记录主机来源、预期版本和提交。新进程连接后只核对一次，不重放安装或重启。安装失败允许单独补装应用，已验证的主机继续运行。
 
 ## 约束
 

@@ -5,8 +5,10 @@ import { Disclosure } from "../../ui";
 import { isFolder, treeOf, type TreeNode } from "./workspace-tree";
 import type { WorkspaceState, WorkspaceTab } from "./workspace-state";
 
+export type ListState = Pick<WorkspaceState, "expanded" | "offsets" | "toggle">;
+
 export function WorkspaceList<T extends { path: string }>(props: {
-  state: WorkspaceState;
+  state: ListState;
   tab: WorkspaceTab;
   items: T[];
   render: (node: T, depth: number) => JSX.Element;
@@ -40,7 +42,7 @@ export function WorkspaceList<T extends { path: string }>(props: {
 }
 
 function Branch<T extends { path: string }>(props: {
-  state: WorkspaceState;
+  state: ListState;
   nodes: TreeNode<T>[];
   render: (node: T, depth: number) => JSX.Element;
   depth: number;
