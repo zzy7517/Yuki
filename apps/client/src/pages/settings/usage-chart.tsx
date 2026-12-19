@@ -48,7 +48,9 @@ function segmentsOf(
   metric: UsageMetricKey,
   includeCacheReads: boolean,
 ): StackSegment[] {
-  if (point.noData || point.requests === 0) return [];
+  if (point.noData || point.requests === 0) {
+    return [];
+  }
   if (metric === "cost") {
     const out: StackSegment[] = [];
     if (point.catalogCost > 0) {
@@ -92,20 +94,26 @@ function segmentsOf(
 }
 
 function metricValueOf(point: UsageDayPoint, metric: UsageMetricKey): number {
-  if (point.noData) return 0;
+  if (point.noData) {
+    return 0;
+  }
   return metric === "cost" ? (point.cost ?? 0) : point.displayTokens;
 }
 
 /** Decide which day indices receive an X-axis tick label so labels never collide. */
 function visibleTickIndices(count: number, phone: boolean): Set<number> {
   const out = new Set<number>();
-  if (count <= 0) return out;
+  if (count <= 0) {
+    return out;
+  }
   if (count === 1) {
     out.add(0);
     return out;
   }
   if (!phone && count <= 7) {
-    for (let i = 0; i < count; i++) out.add(i);
+    for (let i = 0; i < count; i++) {
+      out.add(i);
+    }
     return out;
   }
   const targetTicks = phone ? 3 : 5;
@@ -128,7 +136,9 @@ function tooltipLinesOf(
   const title = point.isToday
     ? `${point.day} · ${uiText("usageToday")}`
     : point.day;
-  if (point.noData) return [title, uiText("usageNoData")];
+  if (point.noData) {
+    return [title, uiText("usageNoData")];
+  }
   if (point.requests === 0) {
     return [title, uiText("usageTok", { count: "0" })];
   }
@@ -164,19 +174,25 @@ export function UsageDailyChart(props: {
 }) {
   const c = colors();
   const skin = Skin();
-  const maxVal = () => {
+  const maxVal = (): number => {
     let m = 0;
     for (const p of props.series) {
       const v = metricValueOf(p, props.metric);
-      if (v > m) m = v;
+      if (v > m) {
+        m = v;
+      }
     }
     return m;
   };
-  const hasProviderCost = () => props.series.some((p) => p.providerCost > 0);
-  const ticks = () => visibleTickIndices(props.series.length, props.phone);
-  const legendItems = () => {
+  const hasProviderCost = (): boolean =>
+    props.series.some((p): boolean => p.providerCost > 0);
+  const ticks = (): Set<number> =>
+    visibleTickIndices(props.series.length, props.phone);
+  const legendItems = (): { label: string; color: string }[] => {
     if (props.metric === "cost") {
-      if (!hasProviderCost()) return [];
+      if (!hasProviderCost()) {
+        return [];
+      }
       return [
         { label: uiText("usageCatalogCostLabel"), color: c().chartInput },
         { label: uiText("usageProviderCostLabel"), color: c().chartCacheWrite },
@@ -191,14 +207,16 @@ export function UsageDailyChart(props: {
         : []),
     ];
   };
-  const maxLabel = () => {
+  const maxLabel = (): string => {
     const m = maxVal();
-    if (m <= 0) return "—";
+    if (m <= 0) {
+      return "—";
+    }
     return props.metric === "cost"
       ? formatUsd(m, { locale: formatLocale() })
       : tokens(m);
   };
-  const barGap = () => (props.series.length > 14 ? space[2] : space[4]);
+  const barGap = (): 2 | 4 => (props.series.length > 14 ? space[2] : space[4]);
 
   return (
     <View
@@ -259,15 +277,17 @@ export function UsageDailyChart(props: {
       >
         <Each of={[...props.series]} key={(p) => p.day}>
           {(point) => {
-            const segs = () =>
+            const segs = (): StackSegment[] =>
               segmentsOf(point(), props.metric, props.includeCacheReads);
-            const total = () => metricValueOf(point(), props.metric);
-            const ceil = () => Math.max(maxVal(), 1e-9);
-            const dimmed = () =>
+            const total = (): number => metricValueOf(point(), props.metric);
+            const ceil = (): number => Math.max(maxVal(), 1e-9);
+            const dimmed = (): boolean =>
               props.selectedDay !== null && props.selectedDay !== point().day;
-            const totalPx = () => {
+            const totalPx = (): number => {
               const v = total();
-              if (v <= 0) return 0;
+              if (v <= 0) {
+                return 0;
+              }
               const usable = chartPlotHeight - space[16];
               return Math.max(
                 chartMinSegment,
@@ -276,10 +296,22 @@ export function UsageDailyChart(props: {
             };
             // Render stacked segments from top to bottom inside a flex-end column so the
             // bottommost segment sits flat on the baseline and the topmost gets top rounding.
-            const stacked = () => {
+            const stacked = (): {
+              height: number;
+              isTop: boolean;
+              key: string;
+              value: number;
+              colorKey:
+                | "chartInput"
+                | "chartOutput"
+                | "chartCacheWrite"
+                | "chartCacheRead";
+            }[] => {
               const list = segs();
               const sum = list.reduce((acc, s) => acc + s.value, 0);
-              if (sum <= 0 || totalPx() <= 0) return [];
+              if (sum <= 0 || totalPx() <= 0) {
+                return [];
+              }
               const gapTotal = Math.max(0, list.length - 1) * space[2];
               const avail = Math.max(chartMinSegment, totalPx() - gapTotal);
               const heights = list.map((s) =>
@@ -294,7 +326,7 @@ export function UsageDailyChart(props: {
                 }))
                 .reverse();
             };
-            const showUnpricedPip = () =>
+            const showUnpricedPip = (): boolean =>
               props.metric === "cost" && point().unpriced > 0;
             return (
               <View

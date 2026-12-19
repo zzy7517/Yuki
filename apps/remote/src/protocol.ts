@@ -729,8 +729,9 @@ export function encodeFrame(
 ): Buffer {
   const body =
     typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
-  if (body.length > MAX_FRAME)
+  if (body.length > MAX_FRAME) {
     throw new Error(`frame too large: ${body.length} > ${MAX_FRAME}`);
+  }
   const header = Buffer.alloc(HEADER);
   header[0] = type;
   header.writeUInt32BE(id >>> 0, 1);
@@ -750,8 +751,9 @@ export function encodeJson(
 /** One frame's payload as a message; what is not JSON-RPC 2.0 throws. */
 export function parseJson(payload: Buffer): JsonRpcMessage {
   const message = JSON.parse(payload.toString("utf8")) as JsonRpcMessage;
-  if (message.jsonrpc !== "2.0")
+  if (message.jsonrpc !== "2.0") {
     throw new Error(`not JSON-RPC 2.0: ${String(message.jsonrpc)}`);
+  }
   return message;
 }
 
@@ -793,15 +795,17 @@ export class FrameDecoder {
   }
 
   feed(chunk: Buffer): Frame[] {
-    if (chunk.length > 0)
+    if (chunk.length > 0) {
       this.#buffer =
         this.#buffer.length === 0
           ? chunk
           : Buffer.concat([this.#buffer, chunk]);
-    if (this.#buffer.length > MAX_RETAINED)
+    }
+    if (this.#buffer.length > MAX_RETAINED) {
       throw new Error(
         `frame decoder retained-input limit exceeded: ${this.#buffer.length}`,
       );
+    }
     return this.take();
   }
 
@@ -827,9 +831,12 @@ export class FrameDecoder {
     const frames: Frame[] = [];
     while (this.#buffer.length >= HEADER) {
       const length = this.#buffer.readUInt32BE(9) ?? 0;
-      if (length > MAX_FRAME)
+      if (length > MAX_FRAME) {
         throw new Error(`frame payload too large: ${length}`);
-      if (this.#buffer.length < HEADER + length) break;
+      }
+      if (this.#buffer.length < HEADER + length) {
+        break;
+      }
       const type = this.#buffer[0] ?? 0;
       const id = this.#buffer.readUInt32BE(1) ?? 0;
       const ack = this.#buffer.readUInt32BE(5) ?? 0;
@@ -879,7 +886,9 @@ export class SentinelReader {
   }
 
   feed(chunk: Buffer): SentinelRead {
-    if (this.#done) return { kind: "ready", rest: chunk, preamble: "" };
+    if (this.#done) {
+      return { kind: "ready", rest: chunk, preamble: "" };
+    }
     this.#buffer = Buffer.concat([this.#buffer, chunk]);
     for (;;) {
       const cut = this.#buffer.indexOf(0x0a);

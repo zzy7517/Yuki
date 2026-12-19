@@ -67,7 +67,9 @@ function below(
 ) {
   const a = app.layout(`text:${text}`);
   const b = app.layout(`text:${other}`);
-  if (!a || !b) return false;
+  if (!a || !b) {
+    return false;
+  }
   return Math.abs(a.y - b.y) < 2 ? a.x > b.x : a.y > b.y;
 }
 
@@ -106,8 +108,9 @@ test("the three built-ins are shown in order and can be selected", async () => {
     "Linear",
     "Catppuccin",
     "Dracula",
-  ])
+  ]) {
     expect(app.shows(`label:${gone}`)).toBe(false);
+  }
   expect(below(app, "Windows XP", "Mono")).toBe(true);
   expect(below(app, "Windows 98", "Windows XP")).toBe(true);
   for (const [name, id] of [
@@ -227,8 +230,9 @@ test("the fonts and the chat's settings are each one card under a title, each li
     "In a narrow window, some of these look the same.",
     "Compact shows the file's name; expanded shows the image.",
     "Marks for recent messages at the chat's right edge; click one to jump.",
-  ])
+  ]) {
     expect(app.texts()).toContain(line);
+  }
   // Nothing is said about where a setting is kept, or how it works.
   expect(app.texts().join(" ")).not.toContain("Saved");
   expect(app.texts().join(" ")).not.toContain("hover");

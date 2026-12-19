@@ -36,9 +36,9 @@ export function TaskWorkspaceList(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const phone = () => props.layout === "phone";
-  const tablet = () => props.layout === "tablet";
-  const column = (status: BoardTaskStatus) =>
+  const phone = (): boolean => props.layout === "phone";
+  const tablet = (): boolean => props.layout === "tablet";
+  const column = (status: BoardTaskStatus): BoardTaskView[] =>
     props.items.filter((task) => task.status === status);
   /**
    * The tasks under their topmost parent, as deep as they go: a subtask of a subtask is a row
@@ -54,23 +54,30 @@ export function TaskWorkspaceList(props: {
     const shown = new Set(props.items.map((task) => task.id));
     const children = new Map<string, BoardTaskView[]>();
     for (const task of props.items) {
-      if (task.parentId === null || task.parentId === undefined) continue;
-      if (!shown.has(task.parentId)) continue;
+      if (task.parentId === null || task.parentId === undefined) {
+        continue;
+      }
+      if (!shown.has(task.parentId)) {
+        continue;
+      }
       const entries = children.get(task.parentId) ?? [];
       entries.push(task);
       children.set(task.parentId, entries);
     }
-    for (const list of children.values())
+    for (const list of children.values()) {
       list.sort((a, b) => a.number - b.number);
+    }
     /** A task with no parent on the page: the top of a tree of its own. */
-    const atTop = (task: BoardTaskView) =>
+    const atTop = (task: BoardTaskView): boolean =>
       task.parentId === null ||
       task.parentId === undefined ||
       !shown.has(task.parentId);
     /** Every task under one parent, nearest first, each with how far under it sits. */
-    const under = (parent: BoardTaskView) => {
+    const under = (
+      parent: BoardTaskView,
+    ): { task: BoardTaskView; depth: number }[] => {
       const found: { task: BoardTaskView; depth: number }[] = [];
-      const walk = (id: string, depth: number) => {
+      const walk = (id: string, depth: number): void => {
         for (const child of children.get(id) ?? []) {
           found.push({ task: child, depth });
           walk(child.id, depth + 1);
@@ -111,7 +118,7 @@ export function TaskWorkspaceList(props: {
         <If when={props.groupByParent}>
           <Each of={byParent().groups} key={(group) => group.parent.id}>
             {(group) => {
-              const isFolded = () =>
+              const isFolded = (): boolean =>
                 props.foldedParents().includes(group().parent.id);
               return (
                 <View>

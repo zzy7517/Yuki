@@ -97,7 +97,9 @@ function fuzzyScore(query: string, target: string): number {
  */
 function mentionAt(text: string): { query: string; start: number } | null {
   const match = /(?:^|[\s，。！？、；：,.!?;:])@([^\s@]*)$/.exec(text);
-  if (match === null) return null;
+  if (match === null) {
+    return null;
+  }
   const query = match[1] ?? "";
   return { query, start: text.length - query.length - 1 };
 }
@@ -111,7 +113,9 @@ function mentionAt(text: string): { query: string; start: number } | null {
  */
 function hashAt(text: string): { query: string; start: number } | null {
   const match = /(?:^|[\s，。！？、；：,.!?;:])#([^\s#]*)$/.exec(text);
-  if (match === null) return null;
+  if (match === null) {
+    return null;
+  }
   const query = match[1] ?? "";
   return { query, start: text.length - query.length - 1 };
 }
@@ -126,7 +130,7 @@ function groupFirst(
   b: MenuTask,
   groupId: string | undefined,
 ): number {
-  const near = (task: MenuTask) =>
+  const near = (task: MenuTask): 1 | 0 =>
     groupId !== undefined && task.conversationId === groupId ? 0 : 1;
   return near(a) - near(b);
 }
@@ -141,7 +145,9 @@ export function buildMenu(input: {
   groupId?: string;
   dismissed: boolean;
 }): MenuState | null {
-  if (input.dismissed) return null;
+  if (input.dismissed) {
+    return null;
+  }
 
   const mention = mentionAt(input.text);
   if (mention !== null) {

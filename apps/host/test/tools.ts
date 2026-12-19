@@ -22,9 +22,12 @@ export interface Tools {
  */
 export async function toolsOf(turn: ScriptedTurn): Promise<Tools | undefined> {
   const server = turn.options.mcpServers?.[0];
-  if (server === undefined) return undefined;
-  if (!("url" in server))
+  if (server === undefined) {
+    return undefined;
+  }
+  if (!("url" in server)) {
     throw new Error("the host's tools were not served over http");
+  }
   let id = 0;
   const ask = async <T>(
     method: string,
@@ -34,17 +37,20 @@ export async function toolsOf(turn: ScriptedTurn): Promise<Tools | undefined> {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        ...(server.headers ?? {}),
+        ...server.headers,
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
     });
-    if (response.status !== 200)
+    if (response.status !== 200) {
       throw new Error(`the tools' server answered ${response.status}`);
+    }
     const reply = (await response.json()) as {
       result: T;
       error?: { message: string } | undefined;
     };
-    if (reply.error !== undefined) throw new Error(reply.error.message);
+    if (reply.error !== undefined) {
+      throw new Error(reply.error.message);
+    }
     return reply.result;
   };
   return {

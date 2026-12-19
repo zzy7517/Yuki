@@ -104,7 +104,7 @@ export interface Wire {
 }
 
 export function createWire(options: WireOptions = {}): Wire {
-  const warn = options.warn ?? (() => undefined);
+  const warn = options.warn ?? ((): undefined => undefined);
   const registry = createTargetRegistry();
   const state = createStateSender({
     snapshot: (target) => registry.snapshot(target),
@@ -116,7 +116,9 @@ export function createWire(options: WireOptions = {}): Wire {
   const rings = new Map<string, EventRing>();
   const ringFor = (target: string): EventRing => {
     const existing = rings.get(target);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      return existing;
+    }
     const created = createEventRing();
     rings.set(target, created);
     return created;
@@ -132,9 +134,11 @@ export function createWire(options: WireOptions = {}): Wire {
   const pacerFor = (socketId: number, target: string): FramePacer => {
     const key = pacerKey(socketId, target);
     const existing = pacers.get(key);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      return existing;
+    }
     const pacer = new FramePacer({
-      minIntervalMs: () => floorFor(target),
+      minIntervalMs: (): number => floorFor(target),
       ...(options.now === undefined ? {} : { now: options.now }),
       ...(options.schedule === undefined ? {} : { schedule: options.schedule }),
       ...(options.unschedule === undefined
@@ -143,19 +147,23 @@ export function createWire(options: WireOptions = {}): Wire {
       ...(options.targetBytesPerSecond === undefined
         ? {}
         : { targetBytesPerSecond: options.targetBytesPerSecond }),
-      next: () => {
+      next: (): { frame: ServerFrame; bytes: number } | undefined => {
         const owed = state.pending(socketId, target);
-        if (owed === undefined) return undefined;
+        if (owed === undefined) {
+          return undefined;
+        }
         return { frame: owed.frame, bytes: JSON.stringify(owed.frame).length };
       },
-      deliver: (frame) => sink?.({ frame, socketId, target }),
+      deliver: (frame): void | undefined => sink?.({ frame, socketId, target }),
     });
     pacers.set(key, pacer);
     return pacer;
   };
   const forgetPacers = (socketId: number): void => {
     for (const [key, pacer] of pacers) {
-      if (!key.startsWith(`${socketId}\u0000`)) continue;
+      if (!key.startsWith(`${socketId}\u0000`)) {
+        continue;
+      }
       pacer.dispose();
       pacers.delete(key);
     }
@@ -187,29 +195,37 @@ export function createWire(options: WireOptions = {}): Wire {
       return () => {
         off();
         // Taken away while someone was watching: they are told, not left with the last state.
-        if (registry.hasState(target)) return;
-        for (const watcher of state.watchersOf(target))
+        if (registry.hasState(target)) {
+          return;
+        }
+        for (const watcher of state.watchersOf(target)) {
           missing(watcher.socketId, target);
+        }
       };
     },
     // A push does not send: it marks. The frame that goes out is the newest state at the
     // moment each subscriber's floor allows one, which is what bounds the wire instead of the
     // session's length (see pacer.ts).
     push: (target) => {
-      for (const watcher of state.watchersOf(target))
+      for (const watcher of state.watchersOf(target)) {
         pacerFor(watcher.socketId, target).mark();
+      }
     },
     pushNow: (target) => {
-      for (const watcher of state.watchersOf(target))
+      for (const watcher of state.watchersOf(target)) {
         pacerFor(watcher.socketId, target).flush();
+      }
     },
     focus: (targets) => {
       focused.clear();
-      for (const target of targets) focused.add(target);
+      for (const target of targets) {
+        focused.add(target);
+      }
       // A target that just came into focus should not wait out a background floor.
-      for (const target of targets)
+      for (const target of targets) {
         for (const watcher of state.watchersOf(target))
           pacerFor(watcher.socketId, target).relax();
+      }
     },
     event: (target, name, data) => {
       // Strictly increasing per target: the time, or one past the last when two come in a
@@ -220,7 +236,9 @@ export function createWire(options: WireOptions = {}): Wire {
       // The ring keeps it whether or not anyone is listening: an event is a fact that happened.
       ringFor(target).push(frame);
       for (const watcher of state.watchersOf(target)) {
-        if (!matchesFilter(name, watcher.filter)) continue;
+        if (!matchesFilter(name, watcher.filter)) {
+          continue;
+        }
         sink?.({ frame, target, socketId: watcher.socketId });
       }
     },
@@ -247,9 +265,12 @@ export function createWire(options: WireOptions = {}): Wire {
         return;
       }
       // Then the ring: what this target did before the client arrived.
-      if (!replay) return;
-      for (const frame of ringFor(target).tail(filter))
+      if (!replay) {
+        return;
+      }
+      for (const frame of ringFor(target).tail(filter)) {
         sink?.({ frame, socketId, target });
+      }
     },
     unsubscribe: (socketId, target) => {
       state.unsubscribe(socketId, target);
@@ -268,7 +289,9 @@ export function createWire(options: WireOptions = {}): Wire {
       forgetPacers(socketId);
     },
     dispose: () => {
-      for (const pacer of pacers.values()) pacer.dispose();
+      for (const pacer of pacers.values()) {
+        pacer.dispose();
+      }
       pacers.clear();
     },
   };

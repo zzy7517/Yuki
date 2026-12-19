@@ -21,7 +21,9 @@ export function chatType(
   conversation: Pick<ConversationRecord, "taskId">,
   project: Pick<ProjectRecord, "kind"> | undefined,
 ): ChatType {
-  if (conversation.taskId !== undefined) return "task";
+  if (conversation.taskId !== undefined) {
+    return "task";
+  }
   return project?.kind === "agent_home" ? "free" : "project";
 }
 
@@ -78,10 +80,11 @@ export function leaderOf(
   project: Pick<ProjectRecord, "kind" | "leaderAgentId"> | undefined,
 ): string | null {
   const type = chatType(conversation, project);
-  if (type === "project")
+  if (type === "project") {
     return conversation.directAgentId
       ? directRecipient(conversation)
       : (project?.leaderAgentId ?? null);
+  }
   return conversation.stewardId;
 }
 

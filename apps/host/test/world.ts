@@ -237,8 +237,9 @@ export class World {
       "machines",
       "places",
       "tasks",
-    ])
+    ]) {
       client.wire.subscribe(target);
+    }
     await until(
       () => (client.state().targets.agents?.version ?? 0) > 0,
       "the lists to be followed",
@@ -290,7 +291,9 @@ export class World {
       },
       { project, directories, agentOf: () => undefined },
     );
-    for (const id of participants) engine.conversations.touch(chat.id, id);
+    for (const id of participants) {
+      engine.conversations.touch(chat.id, id);
+    }
     engine.publishConversation(chat.id);
     this.client.wire.subscribe(`conversations.${chat.id}`);
     await until(
@@ -379,7 +382,9 @@ export class World {
   ) {
     const conversationId =
       this.host.product.tasks.board.detail(taskId)?.executionConversationId;
-    if (!conversationId) throw new Error("Missing task conversation");
+    if (!conversationId) {
+      throw new Error("Missing task conversation");
+    }
     return this.send({ ...input, conversationId });
   }
 
@@ -497,7 +502,9 @@ export class World {
 
   /** Close the client and the host, once: a yard's close asks again of a host a test halted to start another on its directory. The directory stays. */
   async halt(): Promise<void> {
-    if (this.#halted) return;
+    if (this.#halted) {
+      return;
+    }
     this.#halted = true;
     this.client.close();
     await this.host.stop();

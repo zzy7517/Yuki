@@ -89,7 +89,9 @@ describe("Slack's Web API", () => {
   it("treats ok:false as a failure, and a bad token as auth", async () => {
     const seen: AbortSignal[] = [];
     vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
-      if (init.signal) seen.push(init.signal);
+      if (init.signal) {
+        seen.push(init.signal);
+      }
       const error = String(_url).includes("connections.open")
         ? "token_revoked"
         : "channel_not_found";

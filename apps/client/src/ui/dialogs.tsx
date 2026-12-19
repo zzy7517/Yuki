@@ -27,8 +27,8 @@ export function ConfirmDialog(props: {
   children?: JSX.Element;
   onConfirm: () => void;
   onClose: () => void;
-}) {
-  const body = () => (
+}): JSX.Element {
+  const body = (): JSX.Element => (
     <>
       <If when={props.description}>
         <Label variant="small" tone="muted">
@@ -154,10 +154,10 @@ export function FieldDialog(props: {
   onChange: (value: string) => void;
   onSave: () => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const type = textFaces();
-  const field = () => (
+  const field = (): JSX.Element => (
     <Field
       label={props.label}
       value={props.value}
@@ -166,7 +166,9 @@ export function FieldDialog(props: {
       inputRef={(node) =>
         setTimeout(() => {
           node.focus();
-          if (props.selectAll) node.setSelection(0, props.value.length);
+          if (props.selectAll) {
+            node.setSelection(0, props.value.length);
+          }
         }, 50)
       }
       style={{
@@ -177,7 +179,7 @@ export function FieldDialog(props: {
       }}
     />
   );
-  const error = () => (
+  const error = (): JSX.Element => (
     <If when={props.error}>
       <Label variant="small" tone="red">
         {props.error}

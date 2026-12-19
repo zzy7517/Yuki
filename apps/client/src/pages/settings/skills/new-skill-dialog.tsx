@@ -25,7 +25,9 @@ export function NewSkillDialog(props: {
   const failure = signal<SkillFailure | undefined>(undefined);
 
   async function make(): Promise<void> {
-    if (making() || name().trim() === "") return;
+    if (making() || name().trim() === "") {
+      return;
+    }
     making.set(true);
     failure.set(undefined);
     try {

@@ -62,10 +62,12 @@ const toasts = signal<Shown[]>([]);
 const going = signal<ReadonlySet<number>>(new Set());
 let nextId = 0;
 
-function dismiss(id: number) {
+function dismiss(id: number): void {
   toasts.update((all) => all.filter((toast) => toast.id !== id));
   going.update((all) => {
-    if (!all.has(id)) return all;
+    if (!all.has(id)) {
+      return all;
+    }
     const next = new Set(all);
     next.delete(id);
     return next;
@@ -73,12 +75,12 @@ function dismiss(id: number) {
 }
 
 /** It has had its time: it goes over `motion.toastOut` before it is taken away. */
-function timeUp(id: number) {
+function timeUp(id: number): void {
   going.update((all) => new Set(all).add(id));
 }
 
 /** Shows a toast over whatever is open; it goes after its duration or on a press. */
-export function showToast(note: ToastNote) {
+export function showToast(note: ToastNote): void {
   const id = ++nextId;
   const duration =
     note.duration ??
@@ -98,7 +100,7 @@ export function showToast(note: ToastNote) {
 }
 
 /** Whether any toast is currently visible. */
-export function hasToasts() {
+export function hasToasts(): boolean {
   return toasts().length > 0;
 }
 
@@ -138,14 +140,20 @@ function ToastRow(props: {
   const moving = passing();
   // It comes in as it is made, its first frame before the mount is drawn.
   effect(() => {
-    if (untracked(() => reduceMotion())) return;
+    if (untracked(() => reduceMotion())) {
+      return;
+    }
     void moving.play(arriving, true);
   });
   // Its time is up: it goes over `motion.toastOut`, and the timer that gave it its time takes it
   // away as that ends.
   effect(() => {
-    if (!props.going().has(props.toast().id)) return;
-    if (untracked(() => reduceMotion())) return;
+    if (!props.going().has(props.toast().id)) {
+      return;
+    }
+    if (untracked(() => reduceMotion())) {
+      return;
+    }
     void moving.play(departing);
   });
   return (

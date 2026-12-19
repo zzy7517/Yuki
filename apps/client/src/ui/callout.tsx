@@ -39,13 +39,89 @@ export function Callout(props: {
   inline?: boolean;
   actions?: JSX.Element;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
-  const tone = () => props.tone ?? "neutral";
-  const palette = () => toneStyles[tone()];
-  const glyph = () => props.icon ?? palette().defaultIcon;
-  const isAlert = () =>
+  const tone = (): CalloutTone => props.tone ?? "neutral";
+  const palette = (): {
+    text: keyof typeof light;
+    icon: keyof typeof light;
+    defaultIcon?: IconName;
+  } => toneStyles[tone()];
+  const glyph = ():
+    | "settings"
+    | "more"
+    | "search"
+    | "chat"
+    | "tasks"
+    | "routines"
+    | "plugins"
+    | "captain"
+    | "back"
+    | "close"
+    | "sort"
+    | "copy"
+    | "warning"
+    | "warningFill"
+    | "file"
+    | "lines"
+    | "sidebar"
+    | "plus"
+    | "folder"
+    | "collapseAll"
+    | "expandAll"
+    | "down"
+    | "right"
+    | "artifact"
+    | "clip"
+    | "return"
+    | "context"
+    | "bell"
+    | "monitor"
+    | "panel"
+    | "lock"
+    | "arrowUp"
+    | "info"
+    | "check"
+    | "send"
+    | "stop"
+    | "play"
+    | "refresh"
+    | "archive"
+    | "refreshAll"
+    | "link"
+    | "terminal"
+    | "trash"
+    | "scroll"
+    | "pencil"
+    | "arrowLeft"
+    | "arrowRight"
+    | "sliders"
+    | "funnel"
+    | "spinner"
+    | "globe"
+    | "printer"
+    | "external"
+    | "download"
+    | "appWindow"
+    | "linkBreak"
+    | "book"
+    | "dice"
+    | "robot"
+    | "plugsConnected"
+    | "plug"
+    | "palette"
+    | "arrowCircleUp"
+    | "powerPlug"
+    | "cpu"
+    | "house"
+    | "gitBranch"
+    | "hardDrives"
+    | "key"
+    | "gitDiff"
+    | "gitCommit"
+    | undefined => props.icon ?? palette().defaultIcon;
+  const isAlert = (): boolean =>
     props.alert ?? (tone() === "danger" || tone() === "warning");
   return (
     <View
@@ -92,7 +168,10 @@ export function Callout(props: {
  * A compact single-line warning callout with the design's 12px Warning mark before it:
  * solid in list rows, or outline where the design draws one.
  */
-export function WarningLine(props: { text: string; outline?: boolean }) {
+export function WarningLine(props: {
+  text: string;
+  outline?: boolean;
+}): JSX.Element {
   return (
     <View
       style={{

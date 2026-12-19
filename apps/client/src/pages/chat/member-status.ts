@@ -1,6 +1,6 @@
 import { formatLocale, uiText } from "../../i18n";
 
-export const activeReply = (status: string) =>
+export const activeReply = (status: string): boolean =>
   ["queued", "working", "stopping", "waiting_for_input"].includes(status);
 
 const memberStates: Record<string, Parameters<typeof uiText>[0]> = {
@@ -14,13 +14,17 @@ const memberStates: Record<string, Parameters<typeof uiText>[0]> = {
 export function memberStatus(
   status: string,
   elsewhere?: { name: string } | null,
-) {
-  if (elsewhere !== undefined)
+): string {
+  if (elsewhere !== undefined) {
     return elsewhere?.name
       ? uiText("busyElsewhere", { chat: elsewhere.name })
       : uiText("memberWorking");
-  if (status === "idle") return uiText("idle");
-  if (formatLocale() === "zh-CN" && Object.hasOwn(memberStates, status))
+  }
+  if (status === "idle") {
+    return uiText("idle");
+  }
+  if (formatLocale() === "zh-CN" && Object.hasOwn(memberStates, status)) {
     return uiText(memberStates[status]!);
+  }
   return status.replaceAll("_", " ");
 }

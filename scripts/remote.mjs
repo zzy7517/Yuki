@@ -91,13 +91,15 @@ const cjsMetaPlugin = {
       } catch {
         return null;
       }
-      if (!text.includes("import.meta")) return null;
+      if (!text.includes("import.meta")) {
+        return null;
+      }
       return {
         contents: text
           .replaceAll("import.meta.resolve(", "__yukiImportMetaResolve(")
           .replaceAll("import.meta.url", "__yukiImportMetaUrl")
           .replaceAll("import.meta.dir", "__yukiImportMetaDir"),
-        loader: /\.ts$/.test(loaded.path) ? "ts" : "js",
+        loader: loaded.path.endsWith(".ts") ? "ts" : "js",
       };
     });
   },
@@ -152,7 +154,9 @@ const writeWhole = (path, text) => {
   whole(part, path);
 };
 process.on("exit", () => {
-  for (const part of parts) rmSync(part, { force: true });
+  for (const part of parts) {
+    rmSync(part, { force: true });
+  }
 });
 
 /** One file of the build: everything the entry reaches, in CommonJS, with the import.meta shims. */
@@ -179,7 +183,9 @@ const bundle = (entry, out, bannerText, licenses) =>
 function nameOf(dir, folder) {
   try {
     const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-    if (typeof pkg.name === "string") return pkg.name;
+    if (typeof pkg.name === "string") {
+      return pkg.name;
+    }
   } catch {
     // Its directory still names it well enough for a notice.
   }
@@ -198,7 +204,9 @@ async function licensesOf(result) {
     // A workspace package is linked, not stored: its files are under `packages/<dir>/` in this
     // repository, and its name is the one its manifest gives (`@eta/places` for `places`).
     const workspace = /^packages\/([^/]+)\//.exec(path);
-    if (match === null && workspace === null) continue;
+    if (match === null && workspace === null) {
+      continue;
+    }
     const spec = match === null ? "" : match[1].replace(/_.*$/, "");
     const dir =
       match === null
@@ -206,7 +214,9 @@ async function licensesOf(result) {
         : // The metafile names files relative to the working directory the build was given.
           resolve(root, path.slice(0, match.index + match[0].length - 1));
     const name = match === null ? nameOf(dir, workspace[1]) : match[2];
-    if (name === undefined || seen.has(name)) continue;
+    if (name === undefined || seen.has(name)) {
+      continue;
+    }
     seen.set(name, { spec, name, dir, own: match === null });
   }
   const notices = [];

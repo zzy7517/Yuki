@@ -183,7 +183,7 @@ const widgetPage = `<!doctype html>
 <meta http-equiv="Content-Security-Policy" content="${[...policy, "img-src data: blob:", "font-src data:"].join("; ")}">
 <style>${style}</style><div id="root" inert></div><script>${widgetRuntime}</script>`;
 
-export function widgetDocument(token: string) {
+export function widgetDocument(token: string): string {
   return `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">

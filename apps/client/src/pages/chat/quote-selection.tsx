@@ -41,13 +41,15 @@ export function createQuoteSelection(options: {
   let clearedDuringPress = false;
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
 
-  function cancelRelease() {
-    if (releaseTimer === undefined) return;
+  function cancelRelease(): void {
+    if (releaseTimer === undefined) {
+      return;
+    }
     clearTimeout(releaseTimer);
     releaseTimer = undefined;
   }
 
-  function resetPress() {
+  function resetPress(): void {
     cancelRelease();
     pressing = false;
     clearedDuringPress = false;
@@ -57,7 +59,7 @@ export function createQuoteSelection(options: {
     message: MessageView,
     event: TextSelection,
     reply: ViewRef | undefined,
-  ) {
+  ): void {
     const text = event.text.trim();
     // Where the platform gives no box around the selection (the web), the
     // button goes over the reply instead. A phone has its own edit menu.
@@ -67,7 +69,9 @@ export function createQuoteSelection(options: {
       selection.set({ message, read: event.read, at });
       return;
     }
-    if (selection()?.message.id !== message.id) return;
+    if (selection()?.message.id !== message.id) {
+      return;
+    }
     if (pressing) {
       clearedDuringPress = true;
       return;
@@ -76,17 +80,21 @@ export function createQuoteSelection(options: {
     selection.set(undefined);
   }
 
-  function pressStart() {
+  function pressStart(): void {
     cancelRelease();
     // Idempotent across capture-phase touch start and press-down so a second
     // start signal does not wipe a selection clear already observed.
-    if (pressing) return;
+    if (pressing) {
+      return;
+    }
     pressing = true;
     clearedDuringPress = false;
   }
 
-  function pressEnd() {
-    if (!pressing) return;
+  function pressEnd(): void {
+    if (!pressing) {
+      return;
+    }
     cancelRelease();
     // Defer clearing past the synchronous `onPress` dispatch that follows
     // `onPressUp` / `onTouchEndCapture`, so aborted clicks still clean up.
@@ -95,22 +103,30 @@ export function createQuoteSelection(options: {
       const shouldClear = clearedDuringPress;
       pressing = false;
       clearedDuringPress = false;
-      if (shouldClear) selection.set(undefined);
+      if (shouldClear) {
+        selection.set(undefined);
+      }
     }, 0);
   }
 
-  function quote() {
+  function quote(): void {
     const current = selection();
     resetPress();
-    if (!current) return;
+    if (!current) {
+      return;
+    }
     selection.set(undefined);
     const text = current.read().trim();
-    if (text) options.onQuote(current.message.conversationId, text);
+    if (text) {
+      options.onQuote(current.message.conversationId, text);
+    }
   }
 
-  function dismiss() {
+  function dismiss(): void {
     resetPress();
-    if (selection()) selection.set(undefined);
+    if (selection()) {
+      selection.set(undefined);
+    }
   }
 
   return {

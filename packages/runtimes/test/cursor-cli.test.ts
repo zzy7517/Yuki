@@ -16,10 +16,12 @@ const bins: string[] = [];
 const homes: string[] = [];
 
 afterEach(() => {
-  for (const dir of bins.splice(0))
+  for (const dir of bins.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
-  for (const dir of homes.splice(0))
+  }
+  for (const dir of homes.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function fake(script: string): { bin: string; log: string } {
@@ -172,8 +174,11 @@ async function withPath<T>(bin: string, body: () => Promise<T>): Promise<T> {
     return await body();
   } finally {
     process.env.PATH = previous;
-    if (log === undefined) delete process.env.CURSOR_FAKE_LOG;
-    else process.env.CURSOR_FAKE_LOG = log;
+    if (log === undefined) {
+      delete process.env.CURSOR_FAKE_LOG;
+    } else {
+      process.env.CURSOR_FAKE_LOG = log;
+    }
   }
 }
 
@@ -226,7 +231,9 @@ describe("cursorRuntime", () => {
         via: "executable",
         version: "2026.11.30",
       });
-      if (found?.kind !== "available") return;
+      if (found?.kind !== "available") {
+        return;
+      }
       expect(await cursorRuntime.listModels?.(found)).toEqual({
         kind: "ok",
         models: [
@@ -246,7 +253,9 @@ describe("cursorRuntime", () => {
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         expect(await cursorRuntime.listModels?.(found)).toEqual({
           kind: "ok",
           models: [
@@ -277,8 +286,11 @@ describe("cursorRuntime", () => {
         await session.dispose();
       });
     } finally {
-      if (previous === undefined) delete process.env.CURSOR_FAKE_MODELS;
-      else process.env.CURSOR_FAKE_MODELS = previous;
+      if (previous === undefined) {
+        delete process.env.CURSOR_FAKE_MODELS;
+      } else {
+        process.env.CURSOR_FAKE_MODELS = previous;
+      }
     }
   });
 
@@ -289,13 +301,18 @@ describe("cursorRuntime", () => {
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         const listed = await cursorRuntime.listModels?.(found);
         expect(listed?.kind).toBe("unauthenticated");
       });
     } finally {
-      if (previous === undefined) delete process.env.CURSOR_FAKE_MODELS;
-      else process.env.CURSOR_FAKE_MODELS = previous;
+      if (previous === undefined) {
+        delete process.env.CURSOR_FAKE_MODELS;
+      } else {
+        process.env.CURSOR_FAKE_MODELS = previous;
+      }
     }
   });
 
@@ -307,7 +324,9 @@ describe("cursorRuntime", () => {
     const before = exists(userCursor);
     await withPath(bin, async () => {
       const found = await cursorRuntime.installation?.();
-      if (found?.kind !== "available") throw new Error("expected the CLI");
+      if (found?.kind !== "available") {
+        throw new Error("expected the CLI");
+      }
       await expect(
         cursorRuntime.session(found, { cwd, effort: "high" }),
       ).rejects.toThrow(/model/);
@@ -319,8 +338,12 @@ describe("cursorRuntime", () => {
       expect(session.id).toBe("chat-123");
       const seen: string[] = [];
       session.events((event) => {
-        if (event.kind === "text_delta") seen.push(event.text);
-        if (event.kind === "turn_ended") seen.push(event.outcome.kind);
+        if (event.kind === "text_delta") {
+          seen.push(event.text);
+        }
+        if (event.kind === "turn_ended") {
+          seen.push(event.outcome.kind);
+        }
       });
       const taken = await session.prompt("ping-token");
       expect(taken.kind).toBe("accepted");
@@ -349,9 +372,13 @@ describe("cursorRuntime", () => {
       expect(prompts[0]?.mcp).toContain("yuki");
       expect(exists(join(cwd, ".cursor", "mcp.json"))).toBe(false);
       const home = prompts[0]?.home;
-      if (home !== undefined) homes.push(home);
+      if (home !== undefined) {
+        homes.push(home);
+      }
       await session.dispose();
-      if (home !== undefined) expect(exists(home)).toBe(false);
+      if (home !== undefined) {
+        expect(exists(home)).toBe(false);
+      }
       expect(seen).toContain("Hello");
     });
     expect(exists(userCursor)).toBe(before);
@@ -367,19 +394,26 @@ describe("cursorRuntime", () => {
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         const session = await cursorRuntime.session(found, { cwd });
         const first = await session.prompt("one");
         const second = await session.prompt("two");
         expect(first.kind).toBe("accepted");
         expect(second.kind).toBe("rejected");
-        if (second.kind === "rejected") expect(second.code).toBe("busy");
+        if (second.kind === "rejected") {
+          expect(second.code).toBe("busy");
+        }
         writeFileSync(release, "1");
         await session.dispose();
       });
     } finally {
-      if (previousRelease === undefined) delete process.env.CURSOR_FAKE_RELEASE;
-      else process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      if (previousRelease === undefined) {
+        delete process.env.CURSOR_FAKE_RELEASE;
+      } else {
+        process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      }
     }
   });
 
@@ -393,11 +427,15 @@ describe("cursorRuntime", () => {
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         const session = await cursorRuntime.session(found, { cwd });
         const ended: string[] = [];
         session.events((event) => {
-          if (event.kind === "turn_ended") ended.push(event.outcome.kind);
+          if (event.kind === "turn_ended") {
+            ended.push(event.outcome.kind);
+          }
         });
         expect((await session.prompt("one")).kind).toBe("accepted");
         const held = randomUUID();
@@ -418,8 +456,11 @@ describe("cursorRuntime", () => {
         await session.dispose();
       });
     } finally {
-      if (previousRelease === undefined) delete process.env.CURSOR_FAKE_RELEASE;
-      else process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      if (previousRelease === undefined) {
+        delete process.env.CURSOR_FAKE_RELEASE;
+      } else {
+        process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      }
     }
   });
 
@@ -432,17 +473,23 @@ describe("cursorRuntime", () => {
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         const session = await cursorRuntime.session(found, { cwd });
         let said = "";
         const reasoning: string[] = [];
         let ended = 0;
         session.events((event) => {
-          if (event.kind === "text_delta") said += event.text;
-          else if (event.kind === "reasoning") {
-            if (event.content.kind === "text")
+          if (event.kind === "text_delta") {
+            said += event.text;
+          } else if (event.kind === "reasoning") {
+            if (event.content.kind === "text") {
               reasoning.push(event.content.text);
-          } else if (event.kind === "turn_ended") ended += 1;
+            }
+          } else if (event.kind === "turn_ended") {
+            ended += 1;
+          }
         });
         expect((await session.prompt("ping")).kind).toBe("accepted");
         await until(() => ended === 1);
@@ -451,8 +498,11 @@ describe("cursorRuntime", () => {
         await session.dispose();
       });
     } finally {
-      if (previous === undefined) delete process.env.CURSOR_FAKE_ECHO;
-      else process.env.CURSOR_FAKE_ECHO = previous;
+      if (previous === undefined) {
+        delete process.env.CURSOR_FAKE_ECHO;
+      } else {
+        process.env.CURSOR_FAKE_ECHO = previous;
+      }
     }
   });
 
@@ -466,11 +516,15 @@ describe("cursorRuntime", () => {
     try {
       await withPath(bin, async () => {
         const found = await cursorRuntime.installation?.();
-        if (found?.kind !== "available") throw new Error("expected the CLI");
+        if (found?.kind !== "available") {
+          throw new Error("expected the CLI");
+        }
         const session = await cursorRuntime.session(found, { cwd });
         const ended: string[] = [];
         session.events((event) => {
-          if (event.kind === "turn_ended") ended.push(event.outcome.kind);
+          if (event.kind === "turn_ended") {
+            ended.push(event.outcome.kind);
+          }
         });
         expect((await session.prompt("one")).kind).toBe("accepted");
         const held = randomUUID();
@@ -486,8 +540,11 @@ describe("cursorRuntime", () => {
         await session.dispose();
       });
     } finally {
-      if (previousRelease === undefined) delete process.env.CURSOR_FAKE_RELEASE;
-      else process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      if (previousRelease === undefined) {
+        delete process.env.CURSOR_FAKE_RELEASE;
+      } else {
+        process.env.CURSOR_FAKE_RELEASE = previousRelease;
+      }
     }
   });
 });

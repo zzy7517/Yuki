@@ -11,7 +11,7 @@ import gitUrlParse from "git-url-parse";
 import hostedGitInfo from "hosted-git-info";
 
 /** `owner/repo` (or `github:owner/repo`) on GitHub, when that is what was typed. */
-function githubShorthand(value: string) {
+function githubShorthand(value: string): hostedGitInfo | undefined {
   const info = hostedGitInfo.fromUrl(value.trim());
   return info?.type === "github" && info.default === "shortcut"
     ? info
@@ -26,7 +26,7 @@ function githubShorthand(value: string) {
 const PROTOCOLS = new Set(["https", "http", "ssh", "git", "file"]);
 
 /** A remote git can clone, as written: `https://…`, `ssh://…`, `git@host:…`, `file://…`. */
-function parsedRemote(value: string) {
+function parsedRemote(value: string): gitUrlParse.GitUrl | undefined {
   try {
     const parsed = gitUrlParse(value.trim());
     return parsed.protocols.length > 0 && PROTOCOLS.has(parsed.protocol!)
@@ -62,7 +62,9 @@ export function repoName(remote: string): string {
 /** The URL git is given for a choice: a shorthand by the protocol chosen, a URL as it is. */
 export function cloneUrlOf(url: string, protocol?: "https" | "ssh"): string {
   const shorthand = githubShorthand(url);
-  if (shorthand === undefined) return url.trim();
+  if (shorthand === undefined) {
+    return url.trim();
+  }
   return protocol === "ssh"
     ? shorthand.ssh({ noGitPlus: true })!
     : shorthand.https({ noGitPlus: true })!;

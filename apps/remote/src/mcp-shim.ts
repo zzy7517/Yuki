@@ -46,7 +46,9 @@ export async function runMcpShim(options: ShimOptions): Promise<void> {
   }
   let ended = false;
   const finish = (code: number): void => {
-    if (ended) return;
+    if (ended) {
+      return;
+    }
     ended = true;
     // Let the last line out before going.
     stdout.end(() => process.exit(code));
@@ -62,14 +64,18 @@ export async function runMcpShim(options: ShimOptions): Promise<void> {
       return;
     }
     for (const frame of frames) {
-      if (frame.type !== 1 && frame.type !== 2) continue;
+      if (frame.type !== 1 && frame.type !== 2) {
+        continue;
+      }
       let message;
       try {
         message = parseJson(frame.payload);
       } catch {
         continue;
       }
-      if (!("method" in message)) continue;
+      if (!("method" in message)) {
+        continue;
+      }
       const params = (message.params ?? {}) as Record<string, unknown>;
       if (message.method === "mcp.write" && typeof params.data === "string") {
         const data = params.data;
@@ -100,10 +106,14 @@ export async function runMcpShim(options: ShimOptions): Promise<void> {
     pending = Buffer.concat([pending, chunk]);
     for (;;) {
       const cut = pending.indexOf(0x0a);
-      if (cut === -1) return;
+      if (cut === -1) {
+        return;
+      }
       const line = pending.subarray(0, cut).toString("utf8").replace(/\r$/, "");
       pending = pending.subarray(cut + 1);
-      if (line.trim() !== "") send("mcp.write", { bridgeId, data: line });
+      if (line.trim() !== "") {
+        send("mcp.write", { bridgeId, data: line });
+      }
     }
   });
   stdin.on("end", () => {

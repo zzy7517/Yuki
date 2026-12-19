@@ -160,12 +160,13 @@ describe("a project's directories", () => {
         });
       const links = await Promise.all([link(), link()]);
       expect(links.map((one) => one.existed).sort()).toEqual([false, true]);
-      for (const result of links)
+      for (const result of links) {
         expect(result.project).toMatchObject({
           id: project.id,
           primaryDirectoryId: sdk.id,
           directories: [{ id: sdk.id }],
         });
+      }
       const ada = await world.agent("Ada");
       const { tasks } = await world.call<TaskResults["create"]>(
         "tasks",
@@ -436,10 +437,11 @@ describe("a project's directories", () => {
       expect(workspace.startsWith(join(world.dataDir, "projects") + "/")).toBe(
         true,
       );
-      for (const name of ["app", "sdk"])
+      for (const name of ["app", "sdk"]) {
         expect(realpathSync(join(workspace, name))).toBe(
           realpathSync(join(world.dataDir, name)),
         );
+      }
       for (const turn of told) {
         expect(turn.cwd).toBe(workspace);
         expect(turn.extra).toEqual([appPath, sdkPath]);
@@ -496,10 +498,11 @@ describe("a project's directories", () => {
         cwd: workspace,
         extra: [appPath, sdkPath],
       });
-      for (const id of [leader, worker.id])
+      for (const id of [leader, worker.id]) {
         expect(
           conversationsOf(world).find((one) => one.id === id)?.directoryIds,
         ).toEqual([sdk.id, appDirectoryId]);
+      }
     } finally {
       await world.stop();
     }

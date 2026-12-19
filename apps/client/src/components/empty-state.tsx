@@ -92,12 +92,14 @@ interface EmptyStateProps {
   style?: ViewStyle;
 }
 
-export function EmptyState(props: EmptyStateProps) {
+export function EmptyState(props: EmptyStateProps): JSX.Element {
   // Read once: each read of a JSX prop builds it again, and a skeleton that is built again starts
   // its wait again (#380), so it would never show.
   const loading = computed(() => props.loading);
-  const failed = () => props.status === "error" && props.error !== null;
-  const waiting = () => props.status === "loading" && loading() !== null;
+  const failed = (): boolean =>
+    props.status === "error" && props.error !== null;
+  const waiting = (): boolean =>
+    props.status === "loading" && loading() !== null;
   return (
     <If
       when={waiting()}
@@ -137,7 +139,11 @@ export function EmptyState(props: EmptyStateProps) {
 }
 
 /** A line for what is still on its way, where a row or a menu has no skeleton of its own. */
-function Waiting(props: { size: EmptySize; text: string; style?: ViewStyle }) {
+function Waiting(props: {
+  size: EmptySize;
+  text: string;
+  style?: ViewStyle;
+}): JSX.Element {
   return (
     <View
       role="progressbar"
@@ -157,8 +163,8 @@ function Failed(props: {
   width?: keyof typeof emptyWidth;
   testID?: string;
   style?: ViewStyle;
-}) {
-  const failure = () => props.failure;
+}): JSX.Element {
+  const failure = (): EmptyFailure => props.failure;
   untracked(() => logProblem(props.failure.problem));
   const retry = (): EmptyAction | undefined => {
     const again = failure().retry;
@@ -242,12 +248,14 @@ interface ShownProps {
  * ghost button at its end. A menu is one line. A failure keeps an ink title, so it does not read
  * as "nothing here", with Retry and Details.
  */
-function Shown(props: ShownProps) {
-  const content = () => props.content;
-  const live = () => (props.announce ? "polite" : undefined);
+function Shown(props: ShownProps): JSX.Element {
+  const content = (): EmptyContent => props.content;
+  const live = (): "polite" | undefined =>
+    props.announce ? "polite" : undefined;
   // One button: the first. A failure's first is its Retry, and only it turns while retrying.
-  const first = () => content().actions?.[0];
-  const spinning = () => props.spinning === true && first()?.icon === "refresh";
+  const first = (): EmptyAction | undefined => content().actions?.[0];
+  const spinning = (): boolean =>
+    props.spinning === true && first()?.icon === "refresh";
   // A menu: one line, no line under it, no button, no Details.
   return (
     <If
@@ -330,7 +338,7 @@ function ActionButton(props: {
   action: EmptyAction;
   primary: boolean;
   spinning: boolean;
-}) {
+}): JSX.Element {
   return (
     <If
       when={props.spinning}
@@ -350,7 +358,7 @@ function ActionButton(props: {
 }
 
 /** Retry while it runs: its icon turns beside "Retrying…" where the button was. */
-function Retrying(props: { label: string }) {
+function Retrying(props: { label: string }): JSX.Element {
   const turn = createMotion();
   // On the engine, for as long as it is drawn; still under reduced motion, asked for whenever.
   effect(() => {
@@ -383,10 +391,10 @@ function Retrying(props: { label: string }) {
 }
 
 /** The raw text behind a failure, folded under Details: never the message itself. */
-function Details(props: { problem?: unknown; size: EmptySize }) {
+function Details(props: { problem?: unknown; size: EmptySize }): JSX.Element {
   const open = signal(false);
   const fonts = Fonts();
-  const detail = () =>
+  const detail = (): string =>
     problemHasDetail(props.problem) ? problemDetail(props.problem) : "";
   return (
     <If when={detail() && props.size !== "menu"}>

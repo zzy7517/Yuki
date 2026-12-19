@@ -226,12 +226,20 @@ export function normalizeModelQuery(
   const rawModel = s;
   const providerList: string[] = [];
   const pushProvider = (p: string | undefined): void => {
-    if (!p) return;
+    if (!p) {
+      return;
+    }
     const clean = p.trim().toLowerCase();
-    if (!clean) return;
+    if (!clean) {
+      return;
+    }
     const mapped = canonicalProvider(clean);
-    if (!providerList.includes(mapped)) providerList.push(mapped);
-    if (!providerList.includes(clean)) providerList.push(clean);
+    if (!providerList.includes(mapped)) {
+      providerList.push(mapped);
+    }
+    if (!providerList.includes(clean)) {
+      providerList.push(clean);
+    }
   };
 
   // Strip trailing context window mark `[1m]` / `[200k]` and parenthetical variant `(high)`.
@@ -273,14 +281,18 @@ export function normalizeModelQuery(
     const routeSegs = route.split("/").filter(Boolean);
     const leafProvider = routeSegs[routeSegs.length - 1];
     pushProvider(leafProvider);
-    if (routeSegs.length > 1) pushProvider(routeSegs[0]);
+    if (routeSegs.length > 1) {
+      pushProvider(routeSegs[0]);
+    }
     s = s.slice(lastSlash + 1);
   }
 
   // Strip Bedrock geo/maker/`-v1:0` framing before trailing `:tag` stripping so `-v1:0` doesn't
   // leave behind `-v1`.
   const bedrock = stripBedrockFraming(s);
-  if (bedrock.maker !== undefined) pushProvider(bedrock.maker);
+  if (bedrock.maker !== undefined) {
+    pushProvider(bedrock.maker);
+  }
   s = bedrock.bare;
 
   // Strip trailing `:tag` variant qualifier (`:high`, `:thinking`, `:free`, `:exacto`, etc.).
@@ -306,7 +318,9 @@ export function normalizeModelQuery(
 function normalizedCandidates(bare: string): string[] {
   const out: string[] = [];
   const add = (value: string): void => {
-    if (value !== "" && !out.includes(value)) out.push(value);
+    if (value !== "" && !out.includes(value)) {
+      out.push(value);
+    }
   };
   const noLatest = bare.endsWith("-latest")
     ? bare.slice(0, -"-latest".length)
@@ -400,7 +414,9 @@ export function computeCacheSavings(
   const input = Math.max(0, tokens.input);
   const cacheRead = Math.max(0, tokens.cacheRead);
   const cacheWrite = Math.max(0, tokens.cacheWrite);
-  if (cacheRead === 0 && cacheWrite === 0) return 0;
+  if (cacheRead === 0 && cacheWrite === 0) {
+    return 0;
+  }
   const cacheWrite1h = Math.min(
     Math.max(tokens.cacheWrite1h ?? 0, 0),
     cacheWrite,
@@ -548,9 +564,15 @@ export function parseModelsDevApi(raw: unknown): ParsedCatalog {
   entries.sort(([a], [b]) => {
     const ia = CANONICAL_PROVIDERS.indexOf(a.toLowerCase());
     const ib = CANONICAL_PROVIDERS.indexOf(b.toLowerCase());
-    if (ia >= 0 && ib >= 0) return ia - ib;
-    if (ia >= 0) return -1;
-    if (ib >= 0) return 1;
+    if (ia >= 0 && ib >= 0) {
+      return ia - ib;
+    }
+    if (ia >= 0) {
+      return -1;
+    }
+    if (ib >= 0) {
+      return 1;
+    }
     return a.localeCompare(b);
   });
 
@@ -576,19 +598,31 @@ export function parseModelsDevApi(raw: unknown): ParsedCatalog {
   ): void => {
     const norm = normalizeModelQuery(pKey, rawId);
     const bare = norm.bare;
-    if (bare === "" || ROUTER_IDS.has(bare)) return;
+    if (bare === "" || ROUTER_IDS.has(bare)) {
+      return;
+    }
     const dashed = dashedModelId(bare);
     const pBare = `${pKey}/${bare}`;
     const pDashed = `${pKey}/${dashed}`;
-    if (!byProviderBare.has(pBare)) byProviderBare.set(pBare, price);
-    if (!byBare.has(bare)) byBare.set(bare, price);
-    if (!byProviderDashed.has(pDashed)) byProviderDashed.set(pDashed, price);
-    if (!byDashed.has(dashed)) byDashed.set(dashed, price);
+    if (!byProviderBare.has(pBare)) {
+      byProviderBare.set(pBare, price);
+    }
+    if (!byBare.has(bare)) {
+      byBare.set(bare, price);
+    }
+    if (!byProviderDashed.has(pDashed)) {
+      byProviderDashed.set(pDashed, price);
+    }
+    if (!byDashed.has(dashed)) {
+      byDashed.set(dashed, price);
+    }
 
     const snap = stripDateSuffix(dashed);
     if (snap !== dashed) {
       agreeSnap(`${pKey}/${snap}`, price);
-      if (!bySnap.has(snap)) bySnap.set(snap, price);
+      if (!bySnap.has(snap)) {
+        bySnap.set(snap, price);
+      }
     }
   };
 
@@ -601,8 +635,13 @@ export function parseModelsDevApi(raw: unknown): ParsedCatalog {
       continue;
     }
     const models = (providerVal as { models?: unknown }).models;
-    if (models === null || typeof models !== "object" || Array.isArray(models))
+    if (
+      models === null ||
+      typeof models !== "object" ||
+      Array.isArray(models)
+    ) {
       continue;
+    }
     const pKey = providerId.toLowerCase();
     providers.add(pKey);
 
@@ -621,12 +660,18 @@ export function parseModelsDevApi(raw: unknown): ParsedCatalog {
       const rec = modelVal as Record<string, unknown>;
       const id = typeof rec.id === "string" ? rec.id : modelKey;
       const costRaw = rec.cost;
-      if (costRaw === null || typeof costRaw !== "object") continue;
+      if (costRaw === null || typeof costRaw !== "object") {
+        continue;
+      }
       const price = parseRawCost(id, costRaw as RawCost);
-      if (price === undefined) continue;
+      if (price === undefined) {
+        continue;
+      }
       const mKey = id.toLowerCase();
       byProviderModel.set(`${pKey}/${mKey}`, price);
-      if (!byModel.has(mKey)) byModel.set(mKey, price);
+      if (!byModel.has(mKey)) {
+        byModel.set(mKey, price);
+      }
       indexNormalized(pKey, id, price);
       if (modelKey.toLowerCase() !== mKey) {
         indexNormalized(pKey, modelKey, price);
@@ -663,7 +708,9 @@ let cachedBundled: ParsedCatalog | undefined;
 
 /** Load the bundled models.dev snapshot shipped with the host. */
 export function loadBundledCatalog(): ParsedCatalog {
-  if (cachedBundled !== undefined) return cachedBundled;
+  if (cachedBundled !== undefined) {
+    return cachedBundled;
+  }
   const here = dirname(fileURLToPath(import.meta.url));
   const gzPath = join(here, "bundled-prices.json.gz");
   if (!existsSync(gzPath)) {
@@ -698,7 +745,9 @@ function buildCustomIndex(list: readonly CustomModelPrice[]): CustomIndex {
   for (const item of list) {
     const rawProvider = item.provider.trim().toLowerCase();
     const rawModel = item.model.trim().toLowerCase();
-    if (rawModel === "") continue;
+    if (rawModel === "") {
+      continue;
+    }
     const price = withOneHourFor(rawModel, {
       input: num(item.input),
       output: num(item.output),
@@ -718,7 +767,9 @@ function buildCustomIndex(list: readonly CustomModelPrice[]): CustomIndex {
       }
     } else {
       byModel.set(rawModel, price);
-      if (dashed !== "") byDashed.set(dashed, price);
+      if (dashed !== "") {
+        byDashed.set(dashed, price);
+      }
     }
   }
   return { exact, byModel, byProviderDashed, byDashed };
@@ -822,16 +873,22 @@ export class PriceCatalog {
 
   #lookupUncached(provider: string, model: string): ModelPrice | undefined {
     const trimmed = model.trim();
-    if (trimmed === "") return undefined;
+    if (trimmed === "") {
+      return undefined;
+    }
     const lowered = trimmed.toLowerCase();
-    if (ROUTER_IDS.has(lowered)) return undefined;
+    if (ROUTER_IDS.has(lowered)) {
+      return undefined;
+    }
 
     const norm = normalizeModelQuery(
       provider,
       trimmed,
       this.#catalog.providers,
     );
-    if (norm.bare === "" || ROUTER_IDS.has(norm.bare)) return undefined;
+    if (norm.bare === "" || ROUTER_IDS.has(norm.bare)) {
+      return undefined;
+    }
 
     const candidates = normalizedCandidates(norm.bare);
 
@@ -841,30 +898,42 @@ export class PriceCatalog {
         const directCustom = this.#customIndex.exact.get(
           `${p}/${norm.rawModel}`,
         );
-        if (directCustom !== undefined) return directCustom;
+        if (directCustom !== undefined) {
+          return directCustom;
+        }
       }
       const modelCustom = this.#customIndex.byModel.get(norm.rawModel);
-      if (modelCustom !== undefined) return modelCustom;
+      if (modelCustom !== undefined) {
+        return modelCustom;
+      }
       for (const cand of candidates) {
         const dashed = dashedModelId(cand);
         for (const p of norm.providers) {
           const hit = this.#customIndex.byProviderDashed.get(`${p}/${dashed}`);
-          if (hit !== undefined) return hit;
+          if (hit !== undefined) {
+            return hit;
+          }
         }
       }
       for (const cand of candidates) {
         const hit = this.#customIndex.byDashed.get(dashedModelId(cand));
-        if (hit !== undefined) return hit;
+        if (hit !== undefined) {
+          return hit;
+        }
       }
     }
 
     // 2. Exact catalog match on raw model ID.
     for (const p of norm.providers) {
       const direct = this.#catalog.byProviderModel.get(`${p}/${norm.rawModel}`);
-      if (direct !== undefined) return direct;
+      if (direct !== undefined) {
+        return direct;
+      }
     }
     const exactModel = this.#catalog.byModel.get(norm.rawModel);
-    if (exactModel !== undefined) return exactModel;
+    if (exactModel !== undefined) {
+      return exactModel;
+    }
 
     // 3. Bounded normalized index cascade (provider-specific first, then cross-provider).
     for (const cand of candidates) {
@@ -872,9 +941,13 @@ export class PriceCatalog {
         const hit =
           this.#catalog.byProviderBare.get(`${p}/${cand}`) ??
           this.#catalog.byProviderDashed.get(`${p}/${cand}`);
-        if (hit !== undefined) return hit;
+        if (hit !== undefined) {
+          return hit;
+        }
         const snap = this.#catalog.byProviderSnap.get(`${p}/${cand}`);
-        if (snap !== undefined && snap !== null) return snap;
+        if (snap !== undefined && snap !== null) {
+          return snap;
+        }
       }
     }
 
@@ -883,7 +956,9 @@ export class PriceCatalog {
         this.#catalog.byBare.get(cand) ??
         this.#catalog.byDashed.get(cand) ??
         this.#catalog.bySnap.get(cand);
-      if (hit !== undefined) return hit;
+      if (hit !== undefined) {
+        return hit;
+      }
     }
 
     return undefined;

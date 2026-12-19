@@ -60,7 +60,9 @@ function under(pid: number): number[] {
   };
   if (hasProc) {
     for (const name of readdirSync("/proc")) {
-      if (!/^\d+$/.test(name)) continue;
+      if (!/^\d+$/.test(name)) {
+        continue;
+      }
       try {
         const stat = readFileSync(`/proc/${name}/stat`, "utf8");
         add(
@@ -78,7 +80,9 @@ function under(pid: number): number[] {
     });
     for (const row of rows.split("\n")) {
       const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(row);
-      if (match) add(Number(match[1]), Number(match[2]));
+      if (match) {
+        add(Number(match[1]), Number(match[2]));
+      }
     }
   }
   const out: number[] = [];
@@ -97,19 +101,25 @@ function commandLine(pid: number): string {
     try {
       return readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " ");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return "";
+      }
       throw error;
     }
   }
   const result = spawnSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
     encoding: "utf8",
   });
-  if (result.error) throw result.error;
+  if (result.error) {
+    throw result.error;
+  }
   // ps exits with 1 and no rows when the process has already exited.
-  if (result.status === 1 && !result.stdout.trim() && !result.stderr.trim())
+  if (result.status === 1 && !result.stdout.trim() && !result.stderr.trim()) {
     return "";
-  if (result.status !== 0)
+  }
+  if (result.status !== 0) {
     throw new Error(`ps failed for pid ${pid}: ${result.stderr}`);
+  }
   return result.stdout;
 }
 
@@ -141,28 +151,34 @@ afterEach(async () => {
       if (
         run.supervisor.exitCode !== null ||
         run.supervisor.signalCode !== null
-      )
+      ) {
         continue;
+      }
       // Whatever is left (a host under a stand-in that did not hear): ended, not asked.
-      for (const pid of under(run.supervisor.pid!))
+      for (const pid of under(run.supervisor.pid!)) {
         try {
           process.kill(pid, "SIGKILL");
         } catch {
           // Already gone.
         }
+      }
       run.supervisor.kill("SIGKILL");
     }
   }
-  for (const one of labs)
+  for (const one of labs) {
     for (const pid of leftBehind(one))
       try {
         process.kill(pid, "SIGKILL");
       } catch {
         // Already gone.
       }
-  for (const dir of gone.splice(0))
+  }
+  for (const dir of gone.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
-  for (const one of labs.splice(0)) one.remove();
+  }
+  for (const one of labs.splice(0)) {
+    one.remove();
+  }
 }, 90_000);
 
 const short = (commit: string): string => commit.slice(0, 7);
@@ -245,7 +261,9 @@ const version = async (port: number): Promise<{ commit: string }> =>
 /** The second host's port, when it is not the first's. */
 async function nextPort(was: number): Promise<number> {
   for (const end = Date.now() + 60_000; (await up(was)) !== 200; ) {
-    if (Date.now() > end) throw new Error("the host did not come up again");
+    if (Date.now() > end) {
+      throw new Error("the host did not come up again");
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   return was;
@@ -341,9 +359,10 @@ describe("an update through the supervisor", () => {
       `built for ${short(second)}`,
     );
     expect(readFileSync(built(one).program, "utf8")).toContain(short(second));
-    for (const dir of ["apps/client/dist", "apps/remote/dist"])
+    for (const dir of ["apps/client/dist", "apps/remote/dist"]) {
       for (const left of [".upgrade-next", ".upgrade-prev"])
         expect(existsSync(join(one.checkout, dir, left))).toBe(false);
+    }
     // The old host's own is still there, and its socket takes a client.
     expect(await agentsOf(run.dataDir)).toEqual(["Kept"]);
     const again = await run.client();

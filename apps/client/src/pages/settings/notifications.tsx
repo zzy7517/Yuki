@@ -12,7 +12,7 @@ import { SettingGroup, SettingRow } from "../../ui";
  */
 export function NotificationSettings() {
   const notes = NotificationPreferences();
-  async function setSystem(next: boolean) {
+  async function setSystem(next: boolean): Promise<void> {
     if (!next) {
       notes.setSystem(false);
       return;

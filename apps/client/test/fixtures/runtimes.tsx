@@ -284,8 +284,9 @@ function Fixture() {
     };
     if (action === "runtimes") {
       const rows = given.machineId === "m-gpu" ? gpu : primary(!!given.fresh);
-      if (given.ids)
+      if (given.ids) {
         return { runtimes: [], ids: rows.map((row) => row.id) } as T;
+      }
       return {
         runtimes: given.runtime
           ? rows.filter((row) => row.id === given.runtime)
@@ -296,13 +297,14 @@ function Fixture() {
       const request = (
         args as { request: { action: string; confirmed?: boolean } }
       ).request;
-      if (request.action === "plan")
+      if (request.action === "plan") {
         return {
           kind: "plan",
           steps: ["Install on this machine"],
           source: "fixture",
         } as T;
-      if (request.action === "login")
+      }
+      if (request.action === "login") {
         return {
           kind: "pending",
           ticket: "id",
@@ -313,12 +315,15 @@ function Fixture() {
             id: "q",
           },
         } as T;
-      if (request.action === "cancel")
+      }
+      if (request.action === "cancel") {
         return { kind: "done", status: "cancelled" } as T;
+      }
       return { kind: "done", status: "installed" } as T;
     }
-    if (action === "runtimeAccount")
+    if (action === "runtimeAccount") {
       return { account: accounts[given.runtime ?? ""] ?? {} } as T;
+    }
     return {} as T;
   };
   return (

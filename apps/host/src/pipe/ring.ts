@@ -40,11 +40,15 @@ export function createEventRing(capacity = DEFAULT_RING_CAPACITY): EventRing {
   return {
     push(frame): void {
       frames.push(frame);
-      if (frames.length > capacity) frames.splice(0, frames.length - capacity);
+      if (frames.length > capacity) {
+        frames.splice(0, frames.length - capacity);
+      }
     },
     tail(filter): EventFrame[] {
       const needle = filter?.trim().toLowerCase();
-      if (needle === undefined || needle.length === 0) return [...frames];
+      if (needle === undefined || needle.length === 0) {
+        return [...frames];
+      }
       // A name is `<family>:<what happened>` (`tool:start`, `turn:run-end`), so a substring
       // match is what a dev panel means by a filter — "tool" catches the family.
       return frames.filter((frame) =>
@@ -60,7 +64,9 @@ export function matchesFilter(
   name: string,
   filter: string | undefined,
 ): boolean {
-  if (filter === undefined) return true;
+  if (filter === undefined) {
+    return true;
+  }
   const needle = filter.trim().toLowerCase();
   return needle.length === 0 || name.toLowerCase().includes(needle);
 }

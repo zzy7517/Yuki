@@ -31,7 +31,9 @@ function attachmentIdOfSrc(src: string): string | undefined {
 function attachmentOf(
   node: TextViewInline,
 ): { id: string; name: string; contentType: string; size: number } | undefined {
-  if (node.type !== "custom" || node.name !== DOC_NODES.file) return undefined;
+  if (node.type !== "custom" || node.name !== DOC_NODES.file) {
+    return undefined;
+  }
   const file = node.attributes ?? {};
   return {
     id: String(file.id ?? ""),
@@ -64,7 +66,7 @@ function shownPictures(): ShownPart {
   const modes = PictureModes();
   const host = Host();
   const ofFile = host ? useAttachmentPictures() : undefined;
-  const expanded = () => modes.mode() === "expanded";
+  const expanded = (): boolean => modes.mode() === "expanded";
   const opened = signal<number>();
   // One picture per key, so a chip, a card and the viewer read the same one.
   const known = new Map<string, ShownPicture>();
@@ -94,18 +96,21 @@ function shownPictures(): ShownPart {
           key,
           name,
           caption: name,
-          src: () => src,
-          failed: () => false,
-          load: () => {},
+          src: (): string => src,
+          failed: (): false => false,
+          load: (): void => {},
         };
         known.set(key, picture);
       }
       return picture;
     }
-    if (node.type !== "custom" || node.name !== DOC_NODES.file)
+    if (node.type !== "custom" || node.name !== DOC_NODES.file) {
       return undefined;
+    }
     const file = node.attributes ?? {};
-    if (!isPictureType(file.contentType)) return undefined;
+    if (!isPictureType(file.contentType)) {
+      return undefined;
+    }
     const key = file.id ?? "";
     let picture = known.get(key);
     if (!picture) {
@@ -117,9 +122,9 @@ function shownPictures(): ShownPart {
       picture = {
         key,
         name: named.name,
-        src: () => undefined,
-        failed: () => false,
-        load: () => {},
+        src: (): undefined => undefined,
+        failed: (): false => false,
+        load: (): void => {},
         ...ofFile?.(named),
         caption: `${named.name} · ${fileSize(named.size)}`,
       };
@@ -128,17 +133,23 @@ function shownPictures(): ShownPart {
     return picture;
   }
   let all: () => ShownPicture[] = () => [];
-  const open = (key: string) => {
+  const open = (key: string): void => {
     const at = all().findIndex((picture) => picture.key === key);
-    if (at >= 0) opened.set(at);
+    if (at >= 0) {
+      opened.set(at);
+    }
   };
   /** A file that is not a picture, taken out of the line only while chips sit under the text. */
-  const plainFile = (node: TextViewInline) => {
+  const plainFile = (
+    node: TextViewInline,
+  ):
+    | { id: string; name: string; contentType: string; size: number }
+    | undefined => {
     const file = attachmentOf(node);
     return file && !isPictureType(file.contentType) ? file : undefined;
   };
   /** Whether this node leaves the line: every picture does, and in compact a file does too. */
-  const leaves = (node: TextViewInline) =>
+  const leaves = (node: TextViewInline): boolean =>
     !!pictureOf(node) || (!expanded() && !!plainFile(node));
   return {
     // A Markdown image, or any file the text carried: compact lays the files in one row.
@@ -154,12 +165,16 @@ function shownPictures(): ShownPart {
         const out: ShownPicture[] = [];
         someInline(read(), (node) => {
           const picture = pictureOf(node);
-          if (picture && !out.includes(picture)) out.push(picture);
+          if (picture && !out.includes(picture)) {
+            out.push(picture);
+          }
         });
         return out;
       });
       const row = computed(() => {
-        if (expanded()) return [];
+        if (expanded()) {
+          return [];
+        }
         const out: RowItem[] = [];
         someInline(read(), (node) => {
           const picture = pictureOf(node);
@@ -168,12 +183,15 @@ function shownPictures(): ShownPart {
               !out.some(
                 (item) => item.kind === "picture" && item.picture === picture,
               )
-            )
+            ) {
               out.push({ kind: "picture", picture });
+            }
             return;
           }
           const file = plainFile(node);
-          if (file) out.push({ kind: "file", file });
+          if (file) {
+            out.push({ kind: "file", file });
+          }
         });
         return out;
       });

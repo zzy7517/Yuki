@@ -307,7 +307,7 @@ describe("places", () => {
       const parent = join(world.dataDir, "clones");
       mkdirSync(parent, { recursive: true });
       // The name asked for is one folder inside the parent: never a way out of it.
-      for (const name of ["../out", "a/b", "a\\b", "..", "."])
+      for (const name of ["../out", "a/b", "a\\b", "..", "."]) {
         await refused(
           world.call("places", "clone", {
             url: "https://example.com/a/toolkit.git",
@@ -316,6 +316,7 @@ describe("places", () => {
           }),
           "invalid",
         );
+      }
       expect(existsSync(join(world.dataDir, "out"))).toBe(false);
       // A remote helper is no repository: git would be told to run a program.
       await refused(

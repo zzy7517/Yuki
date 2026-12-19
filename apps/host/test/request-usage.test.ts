@@ -48,10 +48,13 @@ const count = (total: unknown, last?: unknown) =>
 const dirs: string[] = [];
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
-  for (const close of cleanup.splice(0)) await close();
+  for (const close of cleanup.splice(0)) {
+    await close();
+  }
   vi.unstubAllEnvs();
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function setup() {
@@ -172,8 +175,9 @@ function setup() {
   const file = (thread: string) => join(dir, thread + ".jsonl");
   for (const id of [root, "b", "c", "d", "other"]) {
     index.prepare("INSERT INTO threads VALUES(?,?)").run(id, file(id));
-    if (id !== root && id !== "other")
+    if (id !== root && id !== "other") {
       index.prepare("INSERT INTO thread_spawn_edges VALUES(?,?)").run(root, id);
+    }
   }
   index.close();
   return {
@@ -199,7 +203,9 @@ it("reconciles #79 through live accounting, interrupted native replay, SQLite an
     .map((child) => ({ parent: root, child, via: "tool_call" as const }));
   p.session.graph = () => ({ nodes: ids.map((id) => ({ id })), edges });
   const totals = ids.map(() => ({ input: 0, cacheRead: 0, output: 0 }));
-  for (const id of ids) writeFileSync(file(id), context(id));
+  for (const id of ids) {
+    writeFileSync(file(id), context(id));
+  }
   writeFileSync(
     file("other"),
     context("other") +
@@ -243,7 +249,9 @@ it("reconciles #79 through live accounting, interrupted native replay, SQLite an
   const before: ReturnType<typeof task>[] = [];
   p.play((emit) => {
     emit({ kind: "text_delta", text: "x", messageId: "one" });
-    for (const event of updates) emit(event);
+    for (const event of updates) {
+      emit(event);
+    }
     emit({
       kind: "usage",
       sessionId: "other",

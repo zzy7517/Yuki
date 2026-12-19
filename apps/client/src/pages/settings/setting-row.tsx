@@ -30,7 +30,7 @@ import { ModelSelect } from "../../ui/select";
 import { EntityRow, leadingBoxWidth, StatusLine } from "./section";
 
 /** 48,213 → "48k": a token count the way a row's meta line says it. */
-export function tokens(count: number) {
+export function tokens(count: number): string {
   return new Intl.NumberFormat(formatLocale(), {
     notation: "compact",
     maximumFractionDigits: 1,
@@ -79,11 +79,11 @@ export function AgentSetting(props: {
   const host = useHost();
   const c = colors();
   follow(() => "usage");
-  const usage = () =>
+  const usage = (): number | undefined =>
     host
       .section<readonly AgentUsage[]>("usage", "agents")
       ?.find((entry) => entry.agentId === props.agent.id)?.windows["7d"].total;
-  const brief = () =>
+  const brief = (): string =>
     props.agent.instructions.split("\n")[0] || uiText("agentNoInstructions");
   /** The agent's machine, and what it has to run the agent on. */
   const machine = () => props.listing?.machineOf(props.agent.machineId);
@@ -91,13 +91,15 @@ export function AgentSetting(props: {
     machine() ? props.listing?.runtimes(machine()!) : undefined;
   const runtime = () =>
     installed()?.find((item) => item.id === props.agent.runtime);
-  const hasModels = () => Boolean(runtime()?.models.length);
+  const hasModels = (): boolean => Boolean(runtime()?.models.length);
   /** The choice shown while the host keeps one: the row's own until the host's comes. */
   const chosen = signal<string | undefined>(undefined);
   const saving = signal(false);
-  async function choose(next: string) {
+  async function choose(next: string): Promise<void> {
     const agent = props.agent;
-    if (saving() || next === (agent.model ?? "")) return;
+    if (saving() || next === (agent.model ?? "")) {
+      return;
+    }
     // The level stays where the new model takes it, and goes back to the model's default where
     // not, as in the editor; said in a toast, the row having no place to warn.
     const level = keptLevel(
@@ -115,20 +117,21 @@ export function AgentSetting(props: {
     );
     saving.set(false);
     chosen.set(undefined);
-    if (kept && agent.thinkingLevel && level !== agent.thinkingLevel)
+    if (kept && agent.thinkingLevel && level !== agent.thinkingLevel) {
       showToast({
         title: uiText("thinkingCleared", { level: agent.thinkingLevel }),
       });
+    }
   }
   /** The menu's choices for a runtime that names its models: its default, then each of them. */
-  const items = () => [
+  const items = (): { value: string; title: string }[] => [
     { value: "", title: uiText("runtimeDefault") },
     ...(runtime()?.models ?? []).map((entry) => ({
       value: `${props.agent.runtime}:${entry.id}`,
       title: entry.name,
     })),
   ];
-  const status = () => ({
+  const status = (): { label: string; color: string; running: boolean } => ({
     label:
       props.agent.status === "idle"
         ? uiText("idle")
@@ -140,7 +143,7 @@ export function AgentSetting(props: {
   });
   /** Under the name: the runtime and the week's tokens off a phone; what the agent is told to
    * be on a phone. A row without a menu says its model, as it has no menu to. */
-  const meta = () =>
+  const meta = (): string =>
     [
       hasModels()
         ? (runtime()?.label ?? runtimeName(props.agent.runtime))

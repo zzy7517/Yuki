@@ -30,7 +30,9 @@ const hue = (hex: string) => {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const spread = max - min;
-  if (spread === 0) return 0;
+  if (spread === 0) {
+    return 0;
+  }
   const h =
     max === r
       ? ((g - b) / spread) % 6
@@ -94,9 +96,10 @@ test("a hue is walked toward ink on a light canvas and toward white on a dark on
   expect(luminance(channels(readableHue("#0000ff", dark)))).toBeGreaterThan(
     0.2,
   );
-  for (const canvas of [light, dark])
+  for (const canvas of [light, dark]) {
     for (const hue of ["#ff0000", "#00ff00", "#00ffff", "#ff00ff", "#808080"])
       expect(contrast(readableHue(hue, canvas), canvas)).toBeGreaterThanOrEqual(
         4.5,
       );
+  }
 });

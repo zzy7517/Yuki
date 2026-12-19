@@ -22,7 +22,9 @@ export async function pickThemeFile(): Promise<
     return undefined;
   }
   const file = picked[0]?.file;
-  if (!file) return undefined;
+  if (!file) {
+    return undefined;
+  }
   return parseThemeFile(await file.text());
 }
 

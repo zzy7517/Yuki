@@ -256,7 +256,7 @@ function Group(props: {
     items.length +
     (truncated ? "+" : "");
   const key = JSON.stringify([section.repo.target, committed]);
-  const open = () => state.expanded(key);
+  const open = (): boolean => state.expanded(key);
   return (
     <View>
       <View

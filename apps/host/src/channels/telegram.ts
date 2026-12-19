@@ -36,8 +36,9 @@ export async function openTelegram(
     channel.token,
   );
   const id = (bot as { result?: { id?: unknown } } | null)?.result?.id;
-  if ((bot as { ok?: boolean } | null)?.ok !== true || typeof id !== "number")
+  if ((bot as { ok?: boolean } | null)?.ok !== true || typeof id !== "number") {
     throw new ChannelError("Telegram could not verify the bot");
+  }
   return {
     account: String(id),
     async poll(cursor) {
@@ -49,8 +50,9 @@ export async function openTelegram(
         channel.token,
       );
       const parsed = telegramInbound(body);
-      if (parsed === undefined)
+      if (parsed === undefined) {
         throw new ChannelError("Telegram did not answer with updates");
+      }
       return {
         messages: parsed.messages,
         cursor: parsed.cursor === "" ? (cursor ?? "") : parsed.cursor,
@@ -67,10 +69,12 @@ export async function sendTelegram(
   channel: ChannelRecord,
   outbound: Outbound,
 ): Promise<void> {
-  for (const piece of outbound.pieces)
+  for (const piece of outbound.pieces) {
     await sendText(channel, outbound.replyTo, piece, outbound.quoteId);
-  for (const file of outbound.files)
+  }
+  for (const file of outbound.files) {
     await sendFile(channel, outbound.replyTo, file, outbound.quoteId);
+  }
 }
 
 /** `sendChatAction` shows "typing" for a few seconds. One call, not a loop. */
@@ -101,10 +105,12 @@ export async function pullTelegram(
     if (
       typeof result?.file_size === "number" &&
       result.file_size > MAX_ATTACHMENT_BYTES
-    )
+    ) {
       return undefined;
-    if (typeof result?.file_path !== "string" || result.file_path === "")
+    }
+    if (typeof result?.file_path !== "string" || result.file_path === "") {
       return undefined;
+    }
     const path = result.file_path
       .split("/")
       .map((part) => encodeURIComponent(part))
@@ -114,7 +120,9 @@ export async function pullTelegram(
       {},
       MAX_ATTACHMENT_BYTES,
     );
-    if (bytes === undefined) return undefined;
+    if (bytes === undefined) {
+      return undefined;
+    }
     return {
       name: file.name,
       contentType: file.contentType ?? "application/octet-stream",
@@ -141,8 +149,9 @@ async function sendText(
     });
   } catch (error) {
     // HTML the platform rejects is sent as the markdown it was cut from.
-    if (!(error instanceof ChannelError) || !error.message.includes("400"))
+    if (!(error instanceof ChannelError) || !error.message.includes("400")) {
       throw error;
+    }
     await call(channel, "sendMessage", {
       chat_id: replyTo,
       text: piece.source,
@@ -166,15 +175,18 @@ async function sendFile(
     file.name,
   );
   const reply = replyParameters(quoteId);
-  if (reply !== undefined)
+  if (reply !== undefined) {
     form.append("reply_parameters", JSON.stringify(reply));
+  }
   await call(channel, photo ? "sendPhoto" : "sendDocument", form);
 }
 
 function replyParameters(
   quoteId: string | undefined,
 ): { message_id: number } | undefined {
-  if (quoteId === undefined || !/^\d+$/u.test(quoteId)) return undefined;
+  if (quoteId === undefined || !/^\d+$/u.test(quoteId)) {
+    return undefined;
+  }
   return { message_id: Number(quoteId) };
 }
 
@@ -197,10 +209,11 @@ async function call(
     channel.token,
   );
   const read = answered as { ok?: unknown; description?: unknown } | null;
-  if (read?.ok === false)
+  if (read?.ok === false) {
     throw new ChannelError(
       typeof read.description === "string" && read.description !== ""
         ? read.description
         : "Telegram refused the message",
     );
+  }
 }

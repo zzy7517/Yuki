@@ -39,8 +39,9 @@ describe("a group of several directories", () => {
     });
     try {
       const ada = await world.agent("Ada");
-      for (const name of ["web", "api"])
+      for (const name of ["web", "api"]) {
         mkdirSync(join(world.dataDir, name), { recursive: true });
+      }
       const web = (await world.project(join(world.dataDir, "web"))).project;
       // The second directory is one of the same project's: a project may work in several, and a
       // directory of it may be another project's too.
@@ -180,8 +181,9 @@ describe("what the host offers", () => {
         "tasks.attachment",
         "tasks.usage",
         "usage.refreshPricing",
-      ])
+      ]) {
         expect(ops, op).toContain(op);
+      }
       // What this host does not have is not offered, so a client leaves the place for it empty.
       for (const op of [
         "plugins.update",
@@ -189,8 +191,9 @@ describe("what the host offers", () => {
         "captain.direct",
         "sessions.prompt",
         "providers.save",
-      ])
+      ]) {
         expect(ops, op).not.toContain(op);
+      }
 
       // The lists come with hello, so a page draws before it asks.
       expect(Object.keys(world.client.state().targets)).toEqual(
@@ -1147,8 +1150,11 @@ describe("a conversation", () => {
           turn.say("started");
           await new Promise<void>((resolve) => {
             const check = (): void => {
-              if (turn.steered.length > 0) resolve();
-              else setTimeout(check, 10);
+              if (turn.steered.length > 0) {
+                resolve();
+              } else {
+                setTimeout(check, 10);
+              }
             };
             check();
           });
@@ -1210,9 +1216,11 @@ describe("a conversation", () => {
 
   it("wakes by a name in a reply an agent that can work in the project, though it was never named in the chat", async () => {
     const ada = runtimeOf("claude", (turn) => {
-      if (turn.input.includes("the user says:\nstart"))
+      if (turn.input.includes("the user says:\nstart")) {
         turn.say("@Bob: please look into this.\nI asked Bob.");
-      else turn.say("Ada here.");
+      } else {
+        turn.say("Ada here.");
+      }
     });
     const world = await World.start({ runtimes: registryOf(ada) });
     try {
@@ -1707,7 +1715,9 @@ describe("reading back", () => {
     const world = await World.start({
       runtimes: registryOf(
         runtimeOf("claude", async (turn) => {
-          if (speakBeforeAbort) turn.say("partial output");
+          if (speakBeforeAbort) {
+            turn.say("partial output");
+          }
           await new Promise<void>((resolve) =>
             turn.signal.addEventListener("abort", () => resolve()),
           );

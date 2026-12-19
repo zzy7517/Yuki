@@ -62,8 +62,12 @@ const UNKNOWN: ModelThinking = { basis: "unknown", levels: FALLBACK_LEVELS };
 function runtimeModelThinking(
   model: Pick<AgentRuntimeModel, "efforts" | "effortsUnknown"> | undefined,
 ): ModelThinking {
-  if (model === undefined || model.effortsUnknown === true) return UNKNOWN;
-  if (model.efforts.length === 0) return { basis: "none", levels: [] };
+  if (model === undefined || model.effortsUnknown === true) {
+    return UNKNOWN;
+  }
+  if (model.efforts.length === 0) {
+    return { basis: "none", levels: [] };
+  }
   const levels = THINKING_LEVELS.filter((level) =>
     level === "off"
       ? model.efforts.includes("none") || model.efforts.includes("off")
@@ -90,7 +94,9 @@ export function agentThinking(
 ): ModelThinking {
   const value = model?.trim() ?? "";
   const info = catalog.runtimes?.find((entry) => entry.id === runtime);
-  if (info === undefined || info.status !== "available") return UNKNOWN;
+  if (info === undefined || info.status !== "available") {
+    return UNKNOWN;
+  }
   const id = value.startsWith(`${runtime}:`)
     ? value.slice(runtime.length + 1)
     : value;
@@ -111,7 +117,9 @@ export function levelSupport(
   thinking: ModelThinking,
   level: ThinkingLevel,
 ): LevelSupport {
-  if (thinking.levels.includes(level)) return "supported";
+  if (thinking.levels.includes(level)) {
+    return "supported";
+  }
   return thinking.basis === "unknown" ? "unknown" : "unsupported";
 }
 
@@ -123,6 +131,8 @@ export function keptLevel(
   thinking: ModelThinking,
   level: ThinkingLevel | null,
 ): ThinkingLevel | null {
-  if (level === null) return null;
+  if (level === null) {
+    return null;
+  }
   return levelSupport(thinking, level) === "unsupported" ? null : level;
 }

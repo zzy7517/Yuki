@@ -22,7 +22,9 @@ export function waitsForOf(input: {
   /** How the send meets a turn in flight; omitted means steer. */
   mode?: "queue" | "steer";
 }): string[] {
-  if (input.mode !== "queue") return [];
+  if (input.mode !== "queue") {
+    return [];
+  }
   const routing = routeMessage(input.kind, {
     members: input.addressable ?? input.members.map((member) => member.agentId),
     mentions: input.mentions ?? [],
@@ -59,7 +61,7 @@ export function deliveries(input: {
   shown: ReadonlySet<string>;
 }): Delivery[] {
   const out: Delivery[] = [];
-  for (const entry of Object.values(input.landed))
+  for (const entry of Object.values(input.landed)) {
     if (!input.shown.has(entry.message.id))
       out.push({
         message: entry.message,
@@ -67,7 +69,8 @@ export function deliveries(input: {
         waitsFor: entry.held,
         landed: true,
       });
-  for (const message of input.outgoing)
+  }
+  for (const message of input.outgoing) {
     if (
       message.waitsFor &&
       !input.shown.has(message.id) &&
@@ -79,6 +82,7 @@ export function deliveries(input: {
         failure: message.failure,
         landed: false,
       });
+  }
   return out.sort((a, b) => (a.message.at ?? 0) - (b.message.at ?? 0));
 }
 

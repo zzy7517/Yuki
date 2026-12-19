@@ -304,7 +304,9 @@ describe("a skill added from a folder", () => {
         path: skillFolder(join(w.dir, "of-mine", "one"), { name: "one" }),
       });
       expect(Object.keys(reply)).toEqual(["type", "requestId", "ok", "result"]);
-      if (!reply.ok) throw new Error("the adding was refused");
+      if (!reply.ok) {
+        throw new Error("the adding was refused");
+      }
       expect(Object.keys(reply.result as object)).toEqual(["skill"]);
       const id = "no-such-skill";
       for (const [action, args] of [
@@ -317,11 +319,12 @@ describe("a skill added from a folder", () => {
         ["applyUpdate", {}],
         ["addToProject", { projectId: "p" }],
         ["removeFromProject", { projectId: "p" }],
-      ] as const)
+      ] as const) {
         expect(
           (await refused(client.call(action, { id, ...args }))).code,
           action,
         ).toBe("notFound");
+      }
       // A call whose words are not the contract's is an error, with no code to translate.
       const bad = await client.raw("add", { source: "dropbox", path: "/x" });
       expect(bad).toMatchObject({
@@ -682,8 +685,9 @@ describe("where a skill is placed", () => {
         windows: true,
         symlink: async (to, at, type) => {
           asked.push(type);
-          if (type === "dir")
+          if (type === "dir") {
             throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+          }
           // On POSIX a junction is a link; what is tried is that it is.
           await symlinkSync(to, at, "dir");
         },
@@ -813,8 +817,9 @@ describe("a skill removed", () => {
         join(site, ".claude", "skills", "docx"),
         join(site, ".agents", "skills", "docx"),
         w.library(skill.id),
-      ])
+      ]) {
         expect(existsSync(path), path).toBe(false);
+      }
       expect(readFileSync(theirs, "utf8")).toBe("theirs\n");
       expect((await refused(client.call("read", { id: skill.id }))).code).toBe(
         "notFound",

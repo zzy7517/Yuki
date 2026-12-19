@@ -36,12 +36,16 @@ const shown = signal(false);
 let loaded = false;
 let touched = false;
 
-function load() {
-  if (loaded) return;
+function load(): void {
+  if (loaded) {
+    return;
+  }
   loaded = true;
   void Storage.getItem(shownKey)
     .then((value) => {
-      if (!touched) shown.set(value === "true");
+      if (!touched) {
+        shown.set(value === "true");
+      }
     })
     .catch(() => {});
 }
@@ -68,15 +72,16 @@ export function runsText(count: number): string {
 /** "in 1.2M · out 98.1k · cache 1.1M", or the exact counts. */
 export function breakdown(totals: TaskTokenTotals, exact = false): string {
   const locale = formatLocale();
-  const say = (count: number) =>
+  const say = (count: number): string =>
     exact ? exactTokens(count, locale) : tokens(count);
-  if (exact)
+  if (exact) {
     return uiText("usageExactSplit", {
       input: say(totals.input),
       read: say(totals.cacheRead),
       write: say(totals.cacheWrite),
       output: say(totals.output),
     });
+  }
   return uiText("usageBreakdown", {
     input: say(totals.input),
     output: say(totals.output),
@@ -91,8 +96,9 @@ export function breakdown(totals: TaskTokenTotals, exact = false): string {
 export function cardUsage(
   task: BoardTaskView,
 ): { brief: TaskUsageBrief; withSubtasks: boolean } | undefined {
-  if (task.subtasks?.total && task.usageWithSubtasks)
+  if (task.subtasks?.total && task.usageWithSubtasks) {
     return { brief: task.usageWithSubtasks, withSubtasks: true };
+  }
   return task.usage ? { brief: task.usage, withSubtasks: false } : undefined;
 }
 
@@ -104,14 +110,18 @@ export function cardUsage(
 export function useLiveRate(session: () => string | null | undefined) {
   const host = useHost();
   followSession(() => session() ?? undefined);
-  return () => {
+  return (): number | undefined => {
     const id = session();
-    if (!id) return undefined;
+    if (!id) {
+      return undefined;
+    }
     const rate = host.section<{ tokensPerSec?: number }>(
       `sessions.${id}`,
       "metrics",
     )?.tokensPerSec;
-    if (!rate || !Number.isFinite(rate)) return undefined;
+    if (!rate || !Number.isFinite(rate)) {
+      return undefined;
+    }
     return Math.round(rate * 10) / 10;
   };
 }
@@ -131,7 +141,9 @@ function runsSummary(
 
 /** The lines of a usage hover: exact total and runs, cost & cache hit, the split, the models. */
 function usageHint(brief: TaskUsageBrief): string[] {
-  if (!brief.tokens) return [uiText("usageNoData"), runsText(brief.runs)];
+  if (!brief.tokens) {
+    return [uiText("usageNoData"), runsText(brief.runs)];
+  }
   const locale = formatLocale();
   const cost = brief.tokens.cost;
   const unpriced = brief.tokens.unpriced ?? 0;
@@ -164,18 +176,21 @@ export function usageText(
   options: { model?: boolean; short?: boolean } = {},
 ): string {
   const { brief, withSubtasks } = usage;
-  if (!brief.tokens)
+  if (!brief.tokens) {
     return uiText(options.short ? "usageNoDataShort" : "usageNoData");
+  }
   const parts = [uiText("usageTok", { count: tokens(brief.tokens.total) })];
   const cost = brief.tokens.cost;
   if (cost !== null && cost !== undefined && cost > 0) {
     parts.push(formatCost(cost, brief.tokens.unpriced ?? 0, formatLocale()));
   }
-  if (withSubtasks) parts.push(uiText("usageWithSubtasks"));
-  else if (options.model && brief.model)
+  if (withSubtasks) {
+    parts.push(uiText("usageWithSubtasks"));
+  } else if (options.model && brief.model) {
     parts.push(
       brief.models > 1 ? `${brief.model} +${brief.models - 1}` : brief.model,
     );
+  }
   return parts.join(" · ");
 }
 
@@ -198,7 +213,9 @@ export function UsageLine(props: {
   style?: ViewStyle;
   textStyle?: TextStyle;
 }) {
-  const usage = () => (usageShown() ? cardUsage(props.task) : undefined);
+  const usage = ():
+    | { brief: TaskUsageBrief; withSubtasks: boolean }
+    | undefined => (usageShown() ? cardUsage(props.task) : undefined);
   const rate = useLiveRate(() =>
     props.rate && usage() && !usage()!.withSubtasks
       ? usage()!.brief.liveSessionId

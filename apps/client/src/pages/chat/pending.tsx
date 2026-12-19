@@ -86,7 +86,8 @@ export function QuestionDialog(props: {
   onSource?: () => void;
 }) {
   const host = useHost();
-  const name = () => host.agent(props.item.agentId)?.name ?? uiText("agent");
+  const name = (): string =>
+    host.agent(props.item.agentId)?.name ?? uiText("agent");
   return (
     <Modal
       title={uiText("questionFromWithCount", { value1: name() })}
@@ -142,12 +143,12 @@ export function Pending(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   /**
    * The rows are in the expanded desktop sidebar's section, so the page only asks which one to
    * open. Not while the section is folded: then the list is the page's.
    */
-  const rowsInSidebar = () =>
+  const rowsInSidebar = (): boolean =>
     Boolean(props.listInSidebar) && !inboxSectionFolded();
   const chosenId = signal("");
   const proposalId = signal("");
@@ -157,33 +158,40 @@ export function Pending(props: {
   const customFor = signal("");
   follow(() => "routines");
   const load = useLoadState({ targets: () => ["inbox", "tasks"] });
-  const stored = () => host.list<InboxItemView>("inbox", "items");
-  const now = () => Date.now();
+  const stored = (): InboxItemView[] =>
+    host.list<InboxItemView>("inbox", "items");
+  const now = (): number => Date.now();
   /** The rows of the inbox's one list: what is neither archived nor still snoozed, newest first. */
-  const rows = () => selectOpenRows(stored(), now());
-  const taskIds = () =>
+  const rows = (): InboxItemView[] => selectOpenRows(stored(), now());
+  const taskIds = (): string[] =>
     rows()
       .map((item) => item.taskId)
       .filter((id): id is string => id !== null);
-  const operations = () =>
+  const operations = (): CaptainOperationView[] =>
     host.list<CaptainOperationView>("captain", "operations");
-  const proposals = () =>
+  const proposals = (): CaptainOperationView[] =>
     operations().filter((op) => op.requiresApproval && op.status === "pending");
-  const proposal = () => operations().find((op) => op.id === proposalId());
-  const routines = () => host.list<RoutineSummary>("routines");
-  const reports = () =>
+  const proposal = (): CaptainOperationView | undefined =>
+    operations().find((op): boolean => op.id === proposalId());
+  const routines = (): RoutineSummary[] =>
+    host.list<RoutineSummary>("routines");
+  const reports = (): RoutineSummary[] =>
     routines().filter((item) => item.unseenReports || item.unseenFailures);
-  const chosen = () => host.pending().find((entry) => entry.id === chosenId());
-  const waiting = () => inboxOpenUnread(stored());
+  const chosen = (): InteractionView | undefined =>
+    host.pending().find((entry): boolean => entry.id === chosenId());
+  const waiting = (): number => inboxOpenUnread(stored());
 
-  function undo(title: string, run: () => void) {
+  function undo(title: string, run: () => void): void {
     showToast({
       title,
       duration: undoMs,
       action: { label: uiText("undo"), onPress: run },
     });
   }
-  async function call(action: string, args: Record<string, unknown>) {
+  async function call(
+    action: string,
+    args: Record<string, unknown>,
+  ): Promise<string[]> {
     const result = await host.action(() =>
       host.call<InboxCall>("inbox", action, args),
     );
@@ -194,36 +202,45 @@ export function Pending(props: {
    * `motion.reflowStagger` after the one before, so an undo of five rows does not land as one
    * block (§12, the reference's own undo does this).
    */
-  function back(action: string, ids: string[]) {
+  function back(action: string, ids: string[]): void {
     void reflowSteps(ids.length, (index) => {
       void call(action, { ids: [ids[index]] });
     });
   }
-  async function mark(ids: string[], unread: boolean) {
+  async function mark(ids: string[], unread: boolean): Promise<void> {
     const changed = await call("markRead", { ids, unread });
-    if (changed.length === 0) return;
+    if (changed.length === 0) {
+      return;
+    }
     undo(uiText(unread ? "inboxUnreadToast" : "inboxReadToast"), () => {
       void call("markRead", { ids: changed, unread: !unread });
     });
   }
-  async function archive(ids: string[]) {
+  async function archive(ids: string[]): Promise<void> {
     const changed = await call("archive", { ids });
-    if (changed.length === 0) return;
+    if (changed.length === 0) {
+      return;
+    }
     undo(uiText("inboxArchivedToast"), () => back("unarchive", changed));
   }
-  async function snooze(ids: string[], until: number) {
+  async function snooze(ids: string[], until: number): Promise<void> {
     const changed = await call("snooze", { ids, until });
-    if (changed.length === 0) return;
+    if (changed.length === 0) {
+      return;
+    }
     undo(uiText("inboxSnoozeToast"), () => back("wake", changed));
   }
-  function openRow(item: InboxItemView) {
-    if (item.unread) void mark([item.id], false);
+  function openRow(item: InboxItemView): void {
+    if (item.unread) {
+      void mark([item.id], false);
+    }
     if (item.kind === "draft" && item.conversationId) {
-      if (item.messageId)
+      if (item.messageId) {
         rowFocus.set({
           conversationId: item.conversationId,
           messageId: item.messageId,
         });
+      }
       props.onConversation?.(item.conversationId);
       return;
     }
@@ -234,13 +251,14 @@ export function Pending(props: {
       openFromInbox(taskIds(), item.taskId, (id) => props.onTask?.(id));
       return;
     }
-    if (item.kind === "question" && item.messageId)
+    if (item.kind === "question" && item.messageId) {
       chosenId.set(item.messageId);
+    }
   }
-  function titleOf(item: InboxItemView) {
+  function titleOf(item: InboxItemView): string {
     return item.number == null ? item.title : `#${item.number} ${item.title}`;
   }
-  function detailOf(item: InboxItemView) {
+  function detailOf(item: InboxItemView): string {
     return inboxSecondLine(
       item,
       host.agent(item.actorAgentId)?.name ?? "",
@@ -267,9 +285,11 @@ export function Pending(props: {
       />
     );
   }
-  const held = () => stored().find((item) => item.id === menu()?.id);
+  const held = (): InboxItemView | undefined =>
+    stored().find((item): boolean => item.id === menu()?.id);
   /** Everything the page's list would hold: the rows, then the list's tail. */
-  const listed = () => rows().length + proposals().length + reports().length;
+  const listed = (): number =>
+    rows().length + proposals().length + reports().length;
   /** The list's tail, which is not an inbox row: it ends the page's list, and is all of the list
    * the page keeps while the rows are the sidebar section's. */
   const proposalsAndReports = (
@@ -357,7 +377,7 @@ export function Pending(props: {
         <SmoothScroll style={grow}>
           <Each of={rows()} key={(item) => item.id}>
             {(item, index) => {
-              const current = () =>
+              const current = (): boolean =>
                 (props.taskId ?? "") !== "" && item().taskId === props.taskId;
               return (
                 <View
@@ -532,7 +552,9 @@ export function Pending(props: {
               onPress={() => {
                 const at = parseSnoozeTime(custom());
                 const id = customFor();
-                if (at === undefined || id === "") return;
+                if (at === undefined || id === "") {
+                  return;
+                }
                 void snooze([id], at);
                 customFor.set("");
                 custom.set("");
@@ -552,16 +574,18 @@ export function Pending(props: {
                 onClose={() => chosenId.set("")}
                 onConversation={
                   entry().conversationId && props.onConversation
-                    ? () => props.onConversation!(entry().conversationId!)
+                    ? (): void => props.onConversation!(entry().conversationId!)
                     : undefined
                 }
                 onSource={
                   rows().find((item) => item.messageId === entry().id)?.taskId
-                    ? () => {
+                    ? (): void => {
                         const taskId = rows().find(
                           (item) => item.messageId === entry().id,
                         )?.taskId;
-                        if (taskId) props.onTask?.(taskId);
+                        if (taskId) {
+                          props.onTask?.(taskId);
+                        }
                         chosenId.set("");
                       }
                     : undefined
@@ -584,7 +608,9 @@ export function Pending(props: {
                     const taskId = rows().find(
                       (item) => item.messageId === entry().id,
                     )?.taskId;
-                    if (taskId) props.onTask?.(taskId);
+                    if (taskId) {
+                      props.onTask?.(taskId);
+                    }
                   }}
                 />
               </If>
@@ -712,10 +738,12 @@ function InboxMenu(props: {
   onCustom: () => void;
 }) {
   const c = colors();
-  const choose = (run: () => void) => () => {
-    props.onClose();
-    run();
-  };
+  const choose =
+    (run: () => void): (() => void) =>
+    (): void => {
+      props.onClose();
+      run();
+    };
   return (
     <View
       style={{
@@ -730,7 +758,9 @@ function InboxMenu(props: {
         open
         offset={0}
         onOpenChange={(open) => {
-          if (!open) props.onClose();
+          if (!open) {
+            props.onClose();
+          }
         }}
         popupStyle={{
           width: menuWidth,

@@ -76,21 +76,29 @@ function recordOf(
   value: unknown,
   label: string,
 ): Record<string, string | null> | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== "object" || value === null || Array.isArray(value))
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error(`${label} must be an object of strings`);
+  }
   const out: Record<string, string | null> = {};
   for (const [key, item] of Object.entries(value)) {
-    if (item !== null && typeof item !== "string")
+    if (item !== null && typeof item !== "string") {
       throw new Error(`${label} ${key} must be a string`);
+    }
     out[key] = item;
   }
   return out;
 }
 
 function transportOf(value: string | undefined): McpTransport | undefined {
-  if (value === undefined) return undefined;
-  if (value === "stdio" || value === "http" || value === "sse") return value;
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === "stdio" || value === "http" || value === "sse") {
+    return value;
+  }
   throw new Error("the transport is stdio, http or sse");
 }
 
@@ -125,8 +133,9 @@ function draftOf(args: Args, creating: boolean): McpDraft {
       : args.optionalBoolean("direct");
   // A line, or `null` to clear it; left out, it stays as it was.
   const said = args.raw("about");
-  if (said !== undefined && said !== null && typeof said !== "string")
+  if (said !== undefined && said !== null && typeof said !== "string") {
     throw new TypeError("mcp: about must be a line of text, or null");
+  }
   const about = said as string | null | undefined;
   return {
     ...(name === undefined ? {} : { name }),
@@ -155,7 +164,7 @@ export interface McpService extends SessionMcp {
  */
 export async function startMcp(deps: McpDeps): Promise<McpService> {
   const now = deps.now ?? Date.now;
-  const warn = deps.warn ?? (() => undefined);
+  const warn = deps.warn ?? ((): undefined => undefined);
   const fetchImpl = deps.fetch ?? fetch;
   const home = deps.home ?? homedir();
   const env = deps.env ?? process.env;
@@ -297,7 +306,7 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       const already = new Set(havers(one));
       const agents =
         asked ??
-        (deps.agents ?? { list: () => [] })
+        (deps.agents ?? { list: (): never[] => [] })
           .list()
           .map((agent) => agent.id)
           .filter((id) => !already.has(id));
@@ -305,7 +314,9 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       const taken = new Set(catalog.rows().map((row) => row.name));
       const base = sanitize(one.name) || "server";
       let name = base;
-      for (let n = 2; taken.has(name); n += 1) name = `${base}-${n}`;
+      for (let n = 2; taken.has(name); n += 1) {
+        name = `${base}-${n}`;
+      }
       const row = catalog.add({
         name,
         transport: one.transport,
@@ -341,9 +352,13 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       const shared = catalog.sharedFor(agentId);
       const direct = catalog.directFor(agentId);
       const out: McpServer[] = [];
-      if (shared.length > 0) out.push(hub.entry(agentId, runtime));
+      if (shared.length > 0) {
+        out.push(hub.entry(agentId, runtime));
+      }
       for (const row of direct) {
-        if (row.command === null) continue;
+        if (row.command === null) {
+          continue;
+        }
         out.push({
           name: row.name,
           command: row.command,
@@ -357,7 +372,9 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
       checks.close();
       pool.stopAll();
       oauth.close();
-      for (const off of offs.reverse()) off();
+      for (const off of offs.reverse()) {
+        off();
+      }
       await hub.close();
     },
   };

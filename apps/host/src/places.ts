@@ -113,7 +113,7 @@ export class Places {
     if (kept !== undefined) {
       try {
         const parsed: unknown = JSON.parse(String(kept.value));
-        if (Array.isArray(parsed))
+        if (Array.isArray(parsed)) {
           this.#recent = parsed.flatMap((item) => {
             const one = item as Partial<Remembered>;
             return typeof one.path === "string" &&
@@ -121,6 +121,7 @@ export class Places {
               ? [{ path: one.path, usedAt: one.usedAt }]
               : [];
           });
+        }
       } catch {
         // A recent list that cannot be read starts over.
       }
@@ -215,15 +216,19 @@ export class Places {
         const url = args.string("url");
         // A name asked for is one folder's name, inside the parent: never a way out of it.
         const askedName = args.optionalString("name");
-        if (askedName !== undefined && !folderNameOk(askedName, machine.rules))
+        if (
+          askedName !== undefined &&
+          !folderNameOk(askedName, machine.rules)
+        ) {
           throw new Refusal(
             "invalid",
             `a clone's name is one folder's name, not ${JSON.stringify(askedName)}`,
             { name: askedName },
           );
+        }
         // Said here, as the call's own failure, and not as a clone that ended at once: a URL git
         // can clone (no remote helper, which would run what it is told to).
-        if (!isCloneable(url))
+        if (!isCloneable(url)) {
           throw new Refusal(
             "invalid",
             `${url} is not a repository git can clone`,
@@ -231,8 +236,9 @@ export class Places {
               url,
             },
           );
+        }
         const asked = args.optionalString("protocol");
-        if (asked !== undefined && asked !== "https" && asked !== "ssh")
+        if (asked !== undefined && asked !== "https" && asked !== "ssh") {
           throw new Refusal(
             "unknown_protocol",
             `${asked} is not a way to reach a repository`,
@@ -240,6 +246,7 @@ export class Places {
               protocol: asked,
             },
           );
+        }
         const protocol = asked;
         const remote = this.#remote(args);
         // On an SSH host the machine reads the parent and clones there (`ssh/hosts.ts`): a path
@@ -251,19 +258,21 @@ export class Places {
             remote,
             args.string("parent"),
           );
-          if (!parent.directory)
+          if (!parent.directory) {
             throw new Refusal(
               parent.exists ? "not_directory" : "not_found",
               "there is no folder at that path on the host",
               { path: parent.path },
             );
+          }
           const target = posix.join(parent.path, askedName ?? repoName(url));
-          if ((await this.#ssh!.resolve(remote, target)).exists)
+          if ((await this.#ssh!.resolve(remote, target)).exists) {
             throw new Refusal(
               "exists",
               "there is already something at that path",
               { path: target },
             );
+          }
           return {
             clone: this.#startClone(
               url,
@@ -281,12 +290,13 @@ export class Places {
         const parent = await this.directory(args.string("parent"));
         const target = machine.rules.join(parent, askedName ?? repoName(url));
         // Said here, as the call's own failure, and not as a clone that ended at once.
-        if ((await machine.resolve(target)).exists)
+        if ((await machine.resolve(target)).exists) {
           throw new Refusal(
             "exists",
             "there is already something at that path",
             { path: target },
           );
+        }
         return { clone: this.#startClone(url, protocol, target) };
       }),
       op(this.#wire, "places", "cancelClone", (args) => ({
@@ -294,15 +304,18 @@ export class Places {
       })),
       op(this.#wire, "places", "remember", async (args) => {
         // The recent directories are this machine's; an SSH host's are not kept.
-        if (this.#remote(args) === undefined)
+        if (this.#remote(args) === undefined) {
           this.#remember(await this.directory(args.string("path")));
+        }
         return {};
       }),
       // The recent directories a client kept before they lived here: this host has no client that did.
       op(this.#wire, "places", "importRecent", () => ({ added: 0 })),
     ];
     return () => {
-      for (const off of offs) off();
+      for (const off of offs) {
+        off();
+      }
     };
   }
 
@@ -320,11 +333,13 @@ export class Places {
    * as. What is the host's is added by the op, not here.
    */
   async place<T>(machineId: string, op: MachinePlaceOp): Promise<T> {
-    if (machineId !== this.#machineId)
+    if (machineId !== this.#machineId) {
       return (await this.#ssh!.place(this.#sshMachine(machineId), op)) as T;
+    }
     const reply = await this.#machine.serve(op);
-    if (!reply.ok)
+    if (!reply.ok) {
       throw new PlaceError(reply.failure.code, reply.failure.detail);
+    }
     return reply.value as T;
   }
 
@@ -356,10 +371,11 @@ export class Places {
 
   /** An SSH host's machine id, refused as `unknown_machine` where this host has no such one. */
   #sshMachine(machineId: string): string {
-    if (this.#ssh === undefined)
+    if (this.#ssh === undefined) {
       throw new Refusal("unknown_machine", "this host has one machine", {
         machineId,
       });
+    }
     // Says `unknown_machine` itself when no SSH host is that machine.
     return this.#ssh.requireMachine(machineId).machineId;
   }
@@ -394,15 +410,21 @@ export class Places {
   recent(): RecentPlace[] {
     const seen = new Map<string, RecentPlace>();
     for (const one of this.#recent) {
-      if (seen.has(one.path)) continue;
+      if (seen.has(one.path)) {
+        continue;
+      }
       seen.set(one.path, this.#recentPlace(one.path, one.usedAt));
     }
     // A project never used here counts from when it was made, by its primary directory: a project
     // with none (its last directory was taken away) is no place to offer.
     for (const project of this.#projects.list()) {
       const primary = project.primary;
-      if (primary === null || project.machineId !== this.#machineId) continue;
-      if (seen.has(primary.path)) continue;
+      if (primary === null || project.machineId !== this.#machineId) {
+        continue;
+      }
+      if (seen.has(primary.path)) {
+        continue;
+      }
       seen.set(
         primary.path,
         this.#recentPlace(primary.path, project.createdAt, project),
@@ -509,7 +531,9 @@ export class Places {
     void asked
       .then((answer) => {
         view.status = answer.ok ? "done" : "cancelled";
-        if (!answer.ok) view.failure = answer.failure;
+        if (!answer.ok) {
+          view.failure = answer.failure;
+        }
         view.target = answer.ok ? (answer.value as PlaceRef) : view.target;
       })
       .catch((error: unknown) => {
@@ -534,7 +558,9 @@ export class Places {
 
   #cancelClone(cloneId: string): boolean {
     const view = this.#clones.get(cloneId);
-    if (view === undefined || view.status !== "running") return false;
+    if (view === undefined || view.status !== "running") {
+      return false;
+    }
     this.#stopping.get(cloneId)?.abort();
     return true;
   }
@@ -545,8 +571,9 @@ export class Places {
 
   /** Clones still running are stopped: the host is going away. */
   cancelAll(): void {
-    for (const [id, view] of this.#clones)
+    for (const [id, view] of this.#clones) {
       if (view.status === "running") this.#cancelClone(id);
+    }
   }
 }
 

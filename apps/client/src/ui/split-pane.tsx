@@ -38,7 +38,11 @@ export function PaneHandle(props: { pane: Pane }) {
     onPanResponderRelease: () => savePaneWidth(props.pane),
     onPanResponderTerminate: () => savePaneWidth(props.pane),
   });
-  const limits = () => paneLimits[props.pane];
+  const limits = ():
+    | { readonly min: 260; readonly max: 420; readonly fallback: number }
+    | { readonly min: 320; readonly max: 720; readonly fallback: number }
+    | { readonly min: 240; readonly max: 480; readonly fallback: 320 } =>
+    paneLimits[props.pane];
   const adjustable = createAdjustable({
     min: () => limits().min,
     max: () => limits().max,

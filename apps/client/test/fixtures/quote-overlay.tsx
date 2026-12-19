@@ -46,7 +46,9 @@ function QuoteOverlayFixture() {
   let replyAnchor: ViewRef | undefined;
   let clearTimer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => {
-    if (clearTimer !== undefined) clearTimeout(clearTimer);
+    if (clearTimer !== undefined) {
+      clearTimeout(clearTimer);
+    }
   });
 
   const controller = createQuoteSelection({
@@ -78,9 +80,13 @@ function QuoteOverlayFixture() {
 
   let clearScheduled = false;
   function scheduleAsyncClear() {
-    if (!controller.current() || clearScheduled) return;
+    if (!controller.current() || clearScheduled) {
+      return;
+    }
     clearScheduled = true;
-    if (clearTimer !== undefined) clearTimeout(clearTimer);
+    if (clearTimer !== undefined) {
+      clearTimeout(clearTimer);
+    }
     clearTimer = setTimeout(() => {
       clearTimer = undefined;
       clearScheduled = false;

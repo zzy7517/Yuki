@@ -251,7 +251,9 @@ function Fixture() {
   };
 
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
-    if (target !== "machines") return {} as T;
+    if (target !== "machines") {
+      return {} as T;
+    }
     const given = args as { machineId: string };
     calls.push({ action, machineId: given.machineId });
     if (action === "removePreview") {

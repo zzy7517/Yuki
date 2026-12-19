@@ -53,17 +53,24 @@ export function StatusSelect(props: {
 }) {
   const c = colors();
   const { change, changing, status, statusError } = props.state;
-  const tint = () =>
+  const tint = (): "blueFill" | "greenFill" | "warningFill" | undefined =>
     statusFill[props.item.status as keyof typeof statusFill] as
       | (typeof statusFill)[keyof typeof statusFill]
       | undefined;
-  const plain = () => !!props.compact && !tint();
-  const ink = () => (tint() ? tones[props.item.status] : "ink");
+  const plain = (): boolean => !!props.compact && !tint();
+  const ink = ():
+    | "ink"
+    | "muted"
+    | "faint"
+    | "blue"
+    | "green"
+    | "warning"
+    | "red" => (tint() ? tones[props.item.status] : "ink");
   /** A change on its way: the trigger already shows it (`change`), only a second one waits. */
-  const busy = () => changing() !== undefined;
+  const busy = (): boolean => changing() !== undefined;
   /** In the conversation panel: a 24px trigger with 12px glyphs. */
   const dense = inCompact();
-  const open = () => {
+  const open = (): void => {
     statusError.set("");
     status.set(true);
   };

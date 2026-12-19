@@ -31,10 +31,10 @@ export function AskCard(props: {
   const type = textFaces();
   const picked = signal<Record<string, string[]>>({});
   const texts = signal<Record<string, string>>({});
-  const cardId = () => `ask:${props.messageId}`;
-  const keyed = () => CardKeys()({ kind: "question", id: cardId() });
+  const cardId = (): string => `ask:${props.messageId}`;
+  const keyed = (): boolean => CardKeys()({ kind: "question", id: cardId() });
   const { busy, submit } = questionSubmission(cardId);
-  const instant = () => {
+  const instant = (): boolean => {
     const question = props.ask.questions[0];
     return (
       props.ask.questions.length === 1 &&
@@ -44,7 +44,7 @@ export function AskCard(props: {
       !question.allowOther
     );
   };
-  const ready = () =>
+  const ready = (): boolean =>
     props.ask.questions.every((question) => answered(question));
   function selected(id: string): string[] {
     return picked()[id] ?? [];
@@ -56,8 +56,12 @@ export function AskCard(props: {
     const choice = selected(question.id);
     const text = written(question.id).trim();
     const options = question.options?.length ?? 0;
-    if (options > 0 && !question.allowOther) return choice.length > 0;
-    if (options > 0) return choice.length > 0 || text !== "";
+    if (options > 0 && !question.allowOther) {
+      return choice.length > 0;
+    }
+    if (options > 0) {
+      return choice.length > 0 || text !== "";
+    }
     return text !== "";
   }
   function answer(): ChatAnswer {
@@ -72,7 +76,7 @@ export function AskCard(props: {
     }
     return { kind: "answered", answers };
   }
-  async function send(given: ChatAnswer) {
+  async function send(given: ChatAnswer): Promise<void> {
     await submit(given.kind, () =>
       host.call("conversations", "answerAsk", {
         conversationId: props.conversationId,
@@ -82,8 +86,10 @@ export function AskCard(props: {
       }),
     );
   }
-  function choose(question: ChatAskQuestion, label: string) {
-    if (busy()) return;
+  function choose(question: ChatAskQuestion, label: string): void {
+    if (busy()) {
+      return;
+    }
     if (!question.multiSelect && instant()) {
       void send({
         kind: "answered",
@@ -102,19 +108,24 @@ export function AskCard(props: {
     });
   }
   effect(() => {
-    if (!keyed()) return;
+    if (!keyed()) {
+      return;
+    }
     return bindCardKeys({
       enabled: () => !busy(),
       enter: () => {
-        if (ready()) void send(answer());
+        if (ready()) {
+          void send(answer());
+        }
       },
       escape: () => void send({ kind: "declined" }),
       digit: (digit) => {
         const question =
           props.ask.questions.length === 1 ? props.ask.questions[0] : undefined;
         const option = question?.options?.[digit - 1];
-        if (question !== undefined && option !== undefined)
+        if (question !== undefined && option !== undefined) {
           choose(question, option.label);
+        }
       },
     });
   });
@@ -173,7 +184,9 @@ export function AskCard(props: {
                   }))
                 }
                 onSubmit={() => {
-                  if (ready()) void send(answer());
+                  if (ready()) {
+                    void send(answer());
+                  }
                 }}
                 style={{
                   width: answerWidth,

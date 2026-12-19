@@ -41,7 +41,9 @@ function host(setup: (wire: Wire) => void = () => undefined) {
   const peers = new Map<number, ServerFrame[]>();
   wire.attachSink((addressed) => {
     if (addressed.socketId === undefined) {
-      for (const box of peers.values()) box.push(addressed.frame);
+      for (const box of peers.values()) {
+        box.push(addressed.frame);
+      }
       return;
     }
     peers.get(addressed.socketId)?.push(addressed.frame);
@@ -86,7 +88,9 @@ describe("hello", () => {
     });
     const peer = connect(7);
     const hello = peer.hello;
-    if (hello.type !== "hello") throw new Error("hello is not first");
+    if (hello.type !== "hello") {
+      throw new Error("hello is not first");
+    }
     expect(hello.heartbeat).toBe(true);
     expect(hello.mounted).toEqual([{ name: "one" }]);
     expect(hello.ops).toEqual([
@@ -355,7 +359,9 @@ describe("state", () => {
       );
     }).connect(7);
     const hello = peer.hello;
-    if (hello.type !== "hello") throw new Error("hello is not first");
+    if (hello.type !== "hello") {
+      throw new Error("hello is not first");
+    }
     expect(hello.state.broken).toEqual({
       sections: { error: { message: "the disk is gone" } },
       revisions: { error: expect.any(String) },

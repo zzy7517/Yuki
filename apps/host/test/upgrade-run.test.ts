@@ -78,9 +78,15 @@ const hosts: Started[] = [];
 const labs: Lab[] = [];
 const bosses: Supervisor[] = [];
 afterEach(async () => {
-  for (const one of hosts.splice(0)) await one.host.stop();
-  for (const one of bosses.splice(0)) one.close();
-  for (const one of labs.splice(0)) one.remove();
+  for (const one of hosts.splice(0)) {
+    await one.host.stop();
+  }
+  for (const one of bosses.splice(0)) {
+    one.close();
+  }
+  for (const one of labs.splice(0)) {
+    one.remove();
+  }
 });
 
 async function start(
@@ -133,7 +139,9 @@ async function phases(
       last = key;
       seen.push(status);
     }
-    if (over()) return seen;
+    if (over()) {
+      return seen;
+    }
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 }

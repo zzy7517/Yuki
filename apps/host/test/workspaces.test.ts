@@ -98,7 +98,9 @@ async function yard(): Promise<Yard> {
     mkdirSync(dirname(path), { recursive: true });
     const branch = options.branch ?? `yuki/task-${one.number}`;
     git(repo, "worktree", "add", "--quiet", path, "-b", branch);
-    if (options.dirty === true) writeFileSync(join(path, "work.txt"), "work\n");
+    if (options.dirty === true) {
+      writeFileSync(join(path, "work.txt"), "work\n");
+    }
     const { changes } = world.host.store.run(
       "UPDATE task_workspace SET path = ?, branch = ? WHERE task_id = ? AND directory_id = ?",
       path,
@@ -141,9 +143,12 @@ const rowOf = async (
   const end = Date.now() + 20_000;
   for (;;) {
     const found = list().find((one) => one.taskId === taskId);
-    if (found !== undefined && ready(found)) return found;
-    if (Date.now() > end)
+    if (found !== undefined && ready(found)) {
+      return found;
+    }
+    if (Date.now() > end) {
       throw new Error(`no worktree of task ${taskId} is listed as asked`);
+    }
     await new Promise((resolve) => setTimeout(resolve, 15));
   }
 };
@@ -199,8 +204,9 @@ describe("the worktrees' cleanup", () => {
       const dirty = await task("Dirty");
       const dirtyPath = place(dirty, { dirty: true });
       // Finished by hand: the run that ends is the cleanup's, and the rules decide (`cleanup.ts`).
-      for (const one of [clean, dirty])
+      for (const one of [clean, dirty]) {
         await world.call("tasks", "update", { taskId: one.id, status: "done" });
+      }
 
       await until(
         () => !existsSync(cleanPath),
@@ -313,8 +319,9 @@ describe("the worktrees' cleanup", () => {
       git(aheadPath, "add", ".");
       git(aheadPath, "commit", "--quiet", "-m", "Own work");
       // The switch is off by default: a branch goes only when the user says so.
-      for (const one of [landed, ahead])
+      for (const one of [landed, ahead]) {
         await world.call("tasks", "update", { taskId: one.id, status: "done" });
+      }
       await until(
         () => !existsSync(landedPath) && !existsSync(aheadPath),
         "both worktrees to be taken away",
@@ -575,7 +582,9 @@ exec git "$@"
         "SELECT path FROM task_workspace WHERE task_id = ?",
         one.id,
       );
-      if (path === undefined) throw new Error("the run left no worktree path");
+      if (path === undefined) {
+        throw new Error("the run left no worktree path");
+      }
 
       // Finished: the rules take the worktree away, and git is held on the way.
       await world.call("tasks", "update", { taskId: one.id, status: "done" });
@@ -623,13 +632,14 @@ exec git "$@"
 /** A model that reports with `finish_task` over the host's tools, as a task's executor does. */
 const reports: Turn = async (turn) => {
   const server = turn.options.mcpServers?.[0];
-  if (server === undefined || !("url" in server))
+  if (server === undefined || !("url" in server)) {
     throw new Error("the host's tools were not served over http");
+  }
   const response = await fetch(server.url, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      ...(server.headers ?? {}),
+      ...server.headers,
     },
     body: JSON.stringify({
       jsonrpc: "2.0",

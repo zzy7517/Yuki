@@ -75,7 +75,11 @@ export function groupAttention(
   operations: readonly CaptainOperationView[] = [],
 ): GroupAttentionMap {
   const map = new Map<string, GroupAttention>();
-  const note = (id: string, kind: "asks" | "reviews" | "runs", at: number) => {
+  const note = (
+    id: string,
+    kind: "asks" | "reviews" | "runs",
+    at: number,
+  ): void => {
     const had = map.get(id)?.[kind];
     map.set(id, {
       ...map.get(id),
@@ -85,33 +89,39 @@ export function groupAttention(
       },
     });
   };
-  for (const item of pending)
+  for (const item of pending) {
     if (item.status === "pending" && item.conversationId)
       note(item.conversationId, "asks", item.createdAt);
+  }
   for (const operation of operations) {
     const origin = operation.payload.originConversationId;
     if (
       operation.requiresApproval &&
       operation.status === "pending" &&
       typeof origin === "string"
-    )
+    ) {
       note(origin, "asks", operation.createdAt);
+    }
   }
   for (const task of tasks) {
-    if (!task.conversationId) continue;
+    if (!task.conversationId) {
+      continue;
+    }
     const current = map.get(task.conversationId);
     if (
       task.runStartedAt != null &&
       task.runStartedAt > (current?.lastRunAt ?? 0)
-    )
+    ) {
       map.set(task.conversationId, {
         ...current,
         lastRunAt: task.runStartedAt,
       });
-    if (taskNeedsAttention(task))
+    }
+    if (taskNeedsAttention(task)) {
       note(task.conversationId, "reviews", task.updatedAt);
-    else if (isActiveRunStatus(task.runStatus))
+    } else if (isActiveRunStatus(task.runStatus)) {
       note(task.conversationId, "runs", task.runStartedAt ?? task.updatedAt);
+    }
   }
   return map;
 }
@@ -130,7 +140,7 @@ interface Placed {
   at: number;
 }
 
-const byActivity = (a: Placed, b: Placed) =>
+const byActivity = (a: Placed, b: Placed): number =>
   b.at - a.at ||
   compareGroupNames(a.group.name, b.group.name) ||
   a.group.id.localeCompare(b.group.id);
@@ -158,12 +168,14 @@ export function sectionGroups(
     if (
       group.participants.some((member) => memberWorking(member.status)) ||
       said?.runs
-    )
+    ) {
       working.push({
         group,
         at: Math.max(activityOf(group), said?.runs?.newest ?? 0),
       });
-    else rest.push(group);
+    } else {
+      rest.push(group);
+    }
   }
   working.sort(byActivity);
   return {

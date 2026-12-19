@@ -40,7 +40,9 @@ test("a table's header takes the theme's tokens, not the renderer's default", as
 /** `label`'s text shows its table as cells, and nothing on screen is a table left as text. */
 function showsTable(app: App, label: string, cells: string[]) {
   expect(raw(app)).toEqual([]);
-  for (const cell of cells) expect(shows(app, label, cell)).toBe(true);
+  for (const cell of cells) {
+    expect(shows(app, label, cell)).toBe(true);
+  }
 }
 
 test("a table shows as a table, after a blank line or right under a line of text", async () => {
@@ -87,8 +89,9 @@ test("the GFM blocks around a table keep their kind", async () => {
     "Watch out.",
     "const before = 1;",
     "echo after",
-  ])
+  ]) {
     expect(shows(app, "Blocks", text)).toBe(true);
+  }
   expect(app.texts().some((text) => text.includes("[!NOTE]"))).toBe(false);
   showsTable(app, "Blocks", ["Kind", "Count", "fence", "2"]);
 });

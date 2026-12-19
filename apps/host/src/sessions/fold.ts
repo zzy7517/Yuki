@@ -153,11 +153,17 @@ function isTokenTotals(value: unknown): value is TokenTotals {
 
 /** Parse a persisted `session.charged_usage` JSON column back into a `ChargedBaseline`. */
 export function parseChargedBaseline(raw: unknown): ChargedBaseline | null {
-  if (typeof raw !== "string" || raw.trim() === "") return null;
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return null;
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (isTokenTotals(parsed)) return { root: parsed };
-    if (typeof parsed !== "object" || parsed === null) return null;
+    if (isTokenTotals(parsed)) {
+      return { root: parsed };
+    }
+    if (typeof parsed !== "object" || parsed === null) {
+      return null;
+    }
     const rec = parsed as Record<string, unknown>;
     const root = isTokenTotals(rec.root) ? rec.root : undefined;
     const total = isTokenTotals(rec.total) ? rec.total : undefined;
@@ -168,8 +174,9 @@ export function parseChargedBaseline(raw: unknown): ChargedBaseline | null {
       root === undefined &&
       total === undefined &&
       !Object.keys(children).length
-    )
+    ) {
       return null;
+    }
     return {
       ...(root === undefined ? {} : { root }),
       ...(Object.keys(children).length ? { children } : {}),
@@ -202,7 +209,9 @@ export function isCounterReset(
   before: TokenTotals | undefined,
   after: TokenTotals | undefined,
 ): boolean {
-  if (before === undefined || after === undefined) return false;
+  if (before === undefined || after === undefined) {
+    return false;
+  }
   return (
     (after.input ?? 0) < (before.input ?? 0) ||
     (after.output ?? 0) < (before.output ?? 0)
@@ -221,7 +230,9 @@ export function usageBetween(
   before: TokenTotals | undefined,
   after: TokenTotals | undefined,
 ): Usage | undefined {
-  if (after === undefined) return undefined;
+  if (after === undefined) {
+    return undefined;
+  }
   const base = isCounterReset(before, after) ? undefined : before;
   const grew = (
     key: "input" | "output" | "reasoning" | "cacheRead" | "cacheWrite",
@@ -246,11 +257,18 @@ export function usageBetween(
 export function argumentsOf(
   input: string | undefined,
 ): Record<string, JsonValue> {
-  if (input === undefined || input.trim() === "") return {};
+  if (input === undefined || input.trim() === "") {
+    return {};
+  }
   try {
     const parsed: unknown = JSON.parse(input);
-    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed))
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      !Array.isArray(parsed)
+    ) {
       return parsed as Record<string, JsonValue>;
+    }
   } catch {
     // Not JSON: the runtime's words, kept as they are.
   }
@@ -266,14 +284,17 @@ function resultContent(
 ): ToolResultContent {
   const content: ToolResultContent = [];
   for (const part of parts ?? []) {
-    if (part.type === "text") content.push({ type: "text", text: part.text });
-    else if (part.type === "image")
+    if (part.type === "text") {
+      content.push({ type: "text", text: part.text });
+    } else if (part.type === "image") {
       content.push({
         type: "image",
         data: part.data,
         mimeType: part.mediaType,
       });
-    else content.push({ type: "text", text: JSON.stringify(part) });
+    } else {
+      content.push({ type: "text", text: JSON.stringify(part) });
+    }
   }
   return content;
 }
@@ -349,17 +370,21 @@ export class Fold {
       } else {
         this.#chargedRoot = charged.root;
         this.#chargedTotal = charged.total;
-        for (const [path, tokens] of Object.entries(charged.children ?? {}))
+        for (const [path, tokens] of Object.entries(charged.children ?? {})) {
           this.#chargedChildren.set(path, tokens);
+        }
       }
     }
     // If prior turns only reported root `tokens` (never session `total`), remember that those
     // root tokens were already billed so a later `total` frame only adds the unattributed excess.
     if (this.#chargedTotal === undefined) {
-      for (const child of this.#chargedChildren.values())
+      for (const child of this.#chargedChildren.values()) {
         addBilled(this.#billedSinceTotal, usageBetween(undefined, child)!);
+      }
       const prior = usageBetween(undefined, this.#chargedRoot);
-      if (prior !== undefined) addBilled(this.#billedSinceTotal, prior);
+      if (prior !== undefined) {
+        addBilled(this.#billedSinceTotal, prior);
+      }
     }
   }
 
@@ -382,8 +407,9 @@ export class Fold {
       this.#chargedRoot === undefined &&
       this.#chargedTotal === undefined &&
       !this.#chargedChildren.size
-    )
+    ) {
       return undefined;
+    }
     return {
       ...(this.#chargedRoot === undefined ? {} : { root: this.#chargedRoot }),
       ...(this.#chargedChildren.size
@@ -447,9 +473,9 @@ export class Fold {
 
   see(event: Event): void {
     if (event.agentPath.length > 0) {
-      if (event.kind === "model")
+      if (event.kind === "model") {
         this.#childModels.set(JSON.stringify(event.agentPath), event.model);
-      else if (event.kind === "usage") {
+      } else if (event.kind === "usage") {
         this.#recordUsageEvent(event);
       } else {
         this.#seeChild(event);
@@ -461,10 +487,11 @@ export class Fold {
         this.#text(event.text, event.messageId);
         break;
       case "reasoning":
-        if (event.content.kind === "text")
+        if (event.content.kind === "text") {
           this.#thinking(event.content.text, event.messageId);
-        else if (event.content.kind === "redacted")
+        } else if (event.content.kind === "redacted") {
           this.#thinking("", event.messageId, true);
+        }
         break;
       case "tool_call_started":
         this.#callStarted(event.callId, event.tool, event.input);
@@ -558,9 +585,12 @@ export class Fold {
 
   /** Derived Codex sessions have their own counters and turn lifecycle. */
   child(event: Event, parent: string): void {
-    if (event.kind === "model")
+    if (event.kind === "model") {
       this.#childModels.set(event.sessionId, event.model);
-    if (event.kind === "usage") this.#recordUsageEvent(event, parent);
+    }
+    if (event.kind === "usage") {
+      this.#recordUsageEvent(event, parent);
+    }
   }
 
   #recordUsageEvent(
@@ -572,12 +602,18 @@ export class Fold {
     const childKey = JSON.stringify(agentPath);
     const child = agentPath.length > 0;
     let oneHour = report.cacheWriteByTtl?.["1h"];
-    const record = (usage: Usage, tokens: TokenTotals, aggregate = false) => {
+    const record = (
+      usage: Usage,
+      tokens: TokenTotals,
+      aggregate = false,
+    ): void => {
       const cacheWrite1h =
         oneHour === undefined
           ? null
           : Math.min(usage.cacheWrite, Math.max(0, oneHour));
-      if (oneHour !== undefined) oneHour -= cacheWrite1h ?? 0;
+      if (oneHour !== undefined) {
+        oneHour -= cacheWrite1h ?? 0;
+      }
       const delta: UsageDelta = {
         model:
           this.#childModels.get(parent ? event.sessionId : childKey) ??
@@ -594,7 +630,9 @@ export class Fold {
         at: event.receivedAt,
       };
       this.#messageUsage.push(delta);
-      if (usage.totalTokens > 0) this.#requests.push(delta);
+      if (usage.totalTokens > 0) {
+        this.#requests.push(delta);
+      }
     };
 
     if (report.tokens) {
@@ -603,11 +641,15 @@ export class Fold {
         ? this.#chargedChildren.get(childKey)
         : this.#chargedRoot;
       const reset = isCounterReset(previous, tokens);
-      if (reset && !child && !this.#chargedTotal)
+      if (reset && !child && !this.#chargedTotal) {
         this.#billedSinceTotal = zeroBilled();
+      }
       const next = reset ? tokens : { ...previous, ...tokens };
-      if (child) this.#chargedChildren.set(childKey, next);
-      else this.#chargedRoot = next;
+      if (child) {
+        this.#chargedChildren.set(childKey, next);
+      } else {
+        this.#chargedRoot = next;
+      }
       const usage = usageBetween(previous, tokens)!;
       addBilled(this.#billedSinceTotal, usage);
       record(usage, tokens);
@@ -627,8 +669,9 @@ export class Fold {
         "cacheWrite",
         "reasoning",
       ] as const) {
-        if (usage[key] !== undefined)
+        if (usage[key] !== undefined) {
           usage[key] = Math.max(0, usage[key]! - this.#billedSinceTotal[key]);
+        }
       }
       usage.totalTokens =
         usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
@@ -639,8 +682,12 @@ export class Fold {
 
   // The transcript can span many observations. Only the transcript consumes
   // this sum. The ledger takes each delta with its original model and path.
-  #takeUsage() {
-    if (!this.#messageUsage.length) return;
+  #takeUsage():
+    | { usage: Usage; cache: boolean; cacheWrite1h: number | null }
+    | undefined {
+    if (!this.#messageUsage.length) {
+      return;
+    }
     const usage = emptyUsage();
     let cache = false;
     let cacheWrite1h: number | null = null;
@@ -651,11 +698,13 @@ export class Fold {
       usage.cacheRead += u.cacheRead;
       usage.cacheWrite += u.cacheWrite;
       usage.totalTokens += u.totalTokens;
-      if (u.reasoning !== undefined)
+      if (u.reasoning !== undefined) {
         usage.reasoning = (usage.reasoning ?? 0) + u.reasoning;
+      }
       cache ||= part.cacheReported;
-      if (part.cacheWrite1h !== null)
+      if (part.cacheWrite1h !== null) {
         cacheWrite1h = (cacheWrite1h ?? 0) + part.cacheWrite1h;
+      }
     }
     return { usage, cache, cacheWrite1h };
   }
@@ -692,7 +741,9 @@ export class Fold {
     const open = this.#ensure(nativeId);
     const blocks = open.message.content;
     const last = blocks[blocks.length - 1];
-    if (last?.type !== "text") blocks.push({ type: "text", text: "" });
+    if (last?.type !== "text") {
+      blocks.push({ type: "text", text: "" });
+    }
     (blocks[blocks.length - 1] as TextContent).text += text;
   }
 
@@ -704,12 +755,13 @@ export class Fold {
     const open = this.#ensure(nativeId);
     const blocks = open.message.content;
     const last = blocks[blocks.length - 1];
-    if (last?.type !== "thinking" || redacted)
+    if (last?.type !== "thinking" || redacted) {
       blocks.push({
         type: "thinking",
         thinking: "",
         ...(redacted ? { redacted: true } : {}),
       });
+    }
     (blocks[blocks.length - 1] as ThinkingContent).thinking += text;
   }
 
@@ -736,7 +788,9 @@ export class Fold {
   #callInput(callId: string, input: string): void {
     const index = this.#callIndex(callId);
     const open = this.#open;
-    if (open === undefined || index < 0) return;
+    if (open === undefined || index < 0) {
+      return;
+    }
     (open.message.content[index] as ToolCall).arguments = argumentsOf(input);
   }
 
@@ -747,12 +801,20 @@ export class Fold {
     exitCode: number | null | undefined,
   ): void {
     // The call came back: the message that made it is over.
-    if (this.#callIndex(callId) >= 0) this.#close("toolUse");
+    if (this.#callIndex(callId) >= 0) {
+      this.#close("toolUse");
+    }
     const call = this.#pending.get(callId);
-    if (call === undefined) return;
-    this.#result(callId, call, resultContent(said), failed, {
-      ...(exitCode === undefined ? {} : { exitCode }),
-    });
+    if (call === undefined) {
+      return;
+    }
+    this.#result(
+      callId,
+      call,
+      resultContent(said),
+      failed,
+      exitCode === undefined ? {} : { exitCode },
+    );
   }
 
   #result(
@@ -783,17 +845,23 @@ export class Fold {
   #seeChild(event: Event): void {
     const parent = event.agentPath[0];
     const call = parent === undefined ? undefined : this.#pending.get(parent);
-    if (call === undefined) return;
+    if (call === undefined) {
+      return;
+    }
     const steps = call.children;
     const add = (step: ChildStep): void => {
-      if (steps.length < MAX_CHILD_STEPS) steps.push(step);
+      if (steps.length < MAX_CHILD_STEPS) {
+        steps.push(step);
+      }
     };
     const toolStep = (
       id: string,
     ): Extract<ChildStep, { kind: "tool" }> | undefined => {
       for (let at = steps.length - 1; at >= 0; at--) {
         const step = steps[at];
-        if (step?.kind === "tool" && step.id === id) return step;
+        if (step?.kind === "tool" && step.id === id) {
+          return step;
+        }
       }
       return undefined;
     };
@@ -809,18 +877,23 @@ export class Fold {
         break;
       case "tool_call_input": {
         const step = toolStep(event.callId);
-        if (step !== undefined) step.input = event.input;
+        if (step !== undefined) {
+          step.input = event.input;
+        }
         break;
       }
       case "tool_call_input_delta": {
         const step = toolStep(event.callId);
-        if (step !== undefined)
+        if (step !== undefined) {
           step.input = `${step.input ?? ""}${event.delta}`;
+        }
         break;
       }
       case "tool_call_ended": {
         const step = toolStep(event.callId);
-        if (step === undefined) break;
+        if (step === undefined) {
+          break;
+        }
         step.status = event.result === "failed" ? "failed" : "completed";
         const output = (event.content ?? [])
           .flatMap((part) => (part.type === "text" ? [part.text] : []))
@@ -828,14 +901,21 @@ export class Fold {
         if (output.length > MAX_CHILD_OUTPUT) {
           step.output = output.slice(0, MAX_CHILD_OUTPUT);
           step.outputTruncated = true;
-        } else if (output !== "") step.output = output;
-        if (event.exitCode !== undefined) step.exitCode = event.exitCode;
+        } else if (output !== "") {
+          step.output = output;
+        }
+        if (event.exitCode !== undefined) {
+          step.exitCode = event.exitCode;
+        }
         break;
       }
       case "text_delta": {
         const last = steps[steps.length - 1];
-        if (last?.kind === "text") last.text += event.text;
-        else add({ kind: "text", text: event.text });
+        if (last?.kind === "text") {
+          last.text += event.text;
+        } else {
+          add({ kind: "text", text: event.text });
+        }
         break;
       }
       default:
@@ -848,7 +928,9 @@ export class Fold {
     errorMessage?: string,
   ): void {
     const open = this.#open;
-    if (open === undefined) return;
+    if (open === undefined) {
+      return;
+    }
     this.#open = undefined;
     const message = open.message;
     message.model = this.#model;
@@ -857,7 +939,9 @@ export class Fold {
       message.content.some((block) => block.type === "toolCall")
         ? "toolUse"
         : stopReason;
-    if (errorMessage !== undefined) message.errorMessage = errorMessage;
+    if (errorMessage !== undefined) {
+      message.errorMessage = errorMessage;
+    }
     const reported = this.#takeUsage();
     if (reported !== undefined) {
       this.#hadUsageInTurn = true;

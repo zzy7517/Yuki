@@ -18,7 +18,9 @@ export async function diagnose(
       signal: timeout,
       redirect: "error",
     });
-    if (!up.ok || (await up.text()).trim() !== "ok") return "not-eta";
+    if (!up.ok || (await up.text()).trim() !== "ok") {
+      return "not-eta";
+    }
     const reply = await fetch(`${address.origin}/ws`, {
       headers: address.token
         ? { Authorization: `Bearer ${address.token}` }

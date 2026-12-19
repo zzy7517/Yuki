@@ -284,8 +284,9 @@ describe("adding an SSH host", () => {
           hostId: host.id,
           jumpHost: "jump@bastion",
         }),
-      ])
+      ]) {
         await refused(call, "host_invalid");
+      }
       expect(
         await why(
           world.call("sshHosts", "update", {
@@ -1069,11 +1070,12 @@ describe("the user's ssh config", () => {
 
       // At most 256 files to a pattern, the first by their bytes.
       mkdirSync(join(included, "many"));
-      for (let at = 0; at < 300; at += 1)
+      for (let at = 0; at < 300; at += 1) {
         writeFileSync(
           join(included, "many", `h${String(at).padStart(3, "0")}`),
           `Host many${at}\n  HostName m.example\n`,
         );
+      }
       writeFileSync(join(configDir, "config"), "Include conf.d/many/*\n");
       const listed = await aliases();
       expect(listed).toHaveLength(256);
@@ -1167,8 +1169,9 @@ describe("connecting to a host", () => {
         "-o NumberOfPasswordPrompts=1",
         "-o ControlMaster=auto",
         "-o ControlPersist=60",
-      ])
+      ]) {
         expect(said).toContain(pair);
+      }
       expect(said).not.toContain("BatchMode");
       const socket = at.find((one) => one.startsWith("ControlPath="));
       expect(socket).toMatch(
@@ -1559,8 +1562,9 @@ describe("connecting to a host", () => {
       expect(host.lastTest).toMatchObject({ ok: true });
       const at = ssh.connections()[0]!;
       expect(at.slice(at.indexOf("--"), -1)).toEqual(["--", "lab"]);
-      for (const flag of ["-p", "-l", "-i", "-J"])
+      for (const flag of ["-p", "-l", "-i", "-J"]) {
         expect(at).not.toContain(flag);
+      }
       expect(at.some((one) => one.startsWith("ProxyCommand="))).toBe(false);
     } finally {
       await close();
@@ -2087,10 +2091,12 @@ describe("on the host", () => {
         mkdirSync(join(home, `.hidden-${String(at).padStart(4, "0")}`));
         writeFileSync(join(home, `.secret-${String(at).padStart(4, "0")}`), "");
       }
-      for (let at = 200; at < 1100; at += 1)
+      for (let at = 200; at < 1100; at += 1) {
         writeFileSync(join(home, `file-${String(at).padStart(4, "0")}`), "");
-      for (let at = 100; at < 600; at += 1)
+      }
+      for (let at = 100; at < 600; at += 1) {
         writeFileSync(join(home, `.secret-${String(at).padStart(4, "0")}`), "");
+      }
     });
     try {
       const { host } = await lab();
@@ -2115,10 +2121,10 @@ describe("on the host", () => {
       expect(ssh.connections().at(-1)!.at(-1)).toContain("m=$((m+1))");
       // Shown by name within each kind.
       expect(folders.map((one) => one.name)).toEqual(
-        [...folders.map((one) => one.name)].sort(),
+        folders.map((one) => one.name).sort(),
       );
       expect(files.map((one) => one.name)).toEqual(
-        [...files.map((one) => one.name)].sort(),
+        files.map((one) => one.name).sort(),
       );
     } finally {
       await close();
@@ -2132,8 +2138,9 @@ describe("on the host", () => {
         // Files sorted after every folder by their names, more than a listing reads: the folders
         // that come after them in `ls`'s order are read still.
         mkdirSync(join(home, "aaa"));
-        for (let at = 0; at < 2_050; at += 1)
+        for (let at = 0; at < 2_050; at += 1) {
           writeFileSync(join(home, `fff-${String(at).padStart(6, "0")}`), "");
+        }
         mkdirSync(join(home, "zzz"));
       },
     );
@@ -2225,11 +2232,12 @@ describe("on the host", () => {
         ["mkdir", { parent: "~", name: "made" }],
         ["repos", { query: "" }],
         ["clone", { url: "https://example.com/a.git", parent: "~" }],
-      ] as const)
+      ] as const) {
         await refused(
           world.call("places", action, { machineId, ...args }),
           "not_connected",
         );
+      }
       expect(
         await world.call("places", "remember", { machineId, path: "~/srv" }),
       ).toEqual({});
@@ -2484,7 +2492,7 @@ describe("on the host", () => {
       expect(root.entries.filter((one) => !one.hidden)).toHaveLength(600);
       expect(root.entries.filter((one) => one.hidden)).toHaveLength(400);
       expect(root.entries.map((one) => one.name)).toEqual(
-        [...root.entries.map((one) => one.name)].sort(),
+        root.entries.map((one) => one.name).sort(),
       );
       // The listing is the system's own `ls`, not an alias.
       expect(ssh.connections().at(-1)!.at(-1)).toContain("command ls -1A");
@@ -2500,8 +2508,9 @@ describe("on the host", () => {
         mkdirSync(join(home, "one"));
         mkdirSync(join(home, "two"));
         // Files past the count a listing looks at, sorted after the folders by their names.
-        for (let at = 0; at < 20_050; at += 1)
+        for (let at = 0; at < 20_050; at += 1) {
           writeFileSync(join(home, `zfile-${String(at).padStart(6, "0")}`), "");
+        }
       },
     );
     try {
@@ -2534,12 +2543,13 @@ describe("on the host", () => {
     const { home, lab, test, addProject, ssh, close } = await yard(
       {},
       (home) => {
-        for (const name of ["Repo", "repo"])
+        for (const name of ["Repo", "repo"]) {
           try {
             mkdirSync(join(home, name));
           } catch {
             // A file system that does not tell the two apart already has it.
           }
+        }
       },
     );
     try {
@@ -2581,7 +2591,9 @@ describe("on the host", () => {
     const { home, lab, test, world, ssh, addProject, close } = await yard(
       {},
       (home) => {
-        for (const name of names) mkdirSync(join(home, name));
+        for (const name of names) {
+          mkdirSync(join(home, name));
+        }
         // Reached by a typed path, though a listing does not show it as itself.
         mkdirSync(join(home, "line\nbreak"));
       },
@@ -2953,14 +2965,16 @@ describe("what is kept", () => {
         'Load key "/home/lab/.ssh/id_lab": invalid format\n',
         'Load key "/home/lab/.ssh/id_lab": Permission denied\n',
         "Too many authentication failures\n",
-      ])
+      ]) {
         expect(await kindOf(stderr), stderr).toBe("auth");
+      }
       // A proxy command runs on this computer, and may say anything: the same words are not a sign-in refused.
       for (const stderr of [
         "Permission denied\n",
         "nc: proxy.example 8080: Permission denied\nssh_exchange_identification: Connection closed by remote host\n",
-      ])
+      ]) {
         expect(await kindOf(stderr), stderr).toBe("other");
+      }
     } finally {
       await close();
     }

@@ -35,8 +35,10 @@ const failureText = {
   lost: ["connectLostTitle", "connectAgentsContinue"],
 } as const;
 
-function shownAddress(origin?: string) {
-  if (!origin) return "";
+function shownAddress(origin?: string): string {
+  if (!origin) {
+    return "";
+  }
   const url = new URL(origin);
   return url.protocol === "http:" ? url.host : origin;
 }
@@ -58,7 +60,7 @@ export function Connection(props: {
   const remote = signal(Boolean(props.initial?.origin) || !allowLocalHost);
   const scanned = signal(false);
   const scanFailure = signal<"unavailable" | "invalid" | undefined>(undefined);
-  const unavailable = () => uiText("connectScannerUnavailable");
+  const unavailable = (): string => uiText("connectScannerUnavailable");
   const starting = signal(false);
   const error = signal("");
   const problem = signal<ConnectionFailure | undefined>(
@@ -67,26 +69,30 @@ export function Connection(props: {
   const attempt = signal<HostAddress | undefined>(
     host.paused() ? (host.address() ?? undefined) : undefined,
   );
-  const phone = () => props.layout === "phone" && !isDesktopPlatform;
-  const desktop = () => props.layout === "desktop" || isDesktopPlatform;
-  const tablet = () => !phone() && !desktop();
-  const remoteFailure = () =>
+  const phone = (): boolean => props.layout === "phone" && !isDesktopPlatform;
+  const desktop = (): boolean =>
+    props.layout === "desktop" || isDesktopPlatform;
+  const tablet = (): boolean => !phone() && !desktop();
+  const remoteFailure = (): boolean =>
     !desktop() && ["token", "address", "not-eta"].includes(problem() ?? "");
-  const remoteReason = () =>
+  const remoteReason = ():
+    | "The token is wrong."
+    | "That address does not belong to a Yuki host."
+    | "The network connection failed." =>
     problem() === "token"
       ? "The token is wrong."
       : problem() === "not-eta"
         ? "That address does not belong to a Yuki host."
         : "The network connection failed.";
-  const scanNotice = () =>
+  const scanNotice = (): string =>
     scanFailure() === "invalid"
       ? "That isn't a Yuki connect code."
       : unavailable();
-  const connecting = () =>
+  const connecting = (): boolean =>
     props.openingWeb || (!!host.address() && host.failures() === 0);
-  const localBusy = () => starting() || props.resuming;
-  const busy = () => connecting() || localBusy();
-  const failure = () => {
+  const localBusy = (): boolean => starting() || props.resuming;
+  const busy = (): boolean => connecting() || localBusy();
+  const failure = (): string[] | undefined => {
     const next = problem();
     return next && next !== "token"
       ? failureText[next].map((key) => uiText(key))
@@ -103,31 +109,42 @@ export function Connection(props: {
   });
   effect(() => {
     const next = host.address();
-    if (host.failures() !== 1 || !next || host.hasConnected()) return;
+    if (host.failures() !== 1 || !next || host.hasConnected()) {
+      return;
+    }
     const revision = ++generation;
     void diagnose(next).then((reason) => {
       if (
         revision !== generation ||
         host.address() !== next ||
         host.hasConnected()
-      )
+      ) {
         return;
+      }
       attempt.set(next);
       problem.set(reason);
-      if (reason === "token") host.start(null);
+      if (reason === "token") {
+        host.start(null);
+      }
     });
   });
 
   effect(() => {
     const address = attempt();
-    if (problem() !== "lost" || !address) return;
+    if (problem() !== "lost" || !address) {
+      return;
+    }
     let waiting = false;
     const timer = setInterval(() => {
-      if (waiting) return;
+      if (waiting) {
+        return;
+      }
       waiting = true;
       void diagnose(address)
         .then((reason) => {
-          if (reason !== "address" && problem() === "lost") begin(address);
+          if (reason !== "address" && problem() === "lost") {
+            begin(address);
+          }
         })
         .finally(() => {
           waiting = false;
@@ -136,7 +153,7 @@ export function Connection(props: {
     cleanup(() => clearInterval(timer));
   });
 
-  function begin(address: HostAddress) {
+  function begin(address: HostAddress): void {
     generation++;
     error.set("");
     scanFailure.set(undefined);
@@ -145,8 +162,10 @@ export function Connection(props: {
     props.onConnect(address);
   }
 
-  function connect() {
-    if (busy() || !draft().trim()) return;
+  function connect(): void {
+    if (busy() || !draft().trim()) {
+      return;
+    }
     try {
       const link = parseConnectLink(draft());
       begin({
@@ -158,8 +177,10 @@ export function Connection(props: {
     }
   }
 
-  async function launch() {
-    if (busy() || !allowLocalHost) return;
+  async function launch(): Promise<void> {
+    if (busy() || !allowLocalHost) {
+      return;
+    }
     generation++;
     host.start(null);
     error.set("");
@@ -182,18 +203,20 @@ export function Connection(props: {
     }
   }
 
-  function change() {
+  function change(): void {
     generation++;
     host.start(null);
     problem.set(undefined);
     error.set("");
   }
 
-  function code(text: string) {
+  function code(text: string): void {
     scanned.set(false);
     try {
       const link = parseConnectLink(text);
-      if (!link) throw new Error("Not a connect code");
+      if (!link) {
+        throw new Error("Not a connect code");
+      }
       const origin = addressFrom(link.address);
       draft.set(origin);
       token.set(link.token);
@@ -203,23 +226,31 @@ export function Connection(props: {
     }
   }
 
-  function edit(set: (value: string) => void, value: string) {
+  function edit(set: (value: string) => void, value: string): void {
     set(value);
-    if (error()) error.set("");
-    if (scanFailure()) scanFailure.set(undefined);
-    if (problem() === "token") problem.set(undefined);
+    if (error()) {
+      error.set("");
+    }
+    if (scanFailure()) {
+      scanFailure.set(undefined);
+    }
+    if (problem() === "token") {
+      problem.set(undefined);
+    }
   }
 
-  function retryConnection() {
+  function retryConnection(): void {
     if (
       ["local", "offline", "checksum"].includes(problem() ?? "") ||
       attempt()?.local
-    )
+    ) {
       void launch();
-    else if (attempt()) begin(attempt()!);
+    } else if (attempt()) {
+      begin(attempt()!);
+    }
   }
 
-  function useAnotherHost() {
+  function useAnotherHost(): void {
     change();
     draft.set("");
     token.set("");
@@ -469,7 +500,7 @@ export function Connection(props: {
     </View>
   );
 
-  function scan() {
+  function scan(): void {
     error.set("");
     scanFailure.set(undefined);
     if (platform.os === "web") {
@@ -479,8 +510,11 @@ export function Connection(props: {
     scanned.set(true);
   }
 
-  function reportUnavailable() {
-    if (phone()) scanFailure.set("unavailable");
-    else error.set(unavailable());
+  function reportUnavailable(): void {
+    if (phone()) {
+      scanFailure.set("unavailable");
+    } else {
+      error.set(unavailable());
+    }
   }
 }

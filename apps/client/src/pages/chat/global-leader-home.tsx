@@ -34,10 +34,12 @@ export function GlobalLeaderHome(props: {
   const busy = signal(false);
   const failure = signal("");
   const choose = signal(false);
-  const ready = () =>
+  const ready = (): boolean =>
     host.state().status === "open" && !!host.state().targets.agents;
-  async function ensure(agentId?: string) {
-    if (busy()) return;
+  async function ensure(agentId?: string): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     failure.set("");
     try {
@@ -47,8 +49,9 @@ export function GlobalLeaderHome(props: {
         agentId ? { agentId } : {},
       );
     } catch (problem) {
-      if (refusalCode(problem) !== "global_leader_required")
+      if (refusalCode(problem) !== "global_leader_required") {
         failure.set(problemText(problem, host.names));
+      }
       choose.set(true);
     } finally {
       busy.set(false);
@@ -56,11 +59,13 @@ export function GlobalLeaderHome(props: {
   }
   let attempted = false;
   effect(() => {
-    if (attempted || !ready() || !host.people().length) return;
+    if (attempted || !ready() || !host.people().length) {
+      return;
+    }
     attempted = true;
     untracked(() => void ensure());
   });
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header
@@ -142,13 +147,16 @@ export function GlobalLeaderSetting(props: {
   const host = useHost();
   const c = colors();
   const busy = signal(false);
-  const leader = () =>
+  const leader = (): GlobalLeaderView | null | undefined =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
-  const mine = () => !!leader() && leader()?.conversationId === props.info?.id;
-  const home = () => host.can("conversations.ensureGlobalLeader");
-  const description = () => {
+  const mine = (): boolean =>
+    !!leader() && leader()?.conversationId === props.info?.id;
+  const home = (): boolean => host.can("conversations.ensureGlobalLeader");
+  const description = (): string => {
     const current = leader();
-    if (!current) return uiText("globalLeaderEntry");
+    if (!current) {
+      return uiText("globalLeaderEntry");
+    }
     const agent = host.agent(current.agentId)?.name ?? uiText("agent");
     return home()
       ? uiText("globalLeaderAgent", { name: agent })
@@ -156,9 +164,11 @@ export function GlobalLeaderSetting(props: {
           name: host.conversation(current.conversationId)?.name ?? agent,
         });
   };
-  const can = () => host.can("conversations.setGlobalLeader");
-  function set(conversationId: string | null) {
-    if (busy() || !can()) return;
+  const can = (): boolean => host.can("conversations.setGlobalLeader");
+  function set(conversationId: string | null): void {
+    if (busy() || !can()) {
+      return;
+    }
     busy.set(true);
     void host
       .call("conversations", "setGlobalLeader", { conversationId })

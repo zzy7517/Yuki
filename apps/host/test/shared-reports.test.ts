@@ -52,7 +52,9 @@ function brain() {
     if ((await tools.names()).includes("finish_task")) {
       prompts.push({ run: true, input: said.input });
       const asked = /REPORT (in_review|blocked) (.+)/.exec(said.input);
-      if (asked === null) throw new Error("a run's prompt says no REPORT line");
+      if (asked === null) {
+        throw new Error("a run's prompt says no REPORT line");
+      }
       const reply = await tools.call("finish_task", {
         summary: asked[2]!,
         status: asked[1],
@@ -155,8 +157,9 @@ async function stage(world: World, dataDir: string): Promise<Staged> {
   const main = sent.message.conversationId;
   const work = await topic(world, project.id, "Work");
   const free = (await world.freeChat("Grace")).conversation.id;
-  for (const id of [main, work])
+  for (const id of [main, work]) {
     world.client.wire.subscribe(`conversations.${id}`);
+  }
   return { ada, bob, cal, dee, project, main, work, free };
 }
 
@@ -387,16 +390,21 @@ describe("what a project shares of its agents' task reports", () => {
 
     // Eight tasks report: the newest five are told, the rest are counted and left to get_task.
     const eight: BoardTaskDetail[] = [];
-    for (let at = 1; at <= 8; at++)
+    for (let at = 1; at <= 8; at++) {
       eight.push(await make(cal, `B${at} piece ${at}`));
-    for (const one of eight) await done(one.id);
+    }
+    for (const one of eight) {
+      await done(one.id);
+    }
     const bounded = await askIn(world, main, "RAW");
-    for (const one of eight.slice(3))
+    for (const one of eight.slice(3)) {
       expect(bounded).toContain(
         `B${eight.indexOf(one) + 1} piece ${eight.indexOf(one) + 1}`,
       );
-    for (const one of eight.slice(0, 3))
+    }
+    for (const one of eight.slice(0, 3)) {
       expect(bounded).not.toContain(`B${eight.indexOf(one) + 1} piece`);
+    }
     expect(bounded).toContain(
       "(3 reports of the last day not included: get_task reads any task's report in full.)",
     );
@@ -525,7 +533,9 @@ describe("what a project shares of its agents' task reports", () => {
     const runtime = {
       ...scripted,
       session: async (...args: Parameters<Runtime["session"]>) => {
-        if (refuse.on) throw new Error("the runtime would not open a session");
+        if (refuse.on) {
+          throw new Error("the runtime would not open a session");
+        }
         return scripted.session(...args);
       },
     } as unknown as Runtime;

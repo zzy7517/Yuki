@@ -101,8 +101,9 @@ export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
       if (
         clipboard.html.includes("data-pm-slice") &&
         clipboard.html.includes("data-eta")
-      )
+      ) {
         return false;
+      }
       return route({ text: clipboard.text, html: clipboard.html });
     },
   );
@@ -115,7 +116,9 @@ export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
     ["Mod-c"],
     () => {
       const shown = shownSelection();
-      if (shown) void Clipboard.writeText(shown.read()).catch(() => {});
+      if (shown) {
+        void Clipboard.writeText(shown.read()).catch(() => {});
+      }
     },
   );
   effect(() => {
@@ -146,9 +149,12 @@ export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
   });
   function route(input: ClipboardInput): boolean {
     const action = classifyClipboard(input, { files: takesFiles, rich });
-    if (action.kind === "nothing") return true;
-    for (const plugin of plugins)
+    if (action.kind === "nothing") {
+      return true;
+    }
+    for (const plugin of plugins) {
       if (plugin.editor?.paste?.(action, self.handle!)) return true;
+    }
     if (action.kind === "markdown") {
       // Markdown, formatted: its blocks where the caret is, one undo step.
       const doc = markdownToDoc({ text: action.text });
@@ -163,9 +169,9 @@ export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
     }
     return true;
   }
-  const addFiles = (files: File[]) =>
+  const addFiles = (files: File[]): boolean =>
     plugins.some((plugin) => plugin.editor?.files?.(files, self.handle!));
-  async function filesFromUris(uris: string[]) {
+  async function filesFromUris(uris: string[]): Promise<File[]> {
     const files: File[] = [];
     for (const uri of uris) {
       const name = nameOfUri(uri);
@@ -219,17 +225,18 @@ export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
       width: (value) => width.set(value),
       laidOut: () => laidOut.set(laidOut() + 1),
       pasteFiles(files, uris) {
-        void (async () => {
+        void (async (): Promise<void> => {
           // A picture beside text (Word, Excel, a web page) is a copy of the text: the editor
           // reports only the files, so the text is read back from the clipboard to decide.
           let text = "";
           if (
             !uris.length &&
             files.every((file) => file.mime.startsWith("image/"))
-          )
+          ) {
             text = await Clipboard.hasText()
               .then((has) => (has ? Clipboard.readText() : ""))
               .catch(() => "");
+          }
           const action = classifyClipboard(
             {
               text,
@@ -241,13 +248,17 @@ export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
             },
             { files: takesFiles, rich },
           );
-          if (action.kind === "files")
+          if (action.kind === "files") {
             addFiles([...files.map(fileOf), ...(await filesFromUris(uris))]);
-          else route({ text });
+          } else {
+            route({ text });
+          }
         })();
       },
       dropFiles(uris) {
-        if (takesFiles) void filesFromUris(uris).then(addFiles);
+        if (takesFiles) {
+          void filesFromUris(uris).then(addFiles);
+        }
       },
     },
   };
@@ -259,7 +270,9 @@ export function createEtaEditor(profile: EtaEditorProfile): EtaEditorHandle {
   });
   const stops = plugins.map((plugin) => plugin.editor?.setup?.(handle));
   cleanup(() => {
-    for (const stop of stops) stop?.();
+    for (const stop of stops) {
+      stop?.();
+    }
   });
   return handle;
 }
@@ -292,7 +305,12 @@ export function EtaEditor(props: {
   const theme = useTextTheme();
   /** The plugins' styles, over one another in their order. */
   const looks = () => editorLook(props.editor.plugins, theme());
-  const pad = () => props.padding ?? { top: 8, bottom: 8, left: 8, right: 8 };
+  const pad = (): {
+    top: number;
+    bottom: number;
+    left: number;
+    right: number;
+  } => props.padding ?? { top: 8, bottom: 8, left: 8, right: 8 };
   const editor = props.editor;
   const room = signal(0);
   const layers = editor.plugins.filter((plugin) => plugin.editor?.contentLayer);

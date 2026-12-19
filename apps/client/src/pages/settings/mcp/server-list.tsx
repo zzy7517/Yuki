@@ -84,8 +84,8 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
   const text = useText();
   follow(() => (host.can("mcp.add") ? "mcp" : undefined));
   follow(() => "agents");
-  const phone = () => props.layout === "phone";
-  const servers = () => host.list<McpServerView>("mcp");
+  const phone = (): boolean => props.layout === "phone";
+  const servers = (): McpServerView[] => host.list<McpServerView>("mcp");
   const agents = () => host.people();
   const load = useLoadState({ targets: () => ["mcp"] });
   const query = signal("");
@@ -94,7 +94,7 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
   );
   const removing = signal<McpServerView | undefined>(undefined);
 
-  const search = () => query().trim().toLowerCase();
+  const search = (): string => query().trim().toLowerCase();
   const matches = (one: McpServerView): boolean =>
     [one.name, lineOf(one), one.about ?? ""]
       .join("\n")
@@ -113,29 +113,38 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
       .catch((error: unknown) => showToast({ title: problemDetail(error) }));
   };
   effect(() => {
-    if (!host.can("mcp.check")) return;
+    if (!host.can("mcp.check")) {
+      return;
+    }
     const due = servers().filter((one) => {
-      if (!one.enabled || one.checking || one.agents.length === 0) return false;
+      if (!one.enabled || one.checking || one.agents.length === 0) {
+        return false;
+      }
       const slot =
         one.health === null
           ? `w${one.updatedAt}`
           : one.retryAt !== null && one.retryAt <= clock()
             ? `r${one.retryAt}`
             : undefined;
-      if (slot === undefined || asked.get(one.id) === slot) return false;
+      if (slot === undefined || asked.get(one.id) === slot) {
+        return false;
+      }
       asked.set(one.id, slot);
       return true;
     });
-    if (due.length > 0) untracked(() => ask(due.map((one) => one.id)));
+    if (due.length > 0) {
+      untracked(() => ask(due.map((one) => one.id)));
+    }
     const next = servers().flatMap((one) =>
       one.retryAt !== null && one.retryAt > clock() ? [one.retryAt] : [],
     );
     clearTimeout(timer);
-    if (next.length > 0)
+    if (next.length > 0) {
       timer = setTimeout(
         () => untracked(() => clock.set(Date.now())),
         Math.min(...next) - Date.now() + 100,
       );
+    }
   });
   cleanup(() => clearTimeout(timer));
 
@@ -143,7 +152,9 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
   // what is found is what the catalog does not have.
   const found = signal<McpFoundView[]>([]);
   effect(() => {
-    if (!host.can("mcp.found")) return;
+    if (!host.can("mcp.found")) {
+      return;
+    }
     void servers()
       .map((one) => one.updatedAt)
       .join(",");
@@ -161,14 +172,17 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
   const whose = signal<string | undefined>(undefined);
   const theirs = (ids: readonly string[]): boolean =>
     whose() === undefined || ids.includes(whose() ?? "");
-  const shown = () =>
+  const shown = (): McpServerView[] =>
     servers().filter((one) => matches(one) && theirs(one.agents));
-  const foundShown = () => found().filter((one) => theirs(one.has));
+  const foundShown = (): McpFoundView[] =>
+    found().filter((one): boolean => theirs(one.has));
   // An agent that is no more is no longer the one whose rows are shown.
   effect(() => {
     const ids = agents().map((one) => one.id);
     const id = untracked(() => whose());
-    if (id !== undefined && !ids.includes(id)) whose.set(undefined);
+    if (id !== undefined && !ids.includes(id)) {
+      whose.set(undefined);
+    }
   });
   /** How many servers the list is headed with: every one, or the agent's; whatever is searched. */
   const whoseOf = (): number =>
@@ -203,7 +217,10 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
   };
   // Asked for no agents in particular, the host gives it to every agent whose runtime does not
   // already have it of its own.
-  const importOne = (one: McpFoundView, given?: string[]) =>
+  const importOne = (
+    one: McpFoundView,
+    given?: string[],
+  ): Promise<{ server: McpServerView }> =>
     host.call("mcp", "import", {
       key: one.key,
       ...(given === undefined ? {} : { agents: given }),
@@ -220,12 +237,14 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
   // Several as the host would have them: each that could not be is said, the rest as one.
   const bringMany = async (ones: readonly McpFoundView[]): Promise<void> => {
     const taken = await Promise.allSettled(ones.map((one) => importOne(one)));
-    for (const one of taken)
+    for (const one of taken) {
       if (one.status === "rejected")
         showToast({ title: problemDetail(one.reason) });
+    }
     const count = taken.filter((one) => one.status === "fulfilled").length;
-    if (count > 0)
+    if (count > 0) {
       showToast({ title: uiText("libraryBroughtSome", { count }) });
+    }
   };
 
   // Some of the found rows picked, to be brought in together.
@@ -235,8 +254,11 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
   const toggle = (key: string): void =>
     picked.update((now) => {
       const next = new Set(now);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
       return next;
     });
   /** Every row shown picked, or none of them; what is not shown keeps what it had. */
@@ -264,7 +286,9 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
     const keys = new Set(found().map((one) => one.key));
     const now = picked();
     const left = [...now].filter((key) => keys.has(key));
-    if (left.length !== now.size) untracked(() => picked.set(new Set(left)));
+    if (left.length !== now.size) {
+      untracked(() => picked.set(new Set(left)));
+    }
     if (picking() && foundShown().length === 0) {
       untracked(() => picking.set(false));
       untracked(() => picked.set(new Set()));
@@ -278,14 +302,19 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
       .call("mcp", "market", words === "" ? {} : { query: words })
       .then((result) => {
         const cards = result.servers.map(cardOf);
-        if (words === "") featured.set(cards);
+        if (words === "") {
+          featured.set(cards);
+        }
         // The Registry's part is missing: the search says so; the host's few stay.
-        else if (result.error !== null) throw new Error(result.error);
+        else if (result.error !== null) {
+          throw new Error(result.error);
+        }
         return cards;
       });
   effect(() => {
-    if (host.can("mcp.market"))
+    if (host.can("mcp.market")) {
       untracked(() => void find("").catch(() => undefined));
+    }
   });
   const added = (one: MarketCard): boolean =>
     one.have !== null || servers().some((mine) => mine.name === one.name);
@@ -467,7 +496,7 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
                           picking()
                             ? {
                                 checked: picked().has(one().key),
-                                onToggle: () => toggle(one().key),
+                                onToggle: (): void => toggle(one().key),
                               }
                             : undefined
                         }
@@ -503,7 +532,9 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
                         const mine = servers().find(
                           (it) => it.name === one.name,
                         );
-                        if (mine) open(mine);
+                        if (mine) {
+                          open(mine);
+                        }
                       }}
                     />
                   }
@@ -533,7 +564,7 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
             // where the user is again.
             onRemove={
               opened().existing
-                ? () => removing.set(opened().existing)
+                ? (): void => removing.set(opened().existing)
                 : undefined
             }
           />
@@ -587,7 +618,7 @@ function ServerRow(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const item = () => props.item;
+  const item = (): McpServerView => props.item;
   const open = signal(false);
   const tools = signal<readonly McpToolView[] | undefined>(undefined);
   const loading = signal(false);
@@ -597,11 +628,11 @@ function ServerRow(props: {
   const reconnecting = signal(false);
   let toolTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const on = () => pending().enabled ?? item().enabled;
-  const ticked = () => pending().agents ?? item().agents;
-  const status = () => statusOf(item());
+  const on = (): boolean => pending().enabled ?? item().enabled;
+  const ticked = (): string[] => pending().agents ?? item().agents;
+  const status = (): Status => statusOf(item());
   /** It asks for a sign-in and nobody has signed in. */
-  const signIn = () =>
+  const signIn = (): boolean =>
     item().auth === "needs_login" || item().health?.state === "auth";
 
   const write = async (body: Change, undo: () => void): Promise<void> => {
@@ -618,21 +649,26 @@ function ServerRow(props: {
   // The list says what was pressed: it is no longer only what was pressed.
   effect(() => {
     const wait = pending();
-    if (Object.keys(wait).length === 0) return;
+    if (Object.keys(wait).length === 0) {
+      return;
+    }
     const now = item();
     const same = (a: string[], b: string[]): boolean =>
       a.length === b.length && a.every((id) => b.includes(id));
     if (
       (wait.agents === undefined || same(wait.agents, now.agents)) &&
       (wait.enabled === undefined || wait.enabled === now.enabled)
-    )
+    ) {
       untracked(() => pending.set({}));
+    }
   });
 
   // The tools that are off are the saved ones, unless a switch was just pressed.
   effect(() => {
     const saved = item().disabledTools;
-    if (toolTimer === undefined) off.set(new Set(saved));
+    if (toolTimer === undefined) {
+      off.set(new Set(saved));
+    }
   });
 
   // Opened on a server that answers, its tools are read; opened on one not asked yet, it is
@@ -640,9 +676,15 @@ function ServerRow(props: {
   effect(() => {
     const one = item();
     const state = one.health?.state;
-    if (!open() || one.checking || !one.enabled) return;
-    if (state !== "ok" && one.health !== null) return;
-    if (untracked(() => loading())) return;
+    if (!open() || one.checking || !one.enabled) {
+      return;
+    }
+    if (state !== "ok" && one.health !== null) {
+      return;
+    }
+    if (untracked(() => loading())) {
+      return;
+    }
     untracked(() => void load());
   });
 
@@ -673,8 +715,11 @@ function ServerRow(props: {
 
   const switchTool = (name: string, value: boolean): void => {
     const next = new Set(off());
-    if (value) next.delete(name);
-    else next.add(name);
+    if (value) {
+      next.delete(name);
+    } else {
+      next.add(name);
+    }
     off.set(next);
     clearTimeout(toolTimer);
     toolTimer = setTimeout(() => {
@@ -908,7 +953,7 @@ function StatusPill(props: {
     hoverBackground: () => c().border,
     onPress: props.onPress,
   });
-  const fill = () =>
+  const fill = (): string =>
     props.status.tone === "ok"
       ? c().greenFill
       : props.status.tone === "warning"
@@ -991,15 +1036,15 @@ function FoundRow(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const item = () => props.item;
-  const line = () =>
+  const item = (): McpFoundView => props.item;
+  const line = (): string =>
     item().transport === "stdio"
       ? [item().command ?? "", ...item().args].join(" ")
       : (item().url ?? "");
-  const from = () =>
+  const from = (): string =>
     [...new Set(item().from.map((one) => runtimeName(one.runtime)))].join(", ");
   /** Those that do not already have it: the ones the host gives it to unasked. */
-  const unticked = () =>
+  const unticked = (): string[] =>
     props.agents.flatMap((one) =>
       item().has.includes(one.id) ? [] : [one.id],
     );

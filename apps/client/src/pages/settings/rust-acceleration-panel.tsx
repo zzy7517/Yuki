@@ -13,7 +13,9 @@ import { problemText } from "../../services/problem-text";
 import { Callout, ConfirmDialog, Descriptions, StatusDot } from "../../ui";
 
 export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let value = bytes;
   let unit = 0;
@@ -70,7 +72,7 @@ export function RustAccelerationPanel(props: {
   const failure = signal<string | undefined>(undefined);
   const confirmUninstall = signal(false);
 
-  const supportedByHost = () => host.can("rustAcceleration.status");
+  const supportedByHost = (): boolean => host.can("rustAcceleration.status");
   follow(() => (supportedByHost() ? "rustAcceleration" : undefined));
 
   const view = (): RustHostStatusView | undefined => {
@@ -86,8 +88,10 @@ export function RustAccelerationPanel(props: {
     alive = false;
   });
 
-  async function refresh(checkLatest = false) {
-    if (!supportedByHost() || busy() !== "") return;
+  async function refresh(checkLatest = false): Promise<void> {
+    if (!supportedByHost() || busy() !== "") {
+      return;
+    }
     busy.set("detect");
     failure.set(undefined);
     try {
@@ -96,11 +100,17 @@ export function RustAccelerationPanel(props: {
         "status",
         { machineId: props.machineId, checkLatest },
       );
-      if (alive) localView.set(result.host);
+      if (alive) {
+        localView.set(result.host);
+      }
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive) {
+        failure.set(problemText(problem, host.names));
+      }
     } finally {
-      if (alive) busy.set("");
+      if (alive) {
+        busy.set("");
+      }
     }
   }
 
@@ -108,7 +118,9 @@ export function RustAccelerationPanel(props: {
   effect(() => {
     const machineId = props.machineId;
     const online = props.online;
-    if (!supportedByHost()) return;
+    if (!supportedByHost()) {
+      return;
+    }
     let current = true;
     cleanup(() => {
       current = false;
@@ -120,17 +132,22 @@ export function RustAccelerationPanel(props: {
       })
       .then(
         (result) => {
-          if (current && alive) localView.set(result.host);
+          if (current && alive) {
+            localView.set(result.host);
+          }
         },
         (problem) => {
-          if (current && alive && online)
+          if (current && alive && online) {
             failure.set(problemText(problem, host.names));
+          }
         },
       );
   });
 
-  async function toggle(enabled: boolean) {
-    if (busy() !== "") return;
+  async function toggle(enabled: boolean): Promise<void> {
+    if (busy() !== "") {
+      return;
+    }
     busy.set("toggle");
     failure.set(undefined);
     try {
@@ -139,16 +156,24 @@ export function RustAccelerationPanel(props: {
         "setEnabled",
         { machineId: props.machineId, enabled },
       );
-      if (alive) localView.set(result.host);
+      if (alive) {
+        localView.set(result.host);
+      }
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive) {
+        failure.set(problemText(problem, host.names));
+      }
     } finally {
-      if (alive) busy.set("");
+      if (alive) {
+        busy.set("");
+      }
     }
   }
 
-  async function install() {
-    if (busy() !== "") return;
+  async function install(): Promise<void> {
+    if (busy() !== "") {
+      return;
+    }
     busy.set("install");
     failure.set(undefined);
     try {
@@ -157,7 +182,9 @@ export function RustAccelerationPanel(props: {
         "install",
         { machineId: props.machineId },
       );
-      if (alive) localView.set(result.host);
+      if (alive) {
+        localView.set(result.host);
+      }
       if (result.host.probe?.activeVersion) {
         showToast({
           title: uiText("rustAccelInstalledToast", {
@@ -167,14 +194,20 @@ export function RustAccelerationPanel(props: {
         });
       }
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive) {
+        failure.set(problemText(problem, host.names));
+      }
     } finally {
-      if (alive) busy.set("");
+      if (alive) {
+        busy.set("");
+      }
     }
   }
 
-  async function update() {
-    if (busy() !== "") return;
+  async function update(): Promise<void> {
+    if (busy() !== "") {
+      return;
+    }
     busy.set("update");
     failure.set(undefined);
     try {
@@ -183,7 +216,9 @@ export function RustAccelerationPanel(props: {
         "update",
         { machineId: props.machineId },
       );
-      if (alive) localView.set(result.host);
+      if (alive) {
+        localView.set(result.host);
+      }
       showToast({
         title: result.changed
           ? uiText("rustAccelUpdatedToast", {
@@ -193,14 +228,20 @@ export function RustAccelerationPanel(props: {
         tone: result.changed ? "green" : "blue",
       });
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive) {
+        failure.set(problemText(problem, host.names));
+      }
     } finally {
-      if (alive) busy.set("");
+      if (alive) {
+        busy.set("");
+      }
     }
   }
 
-  async function rollback() {
-    if (busy() !== "") return;
+  async function rollback(): Promise<void> {
+    if (busy() !== "") {
+      return;
+    }
     busy.set("rollback");
     failure.set(undefined);
     try {
@@ -209,7 +250,9 @@ export function RustAccelerationPanel(props: {
         "rollback",
         { machineId: props.machineId },
       );
-      if (alive) localView.set(result.host);
+      if (alive) {
+        localView.set(result.host);
+      }
       if (result.host.probe?.activeVersion) {
         showToast({
           title: uiText("rustAccelRolledBackToast", {
@@ -219,14 +262,20 @@ export function RustAccelerationPanel(props: {
         });
       }
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive) {
+        failure.set(problemText(problem, host.names));
+      }
     } finally {
-      if (alive) busy.set("");
+      if (alive) {
+        busy.set("");
+      }
     }
   }
 
-  async function uninstall() {
-    if (busy() !== "") return;
+  async function uninstall(): Promise<void> {
+    if (busy() !== "") {
+      return;
+    }
     busy.set("uninstall");
     failure.set(undefined);
     try {
@@ -244,25 +293,35 @@ export function RustAccelerationPanel(props: {
         tone: "blue",
       });
     } catch (problem) {
-      if (alive) failure.set(problemText(problem, host.names));
+      if (alive) {
+        failure.set(problemText(problem, host.names));
+      }
     } finally {
-      if (alive) busy.set("");
+      if (alive) {
+        busy.set("");
+      }
     }
   }
 
   const probe = () => view()?.probe ?? null;
-  const meta = () => statusMeta(view(), props.online);
-  const canToggle = () =>
+  const meta = (): {
+    label: string;
+    tone: "green" | "warning" | "muted" | "red";
+  } => statusMeta(view(), props.online);
+  const canToggle = (): boolean =>
     props.online &&
     busy() === "" &&
     Boolean(probe()?.supported) &&
     (view()?.enabled === true || Boolean(probe()?.installed));
 
-  const managedText = () => {
+  const managedText = (): string => {
     const p = probe();
-    if (!p) return "—";
-    if (!p.installed || !p.activeVersion)
+    if (!p) {
+      return "—";
+    }
+    if (!p.installed || !p.activeVersion) {
       return uiText("rustAccelStatusNotInstalled");
+    }
     const parts = [`v${p.activeVersion}`];
     if (p.updateAvailable && p.latestVersion) {
       parts.push(
@@ -279,19 +338,25 @@ export function RustAccelerationPanel(props: {
     return parts.join(" · ");
   };
 
-  const officialText = () => {
+  const officialText = (): string => {
     const off = probe()?.official;
-    if (!off) return "—";
-    if (!off.cargoVersion && !off.rustupVersion)
+    if (!off) {
+      return "—";
+    }
+    if (!off.cargoVersion && !off.rustupVersion) {
       return uiText("rustAccelOfficialMissing");
+    }
     return [off.cargoVersion, off.rustupVersion].filter(Boolean).join(" · ");
   };
 
-  const cacheText = () => {
+  const cacheText = (): string => {
     const cache = probe()?.cache;
-    if (!cache) return "—";
-    if (!cache.exists || cache.totalBytes === 0)
+    if (!cache) {
+      return "—";
+    }
+    if (!cache.exists || cache.totalBytes === 0) {
       return uiText("rustAccelCacheEmpty");
+    }
     return uiText("rustAccelCacheBreakdown", {
       total: formatBytes(cache.totalBytes),
       shared: formatBytes(cache.sharedDepsBytes),

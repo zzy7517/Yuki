@@ -93,18 +93,21 @@ function brain() {
     heard.prompts.push(input);
     heard.turns.push(last);
     if (input.includes("[answer from") || input.includes("[no answer from")) {
-      if (input.includes("CHAINON") && chain.agent !== undefined)
+      if (input.includes("CHAINON") && chain.agent !== undefined) {
         await ask(said, {
           agent: chain.agent,
           kind: "consult",
           project: chain.project,
           text: "the second link TOKEN C2",
         });
+      }
       said.say("GOT");
       return;
     }
     if (input.includes("[request from another agent")) {
-      if (input.includes("TITLE")) hooks.title?.();
+      if (input.includes("TITLE")) {
+        hooks.title?.();
+      }
       if (input.includes("TOOLS")) {
         await call(said, "list_tasks", {});
         await call(said, "list_tasks", { scope: "conversation" });
@@ -146,15 +149,22 @@ function brain() {
       said.say(reply.text);
       return;
     }
-    if (last.startsWith("list")) await call(said, "list_tasks", {});
-    if (last.startsWith("draft"))
+    if (last.startsWith("list")) {
+      await call(said, "list_tasks", {});
+    }
+    if (last.startsWith("draft")) {
       await call(said, "draft_task", {
         title: last,
         goal: "the goal",
         acceptance: "it is done",
       });
-    if (last === "EXIT") hooks.exit = () => said.exit(1);
-    if (last.includes("TITLE")) hooks.title?.();
+    }
+    if (last === "EXIT") {
+      hooks.exit = () => said.exit(1);
+    }
+    if (last.includes("TITLE")) {
+      hooks.title?.();
+    }
     said.say(`ok: ${last}`);
   };
   return { heard, hooks, chain, runtime: runtimeOf("claude", turn) };
@@ -192,11 +202,12 @@ function titled(inner: Runtime) {
       report = (title) => receive?.(frame(title));
       return new Proxy(session, {
         get: (at, name) => {
-          if (name === "rawEvents")
+          if (name === "rawEvents") {
             return (next: (record: RawEvent) => void) => {
               receive = next;
               return () => undefined;
             };
+          }
           const value = Reflect.get(at, name, at) as unknown;
           return typeof value === "function"
             ? (value as (...args: unknown[]) => unknown).bind(at)
@@ -959,8 +970,9 @@ describe("a context migrated with two instances in one directory", () => {
     db.close();
 
     world = await World.start({ dataDir, runtimes: registryOf(model.runtime) });
-    for (const id of ["c1", "c2", "c3"])
+    for (const id of ["c1", "c2", "c3"]) {
       world.client.wire.subscribe(`conversations.${id}`);
+    }
     const inChat = async (id: string, text: string) => {
       await say(world, id, text);
       return mark(world, id, "ada")?.session_id;

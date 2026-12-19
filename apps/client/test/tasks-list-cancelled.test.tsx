@@ -21,10 +21,11 @@ test("a cancelled subtask stays under its parent in the grouped list, at any dep
   /** Where a text is on the page, reading down; a text that is not there fails the test. */
   const place = (text: string) => {
     const at = texts.indexOf(text);
-    if (at === -1)
+    if (at === -1) {
       throw new Error(
         `"${text}" is not on the page. What is: ${texts.join(" | ")}`,
       );
+    }
     return at;
   };
 

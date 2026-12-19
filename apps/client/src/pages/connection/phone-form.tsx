@@ -30,7 +30,7 @@ export function PhoneConnectionForm(props: {
   onConnect: () => void;
   onDismissScan: () => void;
   onScan: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <SmoothScroll style={grow} contentStyle={{ flexGrow: 1 }}>

@@ -194,7 +194,9 @@ export class Conversations {
       `SELECT ${CONVERSATION_COLUMNS} FROM conversation WHERE id = ?`,
       id,
     );
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     const links = this.#store.all<Row>(
       "SELECT directory_id FROM effective_conversation_directory WHERE conversation_id = ? ORDER BY position",
       id,
@@ -208,10 +210,11 @@ export class Conversations {
   /** A conversation; a refusal names what was asked for. */
   require(id: string): ConversationRecord {
     const record = this.get(id);
-    if (record === undefined)
+    if (record === undefined) {
       throw new Refusal("unknown_conversation", `no conversation is ${id}`, {
         id,
       });
+    }
     return record;
   }
 
@@ -272,15 +275,16 @@ export class Conversations {
    * The two folded sidebar headings of an older client need counts, without reading any
    * preview. A chat is counted as one of several there when more than one agent took part in it.
    */
-  archiveCounts() {
+  archiveCounts(): { chat: number; group: number } {
     const counts = { chat: 0, group: 0 };
     for (const row of this.#store.all<Row>(
       `SELECT (SELECT count(*) FROM participant p WHERE p.conversation_id = c.id) >= 2 AS multi,
               count(*) AS total
        FROM conversation c WHERE task_id IS NULL AND archived = 1
        GROUP BY multi`,
-    ))
+    )) {
       counts[Number(row.multi) ? "group" : "chat"] = Number(row.total);
+    }
     return counts;
   }
 
@@ -293,8 +297,11 @@ export class Conversations {
       const id = link.conversation_id as string;
       const directoryId = link.directory_id as string;
       const known = out.get(id);
-      if (known === undefined) out.set(id, [directoryId]);
-      else known.push(directoryId);
+      if (known === undefined) {
+        out.set(id, [directoryId]);
+      } else {
+        known.push(directoryId);
+      }
     }
     return out;
   }
@@ -320,18 +327,20 @@ export class Conversations {
     write: () => { id: string; made: boolean };
   } {
     const existing = this.mainOf(projectId);
-    if (existing !== undefined)
+    if (existing !== undefined) {
       return {
         record: existing,
         write: () => ({ id: existing.id, made: false }),
       };
+    }
     const leader = deps.project.leaderAgentId;
-    if (leader === null)
+    if (leader === null) {
       throw new Refusal(
         "leader_required",
         "Choose a Leader before opening the main chat.",
         { projectId },
       );
+    }
     const draft = this.#draft(
       {
         directoryIds: deps.directories.map((one) => one.id),
@@ -345,7 +354,9 @@ export class Conversations {
       record: draft,
       write: () => {
         const again = this.mainOf(projectId);
-        if (again !== undefined) return { id: again.id, made: false };
+        if (again !== undefined) {
+          return { id: again.id, made: false };
+        }
         this.#insert(draft, deps, []);
         return { id: draft.id, made: true };
       },
@@ -413,32 +424,36 @@ export class Conversations {
       ? project.directories
       : deps.directories;
     const known = [...new Set(input.agentIds)];
-    for (const id of known)
+    for (const id of known) {
       if (deps.agentOf(id) === undefined)
         throw new Refusal("unknown_agent", `no agent is ${id}`, { id });
+    }
     // A conversation nobody is in would be an empty room. A project's chats have no members to
     // need: whoever is addressed is recorded when the message is, and the project's main chat is
     // made before anyone is.
-    if (known.length === 0 && !deps.taskId && project.kind !== "project")
+    if (known.length === 0 && !deps.taskId && project.kind !== "project") {
       throw new Refusal(
         "no_members",
         "a conversation needs at least one member",
       );
+    }
     // An agent's own directory is its own: nobody else's sessions run there.
     if (
       project.kind === "agent_home" &&
       known.some((id) => id !== project.ownerAgentId)
-    )
+    ) {
       throw new Refusal(
         "not_your_home",
         "only the agent whose directory this is can be in a conversation here",
       );
+    }
     // Messages that name nobody go to the steward. One member is a bot, and its agent answers
     // whether a steward was named or not: a bot does not sit with no one to answer. Several may
     // name one of them, or none at all.
     const named = input.stewardId ?? null;
-    if (named !== null && !known.includes(named))
+    if (named !== null && !known.includes(named)) {
       throw new Refusal("steward_not_member", "the steward has to be a member");
+    }
     const stewardId = known.length === 1 ? (known[0] ?? null) : named;
     const given = input.name?.trim();
     // A conversation nobody named takes the project's name: a second one in the same project is a
@@ -499,13 +514,17 @@ export class Conversations {
         record.createdAt,
         record.updatedAt,
       );
-      for (const agentId of agents) this.#insertMember(record.id, agentId, now);
+      for (const agentId of agents) {
+        this.#insertMember(record.id, agentId, now);
+      }
       this.#store.run(
         "INSERT INTO conversation_project (conversation_id, project_id, position) VALUES (?, ?, 0)",
         record.id,
         project.id,
       );
-      if (record.directAgentId) return;
+      if (record.directAgentId) {
+        return;
+      }
       record.directoryIds.forEach((directoryId, position) =>
         this.#store.run(
           "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, ?)",
@@ -534,15 +553,17 @@ export class Conversations {
   ): ConversationRecord {
     const current = this.require(id);
     const name = change.name?.trim();
-    if (change.name !== undefined && name === "")
+    if (change.name !== undefined && name === "") {
       throw new Refusal("name_required", "a conversation needs a name");
+    }
     if (
       name === undefined &&
       change.goal === undefined &&
       change.decided === undefined &&
       change.archived === undefined
-    )
+    ) {
       return current;
+    }
     this.#store.run(
       "UPDATE conversation SET name = ?, name_source = ?, goal = ?, decided = ?, archived = ?, updated_at = ? WHERE id = ?",
       name ?? current.name,
@@ -745,26 +766,31 @@ export class Conversations {
   ): ParticipantRecord[] {
     const conversation = this.require(conversationId);
     const known = [...new Set(agentIds)];
-    if (known.length === 0) return this.participants(conversationId);
-    for (const id of known)
+    if (known.length === 0) {
+      return this.participants(conversationId);
+    }
+    for (const id of known) {
       if (deps.agentOf(id) === undefined)
         throw new Refusal("unknown_agent", `no agent is ${id}`, { id });
+    }
     if (
       deps.project.kind === "agent_home" &&
       known.some((id) => id !== deps.project.ownerAgentId)
-    )
+    ) {
       throw new Refusal(
         "not_your_home",
         "only the agent whose directory this is can be in a conversation here",
       );
+    }
     const present = this.participants(conversationId);
     const joining = known.filter(
       (id) => !present.some((member) => member.agentId === id),
     );
     const now = this.#now();
     this.#store.transaction(() => {
-      for (const agentId of joining)
+      for (const agentId of joining) {
         this.#insertMember(conversation.id, agentId, now);
+      }
       this.#store.run(
         "UPDATE conversation SET updated_at = ? WHERE id = ?",
         now,
@@ -778,8 +804,9 @@ export class Conversations {
   remove(conversationId: string, agentId: string): boolean {
     const conversation = this.require(conversationId);
     const present = this.participants(conversationId);
-    if (present.length === 1 && present[0]?.agentId === agentId)
+    if (present.length === 1 && present[0]?.agentId === agentId) {
       throw new Refusal("one_agent", "a chat keeps its last member");
+    }
     const now = this.#now();
     return this.#store.transaction(() => {
       const { changes } = this.#store.run(
@@ -824,12 +851,13 @@ export class Conversations {
     const conversation = this.require(conversationId);
     const members = this.participants(conversationId);
     if (members.length > 1) {
-      if (agentId !== null && !members.some((one) => one.agentId === agentId))
+      if (agentId !== null && !members.some((one) => one.agentId === agentId)) {
         throw new Refusal(
           "steward_not_member",
           "the steward has to be a member",
           { agentId },
         );
+      }
       this.#store.run(
         "UPDATE conversation SET steward_id = ?, updated_at = ? WHERE id = ?",
         agentId,
@@ -841,23 +869,27 @@ export class Conversations {
     // A bot: one agent answers, so its seat is never cleared. One already empty (its steward
     // left) stays as it is, and its member answers all the same.
     if (agentId === null) {
-      if (conversation.stewardId === null) return conversation;
+      if (conversation.stewardId === null) {
+        return conversation;
+      }
       throw new Refusal(
         "steward_required",
         "a bot answers as its one agent; there is nobody else to name",
       );
     }
     if (this.participant(conversationId, agentId) === undefined) {
-      if (swap === undefined)
+      if (swap === undefined) {
         throw new Refusal(
           "steward_not_member",
           "the steward has to be a member",
           { agentId },
         );
-      if (swap.agentOf(agentId) === undefined)
+      }
+      if (swap.agentOf(agentId) === undefined) {
         throw new Refusal("unknown_agent", `no agent is ${agentId}`, {
           id: agentId,
         });
+      }
       const migrateHome =
         swap.project.kind === "agent_home" &&
         agentId !== swap.project.ownerAgentId &&
@@ -870,11 +902,12 @@ export class Conversations {
         swap.project.kind === "agent_home" &&
         agentId !== swap.project.ownerAgentId &&
         migrateHome === undefined
-      )
+      ) {
         throw new Refusal(
           "not_your_home",
           "only the agent whose directory this is can be in a conversation here",
         );
+      }
       const now = this.#now();
       this.#store.transaction(() => {
         this.#store.run(
@@ -902,12 +935,13 @@ export class Conversations {
             conversation.id,
             migrateHome.id,
           );
-          if (home !== undefined)
+          if (home !== undefined) {
             this.#store.run(
               "INSERT INTO conversation_directory (conversation_id, directory_id, position) VALUES (?, ?, 0)",
               conversation.id,
               home.directory_id as string,
             );
+          }
           this.#store.run(
             "UPDATE conversation SET project_id = ?, steward_id = ?, updated_at = ? WHERE id = ?",
             migrateHome.id,
@@ -1129,11 +1163,12 @@ export class Timeline {
         now,
         input.conversationId,
       );
-      if (moved.changes === 0)
+      if (moved.changes === 0) {
         throw new Refusal(
           "unknown_conversation",
           `no conversation is ${input.conversationId}`,
         );
+      }
       record.seq = this.#store.value<number>(
         "SELECT last_seq FROM conversation WHERE id = ?",
         input.conversationId,
@@ -1251,7 +1286,9 @@ export class Timeline {
   /** This row and its replies are the conversation's tail, so nothing later would be lost with them. */
   coversTail(id: string): boolean {
     const message = this.get(id);
-    if (message === undefined) return false;
+    if (message === undefined) {
+      return false;
+    }
     const replies = this.repliesTo(id);
     const top = Math.max(message.seq, ...replies.map((reply) => reply.seq));
     const last = this.#store.value<number>(
@@ -1267,8 +1304,12 @@ export class Timeline {
    */
   dropTail(id: string): boolean {
     const message = this.get(id);
-    if (message === undefined) return false;
-    if (!this.coversTail(id)) return false;
+    if (message === undefined) {
+      return false;
+    }
+    if (!this.coversTail(id)) {
+      return false;
+    }
     this.deleteAfter(
       message.conversationId,
       this.previousSeq(message.conversationId, message.seq),
@@ -1327,7 +1368,9 @@ export class Timeline {
     },
   ): void {
     const current = this.get(id);
-    if (current === undefined) return;
+    if (current === undefined) {
+      return;
+    }
     this.#store.run(
       "UPDATE message SET status = ?, text = ?, thinking = ?, data = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
       end.status,
@@ -1456,9 +1499,13 @@ export class Timeline {
   ): OccupancyView[] {
     const out: OccupancyView[] = [];
     for (const row of this.active()) {
-      if (row.agentId === null || row.data.taskRunId !== undefined) continue;
+      if (row.agentId === null || row.data.taskRunId !== undefined) {
+        continue;
+      }
       const projectId = projectOf(row.conversationId);
-      if (projectId === undefined) continue;
+      if (projectId === undefined) {
+        continue;
+      }
       const status =
         row.status === "working" || row.status === "waiting_for_input"
           ? row.status
@@ -1474,8 +1521,11 @@ export class Timeline {
           conversationId: row.conversationId,
           status,
         };
-        if (known === undefined) out.push(next);
-        else out[out.indexOf(known)] = next;
+        if (known === undefined) {
+          out.push(next);
+        } else {
+          out[out.indexOf(known)] = next;
+        }
       }
     }
     return out;
@@ -1531,9 +1581,13 @@ export class Timeline {
       Pick<MemberView, "status" | "activeReplyId">
     >();
     for (const row of this.active(conversationId)) {
-      if (row.agentId === null) continue;
+      if (row.agentId === null) {
+        continue;
+      }
       const known = activity.get(row.agentId);
-      if (known && row.status === "queued") continue;
+      if (known && row.status === "queued") {
+        continue;
+      }
       const status =
         known && rank(known.status) > rank(row.status)
           ? known.status
@@ -1554,14 +1608,17 @@ export class Timeline {
   agentStatuses(): Map<string, "working" | "waiting_for_input"> {
     const statuses = new Map<string, "working" | "waiting_for_input">();
     for (const row of this.active()) {
-      if (row.agentId === null) continue;
-      if (row.status === "waiting_for_input")
+      if (row.agentId === null) {
+        continue;
+      }
+      if (row.status === "waiting_for_input") {
         statuses.set(row.agentId, "waiting_for_input");
-      else if (
+      } else if (
         (row.status === "working" || row.status === "stopping") &&
         !statuses.has(row.agentId)
-      )
+      ) {
         statuses.set(row.agentId, "working");
+      }
     }
     return statuses;
   }
@@ -1579,7 +1636,9 @@ export class Timeline {
     const touched = new Set<string>();
     this.#store.transaction(() => {
       for (const row of this.active()) {
-        if (recoverable(row)) continue;
+        if (recoverable(row)) {
+          continue;
+        }
         const stopped = row.status === "stopping";
         this.#store.run(
           "UPDATE message SET status = ?, text = ?, data = ?, revision = revision + 1, updated_at = ? WHERE id = ?",

@@ -20,8 +20,9 @@ import { Store } from "../src/store";
 /** A directory of migrations, written as files the way they are kept. */
 function migrations(files: Record<string, string>): string {
   const dir = mkdtempSync(join(tmpdir(), "yuki-migrations-"));
-  for (const [name, sql] of Object.entries(files))
+  for (const [name, sql] of Object.entries(files)) {
     writeFileSync(join(dir, name), sql);
+  }
   return dir;
 }
 
@@ -36,7 +37,9 @@ const shipped = loadMigrations(shippedDir);
 /** Where a migration the host ships sits in that order; a name it does not have is a stale test. */
 function at(id: string): number {
   const index = shipped.findIndex((one) => one.id === id);
-  if (index < 0) throw new Error(`${shippedDir}: no migration ${id}`);
+  if (index < 0) {
+    throw new Error(`${shippedDir}: no migration ${id}`);
+  }
   return index;
 }
 
@@ -169,10 +172,11 @@ describe("migrations", () => {
     db.prepare(
       "INSERT INTO machine (id, kind, name, created_at) VALUES ('m1', 'primary', 'here', 0)",
     ).run();
-    for (const id of ["p1", "p2"])
+    for (const id of ["p1", "p2"]) {
       db.prepare(
         "INSERT INTO project (id, machine_id, path, name, created_at, updated_at) VALUES (?, 'm1', ?, ?, 0, 0)",
       ).run(id, `/repos/${id}`, id);
+    }
     db.prepare(
       "INSERT INTO conversation (id, project_id, kind, name, created_at, updated_at) VALUES ('c1', 'p1', 'group', 'A group', 0, 0)",
     ).run();
@@ -256,10 +260,11 @@ describe("migrations", () => {
     db.exec(`INSERT INTO machine (id, kind, name, created_at) VALUES ('m', 'primary', 'here', 0);
       INSERT INTO project (id, machine_id, path, name, created_at, updated_at) VALUES ('p', 'm', '/project', 'Project', 0, 0);`);
     const sources = ["agent", "derived", "model", "user"];
-    for (const source of sources)
+    for (const source of sources) {
       db.prepare(
         "INSERT INTO conversation (id, project_id, kind, name, name_source, created_at, updated_at) VALUES (?, 'p', 'group', 'Title', ?, 0, 0)",
       ).run(source, source);
+    }
     applyMigrations(db, shipped);
     expect(
       db.prepare("SELECT id, name_source FROM conversation ORDER BY id").all(),
@@ -276,10 +281,11 @@ describe("migrations", () => {
     for (const [id, name] of [
       ["ada", "Ada"],
       ["bob", "Bob"],
-    ] as const)
+    ] as const) {
       db.prepare(
         "INSERT INTO agent (id, name, runtime, created_at, updated_at) VALUES (?, ?, 'claude', 0, 0)",
       ).run(id, name);
+    }
     db.prepare(
       "INSERT INTO project (id, machine_id, path, name, created_at, updated_at) VALUES ('p1', 'm1', '/repos/p1', 'p1', 0, 0)",
     ).run();

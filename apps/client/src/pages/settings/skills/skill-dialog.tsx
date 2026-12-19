@@ -72,21 +72,21 @@ export function SkillDialog(props: {
   const host = useHost();
   const c = colors();
   const text = useText();
-  const phone = () => props.phone;
+  const phone = (): boolean => props.phone;
   /** The skill as the last call answered it, until the host's own copy of that answer lands. */
   const answered = signal<SkillView | undefined>(undefined);
   effect(() => {
     props.skill;
     untracked(() => answered.set(undefined));
   });
-  const skill = () => answered() ?? props.skill;
+  const skill = (): SkillView => answered() ?? props.skill;
   const at = signal<At>("");
-  const working = () => at() !== "";
+  const working = (): boolean => at() !== "";
   const failure = signal<SkillFailure | undefined>(undefined);
   /** A confirmation that stands: updating a copy that was changed here, removing the skill. */
   const confirming = signal<"" | "update" | "remove">("");
   const confirmFailure = signal<SkillFailure | undefined>(undefined);
-  const bodyHeight = () =>
+  const bodyHeight = (): number =>
     Math.min(dialogBodyHeight, windowSize().height - space[64] * 2);
 
   /** Does what was asked, saying why where it was asked; false when it did not go through. */
@@ -95,12 +95,16 @@ export function SkillDialog(props: {
     kind: At,
     work: () => Promise<{ skill?: SkillView }>,
   ): Promise<boolean> {
-    if (working()) return false;
+    if (working()) {
+      return false;
+    }
     at.set(kind);
     where.set(undefined);
     try {
       const result = await work();
-      if (result.skill) answered.set(result.skill);
+      if (result.skill) {
+        answered.set(result.skill);
+      }
       return true;
     } catch (problem) {
       where.set(skillFailure(problem));
@@ -109,11 +113,11 @@ export function SkillDialog(props: {
       at.set("");
     }
   }
-  const setAgents = (agents: string[]) =>
+  const setAgents = (agents: string[]): Promise<boolean> =>
     attempt(failure, "agents", () =>
       host.call("skills", "setAgents", { id: skill().id, agents }),
     );
-  const resolve = (where: string, choice: PlacementChoice) =>
+  const resolve = (where: string, choice: PlacementChoice): Promise<boolean> =>
     attempt(failure, "resolve", () =>
       host.call("skills", "resolve", {
         id: skill().id,
@@ -121,11 +125,11 @@ export function SkillDialog(props: {
         choice,
       }),
     );
-  const check = () =>
+  const check = (): Promise<boolean> =>
     attempt(failure, "check", () =>
       host.call("skills", "checkUpdate", { id: skill().id }),
     );
-  async function applyUpdate(replaceEdited: boolean) {
+  async function applyUpdate(replaceEdited: boolean): Promise<void> {
     // From its confirmation, a refusal is said there; the dialog stays to be read again.
     const fromConfirm = confirming() === "update";
     const done = await attempt(
@@ -137,28 +141,35 @@ export function SkillDialog(props: {
           ...(replaceEdited ? { replaceEdited: true } : {}),
         }),
     );
-    if (done && fromConfirm) confirming.set("");
+    if (done && fromConfirm) {
+      confirming.set("");
+    }
   }
   /** A copy changed here is not replaced without asking: the changed one goes to the backups. */
-  const pressUpdate = () => {
+  const pressUpdate = (): void => {
     if (skill().edited) {
       confirmFailure.set(undefined);
       confirming.set("update");
-    } else void applyUpdate(false);
+    } else {
+      void applyUpdate(false);
+    }
   };
-  async function remove() {
+  async function remove(): Promise<void> {
     const done = await attempt(confirmFailure, "remove", () =>
       host.call("skills", "remove", { id: skill().id }),
     );
-    if (done) props.onRemoved();
+    if (done) {
+      props.onRemoved();
+    }
   }
 
-  const agentName = (id: string) =>
+  const agentName = (id: string): string =>
     props.agents.find((agent) => agent.id === id)?.name ?? id;
-  const also = () =>
+  const also = (): AgentView[] =>
     alsoReading(props.agents, skill().agents, props.roots, props.primaryId);
   /** The skills given to each project, by the project's id. */
-  const projectSkills = () => host.section<Given>("skills", "projects") ?? {};
+  const projectSkills = (): Given =>
+    host.section<Given>("skills", "projects") ?? {};
   const marks = () =>
     // A folder that is gone is said in a line of its own below, with the way on from there.
     marksOf(skill(), projectSkills()).filter((mark) => mark.key !== "missing");
@@ -172,7 +183,7 @@ export function SkillDialog(props: {
         projectSkills()[projectId]?.find((one) => one.skillId === skill().id)
           ?.placements ?? [],
     }));
-  const projectName = (id: string) =>
+  const projectName = (id: string): string =>
     props.projects.find((one) => one.id === id)?.name ?? id;
   /** What the last look at the repository found, as the row says it. */
   const found = (): {
@@ -214,7 +225,7 @@ export function SkillDialog(props: {
         };
     }
   };
-  const note = () => found().note;
+  const note = (): string | undefined => found().note;
 
   const header = () => (
     <If when={phone()}>

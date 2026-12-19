@@ -95,17 +95,19 @@ function Fixture() {
       draw();
       return { settings: naming() } as T;
     }
-    if (page === "try-fail")
+    if (page === "try-fail") {
       return {
         title: null,
         elapsedMs: 420,
         error: "the model is not signed in",
       } as ConversationResults["tryTitle"] as T;
-    if (page === "try-empty")
+    }
+    if (page === "try-empty") {
       return {
         title: null,
         elapsedMs: 310,
       } as ConversationResults["tryTitle"] as T;
+    }
     return {
       title: "Fix the login bug",
       elapsedMs: 1_250,

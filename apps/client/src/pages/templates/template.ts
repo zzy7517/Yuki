@@ -30,8 +30,9 @@ const placeholder = /\{([^{}\n]+)\}/g;
 /** The placeholders in `text` besides `{NAME}`, which is the agent's name, in first-use order. */
 export function placeholdersOf(text: string): string[] {
   const seen = new Set<string>();
-  for (const match of text.matchAll(placeholder))
+  for (const match of text.matchAll(placeholder)) {
     if (match[1] !== "NAME") seen.add(match[1]!);
+  }
   return [...seen];
 }
 
@@ -42,7 +43,9 @@ export function fillTemplate(
   values: Record<string, string>,
 ): string {
   return text.replace(placeholder, (whole, key: string) => {
-    if (key === "NAME") return name.trim() || whole;
+    if (key === "NAME") {
+      return name.trim() || whole;
+    }
     return values[key]?.trim() || whole;
   });
 }
@@ -55,7 +58,9 @@ export function findTemplates(
 ): AgentTemplate[] {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   return list.filter((template) => {
-    if (category && template.category !== category) return false;
+    if (category && template.category !== category) {
+      return false;
+    }
     const haystack = [
       template.name,
       template.summary,

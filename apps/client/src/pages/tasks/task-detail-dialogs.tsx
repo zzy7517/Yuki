@@ -32,7 +32,7 @@ export function TaskDetailDialogs(props: {
     submitting,
     task,
   } = props.state;
-  const archiveTitle = () =>
+  const archiveTitle = (): string =>
     activeArchiveTargets().length === 1
       ? uiText("isRunningArchivingStopsItsRun", {
           number: activeArchiveTargets()[0]!.number,
@@ -40,7 +40,7 @@ export function TaskDetailDialogs(props: {
       : activeArchiveTargets().length > 1
         ? uiText("archivingStopsOngoingTaskRunsArchive")
         : uiText("archiveTask");
-  const archiveBody = () =>
+  const archiveBody = (): string =>
     activeArchiveTargets().length === 1
       ? uiText("theRunStopsTheTaskStays", {
           status: statusName(activeArchiveTargets()[0]!.status),
@@ -48,11 +48,11 @@ export function TaskDetailDialogs(props: {
       : activeArchiveTargets().length
         ? uiText("theRunsStopAndTheTasks")
         : uiText("thisWillPutTheTaskAnd");
-  const archiveLabel = () =>
+  const archiveLabel = (): string =>
     activeArchiveTargets().length
       ? uiText("stopAndArchive")
       : uiText("archive");
-  function archiveTask() {
+  function archiveTask(): void {
     const stopRuns = activeArchiveTargets().length > 0;
     // Stopping runs cannot be taken back quietly: that archive waits for the host.
     if (stopRuns) {
@@ -97,7 +97,9 @@ export function TaskDetailDialogs(props: {
                       disabled: submitting(),
                     }}
                     onPress={() => {
-                      if (!submitting()) change(entry());
+                      if (!submitting()) {
+                        change(entry());
+                      }
                     }}
                     activeStyle={{ backgroundColor: c().selected }}
                     style={{
@@ -266,7 +268,7 @@ export function TaskDetailDialogs(props: {
  * take it back. A refused archive brings it back and says why in a toast, the dialog that asked
  * being gone by then.
  */
-function archiveAhead(host: ReturnType<typeof useHost>, taskId: string) {
+function archiveAhead(host: ReturnType<typeof useHost>, taskId: string): void {
   const archived = host.optimistic(taskId, { archivedAt: Date.now() }, () =>
     host.call("tasks", "archive", { taskId, stopRuns: false }),
   );

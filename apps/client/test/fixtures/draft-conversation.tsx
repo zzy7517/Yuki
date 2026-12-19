@@ -38,7 +38,7 @@ function Fixture() {
   }));
   const sample = { ...draft };
   const scenario = UrlScheme.url();
-  if (scenario === "eta://fixture/rich")
+  if (scenario === "eta://fixture/rich") {
     sample.data = {
       title: "Exhibit labels",
       description:
@@ -56,18 +56,20 @@ function Fixture() {
         { taskId: "second", requireDone: false },
       ],
     };
+  }
   // A description as agents and the old plain box wrote it: `*` bullets, `1)`, a table,
   // snake_case, a hard tab.
-  if (scenario === "eta://fixture/legacy")
+  if (scenario === "eta://fixture/legacy") {
     sample.data = {
       title: "Login page",
       description:
         "Goal: the login page lays out right in Safari.\n\n### Steps\n* reproduce on Safari 18\n* fix `login_form` padding\n\n| browser | ok |\n| --- | --- |\n| Safari | no |\n\n1) keep snake_case names\n2) ship",
       workspace: "local",
     };
+  }
   // A draft that names another agent than the one proposing it, on a project of a machine of its
   // own: what the form's executor and workspace pickers are chosen from.
-  if (scenario === "eta://fixture/pick")
+  if (scenario === "eta://fixture/pick") {
     sample.data = {
       title: "Legacy title",
       description: "## Scope\n\nKeep the order.",
@@ -75,7 +77,8 @@ function Fixture() {
       workspace: "worktree",
       status: "todo",
     };
-  if (scenario === "eta://fixture/cross-project")
+  }
+  if (scenario === "eta://fixture/cross-project") {
     sample.data = {
       title: "Train model",
       description: "## Scope\n\nRun training on GPU.",
@@ -84,8 +87,10 @@ function Fixture() {
       workspace: "worktree",
       status: "todo",
     };
-  if (scenario === "eta://fixture/discarded")
+  }
+  if (scenario === "eta://fixture/discarded") {
     sample.data = { ...sample.data, discarded: true };
+  }
   if (scenario === "eta://fixture/empty") {
     sample.data = {};
     sample.agentId = null;
@@ -193,9 +198,12 @@ function Fixture() {
       ...log,
       `${target}.${action} ${JSON.stringify(args)}`,
     ]);
-    if (action !== "confirmDraft") return undefined as T;
-    if (scenario === "eta://fixture/refused")
+    if (action !== "confirmDraft") {
+      return undefined as T;
+    }
+    if (scenario === "eta://fixture/refused") {
       throw new Error("no such task: base");
+    }
     const edits = (args as { edits: { title: string; status: string } }).edits;
     rows.set([
       { ...sample, kind: "task_card", data: { taskId: "task-7" }, revision: 2 },

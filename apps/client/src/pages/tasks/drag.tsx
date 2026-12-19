@@ -20,17 +20,24 @@ export function taskDropZones<T extends string>(
   /** The card that was just dropped into another column: it comes to rest there over
    * `motion.lift.down` (a card that changed columns is drawn again in its new one). */
   const landed = signal("");
-  const gesture = (id: string, own?: T) => {
+  const gesture = (
+    id: string,
+    own?: T,
+  ): {
+    onPressDown(event: PressEvent): void;
+    onPanStart(): void;
+    onPanEnd(event: PanEvent): Promise<void>;
+  } => {
     let origin: Point | undefined;
     return {
-      onPressDown(event: PressEvent) {
+      onPressDown(event: PressEvent): void {
         origin = event.pagePosition;
       },
-      onPanStart() {
+      onPanStart(): void {
         over.set("");
         active.set(id);
       },
-      async onPanEnd(event: PanEvent) {
+      async onPanEnd(event: PanEvent): Promise<void> {
         const start = origin;
         origin = undefined;
         active.set("");
@@ -39,8 +46,9 @@ export function taskDropZones<T extends string>(
           !start ||
           event.cancelled ||
           Math.hypot(event.translation.x, event.translation.y) < 5
-        )
+        ) {
           return;
+        }
         const x = start.x + event.translation.x;
         const y = start.y + event.translation.y;
         const measured = await Promise.all(
@@ -61,7 +69,9 @@ export function taskDropZones<T extends string>(
           // The card leaves one column for another: the cards that stay make way over
           // `motion.reflow` (the dropped one lands by its own, `motion.lift.down`).
           reflow();
-          if (own !== undefined && target.key !== own) landed.set(id);
+          if (own !== undefined && target.key !== own) {
+            landed.set(id);
+          }
           drop(id, target.key);
         }
       },
@@ -73,14 +83,19 @@ export function taskDropZones<T extends string>(
     landed,
     gesture,
     /** The pointer carried the held card over this column (`over` follows it there). */
-    pointerOver(key: T) {
-      if (!active() || over() === key) return;
+    pointerOver(key: T): void {
+      if (!active() || over() === key) {
+        return;
+      }
       over.set(key);
     },
     /** The card landed: it stops being the one coming to rest. */
-    clearLanded(id: string) {
-      if (landed() === id) landed.set("");
+    clearLanded(id: string): void {
+      if (landed() === id) {
+        landed.set("");
+      }
     },
-    register: (key: T, view: ViewRef) => targets.set(key, view),
+    register: (key: T, view: ViewRef): Map<T, ViewRef> =>
+      targets.set(key, view),
   };
 }

@@ -121,14 +121,14 @@ function FontRow(props: {
   const text = useText();
   const fonts = FontPreferences();
   const skin = Skin();
-  const name = () => fonts()[props.kind];
+  const name = (): string => fonts()[props.kind];
   const draft = signal(name());
   const invalid = signal(false);
-  const mono = () => props.kind === "mono";
+  const mono = (): boolean => props.kind === "mono";
   const title = () => text(mono() ? "monoFont" : "interfaceFont");
   effect(() => draft.set(name()));
 
-  function commit() {
+  function commit(): void {
     const value = draft().trim();
     if (!/^[\p{L}\p{N}\p{M} ._-]{0,64}$/u.test(value)) {
       invalid.set(true);
@@ -136,7 +136,9 @@ function FontRow(props: {
     }
     invalid.set(false);
     draft.set(value);
-    if (value !== name()) props.onFonts({ ...fonts(), [props.kind]: value });
+    if (value !== name()) {
+      props.onFonts({ ...fonts(), [props.kind]: value });
+    }
   }
 
   return (
@@ -186,7 +188,7 @@ function ToggleRow(props: {
 }
 
 /** `message` with its `{{name}}` places filled. */
-function say(message: string, values: Record<string, string>) {
+function say(message: string, values: Record<string, string>): string {
   return message.replace(
     /\{\{(\w+)\}\}/g,
     (_, name: string) => values[name] ?? "",
@@ -201,7 +203,8 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
   /** The theme whose file is shown, to copy or send. */
   const exporting = signal<LocalTheme | undefined>(undefined);
   const phone = props.phone;
-  const fixedMode = () => onlyMode(props.paletteId);
+  const fixedMode = (): ("light" | "dark") | undefined =>
+    onlyMode(props.paletteId);
   const modeNote = (mode: "light" | "dark" | undefined) =>
     mode && text(mode === "light" ? "themeLightOnly" : "themeDarkOnly");
   /** Only export color sets the theme actually provides. */
@@ -218,9 +221,11 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
           ? undefined
           : rolesOf(palette("dark", props.paletteId)),
     };
-  async function importTheme() {
+  async function importTheme(): Promise<void> {
     const read = await pickThemeFile();
-    if (read === undefined) return;
+    if (read === undefined) {
+      return;
+    }
     if ("problem" in read) {
       showToast({
         title: text("themeImportNotTheme"),
@@ -239,9 +244,11 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
       ),
     );
   }
-  function removeTheme(theme: LocalTheme) {
+  function removeTheme(theme: LocalTheme): void {
     removeLocalTheme(theme.id);
-    if (props.paletteId === localId(theme)) props.onPalette("default");
+    if (props.paletteId === localId(theme)) {
+      props.onPalette("default");
+    }
     // Taken back until the toast goes: the theme is only a few colors, but they are the user's.
     showToast({
       title: say(text("themeRemovedToast"), { name: theme.name }),
@@ -249,7 +256,8 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
       action: { label: uiText("undo"), onPress: () => addLocalTheme(theme) },
     });
   }
-  const mode = () => (props.theme === "system" ? colorScheme() : props.theme);
+  const mode = (): "light" | "dark" =>
+    props.theme === "system" ? colorScheme() : props.theme;
   const tiles = () => {
     const built = paletteIds.map((id) => (
       <ThemeTile

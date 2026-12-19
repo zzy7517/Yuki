@@ -364,8 +364,12 @@ function Fixture(props: {
     opened.set(id);
   };
   const openRelatedTask = (id: string) => {
-    if (id === opened()) return;
-    if (opened()) openedBefore.push(opened());
+    if (id === opened()) {
+      return;
+    }
+    if (opened()) {
+      openedBefore.push(opened());
+    }
     opened.set(id);
   };
   const closeTask = () => opened.set(openedBefore.pop() ?? "");
@@ -377,7 +381,7 @@ function Fixture(props: {
   /** What the host lists now: a change is kept for the next one, as a host would. */
   let current = props.runs === "yes" ? [...projects, labProject] : projects;
   const directories = UrlScheme.url()?.includes("multi-dir");
-  if (directories)
+  if (directories) {
     current = current.map((p) => ({
       ...p,
       primaryDirectoryId: "dir-notes",
@@ -393,6 +397,7 @@ function Fixture(props: {
         updatedAt: now,
       })),
     }));
+  }
   const list = (entries: ProjectView[]) => {
     current = entries;
     host.state.update((state) => ({
@@ -497,11 +502,12 @@ function Fixture(props: {
   }));
   // A host that has said hello, and (with `board: "none"`) says nothing of tasks.
   host.everConnected.set(true);
-  if (props.board === "none")
+  if (props.board === "none") {
     host.state.update((state) => ({
       ...state,
       ops: state.ops.filter((op) => !op.startsWith("tasks.")),
     }));
+  }
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
     log(target, action, args);
     const input = (args ?? {}) as Record<string, unknown>;
@@ -524,13 +530,15 @@ function Fixture(props: {
       if (
         typeof input.description === "string" &&
         input.description.includes("secret")
-      )
+      ) {
         throw new WireError("server", "description_too_long", {
           code: "description_too_long",
           params: { max: 10_000 },
         });
-      if (input.archived === false && props.restore === "fails")
+      }
+      if (input.archived === false && props.restore === "fails") {
         throw new Error("the disk is full");
+      }
       list(
         current.map((entry) =>
           entry.id === id
@@ -565,11 +573,12 @@ function Fixture(props: {
       const projectId = input.projectId as string;
       if (action === "addToProject") {
         // Its skills are given on the machine it is on, not from here.
-        if (projectId === "p-lab")
+        if (projectId === "p-lab") {
           throw new WireError("server", "that project is on another machine", {
             code: "remoteProject",
             params: {},
           });
+        }
         given = {
           ...given,
           [projectId]: [

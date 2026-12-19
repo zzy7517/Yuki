@@ -51,11 +51,12 @@ export interface PipeServer {
 /** The request a Node request is, in the shape the code answering it reads (`Request`). */
 function requestOf(incoming: IncomingMessage): Request {
   const headers = new Headers();
-  for (let at = 0; at < incoming.rawHeaders.length; at += 2)
+  for (let at = 0; at < incoming.rawHeaders.length; at += 2) {
     headers.append(
       incoming.rawHeaders[at] ?? "",
       incoming.rawHeaders[at + 1] ?? "",
     );
+  }
   const method = incoming.method;
   return new Request(
     `http://${headers.get("host") ?? "localhost"}${incoming.url ?? "/"}`,
@@ -107,8 +108,9 @@ export function servePipe(
         connection.send(addressed.frame);
         continue;
       }
-      if (deps.wire.state.subscriptions(id).includes(addressed.target))
+      if (deps.wire.state.subscriptions(id).includes(addressed.target)) {
         connection.send(addressed.frame);
+      }
     }
   });
 
@@ -125,8 +127,9 @@ export function servePipe(
           "defer",
         ),
         send: (frame: ServerFrame) => {
-          if (socket.readyState === WebSocket.OPEN)
+          if (socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify(frame));
+          }
         },
       },
       deps,
@@ -143,7 +146,9 @@ export function servePipe(
       });
     });
     const gone = (): void => {
-      if (connections.delete(id)) connection.close();
+      if (connections.delete(id)) {
+        connection.close();
+      }
     };
     socket.on("close", gone);
     socket.on("error", gone);
@@ -175,11 +180,15 @@ export function servePipe(
         );
         peer.destroy();
       };
-      if (pathname !== "/ws") return refuse(404, "Not Found");
+      if (pathname !== "/ws") {
+        return refuse(404, "Not Found");
+      }
       // Only the transport sees the upgrade: a host that guarded only its own routes would leave
       // the pipe open.
       const refused = options.authorize(requestOf(incoming));
-      if (refused !== undefined) return refuse(refused.status, "Unauthorized");
+      if (refused !== undefined) {
+        return refuse(refused.status, "Unauthorized");
+      }
       sockets.handleUpgrade(incoming, peer, head, (socket) => {
         sockets.emit("connection", socket, incoming);
       });
@@ -200,9 +209,13 @@ export function servePipe(
           return connections.size;
         },
         async stop(): Promise<void> {
-          for (const connection of connections.values()) connection.close();
+          for (const connection of connections.values()) {
+            connection.close();
+          }
           connections.clear();
-          for (const socket of sockets.clients) socket.close(1001);
+          for (const socket of sockets.clients) {
+            socket.close(1001);
+          }
           sockets.close();
           await new Promise<void>((done) => server.close(() => done()));
         },

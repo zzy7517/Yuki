@@ -101,9 +101,12 @@ function StandingMark(props: { standing: Standing }) {
         return "muted";
     }
   };
-  if (props.standing === "checking")
+  if (props.standing === "checking") {
     return <Spinner size={icon.sm} tone="muted" />;
-  if (props.standing === "never") return <StatusDot color={c().faint} />;
+  }
+  if (props.standing === "never") {
+    return <StatusDot color={c().faint} />;
+  }
   return (
     <StatusDot
       color={c()[tone()]}
@@ -178,7 +181,9 @@ export const updateChecking = signal(false);
 export async function checkForUpdates(
   host: ReturnType<typeof useHost>,
 ): Promise<void> {
-  if (untracked(updateChecking)) return;
+  if (untracked(updateChecking)) {
+    return;
+  }
   updateChecking.set(true);
   try {
     await host.action(() => host.checkUpgrade());
@@ -192,17 +197,23 @@ export async function checkForUpdates(
 export function UpdateSettings(props: { layout: Layout }) {
   const host = useHost();
   const c = colors();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const confirming = signal(false);
   const view = (): UpgradeCheckView | undefined => host.upgradeCheck();
-  const status = () => host.upgrade();
-  const standing = () => standingOf(view(), updateChecking(), status());
-  const commits = () => shownCommits(view());
-  const at = () => commitTime(view()?.commitAt ?? null);
+  const status = (): UpgradeStatusView | undefined => host.upgrade();
+  const standing = (): Standing =>
+    standingOf(view(), updateChecking(), status());
+  const commits = (): { listed: UpgradeCheckView["commits"]; more: number } =>
+    shownCommits(view());
+  const at = (): string => commitTime(view()?.commitAt ?? null);
   // Opened with nothing checked yet: asked for once. (The app looks on its own a minute after it
   // connects; a check that failed says why in the banner, and is asked for again by hand.)
-  if (untracked(host.upgradeCheck) === undefined && !untracked(updateChecking))
+  if (
+    untracked(host.upgradeCheck) === undefined &&
+    !untracked(updateChecking)
+  ) {
     void checkForUpdates(host);
+  }
   return (
     <View style={grow}>
       <SmoothScroll style={grow} scrollbar={false} testID="update-settings">

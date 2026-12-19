@@ -16,8 +16,10 @@ export function RemoveMember(props: {
   const host = useHost();
   const busy = signal(false);
   const error = signal("");
-  async function remove() {
-    if (busy()) return;
+  async function remove(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     error.set("");
     try {

@@ -32,7 +32,7 @@ export function Tabs<T extends string>(props: {
 }) {
   const c = colors();
   const skin = Skin();
-  const sidebar = () => props.variant === "sidebar";
+  const sidebar = (): boolean => props.variant === "sidebar";
   const roving = createRovingFocus<T>({
     orientation: props.variant === "sidebar" ? "vertical" : "horizontal",
     activeId: () => props.value,
@@ -74,7 +74,7 @@ export function Tabs<T extends string>(props: {
     >
       <Each of={props.options} key={(option) => option.value}>
         {(option) => {
-          const active = () => props.value === option().value;
+          const active = (): boolean => props.value === option().value;
           return (
             <View
               ref={(node) => roving.register(option().value, node)}
@@ -86,7 +86,9 @@ export function Tabs<T extends string>(props: {
                 disabled: option().disabled,
               }}
               onPress={() => {
-                if (!option().disabled) props.onChange(option().value);
+                if (!option().disabled) {
+                  props.onChange(option().value);
+                }
               }}
               hoverStyle={
                 sidebar() && !option().disabled
@@ -230,7 +232,7 @@ export function Segmented<T extends string>(props: {
     >
       <Each of={props.options} key={(option) => option.value}>
         {(option) => {
-          const active = () => props.value === option().value;
+          const active = (): boolean => props.value === option().value;
           return (
             <View
               ref={(node) => roving.register(option().value, node)}
@@ -242,7 +244,9 @@ export function Segmented<T extends string>(props: {
                 disabled: option().disabled,
               }}
               onPress={() => {
-                if (!option().disabled) props.onChange(option().value);
+                if (!option().disabled) {
+                  props.onChange(option().value);
+                }
               }}
               hoverStyle={
                 active() || option().disabled

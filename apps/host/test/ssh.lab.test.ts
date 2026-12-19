@@ -263,7 +263,9 @@ async function station(kept: { ours?: string; theirs?: string } = {}): Promise<{
       return found!;
     },
     halt: async () => {
-      if (halted) return;
+      if (halted) {
+        return;
+      }
       halted = true;
       await world.halt();
       rmSync(dir, { recursive: true, force: true });

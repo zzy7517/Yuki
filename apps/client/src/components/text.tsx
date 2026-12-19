@@ -47,16 +47,24 @@ export function Markdown(props: {
   // Its selection, for an editor that keeps the focus meanwhile (eta-editor/shown-selection).
   const self = {};
   takeShownCopies(self);
-  const code = () => ({ fontFamily: monoFontFamily(fonts()) });
+  const code = (): { fontFamily: string } => ({
+    fontFamily: monoFontFamily(fonts()),
+  });
   const base = props.dense
     ? { weight: weight.strong, space: 0, after: 0 }
     : { weight: compact() ? weight.strong : undefined, space: 16, after: 6 };
-  const variant = () =>
+  const variant = (): TextVariant =>
     props.variant ?? (props.dense || compact() ? "small" : "body");
   const body = () => type(variant());
   /** Where compact: a table's cells and a code block in the body's size, at its tight line. */
-  const fit = () => (compact() ? textStyle(body()) : {});
-  const heading = () => {
+  const fit = (): {} => (compact() ? textStyle(body()) : {});
+  const heading = (): {
+    fontSize: number;
+    lineHeight: number;
+    fontWeight: number | undefined;
+    marginTop: number;
+    marginBottom: number;
+  } => {
     const face = type(
       props.heading?.variant ?? (compact() ? variant() : "subtitle"),
     );
@@ -68,7 +76,8 @@ export function Markdown(props: {
       marginBottom: props.heading?.after ?? base.after,
     };
   };
-  const headings = () => props.compactHeadings || props.dense || compact();
+  const headings = (): boolean =>
+    props.compactHeadings || props.dense || compact();
   return (
     <TextView
       markdown={props.value}

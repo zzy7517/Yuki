@@ -61,9 +61,10 @@ export function AgentEditor(props: AgentEditorProps) {
   const tab = signal<AgentTab>("general");
   const step = signal<1 | 2>(1);
   const deleting = signal(false);
-  const title = () => saved?.name ?? localizedText("New agent", "新建智能体");
+  const title = (): string =>
+    saved?.name ?? localizedText("New agent", "新建智能体");
   /** Wide editors pin the row under the Instructions and Plugins tabs; the phone lists it after them. */
-  const pinned = () => !props.phone && tab() !== "general";
+  const pinned = (): boolean => !props.phone && tab() !== "general";
   function deleteRow() {
     return (
       <If when={canDelete()}>
@@ -95,7 +96,7 @@ export function AgentEditor(props: AgentEditorProps) {
     );
   }
 
-  const tabLabel = (value: AgentTab) =>
+  const tabLabel = (value: AgentTab): string =>
     value === "general" ? localizedText("General", "常规") : uiText(value);
   return (
     <Modal
@@ -422,7 +423,9 @@ export function AgentEditor(props: AgentEditorProps) {
           modalFocus
           overPhoneNavigation
           onClose={() => {
-            if (!busy()) deleting.set(false);
+            if (!busy()) {
+              deleting.set(false);
+            }
           }}
         >
           <View style={{ padding: space[16], gap: space[12] }}>

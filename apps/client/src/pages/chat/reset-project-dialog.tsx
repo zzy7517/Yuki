@@ -17,8 +17,12 @@ const topicsHeight = 160;
  */
 export function namedList(names: readonly string[]): string {
   const list = [...new Set(names.filter(Boolean))];
-  if (!list.length) return uiText("agent");
-  if (list.length === 1) return list[0]!;
+  if (!list.length) {
+    return uiText("agent");
+  }
+  if (list.length === 1) {
+    return list[0]!;
+  }
   const chinese = formatLocale() === "zh-CN";
   const last = list.pop()!;
   return `${list.join(chinese ? "、" : ", ")}${chinese ? " 和 " : " and "}${last}`;
@@ -33,7 +37,9 @@ export function resetRefusalText(
   problem: unknown,
   names: RefusalNames = {},
 ): string {
-  if (refusalCode(problem) !== "busy") return problemText(problem, names);
+  if (refusalCode(problem) !== "busy") {
+    return problemText(problem, names);
+  }
   const params =
     problem instanceof WireError ? problem.problem?.params : undefined;
   const chat =
@@ -67,9 +73,10 @@ export function ResetProjectDialog(props: {
 }) {
   const host = useHost();
   /** The agents by the names the list has (an agent the list has not is named by its id). */
-  const agents = () => props.agents.map((id) => host.agent(id)?.name ?? id);
-  const names = () => namedList(agents());
-  const name = (id: string) =>
+  const agents = (): string[] =>
+    props.agents.map((id): string => host.agent(id)?.name ?? id);
+  const names = (): string => namedList(agents());
+  const name = (id: string): string =>
     host.conversation(id)?.name ?? uiText("mainChat");
   const body = () => (
     <>
@@ -78,11 +85,7 @@ export function ResetProjectDialog(props: {
           ? uiText("resetAgentBody")
           : uiText(
               agents().length > 1 ? "resetProjectBodyMany" : "resetProjectBody",
-              {
-                ...(agents().length > 1
-                  ? { names: names() }
-                  : { name: names() }),
-              },
+              agents().length > 1 ? { names: names() } : { name: names() },
             )}
       </Label>
       <SmoothScroll style={{ maxHeight: topicsHeight }} scrollbar={false}>

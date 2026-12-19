@@ -44,20 +44,26 @@ export function RemoveMachine(props: {
     })
     .then(
       (result) => {
-        if (!alive) return;
+        if (!alive) {
+          return;
+        }
         preview.set(result);
         loading.set(false);
       },
       (failure: unknown) => {
-        if (!alive) return;
+        if (!alive) {
+          return;
+        }
         error.set(problemText(failure));
         loading.set(false);
       },
     );
 
-  const hasDependents = () => {
+  const hasDependents = (): boolean => {
     const p = preview();
-    if (!p) return false;
+    if (!p) {
+      return false;
+    }
     return (
       p.agents.length > 0 ||
       p.projects.length > 0 ||
@@ -67,8 +73,10 @@ export function RemoveMachine(props: {
     );
   };
 
-  async function remove() {
-    if (busy() || loading() || error()) return;
+  async function remove(): Promise<void> {
+    if (busy() || loading() || error()) {
+      return;
+    }
     busy.set(true);
     const result = await host.action(() =>
       host.call("machines", "remove", { machineId: props.item.id }),
@@ -89,7 +97,9 @@ export function RemoveMachine(props: {
       modalFocus
       overPhoneNavigation
       onClose={() => {
-        if (!busy()) props.onClose();
+        if (!busy()) {
+          props.onClose();
+        }
       }}
     >
       <View style={{ padding: space[16], gap: space[12] }}>

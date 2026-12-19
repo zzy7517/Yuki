@@ -32,20 +32,22 @@ const symbols = {
 
 export const nativeWindowControls = platform.os === "macos";
 
-export function trafficLightWidth(win?: WindowRef) {
-  if (!nativeWindowControls || !win || win.state()?.mode === "fullScreen")
+export function trafficLightWidth(win?: WindowRef): number {
+  if (!nativeWindowControls || !win || win.state()?.mode === "fullScreen") {
     return 0;
+  }
   // Keep the tools clear even before AppKit reports the title bar area.
   return win.titleBar().left || space[64];
 }
 
-export function trafficLightHeight(win?: WindowRef) {
-  if (!nativeWindowControls || !win || win.state()?.mode === "fullScreen")
+export function trafficLightHeight(win?: WindowRef): number {
+  if (!nativeWindowControls || !win || win.state()?.mode === "fullScreen") {
     return 0;
+  }
   return win.titleBar().height || control.lg;
 }
 
-export function needsWindowCaption(skin: PaletteId, win?: WindowRef) {
+export function needsWindowCaption(skin: PaletteId, win?: WindowRef): boolean {
   return classic(skin) || (Boolean(win) && !nativeWindowControls);
 }
 
@@ -75,12 +77,16 @@ export const WindowChrome = context<() => WindowChromeState>(
 // runtime crashes AppKit. A hidden title bar keeps its traffic lights, native
 // resizing and full-screen behavior while letting the app draw underneath.
 export function useDesktopFrame(): WindowRef | undefined {
-  if (!isAvailable) return undefined;
+  if (!isAvailable) {
+    return undefined;
+  }
   const win = currentWindow();
   effect(() => {
-    if (nativeWindowControls)
+    if (nativeWindowControls) {
       win.set({ titleBar: { style: "hidden", height: control.lg } });
-    else win.set({ frame: "none" });
+    } else {
+      win.set({ frame: "none" });
+    }
   });
   return win;
 }
@@ -92,8 +98,10 @@ export function desktopTranslucent(skin: PaletteId): boolean {
 export function useWindowBackdrop(
   win: WindowRef | undefined,
   translucent: () => boolean,
-) {
-  if (!win) return;
+): void {
+  if (!win) {
+    return;
+  }
   effect(() => {
     const glass = translucent();
     win.set({
@@ -107,7 +115,9 @@ export function chromeBackdrop(
   skin: PaletteId,
   enabled = true,
 ): Pick<ViewProps, "macos" | "windows"> {
-  if (!enabled || !desktopTranslucent(skin)) return {};
+  if (!enabled || !desktopTranslucent(skin)) {
+    return {};
+  }
   return {
     macos: {
       backdrop: {
@@ -136,8 +146,8 @@ export function WindowControls(props: { win: WindowRef }) {
   const text = useText();
   const c = colors();
   const skin = Skin();
-  const xp = () => skin() === "xp";
-  const restore = () => {
+  const xp = (): boolean => skin() === "xp";
+  const restore = (): boolean => {
     const mode = props.win.state()?.mode;
     return mode === "maximized" || mode === "fullScreen";
   };
@@ -145,7 +155,7 @@ export function WindowControls(props: { win: WindowRef }) {
     <View style={{ ...row, flexShrink: 0, gap: space[1] }}>
       <Each of={["minimize", "maximize", "close"] as const}>
         {(action) => {
-          const symbol = () =>
+          const symbol = (): "close" | "minimize" | "maximize" | "restore" =>
             action() === "maximize" && restore() ? "restore" : action();
           const label = () =>
             text(

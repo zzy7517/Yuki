@@ -292,13 +292,16 @@ export async function putBytes(
 ): Promise<string | undefined> {
   const looked = await link.command(sameSizeScript(remote, bytes.length));
   const there = afterFence(looked.stdout, FENCE);
-  if (looked.code === 0 && there[0] !== undefined && there[0] !== "absent")
+  if (looked.code === 0 && there[0] !== undefined && there[0] !== "absent") {
     return there[0];
+  }
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   const written = await writeThrough(link, remote, bytes, sha256);
   const checked =
     written.said === sha256 || written.said === `bytes=${bytes.length}`;
-  if (written.code !== 0 || !checked || written.path === "") return undefined;
+  if (written.code !== 0 || !checked || written.path === "") {
+    return undefined;
+  }
   return written.path;
 }
 
@@ -381,7 +384,9 @@ export class Deployer {
     const files = new Map<string, string>();
     for (const line of lines) {
       const read = /^file=(\S+) (size:\d+|[0-9a-f]{64})$/.exec(line);
-      if (read !== null) files.set(read[1]!, read[2]!);
+      if (read !== null) {
+        files.set(read[1]!, read[2]!);
+      }
     }
     return {
       os: (of("os") ?? "").toLowerCase(),
@@ -447,7 +452,9 @@ export class Deployer {
                 // both were left behind, by a daemon that died or by a restart of the machine
                 // (which may have given the number to another process). Taken away, and this build
                 // is started as on a machine that has no daemon.
-                if (!(error instanceof RemoteNoDaemon)) throw error;
+                if (!(error instanceof RemoteNoDaemon)) {
+                  throw error;
+                }
                 return null;
               },
             )
@@ -517,21 +524,23 @@ export class Deployer {
         await this.#gone(link, found.pid, note);
         running = null;
       }
-      if (running !== null)
+      if (running !== null) {
         throw new DeployFailure(
           "Another remote program of Yuki is running on the machine but does not answer, so this one was not started beside it.",
           "Log in to the machine and end the process named in the Details of the host, then connect again.",
         );
+      }
       link.deploying("uploading");
       const relayName = `${bundle.sha256}.relay.cjs`;
       const programName = `${bundle.sha256}.cjs`;
       if (
         isThere(machine, relayName, bundle.relaySha256, sizeOf(bundle.relay)) &&
         isThere(machine, programName, bundle.sha256, sizeOf(bundle.program))
-      )
+      ) {
         note(
           `this build (${bundle.sha256.slice(0, 12)}) is on the machine already`,
         );
+      }
       await this.#version(
         link,
         machine,
@@ -604,16 +613,18 @@ export class Deployer {
     link: LinkAccess,
     note: (line: string) => void,
   ): Promise<Node> {
-    if (machine.node !== null && nodeOk(machine.node.version))
+    if (machine.node !== null && nodeOk(machine.node.version)) {
       return {
         kind: "machine",
         word: shellQuote(machine.node.path),
         version: machine.node.version,
       };
-    if (machine.node !== null)
+    }
+    if (machine.node !== null) {
       note(
         `the Node on the machine's PATH is ${machine.node.version}, too old for the program`,
       );
+    }
     // The PATH of the login shell, where a version manager puts its Node.
     const asked = await link.command(Deployer.LOGIN_PROBE.join("\n"));
     const login = afterFence(asked.stdout, "@@yuki@@");
@@ -631,11 +642,12 @@ export class Deployer {
     // The one the host brings: for a machine a build is pinned for.
     const target = targetOf(machine.os, machine.arch, machine.libc);
     if (target === null) {
-      if (machine.libc === "musl")
+      if (machine.libc === "musl") {
         throw new DeployFailure(
           "The machine runs Linux on musl (as Alpine does), for which Yuki brings no Node.js, so its remote program cannot run there.",
           `Install Node.js ${MIN_NODE} or later on the machine (its own package will do), then connect again; its folders can be walked meanwhile.`,
         );
+      }
       throw new DeployFailure(
         `The machine has no Node.js that Yuki can use, and Yuki brings none for ${machine.os === "" ? "its system" : machine.os} on ${machine.arch === "" ? "its processor" : machine.arch}.`,
         `Install Node.js ${MIN_NODE} or later on the machine, then connect again; its folders can be walked meanwhile.`,
@@ -645,21 +657,24 @@ export class Deployer {
       machine.libc === "glibc" &&
       machine.glibc !== null &&
       !glibcOk(machine.glibc)
-    )
+    ) {
       throw new DeployFailure(
         `The machine's C library is glibc ${machine.glibc}, older than the ${MIN_GLIBC} that the Node.js Yuki brings needs.`,
         `Install Node.js ${MIN_NODE} or later on the machine, or update its system, then connect again.`,
       );
-    if (!machine.have.has("tar"))
+    }
+    if (!machine.have.has("tar")) {
       throw new DeployFailure(
         "The machine has no tar, which Yuki needs to unpack the Node.js it brings.",
         `Install tar on the machine, or Node.js ${MIN_NODE} or later, then connect again.`,
       );
-    if (machine.room !== null && machine.room < ROOM_NEEDED)
+    }
+    if (machine.room !== null && machine.room < ROOM_NEEDED) {
       throw new DeployFailure(
         "There is not enough room in the home directory on the machine for Node.js and Yuki's remote program.",
         "Free some space in the home directory on the machine, then connect again.",
       );
+    }
     const archiveKind: NodeKind = machine.have.has("xz") ? "tar.xz" : "tar.gz";
     note(
       `no Node.js ${MIN_NODE} or later on the machine: bringing nodejs.org's ${archiveKind} build for ${target}`,
@@ -765,10 +780,11 @@ export class Deployer {
       note(`${name} is there already`);
       return;
     }
-    if (machine.files.has(name))
+    if (machine.files.has(name)) {
       note(
         `${name} is there but not what it is named by (the machine says ${saidOf(machine, name)}): it is sent again`,
       );
+    }
     // What arrived is checked where it lay, before it is given the name: wrong, it is taken away.
     // The script's one line that matters is the first after the fence; the path follows it.
     const run = await writeThrough(link, remote, bytes, sha256);
@@ -852,17 +868,20 @@ export class Deployer {
       const asked = await link.command(
         `if [ -S ${at("run", "agent-1.sock")} ]; then printf 'up\\n'; fi`,
       );
-      if (asked.stdout.includes("up")) return;
+      if (asked.stdout.includes("up")) {
+        return;
+      }
       if (Date.now() > end) {
         const said = await link
           .command(
             `if [ -r ${at("logs", "daemon.out")} ]; then tail -n 12 ${at("logs", "daemon.out")}; else printf 'the daemon wrote nothing\\n'; fi`,
           )
           .catch(() => null);
-        if (said !== null)
+        if (said !== null) {
           link.note(
             `what the daemon said there (${said.code}): ${said.stdout.trim().slice(0, 600) || said.stderr.trim().slice(0, 300) || "nothing"}`,
           );
+        }
         throw new DeployFailure(
           "Yuki's remote program did not come up on the machine in time.",
           "Look at what is kept of the attempt in the Details of the host, then connect again.",
@@ -885,7 +904,9 @@ export class Deployer {
       const asked = await link.command(
         `if kill -0 ${pid} 2>/dev/null; then printf 'living\\n'; fi`,
       );
-      if (!asked.stdout.includes("living")) return;
+      if (!asked.stdout.includes("living")) {
+        return;
+      }
       if (Date.now() > end) {
         note(
           `the remote program there (pid ${pid}) did not stop in time: the new one is started anyway`,
@@ -908,7 +929,7 @@ export class Deployer {
     const script = `exec ${node.word} ${at("versions", `${sha256}.relay.cjs`)} connect --root ${at()}`;
     return await RemoteProgram.open(
       await link.stream(script),
-      { sha256, ...(this.#options.remote ?? {}) },
+      { sha256, ...this.#options.remote },
       this.sessions(hostId),
     );
   }
@@ -928,8 +949,9 @@ export class Deployer {
     const run = await link.command(script);
     for (const line of run.stdout
       .split("\n")
-      .filter((line) => line.startsWith("gone ")))
+      .filter((line) => line.startsWith("gone "))) {
       note(`took ${line.slice(5)} away, a build no longer run`);
+    }
   }
 }
 
@@ -938,7 +960,7 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
   const dist = join(root, "apps", "remote", "dist");
   let building: Promise<RemoteBundle> | undefined;
   return () => {
-    building ??= (async () => {
+    building ??= (async (): Promise<RemoteBundle> => {
       const read = (): RemoteBundle | null => {
         try {
           const parsed = JSON.parse(
@@ -979,11 +1001,12 @@ export function bundleOf(root: string): () => Promise<RemoteBundle> {
           ),
         );
         bundle = read();
-        if (bundle === null)
+        if (bundle === null) {
           throw new DeployFailure(
             "Yuki's remote program could not be built on this computer.",
             "Look at what is kept of the attempt in the Details of the host, then connect again.",
           );
+        }
       }
       return bundle;
     })();
@@ -1009,8 +1032,9 @@ function stale(dist: string, root: string): boolean {
     }
     for (const entry of entries) {
       const path = join(dir, entry.name);
-      if (entry.isDirectory()) most = Math.max(most, newest(path));
-      else if (/\.(ts|mts|cjs|mjs|json)$/.test(entry.name)) {
+      if (entry.isDirectory()) {
+        most = Math.max(most, newest(path));
+      } else if (/\.(ts|mts|cjs|mjs|json)$/.test(entry.name)) {
         try {
           most = Math.max(most, statSync(path).mtimeMs);
         } catch {
@@ -1027,7 +1051,8 @@ function stale(dist: string, root: string): boolean {
     "packages/reposcan/src",
     "packages/places/src",
     "packages/client-contracts/src",
-  ])
+  ]) {
     if (newest(join(root, part)) > built) return true;
+  }
   return false;
 }

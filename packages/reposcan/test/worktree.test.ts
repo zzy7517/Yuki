@@ -37,8 +37,9 @@ const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
 const dirs: string[] = [];
 
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /** A scratch directory, gone after the test. */
@@ -138,8 +139,9 @@ describe("a task's branch", () => {
     // The reading of that name, as the board reads a base that is a task's number.
     expect(taskNumberIn("yuki/task-12")).toBe(12);
     expect(taskNumberIn(" yuki/task-12 ")).toBe(12);
-    for (const other of ["yuki/task-12-x", "main", "#12", "yuki/task-"])
+    for (const other of ["yuki/task-12-x", "main", "#12", "yuki/task-"]) {
       expect(taskNumberIn(other)).toBeUndefined();
+    }
   });
 });
 
@@ -325,8 +327,9 @@ describe("a task's worktree", () => {
     );
     expect(noBase.said).toMatch(/invalid reference: no-such/);
     // Every name the branch could take is another's: the first of them is named.
-    for (const name of branchNames(9, "p1"))
+    for (const name of branchNames(9, "p1")) {
       execFileSync("git", ["-C", project, "branch", name]);
+    }
     expect(
       await sentenceOf(
         prepareWorktree(runner, { ...input, projectId: "p1", number: 9 }),
@@ -532,8 +535,9 @@ describe("a task's worktree", () => {
       ),
     ).toBe("Git did not answer in time.");
     // Every name taken: the first of them is named.
-    for (const name of branchNames(9, "p1"))
+    for (const name of branchNames(9, "p1")) {
       execFileSync("git", ["-C", project, "branch", name]);
+    }
     expect(
       await sentenceOf(
         prepareWorktree(host, { ...input, projectId: "p1", number: 9 }),
@@ -550,10 +554,11 @@ describe("a task's worktree", () => {
       number: 3,
       projectPath: join(project, ".git"),
     };
-    for (const build of ["host", "remote"] as const)
+    for (const build of ["host", "remote"] as const) {
       expect(await sentenceOf(prepareWorktree(runnerOf(build), inside))).toBe(
         "The project is not a git repository, so its tasks can only run in local mode.",
       );
+    }
     expect(worktreesOf(project)).toEqual([project]);
   });
 });

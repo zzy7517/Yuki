@@ -95,7 +95,9 @@ export function treeOf<T extends { path: string }>(
   const folders = new Map<string, FolderNode<T>>([["", root]]);
   for (const change of changes) {
     const parts = partsOf(change.path);
-    if (parts.length === 0) continue;
+    if (parts.length === 0) {
+      continue;
+    }
     let at = root;
     for (let depth = 0; depth < parts.length - 1; depth += 1) {
       const path = parts.slice(0, depth + 1).join("/");
@@ -123,8 +125,9 @@ export function treeOf<T extends { path: string }>(
         a.path.localeCompare(b.path, undefined, { sensitivity: "base" }),
     );
     let count = 0;
-    for (const child of node.children)
+    for (const child of node.children) {
       count += isFolder(child) ? finish(child) : 1;
+    }
     node.count = count;
     return count;
   };
@@ -141,7 +144,9 @@ export function baseName(path: string): string {
 export function changeCaption(path: string, repo = ""): string {
   const slash = path.lastIndexOf("/");
   const dir = slash > 0 ? path.slice(0, slash) : "";
-  if (!repo) return dir;
+  if (!repo) {
+    return dir;
+  }
   return dir ? `${repo}/${dir}` : repo;
 }
 
@@ -164,6 +169,8 @@ export function countsOf(change: { plus: number; minus: number }): {
 /** The files of a tree walk (shallow ones first) that match `query`, in the walk's own order. */
 export function filterFiles(files: readonly string[], query: string): string[] {
   const words = query.trim().toLowerCase();
-  if (words === "") return [...files];
+  if (words === "") {
+    return [...files];
+  }
   return files.filter((one) => one.toLowerCase().includes(words));
 }

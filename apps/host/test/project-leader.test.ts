@@ -257,8 +257,9 @@ describe("a project and its Leader", () => {
     const chatId = both[0]!.message.conversationId;
     world.client.wire.subscribe(`conversations.${chatId}`);
     expect(both[1]!.message.conversationId).toBe(chatId);
-    for (const one of both)
+    for (const one of both) {
       await world.settled(chatId, one.replies.at(-1)!.id, "done");
+    }
     expect(
       world
         .timeline(chatId)
@@ -508,11 +509,12 @@ describe("a project and its Leader", () => {
         [one.id, two.id].sort(),
       );
       expect(world.agents().map((agent) => agent.id)).toContain(ada.id);
-      for (const project of [one, two])
+      for (const project of [one, two]) {
         await world.call("projects", "setLeader", {
           projectId: project.id,
           agentId: bob.id,
         });
+      }
       await world.call("agents", "delete", { agentId: ada.id });
       expect(world.agents().map((agent) => agent.id)).toEqual([bob.id]);
       expect(projectOf(world, two.id)?.leaderAgentId).toBe(bob.id);
@@ -1482,7 +1484,9 @@ describe("one agent, one chat of a project at a time", () => {
     let turns = 0;
     const runtime = runtimeOf("claude", (turn) => {
       turns += 1;
-      if (!turn.input.includes("hold Ada")) return turn.say("ok");
+      if (!turn.input.includes("hold Ada")) {
+        return turn.say("ok");
+      }
       held += 1;
       return gate.turn(turn);
     });
@@ -1571,7 +1575,9 @@ describe("one agent, one chat of a project at a time", () => {
     });
     /** Let every turn but the last `keep` waiting ones go on. */
     const release = async (keep: number) => {
-      while (runs.waiting.length > keep) runs.waiting.shift()!();
+      while (runs.waiting.length > keep) {
+        runs.waiting.shift()!();
+      }
       await new Promise((resolve) => setTimeout(resolve, 40));
     };
     world = await World.start({ runtimes: registryOf(runtime) });
@@ -1615,8 +1621,9 @@ describe("one agent, one chat of a project at a time", () => {
     const after = runs;
     const again = await World.start({ runtimes: registryOf(runtime), dataDir });
     world = again;
-    for (const id of [main, other.id])
+    for (const id of [main, other.id]) {
       again.client.wire.subscribe(`conversations.${id}`);
+    }
     await until(
       () => after.told.includes("BRAVO"),
       "the first queued turn to start",
@@ -1732,12 +1739,13 @@ describe("what one chat cannot do to a context the others share", () => {
     expect(cleared.cleared).toBe(1);
     expect(sessions.instancesOf(project.id, ada.id)).toEqual([]);
     expect(sessions.instancesOf(project.id, bob.id)).toHaveLength(1);
-    for (const id of [main, other.id])
+    for (const id of [main, other.id]) {
       expect(
         world
           .timeline(id)
           .filter((row) => row.data.event === "context_cleared"),
       ).toHaveLength(1);
+    }
     // What comes next is told only what is said after the divider: neither chat's past, here
     // nor as background from the other one.
     const after = await world.send({

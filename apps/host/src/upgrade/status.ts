@@ -79,12 +79,16 @@ export function readUpgradeStatus(
   now: number = Date.now(),
 ): UpgradeStatusView | undefined {
   const stored = readStoredUpgradeStatus(dataDir);
-  if (stored === undefined) return undefined;
+  if (stored === undefined) {
+    return undefined;
+  }
   const { owner, pid, ...status } = stored;
   const writer = typeof pid === "number" ? pid : 0;
   const gone =
     writer === 0 ? now - status.startedAt > START_GRACE_MS : !alive(writer);
-  if (status.state !== "running" || !gone) return status;
+  if (status.state !== "running" || !gone) {
+    return status;
+  }
   return {
     ...status,
     state: "lost",
@@ -154,7 +158,9 @@ export class UpgradeStatusWriter {
   #flush(): void {
     clearTimeout(this.#timer);
     this.#timer = undefined;
-    if (this.#pending.length === 0) return;
+    if (this.#pending.length === 0) {
+      return;
+    }
     this.#status = {
       ...this.#status,
       log: [...this.#status.log, ...this.#pending].slice(-LOG_LINES),
@@ -165,10 +171,15 @@ export class UpgradeStatusWriter {
 
   /** A line of what was done, or of what a program said. */
   log(line: string): void {
-    if (this.#status.state !== "running") return;
+    if (this.#status.state !== "running") {
+      return;
+    }
     this.#pending.push(line.slice(0, 400));
-    if (this.#flushMs === 0) this.#flush();
-    else this.#timer ??= setTimeout(() => this.#flush(), this.#flushMs);
+    if (this.#flushMs === 0) {
+      this.#flush();
+    } else {
+      this.#timer ??= setTimeout(() => this.#flush(), this.#flushMs);
+    }
   }
 
   target(to: string): void {

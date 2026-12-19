@@ -340,7 +340,9 @@ export class UsageLedger {
     const cutoff30d = now - WINDOW_MS["30d"];
     const rows = this.#rowsSince(cutoff30d);
     const byProvider = new Map<string, Record<UsageWindow, UsageAccumulator>>();
-    const ensure = (provider: string) => {
+    const ensure = (
+      provider: string,
+    ): Record<"5h" | "24h" | "7d" | "30d", UsageAccumulator> => {
       let entry = byProvider.get(provider);
       if (entry === undefined) {
         entry = {
@@ -420,7 +422,9 @@ export class UsageLedger {
         conversationId,
       )
       .map(parseRawUsageRow);
-    if (rows.length === 0) return null;
+    if (rows.length === 0) {
+      return null;
+    }
 
     const totalAcc = new UsageAccumulator();
     const byMember = new Map<
@@ -463,7 +467,9 @@ export class UsageLedger {
       op(wire, "usage", "refreshPricing", async (): Promise<RefreshResult> => {
         const res = await this.#pricing.refresh(fetch, this.#now);
         wire.pushNow("usage");
-        if (res.ok) this.#onPricingChange?.();
+        if (res.ok) {
+          this.#onPricingChange?.();
+        }
         return res;
       }),
       op(wire, "usage", "setCustomPrice", (args): CustomModelPrice => {
@@ -502,7 +508,9 @@ export class UsageLedger {
           throw new Refusal("invalid_model", "model must not be empty");
         }
         const removed = this.deleteCustomPrice(provider, model);
-        if (removed) wire.pushNow("usage");
+        if (removed) {
+          wire.pushNow("usage");
+        }
         return { removed };
       }),
     ];
@@ -513,7 +521,9 @@ export class UsageLedger {
       this.prune();
       pruneTimer = setInterval(
         () => {
-          if (this.prune() > 0) wire.pushNow("usage");
+          if (this.prune() > 0) {
+            wire.pushNow("usage");
+          }
         },
         60 * 60 * 1000,
       );
@@ -521,8 +531,12 @@ export class UsageLedger {
     }
 
     return () => {
-      if (pruneTimer !== undefined) clearInterval(pruneTimer);
-      for (const off of offs) off();
+      if (pruneTimer !== undefined) {
+        clearInterval(pruneTimer);
+      }
+      for (const off of offs) {
+        off();
+      }
     };
   }
 }

@@ -32,11 +32,11 @@ interface Box {
   height: number;
 }
 
-const codeOf = (node: DocNode) =>
+const codeOf = (node: DocNode): string =>
   (node.content ?? []).map((child) => child.text ?? "").join("");
 
 /** The height of a code block's head row: its language, and the keys or Copy. */
-const headHeight = (theme: { face: TextTheme["face"] }) =>
+const headHeight = (theme: { face: TextTheme["face"] }): number =>
   theme.face("caption").line + 8;
 
 /**
@@ -72,7 +72,9 @@ export function codeBlock(): TextPlugin {
         }),
       ],
       paste(action, editor) {
-        if (action.kind !== "code") return false;
+        if (action.kind !== "code") {
+          return false;
+        }
         const text = normalizeNewlines(action.text).replace(/\n+$/, "");
         const session = editor.session;
         const here = session.resolve(session.selection.head ?? 0) as {
@@ -108,7 +110,14 @@ export function codeBlock(): TextPlugin {
   };
 }
 
-function foldStyles(theme: TextTheme) {
+function foldStyles(theme: TextTheme): {
+  codeBlock: { paddingTop: number };
+  "codeBlock[folded=true]": {
+    maxHeight: number;
+    overflow: "hidden";
+    paddingBottom: number;
+  };
+} {
   const small = theme.face("small");
   return {
     // Room for the head row above the code.
@@ -130,7 +139,7 @@ function CodeBlockChrome(props: { editor: EtaEditorHandle }) {
   const c = colors();
   const type = textFaces();
   const editor = props.editor;
-  const blocks = () => {
+  const blocks = (): { pos: number; node: DocNode; box: Box }[] => {
     editor.revision();
     editor.laidOut();
     return blocksOf(editor.doc(), "codeBlock").flatMap(({ pos, node }) => {
@@ -158,9 +167,10 @@ function CodeBlockChrome(props: { editor: EtaEditorHandle }) {
     <>
       <Each of={blocks()} key={(block) => String(block.pos)}>
         {(block) => {
-          const language = () => String(block().node.attrs?.language ?? "");
-          const folded = () => !!block().node.attrs?.folded;
-          const editable = () => editor.session.isEditable;
+          const language = (): string =>
+            String(block().node.attrs?.language ?? "");
+          const folded = (): boolean => !!block().node.attrs?.folded;
+          const editable = (): boolean => editor.session.isEditable;
           return (
             <>
               <View

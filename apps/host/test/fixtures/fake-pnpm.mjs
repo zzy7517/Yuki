@@ -60,7 +60,9 @@ appendFileSync(
   `${JSON.stringify({ args, cwd, head })}\n`,
 );
 const named = (file) => {
-  if (!existsSync(join(lab, file))) return false;
+  if (!existsSync(join(lab, file))) {
+    return false;
+  }
   const words = readFileSync(join(lab, file), "utf8").split(/\s+/);
   return words.includes("*") || words.includes(head);
 };
@@ -73,7 +75,9 @@ if (args[0] === "install") {
     process.exit(1);
   }
   for (;;) {
-    if (!existsSync(join(lab, "hold-install"))) break;
+    if (!existsSync(join(lab, "hold-install"))) {
+      break;
+    }
     await new Promise((done) => setTimeout(done, 50));
   }
   console.log("Lockfile is up to date, dependency tree already satisfied");
@@ -139,8 +143,9 @@ if (args[0] === "run" && args[1] === "serve") {
   const tsx = process.env.YUKI_LAB_TSX;
   // A host that is not the commit asked for: one from the lab's second clone.
   const checkoutAt = rest.indexOf("--checkout");
-  if (named("wrong-checkout") && checkoutAt >= 0)
+  if (named("wrong-checkout") && checkoutAt >= 0) {
     rest[checkoutAt + 1] = process.env.YUKI_LAB_OTHER;
+  }
   const dataDir = rest[rest.indexOf("--data-dir") + 1] ?? "";
   const host = spawn(
     process.execPath,
@@ -161,9 +166,10 @@ if (args[0] === "run" && args[1] === "serve") {
     process.on("SIGINT", () => undefined);
     process.on("SIGTERM", () => setTimeout(() => process.exit(143), 100));
     process.on("SIGHUP", () => process.exit(129));
-  } else
+  } else {
     for (const name of ["SIGINT", "SIGTERM", "SIGHUP"])
       process.on(name, () => host.kill(name));
+  }
   if (named("die-after-ready")) {
     setTimeout(() => {
       rmSync(join(lab, "die-after-ready"));

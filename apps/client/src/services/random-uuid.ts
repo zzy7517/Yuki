@@ -12,7 +12,9 @@
  */
 export function installRandomUUID(): void {
   try {
-    if (typeof crypto.randomUUID() === "string") return;
+    if (typeof crypto.randomUUID() === "string") {
+      return;
+    }
   } catch {
     // Not to be had here: it is made below.
   }

@@ -4,7 +4,7 @@ import { expect, open, test } from "nsh/test";
 // box and the send button, on a phone sheet and on the desktop's dialog alike.
 const context = "The import job needs a store before Friday";
 
-for (const width of [1440, 1024, 390])
+for (const width of [1440, 1024, 390]) {
   test(`at ${width}px the question dialog has the question, its context, the options and the answer box`, async () => {
     const app = await open("./fixtures/global-question.tsx", {
       width,
@@ -20,3 +20,4 @@ for (const width of [1440, 1024, 390])
     expect(app.shows("SQLite")).toBe(true);
     await app.waitFor("label:Your answer");
   });
+}

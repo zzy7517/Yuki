@@ -29,8 +29,9 @@ import {
 const dirs: string[] = [];
 
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /** A repository with one commit, as a project is. */
@@ -86,9 +87,10 @@ describe("a task's worktree on this machine", () => {
         root: join(dir, "data", "worktrees"),
       });
     } finally {
-      for (const [name, value] of Object.entries(before))
+      for (const [name, value] of Object.entries(before)) {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;
+      }
     }
     expect(made).toMatchObject({
       path: join(dir, "data", "worktrees", "task-1"),

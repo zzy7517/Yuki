@@ -28,7 +28,7 @@ export class Children {
   constructor(changed: () => void) {
     this.#changed = changed;
   }
-  get busy() {
+  get busy(): boolean {
     return [...this.#slots.values()].some(
       (child) => !child.agent || child.agent.info().state === "running",
     );
@@ -59,10 +59,13 @@ export class Children {
     cwd: string,
     model: string | null,
     task: string,
-  ) {
-    if (this.#closed) throw new Refusal("session_closed", "Session closed");
-    if (this.#slots.size >= 2)
+  ): Promise<`${string}-${string}-${string}-${string}-${string}`> {
+    if (this.#closed) {
+      throw new Refusal("session_closed", "Session closed");
+    }
+    if (this.#slots.size >= 2) {
       throw new Refusal("child_limit", "Close one of the two subagents first");
+    }
     const crew = createSubagents({
       cwd,
       maxRunning: 1,
@@ -80,10 +83,14 @@ export class Children {
             ? report.text.slice(0, 64000) + "…"
             : report.text,
       };
-      if (!this.#closed) this.#changed();
+      if (!this.#closed) {
+        this.#changed();
+      }
     });
     crew.onTask(() => {
-      if (!this.#closed) this.#changed();
+      if (!this.#closed) {
+        this.#changed();
+      }
     });
     this.#changed();
     try {
@@ -92,16 +99,21 @@ export class Children {
         task,
         ...(model ? { model } : {}),
       });
-      if (result.kind === "refused")
+      if (result.kind === "refused") {
         throw new Refusal(result.code, result.reason);
-      if (this.#closed) throw new Refusal("session_closed", "Session closed");
+      }
+      if (this.#closed) {
+        throw new Refusal("session_closed", "Session closed");
+      }
       slot.agent = result.agent;
       this.#changed();
       return id;
     } catch (error) {
       this.#slots.delete(id);
       await crew.close().catch(() => undefined);
-      if (!this.#closed) this.#changed();
+      if (!this.#closed) {
+        this.#changed();
+      }
       throw error;
     }
   }
@@ -111,22 +123,27 @@ export class Children {
     text: string | undefined,
     turn: number | undefined,
     share: (report: string) => Promise<void>,
-  ) {
+  ): Promise<void> {
     const child = this.#slots.get(id);
-    if (!child?.agent || this.#closed)
+    if (!child?.agent || this.#closed) {
       throw new Refusal("unknown_child", "Unknown subagent");
+    }
     switch (action) {
       case "send": {
-        if (!text?.trim() || text.length > 64000)
+        if (!text?.trim() || text.length > 64000) {
           throw new Refusal("bad_message", "Enter a follow-up");
+        }
         const sent = await child.agent.send(text);
-        if (sent.kind === "rejected") throw new Refusal(sent.code, sent.reason);
+        if (sent.kind === "rejected") {
+          throw new Refusal(sent.code, sent.reason);
+        }
         break;
       }
       case "stop": {
         const stopped = await child.agent.interrupt();
-        if (stopped.kind === "rejected")
+        if (stopped.kind === "rejected") {
           throw new Refusal(stopped.code, stopped.reason);
+        }
         break;
       }
       case "close":
@@ -136,16 +153,19 @@ export class Children {
         break;
       case "share": {
         const report = child.report;
-        if (!report || report.turn !== turn || child.shared === turn)
+        if (!report || report.turn !== turn || child.shared === turn) {
           throw new Refusal(
             "stale_report",
             "Choose the latest unshared report",
           );
+        }
         child.shared = turn;
         try {
           await share(formatReport(report));
         } catch (error) {
-          if (child.shared === turn) delete child.shared;
+          if (child.shared === turn) {
+            delete child.shared;
+          }
           throw error;
         }
         break;
@@ -153,9 +173,11 @@ export class Children {
       default:
         throw new Refusal("bad_action", "Unknown subagent action");
     }
-    if (!this.#closed) this.#changed();
+    if (!this.#closed) {
+      this.#changed();
+    }
   }
-  async close() {
+  async close(): Promise<void> {
     this.#closed = true;
     const pending = Array.from(this.#slots.values(), (child) =>
       child.crew.close(),

@@ -101,8 +101,10 @@ function Fixture() {
       ids: boolean;
       conversationId?: string;
     };
-    if (action === "setDefault") defaultId = data.agentId;
-    if (action === "runtimes")
+    if (action === "setDefault") {
+      defaultId = data.agentId;
+    }
+    if (action === "runtimes") {
       return {
         ids: ["claude", "codex"],
         runtimes: data.ids
@@ -116,7 +118,12 @@ function Fixture() {
               },
             ],
       } as T;
-    if (action === "add" && !data.conversationId && data.agentId === defaultId)
+    }
+    if (
+      action === "add" &&
+      !data.conversationId &&
+      data.agentId === defaultId
+    ) {
       account = {
         id: "a",
         agentId: defaultId,
@@ -134,6 +141,7 @@ function Fixture() {
         createdAt: 1,
         updatedAt: 1,
       };
+    }
     if (action === "pair" && account) {
       account = {
         ...account,
@@ -161,8 +169,9 @@ function Fixture() {
         lastReplyAt: Date.now(),
       };
     }
-    if (action === "setEnabled" && account)
+    if (action === "setEnabled" && account) {
       account = { ...account, replyError: "missing_scope" };
+    }
     publish();
     return {} as T;
   };

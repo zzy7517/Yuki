@@ -25,12 +25,16 @@ export function Dictation(props: {
     catalog.set(undefined);
     busy.set(false);
     note.set("");
-    return () => {
-      if (key) generation++;
+    return (): void => {
+      if (key) {
+        generation++;
+      }
     };
   });
-  async function run(source?: Catalog["sources"][number]) {
-    if (busy()) return;
+  async function run(source?: Catalog["sources"][number]): Promise<void> {
+    if (busy()) {
+      return;
+    }
     const token = generation;
     const target = {
       conversationId: props.conversationId,
@@ -45,7 +49,9 @@ export function Dictation(props: {
           filters: [{ name: "WAV", extensions: ["wav"] }],
         });
         const file = chosen[0]?.file;
-        if (!file || token !== generation) return;
+        if (!file || token !== generation) {
+          return;
+        }
         if (
           file.size > Math.min(catalog()!.maxAudioBytes, MAX_DICTATION_BYTES)
         ) {
@@ -56,7 +62,9 @@ export function Dictation(props: {
           "base64",
         );
       }
-      if (token !== generation) return;
+      if (token !== generation) {
+        return;
+      }
       const result = await host.call<DictationReply>(
         "conversations",
         "dictation",
@@ -66,25 +74,32 @@ export function Dictation(props: {
         },
         { timeoutMs: 95000 },
       );
-      if (token !== generation) return;
-      if (result.kind === "unsupported") note.set(result.reason);
-      else if (result.kind === "unavailable")
+      if (token !== generation) {
+        return;
+      }
+      if (result.kind === "unsupported") {
+        note.set(result.reason);
+      } else if (result.kind === "unavailable") {
         note.set(t("Cannot transcribe", "转写失败") + " · " + result.code);
-      else if ("text" in result) {
+      } else if ("text" in result) {
         props.insert(result.text);
         catalog.set(undefined);
       } else {
         catalog.set(result);
-        if (!result.sources.length)
+        if (!result.sources.length) {
           note.set(t("No recognizer available", "没有可用识别器"));
+        }
       }
     } catch {
-      if (token === generation)
+      if (token === generation) {
         note.set(
           t("Could not read recording or recognizer", "无法读取录音或识别器"),
         );
+      }
     } finally {
-      if (token === generation) busy.set(false);
+      if (token === generation) {
+        busy.set(false);
+      }
     }
   }
   return (
@@ -105,7 +120,9 @@ export function Dictation(props: {
             if (catalog()) {
               catalog.set(undefined);
               note.set("");
-            } else void run();
+            } else {
+              void run();
+            }
           }}
         />
         <Label variant="caption" tone="muted" style={{ flex: 1 }}>

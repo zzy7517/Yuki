@@ -29,10 +29,11 @@ const openOn = (
   });
 /** Fails naming the skin and the row, where a row is missing (or still listed). */
 function row(app: Opened, selector: string, skin: string, there: boolean) {
-  if (app.shows(selector) !== there)
+  if (app.shows(selector) !== there) {
     throw new Error(
       `${skin}: ${selector} is ${there ? "missing" : "still listed"}`,
     );
+  }
 }
 
 /** The tree's rows on the Leader version's host, wherever the layout and the skin draw them. */
@@ -53,8 +54,9 @@ async function assertTree(
     "On B only",
     "api",
     "bare",
-  ])
+  ]) {
     row(app, at(`label:${name}`), skin, true);
+  }
   // The main chat is the project's row: it is not listed again under its own title.
   row(app, at("label:site main"), skin, false);
   // The open topic's own row is selected, not its project's.
@@ -78,13 +80,15 @@ async function assertTree(
   }
   // The page: who answers, as a button to the project's settings; the panel, where it stands open.
   expect(app.accessibility("role:button[Leader: Ada]")?.role).toBe("button");
-  if (panelOpen) expect(app.texts()).toContain("Agents that took part");
+  if (panelOpen) {
+    expect(app.texts()).toContain("Agents that took part");
+  }
 }
 
 for (const [layout, width] of [
   ["desktop", 1440],
   ["tablet", 1024],
-] as const)
+] as const) {
   for (const skin of paletteIds) {
     // A classic skin keeps its explorer sidebar at every width; a modern one has the sidebar on
     // the desktop only (the tablet draws the list in the page).
@@ -110,6 +114,7 @@ for (const [layout, width] of [
       app.dispose();
     });
   }
+}
 
 test("on a phone every skin's list is the same run of rows, and the chat page names who answers", async () => {
   for (const skin of paletteIds) {
@@ -131,10 +136,17 @@ test("on a phone every skin's list is the same run of rows, and the chat page na
       "On B only",
       "api",
       "bare",
-    ])
+    ]) {
       row(app, `label:${name}`, skin, true);
-    for (const name of ["site main", "Fold site", "gone", "New topic in site"])
+    }
+    for (const name of [
+      "site main",
+      "Fold site",
+      "gone",
+      "New topic in site",
+    ]) {
       row(app, `label:${name}`, skin, false);
+    }
     // The main chat's page names the Leader.
     await app.press("label:site");
     await app.waitFor("text:Looking at it now.");
@@ -154,8 +166,9 @@ test("every skin's sidebar, folded to its rail, still lists each project as a ro
     // The project's row is its main chat (selected while it is open), not the chat's title; the
     // topics are rows under it; a project with no chat yet is a row.
     row(app, `${side}label:site main`, skin, false);
-    for (const name of ["Pricing page", "On B only", "api"])
+    for (const name of ["Pricing page", "On B only", "api"]) {
       row(app, `${side}label:${name}`, skin, true);
+    }
     // The project's menu is had from its row in the rail.
     await app.rightClick(`${side}label:site`);
     await app.waitFor("label:Project settings…");

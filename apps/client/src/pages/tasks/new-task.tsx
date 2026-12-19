@@ -41,7 +41,7 @@ export function NewTask(props: {
   projectId?: string;
   onOpen: (id: string) => void;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const type = textFaces();
@@ -61,13 +61,13 @@ export function NewTask(props: {
       .filter((item) => item.kind === "project" && !item.archived)
       .sort((a, b) => a.name.localeCompare(b.name));
   // A free chat may own a task without supplying its execution directory.
-  const isFree = (id: string) =>
+  const isFree = (id: string): boolean =>
     host.projects().some((p) => p.id === id && p.kind === "agent_home");
   const groups = () => [
     ...taskGroups(host.conversations(), pickedProject() || undefined),
     ...taskFreeChats(host.conversations(), isFree),
   ];
-  const chosenConversation = () =>
+  const chosenConversation = (): string =>
     groups().some((entry) => entry.id === conversation()) ? conversation() : "";
   const selectedParent = () =>
     parent() ? host.tasks().find((task) => task.id === parent()) : undefined;
@@ -77,7 +77,7 @@ export function NewTask(props: {
       ? host.conversations().find((entry) => entry.id === chosenId)
       : undefined;
   };
-  const shownProjectId = () => {
+  const shownProjectId = (): string => {
     const conv = host
       .conversations()
       .find((entry) => entry.id === chosenConversation());
@@ -85,20 +85,24 @@ export function NewTask(props: {
       const found = host
         .projects()
         .find((entry) => entry.id === conv.projectId);
-      if (found && found.kind !== "agent_home") return found.id;
+      if (found && found.kind !== "agent_home") {
+        return found.id;
+      }
     }
     return pickedProject();
   };
-  const free = () => isFree(effectiveGroup()?.projectId ?? "");
+  const free = (): boolean => isFree(effectiveGroup()?.projectId ?? "");
   const directories = createDirectoryChoice(
     () => host.projects().find((p) => p.id === shownProjectId()),
     () => (free() ? undefined : effectiveGroup()?.directoryIds),
   );
-  const projectMachineId = () => {
+  const projectMachineId = (): string | undefined => {
     const projectId = free()
       ? (selectedParent()?.projectId ?? shownProjectId())
       : (effectiveGroup()?.projectId ?? (shownProjectId() || undefined));
-    if (!projectId) return undefined;
+    if (!projectId) {
+      return undefined;
+    }
     const found = host.projects().find((entry) => entry.id === projectId);
     return found && found.kind !== "agent_home" ? found.machineId : undefined;
   };
@@ -111,11 +115,12 @@ export function NewTask(props: {
         agentAllowedOnMachine(entry, machineId, host.primaryId()),
       );
   };
-  const executor = () => {
+  const executor = (): string => {
     const candidates = eligiblePeople();
     const picked = agent();
-    if (picked && candidates.some((entry) => entry.id === picked))
+    if (picked && candidates.some((entry) => entry.id === picked)) {
       return picked;
+    }
     if (free()) {
       const bound = leaderOf(effectiveGroup() ?? { stewardId: null });
       return !picked && bound && candidates.some((one) => one.id === bound)
@@ -133,7 +138,7 @@ export function NewTask(props: {
           task.status !== "cancelled" &&
           (!pickedProject() || task.projectId === pickedProject()),
       );
-  const titleOf = (id: string) =>
+  const titleOf = (id: string): string =>
     host.tasks().find((task) => task.id === id)?.title ?? "";
   const description = createDescription({
     text: "",
@@ -143,41 +148,62 @@ export function NewTask(props: {
    * A property's box: one line for its value, filling the row so every box lines up under the
    * last, as the title and the description do.
    */
-  const box = () => ({
+  const box = (): {
+    height: 32 | 44;
+    flexGrow: number;
+    flexShrink: number;
+    minWidth: number;
+  } => ({
     height: props.phone ? control.touch : control.lg,
     flexGrow: 1,
     flexShrink: 1,
     minWidth: 0,
   });
-  const ready = () =>
+  const ready = (): boolean =>
     (!!parent() || directories.valid()) &&
     (!free() || !!parent() || !!shownProjectId()) &&
     !!title().trim() &&
     !!executor() &&
     !busy() &&
     !description.tooLong();
-  function selectConversation(id: string) {
+  function selectConversation(id: string): void {
     conversation.set(id);
-    if (free()) agent.set("");
-    if (!id) return;
+    if (free()) {
+      agent.set("");
+    }
+    if (!id) {
+      return;
+    }
     const item = host.conversations().find((entry) => entry.id === id);
-    if (!item) return;
+    if (!item) {
+      return;
+    }
     const found = host.projects().find((entry) => entry.id === item.projectId);
-    if (found && found.kind !== "agent_home") pickedProject.set(found.id);
+    if (found && found.kind !== "agent_home") {
+      pickedProject.set(found.id);
+    }
   }
-  function selectProject(id: string) {
+  function selectProject(id: string): void {
     pickedProject.set(id);
     const current = chosenConversation();
-    if (!current) return;
+    if (!current) {
+      return;
+    }
     const conv = host.conversations().find((entry) => entry.id === current);
-    if (conv && !free() && conv.projectId !== id) conversation.set("");
+    if (conv && !free() && conv.projectId !== id) {
+      conversation.set("");
+    }
   }
-  function clearProject() {
+  function clearProject(): void {
     pickedProject.set("");
-    if (!free()) conversation.set("");
+    if (!free()) {
+      conversation.set("");
+    }
   }
-  async function save() {
-    if (!ready()) return;
+  async function save(): Promise<void> {
+    if (!ready()) {
+      return;
+    }
     busy.set(true);
     const text = description.read();
     const pending = description.pendingFiles();
@@ -219,9 +245,9 @@ export function NewTask(props: {
       props.onOpen(made.id);
     }
   }
-  const projectName = () =>
+  const projectName = (): string =>
     projects().find((entry) => entry.id === shownProjectId())?.name ?? "";
-  const groupName = () =>
+  const groupName = (): string =>
     groups().find((entry) => entry.id === chosenConversation())?.name ?? "";
   return (
     <Modal
@@ -453,7 +479,10 @@ export function NewTask(props: {
 }
 
 /** A property: its name, then the box that opens its menu on the value. */
-function NewTaskRow(props: { label: string; children: JSX.Element }) {
+function NewTaskRow(props: {
+  label: string;
+  children: JSX.Element;
+}): JSX.Element {
   return (
     <View
       style={{ ...row, alignItems: "center", gap: space[12], width: "100%" }}

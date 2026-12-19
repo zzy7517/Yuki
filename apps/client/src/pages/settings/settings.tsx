@@ -59,8 +59,9 @@ export function Settings(
   const host = useHost();
   const c = colors();
   const chrome = WindowChrome();
-  if (props.layout === "desktop")
+  if (props.layout === "desktop") {
     createDismissable({ onDismiss: props.onClose });
+  }
   const text = useText();
   const sectionTitle = (name: SettingsSection) =>
     text(sections.find(([key]) => key === name)![2]);
@@ -70,26 +71,26 @@ export function Settings(
       : props.initial,
   );
   const agent = signal<string | undefined>(undefined);
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const { machines, runtimes, summary } = useSettingsOverview(
     () => onlyMode(props.paletteId) ?? props.theme,
   );
   const agentsLoad = useLoadState({ targets: () => ["agents"] });
-  const sectionCount = (name: SettingsSection) =>
+  const sectionCount = (name: SettingsSection): number | undefined =>
     (name === "Agents" ? host.people().length : undefined) || undefined;
-  const sectionHint = (name: SettingsSection) =>
+  const sectionHint = (name: SettingsSection): string | undefined =>
     name === "Runtimes" ? uiText("runtimesHint") : undefined;
   /** Panes that draw their own header instead of the section header. */
-  const ownHeader = (name: SettingsSection) =>
+  const ownHeader = (name: SettingsSection): boolean =>
     name === "Machines" ||
     name === "SSH hosts" ||
     name === "Messaging" ||
     name === "MCP servers" ||
     name === "Skills";
   /** The phone and the tablet page draw the section header's row and buttons 28px tall. */
-  const tall = () => phone() || props.layout === "tablet";
-  const actionSize = () => (tall() ? 28 : undefined);
-  const actionStyle = () =>
+  const tall = (): boolean => phone() || props.layout === "tablet";
+  const actionSize = (): 28 | undefined => (tall() ? 28 : undefined);
+  const actionStyle = (): { paddingHorizontal: 12; gap: 4 } | undefined =>
     tall() ? { paddingHorizontal: space[12], gap: space[4] } : undefined;
   const actions = (name: SettingsSection) => (
     <>
@@ -175,7 +176,7 @@ export function Settings(
                           {
                             label: uiText("newAgent"),
                             icon: "plus",
-                            onPress: () => agent.set("new"),
+                            onPress: (): void => agent.set("new"),
                           },
                         ],
                       }}
@@ -288,7 +289,7 @@ export function Settings(
             }}
             onTemplates={
               props.onTemplates &&
-              (() => {
+              ((): void => {
                 agent.set(undefined);
                 props.onTemplates?.();
               })

@@ -84,7 +84,7 @@ export function ServerForm(props: {
   existing?: McpServerView;
   onClose: () => void;
   onRemove?: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const existing = props.existing;
   const draft = signal<Draft>(
@@ -96,14 +96,17 @@ export function ServerForm(props: {
   const saving = signal(false);
   /** The name was typed, and no longer follows what starts the server. */
   const named = signal(draft().name.trim() !== "");
-  const formHeight = () =>
+  const formHeight = (): number =>
     Math.min(dialogWidth.lg, windowSize().height - space[64] * 2) -
     (props.phone ? footerRoomPhone : footerRoom);
-  const stdio = () => draft().transport === "stdio";
+  const stdio = (): boolean => draft().transport === "stdio";
   const fonts = Fonts();
   const c = colors();
-  const mono = () => ({ fontFamily: monoFontFamily(fonts()) });
-  const taken = () => props.taken.filter((name) => name !== existing?.name);
+  const mono = (): { fontFamily: string } => ({
+    fontFamily: monoFontFamily(fonts()),
+  });
+  const taken = (): string[] =>
+    props.taken.filter((name): boolean => name !== existing?.name);
   /** The line a required value is missing from, while the editor says so. */
   const missing = (): KeyValue | undefined =>
     problem() === "required" ? needed(draft()) : undefined;
@@ -114,12 +117,13 @@ export function ServerForm(props: {
   /** What starts the server was written: a name nobody typed follows it. */
   const setLaunch = (patch: Partial<Draft>): void => {
     const next = { ...draft(), ...patch };
-    if (!named())
+    if (!named()) {
       next.name = suggestName(
         next.transport === "stdio"
           ? [next.command, next.args].join(" ")
           : next.url,
       );
+    }
     draft.set(next);
   };
   const setRows = (kind: "env" | "headers", rows: KeyValue[]): void => {
@@ -134,15 +138,19 @@ export function ServerForm(props: {
     return ones.length === 0 ? undefined : ones;
   };
   const switchTo = (next: "form" | "json"): void => {
-    if (next === mode()) return;
+    if (next === mode()) {
+      return;
+    }
     // A new server nothing was written of yet starts blank, for what is pasted into it.
-    if (next === "json")
+    if (next === "json") {
       json.set(
         existing === undefined && untouched(draft()) ? "" : jsonOf(draft()),
       );
-    else {
+    } else {
       const ones = checkJson();
-      if (ones === undefined) return;
+      if (ones === undefined) {
+        return;
+      }
       // What the JSON does not hold is as the form had it: who it is given to, whether it is
       // on, what it is for.
       const before = draft();
@@ -193,10 +201,14 @@ export function ServerForm(props: {
   };
 
   async function save(): Promise<void> {
-    if (saving()) return;
+    if (saving()) {
+      return;
+    }
     if (mode() === "json") {
       const ones = toAdd();
-      if (ones === undefined) return;
+      if (ones === undefined) {
+        return;
+      }
       saving.set(true);
       try {
         for (const [at, one] of ones.entries()) {
@@ -236,13 +248,17 @@ export function ServerForm(props: {
       found ??
         (clash ? "taken" : needed(now) === undefined ? undefined : "required"),
     );
-    if (problem() !== undefined) return;
+    if (problem() !== undefined) {
+      return;
+    }
     saving.set(true);
     try {
       const body = addOf(now);
-      if (existing)
+      if (existing) {
         await host.call("mcp", "update", { id: existing.id, ...body });
-      else await host.call("mcp", "add", body);
+      } else {
+        await host.call("mcp", "add", body);
+      }
       props.onClose();
     } catch (error) {
       showToast({ title: problemDetail(error) });
@@ -402,8 +418,8 @@ export function ServerForm(props: {
     </View>
   );
 
-  const counts = () => read().length;
-  const one = () => draft();
+  const counts = (): number => read().length;
+  const one = (): Draft => draft();
   /** Where the saved values stay, said under the form; off a phone, beside what it presses. */
   const hint = (): JSX.Element => (
     <Label
@@ -497,7 +513,7 @@ export function ServerForm(props: {
 }
 
 /** A field with its name over it: the name stays once the field is filled. */
-function Named(props: { name: string; children: JSX.Element }) {
+function Named(props: { name: string; children: JSX.Element }): JSX.Element {
   return (
     <View style={{ gap: space[4] }}>
       <Label variant="caption">{props.name}</Label>
@@ -507,7 +523,7 @@ function Named(props: { name: string; children: JSX.Element }) {
 }
 
 /** The line a value the server cannot run without is still missing from. */
-function MissingValue(props: { row: KeyValue | undefined }) {
+function MissingValue(props: { row: KeyValue | undefined }): JSX.Element {
   return (
     <If when={props.row}>
       {(row) => (
@@ -530,14 +546,15 @@ export function KeyValueEditor(props: {
   label: string;
   rows: readonly KeyValue[];
   onChange: (rows: KeyValue[]) => void;
-}) {
+}): JSX.Element {
   const edit = (at: number, patch: Partial<KeyValue>): void => {
     const next = props.rows.map((one, index) =>
       index === at ? { ...one, ...patch } : { ...one },
     );
     const last = next[next.length - 1];
-    if (last === undefined || last.name !== "" || last.value !== "")
+    if (last === undefined || last.name !== "" || last.value !== "") {
       next.push(noLine());
+    }
     props.onChange(next);
   };
   const remove = (at: number): void => {
@@ -545,13 +562,15 @@ export function KeyValueEditor(props: {
     props.onChange(next.length === 0 ? [noLine()] : next);
   };
   const fonts = Fonts();
-  const mono = () => ({ fontFamily: monoFontFamily(fonts()) });
+  const mono = (): { fontFamily: string } => ({
+    fontFamily: monoFontFamily(fonts()),
+  });
   return (
     <View style={{ gap: space[4] }}>
       <Label variant="caption">{props.label}</Label>
       <Each of={props.rows} key={(one) => one.id}>
         {(one) => {
-          const at = () =>
+          const at = (): number =>
             props.rows.findIndex((other) => other.id === one().id);
           return (
             <View style={{ ...row, gap: space[4], alignItems: "center" }}>

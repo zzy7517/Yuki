@@ -37,11 +37,13 @@ export function TaskSettings() {
   const host = useHost();
   const layout = Screen();
   const saving = signal(false);
-  const reacting = () =>
+  const reacting = (): boolean =>
     host.section<TaskBoardSettings>("tasks", "settings")?.reactToResults ===
     true;
-  async function setReacting(value: boolean) {
-    if (saving()) return;
+  async function setReacting(value: boolean): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     await host.action(() =>
       host.call("tasks", "setSettings", { reactToResults: value }),
@@ -50,22 +52,26 @@ export function TaskSettings() {
   }
   // Whether an agent's proposal becomes a task at once: the user's standing yes to what a draft
   // would otherwise ask them (`tasks.createTasksDirectly`).
-  const creatingDirectly = () =>
+  const creatingDirectly = (): boolean =>
     host.section<TaskBoardSettings>("tasks", "settings")
       ?.createTasksDirectly === true;
-  async function setCreatingDirectly(value: boolean) {
-    if (saving()) return;
+  async function setCreatingDirectly(value: boolean): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     await host.action(() =>
       host.call("tasks", "setSettings", { createTasksDirectly: value }),
     );
     saving.set(false);
   }
-  const autoAnswer = () =>
+  const autoAnswer = (): boolean =>
     host.section<TaskBoardSettings>("tasks", "settings")?.autoAnswerAsks ??
     false;
-  async function setAutoAnswer(value: boolean) {
-    if (saving()) return;
+  async function setAutoAnswer(value: boolean): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     await host.action(() =>
       host.call("tasks", "setSettings", { autoAnswerAsks: value }),
@@ -78,8 +84,10 @@ export function TaskSettings() {
       minutes: TASK_DRAFT_TIMEOUT_MINUTES.default,
       action: "discard",
     };
-  async function saveTimeout(change: Partial<TaskDraftTimeout>) {
-    if (saving()) return;
+  async function saveTimeout(change: Partial<TaskDraftTimeout>): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     await host.action(() =>
       host.call("tasks", "setSettings", { draftTimeout: change }),
@@ -93,7 +101,7 @@ export function TaskSettings() {
     min: TASK_DRAFT_TIMEOUT_MINUTES.min,
     max: TASK_DRAFT_TIMEOUT_MINUTES.max,
   };
-  async function commitMinutes() {
+  async function commitMinutes(): Promise<void> {
     const text = (typed() ?? "").trim();
     typed.set(undefined);
     if (text === "") {
@@ -106,9 +114,11 @@ export function TaskSettings() {
       return;
     }
     minutesInvalid.set(false);
-    if (value !== timeout().minutes) await saveTimeout({ minutes: value });
+    if (value !== timeout().minutes) {
+      await saveTimeout({ minutes: value });
+    }
   }
-  const actionLabel = (action: TaskDraftTimeout["action"]) =>
+  const actionLabel = (action: TaskDraftTimeout["action"]): string =>
     uiText(action === "accept" ? "draftTimeoutAccept" : "draftTimeoutDiscard");
   const minutesStyle = () => ({
     ...settingFieldStyle(minutesWidth, minutesInvalid()),
@@ -227,8 +237,9 @@ export function TaskSettings() {
                     label={actionLabel(choice())}
                     checked={choice() === timeout().action}
                     onSelect={() => {
-                      if (choice() !== timeout().action)
+                      if (choice() !== timeout().action) {
                         void saveTimeout({ action: choice() });
+                      }
                     }}
                   />
                 )}

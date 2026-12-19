@@ -40,13 +40,15 @@ export function BoardCard(props: {
   const host = useHost();
   const c = colors();
   const gesture = props.drag.gesture(props.task.id, props.task.status);
-  const landing = () => props.drag.landed() === props.task.id;
+  const landing = (): boolean => props.drag.landed() === props.task.id;
   const rest = createMotion({
     initial: landing() ? { scale: motion.lift.scale } : undefined,
   });
   effect(() => {
     const id = props.drag.landed();
-    if (id !== props.task.id) return;
+    if (id !== props.task.id) {
+      return;
+    }
     if (reduceMotion()) {
       props.drag.clearLanded(id);
       return;
@@ -60,43 +62,52 @@ export function BoardCard(props: {
       .then(() => props.drag.clearLanded(id));
   });
   cleanup(() => rest.stop());
-  const parent = () =>
+  const parent = (): BoardTaskView | undefined =>
     host.tasks().find((task) => task.id === props.task.parentId);
-  const children = () =>
+  const children = (): BoardTaskView[] =>
     host
       .tasks()
       .filter((task) => task.parentId === props.task.id)
       .sort((a, b) => a.number - b.number);
-  const tablet = () => props.layout === "tablet";
+  const tablet = (): boolean => props.layout === "tablet";
   /** The pointer holds this card off the board: it is held a little bigger, on a deeper shadow,
    * comes up over `motion.lift.up` and lands where it was dropped over `motion.lift.down`. With
    * less motion asked for it is simply the card, dimmed, as before. */
-  const lifted = () => props.drag.active() === props.task.id;
-  const lift = () => lifted() && !reduceMotion();
-  const isParent = () => !!props.task.subtasks?.total;
+  const lifted = (): boolean => props.drag.active() === props.task.id;
+  const lift = (): boolean => lifted() && !reduceMotion();
+  const isParent = (): boolean => !!props.task.subtasks?.total;
   /** The stacked look of a parent card, on desktop only. */
-  const stacked = () => isParent() && !tablet();
+  const stacked = (): boolean => isParent() && !tablet();
   const cancelled = () =>
     props.task.status === "blocked"
       ? props.task.waitingOn?.find(
           (edge) => edge.state === "cancelled" && edge.via === null,
         )
       : undefined;
-  const footer = () => {
+  const footer = (): string => {
     const task = props.task;
     const dependents = dependentsOf(task, host.tasks()).length;
-    if (task.status === "done" || task.status === "cancelled")
+    if (task.status === "done" || task.status === "cancelled") {
       return taskDay(task.updatedAt);
-    if (task.status === "in_review" && dependents)
+    }
+    if (task.status === "in_review" && dependents) {
       return uiText("taskLetGo", { count: dependents });
-    if (dependents)
+    }
+    if (dependents) {
       return uiText(dependents === 1 ? "taskUnlocks" : "taskUnlocksMany", {
         count: dependents,
       });
+    }
     return taskTime(task);
   };
-  const summary = () => {
-    const counts = (status: BoardTaskStatus) =>
+  const summary = (): readonly [
+    readonly ["taskCountDone", number],
+    readonly ["taskCountInReview", number],
+    readonly ["taskCountRunning", number],
+    readonly ["taskCountWaiting", number],
+    readonly ["taskCountBlocked", number],
+  ] => {
+    const counts = (status: BoardTaskStatus): number =>
       children().filter((task) => task.status === status).length;
     return [
       ["taskCountDone", counts("done")],
@@ -106,7 +117,7 @@ export function BoardCard(props: {
       ["taskCountBlocked", tablet() ? 0 : counts("blocked")],
     ] as const;
   };
-  const nowThen = () => {
+  const nowThen = (): string => {
     const now = children().find((task) => task.status === "in_progress");
     const next = children().find((task) => task.status === "todo");
     return [
@@ -116,16 +127,17 @@ export function BoardCard(props: {
       .filter(Boolean)
       .join(" · ");
   };
-  async function startNow() {
+  async function startNow(): Promise<void> {
     const edges = (props.task.waitingOn ?? []).filter(
       (edge) => edge.state === "cancelled" && edge.via === null,
     );
     await host.action(async () => {
-      for (const edge of edges)
+      for (const edge of edges) {
         await host.call("tasks", "removeDependency", {
           taskId: props.task.id,
           dependsOn: edge.taskId,
         });
+      }
     });
   }
   return (

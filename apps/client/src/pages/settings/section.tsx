@@ -39,7 +39,10 @@ export interface EntityStatus {
 }
 
 /** The 100px status lane of an entity row: a 6px square and a short label. */
-export function StatusLane(props: { status?: EntityStatus; width?: number }) {
+export function StatusLane(props: {
+  status?: EntityStatus;
+  width?: number;
+}): JSX.Element {
   return (
     <View
       style={{
@@ -69,7 +72,7 @@ export function StatusLane(props: { status?: EntityStatus; width?: number }) {
 }
 
 /** The phone's status line under an entity's name: a 6px square and a short label. */
-export function StatusLine(props: { status: EntityStatus }) {
+export function StatusLine(props: { status: EntityStatus }): JSX.Element {
   return (
     <View style={{ ...row, height: space[16], gap: space[4], flexShrink: 0 }}>
       <StatusDot
@@ -116,11 +119,11 @@ export function EntityRow(props: {
   controlRef?: (node: ViewRef) => void;
   /** Read instead of the title, when the row says more than its name. */
   accessibilityLabel?: string;
-}) {
+}): JSX.Element {
   const c = colors();
-  const hasMenu = () => Boolean(props.menu && !props.stacked);
-  const trailingHeight = () => (props.stacked ? 28 : 24);
-  const title = () => (
+  const hasMenu = (): boolean => Boolean(props.menu && !props.stacked);
+  const trailingHeight = (): 24 | 28 => (props.stacked ? 28 : 24);
+  const title = (): JSX.Element => (
     <Label
       weight={weight.regular}
       tone={props.titleTone ?? "ink"}
@@ -256,9 +259,9 @@ export function LetterBox(props: {
   name: string;
   size?: number;
   logo?: string | ImageAsset | undefined;
-}) {
+}): JSX.Element {
   const c = colors();
-  const size = () => props.size ?? 24;
+  const size = (): number => props.size ?? 24;
   return (
     <View
       style={{

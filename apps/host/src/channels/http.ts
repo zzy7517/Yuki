@@ -15,17 +15,21 @@ export async function platformFetch(
   } catch {
     throw new ChannelError("the platform could not be reached");
   }
-  if (response.status === 401 || response.status === 403)
+  if (response.status === 401 || response.status === 403) {
     throw new ChannelAuthError();
+  }
   let body: unknown;
   try {
     body = await response.json();
   } catch {
     body = undefined;
   }
-  if (!response.ok)
+  if (!response.ok) {
     throw new ChannelError(`the platform answered ${response.status}`);
-  if (told(body, token)) throw new ChannelAuthError();
+  }
+  if (told(body, token)) {
+    throw new ChannelAuthError();
+  }
   return body;
 }
 
@@ -45,14 +49,18 @@ export async function platformBytes(
   } catch {
     return undefined;
   }
-  if (!response.ok || response.body === null) return undefined;
+  if (!response.ok || response.body === null) {
+    return undefined;
+  }
   const chunks: Buffer[] = [];
   let size = 0;
   const reader = response.body.getReader();
   try {
     for (;;) {
       const step = await reader.read();
-      if (step.done) break;
+      if (step.done) {
+        break;
+      }
       size += step.value.byteLength;
       if (size > max) {
         await reader.cancel();
@@ -71,8 +79,11 @@ function told(body: unknown, token: string): boolean {
     body as { description?: unknown; error?: unknown } | null
   )?.description;
   const error = (body as { ok?: unknown; error?: unknown } | null)?.error;
-  if (typeof description === "string" && /unauthorized/i.test(description))
+  if (typeof description === "string" && /unauthorized/i.test(description)) {
     return true;
-  if (body && token !== "" && JSON.stringify(body).includes(token)) return true;
+  }
+  if (body && token !== "" && JSON.stringify(body).includes(token)) {
+    return true;
+  }
   return error === "invalid_auth" || error === "not_authed";
 }

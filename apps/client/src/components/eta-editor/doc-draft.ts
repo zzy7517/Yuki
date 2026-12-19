@@ -10,14 +10,16 @@ function createDocDraft(key: string) {
   let writes = Promise.resolve();
   void Storage.getItem(key)
     .then((raw) => {
-      if (raw) doc = JSON.parse(raw) as DocNode;
+      if (raw) {
+        doc = JSON.parse(raw) as DocNode;
+      }
     })
     .catch(() => {})
     .finally(() => ready.set(true));
   return {
     ready,
-    doc: () => doc,
-    save(next: DocNode) {
+    doc: (): DocNode | null => doc,
+    save(next: DocNode): void {
       doc = next;
       writes = writes
         .then(() =>

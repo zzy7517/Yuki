@@ -15,12 +15,16 @@ export function smoothScrollProps(
   glide: ScrollProps = glideScroll(),
 ): { scroll: ScrollProps; onWheel: (event: WheelEvent) => void } | undefined {
   const { ref, onWheel, onScroll } = glide;
-  if (typeof ref !== "function" || !onWheel || !onScroll) return undefined;
+  if (typeof ref !== "function" || !onWheel || !onScroll) {
+    return undefined;
+  }
   return {
     scroll: {
       ref: (node) => {
         ref(node);
-        if (typeof props.ref === "function") props.ref(node);
+        if (typeof props.ref === "function") {
+          props.ref(node);
+        }
       },
       onScroll: (event) => {
         onScroll(event);
@@ -49,12 +53,13 @@ export function SmoothScroll(props: ScrollProps) {
   // Read once: a second read of children would build them twice.
   const children = own.children;
   const smooth = smoothScrollProps(props);
-  if (!smooth)
+  if (!smooth) {
     return (
       <Scroll {...rest} onWheel={own.onWheel} contentStyle={own.contentStyle}>
         {children}
       </Scroll>
     );
+  }
   // The wheel view holds the content's own style (padding, gap, flex), so the
   // layout inside is the one the content container had; the container only
   // grows, as a `contentStyle` with `flexGrow` made it. Short

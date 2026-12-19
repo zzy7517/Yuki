@@ -141,10 +141,11 @@ describe("a proposal card's row", () => {
       { event: "captain_proposal", operationId: OPERATION, proposal },
       { event: "captain_proposal", kind: "create_group", proposal },
       { event: "captain_group_proposal", operationId: OPERATION },
-    ])
+    ]) {
       expect(
         captainProposalOf(message({ kind: "system", data })),
         JSON.stringify(data),
       ).toBeUndefined();
+    }
   });
 });

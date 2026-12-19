@@ -40,29 +40,35 @@ export function RuntimeHints(props: {
   onRetry: () => void;
   onRuntimes?: (() => void) | undefined;
 }) {
-  const signIn = () =>
+  const signIn = (): string | undefined =>
     props.chosen?.status === "unauthenticated"
       ? LOGIN_COMMANDS[props.chosen.id]
       : undefined;
-  const reason = () => {
-    if (props.runtimes === null) return uiText("runtimeUnreachable");
+  const reason = (): string | undefined => {
+    if (props.runtimes === null) {
+      return uiText("runtimeUnreachable");
+    }
     const chosen = props.chosen;
-    if (chosen === undefined) return undefined;
-    if (chosen.status === "missing")
+    if (chosen === undefined) {
+      return undefined;
+    }
+    if (chosen.status === "missing") {
       return props.onMachine
         ? uiText("runtimeMissingHintThere", {
             runtime: chosen.label,
             machine: props.onMachine,
           })
         : uiText("runtimeMissingHint", { runtime: chosen.label });
-    if (chosen.status === "error")
+    }
+    if (chosen.status === "error") {
       return uiText("runtimeErrorHint", { runtime: chosen.label });
+    }
     return undefined;
   };
   /** The runtime's own words for a failure: the real reason, kept in its monospace words. */
-  const words = () =>
+  const words = (): string | undefined =>
     props.chosen?.status === "error" ? props.chosen.detail : undefined;
-  const shown = () =>
+  const shown = (): boolean =>
     props.runtimes === null ||
     !!props.noneToRun ||
     !!signIn() ||

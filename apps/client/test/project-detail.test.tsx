@@ -75,8 +75,9 @@ test("the page tells what the project is and how its tasks stand, and saves what
     "Agents read this when a task of this project starts",
   );
   // The one task of both projects is on this project's board too.
-  for (const tile of ["To do 2", "Completed 1", "Backlog 0", "In progress 0"])
+  for (const tile of ["To do 2", "Completed 1", "Backlog 0", "In progress 0"]) {
     expect(app.shows(`label:${tile}`)).toBe(true);
+  }
   // Nothing to save until something is written.
   expect(app.value(description)).toBe("Keep it short.");
   expect(app.shows("label:Save")).toBe(false);
@@ -155,7 +156,9 @@ for (const [width, height] of [
         .find((text) => text.startsWith("Opened task: "))
         ?.slice(13);
     await opened(app);
-    if (width === 390) await app.press("label:Tasks");
+    if (width === 390) {
+      await app.press("label:Tasks");
+    }
     await app.press(card("Write the notes"));
     await app.waitFor(note);
     expect(openedTask()).toBe("t1");
@@ -174,14 +177,18 @@ for (const [width, height] of [
 
     // Open again, and off the page by the header's back: closed, and the next project's board
     // stands without it. On a computer the task is still open, beside the rail.
-    if (width === 390) await app.press(card("Write the notes"));
+    if (width === 390) {
+      await app.press(card("Write the notes"));
+    }
     await app.waitFor(note);
     await app.press(pageBack());
     await app.waitFor("label:Add project");
     expect(openedTask()).toBe("");
     await app.press("label:Site");
     await app.waitFor("text:Properties");
-    if (width === 390) await app.press("label:Tasks");
+    if (width === 390) {
+      await app.press("label:Tasks");
+    }
     await app.waitFor("text:Ship the site");
     expect(app.shows(note)).toBe(false);
     expect(app.shows("text:Write the notes")).toBe(false);
@@ -190,7 +197,9 @@ for (const [width, height] of [
     await app.press(pageBack());
     await app.press("label:Notes");
     await app.waitFor("text:Properties");
-    if (width === 390) await app.press("label:Tasks");
+    if (width === 390) {
+      await app.press("label:Tasks");
+    }
     await app.waitFor("text:Write the notes");
     expect(app.shows(note)).toBe(false);
   });
@@ -376,8 +385,9 @@ test("the page says it in Chinese", async () => {
     "Git 仓库",
     "待办",
     "已完成",
-  ])
+  ]) {
     expect(app.texts()).toContain(text);
+  }
   expect(app.shows("label:项目操作")).toBe(true);
   expect(app.shows("label:待办 2")).toBe(true);
   expect(app.shows("label:已完成 1")).toBe(true);

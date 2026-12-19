@@ -245,7 +245,8 @@ export class Library {
     const git = deps.git ?? "git";
     this.#run =
       deps.runGit ??
-      ((args, cwd, env, limitMs) => runGit(git, [...args], cwd, limitMs, env));
+      ((args, cwd, env, limitMs): Promise<string> =>
+        runGit(git, [...args], cwd, limitMs, env));
     this.#symlink = deps.symlink ?? symlink;
     const timeouts = deps.timeouts ?? {};
     this.#fetchMs = timeouts.fetchMs ?? FETCH_MS;
@@ -323,7 +324,9 @@ export class Library {
     );
     this.#tails.set(key, tail);
     void tail.then(() => {
-      if (this.#tails.get(key) === tail) this.#tails.delete(key);
+      if (this.#tails.get(key) === tail) {
+        this.#tails.delete(key);
+      }
     });
     return next;
   }
@@ -342,9 +345,12 @@ export class Library {
     const ticked = new Map<string, string[]>();
     for (const agentId of row.agents) {
       const agent = agents.get(agentId);
-      if (agent === undefined) continue;
-      if ((agent.machineId ?? this.deps.primary) !== this.deps.primary)
+      if (agent === undefined) {
         continue;
+      }
+      if ((agent.machineId ?? this.deps.primary) !== this.deps.primary) {
+        continue;
+      }
       const ids = ticked.get(agent.runtime) ?? [];
       ids.push(agentId);
       ticked.set(agent.runtime, ids);
@@ -352,7 +358,9 @@ export class Library {
     const out: Wanted[] = [];
     for (const root of this.roots()) {
       const ids = ticked.get(root.runtime);
-      if (ids === undefined) continue;
+      if (ids === undefined) {
+        continue;
+      }
       out.push({
         where: userWhere(root.runtime),
         scope: "user",
@@ -372,10 +380,11 @@ export class Library {
     const out: Wanted[] = [];
     for (const projectId of projects) {
       const project = this.deps.projects.get(projectId);
-      if (project === undefined || project.machineId !== this.deps.primary)
+      if (project === undefined || project.machineId !== this.deps.primary) {
         continue;
+      }
       // Every directory the project works in: a skill is placed where the work is done.
-      for (const directory of project.directories)
+      for (const directory of project.directories) {
         for (const { dir, runtime } of PROJECT_DIRS)
           out.push({
             where: projectWhere(projectId, dir),
@@ -385,6 +394,7 @@ export class Library {
             agents: [],
             project,
           });
+      }
     }
     return out;
   }
@@ -408,17 +418,22 @@ export class Library {
    */
   standingOf(id: string, folder: string, one: Wanted): Standing {
     const standing = standingAt(id, folder, one.directory);
-    if (standing.state !== "absent") return standing;
+    if (standing.state !== "absent") {
+      return standing;
+    }
     const why = this.#lastWhy.get(`${id}\u0000${one.where}`);
-    if (why !== undefined) return { state: "error", detail: why };
+    if (why !== undefined) {
+      return { state: "error", detail: why };
+    }
     this.heal(id);
     return standing;
   }
 
   /** Forget what the last tries said of a skill's placements. */
   forgetWhy(id: string): void {
-    for (const key of this.#lastWhy.keys())
+    for (const key of this.#lastWhy.keys()) {
       if (key.startsWith(`${id}\u0000`)) this.#lastWhy.delete(key);
+    }
   }
 
   /** A skill as the page sees it. */
@@ -494,7 +509,9 @@ export class Library {
       const views = new Map<string, ProjectSkillView>();
       for (const one of this.projectWanted(row, given.get(row.id) ?? [])) {
         const projectId = one.project?.id;
-        if (projectId === undefined) continue;
+        if (projectId === undefined) {
+          continue;
+        }
         const view = views.get(projectId) ?? {
           skillId: row.id,
           placements: [],
@@ -505,14 +522,18 @@ export class Library {
           : this.standingOf(row.id, folder, one);
         view.placements.push(this.shown(one, standing, kept));
       }
-      for (const [projectId, view] of views) (out[projectId] ??= []).push(view);
+      for (const [projectId, view] of views) {
+        (out[projectId] ??= []).push(view);
+      }
     }
     return out;
   }
 
   /** Ask for a skill to be reconciled in the background: once, while one is asked for or under way. */
   heal(id: string): void {
-    if (this.#healing.has(id) || this.#worn.has(id)) return;
+    if (this.#healing.has(id) || this.#worn.has(id)) {
+      return;
+    }
     void this.settle(id);
   }
 
@@ -571,7 +592,9 @@ export class Library {
           );
           // Kept, for a view to say where nothing stands.
           this.#lastWhy.set(`${id}\u0000${one.where}`, after.detail);
-        } else if (after.state === "absent") absent = true;
+        } else if (after.state === "absent") {
+          absent = true;
+        }
       }
     }
     await this.takeAwayEverywhere(id, folder, current.name, (where) =>
@@ -580,7 +603,9 @@ export class Library {
     // A choice to leave what stands is about something in the way of a placement, or one that
     // could not be looked into. It is kept only where that is still so.
     const inTheWay = (one: Wanted): string | undefined => {
-      if (!this.here(folder)) return one.where;
+      if (!this.here(folder)) {
+        return one.where;
+      }
       const standing = standingAt(id, folder, one.directory);
       return standing.state === "conflict" || standing.state === "error"
         ? one.where
@@ -618,15 +643,18 @@ export class Library {
       }
     };
     for (const root of this.roots()) {
-      if (skip(userWhere(root.runtime))) continue;
+      if (skip(userWhere(root.runtime))) {
+        continue;
+      }
       await take(join(root.directory, name), `${root.runtime}-${name}`);
     }
-    for (const project of this.projectsHere())
+    for (const project of this.projectsHere()) {
       for (const directory of project.directories)
         for (const { dir } of PROJECT_DIRS) {
           if (skip(projectWhere(project.id, dir))) continue;
           await take(join(directory.path, dir, name), `project-${name}`);
         }
+    }
     return failures;
   }
 
@@ -638,10 +666,15 @@ export class Library {
     this.#healing.add(id);
     return this.serial(id, async () => {
       const row = this.#catalog.get(id);
-      if (row === undefined) return;
+      if (row === undefined) {
+        return;
+      }
       const outcome = await this.reconcile(row, false);
-      if (outcome.absent) this.#worn.add(id);
-      else this.#worn.delete(id);
+      if (outcome.absent) {
+        this.#worn.add(id);
+      } else {
+        this.#worn.delete(id);
+      }
       await this.excludes(outcome.projects);
     })
       .then(
@@ -660,34 +693,40 @@ export class Library {
 
   /** An agent's runtime or machine changed, or it is gone: what is placed for the skills it is ticked for is looked at again. */
   agentChanged(agentId: string): void {
-    for (const row of this.#catalog.list())
+    for (const row of this.#catalog.list()) {
       if (row.agents.includes(agentId)) void this.settle(row.id);
+    }
   }
 
   /* ---------------------------------------------------------------- the project's git */
 
   /** Write the block in each project's `info/exclude` again. A failure here is a warning. */
   async excludes(projectIds: Iterable<string>): Promise<void> {
-    for (const projectId of projectIds)
+    for (const projectId of projectIds) {
       await this.serial(`exclude:${projectId}`, () =>
         this.excludeOf(projectId),
       );
+    }
   }
 
   async excludeOf(projectId: string): Promise<void> {
     const project = this.deps.projects.get(projectId);
-    if (project === undefined || project.machineId !== this.deps.primary)
+    if (project === undefined || project.machineId !== this.deps.primary) {
       return;
+    }
     for (const directory of project.directories) {
       const entries: string[] = [];
       for (const skillId of this.#catalog.givenIn(projectId)) {
         const row = this.#catalog.get(skillId);
-        if (row === undefined) continue;
+        if (row === undefined) {
+          continue;
+        }
         for (const { dir } of PROJECT_DIRS) {
           const target = join(directory.path, dir, row.name);
           // Only what this host placed there: what is somebody else's is the project's own to ignore or keep.
-          if (isOurs(standingAt(skillId, this.folderOf(skillId), target)))
+          if (isOurs(standingAt(skillId, this.folderOf(skillId), target))) {
             entries.push(`${dir}/${row.name}`);
+          }
         }
       }
       try {
@@ -697,7 +736,9 @@ export class Library {
           directory.path,
           this.#askMs,
         );
-        if (file !== undefined) await writeBlock(file, entries);
+        if (file !== undefined) {
+          await writeBlock(file, entries);
+        }
       } catch (error) {
         this.deps.warn(
           `[skills] could not keep the skills of ${directory.path} out of its git: ${messageOf(error)}`,
@@ -754,8 +795,9 @@ export class Library {
   /** A skill that came from git: one that did not is refused as that. */
   git(id: string): SkillRow {
     const row = this.#catalog.require(id);
-    if (row.sourceKind !== "git")
+    if (row.sourceKind !== "git") {
       throw new Refusal("notGit", `${row.name} did not come from git`, { id });
+    }
     return row;
   }
 
@@ -777,7 +819,9 @@ export class Library {
     try {
       await copyFolder(from, staging);
       const hash = this.#hashes.of(staging);
-      if (hash === undefined) throw new Error(`${from} could not be read`);
+      if (hash === undefined) {
+        throw new Error(`${from} could not be read`);
+      }
       return { staging, hash };
     } catch (error) {
       await rm(staging, { recursive: true, force: true }).catch(
@@ -873,7 +917,9 @@ export class Library {
     }
     for (const name of names) {
       const match = STAGING.exec(name);
-      if (match === null) continue;
+      if (match === null) {
+        continue;
+      }
       const path = join(this.#dir, name);
       try {
         if (match[1] === "incoming") {
@@ -887,7 +933,9 @@ export class Library {
         if (this.here(folder)) {
           const row = this.#catalog.get(id);
           await this.#backups.move(path, `library-${row?.name ?? id}`);
-        } else await rename(path, folder);
+        } else {
+          await rename(path, folder);
+        }
       } catch (error) {
         this.deps.warn(`[skills] could not tidy ${path}: ${messageOf(error)}`);
       }
@@ -956,10 +1004,13 @@ export class Library {
     commit?: string | undefined,
   ): Promise<SkillRow> {
     const file = skillFile(dir);
-    if (file === undefined)
+    if (file === undefined) {
       throw this.noSkillAt(dir, "its folder has no SKILL.md");
+    }
     const about = identityOf(await readFile(file, "utf8"), called);
-    if (about === undefined) throw this.nameUnusable(`the folder ${called}`);
+    if (about === undefined) {
+      throw this.nameUnusable(`the folder ${called}`);
+    }
     this.#catalog.refuseTaken(about.name);
     const { staging, hash } = await this.staged(dir);
     this.#catalog.refuseTaken(about.name);
@@ -1002,11 +1053,13 @@ export class Library {
   async adopt(one: SkillFoundView, asked?: string[]): Promise<SkillView> {
     const real = one.key;
     const file = skillFile(real);
-    if (file === undefined)
+    if (file === undefined) {
       throw this.noSkillAt(real, "its folder has no SKILL.md any more");
+    }
     const about = identityOf(await readFile(file, "utf8"), basename(real));
-    if (about === undefined)
+    if (about === undefined) {
       throw this.nameUnusable(`the folder ${basename(real)}`);
+    }
     this.#catalog.refuseTaken(about.name);
     const { staging, hash } = await this.staged(real);
     this.#catalog.refuseTaken(about.name);
@@ -1026,7 +1079,9 @@ export class Library {
     // The links to the skill go first: what they point to is about to move.
     for (const place of one.in) {
       const entry = await lstat(place.path).catch(() => undefined);
-      if (entry?.isSymbolicLink() !== true) continue;
+      if (entry?.isSymbolicLink() !== true) {
+        continue;
+      }
       await unlink(place.path).catch((error: unknown) =>
         this.deps.warn(
           `[skills] could not take away the link ${place.path}: ${messageOf(error)}`,
@@ -1036,7 +1091,9 @@ export class Library {
     const when = new Date(this.deps.now?.() ?? Date.now()).toISOString();
     for (const place of one.in) {
       const entry = await lstat(place.path).catch(() => undefined);
-      if (entry === undefined || entry.isSymbolicLink()) continue;
+      if (entry === undefined || entry.isSymbolicLink()) {
+        continue;
+      }
       const kept = await this.keepOriginal(
         place.path,
         `${place.where}-${about.name}`,
@@ -1057,10 +1114,11 @@ export class Library {
         target: place.path,
         symlink: this.#symlink,
       });
-      if (standing.state === "error")
+      if (standing.state === "error") {
         this.deps.warn(
           `[skills] could not link the skill at ${place.path}: ${standing.detail}`,
         );
+      }
     }
     this.#worn.delete(row.id);
     const outcome = await this.reconcile(after, false);
@@ -1099,8 +1157,9 @@ export class Library {
   async create(called: string, description: string): Promise<SkillRow> {
     const asked = called.trim();
     const name = asFolderName(asked);
-    if (asked === "" || name !== asked || name === "." || name === "..")
+    if (asked === "" || name !== asked || name === "." || name === "..") {
       throw this.nameUnusable(JSON.stringify(asked));
+    }
     this.#catalog.refuseTaken(name);
     const text = [
       "---",
@@ -1114,15 +1173,18 @@ export class Library {
       "",
     ].join("\n");
     const about = identityOf(text, name);
-    if (about === undefined) throw this.nameUnusable(`the name ${asked}`);
+    if (about === undefined) {
+      throw this.nameUnusable(`the name ${asked}`);
+    }
     await mkdir(this.#dir, { recursive: true });
     const staging = join(this.#dir, `.incoming-${salt()}`);
     try {
       await mkdir(staging);
       await writeFile(join(staging, "SKILL.md"), text);
       const hash = this.#hashes.of(staging);
-      if (hash === undefined)
+      if (hash === undefined) {
         throw new Error("the new skill's folder could not be read");
+      }
       const row = this.#catalog.insert({
         about,
         hash,
@@ -1145,8 +1207,9 @@ export class Library {
     args: Args<SkillLibraryArgs["add"]>,
   ): Promise<SkillLibraryResults["add"]> {
     const source = args.string("source");
-    if (source !== "folder" && source !== "git")
+    if (source !== "folder" && source !== "git") {
       throw new TypeError("skills.add: source is folder or git");
+    }
     const row =
       source === "folder"
         ? await this.addFolder(args.string("path"))
@@ -1176,16 +1239,20 @@ export class Library {
         detail: said(error),
       });
     }
-    if (!isFolder)
+    if (!isFolder) {
       throw new Refusal("notAFolder", `${shown} is not a folder`, {
         path: shown,
         detail: "it is a file",
       });
+    }
     const file = skillFile(path);
-    if (file === undefined) throw this.noSkill(shown, skillsInside(path));
+    if (file === undefined) {
+      throw this.noSkill(shown, skillsInside(path));
+    }
     const about = identityOf(await readFile(file, "utf8"), basename(path));
-    if (about === undefined)
+    if (about === undefined) {
       throw this.nameUnusable(`the folder ${basename(path)}`);
+    }
     this.#catalog.refuseTaken(about.name);
     const { staging, hash } = await this.staged(path);
     this.#catalog.refuseTaken(about.name);
@@ -1217,10 +1284,14 @@ export class Library {
         : `${raw.trim()}/${address.subPath}`;
     return await this.fetched(address, async (got) => {
       const file = skillFile(got.dir);
-      if (file === undefined) throw this.noSkill(asked, skillsInside(got.dir));
+      if (file === undefined) {
+        throw this.noSkill(asked, skillsInside(got.dir));
+      }
       const called = nameOf(address);
       const about = identityOf(await readFile(file, "utf8"), called);
-      if (about === undefined) throw this.nameUnusable(`the folder ${called}`);
+      if (about === undefined) {
+        throw this.nameUnusable(`the folder ${called}`);
+      }
       this.#catalog.refuseTaken(about.name);
       const { staging, hash } = await this.staged(got.dir);
       this.#catalog.refuseTaken(about.name);
@@ -1244,14 +1315,16 @@ export class Library {
     await this.serial(id, async () => {
       const folder = this.folderOf(id);
       const failures = await this.takeAwayEverywhere(id, folder, row.name);
-      for (const projectId of this.#catalog.givenTo(id))
+      for (const projectId of this.#catalog.givenTo(id)) {
         projects.add(projectId);
+      }
       // What could not be taken away is said, and the skill stays to be asked again: it is
       // better a skill that will not go than a link to nothing, in a folder nobody is told of.
-      if (failures.length > 0)
+      if (failures.length > 0) {
         throw new Error(
           `the skill could not be taken away from everywhere: ${failures.join("; ")}`,
         );
+      }
       this.#catalog.remove(id);
       await rm(folder, { recursive: true, force: true });
       this.#hashes.forget(folder);
@@ -1269,7 +1342,9 @@ export class Library {
   ): Promise<SkillLibraryResults["read"]> {
     const row = this.#catalog.require(args.string("id"));
     const text = await textAt(join(this.folderOf(row.id), "SKILL.md"));
-    if (text === undefined) throw this.missing(row);
+    if (text === undefined) {
+      throw this.missing(row);
+    }
     return { text };
   }
 
@@ -1286,22 +1361,31 @@ export class Library {
     // A file may be emptied, so the text is not asked for as one that is there: it is asked for
     // as a string.
     const text = args.raw("text");
-    if (typeof text !== "string")
+    if (typeof text !== "string") {
       throw new TypeError("skills.save: text must be a string");
+    }
     const skill = await this.serial(id, async () => {
       const row = this.#catalog.require(id);
       const folder = this.folderOf(id);
-      if (!this.here(folder)) throw this.missing(row);
+      if (!this.here(folder)) {
+        throw this.missing(row);
+      }
       // The skill goes by its folder's name when the file gives none it can use: which, in the
       // library, is the name it has.
       const about = identityOf(text, row.name);
-      if (about === undefined)
+      if (about === undefined) {
         throw this.nameUnusable("what the file names the skill");
-      if (about.name !== row.name) this.#catalog.refuseTaken(about.name, id);
+      }
+      if (about.name !== row.name) {
+        this.#catalog.refuseTaken(about.name, id);
+      }
       const file = join(folder, "SKILL.md");
       // A link there is not written through: what it points to is not the library's.
-      if ((await lstat(file).catch(() => undefined))?.isSymbolicLink() === true)
+      if (
+        (await lstat(file).catch(() => undefined))?.isSymbolicLink() === true
+      ) {
         await unlink(file);
+      }
       await writeFile(file, text);
       const after = this.#catalog.about(id, about);
       if (about.name !== row.name) {
@@ -1349,8 +1433,9 @@ export class Library {
     const id = args.string("id");
     const where = args.string("where");
     const choice = args.string("choice");
-    if (choice !== "library" && choice !== "keep")
+    if (choice !== "library" && choice !== "keep") {
       throw new TypeError("skills.resolve: choice is library or keep");
+    }
     const skill = await this.serial(id, async () => {
       const row = this.#catalog.require(id);
       const folder = this.folderOf(id);
@@ -1358,14 +1443,16 @@ export class Library {
         ...this.userWanted(row, this.agentsById()),
         ...this.projectWanted(row, this.#catalog.givenTo(id)),
       ].find((placement) => placement.where === where);
-      if (one === undefined)
+      if (one === undefined) {
         throw new Refusal("notFound", `${row.name} is not placed at ${where}`, {
           where,
         });
+      }
       this.#worn.delete(id);
       const projects = new Set<string>();
-      if (choice === "keep") this.#catalog.keep(id, where);
-      else {
+      if (choice === "keep") {
+        this.#catalog.keep(id, where);
+      } else {
         const standing = standingAt(id, folder, one.directory);
         if (standing.state === "conflict") {
           const when = this.#backups.when();
@@ -1381,7 +1468,9 @@ export class Library {
         this.#catalog.unkeep(id, [where]);
       }
       const outcome = await this.reconcile(row, false);
-      if (one.project !== undefined) projects.add(one.project.id);
+      if (one.project !== undefined) {
+        projects.add(one.project.id);
+      }
       await this.excludes([...outcome.projects, ...projects]);
       return this.one(id);
     });
@@ -1407,10 +1496,11 @@ export class Library {
       let update: SkillUpdate;
       try {
         const head = await this.headOf(address);
-        if (head === undefined)
+        if (head === undefined) {
           update = { state: "gone", note: this.noRef(address).message };
-        else if (head === row.commit) update = { state: "current", note: null };
-        else
+        } else if (head === row.commit) {
+          update = { state: "current", note: null };
+        } else {
           update = await this.fetched(address, async (got) => {
             if (skillFile(got.dir) === undefined)
               return { state: "gone" as const, note: null };
@@ -1427,9 +1517,11 @@ export class Library {
               note: got.commit.slice(0, SHORT),
             };
           });
+        }
       } catch (error) {
-        if (!(error instanceof Refusal) || error.problem.code !== "gitFailed")
+        if (!(error instanceof Refusal) || error.problem.code !== "gitFailed") {
           throw error;
+        }
         update = {
           state: "failed",
           note: `${error.problem.params?.detail ?? error.message}`,
@@ -1460,15 +1552,18 @@ export class Library {
       const folder = this.folderOf(id);
       const missing = !this.here(folder);
       const edited = !missing && this.#hashes.of(folder) !== row.hash;
-      if (edited && !replaceEdited)
+      if (edited && !replaceEdited) {
         throw new Refusal(
           "edited",
           `${row.name} was changed in the library since it was fetched; ask again with replaceEdited to keep what was changed in the backups and update`,
           { id },
         );
+      }
       const address = this.addressOf(row);
       const head = await this.headOf(address);
-      if (head === undefined) throw this.noRef(address);
+      if (head === undefined) {
+        throw this.noRef(address);
+      }
       this.#worn.delete(id);
       // Whether the library's folder was replaced: a copy is written again only then.
       let replaced = false;
@@ -1477,7 +1572,7 @@ export class Library {
         // The repository is where the skill is: nothing to bring in.
         this.#catalog.setUpdate(id, { state: "current", note: null });
         after = this.#catalog.require(id);
-      } else
+      } else {
         after = await this.fetched(address, async (got) => {
           replaced = true;
           const file = skillFile(got.dir);
@@ -1527,6 +1622,7 @@ export class Library {
             );
           }
         });
+      }
       const outcome = await this.reconcile(after, replaced);
       await this.excludes(outcome.projects);
       return this.one(id);
@@ -1553,16 +1649,18 @@ export class Library {
     const skill = await this.serial(id, async () => {
       const row = this.#catalog.require(id);
       const project = this.deps.projects.get(projectId);
-      if (project === undefined)
+      if (project === undefined) {
         throw new Refusal("unknown_project", `no project is ${projectId}`, {
           projectId,
         });
-      if (project.machineId !== this.deps.primary)
+      }
+      if (project.machineId !== this.deps.primary) {
         throw new Refusal(
           "remoteProject",
           `${project.primary?.path ?? project.name} is on another machine, where its skills are given`,
           { projectId },
         );
+      }
       this.#catalog.give(projectId, id);
       this.#worn.delete(id);
       const outcome = await this.reconcile(row, false);
@@ -1584,7 +1682,7 @@ export class Library {
       const project = this.deps.projects.get(projectId);
       // Both folders, this host's own only. A project that is gone has none here to look in.
       const failures: string[] = [];
-      if (project !== undefined && project.machineId === this.deps.primary)
+      if (project !== undefined && project.machineId === this.deps.primary) {
         for (const directory of project.directories)
           for (const { dir } of PROJECT_DIRS) {
             const target = join(directory.path, dir, row.name);
@@ -1599,6 +1697,7 @@ export class Library {
               failures.push(`${target}: ${messageOf(error)}`);
             }
           }
+      }
       this.#catalog.unkeep(
         id,
         PROJECT_DIRS.map(({ dir }) => projectWhere(projectId, dir)),
@@ -1606,10 +1705,11 @@ export class Library {
       this.#catalog.takeBack(projectId, id);
       this.#worn.delete(id);
       await this.excludes([projectId]);
-      if (failures.length > 0)
+      if (failures.length > 0) {
         throw new Error(
           `the skill could not be taken away from the project: ${failures.join("; ")}`,
         );
+      }
       return this.one(id);
     });
     this.changed();
@@ -1619,7 +1719,9 @@ export class Library {
 
 /** The folder a skill is in a repository: the one asked for, or the repository's own name. */
 function nameOf(address: Address): string {
-  if (address.subPath === null) return repositoryName(address.url);
+  if (address.subPath === null) {
+    return repositoryName(address.url);
+  }
   return address.subPath.split("/").pop() ?? repositoryName(address.url);
 }
 
@@ -1735,10 +1837,11 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
       "readFile",
       (args) => {
         const path = args.optionalString("path") ?? "";
-        if (path === "")
+        if (path === "") {
           throw new Refusal("badPath", "write which file of the skill", {
             path,
           });
+        }
         return readFileOf(library, args.string("id"), path);
       },
       { unordered: true },
@@ -1771,7 +1874,9 @@ export async function startSkills(deps: SkillsDeps): Promise<SkillsService> {
     reconcileAll: () => library.reconcileAll(),
     agentChanged: (agentId) => library.agentChanged(agentId),
     stop(): void {
-      for (const off of offs.reverse()) off();
+      for (const off of offs.reverse()) {
+        off();
+      }
     },
   };
 }

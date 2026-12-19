@@ -32,12 +32,18 @@ export function resolveTaskMessageRole(
   context?: TaskRoleContext,
   options?: { steered?: boolean; progress?: boolean },
 ): TaskMessageRole | undefined {
-  if (message.author !== "agent" || !message.agentId) return undefined;
+  if (message.author !== "agent" || !message.agentId) {
+    return undefined;
+  }
 
   const explicit = message.data.taskRole;
-  if (explicit === "leader" || explicit === "executor") return explicit;
+  if (explicit === "leader" || explicit === "executor") {
+    return explicit;
+  }
   // Another explicit role (e.g. cross-worker message or reviewer) must not be coerced.
-  if (typeof explicit === "string" && explicit.length > 0) return undefined;
+  if (typeof explicit === "string" && explicit.length > 0) {
+    return undefined;
+  }
 
   const hasTaskSignal =
     context?.isTask === true ||
@@ -46,7 +52,9 @@ export function resolveTaskMessageRole(
     typeof message.data.progressForRunId === "string" ||
     typeof message.data.progressForReplyId === "string" ||
     options?.progress === true;
-  if (!hasTaskSignal) return undefined;
+  if (!hasTaskSignal) {
+    return undefined;
+  }
 
   if (
     typeof message.data.taskRunId === "string" ||
@@ -54,10 +62,13 @@ export function resolveTaskMessageRole(
     typeof message.data.progressForRunId === "string" ||
     typeof message.data.progressForReplyId === "string" ||
     options?.progress === true
-  )
+  ) {
     return "executor";
+  }
 
-  if (message.text.startsWith("[Worker #")) return undefined;
+  if (message.text.startsWith("[Worker #")) {
+    return undefined;
+  }
 
   const isKnownLeader = Boolean(context?.leaderIds?.includes(message.agentId));
   const isExecutorAgent = Boolean(
@@ -70,15 +81,23 @@ export function resolveTaskMessageRole(
     message.data.delivery !== undefined;
 
   if (isExternal) {
-    if (isKnownLeader) return "leader";
+    if (isKnownLeader) {
+      return "leader";
+    }
     // Executor progress comments use `deliver: false` and never carry `joined` or `delivery`.
     // An external/steered comment carrying the executor's own agent id came from the Leader.
-    if (isExecutorAgent) return "leader";
+    if (isExecutorAgent) {
+      return "leader";
+    }
     return undefined;
   }
 
-  if (isExecutorAgent) return "executor";
-  if (isKnownLeader) return "leader";
+  if (isExecutorAgent) {
+    return "executor";
+  }
+  if (isKnownLeader) {
+    return "leader";
+  }
   return undefined;
 }
 
@@ -86,8 +105,12 @@ export function resolveTaskMessageRole(
 export function taskRoleLabel(
   role: TaskMessageRole | undefined,
 ): string | undefined {
-  if (role === "leader") return uiText("taskRoleLeader");
-  if (role === "executor") return uiText("taskRoleExecutor");
+  if (role === "leader") {
+    return uiText("taskRoleLeader");
+  }
+  if (role === "executor") {
+    return uiText("taskRoleExecutor");
+  }
   return undefined;
 }
 

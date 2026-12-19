@@ -26,7 +26,7 @@ const replyWidths = ["90%", "68%"] as const;
 /** Draw with the candidate's colors and edges, not those of the selected theme. */
 function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
   const c = computed(() => palette(props.mode, props.id));
-  const small = () => corner(props.id, "sm");
+  const small = (): 0 | 4 | 6 | 8 | 12 | 999 => corner(props.id, "sm");
   return (
     <View
       testID="theme-preview"

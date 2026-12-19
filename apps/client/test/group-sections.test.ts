@@ -377,15 +377,17 @@ test("a member's status is read apart: a reply waiting for the user is open, not
     "working",
     "waiting_for_input",
     "stopping",
-  ] as const)
+  ] as const) {
     expect(
       openReplies(group("g", "G", { participants: [member("ada", status)] })),
     ).toBe(1);
+  }
   expect(
     openReplies(group("g", "G", { participants: [member("ada", "idle")] })),
   ).toBe(0);
-  for (const status of ["queued", "working", "stopping"] as const)
+  for (const status of ["queued", "working", "stopping"] as const) {
     expect(memberWorking(status)).toBe(true);
+  }
   expect(memberWorking("waiting_for_input")).toBe(false);
   expect(memberWorking("idle")).toBe(false);
 });

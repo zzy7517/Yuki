@@ -36,7 +36,9 @@ const codes: ReadonlySet<string> = new Set([
 export function skillRefusal(problem: unknown): SkillRefusal | undefined {
   const refused = problem instanceof WireError ? problem.problem : undefined;
   const code = refused?.code;
-  if (code === undefined || !codes.has(code)) return undefined;
+  if (code === undefined || !codes.has(code)) {
+    return undefined;
+  }
   const params = refused?.params ?? {};
   const named = (key: string): string | undefined => {
     const value = params[key];
@@ -60,7 +62,9 @@ export function skillRefusal(problem: unknown): SkillRefusal | undefined {
  */
 export function skillRefusalText(problem: unknown): string | undefined {
   const refused = skillRefusal(problem);
-  if (!refused) return undefined;
+  if (!refused) {
+    return undefined;
+  }
   switch (refused.code) {
     case "nameTaken":
       return refused.name === undefined

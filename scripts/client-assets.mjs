@@ -51,8 +51,9 @@ async function writeIcons(client) {
     !older(macos, square) &&
     !older(ios, platePath) &&
     !older(ios, square)
-  )
+  ) {
     return;
+  }
   await initWasm(
     readFileSync(
       createRequire(import.meta.url).resolve("@resvg/resvg-wasm/index_bg.wasm"),
@@ -68,15 +69,18 @@ async function writeIcons(client) {
   const offset = (size - inset) / 2;
   mkdirSync(out, { recursive: true });
   const plate = readFileSync(platePath, "utf8");
-  if (!existsSync(square)) writeFileSync(square, render(plate).asPng());
-  if (older(macos, square))
+  if (!existsSync(square)) {
+    writeFileSync(square, render(plate).asPng());
+  }
+  if (older(macos, square)) {
     writeFileSync(
       macos,
       render(image(readFileSync(square), offset, inset)).asPng(),
     );
+  }
   // The plate's own corner radius, as the logo says it.
   const radius = /<rect[^>]*\brx="(\d+)"/.exec(plate)?.[1];
-  if (older(ios, square))
+  if (older(ios, square)) {
     writeFileSync(
       ios,
       opaque(
@@ -94,6 +98,7 @@ async function writeIcons(client) {
         ).pixels,
       ),
     );
+  }
 }
 
 // An 8-bit RGB PNG of `size`² RGBA pixels, their alpha dropped.
@@ -132,6 +137,8 @@ export async function writeAssets(root) {
   const assets = join(client, "assets");
   const fromClient = createRequire(join(client, "package.json"));
   const copied = [[fromClient.resolve("jsqr"), "qr-decoder.txt"]];
-  for (const [from, name] of copied) copyFileSync(from, join(assets, name));
+  for (const [from, name] of copied) {
+    copyFileSync(from, join(assets, name));
+  }
   await writeIcons(client);
 }

@@ -60,7 +60,9 @@ async function enter(app: App, name: string) {
 /** What the box says, typed in place of what it said. */
 async function say(app: App, text: string) {
   await app.clear("label:Browse folder");
-  if (text !== "") await app.type("label:Browse folder", text);
+  if (text !== "") {
+    await app.type("label:Browse folder", text);
+  }
 }
 
 test("the menu names the host it adds on, whose capsule opens the hosts, and the three ways", async () => {
@@ -75,8 +77,9 @@ test("the menu names the host it adds on, whose capsule opens the hosts, and the
     "Clone from URL…",
     "Create new project…",
     "⏎",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   // The capsule opens the hosts: this computer first, then each SSH host with how it stands.
   await app.press("label:Project host");
   await app.waitFor("text:studio - Local");
@@ -127,8 +130,9 @@ test("the start offers the host, the way taken first as one card, and the two ot
     "Clone a remote Git repository",
     "Start from an empty folder",
     "⏎",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   // The arrow keys walk the three cards, Enter takes the one walked to; Back returns.
   await app.keyboard.press("down");
   await app.keyboard.press("down");
@@ -153,8 +157,9 @@ test("the browser walks a folder a level at a time, with the files beside the fo
     "empty",
     ".config",
     "notes.md",
-  ])
+  ]) {
     expect(names).toContain(name);
+  }
   expect(app.shows("Opens as a project · ~")).toBe(true);
   expect(args(app, "places.list")).toEqual({ files: true });
 
@@ -249,7 +254,9 @@ test("a folder with repositories in it offers them to import apart; all are chos
   expect(app.texts()).toContain("Found 3 repositories in ~/work/monorepo");
   expect(app.texts()).toContain("Select all");
   expect(app.texts()).toContain("3 of 3 selected");
-  for (const name of ["a", "b", "c"]) expect(app.texts()).toContain(name);
+  for (const name of ["a", "b", "c"]) {
+    expect(app.texts()).toContain(name);
+  }
   expect(app.shows("label:Open as folder")).toBe(false);
   // One put away: two are imported.
   await app.press("label:b");
@@ -403,8 +410,9 @@ test("in Chinese", async () => {
   await app.press("label:添加项目");
   await app.waitFor("text:浏览目录…");
   const menu = app.texts().join("\n");
-  for (const text of ["添加项目", "本机", "从 URL 克隆…", "新建项目…"])
+  for (const text of ["添加项目", "本机", "从 URL 克隆…", "新建项目…"]) {
     expect(menu).toContain(text);
+  }
   await app.press("label:项目所在主机");
   await app.waitFor("text:添加远程主机");
   await app.keyboard.press("escape");
@@ -414,8 +422,9 @@ test("in Chinese", async () => {
   await zh.press("label:浏览目录…");
   await zh.waitFor("label:选择目录");
   const shown = zh.texts().join("\n");
-  for (const text of ["浏览目录", "将作为项目打开 · ~"])
+  for (const text of ["浏览目录", "将作为项目打开 · ~"]) {
     expect(shown).toContain(text);
+  }
   expect(zh.shows("label:上一级")).toBe(true);
   expect(zh.shows("label:主目录")).toBe(true);
   await enter(zh, "work");

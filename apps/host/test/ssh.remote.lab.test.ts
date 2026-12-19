@@ -248,7 +248,9 @@ async function station(
       join(dataDir, "ssh"),
       "m-",
     );
-    if (socket === null) throw new Error("no socket for the master");
+    if (socket === null) {
+      throw new Error("no socket for the master");
+    }
     // ssh says it of the master on its stderr.
     const asked = spawnSync(
       "ssh",
@@ -256,8 +258,9 @@ async function station(
       { encoding: "utf8" },
     );
     const pid = Number(/pid=(\d+)/.exec(`${asked.stdout}${asked.stderr}`)?.[1]);
-    if (!Number.isInteger(pid))
+    if (!Number.isInteger(pid)) {
       throw new Error(`no master on ${socket}: ${asked.stderr}`);
+    }
     return pid;
   };
   /** Something run on the machine directly, in a connection of the test's own, outside the host. */
@@ -279,10 +282,11 @@ async function station(
         maxBuffer: 16 * 1024 * 1024,
       },
     );
-    if (run.status !== 0)
+    if (run.status !== 0) {
       throw new Error(
         `ssh ${alias}: ${script.slice(0, 80)} answered ${run.status}: ${run.stderr}`,
       );
+    }
     return run.stdout.toString();
   };
   /** The daemon's pid file on the machine: there while the daemon runs. */
@@ -334,8 +338,9 @@ function prepare(direct: (script: string, input?: Buffer) => string): void {
   direct(
     "git config --global user.name Lab; git config --global user.email lab@example.invalid; git config --global init.defaultBranch main; mkdir -p ~/.yuki-remote/test",
   );
-  for (const file of ["scripted-runtime.cjs", "scripted-cli.mjs"])
+  for (const file of ["scripted-runtime.cjs", "scripted-cli.mjs"]) {
     direct(`cat > ${FIXTURES}/${file}`, readFileSync(join(here, file)));
+  }
 }
 
 /**
@@ -399,8 +404,9 @@ describe.skipIf(LAB === undefined)(
         const host = hosts[0]!;
         const records: Seen[] = [];
         s.world.host.ssh.watch(host.machineId, (method, params) => {
-          if (method === "session.record")
+          if (method === "session.record") {
             records.push(params as unknown as Seen);
+          }
         });
         // Connect: the program is put on the machine and joined, and the machine said of on the connection.
         await s.call("connect", { hostId: host.id });
@@ -871,11 +877,12 @@ describe.skipIf(LAB === undefined)(
           [chat, sessionId].sort(),
         );
         expect(sessions.every((one) => one.live)).toBe(true);
-        for (const one of sessions)
+        for (const one of sessions) {
           await s.world.call("sshHosts", "stopSession", {
             hostId: host.id,
             sessionId: one.sessionId,
           });
+        }
         expect((await sessionsOf()).every((one) => !one.live)).toBe(true);
         await s.call("disconnect", { hostId: host.id });
         await until(
@@ -1023,11 +1030,14 @@ describe.skipIf(LAB === undefined)(
           const one = (await sessionsOf(host.id)).find(
             (it) => it.sessionId === chatNative,
           );
-          if (one === undefined || !one.live) break;
-          if (Date.now() > end)
+          if (one === undefined || !one.live) {
+            break;
+          }
+          if (Date.now() > end) {
             throw new Error(
               `the conversation's session is live on the machine still`,
             );
+          }
           await new Promise((resolve) => setTimeout(resolve, 500));
         }
         const before = pieces(sessionId).length;
@@ -1257,8 +1267,9 @@ describe.skipIf(LAB === undefined)(
         host = hosts[0]!;
         const records: Seen[] = [];
         s.world.host.ssh.watch(host.machineId, (method, params) => {
-          if (method === "session.record")
+          if (method === "session.record") {
             records.push(params as unknown as Seen);
+          }
         });
         await s.call("connect", { hostId: host.id });
         await s.standing(host.id, "connected");
@@ -1409,11 +1420,12 @@ describe.skipIf(LAB === undefined)(
         );
         expect(sessions).toHaveLength(2);
         expect(sessions.every((one) => one.live)).toBe(true);
-        for (const one of sessions)
+        for (const one of sessions) {
           await s.world.call("sshHosts", "stopSession", {
             hostId: host.id,
             sessionId: one.sessionId,
           });
+        }
         await s.call("disconnect", { hostId: host.id });
         await until(
           () => !s.daemonThere(),
@@ -1459,8 +1471,9 @@ describe.skipIf(LAB === undefined)(
         const hello = await program.request("hello", {});
         const records: Seen[] = [];
         ssh.watch(host.machineId, (method, params) => {
-          if (method === "session.record")
+          if (method === "session.record") {
             records.push(params as unknown as Seen);
+          }
         });
         const { sessionId } = await program.startSession(
           {

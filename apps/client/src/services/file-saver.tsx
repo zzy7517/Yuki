@@ -35,9 +35,10 @@ addEventListener("message", event => {
 });
 </script><body></body>`;
 
-async function removeSaved(directory: string) {
-  for (const name of await readdir(directory))
+async function removeSaved(directory: string): Promise<void> {
+  for (const name of await readdir(directory)) {
     await unlink(`${directory}/${name}`);
+  }
   await rmdir(directory);
 }
 
@@ -52,12 +53,13 @@ interface Transfer {
   finalizing?: Promise<void>;
 }
 
-async function finishDownload(job: Transfer, id: string) {
+async function finishDownload(job: Transfer, id: string): Promise<void> {
   const directory = `${downloadDirectory}/${id}`;
   const source = `${directory}/${job.name}`;
   try {
-    if ((await stat(source)).size !== job.bytes.length)
+    if ((await stat(source)).size !== job.bytes.length) {
       throw new Error("Incomplete download.");
+    }
     if (job.closed) {
       await unlink(source);
       return;
@@ -79,7 +81,7 @@ function FileTransfer(props: { job: Transfer }) {
   let closed = false;
   let started = false;
   let timeout: ReturnType<typeof setTimeout>;
-  function deadline() {
+  function deadline(): void {
     clearTimeout(timeout);
     timeout = setTimeout(
       () => props.job.reject(new Error("File download timed out.")),
@@ -92,8 +94,10 @@ function FileTransfer(props: { job: Transfer }) {
     clearTimeout(timeout);
   });
   let offset = 0;
-  function writeNext() {
-    if (!page || closed || props.job.closed) return;
+  function writeNext(): void {
+    if (!page || closed || props.job.closed) {
+      return;
+    }
     deadline();
     const { bytes, name, mime } = props.job;
     if (offset === bytes.length) {
@@ -106,9 +110,11 @@ function FileTransfer(props: { job: Transfer }) {
       JSON.stringify({ data: Buffer.from(chunk).toString("base64") }),
     );
   }
-  function received(event: WebViewDownload) {
+  function received(event: WebViewDownload): void {
     const job = props.job;
-    if (closed || job.closed || job.finalizing) return;
+    if (closed || job.closed || job.finalizing) {
+      return;
+    }
     if (event.state === "started") {
       deadline();
       return;
@@ -147,7 +153,9 @@ function FileTransfer(props: { job: Transfer }) {
         }
       }}
       onMessage={({ data }) => {
-        if (data === "next") writeNext();
+        if (data === "next") {
+          writeNext();
+        }
       }}
       onDownload={received}
       onError={(error) => props.job.reject(new Error(error.message))}
@@ -162,7 +170,7 @@ function FileTransfer(props: { job: Transfer }) {
  * share`, then `import { Share } from "nsh-extra"`), which this app does not ship — so saving
  * there would only fill storage nobody opens.
  */
-export function canSaveFiles() {
+export function canSaveFiles(): boolean {
   return platform.desktop || platform.os === "web";
 }
 
@@ -194,17 +202,21 @@ export function createFileSaver() {
     name: string,
     mime: string,
     request?: AbortSignal,
-  ) {
-    if (!canSaveFiles()) throw new Error(uiText("fileSaveUnavailable"));
-    if (closed || active) throw new Error("Another file save is in progress.");
+  ): Promise<void> {
+    if (!canSaveFiles()) {
+      throw new Error(uiText("fileSaveUnavailable"));
+    }
+    if (closed || active) {
+      throw new Error("Another file save is in progress.");
+    }
     active = true;
     savedPath.set("");
     const id = crypto.randomUUID();
     let directory: string | undefined;
     let keep = false;
     let job: Transfer | undefined;
-    const stopped = () => closed || request?.aborted;
-    const cancel = () => {
+    const stopped = (): boolean | undefined => closed || request?.aborted;
+    const cancel = (): void => {
       if (job) {
         job.closed = true;
         job.reject(new Error("Save cancelled."));
@@ -212,13 +224,18 @@ export function createFileSaver() {
     };
     request?.addEventListener("abort", cancel);
     try {
-      if (stopped()) return;
+      if (stopped()) {
+        return;
+      }
       directory = `${savedDirectory}/${id}`;
       const path = `${directory}/${name}`;
       await mkdir(directory, { recursive: true });
-      if (stopped()) return;
-      if (bytes.length <= directWriteLimit) await writeFile(path, bytes);
-      else
+      if (stopped()) {
+        return;
+      }
+      if (bytes.length <= directWriteLimit) {
+        await writeFile(path, bytes);
+      } else {
         await new Promise<void>((resolve, reject) => {
           job = {
             bytes,
@@ -231,21 +248,30 @@ export function createFileSaver() {
           };
           transfer.set(job);
         });
+      }
       transfer.set(undefined);
-      if (stopped()) return;
+      if (stopped()) {
+        return;
+      }
       // NSH exposes the storage directory on the VM global.
       // eslint-disable-next-line node/prefer-global/process
       const dataDir = globalThis.process?.dataDir;
-      if (!dataDir) throw new Error("No local file destination is available.");
+      if (!dataDir) {
+        throw new Error("No local file destination is available.");
+      }
       savedPath.set(`${dataDir}/saved-files/${id}/${name}`);
       keep = true;
     } finally {
       request?.removeEventListener("abort", cancel);
-      if (job) job.closed = true;
+      if (job) {
+        job.closed = true;
+      }
       transfer.set(undefined);
       // A native rename already in flight can still create the destination after an abort.
       await job?.finalizing;
-      if (!keep && directory) await removeSaved(directory).catch(() => {});
+      if (!keep && directory) {
+        await removeSaved(directory).catch(() => {});
+      }
       active = false;
     }
   }

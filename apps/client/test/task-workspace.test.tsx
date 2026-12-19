@@ -41,8 +41,9 @@ test("on a desktop the workspace is beside the chat: its branch, and each change
     "src/login.ts",
     "src/policy.ts",
     "src/new.ts",
-  ])
+  ]) {
     expect(app.shows(`label:${path}`)).toBe(true);
+  }
   // A file is one row: its name, then the directory, and no folder row to fold.
   expect(app.texts()).toContain("login.ts");
   expect(app.texts()).toContain("src");
@@ -360,7 +361,7 @@ test("folder expansion survives filtering, with matching subfolders revealed", a
   expect(app.shows("label:src/lib/nested.ts")).toBe(false);
 });
 
-for (const kind of ["diff", "file"])
+for (const kind of ["diff", "file"]) {
   test(`scroll all the way down a long ${kind}`, async () => {
     const app = await openAt("long", 390);
     await app.waitFor("id:task-workspace-toggle");
@@ -378,6 +379,7 @@ for (const kind of ["diff", "file"])
     await app.waitUntil(() => app.layout(prefix + "179")!.y < 900);
     expect(app.layout(prefix + "0")!.y).toBeLessThan(0);
   });
+}
 
 test("changes list every checkout, including one where only the second has a change", async () => {
   const app = await openAt("two");

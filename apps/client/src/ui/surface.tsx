@@ -8,9 +8,9 @@ export function Separator(props: {
   orientation?: "horizontal" | "vertical";
   tone?: "border" | "strong";
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
-  const vertical = () => props.orientation === "vertical";
+  const vertical = (): boolean => props.orientation === "vertical";
   return (
     <View
       accessibilityElementsHidden
@@ -36,7 +36,7 @@ export function Card(props: {
   testID?: string;
   style?: ViewStyle;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
   const press = createPressable({

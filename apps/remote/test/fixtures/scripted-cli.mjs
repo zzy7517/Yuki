@@ -53,11 +53,12 @@ const bigBytes = Number(knob("BIG_BYTES", 0));
 const signalLog = env.YUKI_SCRIPT_SIGNAL_LOG;
 const traceFile = env.YUKI_SCRIPT_LOG;
 const log = (line) => {
-  if (traceFile)
+  if (traceFile) {
     appendFileSync(
       traceFile,
       `${new Date().toISOString()} [scripted-cli] ${line}\n`,
     );
+  }
 };
 const own = (() => {
   try {
@@ -201,7 +202,9 @@ async function runTurn(input, inputId) {
       });
     }
   }
-  if (turn !== mine) return;
+  if (turn !== mine) {
+    return;
+  }
   turn = null;
   say({
     n: "usage",
@@ -223,10 +226,14 @@ process.stdin.on("data", (chunk) => {
   buffer += chunk;
   for (;;) {
     const cut = buffer.indexOf("\n");
-    if (cut === -1) return;
+    if (cut === -1) {
+      return;
+    }
     const line = buffer.slice(0, cut);
     buffer = buffer.slice(cut + 1);
-    if (line.trim() === "") continue;
+    if (line.trim() === "") {
+      continue;
+    }
     let message;
     try {
       message = JSON.parse(line);
@@ -288,7 +295,7 @@ process.stdout.on("error", (error) => {
 /** A minimal MCP stdio client: starts one server, does the initialize handshake over lines of JSON-RPC. */
 async function connectMcp(server, log = () => undefined) {
   const child = spawn(server.command, server.args ?? [], {
-    env: { ...process.env, ...(server.env ?? {}) },
+    env: { ...process.env, ...server.env },
     stdio: ["pipe", "pipe", "pipe"],
   });
   child.stderr.on("data", (chunk) =>
@@ -301,10 +308,14 @@ async function connectMcp(server, log = () => undefined) {
     heard += chunk.toString("utf8");
     for (;;) {
       const cut = heard.indexOf("\n");
-      if (cut === -1) return;
+      if (cut === -1) {
+        return;
+      }
       const line = heard.slice(0, cut);
       heard = heard.slice(cut + 1);
-      if (line.trim() === "") continue;
+      if (line.trim() === "") {
+        continue;
+      }
       let message;
       try {
         message = JSON.parse(line);
@@ -319,8 +330,9 @@ async function connectMcp(server, log = () => undefined) {
     }
   });
   child.on("exit", (code, signal) => {
-    for (const { reject } of pending.values())
+    for (const { reject } of pending.values()) {
       reject(new Error(`MCP server exited (code ${code}, signal ${signal})`));
+    }
     pending.clear();
   });
   const request = (method, params) =>

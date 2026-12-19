@@ -21,19 +21,23 @@ const MAX_HEIGHT = 1_200;
 const STREAM_INTERVAL = 120;
 const widgetMinHeight = 160;
 
-export function widgetFrom(block: RunBlock) {
+export function widgetFrom(
+  block: RunBlock,
+): { id: string; title: string; code: string; streaming: boolean } | undefined {
   if (
     block.type !== "tool" ||
     block.name !== "show_widget" ||
     block.status === "failed"
-  )
+  ) {
     return undefined;
+  }
   const source = (block.status === "completed" ? block.details : block.input) as
     | { widget_code?: unknown; title?: unknown }
     | undefined;
   const code = source?.widget_code;
-  if (typeof code !== "string" || code.length > MAX_CODE || !code.trim())
+  if (typeof code !== "string" || code.length > MAX_CODE || !code.trim()) {
     return undefined;
+  }
   return {
     id: block.id,
     title:
@@ -66,10 +70,12 @@ export function Widget(props: {
   let themeSent: string | undefined;
   let disposed = false;
 
-  function armTimeout() {
+  function armTimeout(): void {
     clearTimeout(startup);
     startup = setTimeout(() => {
-      if (!ready()) problem.set(true);
+      if (!ready()) {
+        problem.set(true);
+      }
     }, 8_000);
   }
   armTimeout();
@@ -79,7 +85,7 @@ export function Widget(props: {
     clearTimeout(timer);
   });
 
-  function retryWidget() {
+  function retryWidget(): void {
     problem.set(false);
     ready.set(false);
     height.set(0);
@@ -89,18 +95,22 @@ export function Widget(props: {
     armTimeout();
   }
 
-  function post(message: object) {
+  function post(message: object): void {
     frame?.postMessage(JSON.stringify({ token, message }));
   }
-  function draw() {
+  function draw(): void {
     const { code, streaming } = props.value;
     const final = !streaming;
-    if (sent?.code === code && sent.final === final) return;
+    if (sent?.code === code && sent.final === final) {
+      return;
+    }
     sent = { code, final };
     post({ kind: "content", html: code, final });
   }
   effect(() => {
-    if (!ready()) return;
+    if (!ready()) {
+      return;
+    }
     const theme = c();
     // The frame receives family names, not the app's font files. It uses locally installed
     // faces and the same system fallbacks as the app.
@@ -129,7 +139,9 @@ export function Widget(props: {
       });
     }
     const { code, streaming } = props.value;
-    if (!code) return;
+    if (!code) {
+      return;
+    }
     if (!streaming) {
       clearTimeout(timer);
       timer = undefined;
@@ -142,8 +154,10 @@ export function Widget(props: {
     }
   });
 
-  function receive({ data }: { data: string }) {
-    if (disposed || data.length > 50_000) return;
+  function receive({ data }: { data: string }): void {
+    if (disposed || data.length > 50_000) {
+      return;
+    }
     let result: unknown;
     try {
       result = JSON.parse(data);
@@ -156,7 +170,9 @@ export function Widget(props: {
       height?: unknown;
       text?: unknown;
     } | null;
-    if (message?.token !== token) return;
+    if (message?.token !== token) {
+      return;
+    }
     if (message.kind === "ready") {
       clearTimeout(startup);
       problem.set(false);
@@ -173,7 +189,9 @@ export function Widget(props: {
       message.text.length <= 8192
     ) {
       const text = message.text.trim();
-      if (text) props.onDraft?.(text);
+      if (text) {
+        props.onDraft?.(text);
+      }
     }
   }
 

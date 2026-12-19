@@ -72,10 +72,10 @@ export function Button(props: {
   const color = colors();
   const skin = Skin();
   const density = densityDefaults();
-  const size = () => props.size ?? density().button;
+  const size = (): number => props.size ?? density().button;
   const picker = pickerTarget("Button", "apps/client/src/ui/button.tsx");
-  const primary = () => props.tone === "primary";
-  const ghost = () => props.tone === "ghost";
+  const primary = (): boolean => props.tone === "primary";
+  const ghost = (): boolean => props.tone === "ghost";
   const press = createPressable({
     label: () => props.accessibilityLabel ?? props.label,
     disabled: () => Boolean(props.disabled),
@@ -92,18 +92,57 @@ export function Button(props: {
   /** The fill and line a press takes: a primary button's ground one step off the resting one,
    * the others' line at its strongest. */
   const pressed = (): ViewStyle | undefined => {
-    if (props.exit || ghost()) return undefined;
-    if (classic(skin())) return buttonFace(skin(), color(), primary(), true);
-    if (primary())
+    if (props.exit || ghost()) {
+      return undefined;
+    }
+    if (classic(skin())) {
+      return buttonFace(skin(), color(), primary(), true);
+    }
+    if (primary()) {
       return {
         backgroundColor: color().mutedInk,
         borderColor: color().mutedInk,
       };
+    }
     return { borderColor: color().ink };
   };
   const waiting = shownWhile(() => !!props.busy && !props.spinIcon);
-  const iconSize = () => props.iconSize ?? density().buttonIcon;
-  const textTone = () =>
+  const iconSize = (): number => props.iconSize ?? density().buttonIcon;
+  const textTone = ():
+    | "overlay"
+    | "canvas"
+    | "input"
+    | "surface"
+    | "chrome"
+    | "selected"
+    | "ink"
+    | "muted"
+    | "mutedInk"
+    | "faint"
+    | "border"
+    | "strong"
+    | "button"
+    | "buttonInk"
+    | "brand"
+    | "blue"
+    | "blueFill"
+    | "green"
+    | "greenFill"
+    | "warning"
+    | "warningInk"
+    | "warningFill"
+    | "warningLine"
+    | "red"
+    | "redFill"
+    | "ring"
+    | "selectedSoft"
+    | "scrim"
+    | "sheetScrim"
+    | "highlight"
+    | "chartInput"
+    | "chartOutput"
+    | "chartCacheWrite"
+    | "chartCacheRead" =>
     primary()
       ? "buttonInk"
       : props.tone === "danger"

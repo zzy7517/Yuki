@@ -74,7 +74,9 @@ function sameEntry(left: string, right: string): boolean {
   try {
     const a = statSync(left);
     const b = statSync(right);
-    if (a.ino !== 0 && a.dev === b.dev && a.ino === b.ino) return true;
+    if (a.ino !== 0 && a.dev === b.dev && a.ino === b.ino) {
+      return true;
+    }
     return (
       compareKey(realpathSync.native(left)) ===
       compareKey(realpathSync.native(right))
@@ -93,7 +95,9 @@ type Marker = "absent" | "invalid" | { valid: string };
  */
 export async function markerRoot(path: string): Promise<string | null> {
   const target = await realPath(path);
-  if (target === null || target === path) return found(await markerAbove(path));
+  if (target === null || target === path) {
+    return found(await markerAbove(path));
+  }
   const typed = await markerAbove(path);
   const real = await markerAbove(target);
   return typeof typed === "object" &&
@@ -112,9 +116,13 @@ async function markerAbove(path: string): Promise<Marker> {
     // A `.git` that is above `path` only because `path` is inside it is not `path`'s repository.
     if (!insideDotGit(candidate, path)) {
       const worktree = await worktreeMarker(candidate);
-      if (worktree !== "absent") return worktree;
+      if (worktree !== "absent") {
+        return worktree;
+      }
     }
-    if (isBareRepository(candidate)) return { valid: candidate };
+    if (isBareRepository(candidate)) {
+      return { valid: candidate };
+    }
   }
   return "absent";
 }
@@ -124,7 +132,9 @@ function* ancestors(path: string): Generator<string> {
   for (;;) {
     yield current;
     const up = dirname(current);
-    if (up === current) return;
+    if (up === current) {
+      return;
+    }
     current = up;
   }
 }
@@ -132,10 +142,16 @@ function* ancestors(path: string): Generator<string> {
 /** Whether `path` is inside the `.git` of `root`. */
 function insideDotGit(root: string, path: string): boolean {
   const rest = relative(root, path);
-  if (rest === "" || rest.startsWith("..") || isAbsolute(rest)) return false;
+  if (rest === "" || rest.startsWith("..") || isAbsolute(rest)) {
+    return false;
+  }
   const first = rest.split(/[\\/]+/)[0];
-  if (first === ".git") return true;
-  if (first?.toLowerCase() !== ".git") return false;
+  if (first === ".git") {
+    return true;
+  }
+  if (first?.toLowerCase() !== ".git") {
+    return false;
+  }
   // A case-insensitive filesystem's `.GIT` is the same entry.
   return sameEntry(join(root, first), join(root, ".git"));
 }
@@ -149,9 +165,12 @@ function worktreeMarker(worktree: string): Marker {
   } catch {
     return "absent";
   }
-  if (marker.isDirectory())
+  if (marker.isDirectory()) {
     return isGitDirectory(dotGit) ? { valid: worktree } : "invalid";
-  if (!marker.isFile()) return "invalid";
+  }
+  if (!marker.isFile()) {
+    return "invalid";
+  }
   let named: string | null;
   try {
     named = gitDirectoryNamed(worktree, readFileSync(dotGit, "utf8"));
@@ -169,20 +188,25 @@ function worktreeMarker(worktree: string): Marker {
  */
 function gitDirectoryNamed(base: string, content: string): string | null {
   const payload = /^gitdir:([^\n]*)/i.exec(content)?.[1];
-  if (payload === undefined) return null;
+  if (payload === undefined) {
+    return null;
+  }
   const value = payload.replace(/^[\t\v\f\r ]+|[\t\v\f\r ]+$/g, "");
   return value === "" ? null : resolve(base, value);
 }
 
 /** A git directory: the common one (HEAD, objects, refs), or a linked worktree's, which names its common one. */
 function isGitDirectory(gitDir: string): boolean {
-  if (isCommonGitDirectory(gitDir)) return true;
+  if (isCommonGitDirectory(gitDir)) {
+    return true;
+  }
   try {
     if (
       !statSync(join(gitDir, "HEAD")).isFile() ||
       !statSync(join(gitDir, "commondir")).isFile()
-    )
+    ) {
       return false;
+    }
     const named = readFileSync(join(gitDir, "commondir"), "utf8").trim();
     return named !== "" && isCommonGitDirectory(resolve(gitDir, named));
   } catch {
@@ -216,7 +240,9 @@ export async function markedRepository(path: string): Promise<boolean> {
 
 /** A directory that is itself a repository with no work tree, as its markers and its config say (orca's `hasValidBareRepoMarkerSync`). */
 function isBareRepository(path: string): boolean {
-  if (!isCommonGitDirectory(path)) return false;
+  if (!isCommonGitDirectory(path)) {
+    return false;
+  }
   // A config that says `bare = false` is a work tree's `.git`, not a bare repository.
   try {
     const config = readFileSync(join(path, "config"), "utf8");
@@ -228,10 +254,11 @@ function isBareRepository(path: string): boolean {
         continue;
       }
       const bare = /^\s*bare\s*=\s*(.*?)\s*$/i.exec(line);
-      if (core && bare !== null)
+      if (core && bare !== null) {
         return !["", "false", "no", "off", "0"].includes(
           configValue(bare[1]!).toLowerCase(),
         );
+      }
     }
   } catch {
     return false;
@@ -264,14 +291,18 @@ function stripInlineComment(value: string): string {
       continue;
     }
     if (quote) {
-      if (char === quote) quote = null;
+      if (char === quote) {
+        quote = null;
+      }
       continue;
     }
     if (char === '"' || char === "'") {
       quote = char;
       continue;
     }
-    if (char === "#" || char === ";") return value.slice(0, i);
+    if (char === "#" || char === ";") {
+      return value.slice(0, i);
+    }
   }
   return value;
 }

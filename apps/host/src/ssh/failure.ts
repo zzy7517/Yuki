@@ -168,7 +168,9 @@ export const failureOf = (kind: SshFailureKind): SshFailure => ({
  */
 export function classify(stderr: string, own?: string): SshFailure {
   const kind = classifyKind(stderr);
-  if (kind !== "host-key") return failureOf(kind);
+  if (kind !== "host-key") {
+    return failureOf(kind);
+  }
   const files = [
     ...new Set(
       [...stderr.matchAll(/Offending \S+ key in (.+):\d+/g)].map(
@@ -234,8 +236,9 @@ function classifyKind(stderr: string): SshFailureKind {
     /host key verification failed|host key for .+ has changed|no \S+ host key is known|remote host identification has changed|offending \S+ key/.test(
       text,
     )
-  )
+  ) {
     return "host-key";
+  }
   if (
     // A key ssh could not load, or one it is not allowed to offer. "Permission denied" counts
     // only as ssh says it of a sign-in (orca's `isAuthError`): with the ways it offered in
@@ -243,27 +246,33 @@ function classifyKind(stderr: string): SshFailureKind {
     /permission denied(?:, please try again\.?| \([^)]*(?:publickey|password|keyboard-interactive|gssapi|hostbased)[^)]*\))|all configured authentication methods failed|authentication failed|too many authentication failures|no more authentication methods|no supported authentication methods|load key .*: (?:invalid format|permission denied)|sign_and_send_pubkey/.test(
       text,
     )
-  )
+  ) {
     return "auth";
-  if (/connection refused|econnrefused/.test(text)) return "refused";
+  }
+  if (/connection refused|econnrefused/.test(text)) {
+    return "refused";
+  }
   if (
     /could not resolve hostname|name or service not known|nodename nor servname|temporary failure in name resolution|no address associated with hostname|enotfound|eai_again/.test(
       text,
     )
-  )
+  ) {
     return "host-name";
+  }
   if (
     /no route to host|network is unreachable|ehostunreach|enetunreach|network is down|host is down/.test(
       text,
     )
-  )
+  ) {
     return "unreachable";
+  }
   // The last is OpenSSH's own, as a master ends when the host has not answered its keepalives.
   if (
     /connection timed out|operation timed out|timed out|timeout, server|etimedout/.test(
       text,
     )
-  )
+  ) {
     return "timeout";
+  }
   return "other";
 }

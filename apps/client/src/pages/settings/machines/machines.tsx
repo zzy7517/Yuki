@@ -31,11 +31,19 @@ import { RemoveMachine } from "./machine-dialogs";
 /** A machine's status column: wider while it updates, for the progress. */
 const statusWidth = { idle: 100 } as const;
 
-export function machineStatus(item: MachineView) {
-  if (item.status === "pending") return uiText("machinePending");
-  if (item.status === "offline") return uiText("machineOffline");
-  if (item.build === "outdated") return uiText("machineNeedsUpdate");
-  if (item.build === "updating") return uiText("updating");
+export function machineStatus(item: MachineView): string {
+  if (item.status === "pending") {
+    return uiText("machinePending");
+  }
+  if (item.status === "offline") {
+    return uiText("machineOffline");
+  }
+  if (item.build === "outdated") {
+    return uiText("machineNeedsUpdate");
+  }
+  if (item.build === "updating") {
+    return uiText("updating");
+  }
   return uiText("machineOnline");
 }
 
@@ -47,7 +55,7 @@ function MachineRow(props: {
   const host = useHost();
   const c = colors();
   const dialog = signal<"" | "menu" | "remove">("");
-  const metadata = () =>
+  const metadata = (): string =>
     [
       props.item.kind === "primary" && uiText("machinePrimary"),
       props.item.status === "offline" &&
@@ -208,7 +216,9 @@ function MachineRow(props: {
                   accessibilityLabel={action().label}
                   accessibilityState={{ disabled: !!action().disabled }}
                   onPress={() => {
-                    if (action().disabled) return;
+                    if (action().disabled) {
+                      return;
+                    }
                     dialog.set("");
                     action().run();
                   }}
@@ -250,9 +260,10 @@ export function Machines(props: {
   const host = useHost();
   const text = useText();
   const machineId = signal("");
-  const phone = () => props.layout === "phone";
-  const visible = () => props.machines;
-  const machine = () => visible().find((item) => item.id === machineId());
+  const phone = (): boolean => props.layout === "phone";
+  const visible = (): MachineView[] => props.machines;
+  const machine = (): MachineView | undefined =>
+    visible().find((item): boolean => item.id === machineId());
   const load = useLoadState({ targets: () => ["machines"] });
   return (
     <>

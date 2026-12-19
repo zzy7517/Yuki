@@ -43,7 +43,7 @@ async function window(
   return app;
 }
 
-for (const width of [1440, 900, 390])
+for (const width of [1440, 900, 390]) {
   test(`old PR links fall back to chat with an older host (${width}px)`, async () => {
     const app = await open(fixture, {
       platform: "web",
@@ -69,6 +69,7 @@ for (const width of [1440, 900, 390])
     }
     expect(app.storage().prCall).toBe(undefined);
   });
+}
 
 test("on a tablet the inbox list stays beside the same task page", async () => {
   const app = await window(900, 800);
@@ -189,7 +190,7 @@ async function inboxByPalette(app: App) {
 /** The expanded sidebar's width (`sizes.sidebar`) on a desktop. */
 const sidebarWidth = 288;
 
-for (const skin of paletteIds)
+for (const skin of paletteIds) {
   for (const [layout, width, height] of [
     ["desktop", 1440, 900],
     ["tablet", 1024, 800],
@@ -241,11 +242,12 @@ for (const skin of paletteIds)
         ).toBeLessThanOrEqual(9);
       }
     });
+}
 
 for (const [layout, width, height] of [
   ["desktop", 1440, 900],
   ["tablet", 1024, 800],
-] as const)
+] as const) {
   test(`right-clicking the bell still says Mark all as read, with its undo (${layout})`, async () => {
     const app = await window(width, height, "default", "web", true);
     // A desktop's bell is its collapsed sidebar's; a tablet's is its rail's.
@@ -259,3 +261,4 @@ for (const [layout, width, height] of [
     await app.press("id:toast >> label:Undo");
     await app.waitFor("label:1 waiting for you");
   });
+}

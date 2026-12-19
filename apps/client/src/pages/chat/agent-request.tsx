@@ -24,13 +24,15 @@ export function agentRequestEvent(
   message: MessageView,
 ): AgentRequestEvent | undefined {
   const event = message.data.event;
-  if (message.kind !== "system") return undefined;
+  if (message.kind !== "system") {
+    return undefined;
+  }
   return event === "agent_request" || event === "agent_request_result"
     ? event
     : undefined;
 }
 
-const statusLabel = (status: AgentRequestView["status"]) =>
+const statusLabel = (status: AgentRequestView["status"]): string =>
   uiText(
     status === "queued"
       ? "collaborationQueued"
@@ -46,7 +48,7 @@ const statusLabel = (status: AgentRequestView["status"]) =>
 /** The request a system row is about, by the id it carries. */
 export function useAgentRequest() {
   const host = useHost();
-  return (id: string | undefined) =>
+  return (id: string | undefined): AgentRequestView | undefined =>
     id
       ? host
           .list<AgentRequestView>("collaboration")
@@ -71,21 +73,22 @@ export function AgentRequestCard(props: {
   const c = colors();
   const open = signal(false);
   const busy = signal(false);
-  const phone = () => props.layout === "phone";
-  const request = () => props.request;
-  const name = (agentId: string) =>
+  const phone = (): boolean => props.layout === "phone";
+  const request = (): AgentRequestView | undefined => props.request;
+  const name = (agentId: string): string =>
     host.agent(agentId)?.name ?? uiText("taskDeletedAgent");
-  const project = (id: string | null) =>
+  const project = (id: string | null): string =>
     id ? (host.projects().find((one) => one.id === id)?.name ?? "") : "";
   /** "Ada asked Bo" (of project api), or the other way round where the names are missing. */
-  const line = () => {
+  const line = (): string => {
     const one = request();
-    if (!one)
+    if (!one) {
       return uiText(
         props.event === "agent_request_result"
           ? "collaborationAnsweredLine"
           : "collaborationArrivedLine",
       );
+    }
     const to = `${name(one.to.agentId)}${one.to.projectId ? ` · ${project(one.to.projectId)}` : ""}`;
     return uiText("collaborationAsk", {
       from: name(one.from.agentId),
@@ -93,7 +96,7 @@ export function AgentRequestCard(props: {
     });
   };
   const status = () => request()?.status;
-  const tone = () =>
+  const tone = (): "red" | "blue" | "green" | "muted" =>
     status() === "failed"
       ? "red"
       : status() === "answered"
@@ -101,9 +104,11 @@ export function AgentRequestCard(props: {
         : status() === "cancelled"
           ? "muted"
           : "blue";
-  function cancel() {
+  function cancel(): void {
     const one = request();
-    if (!one || busy()) return;
+    if (!one || busy()) {
+      return;
+    }
     busy.set(true);
     void host
       .action(() => host.call("collaboration", "cancel", { requestId: one.id }))
@@ -117,7 +122,7 @@ export function AgentRequestCard(props: {
       )
       .finally(() => busy.set(false));
   }
-  const one = () => request();
+  const one = (): AgentRequestView | undefined => request();
   return (
     <View
       testID="agent-request-card"
@@ -277,13 +282,13 @@ export function CollaborationList(props: {
   // The list is an eager target; followed here so what is drawn goes on changing.
   follow(() => (host.can("collaboration.list") ? "collaboration" : undefined));
   const shown = signal<number | undefined>(undefined);
-  const requests = () =>
+  const requests = (): AgentRequestView[] =>
     projectRequests(
       host.list<AgentRequestView>("collaboration"),
       props.projectId,
     );
-  const limit = () => props.limit ?? 5;
-  const listed = () =>
+  const limit = (): number => props.limit ?? 5;
+  const listed = (): AgentRequestView[] =>
     shown() === undefined ? requests().slice(0, limit()) : requests();
   return (
     <View style={{ gap: space[8], paddingTop: space[4] }}>

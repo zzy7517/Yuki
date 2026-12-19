@@ -30,8 +30,9 @@ import { built, until } from "./yard";
 
 const dirs: string[] = [];
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /** A socket standing for the daemon: what it is sent, and a way to send back. */
@@ -65,11 +66,15 @@ async function fakeDaemon(): Promise<{
     frames: state.frames,
     peers: state.peers,
     send: (bytes) => {
-      for (const peer of state.peers) peer.write(bytes);
+      for (const peer of state.peers) {
+        peer.write(bytes);
+      }
     },
     close: () =>
       new Promise<void>((resolve) => {
-        for (const peer of state.peers) peer.destroy();
+        for (const peer of state.peers) {
+          peer.destroy();
+        }
         server.close(() => resolve());
       }),
   };

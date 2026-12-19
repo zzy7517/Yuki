@@ -201,18 +201,22 @@ function Fixture() {
       const asked = args as WorkspacesRemoveInput;
       const rows = asked.keys.map((key) => {
         const view = list().find((one) => one.key === key);
-        if (view === undefined)
+        if (view === undefined) {
           return { key, outcome: "kept", cause: "missing" };
-        if (view === dirtyRow && asked.discardChanges !== true)
+        }
+        if (view === dirtyRow && asked.discardChanges !== true) {
           return { key, outcome: "kept", cause: "uncommitted" };
+        }
         if (
           view === secretRow &&
           settings().keepIgnoredFiles &&
           asked.discardIgnoredFiles !== true
-        )
+        ) {
           return { key, outcome: "kept", cause: "ignored-files" };
-        if (view === deadRow && asked.discardChanges !== true)
+        }
+        if (view === deadRow && asked.discardChanges !== true) {
           return { key, outcome: "kept", cause: "unreadable" };
+        }
         list.set(list().filter((one) => one.key !== key));
         publish();
         return { key, outcome: "removed", branch: "none" };

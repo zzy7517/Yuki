@@ -135,13 +135,16 @@ export async function inspectWorktree(
     atRisk: null,
     sizeBytes: null,
   } as const;
-  if (!(await isDirectory(input.path)))
+  if (!(await isDirectory(input.path))) {
     return { state: "missing", ...nothing, said: null };
+  }
   /** The last thing git said where it did not answer as asked. */
   let said: string | null = null;
   const ask: Ask = async (args, cwd, what) => {
     const answer = await runner.ask(args, cwd, what);
-    if (answer.ok) return answer.stdout;
+    if (answer.ok) {
+      return answer.stdout;
+    }
     said = answer.said;
     return null;
   };
@@ -153,13 +156,14 @@ export async function inspectWorktree(
     path,
     "could not read the worktree (rev-parse --is-inside-work-tree)",
   );
-  if (inside === null || inside.trim() !== "true")
+  if (inside === null || inside.trim() !== "true") {
     return {
       state: "unreadable",
       ...nothing,
       sizeBytes: await sizing,
       said: said ?? "the directory is not in a work tree",
     };
+  }
   const on = await ask(
     ["rev-parse", "--abbrev-ref", "HEAD"],
     path,
@@ -197,7 +201,9 @@ export async function inspectWorktree(
  * Never throws: a missing `du`, a timeout, or Windows is null so the rest of the scan still lands.
  */
 async function directorySizeBytes(path: string): Promise<number | null> {
-  if (process.platform === "win32") return null;
+  if (process.platform === "win32") {
+    return null;
+  }
   const darwin = process.platform === "darwin";
   try {
     const { stdout } = await run("du", darwin ? ["-sk", path] : ["-sb", path], {
@@ -207,7 +213,9 @@ async function directorySizeBytes(path: string): Promise<number | null> {
     });
     const first = stdout.trim().split(/\s+/)[0];
     const n = Number.parseInt(first ?? "", 10);
-    if (!Number.isFinite(n) || n < 0) return null;
+    if (!Number.isFinite(n) || n < 0) {
+      return null;
+    }
     return darwin ? n * 1024 : n;
   } catch {
     return null;
@@ -223,7 +231,9 @@ const baseOf = (
   checkout: string | undefined,
 ): string | null => {
   const named = input.base?.trim() ?? "";
-  if (named.startsWith("-")) return null;
+  if (named.startsWith("-")) {
+    return null;
+  }
   return named !== "" ? named : checkout === undefined ? null : "HEAD";
 };
 
@@ -241,8 +251,12 @@ async function baseThere(
   checkout: string | undefined,
 ): Promise<string | null> {
   const base = baseOf(input, checkout);
-  if (base === null || checkout === undefined) return base;
-  if (taskNumberIn(base) === undefined) return base;
+  if (base === null || checkout === undefined) {
+    return base;
+  }
+  if (taskNumberIn(base) === undefined) {
+    return base;
+  }
   const there = await runner.ask(
     ["show-ref", "--verify", "--quiet", `refs/heads/${base}`],
     checkout,
@@ -263,22 +277,30 @@ async function aheadOf(
   ask: Ask,
 ): Promise<number | null> {
   const base = await baseThere(runner, input, checkout);
-  if (base === null) return null;
+  if (base === null) {
+    return null;
+  }
   const commit = await ask(
     ["rev-parse", "--verify", "--quiet", `${base}^{commit}`],
     checkout ?? input.path,
     "could not read the worktree's base (rev-parse --verify)",
   );
-  if (commit === null || commit.trim() === "") return null;
+  if (commit === null || commit.trim() === "") {
+    return null;
+  }
   const baseCommit = commit.trim();
   const count = await ask(
     ["rev-list", "--count", `${baseCommit}..HEAD`],
     input.path,
     "could not read the worktree's base (rev-list --count)",
   );
-  if (count === null || !/^\d+$/.test(count.trim())) return null;
+  if (count === null || !/^\d+$/.test(count.trim())) {
+    return null;
+  }
   const n = Number(count.trim());
-  if (n === 0) return 0;
+  if (n === 0) {
+    return 0;
+  }
   return (await landedInBase(runner, input.path, baseCommit, "HEAD")) ? 0 : n;
 }
 
@@ -307,7 +329,9 @@ async function landedInBase(
     cwd,
     "could not check rebased commits (cherry)",
   );
-  if (cherry.ok && cherryAllLanded(cherry.stdout)) return true;
+  if (cherry.ok && cherryAllLanded(cherry.stdout)) {
+    return true;
+  }
 
   // 2. Common ancestor and trees for multi-commit squash proofs.
   const mb = await runner.ask(
@@ -315,7 +339,9 @@ async function landedInBase(
     cwd,
     "could not read merge-base",
   );
-  if (!mb.ok || mb.stdout.trim() === "") return false;
+  if (!mb.ok || mb.stdout.trim() === "") {
+    return false;
+  }
   const mergeBase = mb.stdout.trim();
 
   const [headTree, baseTree, mergeBaseTree] = await Promise.all([
@@ -342,10 +368,13 @@ async function landedInBase(
     headTree.stdout.trim() === "" ||
     baseTree.stdout.trim() === "" ||
     mergeBaseTree.stdout.trim() === ""
-  )
+  ) {
     return false;
+  }
   // Empty-only branch (no net tree change from merge-base): leave it to ancestry, not a squash proof.
-  if (headTree.stdout.trim() === mergeBaseTree.stdout.trim()) return false;
+  if (headTree.stdout.trim() === mergeBaseTree.stdout.trim()) {
+    return false;
+  }
 
   // 3. 3-way merge-tree proof: catches multi-commit squash merges (including with conflict tweaks)
   //    when merging `headRef` into `baseCommit` produces `baseCommit`'s exact tree.
@@ -356,7 +385,9 @@ async function landedInBase(
   );
   if (merged.ok) {
     const first = merged.stdout.split("\n")[0]?.trim() ?? "";
-    if (first === baseTree.stdout.trim()) return true;
+    if (first === baseTree.stdout.trim()) {
+      return true;
+    }
   }
 
   // 4. Synthetic squash commit + `git cherry`: catches multi-commit squash merges even after
@@ -377,7 +408,9 @@ async function landedInBase(
     cwd,
     "could not build squash tree for check (commit-tree)",
   );
-  if (!synthetic.ok || synthetic.stdout.trim() === "") return false;
+  if (!synthetic.ok || synthetic.stdout.trim() === "") {
+    return false;
+  }
   const squashed = await runner.ask(
     ["cherry", baseCommit, synthetic.stdout.trim()],
     cwd,
@@ -397,7 +430,9 @@ async function branchCheckedOutElsewhere(
     cwd,
     "could not list worktrees (worktree list --porcelain)",
   );
-  if (!listed.ok) return true;
+  if (!listed.ok) {
+    return true;
+  }
   const needle = `branch refs/heads/${branch}`;
   return listed.stdout.split("\n").some((line) => line.trim() === needle);
 }
@@ -416,14 +451,21 @@ export function countChanges(status: string): {
   let unstaged = 0;
   let untracked = 0;
   for (const line of status.split("\n")) {
-    if (line === "") continue;
+    if (line === "") {
+      continue;
+    }
     const first = line.charAt(0);
     const second = line.charAt(1);
-    if (first === "?") untracked += 1;
-    else {
+    if (first === "?") {
+      untracked += 1;
+    } else {
       // `!` is a file ignored, when git is asked to list them (it is not here).
-      if (first !== "!" && first !== " ") staged += 1;
-      if (first !== "!" && second !== " ") unstaged += 1;
+      if (first !== "!" && first !== " ") {
+        staged += 1;
+      }
+      if (first !== "!" && second !== " ") {
+        unstaged += 1;
+      }
     }
   }
   return { staged, unstaged, untracked };
@@ -545,11 +587,15 @@ async function atRiskFiles(
     "could not read the worktree's ignored files (ls-files --others --ignored)",
   );
   // A listing that did not end is no proof that nothing is at risk.
-  if (!answer.ok) return { ...none, complete: false };
+  if (!answer.ok) {
+    return { ...none, complete: false };
+  }
   const rows = answer.stdout
     .split("\0")
     .filter((row) => row !== "" && !isRegenerable(row));
-  if (rows.length === 0) return { ...none, complete: true };
+  if (rows.length === 0) {
+    return { ...none, complete: true };
+  }
   // The project's copy is looked for from the root of its work tree, as the rows are of the
   // worktree's: the project may be a folder of the repository.
   const top =
@@ -582,8 +628,11 @@ async function atRiskFiles(
       main === null ? null : join(main, row),
       budget,
     );
-    if (verdict === "unsaved") atRisk.push(row);
-    else if (verdict === "unknown") complete = false;
+    if (verdict === "unsaved") {
+      atRisk.push(row);
+    } else if (verdict === "unknown") {
+      complete = false;
+    }
   }
   // `.env` first, then what lies shallowest: the names a page shows are the ones a person knows.
   const env = /(^|\/)\.env[^/]*$/;
@@ -607,7 +656,9 @@ async function verdictOf(
   budget: Budget,
 ): Promise<Verdict> {
   budget.entries -= 1;
-  if (budget.entries < 0 || Date.now() > budget.until) return "unknown";
+  if (budget.entries < 0 || Date.now() > budget.until) {
+    return "unknown";
+  }
   let info;
   try {
     info = await lstat(entry);
@@ -616,9 +667,15 @@ async function verdictOf(
     return "unknown";
   }
   // A link is unlinked, and what it points at is not touched.
-  if (info.isSymbolicLink()) return "saved";
-  if (info.isDirectory()) return directoryVerdict(entry, main, budget);
-  if (!info.isFile()) return "saved";
+  if (info.isSymbolicLink()) {
+    return "saved";
+  }
+  if (info.isDirectory()) {
+    return directoryVerdict(entry, main, budget);
+  }
+  if (!info.isFile()) {
+    return "saved";
+  }
   return main === null
     ? "unsaved"
     : fileVerdict(entry, info.size, main, budget);
@@ -632,14 +689,18 @@ async function directoryVerdict(
   try {
     for await (const child of await opendir(entry)) {
       // A directory made again is passed over whole, wherever it lies.
-      if (child.isDirectory() && isRegenerableEntry(child.name)) continue;
+      if (child.isDirectory() && isRegenerableEntry(child.name)) {
+        continue;
+      }
       const verdict = await verdictOf(
         join(entry, child.name),
         main === null ? null : join(main, child.name),
         budget,
       );
       // One file the removal would lose is the directory lost.
-      if (verdict !== "saved") return verdict;
+      if (verdict !== "saved") {
+        return verdict;
+      }
     }
     return "saved";
   } catch {
@@ -665,12 +726,17 @@ async function fileVerdict(
       : "unknown";
   }
   // A link of the checkout's into this worktree is no copy: the removal deletes what it names.
-  if (copy === budget.real || copy.startsWith(`${budget.real}/`))
+  if (copy === budget.real || copy.startsWith(`${budget.real}/`)) {
     return "unsaved";
+  }
   try {
     const other = await stat(copy);
-    if (!other.isFile() || other.size !== size) return "unsaved";
-    if (size > MAX_FILE || size * 2 > budget.bytes) return "unknown";
+    if (!other.isFile() || other.size !== size) {
+      return "unsaved";
+    }
+    if (size > MAX_FILE || size * 2 > budget.bytes) {
+      return "unknown";
+    }
     budget.bytes -= size * 2;
     const [here, there] = await Promise.all([
       within(readFile(file), budget),
@@ -752,14 +818,18 @@ export async function takeAwayWorktree(
   runner: GitRunner,
   input: TakingInput,
 ): Promise<WorktreeTaking> {
-  if (!(await isDirectory(input.path))) return { result: "absent" };
+  if (!(await isDirectory(input.path))) {
+    return { result: "absent" };
+  }
   const ask = async (
     args: readonly string[],
     cwd: string,
     what = "could not remove the worktree",
   ): Promise<string> => {
     const answer = await runner.ask(args, cwd, what);
-    if (answer.ok) return answer.stdout;
+    if (answer.ok) {
+      return answer.stdout;
+    }
     throw failed(runner, answer);
   };
   const checkout = (await hasDirectory(input.projectPath))
@@ -767,8 +837,9 @@ export async function takeAwayWorktree(
     : undefined;
   const at = checkout ?? input.path;
   const status = await ask(["status", "--porcelain"], input.path);
-  if (status.trim() !== "" && input.discardChanges !== true)
+  if (status.trim() !== "" && input.discardChanges !== true) {
     return { result: "kept", why: "uncommitted" };
+  }
   await ask(
     [
       "worktree",
@@ -784,8 +855,9 @@ export async function takeAwayWorktree(
     branch === "" ||
     branch.startsWith("-") ||
     checkout === undefined
-  )
+  ) {
     return { result: "removed", branch: "none" };
+  }
   // The branch is asked of once the worktree is gone: nothing that goes wrong from here undoes
   // that, so a branch that cannot be read as landed is kept, and the removal is not a failure.
   const base = await baseThere(runner, input, checkout);
@@ -806,13 +878,18 @@ export async function takeAwayWorktree(
           "could not read the worktree's base (rev-list --count)",
         )
       : undefined;
-  if (ahead?.ok !== true) return { result: "removed", branch: "kept" };
+  if (ahead?.ok !== true) {
+    return { result: "removed", branch: "kept" };
+  }
   const byAncestry = ahead.stdout.trim() === "0";
   if (!byAncestry) {
     const landed = await landedInBase(runner, at, baseCommit, branch);
-    if (!landed) return { result: "removed", branch: "kept" };
-    if (await branchCheckedOutElsewhere(runner, at, branch))
+    if (!landed) {
       return { result: "removed", branch: "kept" };
+    }
+    if (await branchCheckedOutElsewhere(runner, at, branch)) {
+      return { result: "removed", branch: "kept" };
+    }
     const deleted = await runner.ask(
       ["branch", "-D", "--", branch],
       at,
@@ -878,8 +955,9 @@ async function directoriesIn(dir: string): Promise<string[]> {
   }
   const out: string[] = [];
   for (const name of names.sort()) {
-    if ((await lstat(join(dir, name)).catch(() => undefined))?.isDirectory())
+    if ((await lstat(join(dir, name)).catch(() => undefined))?.isDirectory()) {
       out.push(name);
+    }
   }
   return out;
 }
@@ -901,15 +979,20 @@ export async function leftoverWorktrees(
     const flat = WORKTREE_DIR.exec(name);
     if (flat !== null) {
       const path = join(root, name);
-      if (!taken.has(resolve(path)))
+      if (!taken.has(resolve(path))) {
         out.push({ path, projectId: "", number: Number(flat[1]) });
+      }
       continue;
     }
     for (const child of await directoriesIn(join(root, name))) {
       const number = /^task-(\d+)$/.exec(child)?.[1];
-      if (number === undefined) continue;
+      if (number === undefined) {
+        continue;
+      }
       const path = join(root, name, child);
-      if (taken.has(resolve(path))) continue;
+      if (taken.has(resolve(path))) {
+        continue;
+      }
       out.push({ path, projectId: name, number: Number(number) });
     }
   }
@@ -931,6 +1014,8 @@ export async function removeDeadWorktree(
   const parent = dirname(within);
   const flat = parent === base && WORKTREE_DIR.test(name);
   const nested = dirname(parent) === base && /^task-\d+$/.test(name);
-  if (!flat && !nested) throw new Error(`not a worktree of ${root}: ${path}`);
+  if (!flat && !nested) {
+    throw new Error(`not a worktree of ${root}: ${path}`);
+  }
   await rm(within, { recursive: true, force: true });
 }

@@ -8,8 +8,11 @@ it("binds children to the live parent, limits them, follows up and shares only o
     turn.say("parent");
   });
   const child = runtimeOf("codex", async (turn) => {
-    if (turn.input === "wait") await WAITING(turn);
-    else turn.say("reply " + turn.input);
+    if (turn.input === "wait") {
+      await WAITING(turn);
+    } else {
+      turn.say("reply " + turn.input);
+    }
   });
   const world = await World.start({ runtimes: registryOf(parent, child) });
   try {

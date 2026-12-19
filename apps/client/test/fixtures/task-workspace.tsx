@@ -307,19 +307,24 @@ function Fixture(props: {
       target === "taskWorkspace" &&
       chat &&
       (scope.taskId || scope.conversationId !== "execution" || !scope.projectId)
-    )
+    ) {
       throw new Error("Wrong workspace");
+    }
     sent.set([
       ...sent(),
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
-    if (target !== "taskWorkspace") return undefined;
+    if (target !== "taskWorkspace") {
+      return undefined;
+    }
     if (
       scenario === "compare" &&
       (action === "status" || action === "setComparison")
     ) {
       const id = scope.directoryId!;
-      if (action === "setComparison") choices.set(id, scope.branch ?? "");
+      if (action === "setComparison") {
+        choices.set(id, scope.branch ?? "");
+      }
       const web = id === "web";
       const target =
         choices.get(id) || (web ? "origin/main" : "origin/release");
@@ -422,15 +427,20 @@ function Fixture(props: {
           truncated: false,
         };
       }
-      if (scope.projectId === "p2")
+      if (scope.projectId === "p2") {
         return { ...status, path: "/server", branch: "server" };
-      if (scenario === "failed") throw new Error("the host is busy");
-      if (scenario === "plain") return plainStatus;
+      }
+      if (scenario === "failed") {
+        throw new Error("the host is busy");
+      }
+      if (scenario === "plain") {
+        return plainStatus;
+      }
       return scenario === "clean"
         ? { ...status, changes: [], plus: 0, minus: 0 }
         : status;
     }
-    if ((scenario === "long" || scenario === "longEdit") && action === "diff")
+    if ((scenario === "long" || scenario === "longEdit") && action === "diff") {
       return {
         ...loginDiff,
         hunks: [
@@ -443,7 +453,8 @@ function Fixture(props: {
           },
         ],
       };
-    if ((scenario === "long" || scenario === "longEdit") && action === "file")
+    }
+    if ((scenario === "long" || scenario === "longEdit") && action === "file") {
       return {
         path: call.path,
         kind: "text",
@@ -453,13 +464,15 @@ function Fixture(props: {
           : {}),
         truncated: false,
       };
+    }
     if (action === "diff") {
       // Nothing has a change to read where there is no repository.
-      if (scenario === "plain")
+      if (scenario === "plain") {
         throw new WireError("server", "not_a_repository", {
           code: "not_a_repository",
         });
-      if (scope.committed)
+      }
+      if (scope.committed) {
         return {
           ...loginDiff,
           path: call.path,
@@ -470,13 +483,15 @@ function Fixture(props: {
             },
           ],
         };
-      if (saved)
+      }
+      if (saved) {
         return {
           ...loginDiff,
           hunks: [
             { ...loginDiff.hunks[0], lines: [{ kind: "add", text: saved }] },
           ],
         };
+      }
       return call.path === "src/policy.ts" ? policyDiff : loginDiff;
     }
     if (
@@ -500,7 +515,7 @@ function Fixture(props: {
         edit: { version: "v2", finalNewline: false },
       };
     }
-    if (modern && action === "file")
+    if (modern && action === "file") {
       return {
         path: call.path,
         kind: "text",
@@ -512,19 +527,22 @@ function Fixture(props: {
         truncated: false,
         edit: { version: conflict ? "new" : "v1", finalNewline: false },
       };
-    if (action === "file")
+    }
+    if (action === "file") {
       return {
         path: call.path,
         kind: "text",
         lines: ["// the file, as it is on disk", "export const read = true;"],
         truncated: false,
       };
-    if (action === "tree" && scenario === "list")
+    }
+    if (action === "tree" && scenario === "list") {
       return {
         files: Array.from({ length: 80 }, (_, i) => "src/file-" + i),
         truncated: false,
       };
-    if (action === "tree")
+    }
+    if (action === "tree") {
       return {
         // One file of the tree that nothing changed in: `src/util.ts`.
         files:
@@ -540,16 +558,19 @@ function Fixture(props: {
               ],
         truncated: false,
       };
+    }
     if (action === "commit") {
       // The host refuses a commit by a code the client translates.
-      if (scenario === "refused")
+      if (scenario === "refused") {
         throw new WireError("server", "nothing_to_commit", {
           code: "nothing_to_commit",
         });
-      if (scenario === "plain")
+      }
+      if (scenario === "plain") {
         throw new WireError("server", "not_a_repository", {
           code: "not_a_repository",
         });
+      }
       return { commit: "abc1234" };
     }
     return undefined;

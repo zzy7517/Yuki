@@ -53,7 +53,7 @@ const platformHelp = {
   slack: "channelsSlackHelp",
 } as const;
 
-function failed(error: unknown) {
+function failed(error: unknown): void {
   showToast({ title: problemDetail(error) });
 }
 
@@ -77,11 +77,12 @@ export function ChannelsSettings(props: {
   const adding = signal(false);
   const editing = signal<ChannelView | undefined>();
   const removing = signal<ChannelView | undefined>();
-  const channels = () => host.list<ChannelView>("channels");
-  const choose = (agentId: string | null) =>
+  const channels = (): ChannelView[] => host.list<ChannelView>("channels");
+  const choose = (agentId: string | null): undefined =>
     void host.call("agents", "setDefault", { agentId }).catch(failed);
-  const selected = () => host.people().find((agent) => agent.isDefault);
-  const groups = () =>
+  const selected = () =>
+    host.people().find((agent): boolean | undefined => agent.isDefault);
+  const groups = (): ConversationSummary[] =>
     host
       .conversations()
       .filter((item) => !item.archived && item.kind === "group");
@@ -242,15 +243,16 @@ function ChannelRow(props: {
 }) {
   const host = useHost();
   const agent = () => host.agent(props.item.agentId);
-  const repair = () => agent() ?? host.people().find((one) => one.isDefault);
-  const legacy = () =>
+  const repair = () =>
+    agent() ?? host.people().find((one): boolean | undefined => one.isDefault);
+  const legacy = (): ConversationSummary | undefined =>
     host
       .conversations()
       .find((one) => one.id === props.item.conversationId && !one.archived);
-  const needsRepair = () =>
+  const needsRepair = (): boolean | "" | undefined =>
     props.item.agentId &&
     (!agent() || props.item.chats?.some((chat) => chat.unavailable));
-  const time = (stamp: number) => new Date(stamp).toLocaleString();
+  const time = (stamp: number): string => new Date(stamp).toLocaleString();
   return (
     <View style={{ padding: space[16], gap: space[8] }}>
       <View style={row}>
@@ -455,28 +457,31 @@ function ChannelForm(props: {
   const mirror = signal(existing?.mirror ?? true);
   const enabled = signal(existing?.enabled ?? true);
   const saving = signal(false);
-  const tokenLabel = () =>
+  const tokenLabel = (): string =>
     platform() === "dingtalk"
       ? "AppSecret"
       : platform() === "slack"
         ? "Bot token (xoxb-)"
         : uiText("channelsToken");
-  const keyLabel = () =>
+  const keyLabel = (): string =>
     uiText(
       platform() === "dingtalk" ? "channelsAppKeyDing" : "channelsAppKeySlack",
     );
-  const needsKey = () => platform() === "dingtalk" || platform() === "slack";
-  const formHeight = () =>
+  const needsKey = (): boolean =>
+    platform() === "dingtalk" || platform() === "slack";
+  const formHeight = (): number =>
     Math.min(dialogWidth.lg, windowSize().height - space[64] * 2);
 
-  const senderIds = () =>
+  const senderIds = (): string[] =>
     senders()
       .split(/[,\n]/)
       .map((item) => item.trim())
       .filter((item) => item !== "");
 
-  async function save() {
-    if (saving()) return;
+  async function save(): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     try {
       const nextToken = token().trim();
@@ -543,7 +548,9 @@ function ChannelForm(props: {
                         label={uiText(platformLabel[id()])}
                         checked={platform() === id()}
                         onSelect={() => {
-                          if (platform() === id()) return;
+                          if (platform() === id()) {
+                            return;
+                          }
                           token.set("");
                           appKey.set("");
                           platform.set(id());

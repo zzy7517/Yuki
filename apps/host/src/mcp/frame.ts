@@ -20,7 +20,9 @@ export class FrameReader {
     const out: unknown[] = [];
     for (;;) {
       const message = this.#take();
-      if (message === undefined) return out;
+      if (message === undefined) {
+        return out;
+      }
       out.push(message);
     }
   }
@@ -36,15 +38,23 @@ export class FrameReader {
     ) {
       start += 1;
     }
-    if (start > 0) this.#buf = this.#buf.subarray(start);
-    if (this.#buf.length === 0) return undefined;
-    if (this.#buf[0] === 0x7b) return this.#line();
+    if (start > 0) {
+      this.#buf = this.#buf.subarray(start);
+    }
+    if (this.#buf.length === 0) {
+      return undefined;
+    }
+    if (this.#buf[0] === 0x7b) {
+      return this.#line();
+    }
     return this.#headed();
   }
 
   #line(): unknown | undefined {
     const nl = this.#buf.indexOf(0x0a);
-    if (nl < 0) return undefined;
+    if (nl < 0) {
+      return undefined;
+    }
     const line = this.#buf.subarray(0, nl).toString("utf8").replace(/\r$/, "");
     this.#buf = this.#buf.subarray(nl + 1);
     return JSON.parse(line) as unknown;
@@ -54,7 +64,9 @@ export class FrameReader {
     const crlf = this.#buf.indexOf("\r\n\r\n");
     const lf = this.#buf.indexOf("\n\n");
     const at = crlf >= 0 && (lf < 0 || crlf < lf) ? crlf : lf;
-    if (at < 0) return undefined;
+    if (at < 0) {
+      return undefined;
+    }
     const sep = at === crlf ? 4 : 2;
     const header = this.#buf.subarray(0, at).toString("utf8");
     const match = /content-length:\s*(\d+)/i.exec(header);
@@ -64,7 +76,9 @@ export class FrameReader {
     }
     const length = Number(match[1]);
     const bodyAt = at + sep;
-    if (this.#buf.length < bodyAt + length) return undefined;
+    if (this.#buf.length < bodyAt + length) {
+      return undefined;
+    }
     const body = this.#buf.subarray(bodyAt, bodyAt + length).toString("utf8");
     this.#buf = this.#buf.subarray(bodyAt + length);
     return JSON.parse(body) as unknown;

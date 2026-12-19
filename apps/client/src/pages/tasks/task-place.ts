@@ -20,9 +20,15 @@ export function taskGroups<T extends TaskPlace>(
   projectId?: string,
 ): T[] {
   return conversations.filter((item) => {
-    if (item.kind !== "group" || item.archived) return false;
-    if (item.type !== "project" && item.participants.length < 2) return false;
-    if (projectId && item.projectId !== projectId) return false;
+    if (item.kind !== "group" || item.archived) {
+      return false;
+    }
+    if (item.type !== "project" && item.participants.length < 2) {
+      return false;
+    }
+    if (projectId && item.projectId !== projectId) {
+      return false;
+    }
     return true;
   });
 }

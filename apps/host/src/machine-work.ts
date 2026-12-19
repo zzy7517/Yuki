@@ -143,11 +143,14 @@ export interface MachineDeps {
  * neither is refused as `unknown_machine`, as everywhere a machine is named.
  */
 export function machineAt(machineId: string, deps: MachineDeps): Machine {
-  if (machineId === deps.primary.id) return here(deps);
-  if (deps.ssh === undefined)
+  if (machineId === deps.primary.id) {
+    return here(deps);
+  }
+  if (deps.ssh === undefined) {
     throw new Refusal("unknown_machine", "this host has one machine", {
       machineId,
     });
+  }
   return there(deps.ssh, deps.ssh.requireMachine(machineId), deps);
 }
 
@@ -219,19 +222,23 @@ function there(
     place: (op) => deps.places.place(machineId, op),
     git: async (args, cwd, what) => {
       const answer = await ssh.git(machineId, args, cwd);
-      if (answer.tooMuch)
+      if (answer.tooMuch) {
         return {
           ok: false,
           why: "refused",
           said: what + ": Git output exceeds the remote limit",
         };
-      if (answer.missing)
+      }
+      if (answer.missing) {
         return {
           ok: false,
           why: "missing",
           said: `${what}: git is not installed on the host`,
         };
-      if (answer.code === 0) return { ok: true, stdout: answer.stdout };
+      }
+      if (answer.code === 0) {
+        return { ok: true, stdout: answer.stdout };
+      }
       const said = answer.stderr.trim();
       return {
         ok: false,
@@ -275,16 +282,18 @@ function there(
     scanNested: async (path) => {
       ssh.requireProgram(machineId);
       const there = await ssh.resolve(machineId, path);
-      if (!there.exists)
+      if (!there.exists) {
         throw new Refusal(
           "not_found",
           "there is nothing at that path on the host",
           { path: there.path },
         );
-      if (!there.directory)
+      }
+      if (!there.directory) {
         throw new Refusal("not_directory", `${there.path} is not a directory`, {
           path: there.path,
         });
+      }
       return await ssh.scanNested(machineId, there.path);
     },
     agentHome: async (id) => ({

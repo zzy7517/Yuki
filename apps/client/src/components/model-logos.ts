@@ -5,7 +5,9 @@ export function logoSource(
   logo: string | ImageAsset,
   color: string,
 ): string | ImageAsset {
-  if (typeof logo !== "string" || logo.startsWith("data:")) return logo;
+  if (typeof logo !== "string" || logo.startsWith("data:")) {
+    return logo;
+  }
   const drawn = logo
     .replaceAll("currentColor", color)
     .replace(/<svg\b([^>]*)>/, (tag, attributes: string) =>

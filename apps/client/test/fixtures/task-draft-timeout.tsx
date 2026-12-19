@@ -31,7 +31,7 @@ function Fixture() {
     const next: TaskBoardSettings = {
       ...kept,
       ...change,
-      draftTimeout: { ...kept.draftTimeout!, ...(change.draftTimeout ?? {}) },
+      draftTimeout: { ...kept.draftTimeout!, ...change.draftTimeout },
     };
     Object.assign(kept, next);
     host.state.update((state) => ({

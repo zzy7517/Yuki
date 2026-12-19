@@ -32,7 +32,9 @@ export function shouldMarkRead(input: {
 
 /** The badge's text: nothing at zero, `99+` past the cap. */
 export function formatUnread(count: number): string | undefined {
-  if (count <= 0) return undefined;
+  if (count <= 0) {
+    return undefined;
+  }
   return count > unreadCap ? `${unreadCap}+` : String(count);
 }
 
@@ -41,6 +43,8 @@ export function chatUnreadTotal(
   rows: readonly { archived: boolean; unread: number }[],
 ): number {
   let total = 0;
-  for (const row of rows) if (!row.archived) total += row.unread;
+  for (const row of rows) {
+    if (!row.archived) total += row.unread;
+  }
   return total;
 }

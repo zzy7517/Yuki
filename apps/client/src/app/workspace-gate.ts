@@ -19,6 +19,8 @@ interface WorkspaceGateState {
 }
 
 export function showsWorkspace(state: WorkspaceGateState): boolean {
-  if (state.changingHost || !state.settled) return false;
+  if (state.changingHost || !state.settled) {
+    return false;
+  }
   return state.connected || state.everConnected;
 }

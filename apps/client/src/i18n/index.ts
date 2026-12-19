@@ -129,7 +129,9 @@ function systemLanguage(): Language {
   const preferred = localeSettings().languages;
   for (const tag of preferred.length ? preferred : [locale()]) {
     const code = tag.toLowerCase().split(/[-_]/)[0];
-    if (code === "en" || code === "zh") return code;
+    if (code === "en" || code === "zh") {
+      return code;
+    }
   }
   return "en";
 }
@@ -147,21 +149,23 @@ export const LanguageSettings = context<
 export function createLanguagePreference() {
   let changed = false;
 
-  function apply(value: LanguagePreference) {
+  function apply(value: LanguagePreference): void {
     preference.set(value);
     setLocale(value === "system" ? null : value);
   }
 
   void Storage.getItem(languageKey)
     .then((saved) => {
-      if (!changed && (saved === "en" || saved === "zh")) apply(saved);
+      if (!changed && (saved === "en" || saved === "zh")) {
+        apply(saved);
+      }
     })
     .catch(() => {});
 
   return {
     preference,
     language: selectedLanguage,
-    set(value: LanguagePreference) {
+    set(value: LanguagePreference): void {
       changed = true;
       apply(value);
       void Storage.setItem(languageKey, value).catch(() => {});
@@ -174,17 +178,19 @@ export function useText() {
     messages[message][selectedLanguage() === "zh" ? 1 : 0];
 }
 
-export function formatLocale() {
+export function formatLocale(): "zh-CN" | "en-US" {
   return selectedLanguage() === "zh" ? "zh-CN" : "en-US";
 }
 
 export function uiText(
   key: keyof typeof clientMessages,
   values?: Record<string, unknown>,
-) {
+): string {
   const chinese = formatLocale() === "zh-CN";
   const text: string = clientMessages[key][chinese ? 1 : 0];
-  if (values === undefined) return text;
+  if (values === undefined) {
+    return text;
+  }
   // A placeholder the caller did not fill stays as it is written: the text names what is
   // missing, and `undefined` on the screen reads as a value the database did not have.
   return text.replace(/\{\{(\w+)\}\}/g, (placeholder, name: string) =>
@@ -194,6 +200,6 @@ export function uiText(
   );
 }
 
-export function localizedText(english: string, chinese: string) {
+export function localizedText(english: string, chinese: string): string {
   return selectedLanguage() === "zh" ? chinese : english;
 }

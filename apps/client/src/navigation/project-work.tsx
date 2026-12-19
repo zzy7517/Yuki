@@ -12,9 +12,9 @@ import { useHost } from "../services/host";
 import { hint } from "../ui";
 
 /** An in-progress task may have stopped, failed or still be queued. */
-const running = (task: BoardTaskView) =>
+const running = (task: BoardTaskView): boolean =>
   task.status === "in_progress" && isExecutingRunStatus(task.runStatus);
-const problem = (task: BoardTaskView) =>
+const problem = (task: BoardTaskView): boolean =>
   task.status === "blocked" ||
   (task.status === "in_progress" && task.runStatus === "failed");
 
@@ -52,7 +52,7 @@ export function ProjectWorkSummary(props: {
   const active = computed(() => props.tasks.filter(running).length);
   const problems = computed(() => props.tasks.filter(problem).length);
   // A folded project may have a chat replying even with no tasks executing.
-  const summary = () =>
+  const summary = (): string =>
     active()
       ? uiText("taskCountRunning", { count: active() })
       : uiText("chatRunningCount", { count: props.runningChats });
@@ -95,8 +95,8 @@ function ProjectTask(props: {
   onPress: () => void;
 }) {
   const c = colors();
-  const title = () => `#${props.task.number} ${props.task.title}`;
-  const state = () => {
+  const title = (): string => `#${props.task.number} ${props.task.title}`;
+  const state = (): string => {
     const { status, runStatus } = props.task;
     return status === "in_progress" && runStatus
       ? runStateText(runStatus, "log")
@@ -164,16 +164,16 @@ export function ProjectWork(props: {
   const c = colors();
   const host = useHost();
   const folded = signal(false);
-  const count = () => props.tasks.length;
-  const name = () => {
+  const count = (): number => props.tasks.length;
+  const name = (): string | undefined => {
     const id = props.project.leaderAgentId;
     return id ? (host.agent(id)?.name ?? id) : undefined;
   };
-  const toggle = () =>
+  const toggle = (): string =>
     uiText(folded() ? "expandProjectTasks" : "foldProjectTasks", {
       project: props.project.name,
     });
-  const description = () =>
+  const description = (): string =>
     [
       name() ? `${uiText("leader")} · ${name()}` : uiText("leaderUnset"),
       props.mainRunning ? uiText("running") : undefined,
@@ -190,7 +190,7 @@ export function ProjectWork(props: {
         accessibilityHint={count() ? description() : undefined}
         accessibilityState={count() ? { expanded: !folded() } : undefined}
         tooltip={hint(description(), c)}
-        onPress={count() ? () => folded.set(!folded()) : undefined}
+        onPress={count() ? (): void => folded.set(!folded()) : undefined}
         hoverStyle={count() ? { backgroundColor: c().selectedSoft } : undefined}
         focusVisibleStyle={focusRing(c(), "inset")}
         style={{

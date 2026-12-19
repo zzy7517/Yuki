@@ -39,7 +39,11 @@ export function legacyHistory(
   tasks: TaskStore,
   task: TaskRecord,
   conversationId = task.id,
-) {
+): {
+  messages: MessageView[];
+  session: string | undefined;
+  comments: Map<string, string>;
+} {
   const taskId = task.id;
   const executor = executorOf(task);
   const request = taskRequest(task, conversationId);
@@ -107,11 +111,15 @@ export function legacyHistory(
   let session: string | undefined;
   let rows: AgentMessage[] = [];
   let at = 0;
-  const flush = () => {
-    if (!rows.length) return;
+  const flush = (): void => {
+    if (!rows.length) {
+      return;
+    }
     const { text, thinking, activity, process } = replyOf(rows);
     rows = [];
-    if (!text && !thinking && !process.length && !activity.length) return;
+    if (!text && !thinking && !process.length && !activity.length) {
+      return;
+    }
     add({
       createdAt: at,
       author: "agent",
@@ -132,10 +140,16 @@ export function legacyHistory(
     executor,
   )) {
     const message = JSON.parse(entry.message) as AgentMessage;
-    if (session !== entry.session_id || message.role === "user") flush();
-    if (!rows.length) at = entry.created_at;
+    if (session !== entry.session_id || message.role === "user") {
+      flush();
+    }
+    if (!rows.length) {
+      at = entry.created_at;
+    }
     session = entry.session_id;
-    if (message.role !== "user") rows.push(message);
+    if (message.role !== "user") {
+      rows.push(message);
+    }
   }
   flush();
   messages.sort((a, b) => a.createdAt - b.createdAt);

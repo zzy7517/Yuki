@@ -21,7 +21,7 @@ interface Entry {
 
 const entries = new Map<string, Entry>();
 
-const keyOf = (origin: string, id: string) => `${origin} ${id}`;
+const keyOf = (origin: string, id: string): string => `${origin} ${id}`;
 
 function entryOf(key: string): Entry {
   let entry = entries.get(key);
@@ -33,13 +33,15 @@ function entryOf(key: string): Entry {
 }
 
 function pictureUrl(bytes: Uint8Array, type: string): string {
-  if (platform.os === "web")
+  if (platform.os === "web") {
     return URL.createObjectURL(new Blob([bytes], { type }));
+  }
   return `data:${type};base64,${Buffer.from(bytes).toString("base64")}`;
 }
 
 /** An attachment's size as its chip says it. */
-export const fileSize = (bytes: number) => `${(bytes / 1024).toFixed(1)} KB`;
+export const fileSize = (bytes: number): string =>
+  `${(bytes / 1024).toFixed(1)} KB`;
 
 /** The composer uploaded `bytes` as attachment `id`: its picture is those bytes. */
 export function rememberPicture(
@@ -47,8 +49,10 @@ export function rememberPicture(
   id: string,
   bytes: Uint8Array,
   type: string | undefined,
-) {
-  if (!isPictureType(type)) return;
+): void {
+  if (!isPictureType(type)) {
+    return;
+  }
   forgetPicture(origin, id);
   const entry = entryOf(keyOf(origin, id));
   const src = pictureUrl(bytes, type!);
@@ -57,22 +61,26 @@ export function rememberPicture(
 }
 
 /** The attachment was taken out of the draft: its picture goes with it. */
-export function forgetPicture(origin: string, id: string) {
+export function forgetPicture(origin: string, id: string): void {
   const key = keyOf(origin, id);
   const entry = entries.get(key);
   entries.delete(key);
   const src = entry?.state().src;
-  if (src?.startsWith("blob:")) URL.revokeObjectURL(src);
+  if (src?.startsWith("blob:")) {
+    URL.revokeObjectURL(src);
+  }
 }
 
 /**
  * The host's copy of a picture, kept by the app rather than by whoever asked: a row recycled
  * mid-fetch leaves it to the next one. A failed fetch is not kept, so the next asks again.
  */
-function load(address: HostAddress, id: string) {
+function load(address: HostAddress, id: string): void {
   const key = keyOf(address.origin, id);
   const entry = entryOf(key);
-  if (entry.request) return;
+  if (entry.request) {
+    return;
+  }
   const path = attachmentPicturePath(id);
   const request = fetch(new URL(path, address.origin), {
     credentials: "same-origin",
@@ -83,17 +91,24 @@ function load(address: HostAddress, id: string) {
       : undefined,
     signal: AbortSignal.timeout(60_000),
   }).then(async (response) => {
-    if (!response.ok) throw new Error(`${path}: ${response.status}`);
+    if (!response.ok) {
+      throw new Error(`${path}: ${response.status}`);
+    }
     const type = response.headers.get("content-type")?.split(";")[0];
-    if (!isPictureType(type)) throw new Error(`${path}: not a picture`);
+    if (!isPictureType(type)) {
+      throw new Error(`${path}: not a picture`);
+    }
     return pictureUrl(new Uint8Array(await response.arrayBuffer()), type!);
   });
   entry.request = request;
   entry.state.set({});
   request.then(
     (src) => {
-      if (entries.get(key) === entry) entry.state.set({ src });
-      else if (src.startsWith("blob:")) URL.revokeObjectURL(src);
+      if (entries.get(key) === entry) {
+        entry.state.set({ src });
+      } else if (src.startsWith("blob:")) {
+        URL.revokeObjectURL(src);
+      }
     },
     () => {
       entry.request = undefined;
@@ -103,7 +118,7 @@ function load(address: HostAddress, id: string) {
 }
 
 /** Whether an attachment is one the host shows back as a picture. */
-export const isPicture = (file: Pick<AttachmentView, "contentType">) =>
+export const isPicture = (file: Pick<AttachmentView, "contentType">): boolean =>
   isPictureType(file.contentType);
 
 /**
@@ -117,7 +132,7 @@ export function useAttachmentPictures() {
   return (
     file: Pick<AttachmentView, "id" | "name" | "size">,
   ): ViewedPicture & { load: () => void } => {
-    const state = () => {
+    const state = (): { src?: string; failed?: boolean } => {
       const address = host.address();
       return address ? entryOf(keyOf(address.origin, file.id)).state() : {};
     };
@@ -128,7 +143,9 @@ export function useAttachmentPictures() {
       failed: () => state().failed === true,
       load: () => {
         const address = host.address();
-        if (address) load(address, file.id);
+        if (address) {
+          load(address, file.id);
+        }
       },
     };
   };

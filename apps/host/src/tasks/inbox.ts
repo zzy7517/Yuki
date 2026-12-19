@@ -70,13 +70,18 @@ const askPrefix = "Question for the user:";
  * not an event; the caller archives a row that was only that question.
  */
 export function eventFromTask(task: InboxTaskFacts): InboxDecision {
-  if (task.archived || task.status === "done" || task.status === "cancelled")
+  if (task.archived || task.status === "done" || task.status === "cancelled") {
     return { type: "archive" };
+  }
   for (let index = task.activities.length - 1; index >= 0; index--) {
     const activity = task.activities[index]!;
-    if (activity.actor === "user") continue;
+    if (activity.actor === "user") {
+      continue;
+    }
     const note = noteOf(task, activity);
-    if (note) return { type: "note", note };
+    if (note) {
+      return { type: "note", note };
+    }
   }
   return { type: "none" };
 }
@@ -241,7 +246,9 @@ export class TaskInbox {
         WHERE archived = 0 AND snooze_until IS NOT NULL AND snooze_until <= ?`,
       now,
     );
-    if (due.length === 0) return [];
+    if (due.length === 0) {
+      return [];
+    }
     this.#store.run(
       `UPDATE inbox_item
           SET snooze_until = NULL, unread = 1, woke = 'due', surfaced_at = ?
@@ -274,17 +281,23 @@ export class TaskInbox {
     const kindSql = kind ? " AND kind = ?" : "";
     const params: (string | number)[] = [];
     let where: string;
-    if (view === "all") where = "1 = 1";
-    else if (view === "archived") where = "archived = 1";
-    else if (view === "snoozed") {
+    if (view === "all") {
+      where = "1 = 1";
+    } else if (view === "archived") {
+      where = "archived = 1";
+    } else if (view === "snoozed") {
       where = "archived = 0 AND snooze_until > ?";
       params.push(now);
     } else {
       where = "archived = 0 AND (snooze_until IS NULL OR snooze_until <= ?)";
       params.push(now);
-      if (view === "unread") where += " AND unread = 1";
+      if (view === "unread") {
+        where += " AND unread = 1";
+      }
     }
-    if (kind) params.push(kind);
+    if (kind) {
+      params.push(kind);
+    }
     return this.#store
       .all<InboxRecord>(
         `SELECT * FROM inbox_item WHERE ${where}${kindSql} ORDER BY surfaced_at DESC, rowid DESC`,
@@ -307,7 +320,9 @@ export class TaskInbox {
    */
   note(note: InboxNote, now = this.#now()): void {
     const current = this.#row(note.id);
-    if (current && current.source_id === note.sourceId) return;
+    if (current && current.source_id === note.sourceId) {
+      return;
+    }
     if (
       current &&
       current.archived === 0 &&
@@ -362,8 +377,9 @@ export class TaskInbox {
       row.archived === 0 &&
       row.kind === "question" &&
       task.question === null
-    )
+    ) {
       this.archive([task.id], now);
+    }
   }
 
   /** A draft waiting in a chat. Confirming or discarding it archives the row. */
@@ -410,10 +426,16 @@ export class TaskInbox {
     const changed: string[] = [];
     for (const id of ids) {
       const row = this.#row(id);
-      if (!row || row.archived === 1) continue;
-      if (row.snooze_until !== null && row.snooze_until > now) continue;
+      if (!row || row.archived === 1) {
+        continue;
+      }
+      if (row.snooze_until !== null && row.snooze_until > now) {
+        continue;
+      }
       const next = unread ? 1 : 0;
-      if (row.unread === next) continue;
+      if (row.unread === next) {
+        continue;
+      }
       this.#store.run(
         "UPDATE inbox_item SET unread = ? WHERE id = ?",
         next,
@@ -421,7 +443,9 @@ export class TaskInbox {
       );
       changed.push(id);
     }
-    if (changed.length > 0) this.#changed();
+    if (changed.length > 0) {
+      this.#changed();
+    }
     return changed;
   }
 
@@ -435,7 +459,9 @@ export class TaskInbox {
         now,
       )
       .map((row) => row.id);
-    if (ids.length === 0) return [];
+    if (ids.length === 0) {
+      return [];
+    }
     this.#store.run(
       `UPDATE inbox_item SET unread = 0
         WHERE archived = 0 AND unread = 1
@@ -450,7 +476,9 @@ export class TaskInbox {
     const changed: string[] = [];
     for (const id of ids) {
       const row = this.#row(id);
-      if (!row || row.archived === 1) continue;
+      if (!row || row.archived === 1) {
+        continue;
+      }
       this.#store.run(
         "UPDATE inbox_item SET archived = 1, snooze_until = NULL WHERE id = ?",
         id,
@@ -458,7 +486,9 @@ export class TaskInbox {
       changed.push(id);
     }
     void now;
-    if (changed.length > 0) this.#changed();
+    if (changed.length > 0) {
+      this.#changed();
+    }
     return changed;
   }
 
@@ -466,11 +496,15 @@ export class TaskInbox {
     const changed: string[] = [];
     for (const id of ids) {
       const row = this.#row(id);
-      if (!row || row.archived === 0) continue;
+      if (!row || row.archived === 0) {
+        continue;
+      }
       this.#store.run("UPDATE inbox_item SET archived = 0 WHERE id = ?", id);
       changed.push(id);
     }
-    if (changed.length > 0) this.#changed();
+    if (changed.length > 0) {
+      this.#changed();
+    }
     return changed;
   }
 
@@ -505,11 +539,15 @@ export class TaskInbox {
   snooze(ids: readonly string[], until: number, now = this.#now()): string[] {
     // A time that has already passed is not a snooze: the next read would wake the row
     // at once and put it back unread at the top.
-    if (!(until > now)) return [];
+    if (!(until > now)) {
+      return [];
+    }
     const changed: string[] = [];
     for (const id of ids) {
       const row = this.#row(id);
-      if (!row || row.archived === 1) continue;
+      if (!row || row.archived === 1) {
+        continue;
+      }
       this.#store.run(
         `UPDATE inbox_item
             SET snooze_until = ?, held = 0, woke = NULL
@@ -519,7 +557,9 @@ export class TaskInbox {
       );
       changed.push(id);
     }
-    if (changed.length > 0) this.#changed();
+    if (changed.length > 0) {
+      this.#changed();
+    }
     return changed;
   }
 
@@ -528,8 +568,12 @@ export class TaskInbox {
     const changed: string[] = [];
     for (const id of ids) {
       const row = this.#row(id);
-      if (!row || row.archived === 1) continue;
-      if (row.snooze_until === null || row.snooze_until <= now) continue;
+      if (!row || row.archived === 1) {
+        continue;
+      }
+      if (row.snooze_until === null || row.snooze_until <= now) {
+        continue;
+      }
       this.#store.run(
         `UPDATE inbox_item
             SET snooze_until = NULL, unread = 1, woke = NULL, surfaced_at = ?
@@ -539,7 +583,9 @@ export class TaskInbox {
       );
       changed.push(id);
     }
-    if (changed.length > 0) this.#changed();
+    if (changed.length > 0) {
+      this.#changed();
+    }
     return changed;
   }
 

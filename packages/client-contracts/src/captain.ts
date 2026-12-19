@@ -111,7 +111,9 @@ export function captainProposalOf<P = Record<string, unknown>>(
     operationId?: unknown;
     proposal?: unknown;
   };
-  if (typeof event !== "string") return undefined;
+  if (typeof event !== "string") {
+    return undefined;
+  }
   const known =
     event === CAPTAIN_PROPOSAL_EVENT
       ? typeof kind === "string"
@@ -123,8 +125,9 @@ export function captainProposalOf<P = Record<string, unknown>>(
     typeof operationId !== "string" ||
     typeof proposal !== "object" ||
     proposal === null
-  )
+  ) {
     return undefined;
+  }
   return { kind: known, operationId, proposal: proposal as P };
 }
 
@@ -144,10 +147,14 @@ const LEGACY_GROUP_OUTCOME =
 export function isCaptainOutcome(
   message: Pick<MessageView, "author" | "kind" | "text" | "data">,
 ): boolean {
-  if (message.author !== "system" || message.kind !== "message") return false;
+  if (message.author !== "system" || message.kind !== "message") {
+    return false;
+  }
   for (const key of ["captainOutcome", ...LEGACY_OUTCOME_KEYS]) {
     const outcome = message.data[key];
-    if (typeof outcome === "object" && outcome !== null) return true;
+    if (typeof outcome === "object" && outcome !== null) {
+      return true;
+    }
   }
   return LEGACY_GROUP_OUTCOME.test(message.text);
 }
@@ -156,8 +163,9 @@ export function isCaptainOutcome(
 export function captainOutcomeOperationId(
   message: Pick<MessageView, "author" | "kind" | "text" | "data">,
 ): string | undefined {
-  if (message.author !== "system" || message.kind !== "message")
+  if (message.author !== "system" || message.kind !== "message") {
     return undefined;
+  }
   for (const key of ["captainOutcome", ...LEGACY_OUTCOME_KEYS]) {
     const outcome = message.data[key];
     if (
@@ -165,8 +173,9 @@ export function captainOutcomeOperationId(
       outcome !== null &&
       "operationId" in outcome &&
       typeof outcome.operationId === "string"
-    )
+    ) {
       return outcome.operationId;
+    }
   }
   return LEGACY_GROUP_OUTCOME.exec(message.text)?.[1];
 }

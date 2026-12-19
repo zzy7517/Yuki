@@ -701,12 +701,13 @@ function Fixture(props: { skin: PaletteId }) {
       ...all,
       summary(of, members, { lastSeq: 0, directoryIds }),
     ]);
-    if (isMain)
+    if (isMain) {
       projects.update((all) =>
         all.map((one) =>
           one.id === projectId ? { ...one, mainConversationId: id } : one,
         ),
       );
+    }
     made.update((all) => ({ ...all, [id]: sections(of, members, []) }));
     sync();
     return summary(of, members);
@@ -779,7 +780,7 @@ function Fixture(props: { skin: PaletteId }) {
         return { conversation: row } as T;
       }
       // "refuse-topic": the project's folders were changed elsewhere since this list was read.
-      if (address.includes("refuse-topic"))
+      if (address.includes("refuse-topic")) {
         throw new WireError("server", "not a folder of this project", {
           code: "directory_not_in_project",
           params: {
@@ -788,15 +789,17 @@ function Fixture(props: { skin: PaletteId }) {
             ),
           },
         });
+      }
       // A host answers `directory_not_in_project` for a folder that is not the project's.
       const known =
         projects().find((one) => one.id === args.projectId)?.directories ?? [];
-      for (const id of (args.directoryIds as string[] | undefined) ?? [])
+      for (const id of (args.directoryIds as string[] | undefined) ?? []) {
         if (!known.some((one) => one.id === id))
           throw new WireError("server", "not a folder of this project", {
             code: "directory_not_in_project",
             params: { directoryId: id },
           });
+      }
       const id = `new-topic${topics ? `-${topics + 1}` : ""}`;
       topics++;
       madeTopics.update((all) => [...all, id]);
@@ -813,7 +816,9 @@ function Fixture(props: { skin: PaletteId }) {
     if (target === "conversations" && action === "update") {
       // This host takes a topic's folders ("keep-folders" in the address: one that does not).
       const current = chats().find((one) => one.id === args.conversationId);
-      if (!current) throw new WireError("server", "no such chat");
+      if (!current) {
+        throw new WireError("server", "no such chat");
+      }
       const directories = Array.isArray(args.directoryIds)
         ? address.includes("keep-folders")
           ? current.directoryIds
@@ -858,8 +863,9 @@ function Fixture(props: { skin: PaletteId }) {
         await new Promise<void>((resolve) => {
           finishFirst = resolve;
         });
-        if (address.includes("late-failure"))
+        if (address.includes("late-failure")) {
           throw new WireError("server", "late rejection");
+        }
       }
       makeChat(
         "new-main",
@@ -945,14 +951,16 @@ function Fixture(props: { skin: PaletteId }) {
       return projects().find((one) => one.id === args.projectId) as T;
     }
     if (target === "conversations" && action === "ensureGlobalLeader") {
-      if (address.includes("global-home-pick") && !args.agentId)
+      if (address.includes("global-home-pick") && !args.agentId) {
         throw new WireError("server", "Choose an agent", {
           code: "global_leader_required",
         });
-      if (address.includes("global-home-wait"))
+      }
+      if (address.includes("global-home-wait")) {
         await new Promise<void>((resolve) => {
           finishHome = resolve;
         });
+      }
       const of = info("global-ada", "home-ada", "Ada", freeAbilities, "free");
       chats.update((all) => [...all, summary(of, freeMembers)]);
       made.update((all) => ({
@@ -1009,7 +1017,7 @@ function Fixture(props: { skin: PaletteId }) {
     }
     if (target === "conversations" && action === "resetContext") {
       // Without the scope agreed to, the host names what the clear would reach.
-      if (args.scope !== "project")
+      if (args.scope !== "project") {
         throw new WireError("server", "Confirm the scope first", {
           code: "shared_context_confirm",
           params: {
@@ -1019,23 +1027,26 @@ function Fixture(props: { skin: PaletteId }) {
                 : "main-site,topic-site",
           },
         });
+      }
       // "reset-busy": an agent of the chat is at work in another topic of the project.
-      if (address.includes("reset-busy"))
+      if (address.includes("reset-busy")) {
         throw new WireError(
           "server",
           "the agent is working in a chat of this project; stop it before clearing the context",
           { code: "busy", params: { conversationId: "main-site" } },
         );
+      }
       return { cleared: 2, conversations: ["main-site", "topic-site"] } as T;
     }
     if (target === "collaboration" && action === "cancel") {
       // Only a request that has not ended can be taken back.
       const one = requests().find((entry) => entry.id === args.requestId);
-      if (!one || (one.status !== "queued" && one.status !== "working"))
+      if (!one || (one.status !== "queued" && one.status !== "working")) {
         throw new WireError("server", "This request has ended", {
           code: "request_finished",
           params: { requestId: String(args.requestId) },
         });
+      }
       const now = Date.now();
       const taken = {
         ...one,
@@ -1049,8 +1060,9 @@ function Fixture(props: { skin: PaletteId }) {
       sync();
       return { request: taken } as T;
     }
-    if (target === "conversations" && action === "commands")
+    if (target === "conversations" && action === "commands") {
       return { commands: [], status: "ok" } as T;
+    }
     return {} as T;
   };
   const layout = (): Layout =>

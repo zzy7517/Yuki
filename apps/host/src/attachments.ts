@@ -102,7 +102,9 @@ const NAME_MAX = 120;
 export function storedName(name: string): string {
   const cleaned = name.replace(/[\\/:*?"<>|\p{Cc}]/gu, "-").trim();
   const visible = cleaned.replace(/^\.+/, "");
-  if (visible === "") return "file";
+  if (visible === "") {
+    return "file";
+  }
   // A long name is cut from the middle of its stem, never at its extension: what a file is read
   // by is often its extension (a screenshot the agent is told to open, a `.diff`, a `.log`).
   const dot = visible.lastIndexOf(".");
@@ -116,7 +118,9 @@ export function storedName(name: string): string {
 
 /** A size as a sentence says it: `12 KB`, `1.4 MB`. */
 export function fileSize(bytes: number): string {
-  if (bytes < 1_024) return `${bytes} B`;
+  if (bytes < 1_024) {
+    return `${bytes} B`;
+  }
   const units = ["KB", "MB", "GB"];
   let value = bytes / 1_024;
   let unit = 0;
@@ -223,39 +227,46 @@ export class Attachments {
     owner: AttachmentOwner,
     chunk: AttachmentChunk,
   ): Promise<AttachmentView | null> {
-    if (!ID.test(chunk.uploadId))
+    if (!ID.test(chunk.uploadId)) {
       throw new Refusal(
         "bad_upload_id",
         "an upload id is letters, digits, dashes and underscores",
       );
+    }
     if (
       !Number.isInteger(chunk.index) ||
       chunk.index < 0 ||
       chunk.index >= MAX_CHUNKS
-    )
+    ) {
       throw new Refusal("bad_chunk", "a chunk's index is a number from 0");
+    }
     const bytes = Buffer.from(chunk.data, "base64");
-    if (bytes.byteLength > ATTACH_CHUNK_BYTES)
+    if (bytes.byteLength > ATTACH_CHUNK_BYTES) {
       throw new Refusal(
         "chunk_too_large",
         `a chunk carries at most ${fileSize(ATTACH_CHUNK_BYTES)}`,
       );
+    }
     const name = storedName(chunk.name);
     const contentType = chunk.contentType ?? "application/octet-stream";
     const earlier = this.#row(chunk.uploadId);
     if (earlier !== undefined) {
-      if (Number(earlier.sent) === 1)
+      if (Number(earlier.sent) === 1) {
         throw new Refusal(
           "already_sent",
           "a message already carries this file",
         );
-      if (!this.#mine(earlier, owner))
+      }
+      if (!this.#mine(earlier, owner)) {
         throw new Refusal("not_yours", "this file belongs to another place");
+      }
     }
     const staging = join(this.#dir, ".incoming", chunk.uploadId);
     await mkdir(staging, { recursive: true });
     await writeFile(join(staging, String(chunk.index)), bytes);
-    if (chunk.last !== true) return null;
+    if (chunk.last !== true) {
+      return null;
+    }
     // The file is whole: its chunks in order, counted and hashed as they are put together under
     // the name it will keep. A chunk that is not there is a file that is not whole: the ones that
     // arrived stay staged, and the upload goes on when the missing one is sent again.
@@ -273,25 +284,28 @@ export class Attachments {
         try {
           bytes = await readFile(join(staging, String(index)));
         } catch {
-          if (index === 0)
+          if (index === 0) {
             throw new Refusal(
               "missing_chunks",
               "no chunk of this file arrived",
             );
-          if (index <= chunk.index)
+          }
+          if (index <= chunk.index) {
             throw new Refusal(
               "missing_chunks",
               `chunk ${index} of this file did not arrive; send it again`,
               { index },
             );
+          }
           break;
         }
         size += bytes.byteLength;
-        if (size > MAX_ATTACHMENT_BYTES)
+        if (size > MAX_ATTACHMENT_BYTES) {
           throw new Refusal(
             "file_too_large",
             `a file carried by a message is at most ${fileSize(MAX_ATTACHMENT_BYTES)}`,
           );
+        }
         hash.update(bytes);
         await appendFile(part, bytes);
       }
@@ -309,8 +323,9 @@ export class Attachments {
         error.problem.code === "missing_chunks" &&
         made !== undefined &&
         Number(made.sent) === 0
-      )
+      ) {
         return viewOf(made);
+      }
       throw error;
     }
     await rm(staging, { recursive: true, force: true });
@@ -339,11 +354,12 @@ export class Attachments {
     owner: AttachmentOwner,
     file: { name: string; contentType?: string | undefined; bytes: Buffer },
   ): Promise<AttachmentView> {
-    if (file.bytes.byteLength > MAX_ATTACHMENT_BYTES)
+    if (file.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
       throw new Refusal(
         "file_too_large",
         `a file carried by a message is at most ${fileSize(MAX_ATTACHMENT_BYTES)}`,
       );
+    }
     const id = newId();
     const name = storedName(file.name);
     const contentType = file.contentType ?? "application/octet-stream";
@@ -375,8 +391,13 @@ export class Attachments {
   /** Takes back a file no message carries yet. False when there is none to take back. */
   async drop(owner: AttachmentOwner, id: string): Promise<boolean> {
     const row = this.#row(id);
-    if (row === undefined || Number(row.sent) === 1 || !this.#mine(row, owner))
+    if (
+      row === undefined ||
+      Number(row.sent) === 1 ||
+      !this.#mine(row, owner)
+    ) {
       return false;
+    }
     this.#store.run("DELETE FROM attachment WHERE id = ?", id);
     await this.#discard(owner, id, row.name as string);
     return true;
@@ -399,11 +420,15 @@ export class Attachments {
    */
   unclaim(owner: AttachmentOwner, ids: readonly string[]): void {
     const wanted = [...new Set(ids)];
-    if (wanted.length === 0) return;
+    if (wanted.length === 0) {
+      return;
+    }
     this.#store.transaction(() => {
       for (const id of wanted) {
         const row = this.#row(id);
-        if (row === undefined || !this.#mine(row, owner)) continue;
+        if (row === undefined || !this.#mine(row, owner)) {
+          continue;
+        }
         this.#store.run("UPDATE attachment SET sent = 0 WHERE id = ?", id);
       }
     });
@@ -426,14 +451,15 @@ export class Attachments {
 
   #claimed(owner: AttachmentOwner, ids: readonly string[]): AttachmentView[] {
     const wanted = [...new Set(ids)];
-    if (wanted.length > MAX_ATTACHMENTS)
+    if (wanted.length > MAX_ATTACHMENTS) {
       throw new Refusal(
         "too_many_files",
         `a message carries at most ${MAX_ATTACHMENTS} files`,
       );
+    }
     const views = wanted.map((id) => {
       const row = this.#row(id);
-      if (row === undefined || !this.#mine(row, owner))
+      if (row === undefined || !this.#mine(row, owner)) {
         throw new Refusal(
           "unknown_attachment",
           "there is no such file to send",
@@ -441,7 +467,8 @@ export class Attachments {
             id,
           },
         );
-      if (Number(row.sent) === 1)
+      }
+      if (Number(row.sent) === 1) {
         throw new Refusal(
           "already_sent",
           "a message already carries this file",
@@ -449,10 +476,12 @@ export class Attachments {
             id,
           },
         );
+      }
       return viewOf(row);
     });
-    for (const view of views)
+    for (const view of views) {
       this.#store.run("UPDATE attachment SET sent = 1 WHERE id = ?", view.id);
+    }
     return views;
   }
 
@@ -462,14 +491,15 @@ export class Attachments {
     previous: ReadonlySet<string>,
   ): AttachmentView[] {
     const wanted = [...new Set(ids)];
-    if (wanted.length > MAX_ATTACHMENTS)
+    if (wanted.length > MAX_ATTACHMENTS) {
       throw new Refusal(
         "too_many_files",
         `a message carries at most ${MAX_ATTACHMENTS} files`,
       );
+    }
     const views = wanted.map((id) => {
       const row = this.#row(id);
-      if (row === undefined || !this.#mine(row, owner))
+      if (row === undefined || !this.#mine(row, owner)) {
         throw new Refusal(
           "unknown_attachment",
           "there is no such file to send",
@@ -477,8 +507,9 @@ export class Attachments {
             id,
           },
         );
+      }
       if (Number(row.sent) === 1) {
-        if (!previous.has(id))
+        if (!previous.has(id)) {
           throw new Refusal(
             "already_sent",
             "a message already carries this file",
@@ -486,12 +517,14 @@ export class Attachments {
               id,
             },
           );
+        }
         return viewOf(row);
       }
       return viewOf(row);
     });
-    for (const view of views)
+    for (const view of views) {
       this.#store.run("UPDATE attachment SET sent = 1 WHERE id = ?", view.id);
+    }
     return views;
   }
 
@@ -505,7 +538,9 @@ export class Attachments {
     id: string,
   ): Promise<{ attachment: AttachmentView; path: string } | undefined> {
     const row = this.#row(id);
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     const path = this.#pathOf(row);
     try {
       await stat(path);
@@ -590,8 +625,9 @@ export class Attachments {
     machineId: string | null | undefined,
   ): Promise<string | undefined> {
     const send = this.#send;
-    if (send === undefined || machineId == null || machineId === "")
+    if (send === undefined || machineId == null || machineId === "") {
       return undefined;
+    }
     let bytes: Buffer;
     try {
       bytes = await readFile(local);
@@ -631,7 +667,9 @@ export class Attachments {
     const dir = join(this.#dir, ownerDir(owner));
     await rm(this.pathOf(owner, id, name), { force: true });
     try {
-      if ((await readdir(dir)).length > 0) return;
+      if ((await readdir(dir)).length > 0) {
+        return;
+      }
     } catch {
       // The directory is gone already: nothing to tidy.
       return;
@@ -673,7 +711,9 @@ export class Attachments {
       places = [];
     }
     for (const place of places) {
-      if (place === ".incoming") continue;
+      if (place === ".incoming") {
+        continue;
+      }
       const dir = join(this.#dir, place);
       let names: string[] = [];
       try {
@@ -688,17 +728,22 @@ export class Attachments {
             "SELECT 1 FROM attachment WHERE id || '-' || name = ?",
             name,
           ) !== undefined;
-        if (wanted) continue;
+        if (wanted) {
+          continue;
+        }
         try {
           const info = await stat(join(dir, name));
-          if (info.mtimeMs < cut) await rm(join(dir, name), { force: true });
+          if (info.mtimeMs < cut) {
+            await rm(join(dir, name), { force: true });
+          }
         } catch {
           // Gone already: nothing to sweep.
         }
       }
       try {
-        if ((await readdir(dir)).length === 0)
+        if ((await readdir(dir)).length === 0) {
           await rm(dir, { recursive: true, force: true });
+        }
       } catch {
         // Gone already: nothing to tidy.
       }
@@ -714,7 +759,9 @@ export class Attachments {
       const dir = join(this.#dir, ".incoming", upload);
       try {
         const info = await stat(dir);
-        if (info.mtimeMs < cut) await rm(dir, { recursive: true, force: true });
+        if (info.mtimeMs < cut) {
+          await rm(dir, { recursive: true, force: true });
+        }
       } catch {
         // Gone already: nothing to sweep.
       }

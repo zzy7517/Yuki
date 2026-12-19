@@ -23,7 +23,9 @@ let chosen = false;
 function entriesIn(raw: string): Record<string, boolean> {
   try {
     const saved: unknown = JSON.parse(raw);
-    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
+      return {};
+    }
     const held = saved as Record<string, unknown>;
     return Object.fromEntries(
       names
@@ -35,13 +37,17 @@ function entriesIn(raw: string): Record<string, boolean> {
   }
 }
 
-function load() {
-  if (loaded) return;
+function load(): void {
+  if (loaded) {
+    return;
+  }
   loaded = true;
   void Storage.getItem(key)
     .then((raw) => {
       // A choice made before storage answered is newer than what it held.
-      if (chosen || !raw) return;
+      if (chosen || !raw) {
+        return;
+      }
       folded.set(entriesIn(raw));
     })
     .catch(() => {});

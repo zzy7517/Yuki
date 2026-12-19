@@ -84,7 +84,22 @@ const sizes = {
 };
 
 /** Taller cards whose title and line wrap, in a 12px frame; the legend sits outside it. */
-function tabletSize(cardWidth: number) {
+function tabletSize(cardWidth: number): {
+  cardWidth: number;
+  cardHeight: number;
+  columnGap: 32;
+  rowGap: 12;
+  left: number;
+  labelTop: number;
+  cardsTop: number;
+  tileHeight: number;
+  legendGap: number;
+  bottom: number;
+  padding: 8;
+  titleVariant: TextVariant;
+  criticalBorder: number;
+  indent: number;
+} {
   return {
     cardWidth,
     cardHeight: 64,
@@ -104,17 +119,23 @@ function tabletSize(cardWidth: number) {
   };
 }
 
-const isTablet = (variant: keyof typeof sizes) =>
+const isTablet = (variant: keyof typeof sizes): boolean =>
   variant === "tabletPage" || variant === "tabletDetail";
 
-function planGraph(all: BoardTaskView[]) {
+function planGraph(all: BoardTaskView[]): {
+  columns: BoardTaskView[][];
+  critical: Set<string>;
+  parents: Map<string, string>;
+  shape: string;
+} {
   const tasks = all
     .filter((task) => task.status !== "cancelled")
     .sort((a, b) => a.number - b.number);
   const { levels, parents } = planLevels(tasks);
   const columns: BoardTaskView[][] = [];
-  for (const task of tasks)
+  for (const task of tasks) {
     (columns[levels.get(task.id) ?? 0] ??= []).push(task);
+  }
   const critical = new Set<string>();
   let last = columns.at(-1)?.[0]?.id;
   while (last && !critical.has(last)) {
@@ -150,7 +171,7 @@ function createPlan(tasks: () => BoardTaskView[]): Accessor<Plan> {
 }
 
 /** The tasks of the plan that are not cancelled in its last step, for a step added after it. */
-function lastStep(plan: Plan) {
+function lastStep(plan: Plan): string[] {
   return (
     plan.columns
       .at(-1)
@@ -160,7 +181,7 @@ function lastStep(plan: Plan) {
 }
 
 /** How many of a plan's steps still have something not done. */
-function stepsToGo(plan: Plan) {
+function stepsToGo(plan: Plan): number {
   return plan.columns.filter((column) =>
     column.some(
       (task) => task.status !== "done" && task.status !== "cancelled",
@@ -178,23 +199,77 @@ function PlanGraph(props: {
   onConnect: (from: string, to: string) => void;
   onConnectFrom: (id: string) => void;
   onAddStep?: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  const size = () => sizes[props.variant];
-  const graph = () => props.plan;
+  const size = ():
+    | {
+        cardWidth: number;
+        cardHeight: number;
+        columnGap: 32;
+        rowGap: 12;
+        left: number;
+        labelTop: number;
+        cardsTop: number;
+        tileHeight: number;
+        legendGap: number;
+        bottom: number;
+        padding: 8;
+        titleVariant: TextVariant;
+        criticalBorder: number;
+        indent: number;
+      }
+    | {
+        cardWidth: number;
+        cardHeight: number;
+        columnGap: 32;
+        rowGap: 8;
+        left: number;
+        labelTop: number;
+        cardsTop: number;
+        tileHeight: number;
+        legendGap: number;
+        bottom: number;
+        padding: 8;
+        titleVariant: TextVariant;
+        criticalBorder: number;
+        indent: number;
+      }
+    | {
+        cardWidth: number;
+        cardHeight: number;
+        columnGap: 32;
+        rowGap: 12;
+        left: number;
+        labelTop: number;
+        cardsTop: number;
+        tileHeight: number;
+        legendGap: number;
+        bottom: number;
+        padding: 12;
+        titleVariant: TextVariant;
+        criticalBorder: number;
+        indent: number;
+      } => sizes[props.variant];
+  const graph = (): {
+    columns: BoardTaskView[][];
+    critical: Set<string>;
+    parents: Map<string, string>;
+    shape: string;
+  } => props.plan;
   const current = computed(
     () => new Map(props.tasks.map((task) => [task.id, task])),
   );
   const drag = taskDropZones<string>((from, to) => {
-    if (from !== to && props.tasks.some((task) => task.id === to))
+    if (from !== to && props.tasks.some((task) => task.id === to)) {
       props.onConnect(from, to);
+    }
   });
-  const pitch = () => size().cardHeight + size().rowGap;
-  const x = (column: number) =>
+  const pitch = (): number => size().cardHeight + size().rowGap;
+  const x = (column: number): number =>
     size().left + column * (size().cardWidth + size().columnGap);
-  const y = (index: number) => size().cardsTop + index * pitch();
-  const height = () => {
+  const y = (index: number): number => size().cardsTop + index * pitch();
+  const height = (): number => {
     const columns = graph().columns;
     const rows = Math.max(
       1,
@@ -205,9 +280,9 @@ function PlanGraph(props: {
       : 0;
     return size().cardsTop + Math.max(rows, tile);
   };
-  const width = () =>
+  const width = (): number =>
     x(Math.max(1, graph().columns.length)) - size().columnGap + size().left;
-  const edges = () => {
+  const edges = (): string[] => {
     const place = new Map<string, { x: number; y: number }>();
     graph().columns.forEach((column, index) =>
       column.forEach((task, rowIndex) =>
@@ -223,7 +298,9 @@ function PlanGraph(props: {
         (task.dependsOn ?? []).flatMap((edge) => {
           const from = place.get(edge.taskId);
           const to = place.get(task.id);
-          if (!from || !to || to.x <= from.x) return [];
+          if (!from || !to || to.x <= from.x) {
+            return [];
+          }
           const start = from.x + size().cardWidth;
           const middle = (start + to.x) / 2;
           const critical =
@@ -234,12 +311,17 @@ function PlanGraph(props: {
         }),
       );
   };
-  const stepLabel = (column: BoardTaskView[], index: number) => {
+  const stepLabel = (column: BoardTaskView[], index: number): string => {
     const done = column.filter((task) => task.status === "done").length;
-    if (done === column.length)
+    if (done === column.length) {
       return uiText("doneWithCount", { length: done, value2: column.length });
-    if (column.length > 1) return uiText("sideBySide");
-    if (index > 1) return uiText("afterStep", { step: index });
+    }
+    if (column.length > 1) {
+      return uiText("sideBySide");
+    }
+    if (index > 1) {
+      return uiText("afterStep", { step: index });
+    }
     return "";
   };
   return (
@@ -361,7 +443,7 @@ function PlanGraph(props: {
 }
 
 /** What each mark in the plan means. */
-function PlanLegend() {
+function PlanLegend(): JSX.Element {
   const c = colors();
   return (
     <>
@@ -416,19 +498,70 @@ function PlanCard(props: {
   top: number;
   onOpen: () => void;
   onConnectFrom: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  const size = () => sizes[props.variant];
+  const size = ():
+    | {
+        cardWidth: number;
+        cardHeight: number;
+        columnGap: 32;
+        rowGap: 12;
+        left: number;
+        labelTop: number;
+        cardsTop: number;
+        tileHeight: number;
+        legendGap: number;
+        bottom: number;
+        padding: 8;
+        titleVariant: TextVariant;
+        criticalBorder: number;
+        indent: number;
+      }
+    | {
+        cardWidth: number;
+        cardHeight: number;
+        columnGap: 32;
+        rowGap: 8;
+        left: number;
+        labelTop: number;
+        cardsTop: number;
+        tileHeight: number;
+        legendGap: number;
+        bottom: number;
+        padding: 8;
+        titleVariant: TextVariant;
+        criticalBorder: number;
+        indent: number;
+      }
+    | {
+        cardWidth: number;
+        cardHeight: number;
+        columnGap: 32;
+        rowGap: 12;
+        left: number;
+        labelTop: number;
+        cardsTop: number;
+        tileHeight: number;
+        legendGap: number;
+        bottom: number;
+        padding: 12;
+        titleVariant: TextVariant;
+        criticalBorder: number;
+        indent: number;
+      } => sizes[props.variant];
   const gesture = props.drag.gesture(props.task.id);
-  const hint = () => {
+  const hint = (): string => {
     const task = props.task;
-    if (task.status === "done")
+    if (task.status === "done") {
       return `${uiText("taskDone")} · ${taskDay(task.updatedAt)}`;
-    if (task.status === "in_progress") return runLine(task, host);
+    }
+    if (task.status === "in_progress") {
+      return runLine(task, host);
+    }
     return taskHint(task, host.tasks()) ?? statusName(task.status);
   };
-  const tone = () =>
+  const tone = (): "blue" | "warning" | "muted" =>
     props.task.status === "in_review"
       ? "warning"
       : props.task.status === "in_progress"
@@ -514,7 +647,12 @@ function PlanCard(props: {
 }
 
 /** Adding to a plan: a step at its end, a subtask, or a wait between two of its tasks. */
-function createPlanEditing(owner: () => string | undefined) {
+function createPlanEditing(owner: () => string | undefined): {
+  startAdding: (parent: string, dependsOn: string[], title: string) => void;
+  startConnecting: (tasks: BoardTaskView[], from: string) => void;
+  connect: (from: string, to: string) => Promise<void>;
+  Dialogs: () => JSX.Element;
+} {
   const host = useHost();
   const saving = signal(false);
   const adding = signal<
@@ -524,10 +662,12 @@ function createPlanEditing(owner: () => string | undefined) {
   const connecting = signal<{ tasks: BoardTaskView[] } | undefined>(undefined);
   const prerequisite = signal("");
   const dependent = signal("");
-  async function create() {
+  async function create(): Promise<void> {
     const target = adding();
     const assignee = owner();
-    if (!target || !assignee || !stepTitle().trim() || saving()) return;
+    if (!target || !assignee || !stepTitle().trim() || saving()) {
+      return;
+    }
     saving.set(true);
     const result = await host.action(() =>
       host.call<TaskResults["create"]>("tasks", "create", {
@@ -542,27 +682,37 @@ function createPlanEditing(owner: () => string | undefined) {
       }),
     );
     saving.set(false);
-    if (result) adding.set(undefined);
+    if (result) {
+      adding.set(undefined);
+    }
   }
-  async function connect(from: string, to: string) {
-    if (saving() || !from || !to || from === to) return;
+  async function connect(from: string, to: string): Promise<void> {
+    if (saving() || !from || !to || from === to) {
+      return;
+    }
     saving.set(true);
     const result = await host.action(() =>
       host.call("tasks", "addDependency", { taskId: to, dependsOn: from }),
     );
     saving.set(false);
-    if (result) connecting.set(undefined);
+    if (result) {
+      connecting.set(undefined);
+    }
   }
-  function startAdding(parent: string, dependsOn: string[], title: string) {
+  function startAdding(
+    parent: string,
+    dependsOn: string[],
+    title: string,
+  ): void {
     stepTitle.set("");
     adding.set({ parent, dependsOn, title });
   }
-  function startConnecting(tasks: BoardTaskView[], from: string) {
+  function startConnecting(tasks: BoardTaskView[], from: string): void {
     prerequisite.set(from);
     dependent.set("");
     connecting.set({ tasks });
   }
-  function Dialogs() {
+  function Dialogs(): JSX.Element {
     return (
       <>
         <If when={adding()}>
@@ -618,8 +768,9 @@ function createPlanEditing(owner: () => string | undefined) {
                         label={task().title}
                         checked={dependent() === task().id}
                         onSelect={() => {
-                          if (prerequisite() === task().id)
+                          if (prerequisite() === task().id) {
                             prerequisite.set("");
+                          }
                           dependent.set(task().id);
                         }}
                       />
@@ -667,7 +818,7 @@ function createPlanEditing(owner: () => string | undefined) {
 }
 
 /** The steps still to go, for a parent's plan. */
-function stepsCaption(number: number, plan: Plan) {
+function stepsCaption(number: number, plan: Plan): string {
   const left = stepsToGo(plan);
   return left
     ? uiText("stepsToGo", { number, count: left })
@@ -675,9 +826,11 @@ function stepsCaption(number: number, plan: Plan) {
 }
 
 /** The steps still to go, for a standalone dependency chain. */
-function chainCaption(number: number, tasks: number, plan: Plan) {
+function chainCaption(number: number, tasks: number, plan: Plan): string {
   const left = stepsToGo(plan);
-  if (!left) return uiText("chainAllDone", { number, tasks });
+  if (!left) {
+    return uiText("chainAllDone", { number, tasks });
+  }
   return uiText(left === 1 ? "chainStepToGo" : "chainStepsToGo", {
     number,
     tasks,
@@ -691,7 +844,7 @@ function ChainPlanFrame(props: {
   onOpen: (id: string) => void;
   onConnect: (from: string, to: string) => void;
   onConnectFrom: (tasks: BoardTaskView[], id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const plan = createPlan(() => props.chain().tasks);
   return (
@@ -743,7 +896,7 @@ export function TaskPlanBoard(props: {
   items: BoardTaskView[];
   tablet?: boolean;
   onOpen: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
   const editing = createPlanEditing(() => host.people()[0]?.id);
@@ -752,10 +905,15 @@ export function TaskPlanBoard(props: {
     const items = props.items;
     const children = new Map<string, BoardTaskView[]>();
     for (const task of items) {
-      if (!task.parentId) continue;
+      if (!task.parentId) {
+        continue;
+      }
       const siblings = children.get(task.parentId);
-      if (siblings) siblings.push(task);
-      else children.set(task.parentId, [task]);
+      if (siblings) {
+        siblings.push(task);
+      } else {
+        children.set(task.parentId, [task]);
+      }
     }
     const parents = items.filter(
       (task) => task.subtasks?.total || children.has(task.id),
@@ -765,14 +923,15 @@ export function TaskPlanBoard(props: {
       standaloneDependencyChains(items, parentIds);
     return { children, parents, activeChains, completedChains };
   });
-  const childrenOf = (parent: BoardTaskView) =>
+  const childrenOf = (parent: BoardTaskView): BoardTaskView[] =>
     groups().children.get(parent.id) ?? [];
   const completedOverride = signal<boolean | undefined>(undefined);
-  const hasActive = () =>
+  const hasActive = (): boolean =>
     groups().parents.length > 0 || groups().activeChains.length > 0;
-  const completedExpanded = () => completedOverride() ?? !hasActive();
-  const hasPlans = () => hasActive() || groups().completedChains.length > 0;
-  const completedLabel = () =>
+  const completedExpanded = (): boolean => completedOverride() ?? !hasActive();
+  const hasPlans = (): boolean =>
+    hasActive() || groups().completedChains.length > 0;
+  const completedLabel = (): string =>
     uiText("completedPlans", { count: groups().completedChains.length });
   return (
     <If
@@ -938,7 +1097,7 @@ export function TaskPlanBoard(props: {
   );
 }
 
-function PlanFrame(props: { children: JSX.Element }) {
+function PlanFrame(props: { children: JSX.Element }): JSX.Element {
   const c = colors();
   return (
     <Scroll horizontal>

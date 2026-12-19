@@ -24,7 +24,7 @@ export function ListRow(props: {
   controlRef?: (node: ViewRef) => void;
   style?: ViewStyle;
   onPress?: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const press = createPressable({
     label: () => props.accessibilityLabel ?? props.title,
@@ -47,7 +47,7 @@ export function ListRow(props: {
     ...press.fade(),
     ...props.style,
   });
-  const inner = () => (
+  const inner = (): JSX.Element => (
     <>
       {props.leading}
       <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
@@ -101,7 +101,7 @@ export function SectionHeader(props: {
   rowHeight?: number;
   leading?: JSX.Element;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View

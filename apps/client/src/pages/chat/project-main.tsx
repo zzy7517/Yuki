@@ -36,7 +36,7 @@ function PendingOutgoing(props: {
   id: string;
   phone: boolean;
   onSent: (conversationId: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const origin = host.address()!.origin;
   const store = openComposerDraft(origin, props.id);
@@ -47,15 +47,19 @@ function PendingOutgoing(props: {
       shown: new Set<string>(),
     }),
   );
-  const told = (answer: { message: { conversationId: string } }) =>
+  const told = (answer: { message: { conversationId: string } }): void =>
     props.onSent(answer.message.conversationId);
-  const actions = (id: string) => ({
-    onRetry: () => retryOutgoing(store, host, origin, props.id, id, told),
-    onEdit: () => {
+  const actions = (
+    id: string,
+  ): { onRetry: () => void; onEdit: () => void; onDiscard: () => void } => ({
+    onRetry: (): void => retryOutgoing(store, host, origin, props.id, id, told),
+    onEdit: (): void => {
       const message = store.value().outgoing.find((item) => item.id === id);
-      if (message) store.editing.set(message);
+      if (message) {
+        store.editing.set(message);
+      }
     },
-    onDiscard: () => discardOutgoing(store, host, props.id, id),
+    onDiscard: (): void => discardOutgoing(store, host, props.id, id),
   });
   return (
     <View testID="project-main-outgoing">
@@ -76,7 +80,7 @@ function PendingOutgoing(props: {
             onWidgetDraft={() => {}}
             onTask={() => {}}
             onReadDraft={() => {}}
-            registerAction={() => () => {}}
+            registerAction={(): (() => void) => (): void => {}}
           />
         )}
       </Each>
@@ -107,13 +111,13 @@ export function ProjectMainChat(props: {
   attachExpandList?: (node: ViewRef | null) => void;
   contentWidth?: number;
   alignComposer?: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const text = useText();
-  const phone = () => props.layout === "phone";
-  const project = () => props.project;
-  const leader = () => project().leaderAgentId ?? null;
+  const phone = (): boolean => props.layout === "phone";
+  const project = (): ProjectView => props.project;
+  const leader = (): string | null => project().leaderAgentId ?? null;
   const addressable = computed(() =>
     hasProjectChats(host) ? undefined : projectRecipients(host, project()),
   );

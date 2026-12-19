@@ -81,8 +81,9 @@ function executorGoneText(task: {
 }): string {
   const assignee = task.assigneeAgentId;
   const maker = task.createdBy.agentId;
-  if (assignee !== null && assignee !== maker)
+  if (assignee !== null && assignee !== maker) {
     return `the agent assigned to execute this task (${assignee}) is not registered (this is the assignee, not the agent that made the task)`;
+  }
   return `the agent that made this task and was to execute it (${maker ?? assignee}) is not registered`;
 }
 
@@ -279,7 +280,9 @@ export class TaskRunner implements TaskRuns {
         continue;
       }
       const standing = this.#deps.ssh?.standing(machineId) ?? "down";
-      if (standing === "trying") continue;
+      if (standing === "trying") {
+        continue;
+      }
       this.#away.delete(runId);
       if (standing === "down") {
         if (
@@ -321,13 +324,15 @@ export class TaskRunner implements TaskRuns {
     this.#offSsh?.();
     this.#offSsh = undefined;
     for (const live of this.#live.values()) {
-      if (live.remote) continue;
+      if (live.remote) {
+        continue;
+      }
       live.stop("closing");
     }
     // The sessions on SSH machines are let go of first: their turns settle here as let go, and
     // the runs that worked in them are left going, for the host that starts after.
     this.#deps.sessions.detachRemote();
-    await settlesWithin(Promise.allSettled([...this.#work]), DETACH_GRACE_MS);
+    await settlesWithin(Promise.allSettled(this.#work), DETACH_GRACE_MS);
   }
 
   /**
@@ -338,29 +343,35 @@ export class TaskRunner implements TaskRuns {
   recover(): void {
     const goesOn = (run: RunRecord): boolean => this.#elsewhere(run.machineId);
     for (const run of this.#deps.runs.recover(RUN_RESTART_TEXT, goesOn)) {
-      if (run.sessionId)
+      if (run.sessionId) {
         void this.#deps.sessions.recoverUsage(
           run.sessionId,
           run.id,
           run.machineId,
         );
+      }
       this.#deps.board.runEvent(run.taskId, {
         kind: "run_failed",
         runId: run.id,
         body: RUN_RESTART_TEXT,
       });
     }
-    for (const run of this.#deps.runs.open())
+    for (const run of this.#deps.runs.open()) {
       if (goesOn(run) && run.status === "running") this.#away.add(run.id);
+    }
   }
 
   /* ---------------------------------------------------------------- asking for runs */
 
   /** The task's first run (it was made workable, or taken out of the backlog). */
   start(taskId: string): void {
-    if (!this.#attached) return;
+    if (!this.#attached) {
+      return;
+    }
     // A manual plan runs only its subtasks.
-    if (this.#deps.board.isPlan(taskId)) return;
+    if (this.#deps.board.isPlan(taskId)) {
+      return;
+    }
     try {
       this.#queue(taskId);
     } catch (error) {
@@ -378,8 +389,9 @@ export class TaskRunner implements TaskRuns {
     inputs?: MessageView[],
   ): { task: BoardTaskDetail; run: RunRecord } {
     const task = this.#task(taskId);
-    if (this.#openIn({ taskId: task.id, agentId: null }).length > 0)
+    if (this.#openIn({ taskId: task.id, agentId: null }).length > 0) {
       throw new Error("this task already has a run that has not ended");
+    }
     const run = this.#queue(task.id, inputs ? { retry: inputs } : {});
     return { task: this.#deps.board.detail(task.id)!, run };
   }
@@ -388,10 +400,12 @@ export class TaskRunner implements TaskRuns {
   interrupt(taskId: string, runId: string): BoardTaskDetail {
     const task = this.#task(taskId);
     const run = this.#deps.runs.get(runId);
-    if (run === undefined || run.taskId !== task.id)
+    if (run === undefined || run.taskId !== task.id) {
       throw new Error(`no such run: ${runId}`);
-    if (!isActiveRunStatus(run.status))
+    }
+    if (!isActiveRunStatus(run.status)) {
       throw new Error("this run has already ended");
+    }
     this.#stop(run, "Stopped by the user.");
     return this.#deps.board.detail(task.id)!;
   }
@@ -399,7 +413,9 @@ export class TaskRunner implements TaskRuns {
   /** The task is done or cancelled: its runs stop, and so does anything waiting to wake one. */
   stop(taskId: string, why: string): void {
     this.#inputs.forget(taskId);
-    for (const run of this.#deps.runs.openOf(taskId)) this.#stop(run, why);
+    for (const run of this.#deps.runs.openOf(taskId)) {
+      this.#stop(run, why);
+    }
   }
 
   /**
@@ -414,13 +430,18 @@ export class TaskRunner implements TaskRuns {
       }
       if (lane.agentId === null) {
         const task = this.#deps.tasks.get(lane.taskId);
-        if (task !== undefined && executorOf(task) === agentId)
+        if (task !== undefined && executorOf(task) === agentId) {
           this.#inputs.clear(lane);
+        }
       }
     }
     const open = this.#deps.runs.openOfAgent(agentId);
-    for (const run of open) this.#failOpen(run, reason);
-    if (open.length > 0) this.pump();
+    for (const run of open) {
+      this.#failOpen(run, reason);
+    }
+    if (open.length > 0) {
+      this.pump();
+    }
   }
 
   /**
@@ -462,9 +483,13 @@ export class TaskRunner implements TaskRuns {
     },
     attempt = 0,
   ): void {
-    if (this.#closing) return;
+    if (this.#closing) {
+      return;
+    }
     // Which worktrees there are still to take away: one taken away has no path any more.
-    if (!task.workspaces.some((one) => one.path !== null)) return;
+    if (!task.workspaces.some((one) => one.path !== null)) {
+      return;
+    }
     if (this.active(task.id) && attempt < 12) {
       // Asked again in a moment, unless the host went away in it.
       setTimeout(() => this.release(task, attempt + 1), 5000).unref();
@@ -486,18 +511,21 @@ export class TaskRunner implements TaskRuns {
    * the cleanup asks for one look after the last of them (`schedule`).
    */
   #lookAtWorktrees(): void {
-    if (this.#closing) return;
+    if (this.#closing) {
+      return;
+    }
     this.#deps.cleanup.schedule("linked");
   }
 
   withdraw(taskId: string, which: "start" | "executor" = "start"): void {
-    for (const run of this.#deps.runs.openOf(taskId))
+    for (const run of this.#deps.runs.openOf(taskId)) {
       if (
         run.status === "queued" &&
         run.agentId === null &&
         (which === "executor" || run.waitsForDeps)
       )
         this.#stop(run);
+    }
   }
 
   active(taskId: string): boolean {
@@ -512,14 +540,20 @@ export class TaskRunner implements TaskRuns {
     message: MessageView,
     wake: boolean,
   ): Promise<void> {
-    if (message.author === "system") return;
+    if (message.author === "system") {
+      return;
+    }
     const task = this.#deps.tasks.get(taskId);
-    if (!task) return;
+    if (!task) {
+      return;
+    }
     const agentId = executorOf(task);
     const conversation = this.#deps.engine.conversations.get(
       message.conversationId,
     );
-    if (!conversation || !agentId || conversation.stewardId !== agentId) return;
+    if (!conversation || !agentId || conversation.stewardId !== agentId) {
+      return;
+    }
     const { delivery } = commentEntry(message.data);
     await this.#hand(
       { taskId, agentId: null },
@@ -539,20 +573,29 @@ export class TaskRunner implements TaskRuns {
   ): Promise<void> {
     const open = this.#openIn(lane);
     if (delivery === "restart") {
-      for (const run of open)
+      for (const run of open) {
         this.#stop(run, "Stopped so a comment can start this work again.");
+      }
     } else if (delivery === "steer") {
       const going = open.find((run) => isExecutingRunStatus(run.status));
       const live = going && this.#live.get(going.id);
       if (live && !live.stopped) {
-        if (await live.trySteer(input)) return;
-        if ("id" in input) this.#deps.engine.markNotJoined(input.id);
-        if (live.stopped && live.stopped !== "closing") return;
+        if (await live.trySteer(input)) {
+          return;
+        }
+        if ("id" in input) {
+          this.#deps.engine.markNotJoined(input.id);
+        }
+        if (live.stopped && live.stopped !== "closing") {
+          return;
+        }
       } else if ("id" in input) {
         this.#deps.engine.markNotJoined(input.id);
       }
     }
-    if (!wake && !(delivery === "queue" && open.length)) return;
+    if (!wake && !(delivery === "queue" && open.length)) {
+      return;
+    }
     this.#inputs.leave(
       lane,
       "id" in input ? { messageId: input.id } : input,
@@ -576,7 +619,9 @@ export class TaskRunner implements TaskRuns {
   #wakeWaiting(): void {
     for (const lane of this.#inputs.lanes()) {
       // A run of the lane is in the queue or going: it will read what is waiting.
-      if (this.#openIn(lane).length > 0) continue;
+      if (this.#openIn(lane).length > 0) {
+        continue;
+      }
       const task = this.#deps.tasks.get(lane.taskId);
       // A reviewer answers whatever the task's status; the executor works only a workable one.
       if (
@@ -624,7 +669,9 @@ export class TaskRunner implements TaskRuns {
   asked(runId: string): void {
     this.#deps.runs.setAsked(runId, true);
     const live = this.#live.get(runId);
-    if (live !== undefined) live.asked = true;
+    if (live !== undefined) {
+      live.asked = true;
+    }
   }
 
   /**
@@ -634,14 +681,16 @@ export class TaskRunner implements TaskRuns {
   answered(runId: string): void {
     this.#deps.runs.setAsked(runId, false);
     const live = this.#live.get(runId);
-    if (live !== undefined) live.asked = false;
+    if (live !== undefined) {
+      live.asked = false;
+    }
   }
 
   /**
    * Words for the executor's next run, on no timeline: what the user said when they did not answer
    * a question goes to the agent alone, since the task's timeline has nothing new to show for it.
    */
-  tell(taskId: string, text: string) {
+  tell(taskId: string, text: string): Promise<void> {
     return this.#hand({ taskId, agentId: null }, { text }, true);
   }
 
@@ -652,10 +701,11 @@ export class TaskRunner implements TaskRuns {
   async answer(taskId: string, agentId: string, body: string): Promise<string> {
     const run = this.workingRunOf(taskId, agentId);
     const live = run === undefined ? undefined : this.#live.get(run.id);
-    if (run === undefined || live === undefined)
+    if (run === undefined || live === undefined) {
       throw new Error(
         "you are not answering on this task now, so there is nothing to answer",
       );
+    }
     this.requireGoing(run, "there is nothing to answer");
     const task = this.#task(taskId);
     await this.#deps.board.postMessage(
@@ -678,7 +728,9 @@ export class TaskRunner implements TaskRuns {
    */
   requireGoing(run: RunRecord, undone: string): void {
     const going = isExecutingRunStatus(run.status);
-    if (going && this.#live.get(run.id)?.stopped === undefined) return;
+    if (going && this.#live.get(run.id)?.stopped === undefined) {
+      return;
+    }
     throw new Error(stopped(undone));
   }
 
@@ -690,23 +742,29 @@ export class TaskRunner implements TaskRuns {
   async submit(runId: string, submission: Submission): Promise<string> {
     const run = this.#deps.runs.get(runId);
     const live = this.#live.get(runId);
-    if (run === undefined || live === undefined || run.status === "queued")
+    if (run === undefined || live === undefined || run.status === "queued") {
       throw new Error("this run is not going, so there is nothing to finish");
-    if (live.reported)
+    }
+    if (live.reported) {
       throw new Error("this run has already finished the task");
+    }
     this.requireGoing(run, "there is nothing to report");
     const task = this.#task(run.taskId);
     const executorId = executorOf(task);
-    if (executorId === null)
+    if (executorId === null) {
       throw new Error("this task has no executor to finish it");
+    }
     const executor: TaskActor = { kind: "agent", agentId: executorId };
     const summary = submission.summary.trim();
-    if (summary === "") throw new Error("finish_task needs a summary");
+    if (summary === "") {
+      throw new Error("finish_task needs a summary");
+    }
     this.#deps.board.report(task.id, run.id, summary, executor);
     // A manual plan takes its status from the children. A delegating Worker reports independently.
     const split = this.#deps.board.isPlan(task.id);
-    if (!split)
+    if (!split) {
       this.#deps.board.update(task.id, { status: submission.status }, executor);
+    }
     live.reported = true;
     this.#deps.runs.reported(run.id);
     const review = deliverReport(
@@ -716,12 +774,13 @@ export class TaskRunner implements TaskRuns {
       { ...submission, summary },
       run.agentId === null && !split,
     );
-    if (review)
+    if (review) {
       await this.#hand(
         { taskId: task.id, agentId: review.agentId },
         { text: review.text },
         true,
       );
+    }
     return split
       ? `Your summary is posted. Task #${task.number} has subtasks, so its status comes from them: it is [${this.#task(task.id).status}].`
       : `Task #${task.number} is now [${submission.status}] and your summary is posted.`;
@@ -731,7 +790,9 @@ export class TaskRunner implements TaskRuns {
 
   #task(taskId: string): Task {
     const task = this.#deps.tasks.find(taskId);
-    if (task === undefined) throw new Error(`no such task: ${taskId}`);
+    if (task === undefined) {
+      throw new Error(`no such task: ${taskId}`);
+    }
     return task;
   }
 
@@ -751,26 +812,31 @@ export class TaskRunner implements TaskRuns {
     const task = this.#task(taskId);
     const agentId = options.agentId ?? null;
     if (agentId !== null) {
-      if (agents.get(agentId) === undefined)
+      if (agents.get(agentId) === undefined) {
         throw new Error(
           `the reviewer of this task (${agentId}) is not registered`,
         );
+      }
     } else {
       const executor = executorOf(task);
       // A task the user made runs too, once it names its executor (`TaskBoard.make`).
-      if (executor === null)
+      if (executor === null) {
         throw new Error("this task has no executor: only an agent's task runs");
-      if (board.isPlan(task.id))
+      }
+      if (board.isPlan(task.id)) {
         throw new Error(
           `#${task.number} has subtasks: it does not run itself, and its status comes from them. Run or comment on a subtask instead`,
         );
-      if (agents.get(executor) === undefined)
+      }
+      if (agents.get(executor) === undefined) {
         throw new Error(executorGoneText(task));
+      }
     }
     const project =
       task.projectId === null ? undefined : projects.get(task.projectId);
-    if (project === undefined)
+    if (project === undefined) {
       throw new Error("this task's project is gone, so it has nowhere to run");
+    }
     const followUp = options.retry?.some((input) => input.seq > 1);
     const continued =
       options.continues === true || followUp
@@ -795,8 +861,9 @@ export class TaskRunner implements TaskRuns {
     );
     // The first message is already in the task brief. A failed follow-up
     // reuses its session and the original attachment references.
-    for (const input of options.retry ?? [])
+    for (const input of options.retry ?? []) {
       if (input.seq > 1) this.#inputs.add(input);
+    }
     board.runEvent(task.id, {
       kind: "run_queued",
       runId: run.id,
@@ -812,7 +879,9 @@ export class TaskRunner implements TaskRuns {
    * after this one rather than a pass inside it.
    */
   pump(): void {
-    if (!this.#attached || this.#closing) return;
+    if (!this.#attached || this.#closing) {
+      return;
+    }
     if (this.#pumping) {
       this.#again = true;
       return;
@@ -858,20 +927,26 @@ export class TaskRunner implements TaskRuns {
       // `runs.start` is what the rules' own question (`running`) reads, and this question and
       // that one are each asked and answered in one breath (`cleanup.ts`, `#takeOne`), so a run
       // and a removal never find the worktree free at the same time.
-      if (runs.busy(run) || this.#deps.cleanup.taking(run.taskId))
+      if (runs.busy(run) || this.#deps.cleanup.taking(run.taskId)) {
         reason = "task_busy";
-      else if (gate?.state === "waiting") reason = "waiting_deps";
-      else if (
+      } else if (gate?.state === "waiting") {
+        reason = "waiting_deps";
+      } else if (
         machine === undefined ||
         (this.#elsewhere(machine.id) &&
           this.#deps.ssh?.standing(machine.id) !== "online")
-      )
+      ) {
         reason = "machine_offline";
+      }
       if (reason !== null) {
-        if (runs.setQueueReason(run.id, reason)) board.runEvent(run.taskId);
+        if (runs.setQueueReason(run.id, reason)) {
+          board.runEvent(run.taskId);
+        }
         continue;
       }
-      if (!runs.start(run.id)) continue;
+      if (!runs.start(run.id)) {
+        continue;
+      }
       board.runEvent(run.taskId);
       const work = this.#execute(runs.get(run.id)!)
         .catch((error: unknown) =>
@@ -905,7 +980,9 @@ export class TaskRunner implements TaskRuns {
    * says; undefined for one that is not this host's any more.
    */
   #machineOf(machineId: string | null): { id: string } | undefined {
-    if (!this.#elsewhere(machineId)) return this.#deps.machine();
+    if (!this.#elsewhere(machineId)) {
+      return this.#deps.machine();
+    }
     return this.#deps.ssh?.machineOf(machineId);
   }
 
@@ -941,10 +1018,13 @@ export class TaskRunner implements TaskRuns {
    */
   sessionEnded(nativeId: string): void {
     for (const [runId, live] of this.#live) {
-      if (live.nativeId !== nativeId) continue;
+      if (live.nativeId !== nativeId) {
+        continue;
+      }
       const run = this.#deps.runs.get(runId);
-      if (run !== undefined)
+      if (run !== undefined) {
         this.#stop(run, "The session was ended from the SSH host's page.");
+      }
     }
   }
 
@@ -1010,15 +1090,16 @@ export class TaskRunner implements TaskRuns {
       this.#live.delete(run.id);
       return;
     }
-    if (live.stopped === "closing")
+    if (live.stopped === "closing") {
       ended = { status: "failed", error: RUN_RESTART_TEXT };
-    else if (live.stopped === "failed" && ended.status !== "completed")
+    } else if (live.stopped === "failed" && ended.status !== "completed") {
       ended = { status: "failed", error: live.stopError ?? "The run failed." };
-    else if (live.stopped === "interrupt" && ended.status !== "completed")
+    } else if (live.stopped === "interrupt" && ended.status !== "completed") {
       ended = {
         status: "interrupted",
         error: live.stopError ?? "Stopped by the user.",
       };
+    }
     // A run's end says why, always. A turn that ended as stopped while nothing here stopped the
     // run (the user and the host each say so above) is said to be what it is.
     if (ended.status === "interrupted" && ended.error === undefined) {
@@ -1054,8 +1135,9 @@ export class TaskRunner implements TaskRuns {
     // Closing preserves undelivered messages. An explicit stop or failed
     // startup drops the old request so it cannot wake the same run forever.
     const lane = laneOf(run);
-    if (live.stopped !== "closing" && (live.stopped || !live.inputStarted))
+    if (live.stopped !== "closing" && (live.stopped || !live.inputStarted)) {
       this.#inputs.clear(lane, live.stopped === "interrupt");
+    }
     // A comment left unread, a run that has now ended, a task still being worked on: that is a run.
     this.pump();
   }
@@ -1068,13 +1150,14 @@ export class TaskRunner implements TaskRuns {
   ): Promise<{ ended: Ended }> {
     const { board, runs, tasks, agents, projects } = this.#deps;
     const task = tasks.get(run.taskId);
-    if (task === undefined)
+    if (task === undefined) {
       return { ended: { status: "failed", error: "The task is gone." } };
+    }
     // The executor, or the agent this lane is: a reviewer answers, it does not execute.
     const reviewing = run.agentId !== null;
     const agentId = run.agentId ?? executorOf(task);
     const agent = agentId === null ? undefined : agents.get(agentId);
-    if (agent === undefined)
+    if (agent === undefined) {
       return {
         ended: {
           status: "failed",
@@ -1083,13 +1166,17 @@ export class TaskRunner implements TaskRuns {
             : `${capitalized(executorGoneText(task))}.`,
         },
       };
+    }
     const project =
       task.projectId === null ? undefined : projects.get(task.projectId);
-    if (project === undefined)
+    if (project === undefined) {
       return {
         ended: { status: "failed", error: "The task's project is gone." },
       };
-    if (resume) return live.start(task, agent, { resume: true });
+    }
+    if (resume) {
+      return live.start(task, agent, { resume: true });
+    }
 
     // Every directory it works in, the first first: each has to be there, and on the machine this
     // run works on, since one session has one machine under it. Built here, and filled with the
@@ -1098,7 +1185,7 @@ export class TaskRunner implements TaskRuns {
     const where: Where[] = [];
     for (const one of task.workspaces) {
       const directory = paths.get(one.directoryId);
-      if (directory === undefined)
+      if (directory === undefined) {
         return {
           ended: {
             status: "failed",
@@ -1106,13 +1193,15 @@ export class TaskRunner implements TaskRuns {
               "A directory this task works in is no longer one of its project's.",
           },
         };
-      if (directory.machineId !== project.machineId)
+      }
+      if (directory.machineId !== project.machineId) {
         return {
           ended: {
             status: "failed",
             error: `${nameOfDirectory(directory)} is on another machine than this task's project: a task's worktrees are all on one machine.`,
           },
         };
+      }
       where.push({
         directoryId: directory.id,
         name: nameOfDirectory(directory),
@@ -1123,23 +1212,25 @@ export class TaskRunner implements TaskRuns {
         branch: null,
       });
     }
-    if (where.length === 0)
+    if (where.length === 0) {
       return {
         ended: {
           status: "failed",
           error: "The task's project works in no directory: add one to it.",
         },
       };
+    }
     // Whoever is to work in a project is to run on the machine it is on (the page is told so as
     // the task is made): stood by here, where the run starts.
     const machineId = agent.machineId ?? this.#deps.machine().id;
-    if (machineId !== project.machineId)
+    if (machineId !== project.machineId) {
       return {
         ended: {
           status: "failed",
           error: `${agent.name} runs on another machine than this task's project: whoever is to work in a project is to run on the machine it is on.`,
         },
       };
+    }
     // On an SSH machine the session is the machine's, and the host's a thin client of it
     // (`ssh/runtimes.ts`): as the host stops, the run goes on there.
     const remote = this.#elsewhere(machineId);
@@ -1153,13 +1244,14 @@ export class TaskRunner implements TaskRuns {
     if (
       refused.mcpServers !== undefined ||
       refused.mcpServerCredentials !== undefined
-    )
+    ) {
       return {
         ended: {
           status: "failed",
           error: `${this.#deps.runtimeLabel(agent.runtime, agent.machineId)} takes no tools from the host, so an agent on it cannot report on a task. Give the task to an agent on another runtime.`,
         },
       };
+    }
 
     // Where it works: a worktree a directory in `worktree`, the directory itself in `local`.
     // They are made one after another, the first first, and every one is made before the session
@@ -1203,22 +1295,26 @@ export class TaskRunner implements TaskRuns {
             },
           };
         }
-        if (made.baseGone === true && base !== null)
+        if (made.baseGone === true && base !== null) {
           await this.#noteBaseGone(task, base, at === 0 ? undefined : one.name);
+        }
         one.cwd = made.cwd;
         one.branch = made.branch;
-        if (before?.path !== made.path)
+        if (before?.path !== made.path) {
           board.setWorktree(task.id, one.directoryId, made.path, made.branch);
+        }
       }
-      if (live.stopped !== undefined)
+      if (live.stopped !== undefined) {
         return { ended: { status: "interrupted" } };
+      }
       // The dependencies the project installs, cloned from what an earlier task of the same
       // lockfile left rather than installed over again (`deps.ts`), where the machine does not
       // fill a worktree as it makes it. Nothing of it fails the run — an install that could not be
       // made is a line in the log, and the executor installs what it needs as it always did.
       for (const one of where) {
-        if (live.stopped !== undefined)
+        if (live.stopped !== undefined) {
           return { ended: { status: "interrupted" } };
+        }
         const directory = paths.get(one.directoryId)!;
         await machine.deps({
           projectPath: directory.path,
@@ -1236,8 +1332,9 @@ export class TaskRunner implements TaskRuns {
           !reviewing &&
           task.status !== "in_progress" &&
           !board.isPlan(task.id)
-        )
+        ) {
           board.update(task.id, { status: "in_progress" }, SYSTEM);
+        }
         board.runEvent(task.id, {
           kind: "run_started",
           runId: run.id,
@@ -1274,9 +1371,12 @@ export class TaskRunner implements TaskRuns {
     this.#deps.warn(said);
     // A page shows a sentence only; what git said is in the host's log, and on an SSH machine in
     // that host's Details too, where the user looks.
-    if (failure !== undefined && machineId !== null)
+    if (failure !== undefined && machineId !== null) {
       this.#deps.ssh?.note?.(machineId, said);
-    if (failure === undefined) return `${inProject}${THE_RUN_FAILED}`;
+    }
+    if (failure === undefined) {
+      return `${inProject}${THE_RUN_FAILED}`;
+    }
     const words =
       why === undefined
         ? failure.message

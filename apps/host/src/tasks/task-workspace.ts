@@ -67,16 +67,20 @@ interface Chat {
 }
 
 function insidePath(path: string): void {
-  if (!validWorkspacePath(path))
+  if (!validWorkspacePath(path)) {
     throw new Refusal("bad_path", "Invalid workspace path");
+  }
 }
 
-function checked(reply: WorkspaceReply) {
-  if ("error" in reply)
+function checked(
+  reply: WorkspaceReply,
+): { root: true; git: boolean } | { file: WorkspaceFileView } {
+  if ("error" in reply) {
     throw new Refusal(
       reply.error,
       "Workspace operation failed: " + reply.error,
     );
+  }
   return reply;
 }
 
@@ -102,7 +106,7 @@ export class TaskWorkspace {
 
   constructor(deps: TaskWorkspaceDeps) {
     this.#deps = deps;
-    this.#warn = deps.warn ?? (() => undefined);
+    this.#warn = deps.warn ?? ((): undefined => undefined);
   }
 
   /**
@@ -118,13 +122,19 @@ export class TaskWorkspace {
     return this.#status(where, refreshRemote);
   }
 
-  async setComparison(owner: Owner, directoryId?: string, branch?: string) {
+  async setComparison(
+    owner: Owner,
+    directoryId?: string,
+    branch?: string,
+  ): Promise<WorkspaceStatusView> {
     const where = await this.#where(owner, directoryId);
     const settings = this.#deps.settings;
-    if (!settings || where.repository === false)
+    if (!settings || where.repository === false) {
       throw new Refusal("not_a_repository", "No repository here");
-    if (branch !== undefined && !(await remoteRefs(where)).refs.has(branch))
+    }
+    if (branch !== undefined && !(await remoteRefs(where)).refs.has(branch)) {
       throw new Refusal("bad_args", "Unknown remote branch");
+    }
     settings.set(where.key, branch ?? null);
     return this.#status(where, false);
   }
@@ -133,7 +143,7 @@ export class TaskWorkspace {
     where: BoundCheckout,
     refreshRemote: boolean,
   ): Promise<WorkspaceStatusView> {
-    if (where.repository === false)
+    if (where.repository === false) {
       return {
         path: where.path,
         isGit: false,
@@ -143,6 +153,7 @@ export class TaskWorkspace {
         minus: 0,
         truncated: false,
       };
+    }
     const status = await readCheckoutStatus(where);
     if (status.isGit) {
       status.comparison = await compareCheckout(
@@ -167,19 +178,25 @@ export class TaskWorkspace {
     committed?: string,
   ): Promise<WorkspaceDiffView> {
     insidePath(path);
-    if (from !== undefined) insidePath(from);
+    if (from !== undefined) {
+      insidePath(from);
+    }
     const where = await this.#where(taskId, directoryId);
-    if (where.repository === false)
+    if (where.repository === false) {
       throw new Refusal("not_a_repository", "No repository here");
-    if (committed !== undefined)
+    }
+    if (committed !== undefined) {
       return committedDiff(
         where,
         this.#deps.settings?.get(where.key),
         committed,
         path,
       );
+    }
     const head = await readCheckoutDiff(where, path, from);
-    if (head !== undefined) return head;
+    if (head !== undefined) {
+      return head;
+    }
     // Nothing against HEAD: either the file is new to git, or nothing changed. The one path's
     // status says which, and a new file reads as all-added below.
     const entry = await readCheckoutEntry(where, path);
@@ -204,13 +221,14 @@ export class TaskWorkspace {
       };
     }
     const read = await this.#file(where, path);
-    if (read.kind === "missing")
+    if (read.kind === "missing") {
       throw new Refusal(
         "no_such_change",
         "that file is not in the task's workspace",
         { path },
       );
-    if (read.kind === "binary")
+    }
+    if (read.kind === "binary") {
       return {
         path,
         from: entry.from,
@@ -221,6 +239,7 @@ export class TaskWorkspace {
         plus: -1,
         minus: -1,
       };
+    }
     return {
       path,
       from: entry.from,
@@ -286,11 +305,14 @@ export class TaskWorkspace {
           ...(save ? { save } : {}),
         }),
       );
-      if ("file" in answer) return answer.file;
+      if ("file" in answer) {
+        return answer.file;
+      }
       throw new Refusal("file_io", "No file returned");
     }
-    if (save)
+    if (save) {
       throw new Refusal("read_only", "Upgrade the remote program to save");
+    }
     const read = await readWorkspaceFile(where, path);
     return {
       path,
@@ -315,16 +337,19 @@ export class TaskWorkspace {
     directoryId?: string,
   ): Promise<TaskWorkspaceCommitResult> {
     const words = message.trim();
-    if (words === "")
+    if (words === "") {
       throw new Refusal("empty_message", "a commit needs its message");
-    if (words.length > 10_000)
+    }
+    if (words.length > 10_000) {
       throw new Refusal(
         "message_too_long",
         "that commit message is too long to send",
       );
+    }
     const where = await this.#where(taskId, directoryId);
-    if (where.repository === false)
+    if (where.repository === false) {
       throw new Refusal("not_a_repository", "No repository here");
+    }
     return {
       commit: await commitAll(where, words),
     };
@@ -332,31 +357,40 @@ export class TaskWorkspace {
 
   async #where(owner: Owner, directoryId?: string): Promise<BoundCheckout> {
     const projects = this.#deps.projects();
-    const projectOf = (id: string | null | undefined) =>
+    const projectOf = (
+      id: string | null | undefined,
+    ): ProjectOnMachine | undefined =>
       id === null || id === undefined
         ? undefined
         : projects.find((one) => one.id === id);
-    const directoryOf = (project: ProjectOnMachine | undefined, id: string) =>
+    const directoryOf = (
+      project: ProjectOnMachine | undefined,
+      id: string,
+    ): { id: string; machineId: string; path: string } | undefined =>
       project?.directories.find((one) => one.id === id) ??
       projects.flatMap((one) => one.directories).find((one) => one.id === id);
-    const unavailable = () =>
+    const unavailable = (): Refusal =>
       new Refusal("no_workspace", "This workspace is unavailable");
     let project: ProjectOnMachine;
     let directory: { id: string; machineId: string; path: string };
     let path: string;
     let agents: string[];
     let base: string | null = null;
-    const same = (one: ProjectOnMachine | undefined, id: string) =>
+    const same = (one: ProjectOnMachine | undefined, id: string): boolean =>
       one !== undefined && one.directories.some((held) => held.id === id);
     if (typeof owner === "string") {
       const task = this.#deps.tasks().find((one) => one.id === owner);
-      if (!task) throw new Refusal("no_task", "No such task");
+      if (!task) {
+        throw new Refusal("no_task", "No such task");
+      }
       const holder = projectOf(task.projectId);
       const first = task.workspaces[0]?.directoryId;
       // A task with no workspace row (a note with a project, before a run wrote one) works in the
       // first directory its project lists.
       const id = directoryId ?? first ?? holder?.directories[0]?.id;
-      if (id === undefined) throw unavailable();
+      if (id === undefined) {
+        throw unavailable();
+      }
       const bound = task.workspaces.find((one) => one.directoryId === id);
       const found = directoryOf(holder, id);
       const listed =
@@ -366,18 +400,25 @@ export class TaskWorkspace {
         found === undefined ||
         !listed ||
         !same(holder, id)
-      )
+      ) {
         throw unavailable();
-      if (id === first) base = task.baseBranch ?? null;
+      }
+      if (id === first) {
+        base = task.baseBranch ?? null;
+      }
       project = holder;
       directory = found;
       const agent = executorOf(task);
       agents = agent ? [agent] : [];
       if (task.workspaceMode === "local") {
-        if (bound?.path && bound.path !== directory.path) throw unavailable();
+        if (bound?.path && bound.path !== directory.path) {
+          throw unavailable();
+        }
         path = directory.path;
       } else {
-        if (!bound?.path) throw unavailable();
+        if (!bound?.path) {
+          throw unavailable();
+        }
         path = bound.path;
       }
     } else {
@@ -387,8 +428,9 @@ export class TaskWorkspace {
         chat.taskId ||
         chat.kind !== "group" ||
         chat.members.length === 0
-      )
+      ) {
         throw unavailable();
+      }
       const id = directoryId ?? chat.directoryIds[0];
       const bound = projectOf(chat.projectId);
       const found = id === undefined ? undefined : directoryOf(bound, id);
@@ -396,8 +438,9 @@ export class TaskWorkspace {
         bound === undefined ||
         found === undefined ||
         !chat.directoryIds.includes(found.id)
-      )
+      ) {
         throw unavailable();
+      }
       project = bound;
       directory = found;
       agents = chat.members;
@@ -406,14 +449,16 @@ export class TaskWorkspace {
     if (
       project.kind === "agent_home" &&
       (agents.length !== 1 || agents[0] !== project.ownerAgentId)
-    )
+    ) {
       throw unavailable();
+    }
     const machineFor = this.#deps.machineForAgent;
     if (
       machineFor &&
       agents.some((id) => machineFor(id) !== directory.machineId)
-    )
+    ) {
       throw unavailable();
+    }
     const machine = this.#deps.machineOf(directory.machineId);
     const scope = JSON.stringify([owner, directory.id, directory.machineId]);
     const where: BoundCheckout = {
@@ -430,7 +475,9 @@ export class TaskWorkspace {
       const reply = checked(
         await machine.workspace({ op: "workspace", root: path, scope }),
       );
-      if (!("root" in reply)) throw unavailable();
+      if (!("root" in reply)) {
+        throw unavailable();
+      }
       where.repository = reply.git;
       where.machine = {
         ...machine,

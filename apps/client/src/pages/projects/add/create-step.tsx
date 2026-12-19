@@ -34,7 +34,7 @@ import { toastAdded } from "./added";
 import { FolderBrowser, IconIconButton } from "./folder-browser";
 
 /** Two paths joined as one, for the machine to normalize. */
-const joined = (parent: string, name: string) =>
+const joined = (parent: string, name: string): string =>
   `${parent.trim().replace(/\/+$/, "")}/${name.trim().replace(/^\/+/, "")}`;
 /** How long a typed parent waits to be asked of the machine. */
 const resolveDebounce = 300;
@@ -69,11 +69,11 @@ export function CreateStep(props: {
   ready?: boolean;
   /** The project's Leader, as the dialog chose it. */
   leaderAgentId?: string | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const type = textFaces();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   follow(() => "places");
   const name = signal("");
   const nameField = createFieldValidation(() =>
@@ -104,8 +104,9 @@ export function CreateStep(props: {
       const recent = host
         .list<RecentPlace>("places", "recent")
         .find((one) => one.machineId === machineId || machineId === undefined);
-      if (recent?.parent && untracked(parent) === "")
+      if (recent?.parent && untracked(parent) === "") {
         parent.set(recent.parent.path);
+      }
       return;
     }
     let current = true;
@@ -118,12 +119,18 @@ export function CreateStep(props: {
       })
       .then(
         (value) => {
-          if (!current) return;
+          if (!current) {
+            return;
+          }
           capabilities.set(value);
-          if (untracked(parent) === "") parent.set(value.cloneParent.path);
+          if (untracked(parent) === "") {
+            parent.set(value.cloneParent.path);
+          }
         },
         () => {
-          if (current) capabilities.set(unsaid);
+          if (current) {
+            capabilities.set(unsaid);
+          }
         },
       );
   });
@@ -131,7 +138,9 @@ export function CreateStep(props: {
   effect(() => {
     const typed = parent().trim();
     resolved.set(undefined);
-    if (typed === "" || !host.can("places.resolve")) return;
+    if (typed === "" || !host.can("places.resolve")) {
+      return;
+    }
     let current = true;
     cleanup(() => {
       current = false;
@@ -144,23 +153,26 @@ export function CreateStep(props: {
         })
         .then(
           (value) => {
-            if (current)
+            if (current) {
               resolved.set(value.exists && value.directory ? value : null);
+            }
           },
           () => {
-            if (current) resolved.set(null);
+            if (current) {
+              resolved.set(null);
+            }
           },
         );
     }, resolveDebounce);
     cleanup(() => clearTimeout(timer));
   });
 
-  const gitKnown = () =>
+  const gitKnown = (): boolean =>
     !host.can("places.capabilities") || capabilities() !== undefined;
-  const hasGit = () =>
+  const hasGit = (): boolean =>
     !host.can("places.capabilities") || capabilities()?.git !== false;
-  const parentOk = () => parent().trim() !== "" && resolved() !== null;
-  const valid = () =>
+  const parentOk = (): boolean => parent().trim() !== "" && resolved() !== null;
+  const valid = (): boolean =>
     nameField.valid() &&
     parentOk() &&
     hasGit() &&
@@ -171,13 +183,17 @@ export function CreateStep(props: {
     const typed = parent().trim();
     const base = resolved();
     const what = name().trim();
-    if (typed === "") return capabilities()?.cloneParent;
-    if (!base) return { path: typed, display: typed };
+    if (typed === "") {
+      return capabilities()?.cloneParent;
+    }
+    if (!base) {
+      return { path: typed, display: typed };
+    }
     return what === ""
       ? base
       : { path: joined(base.path, what), display: joined(base.display, what) };
   };
-  const place = () =>
+  const place = (): string =>
     parent().trim() === ""
       ? (target()?.display ?? uiText("apLocationNone"))
       : (target()?.display ?? "");
@@ -186,23 +202,35 @@ export function CreateStep(props: {
    * (orca's four); where the project will be once it is named, and nothing before that.
    */
   const line = (): { text: string; tone: "muted" | "red" } | undefined => {
-    if (!gitKnown()) return { text: uiText("apCheckingGit"), tone: "muted" };
-    if (!hasGit()) return { text: uiText("apGitRequired"), tone: "red" };
-    if (parent().trim() === "")
+    if (!gitKnown()) {
+      return { text: uiText("apCheckingGit"), tone: "muted" };
+    }
+    if (!hasGit()) {
+      return { text: uiText("apGitRequired"), tone: "red" };
+    }
+    if (parent().trim() === "") {
       return { text: uiText("apParentFirst"), tone: "red" };
-    if (resolved() === null)
+    }
+    if (resolved() === null) {
       return {
         text: uiText("apNotDirectory", { path: parent().trim() }),
         tone: "red",
       };
-    if (name().trim() === "") return undefined;
+    }
+    if (name().trim() === "") {
+      return undefined;
+    }
     return { text: target()?.display ?? "", tone: "muted" };
   };
 
-  async function create() {
-    if (busy()) return;
+  async function create(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     nameField.reveal();
-    if (!valid()) return;
+    if (!valid()) {
+      return;
+    }
     busy.set(true);
     failure.set(undefined);
     try {
@@ -218,7 +246,9 @@ export function CreateStep(props: {
             : {}),
         },
       );
-      if (props.leaderAgentId) rememberLeader(host, props.leaderAgentId);
+      if (props.leaderAgentId) {
+        rememberLeader(host, props.leaderAgentId);
+      }
       toastAdded(result.project, result.existed, props.hostName !== undefined);
       props.onCreated(result.project.id);
     } catch (problem) {
@@ -233,7 +263,7 @@ export function CreateStep(props: {
     ...textStyle(type("small")),
     borderColor: c().strong,
   };
-  const browser = () => (
+  const browser = (): JSX.Element => (
     <FolderBrowser
       machineId={props.machineId}
       phone={phone()}
@@ -246,7 +276,7 @@ export function CreateStep(props: {
       onCancel={() => picking.set(false)}
     />
   );
-  const form = () => (
+  const form = (): JSX.Element => (
     <>
       <SmoothScroll style={grow} scrollbar={false}>
         <View

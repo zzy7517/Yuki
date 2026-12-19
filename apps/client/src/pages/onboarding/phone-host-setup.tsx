@@ -6,8 +6,10 @@ import { uiText } from "../../i18n";
 export function PhoneHostSetup(props: { noModel: boolean; hostName?: string }) {
   const c = colors();
   const insets = safeAreaInsets();
-  const hostname = () => {
-    if (!props.hostName) return "This host";
+  const hostname = (): string => {
+    if (!props.hostName) {
+      return "This host";
+    }
     const name = new URL(props.hostName).hostname;
     return /^\d+\./.test(name) ? name : name.split(".")[0];
   };

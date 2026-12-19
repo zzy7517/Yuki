@@ -33,7 +33,7 @@ export function RailButton(props: {
   attach?: (node: ViewRef | null) => void;
   onPress: () => void;
   onContextMenu?: (event: { position: Point }) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
   return (
@@ -116,7 +116,7 @@ export function RailEntry(props: {
   onContextMenu?: (event: { position: Point }) => void;
   onLongPress?: (event: { position: Point }) => void;
   children: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
   return (

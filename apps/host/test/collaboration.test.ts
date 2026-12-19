@@ -164,12 +164,13 @@ function brain() {
       return;
     }
     if (last.startsWith("ASK6")) {
-      for (let index = 0; index < 6; index++)
+      for (let index = 0; index < 6; index++) {
         await ask(said, {
           agent: last.slice(5),
           kind: "consult",
           text: `again ${index}`,
         });
+      }
       said.say("asked six times");
       return;
     }
@@ -998,8 +999,9 @@ describe("agents asking other agents", () => {
     world = await World.start({ runtimes: registryOf(chain.runtime) });
     chain.attach(world);
     const agents: { id: string; name: string }[] = [];
-    for (const name of ["Ada", "Bob", "Cal", "Dee", "Eve"])
+    for (const name of ["Ada", "Bob", "Cal", "Dee", "Eve"]) {
       agents.push(await world.agent(name));
+    }
     chain.order.push(...agents.map((one) => one.id));
     // Every project has its main chat said hello to: an answering turn that has a chat to speak
     // in may ask on (one that speaks as no chat may not).

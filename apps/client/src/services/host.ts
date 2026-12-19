@@ -87,11 +87,15 @@ export function addressFrom(value: string): string {
 
 export function defaultAddress(): HostAddress | null {
   if (platform.os !== "web") {
-    if (!appInfo().development) return null;
+    if (!appInfo().development) {
+      return null;
+    }
     // NSH exposes environment metadata on the VM global.
     // eslint-disable-next-line node/prefer-global/process
     const devHost = globalThis.process?.env?.ETA_HOST_ORIGIN;
-    if (!devHost) return null;
+    if (!devHost) {
+      return null;
+    }
     try {
       return { origin: addressFrom(devHost) };
     } catch {
@@ -99,7 +103,9 @@ export function defaultAddress(): HostAddress | null {
     }
   }
   const address = UrlScheme.url();
-  if (!address) return null;
+  if (!address) {
+    return null;
+  }
   const url = new URL(address);
   const host = url.searchParams.get("host");
   try {
@@ -135,8 +141,10 @@ function openSocket(
   let socket: WebSocketConnection | undefined;
   let closed = false;
   let writes: Promise<void> = Promise.resolve();
-  function lost() {
-    if (closed) return;
+  function lost(): void {
+    if (closed) {
+      return;
+    }
     closed = true;
     void socket?.close().catch(() => {});
     events.close();
@@ -151,8 +159,12 @@ function openSocket(
       events.open();
       for (;;) {
         const frame = await started.read();
-        if (closed || frame === null) break;
-        if (typeof frame === "string") events.message(frame);
+        if (closed || frame === null) {
+          break;
+        }
+        if (typeof frame === "string") {
+          events.message(frame);
+        }
       }
       lost();
     })
@@ -160,12 +172,16 @@ function openSocket(
   return {
     send(text) {
       const current = socket;
-      if (!current || closed) throw new Error("Not connected.");
+      if (!current || closed) {
+        throw new Error("Not connected.");
+      }
       // The native connection bounds outstanding commands. Keep the bursts of
       // initial subscriptions in order with only one native write in flight.
       writes = writes
         .then(() => {
-          if (!closed) return current.write(text);
+          if (!closed) {
+            return current.write(text);
+          }
         })
         .catch(lost);
     },
@@ -228,7 +244,9 @@ export function createHost(options: HostOptions = {}) {
       return;
     }
     // Every failed attempt sets the status again: the period runs from the first.
-    if (grace !== undefined || untracked(disconnected)) return;
+    if (grace !== undefined || untracked(disconnected)) {
+      return;
+    }
     grace = setTimeout(() => {
       grace = undefined;
       disconnected.set(true);
@@ -242,13 +260,16 @@ export function createHost(options: HostOptions = {}) {
   let active = untracked(lifecycle) === "active";
   effect(() => {
     const now = lifecycle() === "active";
-    if (now && !active)
+    if (now && !active) {
       untracked(() => {
         const at = address();
         if (paused() && at) start(at, { keepWorkspace: true });
         else wire?.wake();
       });
-    if (!now && active) void cache?.flush();
+    }
+    if (!now && active) {
+      void cache?.flush();
+    }
     active = now;
   });
 
@@ -259,13 +280,18 @@ export function createHost(options: HostOptions = {}) {
   effect(() => {
     clearTimeout(revive);
     revive = undefined;
-    if (!paused()) return;
+    if (!paused()) {
+      return;
+    }
     const at = untracked(address);
-    if (!at) return;
+    if (!at) {
+      return;
+    }
     revive = setTimeout(() => {
       revive = undefined;
-      if (untracked(paused) && untracked(address) === at)
+      if (untracked(paused) && untracked(address) === at) {
         start(at, { keepWorkspace: true });
+      }
     }, GIVEN_UP_RETRY_MS);
   });
   cleanup(() => clearTimeout(revive));
@@ -278,12 +304,14 @@ export function createHost(options: HostOptions = {}) {
   function start(
     next: HostAddress | null,
     options: { keepWorkspace?: boolean } = {},
-  ) {
+  ): void {
     wire?.close();
     wire = undefined;
     void cache?.flush();
     cache = undefined;
-    if (!options.keepWorkspace) everConnected.set(false);
+    if (!options.keepWorkspace) {
+      everConnected.set(false);
+    }
     address.set(next);
     state.set(initialWireState());
     error.set("");
@@ -301,11 +329,11 @@ export function createHost(options: HostOptions = {}) {
     const preview = createChatCache(next);
     cache = preview;
     const connection = new Wire({
-      open: (events) =>
+      open: (events): WireSocket =>
         open ? open(next, events) : openSocket(next, events, preview.hasList()),
       store: {
-        getState: () => untracked(state),
-        setState: (update) => {
+        getState: (): WireState => untracked(state),
+        setState: (update): void => {
           const previous = untracked(state);
           const next = {
             ...previous,
@@ -321,29 +349,35 @@ export function createHost(options: HostOptions = {}) {
             const rows = next.targets.conversations?.sections.list as
               | ConversationSummary[]
               | undefined;
-            if (rows) preview.rememberList(rows);
+            if (rows) {
+              preview.rememberList(rows);
+            }
           }
           // What the host says decides which rows a list has, so rows come and go as its
           // answer lands: they do it as a list does in this app (`reflow`), not with a jump.
-          if (rowsMoved(previous, next)) reflow();
+          if (rowsMoved(previous, next)) {
+            reflow();
+          }
           noteDone(previous, next);
           state.set(next);
         },
       },
       observer: {
-        hello: () => {
+        hello: (): void => {
           lastOnline.set(Date.now());
           hasConnected.set(true);
           everConnected.set(true);
           failures.set(0);
-          if (untracked(state).ops.includes("upgrade.check"))
+          if (untracked(state).ops.includes("upgrade.check")) {
             upgrades.refresh();
+          }
         },
         dropped: upgrades.refresh,
-        attemptFailed: () => {
+        attemptFailed: (): void => {
           const count = untracked(failures) + 1;
-          if (count === 1 && untracked(hasConnected))
+          if (count === 1 && untracked(hasConnected)) {
             lastOnline.set(Date.now());
+          }
           failures.set(count);
           if (
             count >= 5 &&
@@ -358,8 +392,9 @@ export function createHost(options: HostOptions = {}) {
     });
     wire = connection;
     subscriptionWire.set(connection);
-    if (open) connection.connect();
-    else {
+    if (open) {
+      connection.connect();
+    } else {
       // A slow or unavailable storage backend must never stall the connection.
       void Promise.race([
         preview.load(),
@@ -377,14 +412,17 @@ export function createHost(options: HostOptions = {}) {
 
   function withAhead(value: unknown): unknown {
     const rows = ahead();
-    if (!Object.keys(rows).length || !value || typeof value !== "object")
+    if (!Object.keys(rows).length || !value || typeof value !== "object") {
       return value;
-    const patch = (item: unknown) => {
+    }
+    const patch = (item: unknown): unknown => {
       const id = (item as { id?: unknown } | null)?.id;
       const fields = typeof id === "string" ? rows[id] : undefined;
       return fields ? { ...(item as object), ...fields } : item;
     };
-    if (!Array.isArray(value)) return patch(value);
+    if (!Array.isArray(value)) {
+      return patch(value);
+    }
     return value.some((item) => patch(item) !== item)
       ? value.map(patch)
       : value;
@@ -397,8 +435,10 @@ export function createHost(options: HostOptions = {}) {
   /** Each change ahead of the host by row, so an older one's answer does not undo a newer one. */
   let aheadTurn = 0;
   const aheadTurns = new Map<string, number>();
-  function dropAhead(id: string, turn: number) {
-    if (aheadTurns.get(id) !== turn) return;
+  function dropAhead(id: string, turn: number): void {
+    if (aheadTurns.get(id) !== turn) {
+      return;
+    }
     aheadTurns.delete(id);
     ahead.update((rows) => {
       const { [id]: _, ...rest } = rows;
@@ -421,8 +461,9 @@ export function createHost(options: HostOptions = {}) {
     aheadTurns.set(id, turn);
     // The fields that decide which list a row is in, rather than what it says: the list it
     // leaves and the one it joins make way for it before it moves.
-    if ("archived" in fields || "status" in fields || "snoozeUntil" in fields)
+    if ("archived" in fields || "status" in fields || "snoozeUntil" in fields) {
       reflow();
+    }
     ahead.update((rows) => ({ ...rows, [id]: { ...rows[id], ...fields } }));
     try {
       const result = await work();
@@ -454,7 +495,9 @@ export function createHost(options: HostOptions = {}) {
     args?: OperationArgsOf<Target, Action>,
     options?: { timeoutMs?: number },
   ): Promise<CallResult<Given, Target, Action>> {
-    if (!wire) throw new Error("Connect to a host first.");
+    if (!wire) {
+      throw new Error("Connect to a host first.");
+    }
     return wire.call<CallResult<Given, Target, Action>>(
       target,
       action,
@@ -464,7 +507,7 @@ export function createHost(options: HostOptions = {}) {
   }
 
   /** This computer, as the machines list names it by id. */
-  const primaryId = () =>
+  const primaryId = (): string | undefined =>
     list<MachineView>("machines").find((one) => one.kind === "primary")?.id;
   /**
    * The names the third phase's refusals are said with, from the client's own lists, read as one
@@ -481,7 +524,9 @@ export function createHost(options: HostOptions = {}) {
       }),
     machine: (id) =>
       untracked(() => {
-        if (id === primaryId()) return uiText("sshHostThisComputer");
+        if (id === primaryId()) {
+          return uiText("sshHostThisComputer");
+        }
         return (
           list<MachineView>("machines").find((one) => one.id === id)?.name ??
           list<SshHostView>("sshHosts").find((one) => one.machineId === id)
@@ -515,21 +560,25 @@ export function createHost(options: HostOptions = {}) {
     }
   }
 
-  async function checkUpgrade() {
+  async function checkUpgrade(): Promise<void> {
     const activeWire = wire;
     const result = await call<UpgradeCheckView>("upgrade", "check", {});
-    if (wire === activeWire) upgradeCheck.set(result);
+    if (wire === activeWire) {
+      upgradeCheck.set(result);
+    }
   }
 
-  const archiveCounts = () =>
+  const archiveCounts = (): { chat: number; group: number } | undefined =>
     section<{ chat: number; group: number }>("conversations", "archiveCounts");
-  const conversations = () => {
+  const conversations = (): ConversationSummary[] => {
     const live =
       section<ConversationSummary[]>("conversations", "list") ??
       cache?.list() ??
       [];
     const archived = list<ConversationSummary>("archivedConversations");
-    if (!archived.length) return live;
+    if (!archived.length) {
+      return live;
+    }
     // Restoring publishes to two targets. Prefer the live copy while the second frame is in flight.
     const ids = new Set(live.map((item) => item.id));
     return live.concat(archived.filter((item) => !ids.has(item.id)));
@@ -538,7 +587,7 @@ export function createHost(options: HostOptions = {}) {
    * Captain's conversation as a list row would show it. It is not a row of `conversations.list`
    * (the sidebar keeps Captain apart), so it comes with Captain's identity.
    */
-  const captainConversation = () =>
+  const captainConversation = (): ConversationSummary | undefined =>
     section<CaptainIdentitySection>("captain", "identity")?.conversation ??
     undefined;
   return {
@@ -558,8 +607,10 @@ export function createHost(options: HostOptions = {}) {
     section,
     list,
     call,
-    onEvent: (target: string, listener: (event: WireEvent) => void) =>
-      wire?.onEvent(target, listener) ?? (() => {}),
+    onEvent: (
+      target: string,
+      listener: (event: WireEvent) => void,
+    ): (() => void) => wire?.onEvent(target, listener) ?? ((): void => {}),
     action,
     optimistic,
     upgrade: upgrades.status,
@@ -570,29 +621,33 @@ export function createHost(options: HostOptions = {}) {
     checkUpgrade,
     watchUpgrade: upgrades.start,
     refreshUpgrade: upgrades.refresh,
-    retry: () => {
-      if (address()) start(address());
+    retry: (): void => {
+      if (address()) {
+        start(address());
+      }
     },
-    reconnect: () => wire?.retryNow(),
+    reconnect: (): void | undefined => wire?.retryNow(),
     /** Reconnect now if the connection is down, else check the one that looks open. */
-    wake: () => wire?.wake(),
-    can: (op: string) => state().ops.includes(op),
+    wake: (): void | undefined => wire?.wake(),
+    can: (op: string): boolean => state().ops.includes(op),
     names,
-    agents: () => list<AgentView>("agents"),
+    agents: (): AgentView[] => list<AgentView>("agents"),
     primaryId,
-    people: () =>
+    people: (): AgentView[] =>
       list<AgentView>("agents").filter((agent) => !agent.systemRole),
-    captain: () =>
+    captain: (): AgentView | undefined =>
       list<AgentView>("agents").find((agent) => agent.systemRole === "captain"),
-    agent: (id: string | null | undefined) =>
+    agent: (id: string | null | undefined): AgentView | undefined =>
       list<AgentView>("agents").find((agent) => agent.id === id),
-    projects: () => list<ProjectView>("projects"),
+    projects: (): ProjectView[] => list<ProjectView>("projects"),
     conversations,
     archiveCounts,
     chatCache: () => cache,
     captainConversation,
     /** A conversation's row by id: a group from the list, or Captain's own. */
-    conversation: (id: string | null | undefined) =>
+    conversation: (
+      id: string | null | undefined,
+    ): ConversationSummary | undefined =>
       id
         ? (conversations().find((item) => item.id === id) ??
           (captainConversation()?.id === id
@@ -600,11 +655,11 @@ export function createHost(options: HostOptions = {}) {
             : undefined))
         : undefined,
     /** The tasks, less one archived ahead of the host (`optimistic`), as the host will send them. */
-    tasks: () =>
+    tasks: (): BoardTaskView[] =>
       list<BoardTaskView>("tasks").filter(
         (task) => !(task.archivedAt && ahead()[task.id]?.archivedAt),
       ),
-    pending: () =>
+    pending: (): InteractionView[] =>
       list<InteractionView>("inbox").filter(
         (item) => item.status === "pending",
       ),
@@ -616,7 +671,9 @@ export const Host = context<ReturnType<typeof createHost> | undefined>(
 );
 export function useHost() {
   const host = Host();
-  if (!host) throw new Error("The host context is missing.");
+  if (!host) {
+    throw new Error("The host context is missing.");
+  }
   return host;
 }
 
@@ -627,21 +684,27 @@ const keptReleases = new WeakMap<Wire, Map<string, () => void>>();
 const conversationTarget = /^conversations\.[^.]+$/;
 
 /** The tasks that came to be done in `next`: their rows light once (`services/completed`). */
-function noteDone(previous: WireState, next: WireState) {
+function noteDone(previous: WireState, next: WireState): void {
   const before = previous.targets?.tasks?.sections?.list;
   const after = next.targets?.tasks?.sections?.list;
-  if (!Array.isArray(before) || !Array.isArray(after)) return;
+  if (!Array.isArray(before) || !Array.isArray(after)) {
+    return;
+  }
   for (const task of after) {
     const row = task as {
       id?: unknown;
       status?: unknown;
       archivedAt?: unknown;
     };
-    if (typeof row.id !== "string" || row.status !== "done") continue;
+    if (typeof row.id !== "string" || row.status !== "done") {
+      continue;
+    }
     const was = before.find((one) => rowId(one) === row.id) as
       | { status?: unknown; archivedAt?: unknown }
       | undefined;
-    if (was?.status !== "done" && !row.archivedAt) completed(row.id);
+    if (was?.status !== "done" && !row.archivedAt) {
+      completed(row.id);
+    }
   }
 }
 
@@ -654,25 +717,29 @@ function release(
   wire: Wire | undefined,
   name: string | undefined,
   unsubscribe: () => void,
-) {
+): void {
   if (!wire || !name || !conversationTarget.test(name)) {
     unsubscribe();
     return;
   }
   let kept = keptReleases.get(wire);
-  if (!kept) keptReleases.set(wire, (kept = new Map()));
+  if (!kept) {
+    keptReleases.set(wire, (kept = new Map()));
+  }
   kept.get(name)?.();
   kept.delete(name);
   kept.set(name, unsubscribe);
   for (const [oldest, drop] of kept) {
-    if (kept.size <= keptConversations) break;
+    if (kept.size <= keptConversations) {
+      break;
+    }
     kept.delete(oldest);
     drop();
   }
 }
 
 /** Follows `name` again, taking back a kept hold on it (`release`) once the new one is in place. */
-function resubscribe(wire: Wire, name: string) {
+function resubscribe(wire: Wire, name: string): () => void {
   const unsubscribe = wire.subscribe(name);
   const kept = keptReleases.get(wire);
   const held = kept?.get(name);
@@ -689,20 +756,26 @@ export function follow(target: () => string | undefined) {
   let currentWire: Wire | undefined;
   let unsubscribe: (() => void) | undefined;
   cleanup(() => {
-    if (unsubscribe) release(currentWire, currentName, unsubscribe);
+    if (unsubscribe) {
+      release(currentWire, currentName, unsubscribe);
+    }
   });
   effect(() => {
     const name = target();
     const wire = host.subscriptionWire();
     // A selector can read the whole host snapshot. Patches for the same target
     // must keep its subscription and its in-flight data intact.
-    if (name === currentName && wire === currentWire) return;
-    if (unsubscribe) release(currentWire, currentName, unsubscribe);
+    if (name === currentName && wire === currentWire) {
+      return;
+    }
+    if (unsubscribe) {
+      release(currentWire, currentName, unsubscribe);
+    }
     currentName = name;
     currentWire = wire;
     unsubscribe = name && wire ? resubscribe(wire, name) : undefined;
   });
-  return () => {
+  return (): void => {
     unsubscribe?.();
     unsubscribe = currentName ? currentWire?.subscribe(currentName) : undefined;
   };
@@ -716,7 +789,7 @@ const openedSessions = new WeakMap<object, Set<string>>();
  * (a member not woken since a restart) is not a target yet and answers `target:missing`, so it is
  * opened first with `sessions.resync`, which is cheap for one already open, as the web app does.
  */
-export function followSession(session: () => string | undefined) {
+export function followSession(session: () => string | undefined): void {
   const host = useHost();
   const opened = openedSessions.get(host) ?? new Set<string>();
   openedSessions.set(host, opened);
@@ -734,7 +807,9 @@ export function followSession(session: () => string | undefined) {
         () => {},
       )
       .finally(() => {
-        if (untracked(session) === id) ready.set(id);
+        if (untracked(session) === id) {
+          ready.set(id);
+        }
       });
   });
   follow(() => {
@@ -743,21 +818,26 @@ export function followSession(session: () => string | undefined) {
   });
 }
 
-export function clock(at: number) {
+export function clock(at: number): string {
   return new Date(at).toLocaleTimeString(formatLocale(), {
     hour: "numeric",
     minute: "2-digit",
   });
 }
 
-export function relativeTime(at: number) {
+export function relativeTime(at: number): string {
   const locale = formatLocale();
   const minutes = Math.floor(Math.abs(Date.now() - at) / 60_000);
   const chinese = locale === "zh-CN";
-  if (minutes < 1) return chinese ? "刚刚" : "now";
-  if (minutes < 60) return `${minutes}${chinese ? " 分钟" : "m"}`;
-  if (minutes < 1440)
+  if (minutes < 1) {
+    return chinese ? "刚刚" : "now";
+  }
+  if (minutes < 60) {
+    return `${minutes}${chinese ? " 分钟" : "m"}`;
+  }
+  if (minutes < 1440) {
     return `${Math.floor(minutes / 60)}${chinese ? " 小时" : "h"}`;
+  }
   return new Date(at).toLocaleDateString(locale, {
     month: "short",
     day: "numeric",

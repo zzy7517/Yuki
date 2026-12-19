@@ -21,7 +21,7 @@ export interface NativeUsage {
 type Fields = Record<string, unknown>;
 const fields = (value: unknown): Fields =>
   value && typeof value === "object" ? (value as Fields) : {};
-const name = (value: unknown) =>
+const name = (value: unknown): string | null =>
   typeof value === "string" && value.length > 0 && value.length <= 512
     ? value
     : null;
@@ -44,8 +44,9 @@ function counts(raw: unknown): TokenTotals | undefined {
     !valid(cacheWrite ?? 0) ||
     !valid(reasoning ?? 0) ||
     Number(cacheRead ?? 0) + Number(cacheWrite ?? 0) > input
-  )
+  ) {
     return;
+  }
   return {
     input,
     output,
@@ -56,8 +57,10 @@ function counts(raw: unknown): TokenTotals | undefined {
 }
 
 function difference(a: TokenTotals, b?: TokenTotals): TokenTotals {
-  if (!b) return a;
-  const delta = (key: keyof TokenTotals) =>
+  if (!b) {
+    return a;
+  }
+  const delta = (key: keyof TokenTotals): number =>
     Math.max(0, (a[key] ?? 0) - (b[key] ?? 0));
   return {
     input: delta("input"),
@@ -68,7 +71,7 @@ function difference(a: TokenTotals, b?: TokenTotals): TokenTotals {
   };
 }
 
-function same(a: TokenTotals, b: TokenTotals) {
+function same(a: TokenTotals, b: TokenTotals): boolean {
   return (
     a.input === b.input &&
     a.output === b.output &&
@@ -106,15 +109,17 @@ export async function codexRequests(
       !/"type"\s*:\s*"(session_meta|turn_context|token_usage_record|compacted|event_msg)"/.test(
         line.slice(0, 256),
       )
-    )
+    ) {
       continue;
+    }
     if (
       line.slice(0, 256).includes('"event_msg"') &&
       !/"type"\s*:\s*"(token_count|task_started|thread_settings_applied)"/.test(
         line.slice(0, 512),
       )
-    )
+    ) {
       continue;
+    }
     let row: Fields;
     try {
       row = fields(JSON.parse(line));
@@ -123,15 +128,21 @@ export async function codexRequests(
     }
     const p = fields(row.payload);
     if (row.type === "session_meta") {
-      if (p.id !== thread) return [];
+      if (p.id !== thread) {
+        return [];
+      }
       const spawn = fields(fields(fields(p.source).subagent).thread_spawn);
       const declared = name(spawn.parent_thread_id) ?? name(p.parent_thread_id);
-      if (parent && declared && declared !== parent) return [];
+      if (parent && declared && declared !== parent) {
+        return [];
+      }
       sessionId = name(p.session_id) ?? thread;
       owned = true;
       continue;
     }
-    if (!owned) continue;
+    if (!owned) {
+      continue;
+    }
     if (
       row.type === "turn_context" ||
       (row.type === "event_msg" &&
@@ -139,11 +150,15 @@ export async function codexRequests(
     ) {
       turn = name(p.turn_id) ?? turn;
       model = name(p.model) ?? name(fields(p.settings).model) ?? model;
-      if (turn && model) models.set(turn, model);
+      if (turn && model) {
+        models.set(turn, model);
+      }
       continue;
     }
     const at = Date.parse(String(row.timestamp));
-    if (!Number.isFinite(at)) continue;
+    if (!Number.isFinite(at)) {
+      continue;
+    }
     if (row.type === "token_usage_record" || row.type === "compacted") {
       const record =
         row.type === "compacted" ? fields(p.latest_token_usage_record) : p;
@@ -156,13 +171,18 @@ export async function codexRequests(
         (!record.thread_id &&
           record.session_id &&
           record.session_id !== sessionId)
-      )
+      ) {
         continue;
+      }
       if (row.type === "compacted") {
-        if (response !== p.compaction_response_id) continue;
+        if (response !== p.compaction_response_id) {
+          continue;
+        }
         compacted.add(response);
       }
-      if (responses.has(response)) continue;
+      if (responses.has(response)) {
+        continue;
+      }
       const id = name(record.turn_id) ?? turn;
       responses.set(response, {
         key: "response:" + response,
@@ -176,12 +196,18 @@ export async function codexRequests(
       });
       continue;
     }
-    if (row.type !== "event_msg" || p.type !== "token_count") continue;
+    if (row.type !== "event_msg" || p.type !== "token_count") {
+      continue;
+    }
     const info = fields(p.info);
     const total = counts(info.total_token_usage);
     const last = counts(info.last_token_usage);
-    if (!total) continue;
-    if (previous && same(previous, total)) continue;
+    if (!total) {
+      continue;
+    }
+    if (previous && same(previous, total)) {
+      continue;
+    }
     if (
       previous &&
       (total.input < previous.input ||
@@ -194,7 +220,9 @@ export async function codexRequests(
     const tokens = last ?? difference(total, previous);
     previous = total;
     // Restored histories can carry a zero-last snapshot of the parent's usage.
-    if (tokens.input + tokens.output === 0) continue;
+    if (tokens.input + tokens.output === 0) {
+      continue;
+    }
     const key = JSON.stringify([
       "count",
       epoch,
@@ -214,10 +242,13 @@ export async function codexRequests(
     });
   }
   for (const [response, request] of responses) {
-    if (compacted.has(response)) continue;
+    if (compacted.has(response)) {
+      continue;
+    }
     for (const [key, count] of checkpoints) {
-      if (request.turn !== count.turn || !same(request.tokens, count.tokens))
+      if (request.turn !== count.turn || !same(request.tokens, count.tokens)) {
         continue;
+      }
       request.checkpoint = key;
       checkpoints.delete(key);
       break;
@@ -226,9 +257,13 @@ export async function codexRequests(
   // A checkpoint with no last value can cover several named responses.
   // Keep just its residual. Explicit compactions use a separate counter.
   for (const [response, request] of responses) {
-    if (request.checkpoint || compacted.has(response)) continue;
+    if (request.checkpoint || compacted.has(response)) {
+      continue;
+    }
     for (const [key, count] of checkpoints) {
-      if (count.source !== "delta" || request.turn !== count.turn) continue;
+      if (count.source !== "delta" || request.turn !== count.turn) {
+        continue;
+      }
       const a = count.tokens,
         b = request.tokens;
       if (
@@ -236,12 +271,18 @@ export async function codexRequests(
         a.output < b.output ||
         (a.cacheRead ?? 0) < (b.cacheRead ?? 0) ||
         (a.cacheWrite ?? 0) < (b.cacheWrite ?? 0)
-      )
+      ) {
         continue;
+      }
       const rest = difference(a, b);
-      if ((rest.cacheRead ?? 0) + (rest.cacheWrite ?? 0) > rest.input) continue;
-      if (!rest.input && !rest.output) checkpoints.delete(key);
-      else count.tokens = rest;
+      if ((rest.cacheRead ?? 0) + (rest.cacheWrite ?? 0) > rest.input) {
+        continue;
+      }
+      if (!rest.input && !rest.output) {
+        checkpoints.delete(key);
+      } else {
+        count.tokens = rest;
+      }
       break;
     }
   }
@@ -260,13 +301,16 @@ export async function nativeUsage(
   session?: OpenSession,
   home = process.env.CODEX_HOME || join(homedir(), ".codex"),
 ): Promise<NativeUsage[]> {
-  if (runtime !== "codex" || !root || (session && session.id !== root))
+  if (runtime !== "codex" || !root || (session && session.id !== root)) {
     return [];
+  }
   const paths = new Map<string, string>();
   const parents = new Map<string, string | null>([[root, null]]);
   const edges = session?.graph?.().edges ?? [];
   const file = await session?.nativeSessionFile?.().catch(() => null);
-  if (file) paths.set(root, file);
+  if (file) {
+    paths.set(root, file);
+  }
   const index = join(home, "state_5.sqlite");
   let db: import("node:sqlite").DatabaseSync | undefined;
   try {
@@ -275,15 +319,20 @@ export async function nativeUsage(
       db = new DatabaseSync(index, { readOnly: true });
     }
     for (const [id] of parents) {
-      for (const edge of edges)
+      for (const edge of edges) {
         if (edge.parent === id && !parents.has(edge.child))
           parents.set(edge.child, id);
-      if (!db) continue;
+      }
+      if (!db) {
+        continue;
+      }
       if (!paths.has(id)) {
         const path = db
           .prepare("SELECT rollout_path FROM threads WHERE id = ?")
           .get(id)?.rollout_path;
-        if (typeof path === "string") paths.set(id, path);
+        if (typeof path === "string") {
+          paths.set(id, path);
+        }
       }
       try {
         for (const row of db
@@ -292,7 +341,9 @@ export async function nativeUsage(
           )
           .all(id)) {
           const child = name(row.child_thread_id);
-          if (child && !parents.has(child)) parents.set(child, id);
+          if (child && !parents.has(child)) {
+            parents.set(child, id);
+          }
         }
       } catch {
         /* older index without spawn edges */
@@ -310,7 +361,9 @@ export async function nativeUsage(
       thread,
       parents.get(thread) ?? null,
     ).catch(() => []);
-    for (const request of requests) result.push(request);
+    for (const request of requests) {
+      result.push(request);
+    }
   }
   return result;
 }

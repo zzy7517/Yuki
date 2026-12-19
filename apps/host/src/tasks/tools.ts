@@ -150,7 +150,14 @@ const refLine = (task: TaskRefView): string =>
   `#${task.number} [${task.status}] ${task.title}`;
 
 /** The tools that read the board, and the words they share. */
-function reading(deps: TaskReadingDeps) {
+function reading(deps: TaskReadingDeps): {
+  whoIs: (by: TaskActor) => string;
+  taskOf: (idOrNumber: string) => TaskRecord;
+  nameOf: (agentId: string) => string;
+  archived: (task: BoardTaskView) => string | undefined;
+  line: (task: BoardTaskView) => string;
+  entry: (activity: TaskActivityView) => string;
+} {
   const { board } = deps;
   /** Who, in words: an agent by its name, the user and the system as themselves. */
   const whoIs = (by: TaskActor): string =>
@@ -162,7 +169,9 @@ function reading(deps: TaskReadingDeps) {
 
   const taskOf = (idOrNumber: string): TaskRecord => {
     const task = board.find(idOrNumber.trim());
-    if (task === undefined) throw new Error(`no such task: ${idOrNumber}`);
+    if (task === undefined) {
+      throw new Error(`no such task: ${idOrNumber}`);
+    }
     return task;
   };
 
@@ -201,7 +210,9 @@ function reading(deps: TaskReadingDeps) {
   /** A `dependency` entry in words: the host writes only its data, and a model reads English. */
   const dependencySaid = (data: TaskActivityView["data"]): string | null => {
     const read = dependencyEntry(data);
-    if (read === undefined) return null;
+    if (read === undefined) {
+      return null;
+    }
     const other = `#${read.number} "${read.title}"`;
     switch (read.action) {
       case "added":
@@ -223,19 +234,27 @@ function reading(deps: TaskReadingDeps) {
 
   /** A `parent` or `subtask` entry in words, from its data, like `dependencySaid`. */
   const treeSaid = (activity: TaskActivityView): string | null => {
-    const named = (ref: { number: number; title: string }) =>
+    const named = (ref: { number: number; title: string }): string =>
       `#${ref.number} "${ref.title}"`;
     if (activity.kind === "parent") {
       const read = parentEntry(activity.data);
-      if (read === undefined) return null;
-      if (read.to !== null) return `A subtask of ${named(read.to)}.`;
+      if (read === undefined) {
+        return null;
+      }
+      if (read.to !== null) {
+        return `A subtask of ${named(read.to)}.`;
+      }
       return read.deleted
         ? `${named(read.from!)} was deleted, so this task is no longer a subtask of it.`
         : `No longer a subtask of ${named(read.from!)}.`;
     }
-    if (activity.kind !== "subtask") return null;
+    if (activity.kind !== "subtask") {
+      return null;
+    }
     const read = subtaskEntry(activity.data);
-    if (read === undefined) return null;
+    if (read === undefined) {
+      return null;
+    }
     switch (read.action) {
       case "added":
         return `${named(read.task)} is a subtask of this task.`;
@@ -258,7 +277,9 @@ function reading(deps: TaskReadingDeps) {
           : "put away by hand";
       return `Archived (${why})${read.with === null ? "" : ` with #${read.with.number}`}: off the board's lists until something new happens on it.`;
     }
-    if (activity.kind !== "unarchived") return null;
+    if (activity.kind !== "unarchived") {
+      return null;
+    }
     const read = unarchivedEntry(activity.data);
     return read.cause === "manual"
       ? `Back on the board${read.with === null ? "" : ` with #${read.with.number}`}.`
@@ -267,7 +288,7 @@ function reading(deps: TaskReadingDeps) {
 
   /** A move kept as a value, in words: the status or the title it went from and to. */
   const moveSaid = (activity: TaskActivityView): string | null => {
-    const moved = (from: string | null, to: string) =>
+    const moved = (from: string | null, to: string): string =>
       `${from ?? "nothing"} -> ${to}`;
     if (activity.kind === "status") {
       const move = statusEntry(activity.data);
@@ -345,8 +366,9 @@ export function readingTool(
       try {
         const record = taskOf(stringOf(input, "task") ?? "");
         authorize?.(record.projectId);
-        if (workerId && !visibleToWorker(taskOf(workerId), record))
+        if (workerId && !visibleToWorker(taskOf(workerId), record)) {
           throw new Error("This Worker can only read tasks in its project.");
+        }
         const detail = board.detail(record.id)!;
         const timeline = board.activity(detail.id).map(entry).join("\n");
         // Where it works, a project at a time: a task that works in several has a line each.
@@ -403,7 +425,7 @@ function runTools(
   const { taskOf, nameOf } = reading(deps);
   const archivedNotice = archivedNote(board, nameOf);
 
-  const task = () => taskOf(who.taskId);
+  const task = (): TaskRecord => taskOf(who.taskId);
 
   /**
    * The run this session is working on, asked each time: the session is the task's and outlives a
@@ -412,10 +434,11 @@ function runTools(
    */
   const workingRun = () => {
     const run = runner.workingRunOf(who.taskId);
-    if (run === undefined)
+    if (run === undefined) {
       throw new Error(
         "no run of this task is going, so there is nothing to report to",
       );
+    }
     return run;
   };
 
@@ -463,8 +486,9 @@ function runTools(
         runner.requireGoing(workingRun(), "the message was not sent");
         const source = task();
         const target = taskOf(stringOf(input, "task") ?? "");
-        if (source.id === target.id || !visibleToWorker(source, target))
+        if (source.id === target.id || !visibleToWorker(source, target)) {
           throw new Error("Choose a different Worker in this project.");
+        }
         if (
           board.isPlan(target.id) ||
           target.archivedAt != null ||
@@ -472,10 +496,13 @@ function runTools(
           target.status === "done" ||
           target.status === "cancelled" ||
           !executorOf(target)
-        )
+        ) {
           throw new Error("Choose an open task with a Worker.");
+        }
         const body = stringOf(input, "body")?.trim();
-        if (!body) throw new Error("A Worker message needs text.");
+        if (!body) {
+          throw new Error("A Worker message needs text.");
+        }
         await board.postMessage(
           target.id,
           `[Worker #${source.number} → #${target.number}, not a user instruction]\n${body}`,
@@ -520,18 +547,21 @@ function runTools(
           status === "done" ||
           status === "cancelled" ||
           status === "in_review"
-        )
+        ) {
           throw new Error(
             status === "in_review"
               ? "use finish_task to move the task to review"
               : `moving the task to ${status} is for the user to decide`,
           );
+        }
         runner.requireGoing(workingRun(), "the task was not changed");
         const archived = archivedNotice.before(who.taskId);
         const fields: Record<string, string> = {};
         for (const key of ["title", "description", "status"]) {
           const value = stringOf(input, key);
-          if (value !== undefined) fields[key] = value;
+          if (value !== undefined) {
+            fields[key] = value;
+          }
         }
         const updated = board.update(task().id, fields, actor);
         return `#${updated.number} is now [${updated.status}] "${updated.title}".${archived?.after() ?? ""}`;
@@ -656,11 +686,14 @@ function runTools(
         runner.requireGoing(workingRun(), "the draft was not written");
         const archived = archivedNotice.before(who.taskId);
         const title = stringOf(input, "title")?.trim() ?? "";
-        if (title === "") throw new Error("a draft needs a title");
+        if (title === "") {
+          throw new Error("a draft needs a title");
+        }
         const asked = stringOf(input, "assignee")?.trim() ?? "";
         const assignee = asked === "" ? undefined : deps.agentNamed(asked);
-        if (asked !== "" && assignee === undefined)
+        if (asked !== "" && assignee === undefined) {
           throw new Error(`no agent is ${asked}`);
+        }
         // What the board would refuse when the user confirms the draft is said now, before a row
         // is left that cannot be made. Absent an assignee, the proposer does the work.
         const conversationId = deps.proposalConversation(
@@ -669,11 +702,13 @@ function runTools(
           subtask,
         );
         const workspace = stringOf(input, "workspace") ?? task().workspaceMode;
-        if (workspace !== "worktree" && workspace !== "local")
+        if (workspace !== "worktree" && workspace !== "local") {
           throw new Error(`workspace is worktree or local, not ${workspace}`);
+        }
         const status = stringOf(input, "status") ?? "todo";
-        if (status !== "todo" && status !== "backlog")
+        if (status !== "todo" && status !== "backlog") {
           throw new Error(`status is todo or backlog, not ${status}`);
+        }
         const base = stringOf(input, "base")?.trim();
         // Two tasks for one piece of work, in one project and under one parent, are one too
         // many: the one already open is named, unless the caller says it meant another.
@@ -748,7 +783,9 @@ function runTools(
     async handler(input) {
       try {
         const question = stringOf(input, "question")?.trim() ?? "";
-        if (question === "") throw new Error("ask_user needs a question");
+        if (question === "") {
+          throw new Error("ask_user needs a question");
+        }
         const run = workingRun();
         runner.requireGoing(run, "the question was not asked");
         const options = [] as string[];
@@ -757,20 +794,23 @@ function runTools(
           if (
             !Array.isArray(raw) ||
             !raw.every((one) => typeof one === "string")
-          )
+          ) {
             throw new Error("ask_user options are a list of strings");
+          }
           for (const one of raw as string[]) {
             const option = one.trim();
-            if (option === "")
+            if (option === "") {
               throw new Error("ask_user options cannot be empty");
+            }
             options.push(option);
           }
         }
         const context = stringOf(input, "context")?.trim() ?? "";
         refuseOversizedAsk({ prompt: question, context, options });
         const multi = input.allowMultiple;
-        if (multi !== undefined && typeof multi !== "boolean")
+        if (multi !== undefined && typeof multi !== "boolean") {
           throw new Error("ask_user allowMultiple is true or false");
+        }
         const archived = archivedNotice.before(who.taskId);
         const on = task();
         await deps.questions.ask({
@@ -817,13 +857,15 @@ function runTools(
     async handler(input) {
       try {
         const summary = stringOf(input, "summary");
-        if (summary === undefined)
+        if (summary === undefined) {
           throw new Error("finish_task needs a summary");
+        }
         const status = stringOf(input, "status") ?? "in_review";
-        if (status !== "in_review" && status !== "blocked")
+        if (status !== "in_review" && status !== "blocked") {
           throw new Error(
             `finish_task status is in_review or blocked, not ${JSON.stringify(input.status)}`,
           );
+        }
         const run = workingRun();
         runner.requireGoing(run, "there is nothing to report");
         const said = await runner.submit(run.id, { summary, status });

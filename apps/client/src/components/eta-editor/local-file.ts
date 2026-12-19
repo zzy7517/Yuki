@@ -44,11 +44,14 @@ function typeByName(name: string): string {
  */
 function pathOfUri(uri: string): string {
   const url = new URL(uri);
-  if (url.protocol !== "file:") throw new TypeError(`not a file: URL: ${uri}`);
+  if (url.protocol !== "file:") {
+    throw new TypeError(`not a file: URL: ${uri}`);
+  }
   const path = decodeURIComponent(url.pathname);
   // A share (`file://server/share/a`): `\\server\share\a`.
-  if (url.hostname && url.hostname !== "localhost")
+  if (url.hostname && url.hostname !== "localhost") {
     return `\\\\${url.hostname}${path.replaceAll("/", "\\")}`;
+  }
   return /^\/[a-z]:/i.test(path) ? path.slice(1) : path;
 }
 
@@ -74,8 +77,12 @@ export async function readUri(
   const name = nameOfUri(uri);
   const path = pathOfUri(uri);
   const info = await stat(path);
-  if (info.isDirectory()) return { kind: "folder" };
-  if (info.size > limit) return { kind: "tooLarge" };
+  if (info.isDirectory()) {
+    return { kind: "folder" };
+  }
+  if (info.size > limit) {
+    return { kind: "tooLarge" };
+  }
   const bytes = await readFile(path);
   return {
     kind: "file",

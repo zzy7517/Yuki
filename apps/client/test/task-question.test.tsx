@@ -11,7 +11,7 @@ const places = [
   ["the chat's task panel", 1440, 900, "eta://fixture/panel"],
 ] as const;
 
-for (const [name, width, height, urlScheme] of places)
+for (const [name, width, height, urlScheme] of places) {
   test(`a task's question is answered on ${name}`, async () => {
     const app = await open(fixture, {
       width,
@@ -31,6 +31,7 @@ for (const [name, width, height, urlScheme] of places)
     // Answered, the card goes.
     await app.waitUntil(() => !app.shows("text:Which branch should I cut?"));
   });
+}
 
 test("a native task question uses its reply only and answers the runtime", async () => {
   const app = await open(fixture, {

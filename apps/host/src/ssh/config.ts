@@ -60,20 +60,27 @@ export function configWorld(home: string): ConfigWorld {
   let uid: string | undefined;
   try {
     const info = userInfo();
-    if (info.username) username = info.username;
-    if (typeof info.uid === "number" && info.uid >= 0) uid = String(info.uid);
+    if (info.username) {
+      username = info.username;
+    }
+    if (typeof info.uid === "number" && info.uid >= 0) {
+      uid = String(info.uid);
+    }
   } catch {
     // The environment's names are what there are.
   }
-  if (uid === undefined && typeof process.getuid === "function")
+  if (uid === undefined && typeof process.getuid === "function") {
     uid = String(process.getuid());
+  }
   return { home, username, hostname: hostname(), uid };
 }
 
 /** Where `~` is in the config: the home given, as OpenSSH expands it to the passwd entry's. */
 function resolveSshConfigHomePath(filepath: string, home: string): string {
-  if (filepath === "~") return home;
-  if (filepath.startsWith("~/") || filepath.startsWith("~\\"))
+  if (filepath === "~") {
+    return home;
+  }
+  if (filepath.startsWith("~/") || filepath.startsWith("~\\")) {
     return join(
       home,
       ...filepath
@@ -81,6 +88,7 @@ function resolveSshConfigHomePath(filepath: string, home: string): string {
         .split(/[\\/]+/)
         .filter(Boolean),
     );
+  }
   return filepath;
 }
 
@@ -102,10 +110,14 @@ function parseSshConfig(content: string, home: string): SshConfigHost[] {
 
   for (const rawLine of content.split("\n")) {
     const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
+    if (!line || line.startsWith("#")) {
+      continue;
+    }
 
     const directive = parseConfigDirective(line);
-    if (!directive) continue;
+    if (!directive) {
+      continue;
+    }
     const { key, rawValue } = directive;
 
     if (key === "host") {
@@ -131,32 +143,44 @@ function parseSshConfig(content: string, home: string): SshConfigHost[] {
       continue;
     }
 
-    if (current.length === 0) continue;
+    if (current.length === 0) {
+      continue;
+    }
     const value = parseScalarConfigValue(rawValue);
 
     // Why: OpenSSH uses the first obtained value for single-valued parameters.
     switch (key) {
       case "hostname":
-        for (const host of current) host.hostname ??= value;
+        for (const host of current) {
+          host.hostname ??= value;
+        }
         break;
       case "port":
-        for (const host of current)
+        for (const host of current) {
           host.port ??= Number.parseInt(value, 10) || 22;
+        }
         break;
       case "user":
-        for (const host of current) host.user ??= value;
+        for (const host of current) {
+          host.user ??= value;
+        }
         break;
       case "identityfile":
         // The last one is kept: it is what a form shows, and ssh tries every one of them.
-        for (const host of current)
+        for (const host of current) {
           host.identityFile = resolveSshConfigHomePath(value, home);
+        }
         break;
       // ProxyCommand is a shell snippet; preserve its quotes and # characters.
       case "proxycommand":
-        for (const host of current) host.proxyCommand ??= rawValue.trim();
+        for (const host of current) {
+          host.proxyCommand ??= rawValue.trim();
+        }
         break;
       case "proxyjump":
-        for (const host of current) host.proxyJump ??= value;
+        for (const host of current) {
+          host.proxyJump ??= value;
+        }
         break;
     }
   }
@@ -167,14 +191,18 @@ function parseSshConfig(content: string, home: string): SshConfigHost[] {
 
 function appendHosts(target: SshConfigHost[], entries: SshConfigHost[]): void {
   // One by one: a `Host` line may name very many aliases, too many to spread.
-  for (const entry of entries) target.push(entry);
+  for (const entry of entries) {
+    target.push(entry);
+  }
 }
 
 function parseConfigDirective(
   line: string,
 ): { key: string; rawValue: string } | null {
   const match = line.match(/^([^=\s]+)(?:\s*=\s*|\s+)(.*)$/);
-  if (!match) return null;
+  if (!match) {
+    return null;
+  }
   return { key: match[1]!.toLowerCase(), rawValue: match[2]!.trim() };
 }
 
@@ -205,7 +233,9 @@ function splitOpenSshArguments(input: string): string[] {
       continue;
     }
     // Inline comments must not become aliases.
-    if (!inQuotes && char === "#") break;
+    if (!inQuotes && char === "#") {
+      break;
+    }
     if (!inQuotes && /\s/.test(char)) {
       if (current) {
         args.push(current);
@@ -215,7 +245,9 @@ function splitOpenSshArguments(input: string): string[] {
     }
     current += char;
   }
-  if (current) args.push(current);
+  if (current) {
+    args.push(current);
+  }
   return args;
 }
 
@@ -268,10 +300,14 @@ function expandSshConfigFile(
   activeStack: string[],
 ): string[] {
   const canonicalPath = getCanonicalPath(filePath);
-  if (!canonicalPath || activeStack.includes(canonicalPath)) return [];
+  if (!canonicalPath || activeStack.includes(canonicalPath)) {
+    return [];
+  }
 
   const rawContent = readCachedFile(canonicalPath, context);
-  if (rawContent === null) return [];
+  if (rawContent === null) {
+    return [];
+  }
 
   const expandedLines: string[] = [];
   const nextStack = [...activeStack, canonicalPath];
@@ -288,8 +324,9 @@ function expandSshConfigFile(
           matchedPath,
           context,
           nextStack,
-        ))
+        )) {
           expandedLines.push(expanded);
+        }
       }
     }
   }
@@ -301,8 +338,12 @@ function readCachedFile(
   context: IncludeContext,
 ): string | null {
   const cached = context.cache.get(filePath);
-  if (cached !== undefined) return cached;
-  if (!isReadableRegularFile(filePath)) return null;
+  if (cached !== undefined) {
+    return cached;
+  }
+  if (!isReadableRegularFile(filePath)) {
+    return null;
+  }
   try {
     const content = readFileSync(filePath, "utf-8");
     context.cache.set(filePath, content);
@@ -314,9 +355,13 @@ function readCachedFile(
 
 function parseIncludeDirective(line: string): string[] | null {
   const trimmed = line.trimStart();
-  if (!trimmed || trimmed.startsWith("#")) return null;
+  if (!trimmed || trimmed.startsWith("#")) {
+    return null;
+  }
   const match = trimmed.match(/^([^=\s]+)(?:\s*=\s*|\s+)(.*)$/);
-  if (!match || match[1]!.toLowerCase() !== "include") return null;
+  if (!match || match[1]!.toLowerCase() !== "include") {
+    return null;
+  }
   const args = splitQuotedArguments(match[2]!);
   return args.length > 0 ? args : null;
 }
@@ -336,7 +381,9 @@ function splitQuotedArguments(input: string): string[] {
       inQuotes = !inQuotes;
       continue;
     }
-    if (!inQuotes && char === "#") break;
+    if (!inQuotes && char === "#") {
+      break;
+    }
     if (!inQuotes && /\s/.test(char)) {
       if (current) {
         args.push(current);
@@ -346,7 +393,9 @@ function splitQuotedArguments(input: string): string[] {
     }
     current += char;
   }
-  if (current) args.push(current);
+  if (current) {
+    args.push(current);
+  }
   return args;
 }
 
@@ -355,9 +404,13 @@ function resolveIncludePaths(
   context: IncludeContext,
 ): string[] {
   const withEnv = expandEnvironmentVariables(pattern);
-  if (withEnv === null) return [];
+  if (withEnv === null) {
+    return [];
+  }
   const withTokens = expandIncludeTokens(withEnv, context);
-  if (withTokens === null) return [];
+  if (withTokens === null) {
+    return [];
+  }
 
   const absolutePattern = resolveIncludePatternPath(withTokens, context);
   if (hasGlobPattern(absolutePattern)) {
@@ -414,7 +467,9 @@ function expandIncludeTokens(
       i += 1;
       continue;
     }
-    if (TARGET_DEPENDENT_INCLUDE_TOKENS.has(token)) return null;
+    if (TARGET_DEPENDENT_INCLUDE_TOKENS.has(token)) {
+      return null;
+    }
     if (token === "d") {
       output += world.home;
       i += 1;
@@ -426,7 +481,9 @@ function expandIncludeTokens(
       continue;
     }
     if (token === "i") {
-      if (!world.uid) return null;
+      if (!world.uid) {
+        return null;
+      }
       output += world.uid;
       i += 1;
       continue;
@@ -453,10 +510,15 @@ function resolveIncludePatternPath(
 ): string {
   const pathApi = context.pathApi;
   const home = context.world.home;
-  if (input === "~") return home;
-  if (input.startsWith("~/") || input.startsWith("~\\"))
+  if (input === "~") {
+    return home;
+  }
+  if (input.startsWith("~/") || input.startsWith("~\\")) {
     return pathApi.join(home, input.slice(2));
-  if (pathApi.isAbsolute(input)) return pathApi.normalize(input);
+  }
+  if (pathApi.isAbsolute(input)) {
+    return pathApi.normalize(input);
+  }
   return pathApi.normalize(pathApi.join(context.rootDir, input));
 }
 
@@ -494,7 +556,9 @@ export function loadSshConfig(
   configPath: string,
   world: ConfigWorld,
 ): SshConfigHost[] {
-  if (!existsSync(configPath)) return [];
+  if (!existsSync(configPath)) {
+    return [];
+  }
   try {
     return parseSshConfig(
       expandSshConfigIncludes(configPath, world),
@@ -537,15 +601,23 @@ export function parseSshGOutput(
   const rawIdentityFiles: string[] = [];
   for (const line of stdout.split("\n")) {
     const space = line.indexOf(" ");
-    if (space === -1) continue;
+    if (space === -1) {
+      continue;
+    }
     // What ssh prints has no NUL in it: a line with one is not ssh's word, and is not read.
-    if (line.includes("\0")) continue;
+    if (line.includes("\0")) {
+      continue;
+    }
     const key = line.substring(0, space).toLowerCase();
     const value = line.substring(space + 1).trim();
     if (key === "identityfile") {
       // `IdentityFile none` loads no key; it is not a path.
-      if (value.toLowerCase() !== "none") rawIdentityFiles.push(value);
-    } else map.set(key, value);
+      if (value.toLowerCase() !== "none") {
+        rawIdentityFiles.push(value);
+      }
+    } else {
+      map.set(key, value);
+    }
   }
   // Tokens need hostname/user/port, which ssh -G may print after the identityfile lines.
   const identityFiles = rawIdentityFiles.map((value) =>
@@ -608,7 +680,9 @@ function expandIdentityFileTokens(
   resolved: ReadonlyMap<string, string>,
   world: ConfigWorld,
 ): string {
-  if (!value.includes("%") && !value.includes("${")) return value;
+  if (!value.includes("%") && !value.includes("${")) {
+    return value;
+  }
   // One pass, like OpenSSH: a replacement is never scanned for further tokens.
   let expanded = "";
   for (let index = 0; index < value.length; index += 1) {
@@ -618,7 +692,9 @@ function expandIdentityFileTokens(
       const envValue =
         end === -1 ? undefined : process.env[value.slice(index + 2, end)];
       // OpenSSH refuses the path when NAME is unset; keep it raw so it reads as missing.
-      if (envValue === undefined) return value;
+      if (envValue === undefined) {
+        return value;
+      }
       expanded += envValue;
       index = end;
       continue;
@@ -633,7 +709,9 @@ function expandIdentityFileTokens(
       : undefined;
     const replacement = source?.(resolved, world);
     // Unknown tokens (%C, %j, %k) need OpenSSH internals; keep the raw path rather than guess.
-    if (replacement === undefined) return value;
+    if (replacement === undefined) {
+      return value;
+    }
     expanded += replacement;
     index += 1;
   }

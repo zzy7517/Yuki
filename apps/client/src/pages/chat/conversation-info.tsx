@@ -65,34 +65,41 @@ export function PhoneConversationInfo(props: {
   onClose: () => void;
   onInspect: (value: { id: string; session: string }) => void;
   onTask: (id: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const leaderHost = () => hasLeader(host);
+  const leaderHost = (): boolean => hasLeader(host);
   // Not taken for a free chat until the chat's own facts arrive (the Leader version's rows would
   // flash on a project's chat).
-  const free = () => props.info?.type === "free";
-  const projectChat = () => !!props.info && !free();
-  const leaderChat = () =>
+  const free = (): boolean => props.info?.type === "free";
+  const projectChat = (): boolean => !!props.info && !free();
+  const leaderChat = (): boolean =>
     leaderHost() &&
     projectChat() &&
     (!hasProjectChats(host) ||
       (props.info?.isMain === true && !props.info.projectEntryAgentId));
-  const isLeader = (id: string) => leaderChat() && id === props.leaderId;
-  const leaderParticipated = () =>
+  const isLeader = (id: string): boolean =>
+    leaderChat() && id === props.leaderId;
+  const leaderParticipated = (): boolean =>
     props.members.some((member) => isLeader(member.agentId));
   const c = colors();
-  const convUsage = () =>
+  const convUsage = (): ConversationUsage | undefined =>
     host.section<ConversationUsage | null>(
       `conversations.${props.id}`,
       "usage",
     ) ?? undefined;
-  const usageLabels = () => ({
-    tok: (count: string) => uiText("usageTok", { count }),
-    unpriced: (count: string) => uiText("usageUnpricedCount", { count }),
-    cacheHit: (rate: string) => uiText("usageCacheHitShort", { rate }),
+  const usageLabels = (): {
+    tok: (count: string) => string;
+    unpriced: (count: string) => string;
+    cacheHit: (rate: string) => string;
+    locale: string;
+  } => ({
+    tok: (count: string): string => uiText("usageTok", { count }),
+    unpriced: (count: string): string =>
+      uiText("usageUnpricedCount", { count }),
+    cacheHit: (rate: string): string => uiText("usageCacheHitShort", { rate }),
     locale: formatLocale(),
   });
-  const convUsageLine = (u: ConversationUsage) =>
+  const convUsageLine = (u: ConversationUsage): string =>
     formatConversationUsageLine(u, usageLabels());
   const memberUsageOf = (
     agentId: string,
@@ -279,7 +286,7 @@ export function PhoneConversationInfo(props: {
     count: number;
     first?: boolean;
     children?: JSX.Element;
-  }) {
+  }): JSX.Element {
     return (
       <View
         style={{
@@ -315,11 +322,11 @@ function MemberRow(props: {
   elsewhere: { name: string } | null | undefined;
   usage: ConversationMemberUsage | undefined;
   onInspect: (session: string) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const usage = useContextUsage(() => props.member.sessionId ?? undefined);
   const locale = formatLocale();
-  const detail = () => {
+  const detail = (): string => {
     const state = memberStatus(props.member.status, props.elsewhere);
     const status = props.leader ? `${uiText("leader")} · ${state}` : state;
     const current = usage();
@@ -327,9 +334,11 @@ function MemberRow(props: {
       ? `${status} · ${current.label === "N/A" ? current.detail : current.label}`
       : status;
   };
-  const spent = () => {
+  const spent = (): string | undefined => {
     const mu = props.usage;
-    if (mu === undefined || mu.requests === 0) return undefined;
+    if (mu === undefined || mu.requests === 0) {
+      return undefined;
+    }
     return `${uiText("usageSpendLabel")} ${formatConversationUsageLine(mu, {
       tok: (count: string) => uiText("usageTok", { count }),
       unpriced: (count: string) => uiText("usageUnpricedCount", { count }),
@@ -337,9 +346,11 @@ function MemberRow(props: {
       locale,
     })}`;
   };
-  const trailing = () => {
+  const trailing = (): JSX.Element => {
     const text = spent();
-    if (text === undefined) return undefined;
+    if (text === undefined) {
+      return undefined;
+    }
     return (
       <Label
         variant="caption"
@@ -361,7 +372,7 @@ function MemberRow(props: {
       trailing={trailing()}
       onPress={
         props.member.sessionId
-          ? () => props.onInspect(props.member.sessionId!)
+          ? (): void => props.onInspect(props.member.sessionId!)
           : undefined
       }
     >
@@ -392,7 +403,7 @@ function InfoRow(props: {
   /** In place of the chevron. */
   trailing?: JSX.Element | undefined;
   testID?: string;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View

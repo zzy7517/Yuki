@@ -19,7 +19,7 @@ export function RailSection(props: {
   folded: boolean;
   onToggle: () => void;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ paddingTop: space[4] }}>

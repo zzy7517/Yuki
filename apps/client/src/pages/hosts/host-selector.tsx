@@ -52,7 +52,7 @@ export function HostSelector(props: {
   const choices = useHostChoices();
   const open = signal(false);
   const adding = signal(false);
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const thisComputer = () => choices()[0];
   const chosen = () =>
     choices().find((one) => isHostChoice(props.value, one, thisComputer()));
@@ -63,10 +63,11 @@ export function HostSelector(props: {
       return;
     }
     const failure = one.connection?.failure;
-    if (failure)
+    if (failure) {
       showToast({ title: failure.text, body: failure.next, tone: "red" });
+    }
   });
-  function pick(machineId: string | undefined) {
+  function pick(machineId: string | undefined): void {
     props.onChange(machineId);
     open.set(false);
   }
@@ -84,7 +85,8 @@ export function HostSelector(props: {
   );
 
   const surfaceInsets = screenInsets();
-  const bottomInset = () => Math.max(safeArea().bottom, surfaceInsets().bottom);
+  const bottomInset = (): number =>
+    Math.max(safeArea().bottom, surfaceInsets().bottom);
   /** The picker's trigger. A popup's is the pressable and names itself; a sheet's sits nameless in a pressable of its own. */
   const trigger = (pressable: boolean) => (
     <View
@@ -118,7 +120,7 @@ export function HostSelector(props: {
       <Icon name="down" size={icon.sm} tone="muted" />
     </View>
   );
-  const title = () => chosen()?.name ?? uiText("sshHostThisComputer");
+  const title = (): string => chosen()?.name ?? uiText("sshHostThisComputer");
   return (
     <>
       <If

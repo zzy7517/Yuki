@@ -34,23 +34,33 @@ export function systemNoticeOf(
       title?: unknown;
     };
   if (event === "steward") {
-    if (typeof to === "string" && typeof from === "string")
+    if (typeof to === "string" && typeof from === "string") {
       return { kind: "stewardChanged", to, from };
-    if (typeof to === "string") return { kind: "stewardSet", to };
-    if (typeof from === "string")
+    }
+    if (typeof to === "string") {
+      return { kind: "stewardSet", to };
+    }
+    if (typeof from === "string") {
       return reason === "left"
         ? { kind: "stewardLeft", from }
         : { kind: "stewardCleared", from };
+    }
   }
-  if (event === "wake_budget" && typeof budget === "number")
+  if (event === "wake_budget" && typeof budget === "number") {
     return { kind: "wakeBudget", budget };
-  if (event === "context_cleared") return { kind: "contextCleared" };
-  if (event === "captain_created") return { kind: "createdByCaptain" };
-  if (event === "routine_report" && typeof routineName === "string")
+  }
+  if (event === "context_cleared") {
+    return { kind: "contextCleared" };
+  }
+  if (event === "captain_created") {
+    return { kind: "createdByCaptain" };
+  }
+  if (event === "routine_report" && typeof routineName === "string") {
     return {
       kind: "routineReport",
       name: routineName,
       title: typeof title === "string" && title !== "" ? title : null,
     };
+  }
   return { kind: "text", text: message.text };
 }

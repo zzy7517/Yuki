@@ -64,8 +64,9 @@ describe("the state diff", () => {
       revisions: { ...before.revisions, metrics: "42.0" },
     });
     const patch = stateDiff(before.revisions, after);
-    if (patch === undefined || patch === "full")
+    if (patch === undefined || patch === "full") {
       throw new Error("expected a patch");
+    }
     expect(Object.keys(patch.sections)).toEqual(["metrics"]);
     expect(patch.revisions).toEqual(after.revisions);
   });
@@ -77,8 +78,9 @@ describe("the state diff", () => {
     });
     const after = snapshot();
     const patch = stateDiff(before.revisions, after);
-    if (patch === undefined || patch === "full")
+    if (patch === undefined || patch === "full") {
       throw new Error("expected a patch");
+    }
     expect(patch.revisions).not.toHaveProperty("git");
     expect(patch.sections).not.toHaveProperty("git");
   });
@@ -98,8 +100,9 @@ describe("the state diff", () => {
       },
     });
     const patch = stateDiff(before.revisions, after);
-    if (patch === undefined || patch === "full")
+    if (patch === undefined || patch === "full") {
       throw new Error("expected a patch");
+    }
     expect(patch.sections["ssh.host"]).toBe("build-box");
   });
 });

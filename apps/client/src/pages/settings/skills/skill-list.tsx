@@ -90,7 +90,7 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
   follow(() => "agents");
   // This computer's id, for which agents are on the machine the library is on.
   follow(() => "machines");
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const adding = signal(false);
   const making = signal(false);
   const opened = signal<string | undefined>(undefined);
@@ -106,36 +106,43 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
   const found = signal<SkillFoundView[]>([]);
   /** Skills of skills.sh being added, by id. */
   const taking = signal<readonly string[]>([]);
-  const skills = () => host.list<SkillView>("skills");
+  const skills = (): SkillView[] => host.list<SkillView>("skills");
   const load = useLoadState({ targets: () => ["skills"] });
-  const agents = () => host.people();
-  const roots = () => host.section<SkillRootsView>("skills", "roots");
+  const agents = (): AgentView[] => host.people();
+  const roots = (): SkillRootsView | undefined =>
+    host.section<SkillRootsView>("skills", "roots");
   /** What the projects are given: a skill's marks count a conflict in a project's folder too. */
-  const given = () => host.section<Given>("skills", "projects");
-  const primaryId = () =>
+  const given = (): Given | undefined =>
+    host.section<Given>("skills", "projects");
+  const primaryId = (): string | undefined =>
     host.list<MachineView>("machines").find((one) => one.kind === "primary")
       ?.id;
   /** The skill whose dialog is open, as the library has it now; gone, its dialog goes with it. */
-  const skill = () => skills().find((one) => one.id === opened());
+  const skill = (): SkillView | undefined =>
+    skills().find((one): boolean => one.id === opened());
   /** The skill whose editor is open. */
-  const edited = () => skills().find((one) => one.id === editing());
+  const edited = (): SkillView | undefined =>
+    skills().find((one): boolean => one.id === editing());
 
-  const search = () => query().trim().toLowerCase();
+  const search = (): string => query().trim().toLowerCase();
   const matches = (one: SkillView): boolean =>
     [one.name, one.description, sourceShort(one.source)]
       .join("\n")
       .toLowerCase()
       .includes(search());
-  const fromGit = () => skills().some((one) => one.source.kind === "git");
-  const waiting = () =>
+  const fromGit = (): boolean =>
+    skills().some((one): boolean => one.source.kind === "git");
+  const waiting = (): SkillView[] =>
     skills().filter((one) => one.update?.state === "available");
-  const canWrite = () => host.can("skills.setAgents");
+  const canWrite = (): boolean => host.can("skills.setAgents");
 
   const say = (problem: unknown): void =>
     showToast({ title: skillFailure(problem).text });
 
   async function checkAll(): Promise<void> {
-    if (looking() || updating()) return;
+    if (looking() || updating()) {
+      return;
+    }
     looking.set(true);
     notUpdated.set([]);
     try {
@@ -147,7 +154,9 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
     }
   }
   async function updateAll(): Promise<void> {
-    if (looking() || updating()) return;
+    if (looking() || updating()) {
+      return;
+    }
     updating.set(true);
     notUpdated.set([]);
     try {
@@ -163,7 +172,9 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
   // What the agents have of their own: asked again whenever the library is written to, as what
   // is found is what the library does not have.
   effect(() => {
-    if (!host.can("skills.found")) return;
+    if (!host.can("skills.found")) {
+      return;
+    }
     const stamp = skills()
       .map((one) => `${one.id}:${one.agents.join("+")}:${one.name}`)
       .join(",");
@@ -180,14 +191,17 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
   const whose = signal<string | undefined>(undefined);
   const theirs = (ids: readonly string[]): boolean =>
     whose() === undefined || ids.includes(whose() ?? "");
-  const shown = () =>
+  const shown = (): SkillView[] =>
     skills().filter((one) => matches(one) && theirs(one.agents));
-  const foundShown = () => found().filter((one) => theirs(one.has));
+  const foundShown = (): SkillFoundView[] =>
+    found().filter((one): boolean => theirs(one.has));
   // An agent that is no more is no longer the one whose rows are shown.
   effect(() => {
     const ids = agents().map((one) => one.id);
     const id = untracked(() => whose());
-    if (id !== undefined && !ids.includes(id)) whose.set(undefined);
+    if (id !== undefined && !ids.includes(id)) {
+      whose.set(undefined);
+    }
   });
   /** How many skills the list is headed with: every one, or the agent's; whatever is searched. */
   const whoseOf = (): number =>
@@ -221,7 +235,10 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
     });
   };
   // Asked for no agents in particular, the host ticks the agents that already read it.
-  const importOne = (one: SkillFoundView, given?: string[]) =>
+  const importOne = (
+    one: SkillFoundView,
+    given?: string[],
+  ): Promise<{ skill: SkillView }> =>
     host.call("skills", "importSkill", {
       key: one.key,
       ...(given === undefined ? {} : { agents: given }),
@@ -244,10 +261,13 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
   // Several as the host would have them: each that could not be is said, the rest as one.
   const bringMany = async (ones: readonly SkillFoundView[]): Promise<void> => {
     const taken = await Promise.allSettled(ones.map((one) => importOne(one)));
-    for (const one of taken) if (one.status === "rejected") say(one.reason);
+    for (const one of taken) {
+      if (one.status === "rejected") say(one.reason);
+    }
     const count = taken.filter((one) => one.status === "fulfilled").length;
-    if (count > 0)
+    if (count > 0) {
       showToast({ title: uiText("libraryBroughtSome", { count }) });
+    }
   };
 
   // Some of the found rows picked, to be brought in together.
@@ -257,8 +277,11 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
   const toggle = (key: string): void =>
     picked.update((now) => {
       const next = new Set(now);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
       return next;
     });
   /** Every row shown picked, or none of them; what is not shown keeps what it had. */
@@ -286,7 +309,9 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
     const keys = new Set(found().map((one) => one.key));
     const now = picked();
     const left = [...now].filter((key) => keys.has(key));
-    if (left.length !== now.size) untracked(() => picked.set(new Set(left)));
+    if (left.length !== now.size) {
+      untracked(() => picked.set(new Set(left)));
+    }
     if (picking() && foundShown().length === 0) {
       untracked(() => picking.set(false));
       untracked(() => picked.set(new Set()));
@@ -300,18 +325,24 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
       .call("skills", "market", words === "" ? {} : { query: words })
       .then((result) => {
         const cards = result.skills.map(cardOf);
-        if (words === "") featured.set(cards);
-        else if (result.error !== null) throw new Error(result.error);
+        if (words === "") {
+          featured.set(cards);
+        } else if (result.error !== null) {
+          throw new Error(result.error);
+        }
         return cards;
       });
   effect(() => {
-    if (host.can("skills.market"))
+    if (host.can("skills.market")) {
       untracked(() => void find("").catch(() => undefined));
+    }
   });
   const added = (one: MarketCard): boolean =>
     one.have !== null || skills().some((mine) => mine.name === one.name);
   const take = (one: MarketCard): void => {
-    if (one.by === null || taking().includes(one.id)) return;
+    if (one.by === null || taking().includes(one.id)) {
+      return;
+    }
     taking.set([...taking(), one.id]);
     void host
       .call("skills", "install", {
@@ -321,7 +352,9 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
       .then(
         (result) => {
           // Those not brought in are said; those that were are in the list.
-          for (const miss of result.failed) showToast({ title: miss.why });
+          for (const miss of result.failed) {
+            showToast({ title: miss.why });
+          }
         },
         (problem: unknown) => say(problem),
       )
@@ -330,7 +363,9 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
 
   const whyBlocked = (id: string): string | undefined => {
     const agent = agents().find((one) => one.id === id);
-    if (agent === undefined) return undefined;
+    if (agent === undefined) {
+      return undefined;
+    }
     const why = tickBlocked(agent, roots(), primaryId());
     return why === undefined ? undefined : uiText(why);
   };
@@ -584,7 +619,7 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
                           picking()
                             ? {
                                 checked: picked().has(one().key),
-                                onToggle: () => toggle(one().key),
+                                onToggle: (): void => toggle(one().key),
                               }
                             : undefined
                         }
@@ -624,7 +659,9 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
                         const mine = skills().find(
                           (it) => it.name === one.have || it.name === one.name,
                         );
-                        if (mine) opened.set(mine.id);
+                        if (mine) {
+                          opened.set(mine.id);
+                        }
                       }}
                     />
                   }
@@ -647,7 +684,9 @@ export function SkillSettings(props: { layout: Layout; onBack: () => void }) {
           phone={phone()}
           onAdded={(added) => {
             adding.set(false);
-            if (added.length === 1) opened.set(added[0]?.id);
+            if (added.length === 1) {
+              opened.set(added[0]?.id);
+            }
           }}
           onClose={() => adding.set(false)}
         />
@@ -735,7 +774,7 @@ function SkillRow(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const item = () => props.item;
+  const item = (): SkillView => props.item;
   const marks = () => marksOf(item(), props.given);
   const hovered = signal(false);
   const updating = signal(false);
@@ -748,10 +787,13 @@ function SkillRow(props: {
   const agents = (): string[] => justTicked() ?? item().agents;
   effect(() => {
     const mine = justTicked();
-    if (mine === undefined) return;
+    if (mine === undefined) {
+      return;
+    }
     const now = item().agents;
-    if (mine.length === now.length && mine.every((id) => now.includes(id)))
+    if (mine.length === now.length && mine.every((id) => now.includes(id))) {
       untracked(() => justTicked.set(undefined));
+    }
   });
   const tickNow = (next: string[]): void => {
     justTicked.set(next);
@@ -769,7 +811,9 @@ function SkillRow(props: {
       props.onPress();
       return;
     }
-    if (updating()) return;
+    if (updating()) {
+      return;
+    }
     updating.set(true);
     try {
       await host.call("skills", "applyUpdate", { id: item().id });
@@ -905,7 +949,7 @@ function FoundRow(props: {
   onBring: (agents: string[] | undefined) => void;
 }) {
   const c = colors();
-  const item = () => props.item;
+  const item = (): SkillFoundView => props.item;
   return (
     <View
       style={{

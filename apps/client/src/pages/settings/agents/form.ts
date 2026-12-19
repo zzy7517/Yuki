@@ -74,14 +74,21 @@ export function createAgentForm(props: AgentEditorProps) {
   const creating = !props.id;
   /** An agent's face is drawn and saved apart from the form: it needs no Save. */
   const avatar = props.id ? createAvatarDraw(props.id) : undefined;
-  const phoneEditor = () => props.phone && !creating;
-  const stacked = () => creating || props.phone;
-  const controlHeight = () => (phoneEditor() ? 32 : creating ? 28 : 24);
+  const phoneEditor = (): boolean => props.phone && !creating;
+  const stacked = (): boolean => creating || props.phone;
+  const controlHeight = (): 24 | 28 | 32 =>
+    phoneEditor() ? 32 : creating ? 28 : 24;
   const c = colors();
   const type = textFaces();
   /** The editor's selects and fields: 24px with a strong border in the dialog. */
-  const compact = () => !phoneEditor() && !creating;
-  const selectStyle = () => ({
+  const compact = (): boolean => !phoneEditor() && !creating;
+  const selectStyle = (): {
+    borderColor?: string | undefined;
+    paddingHorizontal?: 12 | undefined;
+    paddingLeft?: 12 | undefined;
+    paddingRight?: 8 | undefined;
+    height: number;
+  } => ({
     height: controlHeight(),
     ...(compact()
       ? {
@@ -94,7 +101,14 @@ export function createAgentForm(props: AgentEditorProps) {
     // The creator's selects take the input token's border, like its fields.
     ...(creating ? { borderColor: c().border } : {}),
   });
-  const fieldStyle = () => ({
+  const fieldStyle = (): {
+    lineHeight?: number | undefined;
+    paddingHorizontal?: 12 | undefined;
+    paddingVertical?: 4 | undefined;
+    borderColor?: string | undefined;
+    height: number;
+    fontSize: number;
+  } => ({
     height: controlHeight(),
     fontSize: type("small").size,
     ...(phoneEditor()
@@ -109,9 +123,10 @@ export function createAgentForm(props: AgentEditorProps) {
         }
       : {}),
   });
-  const canDelete = () =>
+  const canDelete = (): boolean =>
     !!saved && saved.systemRole !== "captain" && host.can("agents.delete");
-  const canSave = () => !busy() && !!name().trim() && machineId() !== null;
+  const canSave = (): boolean =>
+    !busy() && !!name().trim() && machineId() !== null;
   follow(() => "machines");
   // An SSH host's machine is a choice whenever the host keeps connections (the third phase's
   // host keeps one and puts its program there), connected or not: the row says which it is, and
@@ -119,7 +134,7 @@ export function createAgentForm(props: AgentEditorProps) {
   // that is not up, with its state and Connect). A host that reaches its hosts for a command at
   // a time offers this computer alone, and refuses any other without a word said here.
   follow(() => (host.can("sshHosts.connect") ? "sshHosts" : undefined));
-  const machines = () =>
+  const machines = (): MachineView[] =>
     host
       .list<MachineView>("machines")
       .filter((item) =>
@@ -131,7 +146,7 @@ export function createAgentForm(props: AgentEditorProps) {
       );
   // The machine list can arrive after the creator opens. Keep a machine supplied by
   // the caller or picked in the form, and leave legacy unpinned edits to the user.
-  if (creating)
+  if (creating) {
     effect(() => {
       if (machineId() !== null) return;
       const available = machines();
@@ -139,49 +154,71 @@ export function createAgentForm(props: AgentEditorProps) {
         available.find((item) => item.kind === "primary") ?? available[0];
       if (preferred) machineId.set(preferred.id);
     });
+  }
   /**
    * The rows in hand. Undefined while this machine has not answered a usable runtime
    * and something is still being asked. Null when every ask failed. A runtime still
    * being asked is left out, so it is not treated as missing.
    */
   const installed = (): AgentRuntimeInfo[] | null | undefined => {
-    if (!asked()) return undefined;
+    if (!asked()) {
+      return undefined;
+    }
     const all = Object.values(slots());
-    if (all.length === 0) return undefined;
+    if (all.length === 0) {
+      return undefined;
+    }
     const infos = all.flatMap((slot) => (slot.info ? [slot.info] : []));
     const loading = all.some((slot) => slot.loading);
     const failed = all.some((slot) => slot.failed && slot.info === undefined);
-    if (infos.length === 0 && failed && !loading) return null;
-    if (infos.length === 0) return undefined;
+    if (infos.length === 0 && failed && !loading) {
+      return null;
+    }
+    if (infos.length === 0) {
+      return undefined;
+    }
     if (
       loading &&
       !infos.some((item) => isAgentRuntime(item.id) && !runtimeReason(item))
-    )
+    ) {
       return undefined;
+    }
     return infos;
   };
   /** True only while the runtime on screen is still being asked. */
-  const probing = () => {
-    if (!asked()) return false;
+  const probing = (): boolean => {
+    if (!asked()) {
+      return false;
+    }
     const slot = slots()[runtime()];
-    if (slot === undefined) return true;
+    if (slot === undefined) {
+      return true;
+    }
     return slot.loading;
   };
-  const modelsLoading = () =>
+  const modelsLoading = (): boolean =>
     (creating || runtime() !== saved?.runtime) && probing();
   /** Some runtime on this machine already has a model list to choose from. */
-  const hasSelectableModels = () =>
+  const hasSelectableModels = (): boolean =>
     Object.values(slots()).some((slot) => (slot.info?.models.length ?? 0) > 0);
   /**
    * Why a runtime cannot run here, or undefined when it can (or this one has not
    * said yet). A runtime still being asked is not missing: its row has not arrived.
    * What a machine that has answered leaves out, it has not.
    */
-  const runtimeReasonOf = (id: string) => {
+  const runtimeReasonOf = (
+    id: string,
+  ): ("failed" | "unauthenticated" | "missing" | "timeout") | undefined => {
     const slot = slots()[id];
-    if (slot === undefined) return undefined;
-    if (slot.info) return runtimeReason(slot.info);
-    if (slot.loading || !slot.failed) return undefined;
+    if (slot === undefined) {
+      return undefined;
+    }
+    if (slot.info) {
+      return runtimeReason(slot.info);
+    }
+    if (slot.loading || !slot.failed) {
+      return undefined;
+    }
     return "failed";
   };
   /**
@@ -190,7 +227,7 @@ export function createAgentForm(props: AgentEditorProps) {
    * What the machine has by an id this page cannot draw (an SSH machine's own names) is left
    * out, as the contract says; the agent's own runtime stays whatever its id.
    */
-  const runtimeList = () => {
+  const runtimeList = (): AgentRuntime[] => {
     const all = [
       ...new Set<AgentRuntime>([
         ...AGENT_RUNTIMES,
@@ -206,7 +243,7 @@ export function createAgentForm(props: AgentEditorProps) {
     ];
   };
   /** The SSH host the agent is to run on, by name; undefined for this computer. */
-  const sshMachineName = () => {
+  const sshMachineName = (): string | undefined => {
     const chosen = machines().find((item) => item.id === machineId());
     return chosen?.kind === "ssh" ? chosen.name : undefined;
   };
@@ -216,15 +253,17 @@ export function createAgentForm(props: AgentEditorProps) {
       list === undefined ||
       list === null ||
       list.some((item) => isAgentRuntime(item.id) && !runtimeReason(item))
-    )
+    ) {
       return undefined;
+    }
     const name = sshMachineName();
     return name === undefined ? "here" : { name };
   };
-  const selectedRuntime = () => slots()[runtime()]?.info;
-  const runtimeLabel = (id: AgentRuntime) =>
+  const selectedRuntime = (): AgentRuntimeInfo | undefined =>
+    slots()[runtime()]?.info;
+  const runtimeLabel = (id: AgentRuntime): string =>
     slots()[id]?.info?.label ?? runtimeName(id);
-  const missingModel = () => {
+  const missingModel = (): boolean => {
     const selected = selectedRuntime();
     return (
       Boolean(model().trim()) &&
@@ -239,7 +278,7 @@ export function createAgentForm(props: AgentEditorProps) {
   };
   // Each runtime is asked on its own. Unrelated host patches must not restart a
   // creator's probe or discard a retry while the user fills in the form.
-  const canProbe = () => host.can("agents.runtimes");
+  const canProbe = (): boolean => host.can("agents.runtimes");
   const probeAvailable = creating
     ? computed(() => host.state().status === "open" && canProbe())
     : canProbe;
@@ -252,7 +291,7 @@ export function createAgentForm(props: AgentEditorProps) {
     if (!available) {
       untracked(() => {
         const current = slots();
-        if (Object.values(current).some((slot) => slot.loading))
+        if (Object.values(current).some((slot) => slot.loading)) {
           slots.set(
             Object.fromEntries(
               Object.entries(current).map(([id, slot]) => [
@@ -261,6 +300,7 @@ export function createAgentForm(props: AgentEditorProps) {
               ]),
             ),
           );
+        }
       });
       return;
     }
@@ -275,14 +315,14 @@ export function createAgentForm(props: AgentEditorProps) {
       probeId++;
     });
   });
-  const still = (gen: number, machine: string | null) =>
+  const still = (gen: number, machine: string | null): boolean =>
     gen === probeId && machineId() === machine;
   async function askOne(
     gen: number,
     machine: string | null,
     id: string,
     fresh: boolean,
-  ) {
+  ): Promise<void> {
     const previous = slots()[id];
     slots.set({
       ...slots(),
@@ -294,13 +334,17 @@ export function createAgentForm(props: AgentEditorProps) {
     });
     try {
       const info = await askRuntime(host, machine, id, fresh);
-      if (!still(gen, machine)) return;
+      if (!still(gen, machine)) {
+        return;
+      }
       slots.set({
         ...slots(),
         [id]: { loading: false, failed: false, info },
       });
     } catch (error) {
-      if (!still(gen, machine)) return;
+      if (!still(gen, machine)) {
+        return;
+      }
       const kept = slots()[id]?.info;
       slots.set({
         ...slots(),
@@ -312,13 +356,16 @@ export function createAgentForm(props: AgentEditorProps) {
       });
       // A retry's failure is said for the runtime on screen. Another runtime's
       // failure, or a reply for a machine the user has left, is not.
-      if (fresh && id === runtime())
+      if (fresh && id === runtime()) {
         probeError.set(problemText(error, host.names));
+      }
     }
   }
-  async function probe(machine: string | null, fresh: boolean) {
+  async function probe(machine: string | null, fresh: boolean): Promise<void> {
     const gen = ++probeId;
-    if (fresh) probeError.set(undefined);
+    if (fresh) {
+      probeError.set(undefined);
+    }
     const known = new Set<string>([runtime(), ...AGENT_RUNTIMES]);
     const jobs: Promise<unknown>[] = [...known].map((id) =>
       askOne(gen, machine, id, fresh),
@@ -326,9 +373,13 @@ export function createAgentForm(props: AgentEditorProps) {
     jobs.push(
       askRuntimeIds(host, machine)
         .then((extra) => {
-          if (!still(gen, machine)) return;
+          if (!still(gen, machine)) {
+            return;
+          }
           for (const id of extra) {
-            if (!isAgentRuntime(id) || known.has(id)) continue;
+            if (!isAgentRuntime(id) || known.has(id)) {
+              continue;
+            }
             known.add(id);
             void askOne(gen, machine, id, fresh);
           }
@@ -338,62 +389,78 @@ export function createAgentForm(props: AgentEditorProps) {
     await Promise.allSettled(jobs);
   }
   /** Ask again past the host's cache, keeping the last answer visible. */
-  function reprobe() {
-    if (!probing() && probeAvailable()) return probe(machineId(), true);
+  function reprobe(): Promise<void> | undefined {
+    if (!probing() && probeAvailable()) {
+      return probe(machineId(), true);
+    }
   }
   // Start with the first known runtime. Only move an automatic choice when the
   // machine has said another runtime can run.
   let automatic = creating;
   effect(() => {
-    if (!automatic || !runtimeReasonOf(runtime())) return;
+    if (!automatic || !runtimeReasonOf(runtime())) {
+      return;
+    }
     const first = runtimeList().find((id) => {
       const info = slots()[id]?.info;
       return info !== undefined && !runtimeReason(info);
     });
-    if (first) setRuntime(first);
+    if (first) {
+      setRuntime(first);
+    }
   });
-  function close() {
-    if (!busy()) props.onClose();
+  function close(): void {
+    if (!busy()) {
+      props.onClose();
+    }
   }
   const levels = () =>
     agentThinking(runtime(), model(), { runtimes: installed() });
   /** Keep the level where the new model takes it (or may); clear it, and say so, where not. */
-  function settleThinking() {
+  function settleThinking(): void {
     const level = thinking();
     const kept = keptLevel(levels(), level);
     thinkingCleared.set(kept === level ? undefined : (level ?? undefined));
     thinking.set(kept);
   }
-  function chooseRuntime(next: AgentRuntime) {
+  function chooseRuntime(next: AgentRuntime): void {
     automatic = false;
     setRuntime(next);
   }
-  function setRuntime(next: AgentRuntime) {
-    if (runtime() === next) return;
+  function setRuntime(next: AgentRuntime): void {
+    if (runtime() === next) {
+      return;
+    }
     runtime.set(next);
     model.set("");
     thinking.set(null);
     settleThinking();
   }
-  function chooseModel(next: string) {
-    if (model() === next) return;
+  function chooseModel(next: string): void {
+    if (model() === next) {
+      return;
+    }
     model.set(next);
     settleThinking();
   }
-  function chooseThinking(next: ThinkingLevel | null) {
+  function chooseThinking(next: ThinkingLevel | null): void {
     thinkingCleared.set(undefined);
     thinking.set(next);
   }
-  function runtimeModel() {
+  function runtimeModel(): string | null {
     const value = model().trim();
-    if (!value) return null;
+    if (!value) {
+      return null;
+    }
     return !value.includes(":") && value !== saved?.model
       ? `${runtime()}:${value}`
       : value;
   }
 
-  async function save() {
-    if (!canSave()) return;
+  async function save(): Promise<void> {
+    if (!canSave()) {
+      return;
+    }
     const fields: AgentFields = {
       name: name().trim(),
       instructions: instructions(),
@@ -441,12 +508,16 @@ export function createAgentForm(props: AgentEditorProps) {
     busy.set(false);
     if (result) {
       // Said before the form goes, with the agent in it: what was made is its caller's to take up.
-      if (made !== undefined) props.onCreated?.(made);
+      if (made !== undefined) {
+        props.onCreated?.(made);
+      }
       close();
     }
   }
-  async function remove() {
-    if (!canDelete() || !props.id || busy()) return;
+  async function remove(): Promise<void> {
+    if (!canDelete() || !props.id || busy()) {
+      return;
+    }
     busy.set(true);
     const result = await host.action(() =>
       host.call<AgentResults["delete"]>("agents", "delete", {
@@ -454,7 +525,9 @@ export function createAgentForm(props: AgentEditorProps) {
       }),
     );
     busy.set(false);
-    if (result) close();
+    if (result) {
+      close();
+    }
   }
 
   return {

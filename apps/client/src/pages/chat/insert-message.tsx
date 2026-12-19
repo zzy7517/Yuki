@@ -21,8 +21,12 @@ import { problemText } from "../../services/problem-text";
 import { reviewItemsOf } from "./captain-review";
 
 function isAnchorCandidate(message: MessageView): boolean {
-  if (message.data.event === "task_draft_decided" || isCaptainOutcome(message))
+  if (
+    message.data.event === "task_draft_decided" ||
+    isCaptainOutcome(message)
+  ) {
     return false;
+  }
   return (
     message.author === "user" ||
     reviewItemsOf(message).length > 0 ||
@@ -77,39 +81,59 @@ function isLegacyTaskComment(message: MessageView): boolean {
 
 function joinedRepliesOf(message: MessageView): Record<string, string> {
   const raw = message.data.joinedReplies;
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return {};
+  }
   const out: Record<string, string> = {};
   for (const [agentId, replyId] of Object.entries(raw)) {
-    if (agentId.length > 0 && typeof replyId === "string" && replyId.length > 0)
+    if (
+      agentId.length > 0 &&
+      typeof replyId === "string" &&
+      replyId.length > 0
+    ) {
       out[agentId] = replyId;
+    }
   }
   return out;
 }
 
 function savedSteerCount(message: MessageView): number {
-  if (!Array.isArray(message.data.process)) return 0;
+  if (!Array.isArray(message.data.process)) {
+    return 0;
+  }
   let count = 0;
   for (const step of message.data.process) {
     if (
       typeof step === "object" &&
       step !== null &&
       (step as { type?: unknown }).type === "steer"
-    )
+    ) {
       count += 1;
+    }
   }
   return count;
 }
 
-export function indexInserts(messages: MessageView[]) {
+export function indexInserts(messages: MessageView[]): {
+  rows: MessageView[];
+  byId: Map<string, MessageView>;
+  additions: Map<string, MessageView[]>;
+  processInserts: Map<string, MessageView[]>;
+  processProgress: Map<string, MessageView[]>;
+  foldedTo: Map<string, string>;
+  recipients: Map<string, string[]>;
+} {
   const byId = new Map(messages.map((message) => [message.id, message]));
   const proposalByOpId = new Map<string, string>();
   const taskReplyByRunId = new Map<string, MessageView>();
   for (const message of messages) {
     const proposal = captainProposalOf(message);
-    if (proposal !== undefined)
+    if (proposal !== undefined) {
       proposalByOpId.set(proposal.operationId, message.id);
-    if (isTaskRunReply(message))
+    }
+    if (isTaskRunReply(message)) {
       taskReplyByRunId.set(message.data.taskRunId as string, message);
+    }
   }
   const hasTaskRuns = taskReplyByRunId.size > 0;
   const anchors = new Set(
@@ -132,13 +156,19 @@ export function indexInserts(messages: MessageView[]) {
   const maxJoinedSeqByReply = new Map<string, number>();
   const explicitSteersByReply = new Map<string, number>();
   for (const reply of messages) {
-    if (!isTaskRunReply(reply) || !reply.agentId) continue;
+    if (!isTaskRunReply(reply) || !reply.agentId) {
+      continue;
+    }
     const upper = nextTaskReplySeq.get(reply.id) ?? Infinity;
     let maxJoinedSeq = -1;
     let explicitCount = 0;
     for (const other of messages) {
-      if (other.seq <= reply.seq || other.seq >= upper) continue;
-      if (!canSteer(other)) continue;
+      if (other.seq <= reply.seq || other.seq >= upper) {
+        continue;
+      }
+      if (!canSteer(other)) {
+        continue;
+      }
       const joined = stringList(other.data.joined);
       const joinedReplies = joinedRepliesOf(other);
       const woke = stringList(other.data.woke);
@@ -148,7 +178,9 @@ export function indexInserts(messages: MessageView[]) {
         woke.length === 0
       ) {
         explicitCount += 1;
-        if (other.seq > maxJoinedSeq) maxJoinedSeq = other.seq;
+        if (other.seq > maxJoinedSeq) {
+          maxJoinedSeq = other.seq;
+        }
       } else if (
         typeof other.data.into === "string" &&
         (other.data.into === reply.id ||
@@ -158,19 +190,26 @@ export function indexInserts(messages: MessageView[]) {
         explicitCount += 1;
       }
     }
-    if (maxJoinedSeq > 0) maxJoinedSeqByReply.set(reply.id, maxJoinedSeq);
+    if (maxJoinedSeq > 0) {
+      maxJoinedSeqByReply.set(reply.id, maxJoinedSeq);
+    }
     explicitSteersByReply.set(reply.id, explicitCount);
   }
   const remainingLegacySteers = new Map<string, number>();
   const inferredAgents = new Map<string, string[]>();
   const resolveFoldTarget = (message: MessageView): string | undefined => {
-    if (!canSteer(message) || typeof message.data.into !== "string")
+    if (!canSteer(message) || typeof message.data.into !== "string") {
       return undefined;
+    }
     let curId = message.data.into;
-    if (curId === message.id || !anchors.has(curId)) return undefined;
+    if (curId === message.id || !anchors.has(curId)) {
+      return undefined;
+    }
     const seen = new Set<string>([message.id]);
     for (let hops = 0; hops < 4; hops++) {
-      if (seen.has(curId)) break;
+      if (seen.has(curId)) {
+        break;
+      }
       seen.add(curId);
       const cur = byId.get(curId);
       if (
@@ -205,13 +244,16 @@ export function indexInserts(messages: MessageView[]) {
     }
     if (trigger !== undefined) {
       const folded = foldedTo.get(trigger.id);
-      if (folded !== undefined) return folded;
+      if (folded !== undefined) {
+        return folded;
+      }
       if (
         visibleRows.has(trigger.id) &&
         anchors.has(trigger.id) &&
         trigger.author !== "agent"
-      )
+      ) {
         return trigger.id;
+      }
     }
     if (root !== undefined) {
       if (isCaptainOutcome(root)) {
@@ -219,13 +261,16 @@ export function indexInserts(messages: MessageView[]) {
         return (opId ? proposalByOpId.get(opId) : undefined) ?? message.id;
       }
       const folded = foldedTo.get(root.id);
-      if (folded !== undefined) return folded;
+      if (folded !== undefined) {
+        return folded;
+      }
       if (
         visibleRows.has(root.id) &&
         anchors.has(root.id) &&
         root.author !== "agent"
-      )
+      ) {
         return root.id;
+      }
     }
     return message.id;
   };
@@ -237,18 +282,22 @@ export function indexInserts(messages: MessageView[]) {
       message.kind !== "message" ||
       isTaskRunReply(message) ||
       message.data.taskReport === true
-    )
+    ) {
       return undefined;
+    }
     const role = message.data.taskRole;
-    if (typeof role === "string" && role !== "executor") return undefined;
+    if (typeof role === "string" && role !== "executor") {
+      return undefined;
+    }
     if (
       message.data.into !== undefined ||
       message.data.joined !== undefined ||
       message.data.woke !== undefined ||
       message.data.delivery !== undefined ||
       message.text.startsWith("[Worker #")
-    )
+    ) {
       return undefined;
+    }
 
     // 1. Explicit host link written by executor `comment_task`.
     if (typeof message.data.progressForReplyId === "string") {
@@ -257,18 +306,25 @@ export function indexInserts(messages: MessageView[]) {
         reply !== undefined &&
         isTaskRunReply(reply) &&
         reply.seq < message.seq
-      )
+      ) {
         return reply;
+      }
     }
     if (typeof message.data.progressForRunId === "string") {
       const reply = taskReplyByRunId.get(message.data.progressForRunId);
-      if (reply !== undefined && reply.seq < message.seq) return reply;
+      if (reply !== undefined && reply.seq < message.seq) {
+        return reply;
+      }
     }
 
     // 2. Legacy mid-run executor progress note without explicit `progressForRunId`.
-    if (!isLegacyTaskComment(message) || !message.agentId) return undefined;
+    if (!isLegacyTaskComment(message) || !message.agentId) {
+      return undefined;
+    }
     const reply = lastTaskReplyByAgent.get(message.agentId);
-    if (reply === undefined || reply.seq >= message.seq) return undefined;
+    if (reply === undefined || reply.seq >= message.seq) {
+      return undefined;
+    }
     const executing =
       (reply.status === "working" ||
         reply.status === "waiting_for_input" ||
@@ -278,17 +334,24 @@ export function indexInserts(messages: MessageView[]) {
       (maxJoinedSeqByReply.get(reply.id) ?? -1) > message.seq;
     const withinRunWindow =
       reply.updatedAt > 0 && message.createdAt <= reply.updatedAt;
-    if (!executing && !beforeLaterSteer && !withinRunWindow) return undefined;
+    if (!executing && !beforeLaterSteer && !withinRunWindow) {
+      return undefined;
+    }
     return reply;
   };
   const resolveJoinedTarget = (message: MessageView): string | undefined => {
-    if (!canSteer(message)) return undefined;
+    if (!canSteer(message)) {
+      return undefined;
+    }
     const joined = stringList(message.data.joined);
     const joinedReplies = joinedRepliesOf(message);
     const woke = stringList(message.data.woke);
-    if (woke.length > 0) return undefined;
-    if (joined.length === 0 && Object.keys(joinedReplies).length === 0)
+    if (woke.length > 0) {
       return undefined;
+    }
+    if (joined.length === 0 && Object.keys(joinedReplies).length === 0) {
+      return undefined;
+    }
     let latest: MessageView | undefined;
     for (const replyId of Object.values(joinedReplies)) {
       const reply = byId.get(replyId);
@@ -298,8 +361,9 @@ export function indexInserts(messages: MessageView[]) {
         reply.author === "agent" &&
         reply.kind === "message" &&
         (latest === undefined || reply.seq > latest.seq)
-      )
+      ) {
         latest = reply;
+      }
     }
     if (latest === undefined) {
       for (const agentId of joined) {
@@ -309,28 +373,40 @@ export function indexInserts(messages: MessageView[]) {
           reply !== undefined &&
           reply.id !== message.id &&
           (latest === undefined || reply.seq > latest.seq)
-        )
+        ) {
           latest = reply;
+        }
       }
     }
-    if (latest === undefined) return undefined;
+    if (latest === undefined) {
+      return undefined;
+    }
     const anchor = resolveReplyAnchor(latest);
     return anchor !== message.id && anchors.has(anchor) ? anchor : undefined;
   };
   const resolveLegacyTaskSteer = (message: MessageView): string | undefined => {
-    if (!isLegacyTaskComment(message)) return undefined;
-    if (message.data.taskRole === "executor") return undefined;
+    if (!isLegacyTaskComment(message)) {
+      return undefined;
+    }
+    if (message.data.taskRole === "executor") {
+      return undefined;
+    }
     let latest: MessageView | undefined;
     for (const reply of lastTaskReplyByAgent.values()) {
       if (
         !reply.agentId ||
         reply.agentId === message.agentId ||
         reply.seq >= message.seq
-      )
+      ) {
         continue;
-      if (latest === undefined || reply.seq > latest.seq) latest = reply;
+      }
+      if (latest === undefined || reply.seq > latest.seq) {
+        latest = reply;
+      }
     }
-    if (latest === undefined || !latest.agentId) return undefined;
+    if (latest === undefined || !latest.agentId) {
+      return undefined;
+    }
     const executing =
       (latest.status === "working" ||
         latest.status === "waiting_for_input" ||
@@ -357,17 +433,22 @@ export function indexInserts(messages: MessageView[]) {
         provenBySavedSteers = true;
       }
     }
-    if (!executing && !provenByLaterJoin && !provenBySavedSteers)
+    if (!executing && !provenByLaterJoin && !provenBySavedSteers) {
       return undefined;
+    }
     const anchor = resolveReplyAnchor(latest);
-    if (anchor === message.id || !anchors.has(anchor)) return undefined;
+    if (anchor === message.id || !anchors.has(anchor)) {
+      return undefined;
+    }
     inferredAgents.set(message.id, [latest.agentId]);
     return anchor;
   };
   const rows: MessageView[] = [];
   for (const message of messages) {
     // Written for the agent that drafted the task to read: not shown.
-    if (message.data.event === "task_draft_decided") continue;
+    if (message.data.event === "task_draft_decided") {
+      continue;
+    }
     const progressReply = resolveProgressTarget(message);
     if (progressReply !== undefined) {
       foldedProgress.add(message.id);
@@ -410,9 +491,13 @@ export function indexInserts(messages: MessageView[]) {
   const bubble = new Map<string, MessageView[]>();
   const steerAgents = (message: MessageView): string[] | undefined => {
     const joined = stringList(message.data.joined);
-    if (joined.length > 0) return joined;
+    if (joined.length > 0) {
+      return joined;
+    }
     const inferred = inferredAgents.get(message.id);
-    if (inferred !== undefined) return inferred;
+    if (inferred !== undefined) {
+      return inferred;
+    }
     return message.mentions.length > 0 ? message.mentions : undefined;
   };
   const preferReply = (
@@ -422,8 +507,12 @@ export function indexInserts(messages: MessageView[]) {
   ): MessageView => {
     const currentPrior = current.seq < insertSeq;
     const nextPrior = next.seq < insertSeq;
-    if (nextPrior !== currentPrior) return nextPrior ? next : current;
-    if (nextPrior) return next.seq > current.seq ? next : current;
+    if (nextPrior !== currentPrior) {
+      return nextPrior ? next : current;
+    }
+    if (nextPrior) {
+      return next.seq > current.seq ? next : current;
+    }
     return next.seq < current.seq ? next : current;
   };
   for (const [anchorId, list] of additions) {
@@ -451,14 +540,20 @@ export function indexInserts(messages: MessageView[]) {
             reply.author !== "agent" ||
             reply.kind !== "message" ||
             foldedProgress.has(reply.id)
-          )
+          ) {
             continue;
-          if (hasTaskRuns && isTaskCommentOnly(reply)) continue;
-          if (agents !== undefined && !agents.includes(reply.agentId ?? ""))
+          }
+          if (hasTaskRuns && isTaskCommentOnly(reply)) {
             continue;
+          }
+          if (agents !== undefined && !agents.includes(reply.agentId ?? "")) {
+            continue;
+          }
           const anchored =
             reply.id === anchorId || resolveReplyAnchor(reply) === anchorId;
-          if (!anchored) continue;
+          if (!anchored) {
+            continue;
+          }
           const key = reply.agentId ?? reply.id;
           const current = chosen.get(key);
           chosen.set(
@@ -479,12 +574,18 @@ export function indexInserts(messages: MessageView[]) {
         processInserts.set(reply.id, bucket);
       }
     }
-    if (kept.length > 0) bubble.set(anchorId, kept);
+    if (kept.length > 0) {
+      bubble.set(anchorId, kept);
+    }
   }
-  const bySeq = (a: MessageView, b: MessageView) =>
+  const bySeq = (a: MessageView, b: MessageView): number =>
     a.seq - b.seq || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  for (const list of processInserts.values()) list.sort(bySeq);
-  for (const list of processProgress.values()) list.sort(bySeq);
+  for (const list of processInserts.values()) {
+    list.sort(bySeq);
+  }
+  for (const list of processProgress.values()) {
+    list.sort(bySeq);
+  }
   const recipients = new Map<string, string[]>();
   for (const message of rows) {
     if (
@@ -495,7 +596,9 @@ export function indexInserts(messages: MessageView[]) {
     ) {
       const anchorId = resolveReplyAnchor(message);
       const ids = recipients.get(anchorId) ?? [];
-      if (!ids.includes(message.agentId)) ids.push(message.agentId);
+      if (!ids.includes(message.agentId)) {
+        ids.push(message.agentId);
+      }
       recipients.set(anchorId, ids);
     }
   }
@@ -572,7 +675,9 @@ function InsertBody(props: {
   const targets = signal(props.initialRecipients);
   effect(() => {
     const live = props.recipients();
-    if (live.length) targets.set(live);
+    if (live.length) {
+      targets.set(live);
+    }
   });
   const limits = limit();
   const out = serialize();
@@ -588,17 +693,19 @@ function InsertBody(props: {
     ],
   });
   editor.onChange(() => error.set(""));
-  async function send() {
+  async function send(): Promise<void> {
     if (
       out.state().blank ||
       limits.tooLong() ||
       sending() ||
       host.state().status !== "open"
-    )
+    ) {
       return;
+    }
     const sent = out.read();
-    if (attempt?.text !== sent.text)
+    if (attempt?.text !== sent.text) {
       attempt = { text: sent.text, id: crypto.randomUUID() };
+    }
     sending.set(true);
     error.set("");
     try {
@@ -617,7 +724,9 @@ function InsertBody(props: {
       );
       editor.clear();
       attempt = undefined;
-      if (result.message.data.into !== props.message.id) props.onLate();
+      if (result.message.data.into !== props.message.id) {
+        props.onLate();
+      }
       props.onClose();
     } catch (cause) {
       error.set(problemText(cause));
@@ -625,11 +734,11 @@ function InsertBody(props: {
       sending.set(false);
     }
   }
-  const names = () =>
+  const names = (): string =>
     targets()
       .map((id) => host.agent(id)?.name ?? id)
       .join(", ");
-  const canSend = () =>
+  const canSend = (): boolean =>
     !out.state().blank && !limits.tooLong() && host.state().status === "open";
   return (
     <View testID="insert-popover" style={{ width: popoverWidth }}>

@@ -35,8 +35,9 @@ test("a project's chat opens on its Leader, and `@` names every agent of the pro
 
   await app.type(input, "@");
   await app.waitFor("role:listbox");
-  for (const offered of ["Ada", "Bo", "Cyrus"])
+  for (const offered of ["Ada", "Bo", "Cyrus"]) {
     expect(app.shows(`label:Mention ${offered}`)).toBe(true);
+  }
   // Captain is the host's own: not someone a project's chat can name.
   expect(app.shows("label:Mention Captain")).toBe(false);
   // Only the picker spells out the location. The chip keeps Bo's name.

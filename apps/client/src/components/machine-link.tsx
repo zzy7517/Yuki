@@ -9,7 +9,7 @@ import { useHost } from "../services/host";
 import { sshNeverUp, sshUp, useSshHosts } from "../services/ssh-hosts";
 
 /** The link to an SSH machine, for what runs there: down, and getting back or not. */
-interface MachineLink {
+export interface MachineLink {
   host: SshHostView;
   /** The host is bringing the connection back by itself (its ladder of retries). */
   reconnecting: boolean;
@@ -27,7 +27,9 @@ export function machineLinkOf(
   const one = machineId
     ? hosts.find((host) => host.machineId === machineId)
     : undefined;
-  if (!one || sshUp(one)) return undefined;
+  if (!one || sshUp(one)) {
+    return undefined;
+  }
   // A first connection being tried again is not a link that dropped and is coming back: the way
   // to connect it is offered, as for one that is not connected.
   return {
@@ -42,22 +44,26 @@ type MachineLinkWhat = "run" | "wait" | "talk" | "work" | "form";
 /** What is said of the link, by what goes on there: a task's run, one waiting to begin, or a conversation's agents. */
 function machineLinkText(link: MachineLink, what: MachineLinkWhat): string {
   const machine = link.host.name;
-  if (what === "wait")
+  if (what === "wait") {
     return link.reconnecting
       ? uiText("linkReconnectingWait", { machine })
       : uiText("linkDownWait", { machine });
-  if (what === "work")
+  }
+  if (what === "work") {
     return link.reconnecting
       ? uiText("linkReconnectingWork", { machine })
       : uiText("linkDownWork", { machine });
-  if (what === "form")
+  }
+  if (what === "form") {
     return link.reconnecting
       ? uiText("linkReconnectingForm", { machine })
       : uiText("linkDownForm", { machine });
-  if (link.reconnecting)
+  }
+  if (link.reconnecting) {
     return what === "run"
       ? uiText("linkReconnectingRun", { machine })
       : uiText("linkReconnectingTalk", { machine });
+  }
   return what === "run"
     ? uiText("linkDownRun", { machine })
     : uiText("linkDownTalk", { machine });
@@ -74,7 +80,7 @@ export function MachineLinkNote(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const link = () => props.link;
+  const link = (): MachineLink => props.link;
   return (
     <View
       role="alert"
@@ -121,8 +127,10 @@ export function ConnectMachineButton(props: {
 }) {
   const host = useHost();
   const sshHosts = useSshHosts();
-  const link = () => {
-    if (!props.machineId) return undefined;
+  const link = (): MachineLink | undefined => {
+    if (!props.machineId) {
+      return undefined;
+    }
     const one = machineLinkOf(sshHosts(), props.machineId);
     return one && !one.reconnecting && host.can("sshHosts.connect")
       ? one

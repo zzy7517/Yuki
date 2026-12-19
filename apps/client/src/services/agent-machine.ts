@@ -28,12 +28,14 @@ export function onlyOnMachineNote(
   machines: readonly Pick<MachineView, "id" | "name" | "kind">[],
 ): string | undefined {
   const primaryId = machines.find((machine) => machine.kind === "primary")?.id;
-  if (agentAllowedOnMachine(agent, targetMachineId, primaryId))
+  if (agentAllowedOnMachine(agent, targetMachineId, primaryId)) {
     return undefined;
+  }
   const id = machineOfAgent(agent, primaryId);
   const label = machines.find((machine) => machine.id === id)?.name ?? id;
-  if (label === undefined)
+  if (label === undefined) {
     return localizedText("Pinned to another machine", "固定在其他机器");
+  }
   return localizedText(`Only on ${label}`, `仅限 ${label}`);
 }
 
@@ -100,7 +102,9 @@ export function pickAgentForMachine<T extends NamedAgentRef>(
   const sorted = agentsForMachine(agents, machineId, primaryId);
   if (rememberedId) {
     const found = sorted.find((agent) => agent.id === rememberedId);
-    if (found) return found;
+    if (found) {
+      return found;
+    }
   }
   return sorted[0];
 }

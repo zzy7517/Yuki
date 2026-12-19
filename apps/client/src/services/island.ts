@@ -50,7 +50,9 @@ const phraseKeys = {
   chats: "islandUnreadChats",
 } as const satisfies Record<IslandPhase, string>;
 
-export function islandPhraseKey(phase: IslandPhase) {
+export function islandPhraseKey(
+  phase: IslandPhase,
+): "islandUnreadTasks" | "islandUnreadChats" {
   return phraseKeys[phase];
 }
 
@@ -59,7 +61,9 @@ const groupKeys = {
   chats: "islandUnreadChatHeading",
 } as const satisfies Record<IslandPhase, string>;
 
-export function islandGroupKey(phase: IslandPhase) {
+export function islandGroupKey(
+  phase: IslandPhase,
+): "islandUnreadTaskHeading" | "islandUnreadChatHeading" {
   return groupKeys[phase];
 }
 
@@ -68,7 +72,9 @@ const kindKeys = {
   chat: "islandKindChat",
 } as const satisfies Record<IslandKind, string>;
 
-export function islandKindKey(kind: IslandKind) {
+export function islandKindKey(
+  kind: IslandKind,
+): "islandKindTask" | "islandKindChat" {
   return kindKeys[kind];
 }
 
@@ -85,7 +91,9 @@ function unreadTasks(
   const seen = new Set<string>();
   const rows: IslandRow[] = [];
   for (const item of selectOpenRows(inbox, now)) {
-    if (!item.unread || !item.taskId || seen.has(item.taskId)) continue;
+    if (!item.unread || !item.taskId || seen.has(item.taskId)) {
+      continue;
+    }
     seen.add(item.taskId);
     rows.push({
       id: `task:${item.taskId}`,
@@ -134,8 +142,10 @@ export function islandView(input: {
   now: number;
 }): IslandView | undefined {
   const groups: IslandGroup[] = [];
-  const add = (phase: IslandPhase, rows: readonly IslandRow[]) => {
-    if (!rows.length) return;
+  const add = (phase: IslandPhase, rows: readonly IslandRow[]): void => {
+    if (!rows.length) {
+      return;
+    }
     groups.push({
       phase,
       count: rows.length,
@@ -145,7 +155,9 @@ export function islandView(input: {
   add("tasks", unreadTasks(input.inbox, input.now));
   add("chats", unreadChats(input.conversations));
   const [lead] = groups;
-  if (!lead) return undefined;
+  if (!lead) {
+    return undefined;
+  }
   return {
     lead,
     groups,

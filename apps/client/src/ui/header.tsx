@@ -44,21 +44,23 @@ export function Header(props: {
   backIconSize?: number;
   children?: JSX.Element;
   onBack?: () => void;
-}) {
+}): JSX.Element {
   const color = colors();
   const chrome = WindowChrome();
   const picker = pickerTarget("Header", "apps/client/src/ui/header.tsx");
-  const phone = () => props.layout === "phone";
-  const drag = () => !phone() && !props.dialog && chrome().drag;
-  const extraLeft = () =>
+  const phone = (): boolean => props.layout === "phone";
+  const drag = (): boolean => !phone() && !props.dialog && chrome().drag;
+  const extraLeft = (): number =>
     !phone() && !props.dialog ? chrome().headerLeftInset : 0;
-  const back = () => props.onBack !== undefined;
+  const back = (): boolean => props.onBack !== undefined;
   // A phone top bar: 8pt insets around 40pt buttons, a `body` semibold title.
-  const phoneBar = () => phone() && !props.compact && !props.dialog;
-  const fallbackInset = () =>
+  const phoneBar = (): boolean => phone() && !props.compact && !props.dialog;
+  const fallbackInset = (): 16 | 8 | 24 =>
     phone() ? (back() ? space[8] : space[16]) : space[24];
-  const paddingLeft = () => {
-    if (phone() && back()) return props.compact ? 0 : space[8];
+  const paddingLeft = (): number => {
+    if (phone() && back()) {
+      return props.compact ? 0 : space[8];
+    }
     const base = props.inset ?? fallbackInset();
     return extraLeft() > 0 ? Math.max(base, extraLeft()) : base;
   };

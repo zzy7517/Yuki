@@ -68,13 +68,13 @@ export function SshHostForm(props: {
   onClose: () => void;
   /** The host that was added, or saved as changed. */
   onSaved?: (host: SshHostView) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const keeps = useSshConnections();
   const c = colors();
   const type = textFaces();
-  const phone = () => props.phone;
-  const editing = () => props.editing;
+  const phone = (): boolean => props.phone;
+  const editing = (): SshHostView | undefined => props.editing;
   const page = signal<"form" | "config">("form");
   const name = signal(props.editing?.name ?? "");
   const target = signal(props.editing?.host ?? "");
@@ -104,8 +104,8 @@ export function SshHostForm(props: {
     alive = false;
   });
 
-  const portNumber = () => Number(port().trim());
-  const portOk = () =>
+  const portNumber = (): number => Number(port().trim());
+  const portOk = (): boolean =>
     /^\d+$/.test(port().trim()) && portNumber() >= 1 && portNumber() <= 65535;
   const hostField = createFieldValidation(() =>
     target().trim() ? undefined : uiText("sshHostRequired"),
@@ -113,16 +113,21 @@ export function SshHostForm(props: {
   const portField = createFieldValidation(() =>
     portOk() ? undefined : uiText("sshPortRange"),
   );
-  const valid = () => hostField.valid() && portField.valid();
+  const valid = (): boolean => hostField.valid() && portField.valid();
   /** X, Esc or the backdrop: from the alias picker that is Back, elsewhere it closes. */
-  const close = () => {
-    if (busy()) return;
-    if (page() === "config") page.set("form");
-    else props.onClose();
+  const close = (): void => {
+    if (busy()) {
+      return;
+    }
+    if (page() === "config") {
+      page.set("form");
+    } else {
+      props.onClose();
+    }
   };
 
   /** The aliases of ~/.ssh/config, read when the picker is opened (never before, as opening the form is no reason to run `ssh -G` over them). */
-  async function readConfig() {
+  async function readConfig(): Promise<void> {
     if (!host.can("sshHosts.configHosts")) {
       config.set([]);
       return;
@@ -131,15 +136,21 @@ export function SshHostForm(props: {
     const result = await host.action(() =>
       host.call<SshHostResults["configHosts"]>("sshHosts", "configHosts", {}),
     );
-    if (alive) config.set(result?.hosts ?? null);
+    if (alive) {
+      config.set(result?.hosts ?? null);
+    }
   }
   effect(() => {
-    if (page() === "config" && config() === undefined) void readConfig();
+    if (page() === "config" && config() === undefined) {
+      void readConfig();
+    }
   });
 
   /** An alias as `ssh -G` resolves it fills the form in. The identity file is left empty, so that every key the config names for the alias is offered, as orca's form does. */
-  async function fill(alias: string) {
-    if (busy()) return;
+  async function fill(alias: string): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     failure.set(undefined);
     try {
@@ -154,11 +165,14 @@ export function SshHostForm(props: {
       port.set(String(resolved.port));
       proxyCommand.set(resolved.proxyCommand);
       jumpHost.set(resolved.jumpHost);
-      if (resolved.proxyCommand !== "" || resolved.jumpHost !== "")
+      if (resolved.proxyCommand !== "" || resolved.jumpHost !== "") {
         advanced.set(true);
+      }
       identityFile.set("");
       configKeys.set(resolved.identityFiles);
-      if (name().trim() === "") name.set(resolved.alias);
+      if (name().trim() === "") {
+        name.set(resolved.alias);
+      }
       page.set("form");
       showToast({ title: uiText("sshConfigFilled", { alias }) });
     } catch (problem) {
@@ -170,11 +184,13 @@ export function SshHostForm(props: {
   }
 
   /** Every alias not added yet, as the config describes them. */
-  async function importAll() {
+  async function importAll(): Promise<void> {
     const aliases = (config() ?? [])
       .filter((one) => !one.alreadyAdded)
       .map((one) => one.alias);
-    if (aliases.length === 0 || busy()) return;
+    if (aliases.length === 0 || busy()) {
+      return;
+    }
     busy.set(true);
     failure.set(undefined);
     try {
@@ -198,11 +214,15 @@ export function SshHostForm(props: {
     }
   }
 
-  async function save() {
-    if (busy()) return;
+  async function save(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     hostField.reveal();
     portField.reveal();
-    if (!valid()) return;
+    if (!valid()) {
+      return;
+    }
     busy.set(true);
     failure.set(undefined);
     // A user or a port typed with the host fills the field left as it was (orca's form).
@@ -272,9 +292,9 @@ export function SshHostForm(props: {
   /** A field's share of a row off a phone; the whole width on one. */
   const cell = (share: number): ViewStyle =>
     phone() ? { width: "100%" } : { flex: share, minWidth: 0 };
-  const notAdded = () =>
+  const notAdded = (): number =>
     (config() ?? []).filter((one) => !one.alreadyAdded).length;
-  const aliases = () => {
+  const aliases = (): SshConfigHostView[] => {
     const words = filter().trim().toLowerCase();
     const all = config() ?? [];
     return words
@@ -285,20 +305,20 @@ export function SshHostForm(props: {
         )
       : all;
   };
-  const addressOf = (one: SshConfigHostView) =>
+  const addressOf = (one: SshConfigHostView): string =>
     `${one.username ? `${one.username}@` : ""}${one.hostname}:${one.port}`;
-  const title = () =>
+  const title = (): string =>
     page() === "config"
       ? uiText("sshConfigPickerTitle")
       : uiText(editing() ? "sshHostEditTitle" : "sshHostAddTitle");
-  const canFill = () =>
+  const canFill = (): boolean =>
     !editing() &&
     host.can("sshHosts.configHosts") &&
     host.can("sshHosts.resolveConfigHost");
-  const size = () => (phone() ? control.touch : control.md);
+  const size = (): 28 | 44 => (phone() ? control.touch : control.md);
 
   /** The way to the config's aliases, at the footer's left. */
-  const fillButton = () => (
+  const fillButton = (): JSX.Element => (
     <Button
       label={uiText("sshFromConfigPicker")}
       tone="ghost"
@@ -317,7 +337,7 @@ export function SshHostForm(props: {
     />
   );
 
-  const picker = () => (
+  const picker = (): JSX.Element => (
     <>
       <SmoothScroll style={grow} scrollbar={false}>
         <View
@@ -390,13 +410,15 @@ export function SshHostForm(props: {
             none is to be pressed. */}
         <Each of={aliases()} key={(one) => one.alias}>
           {(one, index) => {
-            const closed = () => one().alreadyAdded || busy();
+            const closed = (): boolean => one().alreadyAdded || busy();
             return (
               <View
                 role="button"
                 accessibilityLabel={one().alias}
                 accessibilityState={{ disabled: closed() }}
-                onPress={closed() ? undefined : () => void fill(one().alias)}
+                onPress={
+                  closed() ? undefined : (): undefined => void fill(one().alias)
+                }
                 hoverStyle={
                   closed() ? undefined : { backgroundColor: c().selected }
                 }
@@ -482,7 +504,7 @@ export function SshHostForm(props: {
     </>
   );
 
-  const form = () => (
+  const form = (): JSX.Element => (
     <>
       <SmoothScroll style={grow} scrollbar={false}>
         <View

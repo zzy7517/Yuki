@@ -3,9 +3,10 @@ import type { DictationInput, DictationReply } from "@eta/client-contracts";
 import { MAX_DICTATION_BYTES } from "@eta/client-contracts";
 
 /** A single mono PCM16 WAV, bounded before base64 transport across SSH. */
-export function validRecording(data: string) {
-  if (!data || data.length > Math.ceil(MAX_DICTATION_BYTES / 3) * 4)
+export function validRecording(data: string): boolean {
+  if (!data || data.length > Math.ceil(MAX_DICTATION_BYTES / 3) * 4) {
     return false;
+  }
   const wav = Buffer.from(data, "base64");
   return (
     wav.length >= 46 &&
@@ -33,13 +34,19 @@ export async function dictate(
   input: DictationInput,
 ): Promise<DictationReply> {
   const speech = runtime.dictation;
-  if (!speech) return { kind: "unsupported", reason: "Dictation unavailable" };
+  if (!speech) {
+    return { kind: "unsupported", reason: "Dictation unavailable" };
+  }
   const found = await runtime.installation?.();
-  if (found?.kind !== "available")
+  if (found?.kind !== "available") {
     return { kind: "unsupported", reason: "Runtime unavailable" };
-  if (input.kind === "sources") return speech.sources(found, { cwd });
-  if (!validRecording(input.data))
+  }
+  if (input.kind === "sources") {
+    return speech.sources(found, { cwd });
+  }
+  if (!validRecording(input.data)) {
     return { kind: "unavailable", code: "invalid_audio" };
+  }
   return speech.transcribe(found, {
     cwd,
     source: { id: input.id, location: input.location },

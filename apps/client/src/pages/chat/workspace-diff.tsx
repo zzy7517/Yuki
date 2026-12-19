@@ -66,8 +66,12 @@ export function rowsOfHunk(hunk: WorkspaceDiffHunk): Row[] {
       sign: line.kind === "context" ? "" : line.kind === "add" ? "+" : "-",
       text: line.text,
     };
-    if (line.kind !== "add") old += 1;
-    if (line.kind !== "del") fresh += 1;
+    if (line.kind !== "add") {
+      old += 1;
+    }
+    if (line.kind !== "del") {
+      fresh += 1;
+    }
     return row;
   });
 }
@@ -83,7 +87,7 @@ function Line(props: {
   testID: string;
   wrap?: boolean;
   side?: "old" | "new";
-}) {
+}): JSX.Element {
   const c = colors();
   const line = props.line;
   const added = line.sign === "+";
@@ -138,7 +142,7 @@ function Line(props: {
 }
 
 /** A note under what is shown: that there is more of it. */
-function More(props: { text: string }) {
+function More(props: { text: string }): JSX.Element {
   return (
     <Label
       variant="caption"
@@ -151,7 +155,23 @@ function More(props: { text: string }) {
 }
 
 /** Each run of additions/deletions is one navigation stop, even inside a single Git hunk. */
-export function reviewRows(view: WorkspaceDiffView, split: boolean) {
+export function reviewRows(
+  view: WorkspaceDiffView,
+  split: boolean,
+): {
+  hunks: {
+    heading: string;
+    pairs: {
+      left?: Row;
+      right?: Row;
+      target: number;
+      stop: number;
+      anchor: boolean;
+      index: number;
+    }[];
+  }[];
+  count: number;
+} {
   type Pair = {
     left?: Row;
     right?: Row;
@@ -183,7 +203,9 @@ export function reviewRows(view: WorkspaceDiffView, split: boolean) {
       }
       stop++;
       let end = i + 1;
-      while (end < rows.length && rows[end]!.sign) end++;
+      while (end < rows.length && rows[end]!.sign) {
+        end++;
+      }
       const block = rows.slice(i, end);
       const old = block.filter((r) => r.sign === "-");
       const fresh = block.filter((r) => r.sign === "+");
@@ -213,23 +235,26 @@ const splitAt = 520;
 export function WorkspaceDiff(props: {
   view: WorkspaceDiffView;
   state: WorkspaceState;
-}) {
+}): JSX.Element {
   const { state, view } = props;
   const c = colors();
   const width = signal(0);
-  const wide = () => width() >= splitAt;
-  const mode = () =>
+  const wide = (): boolean => width() >= splitAt;
+  const mode = (): "normal" | "wrap" | "split" =>
     wide() && state.split() ? "split" : state.wrap() ? "wrap" : "normal";
-  const deleted = () =>
+  const deleted = (): boolean =>
     view.change === "deleted" ||
     state.activeStatus()?.changes.find((one) => one.path === view.path)
       ?.change === "deleted";
   const unified = reviewRows(view, false);
   const { count } = unified;
-  const current = () => Math.min(state.change(), Math.max(0, count - 1));
+  const current = (): number =>
+    Math.min(state.change(), Math.max(0, count - 1));
   const jump = signal(0);
-  function go(to: number) {
-    if (!count) return;
+  function go(to: number): void {
+    if (!count) {
+      return;
+    }
     state.change.set((to + count) % count);
     jump.update((n) => n + 1);
   }
@@ -237,7 +262,7 @@ export function WorkspaceDiff(props: {
     f7: () => go(current() + 1),
     "shift+f7": () => go(current() - 1),
   });
-  function Rows(options: { mode: string }) {
+  function Rows(options: { mode: string }): JSX.Element {
     const split = options.mode === "split";
     const wrap = options.mode !== "normal";
     const { hunks } = split ? reviewRows(view, true) : unified;
@@ -245,16 +270,19 @@ export function WorkspaceDiff(props: {
     let origin: ViewRef | undefined;
     const marks = new Map<number, ViewRef>();
     let turn = 0;
-    async function reveal() {
+    async function reveal(): Promise<void> {
       const mine = ++turn;
       const mark = marks.get(current());
-      if (!origin || !scroll || !mark) return;
+      if (!origin || !scroll || !mark) {
+        return;
+      }
       const [start, at] = await Promise.all([origin.measure(), mark.measure()]);
-      if (mine === turn && start && at)
+      if (mine === turn && start && at) {
         scroll.scrollTo({
           y: Math.max(0, at.pagePosition.y - start.pagePosition.y - space[40]),
           animated: false,
         });
+      }
     }
     effect(() => {
       jump();
@@ -264,7 +292,7 @@ export function WorkspaceDiff(props: {
         clearTimeout(timer);
       });
     });
-    const body = () => (
+    const body = (): JSX.Element => (
       <View
         ref={(node) => {
           origin = node;
@@ -296,12 +324,14 @@ export function WorkspaceDiff(props: {
                 {(pair) => (
                   <View
                     ref={(node) => {
-                      if (pair().anchor) marks.set(pair().stop, node);
+                      if (pair().anchor) {
+                        marks.set(pair().stop, node);
+                      }
                     }}
                     onPress={
                       deleted() || view.binary
                         ? undefined
-                        : () => {
+                        : (): void => {
                             state.change.set(Math.max(0, pair().stop));
                             void state.edit(view.path, pair().target);
                           }
@@ -365,7 +395,7 @@ export function WorkspaceDiff(props: {
     );
     // A gesture over a line must reach the vertical scroller first, including when
     // the horizontal range is zero. Let the outer viewport handle wide code.
-    const vertical = () => (
+    const vertical = (): JSX.Element => (
       <SmoothScroll
         ref={(node) => {
           scroll = node;
@@ -498,7 +528,7 @@ export function WorkspaceDiff(props: {
 }
 
 /** One file's words, each with its line number in the old column. */
-export function WorkspaceFile(props: { file: WorkspaceFileView }) {
+export function WorkspaceFile(props: { file: WorkspaceFileView }): JSX.Element {
   const file = props.file;
   return (
     <Scroll horizontal style={{ ...grow, minHeight: 0 }}>
@@ -530,7 +560,7 @@ export function WorkspaceFile(props: { file: WorkspaceFileView }) {
 }
 
 /** The `+N −M` of a diff, as its header shows them. */
-export function DiffCounts(props: { view: WorkspaceDiffView }) {
+export function DiffCounts(props: { view: WorkspaceDiffView }): JSX.Element {
   const counts = countsOf(props.view);
   return (
     <View style={{ ...row, gap: space[8], flexShrink: 0 }}>

@@ -115,7 +115,9 @@ function Fixture() {
     },
   }));
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
-    if (action === "runtimes") return { runtimes } as T;
+    if (action === "runtimes") {
+      return { runtimes } as T;
+    }
     log.push(`${target}.${action} ${JSON.stringify(args ?? {})}`);
     calls.set([...log]);
     return { agent: agents.find((each) => each.id === id) } as T;

@@ -25,10 +25,13 @@ export function setParentOpen(id: string, open: boolean): void {
  * where its parent goes. `revealed` holds the parents shown only because a subtask of theirs is
  * listed, not they themselves: those open, so the subtask that matched is in sight.
  */
-export function taskRoots(listed: BoardTaskView[], all: BoardTaskView[]) {
+export function taskRoots(
+  listed: BoardTaskView[],
+  all: BoardTaskView[],
+): { roots: BoardTaskView[]; revealed: Set<string> } {
   const byId = new Map(all.map((task) => [task.id, task]));
   const ids = new Set(listed.map((task) => task.id));
-  const parentOf = (task: BoardTaskView) => {
+  const parentOf = (task: BoardTaskView): BoardTaskView | undefined => {
     const parent = task.parentId ? byId.get(task.parentId) : undefined;
     return parent && !parent.archivedAt ? parent : undefined;
   };
@@ -37,7 +40,9 @@ export function taskRoots(listed: BoardTaskView[], all: BoardTaskView[]) {
   for (const task of listed) {
     let top = task;
     for (let parent = parentOf(top); parent; parent = parentOf(top)) {
-      if (!ids.has(parent.id)) revealed.add(parent.id);
+      if (!ids.has(parent.id)) {
+        revealed.add(parent.id);
+      }
       top = parent;
     }
     roots.set(top.id, top);
@@ -46,9 +51,12 @@ export function taskRoots(listed: BoardTaskView[], all: BoardTaskView[]) {
 }
 
 /** Every task under `task`, at any depth, cancelled ones left out like the parent's count. */
-function descendants(task: BoardTaskView, all: BoardTaskView[]) {
+function descendants(
+  task: BoardTaskView,
+  all: BoardTaskView[],
+): BoardTaskView[] {
   const found: BoardTaskView[] = [];
-  const visit = (parent: BoardTaskView) => {
+  const visit = (parent: BoardTaskView): void => {
     for (const child of subtasksOf(all, parent)) {
       found.push(child);
       visit(child);
@@ -59,7 +67,10 @@ function descendants(task: BoardTaskView, all: BoardTaskView[]) {
 }
 
 /** When anything in the task's tree last changed: a parent moves when any subtask does. */
-export function latestChange(task: BoardTaskView, all: BoardTaskView[]) {
+export function latestChange(
+  task: BoardTaskView,
+  all: BoardTaskView[],
+): number {
   return Math.max(
     task.updatedAt,
     ...descendants(task, all).map((child) => child.updatedAt),
@@ -70,7 +81,7 @@ export function latestChange(task: BoardTaskView, all: BoardTaskView[]) {
  * How many subtasks under a parent wait on you (in review or blocked), counting only ones that do
  * work themselves: a subtask that is a parent too has its status from these.
  */
-export function needingYou(task: BoardTaskView, all: BoardTaskView[]) {
+export function needingYou(task: BoardTaskView, all: BoardTaskView[]): number {
   return descendants(task, all).filter(
     (child) =>
       !child.subtasks?.total &&
@@ -79,7 +90,7 @@ export function needingYou(task: BoardTaskView, all: BoardTaskView[]) {
 }
 
 /** A row of a folded list: a task, how deep it is, whether it has subtasks and shows them. */
-interface TreeRow {
+export interface TreeRow {
   task: BoardTaskView;
   depth: number;
   parent: boolean;
@@ -93,13 +104,17 @@ export function treeRows(
   all: BoardTaskView[],
 ): TreeRow[] {
   const rows: TreeRow[] = [];
-  const visit = (task: BoardTaskView, depth: number) => {
+  const visit = (task: BoardTaskView, depth: number): void => {
     const children = subtasksOf(all, task);
     const open =
       children.length > 0 && parentOpen(task.id, revealed.has(task.id));
     rows.push({ task, depth, parent: children.length > 0, open });
-    if (open) for (const child of children) visit(child, depth + 1);
+    if (open) {
+      for (const child of children) visit(child, depth + 1);
+    }
   };
-  for (const task of roots) visit(task, 0);
+  for (const task of roots) {
+    visit(task, 0);
+  }
   return rows;
 }

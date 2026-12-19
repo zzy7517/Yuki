@@ -221,9 +221,12 @@ function stringsOf(
   key: string,
 ): string[] {
   const value = input[key];
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || !value.every((one) => typeof one === "string"))
+  if (value === undefined) {
+    return [];
+  }
+  if (!Array.isArray(value) || !value.every((one) => typeof one === "string")) {
     throw new Error(`${key} is a list of task numbers or ids`);
+  }
   return (value as string[])
     .map((one) => one.trim())
     .filter((one) => one !== "");
@@ -273,27 +276,32 @@ export function conversationTools(
       typeof who.conversationId === "function"
         ? who.conversationId()
         : who.conversationId;
-    if (id === null) return undefined;
+    if (id === null) {
+      return undefined;
+    }
     return conversations.get(id);
   };
-  const conversation = () => {
+  const conversation = (): ConversationRecord => {
     const id =
       typeof who.conversationId === "function"
         ? who.conversationId()
         : who.conversationId;
-    if (id === null)
+    if (id === null) {
       throw new Error(
         who.projectId === undefined
           ? "no turn of this session is under way, so there is no chat for this to act in"
           : "this project has no chat yet, so there is nowhere for this to go: it needs a chat of the project",
       );
+    }
     const found = conversations.get(id);
-    if (found === undefined)
+    if (found === undefined) {
       throw new Error("this conversation is gone, so there is nothing to ask");
-    if (found.archived)
+    }
+    if (found.archived) {
       throw new Error(
         "this conversation is archived, so nothing new goes on it",
       );
+    }
     return found;
   };
   /**
@@ -307,10 +315,11 @@ export function conversationTools(
     const found = maybeConversation();
     if (found !== undefined) {
       // As it always was for a chat's tools: an archived chat is read nothing.
-      if (found.archived)
+      if (found.archived) {
         throw new Error(
           "this conversation is archived, so nothing new goes on it",
         );
+      }
       return {
         conversation: found,
         project: deps.projects.get(found.projectId),
@@ -320,10 +329,11 @@ export function conversationTools(
       who.projectId === undefined
         ? undefined
         : deps.projects.get(who.projectId);
-    if (project === undefined)
+    if (project === undefined) {
       throw new Error(
         "no turn of this session is under way, so there is nothing for this to act in",
       );
+    }
     return { conversation: undefined, project };
   };
   const nameOf = (agentId: string): string =>
@@ -363,21 +373,25 @@ export function conversationTools(
       deps.projects.get(wanted) ??
       deps.projects.list().find((one) => one.id === wanted);
     if (byId !== undefined) {
-      if (byId.kind === "agent_home")
+      if (byId.kind === "agent_home") {
         throw new Error(
           "cannot create a task in an agent home directory; call list_projects and pass a code project",
         );
-      if (byId.archived)
+      }
+      if (byId.archived) {
         throw new Error(
           `project "${byId.name}" (${byId.id}) is archived; call list_projects to choose an active project`,
         );
+      }
       return byId;
     }
     const lower = wanted.toLowerCase();
     const matches = codeProjects().filter(
       (one) => one.name.toLowerCase() === lower,
     );
-    if (matches.length === 1) return matches[0]!;
+    if (matches.length === 1) {
+      return matches[0]!;
+    }
     if (matches.length > 1) {
       const candidates = matches
         .map((one) => `${one.name} (${one.id}, ${one.primary?.path ?? ""})`)
@@ -407,17 +421,20 @@ export function conversationTools(
       project !== undefined &&
       project.kind !== "agent_home" &&
       project.machineId !== machine
-    )
+    ) {
       return `${deps.machineName(machine)} is where it runs, and this chat works in ${project.name} on ${deps.machineName(project.machineId)}`;
-    if (!isMachineOnline(machine))
+    }
+    if (!isMachineOnline(machine)) {
       return `${deps.machineName(machine)} is offline`;
+    }
     return undefined;
   };
 
-  const ledProjects = () => {
+  const ledProjects = (): ProjectRecord[] | undefined => {
     const at = place();
-    if (at.project?.archived && at.project.leaderAgentId === who.agentId)
+    if (at.project?.archived && at.project.leaderAgentId === who.agentId) {
       throw new Error("The Leader's project is archived");
+    }
     return projectsLedBy(
       {
         agentId: who.agentId,
@@ -428,17 +445,21 @@ export function conversationTools(
       deps.projects.list(),
     );
   };
-  const authorize = (projectId: string | null) => {
+  const authorize = (projectId: string | null): void => {
     const led = ledProjects();
-    if (led && !led.some((one) => one.id === projectId))
+    if (led && !led.some((one) => one.id === projectId)) {
       throw new Error("Outside the projects you lead in this turn");
+    }
   };
-  const inspectionProject = (asked?: string) => {
+  const inspectionProject = (asked?: string): ProjectRecord => {
     const led = ledProjects();
-    if (!led) throw new Error("Repository inspection requires a Leader turn");
+    if (!led) {
+      throw new Error("Repository inspection requires a Leader turn");
+    }
     const project = asked ? resolveProject(asked) : boundProject();
-    if (project?.kind !== "project")
+    if (project?.kind !== "project") {
       throw new Error("Specify the project to inspect");
+    }
     authorize(project.id);
     return project;
   };
@@ -455,7 +476,9 @@ export function conversationTools(
       try {
         place();
         const all = codeProjects();
-        if (all.length === 0) return "This host has no projects.";
+        if (all.length === 0) {
+          return "This host has no projects.";
+        }
         const led = ledProjects();
         const lines = all.map(
           (one) =>
@@ -567,12 +590,18 @@ export function conversationTools(
     const on = (task.waitingOn ?? [])
       .map((one) => `#${one.number} (${one.status})`)
       .join(", ");
-    if (task.queueReason === "task_busy")
+    if (task.queueReason === "task_busy") {
       return "waits for its own earlier run to end";
-    if (task.queueReason === "machine_offline")
+    }
+    if (task.queueReason === "machine_offline") {
       return "waits for its machine to come online";
-    if (on !== "") return `waits for ${on}`;
-    if (task.status === "blocked") return "blocked";
+    }
+    if (on !== "") {
+      return `waits for ${on}`;
+    }
+    if (task.status === "blocked") {
+      return "blocked";
+    }
     return "";
   };
 
@@ -699,34 +728,39 @@ export function conversationTools(
           scope !== "project" &&
           scope !== "leading" &&
           scope !== "all"
-        )
+        ) {
           throw new Error(
             `scope is conversation, project, leading or all, not ${JSON.stringify(scope)}`,
           );
-        if (scope === "conversation" && chatless)
+        }
+        if (scope === "conversation" && chatless) {
           throw new Error(
             "this turn speaks as no chat, so there are no chat's tasks here: use scope project",
           );
+        }
         const view = stringOf(input, "view");
-        if (view !== undefined && view !== "open")
+        if (view !== undefined && view !== "open") {
           throw new Error(
             `view is "open", or left out for the plain list, not ${JSON.stringify(view)}`,
           );
+        }
         const asked = stringOf(input, "assignee")?.trim() ?? "";
         const assignee =
           asked === "" ? undefined : resolveAssignee(asked, agents);
-        if (asked !== "" && assignee === undefined)
+        if (asked !== "" && assignee === undefined) {
           throw new Error(`no agent is ${asked}`);
+        }
         const search = (stringOf(input, "search") ?? "").trim().toLowerCase();
         const status = stringOf(input, "status")?.trim();
         if (
           status !== undefined &&
           status !== "" &&
           !(TASK_STATUSES as readonly string[]).includes(status)
-        )
+        ) {
           throw new Error(
             `status is ${TASK_STATUSES.join(", ")}, not ${JSON.stringify(status)}`,
           );
+        }
         const wantedStatus =
           status === undefined || status === "" ? undefined : status;
         // Explicitly asking for done or cancelled includes closed tasks without needing a second flag.
@@ -734,10 +768,11 @@ export function conversationTools(
           input.include_closed === true ||
           wantedStatus === "done" ||
           wantedStatus === "cancelled";
-        if (view === "open" && includeClosed)
+        if (view === "open" && includeClosed) {
           throw new Error(
             'view "open" lists work that is not finished: leave include_closed out, and do not ask for done or cancelled',
           );
+        }
         const limit = input.limit;
         if (
           limit !== undefined &&
@@ -745,27 +780,30 @@ export function conversationTools(
             !Number.isInteger(limit) ||
             limit < 1 ||
             limit > 100)
-        )
+        ) {
           throw new Error("limit is a whole number from 1 to 100");
+        }
         const cursor = stringOf(input, "cursor")?.trim();
         const after =
           cursor === undefined || cursor === ""
             ? undefined
             : Number(cursor.replace(/^#/, ""));
-        if (after !== undefined && (!Number.isInteger(after) || after < 1))
+        if (after !== undefined && (!Number.isInteger(after) || after < 1)) {
           throw new Error(
             "cursor is the number a page of this list ended with",
           );
+        }
 
         // Whose list this is. A Leader sees whole projects, by the role it has in this turn and
         // no other (`projectsLedBy`): the host says, never the model.
         const led = ledProjects();
-        if (scope === "leading" && led === undefined)
+        if (scope === "leading" && led === undefined) {
           throw new Error(
             at.project?.kind === "project"
               ? `you are not the Leader of "${at.project.name}" in this turn, so there is nothing here for you as a Leader: scope conversation, project or all is what you have`
               : "you are nobody's Leader in this turn: not a project's, and not the global Leader in this chat. Scope conversation or all is what you have",
           );
+        }
         const mine = at.conversation?.projectId ?? at.project?.id;
         const waiting = deps.waitingOnUser;
         // Without the usage briefs: no line here says them, and a Leader pages through them all.
@@ -776,37 +814,49 @@ export function conversationTools(
           usage: false,
         });
         const matching = all.filter((task) => {
-          if (led && !led.some((one) => one.id === task.projectId))
+          if (led && !led.some((one) => one.id === task.projectId)) {
             return false;
+          }
           if (
             scope === "conversation" &&
             task.conversationId !== at.conversation?.id
-          )
+          ) {
             return false;
+          }
           if (
             scope === "project" &&
             !projectsOf(task).some((id) => id === mine)
-          )
+          ) {
             return false;
+          }
           if (
             scope === "leading" &&
             !led!.some((one) => one.id === task.projectId)
-          )
+          ) {
             return false;
+          }
           if (view === "open") {
             // Not finished, and not put away: neither is work under way.
-            if (task.archivedAt != null || standingOf(task) === undefined)
+            if (task.archivedAt != null || standingOf(task) === undefined) {
               return false;
+            }
           } else {
-            if (!includeClosed && task.status === "done") return false;
-            if (!includeClosed && task.status === "cancelled") return false;
+            if (!includeClosed && task.status === "done") {
+              return false;
+            }
+            if (!includeClosed && task.status === "cancelled") {
+              return false;
+            }
           }
-          if (wantedStatus !== undefined && task.status !== wantedStatus)
+          if (wantedStatus !== undefined && task.status !== wantedStatus) {
             return false;
-          if (assignee !== undefined && executorOf(task) !== assignee)
+          }
+          if (assignee !== undefined && executorOf(task) !== assignee) {
             return false;
-          if (search !== "" && !task.title.toLowerCase().includes(search))
+          }
+          if (search !== "" && !task.title.toLowerCase().includes(search)) {
             return false;
+          }
           return true;
         });
         // A page is read newest first by number, which never moves; the first page of a paged
@@ -821,17 +871,21 @@ export function conversationTools(
             : sorted.filter((task) => task.number < after);
         const tasks = rest.slice(0, typeof limit === "number" ? limit : 20);
         if (tasks.length === 0) {
-          if (scope === "project" && isGeneralChat())
+          if (scope === "project" && isGeneralChat()) {
             return 'This chat is not bound to a project; use scope "conversation" or "all".';
-          if (after !== undefined)
+          }
+          if (after !== undefined) {
             return "Nothing comes after that cursor: the list is read to its end.";
+          }
           return "There is no task like that on the board.";
         }
         const more = rest.length - tasks.length;
         const last = tasks[tasks.length - 1]!.number;
         if (view !== "open") {
           const plain = `${tasks.length} task${tasks.length === 1 ? "" : "s"}:\n${tasks.map(line).join("\n")}`;
-          if (more === 0) return plain;
+          if (more === 0) {
+            return plain;
+          }
           return paged
             ? `${plain}\n(${more} more not shown: call again with cursor "${last}" to read on.)`
             : `${plain}\n(${more} more match and are not listed: call again with view "open" to read them page by page.)`;
@@ -909,7 +963,9 @@ export function conversationTools(
   /** The task a name or number stands for, or a refusal naming it. */
   const taskOf = (asked: string) => {
     const task = board.find(asked.trim());
-    if (task === undefined) throw new Error(`no such task: ${asked}`);
+    if (task === undefined) {
+      throw new Error(`no such task: ${asked}`);
+    }
     authorize(task.projectId);
     return task;
   };
@@ -995,13 +1051,16 @@ export function conversationTools(
       try {
         conversation();
         const title = stringOf(input, "title")?.trim() ?? "";
-        if (title === "") throw new Error("a task needs a title");
+        if (title === "") {
+          throw new Error("a task needs a title");
+        }
         const description = proposedDescription(input);
         const asked = stringOf(input, "assignee")?.trim() ?? "";
         const resolved =
           asked === "" ? undefined : resolveAssignee(asked, agents);
-        if (asked !== "" && resolved === undefined)
+        if (asked !== "" && resolved === undefined) {
           throw new Error(`no agent is ${asked}`);
+        }
         const assignee = resolved ?? who.agentId;
         const askedParent = stringOf(input, "parent")?.trim() ?? "";
         const parent = askedParent === "" ? undefined : taskOf(askedParent);
@@ -1015,16 +1074,18 @@ export function conversationTools(
             if (
               parentProjects.length > 0 &&
               !parentProjects.includes(targetProject.id)
-            )
+            ) {
               throw new Error(
                 `#${parent.number} works in another project; omit project for a subtask or pick a parent in ${targetProject.name}`,
               );
+            }
           }
         } else if (parent === undefined && isGeneralChat()) {
-          if (codeProjects().length > 0)
+          if (codeProjects().length > 0) {
             throw new Error(
               "this chat is not bound to a project; call list_projects and ask the user which code project to pass in `project`. Never guess.",
             );
+          }
           throw new Error(
             "this chat is not bound to a project and this host has no code projects yet; add a project before creating a task",
           );
@@ -1039,22 +1100,29 @@ export function conversationTools(
           parent === undefined ? targetProject?.id : undefined,
         );
         const workspace = stringOf(input, "workspace") ?? "worktree";
-        if (workspace !== "worktree" && workspace !== "local")
+        if (workspace !== "worktree" && workspace !== "local") {
           throw new Error(`workspace is worktree or local, not ${workspace}`);
+        }
         const status = stringOf(input, "status") ?? "todo";
-        if (status !== "todo" && status !== "backlog")
+        if (status !== "todo" && status !== "backlog") {
           throw new Error(`status is todo or backlog, not ${status}`);
+        }
         const base = stringOf(input, "base")?.trim();
-        if (base?.startsWith("#") && ledProjects()) taskOf(base);
+        if (base?.startsWith("#") && ledProjects()) {
+          taskOf(base);
+        }
         const seenDeps = new Set<string>();
         const dependsOn: { taskId: string; requireDone: boolean }[] = [];
         for (const askedDep of stringsOf(input, "depends_on")) {
           const task = taskOf(askedDep);
-          if (parent !== undefined && task.id === parent.id)
+          if (parent !== undefined && task.id === parent.id) {
             throw new Error(
               `#${task.number} cannot be both the parent and something this task waits for`,
             );
-          if (seenDeps.has(task.id)) continue;
+          }
+          if (seenDeps.has(task.id)) {
+            continue;
+          }
           seenDeps.add(task.id);
           dependsOn.push({ taskId: task.id, requireDone: false });
         }
@@ -1133,7 +1201,9 @@ export function conversationTools(
         conversation();
         const task = taskOf(stringOf(input, "task") ?? "");
         const body = stringOf(input, "body") ?? "";
-        if (body.trim() === "") throw new Error("a comment needs some text");
+        if (body.trim() === "") {
+          throw new Error("a comment needs some text");
+        }
         const asked = askedDelivery(stringOf(input, "delivery"));
         const archived = archivedNotice.before(task.id);
         const isLeader = ledProjects() !== undefined;
@@ -1154,14 +1224,21 @@ export function conversationTools(
   };
 
   const inboxOf = (): TaskInbox => {
-    if (deps.inbox === undefined) throw new Error("This host has no inbox.");
+    if (deps.inbox === undefined) {
+      throw new Error("This host has no inbox.");
+    }
     return deps.inbox;
   };
 
   const visibleInbox = () => {
     const led = ledProjects();
-    return (row: { taskId: string | null; conversationId: string | null }) => {
-      if (!led) return true;
+    return (row: {
+      taskId: string | null;
+      conversationId: string | null;
+    }): boolean => {
+      if (!led) {
+        return true;
+      }
       const projectId = row.taskId
         ? board.find(row.taskId)?.projectId
         : row.conversationId
@@ -1170,16 +1247,21 @@ export function conversationTools(
       return led.some((one) => one.id === projectId);
     };
   };
-  const inboxId = (asked: string) => {
-    if (!asked.startsWith("draft:")) return taskOf(asked).id;
-    if (!ledProjects()) return asked;
+  const inboxId = (asked: string): string => {
+    if (!asked.startsWith("draft:")) {
+      return taskOf(asked).id;
+    }
+    if (!ledProjects()) {
+      return asked;
+    }
     if (
       !inboxOf()
         .list("all")
         .filter(visibleInbox())
         .some((row) => row.id === asked)
-    )
+    ) {
       throw new Error("No such draft in this scope");
+    }
     return asked;
   };
 
@@ -1209,18 +1291,22 @@ export function conversationTools(
           view !== "unread" &&
           view !== "archived" &&
           view !== "snoozed"
-        )
+        ) {
           throw new Error("view is open, unread, archived or snoozed");
+        }
         const kind = stringOf(input, "kind");
         if (
           kind !== undefined &&
           !(INBOX_ITEM_KINDS as readonly string[]).includes(kind)
-        )
+        ) {
           throw new Error(`kind is ${INBOX_ITEM_KINDS.join(", ")}`);
+        }
         const rows = inboxOf()
           .list(view, kind as InboxKind | undefined)
           .filter(visibleInbox());
-        if (rows.length === 0) return "The inbox has nothing like that.";
+        if (rows.length === 0) {
+          return "The inbox has nothing like that.";
+        }
         return rows
           .map((row) => {
             const name =
@@ -1282,9 +1368,13 @@ export function conversationTools(
       try {
         const inbox = inboxOf();
         const ids = stringsOf(input, "tasks").map(inboxId);
-        if (ids.length === 0) throw new Error("name the tasks to mark");
+        if (ids.length === 0) {
+          throw new Error("name the tasks to mark");
+        }
         const changed = inbox.markRead(ids, input.unread === true);
-        if (changed.length === 0) return "Nothing in the inbox changed.";
+        if (changed.length === 0) {
+          return "Nothing in the inbox changed.";
+        }
         const word = input.unread === true ? "unread" : "read";
         return `Marked ${changed.length} inbox row${changed.length === 1 ? "" : "s"} ${word}.`;
       } catch (error) {
@@ -1314,10 +1404,14 @@ export function conversationTools(
       try {
         const inbox = inboxOf();
         const ids = stringsOf(input, "tasks").map(inboxId);
-        if (ids.length === 0) throw new Error("name the tasks to archive");
+        if (ids.length === 0) {
+          throw new Error("name the tasks to archive");
+        }
         const changed =
           input.unarchive === true ? inbox.unarchive(ids) : inbox.archive(ids);
-        if (changed.length === 0) return "Nothing in the inbox changed.";
+        if (changed.length === 0) {
+          return "Nothing in the inbox changed.";
+        }
         const word =
           input.unarchive === true ? "back in the inbox" : "archived";
         return `${changed.length} inbox row${changed.length === 1 ? " is" : "s are"} ${word}.`;
@@ -1331,9 +1425,9 @@ export function conversationTools(
     agentId: who.agentId,
     conversation: maybeConversation,
     project: boundProject,
-    request: () => who.request?.() ?? null,
+    request: (): string | null => who.request?.() ?? null,
   };
-  const role = () =>
+  const role = (): "project" | "global" | undefined =>
     leaderRole(
       {
         agentId: who.agentId,
@@ -1364,8 +1458,9 @@ export function conversationTools(
     ...tool,
     handler(input, context) {
       try {
-        if (role() !== leaderAtOpen)
+        if (role() !== leaderAtOpen) {
           throw new Error("Leader changed. Retry in a new turn.");
+        }
         return tool.handler(input, context);
       } catch (error) {
         return failure(error);

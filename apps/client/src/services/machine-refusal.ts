@@ -117,7 +117,9 @@ export function machineRefusalText(
   names: RefusalNames = {},
 ): string | undefined {
   const refused = machineRefusal(problem);
-  if (!refused) return undefined;
+  if (!refused) {
+    return undefined;
+  }
   switch (refused.code) {
     case "agent_other_machine": {
       const agent = refused.agentId
@@ -127,12 +129,15 @@ export function machineRefusalText(
       // `machineId` says which machine it speaks of when the agent is not in the list.
       const machineId = agent?.machineId ?? refused.machineId;
       const machine = machineId ? names.machine?.(machineId) : undefined;
-      if (agent && machine)
+      if (agent && machine) {
         return uiText("refusalAgentOnMachine", {
           agent: agent.name,
           machine,
         });
-      if (agent) return uiText("refusalAgentElsewhere", { agent: agent.name });
+      }
+      if (agent) {
+        return uiText("refusalAgentElsewhere", { agent: agent.name });
+      }
       return uiText("refusalAgentUnknown");
     }
     case "project_other_machine": {
@@ -171,13 +176,15 @@ export function machineRefusalText(
       const machine = refused.machineId
         ? names.machine?.(refused.machineId)
         : undefined;
-      if (agent && machine)
+      if (agent && machine) {
         return uiText("refusalMachineFixed", {
           agent: agent.name,
           machine,
         });
-      if (agent)
+      }
+      if (agent) {
         return uiText("refusalMachineFixedNoMachine", { agent: agent.name });
+      }
       return uiText("refusalMachineFixedUnknown");
     }
     case "unknown_runtime": {
@@ -185,8 +192,9 @@ export function machineRefusalText(
         ? runtimeName(refused.runtime)
         : localizedText("that runtime", "这个运行方式");
       // No machine named is this computer.
-      if (refused.machineId === undefined)
+      if (refused.machineId === undefined) {
         return uiText("refusalRuntimeUnknownHere", { runtime });
+      }
       const machine = names.machine?.(refused.machineId);
       return machine
         ? uiText("refusalRuntimeUnknown", { runtime, machine })

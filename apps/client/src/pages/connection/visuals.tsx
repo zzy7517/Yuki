@@ -54,7 +54,9 @@ export function LocationOption(props: {
         selected: props.selected,
       }}
       onPress={() => {
-        if (!props.disabled) props.onPress();
+        if (!props.disabled) {
+          props.onPress();
+        }
       }}
       hoverStyle={props.disabled ? undefined : { backgroundColor: c().surface }}
       style={{

@@ -113,12 +113,16 @@ function Fixture(props: { surface: string }) {
   host.call = (async (target: string, action: string, args: unknown) => {
     const status = (args as { status?: BoardTaskStatus }).status;
     sent.set([...sent(), `${target}.${action} ${status ?? ""}`.trim()]);
-    if (!status) return undefined;
+    if (!status) {
+      return undefined;
+    }
     const ok = await new Promise<boolean>((resolve) => {
       answer = resolve;
     });
     answer = undefined;
-    if (!ok) throw new Error("the host is busy");
+    if (!ok) {
+      throw new Error("the host is busy");
+    }
     setStatus(status);
     return undefined;
   }) as typeof host.call;

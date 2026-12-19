@@ -150,8 +150,9 @@ export class Agents {
   /** An agent: a refusal names what was asked for. */
   require(id: string): AgentRecord {
     const record = this.get(id);
-    if (record === undefined)
+    if (record === undefined) {
       throw new Refusal("unknown_agent", `no agent is ${id}`, { id });
+    }
     return record;
   }
 
@@ -171,8 +172,9 @@ export class Agents {
     const statuses = this.#replies();
     for (const agentId of this.running()) {
       // A reply that waits for the user says so over a run.
-      if (statuses.get(agentId) !== "waiting_for_input")
+      if (statuses.get(agentId) !== "waiting_for_input") {
         statuses.set(agentId, "working");
+      }
     }
     return statuses;
   }
@@ -210,14 +212,16 @@ export class Agents {
       const agentId = row.agent_id as string;
       const status: AgentStatus =
         row.status === "waiting_for_input" ? "waiting_for_input" : "working";
-      if (statuses.get(agentId) !== "waiting_for_input")
+      if (statuses.get(agentId) !== "waiting_for_input") {
         statuses.set(agentId, status);
+      }
     }
     for (const row of this.#store.all<Row>(
       "SELECT to_agent_id AS agent_id FROM agent_request WHERE status IN ('queued', 'working')",
-    ))
+    )) {
       if (statuses.get(row.agent_id as string) !== "waiting_for_input")
         statuses.set(row.agent_id as string, "working");
+    }
     return statuses;
   }
 
@@ -232,15 +236,18 @@ export class Agents {
    */
   ensureHome(agentId: string): ProjectRecord {
     const existing = this.#projects.homeOf(agentId);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      return existing;
+    }
     const agent = this.require(agentId);
     const machineId = agent.machineId ?? this.#primary.id;
-    if (machineId !== this.#primary.id)
+    if (machineId !== this.#primary.id) {
       throw new Refusal(
         "unknown_project",
         `${agent.name} has no home directory on its machine`,
         { agentId },
       );
+    }
     const home = join(this.home, agent.id);
     mkdirSync(home, { recursive: true });
     return this.#projects.home({
@@ -327,7 +334,9 @@ export class Agents {
       updatedAt: now,
     };
     this.#store.transaction(() => {
-      if (placed === undefined) mkdirSync(home, { recursive: true });
+      if (placed === undefined) {
+        mkdirSync(home, { recursive: true });
+      }
       this.#insert(record);
       // The home project is named for the agent: a chat with it alone is a conversation there,
       // and so takes the agent's name.
@@ -372,13 +381,14 @@ export class Agents {
     );
     // Its own directory is named for it in the list of projects.
     const home = this.#projects.homeOf(agentId);
-    if (home !== undefined && home.name !== draft.name)
+    if (home !== undefined && home.name !== draft.name) {
       this.#store.run(
         "UPDATE project SET name = ?, updated_at = ? WHERE id = ?",
         draft.name,
         this.#now(),
         home.id,
       );
+    }
     return this.view(
       this.require(agentId),
       this.statuses().get(agentId) ?? "idle",
@@ -392,7 +402,7 @@ export class Agents {
   delete(agentId: string): void {
     this.require(agentId);
     const status = this.#replies().get(agentId) ?? "idle";
-    if (status !== "idle")
+    if (status !== "idle") {
       throw new Refusal(
         "busy",
         "the agent is answering; stop its replies first",
@@ -401,6 +411,7 @@ export class Agents {
           status,
         },
       );
+    }
     this.#store.transaction(() => {
       const now = this.#now();
       this.#store.run(
@@ -432,13 +443,15 @@ export class Agents {
     const had = <T>(value: T | undefined, fallback: T): T =>
       value === undefined ? fallback : value;
     const name = had(fields.name, current?.name ?? "").trim();
-    if (name === "")
+    if (name === "") {
       throw new Refusal("name_required", "an agent needs a name");
-    if (name.length > MAX_NAME)
+    }
+    if (name.length > MAX_NAME) {
       throw new Refusal(
         "name_long",
         `a name is at most ${MAX_NAME} characters`,
       );
+    }
     // Names are how members address each other in a conversation (`@name`), so two agents do not
     // share one, whatever the case.
     const taken = this.#store.get<Row>(
@@ -446,20 +459,22 @@ export class Agents {
       name,
       current?.id ?? "",
     );
-    if (taken !== undefined)
+    if (taken !== undefined) {
       throw new Refusal(
         "name_taken",
         `another agent is already called ${name}`,
         { name },
       );
+    }
     const instructions = had(fields.instructions, current?.instructions ?? "");
-    if (had(fields.persona, current?.persona ?? "") !== "")
+    if (had(fields.persona, current?.persona ?? "") !== "") {
       throw new Refusal(
         "no_persona",
         "an agent on an external runtime wears no persona card; give it instructions",
       );
+    }
     const plugins = had(fields.plugins, []);
-    if (plugins.length > 0)
+    if (plugins.length > 0) {
       throw new Refusal(
         "no_plugins",
         "this host has no plugins; an agent runs its runtime's tools",
@@ -467,6 +482,7 @@ export class Agents {
           plugins: plugins.length,
         },
       );
+    }
     // Where it runs: this machine, the primary, or an SSH host of this host's. The machine is
     // settled first (and has to be linked: `machine_offline`), then what it has.
     const machineId =
@@ -476,7 +492,7 @@ export class Agents {
     if (
       current !== undefined &&
       machineId !== (current.machineId ?? this.#primary.id)
-    )
+    ) {
       throw new Refusal(
         "machine_fixed",
         "an agent's machine does not change: its directory, its chats and its sessions are there. Make another agent on that machine instead",
@@ -485,8 +501,9 @@ export class Agents {
           machineId: current.machineId ?? this.#primary.id,
         },
       );
+    }
     if (machineId !== this.#primary.id) {
-      if (this.#ssh === undefined || !this.#ssh.isMachine(machineId))
+      if (this.#ssh === undefined || !this.#ssh.isMachine(machineId)) {
         throw new Refusal(
           "unknown_machine",
           this.#ssh === undefined
@@ -494,25 +511,28 @@ export class Agents {
             : `no SSH host of this host's is the machine ${machineId}`,
           { machineId },
         );
+      }
       this.#ssh.requireRuntimes(machineId);
     }
     const runtime = had(fields.runtime, current?.runtime ?? "");
     if (machineId === this.#primary.id) {
-      if (!isAgentRuntime(runtime) || !this.#installed(runtime))
+      if (!isAgentRuntime(runtime) || !this.#installed(runtime)) {
         throw new Refusal(
           "unknown_runtime",
           `this machine has no runtime ${runtime}`,
           { runtime },
         );
+      }
     } else if (
       // What a client may name is the clients' vocabulary here; there, it is what the machine has.
       this.#ssh?.requireRuntimes(machineId).get(runtime) === undefined
-    )
+    ) {
       throw new Refusal(
         "unknown_runtime",
         `that SSH host has no runtime ${runtime}`,
         { runtime, machineId },
       );
+    }
     const switching = runtime !== current?.runtime;
     const asked = had(
       fields.model,
@@ -520,17 +540,18 @@ export class Agents {
     );
     // An empty string clears it too, as a form that was emptied sends.
     const model = asked === null || asked === "" ? null : asked;
-    if (model !== null && !isModelOf(runtime, model))
+    if (model !== null && !isModelOf(runtime, model)) {
       throw new Refusal(
         "model_mismatch",
         "a model is written `runtime:modelId`, in that runtime's own names",
         { runtime },
       );
+    }
     const thinkingLevel = had(
       fields.thinkingLevel,
       switching ? null : (current?.thinkingLevel ?? null),
     );
-    if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel))
+    if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel)) {
       throw new Refusal(
         "unknown_level",
         `${thinkingLevel} is not a thinking level`,
@@ -538,6 +559,7 @@ export class Agents {
           level: thinkingLevel,
         },
       );
+    }
     return {
       name,
       instructions,

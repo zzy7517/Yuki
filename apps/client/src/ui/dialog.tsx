@@ -42,9 +42,9 @@ const headerHeight = { sheet: 40, plainSheet: 44, step: 48 } as const;
  */
 export function NativeDialog(
   props: DialogProps & { leaving?: boolean; phone?: boolean },
-) {
+): JSX.Element {
   const parentDepth = NotificationDepth();
-  const depth = () => parentDepth() + 1;
+  const depth = (): number => parentDepth() + 1;
   // Memoize children so sibling NotificationHost overlay updates never re-evaluate or remount the dialog body.
   const content = computed(() => props.children);
   return (
@@ -118,7 +118,7 @@ export function Modal(props: {
   overPhoneNavigation?: boolean;
   children?: JSX.Element;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const color = colors();
   const skin = Skin();
   const from =
@@ -133,14 +133,18 @@ export function Modal(props: {
   cleanup(() => {
     gone = true;
   });
-  const close = () => {
-    if (props.dismissible === false || leaving()) return;
+  const close = (): void => {
+    if (props.dismissible === false || leaving()) {
+      return;
+    }
     leaving.set(true);
     void Promise.all([
       shade.play(fade(0, motion.dialogOut[pace])),
       lift.play(fadeOut(from, motion.dialogOut[pace])),
     ]).then(() => {
-      if (!gone) props.onClose();
+      if (!gone) {
+        props.onClose();
+      }
     });
   };
   createDismissable({
@@ -149,12 +153,12 @@ export function Modal(props: {
   });
   const insets = screenInsets();
   const focused = props.modalFocus && !props.phone;
-  const tablet = () => !props.phone && windowSize().width < 1200;
-  const sheetChrome = () => Boolean(props.phone) && !props.phonePage;
-  const sideDrawer = () => Boolean(props.side) && !props.phone;
-  const centred = () => !props.phone && !props.side;
-  const stepHeader = () => Boolean(props.stepHeader) && centred();
-  const caption = () =>
+  const tablet = (): boolean => !props.phone && windowSize().width < 1200;
+  const sheetChrome = (): boolean => Boolean(props.phone) && !props.phonePage;
+  const sideDrawer = (): boolean => Boolean(props.side) && !props.phone;
+  const centred = (): boolean => !props.phone && !props.side;
+  const stepHeader = (): boolean => Boolean(props.stepHeader) && centred();
+  const caption = (): boolean =>
     centred() &&
     classic(skin()) &&
     !props.hideHeader &&
@@ -180,13 +184,13 @@ export function Modal(props: {
     pointerEvents: leaving() ? "none" : "auto",
   });
   // A single scrim keeps the surrounding workspace still, including under a nested dialog.
-  const backdropColor = () =>
+  const backdropColor = (): string =>
     props.phonePage
       ? color().canvas
       : props.phone || props.side || tablet()
         ? color().sheetScrim
         : color().scrim;
-  const panel = () => (
+  const panel = (): JSX.Element => (
     <WindowChrome.Provider value={() => noWindowChrome}>
       <Regular>
         <View
@@ -310,7 +314,7 @@ export function Modal(props: {
       </Regular>
     </WindowChrome.Provider>
   );
-  if (focused)
+  if (focused) {
     return (
       <NativeDialog
         accessibilityLabel={props.title}
@@ -327,7 +331,8 @@ export function Modal(props: {
         {panel()}
       </NativeDialog>
     );
-  const dialog = (overlay: boolean) => (
+  }
+  const dialog = (overlay: boolean): JSX.Element => (
     <View
       style={{
         ...fill,
@@ -344,7 +349,7 @@ export function Modal(props: {
     </View>
   );
   const parentDepth = NotificationDepth();
-  const modalDepth = () => parentDepth() + 1;
+  const modalDepth = (): number => parentDepth() + 1;
   return (
     <Each of={[Boolean(props.overPhoneNavigation) || !props.phone]}>
       {(overlay) =>

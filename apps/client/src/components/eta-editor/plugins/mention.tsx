@@ -121,26 +121,37 @@ export function mention(options: {
   );
   let editor: EtaEditorHandle | undefined;
   const lastKeys = { mention: 0, task: 0 };
-  const choices = () => menu()?.items ?? [];
-  const selected = () => Math.min(index(), Math.max(0, choices().length - 1));
-  function pick(item: MenuItem) {
+  const choices = (): MenuItem[] => menu()?.items ?? [];
+  const selected = (): number =>
+    Math.min(index(), Math.max(0, choices().length - 1));
+  function pick(item: MenuItem): void {
     const current = menu();
-    if (!editor || !current) return;
+    if (!editor || !current) {
+      return;
+    }
     const range = { from: current.from, to: current.to };
-    if (item.kind === "member")
+    if (item.kind === "member") {
       editor.session.run(
         insertMention(range, item.memberId, item.label, DOC_NODES.mention),
       );
-    else editor.session.run(replaceSuggestion(item.value, current.key));
+    } else {
+      editor.session.run(replaceSuggestion(item.value, current.key));
+    }
     menu.set(null);
     editor.focus();
   }
-  function read() {
-    if (!editor) return;
+  function read(): void {
+    if (!editor) {
+      return;
+    }
     for (const key of ["mention", "task"] as const) {
       const state = editor.session.suggestion(key);
-      if (!state?.active) continue;
-      if (key === "mention") options.onFiles?.();
+      if (!state?.active) {
+        continue;
+      }
+      if (key === "mention") {
+        options.onFiles?.();
+      }
       const built = buildMenu({
         text: `${key === "mention" ? "@" : "#"}${state.query ?? ""}`,
         members: key === "mention" ? (options.members?.() ?? []) : [],
@@ -150,8 +161,9 @@ export function mention(options: {
         dismissed: false,
       });
       // The list says whether it has rows, so an empty one lets ⏎ send.
-      if (state.open !== !!built)
+      if (state.open !== !!built) {
         editor.session.run(setSuggestionOpen(!!built, key));
+      }
       const previous = menu();
       if (!built) {
         menu.set(null);
@@ -163,7 +175,9 @@ export function mention(options: {
         return;
       }
       missed.set(null);
-      if (previous?.query !== built.query || previous.key !== key) index.set(0);
+      if (previous?.query !== built.query || previous.key !== key) {
+        index.set(0);
+      }
       menu.set({ ...built, key, from: state.range.from, to: state.range.to });
       const coords = editor.session.coordsAtPos(state.range.from) as {
         x: number;
@@ -172,13 +186,15 @@ export function mention(options: {
       if (state.keyCount !== lastKeys[key]) {
         lastKeys[key] = state.keyCount;
         const count = built.items.length;
-        if (state.lastKey === "ArrowUp")
+        if (state.lastKey === "ArrowUp") {
           index.set((selected() - 1 + count) % count);
-        else if (state.lastKey === "ArrowDown")
+        } else if (state.lastKey === "ArrowDown") {
           index.set((selected() + 1) % count);
-        else if (state.lastKey === "Enter" || state.lastKey === "Tab") {
+        } else if (state.lastKey === "Enter" || state.lastKey === "Tab") {
           const item = built.items[selected()];
-          if (item) pick(item);
+          if (item) {
+            pick(item);
+          }
         }
       }
       return;
@@ -249,7 +265,9 @@ export function mention(options: {
           options.files?.();
           options.members?.();
           untracked(() => {
-            if (menu()) read();
+            if (menu()) {
+              read();
+            }
           });
         });
         return stop;
@@ -269,7 +287,9 @@ export function mention(options: {
           onPick={pick}
           onDismiss={() => {
             const current = menu()?.key ?? missed()?.key;
-            if (current && editor) editor.session.run(exitSuggestion(current));
+            if (current && editor) {
+              editor.session.run(exitSuggestion(current));
+            }
             missed.set(null);
           }}
         />
@@ -293,17 +313,20 @@ function SuggestionList(props: {
   const open = computed(
     () => (props.menu()?.items.length ?? 0) > 0 || props.missed() !== null,
   );
-  const missedText = () => {
+  const missedText = (): string => {
     const missed = props.missed();
-    if (!missed) return "";
+    if (!missed) {
+      return "";
+    }
     const query = missed.query.trim();
-    if (missed.key === "task")
+    if (missed.key === "task") {
       return query
         ? uiText("noTaskSuggestionsMatch", { query })
         : uiText("noTaskSuggestions");
+    }
     return query ? uiText("noMentionsMatch", { query }) : uiText("noMentions");
   };
-  const wide = () => props.wide?.() ?? false;
+  const wide = (): boolean => props.wide?.() ?? false;
   return (
     <If when={open()}>
       <View

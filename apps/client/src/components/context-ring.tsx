@@ -10,7 +10,9 @@ export function useContextUsage(session: () => string | undefined) {
   followSession(session);
   return computed(() => {
     const id = session();
-    if (!id) return undefined;
+    if (!id) {
+      return undefined;
+    }
     const reading = host.section<ContextReading>(`sessions.${id}`, "context");
     return displayContext(reading, id, formatLocale());
   });
@@ -27,7 +29,10 @@ export function useContextUsage(session: () => string | undefined) {
  * the length itself cannot be eased: two arcs are, the shorter one drawn under the longer one,
  * and a change is the longer one arriving or leaving.
  */
-export function crossfade(from: number, to: number) {
+export function crossfade(
+  from: number,
+  to: number,
+): { under: number; over: number; fade: [number, number] } {
   const grew = to > from;
   return {
     under: Math.min(from, to),

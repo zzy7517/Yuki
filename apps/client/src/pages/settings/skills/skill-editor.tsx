@@ -53,8 +53,8 @@ export function SkillEditor(props: {
   const saved = signal<string | undefined>(undefined);
   const saving = signal(false);
   const failure = signal<SkillFailure | undefined>(undefined);
-  const dirty = () => saved() !== undefined && text() !== saved();
-  const bodyHeight = () =>
+  const dirty = (): boolean => saved() !== undefined && text() !== saved();
+  const bodyHeight = (): number =>
     Math.min(editorHeight, windowSize().height - space[64] * 3);
   effect(() => {
     let current = true;
@@ -63,18 +63,24 @@ export function SkillEditor(props: {
     });
     void host.call("skills", "read", { id: props.skillId }).then(
       (result) => {
-        if (!current) return;
+        if (!current) {
+          return;
+        }
         text.set(result.text);
         saved.set(result.text);
       },
       (problem: unknown) => {
-        if (!current) return;
+        if (!current) {
+          return;
+        }
         failure.set(skillFailure(problem));
       },
     );
   });
-  async function save() {
-    if (saving() || !dirty()) return;
+  async function save(): Promise<void> {
+    if (saving() || !dirty()) {
+      return;
+    }
     const sent = text();
     saving.set(true);
     failure.set(undefined);
@@ -101,11 +107,11 @@ export function SkillEditor(props: {
   };
   const actions = (
     <View
-      style={{
-        ...(props.phone
+      style={
+        props.phone
           ? { flexDirection: "column-reverse", gap: space[8] }
-          : { ...row, justifyContent: "flex-end", gap: space[8] }),
-      }}
+          : { ...row, justifyContent: "flex-end", gap: space[8] }
+      }
     >
       <Button
         label={uiText("cancel")}

@@ -141,14 +141,17 @@ function server(
 }
 
 function initialServers(variant: string): McpServerView[] {
-  if (variant === "empty") return [];
-  if (variant === "many")
+  if (variant === "empty") {
+    return [];
+  }
+  if (variant === "many") {
     return Array.from({ length: 12 }, (_, at) =>
       server(`s-${at}`, `server-${at + 1}`, {
         agents: [],
         health: well(1 + at, `server-${at + 1}`),
       }),
     );
+  }
   return [
     server("s-context7", "context7", {
       command: "npx",
@@ -344,7 +347,9 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
         `${target}.${action} ${JSON.stringify(args ?? {})}`,
       ]);
       const input = (args ?? {}) as Record<string, unknown>;
-      if (target !== "mcp") return {} as T;
+      if (target !== "mcp") {
+        return {} as T;
+      }
       const id = input.id as string;
       const one = (): McpServerView => {
         const found0 = servers.find((item) => item.id === id);
@@ -432,14 +437,17 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
           } as T;
         case "import": {
           const item = found.find((entry) => entry.key === input.key);
-          if (!item) return refuse("notFound", "no such server was found");
+          if (!item) {
+            return refuse("notFound", "no such server was found");
+          }
           // As the host does: asked for none in particular, every agent whose runtime does not
           // already have it; in `stubborn`, the browser's cannot be brought in.
-          if (variant === "stubborn" && item.key === "k-browser")
+          if (variant === "stubborn" && item.key === "k-browser") {
             return refuse(
               "unavailable",
               "the browser's server could not be read",
             );
+          }
           const made = server(`s-${item.name}`, item.name, {
             command: item.command,
             args: item.args,
@@ -479,8 +487,9 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
           } as T;
         }
         case "completeLogin": {
-          if (input.callback !== "http://127.0.0.1:51515/callback?code=ok")
+          if (input.callback !== "http://127.0.0.1:51515/callback?code=ok") {
             refuse("oauth", "that address is not the one the provider sent");
+          }
           return put({ ...one(), auth: "signed_in", signIn: null });
         }
         case "logout":

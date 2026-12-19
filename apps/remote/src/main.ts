@@ -177,8 +177,9 @@ async function main(): Promise<void> {
           ? {}
           : { timeoutMs: Number(option("--timeout-ms")) }),
       });
-      if (end.code !== 0 && !end.why.startsWith("refused"))
+      if (end.code !== 0 && !end.why.startsWith("refused")) {
         process.stderr.write(`yuki-remote connect: ${end.why}\n`);
+      }
       process.exit(end.code);
       return;
     }

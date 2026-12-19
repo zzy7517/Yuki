@@ -13,7 +13,18 @@ interface Stored {
   muted?: string[];
 }
 
-export function createNotificationPreferences() {
+export function createNotificationPreferences(): {
+  system: () => boolean;
+  sound: () => boolean;
+  badge: () => boolean;
+  island: () => boolean;
+  setSystem(next: boolean): void;
+  setSound(next: boolean): void;
+  setBadge(next: boolean): void;
+  setIsland(next: boolean): void;
+  muted: (id: string) => boolean;
+  setMuted(id: string, next: boolean): void;
+} {
   const system = signal(false);
   const sound = signal(false);
   // The icon badge is on until this device turns it off: it needs no prompt of its own.
@@ -24,17 +35,28 @@ export function createNotificationPreferences() {
   let changed = false;
   void Storage.getItem(storageKey)
     .then((raw) => {
-      if (changed || !raw) return;
+      if (changed || !raw) {
+        return;
+      }
       const saved = JSON.parse(raw) as Stored;
-      if (typeof saved.system === "boolean") system.set(saved.system);
-      if (typeof saved.sound === "boolean") sound.set(saved.sound);
-      if (typeof saved.badge === "boolean") badge.set(saved.badge);
-      if (typeof saved.island === "boolean") island.set(saved.island);
-      if (Array.isArray(saved.muted))
+      if (typeof saved.system === "boolean") {
+        system.set(saved.system);
+      }
+      if (typeof saved.sound === "boolean") {
+        sound.set(saved.sound);
+      }
+      if (typeof saved.badge === "boolean") {
+        badge.set(saved.badge);
+      }
+      if (typeof saved.island === "boolean") {
+        island.set(saved.island);
+      }
+      if (Array.isArray(saved.muted)) {
         mutedIds.set(saved.muted.filter((id) => typeof id === "string"));
+      }
     })
     .catch(() => {});
-  function persist() {
+  function persist(): void {
     changed = true;
     void Storage.setItem(
       storageKey,
@@ -48,34 +70,36 @@ export function createNotificationPreferences() {
     ).catch(() => {});
   }
   return {
-    system: () => system(),
-    sound: () => sound(),
-    badge: () => badge(),
+    system: (): boolean => system(),
+    sound: (): boolean => sound(),
+    badge: (): boolean => badge(),
     /**
      * The line at the top of the window (`components/island.tsx`). It is a surface of this device,
      * as the badge is: the host's counts are the same everywhere, whether the line is drawn is not.
      */
-    island: () => island(),
-    setSystem(next: boolean) {
+    island: (): boolean => island(),
+    setSystem(next: boolean): void {
       system.set(next);
       persist();
     },
-    setSound(next: boolean) {
+    setSound(next: boolean): void {
       sound.set(next);
       persist();
     },
-    setBadge(next: boolean) {
+    setBadge(next: boolean): void {
       badge.set(next);
       persist();
     },
-    setIsland(next: boolean) {
+    setIsland(next: boolean): void {
       island.set(next);
       persist();
     },
-    muted: (id: string) => mutedIds().includes(id),
-    setMuted(id: string, next: boolean) {
+    muted: (id: string): boolean => mutedIds().includes(id),
+    setMuted(id: string, next: boolean): void {
       const current = mutedIds();
-      if (next === current.includes(id)) return;
+      if (next === current.includes(id)) {
+        return;
+      }
       mutedIds.set(
         next ? [...current, id] : current.filter((one) => one !== id),
       );

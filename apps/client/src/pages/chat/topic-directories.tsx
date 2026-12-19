@@ -39,7 +39,9 @@ const folderRefusals = new Set([
  */
 const refusalText = (problem: unknown, names: RefusalNames): string => {
   const coded = machineRefusalText(problem, names);
-  if (coded !== undefined) return coded;
+  if (coded !== undefined) {
+    return coded;
+  }
   const code = refusalCode(problem);
   return code && folderRefusals.has(code)
     ? projectFailure(problem).text
@@ -71,8 +73,10 @@ export function TopicDirectoriesDialog(props: {
     undefined,
     () => props.topic?.directoryIds,
   );
-  async function confirm() {
-    if (busy() || !choice.valid()) return;
+  async function confirm(): Promise<void> {
+    if (busy() || !choice.valid()) {
+      return;
+    }
     busy.set(true);
     error.set("");
     const directoryIds = choice.ids();

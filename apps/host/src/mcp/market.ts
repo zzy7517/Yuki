@@ -269,14 +269,16 @@ export interface Launch {
  * same words, a package with or without its version counted alike.
  */
 export function sameLaunch(left: Launch, right: Launch): boolean {
-  if (left.transport !== right.transport || left.command !== right.command)
+  if (left.transport !== right.transport || left.command !== right.command) {
     return false;
-  if (left.url !== null || right.url !== null)
+  }
+  if (left.url !== null || right.url !== null) {
     return (
       left.url !== null &&
       right.url !== null &&
       trimUrl(left.url) === trimUrl(right.url)
     );
+  }
   const bare = (args: string[]): string[] =>
     args.map((arg) => (arg.startsWith("-") ? arg : stripVersion(arg)));
   return JSON.stringify(bare(left.args)) === JSON.stringify(bare(right.args));
@@ -357,7 +359,9 @@ function inputOf(given: {
     typeof given.name === "string" && given.name !== ""
       ? given.name
       : undefined;
-  if (name === undefined) return undefined;
+  if (name === undefined) {
+    return undefined;
+  }
   const value = typeof given.value === "string" ? given.value : undefined;
   const literal =
     value !== undefined && !value.includes("{") && given.isSecret !== true;
@@ -376,16 +380,24 @@ function inputOf(given: {
 
 /** The words of the Registry's arguments, named ones as `--name value`. */
 function wordsOf(args: Argument[] | undefined): string[] | undefined {
-  if (args === undefined) return [];
+  if (args === undefined) {
+    return [];
+  }
   const out: string[] = [];
   for (const arg of args) {
     if (arg.type === "named") {
-      if (arg.name === undefined) return undefined;
+      if (arg.name === undefined) {
+        return undefined;
+      }
       out.push(arg.name);
-      if (arg.value !== undefined) out.push(arg.value);
+      if (arg.value !== undefined) {
+        out.push(arg.value);
+      }
     } else if (arg.type === "positional") {
       // One the user has to give (a folder) has no value: the form's arguments are theirs to finish.
-      if (arg.value !== undefined) out.push(arg.value);
+      if (arg.value !== undefined) {
+        out.push(arg.value);
+      }
     }
   }
   return out.every((word) => !word.includes("{")) ? out : undefined;
@@ -397,16 +409,21 @@ function launchOf(
 ): { command: string; args: string[] } | undefined {
   const identifier =
     typeof pkg.identifier === "string" ? pkg.identifier : undefined;
-  if (identifier === undefined || identifier === "") return undefined;
-  if (pkg.transport !== undefined && pkg.transport.type !== "stdio")
+  if (identifier === undefined || identifier === "") {
     return undefined;
+  }
+  if (pkg.transport !== undefined && pkg.transport.type !== "stdio") {
+    return undefined;
+  }
   const version =
     typeof pkg.version === "string" && pkg.version !== ""
       ? pkg.version
       : undefined;
   const runtime = wordsOf(pkg.runtimeArguments);
   const own = wordsOf(pkg.packageArguments);
-  if (runtime === undefined || own === undefined) return undefined;
+  if (runtime === undefined || own === undefined) {
+    return undefined;
+  }
   const pinned =
     version === undefined ? identifier : `${identifier}@${version}`;
   switch (pkg.registryType) {
@@ -442,7 +459,9 @@ function shortName(server: RegistryServer): string {
 const publisherOf = (server: RegistryServer): string | null => {
   const repository = server.repository?.url;
   const owner = /github\.com\/([^/]+)/.exec(repository ?? "")?.[1];
-  if (owner !== undefined) return owner;
+  if (owner !== undefined) {
+    return owner;
+  }
   const name = (server.name ?? "").split("/");
   return name.length > 1 ? (name[0] ?? null) : null;
 };
@@ -462,7 +481,9 @@ function viewOf(server: RegistryServer): McpMarketView | undefined {
   };
   for (const pkg of server.packages ?? []) {
     const launch = launchOf(pkg);
-    if (launch === undefined) continue;
+    if (launch === undefined) {
+      continue;
+    }
     return {
       ...common,
       transport: "stdio",
@@ -476,9 +497,13 @@ function viewOf(server: RegistryServer): McpMarketView | undefined {
     };
   }
   for (const remote of server.remotes ?? []) {
-    if (remote.type !== "streamable-http" && remote.type !== "sse") continue;
+    if (remote.type !== "streamable-http" && remote.type !== "sse") {
+      continue;
+    }
     const url = typeof remote.url === "string" ? remote.url : undefined;
-    if (url === undefined || url.includes("{")) continue;
+    if (url === undefined || url.includes("{")) {
+      continue;
+    }
     return {
       ...common,
       transport: remote.type === "sse" ? "sse" : "http",
@@ -526,25 +551,37 @@ function scoreOf(server: McpMarketView, query: string): number {
   const title = (server.title ?? "").toLowerCase();
   const description = server.description.toLowerCase();
   let score = 0;
-  if (name === whole || title === whole) score += 100;
-  else if (name.split(/[\s/]+/).some((part) => part === whole)) score += 80;
-  else if (name.includes(whole) || title.includes(whole)) score += 60;
+  if (name === whole || title === whole) {
+    score += 100;
+  } else if (name.split(/[\s/]+/).some((part) => part === whole)) {
+    score += 80;
+  } else if (name.includes(whole) || title.includes(whole)) {
+    score += 60;
+  }
   const parts = words(query);
-  if (parts.length === 0) return score;
+  if (parts.length === 0) {
+    return score;
+  }
   let named = 0;
   let described = 0;
   for (const part of parts) {
-    if (name.includes(part) || title.includes(part)) named += 1;
-    else if (description.includes(part)) described += 1;
+    if (name.includes(part) || title.includes(part)) {
+      named += 1;
+    } else if (description.includes(part)) {
+      described += 1;
+    }
   }
-  if (named + described === 0) return -1;
+  if (named + described === 0) {
+    return -1;
+  }
   score += named * 20 + described * 4;
   // What its own publisher registered: the repository is the one its Registry name comes from.
   const owner = /github\.com\/([^/]+)/
     .exec(server.repository ?? "")?.[1]
     ?.toLowerCase();
-  if (owner !== undefined && server.id.toLowerCase().includes(owner))
+  if (owner !== undefined && server.id.toLowerCase().includes(owner)) {
     score += 15;
+  }
   return score;
 }
 
@@ -571,11 +608,13 @@ export class Market {
   search(query: string, catalog: readonly Launch[]): Promise<MarketAnswer> {
     const q = query.trim().toLowerCase();
     const kept = this.#kept.get(q);
-    if (kept !== undefined && this.deps.now() - kept.at < KEPT_MS)
+    if (kept !== undefined && this.deps.now() - kept.at < KEPT_MS) {
       return Promise.resolve(this.#fresh(kept.got, catalog));
+    }
     const underway = this.#underway.get(q);
-    if (underway !== undefined)
+    if (underway !== undefined) {
       return underway.then((got) => this.#fresh(got, catalog));
+    }
     // Which of them the catalog has is read as each answer goes out, the first included.
     const asked = this.#ask(q, catalog).finally(() => this.#underway.delete(q));
     this.#underway.set(q, asked);
@@ -601,7 +640,9 @@ export class Market {
       args: server.args,
       url: server.url,
     };
-    for (const row of catalog) if (sameLaunch(row, launch)) return row.name;
+    for (const row of catalog) {
+      if (sameLaunch(row, launch)) return row.name;
+    }
     return null;
   }
 
@@ -657,14 +698,18 @@ export class Market {
         problem instanceof Error ? problem.message : String(problem),
       );
     }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
     const body = table(await res.json());
     const seen = new Set<string>();
     const out: McpMarketView[] = [];
     for (const item of Array.isArray(body.servers) ? body.servers : []) {
       const server = table(table(item).server);
       const view = viewOf(server as RegistryServer);
-      if (view === undefined || seen.has(view.id)) continue;
+      if (view === undefined || seen.has(view.id)) {
+        continue;
+      }
       seen.add(view.id);
       out.push(view);
     }
@@ -677,7 +722,9 @@ export class Market {
    * the first time the Registry is asked.
    */
   #proxy(): void {
-    if (this.#proxied) return;
+    if (this.#proxied) {
+      return;
+    }
     this.#proxied = true;
     const named = [
       "HTTPS_PROXY",
@@ -687,7 +734,9 @@ export class Market {
     ].some(
       (name) => process.env[name] !== undefined && process.env[name] !== "",
     );
-    if (!named) return;
+    if (!named) {
+      return;
+    }
     try {
       setGlobalProxyFromEnv();
     } catch (error) {

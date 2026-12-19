@@ -42,7 +42,9 @@ function listedRuntime(
       command: id,
     }),
     listModels: async () => {
-      if (wait !== undefined) await wait;
+      if (wait !== undefined) {
+        await wait;
+      }
       return {
         kind: "ok" as const,
         models: models.map((model) => ({

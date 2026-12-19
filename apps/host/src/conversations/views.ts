@@ -24,20 +24,26 @@ const TASK_PAGE_BYTES = 2 * 1024 * 1024;
 
 /** Page rows are fresh copies. Keep the order, steer boundaries, folded
  * call labels and inline widgets, but leave the process bodies in storage. */
-function foldTaskProcess(row: MessageView) {
+function foldTaskProcess(row: MessageView): void {
   const { activity, process, taskRunId } = row.data;
-  if (!taskRunId || row.author !== "agent") return;
-  if (!row.thinking && !Array.isArray(activity) && !Array.isArray(process))
+  if (!taskRunId || row.author !== "agent") {
     return;
+  }
+  if (!row.thinking && !Array.isArray(activity) && !Array.isArray(process)) {
+    return;
+  }
   row.data.processDeferred = true;
-  if (row.thinking) row.thinking = "…";
-  if (Array.isArray(process))
+  if (row.thinking) {
+    row.thinking = "…";
+  }
+  if (Array.isArray(process)) {
     row.data.process = process.map((step) =>
       step?.type === "text" || step?.type === "thinking"
         ? { type: step.type, text: "" }
         : step,
     );
-  if (Array.isArray(activity))
+  }
+  if (Array.isArray(activity)) {
     row.data.activity = activity.map((call) => {
       if (!call || typeof call !== "object") return call;
       const { id, name, status, input, details } = call;
@@ -65,6 +71,7 @@ function foldTaskProcess(row: MessageView) {
         ...(name === "show_widget" ? { details } : {}),
       };
     });
+  }
 }
 
 interface ViewDeps {
@@ -167,7 +174,7 @@ export class Views {
       sessionId: member.sessionId,
       lastSeq: member.lastSeq,
       status: "idle",
-      ...(activity.get(member.agentId) ?? {}),
+      ...activity.get(member.agentId),
     }));
   }
 
@@ -256,7 +263,9 @@ export class Views {
         count,
         direction,
         (row) => {
-          if (task && !detail) foldTaskProcess(row);
+          if (task && !detail) {
+            foldTaskProcess(row);
+          }
           const first = remaining === budget;
           remaining -= Buffer.byteLength(JSON.stringify(row)) + 1;
           return first || remaining >= 0;
@@ -265,16 +274,18 @@ export class Views {
       for (const message of page.messages) {
         // A DingTalk reply address is a signed webhook. Only the host needs it.
         const mark = message.data.channel;
-        if (mark && typeof mark === "object" && "replyTo" in mark)
+        if (mark && typeof mark === "object" && "replyTo" in mark) {
           message.data.channel = { ...mark, replyTo: undefined };
+        }
         messages.push(message);
       }
       return page.hasMore;
     };
     if (request.aroundMessageId !== undefined) {
       const anchor = this.#timeline.get(request.aroundMessageId);
-      if (anchor?.conversationId !== conversationId)
+      if (anchor?.conversationId !== conversationId) {
         return { conversationId, messages, hasMore: false, hasNewer: false };
+      }
       const hasMore = take("before", anchor.seq + 1, Math.ceil(size / 2));
       const hasNewer = take("after", anchor.seq, size - messages.length);
       return { conversationId, messages, hasMore, hasNewer };
@@ -299,8 +310,9 @@ export class Views {
       const prompt = messages.findIndex(
         (row) => row.author === "user" && !row.data.into,
       );
-      if (prompt > 0 && prompt < 5 && prompt < messages.length / 2)
+      if (prompt > 0 && prompt < 5 && prompt < messages.length / 2) {
         messages.splice(0, prompt);
+      }
     }
     return { conversationId, messages, hasMore };
   }

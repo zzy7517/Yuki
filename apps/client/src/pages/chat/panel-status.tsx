@@ -9,9 +9,13 @@ import { activeReply } from "./member-status";
 
 /** Names in a row, as a sentence joins them: "Lin and Ada", "Lin, Ada and Grace", "Lin、Ada". */
 export function joinNames(names: string[]): string {
-  if (names.length < 2) return names.join("");
+  if (names.length < 2) {
+    return names.join("");
+  }
   const and = uiText("groupNameAnd");
-  if (names.length === 2) return names.join(and);
+  if (names.length === 2) {
+    return names.join(and);
+  }
   const comma = uiText("queueSeparator");
   return `${names.slice(0, -1).join(comma)}${and}${names.at(-1)!}`;
 }
@@ -28,17 +32,17 @@ export function GroupStatus(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const working = () =>
+  const working = (): string[] =>
     props.members
       .filter((member) => activeReply(member.status))
       .map((member) => host.agent(member.agentId)?.name ?? uiText("agent"));
-  const text = () =>
+  const text = (): string =>
     props.waiting > 0
       ? uiText("waitingForYou", { value1: props.waiting })
       : working().length
         ? uiText("groupStatusWorking", { names: joinNames(working()) })
         : uiText("groupStatusQuiet");
-  const color = () =>
+  const color = (): string =>
     props.waiting > 0 ? c().warning : working().length ? c().blue : c().muted;
   return (
     <View

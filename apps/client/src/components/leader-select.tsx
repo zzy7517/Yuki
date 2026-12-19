@@ -59,19 +59,20 @@ export function LeaderSelect(props: {
   const fonts = Fonts();
   const layout = Screen();
   const host = useHost();
-  const phone = () => layout() === "phone";
+  const phone = (): boolean => layout() === "phone";
   const candidates =
     props.candidates ??
-    (() =>
+    ((): AgentView[] =>
       leaderCandidates(
         host.people(),
         props.machineId,
         host.list<MachineView>("machines").find((one) => one.kind === "primary")
           ?.id,
       ));
-  const chosen = () => candidates().find((agent) => agent.id === props.value);
+  const chosen = (): AgentView | undefined =>
+    candidates().find((agent): boolean => agent.id === props.value);
   // Two agents of one name are told apart as `@` tells them: by the start of their id.
-  const items = () =>
+  const items = (): SelectItem[] =>
     candidates().map(
       (agent): SelectItem => ({
         value: agent.id,
@@ -82,7 +83,7 @@ export function LeaderSelect(props: {
    * What the empty list says: the machine's name, as a person knows it, for "no agent on it yet";
    * a project with no folder yet is on no machine, and says to link one.
    */
-  const machine = () =>
+  const machine = (): string =>
     props.machineId === ""
       ? uiText("noFolderTitle")
       : props.machineId
@@ -225,7 +226,9 @@ export function LeaderSelect(props: {
         </View>
       }
       onChange={({ value }) => {
-        if (value) props.onChange(value);
+        if (value) {
+          props.onChange(value);
+        }
       }}
     />
   );

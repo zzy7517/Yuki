@@ -102,7 +102,7 @@ function createDraft(key: string, legacyKey: string) {
    * after the host asked what it would reach).
    */
   const clearing = signal(0);
-  const clear = () => clearing.update((asks) => asks + 1);
+  const clear = (): void => clearing.update((asks): number => asks + 1);
   const busy = signal(false);
   /** Upload states of this session's blocks: uploading, failed, done (the done ones persist). */
   const queue = createUploadQueue({
@@ -113,7 +113,7 @@ function createDraft(key: string, legacyKey: string) {
   const { states, uploading } = queue;
   let users = 0;
   let writes = Promise.resolve();
-  const unused = () =>
+  const unused = (): boolean =>
     !users &&
     !busy() &&
     !uploading() &&
@@ -121,15 +121,18 @@ function createDraft(key: string, legacyKey: string) {
     !queue.failed() &&
     ready() &&
     !value().outgoing.some((item) => !item.failure);
-  function release() {
-    if (!unused()) return;
+  function release(): void {
+    if (!unused()) {
+      return;
+    }
     const pending = writes;
     void pending.then(() => {
-      if (unused() && writes === pending && opened.get(key)?.value === value)
+      if (unused() && writes === pending && opened.get(key)?.value === value) {
         opened.delete(key);
+      }
     });
   }
-  function adopt(saved: Draft) {
+  function adopt(saved: Draft): void {
     value.set(saved);
     states.set(
       Object.fromEntries(
@@ -162,7 +165,9 @@ function createDraft(key: string, legacyKey: string) {
       }
       // The composer before the editor kept `{ text, prefix, attachments }`: read it once.
       const old = await Storage.getItem(legacyKey);
-      if (!old) return;
+      if (!old) {
+        return;
+      }
       const saved = JSON.parse(old) as Record<string, unknown>;
       const { doc, uploads } = legacyDraftToDoc(saved);
       adopt({
@@ -187,13 +192,15 @@ function createDraft(key: string, legacyKey: string) {
       ready.set(true);
       release();
     });
-  function edit(patch: Partial<Draft>) {
+  function edit(patch: Partial<Draft>): Promise<void> {
     const next = { ...value(), ...patch };
     value.set(next);
     // Coalesce queued keystrokes while preserving the order of writes on native storage.
     writes = writes
       .then(async () => {
-        if (value() !== next) return;
+        if (value() !== next) {
+          return;
+        }
         const blank =
           !next.doc ||
           !JSON.stringify(next.doc).match(
@@ -204,9 +211,11 @@ function createDraft(key: string, legacyKey: string) {
           Object.keys(next.uploads).length ||
           next.sticky ||
           next.outgoing.length
-        )
+        ) {
           await Storage.setItem(key, JSON.stringify(next));
-        else await Storage.removeItem(key);
+        } else {
+          await Storage.removeItem(key);
+        }
       })
       .catch(() => {});
     return writes;
@@ -230,9 +239,9 @@ function createDraft(key: string, legacyKey: string) {
     states,
     uploads,
     release,
-    flushed: () => writes,
+    flushed: (): Promise<void> => writes,
     forwardFailures: undefined as (() => Promise<void>) | undefined,
-    retain() {
+    retain(): void {
       users++;
       cleanup(() => {
         users--;
@@ -241,17 +250,21 @@ function createDraft(key: string, legacyKey: string) {
     },
     edit,
     /** The rows of these landed messages have come: they show as the host's from now on. */
-    settle(ids: readonly string[]) {
+    settle(ids: readonly string[]): void {
       const all = landed();
-      if (!ids.some((id) => id in all)) return;
+      if (!ids.some((id) => id in all)) {
+        return;
+      }
       const next = { ...all };
-      for (const id of ids) delete next[id];
+      for (const id of ids) {
+        delete next[id];
+      }
       landed.set(next);
     },
     /** Attachments of a message brought back to edit: uploaded already. */
     remember: queue.remember,
     /** Takes back uploads the sent message did not carry (blocks taken out before sending). */
-    forget(host: Host, conversationId: string, kept: readonly string[]) {
+    forget(host: Host, conversationId: string, kept: readonly string[]): void {
       const left = Object.keys(value().uploads).filter(
         (id) => !kept.includes(id),
       );
@@ -264,8 +277,8 @@ function createDraft(key: string, legacyKey: string) {
      * `other` goes on from there. Asked for before this draft is ready, so the composer opens on
      * what was handed in.
      */
-    takeFrom(other: DraftSource) {
-      const move = () =>
+    takeFrom(other: DraftSource): Promise<void> {
+      const move = (): Promise<void> =>
         other.loaded.then(() => {
           const mine = value();
           const theirs = other.value();
@@ -273,7 +286,9 @@ function createDraft(key: string, legacyKey: string) {
           const words =
             theirs.doc && !isBlankDoc(theirs.doc) ? theirs.doc : null;
           // Nothing was kept there: no write is made for either.
-          if (!words && !failed.length && theirs.sticky === undefined) return;
+          if (!words && !failed.length && theirs.sticky === undefined) {
+            return;
+          }
           other.edit({
             doc: null,
             outgoing: theirs.outgoing.filter((item) => !item.failure),
@@ -328,7 +343,9 @@ export function placeOutgoing(
  * by who is busy now; one from this run, read again because its chat was opened again, stays put.
  */
 function unplaced(message: Outgoing): Outgoing {
-  if (sentThisRun.has(message.id)) return message;
+  if (sentThisRun.has(message.id)) {
+    return message;
+  }
   const { waitsFor: _waitsFor, ...rest } = message;
   return rest;
 }
@@ -356,12 +373,16 @@ export function openComposerDraft(origin: string, conversationId: string) {
  * the page shown before its first message): what was kept under that name is the chat's own
  * composer's from now on, and nothing is left where no page reads it again.
  */
-export function handDraft(origin: string, from: string, to: string) {
+export function handDraft(
+  origin: string,
+  from: string,
+  to: string,
+): Promise<void> {
   const source = getDraft(JSON.stringify([origin, from]));
   const destination = JSON.stringify([origin, to]);
   // The old outbox owns in-flight sends until the host answers. A later failure
   // belongs in the new chat even if it has since closed and released its draft.
-  source.forwardFailures = async () => {
+  source.forwardFailures = async (): Promise<void> => {
     const target = getDraft(destination);
     await target.loaded;
     await target.takeFrom(source);
@@ -377,20 +398,23 @@ export async function drainOutbox(
   conversationId: string,
   /** Told each message the host took: where the main chat it made now is. */
   onSent?: (answer: ConversationResults["send"], message: Outgoing) => void,
-) {
+): Promise<void> {
   const { busy, edit, ready } = store;
-  const outgoing = () => store.value().outgoing;
+  const outgoing = (): Outgoing[] => store.value().outgoing;
   if (
     !ready() ||
     busy() ||
     host.address()?.origin !== origin ||
     host.state().status !== "open" ||
     !outgoing().some((item) => !item.failure)
-  )
+  ) {
     return;
-  async function deliver(message: Outgoing) {
+  }
+  async function deliver(message: Outgoing): Promise<void> {
     for (let attempt = 1; ; attempt++) {
-      if (host.address()?.origin !== origin) return;
+      if (host.address()?.origin !== origin) {
+        return;
+      }
       try {
         const sent = await host.call<ConversationResults["send"]>(
           "conversations",
@@ -459,7 +483,9 @@ export async function drainOutbox(
       host.state().status === "open"
     ) {
       const next = outgoing().find((item) => !item.failure);
-      if (!next) break;
+      if (!next) {
+        break;
+      }
       await store.flushed();
       await deliver(next);
     }
@@ -474,9 +500,11 @@ export async function drainOutbox(
  * project (`agent_busy`): the row keeps the message, its draft and its files, and a toast says
  * where the agent is, with the way to that topic.
  */
-function sayBusyElsewhere(cause: unknown, host: Host) {
+function sayBusyElsewhere(cause: unknown, host: Host): void {
   const refused = leaderRefusal(cause);
-  if (refused?.code !== "agent_busy") return;
+  if (refused?.code !== "agent_busy") {
+    return;
+  }
   showToast({
     title: busyTitle(cause, host.names),
     body: uiText("agentBusyBody"),
@@ -484,7 +512,7 @@ function sayBusyElsewhere(cause: unknown, host: Host) {
     action: refused.conversationId
       ? {
           label: uiText("openTopic"),
-          onPress: () => openChat(refused.conversationId!),
+          onPress: (): void => openChat(refused.conversationId!),
         }
       : undefined,
   });
@@ -497,10 +525,12 @@ export function discardOutgoing(
   host: Host,
   conversationId: string,
   id: string,
-) {
+): void {
   const draft = store.value();
   const message = draft.outgoing.find((item) => item.id === id);
-  if (!message?.failure) return;
+  if (!message?.failure) {
+    return;
+  }
   const remaining = draft.outgoing.filter((item) => item.id !== id);
   store.edit({ outgoing: remaining });
   const origin = host.address()?.origin;
@@ -511,10 +541,13 @@ export function discardOutgoing(
       remaining.some((entry) =>
         entry.attachments.some((other) => other.id === file.id),
       )
-    )
+    ) {
       continue;
+    }
     void uploads.unattach(file.id).catch(() => {});
-    if (origin) forgetPicture(origin, file.id);
+    if (origin) {
+      forgetPicture(origin, file.id);
+    }
   }
 }
 
@@ -527,7 +560,7 @@ export function retryOutgoing(
   id: string,
   /** As `drainOutbox`'s: told the chat a first message of a main chat made. */
   onSent?: (answer: ConversationResults["send"], message: Outgoing) => void,
-) {
+): void {
   store.edit({
     outgoing: store
       .value()
@@ -539,30 +572,37 @@ export function retryOutgoing(
 }
 
 // A queued send belongs to its conversation even when another chat is on screen.
-export function resumeComposerOutbox(host: Host) {
+export function resumeComposerOutbox(host: Host): void {
   const connected = computed(() =>
     host.state().status === "open" ? host.address()?.origin : undefined,
   );
   effect(() => {
     const origin = connected();
-    if (!origin) return;
+    if (!origin) {
+      return;
+    }
     const scope = `${JSON.stringify([origin]).slice(0, -1)},`;
     void Storage.keys()
       .then(async (keys) => {
         const names = new Set<string>();
-        for (const key of [...keys, ...opened.keys()])
+        for (const key of [...keys, ...opened.keys()]) {
           for (const prefix of [storagePrefix, legacyPrefix])
             if (key.startsWith(prefix + scope))
               names.add(key.slice(prefix.length));
+        }
         for (const name of names) {
-          if (host.address()?.origin !== origin) continue;
+          if (host.address()?.origin !== origin) {
+            continue;
+          }
           let id: unknown;
           try {
             [, id] = JSON.parse(name);
           } catch {
             continue;
           }
-          if (typeof id !== "string") continue;
+          if (typeof id !== "string") {
+            continue;
+          }
           const store = getDraft(name);
           await store.loaded;
           await drainOutbox(store, host, origin, id);

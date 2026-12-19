@@ -142,7 +142,7 @@ describe("following a session in the chat list", () => {
     const original = p.session.rawEvents;
     let later!: () => void;
     vi.spyOn(p.session, "rawEvents").mockImplementation((receive, cursor) => {
-      if (cursor?.afterSeq === -1 && cursor.sessionId === p.session.id)
+      if (cursor?.afterSeq === -1 && cursor.sessionId === p.session.id) {
         receive(
           frame(
             "thread/resume",
@@ -150,6 +150,7 @@ describe("following a session in the chat list", () => {
             p.session.id,
           ),
         );
+      }
       later = () =>
         receive(
           frame(

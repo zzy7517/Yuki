@@ -42,11 +42,13 @@ export function createElementPicker() {
 
   void Storage.getItem(storageKey)
     .then((value) => {
-      if (!changed && value !== null) enabled.set(value === "true");
+      if (!changed && value !== null) {
+        enabled.set(value === "true");
+      }
     })
     .catch(() => {});
 
-  async function copy(target: Target) {
+  async function copy(target: Target): Promise<void> {
     try {
       await Clipboard.writeText(
         `<${target.component}>\n${target.source}#${target.component}`,
@@ -62,16 +64,20 @@ export function createElementPicker() {
   effect(() => {
     const target = enabled() ? hovered() : undefined;
     bounds.set(null);
-    if (!target) return;
+    if (!target) {
+      return;
+    }
     let stale = false;
     void target
       .measure()
       ?.then((value) => {
-        if (!stale) bounds.set(value);
+        if (!stale) {
+          bounds.set(value);
+        }
       })
       .catch(() => {});
     const unbind = keymap.bind("mod+c", () => void copy(target));
-    return () => {
+    return (): void => {
       stale = true;
       unbind();
     };
@@ -84,7 +90,7 @@ export function createElementPicker() {
     bounds,
     notice,
     copy,
-    set(value: boolean) {
+    set(value: boolean): void {
       changed = true;
       enabled.set(value);
       hovered.set(undefined);
@@ -95,25 +101,41 @@ export function createElementPicker() {
 }
 
 /** Names the TSX definition so copied source stays valid after formatting. */
-export function pickerTarget(component: string, source: string, touch = true) {
+export function pickerTarget(
+  component: string,
+  source: string,
+  touch = true,
+): {
+  ref: (ref: ViewRef) => void;
+  onMouseEnter: () => void;
+  onMouseLeave: () => void;
+  readonly onLongPress: (() => undefined) | undefined;
+} {
   const picker = ElementPicking();
   let view: ViewRef | undefined;
   const target = { component, source, measure: () => view?.measure() };
-  const clear = () => {
-    if (picker?.hovered() === target) picker.hovered.set(undefined);
+  const clear = (): void => {
+    if (picker?.hovered() === target) {
+      picker.hovered.set(undefined);
+    }
   };
-  if (picker) cleanup(clear);
+  if (picker) {
+    cleanup(clear);
+  }
   return {
-    ref: (ref: ViewRef) => {
+    ref: (ref: ViewRef): void => {
       view = ref;
     },
-    onMouseEnter: () => {
-      if (picker?.enabled()) picker.hovered.set(target);
+    onMouseEnter: (): void => {
+      if (picker?.enabled()) {
+        picker.hovered.set(target);
+      }
     },
     onMouseLeave: clear,
-    get onLongPress() {
-      if (touch && picker?.enabled() && windowSize().width < 600)
-        return () => void picker.copy(target);
+    get onLongPress(): (() => undefined) | undefined {
+      if (touch && picker?.enabled() && windowSize().width < 600) {
+        return (): undefined => void picker.copy(target);
+      }
       return undefined;
     },
   };
@@ -124,7 +146,9 @@ export function ElementPickerOverlay() {
   const type = textFaces();
   const color = colors();
   const text = useText();
-  if (!picker) return null;
+  if (!picker) {
+    return null;
+  }
   return (
     <If when={picker.enabled() && (picker.bounds() || picker.notice())}>
       <Overlay

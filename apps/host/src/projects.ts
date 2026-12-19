@@ -141,7 +141,9 @@ function recordOf(row: Row, directories: DirectoryRecord[]): ProjectRecord {
 /** The path as a person reads it: short under the home, itself elsewhere. */
 function displayPath(path: string, home: string): string {
   const under = relative(home, path);
-  if (under === "") return "~";
+  if (under === "") {
+    return "~";
+  }
   // Outside the home (or on another drive) there is nothing to shorten.
   const outside =
     under === ".." || under.startsWith(`..${sep}`) || isAbsolute(under);
@@ -279,7 +281,8 @@ export class Projects {
     this.#home = options.home ?? homedir();
     this.#now = options.now ?? Date.now;
     const git = options.git ?? "git";
-    this.#probe = options.probe ?? ((path) => inspect(path, git));
+    this.#probe =
+      options.probe ?? ((path): Promise<Repository> => inspect(path, git));
   }
 
   /* ---------------------------------------------------------------- projects */
@@ -289,15 +292,18 @@ export class Projects {
       `SELECT ${COLUMNS} FROM project WHERE id = ?`,
       id,
     );
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     return recordOf(row, this.directoriesOf(id));
   }
 
   /** A project's directory: a refusal names what was asked for. */
   require(id: string): ProjectRecord {
     const record = this.get(id);
-    if (record === undefined)
+    if (record === undefined) {
       throw new Refusal("unknown_project", `no project is ${id}`, { id });
+    }
     return record;
   }
 
@@ -330,8 +336,11 @@ export class Projects {
       const projectId = row.project_id as string;
       const one = directoryOf(row);
       const known = out.get(projectId);
-      if (known === undefined) out.set(projectId, [one]);
-      else known.push(one);
+      if (known === undefined) {
+        out.set(projectId, [one]);
+      } else {
+        known.push(one);
+      }
     }
     return out;
   }
@@ -348,7 +357,9 @@ export class Projects {
 
   /** The home a path is shown by: the machine's, which an SSH host says of itself when it is reached. */
   #homeOf(machineId: string): string | null {
-    if (!this.#remote(machineId)) return this.#home;
+    if (!this.#remote(machineId)) {
+      return this.#home;
+    }
     const machine = this.#store.get<Row>(
       "SELECT home FROM machine WHERE id = ?",
       machineId,
@@ -358,7 +369,9 @@ export class Projects {
 
   /** The system an SSH host said it has (`uname -s`, lower-cased); null until it is reached, and for this machine. */
   #systemOf(machineId: string): string | null {
-    if (!this.#remote(machineId)) return null;
+    if (!this.#remote(machineId)) {
+      return null;
+    }
     const machine = this.#store.get<Row>(
       "SELECT os FROM machine WHERE id = ?",
       machineId,
@@ -380,8 +393,9 @@ export class Projects {
   /** A directory, or a refusal that names it (`unknown_directory`). */
   requireDirectory(id: string): DirectoryRecord {
     const record = this.directory(id);
-    if (record === undefined)
+    if (record === undefined) {
       throw new Refusal("unknown_directory", `no directory is ${id}`, { id });
+    }
     return record;
   }
 
@@ -422,12 +436,13 @@ export class Projects {
    */
   requirePrimary(project: { id: string; name: string }): DirectoryRecord {
     const directory = this.primaryOf(project.id);
-    if (directory === undefined)
+    if (directory === undefined) {
       throw new Refusal(
         "project_has_no_directory",
         `${project.name} works in no directory: add one to the project before working in it.`,
         { projectId: project.id },
       );
+    }
     return directory;
   }
 
@@ -469,14 +484,18 @@ export class Projects {
    */
   byKey(machineId: string, path: string): DirectoryRecord | undefined {
     const exact = this.at(machineId, path);
-    if (exact !== undefined) return exact;
+    if (exact !== undefined) {
+      return exact;
+    }
     const key = compareKey(path);
     for (const row of this.#store.all<Row>(
       `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
       machineId,
     )) {
       const one = directoryOf(row);
-      if (compareKey(one.path) === key) return one;
+      if (compareKey(one.path) === key) {
+        return one;
+      }
     }
     return undefined;
   }
@@ -491,14 +510,18 @@ export class Projects {
     path: string,
   ): Promise<DirectoryRecord | undefined> {
     const typed = this.at(machineId, path);
-    if (typed !== undefined) return typed;
+    if (typed !== undefined) {
+      return typed;
+    }
     const keys = new Set(await pathKeys(path));
     for (const row of this.#store.all<Row>(
       `SELECT ${DIRECTORY_COLUMNS} FROM directory WHERE machine_id = ?`,
       machineId,
     )) {
       const one = directoryOf(row);
-      if (keys.has(compareKey(one.path))) return one;
+      if (keys.has(compareKey(one.path))) {
+        return one;
+      }
     }
     return undefined;
   }
@@ -557,10 +580,14 @@ export class Projects {
     const found = await this.#probe(path);
     const root = found.root ?? path;
     const typed = this.byKey(machineId, path);
-    if (typed !== undefined) return { directory: typed, existed: true };
+    if (typed !== undefined) {
+      return { directory: typed, existed: true };
+    }
     if (compareKey(root) !== compareKey(path)) {
       const atRoot = this.byKey(machineId, root);
-      if (atRoot !== undefined) return { directory: atRoot, existed: true };
+      if (atRoot !== undefined) {
+        return { directory: atRoot, existed: true };
+      }
     }
     const real = await realKey(root);
     if (real !== null) {
@@ -569,17 +596,22 @@ export class Projects {
         machineId,
       )) {
         const one = directoryOf(row);
-        if ((await realKey(one.path)) === real)
+        if ((await realKey(one.path)) === real) {
           return { directory: one, existed: true };
+        }
       }
     }
     if (found.mainCheckout !== null) {
       const checkout = await this.#checkoutOf(machineId, found.mainCheckout);
-      if (checkout !== undefined) return { directory: checkout, existed: true };
+      if (checkout !== undefined) {
+        return { directory: checkout, existed: true };
+      }
     }
     // Another add may have finished while the links above were followed.
     const raced = this.byKey(machineId, root);
-    if (raced !== undefined) return { directory: raced, existed: true };
+    if (raced !== undefined) {
+      return { directory: raced, existed: true };
+    }
     const directory: DirectoryRecord = {
       id: newId(),
       machineId,
@@ -611,11 +643,12 @@ export class Projects {
     const typed = this.at(input.machineId, input.path);
     if (typed !== undefined) {
       const known = this.projectOfDirectory(typed.id);
-      if (known !== undefined)
+      if (known !== undefined) {
         return {
           record: this.#withLeader(known, input.leaderAgentId),
           existed: true,
         };
+      }
       const record = this.#insertProject({
         machineId: input.machineId,
         name: input.name,
@@ -664,11 +697,12 @@ export class Projects {
   }): Promise<{ record: ProjectRecord; existed: boolean }> {
     const { directory } = await this.#directoryAt(input);
     const known = this.projectOfDirectory(directory.id);
-    if (known !== undefined)
+    if (known !== undefined) {
       return {
         record: this.#withLeader(known, input.leaderAgentId),
         existed: true,
       };
+    }
     const record = this.#insertProject({
       machineId: directory.machineId,
       name: input.name?.trim() || basename(directory.path),
@@ -702,11 +736,12 @@ export class Projects {
       repository: input.repository,
     });
     const known = this.projectOfDirectory(directory.id);
-    if (known !== undefined)
+    if (known !== undefined) {
       return {
         record: this.#withLeader(known, input.leaderAgentId),
         existed: true,
       };
+    }
     const record = this.#insertProject({
       machineId: input.machineId,
       name: input.name?.trim() || basename(directory.path),
@@ -729,7 +764,9 @@ export class Projects {
     repository: boolean;
   }): DirectoryRecord {
     const typed = this.at(input.machineId, input.path);
-    if (typed !== undefined) return typed;
+    if (typed !== undefined) {
+      return typed;
+    }
     const os = this.#systemOf(input.machineId);
     const key = remoteKey(input.path, os);
     for (const row of this.#store.all<Row>(
@@ -737,7 +774,9 @@ export class Projects {
       input.machineId,
     )) {
       const one = directoryOf(row);
-      if (remoteKey(one.path, os) === key) return one;
+      if (remoteKey(one.path, os) === key) {
+        return one;
+      }
     }
     const directory: DirectoryRecord = {
       id: newId(),
@@ -767,18 +806,26 @@ export class Projects {
       machineId,
     )) {
       const one = directoryOf(row);
-      if (compareKey(one.path) !== main) continue;
+      if (compareKey(one.path) !== main) {
+        continue;
+      }
       if (one.git === null) {
         const found = await this.#probe(one.path).catch(() => undefined);
         const kept = found === undefined ? null : keptOf(found);
-        if (kept === null) continue;
+        if (kept === null) {
+          continue;
+        }
         this.#store.run(
           "UPDATE directory SET git = ? WHERE id = ? AND git IS NULL",
           kept ? 1 : 0,
           one.id,
         );
-        if (!kept) continue;
-      } else if (one.git !== true) continue;
+        if (!kept) {
+          continue;
+        }
+      } else if (one.git !== true) {
+        continue;
+      }
       return this.directory(one.id) ?? one;
     }
     return undefined;
@@ -806,7 +853,9 @@ export class Projects {
     let written = 0;
     for (const { id, found } of answers) {
       const kept = found === undefined ? null : keptOf(found);
-      if (kept === null) continue;
+      if (kept === null) {
+        continue;
+      }
       written += this.#store.run(
         "UPDATE directory SET git = ? WHERE id = ? AND git IS NULL",
         kept ? 1 : 0,
@@ -865,8 +914,9 @@ export class Projects {
     if (
       change.shareReports !== undefined ||
       change.rustAcceleration !== undefined
-    )
+    ) {
       this.#checkEditable(current);
+    }
     const requested = change.rustAcceleration;
     if (requested !== undefined && !isRustAccelerationMode(requested)) {
       throw new Refusal(
@@ -875,17 +925,19 @@ export class Projects {
       );
     }
     const name = change.name?.trim();
-    if (change.name !== undefined && name === "")
+    if (change.name !== undefined && name === "") {
       throw new Refusal("name_required", "a project needs a name");
+    }
     if (
       change.description !== undefined &&
       change.description.length > MAX_DESCRIPTION
-    )
+    ) {
       throw new Refusal(
         "description_too_long",
         `a project's description is at most ${MAX_DESCRIPTION} characters`,
         { max: MAX_DESCRIPTION },
       );
+    }
     const next = {
       name: name ?? current.name,
       description: change.description ?? current.description,
@@ -899,8 +951,9 @@ export class Projects {
       next.archived === current.archived &&
       shareReports === current.shareReports &&
       rustAcceleration === current.rustAcceleration
-    )
+    ) {
       return current;
+    }
     this.#store.run(
       "UPDATE project SET name = ?, description = ?, archived = ?, share_reports = ?, rust_acceleration = ?, updated_at = ? WHERE id = ?",
       next.name,
@@ -929,8 +982,9 @@ export class Projects {
       record.leaderAgentId !== null ||
       record.kind !== "project" ||
       record.leaderAgentId === leaderAgentId
-    )
+    ) {
       return record;
+    }
     this.#store.run(
       "UPDATE project SET leader_agent_id = ?, follows_home = 0, updated_at = updated_at WHERE id = ?",
       leaderAgentId,
@@ -954,9 +1008,12 @@ export class Projects {
     this.#checkEditable(current);
     // Null leaves the project with no Leader: a message that names nobody in its chats is
     // refused until one is chosen, rather than answered by whoever was meant before.
-    if (agentId !== null) check(agentId, current);
-    if (current.leaderAgentId === agentId && !this.followsHome(id))
+    if (agentId !== null) {
+      check(agentId, current);
+    }
+    if (current.leaderAgentId === agentId && !this.followsHome(id)) {
       return current;
+    }
     this.#store.run(
       "UPDATE project SET leader_agent_id = ?, follows_home = 0, updated_at = ? WHERE id = ?",
       agentId,
@@ -974,11 +1031,12 @@ export class Projects {
    * project listed it already; a directory another project works in is shared, not copied.
    */
   #checkEditable(project: ProjectRecord): void {
-    if (project.kind === "agent_home")
+    if (project.kind === "agent_home") {
       throw new Refusal(
         "not_your_home",
         "An agent's home directory is private",
       );
+    }
   }
 
   async addDirectory(input: {
@@ -995,11 +1053,12 @@ export class Projects {
   }> {
     const project = this.require(input.projectId);
     this.#checkEditable(project);
-    if (input.machineId !== project.machineId)
+    if (input.machineId !== project.machineId) {
       throw directoryOtherMachine(
         { id: "", path: input.path },
         project.machineId,
       );
+    }
     const found =
       input.found === undefined
         ? await this.#directoryAt({
@@ -1016,15 +1075,18 @@ export class Projects {
             existed: false,
           };
     const directory = found.directory;
-    for (const owner of this.projectsOfDirectory(directory.id))
+    for (const owner of this.projectsOfDirectory(directory.id)) {
       this.#checkEditable(owner);
-    if (directory.machineId !== project.machineId)
+    }
+    if (directory.machineId !== project.machineId) {
       throw directoryOtherMachine(directory, project.machineId);
+    }
     // The probe may have yielded to another request. Read the current link, append
     // and return the fresh list together, including on a repeated request.
     return this.#store.transaction(() => {
-      if (this.#linked(project.id, directory.id))
+      if (this.#linked(project.id, directory.id)) {
         return { record: this.require(project.id), directory, existed: true };
+      }
       this.#store.run(
         "UPDATE project SET updated_at = ? WHERE id = ?",
         this.#now(),
@@ -1051,12 +1113,13 @@ export class Projects {
     const project = this.require(input.projectId);
     this.#checkEditable(project);
     const directory = this.requireDirectory(input.directoryId);
-    if (!this.#linked(project.id, directory.id))
+    if (!this.#linked(project.id, directory.id)) {
       throw new Refusal(
         "directory_not_in_project",
         `${directory.path} is not one of ${project.name}'s directories`,
         { projectId: project.id, directoryId: directory.id },
       );
+    }
     const uses = this.usesOf(project.id, directory.id);
     if (uses.conversations > 0 || uses.tasks > 0) {
       throw new Refusal(
@@ -1090,14 +1153,15 @@ export class Projects {
     this.#checkEditable(project);
     const held = new Set(project.directories.map((one) => one.id));
     const asked = [...new Set(input.directoryIds)];
-    for (const id of asked)
+    for (const id of asked) {
       if (!held.has(id))
         throw new Refusal(
           "directory_not_in_project",
           `${id} is not one of ${project.name}'s directories`,
           { projectId: project.id, directoryId: id },
         );
-    if (asked.length !== held.size)
+    }
+    if (asked.length !== held.size) {
       throw new Refusal(
         "directories_incomplete",
         `${project.name} works in ${held.size} director(ies): every one of them is to be named`,
@@ -1106,8 +1170,10 @@ export class Projects {
           missing: [...held].filter((id) => !asked.includes(id)).join(","),
         },
       );
-    if (asked.every((id, at) => project.directories[at]?.id === id))
+    }
+    if (asked.every((id, at) => project.directories[at]?.id === id)) {
       return project;
+    }
     this.#store.transaction(() => {
       asked.forEach((id, position) =>
         this.#store.run(
@@ -1132,7 +1198,9 @@ export class Projects {
     directoryId: string;
   }): ProjectRecord {
     const project = this.require(input.projectId);
-    if (project.directories[0]?.id === input.directoryId) return project;
+    if (project.directories[0]?.id === input.directoryId) {
+      return project;
+    }
     return this.reorderDirectories({
       projectId: project.id,
       directoryIds: [
@@ -1184,17 +1252,20 @@ export class Projects {
   selection(projectId: string, named?: readonly string[]): DirectoryRecord[] {
     const project = this.require(projectId);
     const asked = [...new Set((named ?? []).filter((id) => id !== ""))];
-    if (asked.length === 0) return [this.requirePrimary(project)];
+    if (asked.length === 0) {
+      return [this.requirePrimary(project)];
+    }
     const held = project.directories;
     return asked.map((id) => {
       const one = held.find((directory) => directory.id === id);
       if (one === undefined) {
         // A directory that is gone is not the project's, and a client is told which it is: one it
         // can forget, or one of another project's it may not name here.
-        if (this.directory(id) === undefined)
+        if (this.directory(id) === undefined) {
           throw new Refusal("unknown_directory", `no directory is ${id}`, {
             directoryId: id,
           });
+        }
         throw new Refusal(
           "directory_not_in_project",
           `${id} is not one of ${project.name}'s directories`,
@@ -1210,22 +1281,28 @@ export class Projects {
   legacyDirectories(ids: readonly string[], link = false): DirectoryRecord[] {
     const projects = [...new Set(ids)].map((id) => this.require(id));
     const first = projects[0];
-    if (!first) return [];
+    if (!first) {
+      return [];
+    }
     const directories = new Map<string, DirectoryRecord>();
     for (const project of projects) {
-      if (projects.length > 1) this.#checkEditable(project);
+      if (projects.length > 1) {
+        this.#checkEditable(project);
+      }
       const directory = this.requirePrimary(project);
-      if (directory.machineId !== first.machineId)
+      if (directory.machineId !== first.machineId) {
         throw new Refusal(
           "project_other_machine",
           `Project “${project.name}” is on a different machine`,
           { projectId: project.id, machineId: directory.machineId },
         );
+      }
       directories.set(directory.id, directory);
     }
     if (link) {
-      for (const id of directories.keys())
+      for (const id of directories.keys()) {
         if (!this.#linked(first.id, id)) this.#link(first.id, id);
+      }
     }
     return [...directories.values()];
   }
@@ -1237,8 +1314,9 @@ export class Projects {
     name: string,
     leaderAgentId?: string | null | undefined,
   ): ProjectRecord {
-    if (!name.trim())
+    if (!name.trim()) {
       throw new Refusal("name_required", "A project needs a name");
+    }
     return this.#insertProject({
       machineId,
       name: name.trim(),
@@ -1402,8 +1480,9 @@ export class Projects {
   /** Every project as a client reads it: its tasks read once for all of them. */
   views(): ProjectView[] {
     const facts = new Map<string, TaskFacts>();
-    for (const row of this.#store.all<Row>(FACTS_ALL))
+    for (const row of this.#store.all<Row>(FACTS_ALL)) {
       facts.set(row.id as string, factsOf(row));
+    }
     return this.list().map((one) =>
       this.#viewOf(one, facts.get(one.id) ?? NO_TASKS),
     );

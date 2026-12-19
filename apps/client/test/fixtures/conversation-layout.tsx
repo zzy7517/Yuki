@@ -287,7 +287,9 @@ function Fixture() {
   // Inline insert (`conversations.send` with `into`), answered as the host does:
   // writes the user row with `data.into` into the timeline so it renders under the anchor.
   host.call = async <T,>(_target: string, action: string, args?: unknown) => {
-    if (action !== "send") return undefined as T;
+    if (action !== "send") {
+      return undefined as T;
+    }
     const payload = (args ?? {}) as {
       conversationId?: string;
       text?: string;
@@ -315,7 +317,9 @@ function Fixture() {
       const current = s.targets[`conversations.${id}`]?.sections?.timeline as
         | TimelineSection
         | undefined;
-      if (!current) return s;
+      if (!current) {
+        return s;
+      }
       return {
         ...s,
         targets: {

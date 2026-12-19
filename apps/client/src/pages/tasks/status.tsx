@@ -26,7 +26,7 @@ export const statusKeys = {
   cancelled: "taskCancelled",
 } as const satisfies Record<BoardTaskStatus, Parameters<typeof uiText>[0]>;
 
-export function statusName(status: BoardTaskStatus) {
+export function statusName(status: BoardTaskStatus): string {
   return uiText(statusKeys[status]);
 }
 
@@ -41,14 +41,15 @@ const statusHints = {
 } as const satisfies Record<BoardTaskStatus, Parameters<typeof uiText>[0]>;
 
 /** What moving a task to a status does, under its name in the status menu. */
-export function statusHint(status: BoardTaskStatus, waiting = 0) {
-  if (status === "cancelled" && waiting)
+export function statusHint(status: BoardTaskStatus, waiting = 0): string {
+  if (status === "cancelled" && waiting) {
     return uiText(
       waiting === 1
         ? "statusHintCancelledDependent"
         : "statusHintCancelledDependents",
       { count: waiting },
     );
+  }
   return uiText(statusHints[status]);
 }
 
@@ -112,7 +113,7 @@ export function TaskGlyph(props: {
   const c = colors();
   const skin = Skin();
   const layout = Screen();
-  const shape = (status: BoardTaskStatus) =>
+  const shape = (status: BoardTaskStatus): string =>
     (layout() !== "phone" && classic(skin()) ? desktopShapes : statusShapes)[
       status
     ]
@@ -128,7 +129,9 @@ export function TaskGlyph(props: {
   let shown = props.status;
   effect(() => {
     const next = props.status;
-    if (next === shown) return;
+    if (next === shown) {
+      return;
+    }
     const previous = shown;
     shown = next;
     leaving.set(previous);
@@ -143,10 +146,12 @@ export function TaskGlyph(props: {
         true,
       )
       .then(() => {
-        if (shown === next) leaving.set(undefined);
+        if (shown === next) {
+          leaving.set(undefined);
+        }
       });
   });
-  const size = () => props.size ?? icon.sm;
+  const size = (): number => props.size ?? icon.sm;
   return (
     <View
       style={{
@@ -191,7 +196,7 @@ export function SubtreeGlyph(props: { size?: number }) {
 }
 
 function ShapeImage(props: { shape: string; size?: number; testID?: string }) {
-  const src = () =>
+  const src = (): string =>
     `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${props.shape}</svg>`)}`;
   return (
     <Image
@@ -208,7 +213,7 @@ function ShapeImage(props: { shape: string; size?: number; testID?: string }) {
 }
 
 export function TaskStatus(props: { task: BoardTaskView }) {
-  const waiting = () =>
+  const waiting = (): boolean =>
     Boolean(props.task.waitingOn?.length && props.task.status === "todo");
   return (
     <Badge
@@ -230,7 +235,10 @@ export function TaskStatus(props: { task: BoardTaskView }) {
 }
 
 /** A parent's subtasks, oldest first, each as one coloured segment. */
-export function subtasksOf(tasks: BoardTaskView[], parent: BoardTaskView) {
+export function subtasksOf(
+  tasks: BoardTaskView[],
+  parent: BoardTaskView,
+): BoardTaskView[] {
   return tasks
     .filter(
       (task) => task.parentId === parent.id && task.status !== "cancelled",
@@ -273,12 +281,12 @@ export function SubtaskSegments(props: {
 
 /** The status pill of a task card in the transcript: glyph, then what it waits on. */
 function TaskCardStatus(props: { task: BoardTaskView }) {
-  const task = () => props.task;
+  const task = (): BoardTaskView => props.task;
   const waitingOn = () =>
     task().status === "todo" ? (task().waitingOn ?? []) : [];
-  const waiting = () => waitingOn().length > 0;
-  const blocked = () => task().status === "blocked";
-  const label = () => {
+  const waiting = (): boolean => waitingOn().length > 0;
+  const blocked = (): boolean => task().status === "blocked";
+  const label = (): string => {
     const waits = waitingOn();
     if (waits.length > 0) {
       const first = waits[0]!;
@@ -289,7 +297,9 @@ function TaskCardStatus(props: { task: BoardTaskView }) {
           })
         : uiText("taskWaitingForNumber", { number: first.number });
     }
-    if (blocked()) return uiText("taskBlockedNeedsDecision");
+    if (blocked()) {
+      return uiText("taskBlockedNeedsDecision");
+    }
     const total = task().subtasks?.total;
     return total
       ? `${statusName(task().status)} · ${task().subtasks?.done ?? 0}/${total}`
@@ -313,8 +323,10 @@ function TaskCardStatus(props: { task: BoardTaskView }) {
   );
 }
 
-function runText(task: BoardTaskView) {
-  if (task.status === "done") return uiText("taskRunDone");
+function runText(task: BoardTaskView): string {
+  if (task.status === "done") {
+    return uiText("taskRunDone");
+  }
   switch (task.runStatus) {
     case "completed":
       return uiText("taskRunDone");
@@ -335,7 +347,7 @@ function runText(task: BoardTaskView) {
 export function progressColor(
   status: BoardTaskStatus,
   c: ReturnType<ReturnType<typeof colors>>,
-) {
+): string {
   return status === "todo" || status === "backlog" || status === "cancelled"
     ? c.strong
     : c[tones[status]];
@@ -363,21 +375,22 @@ export function TaskSummary(props: {
   onPress: () => void;
 }) {
   const c = colors();
-  const subtasks = () => props.subtasks ?? [];
-  const now = () => subtasks().find((task) => task.status === "in_progress");
-  const then = () =>
+  const subtasks = (): BoardTaskView[] => props.subtasks ?? [];
+  const now = (): BoardTaskView | undefined =>
+    subtasks().find((task): boolean => task.status === "in_progress");
+  const then = (): BoardTaskView | undefined =>
     subtasks().find(
       (task) => task.status === "todo" || task.status === "backlog",
     );
-  const plan = () =>
+  const plan = (): string =>
     [
       now() && uiText("taskNow", { title: now()!.title }),
       then() && uiText("taskThen", { title: then()!.title }),
     ]
       .filter(Boolean)
       .join(" · ");
-  const kind = () => uiText("taskKind");
-  const openTask = () =>
+  const kind = (): string => uiText("taskKind");
+  const openTask = (): string =>
     uiText("taskCardOpenTask", { number: props.task.number });
   return (
     <Card style={{ alignSelf: "stretch" }}>

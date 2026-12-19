@@ -34,10 +34,14 @@ export function deliverReport(
   executorId: string,
   { summary, status }: Submission,
   canReview: boolean,
-) {
+): { agentId: string; text: string } | undefined {
   const conversationId = task.originConversationId;
-  if (conversationId === null || !deps.isFreeChat(conversationId)) return;
-  if (deps.alreadyDelivered?.(conversationId, task.id)) return;
+  if (conversationId === null || !deps.isFreeChat(conversationId)) {
+    return;
+  }
+  if (deps.alreadyDelivered?.(conversationId, task.id)) {
+    return;
+  }
   try {
     deps.post({
       conversationId,
@@ -57,9 +61,12 @@ export function deliverReport(
     deps.reactToResults() !== true ||
     makerId === null ||
     makerId === executorId
-  )
+  ) {
     return;
-  if (deps.agents.get(makerId) === undefined) return;
+  }
+  if (deps.agents.get(makerId) === undefined) {
+    return;
+  }
   const executor = deps.agents.get(executorId)?.name;
   return {
     agentId: makerId,
@@ -83,7 +90,9 @@ export function deliverCompletion(
   summary: string,
 ): void {
   const conversationId = task.originConversationId;
-  if (conversationId === null) return;
+  if (conversationId === null) {
+    return;
+  }
   const body = summary.trim();
   const text = body
     ? `#${task.number} ${task.title}\n\n${body}`

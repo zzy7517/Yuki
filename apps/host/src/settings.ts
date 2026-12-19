@@ -21,7 +21,9 @@ export class Settings {
       "SELECT value FROM setting WHERE key = ?",
       key,
     );
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     try {
       return JSON.parse(String(row.value));
     } catch {

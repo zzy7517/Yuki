@@ -167,10 +167,14 @@ interface ActivityRow extends Row {
 
 /** The files a description carries, as the column keeps them. */
 function attachmentsOf(raw: string | null | undefined): AttachmentView[] {
-  if (raw === null || raw === undefined || raw === "") return [];
+  if (raw === null || raw === undefined || raw === "") {
+    return [];
+  }
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
     return parsed.filter(
       (file): file is AttachmentView =>
         !!file &&
@@ -366,20 +370,28 @@ export class TaskStore {
 
   get(id: string): TaskRecord | undefined {
     const row = this.#store.get<TaskRow>(`${SELECT_TASK} WHERE t.id = ?`, id);
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     return recordOf(row, this.#workspacesOf(id));
   }
 
   /** A task by id or by number: the board says `12`, the wire says an id, and both are one task. */
   find(idOrNumber: string): TaskRecord | undefined {
     const byId = this.get(idOrNumber);
-    if (byId !== undefined) return byId;
-    if (!/^#?\d+$/.test(idOrNumber)) return undefined;
+    if (byId !== undefined) {
+      return byId;
+    }
+    if (!/^#?\d+$/.test(idOrNumber)) {
+      return undefined;
+    }
     const row = this.#store.get<TaskRow>(
       `${SELECT_TASK} WHERE t.number = ?`,
       Number(idOrNumber.replace("#", "")),
     );
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     return recordOf(row, this.#workspacesOf(row.id));
   }
 
@@ -406,8 +418,11 @@ export class TaskStore {
         branch: (row.branch as string | null) ?? null,
       };
       const known = out.get(taskId);
-      if (known === undefined) out.set(taskId, [one]);
-      else known.push(one);
+      if (known === undefined) {
+        out.set(taskId, [one]);
+      } else {
+        known.push(one);
+      }
     }
     return out;
   }
@@ -437,7 +452,9 @@ export class TaskStore {
     actor: TaskActor,
   ): TaskRecord | undefined {
     const before = this.get(id);
-    if (before === undefined) return undefined;
+    if (before === undefined) {
+      return undefined;
+    }
     const next = {
       title: changes.title ?? before.title,
       description: changes.description ?? before.description,
@@ -452,20 +469,22 @@ export class TaskStore {
           : changes.conversationId,
     };
     const entries: [TaskActivityKind, Record<string, unknown>][] = [];
-    if (next.title !== before.title)
+    if (next.title !== before.title) {
       entries.push([
         "title",
         titleData({ from: before.title, to: next.title }),
       ]);
+    }
     if (
       next.description !== before.description ||
       !sameAttachments(
         next.descriptionAttachments,
         before.descriptionAttachments,
       )
-    )
+    ) {
       entries.push(["description", {}]);
-    if (next.status !== before.status)
+    }
+    if (next.status !== before.status) {
       entries.push([
         "status",
         statusData({
@@ -476,7 +495,8 @@ export class TaskStore {
             : { reason: changes.statusReason }),
         }),
       ]);
-    if (next.conversationId !== before.conversationId)
+    }
+    if (next.conversationId !== before.conversationId) {
       entries.push([
         "conversation",
         conversationData({
@@ -484,7 +504,10 @@ export class TaskStore {
           to: next.conversationId,
         }),
       ]);
-    if (entries.length === 0) return before;
+    }
+    if (entries.length === 0) {
+      return before;
+    }
     this.#store.transaction(() => {
       this.#store.run(
         `UPDATE task
@@ -498,7 +521,9 @@ export class TaskStore {
         Date.now(),
         id,
       );
-      for (const [kind, data] of entries) this.#log(id, kind, actor, { data });
+      for (const [kind, data] of entries) {
+        this.#log(id, kind, actor, { data });
+      }
     });
     return this.get(id);
   }
@@ -515,7 +540,9 @@ export class TaskStore {
       runId?: string;
     } = {},
   ): TaskActivityView | undefined {
-    if (this.get(taskId) === undefined) return undefined;
+    if (this.get(taskId) === undefined) {
+      return undefined;
+    }
     return this.#store.transaction(() => {
       this.#store.run(
         "UPDATE task SET updated_at = ? WHERE id = ?",
@@ -746,12 +773,16 @@ export class TaskStore {
     kind: TaskActivityKind,
     runId: string | undefined,
   ): void {
-    if (ARCHIVE_KINDS.includes(kind)) return;
+    if (ARCHIVE_KINDS.includes(kind)) {
+      return;
+    }
     const row = this.#store.get<{ archived_at: number | null }>(
       "SELECT archived_at FROM task WHERE id = ?",
       taskId,
     );
-    if (row?.archived_at === null || row?.archived_at === undefined) return;
+    if (row?.archived_at === null || row?.archived_at === undefined) {
+      return;
+    }
     if (runId !== undefined && RUN_ENDS.includes(kind)) {
       const archived = this.#store.get<{ data: string }>(
         `SELECT data FROM task_activity WHERE task_id = ? AND kind = 'archived'
@@ -761,7 +792,9 @@ export class TaskStore {
       const stopped = (
         JSON.parse(archived?.data ?? "{}") as { stoppedRuns?: unknown }
       ).stoppedRuns;
-      if (Array.isArray(stopped) && stopped.includes(runId)) return;
+      if (Array.isArray(stopped) && stopped.includes(runId)) {
+        return;
+      }
     }
     this.#store.run(
       "UPDATE task SET archived_at = NULL, archived_by = NULL WHERE id = ?",

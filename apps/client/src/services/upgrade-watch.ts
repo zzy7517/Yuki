@@ -33,7 +33,9 @@ const states = [
 ];
 
 function isUpgradeStatus(value: unknown): value is UpgradeStatusView {
-  if (!value || typeof value !== "object") return false;
+  if (!value || typeof value !== "object") {
+    return false;
+  }
   const state = value as Partial<UpgradeStatusView>;
   return (
     typeof state.id === "string" &&
@@ -64,10 +66,15 @@ async function readUpgradeStatus(
       redirect: "error",
       signal,
     });
-    if (response.status === 204) return { status: null };
-    if (!response.ok) return response.status >= 500 ? "unavailable" : "unknown";
-    if (!response.headers.get("content-type")?.includes("application/json"))
+    if (response.status === 204) {
+      return { status: null };
+    }
+    if (!response.ok) {
+      return response.status >= 500 ? "unavailable" : "unknown";
+    }
+    if (!response.headers.get("content-type")?.includes("application/json")) {
       return "unknown";
+    }
     const status: unknown = await response.json();
     return status === null || isUpgradeStatus(status) ? { status } : "unknown";
   } catch {
@@ -94,7 +101,9 @@ interface Probe {
 
 function storageKey(address: HostAddress): string | undefined {
   const key = `yuki.upgrade-restart:${address.origin}`;
-  if (!address.token) return key;
+  if (!address.token) {
+    return key;
+  }
   try {
     const fingerprint = crypto
       .createHash("sha256")
@@ -120,9 +129,13 @@ export function createUpgradeWatch() {
 
   function taken(next: UpgradeStatusView | undefined): void {
     status.set(next);
-    if (next === undefined) return;
+    if (next === undefined) {
+      return;
+    }
     if (next.state === "running") {
-      if (followed !== next.id) outcome.set(undefined);
+      if (followed !== next.id) {
+        outcome.set(undefined);
+      }
       followed = next.id;
     } else if (followed === next.id && followed !== undefined) {
       // Consume this run once. Idle polls still update Settings, but must not
@@ -132,16 +145,22 @@ export function createUpgradeWatch() {
     }
   }
 
-  function forget(probe: Probe) {
-    if (probe.key) void Storage.removeItem(probe.key).catch(() => {});
+  function forget(probe: Probe): void {
+    if (probe.key) {
+      void Storage.removeItem(probe.key).catch(() => {});
+    }
     probe.savedAt = 0;
   }
 
-  async function restore(probe: Probe) {
-    if (!probe.key) return;
+  async function restore(probe: Probe): Promise<void> {
+    if (!probe.key) {
+      return;
+    }
     try {
       const saved = await Storage.getItem(probe.key);
-      if (!saved || current !== probe || probe.answered) return;
+      if (!saved || current !== probe || probe.answered) {
+        return;
+      }
       const hint = JSON.parse(saved) as UpgradeHint;
       if (
         !isUpgradeStatus(hint.status) ||
@@ -166,14 +185,17 @@ export function createUpgradeWatch() {
     probe: Probe,
     next: UpgradeStatusView,
     previous?: UpgradeStatusView,
-  ) {
-    if (!probe.key) return;
+  ): void {
+    if (!probe.key) {
+      return;
+    }
     if (
       next.id === previous?.id &&
       next.phase === previous.phase &&
       Date.now() - probe.savedAt < idleInterval
-    )
+    ) {
       return;
+    }
     // Persist only the identifying phase and versions, never logs or credentials.
     const { id, state, phase, from, to, startedAt } = next;
     const hint: UpgradeHint = {
@@ -184,13 +206,15 @@ export function createUpgradeWatch() {
     void Storage.setItem(probe.key, JSON.stringify(hint)).catch(() => {});
   }
 
-  async function read(probe: Probe) {
+  async function read(probe: Probe): Promise<void> {
     const request = new AbortController();
     probe.request = request;
     const timeout = setTimeout(() => request.abort(), 3500);
     const reply = await readUpgradeStatus(probe.address, request.signal);
     clearTimeout(timeout);
-    if (current !== probe) return;
+    if (current !== probe) {
+      return;
+    }
     probe.request = undefined;
     unreachable.set(reply === "unavailable");
     const previous = untracked(status);
@@ -212,9 +236,11 @@ export function createUpgradeWatch() {
         probe.supported = true;
         probe.seenAt = Date.now();
         taken(reply.status ?? undefined);
-        if (reply.status?.state === "running")
+        if (reply.status?.state === "running") {
           remember(probe, reply.status, previous);
-        else if (probe.savedAt || !previous) forget(probe);
+        } else if (probe.savedAt || !previous) {
+          forget(probe);
+        }
       }
     }
     if (probe.rerun) {
@@ -227,8 +253,10 @@ export function createUpgradeWatch() {
     }
   }
 
-  function refresh() {
-    if (!current) return;
+  function refresh(): void {
+    if (!current) {
+      return;
+    }
     clearTimeout(current.timer);
     if (current.request) {
       current.rerun = true;
@@ -237,13 +265,14 @@ export function createUpgradeWatch() {
     }
   }
 
-  function start(address: HostAddress | null) {
+  function start(address: HostAddress | null): void {
     if (
       address &&
       current?.address.origin === address.origin &&
       current.address.token === address.token
-    )
+    ) {
       return;
+    }
     current?.request?.abort();
     clearTimeout(current?.timer);
     current = address
@@ -273,9 +302,9 @@ export function createUpgradeWatch() {
     start,
     refresh,
     /** The upgrade being followed, while there is one. */
-    following: () => followed,
+    following: (): string | undefined => followed,
     outcome,
     /** The user has seen how the followed upgrade ended. */
-    acknowledge: () => outcome.set(undefined),
+    acknowledge: (): void => outcome.set(undefined),
   };
 }

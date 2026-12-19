@@ -39,12 +39,20 @@ export interface BackState {
  * did before, which is what the Escape stack did too.
  */
 export function backAction(state: BackState): BackAction {
-  if (state.overlay === "dismissable") return { kind: "dismiss-overlay" };
-  if (state.settings !== undefined)
+  if (state.overlay === "dismissable") {
+    return { kind: "dismiss-overlay" };
+  }
+  if (state.settings !== undefined) {
     return { kind: "close-settings", section: state.settings };
-  if (state.task) return { kind: "close-task" };
-  if (state.phone && state.page === "chat" && state.conversation)
+  }
+  if (state.task) {
+    return { kind: "close-task" };
+  }
+  if (state.phone && state.page === "chat" && state.conversation) {
     return { kind: "back-to-list" };
-  if (state.onboarding) return { kind: "leave-onboarding" };
+  }
+  if (state.onboarding) {
+    return { kind: "leave-onboarding" };
+  }
   return { kind: "exit-app" };
 }

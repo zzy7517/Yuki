@@ -30,7 +30,9 @@ export function isFreeChat(
   chat: Placed,
   projects: ReadonlyMap<string, ProjectView>,
 ): boolean {
-  if (chat.type !== undefined) return chat.type === "free";
+  if (chat.type !== undefined) {
+    return chat.type === "free";
+  }
   // legacy: a host that says nothing of `type` places a free chat in an `agent_home`.
   const id = projectsOf(chat)[0];
   return id === undefined || projects.get(id)?.kind === "agent_home";
@@ -84,8 +86,9 @@ export function mainChatOf(
   project: { id: string; mainConversationId?: string | null },
   chats: readonly ConversationSummary[],
 ): ConversationSummary | undefined {
-  if (project.mainConversationId)
+  if (project.mainConversationId) {
     return chats.find((chat) => chat.id === project.mainConversationId);
+  }
   return chats.find(
     (chat) => chat.isMain && projectsOf(chat)[0] === project.id,
   );
@@ -112,7 +115,7 @@ export function occupiedElsewhere(
   host: ReturnType<typeof useHost>,
   projectId: string | undefined,
   current?: string,
-) {
+): Map<string, ConversationSummary | null> {
   return new Map(
     (host.section<OccupancyView[]>("conversations", "occupied") ?? [])
       .filter(
@@ -131,7 +134,10 @@ export function projectRecipients(
   host: ReturnType<typeof useHost>,
   project: ProjectView,
   current?: string,
-) {
+): (
+  | { id: string; name: string; busyIn?: undefined; busyTopic?: undefined }
+  | { id: string; name: string; busyIn: string; busyTopic: string | undefined }
+)[] {
   const busy = occupiedElsewhere(host, project.id, current);
   const primary = host
     .list<MachineView>("machines")
@@ -139,7 +145,9 @@ export function projectRecipients(
   return addressableAgents(host.people(), project.machineId, primary).map(
     ({ id, name }) => {
       const topic = busy.get(id);
-      if (topic === undefined) return { id, name };
+      if (topic === undefined) {
+        return { id, name };
+      }
       return { id, name, busyIn: topic?.name ?? "", busyTopic: topic?.id };
     },
   );
@@ -152,10 +160,13 @@ export function projectRecipients(
  * project and makes the chat (`conversations.send` with `projectId` and `main`).
  */
 const pendingMain = "project:";
-export const pendingMainChat = (projectId: string) => pendingMain + projectId;
-export const isPendingMainChat = (id: string) => id.startsWith(pendingMain);
+export const pendingMainChat = (projectId: string): string =>
+  pendingMain + projectId;
+export const isPendingMainChat = (id: string): boolean =>
+  id.startsWith(pendingMain);
 /** The project a pending main chat's id names. */
-export const pendingProjectId = (id: string) => id.slice(pendingMain.length);
+export const pendingProjectId = (id: string): string =>
+  id.slice(pendingMain.length);
 
 /** Where a draft's messages go: its chat, or, for one of those, the project's main chat. */
 export function sendAddressOf(

@@ -102,15 +102,15 @@ export function NavItem(props: {
     "apps/client/src/navigation/sidebar.tsx",
   );
   const skin = Skin();
-  const tree = () => wide() && classic(skin());
-  const wide = () => props.layout === "desktop";
-  const phone = () => props.layout === "phone";
+  const tree = (): boolean => wide() && classic(skin());
+  const wide = (): boolean => props.layout === "desktop";
+  const phone = (): boolean => props.layout === "phone";
   /** How many are unread behind this destination, past the cap the way the badge writes it
    * (`99+`); the count's digits roll to a new one in place (`RollingNumber`). */
-  const counting = () => props.count ?? 0;
+  const counting = (): number => props.count ?? 0;
   /** What the row keeps to the left of its content, the chosen row's edge taken out of it
    * (`chosenEdge`). */
-  const inset = () =>
+  const inset = (): 16 | 8 | 12 =>
     tree()
       ? space[8]
       : props.flush
@@ -118,7 +118,7 @@ export function NavItem(props: {
         : props.compact
           ? space[12]
           : space[8];
-  const modernWide = () => wide() && !tree();
+  const modernWide = (): boolean => wide() && !tree();
   return (
     <View
       {...picker}
@@ -313,36 +313,42 @@ export function DesktopSidebar(
   const c = colors();
   const host = useHost();
   /** An update to bring, as the last check said: the mark on the way to Settings. */
-  const updateWaiting = () => host.upgradeCheck()?.available === true;
+  const updateWaiting = (): boolean => host.upgradeCheck()?.available === true;
   const skin = Skin();
   const chrome = WindowChrome();
-  const sidebarWidth = () => props.fixedWidth ?? paneWidth("sidebar");
-  const leader = () => host.can("conversations.ensureGlobalLeader");
+  const sidebarWidth = (): number => props.fixedWidth ?? paneWidth("sidebar");
+  const leader = (): boolean => host.can("conversations.ensureGlobalLeader");
   // Keep the pinned chat near the upper third by varying the real controls,
   // never by leaving a blank spacer above it. The native title bar already
   // provides part of that height on macOS.
-  const extra = () => {
-    if (!leader() || classic(skin())) return 0;
+  const extra = (): number => {
+    if (!leader() || classic(skin())) {
+      return 0;
+    }
     const available = windowSize().height - chrome().topInset;
     return Math.max(
       -space[4],
       Math.min(space[12], Math.round((available - 768) / 32)),
     );
   };
-  const navigationHeight = () => space[32] + extra();
+  const navigationHeight = (): number => space[32] + extra();
   const features = useFeatures();
   // Desktop sidebar never renders Chat or Tasks nav rows: the chat list stands directly below,
   // and the full Tasks list lives in the command palette (phone and tablet keep their own entries).
-  const destinations = () =>
+  const destinations = (): Destination[] =>
     desktopSections.filter(
       ([page]) =>
         (page === "projects" && features.projects()) ||
         (page === "pending" && features.pending()),
     );
   const locate = signal<{ id: string } | undefined>(undefined);
-  const selectedChat = () => {
-    if (props.selected) return props.selected;
-    if (!props.taskId || !inboxTrail()?.includes(props.taskId)) return "";
+  const selectedChat = (): string => {
+    if (props.selected) {
+      return props.selected;
+    }
+    if (!props.taskId || !inboxTrail()?.includes(props.taskId)) {
+      return "";
+    }
     return (
       host.tasks().find((task) => task.id === props.taskId)?.conversationId ??
       host
@@ -351,7 +357,7 @@ export function DesktopSidebar(
       ""
     );
   };
-  const navCount = (page: string) =>
+  const navCount = (page: string): number =>
     page === "pending"
       ? inboxOpenUnread(host.list<InboxItemView>("inbox", "items"))
       : 0;
@@ -366,12 +372,14 @@ export function DesktopSidebar(
     focus: () => sidebarNode?.focus(),
     focused: () => holdsFocus(),
   });
-  function toggleSidebar() {
+  function toggleSidebar(): void {
     focusToggle = true;
     props.onToggle();
   }
-  function attachToggle(node: ViewRef | null) {
-    if (!node || !focusToggle) return;
+  function attachToggle(node: ViewRef | null): void {
+    if (!node || !focusToggle) {
+      return;
+    }
     focusToggle = false;
     node.focus();
   }
@@ -518,7 +526,7 @@ export function DesktopSidebar(
                 onPress={() => props.onNavigate(item()[0])}
                 onContextMenu={
                   item()[0] === "pending"
-                    ? (event) => inboxMenu.set(event.position)
+                    ? (event): void => inboxMenu.set(event.position)
                     : undefined
                 }
               />
@@ -616,7 +624,9 @@ export function DesktopSidebar(
                 host.call<{ ids: string[] }>("inbox", "markAllRead", {}),
               );
               const ids = result?.ids ?? [];
-              if (ids.length === 0) return;
+              if (ids.length === 0) {
+                return;
+              }
               showToast({
                 title: uiText("inboxReadToast"),
                 duration: undoMs,
@@ -660,7 +670,9 @@ export function InboxReadMenu(props: {
         open
         offset={0}
         onOpenChange={(open) => {
-          if (!open) props.onClose();
+          if (!open) {
+            props.onClose();
+          }
         }}
         popupStyle={{
           width: inboxMenuWidth,

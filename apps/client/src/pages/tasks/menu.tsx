@@ -36,7 +36,7 @@ export function TaskMenu(props: {
   /** What it says while it has no options: pass it only then. */
   empty?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <MenuFrame
@@ -77,7 +77,7 @@ export function TaskMenu(props: {
 }
 
 /** A 1px border-coloured rule between a menu's groups. */
-export function TaskMenuRule(props: { space?: number }) {
+export function TaskMenuRule(props: { space?: number }): JSX.Element {
   const c = colors();
   return (
     <MenuRule
@@ -110,8 +110,8 @@ export function TaskMenuItem(props: {
   dense?: boolean;
   style?: ViewStyle;
   onSelect: () => void;
-}) {
-  const radio = () => props.checked !== undefined;
+}): JSX.Element {
+  const radio = (): boolean => props.checked !== undefined;
   return (
     <MenuRow
       role={radio() ? "menuitemradio" : "menuitem"}
@@ -195,7 +195,7 @@ export function FilterTrigger(props: {
   label: string;
   tablet: boolean;
   active?: boolean;
-}) {
+}): JSX.Element {
   const skin = Skin();
   const c = colors();
   return (
@@ -237,7 +237,7 @@ export function StatusOptions(props: {
   waiting: number;
   dense?: boolean;
   onChange: (status: BoardTaskStatus) => void;
-}) {
+}): JSX.Element {
   return (
     <Each of={TASK_STATUSES}>
       {(entry) => (

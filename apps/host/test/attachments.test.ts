@@ -81,7 +81,9 @@ function open(now: () => number = () => NOW): Opened {
 }
 
 afterEach(() => {
-  for (const one of opened.splice(0)) one.close();
+  for (const one of opened.splice(0)) {
+    one.close();
+  }
 });
 
 const owner = { kind: "conversation" as const, id: "c-1" };
@@ -246,7 +248,9 @@ describe("a file carried by a message", () => {
       { length: MAX_ATTACHMENTS + 1 },
       (_, index) => `up-many-${index}`,
     );
-    for (const id of ids) await whole(at, id, Buffer.from("x"));
+    for (const id of ids) {
+      await whole(at, id, Buffer.from("x"));
+    }
     expect(() => at.claim(owner, ids)).toThrow(/at most/);
   });
 

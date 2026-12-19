@@ -56,7 +56,7 @@ export function AddSkillDialog(props: {
   const failure = signal<SkillFailure | undefined>(undefined);
   /** The folder browser stands in for the form while a folder is walked to. */
   const browsing = signal(false);
-  const formHeight = () =>
+  const formHeight = (): number =>
     Math.min(dialogWidth.lg, windowSize().height - space[64] * 2);
   /** A path or an address is machine text: the field takes the monospace face. */
   const field = (): TextStyle => ({
@@ -67,12 +67,14 @@ export function AddSkillDialog(props: {
     borderColor: c().strong,
   });
   const candidates = () => found()?.candidates ?? [];
-  const fresh = () => candidates().filter((one) => !one.inLibrary);
-  const busy = () => looking() || adding();
+  const fresh = () => candidates().filter((one): boolean => !one.inLibrary);
+  const busy = (): boolean => looking() || adding();
 
   async function look(): Promise<void> {
     const text = where().trim();
-    if (text === "" || busy()) return;
+    if (text === "" || busy()) {
+      return;
+    }
     looking.set(true);
     failure.set(undefined);
     try {
@@ -91,7 +93,9 @@ export function AddSkillDialog(props: {
 
   async function add(): Promise<void> {
     const probe = found();
-    if (busy() || probe === undefined || chosen().length === 0) return;
+    if (busy() || probe === undefined || chosen().length === 0) {
+      return;
+    }
     adding.set(true);
     failure.set(undefined);
     try {
@@ -99,11 +103,13 @@ export function AddSkillDialog(props: {
         from: probe.from,
         keys: chosen(),
       });
-      if (result.skills.length === 0)
+      if (result.skills.length === 0) {
         failure.set({
           text: result.failed.map((one) => one.why).join("; "),
         });
-      else props.onAdded(result.skills);
+      } else {
+        props.onAdded(result.skills);
+      }
     } catch (problem) {
       failure.set(skillFailure(problem));
     } finally {

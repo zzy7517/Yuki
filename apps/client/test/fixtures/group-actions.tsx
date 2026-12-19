@@ -64,7 +64,9 @@ function Fixture() {
     args: { conversationId: string; name?: string; archived?: boolean },
   ) => {
     if (target !== "conversations" || action === "regenerateName") {
-      if (target !== "conversations") return {};
+      if (target !== "conversations") {
+        return {};
+      }
       const current = groups().find(
         (item) =>
           item.id === (args as { conversationId: string }).conversationId,
@@ -73,7 +75,9 @@ function Fixture() {
       set(groups().map((item) => (item.id === current.id ? next : item)));
       return { conversation: next };
     }
-    if (action !== "update") return {};
+    if (action !== "update") {
+      return {};
+    }
     const current = groups().find((item) => item.id === args.conversationId)!;
     const name = args.name?.trim();
     if (
@@ -85,8 +89,9 @@ function Fixture() {
           !item.archived &&
           item.name === name,
       )
-    )
+    ) {
       throw new Error(`a group named "${name}" already exists in this project`);
+    }
     const next = {
       ...current,
       name: name ?? current.name,

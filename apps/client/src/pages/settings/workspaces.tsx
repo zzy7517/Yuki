@@ -82,7 +82,7 @@ function DaysMenu<T extends number>(props: {
 }
 
 /** "Never", or a number of days as the menus say it. */
-function daysOf(count: number | null) {
+function daysOf(count: number | null): string {
   return count === null
     ? uiText("workspacesRuleOff")
     : uiText("workspacesDays", { days: count });
@@ -108,30 +108,36 @@ export function WorkspaceSettings(props: { phone?: boolean }) {
   const list = (): WorkspaceView[] =>
     host.section<WorkspaceSections["list"]>("workspaces", "list") ?? [];
 
-  async function save(patch: Partial<WorkspaceCleanupSettings>) {
-    if (saving()) return;
+  async function save(patch: Partial<WorkspaceCleanupSettings>): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     await host.action(() => host.call("workspaces", "setSettings", patch));
     saving.set(false);
   }
-  async function scan() {
-    if (working()) return;
+  async function scan(): Promise<void> {
+    if (working()) {
+      return;
+    }
     working.set(true);
     await host.action(() => host.call("workspaces", "scan", {}));
     working.set(false);
   }
-  async function runNow() {
-    if (working()) return;
+  async function runNow(): Promise<void> {
+    if (working()) {
+      return;
+    }
     working.set(true);
     await host.action(() => host.call("workspaces", "runNow", {}));
     working.set(false);
   }
-  const time = (at: number) =>
+  const time = (at: number): string =>
     new Intl.DateTimeFormat(formatLocale(), {
       hour: "2-digit",
       minute: "2-digit",
     }).format(new Date(at));
-  const unsigned = () => {
+  const unsigned = (): number => {
     const scanned = list().filter((one) => one.facts === null);
     return scanned.length;
   };
@@ -337,9 +343,9 @@ export function WorkspaceSettings(props: { phone?: boolean }) {
  * machines name — the task's number, the branch, the path — is monospace, as it is everywhere. */
 function WorkspaceRow(props: { view: WorkspaceView; onRemove: () => void }) {
   const c = colors();
-  const task = () => props.view.kind === "task";
+  const task = (): boolean => props.view.kind === "task";
   // What a screen reader says of the row's Remove, since every row has one.
-  const name = () =>
+  const name = (): string =>
     task()
       ? `#${props.view.number ?? "?"} ${props.view.title ?? ""}`.trim()
       : uiText("workspacesLeftover");

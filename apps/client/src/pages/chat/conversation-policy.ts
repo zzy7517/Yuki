@@ -23,7 +23,21 @@ export function conversationCapabilities(input: {
    * host, where the old rules stand (marked `legacy`).
    */
   abilities?: ChatAbilities | undefined;
-}) {
+}): {
+  readonly group: boolean;
+  readonly panel: boolean;
+  readonly chooseAgent: boolean;
+  readonly history: boolean;
+  readonly compose: boolean;
+  readonly writable: boolean;
+  readonly rewrite: boolean;
+  readonly edit: boolean;
+  readonly reset: boolean;
+  readonly resetScope: "chat" | "none" | "project";
+  readonly commands: boolean;
+  readonly retry: "none" | "rewind" | "turn";
+  readonly task: boolean;
+} {
   const { access, members, captain, archived, connected } = input;
   // Abilities are said of an ordinary chat; an execution chat or a read-only note has its own.
   const given = access ? undefined : input.abilities;
@@ -109,7 +123,18 @@ export function retryAction(
     running: boolean;
     capabilities: Capabilities;
   },
-) {
+):
+  | {
+      readonly kind: "rewind";
+      readonly source: MessageView;
+      readonly messageId?: undefined;
+    }
+  | {
+      readonly kind: "turn";
+      readonly messageId: string;
+      readonly source?: undefined;
+    }
+  | undefined {
   const { conversationId, byId, latestId, running, capabilities } = context;
   if (
     capabilities.retry === "none" ||
@@ -118,15 +143,17 @@ export function retryAction(
     reply.author !== "agent" ||
     reply.data.event === "task_result" ||
     reply.conversationId !== conversationId
-  )
+  ) {
     return;
+  }
   if (
     capabilities.retry === "turn" &&
     (reply.id !== latestId ||
       running ||
       (capabilities.task && (!reply.data.taskRunId || reply.data.taskReport)))
-  )
+  ) {
     return;
+  }
   for (const id of [reply.replyToId, reply.rootMessageId]) {
     const source = id && byId.get(id);
     if (
@@ -135,12 +162,15 @@ export function retryAction(
       source.author !== "user" ||
       source.kind !== "message" ||
       source.seq >= reply.seq
-    )
+    ) {
       continue;
-    if (capabilities.retry === "rewind")
+    }
+    if (capabilities.retry === "rewind") {
       return { kind: "rewind", source } as const;
-    if (id === reply.replyToId)
+    }
+    if (id === reply.replyToId) {
       return { kind: "turn", messageId: reply.id } as const;
+    }
   }
 }
 
@@ -148,8 +178,10 @@ export function retryAction(
 export function replyAnswer(
   message: MessageView,
   streaming: string | undefined,
-) {
-  if (message.status === "failed") return;
+): string | undefined {
+  if (message.status === "failed") {
+    return;
+  }
   return activeReply(message.status) && message.data.taskReport !== true
     ? streaming
     : message.text || undefined;
@@ -160,7 +192,7 @@ export function replyAnswer(
 export function lastUnreadReply(
   messages: readonly MessageView[],
   readSeq: number,
-) {
+): number | undefined {
   return messages.findLast(
     (message) =>
       message.author === "agent" &&

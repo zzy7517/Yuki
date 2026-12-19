@@ -46,7 +46,7 @@ export const weight = { regular: 400, medium: 500, strong: 600 } as const;
 export const tracking = { code: 0.08, tight: -0.02 } as const;
 
 /** A tracking step in pixels, for text of `size` (a `Label` takes `tracking` itself). */
-export const tracked = (step: keyof typeof tracking, size: number) =>
+export const tracked = (step: keyof typeof tracking, size: number): number =>
   tracking[step] * size;
 
 /** Border widths. */
@@ -202,7 +202,7 @@ export const sizes = {
 export type DensityName = "compact" | "regular";
 
 /** What a component takes by default in each density, when its caller says nothing. */
-interface DensityDefaults {
+export interface DensityDefaults {
   /** A `Label`'s role. */
   text: TextVariant;
   /** A `Button`'s height and the size of its icon. */

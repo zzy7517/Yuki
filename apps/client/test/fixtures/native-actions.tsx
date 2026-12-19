@@ -97,14 +97,24 @@ function Fixture() {
         .filter(Boolean)
         .join(" "),
     ]);
-    if (action === "exportVoyage" && args.confirmed)
+    if (action === "exportVoyage" && args.confirmed) {
       return { path: "/host/session.jsonl", count: 3 };
-    if (action === "nativeActions")
+    }
+    if (action === "nativeActions") {
       return { fork: true, sideQuestion: true, structuredOutput: true };
-    if (action === "fork") return { conversationId: "copy", name: args.name };
-    if (action === "sideQuestion") return { answer: "Aside " + args.question };
-    if (action === "setGoal") return { set: true };
-    if (action === "commands") return { commands: [], status: "ok" };
+    }
+    if (action === "fork") {
+      return { conversationId: "copy", name: args.name };
+    }
+    if (action === "sideQuestion") {
+      return { answer: "Aside " + args.question };
+    }
+    if (action === "setGoal") {
+      return { set: true };
+    }
+    if (action === "commands") {
+      return { commands: [], status: "ok" };
+    }
     return undefined;
   }) as typeof host.call;
   const layout = (): Layout => (windowSize().width < 600 ? "phone" : "desktop");

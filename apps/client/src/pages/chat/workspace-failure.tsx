@@ -4,8 +4,8 @@ import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 
 /** The words of a region that is still reading, and of one that could not read. */
-export const readingWords = () => uiText("workspaceLoading");
-export const failedWords = () => uiText("workspaceFailed");
+export const readingWords = (): string => uiText("workspaceLoading");
+export const failedWords = (): string => uiText("workspaceFailed");
 
 /**
  * A failure under something that is already shown: the list is there and reading it again did

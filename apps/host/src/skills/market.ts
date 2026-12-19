@@ -56,12 +56,15 @@ const table = (value: unknown): Record<string, unknown> =>
 
 /** What a list of skills.sh's is kept of: where each is, and how many installed it. */
 function listed(value: unknown): Listed[] {
-  if (!Array.isArray(value)) return [];
+  if (!Array.isArray(value)) {
+    return [];
+  }
   const out: Listed[] = [];
   for (const one of value) {
     const item = table(one);
-    if (typeof item.source !== "string" || typeof item.skillId !== "string")
+    if (typeof item.source !== "string" || typeof item.skillId !== "string") {
       continue;
+    }
     out.push({
       source: item.source,
       skillId: item.skillId,
@@ -80,20 +83,27 @@ function listed(value: unknown): Listed[] {
 function embedded(html: string): unknown {
   const at = html.indexOf('initialSkills\\":[');
   const start = html.indexOf("[", at);
-  if (at < 0 || start < 0) return undefined;
+  if (at < 0 || start < 0) {
+    return undefined;
+  }
   let depth = 0;
   let inString = false;
   for (let i = start; i < html.length; i += 1) {
     const char = html[i];
     if (char === "\\") {
       // An escape takes the character after it; a quote there opens or closes a string.
-      if (html[i + 1] === '"') inString = !inString;
+      if (html[i + 1] === '"') {
+        inString = !inString;
+      }
       i += 1;
       continue;
     }
-    if (inString) continue;
-    if (char === "[") depth += 1;
-    else if (char === "]" && (depth -= 1) === 0) {
+    if (inString) {
+      continue;
+    }
+    if (char === "[") {
+      depth += 1;
+    } else if (char === "]" && (depth -= 1) === 0) {
       try {
         return JSON.parse(JSON.parse(`"${html.slice(start, i + 1)}"`));
       } catch {
@@ -162,7 +172,9 @@ export class SkillMarket {
   /** One answer for one search: what was kept, or what the search under way comes to. */
   async #asked(words: string): Promise<Answer> {
     const pending = this.#pending.get(words);
-    if (pending !== undefined) return await pending;
+    if (pending !== undefined) {
+      return await pending;
+    }
     const asked = this.#ask(words);
     this.#pending.set(words, asked);
     try {
@@ -185,13 +197,15 @@ export class SkillMarket {
       const response = await this.deps.fetch(search, {
         signal: AbortSignal.timeout(WAIT_MS),
       });
-      if (!response.ok)
+      if (!response.ok) {
         throw new Error(`skills.sh answered ${response.status}`);
-      if (words !== "")
+      }
+      if (words !== "") {
         return {
           items: listed(table(await response.json()).skills),
           error: null,
         };
+      }
       const items = listed(embedded(await response.text()));
       return {
         items: items.slice(0, POPULAR),
@@ -208,7 +222,9 @@ export class SkillMarket {
 
   /** The proxy the environment names, once: Node does not read it for `fetch` by itself. */
   #proxy(): void {
-    if (this.#proxied) return;
+    if (this.#proxied) {
+      return;
+    }
     this.#proxied = true;
     if (
       [
@@ -221,7 +237,8 @@ export class SkillMarket {
       ].some(
         (name) => process.env[name] !== undefined && process.env[name] !== "",
       )
-    )
+    ) {
       setGlobalProxyFromEnv();
+    }
   }
 }

@@ -45,11 +45,14 @@ const valueOf = (env: Env, name: string): string | undefined => {
  */
 export const read = (env: Env, name: string): string | undefined => {
   const direct = valueOf(env, name);
-  if (direct !== undefined || process.platform !== "win32") return direct;
+  if (direct !== undefined || process.platform !== "win32") {
+    return direct;
+  }
   const lower = name.toLowerCase();
-  for (const [key, value] of Object.entries(env))
+  for (const [key, value] of Object.entries(env)) {
     if (key.toLowerCase() === lower && value !== undefined && value !== "")
       return value;
+  }
   return undefined;
 };
 
@@ -236,7 +239,9 @@ export function standingAt(
       ? { state: "linked" }
       : { state: "conflict", conflict: "link" };
   }
-  if (!entry.isDirectory()) return { state: "conflict", conflict: "file" };
+  if (!entry.isDirectory()) {
+    return { state: "conflict", conflict: "file" };
+  }
   let marker;
   try {
     marker = readFileSync(join(target, MARKER), "utf8");
@@ -315,7 +320,9 @@ async function link(
   try {
     await symlink(library, target, "dir");
   } catch (error) {
-    if (!windows || !isErrno(error, "EPERM")) throw error;
+    if (!windows || !isErrno(error, "EPERM")) {
+      throw error;
+    }
     await symlink(library, target, "junction");
   }
 }
@@ -363,9 +370,9 @@ async function place(input: Placing): Promise<Standing> {
     // The library's files changed since the copy was written. It goes, to the backups when there
     // is one for it, and is written again below; where it could not be moved, the library's files
     // are written over it where it is.
-    if (input.aside === undefined)
+    if (input.aside === undefined) {
       await rm(target, { recursive: true, force: true });
-    else {
+    } else {
       try {
         await input.aside(target);
       } catch {
@@ -379,19 +386,23 @@ async function place(input: Placing): Promise<Standing> {
       return { state: "copied" };
     }
   }
-  if (standing.state !== "absent") return standing;
+  if (standing.state !== "absent") {
+    return standing;
+  }
   // Nothing is placed where there is nothing to place from, or in a project whose folder is gone
   // (its parent would be made, and with it a project the user took away).
-  if (!(await isFolder(library)))
+  if (!(await isFolder(library))) {
     return {
       state: "error",
       detail: "the library's folder of the skill is gone",
     };
-  if (input.within !== undefined && !(await isFolder(input.within)))
+  }
+  if (input.within !== undefined && !(await isFolder(input.within))) {
     return {
       state: "error",
       detail: `${input.within} is not a folder: the project's folder is gone`,
     };
+  }
   try {
     await mkdir(dirname(target), { recursive: true });
   } catch (error) {
@@ -409,7 +420,9 @@ async function place(input: Placing): Promise<Standing> {
     return { state: "linked" };
   } catch (error) {
     // Made by another hand between the look and the link: what is there now is said.
-    if (isErrno(error, "EEXIST")) return standingAt(id, library, target);
+    if (isErrno(error, "EEXIST")) {
+      return standingAt(id, library, target);
+    }
     // No link can be made here: a copy is placed, marked as this host's.
   }
   try {
@@ -437,8 +450,12 @@ export async function takeAway(
   aside: (target: string) => Promise<void>,
 ): Promise<boolean> {
   const standing = standingAt(id, library, target);
-  if (standing.state === "linked") await unlink(target);
-  else if (standing.state === "copied") await aside(target);
-  else return false;
+  if (standing.state === "linked") {
+    await unlink(target);
+  } else if (standing.state === "copied") {
+    await aside(target);
+  } else {
+    return false;
+  }
   return true;
 }

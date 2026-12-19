@@ -187,7 +187,7 @@ function ComposerShell(props: { phone: boolean }) {
   const skin = Skin();
   const type = textFaces();
   // Match the inset field's two edges even before the draft has loaded.
-  const height = () =>
+  const height = (): number =>
     (props.phone
       ? phoneRowHeight
       : type("body").prose + editorPad.top + editorPad.bottom + footHeight) +
@@ -225,9 +225,9 @@ function ComposerBody(
   const skin = Skin();
   // Desktop Windows has a white edit control above a separate command bar.
   // On a phone the editor and Send still share one field.
-  const compactRow = () => props.phone && !props.agentPicker;
+  const compactRow = (): boolean => props.phone && !props.agentPicker;
   const switching = signal(false);
-  const separateBar = () => !props.phone && classic(skin());
+  const separateBar = (): boolean => !props.phone && classic(skin());
   const field = () => ({
     borderWidth: border.hair,
     borderColor: c().border,
@@ -238,13 +238,13 @@ function ComposerBody(
   });
   const { store, origin } = props;
   const conversationId = props.id;
-  const flush = () =>
+  const flush = (): undefined =>
     void drainOutbox(store, host, origin, conversationId, (answer) =>
       props.onSent?.(answer.message.conversationId),
     );
   const { edit } = store;
-  const offline = () => props.phone && host.disconnected();
-  const blocked = () => !!props.blocked || offline();
+  const offline = (): boolean => props.phone && host.disconnected();
+  const blocked = (): boolean => !!props.blocked || offline();
 
   /** Who took part: a name, and whether each is answering in this chat now. */
   const members = computed(() =>
@@ -259,14 +259,16 @@ function ComposerBody(
    * that can work in the project on this host's version, else (an older host) whoever took part.
    */
   const addressable = computed((): AddressableAgent[] => {
-    if (props.addressable) return props.addressable;
+    if (props.addressable) {
+      return props.addressable;
+    }
     return props.members.map((member) => ({
       id: member.agentId,
       name: host.agent(member.agentId)?.name ?? member.agentId,
     }));
   });
   /** The Leader as the target's default recipient. */
-  const leader = () =>
+  const leader = (): { id: string; name: string } | undefined =>
     props.leader
       ? {
           id: props.leader,
@@ -275,8 +277,10 @@ function ComposerBody(
       : undefined;
   const files = signal<string[]>([]);
   let filesAsked = false;
-  function askFiles() {
-    if (filesAsked || !props.projectId) return;
+  function askFiles(): void {
+    if (filesAsked || !props.projectId) {
+      return;
+    }
     filesAsked = true;
     void host
       .call<ProjectResults["files"]>("projects", "files", {
@@ -288,14 +292,20 @@ function ComposerBody(
         filesAsked = false;
       });
   }
-  function describe(item: MenuItem) {
-    if (item.kind === "task") return item.label;
-    if (item.kind === "file") return uiText("projectFile");
+  function describe(item: MenuItem): string {
+    if (item.kind === "task") {
+      return item.label;
+    }
+    if (item.kind === "file") {
+      return uiText("projectFile");
+    }
     // Working in another chat of this project: said where it is, as the chip says it.
     const elsewhere = addressable().find(
       (agent) => agent.id === item.memberId,
     )?.busyIn;
-    if (elsewhere) return uiText("busyElsewhere", { chat: elsewhere });
+    if (elsewhere) {
+      return uiText("busyElsewhere", { chat: elsewhere });
+    }
     return uiText(item.hint ? "memberWorking" : "askForAReply");
   }
 
@@ -310,7 +320,7 @@ function ComposerBody(
     out.refresh();
   });
   /** The agents `@` names, for reading a message's mentions back. */
-  const mentionRefs = () =>
+  const mentionRefs = (): { id: string; label: string }[] =>
     addressable().map((agent) => ({
       id: agent.id,
       label: mentionLabel(agent, addressable()),
@@ -329,7 +339,7 @@ function ComposerBody(
       // there, not people.
       mention({
         members: props.group
-          ? () =>
+          ? (): { id: string; name: string; busy: boolean }[] =>
               addressable().map((agent) => ({
                 id: agent.id,
                 name: mentionLabel(agent, addressable()),
@@ -356,7 +366,9 @@ function ComposerBody(
   // would reach).
   let asks = untracked(() => store.clearing());
   effect(() => {
-    if (store.clearing() === asks) return;
+    if (store.clearing() === asks) {
+      return;
+    }
     asks = store.clearing();
     untracked(() => editor.clear());
   });
@@ -379,19 +391,20 @@ function ComposerBody(
    * only a chip's own choice. An older host's is read from the Markdown (`composerTarget`), as
    * before, where an `@` was kept for the next message too.
    */
-  const namedOnly = () => props.group && props.addressable !== undefined;
+  const namedOnly = (): boolean =>
+    props.group && props.addressable !== undefined;
   const addressed = computed((): Addressing | undefined => {
     editor.revision();
     return namedOnly() ? addressedIn(editor.doc(), addressable()) : undefined;
   });
   // Keep invalid selections until the person removes them. Filtering them on
   // a subscription update would turn a private choice into a default send.
-  const kept = () => {
+  const kept = (): string[] => {
     const sticky = store.value().sticky;
     return sticky && sticky !== "everyone" ? sticky : [];
   };
   const target = computed(() => {
-    if (props.type === "project" && !props.group)
+    if (props.type === "project" && !props.group) {
       return {
         kind: "members" as const,
         ids: props.leader ? [props.leader] : [],
@@ -399,6 +412,7 @@ function ComposerBody(
         sticky: undefined,
         nameless: [],
       };
+    }
     const found = addressed();
     if (found) {
       const hold = kept();
@@ -433,29 +447,34 @@ function ComposerBody(
       : [],
   );
   const occupied = computed(() => {
-    if (!namedOnly()) return undefined;
+    if (!namedOnly()) {
+      return undefined;
+    }
     for (const agent of addressable()) {
-      if (!target().ids.includes(agent.id)) continue;
+      if (!target().ids.includes(agent.id)) {
+        continue;
+      }
       const chat =
         agent.busyIn ??
         (agent.id === props.leader ? props.busy?.name : undefined);
-      if (chat !== undefined)
+      if (chat !== undefined) {
         return { name: agent.name, chat, topic: agent.busyTopic };
+      }
     }
     return undefined;
   });
-  const names = () =>
+  const names = (): string =>
     target()
       .ids.map((id) => host.agent(id)?.name ?? id)
       .join(", ");
-  const waitsFor = () =>
+  const waitsFor = (): string =>
     members()
       .filter((member) => member.busy && target().ids.includes(member.id))
       .map((member) => member.name)
       .join(", ");
   /** Steer unless this send was chosen to wait. The choice only matters while someone is replying. */
   const delivery = signal<"steer" | "queue">("steer");
-  const joining = () => {
+  const joining = (): { id: string; name: string; busy: boolean }[] => {
     const targets = routeMessage(props.kind ?? "group", {
       members: addressable().map((agent) => agent.id),
       mentions: props.group ? target().mentions : [],
@@ -469,14 +488,17 @@ function ComposerBody(
     joining().length > 0 && delivery() === "queue" ? "queue" : "steer";
 
   /** Markdown as blocks to put in the box. */
-  const blocksOf = (doc: DocNode) => doc.content ?? [];
+  const blocksOf = (doc: DocNode): DocNode[] => doc.content ?? [];
   /** Text put in from outside (a held message pulled back, a widget's prompt): above the draft. */
-  function prepend(value: string) {
+  function prepend(value: string): void {
     const nodes = blocksOf(
       chatText.read({ text: value, mentions: mentionRefs() }),
     );
-    if (isBlankDoc(editor.doc())) editor.insert(nodes);
-    else editor.insert([...nodes, { type: DOC_NODES.paragraph }], 0);
+    if (isBlankDoc(editor.doc())) {
+      editor.insert(nodes);
+    } else {
+      editor.insert([...nodes, { type: DOC_NODES.paragraph }], 0);
+    }
     editor.focus();
   }
   let appliedWidgetDraft: typeof props.widgetDraft;
@@ -486,8 +508,9 @@ function ComposerBody(
       !suggestion ||
       suggestion === appliedWidgetDraft ||
       suggestion.conversationId !== conversationId
-    )
+    ) {
       return;
+    }
     appliedWidgetDraft = suggestion;
     untracked(() => prepend(suggestion.text));
   });
@@ -498,20 +521,26 @@ function ComposerBody(
       !selected ||
       quoted.has(selected) ||
       selected.conversationId !== conversationId
-    )
+    ) {
       return;
+    }
     quoted.add(selected);
     untracked(() => quotes.append(selected.text));
   });
 
-  function stopConversation() {
+  function stopConversation(): void {
     void host.action(() =>
       host.call("conversations", "stop", { conversationId }),
     );
   }
-  const state = () => out.state();
+  const state = (): {
+    blank: boolean;
+    uploading: number;
+    failed: number;
+    files: number;
+  } => out.state();
   /** Only a single resolved recipient can supply a session for local commands. */
-  const answering = () => {
+  const answering = (): MemberView | undefined => {
     if (namedOnly()) {
       const ids = target().ids;
       return ids.length === 1
@@ -524,7 +553,7 @@ function ComposerBody(
     );
   };
   /** The page enables commands. Older hosts only have them in a chat of one. */
-  const slashHint = () =>
+  const slashHint = (): boolean =>
     (props.commandsEnabled ?? props.members.length === 1) &&
     !text().includes("\n") &&
     text().trim().startsWith("/");
@@ -549,12 +578,16 @@ function ComposerBody(
           reload(),
         ])
       : "";
-    if (key === previous) return;
+    if (key === previous) {
+      return;
+    }
     previous = key;
     const token = ++sequence;
     page.set(0);
     menu.set(undefined);
-    if (!enabled) return;
+    if (!enabled) {
+      return;
+    }
     void host
       .call<ConversationResults["commands"]>(
         "conversations",
@@ -563,27 +596,30 @@ function ComposerBody(
         { timeoutMs: 125000 },
       )
       .then((value) => {
-        if (sequence === token) menu.set(value);
+        if (sequence === token) {
+          menu.set(value);
+        }
       })
       .catch(() => {
-        if (sequence === token)
+        if (sequence === token) {
           menu.set({ commands: [], status: "unavailable" });
+        }
       });
   });
-  const goalSession = () =>
+  const goalSession = (): string | undefined =>
     slashHint() && /^\/goal(?:\s|$)/i.test(text().trim())
       ? (answering()?.sessionId ?? undefined)
       : undefined;
   followSession(goalSession);
   // Goal control acts directly on a session. Never pick a historical
   // participant or send a control command as ordinary text to another agent.
-  const goalUnavailable = () =>
+  const goalUnavailable = (): boolean =>
     namedOnly() &&
     /^\/goal(?:\s+(?:clear|pause|resume))?$/i.test(text().trim()) &&
     !goalSession();
   const changingGoal = signal(false);
   // A live pause/clear must not queue behind the work it is meant to control.
-  function controlGoal(command: string) {
+  function controlGoal(command: string): boolean {
     const session = goalSession();
     const match = /^\/goal(?:\s+(pause|resume|clear))?$/.exec(command);
     if (
@@ -591,10 +627,13 @@ function ComposerBody(
       !match ||
       !host.section<{ goals: boolean }>("sessions." + session, "liveFacts")
         ?.goals
-    )
+    ) {
       return false;
+    }
     const goal = host.section<Goal | null>("sessions." + session, "nativeGoal");
-    if (!goal) return false;
+    if (!goal) {
+      return false;
+    }
     const action = match[1];
     if (action !== "pause" && action !== "resume" && action !== "clear") {
       showToast({ title: goal.objective, body: goalDetail(goal) });
@@ -604,9 +643,13 @@ function ComposerBody(
       void host
         .action(() => changeGoal(host, session, goal, action))
         .then((title) => {
-          if (!title) return;
+          if (!title) {
+            return;
+          }
           showToast({ title });
-          if (text().trim().toLowerCase() === command) editor.clear();
+          if (text().trim().toLowerCase() === command) {
+            editor.clear();
+          }
         })
         .finally(() => changingGoal.set(false));
     }
@@ -621,15 +664,18 @@ function ComposerBody(
       if (
         (runtime !== "codex" && runtime !== "dsh") ||
         !host.can("sessions.setGoal")
-      )
+      ) {
         return entries;
+      }
       const facts = member?.sessionId
         ? host.section<{ goals?: boolean }>(
             "sessions." + member.sessionId,
             "liveFacts",
           )
         : undefined;
-      if (facts?.goals === false) return entries;
+      if (facts?.goals === false) {
+        return entries;
+      }
       return [
         {
           name: "goal",
@@ -649,20 +695,25 @@ function ComposerBody(
       ];
     },
   );
-  const statusLabel = () => {
+  const statusLabel = (): string => {
     const value = menu();
-    if (!value) return t("Reading commands…", "读取命令中…");
-    if (value.status === "unavailable")
+    if (!value) {
+      return t("Reading commands…", "读取命令中…");
+    }
+    if (value.status === "unavailable") {
       return t("Command lookup failed", "命令查询失败");
-    if (value.status === "unsupported")
+    }
+    if (value.status === "unsupported") {
       return t("Command discovery unavailable", "不支持命令查询");
-    if (value.status === "partial")
+    }
+    if (value.status === "partial") {
       return t("Incomplete results", "结果不完整");
+    }
     return commandList().length === 0
       ? t("No commands found", "没有发现命令")
       : "";
   };
-  const slashName = () =>
+  const slashName = (): string =>
     text().trim().slice(1).split(/\s/, 1)[0]?.toLowerCase() ?? "";
   effect(() => {
     slashName();
@@ -673,8 +724,13 @@ function ComposerBody(
       command.name.toLowerCase().startsWith(slashName()),
     ),
   );
-  const commandMatches = () => filtered().slice(page(), page() + 6);
-  const routingBlocked = () =>
+  const commandMatches = (): {
+    name: string;
+    description?: string;
+    argumentHint?: string;
+    uncertain?: boolean;
+  }[] => filtered().slice(page(), page() + 6);
+  const routingBlocked = (): boolean =>
     switching() ||
     props.missingDirectory ||
     (props.type === "project" && !props.group && !props.leader) ||
@@ -683,7 +739,7 @@ function ComposerBody(
     unavailable().length > 0 ||
     !!occupied() ||
     goalUnavailable();
-  const sendable = () =>
+  const sendable = (): boolean =>
     !limits.tooLong() &&
     !state().blank &&
     !state().uploading &&
@@ -691,7 +747,7 @@ function ComposerBody(
     !blocked() &&
     !routingBlocked() &&
     state().files <= MAX_ATTACHMENTS;
-  const outgoing = () => store.value().outgoing;
+  const outgoing = (): Outgoing[] => store.value().outgoing;
   /**
    * Messages on their way that wait in the queue (every agent they go to was answering as they
    * went, or the host said so): after the held ones, until the host's rows take their place.
@@ -703,10 +759,10 @@ function ComposerBody(
       shown: new Set(props.held.map((message) => message.id)),
     }).filter((entry) => entry.waitsFor.length),
   );
-  function removeOutgoing(id: string) {
+  function removeOutgoing(id: string): Outgoing[] {
     return outgoing().filter((item) => item.id !== id);
   }
-  async function runSlashReset() {
+  async function runSlashReset(): Promise<void> {
     if (props.onResetContext) {
       const ok = await props.onResetContext();
       if (ok) {
@@ -735,8 +791,10 @@ function ComposerBody(
       });
     }
   }
-  function send() {
-    if (!sendable()) return;
+  function send(): void {
+    if (!sendable()) {
+      return;
+    }
     const rewindId = store.rewinding();
     if (rewindId && props.onRewind) {
       const sent = out.read();
@@ -756,7 +814,9 @@ function ComposerBody(
     const sent = out.read();
     const slash =
       sent.attachments.length === 0 ? sent.text.trim().toLowerCase() : "";
-    if (slash && controlGoal(slash)) return;
+    if (slash && controlGoal(slash)) {
+      return;
+    }
     if (slash === "/clear" || slash === "/new") {
       // A main chat before its first message has no context to clear, and no chat to clear it of.
       if (isPendingMainChat(conversationId)) {
@@ -819,7 +879,7 @@ function ComposerBody(
     editor.focus();
   }
   /** A failed send back in the box to edit, above what is there. */
-  function restore(message: Outgoing) {
+  function restore(message: Outgoing): void {
     store.remember(message.attachments);
     // Its words as they were written (formatting, folded pastes, mentions), its files after them.
     const nodes = blocksOf(
@@ -829,7 +889,7 @@ function ComposerBody(
         mentions: mentionRefs(),
       }),
     );
-    if (message.attachments.length)
+    if (message.attachments.length) {
       nodes.push({
         type: DOC_NODES.paragraph,
         content: message.attachments.map((file) => ({
@@ -842,16 +902,21 @@ function ComposerBody(
           },
         })),
       });
+    }
     edit({ outgoing: removeOutgoing(message.id) });
-    if (isBlankDoc(editor.doc()))
+    if (isBlankDoc(editor.doc())) {
       editor.setDoc({ type: DOC_NODES.doc, content: nodes });
-    else editor.insert(nodes, 0);
+    } else {
+      editor.insert(nodes, 0);
+    }
     editor.focus();
   }
   // A failed message the reader chose to edit, from its row in the transcript or the queue.
   effect(() => {
     const message = store.editing();
-    if (!message) return;
+    if (!message) {
+      return;
+    }
     store.editing.set(undefined);
     untracked(() => restore(message));
   });
@@ -859,7 +924,7 @@ function ComposerBody(
    * A tail message whose reply was stopped before producing any output: retract it back into an
    * empty composer, or leave it in the timeline without overwriting an existing draft.
    */
-  async function handleRetracted(message: Outgoing) {
+  async function handleRetracted(message: Outgoing): Promise<void> {
     const boxEmpty =
       isBlankDoc(editor.doc()) && state().files === 0 && !store.rewinding();
     const canRetract =
@@ -887,7 +952,9 @@ function ComposerBody(
             messageId: message.id,
           },
         );
-        if (answer && answer.retracted === false) return;
+        if (answer && answer.retracted === false) {
+          return;
+        }
       } catch {
         return;
       }
@@ -896,11 +963,13 @@ function ComposerBody(
   }
   effect(() => {
     const message = store.retracting();
-    if (!message) return;
+    if (!message) {
+      return;
+    }
     store.retracting.set(undefined);
     untracked(() => void handleRetracted(message));
   });
-  function toggle(id: string) {
+  function toggle(id: string): void {
     // On this host's version an `@` in the words is for one message and is not the chips' to
     // change: while there is one, a chip changes only what the chips keep; with none, it changes
     // who goes (the Leader, or those kept), as it always did.
@@ -911,12 +980,13 @@ function ComposerBody(
       : [...selected, id];
     edit({ sticky: next.length ? next : undefined });
   }
-  const hasSessionMenu = () =>
+  const hasSessionMenu = (): boolean =>
     props.group &&
     props.kind !== "captain" &&
     host.can("sessions.sideQuestion") &&
     props.members.some((m) => !!m.sessionId);
-  const pickFiles = () => void host.action(() => files$.pick(editor));
+  const pickFiles = (): undefined =>
+    void host.action((): Promise<void> => files$.pick(editor));
   /** Files go with a message where the host takes them (`conversations.attach`). */
   const takesFiles = useFeatures().attachments;
   return (
@@ -1255,7 +1325,9 @@ function ComposerBody(
                   }
                   onSwitching={switching.set}
                   onChosen={(id) => {
-                    if (props.agentPicker === "chat") rememberChatAgent(id);
+                    if (props.agentPicker === "chat") {
+                      rememberChatAgent(id);
+                    }
                     editor.focus();
                   }}
                 />
@@ -1267,7 +1339,9 @@ function ComposerBody(
             composing={editor.composing()}
             canMention={!!props.group}
             onMention={() => {
-              if (blocked() || editor.composing()) return;
+              if (blocked() || editor.composing()) {
+                return;
+              }
               editor.focus();
               editor.insert([
                 {
@@ -1319,7 +1393,7 @@ function SendMode(props: {
   onChange: (next: "steer" | "queue") => void;
 }) {
   const c = colors();
-  const label = () =>
+  const label = (): string =>
     uiText(props.value === "queue" ? "sendModeQueue" : "sendModeSteer");
   return (
     <ActionMenu

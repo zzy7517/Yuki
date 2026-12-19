@@ -36,17 +36,22 @@ export function serialize(uploads?: Uploads): TextPlugin & {
   let editor: EtaEditorHandle | undefined;
   const state = signal({ blank: true, uploading: 0, failed: 0, files: 0 });
   /** What goes, cheaply: Markdown as written, unchecked (the words and files, not their escaping). */
-  const quick = (handle: EtaEditorHandle) =>
+  const quick = (handle: EtaEditorHandle): SerializedDraft =>
     handle.rich ? docToMarkdown(handle.doc()) : serializeDoc(handle.doc());
-  function measure() {
-    if (!editor) return;
+  function measure(): void {
+    if (!editor) {
+      return;
+    }
     const sent = quick(editor);
     let uploading = 0;
     let failed = 0;
     for (const id of sent.files) {
       const upload = uploads?.state(id);
-      if (upload?.state === "uploading") uploading++;
-      else if (upload?.state !== "done") failed++;
+      if (upload?.state === "uploading") {
+        uploading++;
+      } else if (upload?.state !== "done") {
+        failed++;
+      }
     }
     state.set({
       blank: !sent.text && !sent.files.length,
@@ -74,7 +79,9 @@ export function serialize(uploads?: Uploads): TextPlugin & {
       const attachments: AttachmentView[] = [];
       for (const id of sent.files) {
         const upload = uploads?.state(id);
-        if (upload?.state === "done") attachments.push(upload.attachment);
+        if (upload?.state === "done") {
+          attachments.push(upload.attachment);
+        }
       }
       return {
         text: sent.text,

@@ -9,7 +9,7 @@ for (const paletteId of [
   "default",
   "xp",
   "win98",
-] as const satisfies readonly PaletteId[])
+] as const satisfies readonly PaletteId[]) {
   for (const scheme of ["light", "dark"] as const)
     test(`steward picker hovers without fill and shifts label from muted to ink (${paletteId}/${scheme})`, async () => {
       const c = palette(scheme, paletteId);
@@ -46,6 +46,7 @@ for (const paletteId of [
         rgba(c.muted),
       );
     });
+}
 
 test("steward picker opens, switches steward, stays visible with no steward, and omits saving/saved indicators", async () => {
   const c = palette("light", "default");

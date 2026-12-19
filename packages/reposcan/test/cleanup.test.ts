@@ -39,8 +39,9 @@ const WHO = ["-c", "user.name=Tests", "-c", "user.email=tests@example.invalid"];
 const dirs: string[] = [];
 
 afterEach(() => {
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /** A scratch directory, gone after the test. */

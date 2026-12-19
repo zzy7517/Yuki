@@ -191,16 +191,18 @@ function refusedBy(
   made: { branch: string; base: string | undefined },
 ): WorktreeFailure {
   const words = WORDS[runner.build];
-  if (TAKEN.test(answer.said))
+  if (TAKEN.test(answer.said)) {
     return new WorktreeFailure(
       `The branch ${made.branch} is checked out in another worktree of the repository, so this task's could not be made on it. ${words}`,
       answer.said,
     );
-  if (made.base !== undefined && NO_BASE.test(answer.said))
+  }
+  if (made.base !== undefined && NO_BASE.test(answer.said)) {
     return new WorktreeFailure(
       `The worktree could not be made: what it starts at, ${made.base}, is not in the repository. ${words}`,
       answer.said,
     );
+  }
   return failed(runner, answer);
 }
 
@@ -244,11 +246,12 @@ export async function prepareWorktree(
   const build = runner.build;
   const base = input.base?.trim();
   const known = input.known?.trim() || undefined;
-  if (!Number.isInteger(input.number) || input.number < 1)
+  if (!Number.isInteger(input.number) || input.number < 1) {
     throw new WorktreeFailure(
       "The task has no number a worktree can be made for.",
       `number is ${String(input.number)}`,
     );
+  }
   /** Git's stdout, or the failure thrown. */
   const ask = async (
     args: readonly string[],
@@ -256,14 +259,17 @@ export async function prepareWorktree(
     what: string,
   ): Promise<string> => {
     const answer = await runner.ask(args, cwd, what);
-    if (answer.ok) return answer.stdout;
+    if (answer.ok) {
+      return answer.stdout;
+    }
     throw failed(runner, answer);
   };
-  if (!(await isDirectory(input.projectPath)))
+  if (!(await isDirectory(input.projectPath))) {
     throw new WorktreeFailure(
       DIRECTORY_MISSING,
       `no such directory: ${input.projectPath}`,
     );
+  }
   // Whether the project is in a work tree, by git's own word of it: a directory inside the `.git`
   // of a repository is answered `false`. git's own "no" is a directory that is not in one; any
   // other way the question fails is the failure it is (a git that is not there, that did not
@@ -274,14 +280,19 @@ export async function prepareWorktree(
     "could not make the worktree (rev-parse --is-inside-work-tree)",
   );
   let inside: boolean;
-  if (question.ok) inside = question.stdout.trim() === "true";
-  else if (NOT_A_REPOSITORY.test(question.said)) inside = false;
-  else throw failed(runner, question);
-  if (!inside)
+  if (question.ok) {
+    inside = question.stdout.trim() === "true";
+  } else if (NOT_A_REPOSITORY.test(question.said)) {
+    inside = false;
+  } else {
+    throw failed(runner, question);
+  }
+  if (!inside) {
     throw new WorktreeFailure(
       NO_REPOSITORY,
       `${input.projectPath} is not a git repository`,
     );
+  }
   // The project may be a directory of the repository: the worktree has the same one.
   const prefix = (
     await ask(
@@ -332,11 +343,12 @@ export async function prepareWorktree(
         created: false,
       };
     }
-    if (!(await directoryIsEmpty(path)))
+    if (!(await directoryIsEmpty(path))) {
       throw new WorktreeFailure(
         NOT_A_CHECKOUT,
         `not a checkout and not empty: ${path}`,
       );
+    }
     await rm(path, { recursive: true, force: true });
   }
   await mkdir(dirname(path), { recursive: true });
@@ -355,7 +367,9 @@ export async function prepareWorktree(
     )
       .then(() => true)
       .catch(() => false);
-    if (exists && branch !== known) continue;
+    if (exists && branch !== known) {
+      continue;
+    }
     // The path comes before the base only once the branch is new (`worktree add -b <branch>
     // <path> <base>`), so a base is asked of only here. One that names a task's branch may be
     // gone, and is then no base: the worktree starts where that task's work is, the checkout's
@@ -389,7 +403,9 @@ export async function prepareWorktree(
       input.projectPath,
       `could not make the worktree (worktree add ${branch})`,
     );
-    if (!made.ok) throw refusedBy(runner, made, { branch, base });
+    if (!made.ok) {
+      throw refusedBy(runner, made, { branch, base });
+    }
     return {
       path,
       cwd,
@@ -414,7 +430,9 @@ export async function listWorktrees(
     projectPath,
     "could not list the worktrees",
   );
-  if (!answer.ok) throw failed(runner, answer);
+  if (!answer.ok) {
+    throw failed(runner, answer);
+  }
   return answer.stdout
     .split("\n")
     .filter((line) => line.startsWith("worktree "))

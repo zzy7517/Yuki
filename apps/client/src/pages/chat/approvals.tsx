@@ -54,15 +54,19 @@ function SheetQuestion(props: {
     () => props.item.id,
   );
   const conversation = () => host.conversation(props.item.conversationId);
-  async function answer(response: InboxResponse) {
-    if (busy()) return;
+  async function answer(response: InboxResponse): Promise<void> {
+    if (busy()) {
+      return;
+    }
     const result = await submitAnswer(
       response.kind === "none" ? "skip" : "answer",
       () => host.call("inbox", "answer", { id: props.item.id, response }),
     );
-    if (result) props.onDone?.();
+    if (result) {
+      props.onDone?.();
+    }
   }
-  function toggle(option: string) {
+  function toggle(option: string): void {
     selected.update((items) =>
       items.includes(option)
         ? items.filter((item) => item !== option)
@@ -71,7 +75,7 @@ function SheetQuestion(props: {
           : [option],
     );
   }
-  function submit() {
+  function submit(): Promise<void> {
     return answer(
       selected().length
         ? {
@@ -246,9 +250,9 @@ function SheetProposal(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const op = () => props.operation;
+  const op = (): CaptainOperationView => props.operation;
   const { pending, working, decide, shownFields } = createProposal(op, host);
-  const title = () =>
+  const title = (): string =>
     String(op().payload.name ?? op().payload.title ?? kindName(op().kind));
   const conversation = () =>
     host.conversation(op().payload.originConversationId as string | undefined);
@@ -330,13 +334,16 @@ function createProposal(
   host: ReturnType<typeof useHost>,
 ) {
   const working = signal<false | Decision>(false);
-  const pending = () => op().requiresApproval && op().status === "pending";
-  const shownFields = () =>
+  const pending = (): boolean =>
+    op().requiresApproval && op().status === "pending";
+  const shownFields = (): { label: string; value: string }[] =>
     proposalFields(op(), host)
       .filter(([, value]) => value)
       .map(([label, value]) => ({ label: uiText(label), value }));
-  async function decide(decision: Decision) {
-    if (!pending() || working()) return;
+  async function decide(decision: Decision): Promise<void> {
+    if (!pending() || working()) {
+      return;
+    }
     const operationId = op().id;
     working.set(decision);
     try {
@@ -401,7 +408,7 @@ const proposalKinds: Record<string, Parameters<typeof uiText>[0]> = {
   create_routine: "proposalNewRoutine",
 };
 
-function kindName(kind: string) {
+function kindName(kind: string): string {
   return proposalKinds[kind]
     ? uiText(proposalKinds[kind]!)
     : kind.replaceAll("_", " ");
@@ -432,9 +439,9 @@ function proposalFields(
   host: ReturnType<typeof useHost>,
 ): [Parameters<typeof uiText>[0], string][] {
   const payload = op.payload;
-  const text = (key: string) =>
+  const text = (key: string): string =>
     typeof payload[key] === "string" ? (payload[key] as string) : "";
-  const names = (ids: unknown) =>
+  const names = (ids: unknown): string =>
     Array.isArray(ids)
       ? ids
           .map((id) => host.agent(String(id))?.name)
@@ -498,40 +505,50 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
     key: busyKey,
     submit,
   } = questionSubmission(() => props.item.id);
-  const freeform = () => !props.item.options.length;
+  const freeform = (): boolean => !props.item.options.length;
   /** Whether this card takes the window's keys: said so, or the conversation's one card that does. */
-  const keyed = () =>
+  const keyed = (): boolean =>
     props.keys ?? CardKeys()({ kind: "question", id: props.item.id });
   /** What Send sends, when there is something to; what Enter sends too. */
-  function send() {
-    if (busy()) return;
+  function send(): void {
+    if (busy()) {
+      return;
+    }
     if (freeform()) {
-      if (reply().trim())
+      if (reply().trim()) {
         void answer({ kind: "freeform", text: reply().trim() }, "send");
-    } else if (selected().length)
+      }
+    } else if (selected().length) {
       void answer({ kind: "selection", selections: selected() }, "send");
+    }
   }
   // The window's keys while this is the card that takes them (docs/DESIGN.md §12): Enter sends,
   // Esc answers "No answer", a digit picks that option.
   effect(() => {
-    if (!keyed()) return;
+    if (!keyed()) {
+      return;
+    }
     return bindCardKeys({
       enabled: () => !busy(),
       enter: send,
       escape: () => void answer({ kind: "none" }, "none"),
       digit: (digit) => {
         const option = props.item.options[digit - 1];
-        if (option) choose(option);
+        if (option) {
+          choose(option);
+        }
       },
     });
   });
-  async function answer(response: InboxResponse, key: string) {
-    if (busy()) return;
+  async function answer(response: InboxResponse, key: string): Promise<void> {
+    if (busy()) {
+      return;
+    }
     await submit(key, () =>
       host.call("inbox", "answer", { id: props.item.id, response }),
     );
   }
-  function choose(option: string) {
+  function choose(option: string): void {
     // One choice answers at once; several are sent together.
     if (!props.item.multi) {
       void answer({ kind: "selection", selections: [option] }, `opt:${option}`);
@@ -580,8 +597,9 @@ function QuestionCard(props: { item: InteractionView; keys?: boolean }) {
             value={reply()}
             onChange={reply.set}
             onSubmit={() => {
-              if (reply().trim())
+              if (reply().trim()) {
                 void answer({ kind: "freeform", text: reply().trim() }, "send");
+              }
             }}
             style={{
               width: answerWidth,
@@ -635,7 +653,7 @@ export function PendingStrip(props: {
   const skin = Skin();
   const host = useHost();
   const c = colors();
-  const text = () =>
+  const text = (): string =>
     uiText("waitingForYourAnswer", {
       name: host.agent(props.item.agentId)?.name ?? uiText("agent"),
       prompt: props.item.prompt,
@@ -704,32 +722,34 @@ function ProposalCard(props: {
   const skin = Skin();
   const host = useHost();
   const c = colors();
-  const op = () => props.operation;
+  const op = (): CaptainOperationView => props.operation;
   const { pending, working, decide, shownFields } = createProposal(op, host);
-  const failed = () => op().status === "failed";
+  const failed = (): boolean => op().status === "failed";
   const open = signal<boolean | undefined>(undefined);
-  const expanded = () => open() ?? (pending() || failed());
-  const payload = () => op().payload;
-  const text = (key: string) =>
+  const expanded = (): boolean => open() ?? (pending() || failed());
+  const payload = (): Record<string, unknown> => op().payload;
+  const text = (key: string): string =>
     typeof payload()[key] === "string" ? (payload()[key] as string) : "";
-  const title = () =>
+  const title = (): string =>
     text("name") || text("title") || op().kind.replaceAll("_", " ");
   const badge = () => proposalStatusBadge(op().status);
-  const result = () =>
+  const result = (): string =>
     failed()
       ? (op().error?.trim() ?? "")
       : op().status === "applied" && op().kind === "create_agent"
         ? uiText("proposalAgentReady", { name: title() })
         : "";
-  const hasBody = () =>
+  const hasBody = (): boolean =>
     shownFields().length > 0 || pending() || Boolean(result());
   /** Whether this card takes the window's keys: said so, or the conversation's one card that does. */
-  const keyed = () =>
+  const keyed = (): boolean =>
     props.keys ?? CardKeys()({ kind: "proposal", id: op().id });
   // The window's keys while this is the card that takes them (docs/DESIGN.md §12): Enter is the
   // card's own primary action, Esc its decline; neither once the proposal is decided or busy.
   effect(() => {
-    if (!keyed()) return;
+    if (!keyed()) {
+      return;
+    }
     return bindCardKeys({
       enabled: () => pending() && !working(),
       enter: () => void decide("approve"),

@@ -24,8 +24,9 @@ const NOT_FOR_GIT =
  */
 export function gitEnv(of: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(of))
+  for (const [name, value] of Object.entries(of)) {
     if (!NOT_FOR_GIT.test(name)) env[name] = value;
+  }
   return {
     ...env,
     LC_ALL: "C",

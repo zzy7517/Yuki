@@ -28,7 +28,9 @@ import { Label } from "./text";
  * motion asked for the ground is the one it is at once.
  */
 function errorWash(): ViewStyle {
-  if (reduceMotion()) return {};
+  if (reduceMotion()) {
+    return {};
+  }
   return {
     transitionProperty: "background-color",
     transitionDuration: motion.error,
@@ -41,10 +43,12 @@ function errorWash(): ViewStyle {
  * over `motion.error`, so it is read as arriving rather than appearing. Only while that plays does
  * it carry an opacity of its own; with less motion asked for it is simply there.
  */
-function FieldLine(props: { children: JSX.Element }) {
+function FieldLine(props: { children: JSX.Element }): JSX.Element {
   const entering = passing();
   effect(() => {
-    if (untracked(() => reduceMotion())) return;
+    if (untracked(() => reduceMotion())) {
+      return;
+    }
     void entering.play(
       {
         keyframes: { opacity: [0, 1] },
@@ -80,13 +84,17 @@ type FieldInputProps = Pick<
 
 /** Keep validity live for the save button, but let people finish typing before
  * showing a problem. Once revealed the error follows edits without another blur. */
-export function createFieldValidation(check: () => string | undefined) {
+export function createFieldValidation(check: () => string | undefined): {
+  error: () => string | undefined;
+  valid: () => boolean;
+  reveal: () => void;
+} {
   const touched = signal(false);
-  const error = () => (touched() ? check() : undefined);
+  const error = (): string | undefined => (touched() ? check() : undefined);
   return {
     error,
-    valid: () => !check(),
-    reveal: () => touched.set(true),
+    valid: (): boolean => !check(),
+    reveal: (): void => touched.set(true),
   };
 }
 
@@ -108,12 +116,12 @@ export function Field(
     onSubmit?: () => void;
     onBlur?: () => void;
   },
-) {
+): JSX.Element {
   const color = colors();
   const layout = Screen();
   const type = textFaces();
   let composing = false;
-  const phoneSize = () => {
+  const phoneSize = (): number => {
     const size = props.style?.fontSize;
     return Math.max(type("subtitle").size, typeof size === "number" ? size : 0);
   };
@@ -159,7 +167,9 @@ export function Field(
       }
       onChange={({ value }) => props.onChange(value)}
       onSubmit={() => {
-        if (!composing) props.onSubmit?.();
+        if (!composing) {
+          props.onSubmit?.();
+        }
       }}
       onBlur={() => {
         composing = false;
@@ -208,7 +218,7 @@ export function FormField(props: {
   error?: string;
   style?: ViewStyle;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   return (
     <View style={{ gap: space[4], ...props.style }}>
       <Label variant="small" weight={weight.medium}>

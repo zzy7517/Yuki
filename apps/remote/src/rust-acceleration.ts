@@ -131,29 +131,37 @@ export function targetTripleFor(
   libc: string | null,
 ): { triple: string; ext: "tar.gz" | "zip" } | { unsupported: string } {
   if (platform === "darwin") {
-    if (arch === "arm64")
+    if (arch === "arm64") {
       return { triple: "aarch64-apple-darwin", ext: "tar.gz" };
-    if (arch === "x64") return { triple: "x86_64-apple-darwin", ext: "tar.gz" };
+    }
+    if (arch === "x64") {
+      return { triple: "x86_64-apple-darwin", ext: "tar.gz" };
+    }
     return {
       unsupported: `macOS ${arch} is not supported by huacnlee/cargo releases.`,
     };
   }
   if (platform === "linux") {
-    if (libc === "musl")
+    if (libc === "musl") {
       return {
         unsupported:
           "Linux musl is not supported by huacnlee/cargo prebuilt releases (glibc required).",
       };
-    if (arch === "x64")
+    }
+    if (arch === "x64") {
       return { triple: "x86_64-unknown-linux-gnu", ext: "tar.gz" };
-    if (arch === "arm64")
+    }
+    if (arch === "arm64") {
       return { triple: "aarch64-unknown-linux-gnu", ext: "tar.gz" };
+    }
     return {
       unsupported: `Linux ${arch} is not supported by huacnlee/cargo releases.`,
     };
   }
   if (platform === "win32") {
-    if (arch === "x64") return { triple: "x86_64-pc-windows-msvc", ext: "zip" };
+    if (arch === "x64") {
+      return { triple: "x86_64-pc-windows-msvc", ext: "zip" };
+    }
     return {
       unsupported: `Windows ${arch} is not supported by huacnlee/cargo releases.`,
     };
@@ -172,10 +180,16 @@ export function parseForkReleaseVersion(
   const semverPart = cut === -1 ? clean : clean.slice(0, cut);
   const revPart = cut === -1 ? "0" : clean.slice(cut + 1);
   const parts = semverPart.split(".");
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3) {
+    return null;
+  }
   const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
-  if (nums.some((n) => !Number.isInteger(n) || n < 0)) return null;
-  if (!/^\d+$/.test(revPart)) return null;
+  if (nums.some((n) => !Number.isInteger(n) || n < 0)) {
+    return null;
+  }
+  if (!/^\d+$/.test(revPart)) {
+    return null;
+  }
   return {
     semver: [nums[0]!, nums[1]!, nums[2]!],
     rev: Number(revPart),
@@ -185,9 +199,13 @@ export function parseForkReleaseVersion(
 export function isNewerForkVersion(latest: string, current: string): boolean {
   const a = parseForkReleaseVersion(latest);
   const b = parseForkReleaseVersion(current);
-  if (a === null || b === null) return false;
+  if (a === null || b === null) {
+    return false;
+  }
   for (let i = 0; i < 3; i++) {
-    if (a.semver[i]! !== b.semver[i]!) return a.semver[i]! > b.semver[i]!;
+    if (a.semver[i]! !== b.semver[i]!) {
+      return a.semver[i]! > b.semver[i]!;
+    }
   }
   return a.rev > b.rev;
 }
@@ -195,8 +213,12 @@ export function isNewerForkVersion(latest: string, current: string): boolean {
 export function parseSha256Sums(sums: string, asset: string): string | null {
   for (const line of sums.split(/\r?\n/)) {
     const match = /^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$/.exec(line);
-    if (match === null) continue;
-    if (match[2] === asset) return match[1]!.toLowerCase();
+    if (match === null) {
+      continue;
+    }
+    if (match[2] === asset) {
+      return match[1]!.toLowerCase();
+    }
   }
   return null;
 }
@@ -303,7 +325,9 @@ async function isExecutableFile(
 ): Promise<boolean> {
   try {
     const info = await lstat(path);
-    if (!info.isFile() && !info.isSymbolicLink()) return false;
+    if (!info.isFile() && !info.isSymbolicLink()) {
+      return false;
+    }
     await access(
       path,
       platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK,
@@ -336,15 +360,23 @@ async function locateExecutableExcluding(
     .split(delimiter)
     .filter((entry) => entry !== "");
   const cargoBin = join(cargoHomeOf(env, home), "bin");
-  if (!dirs.includes(cargoBin)) dirs.push(cargoBin);
+  if (!dirs.includes(cargoBin)) {
+    dirs.push(cargoBin);
+  }
   const seen = new Set<string>();
   for (const dir of dirs) {
     const resolvedDir = resolve(dir);
-    if (seen.has(resolvedDir)) continue;
+    if (seen.has(resolvedDir)) {
+      continue;
+    }
     seen.add(resolvedDir);
-    if (isInsideDir(resolvedDir, excludeRoot)) continue;
+    if (isInsideDir(resolvedDir, excludeRoot)) {
+      continue;
+    }
     const candidate = join(dir, exe);
-    if (await isExecutableFile(candidate, platform)) return candidate;
+    if (await isExecutableFile(candidate, platform)) {
+      return candidate;
+    }
   }
   return null;
 }
@@ -354,7 +386,9 @@ async function readVersionLine(
   args: readonly string[],
   env: Readonly<NodeJS.ProcessEnv>,
 ): Promise<string | null> {
-  if (binaryPath === null) return null;
+  if (binaryPath === null) {
+    return null;
+  }
   const run = await runCommand(binaryPath, args, {
     env: {
       ...env,
@@ -363,7 +397,9 @@ async function readVersionLine(
     },
     timeoutMs: PROBE_TIMEOUT_MS,
   });
-  if (run.code !== 0) return null;
+  if (run.code !== 0) {
+    return null;
+  }
   const line = run.stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
   return line === "" ? null : line;
 }
@@ -379,7 +415,9 @@ async function dirSizeBytes(path: string): Promise<number> {
   for (const entry of entries) {
     const child = join(path, entry.name);
     try {
-      if (entry.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
       if (entry.isDirectory()) {
         total += await dirSizeBytes(child);
       } else if (entry.isFile()) {
@@ -417,7 +455,9 @@ export async function measureRustCacheUsage(
   let projectCount = 0;
   for (const entry of entries) {
     const child = join(targetsPath, entry.name);
-    if (entry.isSymbolicLink()) continue;
+    if (entry.isSymbolicLink()) {
+      continue;
+    }
     if (entry.isDirectory()) {
       const sz = await dirSizeBytes(child);
       if (entry.name === "shared-deps") {
@@ -516,8 +556,9 @@ export async function probeLoginShellPathShadowing(
   env: Readonly<NodeJS.ProcessEnv>,
   platform: NodeJS.Platform,
 ): Promise<{ shadowed: boolean; loginShellCargoPath: string | null }> {
-  if (platform === "win32")
+  if (platform === "win32") {
     return { shadowed: false, loginShellCargoPath: null };
+  }
   const shell = profileShell(env);
   const binDir = dirname(activeBinaryPath);
   const injectedEnv: NodeJS.ProcessEnv = {
@@ -542,15 +583,19 @@ export async function probeLoginShellPathShadowing(
     env: injectedEnv,
     timeoutMs: LOGIN_PATH_TIMEOUT_MS,
   });
-  if (run.missing || run.code !== 0)
+  if (run.missing || run.code !== 0) {
     return { shadowed: false, loginShellCargoPath: null };
+  }
   const first = run.stdout.indexOf(marker);
   const second =
     first === -1 ? -1 : run.stdout.indexOf(marker, first + marker.length);
-  if (first === -1 || second === -1)
+  if (first === -1 || second === -1) {
     return { shadowed: false, loginShellCargoPath: null };
+  }
   const resolved = run.stdout.slice(first + marker.length, second).trim();
-  if (resolved === "") return { shadowed: false, loginShellCargoPath: null };
+  if (resolved === "") {
+    return { shadowed: false, loginShellCargoPath: null };
+  }
   const matches = await sameFilePath(resolved, activeBinaryPath);
   return {
     shadowed: !matches,
@@ -656,10 +701,16 @@ async function downloadBytes(
 function hasUnsafeArchiveEntry(entries: readonly string[]): boolean {
   for (const raw of entries) {
     const entry = raw.trim();
-    if (entry === "") continue;
-    if (entry.startsWith("/") || entry.startsWith("\\")) return true;
+    if (entry === "") {
+      continue;
+    }
+    if (entry.startsWith("/") || entry.startsWith("\\")) {
+      return true;
+    }
     const normalized = entry.replaceAll("\\", "/");
-    if (normalized.split("/").some((segment) => segment === "..")) return true;
+    if (normalized.split("/").some((segment) => segment === "..")) {
+      return true;
+    }
   }
   return false;
 }
@@ -759,7 +810,9 @@ export async function detectRustAcceleration(
   const existingInstalled: RustInstalledVersion[] = [];
   for (const item of state.installedVersions) {
     const bin = versionBinaryPath(options.toolRoot, item.version, platform);
-    if (await isExecutableFile(bin, platform)) existingInstalled.push(item);
+    if (await isExecutableFile(bin, platform)) {
+      existingInstalled.push(item);
+    }
   }
 
   let activeVersion: string | null = null;
@@ -950,7 +1003,9 @@ export async function installRustAcceleration(
       `.${binaryName}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`,
     );
     await rename(extractedBinary, stagedTarget);
-    if (platform !== "win32") await chmod(stagedTarget, 0o755);
+    if (platform !== "win32") {
+      await chmod(stagedTarget, 0o755);
+    }
     await rename(stagedTarget, targetBinary);
 
     const prevState = await readState(options.toolRoot);

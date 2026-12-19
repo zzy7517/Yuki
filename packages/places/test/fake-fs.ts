@@ -25,13 +25,19 @@ export function fakeFs(
         dirs.add("/");
         display.set("/", "/");
       }
-      if (cut <= 0) break;
+      if (cut <= 0) {
+        break;
+      }
       const up = at.slice(0, cut);
       at = flavor === "win32" && /^[a-z]:$/i.test(up) ? `${up}\\` : up;
-      if (dirs.has(norm(at))) break;
+      if (dirs.has(norm(at))) {
+        break;
+      }
     }
   };
-  for (const path of paths) add(path);
+  for (const path of paths) {
+    add(path);
+  }
   const denied = new Set((options.denied ?? []).map(norm));
   const links = options.links ?? {};
   const removed: string[] = [];
@@ -39,22 +45,31 @@ export function fakeFs(
     const prefix = norm(path).replace(/[\\/]+$/, "") + sep;
     const out: FsEntry[] = [];
     for (const dir of dirs) {
-      if (!dir.startsWith(prefix) || dir === prefix) continue;
+      if (!dir.startsWith(prefix) || dir === prefix) {
+        continue;
+      }
       const rest = dir.slice(prefix.length);
-      if (rest === "" || rest.includes(sep)) continue;
+      if (rest === "" || rest.includes(sep)) {
+        continue;
+      }
       const name = display.get(dir)!.slice(prefix.length);
       out.push({ name, kind: "directory" });
     }
     for (const [link] of Object.entries(links)) {
       const at = norm(link);
-      if (at.startsWith(prefix) && !at.slice(prefix.length).includes(sep))
+      if (at.startsWith(prefix) && !at.slice(prefix.length).includes(sep)) {
         out.push({ name: link.slice(prefix.length), kind: "link-directory" });
+      }
     }
     return out;
   };
   const list = async (path: string) => {
-    if (denied.has(norm(path))) throw new PlaceError("denied");
-    if (!dirs.has(norm(path))) throw new PlaceError("not_found");
+    if (denied.has(norm(path))) {
+      throw new PlaceError("denied");
+    }
+    if (!dirs.has(norm(path))) {
+      throw new PlaceError("not_found");
+    }
     return childrenOf(path);
   };
   return {
@@ -67,19 +82,23 @@ export function fakeFs(
         dirs.has(norm(path)) ||
         norm(path) in
           Object.fromEntries(Object.keys(links).map((k) => [norm(k), 1]))
-      )
+      ) {
         return { directory: true };
+      }
       return undefined;
     },
     async mkdir(path) {
-      if (dirs.has(norm(path))) throw new PlaceError("exists");
+      if (dirs.has(norm(path))) {
+        throw new PlaceError("exists");
+      }
       add(path);
     },
     async remove(path) {
       removed.push(path);
-      for (const dir of [...dirs])
+      for (const dir of [...dirs]) {
         if (dir === norm(path) || dir.startsWith(norm(path) + sep))
           dirs.delete(dir);
+      }
     },
   };
 }

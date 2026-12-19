@@ -66,7 +66,11 @@ import { WorkspaceDock } from "./workspace-dock";
 import { conversationProjects, projectsOf } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
 import { useSshHosts } from "../../services/ssh-hosts";
-import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
+import {
+  MachineLinkNote,
+  machineLinkOf,
+  type MachineLink,
+} from "../../components/machine-link";
 import { isActiveRunStatus } from "@eta/client-contracts";
 import { flashQuestion } from "./question-card";
 import { Question, PendingStrip, pendingStripHeight } from "./approvals";
@@ -106,7 +110,7 @@ import { leaderRefusal } from "../../services/leader-refusal";
 const lateInsertWidth = 356;
 const captionToolsLimit = "45%";
 
-function FollowTask(props: { id: string }) {
+function FollowTask(props: { id: string }): null {
   follow(() => `tasks.${props.id}`);
   return null;
 }
@@ -121,12 +125,12 @@ function LeaderSeat(props: {
   id: string | null;
   caption?: boolean;
   onChange?: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const skin = Skin();
   const hovered = signal(false);
-  const name = () =>
+  const name = (): string =>
     props.id ? (host.agent(props.id)?.name ?? props.id) : uiText("leaderUnset");
   return (
     <View
@@ -216,19 +220,19 @@ export function Conversation(props: {
   onManageProject?: ((projectId: string) => void) | undefined;
   /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
   onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
-}) {
+}): JSX.Element {
   const skin = Skin();
   const host = useHost();
   const text = useText();
   const c = colors();
   const desktopPanel = useDesktopPanel();
-  const inCaption = () => !!props.caption;
+  const inCaption = (): boolean => !!props.caption;
   const panel = signal<PanelTab>("Context");
   const drawer = signal(false);
   const workspace = signal(false);
-  const canBrowse = () =>
+  const canBrowse = (): boolean =>
     !props.contextHeader && !props.captain && host.can("taskWorkspace.save");
-  const browsing = () => canBrowse() && workspace();
+  const browsing = (): boolean => canBrowse() && workspace();
   const invite = signal(false);
   const removing = signal<string | undefined>(undefined);
   const member = signal<{ id: string; session: string }>();
@@ -268,49 +272,57 @@ export function Conversation(props: {
   const clearingContext = signal(false);
   const model = signal("");
   /** This chat is the global Leader's door, as the host has it (this version's host). */
-  const door = () =>
+  const door = (): boolean =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader")
       ?.conversationId === props.id;
-  const globalHome = () =>
+  const globalHome = (): boolean =>
     door() && host.can("conversations.ensureGlobalLeader");
-  const agentPicker = () => {
-    if (!capabilities().chooseAgent) return undefined;
-    if (directAgent())
+  const agentPicker = (): "project" | "chat" | "leader" | undefined => {
+    if (!capabilities().chooseAgent) {
+      return undefined;
+    }
+    if (directAgent()) {
       return host.can("conversations.switchProjectAgent")
         ? "project"
         : undefined;
-    if (door())
+    }
+    if (door()) {
       return host.can("conversations.switchGlobalLeader")
         ? "leader"
         : undefined;
+    }
     return leaderHost() || !messages().length ? "chat" : undefined;
   };
-  const directAgent = () =>
+  const directAgent = (): string | undefined =>
     props.access ? undefined : (info() ?? summary())?.directAgentId;
-  const contactTitle = () => {
+  const contactTitle = (): string | undefined => {
     const id = directAgent();
-    if (!id || historical()) return undefined;
+    if (!id || historical()) {
+      return undefined;
+    }
     const name = host.agent(id)?.name ?? uiText("agent");
     const title = project()?.name;
-    if (!title) return name;
+    if (!title) {
+      return name;
+    }
     return isMain()
       ? title
       : uiText("projectChatWith", { project: title, name });
   };
-  const title = () =>
+  const title = (): string =>
     props.contextTitle ??
     contactTitle() ??
     (globalHome() ? uiText("globalLeader") : undefined) ??
     info()?.name ??
     summary()?.name ??
     (props.captain ? "Captain" : "Chat");
-  const group = () => capabilities().group;
-  const project = () =>
+  const group = (): boolean => capabilities().group;
+  const project = (): ProjectView | undefined =>
     host
       .projects()
       .find((item) => item.id === (info()?.projectId ?? summary()?.projectId));
   /** Every project the group works in, in its order: the one it says, or all of them. */
-  const projects = () =>
+  const projects = (): ProjectView[] =>
     conversationProjects(
       info() ?? summary() ?? { projectId: "", projectIds: [] },
       host.projects(),
@@ -320,16 +332,18 @@ export function Conversation(props: {
    * (`leaderId`) and what can be done in it (`abilities`); an older host says none of it, and the
    * chat is read by where it sits and by `stewardId`, as before.
    */
-  const leaderHost = () => hasLeader(host);
-  const projectChat = () =>
+  const leaderHost = (): boolean => hasLeader(host);
+  const projectChat = (): boolean =>
     !props.access &&
     isProjectChat(
       info() ?? summary() ?? { projectId: "" },
       new Map(host.projects().map((one) => [one.id, one])),
     );
-  const isMain = () => (info()?.isMain ?? summary()?.isMain) === true;
+  const isMain = (): boolean => (info()?.isMain ?? summary()?.isMain) === true;
   const taskContext = computed((): TaskRoleContext | undefined => {
-    if (!props.access) return undefined;
+    if (!props.access) {
+      return undefined;
+    }
     const taskProject = project();
     const globalLeader = host.section<GlobalLeaderView | null>(
       "conversations",
@@ -353,12 +367,14 @@ export function Conversation(props: {
    * machine, each with the other topic of the project it works in just now, if it does. */
   const addressable = computed((): AddressableAgent[] | undefined => {
     const one = project();
-    if (!one || !leaderHost() || !capabilities().group) return undefined;
+    if (!one || !leaderHost() || !capabilities().group) {
+      return undefined;
+    }
     return projectRecipients(host, one, props.id);
   });
   // The requests between agents a timeline row may be about, kept current while the chat is open.
   follow(() => (host.can("collaboration.list") ? "collaboration" : undefined));
-  const approvals = () =>
+  const approvals = (): CaptainOperationView[] =>
     host
       .list<CaptainOperationView>("captain", "operations")
       .filter((op) => op.requiresApproval && op.status === "pending");
@@ -366,32 +382,37 @@ export function Conversation(props: {
   const questions = computed(() =>
     conversationQuestions(host.pending(), props.id, props.questionRuns),
   );
-  const asking = () => questions().strip;
+  const asking = (): InteractionView[] => questions().strip;
   /** The question whose dialog is open, when the strip had nowhere else to go. */
   const questionId = signal("");
   /** The first question waiting; the first proposal waiting: a card of the first of them takes
    * the window's keys, one card at most. */
-  const firstAsk = () => questions().first;
-  const firstProposal = () => waitingProposals(host, props.id)[0];
+  const firstAsk = (): InteractionView | undefined => questions().first;
+  const firstProposal = (): CaptainOperationView =>
+    waitingProposals(host, props.id)[0];
   /** A desktop's panel, which draws the waiting cards itself; nowhere else has one. */
-  const panelColumn = () =>
+  const panelColumn = (): boolean =>
     !browsing() && capabilities().panel && props.layout === "desktop";
-  const panelOpen = () => panelColumn() && desktopPanel.open();
+  const panelOpen = (): boolean => panelColumn() && desktopPanel.open();
   // Folding unmounts this button and mounts the strip's: the one pressed keeps
   // the focus, as the sidebar's toggle does. The caption's switch is the same
   // state and does not take the focus from itself.
   let focusPanelEdge = false;
-  function togglePanel(fromEdge = false) {
-    if (fromEdge) focusPanelEdge = true;
+  function togglePanel(fromEdge = false): void {
+    if (fromEdge) {
+      focusPanelEdge = true;
+    }
     desktopPanel.set(!panelOpen());
     workspace.set(false);
   }
-  function attachPanelEdge(node: ViewRef | null) {
-    if (!node || !focusPanelEdge) return;
+  function attachPanelEdge(node: ViewRef | null): void {
+    if (!node || !focusPanelEdge) {
+      return;
+    }
     focusPanelEdge = false;
     node.focus();
   }
-  function PanelEdgeButton() {
+  function PanelEdgeButton(): JSX.Element {
     const open = panelOpen();
     return (
       <RailButton
@@ -408,12 +429,13 @@ export function Conversation(props: {
   }
   // The transcript's card takes the keys, except where the open panel draws that card itself:
   // then the panel's does.
-  const keysTaker = (card: CardRef) =>
+  const keysTaker = (card: CardRef): boolean =>
     !panelOpen() &&
     (card.kind === "question"
       ? card.id === firstAsk()?.id
       : !firstAsk() && card.id === firstProposal()?.id);
-  const question = () => asking().find((entry) => entry.id === questionId());
+  const question = (): InteractionView | undefined =>
+    asking().find((entry): boolean => entry.id === questionId());
   // The board list does not carry a task's runs, so the tasks that could have asked (running, in
   // this conversation) are followed while the strip shows their question and matched by session.
   const askingTasks = (item: InteractionView) =>
@@ -424,7 +446,11 @@ export function Conversation(props: {
           task.conversationId === item.conversationId &&
           isActiveRunStatus(task.runStatus),
       );
-  const questionSourceOf = (item: InteractionView) =>
+  const questionSourceOf = (
+    item: InteractionView,
+  ):
+    | ({ kind: "row"; index: number } | { kind: "task"; taskId: string })
+    | undefined =>
     questionSource(
       item,
       indexed().rows,
@@ -439,15 +465,18 @@ export function Conversation(props: {
   // The rows on screen, once the transcript says; until then a loaded reply counts as on screen,
   // so the strip does not flash up while the transcript opens.
   const visibleRows = signal<ReadonlySet<string> | undefined>(undefined);
-  const onScreen = (item: InteractionView) => {
-    if (item.replyId === null) return false;
+  const onScreen = (item: InteractionView): boolean => {
+    if (item.replyId === null) {
+      return false;
+    }
     const seen = visibleRows();
     return seen
       ? seen.has(item.replyId)
       : questionRowIndex(indexed().rows, item.replyId) !== undefined;
   };
   // The strip shows one question: the oldest one waiting that is not on screen.
-  const offScreen = () => asking().find((item) => !onScreen(item));
+  const offScreen = (): InteractionView | undefined =>
+    asking().find((item): boolean => !onScreen(item));
   // A question no loaded row carries may come from a task: its tasks are followed to find out.
   const stripTasks = () => {
     const item = offScreen();
@@ -461,24 +490,26 @@ export function Conversation(props: {
   const lateInsert = signal(false);
   // The late-insert toast goes by itself, as a toast does.
   effect(() => {
-    if (!lateInsert()) return;
+    if (!lateInsert()) {
+      return;
+    }
     const timer = setTimeout(() => lateInsert.set(false), 6000);
-    return () => clearTimeout(timer);
+    return (): void => clearTimeout(timer);
   });
-  const phone = () => props.layout === "phone";
-  const offline = () => phone() && host.disconnected();
+  const phone = (): boolean => props.layout === "phone";
+  const offline = (): boolean => phone() && host.disconnected();
   // The conversation's machine, where its agents work: said over the transcript while the link
   // to it is down, as the work there goes on all the same.
   const sshHosts = useSshHosts();
-  const link = () =>
+  const link = (): MachineLink | undefined =>
     machineLinkOf(
       sshHosts(),
       coordinationMachines(host, project())
         ? (host.agent(project()?.leaderAgentId)?.machineId ?? undefined)
         : project()?.machineId,
     );
-  const noCachedMessages = () => offline() && !messages().length;
-  function openTask(id: string) {
+  const noCachedMessages = (): boolean => offline() && !messages().length;
+  function openTask(id: string): void {
     workspace.set(false);
     // The task list is where a task opens. The side panel does not keep a
     // second copy of it.
@@ -491,14 +522,19 @@ export function Conversation(props: {
       return;
     }
     props.onTask(id);
-    if (props.layout === "desktop") desktopPanel.set(true);
-    else if (!phone()) drawer.set(true);
+    if (props.layout === "desktop") {
+      desktopPanel.set(true);
+    } else if (!phone()) {
+      drawer.set(true);
+    }
   }
   /** Jump straight to a question, even when the reply is many pages back. */
-  async function jumpTo(item: InteractionView) {
-    const loaded = () => questionRowIndex(indexed().rows, item.replyId);
-    if (item.replyId && loaded() === undefined && (hasOlder() || detached()))
+  async function jumpTo(item: InteractionView): Promise<void> {
+    const loaded = (): number | undefined =>
+      questionRowIndex(indexed().rows, item.replyId);
+    if (item.replyId && loaded() === undefined && (hasOlder() || detached())) {
       await history("around", item.replyId);
+    }
     if (loaded() !== undefined) {
       reveal?.(item.replyId);
       flashQuestion(item.id);
@@ -518,13 +554,14 @@ export function Conversation(props: {
    * Re-run from a user message: truncate what came after it and start the model again (optionally
    * with new wording once the composer has it).
    */
-  function rewindFrom(message: MessageView, text?: string) {
+  function rewindFrom(message: MessageView, text?: string): void {
     if (
       !capabilities().edit ||
       message.author !== "user" ||
       message.kind !== "message"
-    )
+    ) {
       return;
+    }
     forgetOlder();
     void host.action(() =>
       host.call("conversations", "rewind", {
@@ -535,8 +572,10 @@ export function Conversation(props: {
     );
   }
   /** Retry the last failed turn in place. Editing and older hosts use rewind only in ordinary chats. */
-  function retryFor(reply: MessageView) {
-    if (reply.status !== "failed") return;
+  function retryFor(reply: MessageView): (() => void) | undefined {
+    if (reply.status !== "failed") {
+      return;
+    }
     const action = retryAction(reply, {
       conversationId: props.id,
       byId: indexed().byId,
@@ -544,9 +583,13 @@ export function Conversation(props: {
       running: runningReplies(),
       capabilities: capabilities(),
     });
-    if (!action) return;
-    if (action.kind === "rewind") return () => rewindFrom(action.source);
-    return () =>
+    if (!action) {
+      return;
+    }
+    if (action.kind === "rewind") {
+      return (): void => rewindFrom(action.source);
+    }
+    return (): undefined =>
       void host.action(() =>
         host.call("conversations", "retry", {
           conversationId: props.id,
@@ -555,13 +598,14 @@ export function Conversation(props: {
       );
   }
   /** Put a user message in the composer to edit, then send as a rewind of that row. */
-  function editMessage(message: MessageView) {
+  function editMessage(message: MessageView): void {
     if (
       !capabilities().edit ||
       message.author !== "user" ||
       message.kind !== "message"
-    )
+    ) {
       return;
+    }
     outbox.rewinding.set(message.id);
     outbox.editing.set({
       id: message.id,
@@ -573,7 +617,7 @@ export function Conversation(props: {
       mentions: message.mentions,
     });
   }
-  const canResetContext = () => capabilities().reset;
+  const canResetContext = (): boolean => capabilities().reset;
   /**
    * The topics a clearing would reach besides this one, when the host asks for that to be
    * agreed to first (`shared_context_confirm`): the dialog is open while this has them.
@@ -582,20 +626,28 @@ export function Conversation(props: {
   /** Why the host refused the clearing for the project: said in the dialog that asked. */
   const resetFailure = signal("");
   /** Every agent whose context a clearing reaches: those that took part here (the host clears each of theirs across the project). */
-  const resetAgents = () => {
+  const resetAgents = (): string[] => {
     const agent = directAgent();
-    if (agent) return [agent];
+    if (agent) {
+      return [agent];
+    }
     const tookPart = members().map((member) => member.agentId);
     return tookPart.length ? tookPart : leaderId() ? [leaderId()!] : [];
   };
   /** The draft box holds just the `/clear` or `/new` that asked: it goes once the context is cleared. */
-  const slashToClear = () => {
+  const slashToClear = (): boolean => {
     const words: string[] = [];
-    const walk = (node: unknown) => {
-      if (!node || typeof node !== "object") return;
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== "object") {
+        return;
+      }
       const one = node as { type?: string; text?: string; content?: unknown };
-      if (one.type === "text") words.push(one.text ?? "");
-      if (Array.isArray(one.content)) one.content.forEach(walk);
+      if (one.type === "text") {
+        words.push(one.text ?? "");
+      }
+      if (Array.isArray(one.content)) {
+        one.content.forEach(walk);
+      }
     };
     walk(outbox.value().doc);
     return /^\/(clear|new)$/i.test(words.join("").trim());
@@ -603,7 +655,9 @@ export function Conversation(props: {
   async function resetContextNow(
     scope: "project" | undefined = undefined,
   ): Promise<boolean> {
-    if (clearingContext() || archived()) return false;
+    if (clearingContext() || archived()) {
+      return false;
+    }
     if (runningReplies()) {
       showToast({
         title: uiText("resetContextBusyToast"),
@@ -619,7 +673,9 @@ export function Conversation(props: {
       });
       showToast({ title: uiText("contextClearedToast") });
       // The box held just the `/clear` or `/new` that asked, and all of the project was agreed to: it goes.
-      if (scope === "project" && slashToClear()) outbox.clear();
+      if (scope === "project" && slashToClear()) {
+        outbox.clear();
+      }
       resetAsk.set(undefined);
       return true;
     } catch (problem) {
@@ -647,12 +703,12 @@ export function Conversation(props: {
       clearingContext.set(false);
     }
   }
-  function closeDrawer() {
+  function closeDrawer(): void {
     drawer.set(false);
     member.set(undefined);
     props.onCloseTask();
   }
-  function Panel() {
+  function Panel(): JSX.Element {
     return (
       <ConversationPanel
         id={props.id}
@@ -682,7 +738,7 @@ export function Conversation(props: {
       />
     );
   }
-  const tools = () => (
+  const tools = (): JSX.Element => (
     <>
       {/* Older hosts keep the steward in the header. */}
       <If when={!leaderHost() && group()}>
@@ -708,7 +764,7 @@ export function Conversation(props: {
           caption={inCaption()}
           onChange={
             props.onManageProject && project()
-              ? () => props.onManageProject?.(project()!.id)
+              ? (): void | undefined => props.onManageProject?.(project()!.id)
               : undefined
           }
         />
@@ -842,9 +898,11 @@ export function Conversation(props: {
   // copy of the menu state. Keep the editor and timeline mounted across skins.
   effect(() => {
     const slot = props.caption;
-    if (!slot) return;
-    const detailed = () => windowSize().width >= sizes.wideListAt;
-    const render = () => (
+    if (!slot) {
+      return;
+    }
+    const detailed = (): boolean => windowSize().width >= sizes.wideListAt;
+    const render = (): JSX.Element => (
       <View
         testID="caption-chat"
         style={{
@@ -886,7 +944,9 @@ export function Conversation(props: {
     );
     slot.set(render);
     cleanup(() => {
-      if (untracked(slot) === render) slot.set(undefined);
+      if (untracked(slot) === render) {
+        slot.set(undefined);
+      }
     });
   });
   return (
@@ -1078,8 +1138,9 @@ export function Conversation(props: {
                 members={members()}
                 onMember={(agentId) => {
                   const named = members().find((m) => m.agentId === agentId);
-                  if (named)
+                  if (named) {
                     member.set({ id: agentId, session: named.sessionId ?? "" });
+                  }
                 }}
                 target={target()}
                 loaded={Boolean(shownTimeline())}
@@ -1229,7 +1290,7 @@ export function Conversation(props: {
                       : undefined
                 }
                 onResolveBlock={() => {
-                  if (archived())
+                  if (archived()) {
                     void host.action(() =>
                       host.optimistic(props.id, { archived: false }, () =>
                         host.call("conversations", "update", {
@@ -1238,7 +1299,9 @@ export function Conversation(props: {
                         }),
                       ),
                     );
-                  else invite.set(true);
+                  } else {
+                    invite.set(true);
+                  }
                 }}
                 writing={runningReplies()}
                 phone={phone()}
@@ -1255,12 +1318,13 @@ export function Conversation(props: {
                 onResetContext={canResetContext() ? resetContextNow : undefined}
                 onRewind={
                   capabilities().rewrite
-                    ? (messageId, text) => {
+                    ? (messageId, text): void => {
                         const message = indexed().rows.find(
                           (row) => row.id === messageId,
                         );
-                        if (message) rewindFrom(message, text);
-                        else {
+                        if (message) {
+                          rewindFrom(message, text);
+                        } else {
                           forgetOlder();
                           void host.action(() =>
                             host.call("conversations", "rewind", {
@@ -1364,7 +1428,8 @@ export function Conversation(props: {
                 onClose={closeDrawer}
                 onManageProject={
                   props.onManageProject && projectChat() && project()
-                    ? () => props.onManageProject?.(project()!.id)
+                    ? (): void | undefined =>
+                        props.onManageProject?.(project()!.id)
                     : undefined
                 }
                 onInspect={member.set}
@@ -1389,7 +1454,7 @@ export function Conversation(props: {
                 onClose={() => questionId.set("")}
                 onSource={
                   questionSourceOf(item())
-                    ? () => {
+                    ? (): void => {
                         questionId.set("");
                         void jumpTo(item());
                       }

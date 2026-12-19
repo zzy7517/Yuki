@@ -39,21 +39,21 @@ const doubleClickWait = 220;
 const fileNoteTime = 2000;
 
 /** Whether what was typed names a path rather than filters the folder shown. */
-const isPath = (query: string) => /^(\/|~|\.)/.test(query);
+const isPath = (query: string): boolean => /^(\/|~|\.)/.test(query);
 
 /**
  * A path's directory, as the machine writes it (`/home/dev` of `/home/dev/x`; `/` of `/x`).
  */
-const dirname = (path: string) => {
+const dirname = (path: string): string => {
   const at = path.lastIndexOf("/");
   return at <= 0 ? "/" : path.slice(0, at);
 };
 /** The last of a path, as a name to filter by. */
-const shortName = (path: string) =>
+const shortName = (path: string): string =>
   path.replace(/\/+$/, "").split("/").at(-1) ?? path;
 
 /** Two paths joined as one, for the machine to normalize (`..`, a doubled separator). */
-const joined = (base: string, more: string) =>
+const joined = (base: string, more: string): string =>
   `${base.replace(/\/+$/, "")}/${more.replace(/^\/+/, "")}`;
 
 /**
@@ -71,17 +71,23 @@ function askOf(
   current: string,
 ): { target: string; filter: string; byPath: boolean } {
   const text = typed.trim();
-  if (text === "") return { target: current, filter: "", byPath: false };
-  if (!isPath(text))
+  if (text === "") {
+    return { target: current, filter: "", byPath: false };
+  }
+  if (!isPath(text)) {
     return { target: current, filter: text.toLowerCase(), byPath: false };
+  }
   if (
     text === "." ||
     text === ".." ||
     text.startsWith("./") ||
     text.startsWith("../")
-  )
+  ) {
     return { target: joined(current, text), filter: "", byPath: true };
-  if (text.endsWith("/")) return { target: text, filter: "", byPath: true };
+  }
+  if (text.endsWith("/")) {
+    return { target: text, filter: "", byPath: true };
+  }
   return { target: text, filter: "", byPath: true };
 }
 
@@ -115,10 +121,10 @@ export function FolderBrowser(props: {
   leading?: JSX.Element;
   /** False while the folder may be looked at but not chosen (the project's Leader is not picked). */
   ready?: boolean;
-}) {
-  const touch = () => (props.phone ? control.touch : control.lg);
+}): JSX.Element {
+  const touch = (): 32 | 44 => (props.phone ? control.touch : control.lg);
   /** The footer's buttons' size: a finger's on a phone. */
-  const finger = () => (props.phone ? control.touch : control.md);
+  const finger = (): 28 | 44 => (props.phone ? control.touch : control.md);
   const host = useHost();
   const sshHosts = useSshHosts();
   const c = colors();
@@ -145,31 +151,35 @@ export function FolderBrowser(props: {
   });
 
   /** Asks for a folder, listed as the box asks (`askOf`). */
-  function show(typed: string) {
+  function show(typed: string): void {
     const current = untracked(listing)?.path ?? props.start ?? "";
     ask.set(askOf(typed, current));
   }
-  function enter(folder: { path: string }) {
+  function enter(folder: { path: string }): void {
     query.set("");
     failure.set(undefined);
     note.set(undefined);
     active.set(undefined);
     ask.set({ target: folder.path, filter: "", byPath: false });
   }
-  function up() {
+  function up(): void {
     const parent = untracked(listing)?.parent;
-    if (parent) enter(parent);
+    if (parent) {
+      enter(parent);
+    }
   }
-  function goHome() {
+  function goHome(): void {
     query.set("");
     failure.set(undefined);
     ask.set({ target: "", filter: "", byPath: false });
   }
-  function choose(folder: PlaceRef) {
-    if (props.ready === false) return;
+  function choose(folder: PlaceRef): void {
+    if (props.ready === false) {
+      return;
+    }
     props.onPick(folder);
   }
-  function typed(text: string) {
+  function typed(text: string): void {
     query.set(text);
     note.set(undefined);
     show(text);
@@ -177,7 +187,7 @@ export function FolderBrowser(props: {
   /** A folder pressed: entered after a moment, unless a second press turns that into choosing it. */
   let pending: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(pending));
-  function pressFolder(entry: PlaceRef, clicks: number) {
+  function pressFolder(entry: PlaceRef, clicks: number): void {
     if (clicks > 1) {
       clearTimeout(pending);
       pending = undefined;
@@ -189,7 +199,7 @@ export function FolderBrowser(props: {
   }
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(noteTimer));
-  function pressFile() {
+  function pressFile(): void {
     note.set(props.fileNote ?? uiText("apBrowserFile"));
     clearTimeout(noteTimer);
     noteTimer = setTimeout(() => note.set(undefined), fileNoteTime);
@@ -198,7 +208,9 @@ export function FolderBrowser(props: {
   // Where home is, asked of the machine once, so Home is a button from the first moment.
   effect(() => {
     const machineId = props.machineId;
-    if (!host.can("places.capabilities")) return;
+    if (!host.can("places.capabilities")) {
+      return;
+    }
     let current = true;
     cleanup(() => {
       current = false;
@@ -209,7 +221,9 @@ export function FolderBrowser(props: {
       })
       .then(
         (value) => {
-          if (current && value.home) home.set(value.home);
+          if (current && value.home) {
+            home.set(value.home);
+          }
         },
         () => {},
       );
@@ -219,27 +233,29 @@ export function FolderBrowser(props: {
   // resolves it first (so `~`, `..` and a name half typed are its to read, not this one's).
   effect(() => {
     const { target, filter, byPath } = ask();
-    if (!host.can("places.list")) return;
+    if (!host.can("places.list")) {
+      return;
+    }
     let current = true;
     cleanup(() => {
       current = false;
     });
     const mine = ++sequence;
     const machineId = props.machineId;
-    const list = (path: string | undefined) =>
+    const list = (path: string | undefined): Promise<PlaceListing> =>
       host.call<PlacesResults["list"]>("places", "list", {
         machineId,
         ...(path ? { path } : {}),
         files: true,
       });
     /** A typed path that is no folder yet: said under the box, while its directory is listed. */
-    const whyNot = (resolved: PlaceResolved) =>
+    const whyNot = (resolved: PlaceResolved): string | undefined =>
       !resolved.exists
         ? uiText("apNotFound", { path: resolved.path })
         : !resolved.directory
           ? uiText("apNotDirectory", { path: resolved.path })
           : undefined;
-    const run = () => {
+    const run = (): void => {
       loading.set(true);
       const request = byPath
         ? host
@@ -268,18 +284,25 @@ export function FolderBrowser(props: {
       request
         .then(
           ({ value, kept: names, why }) => {
-            if (!current || !alive || mine !== sequence) return;
+            if (!current || !alive || mine !== sequence) {
+              return;
+            }
             failure.set(why);
             // Home is where the first crumb `~` leads, or the folder listed when none was asked for.
             const tilde = value.crumbs.find((crumb) => crumb.name === "~");
-            if (tilde) home.set(tilde.path);
-            else if (!target) home.set(value.path);
+            if (tilde) {
+              home.set(tilde.path);
+            } else if (!target) {
+              home.set(value.path);
+            }
             keptNames.set(names);
             listing.set(value);
             active.set(undefined);
           },
           (problem: unknown) => {
-            if (!current || !alive || mine !== sequence) return;
+            if (!current || !alive || mine !== sequence) {
+              return;
+            }
             const place = placeFailure(problem);
             failure.set(
               place.code === "not_found"
@@ -291,7 +314,9 @@ export function FolderBrowser(props: {
           },
         )
         .finally(() => {
-          if (current) loading.set(false);
+          if (current) {
+            loading.set(false);
+          }
         });
     };
     if (!byPath) {
@@ -309,10 +334,11 @@ export function FolderBrowser(props: {
     const up = one === undefined || sshUp(one);
     const before = wasUp;
     wasUp = up;
-    if (up && !before && untracked(failure) !== undefined)
+    if (up && !before && untracked(failure) !== undefined) {
       show(untracked(query));
+    }
   });
-  const filter = () => (ask().byPath ? keptNames() : ask().filter);
+  const filter = (): string => (ask().byPath ? keptNames() : ask().filter);
 
   const entries = (): PlaceEntry[] => {
     const words = filter();
@@ -331,11 +357,15 @@ export function FolderBrowser(props: {
     {
       down: () => {
         const count = entries().length;
-        if (count) active.set(Math.min((active() ?? -1) + 1, count - 1));
+        if (count) {
+          active.set(Math.min((active() ?? -1) + 1, count - 1));
+        }
       },
       up: () => {
         const now = active();
-        if (now !== undefined) active.set(Math.max(now - 1, 0));
+        if (now !== undefined) {
+          active.set(Math.max(now - 1, 0));
+        }
       },
       enter: () => {
         // The one walked to by the keys; else a filter that leaves one folder means it; else the first.
@@ -346,14 +376,22 @@ export function FolderBrowser(props: {
           index !== undefined && index < all.length
             ? all[index]
             : (folders[0] ?? all[0]);
-        if (!entry) return;
-        if (entry.kind === "file") pressFile();
-        else enter(entry);
+        if (!entry) {
+          return;
+        }
+        if (entry.kind === "file") {
+          pressFile();
+        } else {
+          enter(entry);
+        }
       },
       escape: () => {
         // The box first, the browser after it.
-        if (query() !== "") typed("");
-        else props.onCancel();
+        if (query() !== "") {
+          typed("");
+        } else {
+          props.onCancel();
+        }
       },
     },
     { when: "always" },
@@ -361,15 +399,17 @@ export function FolderBrowser(props: {
   keymap.bind(
     {
       backspace: () => {
-        if (query() === "") up();
+        if (query() === "") {
+          up();
+        }
       },
     },
     { when: "notEditing" },
   );
 
-  const shown = () => listing();
-  const current = () => shown()?.path ?? "";
-  const canChoose = () => shown() !== undefined;
+  const shown = (): PlaceListing | undefined => listing();
+  const current = (): string => shown()?.path ?? "";
+  const canChoose = (): boolean => shown() !== undefined;
   /** What the button would choose: said by the chooser, else as a project that opens. */
   const chosen = (folder: PlaceListing): string =>
     props.chosenNote?.(folder) ??
@@ -476,7 +516,9 @@ export function FolderBrowser(props: {
               // Focused and empty: Backspace goes up, as it does when the box is not being
               // edited. With text, the field deletes; this does not take the key.
               const key = event.key.toLowerCase();
-              if (key !== "backspace" || query() !== "") return;
+              if (key !== "backspace" || query() !== "") {
+                return;
+              }
               up();
             }}
             onSubmit={() => shown() && choose(shown()!)}
@@ -526,8 +568,8 @@ export function FolderBrowser(props: {
           </If>
           <Each of={entries()} key={(entry) => entry.path}>
             {(entry, index) => {
-              const file = () => entry().kind === "file";
-              const highlighted = () => active() === index();
+              const file = (): boolean => entry().kind === "file";
+              const highlighted = (): boolean => active() === index();
               return (
                 <View
                   role={file() ? undefined : "button"}
@@ -535,7 +577,7 @@ export function FolderBrowser(props: {
                   onPress={
                     file()
                       ? pressFile
-                      : (event) => pressFolder(entry(), event.clickCount)
+                      : (event): void => pressFolder(entry(), event.clickCount)
                   }
                   hoverStyle={
                     file() ? undefined : { backgroundColor: c().selected }
@@ -619,7 +661,7 @@ export function IconIconButton(props: {
   size?: number;
   disabled?: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View

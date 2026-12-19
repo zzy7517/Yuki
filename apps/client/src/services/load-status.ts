@@ -41,9 +41,11 @@ export function useLoadState(options: {
   const host = useHost();
   const late = signal(false);
   const retrying = signal(false);
-  const names = () => options.targets();
-  const here = () => {
-    if (options.ready) return options.ready();
+  const names = (): readonly (string | undefined)[] => options.targets();
+  const here = (): boolean => {
+    if (options.ready) {
+      return options.ready();
+    }
     const list = names();
     return (
       list.length > 0 &&
@@ -51,19 +53,27 @@ export function useLoadState(options: {
     );
   };
   const failure = (): LoadFailure | undefined => {
-    if (here()) return undefined;
+    if (here()) {
+      return undefined;
+    }
     const state = host.state();
-    if (options.op && state.ops.length && !state.ops.includes(options.op))
+    if (options.op && state.ops.length && !state.ops.includes(options.op)) {
       return "unsupported";
-    if (names().some((name) => name !== undefined && state.missing[name]))
+    }
+    if (names().some((name) => name !== undefined && state.missing[name])) {
       return "missing";
-    if (host.disconnected() || host.paused()) return "offline";
-    if (late()) return "slow";
+    }
+    if (host.disconnected() || host.paused()) {
+      return "offline";
+    }
+    if (late()) {
+      return "slow";
+    }
     return undefined;
   };
   // Once a skeleton appeared it stays its least time, whatever came (#380).
   const over = settled(() => here() || !!failure());
-  const status = () =>
+  const status = (): "loading" | "error" | "ready" =>
     !over() ? ("loading" as const) : here() ? "ready" : "error";
 
   // Patience runs while it is loading, from when it started to. Only what changed its mind
@@ -72,14 +82,16 @@ export function useLoadState(options: {
   // busy host's churn resets the timer forever and a region that never loads stays a skeleton
   // with no way to say it did not come.
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const key = () => names().join("|");
+  const key = (): string => names().join("|");
   const presence = signal("");
   let seen = "";
   effect(() => {
     const now = names()
       .map((name) => Number(name !== undefined && !!host.state().targets[name]))
       .join(",");
-    if (now === seen) return;
+    if (now === seen) {
+      return;
+    }
     seen = now;
     untracked(() => presence.set(now));
   });
@@ -101,7 +113,9 @@ export function useLoadState(options: {
   // A retry is over when it landed or failed again.
   let settle: ReturnType<typeof setTimeout> | undefined;
   effect(() => {
-    if (here()) retrying.set(false);
+    if (here()) {
+      retrying.set(false);
+    }
   });
   cleanup(() => {
     clearTimeout(timer);
@@ -123,8 +137,11 @@ export function useLoadState(options: {
       clearTimeout(settle);
       timer = setTimeout(() => late.set(true), LOAD_PATIENCE_MS);
       settle = setTimeout(() => retrying.set(false), LOAD_PATIENCE_MS);
-      if (host.paused() || failure() === "missing") host.retry();
-      else host.wake();
+      if (host.paused() || failure() === "missing") {
+        host.retry();
+      } else {
+        host.wake();
+      }
     },
     why: () => loadFailureText(failure()),
   };

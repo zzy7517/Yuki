@@ -124,7 +124,9 @@ function Fixture() {
   host.call = async <T,>(target: string, action: string, payload?: unknown) => {
     if (target === "conversations" && action === "setSteward") {
       const next = (payload as { agentId: string | null }).agentId;
-      if (next) memberId.set(next);
+      if (next) {
+        memberId.set(next);
+      }
       sync();
     }
     return {} as T;

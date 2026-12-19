@@ -12,8 +12,9 @@ test("the list shows each project's name, path, kind, tasks and last change, the
   const app = await desktop();
   await app.waitFor("text:Notes");
   const texts = app.texts();
-  for (const head of ["Name", "Path", "Type", "Tasks", "Last activity"])
+  for (const head of ["Name", "Path", "Type", "Tasks", "Last activity"]) {
     expect(texts).toContain(head);
+  }
   // Notes changed last, then Site, then the one put away; the agent's home is no project.
   expect(at(app, "Notes")).toBeGreaterThanOrEqual(0);
   expect(at(app, "Notes")).toBeLessThan(at(app, "Site"));
@@ -30,8 +31,9 @@ test("the list shows each project's name, path, kind, tasks and last change, the
     "2/2",
     "2h",
     "now",
-  ])
+  ]) {
     expect(texts).toContain(text);
+  }
   // A description is not the list's to show.
   expect(texts).not.toContain("Keep it short.");
 });
@@ -158,8 +160,9 @@ test("a phone lists the projects in rows, with the search behind its button", as
     "1/3",
     "~/site",
     "Plain folder · 1h",
-  ])
+  ]) {
     expect(app.texts()).toContain(text);
+  }
 
   await app.press("label:Search");
   await app.type("text:Name or path", "notes");
@@ -192,8 +195,9 @@ test("the page says it in Chinese with the device", async () => {
     "普通目录",
     "—",
     "已归档",
-  ])
+  ]) {
     expect(texts).toContain(text);
+  }
 });
 
 test("the board draws one column of what the projects share, a card to each", async () => {

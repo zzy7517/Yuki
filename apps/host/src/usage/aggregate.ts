@@ -227,15 +227,21 @@ export class UsageAccumulator {
       row.source === "legacy" ||
       row.source === "delta" ||
       row.source === "live"
-    )
+    ) {
       this.estimated++;
+    }
     if (row.parent) {
       this.childTokens += row.total;
       this.childRequests++;
-      if (evaluated.priceKnown) this.childCost += evaluated.cost;
-      else this.childUnpriced++;
+      if (evaluated.priceKnown) {
+        this.childCost += evaluated.cost;
+      } else {
+        this.childUnpriced++;
+      }
     }
-    if (row.status === "error") this.failed += 1;
+    if (row.status === "error") {
+      this.failed += 1;
+    }
     this.input += row.input;
     this.output += row.output;
     this.cacheRead += row.cacheRead;
@@ -316,7 +322,9 @@ export class UsageAccumulator {
   }
 
   toTaskTokenTotals(): TaskTokenTotals | null {
-    if (this.requests === 0) return null;
+    if (this.requests === 0) {
+      return null;
+    }
     return {
       requests: this.requests,
       estimatedRequests: this.estimated,
@@ -367,7 +375,9 @@ export class UsageAccumulator {
     conversationId: string,
     members: ConversationMemberUsage[],
   ): ConversationUsage | null {
-    if (this.requests === 0) return null;
+    if (this.requests === 0) {
+      return null;
+    }
     return {
       conversationId,
       requests: this.requests,
@@ -411,7 +421,9 @@ export class UsageAccumulator {
   }
 
   toMemberSpend(): MemberSpend {
-    if (this.requests === 0) return { input: null, output: null, cache: null };
+    if (this.requests === 0) {
+      return { input: null, output: null, cache: null };
+    }
     return {
       input: { value: this.input, coverage: "complete" },
       output: { value: this.output, coverage: "complete" },

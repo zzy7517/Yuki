@@ -99,7 +99,7 @@ export interface OfferOptions {
 export function offered(options: OfferOptions = {}): Offering {
   const build = options.build ?? "host";
   const lacks = BUILDS[build];
-  const warn = options.warn ?? (() => undefined);
+  const warn = options.warn ?? ((): undefined => undefined);
   const extra = options.extra ?? [];
   const own = defaultRuntimes
     .list()
@@ -121,22 +121,30 @@ export function offered(options: OfferOptions = {}): Offering {
   const seats = new Map<string, Seat>();
   for (const id of DRAWN) {
     const runtime = byId.get(id);
-    if (runtime !== undefined) seats.set(id, seatOf(runtime));
+    if (runtime !== undefined) {
+      seats.set(id, seatOf(runtime));
+    }
   }
   // A user's own agent (an `acp.` one, or one their file adds) is drawn by the name it was given,
   // after the built ones, in the order it arrived.
   for (const runtime of runtimes) {
-    if (seats.has(runtime.id) || !runtime.id.startsWith("acp.")) continue;
+    if (seats.has(runtime.id) || !runtime.id.startsWith("acp.")) {
+      continue;
+    }
     seats.set(runtime.id, seatOf(runtime));
   }
 
   const withheld = new Map<string, Withheld>();
   for (const [id, reason] of Object.entries(lacks)) {
-    if (byId.has(id)) continue;
+    if (byId.has(id)) {
+      continue;
+    }
     withheld.set(id, { why: "not in this build", say: `${id} ${reason}` });
   }
   for (const runtime of runtimes) {
-    if (seats.has(runtime.id) || withheld.has(runtime.id)) continue;
+    if (seats.has(runtime.id) || withheld.has(runtime.id)) {
+      continue;
+    }
     withheld.set(runtime.id, {
       why: "no client can draw it",
       say: `${runtime.id} is on this machine, but no client can draw it`,
@@ -162,10 +170,13 @@ export function offered(options: OfferOptions = {}): Offering {
   const row = (id: string, fresh = false): Promise<AgentRuntimeInfo> => {
     if (!fresh) {
       const hit = cache.get(id);
-      if (hit !== undefined && now() - hit.at < STANDS_MS)
+      if (hit !== undefined && now() - hit.at < STANDS_MS) {
         return Promise.resolve(hit.row);
+      }
       const going = inflight.get(id);
-      if (going !== undefined) return going;
+      if (going !== undefined) {
+        return going;
+      }
     } else {
       tokens.set(id, (tokens.get(id) ?? 0) + 1);
       cache.delete(id);
@@ -179,12 +190,15 @@ export function offered(options: OfferOptions = {}): Offering {
         : rowOf(entry.runtime, warn)
     )
       .then((info) => {
-        if ((tokens.get(id) ?? 0) === token)
+        if ((tokens.get(id) ?? 0) === token) {
           cache.set(id, { at: now(), row: info });
+        }
         return info;
       })
       .finally(() => {
-        if (inflight.get(id) === pending) inflight.delete(id);
+        if (inflight.get(id) === pending) {
+          inflight.delete(id);
+        }
       });
     inflight.set(id, pending);
     return pending;
@@ -209,12 +223,21 @@ export function effortFor(
   level: string | null,
   efforts: readonly string[] | undefined,
 ): string | undefined {
-  if (level === null) return undefined;
-  if (level === "off")
+  if (level === null) {
+    return undefined;
+  }
+  if (level === "off") {
     return ["none", "off"].find((word) => efforts?.includes(word) === true);
-  if (efforts === undefined) return level;
-  if (efforts.includes(level)) return level;
-  if (level === "minimal" && efforts.includes("low")) return "low";
+  }
+  if (efforts === undefined) {
+    return level;
+  }
+  if (efforts.includes(level)) {
+    return level;
+  }
+  if (level === "minimal" && efforts.includes("low")) {
+    return "low";
+  }
   return undefined;
 }
 
@@ -224,7 +247,9 @@ export async function effortsFor(
   runtimeId: string,
   model: string | null,
 ): Promise<readonly string[] | undefined> {
-  if (model === null) return undefined;
+  if (model === null) {
+    return undefined;
+  }
   const listed = (await offering.row(runtimeId)).models.find(
     (entry) => entry.id === model,
   );
@@ -278,7 +303,7 @@ export async function rowOf(
     warn(`runtime ${id}: asking whether it is installed failed: ${detail}`);
     return { id, label: label(), status: "error", detail, models: [] };
   }
-  if (installation === undefined)
+  if (installation === undefined) {
     return {
       id,
       label: label(),
@@ -286,9 +311,11 @@ export async function rowOf(
       detail: "this runtime cannot be looked for",
       models: [],
     };
-  if (installation.kind === "not_found")
+  }
+  if (installation.kind === "not_found") {
     return { id, label: label(), status: "missing", models: [] };
-  if (installation.kind !== "available")
+  }
+  if (installation.kind !== "available") {
     return {
       id,
       label: label(),
@@ -296,6 +323,7 @@ export async function rowOf(
       detail: installation.reason,
       models: [],
     };
+  }
   const info: AgentRuntimeInfo = {
     id,
     label: label(),
@@ -305,7 +333,9 @@ export async function rowOf(
       : {}),
     models: [],
   };
-  if (runtime.listModels === undefined) return info;
+  if (runtime.listModels === undefined) {
+    return info;
+  }
   try {
     const listed = await runtime.listModels(installation);
     if (listed.kind === "ok") {
@@ -320,7 +350,9 @@ export async function rowOf(
       }));
     } else if (listed.kind === "unauthenticated") {
       info.status = "unauthenticated";
-      if (listed.detail !== undefined) info.detail = listed.detail;
+      if (listed.detail !== undefined) {
+        info.detail = listed.detail;
+      }
     } else {
       info.detail = listed.reason;
     }

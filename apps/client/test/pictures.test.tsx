@@ -45,8 +45,9 @@ test("sent pictures are fetched once, with the host's token; a file that is not 
       .map((id) => `http://example.invalid/attachments/${id}`)
       .sort(),
   );
-  for (const request of requests)
+  for (const request of requests) {
     expect(request.headers.authorization).toBe("Bearer secret");
+  }
   expect(app.shows(notesChip)).toBe(true);
   expect(app.shows("label:View picture notes.txt · 1.0 KB")).toBe(false);
   expect(app.shows(shotChip)).toBe(true);
@@ -55,7 +56,7 @@ test("sent pictures are fetched once, with the host's token; a file that is not 
     expect(box).toBeTruthy();
     return box!;
   });
-  for (let i = 0; i < boxes.length; i++)
+  for (let i = 0; i < boxes.length; i++) {
     for (let j = i + 1; j < boxes.length; j++) {
       const a = boxes[i]!;
       const b = boxes[j]!;
@@ -66,6 +67,7 @@ test("sent pictures are fetched once, with the host's token; a file that is not 
         b.y < a.y + a.height;
       expect(over).toBe(false);
     }
+  }
   // Opening and previewing read the copy the chip fetched: nothing is asked for again.
   await app.hover(shotChip);
   await app.wait(350);

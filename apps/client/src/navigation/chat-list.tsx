@@ -121,10 +121,10 @@ function SectionHeading(props: {
   section: GroupSectionName;
   count: number;
   layout: Layout;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
-  const tree = () => props.layout !== "phone" && classic(skin());
+  const tree = (): boolean => props.layout !== "phone" && classic(skin());
   const label = uiText(sectionLabels[props.section]);
   return (
     <Disclosure.Root
@@ -190,7 +190,7 @@ export function ChatList(
     onFold?: () => void;
     attachFold?: (node: ViewRef | null) => void;
   },
-) {
+): JSX.Element {
   const text = useText();
   const c = colors();
   const host = useHost();
@@ -202,12 +202,12 @@ export function ChatList(
   const renaming = signal("");
   const archiving = signal("");
   const resetting = signal("");
-  const named = (id: string) =>
+  const named = (id: string): ConversationSummary | undefined =>
     host.conversations().find((group) => group.id === id);
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const skin = Skin();
-  const explorer = () => !phone() && classic(skin());
-  const captionTools = () => props.layout === "desktop" && explorer();
+  const explorer = (): boolean => !phone() && classic(skin());
+  const captionTools = (): boolean => props.layout === "desktop" && explorer();
   const projects = computed(
     () => new Map(host.projects().map((project) => [project.id, project])),
   );
@@ -215,16 +215,17 @@ export function ChatList(
    * This host has the Leader: a project's row is its main chat, and the chats under it are the
    * other topics. An older host lists every chat under its project, as before.
    */
-  const asChat = () => hasLeader(host);
-  const direct = () => hasProjectChats(host);
-  const historical = (chat: ConversationSummary) => projectHistory(host, chat);
-  const home = () => host.can("conversations.ensureGlobalLeader");
-  const leaderWidth = () =>
+  const asChat = (): boolean => hasLeader(host);
+  const direct = (): boolean => hasProjectChats(host);
+  const historical = (chat: ConversationSummary): boolean =>
+    projectHistory(host, chat);
+  const home = (): boolean => host.can("conversations.ensureGlobalLeader");
+  const leaderWidth = (): number | undefined =>
     props.layout === "desktop" ? (props.width ?? sizes.sidebar) : undefined;
-  const globalLeader = () =>
+  const globalLeader = (): GlobalLeaderView | null | undefined =>
     host.section<GlobalLeaderView | null>("conversations", "globalLeader");
-  const door = () => globalLeader()?.conversationId;
-  const pinned = (id: string) => home() && door() === id;
+  const door = (): string | undefined => globalLeader()?.conversationId;
+  const pinned = (id: string): boolean => home() && door() === id;
   // Only a navigation event can undo a manual fold or change a user's filter.
   let followed = "";
   let lastJump: ChatListProps["locate"];
@@ -236,12 +237,20 @@ export function ChatList(
       return;
     }
     const item = named(id);
-    if (item && (item.kind !== "group" || item.archived)) return;
+    if (item && (item.kind !== "group" || item.archived)) {
+      return;
+    }
     // The project's main chat, open before it has a chat: its folder is shown open too.
     const pending = !item ? props.project : undefined;
-    if (!item && !pending) return;
-    if (direct() && !expandedContacts.loaded()) return;
-    if ((!phone() || direct()) && !foldedProjects.loaded()) return;
+    if (!item && !pending) {
+      return;
+    }
+    if (direct() && !expandedContacts.loaded()) {
+      return;
+    }
+    if ((!phone() || direct()) && !foldedProjects.loaded()) {
+      return;
+    }
     const folder =
       phone() && !direct()
         ? ""
@@ -249,22 +258,28 @@ export function ChatList(
           ? chatFolderId(item, projects())
           : pending;
     const mark = JSON.stringify([id, folder]);
-    if (mark === followed && lastJump === jump) return;
+    if (mark === followed && lastJump === jump) {
+      return;
+    }
     followed = mark;
     lastJump = jump;
     untracked(() => {
-      if (direct() && (item?.isMain || pending)) return;
-      if (!phone() || direct()) foldProjects([folder ?? ""], false, direct());
+      if (direct() && (item?.isMain || pending)) {
+        return;
+      }
+      if (!phone() || direct()) {
+        foldProjects([folder ?? ""], false, direct());
+      }
     });
   });
   /** New chat: a free chat with the default agent; a topic, where a project is named. */
-  const create = () => props.onCreate();
-  const createLabel = () =>
+  const create = (): void => props.onCreate();
+  const createLabel = (): string =>
     singleLeader(host) ? uiText("newFreeChat") : text("newGroup");
-  const headerCreateLabel = () => createLabel();
-  const listCreateLabel = () => createLabel();
+  const headerCreateLabel = (): string => createLabel();
+  const listCreateLabel = (): string => createLabel();
   /** The live groups (`kind` is `group`: Captain's own row is elsewhere). */
-  const live = () =>
+  const live = (): ConversationSummary[] =>
     host
       .conversations()
       .filter(
@@ -278,7 +293,7 @@ export function ChatList(
       host.list<CaptainOperationView>("captain", "operations"),
     ),
   );
-  const recentAt = (chat: ConversationSummary) => {
+  const recentAt = (chat: ConversationSummary): number => {
     const info = phone() ? undefined : attention().get(chat.id);
     return Math.max(
       activityOf(chat),
@@ -290,17 +305,20 @@ export function ChatList(
    * A chat as the phone's one run of rows names it: on this host's version a project's main chat
    * reads under the project's name, the row being the project's.
    */
-  const titled = (chat: ConversationSummary) => {
-    if (!asChat()) return chat;
-    if (chat.directAgentId)
+  const titled = (chat: ConversationSummary): ConversationSummary => {
+    if (!asChat()) {
+      return chat;
+    }
+    if (chat.directAgentId) {
       return { ...chat, name: projectChatTitle(host, chat) };
+    }
     const project = projects().get(chatFolderId(chat, projects()));
     return project && mainChatOf(project, [chat])
       ? { ...chat, name: project.name }
       : chat;
   };
   /** What the search leaves of them: a few rows by name, not the list's places. */
-  const matches = () => {
+  const matches = (): ConversationSummary[] => {
     const wanted = query().trim().toLowerCase();
     return arrangeGroups(
       live()
@@ -311,11 +329,11 @@ export function ChatList(
       recentAt,
     );
   };
-  const running = (chat: ConversationSummary) =>
+  const running = (chat: ConversationSummary): boolean =>
     chat.participants.some((p) => memberWorking(p.status)) ||
     !!attention().get(chat.id)?.runs;
   /** The projects with no chat yet: their row is the main chat, open before it has one. */
-  const quiet = () =>
+  const quiet = (): ProjectView[] =>
     asChat()
       ? host
           .projects()
@@ -328,7 +346,7 @@ export function ChatList(
    * exists. One whose main chat is put away is not that page any more (its first message would
    * go into the chat that is put away): the chat is brought back from Archived instead.
    */
-  const awaiting = (project: ProjectView) =>
+  const awaiting = (project: ProjectView): boolean =>
     !mainChatIdOf(project, host.conversations());
   const folders = computed(() => {
     const mode = groupsSortMode();
@@ -345,13 +363,15 @@ export function ChatList(
         : undefined,
     );
   });
-  const projectIds = () =>
+  const projectIds = (): string[] =>
     folders()
       .map((folder) => folder.id)
       .filter((id) => id !== freeChats);
   const projectDrag = groupRowsDrag(projectIds, (id, to) => {
     const listed = projectIds();
-    if (listed.indexOf(id) === to) return;
+    if (listed.indexOf(id) === to) {
+      return;
+    }
     // Start from the order on screen, leaving filtered-out projects in their saved slots.
     const moved = moveGroupTo(listed, id, to);
     const visible = new Set(listed);
@@ -364,9 +384,9 @@ export function ChatList(
   });
   const folded = computed(() => new Set(foldedProjects.get()));
   const expanded = computed(() => new Set(expandedContacts.get()));
-  const folderOpen = (id: string) =>
+  const folderOpen = (id: string): boolean =>
     direct() && id ? expanded().has(id) : !folded().has(id);
-  const mainOf = (folder: ChatFolder) =>
+  const mainOf = (folder: ChatFolder): ConversationSummary | undefined =>
     asChat() && folder.project
       ? mainChatOf(folder.project, folder.chats)
       : undefined;
@@ -382,8 +402,9 @@ export function ChatList(
           task.status === "done" ||
           task.status === "cancelled" ||
           task.status === "backlog"
-        )
+        ) {
           continue;
+        }
         const tasks = result.get(task.projectId) ?? [];
         tasks.push(task);
         result.set(task.projectId, tasks);
@@ -391,13 +412,13 @@ export function ChatList(
     }
     return result;
   });
-  const showProjectWork = (folder: ChatFolder) =>
+  const showProjectWork = (folder: ChatFolder): boolean =>
     props.layout === "desktop" &&
     !explorer() &&
     direct() &&
     singleLeader(host) &&
     !!folder.project;
-  const hasWork = (folder: ChatFolder) =>
+  const hasWork = (folder: ChatFolder): boolean =>
     showProjectWork(folder) || projectTasks().has(folder.id);
   const foldable = computed(() =>
     folders().filter(
@@ -407,10 +428,11 @@ export function ChatList(
         hasWork(folder),
     ),
   );
-  const canFold = () => foldable().some((folder) => folderOpen(folder.id));
-  const foldLabel = () =>
+  const canFold = (): boolean =>
+    foldable().some((folder): boolean => folderOpen(folder.id));
+  const foldLabel = (): string =>
     uiText(canFold() ? "chatFoldProjects" : "chatExpandProjects");
-  const toggleFolders = () =>
+  const toggleFolders = (): void =>
     foldProjects(
       foldable().map((folder) => folder.id),
       canFold(),
@@ -426,7 +448,7 @@ export function ChatList(
     ),
   );
   /** The projects with no chat, each a row of its own in the phone's run: it opens the chat. */
-  const waiting = () =>
+  const waiting = (): ProjectView[] =>
     phone() && props.onOpenProject
       ? quiet().filter(
           (project) =>
@@ -453,8 +475,15 @@ export function ChatList(
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
   });
-  const phoneProject = (project: ProjectView, chat?: ConversationSummary) => {
-    if (chat && !mainChatOf(project, [chat])) return { topicOf: project.name };
+  const phoneProject = (
+    project: ProjectView,
+    chat?: ConversationSummary,
+  ):
+    | { topicOf: string; leader?: undefined }
+    | { leader: string; topicOf?: undefined } => {
+    if (chat && !mainChatOf(project, [chat])) {
+      return { topicOf: project.name };
+    }
     const leader =
       project.leaderAgentId &&
       (host.agent(project.leaderAgentId)?.name ?? project.leaderAgentId);
@@ -464,14 +493,14 @@ export function ChatList(
         : uiText("leaderUnset"),
     };
   };
-  const working = () => placed().working;
+  const working = (): ConversationSummary[] => placed().working;
   const shownWorking = computed(() =>
     sectionFolded("working")
       ? working().filter((group) => shownWhenFolded(group, props.selected))
       : working(),
   );
   /** The live groups that are not at work, under no heading. */
-  const rest = () => placed().rest;
+  const rest = (): ConversationSummary[] => placed().rest;
   /** The archived groups, the foot of the list, in the order the live ones read. */
   const archived = computed(() =>
     arrangeGroups(
@@ -482,9 +511,11 @@ export function ChatList(
       groupsOrder(),
     ),
   );
-  const archivedCount = () => {
+  const archivedCount = (): number => {
     const counts = host.archiveCounts();
-    if (!counts) return archived().length;
+    if (!counts) {
+      return archived().length;
+    }
     return counts.chat + counts.group;
   };
   follow(() =>
@@ -495,23 +526,23 @@ export function ChatList(
       ? "archivedConversations"
       : undefined,
   );
-  const searchingNow = () => !!query().trim();
+  const searchingNow = (): boolean => !!query().trim();
   /** A project's chat on this host works in folders of its own: they are changed from its row's menu. */
-  const hasFolders = (chat: ConversationSummary) =>
+  const hasFolders = (chat: ConversationSummary): boolean =>
     asChat() &&
     chat.type === "project" &&
     !direct() &&
     host.can("conversations.update");
   /** Chat drag stays inside its project and is available only in manual order. */
-  const draggable = () =>
+  const draggable = (): boolean =>
     groupsSortMode() === "manual" && canHover && !searchingNow();
-  const restIds = () => rest().map((group) => group.id);
+  const restIds = (): string[] => rest().map((group): string => group.id);
   const flatDrag = groupRowsDrag(restIds, (id, to) =>
     setGroupsOrder(arrangeAfterDrop(groupsOrder(), restIds(), id, to)),
   );
   /** Archives a group its menu named: at once unless a reply of a member stands open, which is
    * asked about first (`ArchiveGroup`), as stopping it cannot be taken back quietly. */
-  const archive = (group: ConversationSummary) => {
+  const archive = (group: ConversationSummary): void => {
     if (openReplies(group) > 0) {
       archiving.set(group.id);
       return;
@@ -525,7 +556,7 @@ export function ChatList(
     az: "groupsSortAz",
   };
   /** The sort control: a popup off phones, the titled sheet on one (see `ActionMenu`). */
-  const sortMenu = () => (
+  const sortMenu = (): JSX.Element => (
     <ActionMenu
       label={uiText("groupsSortMenu")}
       sheetTitle={uiText("groupsSortMenu")}
@@ -572,15 +603,23 @@ export function ChatList(
     ofProject = false,
   ) => {
     const held = drag.gesture(group().id);
-    const enabled = () => draggable() && dragged;
-    const choose = (then: () => void) => () => {
-      menu.set(undefined);
-      then();
-    };
-    const projectId = () => chatFolderId(group(), projects());
-    const projectName = () => projects().get(projectId())?.name ?? group().name;
-    const context = () => {
-      if (!phone() || !asChat() || (direct() && !searchingNow())) return;
+    const enabled = (): boolean => draggable() && dragged;
+    const choose =
+      (then: () => void): (() => void) =>
+      (): void => {
+        menu.set(undefined);
+        then();
+      };
+    const projectId = (): string => chatFolderId(group(), projects());
+    const projectName = (): string =>
+      projects().get(projectId())?.name ?? group().name;
+    const context = ():
+      | { topicOf: string; leader?: undefined }
+      | { leader: string; topicOf?: undefined }
+      | undefined => {
+      if (!phone() || !asChat() || (direct() && !searchingNow())) {
+        return;
+      }
       const project = projects().get(projectId());
       return project ? phoneProject(project, group()) : undefined;
     };
@@ -669,7 +708,7 @@ export function ChatList(
   };
   /** Contacts without a chat are just navigation. Only an explicit press asks
    * the host to open one. Old transcripts sit directly under the project. */
-  const projectRows = (folder: () => ChatFolder) => {
+  const projectRows = (folder: () => ChatFolder): JSX.Element => {
     const people = computed(() => contacts(folder()));
     const other = computed(() => {
       const shown = new Set(people().map((person) => person.chat?.id));
@@ -723,25 +762,26 @@ export function ChatList(
    * row is the project's main chat (its selected state and unread are the main chat's) and the
    * main chat is not listed again under it; an older host lists every chat of the project.
    */
-  const projectTree = () => (
+  const projectTree = (): JSX.Element => (
     <Each of={folders()} key={(folder) => folder.id}>
       {(folder) => {
-        const chats = () => folder().chats;
-        const main = () => mainOf(folder());
-        const byAgent = () => direct() && !!folder().project;
-        const tasks = () => projectTasks().get(folder().id) ?? [];
-        const topics = () =>
+        const chats = (): ConversationSummary[] => folder().chats;
+        const main = (): ConversationSummary | undefined => mainOf(folder());
+        const byAgent = (): boolean => direct() && !!folder().project;
+        const tasks = (): BoardTaskView[] =>
+          projectTasks().get(folder().id) ?? [];
+        const topics = (): ConversationSummary[] =>
           main() ? chats().filter((chat) => chat.id !== main()!.id) : chats();
-        const ids = () => topics().map((chat) => chat.id);
+        const ids = (): string[] => topics().map((chat): string => chat.id);
         const drag = groupRowsDrag(ids, (id, to) =>
           setGroupsOrder(arrangeAfterDrop(groupsOrder(), ids(), id, to)),
         );
         /** The row's pill: the main chat's own while the topics show, the folder's while folded. */
-        const unread = () =>
+        const unread = (): number =>
           main() && folderOpen(folder().id)
             ? main()!.unread
             : chatUnreadTotal(chats());
-        const working = () => chats().filter(running).length;
+        const working = (): number => chats().filter(running).length;
         return (
           <>
             <ProjectHeading
@@ -835,14 +875,14 @@ export function ChatList(
    * page before the first message; so a project is reached, a topic of it is made and its menu
    * is had from the rail too.
    */
-  const railFolder = (folder: ChatFolder) => {
-    const chats = () =>
+  const railFolder = (folder: ChatFolder): JSX.Element => {
+    const chats = (): ConversationSummary[] =>
       folders().find((one) => one.id === folder.id)?.chats ?? [];
-    const main = () =>
+    const main = (): ConversationSummary | undefined =>
       asChat() && folder.project
         ? mainChatOf(folder.project, chats())
         : undefined;
-    const topics = () =>
+    const topics = (): ConversationSummary[] =>
       main() ? chats().filter((chat) => chat.id !== main()!.id) : chats();
     /** The main chat as the project's row: selected while it is open, named as the project is. */
     const row = () => (main() ? { ...main()!, name: folder.name } : undefined);
@@ -870,7 +910,7 @@ export function ChatList(
       </>
     );
   };
-  const sectionsView = () => (
+  const sectionsView = (): JSX.Element => (
     <>
       <If when={phone() && !direct()} else={projectTree()}>
         <If when={working().length}>
@@ -1135,7 +1175,7 @@ export function ChatList(
                   actions: [
                     {
                       label: uiText("clearSearch"),
-                      onPress: () => query.set(""),
+                      onPress: (): void => query.set(""),
                     },
                   ],
                 }}

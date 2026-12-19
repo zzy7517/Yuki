@@ -38,7 +38,9 @@ export function archivedSaid(
   activity: readonly TaskActivityView[],
   nameOf: (agentId: string) => string,
 ): string | undefined {
-  if (!isArchived(task)) return undefined;
+  if (!isArchived(task)) {
+    return undefined;
+  }
   const last = [...activity]
     .reverse()
     .find((entry) => entry.kind === "archived");
@@ -47,10 +49,12 @@ export function archivedSaid(
   const when = minuteOf(task.archivedAt!);
   const along =
     read.with === null ? "" : ` (along with its parent #${read.with.number})`;
-  if (by === "auto" || read.reason === "stale")
+  if (by === "auto" || read.reason === "stale") {
     return `the host archived it by itself at ${when}${along}, because it was done or cancelled and quiet for ${read.days ?? "some"} days`;
-  if (by === "user")
+  }
+  if (by === "user") {
     return `the user archived it by hand at ${when}${along}: they put it away on purpose`;
+  }
   return `${nameOf(by)} archived it at ${when}${along}`;
 }
 
@@ -76,13 +80,16 @@ export function archivedNote(
   return {
     before(taskId) {
       const task = board.find(taskId);
-      if (task === undefined || !isArchived(task)) return undefined;
+      if (task === undefined || !isArchived(task)) {
+        return undefined;
+      }
       const said = archivedSaid(task, board.activity(task.id), nameOf)!;
       return {
         after: () => {
           const now = board.find(task.id);
-          if (now !== undefined && isArchived(now))
+          if (now !== undefined && isArchived(now)) {
             return `\n\nNote: #${task.number} is archived (${said}). Nothing new was written on it, so it stays archived.`;
+          }
           return (
             `\n\nNote: #${task.number} was archived: ${said}. This change brought it back onto ` +
             "the board; tell the user."

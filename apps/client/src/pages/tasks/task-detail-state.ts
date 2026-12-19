@@ -16,15 +16,16 @@ export type TaskDetailState = ReturnType<typeof createTaskDetailState>;
 
 export function createTaskDetailState(props: { id: string; layout: Layout }) {
   const host = useHost();
-  const target = () => `tasks.${props.id}`;
+  const target = (): string => `tasks.${props.id}`;
   follow(target);
-  const task = () => host.section<BoardTaskDetail>(target(), "task");
+  const task = (): BoardTaskDetail | undefined =>
+    host.section<BoardTaskDetail>(target(), "task");
 
   const load = useLoadState({
     targets: () => [target()],
     ready: () => task() !== undefined,
   });
-  const listed = () =>
+  const listed = (): boolean =>
     host.tasks().some((item) => item.id === props.id) ||
     host
       .list<{ id: string }>("tasks", "archived")
@@ -32,17 +33,19 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   // Seen on the board once: one just made, not listed yet, is not taken for deleted.
   const seen = signal(false);
   effect(() => {
-    if (listed()) seen.set(true);
+    if (listed()) {
+      seen.set(true);
+    }
   });
   /** Deleted, here or elsewhere (the board had it and has it no more), or not on this host. */
-  const gone = () =>
+  const gone = (): boolean =>
     (seen() && !!host.state().targets.tasks && !listed()) ||
     load.failure() === "missing";
 
   const archive = signal(false);
   const submitting = signal(false);
   let lastStatusTarget: BoardTaskStatus | undefined;
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const status = signal(false);
   /** The status a change is on its way to, until the host answers. */
   const changing = signal<BoardTaskStatus | undefined>(undefined);
@@ -54,8 +57,9 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
   };
   const access = (): ConversationAccess => {
     const item = task();
-    if (!item?.executionConversationId)
+    if (!item?.executionConversationId) {
       return { kind: "snapshot", target: target() };
+    }
     return {
       kind: "task",
       writable:
@@ -67,28 +71,38 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
         item.status !== "backlog",
     };
   };
-  const activeArchiveTargets = () => {
+  const activeArchiveTargets = (): BoardTaskView[] => {
     const current = task();
-    if (!current) return [];
+    if (!current) {
+      return [];
+    }
     const byId = new Map(host.tasks().map((item) => [item.id, item]));
     return [...byId.values()].filter((item) => {
-      if (!isActiveRunStatus(item.runStatus)) return false;
+      if (!isActiveRunStatus(item.runStatus)) {
+        return false;
+      }
       let next: BoardTaskView | undefined = item;
       while (next) {
-        if (next.id === current.id) return true;
+        if (next.id === current.id) {
+          return true;
+        }
         next = next.parentId ? byId.get(next.parentId) : undefined;
       }
       return false;
     });
   };
-  async function mutate(work: () => Promise<void>) {
-    if (submitting()) return;
+  async function mutate(work: () => Promise<void>): Promise<void> {
+    if (submitting()) {
+      return;
+    }
     submitting.set(true);
     await host.action(work);
     submitting.set(false);
   }
-  function retryStatus() {
-    if (lastStatusTarget) change(lastStatusTarget);
+  function retryStatus(): void {
+    if (lastStatusTarget) {
+      change(lastStatusTarget);
+    }
   }
   /**
    * Changes the status ahead of the host (#380): every place that shows the task shows the new
@@ -96,8 +110,10 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
    * it, the old status comes back and why is said under the status, where it was changed (not in
    * the app's error strip too).
    */
-  function change(next: BoardTaskStatus) {
-    if (submitting()) return;
+  function change(next: BoardTaskStatus): void {
+    if (submitting()) {
+      return;
+    }
     // The current status again changes nothing: no call, as on the web.
     if (next === task()?.status) {
       status.set(false);
@@ -120,7 +136,9 @@ export function createTaskDetailState(props: { id: string; layout: Layout }) {
         );
       })
       .finally(() => {
-        if (changing() === next) changing.set(undefined);
+        if (changing() === next) {
+          changing.set(undefined);
+        }
       });
   }
   return {

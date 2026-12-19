@@ -7,6 +7,7 @@ import type {
   TimelineSection,
 } from "@eta/client-contracts";
 import { cleanup, computed, effect, lifecycle, signal, untracked } from "nsh";
+import type { RecentChat } from "../../services/chat-cache";
 import { follow, useHost } from "../../services/host";
 import { hasProjectChats, projectHistory } from "../../services/project-chats";
 import { leaderOf } from "../../services/conversation-kind";
@@ -35,12 +36,18 @@ function isEmptyStoppedReply(message: MessageView): boolean {
     message.author !== "agent" ||
     message.kind !== "message" ||
     message.status !== "stopped"
-  )
+  ) {
     return false;
-  if (message.text.trim() !== "" || message.thinking.trim() !== "")
+  }
+  if (message.text.trim() !== "" || message.thinking.trim() !== "") {
     return false;
-  if (Array.isArray(message.data.activity) && message.data.activity.length > 0)
+  }
+  if (
+    Array.isArray(message.data.activity) &&
+    message.data.activity.length > 0
+  ) {
     return false;
+  }
   if (
     Array.isArray(message.data.process) &&
     message.data.process.some(
@@ -49,8 +56,9 @@ function isEmptyStoppedReply(message: MessageView): boolean {
         step !== null &&
         (step as { type?: unknown }).type !== "steer",
     )
-  )
+  ) {
     return false;
+  }
   return true;
 }
 
@@ -68,22 +76,23 @@ export function createConversationState(props: {
   const hasOlder = signal<boolean | undefined>(undefined);
   const paging = signal(false);
   const atEnd = signal(true);
-  const target = () =>
+  const target = (): string =>
     props.access?.kind === "snapshot"
       ? props.access.target
       : `conversations.${props.id}`;
   follow(target);
-  const info = () => host.section<ConversationInfo>(target(), "info");
+  const info = (): ConversationInfo | undefined =>
+    host.section<ConversationInfo>(target(), "info");
   const summary = () => host.conversation(props.id);
-  const previewingList = () =>
+  const previewingList = (): boolean =>
     !host.state().targets.conversations && Boolean(host.chatCache()?.list());
-  const members = () =>
+  const members = (): MemberView[] =>
     host.section<MemberView[]>(target(), "members") ??
     summary()?.participants ??
     [];
-  const historical = () =>
+  const historical = (): boolean =>
     !props.access && projectHistory(host, info() ?? summary());
-  const leaderId = () => {
+  const leaderId = (): string | null => {
     const current = info();
     const row = summary();
     const chat = current ?? row;
@@ -93,9 +102,13 @@ export function createConversationState(props: {
       const leader = host
         .projects()
         .find((one) => one.id === chat.projectId)?.leaderAgentId;
-      if (leader !== undefined) return leader;
+      if (leader !== undefined) {
+        return leader;
+      }
     }
-    if (current) return leaderOf(current);
+    if (current) {
+      return leaderOf(current);
+    }
     return row ? leaderOf(row) : null;
   };
   const timeline = computed(() =>
@@ -103,20 +116,24 @@ export function createConversationState(props: {
   );
   // A preview is only for drawing. Read receipts, delivery and stopped-reply recovery
   // must wait for the live subscription.
-  const cached = () =>
+  const cached = (): RecentChat | undefined =>
     props.access?.kind === "snapshot" || host.state().missing[target()]
       ? undefined
       : host.chatCache()?.read(props.id);
-  const shownTimeline = () => timeline() ?? cached()?.timeline;
+  const shownTimeline = (): TimelineSection | undefined =>
+    timeline() ?? cached()?.timeline;
   const restore = signal(cached()?.position);
   let savedTimeline: TimelineSection | undefined;
   effect(() => {
     const live = timeline();
-    if (!live || live === savedTimeline || props.access?.kind === "snapshot")
+    if (!live || live === savedTimeline || props.access?.kind === "snapshot") {
       return;
+    }
     const previous = savedTimeline;
     savedTimeline = live;
-    if (!previous) return;
+    if (!previous) {
+      return;
+    }
     const first = live.messages[0];
     const last = previous.messages.at(-1);
     if (
@@ -127,10 +144,14 @@ export function createConversationState(props: {
       live.messages.at(-1)!.seq < last.seq
     ) {
       // A rewind can invalidate both the loaded history and a pending request.
-      if (untracked(older).length || untracked(paging)) forgetOlder();
+      if (untracked(older).length || untracked(paging)) {
+        forgetOlder();
+      }
       return;
     }
-    if (untracked(detached)) return;
+    if (untracked(detached)) {
+      return;
+    }
     const prior = untracked(older);
     // A task's tool results arrive on settlement and can push an entire
     // previous turn out of the byte-limited tail, even at the bottom.
@@ -139,35 +160,43 @@ export function createConversationState(props: {
       !prior.length &&
       untracked(atEnd) &&
       !untracked(paging)
-    )
+    ) {
       return;
+    }
 
     // If the live window slides during reading or a page request, retain the rows
     // it drops. A reconnect may leave a gap: page forward before joining the tail.
     if (first.seq > last.seq + 1) {
-      if (untracked(atEnd)) forgetOlder();
-      else {
+      if (untracked(atEnd)) {
+        forgetOlder();
+      } else {
         detached.set(true);
         older.set([...prior, ...previous.messages]);
       }
       return;
     }
-    if (first.seq === previous.messages[0]?.seq) return;
+    if (first.seq === previous.messages[0]?.seq) {
+      return;
+    }
     const prefix = [...prior, ...previous.messages].filter(
       (row) => row.seq < first.seq,
     );
-    if (props.access?.kind === "task" && !prior.length && prefix.length)
+    if (props.access?.kind === "task" && !prior.length && prefix.length) {
       hasOlder.set(previous.hasMore);
+    }
     if (untracked(atEnd) && prefix.length > 80 && !untracked(paging)) {
       older.set(prefix.slice(-80));
       hasOlder.set(true);
-    } else older.set(prefix);
+    } else {
+      older.set(prefix);
+    }
   });
   cleanup(() => {
     generation++;
   });
-  const held = () => timeline()?.held ?? [];
-  const archived = () => Boolean(info()?.archived ?? summary()?.archived);
+  const held = (): MessageView[] => timeline()?.held ?? [];
+  const archived = (): boolean =>
+    Boolean(info()?.archived ?? summary()?.archived);
   const capabilities = computed(() =>
     conversationCapabilities({
       access: props.access,
@@ -227,9 +256,13 @@ export function createConversationState(props: {
       seenStatuses.clear();
       handledStopped.clear();
     }
-    if (!capabilities().rewrite || archived()) return;
+    if (!capabilities().rewrite || archived()) {
+      return;
+    }
     const list = timeline()?.messages;
-    if (!list) return;
+    if (!list) {
+      return;
+    }
     const newlyStopped: MessageView[] = [];
     for (const row of list) {
       const prev = seenStatuses.get(row.id);
@@ -238,21 +271,25 @@ export function createConversationState(props: {
         activeReply(prev) &&
         row.status === "stopped" &&
         isEmptyStoppedReply(row)
-      )
+      ) {
         newlyStopped.push(row);
+      }
       seenStatuses.set(row.id, row.status);
     }
     for (const reply of newlyStopped) {
       const triggerId = reply.replyToId;
-      if (!triggerId || handledStopped.has(triggerId)) continue;
+      if (!triggerId || handledStopped.has(triggerId)) {
+        continue;
+      }
       const trigger = list.find((entry) => entry.id === triggerId);
       if (
         !trigger ||
         trigger.author !== "user" ||
         trigger.kind !== "message" ||
         trigger.data.channel !== undefined
-      )
+      ) {
         continue;
+      }
       const tail = list.filter((entry) => entry.seq > trigger.seq);
       if (
         tail.length === 0 ||
@@ -260,8 +297,9 @@ export function createConversationState(props: {
           (entry) =>
             entry.replyToId === trigger.id && isEmptyStoppedReply(entry),
         )
-      )
+      ) {
         continue;
+      }
       handledStopped.add(trigger.id);
       untracked(() =>
         outbox.retracting.set({
@@ -280,12 +318,18 @@ export function createConversationState(props: {
   });
   // A message saved by an earlier run of the app is placed once its chat knows who is busy.
   effect(() => {
-    if (previewingList() && !info()) return;
+    if (previewingList() && !info()) {
+      return;
+    }
     const kind = info()?.kind ?? summary()?.kind;
     const memberViews = members();
-    if (!kind || !memberViews.length || !outbox.ready()) return;
+    if (!kind || !memberViews.length || !outbox.ready()) {
+      return;
+    }
     const unplaced = outbox.value().outgoing.filter((item) => !item.waitsFor);
-    if (!unplaced.length) return;
+    if (!unplaced.length) {
+      return;
+    }
     untracked(() =>
       outbox.edit({
         outgoing: outbox.value().outgoing.map((item) =>
@@ -300,19 +344,28 @@ export function createConversationState(props: {
       }),
     );
   });
-  const deliveryActions = (id: string) => ({
+  const deliveryActions = (
+    id: string,
+  ): {
+    onRetry: (() => void) | undefined;
+    onEdit: (() => void) | undefined;
+    onDiscard: () => void;
+  } => ({
     onRetry: capabilities().writable
-      ? () => retryOutgoing(outbox, host, host.address()!.origin, props.id, id)
+      ? (): void =>
+          retryOutgoing(outbox, host, host.address()!.origin, props.id, id)
       : undefined,
     onEdit: capabilities().writable
-      ? () => {
+      ? (): void => {
           const message = outbox
             .value()
             .outgoing.find((item) => item.id === id);
-          if (message) outbox.editing.set(message);
+          if (message) {
+            outbox.editing.set(message);
+          }
         }
       : undefined,
-    onDiscard: () => discardOutgoing(outbox, host, props.id, id),
+    onDiscard: (): void => discardOutgoing(outbox, host, props.id, id),
   });
   const sending = computed(() =>
     onTheWay().filter((entry) => !entry.waitsFor.length),
@@ -341,7 +394,9 @@ export function createConversationState(props: {
   effect(() => {
     const ids = onTheWay().map((entry) => entry.message.id);
     const known = untracked(mine);
-    if (ids.some((id) => !known.has(id))) mine.set(new Set([...known, ...ids]));
+    if (ids.some((id) => !known.has(id))) {
+      mine.set(new Set([...known, ...ids]));
+    }
   });
   const messages = computed(() => {
     const waiting = new Set(held().map((message) => message.id));
@@ -379,9 +434,13 @@ export function createConversationState(props: {
   let markedFor = "";
   effect(() => {
     const id = props.id;
-    if (!capabilities().history) return;
+    if (!capabilities().history) {
+      return;
+    }
     if (id !== markedFor) {
-      if (markedFor) forgetOlder();
+      if (markedFor) {
+        forgetOlder();
+      }
       markedFor = id;
       markedSeq = 0;
       atEnd.set(true);
@@ -406,13 +465,16 @@ export function createConversationState(props: {
         unread: current?.unread ?? (seq > 0 ? 1 : 0),
         markedSeq,
       })
-    )
+    ) {
       return;
+    }
     markedSeq = seq;
     void host
       .call("conversations", "read", { conversationId: id, seq })
       .catch(() => {
-        if (markedFor === id && markedSeq === seq) markedSeq = 0;
+        if (markedFor === id && markedSeq === seq) {
+          markedSeq = 0;
+        }
       });
   });
 
@@ -423,7 +485,7 @@ export function createConversationState(props: {
       ) || members().some((member) => member.status !== "idle"),
   );
 
-  function forgetOlder() {
+  function forgetOlder(): void {
     generation++;
     detached.set(false);
     older.set([]);
@@ -438,10 +500,14 @@ export function createConversationState(props: {
       !capabilities().history ||
       !timeline() ||
       host.state().status !== "open"
-    )
+    ) {
       return;
-    if (direction === "around") generation++;
-    else if (paging()) return;
+    }
+    if (direction === "around") {
+      generation++;
+    } else if (paging()) {
+      return;
+    }
     const generationAtStart = generation;
     const conversationId = props.id;
     const tail = timeline()!.messages;
@@ -464,8 +530,9 @@ export function createConversationState(props: {
         generation !== generationAtStart ||
         props.id !== conversationId ||
         page.conversationId !== conversationId
-      )
+      ) {
         return;
+      }
       if (direction === "before") {
         older.update((list) => [...page.messages, ...list]);
         hasOlder.set(page.hasMore);
@@ -486,7 +553,9 @@ export function createConversationState(props: {
           ) {
             const first = messages()[0]?.id;
             await history();
-            if (messages()[0]?.id === first) break;
+            if (messages()[0]?.id === first) {
+              break;
+            }
           }
         }
         return;
@@ -500,10 +569,14 @@ export function createConversationState(props: {
       older.set(
         !gap && first ? rows.filter((row) => row.seq < first.seq) : rows,
       );
-      if (direction === "around") hasOlder.set(page.hasMore);
+      if (direction === "around") {
+        hasOlder.set(page.hasMore);
+      }
       detached.set(gap);
     } finally {
-      if (generation === generationAtStart) paging.set(false);
+      if (generation === generationAtStart) {
+        paging.set(false);
+      }
     }
   }
   // Keep a contiguous preview of the same task rows the reader sees, even
@@ -512,9 +585,12 @@ export function createConversationState(props: {
   const maxBackfillPages = 4;
   const preview = computed(() => {
     const live = timeline();
-    if (!live || props.access?.kind === "snapshot") return;
-    if (props.access?.kind !== "task" || detached() || !older().length)
+    if (!live || props.access?.kind === "snapshot") {
+      return;
+    }
+    if (props.access?.kind !== "task" || detached() || !older().length) {
       return live;
+    }
     const rows = [...older().slice(-previewSize), ...live.messages];
     return {
       ...live,
@@ -524,7 +600,9 @@ export function createConversationState(props: {
   });
   effect(() => {
     const page = preview();
-    if (page) host.chatCache()?.rememberTimeline(props.id, page);
+    if (page) {
+      host.chatCache()?.rememberTimeline(props.id, page);
+    }
   });
 
   // A cold task subscription can start with just one tool-heavy reply.
@@ -533,8 +611,9 @@ export function createConversationState(props: {
   let requestedBefore: number | undefined;
   let pages = 0;
   effect(() => {
-    if (props.access?.kind !== "task" || detached() || restore() || paging())
+    if (props.access?.kind !== "task" || detached() || restore() || paging()) {
       return;
+    }
     const page = preview();
     const first = page?.messages[0];
     if (
@@ -544,15 +623,18 @@ export function createConversationState(props: {
       pages >= maxBackfillPages ||
       first.seq === requestedBefore ||
       host.state().status !== "open"
-    )
+    ) {
       return;
+    }
     requestedBefore = first.seq;
     pages++;
     untracked(() => void history());
   });
   // New sends always return to the live tail.
   effect(() => {
-    if (sending().length && detached()) forgetOlder();
+    if (sending().length && detached()) {
+      forgetOlder();
+    }
   });
   return {
     target,
@@ -574,7 +656,7 @@ export function createConversationState(props: {
     detached,
     restore,
     shownTimeline,
-    hasOlder: () =>
+    hasOlder: (): boolean | undefined =>
       capabilities().history && (hasOlder() ?? timeline()?.hasMore),
     paging,
     forgetOlder,

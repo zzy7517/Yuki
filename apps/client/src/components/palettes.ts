@@ -13,8 +13,8 @@ export type PaletteId = BuiltInPaletteId | LocalPaletteId;
 type Colors = typeof light;
 
 /** `color` over `base` at `amount` (0..1), as #rrggbb. */
-export function mix(color: string, base: string, amount: number) {
-  const channel = (hex: string, at: number) =>
+export function mix(color: string, base: string, amount: number): string {
+  const channel = (hex: string, at: number): number =>
     Number.parseInt(hex.slice(at, at + 2), 16);
   return `#${[1, 3, 5]
     .map((at) =>
@@ -35,7 +35,7 @@ function colors(
   f: ThemeColors,
   extras: Pick<Colors, "scrim" | "sheetScrim" | "chrome">,
 ): Colors {
-  const fill = (color: string) => mix(color, f.base, 0.15);
+  const fill = (color: string): string => mix(color, f.base, 0.15);
   const selected = f.surface0;
   return {
     canvas: f.base,
@@ -75,7 +75,10 @@ function colors(
   };
 }
 
-function modeExtras(t: ThemeColors, mode: "light" | "dark") {
+function modeExtras(
+  t: ThemeColors,
+  mode: "light" | "dark",
+): { scrim: string; sheetScrim: string; chrome: string } {
   return mode === "light"
     ? { scrim: "#0000001e", sheetScrim: `${t.text}29`, chrome: t.mantle }
     : {
@@ -93,18 +96,24 @@ export function ofSet(t: ThemeColors, mode: "light" | "dark"): Colors {
 type Mode = "light" | "dark";
 
 function setsFor(id: PaletteId) {
-  if (id === "default") return undefined;
+  if (id === "default") {
+    return undefined;
+  }
   return isLocalId(id) ? localTheme(id) : builtInPalettes[id];
 }
 
 function singleMode(sets: ReturnType<typeof setsFor>): Mode | undefined {
-  if (sets?.light && !sets.dark) return "light";
-  if (sets?.dark && !sets.light) return "dark";
+  if (sets?.light && !sets.dark) {
+    return "light";
+  }
+  if (sets?.dark && !sets.light) {
+    return "dark";
+  }
   return undefined;
 }
 
 /** An absent or still-loading theme places no restriction on the user's preference. */
-export function onlyMode(id: PaletteId) {
+export function onlyMode(id: PaletteId): Mode | undefined {
   return singleMode(setsFor(id));
 }
 
@@ -113,7 +122,9 @@ export function setPalette(id: PaletteId, preferred: Mode): Colors | undefined {
   const sets = setsFor(id);
   const mode = singleMode(sets) ?? preferred;
   const set = sets?.[mode];
-  if (!set) return undefined;
+  if (!set) {
+    return undefined;
+  }
   const palette = ofSet(set, mode);
   return "ui" in set && set.ui ? { ...palette, ...set.ui } : palette;
 }

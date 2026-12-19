@@ -10,7 +10,7 @@ import {
 } from "./behaviors";
 import { Icon, Label } from "./text";
 
-export function DisclosureMark(props: { open: boolean }) {
+export function DisclosureMark(props: { open: boolean }): JSX.Element {
   const skin = Skin();
   const layout = Screen();
   const c = colors();
@@ -86,7 +86,7 @@ export const Disclosure = definePrimitive({
       controlRef?: (node: ViewRef) => void;
       style?: ViewStyle;
       children?: JSX.Element;
-    }) => {
+    }): JSX.Element => {
       const state = useState();
       const press = createPressable({
         label: () => props.accessibilityLabel ?? props.label,
@@ -128,7 +128,10 @@ export const Disclosure = definePrimitive({
         </View>
       );
     },
-    Content: (props: { style?: ViewStyle; children?: JSX.Element }) => {
+    Content: (props: {
+      style?: ViewStyle;
+      children?: JSX.Element;
+    }): JSX.Element => {
       const state = useState();
       return (
         <If when={state.open()}>

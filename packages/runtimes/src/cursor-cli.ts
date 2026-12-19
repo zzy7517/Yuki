@@ -125,7 +125,9 @@ export const cursorRuntime = defineRuntime(
 
 function installation(): Promise<InstallationSnapshot> {
   const command = findCommand(process.env);
-  if (command === undefined) return Promise.resolve({ kind: "not_found" });
+  if (command === undefined) {
+    return Promise.resolve({ kind: "not_found" });
+  }
   return readVersion(command).then((version) => ({
     kind: "available",
     via: "executable",
@@ -138,7 +140,9 @@ async function listModels(
   found: AvailableInstallation,
 ): Promise<ListModelsResult> {
   const listed = await rawModels(found);
-  if (listed.kind !== "ok") return listed;
+  if (listed.kind !== "ok") {
+    return listed;
+  }
   return { kind: "ok", models: projectCursorModels(listed.models) };
 }
 
@@ -267,7 +271,9 @@ function startSession(ready: {
   context: SessionOpenContext | undefined;
 }): Session {
   const kernel = createSessionKernel(ready.id);
-  if (ready.context !== undefined) kernel.opened(ready.context);
+  if (ready.context !== undefined) {
+    kernel.opened(ready.context);
+  }
   const live = new Live(kernel, ready);
   return sealSession(live.adapter());
 }
@@ -368,7 +374,9 @@ class Live {
             });
             // After this response: the prompt a drain records must come behind the queue it
             // answers, or the stream would read the other way round.
-            if (!this.#turn) queueMicrotask(() => this.#drain());
+            if (!this.#turn) {
+              queueMicrotask(() => this.#drain());
+            }
             return { kind: "accepted", queued: "adapter" };
           },
         ),
@@ -526,7 +534,9 @@ class Live {
     let stderrBytes = 0;
     child.stderr?.on("data", (chunk: Buffer) => {
       stderrBytes += chunk.length;
-      if (stderrBytes <= 8 * 1024) stderr.push(chunk);
+      if (stderrBytes <= 8 * 1024) {
+        stderr.push(chunk);
+      }
     });
     child.on("error", (error) => {
       this.#finish({
@@ -537,7 +547,9 @@ class Live {
     });
     if (child.stdout !== null && child.stdout !== undefined) {
       const lines = createInterface({ input: child.stdout });
-      for await (const line of lines) this.#line(line);
+      for await (const line of lines) {
+        this.#line(line);
+      }
     }
     const code = await new Promise<number | null>((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) {
@@ -562,7 +574,9 @@ class Live {
     this.#child = undefined;
     this.#turn = false;
     this.ready.hooks?.endTurn();
-    if (!this.#disposed) this.#drain();
+    if (!this.#disposed) {
+      this.#drain();
+    }
   }
 
   /**
@@ -571,9 +585,13 @@ class Live {
    * answer to the queue request.
    */
   #drain(): void {
-    if (this.#disposed || this.#turn) return;
+    if (this.#disposed || this.#turn) {
+      return;
+    }
     const next = this.#held.shift();
-    if (next === undefined) return;
+    if (next === undefined) {
+      return;
+    }
     void this.kernel
       .control(
         {
@@ -584,7 +602,9 @@ class Live {
         () => {
           const taken = this.#begin(next.input);
           // A turn that never started leaves the input where it was.
-          if (taken.kind === "rejected") this.#held.unshift(next);
+          if (taken.kind === "rejected") {
+            this.#held.unshift(next);
+          }
           return taken;
         },
         // A drain has no caller to answer: the turn's own outcome is what the stream says.
@@ -594,14 +614,18 @@ class Live {
 
   #line(line: string): void {
     const trimmed = line.trim();
-    if (trimmed === "") return;
+    if (trimmed === "") {
+      return;
+    }
     let event: unknown;
     try {
       event = JSON.parse(trimmed);
     } catch {
       return;
     }
-    if (event === null || typeof event !== "object") return;
+    if (event === null || typeof event !== "object") {
+      return;
+    }
     const record = event as Record<string, unknown>;
     const sessionId =
       typeof record.session_id === "string"
@@ -609,12 +633,20 @@ class Live {
         : typeof record.conversation_id === "string"
           ? record.conversation_id
           : undefined;
-    if (sessionId !== undefined) this.ready.hooks?.activate(sessionId);
-    if (record.type === "system") this.#system(record);
-    else if (record.type === "thinking") this.#thinking(record);
-    else if (record.type === "assistant") this.#assistant(record);
-    else if (record.type === "tool_call") this.#tool(record);
-    else if (record.type === "result") this.#result(record);
+    if (sessionId !== undefined) {
+      this.ready.hooks?.activate(sessionId);
+    }
+    if (record.type === "system") {
+      this.#system(record);
+    } else if (record.type === "thinking") {
+      this.#thinking(record);
+    } else if (record.type === "assistant") {
+      this.#assistant(record);
+    } else if (record.type === "tool_call") {
+      this.#tool(record);
+    } else if (record.type === "result") {
+      this.#result(record);
+    }
   }
 
   #system(record: Record<string, unknown>): void {
@@ -629,9 +661,13 @@ class Live {
 
   /** The model's reasoning, as the CLI streams it: one `thinking` record per piece. */
   #thinking(record: Record<string, unknown>): void {
-    if (record.subtype !== "delta") return;
+    if (record.subtype !== "delta") {
+      return;
+    }
     const text = record.text;
-    if (typeof text !== "string" || text === "") return;
+    if (typeof text !== "string" || text === "") {
+      return;
+    }
     this.#emit(record, [
       { kind: "reasoning", content: { kind: "text", text } },
     ]);
@@ -640,7 +676,9 @@ class Live {
   #assistant(record: Record<string, unknown>): void {
     const message = asObject(record.message);
     const content = message?.content;
-    if (!Array.isArray(content)) return;
+    if (!Array.isArray(content)) {
+      return;
+    }
     // The reply comes piece by piece, each piece stamped with when it was said, and the turn is
     // closed by one more record carrying the whole of it, unstamped. Saying both would say every
     // reply twice.
@@ -653,7 +691,9 @@ class Live {
         typeof item.text === "string" &&
         item.text !== ""
       ) {
-        if (echo && this.#said) continue;
+        if (echo && this.#said) {
+          continue;
+        }
         this.#said = true;
         events.push({ kind: "text_delta", text: item.text });
       } else if (
@@ -667,12 +707,16 @@ class Live {
         });
       }
     }
-    if (events.length > 0) this.#emit(record, events);
+    if (events.length > 0) {
+      this.#emit(record, events);
+    }
   }
 
   #tool(record: Record<string, unknown>): void {
     const callId = typeof record.call_id === "string" ? record.call_id : "";
-    if (callId === "") return;
+    if (callId === "") {
+      return;
+    }
     const call = toolCall(record.tool_call);
     if (record.subtype === "started") {
       this.#emit(record, [
@@ -726,7 +770,9 @@ class Live {
    */
   #settle(): void {
     const child = this.#child;
-    if (child === undefined || this.#linger !== undefined) return;
+    if (child === undefined || this.#linger !== undefined) {
+      return;
+    }
     this.#linger = setTimeout(() => {
       try {
         child.kill("SIGTERM");
@@ -738,17 +784,23 @@ class Live {
   }
 
   #clearLinger(): void {
-    if (this.#linger === undefined) return;
+    if (this.#linger === undefined) {
+      return;
+    }
     clearTimeout(this.#linger);
     this.#linger = undefined;
   }
 
   #noteUsage(record: Record<string, unknown>): void {
     const usage = asObject(record.usage);
-    if (usage === undefined) return;
+    if (usage === undefined) {
+      return;
+    }
     const input = number(usage.inputTokens);
     const output = number(usage.outputTokens);
-    if (input === undefined && output === undefined) return;
+    if (input === undefined && output === undefined) {
+      return;
+    }
     this.#spent = {
       input: this.#spent.input + (input ?? 0),
       output: this.#spent.output + (output ?? 0),
@@ -776,7 +828,9 @@ class Live {
   }
 
   #finish(outcome: TurnOutcome): void {
-    if (this.#ended) return;
+    if (this.#ended) {
+      return;
+    }
     this.#ended = true;
     this.#emit({ type: "turn_ended", outcome }, [
       { kind: "turn_ended", outcome },
@@ -813,8 +867,12 @@ function failedTurn(reason: string, exited: boolean): TurnOutcome {
 function refuse(options: SessionOptions): void {
   for (const key of Object.keys(REFUSED) as RefusedKey[]) {
     const value = options[key];
-    if (value === undefined) continue;
-    if (Array.isArray(value) && value.length === 0) continue;
+    if (value === undefined) {
+      continue;
+    }
+    if (Array.isArray(value) && value.length === 0) {
+      continue;
+    }
     throw new UnsupportedOptionError(key, REFUSED[key]);
   }
 }
@@ -856,10 +914,14 @@ function findCommand(env: NodeJS.ProcessEnv): string | undefined {
       ? [`${COMMAND}.cmd`, `${COMMAND}.exe`, COMMAND]
       : [COMMAND];
   for (const dir of path.split(delimiter)) {
-    if (dir === "") continue;
+    if (dir === "") {
+      continue;
+    }
     for (const name of names) {
       const candidate = join(dir, name);
-      if (!existsSync(candidate)) continue;
+      if (!existsSync(candidate)) {
+        continue;
+      }
       return candidate;
     }
   }
@@ -902,7 +964,9 @@ function capture(
       stdout: string;
       stderr: string;
     }) => {
-      if (settled) return;
+      if (settled) {
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       resolve(result);
@@ -919,24 +983,32 @@ function capture(
         reject(new Error(`${COMMAND} ${args[0] ?? ""} timed out`));
       }
     }, options.timeoutMs);
-    const take = (into: "out" | "err") => (chunk: Buffer) => {
-      const next = (into === "out" ? stdout : stderr) + chunk.toString("utf8");
-      if (next.length > OUTPUT_CAP) {
-        kill(child);
-        if (!settled) {
-          settled = true;
-          clearTimeout(timer);
-          reject(new Error(`${COMMAND} ${args[0] ?? ""} wrote too much`));
+    const take =
+      (into: "out" | "err"): ((chunk: Buffer) => void) =>
+      (chunk: Buffer): void => {
+        const next =
+          (into === "out" ? stdout : stderr) + chunk.toString("utf8");
+        if (next.length > OUTPUT_CAP) {
+          kill(child);
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(`${COMMAND} ${args[0] ?? ""} wrote too much`));
+          }
+          return;
         }
-        return;
-      }
-      if (into === "out") stdout = next;
-      else stderr = next;
-    };
+        if (into === "out") {
+          stdout = next;
+        } else {
+          stderr = next;
+        }
+      };
     child.stdout?.on("data", take("out"));
     child.stderr?.on("data", take("err"));
     child.on("error", (error) => {
-      if (settled) return;
+      if (settled) {
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       reject(error);
@@ -953,12 +1025,17 @@ function childEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   for (const [name, value] of Object.entries(overlay ?? {})) {
-    if (value === null) delete env[name];
-    else env[name] = value;
+    if (value === null) {
+      delete env[name];
+    } else {
+      env[name] = value;
+    }
   }
   env.HOME = home;
   env.XDG_CONFIG_HOME = xdg;
-  if (process.platform === "win32") env.USERPROFILE = home;
+  if (process.platform === "win32") {
+    env.USERPROFILE = home;
+  }
   return env;
 }
 
@@ -983,9 +1060,13 @@ function sweepHomes(): void {
     return;
   }
   for (const entry of entries) {
-    if (!entry.startsWith(HOME_PREFIX)) continue;
+    if (!entry.startsWith(HOME_PREFIX)) {
+      continue;
+    }
     const pid = Number(/^\d+/.exec(entry.slice(HOME_PREFIX.length))?.[0]);
-    if (!Number.isInteger(pid) || pid === process.pid || alive(pid)) continue;
+    if (!Number.isInteger(pid) || pid === process.pid || alive(pid)) {
+      continue;
+    }
     rmSync(join(tmpdir(), entry), { recursive: true, force: true });
   }
 }
@@ -1007,10 +1088,14 @@ function writeMcp(home: string, servers: readonly McpServer[]): void {
   const real = join(homedir(), ".cursor");
   if (existsSync(real)) {
     for (const name of readdirSync(real)) {
-      if (name === "mcp.json" || name === "mcp.json.bak") continue;
+      if (name === "mcp.json" || name === "mcp.json.bak") {
+        continue;
+      }
       const from = join(real, name);
       const to = join(dir, name);
-      if (!existsSync(to)) symlinkSync(from, to);
+      if (!existsSync(to)) {
+        symlinkSync(from, to);
+      }
     }
   }
   const mcpServers: Record<string, unknown> = { ...readMcpServers(real) };
@@ -1054,13 +1139,19 @@ function parseModels(output: string): CursorListedModel[] {
   const models: CursorListedModel[] = [];
   for (const raw of output.replace(/\u001b\[[0-9;]*m/g, "").split(/\r?\n/)) {
     const line = raw.trim();
-    if (line === "" || /^available models$/i.test(line) || /^tip:/i.test(line))
+    if (
+      line === "" ||
+      /^available models$/i.test(line) ||
+      /^tip:/i.test(line)
+    ) {
       continue;
+    }
     if (
       /^no models available/i.test(line) ||
       /^failed to load models:/i.test(line)
-    )
+    ) {
       continue;
+    }
     let text = line;
     const marker = text.match(/\s+\(([^)]+)\)$/);
     const marks =
@@ -1073,7 +1164,9 @@ function parseModels(output: string): CursorListedModel[] {
     }
     const match = text.match(/^(\S+)(?:\s+-\s+(.+))?$/);
     const id = match?.[1]?.trim();
-    if (id === undefined || id === "" || id.startsWith("-")) continue;
+    if (id === undefined || id === "" || id.startsWith("-")) {
+      continue;
+    }
     // Cursor sometimes pads Fast names with zero-width spaces; strip them so
     // effort words still match when folding families (magpie does the same).
     const name = (match?.[2]?.trim() || id)
@@ -1098,10 +1191,15 @@ function executable(found: AvailableInstallation): string {
 }
 
 function kill(child: ChildProcess | undefined): void {
-  if (child?.pid === undefined) return;
+  if (child?.pid === undefined) {
+    return;
+  }
   try {
-    if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
-    else child.kill("SIGKILL");
+    if (process.platform !== "win32") {
+      process.kill(-child.pid, "SIGKILL");
+    } else {
+      child.kill("SIGKILL");
+    }
   } catch {
     try {
       child.kill("SIGKILL");
@@ -1132,14 +1230,18 @@ function toolCall(value: unknown): {
   const root = asObject(value) ?? {};
   for (const [key, body] of Object.entries(root)) {
     const entry = asObject(body);
-    if (entry === undefined) continue;
+    if (entry === undefined) {
+      continue;
+    }
     if (key === "function") {
       return {
         name: typeof entry.name === "string" ? entry.name : "unknown_tool",
         input: entry.arguments ?? {},
       };
     }
-    if (!key.endsWith("ToolCall")) continue;
+    if (!key.endsWith("ToolCall")) {
+      continue;
+    }
     const kind = key.slice(0, -"ToolCall".length);
     const args = asObject(entry.args) ?? {};
     const result = asObject(entry.result);
@@ -1171,13 +1273,21 @@ function toolCall(value: unknown): {
 
 function toolText(value: unknown): string | undefined {
   const root = asObject(value);
-  if (root === undefined) return undefined;
+  if (root === undefined) {
+    return undefined;
+  }
   for (const body of Object.values(root)) {
     const result = asObject(asObject(body)?.result);
-    if (result === undefined) continue;
+    if (result === undefined) {
+      continue;
+    }
     const detail = asObject(Object.values(result)[0]);
-    if (typeof detail?.stdout === "string") return detail.stdout;
-    if (typeof detail?.output === "string") return detail.output;
+    if (typeof detail?.stdout === "string") {
+      return detail.stdout;
+    }
+    if (typeof detail?.output === "string") {
+      return detail.output;
+    }
   }
   return undefined;
 }

@@ -8,7 +8,7 @@ for (const [name, width, height, handle] of [
   ["desktop", 1440, 900, true],
   ["tablet", 834, 1112, false],
   ["phone", 390, 844, false],
-] as const)
+] as const) {
   test(`the panel has a resize handle on the desktop layout only (${name})`, async () => {
     const app = await open("./fixtures/conversation-layout.tsx", {
       width,
@@ -19,3 +19,4 @@ for (const [name, width, height, handle] of [
     expect(app.shows("text:Pong.")).toBe(true);
     expect(app.shows("label:Resize panel")).toBe(handle);
   });
+}

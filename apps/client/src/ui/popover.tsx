@@ -21,10 +21,11 @@ export function Popover(props: {
   popupStyle?: ViewStyle;
   onOpenChange: (open: boolean) => void;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
-  const motionAlign = () => (props.align === "end" ? "end" : "start");
+  const motionAlign = (): "end" | "start" =>
+    props.align === "end" ? "end" : "start";
   const rise = () => menuMotion(motionAlign(), reduceMotion());
   return (
     <BasePopover

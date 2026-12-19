@@ -81,7 +81,9 @@ function machine(
     leftovers: async () => [],
     async take(input) {
       out.taken.push(input);
-      if (hold !== undefined) await hold.wait;
+      if (hold !== undefined) {
+        await hold.wait;
+      }
       return { result: "removed", branch: "none" };
     },
     async removeDead() {},
@@ -336,7 +338,9 @@ describe("the rules at work against a machine", () => {
         return clean;
       });
       const { cleanup } = yard({ machines: [here] });
-      for (let move = 0; move < 7; move += 1) cleanup.schedule("linked");
+      for (let move = 0; move < 7; move += 1) {
+        cleanup.schedule("linked");
+      }
       await vi.advanceTimersByTimeAsync(1_000);
       // Not yet: the moves are still coming.
       expect(reads).toBe(0);
@@ -346,7 +350,9 @@ describe("the rules at work against a machine", () => {
       expect(here.taken).toHaveLength(1);
       // And one for the next link, later: the fake host keeps the task's path, so it takes the
       // same worktree again.
-      for (let move = 0; move < 7; move += 1) cleanup.schedule("linked");
+      for (let move = 0; move < 7; move += 1) {
+        cleanup.schedule("linked");
+      }
       await vi.advanceTimersByTimeAsync(2_000);
       expect(reads).toBe(4);
       expect(here.taken).toHaveLength(2);

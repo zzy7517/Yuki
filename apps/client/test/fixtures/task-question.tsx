@@ -192,7 +192,9 @@ function Fixture() {
     }));
   seed(readOnly ? "answered" : "pending");
   host.call = async <T,>(target: string, op: string, input?: unknown) => {
-    if (target === "conversations" && op === "commands") sent.set("commands");
+    if (target === "conversations" && op === "commands") {
+      sent.set("commands");
+    }
     if (
       (target === "inbox" && op === "answer") ||
       (target === "conversations" && op === "answerAsk")

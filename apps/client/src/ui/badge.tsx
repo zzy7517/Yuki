@@ -39,17 +39,130 @@ export function Badge(props: {
   icon?: IconName;
   leading?: JSX.Element;
   style?: ViewStyle;
-}) {
-  const palette = () => badgeTones[props.tone ?? "neutral"];
-  const textTone = () => props.textTone ?? palette().text;
-  const mark = () =>
-    props.leading ? undefined : (props.icon ?? palette().icon);
+}): JSX.Element {
+  const palette = ():
+    | { readonly text: "mutedInk"; readonly icon: undefined }
+    | { readonly text: "blue"; readonly icon: "info" }
+    | { readonly text: "green"; readonly icon: "check" }
+    | { readonly text: "warningInk"; readonly icon: "warning" }
+    | { readonly text: "red"; readonly icon: "warning" } =>
+    badgeTones[props.tone ?? "neutral"];
+  const textTone = ():
+    | "overlay"
+    | "canvas"
+    | "input"
+    | "surface"
+    | "chrome"
+    | "selected"
+    | "ink"
+    | "muted"
+    | "mutedInk"
+    | "faint"
+    | "border"
+    | "strong"
+    | "button"
+    | "buttonInk"
+    | "brand"
+    | "blue"
+    | "blueFill"
+    | "green"
+    | "greenFill"
+    | "warning"
+    | "warningInk"
+    | "warningFill"
+    | "warningLine"
+    | "red"
+    | "redFill"
+    | "ring"
+    | "selectedSoft"
+    | "scrim"
+    | "sheetScrim"
+    | "highlight"
+    | "chartInput"
+    | "chartOutput"
+    | "chartCacheWrite"
+    | "chartCacheRead" => props.textTone ?? palette().text;
+  const mark = ():
+    | "settings"
+    | "more"
+    | "search"
+    | "chat"
+    | "tasks"
+    | "routines"
+    | "plugins"
+    | "captain"
+    | "back"
+    | "close"
+    | "sort"
+    | "copy"
+    | "warning"
+    | "warningFill"
+    | "file"
+    | "lines"
+    | "sidebar"
+    | "plus"
+    | "folder"
+    | "collapseAll"
+    | "expandAll"
+    | "down"
+    | "right"
+    | "artifact"
+    | "clip"
+    | "return"
+    | "context"
+    | "bell"
+    | "monitor"
+    | "panel"
+    | "lock"
+    | "arrowUp"
+    | "info"
+    | "check"
+    | "send"
+    | "stop"
+    | "play"
+    | "refresh"
+    | "archive"
+    | "refreshAll"
+    | "link"
+    | "terminal"
+    | "trash"
+    | "scroll"
+    | "pencil"
+    | "arrowLeft"
+    | "arrowRight"
+    | "sliders"
+    | "funnel"
+    | "spinner"
+    | "globe"
+    | "printer"
+    | "external"
+    | "download"
+    | "appWindow"
+    | "linkBreak"
+    | "book"
+    | "dice"
+    | "robot"
+    | "plugsConnected"
+    | "plug"
+    | "palette"
+    | "arrowCircleUp"
+    | "powerPlug"
+    | "cpu"
+    | "house"
+    | "gitBranch"
+    | "hardDrives"
+    | "key"
+    | "gitDiff"
+    | "gitCommit"
+    | undefined => (props.leading ? undefined : (props.icon ?? palette().icon));
   // A count that comes into being fades in over `motion.badge`, the first one
   // beside a name included. Only while that plays does the badge carry an opacity of its own: at
   // rest it has none to bind, and with less motion asked for it is simply there.
   const entering = passing();
   effect(() => {
-    if (untracked(() => reduceMotion())) return;
+    if (untracked(() => reduceMotion())) {
+      return;
+    }
     void entering.play(
       {
         keyframes: { opacity: [0, 1] },
@@ -116,10 +229,11 @@ export function UnreadPill(props: {
   label?: string;
   testID?: string;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
-  const rolling = () => Boolean(props.roll) && props.count <= unreadCap;
+  const rolling = (): boolean =>
+    Boolean(props.roll) && props.count <= unreadCap;
   return (
     <View
       testID={props.testID}

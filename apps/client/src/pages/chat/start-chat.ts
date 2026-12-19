@@ -57,23 +57,29 @@ export function planDirectChat(input: {
   agentsKnown: boolean;
   machinesKnown: boolean;
 }): DirectChatPlan {
-  if (!input.agentsKnown) return { kind: "wait" };
+  if (!input.agentsKnown) {
+    return { kind: "wait" };
+  }
   // An explicitly selected host agent can also own a free chat on SSH.
   const selected = input.agents.find((agent) => agent.isDefault);
-  if (input.projectMachineId === undefined && selected)
+  if (input.projectMachineId === undefined && selected) {
     return { kind: "create", agentId: selected.id };
+  }
   const agent = pickDefaultAgent(
     input.agents,
     input.rememberedId,
     directChatScope(input.projectMachineId, input.primaryId),
   );
-  if (agent) return { kind: "create", agentId: agent.id };
+  if (agent) {
+    return { kind: "create", agentId: agent.id };
+  }
   if (
     !input.machinesKnown &&
     input.agents.length > 0 &&
     input.primaryId === undefined
-  )
+  ) {
     return { kind: "wait" };
+  }
   return { kind: "need-agent", machineId: input.projectMachineId };
 }
 

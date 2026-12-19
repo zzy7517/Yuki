@@ -54,35 +54,47 @@ export class PathRules {
    */
   resolve(raw: string): Resolved {
     const typed = raw.trim();
-    if (typed === "" || typed.includes("\0")) return refused("invalid");
+    if (typed === "" || typed.includes("\0")) {
+      return refused("invalid");
+    }
     const expanded = TILDE.test(typed)
       ? typed.replace(TILDE, () => this.home)
       : typed;
     if (this.flavor === "posix") {
-      if (posix.isAbsolute(expanded))
+      if (posix.isAbsolute(expanded)) {
         return { ok: true, path: posix.resolve(expanded) };
+      }
       // `C:\x` or `\\server\share` is a path on Windows, not a name here.
       return refused(win32.isAbsolute(expanded) ? "invalid" : "not_absolute");
     }
     const { root } = win32.parse(expanded);
-    if (root === "") return refused("not_absolute");
+    if (root === "") {
+      return refused("not_absolute");
+    }
     // A bare drive (`D:`) is that drive's root; anything else relative to a drive is not one place.
     const rooted =
       win32.isAbsolute(expanded) || expanded === root
         ? win32.resolve(win32.isAbsolute(expanded) ? expanded : `${root}\\`)
         : undefined;
-    if (rooted === undefined) return refused("invalid");
-    // `\x` and `/x` have a root but no drive or share.
-    if (win32.parse(rooted).root.length <= 1) return refused("invalid");
-    const parts = rooted.slice(win32.parse(rooted).root.length).split("\\");
-    if (parts.some((part) => part !== "" && !isValidFilename(part)))
+    if (rooted === undefined) {
       return refused("invalid");
+    }
+    // `\x` and `/x` have a root but no drive or share.
+    if (win32.parse(rooted).root.length <= 1) {
+      return refused("invalid");
+    }
+    const parts = rooted.slice(win32.parse(rooted).root.length).split("\\");
+    if (parts.some((part) => part !== "" && !isValidFilename(part))) {
+      return refused("invalid");
+    }
     return { ok: true, path: rooted };
   }
 
   /** The path relative to the home, or undefined when it is not under it. */
   #inHome(path: string): string | undefined {
-    if (this.home === this.#p.parse(this.home).root) return undefined;
+    if (this.home === this.#p.parse(this.home).root) {
+      return undefined;
+    }
     const rest = this.#p.relative(this.home, path);
     return rest.startsWith("..") || this.#p.isAbsolute(rest) ? undefined : rest;
   }
@@ -90,7 +102,9 @@ export class PathRules {
   /** `~/Developer/eta` (Windows: `~\Developer\eta`) under the home; the path itself elsewhere. */
   display(path: string): string {
     const rest = this.#inHome(path);
-    if (rest === undefined) return path;
+    if (rest === undefined) {
+      return path;
+    }
     return rest === "" ? "~" : `~${this.#p.sep}${rest}`;
   }
 

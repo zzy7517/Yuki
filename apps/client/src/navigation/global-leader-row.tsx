@@ -31,21 +31,23 @@ export function GlobalLeaderRow(props: {
 }) {
   const c = colors();
   const skin = Skin();
-  const narrow = () => props.width < sizes.sidebar;
-  const face = () =>
+  const narrow = (): boolean => props.width < sizes.sidebar;
+  const face = (): 36 | 48 | 52 =>
     props.collapsed ? railPortrait : narrow() ? space[48] : portrait;
-  const count = () => props.group?.unread ?? 0;
-  const preview = () =>
+  const count = (): number => props.group?.unread ?? 0;
+  const preview = (): string =>
     props.group?.preview?.trim().replace(/\s+/g, " ") ||
     uiText("noMessagesYet");
-  const time = () => {
+  const time = (): string => {
     const at = props.group?.lastMessageAt;
-    if (!at) return "";
+    if (!at) {
+      return "";
+    }
     return new Date(at).toDateString() === new Date().toDateString()
       ? clock(at)
       : relativeTime(at);
   };
-  const description = () =>
+  const description = (): string =>
     [
       props.agent,
       props.running ? uiText("running") : time(),
@@ -54,7 +56,8 @@ export function GlobalLeaderRow(props: {
     ]
       .filter(Boolean)
       .join(" · ");
-  const menu = (event: { position: Point }) => props.onMenu?.(event.position);
+  const menu = (event: { position: Point }): void | undefined =>
+    props.onMenu?.(event.position);
   return (
     <View
       testID="global-leader-row"

@@ -174,7 +174,9 @@ export interface DepsInput {
 export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
   // A shell is what a project's install is written for, and this is the one host that has no
   // shell of its own on Windows. Nothing is kept there; the executor installs as it always did.
-  if (process.platform === "win32") return { kind: "none" };
+  if (process.platform === "win32") {
+    return { kind: "none" };
+  }
 
   let points: InstallPoint[];
   try {
@@ -183,12 +185,16 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
     input.warn(`[deps] could not read the project's lockfiles: ${said(error)}`);
     return { kind: "failed", said: said(error) };
   }
-  if (points.length === 0) return { kind: "none" };
+  if (points.length === 0) {
+    return { kind: "none" };
+  }
 
   let cloned = 0;
   let kept = 0;
   for (const point of points) {
-    if (!insideWorktree(input.worktreePath, point.directory)) continue;
+    if (!insideWorktree(input.worktreePath, point.directory)) {
+      continue;
+    }
     const at = join(input.worktreePath, point.directory);
     const target = join(at, DEPENDENCIES);
 
@@ -212,8 +218,9 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
       if (
         !(await keptHere(entry, point)) &&
         (await keepIfNoOneElseIs(input, point, entry))
-      )
+      ) {
         kept += 1;
+      }
       continue;
     }
 
@@ -257,18 +264,28 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
       if (!holding) {
         // Waited out a dead lock, or could not make one: install here, keep nothing — the entry
         // belongs to whoever next holds the lock, not to a task that never took it.
-        if (!(await install(input, point))) continue;
+        if (!(await install(input, point))) {
+          continue;
+        }
         continue;
       }
-      if (!(await install(input, point))) continue;
+      if (!(await install(input, point))) {
+        continue;
+      }
       // Kept only by the task that held the lock: another task's entry is not this one's to take.
-      if (await keep(input, point, entry)) kept += 1;
+      if (await keep(input, point, entry)) {
+        kept += 1;
+      }
     } finally {
-      if (holding) await release(entry);
+      if (holding) {
+        await release(entry);
+      }
     }
   }
 
-  if (kept === 0 && cloned === 0) return { kind: "none" };
+  if (kept === 0 && cloned === 0) {
+    return { kind: "none" };
+  }
   return kept > 0
     ? { kind: "installed", directories: kept + cloned }
     : { kind: "cloned", directories: cloned };
@@ -286,7 +303,9 @@ export async function findInstallPoints(
   const look = async (directory: string, depth: number): Promise<void> => {
     const at = join(projectPath, directory);
     for (const manager of INSTALLS) {
-      if (!existsSync(join(at, manager.lockfile))) continue;
+      if (!existsSync(join(at, manager.lockfile))) {
+        continue;
+      }
       const real = resolve(at);
       if (!seen.has(real)) {
         seen.add(real);
@@ -298,7 +317,9 @@ export async function findInstallPoints(
       }
       return;
     }
-    if (depth >= FIND_DEPTH) return;
+    if (depth >= FIND_DEPTH) {
+      return;
+    }
     let entries;
     try {
       entries = readdirSync(at, { withFileTypes: true });
@@ -306,8 +327,12 @@ export async function findInstallPoints(
       return;
     }
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (entry.name === "node_modules" || entry.name === ".git") continue;
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      if (entry.name === "node_modules" || entry.name === ".git") {
+        continue;
+      }
       await look(
         directory === "" ? entry.name : join(directory, entry.name),
         depth + 1,
@@ -360,7 +385,9 @@ async function entryName(
 
 /** A project directory as one name: nothing for the project itself, `app+front` for one below it. */
 function directorySegment(directory: string): string {
-  if (directory === ".") return "";
+  if (directory === ".") {
+    return "";
+  }
   return directory
     .split(sep)
     .map((one) => one.split(FOLDED).join(FOLDED + FOLDED))
@@ -421,7 +448,9 @@ async function keep(
 ): Promise<boolean> {
   const from = join(input.worktreePath, point.directory, DEPENDENCIES);
   try {
-    if (!(await stat(from)).isDirectory()) return false;
+    if (!(await stat(from)).isDirectory()) {
+      return false;
+    }
   } catch {
     return false;
   }
@@ -464,11 +493,14 @@ async function keepIfNoOneElseIs(
   point: InstallPoint,
   entry: string,
 ): Promise<boolean> {
-  if (!(await hold(entry, () => keptHere(entry, point), input.warn)))
+  if (!(await hold(entry, () => keptHere(entry, point), input.warn))) {
     return false;
+  }
   try {
     // Another task may have kept this lockfile while this one waited for the lock.
-    if (await keptHere(entry, point)) return false;
+    if (await keptHere(entry, point)) {
+      return false;
+    }
     return await keep(input, point, entry);
   } finally {
     await release(entry);
@@ -575,7 +607,9 @@ export async function evictStale(
     return 0;
   }
   for (const project of projects) {
-    if (!project.isDirectory()) continue;
+    if (!project.isDirectory()) {
+      continue;
+    }
     const projectDir = join(cacheRoot, project.name);
     let entries;
     try {
@@ -584,7 +618,9 @@ export async function evictStale(
       continue;
     }
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory()) {
+        continue;
+      }
       const at = join(projectDir, entry.name);
       // An install still cloning into this entry holds `<entry>.lock`, and the marker is written
       // last, so the tree would otherwise read as one that never finished. A lock older than
@@ -592,15 +628,21 @@ export async function evictStale(
       // nothing asks for again does not keep its tree for good.
       const lock = `${at}${LOCKING}`;
       try {
-        if (now - statSync(lock).mtimeMs < HOLD_STALE_MS) continue;
+        if (now - statSync(lock).mtimeMs < HOLD_STALE_MS) {
+          continue;
+        }
         await rm(lock, { force: true });
       } catch {
         // No lock, or it went away as it was looked at. One that is still there could not be
         // taken: the entry stays for the next sweep.
-        if (existsSync(lock)) continue;
+        if (existsSync(lock)) {
+          continue;
+        }
       }
       try {
-        if (now - statSync(join(at, MARKER)).mtimeMs < olderThanMs) continue;
+        if (now - statSync(join(at, MARKER)).mtimeMs < olderThanMs) {
+          continue;
+        }
       } catch {
         // No marker: an install that did not finish, and nothing worth keeping either way.
       }
@@ -655,8 +697,12 @@ export function insideWorktree(
   worktreePath: string,
   directory: string,
 ): boolean {
-  if (directory === ".") return true;
-  if (directory === "") return false;
+  if (directory === ".") {
+    return true;
+  }
+  if (directory === "") {
+    return false;
+  }
   const root = resolve(worktreePath);
   const back = relative(root, resolve(root, directory));
   return (

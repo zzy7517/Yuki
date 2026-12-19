@@ -42,22 +42,32 @@ export function groupRowsDrag(
           ],
     );
   }
-  const gesture = (id: string) => {
+  const gesture = (
+    id: string,
+  ): {
+    onPressDown(event: PressEvent): void;
+    onPanStart(): void;
+    onPanEnd(event: PanEvent): Promise<void>;
+  } => {
     let origin: Point | undefined;
     return {
-      onPressDown(event: PressEvent) {
+      onPressDown(event: PressEvent): void {
         origin = event.pagePosition;
       },
-      onPanStart() {
+      onPanStart(): void {
         active.set(id);
       },
-      async onPanEnd(event: PanEvent) {
+      async onPanEnd(event: PanEvent): Promise<void> {
         const start = origin;
         origin = undefined;
         active.set("");
-        if (!start || event.cancelled) return;
+        if (!start || event.cancelled) {
+          return;
+        }
         // A press that moved a point or two is a press: it goes through as one.
-        if (Math.abs(event.translation.y) < 4) return;
+        if (Math.abs(event.translation.y) < 4) {
+          return;
+        }
         const y = start.y + event.translation.y;
         drop(id, dropIndexAt(await drawn(), id, y));
       },
@@ -66,9 +76,12 @@ export function groupRowsDrag(
   return {
     active,
     gesture,
-    register: (id: string, view: ViewRef | null) => {
-      if (view) rows.set(id, view);
-      else rows.delete(id);
+    register: (id: string, view: ViewRef | null): void => {
+      if (view) {
+        rows.set(id, view);
+      } else {
+        rows.delete(id);
+      }
     },
   };
 }

@@ -35,18 +35,22 @@ export function ArchiveSettings(props: { phone?: boolean }) {
   const host = useHost();
   const text = useText();
   const saving = signal(false);
-  const days = () => {
+  const days = (): 3 | 7 | 30 | null => {
     const stored = host.section<TaskBoardSettings>("tasks", "settings");
     return stored ? stored.archiveAfterDays : DEFAULT_TASK_ARCHIVE_DAYS;
   };
-  const dayLabel = (value: number | null) => {
+  const dayLabel = (value: number | null): string => {
     const label = value === null ? "Never" : `${value} days`;
     return value === DEFAULT_TASK_ARCHIVE_DAYS
       ? uiText("autoArchiveDefault", { label })
       : label;
   };
-  async function setDays(value: TaskBoardSettings["archiveAfterDays"]) {
-    if (saving() || value === days()) return;
+  async function setDays(
+    value: TaskBoardSettings["archiveAfterDays"],
+  ): Promise<void> {
+    if (saving() || value === days()) {
+      return;
+    }
     saving.set(true);
     await host.action(() =>
       host.call("tasks", "setSettings", { archiveAfterDays: value }),
@@ -55,22 +59,22 @@ export function ArchiveSettings(props: { phone?: boolean }) {
   }
   const restoredConversations = signal<string[]>([]);
   const restoredTasks = signal<string[]>([]);
-  const conversations = () =>
+  const conversations = (): ConversationSummary[] =>
     host
       .conversations()
       .filter(
         (item) => item.archived && !restoredConversations().includes(item.id),
       );
-  const tasks = () =>
+  const tasks = (): BoardTaskView[] =>
     host
       .list<BoardTaskView>("tasks", "archived")
       .filter((item) => !restoredTasks().includes(item.id));
   const tasksLoad = useLoadState({ targets: () => ["tasks"] });
-  const archiveTarget = () =>
+  const archiveTarget = (): "conversations" | "archivedConversations" =>
     host.archiveCounts() ? "archivedConversations" : "conversations";
   follow(archiveTarget);
   const conversationsLoad = useLoadState({ targets: () => [archiveTarget()] });
-  const restoreConversation = (id: string) => {
+  const restoreConversation = (id: string): void => {
     restoredConversations.update((all) =>
       all.includes(id) ? all : [...all, id],
     );
@@ -103,7 +107,7 @@ export function ArchiveSettings(props: { phone?: boolean }) {
         });
       });
   };
-  const restoreTask = (id: string) => {
+  const restoreTask = (id: string): void => {
     restoredTasks.update((all) => (all.includes(id) ? all : [...all, id]));
     void host
       .optimistic(id, { archivedAt: null }, () =>
@@ -268,13 +272,17 @@ function ArchivedTaskRow(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const by = () => {
+  const by = (): string => {
     const who = props.task.archivedBy;
-    if (who === "auto") return uiText("archivedByAuto");
-    if (who === "user" || who == null) return uiText("archivedByUser");
+    if (who === "auto") {
+      return uiText("archivedByAuto");
+    }
+    if (who === "user" || who == null) {
+      return uiText("archivedByUser");
+    }
     return host.agent(who)?.name ?? who;
   };
-  const when = () =>
+  const when = (): string =>
     new Date(props.task.archivedAt ?? props.task.updatedAt).toLocaleDateString(
       formatLocale(),
       { month: "short", day: "numeric" },

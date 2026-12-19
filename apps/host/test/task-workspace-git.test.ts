@@ -417,10 +417,11 @@ describe("a task's workspace, asked of git itself", () => {
       "/etc/passwd",
       "",
       "a/../../b",
-    ])
+    ]) {
       await expect(here.file("t2", path)).rejects.toMatchObject({
         problem: { code: "bad_path" },
       });
+    }
     // A name that starts with a dash is a file, never an option.
     expect(await here.diff("t2", "-dash.txt")).toMatchObject({
       change: "untracked",

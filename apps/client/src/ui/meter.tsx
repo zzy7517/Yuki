@@ -4,14 +4,15 @@ import { space } from "../components/tokens";
 import { corner, Skin } from "../components/window-style";
 
 /** Keep small positive shares visible. The adjacent value stays exact. */
-export function meterPercent(value: number, max: number) {
+export function meterPercent(value: number, max: number): number {
   if (
     !Number.isFinite(value) ||
     !Number.isFinite(max) ||
     value <= 0 ||
     max <= 0
-  )
+  ) {
     return 0;
+  }
   return Math.min(100, Math.max(2, Math.round((value / max) * 100)));
 }
 

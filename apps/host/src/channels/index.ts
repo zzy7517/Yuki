@@ -30,7 +30,13 @@ export function registerChannels(deps: {
         read(id: string): Promise<OutboundFile | undefined>;
       }
     | undefined;
-}) {
+}): {
+  stop: () => void;
+  deliver: (reply: MessageRecord, conversation: ConversationRecord) => void;
+  working: (reply: MessageRecord, conversation: ConversationRecord) => void;
+  done: (reply: MessageRecord) => void;
+  dispose: () => void;
+} {
   const channels = new ChannelService({
     store: new ChannelsStore(deps.store, deps.now ?? Date.now),
     now: deps.now ?? Date.now,
@@ -40,10 +46,13 @@ export function registerChannels(deps: {
       createDirect: deps.createDirect,
       send: (input) => deps.engine.send(input),
       message: (id) => deps.engine.timeline.get(id),
-      conversation: (id) => deps.engine.conversations.get(id),
+      conversation: (id): ConversationRecord | undefined =>
+        deps.engine.conversations.get(id),
     },
     warn: deps.warn,
-    changed: () => deps.wire.pushNow("channels"),
+    changed: (): void => {
+      deps.wire.pushNow("channels");
+    },
     ...(deps.files === undefined ? {} : { files: deps.files }),
   });
   const offs = [
@@ -99,8 +108,9 @@ export function registerChannels(deps: {
     }),
     op(deps.wire, "channels", "setEnabled", (args) => {
       const enabled = args.optionalBoolean("enabled");
-      if (enabled === undefined)
+      if (enabled === undefined) {
         throw new Error("channels.setEnabled needs enabled");
+      }
       return {
         channel: channels.setEnabled(args.string("channelId"), enabled),
       };
@@ -108,15 +118,23 @@ export function registerChannels(deps: {
   ];
   channels.start();
   return {
-    stop: () => channels.stop(),
-    deliver: (reply: MessageRecord, conversation: ConversationRecord) =>
-      channels.deliver(reply, conversation),
-    working: (reply: MessageRecord, conversation: ConversationRecord) =>
-      channels.working(reply, conversation),
-    done: (reply: MessageRecord) => channels.done(reply),
-    dispose: () => {
+    stop: (): void => {
       channels.stop();
-      for (const off of offs.reverse()) off();
+    },
+    deliver: (reply: MessageRecord, conversation: ConversationRecord): void => {
+      channels.deliver(reply, conversation);
+    },
+    working: (reply: MessageRecord, conversation: ConversationRecord): void => {
+      channels.working(reply, conversation);
+    },
+    done: (reply: MessageRecord): void => {
+      channels.done(reply);
+    },
+    dispose: (): void => {
+      channels.stop();
+      for (const off of offs.reverse()) {
+        off();
+      }
     },
   };
 }

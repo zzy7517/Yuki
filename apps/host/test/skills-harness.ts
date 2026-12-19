@@ -277,7 +277,9 @@ export async function world(options: WorldOptions = {}): Promise<World> {
     boxes = new Map();
     wire.attachSink((addressed) => {
       if (addressed.socketId === undefined) {
-        for (const box of boxes.values()) box.push(addressed.frame);
+        for (const box of boxes.values()) {
+          box.push(addressed.frame);
+        }
         return;
       }
       boxes.get(addressed.socketId)?.push(addressed.frame);
@@ -354,7 +356,9 @@ export async function world(options: WorldOptions = {}): Promise<World> {
         { wire, mounted: () => [] },
       );
       const hello = box[0]!;
-      if (hello.type !== "hello") throw new Error("hello is not first");
+      if (hello.type !== "hello") {
+        throw new Error("hello is not first");
+      }
       box.length = 0;
       let calls = 0;
       /** One call over the wire, and the reply frame it got. */
@@ -373,7 +377,9 @@ export async function world(options: WorldOptions = {}): Promise<World> {
           (frame): frame is Reply =>
             frame.type === "reply" && frame.requestId === requestId,
         );
-        if (reply === undefined) throw new Error(`no reply to ${action}`);
+        if (reply === undefined) {
+          throw new Error(`no reply to ${action}`);
+        }
         return reply;
       };
       return {
@@ -382,7 +388,9 @@ export async function world(options: WorldOptions = {}): Promise<World> {
           const reply = await send(action, args);
           if (!reply.ok) {
             // A failure with no code is not one a client translates: its words are shown as they are.
-            if (reply.problem === undefined) throw new Error(reply.error);
+            if (reply.problem === undefined) {
+              throw new Error(reply.error);
+            }
             const { code, params } = reply.problem;
             throw new Refused(
               params === undefined ? { code } : { code, params },

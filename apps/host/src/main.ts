@@ -85,18 +85,29 @@ function parse(argv: readonly string[]): Flags | string {
     const name = equals < 0 ? word : word.slice(0, equals);
     const value = equals < 0 ? argv[at + 1] : word.slice(equals + 1);
     if (name === "--allow-origin") {
-      if (value === undefined || value === "") return `${name} needs a URL`;
+      if (value === undefined || value === "") {
+        return `${name} needs a URL`;
+      }
       flags.allowOrigins.push(value);
-      if (equals < 0) at += 1;
+      if (equals < 0) {
+        at += 1;
+      }
       continue;
     }
-    if (!(name in one)) return `unknown flag: ${word}`;
-    if (value === undefined || value === "") return `${name} needs a value`;
+    if (!(name in one)) {
+      return `unknown flag: ${word}`;
+    }
+    if (value === undefined || value === "") {
+      return `${name} needs a value`;
+    }
     words[one[name as keyof typeof one]] = value;
-    if (equals < 0) at += 1;
+    if (equals < 0) {
+      at += 1;
+    }
   }
-  if (words.port !== undefined && !/^\d+$/.test(words.port))
+  if (words.port !== undefined && !/^\d+$/.test(words.port)) {
     return `--port takes a number, not ${words.port}`;
+  }
   return {
     port: words.port === undefined ? undefined : Number(words.port),
     hostname: words.hostname,
@@ -121,11 +132,15 @@ function builtClient(): string | undefined {
     dirname(fileURLToPath(import.meta.url)),
     "../../../apps/client/dist",
   );
-  if (!existsSync(root)) return undefined;
+  if (!existsSync(root)) {
+    return undefined;
+  }
   const found: { name: string; dir: string }[] = [];
   for (const name of [".", ...readdirSync(root)]) {
     const dir = resolve(root, name);
-    if (existsSync(resolve(dir, "index.html"))) found.push({ name, dir });
+    if (existsSync(resolve(dir, "index.html"))) {
+      found.push({ name, dir });
+    }
   }
   // A renamed app leaves the old package beside the new one. The old one is
   // first on disk, and serving it hides every page the new client added.
@@ -178,7 +193,9 @@ async function main(): Promise<number> {
     // stop; so the listeners stay. One after FORCE_MS ends the host at once: its ssh was taken
     // first (`host.ts`), so nothing is left to outlive it.
     if (stopping !== undefined) {
-      if (Date.now() - askedAt >= FORCE_MS) process.exit(1);
+      if (Date.now() - askedAt >= FORCE_MS) {
+        process.exit(1);
+      }
       return;
     }
     askedAt = Date.now();
@@ -207,8 +224,9 @@ async function main(): Promise<number> {
     webClient: webDir !== undefined,
     ...(host.token === undefined ? {} : { token: host.token }),
     ...(host.tokenFile === undefined ? {} : { tokenFile: host.tokenFile }),
-  }))
+  })) {
     console.log(line);
+  }
 
   return 0;
 }

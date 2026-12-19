@@ -114,25 +114,33 @@ export function classifyClipboard(
     files.length > 0 &&
     files.every((file) => file.type.startsWith("image/")) &&
     text.trim().length > 0;
-  if (options.files && (uris.length || (files.length && !pictureOfText)))
+  if (options.files && (uris.length || (files.length && !pictureOfText))) {
     return { kind: "files" };
-  if (!text) return { kind: "nothing" };
+  }
+  if (!text) {
+    return { kind: "nothing" };
+  }
   if (
     options.files &&
     text.length > MAX_MESSAGE_CHARS &&
     charCount(text) > MAX_MESSAGE_CHARS
-  )
+  ) {
     return { kind: "textFile", text };
+  }
   if (options.rich) {
-    if (isEditorCode(input.html) && lineCount(text) >= 2)
+    if (isEditorCode(input.html) && lineCount(text) >= 2) {
       return { kind: "code", text };
+    }
     if (
       looksLikeMarkdown(text) &&
       (!isLongText(text) || hasMarkdownBlocks(text))
-    )
+    ) {
       return { kind: "markdown", text };
+    }
   }
-  if (isLongText(text)) return { kind: "block", text };
+  if (isLongText(text)) {
+    return { kind: "block", text };
+  }
   return { kind: "text", text };
 }
 
@@ -153,7 +161,11 @@ export interface SerializedDraft {
   files: string[];
 }
 
-function inlineParts(node: DocNode, parts: DraftPart[], mentions: string[]) {
+function inlineParts(
+  node: DocNode,
+  parts: DraftPart[],
+  mentions: string[],
+): void {
   switch (node.type) {
     case DOC_NODES.text:
       parts.push({ type: "text", text: node.text ?? "" });
@@ -179,13 +191,16 @@ function inlineParts(node: DocNode, parts: DraftPart[], mentions: string[]) {
       return;
     case DOC_NODES.mention: {
       const id = String(node.attrs?.id ?? "");
-      if (id && !mentions.includes(id)) mentions.push(id);
+      if (id && !mentions.includes(id)) {
+        mentions.push(id);
+      }
       parts.push({ type: "text", text: `@${String(node.attrs?.label ?? id)}` });
       return;
     }
     default:
-      for (const child of node.content ?? [])
+      for (const child of node.content ?? []) {
         inlineParts(child, parts, mentions);
+      }
   }
 }
 
@@ -194,9 +209,11 @@ function merged(parts: DraftPart[]): Draft {
   const out: DraftPart[] = [];
   for (const part of parts) {
     const last = out.at(-1);
-    if (part.type === "text" && last?.type === "text")
+    if (part.type === "text" && last?.type === "text") {
       out[out.length - 1] = { type: "text", text: last.text + part.text };
-    else if (part.type !== "text" || part.text) out.push(part);
+    } else if (part.type !== "text" || part.text) {
+      out.push(part);
+    }
   }
   return out;
 }
@@ -209,7 +226,9 @@ export function docToDraft(doc: DocNode): { draft: Draft; mentions: string[] } {
   const parts: DraftPart[] = [];
   const mentions: string[] = [];
   (doc.content ?? []).forEach((block, index) => {
-    if (index > 0) parts.push({ type: "text", text: "\n" });
+    if (index > 0) {
+      parts.push({ type: "text", text: "\n" });
+    }
     inlineParts(block, parts, mentions);
   });
   return { draft: merged(parts), mentions };
@@ -268,7 +287,9 @@ export function draftToDoc(draft: Draft): DocNode {
     }
     const lines = textNodes(part.text);
     paragraphs.at(-1)!.push(...lines[0]!);
-    for (const line of lines.slice(1)) paragraphs.push([...line]);
+    for (const line of lines.slice(1)) {
+      paragraphs.push([...line]);
+    }
   }
   return { type: DOC_NODES.doc, content: paragraphs.map(paragraph) };
 }
@@ -290,7 +311,7 @@ export function legacyDraftToDoc(saved: {
 }): { doc: DocNode; uploads: Record<string, UploadState> } {
   const uploads: Record<string, UploadState> = {};
   const parts: DraftPart[] = [];
-  if (Array.isArray(saved.attachments))
+  if (Array.isArray(saved.attachments)) {
     for (const file of saved.attachments as AttachmentView[]) {
       if (!file || typeof file.id !== "string") continue;
       uploads[file.id] = { state: "done", attachment: file };
@@ -302,15 +323,18 @@ export function legacyDraftToDoc(saved: {
         size: file.size,
       });
     }
-  if (Array.isArray(saved.prefix))
+  }
+  if (Array.isArray(saved.prefix)) {
     for (const part of saved.prefix as DraftPart[]) {
       if (part?.type === "text" && typeof part.text === "string")
         parts.push(part);
       else if (part?.type === "paste" && typeof part.text === "string")
         parts.push(part);
     }
-  if (typeof saved.text === "string")
+  }
+  if (typeof saved.text === "string") {
     parts.push({ type: "text", text: saved.text });
+  }
   return { doc: draftToDoc(merged(parts)), uploads };
 }
 

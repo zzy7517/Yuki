@@ -18,8 +18,9 @@ function assertAligned(
   const cardHead = app.layout(cardSelector)!;
 
   expect(column.width).toBeGreaterThan(0);
-  if (expectedColumnWidth !== undefined)
+  if (expectedColumnWidth !== undefined) {
     expect(column.width).toBe(expectedColumnWidth);
+  }
 
   // Both cards draw a 1px border around their head button; outer edges match
   // the reply column's blocks (a reply's own row / reply prose) to the pixel.
@@ -272,8 +273,9 @@ for (const [id, platform] of [
     await app.waitFor("label:Expand sidebar");
     expect(app.shows("id:explorer-status")).toBe(false);
     expect(app.layout("id:conversation-messages")!.width).toBeGreaterThan(480);
-    if (platform !== "macos")
+    if (platform !== "macos") {
       expect(app.layout("id:window-close")!.clipped).toBe(false);
+    }
     await app.press("label:Expand sidebar");
     await app.press("label:Yuki desktop");
     await app.waitFor("label:Expand sidebar");

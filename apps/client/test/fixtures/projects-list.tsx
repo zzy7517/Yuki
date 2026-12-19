@@ -92,10 +92,11 @@ function Fixture() {
     const input = (args ?? {}) as Record<string, unknown>;
     if (target === "projects" && action === "update") {
       const id = input.projectId as string;
-      if (typeof input.archived === "boolean")
+      if (typeof input.archived === "boolean") {
         current = current.map((one) =>
           one.id === id ? { ...one, archived: input.archived as boolean } : one,
         );
+      }
       list(current);
     }
     return undefined as T;

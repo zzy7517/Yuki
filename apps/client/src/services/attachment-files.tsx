@@ -24,13 +24,17 @@ async function readResponseBytes(
     total > 0 && Number.isFinite(total) && response.body?.getReader
       ? response.body.getReader()
       : undefined;
-  if (!reader) return new Uint8Array(await response.arrayBuffer());
+  if (!reader) {
+    return new Uint8Array(await response.arrayBuffer());
+  }
   const chunks: Uint8Array[] = [];
   let received = 0;
   onProgress?.(0);
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      break;
+    }
     if (value) {
       chunks.push(value);
       received += value.byteLength;
@@ -47,7 +51,7 @@ async function readResponseBytes(
 }
 
 /** A file's name as it can be saved: no path separators or control characters. */
-function savedName(name: string) {
+function savedName(name: string): string {
   const cleaned = name.replace(/[\\/:*?"<>|\p{Cc}]/gu, "-").trim();
   return cleaned.replace(/^\.+/, "") || "file";
 }
@@ -57,13 +61,15 @@ export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
   const busy = signal<string>();
   async function save(
     file: Pick<AttachmentView, "id" | "name" | "contentType">,
-  ) {
+  ): Promise<void> {
     if (!canSaveFiles()) {
       showToast({ title: uiText("fileSaveUnavailable") });
       return;
     }
     const address = host.address();
-    if (!address || busy()) return;
+    if (!address || busy()) {
+      return;
+    }
     busy.set(file.id);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 120_000);
@@ -84,7 +90,9 @@ export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
           : undefined,
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error(`${file.name}: ${response.status}`);
+      if (!response.ok) {
+        throw new Error(`${file.name}: ${response.status}`);
+      }
       const bytes = await readResponseBytes(response, (fraction) =>
         progress.update({ progress: fraction }),
       );
@@ -107,7 +115,7 @@ export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
         title: uiText("fileSaved", { name: file.name }),
         detail: saved || file.name,
         onOpen: saved
-          ? () =>
+          ? (): undefined =>
               void Clipboard.writeText(saved)
                 .then(() => showToast({ title: uiText("copied") }))
                 .catch(() => {})
@@ -129,7 +137,7 @@ export function createAttachmentFiles(host: ReturnType<typeof useHost>) {
       busy.set(undefined);
     }
   }
-  return { save, busy: () => busy(), writer: saver.writer };
+  return { save, busy: (): string | undefined => busy(), writer: saver.writer };
 }
 
 /** The app's saver of message files; none in a test that does not provide one. */

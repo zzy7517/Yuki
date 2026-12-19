@@ -110,11 +110,13 @@ export class AgentRequests {
     private readonly store: Store,
     private readonly now: () => number,
     /** Told whenever a row is written: a page that lists the requests reads it again. */
-    private readonly changed: () => void = () => {},
+    private readonly changed: () => void = (): void => {},
   ) {}
 
   #touch(changes: number | bigint): void {
-    if (Number(changes) > 0) this.changed();
+    if (Number(changes) > 0) {
+      this.changed();
+    }
   }
 
   insert(
@@ -155,7 +157,9 @@ export class AgentRequests {
 
   require(id: string): AgentRequest {
     const found = this.get(id);
-    if (found === undefined) throw new Error(`no request is ${id}`);
+    if (found === undefined) {
+      throw new Error(`no request is ${id}`);
+    }
     return found;
   }
 

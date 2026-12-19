@@ -180,7 +180,9 @@ function Fixture(props: {
   host.call = async <T,>(target: string, action: string, payload?: unknown) => {
     calls.update((list) => [...list, `${target}.${action}`]);
     if (target === "conversations" && action === "setSteward") {
-      if (props.failSteward) throw new Error("Failed to set steward");
+      if (props.failSteward) {
+        throw new Error("Failed to set steward");
+      }
       const next = (payload as { agentId: string | null }).agentId;
       steward.set(next);
       syncConversation();

@@ -89,8 +89,9 @@ function loadToken(path: string): string {
   }
   chmodSync(path, 0o600);
   const token = readFileSync(path, "utf8").trim();
-  if (token.length < MIN_TOKEN_LENGTH)
+  if (token.length < MIN_TOKEN_LENGTH) {
     throw new Error(`${path}: the token is shorter than ${MIN_TOKEN_LENGTH}`);
+  }
   return token;
 }
 
@@ -112,7 +113,9 @@ function matches(
 function cookieOf(request: Request, name: string): string | undefined {
   for (const part of (request.headers.get("cookie") ?? "").split(";")) {
     const [key, ...rest] = part.trim().split("=");
-    if (key === name) return rest.join("=");
+    if (key === name) {
+      return rest.join("=");
+    }
   }
   return undefined;
 }
@@ -145,7 +148,11 @@ export function createAccess(options: AccessOptions): Access {
   const gate =
     token === undefined
       ? undefined
-      : (() => {
+      : ((): {
+          token: Buffer<ArrayBufferLike>;
+          cookie: string;
+          cookieDigest: Buffer<ArrayBufferLike>;
+        } => {
           // What the cookie holds: derived from the token, so a leaked cookie is not the token.
           const cookie = createHash("sha256")
             .update(`yuki-cookie:${token}`)
@@ -155,11 +162,19 @@ export function createAccess(options: AccessOptions): Access {
 
   function originAllowed(request: Request): boolean {
     const origin = request.headers.get("origin");
-    if (origin === null) return true;
-    if (allowed.has(origin)) return true;
+    if (origin === null) {
+      return true;
+    }
+    if (allowed.has(origin)) {
+      return true;
+    }
     const asked = askedFor(request);
-    if (origin !== asked.origin) return false;
-    if (gated) return true;
+    if (origin !== asked.origin) {
+      return false;
+    }
+    if (gated) {
+      return true;
+    }
     try {
       return isLoopback(new URL(`http://${asked.host}`).hostname);
     } catch {
@@ -177,18 +192,27 @@ export function createAccess(options: AccessOptions): Access {
     },
     authorize(request) {
       const url = new URL(request.url);
-      if (url.pathname === "/up") return undefined;
+      if (url.pathname === "/up") {
+        return undefined;
+      }
       // The browser fetches the install manifest without the session cookie.
-      if (url.pathname === "/manifest.webmanifest") return undefined;
-      if (url.pathname === "/ws" && !originAllowed(request))
+      if (url.pathname === "/manifest.webmanifest") {
+        return undefined;
+      }
+      if (url.pathname === "/ws" && !originAllowed(request)) {
         return refuse(403, "origin not allowed");
-      if (gate === undefined) return undefined;
+      }
+      if (gate === undefined) {
+        return undefined;
+      }
 
       // `/?token=…`: trade the token for the cookie and leave a URL without it behind. A socket
       // cannot follow a redirect, so this is for pages.
       const offered = url.searchParams.get("token");
       if (offered !== null && url.pathname !== "/ws") {
-        if (!matches(offered, gate.token)) return refuse(401, "unauthorized");
+        if (!matches(offered, gate.token)) {
+          return refuse(401, "unauthorized");
+        }
         url.searchParams.delete("token");
         const secure = askedFor(request).origin.startsWith("https:");
         return new Response(null, {
@@ -209,8 +233,9 @@ export function createAccess(options: AccessOptions): Access {
         matches(bearer, gate.token) ||
         matches(cookieOf(request, COOKIE), gate.cookieDigest) ||
         matches(cookieOf(request, SECURE_COOKIE), gate.cookieDigest)
-      )
+      ) {
         return undefined;
+      }
       return refuse(
         401,
         "unauthorized: open /?token=<token> once, or send Authorization: Bearer <token>",

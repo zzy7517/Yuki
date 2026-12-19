@@ -42,8 +42,12 @@ export function addTaskTokenTotals(
   a: TaskTokenTotals | null,
   b: TaskTokenTotals | null,
 ): TaskTokenTotals | null {
-  if (!b) return a;
-  if (!a) return { ...b };
+  if (!b) {
+    return a;
+  }
+  if (!a) {
+    return { ...b };
+  }
   const reasoning =
     a.reasoning === null && b.reasoning === null
       ? null
@@ -427,7 +431,9 @@ function sortByMetric<T extends UsageSummaryMetrics>(
     if (metric === "cost") {
       const ca = a.cost ?? -1;
       const cb = b.cost ?? -1;
-      if (cb !== ca) return cb - ca;
+      if (cb !== ca) {
+        return cb - ca;
+      }
     }
     return b.displayTokens - a.displayTokens;
   });
@@ -438,7 +444,9 @@ function collectUnpriced(
 ): UnpricedModelRow[] {
   const map = new Map<string, UnpricedModelRow>();
   for (const b of buckets) {
-    if (b.unpriced <= 0) continue;
+    if (b.unpriced <= 0) {
+      continue;
+    }
     const key = modelFilterKey(b.provider, b.model);
     const prev = map.get(key);
     if (prev === undefined) {
@@ -505,7 +513,9 @@ export function buildUsageDashboard(
   // Filtered buckets across all loaded days (for daily trend + period comparison).
   const byDay = new Map<string, BucketAcc>();
   for (const { bucket, day } of tagged) {
-    if (!matchesFilter(bucket, input.filter)) continue;
+    if (!matchesFilter(bucket, input.filter)) {
+      continue;
+    }
     let acc = byDay.get(day);
     if (acc === undefined) {
       acc = emptyAcc();
@@ -532,8 +542,12 @@ export function buildUsageDashboard(
   const summaryAcc = emptyAcc();
   const activeBuckets: UsageHourBucket[] = [];
   for (const { bucket, day } of tagged) {
-    if (!activeDaySet.has(day)) continue;
-    if (!matchesFilter(bucket, input.filter)) continue;
+    if (!activeDaySet.has(day)) {
+      continue;
+    }
+    if (!matchesFilter(bucket, input.filter)) {
+      continue;
+    }
     addBucket(summaryAcc, bucket);
     activeBuckets.push(bucket);
   }
@@ -569,7 +583,9 @@ export function buildUsageDashboard(
   const providerMap = new Map<string, BucketAcc>();
 
   for (const { bucket, day } of tagged) {
-    if (!activeDaySet.has(day)) continue;
+    if (!activeDaySet.has(day)) {
+      continue;
+    }
 
     if (matchesFilter(bucket, input.filter, "agent")) {
       const ak = bucket.agentId === null ? "\u0000null" : bucket.agentId;
@@ -670,7 +686,9 @@ function computeComparison(
     comparedDays: 0,
     baseDay: null,
   };
-  if (sinceDay === null) return none;
+  if (sinceDay === null) {
+    return none;
+  }
 
   const sumDays = (days: readonly string[]): UsageSummaryMetrics => {
     const acc = emptyAcc();
@@ -702,9 +720,13 @@ function computeComparison(
 
   // Single clicked day: compare a past day to the same weekday 7 days earlier; never compare today.
   if (activeDay !== null) {
-    if (activeDay === today) return none;
+    if (activeDay === today) {
+      return none;
+    }
     const baseDay = addLocalDays(activeDay, -7);
-    if (baseDay < sinceDay) return none;
+    if (baseDay < sinceDay) {
+      return none;
+    }
     const cur = sumDays([activeDay]);
     const prev = sumDays([baseDay]);
     return {
@@ -717,14 +739,18 @@ function computeComparison(
 
   // Multi-day range: exclude in-progress today so both periods have equal completed days.
   const completed = rangeDays.filter((d) => d < today);
-  if (completed.length === 0) return none;
+  if (completed.length === 0) {
+    return none;
+  }
   const firstCompleted = completed[0]!;
   const priorDays = Array.from({ length: completed.length }, (_, idx) =>
     addLocalDays(firstCompleted, idx - completed.length),
   );
   const priorStart = priorDays[0]!;
   // Do not fabricate a huge growth rate when tracking only began partway through the prior window.
-  if (sinceDay > priorStart) return none;
+  if (sinceDay > priorStart) {
+    return none;
+  }
 
   const cur = sumDays(completed);
   const prev = sumDays(priorDays);
@@ -768,7 +794,9 @@ function buildLegacyDashboard(
   const sumAcc = emptyAcc();
   for (const day of activeDays) {
     const d = legacy.days.find((entry) => entry.day === day);
-    if (d !== undefined) addLegacyTotals(sumAcc, d);
+    if (d !== undefined) {
+      addLegacyTotals(sumAcc, d);
+    }
   }
   const winKey =
     input.range === "today" ? "24h" : input.range === "7d" ? "7d" : "30d";

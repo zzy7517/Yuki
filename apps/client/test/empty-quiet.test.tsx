@@ -64,7 +64,9 @@ test("a card and a row are quiet cards with a hairline, their one button at the 
       `id:${which} >> text:${which === "card" ? "No sources yet" : "No hosts yet"}`,
     );
     expect(first.x - card.x).toBe(13);
-    if (which === "row") expect(card.height).toBe(54);
+    if (which === "row") {
+      expect(card.height).toBe(54);
+    }
     expect(app.count(`id:${which} >> label:Second way out`)).toBe(0);
     // A ghost button: no background of its own, and it does not take the primary's.
     expect(

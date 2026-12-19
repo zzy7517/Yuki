@@ -29,7 +29,9 @@ export function SettingsNavigation(props: {
   const features = useFeatures();
   // The design writes warnings in the warning ink and errors in muted ink
   // next to a red square: red is only for the mark.
-  const summaryTone = (section: SettingsSection) => {
+  const summaryTone = (
+    section: SettingsSection,
+  ): "warning" | "mutedInk" | "muted" => {
     const tone = props.summary(section).tone;
     return tone === "red" ? "mutedInk" : (tone ?? "muted");
   };

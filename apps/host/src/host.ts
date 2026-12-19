@@ -194,14 +194,15 @@ export const defaultDataDir = (): string => join(homedir(), ".yuki");
 export async function startHost(options: HostOptions): Promise<Host> {
   const warn =
     options.warn ??
-    ((message: string) =>
-      console.error(`${new Date().toISOString()} ${message}`));
+    ((message: string): void => {
+      console.error(`${new Date().toISOString()} ${message}`);
+    });
   const hostname = options.hostname ?? "127.0.0.1";
   // Read once, and out of the environment: the agents this host starts would else carry them.
   const supervisor = supervisorFromEnv();
   // The supervisor is told at once which process this is: a stop asks the host itself, as a pnpm
   // that is a script (Corepack's `bin/pnpm.mjs`) ends at a signal without a word to the host.
-  if (supervisor !== undefined)
+  if (supervisor !== undefined) {
     void fetch(new URL("/hello", supervisor.url), {
       method: "POST",
       headers: {
@@ -211,12 +212,15 @@ export async function startHost(options: HostOptions): Promise<Host> {
       body: JSON.stringify({ pid: process.pid }),
       signal: AbortSignal.timeout(5_000),
     }).catch(() => undefined);
+  }
   // What the pipe has to say. It is eta's, and says so: here it is this host's own. And a client
   // may follow a target this host does not have (a client lifted from eta follows Captain's, the
   // tasks' and the providers' before it knows): it is answered that the target is missing, which
   // is how it learns what not to draw. Not a fault, so not a line in the log.
   const pipeWarn = (message: string): void => {
-    if (message.includes("subscribe to a target with no state")) return;
+    if (message.includes("subscribe to a target with no state")) {
+      return;
+    }
     warn(message.replace("[eta-server]", "[pipe]"));
   };
 
@@ -267,10 +271,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
     ...(options.runtimes === undefined ? {} : { registry: options.runtimes }),
     warn,
   });
-  const projects = new Projects(store, {
-    // The git program directories are asked of; by default the machine's.
-    ...(options.git === undefined ? {} : { git: options.git }),
-  });
+  const projects = new Projects(
+    store,
+    options.git === undefined ? {} : { git: options.git },
+  );
   // The SSH hosts, and with them the remote program on their machines (`ssh/hosts.ts`): the
   // product asks of them for places and projects, agents are made on their machines, and the
   // remote runtimes for sessions are thin clients over their connections. Made before anything
@@ -301,10 +305,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
   const agents = new Agents(store, projects, {
     primary,
     home: agentsHome,
-    installed: (runtime) => runtimes.seats.has(runtime),
+    installed: (runtime): boolean => runtimes.seats.has(runtime),
     ssh: {
       // What is asked of an SSH machine before an agent is made on it (`agents.ts`).
-      isMachine: (machineId) => ssh.byMachine(machineId) !== undefined,
+      isMachine: (machineId): boolean => ssh.byMachine(machineId) !== undefined,
       requireRuntimes: (machineId) => ssh.requireRuntimes(machineId),
     },
   });
@@ -336,20 +340,26 @@ export async function startHost(options: HostOptions): Promise<Host> {
     conversationId: string | null;
     taskId: string | null;
   }): string | null => {
-    if (record.projectId !== null) return record.projectId;
+    if (record.projectId !== null) {
+      return record.projectId;
+    }
     if (record.conversationId !== null) {
       const row = store.get<{ project_id: string | null }>(
         "SELECT project_id FROM conversation WHERE id = ?",
         record.conversationId,
       );
-      if (row?.project_id) return row.project_id;
+      if (row?.project_id) {
+        return row.project_id;
+      }
     }
     if (record.taskId !== null) {
       const row = store.get<{ project_id: string | null }>(
         "SELECT project_id FROM task WHERE id = ?",
         record.taskId,
       );
-      if (row?.project_id) return row.project_id;
+      if (row?.project_id) {
+        return row.project_id;
+      }
     }
     return null;
   };
@@ -362,7 +372,9 @@ export async function startHost(options: HostOptions): Promise<Host> {
     remote: (machineId) => ssh.runtimes(machineId),
     warn,
     pricing,
-    onUsage: (record) => usageHook.onUsage(record),
+    onUsage: (record): void => {
+      usageHook.onUsage(record);
+    },
     conversationTools: (agentId, conversationId, scope) =>
       conversationTools.serve(agentId, conversationId, scope),
     rustAcceleration: async (record) => {
@@ -512,7 +524,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
       `[skills] the library of skills could not be started: ${messageOf(error)}`,
     );
   }
-  placements.changed = (agentId) => skills?.agentChanged(agentId);
+  placements.changed = (agentId): void | undefined =>
+    skills?.agentChanged(agentId);
 
   // The port.
   const site = createSite({
@@ -544,7 +557,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
   }
   // The supervisor that started this host is told it is up, and what it runs: what an update's
   // verification waits for. Not waited for, and not fatal when it cannot be told.
-  if (supervisor !== undefined)
+  if (supervisor !== undefined) {
     void fetch(new URL("/ready", supervisor.url), {
       method: "POST",
       headers: {
@@ -558,6 +571,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
         `[upgrade] the supervisor could not be told the host is up: ${messageOf(error)}`,
       ),
     );
+  }
   // Now that the port is up, the disk is brought to agree with the library of skills: a link
   // the user took away is made again, a folder they put in its place is said. It is not waited
   // for, and it cannot fail the start: what could not be placed is on the view.

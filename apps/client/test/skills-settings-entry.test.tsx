@@ -103,8 +103,9 @@ for (const [layout, width, height] of [
       "Conflict",
       "Copy",
       "Folder gone",
-    ])
+    ]) {
       expect(app.texts()).toContain(text);
+    }
     expect(app.count("label:Add skill")).toBe(1);
     // No trace of the market on the pane.
     expect(app.texts()).not.toContain("Plugin sources");

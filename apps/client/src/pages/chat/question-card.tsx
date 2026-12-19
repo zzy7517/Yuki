@@ -17,10 +17,15 @@ const submissions = new WeakMap<ReturnType<typeof useHost>, Set<string>>();
 export function questionSubmission(id: () => string) {
   const host = useHost();
   const key = signal("");
-  async function submit<T>(action: string, work: () => Promise<T>) {
+  async function submit<T>(
+    action: string,
+    work: () => Promise<T>,
+  ): Promise<T | undefined> {
     const pending = submissions.get(host) ?? new Set<string>();
     const question = id();
-    if (pending.has(question)) return;
+    if (pending.has(question)) {
+      return;
+    }
     submissions.set(host, pending);
     pending.add(question);
     key.set(action);
@@ -31,7 +36,7 @@ export function questionSubmission(id: () => string) {
       key.set("");
     }
   }
-  return { submit, key, busy: () => !!key() };
+  return { submit, key, busy: (): boolean => !!key() };
 }
 
 export function Choice(props: {
@@ -42,12 +47,12 @@ export function Choice(props: {
   disabled?: boolean;
   busy?: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const skin = Skin();
   const c = colors();
-  const interactive = () => !props.disabled && !props.busy;
+  const interactive = (): boolean => !props.disabled && !props.busy;
   const waiting = shownWhile(() => !!props.busy);
-  const tone = () =>
+  const tone = (): "ink" | "buttonInk" | "muted" =>
     props.selected ? "buttonInk" : props.quiet ? "muted" : "ink";
   return (
     <View
@@ -61,7 +66,9 @@ export function Choice(props: {
         busy: props.busy ?? false,
       }}
       onPress={() => {
-        if (interactive()) props.onPress();
+        if (interactive()) {
+          props.onPress();
+        }
       }}
       hoverStyle={
         !canHover || props.selected || !interactive()
@@ -119,7 +126,7 @@ const flashing = signal("");
 let flashTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** Lights up the card of question `id` for a moment, after a jump to it. */
-export function flashQuestion(id: string) {
+export function flashQuestion(id: string): void {
   clearTimeout(flashTimer);
   flashing.set(id);
   flashTimer = setTimeout(() => flashing.set(""), motion.highlight.hold);
@@ -135,11 +142,11 @@ export function QuestionFrame(props: {
   testID: string;
   agentId: string | null;
   children: JSX.Element;
-}) {
+}): JSX.Element {
   const skin = Skin();
   const c = colors();
   const host = useHost();
-  const name = () => host.agent(props.agentId)?.name ?? uiText("agent");
+  const name = (): string => host.agent(props.agentId)?.name ?? uiText("agent");
   return (
     <View
       testID={props.testID}

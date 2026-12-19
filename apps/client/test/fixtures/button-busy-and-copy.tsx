@@ -20,13 +20,17 @@ function Fixture() {
   const refreshCount = signal(0);
 
   function save() {
-    if (saving()) return;
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     saveCount.update((n) => n + 1);
   }
 
   function refresh() {
-    if (refreshing()) return;
+    if (refreshing()) {
+      return;
+    }
     refreshing.set(true);
     refreshCount.update((n) => n + 1);
   }

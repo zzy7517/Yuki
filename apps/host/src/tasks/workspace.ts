@@ -61,18 +61,20 @@ export const gitHere = (git: string, limitMs = TIMEOUT_MS): GitRunner => ({
         code?: number | string;
         killed?: boolean;
       };
-      if (failure.code === "ENOENT")
+      if (failure.code === "ENOENT") {
         return {
           ok: false,
           why: "missing",
           said: `git could not be run: ${failure.message}`,
         };
-      if (failure.killed === true)
+      }
+      if (failure.killed === true) {
         return {
           ok: false,
           why: "timeout",
           said: `${what} (no answer in ${limitMs} ms)`,
         };
+      }
       const words = (failure.stderr ?? "").trim();
       return {
         ok: false,
@@ -113,7 +115,9 @@ export async function removeWorktree(
   try {
     return await takeAway(gitHere(git), input);
   } catch (error) {
-    if (error instanceof WorktreeFailure) throw new Error(error.said);
+    if (error instanceof WorktreeFailure) {
+      throw new Error(error.said);
+    }
     throw error;
   }
 }

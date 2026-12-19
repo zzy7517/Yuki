@@ -92,10 +92,10 @@ export function WorkspaceSkeleton(props: {
   backdrop?: boolean;
 }) {
   const c = colors();
-  const desktop = () => props.layout === "desktop";
+  const desktop = (): boolean => props.layout === "desktop";
   const panel = useDesktopPanel();
-  const phone = () => props.layout === "phone";
-  const tablet = () => props.layout === "tablet";
+  const phone = (): boolean => props.layout === "phone";
+  const tablet = (): boolean => props.layout === "tablet";
   const bar = () => ({
     ...row,
     borderBottomWidth: 1,

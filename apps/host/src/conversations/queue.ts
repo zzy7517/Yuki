@@ -12,7 +12,7 @@ export interface TaskLane {
 export class ConversationQueue {
   constructor(private readonly store: Store) {}
 
-  add(message: MessageRecord, reply?: MessageRecord) {
+  add(message: MessageRecord, reply?: MessageRecord): void {
     this.store.run(
       "INSERT INTO conversation_input(conversation_id,message_id,reply_id) VALUES(?,?,?) ON CONFLICT(message_id) DO NOTHING",
       message.conversationId,
@@ -21,14 +21,14 @@ export class ConversationQueue {
     );
   }
 
-  pending(replyId: string) {
+  pending(replyId: string): boolean {
     return !!this.store.value(
       "SELECT 1 FROM conversation_input WHERE reply_id=?",
       replyId,
     );
   }
 
-  replies() {
+  replies(): { id: string; conversation_id: string; agent_id: string }[] {
     return this.store.all<{
       id: string;
       conversation_id: string;
@@ -43,7 +43,7 @@ export class ConversationQueue {
     lane: TaskLane,
     input: { messageId: string } | { text: string },
     fresh = false,
-  ) {
+  ): void {
     this.store.run(
       `INSERT INTO conversation_input(conversation_id,reviewer_id,message_id,note,fresh)
        SELECT id,?,?,?,? FROM conversation WHERE task_id=? ON CONFLICT(message_id) DO NOTHING`,
@@ -55,7 +55,7 @@ export class ConversationQueue {
     );
   }
 
-  lanes() {
+  lanes(): { taskId: string; agentId: string | null; fresh: number }[] {
     return this.store.all<{
       taskId: string;
       agentId: string | null;
@@ -68,14 +68,14 @@ export class ConversationQueue {
     );
   }
 
-  forget(taskId: string) {
+  forget(taskId: string): void {
     this.store.run(
       "DELETE FROM conversation_input WHERE conversation_id=(SELECT id FROM conversation WHERE task_id=?)",
       taskId,
     );
   }
 
-  clear(lane: TaskLane, keepFresh = false) {
+  clear(lane: TaskLane, keepFresh = false): void {
     this.store.run(
       `DELETE FROM conversation_input WHERE conversation_id=(SELECT id FROM conversation WHERE task_id=?)
       AND reviewer_id IS ? AND reply_id IS NULL AND (?=0 OR fresh=0)`,
@@ -85,7 +85,10 @@ export class ConversationQueue {
     );
   }
 
-  inputs(conversationId: string, reviewerId: string | null) {
+  inputs(
+    conversationId: string,
+    reviewerId: string | null,
+  ): { seq: number; message_id: string | null; note: string | null }[] {
     return this.store.all<{
       seq: number;
       message_id: string | null;
@@ -98,7 +101,11 @@ export class ConversationQueue {
     );
   }
 
-  consumed(conversationId: string, reviewerId: string | null, through: number) {
+  consumed(
+    conversationId: string,
+    reviewerId: string | null,
+    through: number,
+  ): void {
     this.store.run(
       "DELETE FROM conversation_input WHERE conversation_id=? AND reviewer_id IS ? AND reply_id IS NULL AND seq<=?",
       conversationId,

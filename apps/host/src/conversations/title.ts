@@ -91,16 +91,18 @@ export function saveNamingSettings(
   if (
     input.mode !== undefined &&
     !(CHAT_NAMING_MODES as readonly unknown[]).includes(input.mode)
-  )
+  ) {
     throw new Error(
       `mode is one of ${CHAT_NAMING_MODES.join(", ")}, not ${JSON.stringify(input.mode)}`,
     );
+  }
   for (const key of ["agentId", "model"] as const) {
     const value = input[key];
-    if (value !== undefined && value !== null && typeof value !== "string")
+    if (value !== undefined && value !== null && typeof value !== "string") {
       throw new Error(
         `${key} is an id, or null for none, not ${JSON.stringify(value)}`,
       );
+    }
   }
   const current = namingSettings(settings);
   return settings.transaction(() => {
@@ -174,7 +176,9 @@ export class ChatTitles {
   }
 
   #canName(chat: ConversationRecord): boolean {
-    if (chat.kind !== "group" || chat.taskId !== undefined) return false;
+    if (chat.kind !== "group" || chat.taskId !== undefined) {
+      return false;
+    }
     // A chat of a project is answered by whoever is addressed in it, one turn at a time, however
     // many agents were named there over time (`scope.ts`); any other chat follows its runtime's
     // title only while one agent is in it.
@@ -199,12 +203,15 @@ export class ChatTitles {
       record.purpose !== "chat" ||
       record.taskId !== null ||
       namingSettings(this.#settings).mode !== "session"
-    )
+    ) {
       return false;
+    }
     const id = ChatTitles.chatOf(record);
     // An instance of a project's context that no turn spoke in yet: its titles are read, and
     // name the chat of the turn that makes the runtime give them.
-    if (id === null) return record.projectId !== null;
+    if (id === null) {
+      return record.projectId !== null;
+    }
     const chat = this.#conversations.get(id);
     return (
       chat !== undefined && chat.nameSource !== "user" && this.#canName(chat)
@@ -214,18 +221,25 @@ export class ChatTitles {
   fromSession(record: SessionRecord, raw: string): void {
     // A turn woken for a request of another agent answers as a chat of the project, and its
     // tools act for it; a title its runtime gives is not that chat's name to take.
-    if (this.#sessions.requestOf(record) !== null) return;
+    if (this.#sessions.requestOf(record) !== null) {
+      return;
+    }
     const id = ChatTitles.chatOf(record);
-    if (id === null || !this.followsSession(record)) return;
+    if (id === null || !this.followsSession(record)) {
+      return;
+    }
     // Older hosts gave sessions "Agent · Chat" labels. Resuming can replay that label.
     const agent = this.#agents.get(record.agentId);
-    if (agent && raw.trim().startsWith(`${agent.name} · `)) return;
+    if (agent && raw.trim().startsWith(`${agent.name} · `)) {
+      return;
+    }
     const title = cleanSessionTitle(raw);
     if (
       title &&
       this.#conversations.setSessionTitle(id, record.id, title, this.#now())
-    )
+    ) {
       this.#changed([id]);
+    }
   }
 
   /**
@@ -240,14 +254,24 @@ export class ChatTitles {
   ): Promise<void> {
     try {
       const mode = namingSettings(this.#settings).mode;
-      if (mode === "off") return;
-      const conversation = this.#conversations.get(conversationId);
-      if (conversation?.nameSource !== "agent" || !this.#canName(conversation))
+      if (mode === "off") {
         return;
+      }
+      const conversation = this.#conversations.get(conversationId);
+      if (
+        conversation?.nameSource !== "agent" ||
+        !this.#canName(conversation)
+      ) {
+        return;
+      }
       const first = this.#timeline.firstUserMessage(conversationId);
-      if (first === undefined || first.id !== messageId) return;
+      if (first === undefined || first.id !== messageId) {
+        return;
+      }
       const title = deriveFromMessage(first);
-      if (title === undefined) return;
+      if (title === undefined) {
+        return;
+      }
       if (
         !this.#conversations.setDerivedTitle(
           conversationId,
@@ -255,10 +279,13 @@ export class ChatTitles {
           title,
           this.#now(),
         )
-      )
+      ) {
         return;
+      }
       this.#changed([conversationId]);
-      if (mode === "refined") await this.#refine(conversationId);
+      if (mode === "refined") {
+        await this.#refine(conversationId);
+      }
     } catch (error) {
       this.#warn(
         `[naming] naming a chat after its first message failed: ${messageOf(error)}`,
@@ -280,19 +307,21 @@ export class ChatTitles {
    */
   regenerate(conversationId: string): ConversationRecord {
     const conversation = this.#conversations.require(conversationId);
-    if (!this.#canName(conversation))
+    if (!this.#canName(conversation)) {
       throw new Refusal(
         "not_a_chat",
         "only a chat of one agent's, or a chat of a project, is named after what is said in it",
       );
+    }
     const first = this.#timeline.firstUserMessage(conversationId);
     const title = first === undefined ? undefined : deriveFromMessage(first);
-    if (title === undefined)
+    if (title === undefined) {
       throw new Refusal(
         "nothing_to_name_by",
         "nothing said in this chat gives it a name",
         { conversationId },
       );
+    }
     // Asking for it is not automatic, so the title is written whatever the setting says; the
     // tidy stays the setting's to allow, since it is the one that spends something.
     this.#conversations.takeTitleAgain(conversationId, title, this.#now());
@@ -316,17 +345,20 @@ export class ChatTitles {
     text?: string,
   ): Promise<{ title: string | null; elapsedMs: number; error?: string }> {
     const agent = this.#agents.get(agentId);
-    if (agent === undefined)
+    if (agent === undefined) {
       throw new Refusal("unknown_agent", `no agent is ${agentId}`, { agentId });
+    }
     const tried = await this.#tidy(
       agent,
       null,
       text === undefined || text.trim() === "" ? SAMPLE_TEXT : text,
     );
-    if (tried.kind === "title")
+    if (tried.kind === "title") {
       return { title: tried.title, elapsedMs: tried.elapsedMs };
-    if (tried.kind === "empty")
+    }
+    if (tried.kind === "empty") {
       return { title: null, elapsedMs: tried.elapsedMs };
+    }
     return {
       title: null,
       elapsedMs: tried.elapsedMs,
@@ -342,26 +374,39 @@ export class ChatTitles {
    */
   async #refine(conversationId: string): Promise<void> {
     const naming = namingSettings(this.#settings);
-    if (naming.mode !== "refined" || naming.agentId === null) return;
+    if (naming.mode !== "refined" || naming.agentId === null) {
+      return;
+    }
     const conversation = this.#conversations.get(conversationId);
-    if (conversation === undefined || conversation.kind !== "group") return;
+    if (conversation === undefined || conversation.kind !== "group") {
+      return;
+    }
     // One tidy a chat: what was tried is kept, whether it answered or not.
     if (
       conversation.nameSource !== "derived" ||
       conversation.nameGeneratedAt !== 0
-    )
+    ) {
       return;
+    }
     // And one at a time: asked for again while the agent is still writing, the answer on its
     // way is the answer. A second ask would be a second spend for the same title.
-    if (this.#tidying.has(conversationId)) return;
+    if (this.#tidying.has(conversationId)) {
+      return;
+    }
     const agent = this.#agents.get(naming.agentId);
-    if (agent === undefined) return;
+    if (agent === undefined) {
+      return;
+    }
     const first = this.#timeline.firstUserMessage(conversationId);
-    if (first === undefined) return;
+    if (first === undefined) {
+      return;
+    }
     const words = messageWords(first);
     // A message with no words (a file alone) named the chat after the file. There is nothing in
     // it for a model to make a better title of: asked with no message, it would make one up.
-    if (words.trim() === "") return;
+    if (words.trim() === "") {
+      return;
+    }
 
     const observed = conversation.name;
     this.#tidying.add(conversationId);
@@ -388,7 +433,9 @@ export class ChatTitles {
     );
     // Somebody renamed the chat, or asked for its title again, while the agent was writing: what
     // it answered is dropped rather than written over what they chose.
-    if (written) this.#changed([conversationId]);
+    if (written) {
+      this.#changed([conversationId]);
+    }
   }
 
   /** One turn of the agent's own, asked to tidy a title; nothing of the chat's session is used. */
@@ -415,13 +462,14 @@ export class ChatTitles {
         elapsedMs: Date.now() - started,
       };
     }
-    if (answer.timedOut)
+    if (answer.timedOut) {
       return {
         kind: "failed",
         why: outOfTime(this.#tidyTimeoutMs),
         elapsedMs: Date.now() - started,
       };
-    if (answer.end.status !== "completed")
+    }
+    if (answer.end.status !== "completed") {
       return {
         kind: "failed",
         why:
@@ -430,6 +478,7 @@ export class ChatTitles {
             : `it was ${answer.end.status}`,
         elapsedMs: Date.now() - started,
       };
+    }
     const title = tidyTitle(answer.text);
     return title === undefined
       ? { kind: "empty", elapsedMs: Date.now() - started }

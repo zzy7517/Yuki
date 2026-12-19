@@ -115,7 +115,9 @@ it("pages long chats in either direction, including multibyte and oversized mess
     for (;;) {
       expect(current.messages.length).toBeGreaterThan(0);
       collected.unshift(...current.messages);
-      if (!current.hasMore) break;
+      if (!current.hasMore) {
+        break;
+      }
       current = await page({ beforeSeq: current.messages[0]!.seq });
     }
     expect(collected).toEqual(all);
@@ -126,7 +128,9 @@ it("pages long chats in either direction, including multibyte and oversized mess
       conversation.participants[0]!.agentId,
       prompt,
     );
-    for (let i = 0; i < 39; i++) append("short");
+    for (let i = 0; i < 39; i++) {
+      append("short");
+    }
     const aligned = views.timeline(conversationId);
     expect(aligned.messages).toHaveLength(39);
     const prior = await page({ beforeSeq: aligned.messages[0]!.seq });

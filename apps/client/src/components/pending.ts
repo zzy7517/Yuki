@@ -18,17 +18,24 @@ export function shownWhile(busy: () => boolean): () => boolean {
     timer = undefined;
     untracked(() => {
       if (waiting) {
-        if (shown()) return;
+        if (shown()) {
+          return;
+        }
         timer = setTimeout(() => {
           since = Date.now();
           shown.set(true);
         }, motion.reveal);
         return;
       }
-      if (!shown()) return;
+      if (!shown()) {
+        return;
+      }
       const left = motion.minShown - (Date.now() - since);
-      if (left <= 0) shown.set(false);
-      else timer = setTimeout(() => shown.set(false), left);
+      if (left <= 0) {
+        shown.set(false);
+      } else {
+        timer = setTimeout(() => shown.set(false), left);
+      }
     });
   });
   cleanup(() => clearTimeout(timer));

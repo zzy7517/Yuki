@@ -21,20 +21,28 @@ let loaded = false;
 let modeChosen = false;
 let orderChosen = false;
 
-function load() {
-  if (loaded) return;
+function load(): void {
+  if (loaded) {
+    return;
+  }
   loaded = true;
   void Storage.getItem(modeKey)
     .then((raw) => {
       // A choice made before storage answered is newer than what it held.
-      if (modeChosen) return;
+      if (modeChosen) {
+        return;
+      }
       const held = groupSortModes.find((candidate) => candidate === raw);
-      if (held) mode.set(held);
+      if (held) {
+        mode.set(held);
+      }
     })
     .catch(() => {});
   void Storage.getItem(orderKey)
     .then((raw) => {
-      if (orderChosen || !raw) return;
+      if (orderChosen || !raw) {
+        return;
+      }
       order.set(idsIn(raw));
     })
     .catch(() => {});
@@ -44,7 +52,9 @@ function load() {
 function idsIn(raw: string): string[] {
   try {
     const saved: unknown = JSON.parse(raw);
-    if (!Array.isArray(saved)) return [];
+    if (!Array.isArray(saved)) {
+      return [];
+    }
     return saved.filter((id): id is string => typeof id === "string");
   } catch {
     return [];
@@ -77,30 +87,38 @@ export function setGroupsOrder(ids: readonly string[]): void {
 }
 
 /** Folder order and folds are independent of the ordering of chats inside a folder. */
-function projectPreference(key: string) {
+function projectPreference(key: string): {
+  get(): readonly string[];
+  loaded(): boolean;
+  set(next: readonly string[]): void;
+} {
   const ids = signal<readonly string[]>([]);
   const ready = signal(false);
   let requested = false;
-  function read() {
-    if (requested) return;
+  function read(): void {
+    if (requested) {
+      return;
+    }
     requested = true;
     void Storage.getItem(key)
       .then((raw) => {
-        if (!ready() && raw) ids.set(idsIn(raw));
+        if (!ready() && raw) {
+          ids.set(idsIn(raw));
+        }
       })
       .catch(() => {})
       .finally(() => ready.set(true));
   }
   return {
-    get() {
+    get(): readonly string[] {
       read();
       return ids();
     },
-    loaded() {
+    loaded(): boolean {
       read();
       return ready();
     },
-    set(next: readonly string[]) {
+    set(next: readonly string[]): void {
       ready.set(true);
       ids.set(next);
       void Storage.setItem(key, JSON.stringify(next)).catch(() => {});
@@ -122,20 +140,29 @@ export function foldProjects(
   ids: readonly string[],
   fold: boolean,
   direct = false,
-) {
+): void {
   const update = (
     preference: typeof foldedProjects,
     selected: readonly string[],
     add: boolean,
   ) => {
-    if (!selected.length) return;
+    if (!selected.length) {
+      return;
+    }
     const next = new Set(preference.get());
     for (const id of selected) {
-      if (add) next.add(id);
-      else next.delete(id);
+      if (add) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
     }
-    if (next.size !== preference.get().length) preference.set([...next]);
+    if (next.size !== preference.get().length) {
+      preference.set([...next]);
+    }
   };
-  if (direct) update(expandedContacts, ids.filter(Boolean), !fold);
+  if (direct) {
+    update(expandedContacts, ids.filter(Boolean), !fold);
+  }
   update(foldedProjects, direct ? ids.filter((id) => !id) : ids, fold);
 }

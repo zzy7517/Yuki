@@ -33,9 +33,10 @@ export function leaderOptions(
     refused.disallowedTools ??
     refused.mcpServers ??
     (runtime === "claude" ? refused.userConfiguration : refused.env);
-  if (reason !== undefined)
+  if (reason !== undefined) {
     throw new Error(`Leader restrictions unavailable on ${runtime}: ${reason}`);
-  if (runtime === "claude")
+  }
+  if (runtime === "claude") {
     return {
       userConfiguration: { exclude: ["mcp"] },
       launchArgs: [
@@ -61,7 +62,8 @@ export function leaderOptions(
         ...(asks ? [] : ["AskUserQuestion"]),
       ],
     };
-  if (runtime === "codex")
+  }
+  if (runtime === "codex") {
     return {
       // OAR also sends this sandbox explicitly in thread/resume and thread/fork.
       env: { OAR_CODEX_SANDBOX: "read-only" },
@@ -75,6 +77,7 @@ export function leaderOptions(
         ...codexDisabled.flatMap((feature) => ["--disable", feature]),
       ],
     };
+  }
   throw new Error(
     `Leader restrictions unavailable on ${runtime}. Choose Claude Code or Codex.`,
   );

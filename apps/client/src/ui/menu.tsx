@@ -62,18 +62,18 @@ export function ActionMenu(props: {
   /** What it says while it has no options: pass it only then. */
   empty?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
   const picker = pickerTarget("ActionMenu", "apps/client/src/ui/menu.tsx");
   const text = useText();
   const open = signal(false);
-  const value = () =>
+  const value = (): string | undefined =>
     typeof props.value === "function" ? props.value() : props.value;
-  const pressed = () =>
+  const pressed = (): boolean =>
     open() && !value() && props.triggerStyle?.borderWidth === undefined;
   const layout = Screen();
-  const titled = () =>
+  const titled = (): boolean =>
     menuPresentation(layout()) === "sheet" && !!props.sheetTitle;
   return (
     <MenuFrame
@@ -230,8 +230,8 @@ export function ActionItem(props: {
   multiple?: boolean;
   tone?: "red";
   onSelect: () => void;
-}) {
-  const checked = () =>
+}): JSX.Element {
+  const checked = (): boolean | undefined =>
     typeof props.checked === "function" ? props.checked() : props.checked;
   return (
     <MenuRow
@@ -279,9 +279,9 @@ export function ActionSub(props: {
   value?: string | (() => string);
   disabled?: boolean;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const host = useMenu();
-  const value = () =>
+  const value = (): string | undefined =>
     typeof props.value === "function" ? props.value() : props.value;
   return (
     <MenuSub

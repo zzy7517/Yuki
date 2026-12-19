@@ -335,10 +335,14 @@ function Fixture(props: { mode: string }) {
   }) as typeof host.call;
 
   function flushOk() {
-    while (resolvers.length) resolvers.shift()?.();
+    while (resolvers.length) {
+      resolvers.shift()?.();
+    }
   }
   function flushFail() {
-    while (rejectors.length) rejectors.shift()?.(new Error("Host rejected"));
+    while (rejectors.length) {
+      rejectors.shift()?.(new Error("Host rejected"));
+    }
   }
 
   return (

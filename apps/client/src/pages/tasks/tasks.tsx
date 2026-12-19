@@ -67,20 +67,21 @@ export function Tasks(props: {
   canCreate?: boolean;
   onOpen: (id: string) => void;
   onCreate: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const type = textFaces();
   follow(() => "tasks");
-  const canCreate = () => props.canCreate !== false;
+  const canCreate = (): boolean => props.canCreate !== false;
   const foldedColumns = signal<BoardTaskStatus[]>([]);
   const boardDrag = taskDropZones<BoardTaskStatus>((id, status) => {
     const task = host.tasks().find((item) => item.id === id);
     if (task && !task.subtasks && task.status !== status) {
-      if (foldedColumns().includes(status))
+      if (foldedColumns().includes(status)) {
         foldedColumns.update((cols) =>
           cols.filter((column) => column !== status),
         );
+      }
       // The card lands in its column at once (#380); a refused move puts it back.
       void host.action(() =>
         host.optimistic(id, { status }, () =>
@@ -101,41 +102,46 @@ export function Tasks(props: {
   const partOpen = signal(false);
   const project = signal("");
   const projectOpen = signal(false);
-  const phone = () => props.layout === "phone";
-  const tablet = () => props.layout === "tablet";
+  const phone = (): boolean => props.layout === "phone";
+  const tablet = (): boolean => props.layout === "tablet";
   /**
    * A project's own page lists that project's tasks alone, a task of several included; a task the
    * host does not say the project of (a host older than this field) is nowhere's.
    */
-  const own = () => props.projectId;
-  const inProject = (task: BoardTaskView) =>
+  const own = (): string | undefined => props.projectId;
+  const inProject = (task: BoardTaskView): boolean =>
     !own() || taskProjectsOf(task).includes(own()!);
   /** The Project filter's choice, on the board; the page's own project is not offered there. */
-  const inFilter = (task: BoardTaskView) =>
+  const inFilter = (task: BoardTaskView): boolean =>
     !project() || taskProjectsOf(task).includes(project());
-  const shown = () =>
+  const shown = (): BoardTaskView[] =>
     (archive()
       ? host.list<BoardTaskView>("tasks", "archived")
       : host.tasks()
     ).filter(inProject);
-  const parents = () => shown().filter((entry) => entry.subtasks?.total);
-  const archivedCount = () =>
+  const parents = (): BoardTaskView[] =>
+    shown().filter((entry): number | undefined => entry.subtasks?.total);
+  const archivedCount = (): number =>
     host.list<BoardTaskView>("tasks", "archived").filter(inProject).length;
   /** The projects with a task on the board, for the Project filter; the one chosen stays in it
    * when its last task leaves the board, so the filter still says which is chosen. */
   const projectsWithTasks = () => {
     // Every project a task works in, in any position: a task of several is under each of them.
     const ids = new Set(shown().flatMap(taskProjectsOf));
-    if (project()) ids.add(project());
+    if (project()) {
+      ids.add(project());
+    }
     return host
       .projects()
       .filter((entry) => entry.kind === "project" && ids.has(entry.id))
       .sort((a, b) => a.name.localeCompare(b.name));
   };
   /** The agents that execute a task on the board, and the one picked, once each. */
-  const executors = () => {
+  const executors = (): AgentView[] => {
     const ids = shown().map(executorOf);
-    if (executor()) ids.push(executor());
+    if (executor()) {
+      ids.push(executor());
+    }
     return [...new Set(ids)].flatMap((id) => {
       const agent = id ? host.agent(id) : undefined;
       return agent ? [agent] : [];
@@ -152,11 +158,11 @@ export function Tasks(props: {
         `${task.title} #${task.number}`.toLowerCase().includes(words),
     );
   });
-  const groupByParent = () =>
+  const groupByParent = (): boolean =>
     view() === "List" &&
     !archive() &&
     (props.layout !== "desktop" || listGrouping() === "Part of");
-  const collapse = (status: string) => {
+  const collapse = (status: string): void => {
     foldNext();
     expanded.update((items) =>
       items.includes(status)
@@ -179,47 +185,50 @@ export function Tasks(props: {
           : undefined,
     ].filter((action) => action !== undefined);
   /** The name the Project filter shows: the project chosen, or every project's. */
-  const projectLabel = () =>
+  const projectLabel = (): string =>
     uiText("projectFilter", {
       value1:
         projectsWithTasks().find((entry) => entry.id === project())?.name ??
         uiText("allProjects"),
     });
-  function clearFilters() {
+  function clearFilters(): void {
     executor.set("");
     part.set("");
     project.set("");
   }
-  const partLabel = () =>
+  const partLabel = (): string =>
     uiText("partOf", {
       value1:
         parents().find((entry) => entry.id === part())?.title ??
         (part() || uiText("allItems")),
     });
-  const activeFilters = () => {
+  const activeFilters = (): ActiveFilter[] => {
     const items: ActiveFilter[] = [];
-    if (project())
+    if (project()) {
       items.push({
         id: "project",
         label: projectLabel(),
         remove: () => project.set(""),
       });
-    if (executor())
+    }
+    if (executor()) {
       items.push({
         id: "executor",
         label: host.agent(executor())?.name ?? executor(),
         remove: () => executor.set(""),
       });
-    if (part())
+    }
+    if (part()) {
       items.push({
         id: "part",
         label: partLabel(),
         remove: () => part.set(""),
       });
+    }
     return items;
   };
   /** The Project filter's rows: the same off a phone, where its trigger is a folder to press. */
-  const ProjectItems = () => (
+  const ProjectItems = (): JSX.Element => (
     <>
       <TaskMenuItem
         label={uiText("allProjects")}
@@ -707,7 +716,7 @@ function ExecutorMenu(props: {
   value: string;
   onChange: (id: string) => void;
   trigger: JSX.Element;
-}) {
+}): JSX.Element {
   return (
     <TaskMenu
       width={menuWidth.executor}
@@ -746,7 +755,7 @@ function ArchiveToggle(props: {
   tablet: boolean;
   selected: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -795,7 +804,7 @@ function ArchivedTasks(props: {
   onFoldStatus: (status: string) => void;
   onBack: () => void;
   onOpen: (id: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const type = textFaces();
   return (
@@ -896,7 +905,7 @@ function ArchivedTasks(props: {
                       actions: [
                         {
                           label: uiText("clearSearch"),
-                          onPress: () => props.onQuery(""),
+                          onPress: (): void => props.onQuery(""),
                         },
                       ],
                     }

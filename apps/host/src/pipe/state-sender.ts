@@ -94,7 +94,9 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     held: Baseline,
   ): AddressedFrame | undefined => {
     const diff = stateDiff(held.revisions, snapshot);
-    if (diff === undefined) return undefined;
+    if (diff === undefined) {
+      return undefined;
+    }
     if (diff === "full") {
       held.revisions = snapshot.revisions;
       return { socketId, frame: { type: "state", target, version, snapshot } };
@@ -111,7 +113,9 @@ export function createStateSender(options: StateSenderOptions): StateSender {
       // filter that changed is worth re-reading, though — it is a different question.
       const watching = held.get(target);
       if (watching !== undefined) {
-        if (watching.filter === filter) return [];
+        if (watching.filter === filter) {
+          return [];
+        }
         watching.filter = filter;
         return [];
       }
@@ -134,7 +138,9 @@ export function createStateSender(options: StateSenderOptions): StateSender {
     unsubscribe(socketId, target): void {
       const held = subscriptions.get(socketId);
       held?.delete(target);
-      if (held?.size === 0) subscriptions.delete(socketId);
+      if (held?.size === 0) {
+        subscriptions.delete(socketId);
+      }
     },
 
     watches(socketId, target): boolean {
@@ -160,18 +166,26 @@ export function createStateSender(options: StateSenderOptions): StateSender {
       const out: AddressedFrame[] = [];
       for (const [socketId, targets] of subscriptions) {
         const baseline = targets.get(target);
-        if (baseline === undefined) continue;
+        if (baseline === undefined) {
+          continue;
+        }
         const addressed = frameFor(socketId, target, 1, snapshot, baseline);
-        if (addressed !== undefined) out.push(addressed);
+        if (addressed !== undefined) {
+          out.push(addressed);
+        }
       }
       return out;
     },
 
     pending(socketId, target): AddressedFrame | undefined {
       const baseline = subscriptions.get(socketId)?.get(target);
-      if (baseline === undefined) return undefined;
+      if (baseline === undefined) {
+        return undefined;
+      }
       const snapshot = options.snapshot(target);
-      if (snapshot === undefined) return undefined;
+      if (snapshot === undefined) {
+        return undefined;
+      }
       return frameFor(socketId, target, 1, snapshot, baseline);
     },
 
@@ -179,7 +193,9 @@ export function createStateSender(options: StateSenderOptions): StateSender {
       const out: { socketId: number; filter?: string | undefined }[] = [];
       for (const [socketId, targets] of subscriptions) {
         const baseline = targets.get(target);
-        if (baseline === undefined) continue;
+        if (baseline === undefined) {
+          continue;
+        }
         out.push({
           socketId,
           ...(baseline.filter === undefined ? {} : { filter: baseline.filter }),
@@ -194,8 +210,9 @@ export function createStateSender(options: StateSenderOptions): StateSender {
 
     watcherCount(target): number {
       let count = 0;
-      for (const targets of subscriptions.values())
+      for (const targets of subscriptions.values()) {
         if (targets.has(target)) count += 1;
+      }
       return count;
     },
   };

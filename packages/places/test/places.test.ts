@@ -31,13 +31,18 @@ function programs(
   const calls: string[][] = [];
   const run: PlaceRunner = async (command, args) => {
     calls.push([command, ...args]);
-    if (command === "git")
+    if (command === "git") {
       return options.git === false ? missing : ok("git version 2.45.0");
+    }
     if (command === "gh") {
       const gh = options.gh ?? "missing";
-      if (gh === "missing") return missing;
-      if (args[0] === "--version") return ok("gh version 2.60.0");
-      if (args[0] === "auth")
+      if (gh === "missing") {
+        return missing;
+      }
+      if (args[0] === "--version") {
+        return ok("gh version 2.60.0");
+      }
+      if (args[0] === "auth") {
         return gh === "ready"
           ? ok()
           : {
@@ -45,6 +50,7 @@ function programs(
               stdout: "",
               stderr: "You are not logged into any GitHub hosts.",
             };
+      }
       return ok(JSON.stringify(options.repos ?? []));
     }
     return missing;
@@ -54,8 +60,9 @@ function programs(
 
 const made: string[] = [];
 afterEach(async () => {
-  for (const dir of made.splice(0))
+  for (const dir of made.splice(0)) {
     await rm(dir, { recursive: true, force: true });
+  }
 });
 
 async function home(): Promise<string> {
@@ -65,7 +72,9 @@ async function home(): Promise<string> {
 }
 
 const dirs = async (root: string, paths: string[]) => {
-  for (const path of paths) await mkdir(join(root, path), { recursive: true });
+  for (const path of paths) {
+    await mkdir(join(root, path), { recursive: true });
+  }
 };
 
 describe("list", () => {
@@ -224,8 +233,9 @@ describe("list", () => {
   it("with `files`, keeps to the listing's cap, the directories first and the hidden last", async () => {
     const at = await home();
     await dirs(at, ["many/a", "many/b"]);
-    for (let i = 0; i < 999; i += 1)
+    for (let i = 0; i < 999; i += 1) {
       await writeFile(join(at, "many", `f${String(i).padStart(4, "0")}`), "x");
+    }
     await writeFile(join(at, "many", ".hidden"), "x");
     const places = new Places({ home: at, os: "linux", run: programs().run });
     const listing = await places.list("~/many", true);

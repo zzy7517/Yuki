@@ -48,7 +48,7 @@ interface TemplateGalleryProps {
   onCreated: (agent: AgentView) => void;
 }
 
-const categoryName = (category: string) =>
+const categoryName = (category: string): string =>
   localizedText(category, templateCategories[category] ?? category);
 
 /**
@@ -83,17 +83,19 @@ export function TemplateGallery(props: TemplateGalleryProps) {
       (props.phone ? undefined : list[0])
     );
   });
-  const chosenModel = () => model() || models()[0]?.id || "";
+  const chosenModel = (): string => model() || models()[0]?.id || "";
 
-  function choose(template: AgentTemplate) {
+  function choose(template: AgentTemplate): void {
     chosenId.set(template.id);
     name.set("");
     values.set({});
     error.set("");
   }
-  async function create(template: AgentTemplate) {
+  async function create(template: AgentTemplate): Promise<void> {
     const agentName = name().trim() || template.name;
-    if (busy() || !chosenModel()) return;
+    if (busy() || !chosenModel()) {
+      return;
+    }
     busy.set(true);
     error.set("");
     try {
@@ -125,7 +127,13 @@ export function TemplateGallery(props: TemplateGalleryProps) {
     }
   }
 
-  const fieldStyle = () => ({
+  const fieldStyle = (): {
+    paddingHorizontal: 12;
+    borderColor: string;
+    fontSize: number;
+    lineHeight: number;
+    height: 28 | 44;
+  } => ({
     height: props.phone ? control.touch : control.md,
     ...textStyle(type("small")),
     paddingHorizontal: space[12],
@@ -179,12 +187,13 @@ export function TemplateGallery(props: TemplateGalleryProps) {
 
   let listScroll: ScrollRef | undefined;
   /** The template a link opened on, brought into the list's view (rows are `rowHeight` tall). */
-  function revealInitial() {
+  function revealInitial(): void {
     const index = shown().findIndex(
       (template) => template.id === props.initialId,
     );
-    if (index > 2)
+    if (index > 2) {
       listScroll?.scrollTo({ y: (index - 2) * rowHeight, animated: false });
+    }
   }
 
   function list() {
@@ -257,7 +266,7 @@ export function TemplateGallery(props: TemplateGalleryProps) {
   }
 
   function detail(template: AgentTemplate) {
-    const agentName = () => name().trim() || template.name;
+    const agentName = (): string => name().trim() || template.name;
     return (
       <SmoothScroll
         style={grow}

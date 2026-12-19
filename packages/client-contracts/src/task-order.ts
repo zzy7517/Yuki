@@ -23,8 +23,12 @@ interface TaskRunFacts {
 
 /** 0 while the newest run starts or runs, 1 while it is queued, 2 otherwise (none, or over). */
 export function taskRunRank(runStatus: TaskRunStatus | null): 0 | 1 | 2 {
-  if (isExecutingRunStatus(runStatus)) return 0;
-  if (runStatus === "queued") return 1;
+  if (isExecutingRunStatus(runStatus)) {
+    return 0;
+  }
+  if (runStatus === "queued") {
+    return 1;
+  }
   return 2;
 }
 
@@ -51,10 +55,15 @@ export function runningFirst<T>(
   const places = new Map<BoardTaskStatus, number[]>();
   items.forEach((item, index) => {
     const task = taskOf(item);
-    if (task === undefined) return;
+    if (task === undefined) {
+      return;
+    }
     const held = places.get(task.status);
-    if (held === undefined) places.set(task.status, [index]);
-    else held.push(index);
+    if (held === undefined) {
+      places.set(task.status, [index]);
+    } else {
+      held.push(index);
+    }
   });
   const ordered = [...items];
   for (const held of places.values()) {

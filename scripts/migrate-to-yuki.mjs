@@ -82,7 +82,9 @@ function storeToRewrite() {
  * shape is the host's to change, and a name lives wherever a path was written down.
  */
 function rewritePaths(store) {
-  if (!existsSync(store)) return 0;
+  if (!existsSync(store)) {
+    return 0;
+  }
   const db = new DatabaseSync(store, { readOnly: dryRun });
   const tables = db
     .prepare(
@@ -91,7 +93,9 @@ function rewritePaths(store) {
     .all()
     .map((row) => String(row.name));
   let cells = 0;
-  if (!dryRun) db.exec("BEGIN");
+  if (!dryRun) {
+    db.exec("BEGIN");
+  }
   for (const table of tables) {
     const columns = db
       .prepare(`PRAGMA table_info("${table}")`)
@@ -107,7 +111,9 @@ function rewritePaths(store) {
             )
             .get(`%${from}%`).n,
         );
-        if (found === 0) continue;
+        if (found === 0) {
+          continue;
+        }
         cells += found;
         console.log(`  ${table}.${column}: ${found} cell(s) name ${from}`);
         if (!dryRun) {
@@ -132,7 +138,9 @@ function rewritePaths(store) {
 let moved = 0;
 let left = 0;
 for (const one of moves) {
-  if (!existsSync(one.from)) continue;
+  if (!existsSync(one.from)) {
+    continue;
+  }
   if (existsSync(one.to)) {
     console.log(
       `kept ${one.to}: it is already there, and ${one.from} is not merged into it`,
@@ -178,4 +186,6 @@ console.log(
     ? "nothing carried the old name: this machine is already under the new one"
     : `${dryRun ? "would move" : "moved"} ${moved}, ${dryRun ? "would rewrite" : "rewrote"} ${cells} cell(s), left alone ${left}`,
 );
-if (left > 0) process.exitCode = 1;
+if (left > 0) {
+  process.exitCode = 1;
+}

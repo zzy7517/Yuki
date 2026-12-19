@@ -51,13 +51,18 @@ export function Chip(props: {
   onRemove?: () => void;
   removeLabel?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const fonts = Fonts();
   const type = textFaces();
   const room = LineRoom();
   const hovered = signal(false);
-  const text = (color: string, value: string, weight = 400, shrink = 0) => (
+  const text = (
+    color: string,
+    value: string,
+    weight = 400,
+    shrink = 0,
+  ): JSX.Element => (
     <Text
       style={{
         flexShrink: shrink,
@@ -73,7 +78,7 @@ export function Chip(props: {
       {value}
     </Text>
   );
-  const removable = () =>
+  const removable = (): boolean =>
     !!props.onRemove && (!canHover || hovered() || !!props.selected);
   return (
     <View
@@ -204,11 +209,11 @@ export function Chip(props: {
 const PREVIEW_LINES = 12;
 
 /** The first lines of a folded paste, over it on hover. */
-export function PastePreview(props: { text: string }) {
+export function PastePreview(props: { text: string }): JSX.Element {
   const c = colors();
   const fonts = Fonts();
   const type = textFaces();
-  const lines = () => props.text.split("\n");
+  const lines = (): string[] => props.text.split("\n");
   return (
     <View style={{ maxWidth: previewMaxWidth, padding: space[8] }}>
       <Text
@@ -239,12 +244,12 @@ export function MentionChip(props: {
   accessibilityLabel: string;
   /** Where the text is shown: a press opens the member. */
   onPress?: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const fonts = Fonts();
   const type = textFaces();
   const hovered = signal(false);
-  const chip = () => (
+  const chip = (): JSX.Element => (
     <Text
       accessibilityLabel={props.onPress ? undefined : props.accessibilityLabel}
       style={{

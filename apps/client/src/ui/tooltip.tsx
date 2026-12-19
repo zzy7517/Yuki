@@ -6,7 +6,10 @@ import { radius, shadow, space } from "../components/tokens";
 import { Label } from "./text";
 
 /** A hover hint drawn as a small dark label (a bare string tooltip draws nothing on the web). */
-export function hint(text: string | undefined, c: ReturnType<typeof colors>) {
+export function hint(
+  text: string | undefined,
+  c: ReturnType<typeof colors>,
+): JSX.Element {
   return text ? (
     <View
       style={{
@@ -34,7 +37,7 @@ export function Tooltip(props: {
   margin?: number;
   style?: ViewStyle;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <BaseTooltip

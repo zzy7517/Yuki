@@ -58,7 +58,9 @@ async function pane(
 
 /** The row's menu, open alone: one open already is dismissed first. */
 async function menu(app: App, name: string) {
-  if (await app.shows("label:Edit…")) await app.keyboard.press("escape");
+  if (await app.shows("label:Edit…")) {
+    await app.keyboard.press("escape");
+  }
   await app.waitUntil(() => !app.shows("label:Edit…"));
   await app.press(`label:Actions for ${name}`);
   await app.waitFor("label:Edit…");
@@ -104,8 +106,9 @@ test("each host is listed in its group with how it is reached, its key, and how 
     "The host did not accept a key: the user name may be wrong, the key may not be allowed there, or it is not loaded in the ssh agent.",
     "Check the user name and the key; load an encrypted key with ssh-add, then try again.",
     "Free up space on the host, then connect again.",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   // The order: the config's two, then the six added by hand.
   const order = [
     "lab",
@@ -131,8 +134,9 @@ test("each host is listed in its group with how it is reached, its key, and how 
   expect(app.shows("label:Retry")).toBe(true);
   expect(app.enabled("label:Connecting >> nth=0")).toBe(false);
   // Each row has its actions; eta's ways of adding a machine are not this page's.
-  for (const name of ["lab", "box", "broken"])
+  for (const name of ["lab", "box", "broken"]) {
     expect(app.shows(`label:Actions for ${name}`)).toBe(true);
+  }
   expect(app.shows("label:Add machine")).toBe(false);
 });
 
@@ -391,8 +395,9 @@ test("Details show what the program on the computer said of itself, and the log 
     "Linux",
     "/home/lab",
     "program 9f2c71e started (pid 4821)",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   expect(app.shows("label:Copy log")).toBe(true);
 });
 
@@ -431,8 +436,9 @@ test("Details list the sessions on the computer: what runs, where, since when, a
     "Codex",
     "/home/lab/monorepo/a",
     "/home/lab/proj/x",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   // The time it started is said, never as a timestamp.
   expect(/started \d/.test(shown)).toBe(true);
   expect(/[0-9]{10,}/.test(shown)).toBe(false);
@@ -443,8 +449,9 @@ test("Details list the sessions on the computer: what runs, where, since when, a
   await app.press("label:Show ended (2)");
   await app.waitFor("label:Hide ended (2)");
   const opened = app.texts().join("\n");
-  for (const text of ["Ended", "/home/lab/old", "…/task-14"])
+  for (const text of ["Ended", "/home/lab/old", "…/task-14"]) {
     expect(opened).toContain(text);
+  }
   // A task's worktree is named by its last part, the task.
   expect(opened.includes("c9811988")).toBe(false);
   await app.press("label:Hide ended (2)");
@@ -487,8 +494,9 @@ test("where the host says whose a session is, the row names the agent and its ta
     "Codex",
     "…/task-15",
     "…/task-18",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   // Three run; each has its End.
   expect(app.texts().filter((text) => text === "End").length).toBe(3);
 
@@ -607,8 +615,9 @@ test("in Chinese, and on a phone", async () => {
     "结束",
     "显示已结束（2）",
     "/home/lab/monorepo/a",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   expect(shown).toContain("已结束");
   await app.press("label:结束 >> nth=0");
   await app.waitUntil(() => app.shows("label:收起已结束（3）"));
@@ -1058,16 +1067,18 @@ test("in Chinese", async () => {
     "认证失败",
     "连接失败",
     "出错",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   expect(app.shows("label:断开")).toBe(true);
   expect(app.shows("label:重新连接")).toBe(true);
   expect(app.shows("label:重试")).toBe(true);
   expect(app.shows("label:连接")).toBe(true);
   await app.press("label:box 的操作");
   await app.waitFor("label:测试连接");
-  for (const text of ["编辑…", "详情…", "移除…"])
+  for (const text of ["编辑…", "详情…", "移除…"]) {
     expect(app.texts()).toContain(text);
+  }
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.shows("label:移除…"));
 

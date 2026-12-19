@@ -41,7 +41,9 @@ interface FoldItem {
  * Keys for names that come from another process and may repeat: the name, and which one of them
  * this is. A position alone would move an open fold onto another row when one is added.
  */
-function keyed<T extends { name: string }>(items: T[]) {
+function keyed<T extends { name: string }>(
+  items: T[],
+): { item: T; key: string }[] {
   const seen = new Map<string, number>();
   return items.map((item) => {
     const nth = (seen.get(item.name) ?? 0) + 1;
@@ -69,7 +71,8 @@ export function MemberContext(props: {
   const host = useHost();
   const c = colors();
   const retryTick = signal(0);
-  const target = () => (props.session ? `sessions.${props.session}` : "");
+  const target = (): string =>
+    props.session ? `sessions.${props.session}` : "";
   followSession(() => {
     retryTick();
     return props.session || undefined;
@@ -80,13 +83,16 @@ export function MemberContext(props: {
 
   const agent = () => host.agent(props.agentId);
   const runtime = () => agent()?.runtime ?? "";
-  const arrived = () =>
+  const arrived = (): boolean =>
     Boolean(target()) && host.state().targets[target()] !== undefined;
-  const failed = () =>
+  const failed = (): boolean =>
     Boolean(target()) && Boolean(host.state().missing[target()]);
-  const section = <K extends keyof SessionViewSections & string>(name: K) =>
+  const section = <K extends keyof SessionViewSections & string>(
+    name: K,
+  ): SessionViewSections[K] | undefined =>
     target() ? host.section<SessionViewSections[K]>(target(), name) : undefined;
-  const prompt = () => section("prompt") as ViewDiagnostics | undefined;
+  const prompt = (): ViewDiagnostics | undefined =>
+    section("prompt") as ViewDiagnostics | undefined;
 
   // The blocks cross a process boundary: checked, not assumed, so an older host leaves an empty
   // list rather than a blank screen.
@@ -123,9 +129,11 @@ export function MemberContext(props: {
       body: item.description,
     }));
   };
-  const summary = () => {
+  const summary = (): string => {
     const current = usage();
-    if (!current) return "";
+    if (!current) {
+      return "";
+    }
     const epoch = section("branch")?.compactionEpoch ?? 0;
     return [
       uiText("contextRing", { detail: current.detail }),
@@ -134,25 +142,30 @@ export function MemberContext(props: {
       .filter(Boolean)
       .join(" · ");
   };
-  const loadingContext = () =>
+  const loadingContext = (): boolean =>
     !runtime() && !!target() && !failed() && !arrived();
   /** The state of the read, for a session without a named runtime: what to say instead of the lists. */
-  const notice = () => {
-    if (runtime())
+  const notice = (): string => {
+    if (runtime()) {
       return uiText("contextOtherRuntime", {
         name: agent()?.name ?? uiText("agent"),
         runtime: runtime().startsWith("acp.")
           ? runtime().slice(4)
           : runtimeName(runtime()),
       });
-    if (!target()) return uiText("contextNoPrompt");
-    if (failed()) return uiText("contextReadFailed");
+    }
+    if (!target()) {
+      return uiText("contextNoPrompt");
+    }
+    if (failed()) {
+      return uiText("contextReadFailed");
+    }
     return "";
   };
 
   function Fold(item: () => FoldItem) {
-    const opened = () => open()[item().key] === true;
-    const copyLabel = () =>
+    const opened = (): boolean => open()[item().key] === true;
+    const copyLabel = (): string =>
       copied() === item().key
         ? uiText("copied")
         : uiText("copyBlock", { name: item().name });
@@ -216,7 +229,9 @@ export function MemberContext(props: {
                       await Clipboard.writeText(body);
                       copied.set(key);
                       setTimeout(() => {
-                        if (copied() === key) copied.set("");
+                        if (copied() === key) {
+                          copied.set("");
+                        }
                       }, 2500);
                     });
                   }}

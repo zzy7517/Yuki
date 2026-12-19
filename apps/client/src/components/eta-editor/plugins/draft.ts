@@ -15,7 +15,9 @@ export function draft(store: { save: (doc: DocNode) => void }): TextPlugin {
       setup(editor) {
         let queued = false;
         return editor.session.on("revision", () => {
-          if (queued) return;
+          if (queued) {
+            return;
+          }
           queued = true;
           // A burst of changes (a paste, fast typing) is saved once.
           queueMicrotask(() => {

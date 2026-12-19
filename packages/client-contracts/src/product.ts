@@ -273,8 +273,9 @@ export function agentOnlyChat(
   agentId: string | null | undefined,
 ): boolean {
   // Everything a page reads is optional while it loads, so nothing to look at is simply "no".
-  if (conversation === undefined || agentId === null || agentId === undefined)
+  if (conversation === undefined || agentId === null || agentId === undefined) {
     return false;
+  }
   return (
     conversation.kind === "group" &&
     conversation.participants.length === 1 &&
@@ -1724,12 +1725,12 @@ const PICTURE_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /** Whether the host shows an attachment of this type back as a picture. */
-export const isPictureType = (contentType: string | undefined) =>
+export const isPictureType = (contentType: string | undefined): boolean =>
   PICTURE_TYPES.has(contentType ?? "");
 
 /** Where the host serves an attached file's bytes (`GET`, behind the normal access): a picture
  * as itself, any other file as bytes to save. */
-export const attachmentPicturePath = (id: string) =>
+export const attachmentPicturePath = (id: string): string =>
   `/attachments/${encodeURIComponent(id)}`;
 
 /** A file at most this large, and a message at most this many files. */

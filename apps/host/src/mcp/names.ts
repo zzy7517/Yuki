@@ -100,11 +100,15 @@ export function matchTools(
   query: string,
 ): ListedTool[] {
   const trimmed = query.trim();
-  if (trimmed === "") return [...tools];
+  if (trimmed === "") {
+    return [...tools];
+  }
   const exact = tools.find(
     (tool) => tool.router === trimmed || tool.tool === trimmed,
   );
-  if (exact !== undefined) return [exact];
+  if (exact !== undefined) {
+    return [exact];
+  }
   const words = wordsOf(trimmed);
   if (words.length === 0) {
     const raw = trimmed.toLowerCase();
@@ -122,11 +126,19 @@ export function matchTools(
     for (const word of words) {
       const named = name.includes(word);
       const described = description.includes(word);
-      if (named || described) hits += 1;
-      if (named) inName += 1;
+      if (named || described) {
+        hits += 1;
+      }
+      if (named) {
+        inName += 1;
+      }
     }
-    if (hits / words.length < 2 / 3) return [];
-    if (inName === 0 && hits !== words.length) return [];
+    if (hits / words.length < 2 / 3) {
+      return [];
+    }
+    if (inName === 0 && hits !== words.length) {
+      return [];
+    }
     return [{ tool, score: inName * 3 + hits }];
   });
   scored.sort((left, right) => right.score - left.score);
@@ -134,7 +146,8 @@ export function matchTools(
 }
 
 export function schemaOf(value: unknown): Record<string, unknown> {
-  if (typeof value === "object" && value !== null && !Array.isArray(value))
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
     return value as Record<string, unknown>;
+  }
   return { type: "object" };
 }

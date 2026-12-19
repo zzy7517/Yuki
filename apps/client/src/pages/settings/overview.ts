@@ -113,7 +113,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   const host = useHost();
   const text = useText();
   const features = useFeatures();
-  const machines = () => host.list<MachineView>("machines");
+  const machines = (): MachineView[] => host.list<MachineView>("machines");
   follow(() => "machines");
   // Asked for only where the host has them: a target it lacks is answered missing.
   follow(() => (features.mcp() ? "mcp" : undefined));

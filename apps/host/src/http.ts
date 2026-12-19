@@ -83,7 +83,9 @@ function under(root: string, relative: string): string | undefined {
  * takes nothing compressed.
  */
 function weight(said: string | null, coding: string): number | undefined {
-  if (said === null) return undefined;
+  if (said === null) {
+    return undefined;
+  }
   let any: number | undefined;
   for (const part of said.split(",")) {
     const [name, ...parameters] = part
@@ -91,8 +93,12 @@ function weight(said: string | null, coding: string): number | undefined {
       .map((piece) => piece.trim().toLowerCase());
     const q = parameters.find((parameter) => parameter.startsWith("q="));
     const value = q === undefined ? 1 : Number(q.slice(2));
-    if (name === coding) return value;
-    if (name === "*") any = value;
+    if (name === coding) {
+      return value;
+    }
+    if (name === "*") {
+      any = value;
+    }
   }
   return any;
 }
@@ -168,10 +174,13 @@ export function createSite(options: {
     // The smallest of those it takes, whatever order a browser named them in (it lists gzip
     // first, and takes brotli all the same).
     for (const [encoding, suffix] of COPIES) {
-      if ((weight(said, encoding) ?? 0) <= 0) continue;
+      if ((weight(said, encoding) ?? 0) <= 0) {
+        continue;
+      }
       const copy = await kept(`${path}${suffix}`);
-      if (copy !== undefined)
+      if (copy !== undefined) {
         return answer(copy, type, request, { encoding, immutable });
+      }
     }
     const plain = await kept(path);
     return plain === undefined
@@ -180,17 +189,20 @@ export function createSite(options: {
   }
 
   return async (request) => {
-    if (request.method !== "GET" && request.method !== "HEAD") return undefined;
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      return undefined;
+    }
     const url = new URL(request.url);
     // Always answered, token or not (see `access.ts`): a process manager asks this.
-    if (url.pathname === "/up")
+    if (url.pathname === "/up") {
       return new Response("ok\n", {
         headers: {
           "content-type": "text/plain; charset=utf-8",
           "cache-control": "no-store",
         },
       });
-    if (url.pathname === "/version")
+    }
+    if (url.pathname === "/version") {
       return Response.json(
         {
           name: "yuki",
@@ -199,6 +211,7 @@ export function createSite(options: {
         },
         { headers: { "cache-control": "no-store" } },
       );
+    }
     // Whether an update is under way, or how the last one ended: read from the status file
     // (`upgrade/status.ts`), which outlives the host that writes it. No content when there was
     // none, which a client reads as nothing to wait for. The gate runs before this, and `/up` is
@@ -215,7 +228,9 @@ export function createSite(options: {
         return new Response("not found", { status: 404 });
       }
       const file = await options.attachments.read(id);
-      if (file === undefined) return new Response("not found", { status: 404 });
+      if (file === undefined) {
+        return new Response("not found", { status: 404 });
+      }
       let bytes: Buffer;
       try {
         bytes = await readFile(file.path);
@@ -256,7 +271,9 @@ export function createSite(options: {
             headers: { "cache-control": "no-store" },
           });
     }
-    if (root === undefined) return undefined;
+    if (root === undefined) {
+      return undefined;
+    }
 
     let relative: string;
     try {
@@ -265,13 +282,18 @@ export function createSite(options: {
       return new Response("not found", { status: 404 });
     }
     const target = under(root, relative === "" ? "index.html" : relative);
-    if (target === undefined) return new Response("forbidden", { status: 403 });
+    if (target === undefined) {
+      return new Response("forbidden", { status: 403 });
+    }
     const found = await serve(target, request, NAMED_BY_CONTENT.test(relative));
     // The page is served at every path of the app: what is not a file is a route of it. It is the
     // page, asked about every time, whatever the route is named.
-    if (found !== undefined) return found;
-    if (relative === "" || extname(relative) !== "")
+    if (found !== undefined) {
+      return found;
+    }
+    if (relative === "" || extname(relative) !== "") {
       return new Response("not found", { status: 404 });
+    }
     return serve(resolve(root, "index.html"), request, false);
   };
 }

@@ -11,9 +11,13 @@ const LEAVES = new Set<string>([
 
 /** A node's size in the document's positions (ProseMirror's: text by its UTF-16 length). */
 export function nodeSize(node: DocNode): number {
-  if (node.type === DOC_NODES.text) return node.text?.length ?? 0;
+  if (node.type === DOC_NODES.text) {
+    return node.text?.length ?? 0;
+  }
   // An inline block (a file, a folded paste, a mention), a break, a rule.
-  if (LEAVES.has(node.type)) return 1;
+  if (LEAVES.has(node.type)) {
+    return 1;
+  }
   return 2 + (node.content ?? []).reduce((sum, n) => sum + nodeSize(n), 0);
 }
 
@@ -23,12 +27,14 @@ export function blocksOf(
   type: string,
 ): { pos: number; node: DocNode }[] {
   const found: { pos: number; node: DocNode }[] = [];
-  const walk = (nodes: DocNode[], start: number) => {
+  const walk = (nodes: DocNode[], start: number): void => {
     let pos = start;
     for (const node of nodes) {
-      if (node.type === type) found.push({ pos, node });
-      else if (node.content && !LEAVES.has(node.type))
+      if (node.type === type) {
+        found.push({ pos, node });
+      } else if (node.content && !LEAVES.has(node.type)) {
         walk(node.content, pos + 1);
+      }
       pos += nodeSize(node);
     }
   };

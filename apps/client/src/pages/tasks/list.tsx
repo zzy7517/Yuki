@@ -57,7 +57,15 @@ const phoneGroups = [
   { name: "Cancelled", label: "taskCancelled", fold: true },
 ] as const;
 
-function phoneTaskGroup(task: BoardTaskView) {
+function phoneTaskGroup(
+  task: BoardTaskView,
+):
+  | "Cancelled"
+  | "Done"
+  | "Running"
+  | "Backlog"
+  | "Needs you"
+  | "Waiting for others" {
   switch (task.status) {
     case "in_review":
     case "blocked":
@@ -91,9 +99,10 @@ export function PhoneTaskList(props: {
     <SmoothScroll style={grow} scrollbar={false}>
       <Each of={phoneGroups}>
         {(group) => {
-          const entries = () =>
+          const entries = (): BoardTaskView[] =>
             props.tasks.filter((task) => phoneTaskGroup(task) === group().name);
-          const open = () => !group().fold || expanded().includes(group().name);
+          const open = (): boolean =>
+            !group().fold || expanded().includes(group().name);
           const heading = () => (
             <>
               <Label
@@ -111,7 +120,16 @@ export function PhoneTaskList(props: {
               </Label>
             </>
           );
-          const headingStyle = (fold: boolean) => ({
+          const headingStyle = (
+            fold: boolean,
+          ): {
+            height: 24 | 32;
+            paddingLeft: 16;
+            paddingRight: 16 | 12;
+            borderBottomWidth: number;
+            borderColor: string;
+            backgroundColor: string;
+          } => ({
             height: fold ? space[32] : space[24],
             paddingLeft: space[16],
             paddingRight: fold ? space[12] : space[16],
@@ -123,39 +141,48 @@ export function PhoneTaskList(props: {
             <>
               <Each of={entries()} key={(entry) => entry.id}>
                 {(entry) => {
-                  const owner = () => ownerLine(entry(), host.agent);
-                  const state = () => {
+                  const owner = (): string => ownerLine(entry(), host.agent);
+                  const state = (): string => {
                     const task = entry();
-                    if (task.status === "in_review")
+                    if (task.status === "in_review") {
                       return uiText("forYouToCheck2");
-                    if (task.status === "blocked")
+                    }
+                    if (task.status === "blocked") {
                       return uiText("taskNeedsDecision");
-                    if (task.subtasks?.total)
+                    }
+                    if (task.subtasks?.total) {
                       return uiText("parentTaskProgress", task.subtasks);
+                    }
                     const wait = task.waitingOn?.[0];
                     if (wait) {
                       return uiText("waitsForTask", {
                         title: wait.title || `#${wait.number}`,
                       });
                     }
-                    if (task.status === "in_progress")
+                    if (task.status === "in_progress") {
                       return runLine(task, host);
+                    }
                     return statusName(task.status);
                   };
                   /** Only the state is toned, after the muted number and owner; a blocked row is muted ink throughout. */
-                  const stateTone = () => {
+                  const stateTone = (): "blue" | "warning" | undefined => {
                     const task = entry();
-                    if (task.subtasks?.total) return undefined;
-                    if (task.status === "in_review") return "warning";
+                    if (task.subtasks?.total) {
+                      return undefined;
+                    }
+                    if (task.status === "in_review") {
+                      return "warning";
+                    }
                     if (
                       task.status === "in_progress" &&
                       task.runStatus !== "queued" &&
                       !task.waitingOn?.length
-                    )
+                    ) {
                       return "blue";
+                    }
                     return undefined;
                   };
-                  const lead = () =>
+                  const lead = (): string =>
                     `${[
                       `#${entry().number}`,
                       entry().subtasks?.total && !entry().runsWithChildren
@@ -356,31 +383,41 @@ export function TabletTaskList(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const meta = (task: BoardTaskView) => {
+  const meta = (task: BoardTaskView): string => {
     const owner = ownerLine(task, host.agent);
-    if (task.subtasks?.total)
+    if (task.subtasks?.total) {
       return [
         `#${task.number}`,
         uiText("parentTaskProgress", task.subtasks),
       ].join(" · ");
-    const state = () => {
-      if (task.status === "in_review") return uiText("forYouToCheck2");
-      if (task.status === "blocked") return uiText("taskNeedsDecision");
-      if (task.status === "in_progress") return runLine(task, host);
+    }
+    const state = (): string => {
+      if (task.status === "in_review") {
+        return uiText("forYouToCheck2");
+      }
+      if (task.status === "blocked") {
+        return uiText("taskNeedsDecision");
+      }
+      if (task.status === "in_progress") {
+        return runLine(task, host);
+      }
       if (task.status === "done") {
         const step = stepOf(task, host.tasks());
         return step ? uiText("step", { value1: step }) : statusName("done");
       }
       const wait = task.waitingOn?.[0];
-      if (wait)
+      if (wait) {
         return uiText("waitsForTask", {
           title: wait.title || `#${wait.number}`,
         });
+      }
       return statusName(task.status);
     };
     return [`#${task.number}`, owner, state()].filter(Boolean).join(" · ");
   };
-  const tone = (task: BoardTaskView) =>
+  const tone = (
+    task: BoardTaskView,
+  ): "mutedInk" | "blue" | "warning" | "muted" =>
     task.subtasks?.total
       ? "muted"
       : task.status === "in_review"
@@ -390,7 +427,7 @@ export function TabletTaskList(props: {
           : task.status === "blocked"
             ? "mutedInk"
             : "muted";
-  const time = (task: BoardTaskView) =>
+  const time = (task: BoardTaskView): string =>
     task.status === "done" ||
     task.status === "cancelled" ||
     Date.now() - task.updatedAt >= 86_400_000
@@ -454,12 +491,12 @@ export function TaskTableRow(props: {
   depth?: number;
   onOpen: () => void;
 }) {
-  const depth = () => props.depth ?? 0;
+  const depth = (): number => props.depth ?? 0;
   const c = colors();
   const host = useHost();
-  const desktop = () => props.layout === "desktop";
-  const phone = () => props.layout === "phone";
-  const hint = () => {
+  const desktop = (): boolean => props.layout === "desktop";
+  const phone = (): boolean => props.layout === "phone";
+  const hint = (): string => {
     const task = props.item;
     if (task.status === "done") {
       const step = stepOf(task, host.tasks());
@@ -467,11 +504,17 @@ export function TaskTableRow(props: {
     }
     return taskHint(task, host.tasks()) ?? statusName(task.status);
   };
-  const hintTone = () => {
+  const hintTone = (): "ink" | "red" | "mutedInk" | "blue" | "warning" => {
     const status = props.item.status;
-    if (status === "in_review") return "warning";
-    if (status === "in_progress" && !props.item.subtasks?.total) return "blue";
-    if (status === "todo" && !props.item.waitingOn?.length) return "ink";
+    if (status === "in_review") {
+      return "warning";
+    }
+    if (status === "in_progress" && !props.item.subtasks?.total) {
+      return "blue";
+    }
+    if (status === "todo" && !props.item.waitingOn?.length) {
+      return "ink";
+    }
     return status === "blocked" && !props.item.waitingOn?.length
       ? "red"
       : "mutedInk";

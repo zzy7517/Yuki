@@ -64,7 +64,10 @@ function Mark(props: { chosen: () => boolean }) {
  * for an agent). The connection is the host's own to keep; what is watched here is the one
  * started from this page, until it is up or has given up, which `onSettled` hears of.
  */
-export function useHostConnect(onSettled?: (host: SshHostView) => void) {
+export function useHostConnect(onSettled?: (host: SshHostView) => void): {
+  connect: (one: SshHostView) => Promise<void>;
+  connecting: (one: SshHostView | undefined) => boolean;
+} {
   const host = useHost();
   const keeps = useSshConnections();
   const sshHosts = useSshHosts();
@@ -74,16 +77,22 @@ export function useHostConnect(onSettled?: (host: SshHostView) => void) {
   let sawItMove = false;
   effect(() => {
     const id = watched();
-    if (!id) return;
+    if (!id) {
+      return;
+    }
     const one = sshHosts().find((entry) => entry.id === id);
     const status = one?.connection?.status;
     if (status === undefined || status === "disconnected") {
-      if (sawItMove) watched.set(undefined);
+      if (sawItMove) {
+        watched.set(undefined);
+      }
       return;
     }
     sawItMove = true;
     // Dropped on the way: still the host's to bring back, and still watched here.
-    if (status === "reconnecting") return;
+    if (status === "reconnecting") {
+      return;
+    }
     if (status === "connected") {
       // Up: what was started here is done, and the page hears of it (the row stops saying it is
       // being connected).
@@ -98,18 +107,22 @@ export function useHostConnect(onSettled?: (host: SshHostView) => void) {
     }
   });
   /** Connect `one`; how it goes is read off the host afterwards. */
-  async function connect(one: SshHostView) {
-    if (!keeps() || !host.can("sshHosts.connect")) return;
+  async function connect(one: SshHostView): Promise<void> {
+    if (!keeps() || !host.can("sshHosts.connect")) {
+      return;
+    }
     sawItMove = false;
     const result = await host.action(() =>
       host.call("sshHosts", "connect", { hostId: one.id }),
     );
-    if (result !== undefined) watched.set(one.id);
+    if (result !== undefined) {
+      watched.set(one.id);
+    }
   }
   return {
     connect,
     /** Whether `one`'s connection is being brought up from here. */
-    connecting: (one: SshHostView | undefined) =>
+    connecting: (one: SshHostView | undefined): boolean =>
       one !== undefined && watched() === one.id,
   };
 }
@@ -134,13 +147,16 @@ export function HostList(props: {
   const c = colors();
   const keeps = useSshConnections();
   const choices = useHostChoices();
-  const thisComputer = () => choices()[0];
-  function pick(one: HostChoice) {
-    if (one.closed !== undefined) return;
+  const thisComputer = (): HostChoice => choices()[0];
+  function pick(one: HostChoice): void {
+    if (one.closed !== undefined) {
+      return;
+    }
     props.onPick(one.machineId);
     // A host that keeps connections has to be up before a folder is asked of it.
-    if (one.ssh && keeps() && !sshUp(one.ssh))
+    if (one.ssh && keeps() && !sshUp(one.ssh)) {
       void props.connect.connect(one.ssh);
+    }
   }
   return (
     <>
@@ -226,18 +242,20 @@ function HostRow(props: {
   onPick: () => void;
 }) {
   const c = colors();
-  const closed = () => props.choice.closed !== undefined;
+  const closed = (): boolean => props.choice.closed !== undefined;
   /** Its connection is being brought up, by the host on its own or from the page that lists it. */
-  const busy = () => props.choice.settling || props.connecting;
+  const busy = (): boolean => props.choice.settling || props.connecting;
   /** Said to be so only once it has lasted a moment (DESIGN §12): until then the row is as it stood, and Connect beside it is not to be pressed. */
   const saying = shownWhile(busy);
   let stood = props.choice;
   effect(() => {
-    if (!busy()) stood = props.choice;
+    if (!busy()) {
+      stood = props.choice;
+    }
   });
-  const said = () => (busy() && !saying() ? stood : props.choice);
+  const said = (): HostChoice => (busy() && !saying() ? stood : props.choice);
   /** An SSH host that is not up and not said to be being brought up: Connect beside it does what choosing it does. */
-  const notUp = () => !said().up && !said().settling;
+  const notUp = (): boolean => !said().up && !said().settling;
   return (
     <View
       role="menuitemradio"

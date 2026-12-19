@@ -56,18 +56,20 @@ type ViewMode = "list" | "board";
  * What a project is to the list: its tasks and its last change. A host that says nothing of
  * them (eta's) leaves a project with no tasks and its last change at its own.
  */
-const doneOf = (project: ProjectView) => project.tasks?.done ?? 0;
-const totalOf = (project: ProjectView) => project.tasks?.total ?? 0;
-const activityOf = (project: ProjectView) =>
+const doneOf = (project: ProjectView): number => project.tasks?.done ?? 0;
+const totalOf = (project: ProjectView): number => project.tasks?.total ?? 0;
+const activityOf = (project: ProjectView): number =>
   project.lastActivityAt ?? project.updatedAt;
 /** What kind of directory it is, as the list says it. */
-const kindOf = (project: ProjectView) =>
+const kindOf = (project: ProjectView): string =>
   project.git === true ? uiText("projectKindGit") : uiText("projectKindFolder");
-const isGit = (project: ProjectView) => project.git === true;
+const isGit = (project: ProjectView): boolean => project.git === true;
 /** How far its tasks are: not started, under way, or all of them done. */
-const progressOf = (project: ProjectView) => {
+const progressOf = (project: ProjectView): "none" | "done" | "started" => {
   const total = totalOf(project);
-  if (total === 0) return "none" as const;
+  if (total === 0) {
+    return "none" as const;
+  }
   return doneOf(project) >= total ? ("done" as const) : ("started" as const);
 };
 
@@ -135,7 +137,7 @@ export function Projects(props: {
     machineId: string | undefined,
     made?: (agent: AgentView) => void,
   ) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   /** The project whose page is open, by id. */
   const open = signal("");
@@ -143,28 +145,34 @@ export function Projects(props: {
    * A project entered: its main chat on this host's version, its page on an older one. The
    * page (the project's settings) is reached from a row's menu either way.
    */
-  const enter = (id: string) => {
-    if (props.onOpenProject && hasLeader(host)) props.onOpenProject(id);
-    else open.set(id);
+  const enter = (id: string): void => {
+    if (props.onOpenProject && hasLeader(host)) {
+      props.onOpenProject(id);
+    } else {
+      open.set(id);
+    }
   };
-  const settings = (id: string) => open.set(id);
+  const settings = (id: string): void => open.set(id);
   effect(() => {
     const asked = props.openProject;
-    if (asked && host.projects().some((entry) => entry.id === asked.id))
+    if (asked && host.projects().some((entry) => entry.id === asked.id)) {
       open.set(asked.id);
+    }
   });
   /** The dialog from the empty state, which opens on its start. */
   const adding = signal(false);
   const list = createProjectListState();
-  const opened = () => host.projects().find((entry) => entry.id === open());
+  const opened = (): ProjectView | undefined =>
+    host.projects().find((entry): boolean => entry.id === open());
   /** The project whose page was shown before the last change. */
   let page = "";
   effect(() => {
     const now = open();
     const left = page;
     page = now;
-    if (left !== "" && left !== now && props.taskId !== "")
+    if (left !== "" && left !== now && props.taskId !== "") {
       props.onLeaveTasks();
+    }
   });
   return (
     <>
@@ -219,7 +227,7 @@ export function Projects(props: {
 
 /** The scope choices, as the title's menu takes them. */
 const scopes = () => ["all", "active", "archived"] as const;
-const scopeLabel = (scope: Scope) =>
+const scopeLabel = (scope: Scope): string =>
   uiText(
     scope === "all"
       ? "projectScopeAll"
@@ -242,7 +250,17 @@ interface Group {
  */
 /** Keep the visible list context while a project occupies the detail page.
  * Batch selection stays local to the list, so returning cannot act on hidden rows. */
-function createProjectListState() {
+function createProjectListState(): {
+  query: Signal<string>;
+  scope: Signal<Scope>;
+  searching: Signal<boolean>;
+  view: Signal<ViewMode>;
+  sort: Signal<SortField>;
+  newestFirst: Signal<boolean>;
+  group: Signal<GroupField>;
+  withoutKinds: Signal<string[]>;
+  withoutMachines: Signal<string[]>;
+} {
   return {
     query: signal(""),
     scope: signal<Scope>("all"),
@@ -275,13 +293,13 @@ function ProjectList(props: {
     machineId: string | undefined,
     made?: (agent: AgentView) => void,
   ) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const text = useText();
   const c = colors();
   const type = textFaces();
-  const phone = () => props.layout === "phone";
-  const tablet = () => props.layout === "tablet";
+  const phone = (): boolean => props.layout === "phone";
+  const tablet = (): boolean => props.layout === "tablet";
   follow(() => "projects");
   const load = useLoadState({ targets: () => ["projects"] });
   const sshHosts = useSshHosts();
@@ -298,9 +316,10 @@ function ProjectList(props: {
   } = props.list;
   /** The projects ticked for what the batch bar does to them. */
   const selected = signal<string[]>([]);
-  const machineName = (machineId: string) =>
+  const machineName = (machineId: string): string | undefined =>
     sshHostOf(sshHosts(), machineId)?.name;
-  const all = () => host.projects().filter((entry) => entry.kind === "project");
+  const all = (): ProjectView[] =>
+    host.projects().filter((entry): boolean => entry.kind === "project");
   const scoped = computed(() =>
     all().filter(
       (entry) =>
@@ -345,23 +364,28 @@ function ProjectList(props: {
    * project on another machine and none here has no such id to name, so the group is the one the
    * host calls its own — `machineId` of the projects that no SSH host claims.
    */
-  const localMachine = () => {
+  const localMachine = (): string => {
     const one = all().find((entry) => !machineName(entry.machineId));
     return one?.machineId ?? "";
   };
   /** The board's columns: every value of the field, in its own order, and the empty ones too. */
-  const boardGroups = (field: GroupField, byKey: Map<string, Group>) => {
-    if (field === "kind")
+  const boardGroups = (
+    field: GroupField,
+    byKey: Map<string, Group>,
+  ): Group[] => {
+    if (field === "kind") {
       return [
         { key: "git", label: uiText("projectsFilterKindGit") },
         { key: "folder", label: uiText("projectsFilterKindFolder") },
       ].map(({ key, label }) => byKey.get(key) ?? { key, label, items: [] });
-    if (field === "progress")
+    }
+    if (field === "progress") {
       return [
         { key: "none", label: uiText("projectsGroupNoTasks") },
         { key: "started", label: uiText("projectsGroupInProgress") },
         { key: "done", label: uiText("projectsGroupDone") },
       ].map(({ key, label }) => byKey.get(key) ?? { key, label, items: [] });
+    }
     // This machine's column leads, and stands only when something of it is here.
     const here = byKey.get(localMachine());
     const rest = [...byKey.values()].filter(
@@ -372,15 +396,17 @@ function ProjectList(props: {
   const groups = computed<Group[]>(() => {
     const field = groupField();
     const items = listed();
-    if (field === "none") return [];
+    if (field === "none") {
+      return [];
+    }
     const byKey = new Map<string, Group>();
-    const add = (key: string, label: string, project: ProjectView) => {
+    const add = (key: string, label: string, project: ProjectView): void => {
       const one = byKey.get(key) ?? { key, label, items: [] };
       one.items.push(project);
       byKey.set(key, one);
     };
     for (const project of items) {
-      if (field === "kind")
+      if (field === "kind") {
         add(
           isGit(project) ? "git" : "folder",
           isGit(project)
@@ -388,13 +414,13 @@ function ProjectList(props: {
             : uiText("projectsFilterKindFolder"),
           project,
         );
-      else if (field === "machine")
+      } else if (field === "machine") {
         add(
           project.machineId,
           machineName(project.machineId) ?? uiText("projectThisMachine"),
           project,
         );
-      else if (field === "progress") {
+      } else if (field === "progress") {
         const state = progressOf(project);
         add(
           state,
@@ -413,7 +439,7 @@ function ProjectList(props: {
     // shows only the ones that have rows.
     return view() === "board" ? boardGroups(field, byKey) : [...byKey.values()];
   });
-  const anyFilter = () =>
+  const anyFilter = (): boolean =>
     withoutKinds().length > 0 || withoutMachines().length > 0;
   /** Clear what hid every project: the search, the scope, the filters, or all of them. */
   const noMatchActions = (): EmptyAction[] =>
@@ -440,17 +466,17 @@ function ProjectList(props: {
           }
         : undefined,
     ].filter((action) => action !== undefined);
-  const toggleIn = (target: Signal<string[]>, value: string) =>
+  const toggleIn = (target: Signal<string[]>, value: string): void =>
     target.set(
       target().includes(value)
         ? target().filter((one) => one !== value)
         : [...target(), value],
     );
-  const selectedProjects = () =>
+  const selectedProjects = (): ProjectView[] =>
     all().filter((entry) => selected().includes(entry.id));
-  const toggleSelected = (id: string) => toggleIn(selected, id);
+  const toggleSelected = (id: string): void => toggleIn(selected, id);
   /** Put a project away, or bring it back; a refusal is said, and the row stays where it was. */
-  async function archiveOne(id: string, archived: boolean) {
+  async function archiveOne(id: string, archived: boolean): Promise<void> {
     try {
       await host.call("projects", "update", { projectId: id, archived });
     } catch (problem) {
@@ -460,14 +486,15 @@ function ProjectList(props: {
   }
   /** The same for every ticked project: what went through leaves the tick, what was refused stays
    * ticked, so the bar can be tried again. */
-  async function archiveSelected(archived: boolean) {
+  async function archiveSelected(archived: boolean): Promise<void> {
     const ids = selected();
     for (const id of ids) {
       const before = all().find((entry) => entry.id === id)?.archived;
       await archiveOne(id, archived);
       const after = all().find((entry) => entry.id === id)?.archived;
-      if (before !== after)
+      if (before !== after) {
         selected.set(selected().filter((one) => one !== id));
+      }
     }
   }
   /**
@@ -475,7 +502,7 @@ function ProjectList(props: {
    * from A. The order stays what it was only when the field is not changed (a column head pressed
    * again turns it around, where it is).
    */
-  const chooseSort = (field: SortField) => {
+  const chooseSort = (field: SortField): void => {
     sort.set(field);
     newestFirst.set(field === "activity");
   };
@@ -483,7 +510,7 @@ function ProjectList(props: {
    * How the Sort menu words the order the list is in; choosing the item turns the order around. By
    * time it is newest or oldest first, by name it is A to Z or Z to A.
    */
-  const orderLabel = () =>
+  const orderLabel = (): string =>
     uiText(
       sort() === "name"
         ? newestFirst()
@@ -593,7 +620,9 @@ function ProjectList(props: {
             selected={searching()}
             onPress={() => {
               searching.set(!searching());
-              if (!searching()) query.set("");
+              if (!searching()) {
+                query.set("");
+              }
             }}
           />
         </If>
@@ -815,8 +844,11 @@ function ProjectList(props: {
                   sorting={sort()}
                   newestFirst={newestFirst()}
                   onSort={(field) => {
-                    if (sort() === field) newestFirst.set(!newestFirst());
-                    else chooseSort(field);
+                    if (sort() === field) {
+                      newestFirst.set(!newestFirst());
+                    } else {
+                      chooseSort(field);
+                    }
                   }}
                   onToggle={toggleSelected}
                   onOpen={props.onOpen}
@@ -859,7 +891,7 @@ function ColumnHead(props: {
   onPress?: () => void;
   sorted?: boolean;
   descending?: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   /** The label, and the arrow that says which way it sorts — before the label on a head that
    * stands to the right, so the caption's own right edge is the column's edge either way. */
@@ -927,9 +959,9 @@ function TaskProgress(props: {
   done: number;
   /** Its own width; else it takes what is left. */
   width?: number;
-}) {
+}): JSX.Element {
   const c = colors();
-  const percent = () =>
+  const percent = (): number =>
     props.total === 0 ? 0 : Math.round((100 * props.done) / props.total);
   return (
     <View
@@ -993,7 +1025,7 @@ function TaskProgress(props: {
 }
 
 /** The machine a project is on, as a capsule beside its name; nothing for one on this machine. */
-function MachineCapsule(props: { project: ProjectView }) {
+function MachineCapsule(props: { project: ProjectView }): JSX.Element {
   const sshHosts = useSshHosts();
   const where = () => sshHostOf(sshHosts(), props.project.machineId);
   const c = colors();
@@ -1023,7 +1055,10 @@ function MachineCapsule(props: { project: ProjectView }) {
 }
 
 /** The project's name, its machine and its marked state; a tablet has the path under them. */
-function NameCell(props: { project: ProjectView; path?: boolean }) {
+function NameCell(props: {
+  project: ProjectView;
+  path?: boolean;
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ flex: 1, minWidth: 0, gap: space[2] }}>
@@ -1072,7 +1107,7 @@ function PressedRow(props: {
   onPress: () => void;
   style?: ViewStyle;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -1103,7 +1138,7 @@ function RowCheck(props: {
   name: string;
   checked: boolean;
   onChange: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ width: column.check, flexShrink: 0 }}>
@@ -1126,7 +1161,7 @@ function RowMenu(props: {
   project: ProjectView;
   onSettings: (id: string) => void;
   onArchive: (archived: boolean) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View style={{ width: column.menu, flexShrink: 0 }}>
@@ -1165,7 +1200,7 @@ function RowMenu(props: {
 }
 
 /** A group's band: what the rows under it share, and how many there are. */
-function GroupBand(props: { label: string; count: number }) {
+function GroupBand(props: { label: string; count: number }): JSX.Element {
   const c = colors();
   return (
     <View
@@ -1209,10 +1244,11 @@ function ProjectTable(props: {
   onOpen: (id: string) => void;
   onSettings: (id: string) => void;
   onArchive: (id: string, archived: boolean) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const layout = () => (props.tablet ? "tablet" : "desktop");
-  const rows = () =>
+  const layout = (): "desktop" | "tablet" =>
+    props.tablet ? "tablet" : "desktop";
+  const rows = (): Group[] =>
     props.grouped ? props.groups : [{ key: "", label: "", items: props.items }];
   /** The slots between the tick and the menu: the name takes what the others leave. */
   const Columns = (props2: {
@@ -1234,7 +1270,7 @@ function ProjectTable(props: {
       {props2.activity}
     </>
   );
-  const Row = (project: ProjectView) => (
+  const Row = (project: ProjectView): JSX.Element => (
     <View
       style={{
         ...row,
@@ -1414,12 +1450,12 @@ function PhoneRows(props: {
   onOpen: (id: string) => void;
   onSettings: (id: string) => void;
   onArchive: (id: string, archived: boolean) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <Each of={props.items} key={(entry) => entry.id}>
       {(entry) => {
-        const project = () => entry();
+        const project = (): ProjectView => entry();
         return (
           <View
             style={{
@@ -1530,7 +1566,7 @@ function BoardCard(props: {
   onOpen: (id: string) => void;
   onSettings: (id: string) => void;
   onArchive: (archived: boolean) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -1634,7 +1670,7 @@ function ProjectBoard(props: {
   onOpen: (id: string) => void;
   onSettings: (id: string) => void;
   onArchive: (id: string, archived: boolean) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <Scroll
@@ -1739,7 +1775,7 @@ function BatchBar(props: {
   archived: boolean;
   onClear: () => void;
   onArchive: (archived: boolean) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View

@@ -30,7 +30,7 @@ export function ReasoningPanel(props: {
 }) {
   const c = colors();
   const skin = Skin();
-  const count = () => props.steps().length;
+  const count = (): number => props.steps().length;
   const failures = computed(
     () =>
       props
@@ -38,7 +38,7 @@ export function ReasoningPanel(props: {
         .filter((step) => step.type === "tool" && step.status === "failed")
         .length,
   );
-  const title = () =>
+  const title = (): string =>
     count() === 1
       ? uiText("processOneStep")
       : count()

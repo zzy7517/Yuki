@@ -14,9 +14,13 @@ export function splitMarkdown(
   render: (markdown: string) => string,
 ): string[] {
   const text = source.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
-  if (text.trim() === "") return [];
+  if (text.trim() === "") {
+    return [];
+  }
   const fits = (markdown: string): boolean => render(markdown).length <= limit;
-  if (fits(text)) return [text];
+  if (fits(text)) {
+    return [text];
+  }
 
   const lines = text.split("\n");
   const pieces: string[] = [];
@@ -29,16 +33,23 @@ export function splitMarkdown(
     open: Fence | undefined,
   ): string => {
     const body = rows.join("\n");
-    if (open === undefined) return body;
+    if (open === undefined) {
+      return body;
+    }
     return body === "" ? open.close : `${body}\n${open.close}`;
   };
 
   const emit = (rows: readonly string[], open: Fence | undefined): void => {
-    if (rows.length === 0) return;
-    if (open !== undefined && rows.length === 1 && rows[0] === open.open)
+    if (rows.length === 0) {
       return;
+    }
+    if (open !== undefined && rows.length === 1 && rows[0] === open.open) {
+      return;
+    }
     const body = preview(rows, open);
-    if (body.trim() === "") return;
+    if (body.trim() === "") {
+      return;
+    }
     pieces.push(body);
   };
 
@@ -64,7 +75,9 @@ export function splitMarkdown(
       if (ok(line.slice(0, at))) {
         best = at;
         lo = mid + 1;
-      } else hi = mid - 1;
+      } else {
+        hi = mid - 1;
+      }
     }
     return best;
   };
@@ -102,15 +115,20 @@ export function splitMarkdown(
     const rest = line.slice(cut);
     buf = carried === undefined ? [] : [carried.open];
     fence = carried;
-    if (rest === "") index += 1;
-    else lines[index] = rest;
+    if (rest === "") {
+      index += 1;
+    } else {
+      lines[index] = rest;
+    }
   }
   emit(buf, fence);
   return pieces;
 }
 
 function firstPoint(line: string): number {
-  if (line.length === 0) return 0;
+  if (line.length === 0) {
+    return 0;
+  }
   const point = line.codePointAt(0) ?? 0;
   return point > 0xffff ? 2 : 1;
 }

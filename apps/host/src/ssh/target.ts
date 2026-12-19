@@ -32,15 +32,21 @@ export function isValidPort(port: number): boolean {
  */
 export function parseSshHostInput(rawInput: string): ParsedHost | null {
   const input = rawInput.trim();
-  if (!input) return null;
+  if (!input) {
+    return null;
+  }
 
-  if (/^ssh:\/\//i.test(input)) return parseSshUrl(input);
+  if (/^ssh:\/\//i.test(input)) {
+    return parseSshUrl(input);
+  }
 
   const atIndex = input.lastIndexOf("@");
   const username = atIndex > 0 ? input.slice(0, atIndex).trim() : undefined;
   const hostPort = atIndex > 0 ? input.slice(atIndex + 1).trim() : input;
   const parsed = parseHostAndOptionalPort(hostPort);
-  if (!parsed.host) return null;
+  if (!parsed.host) {
+    return null;
+  }
 
   return {
     host: parsed.host,
@@ -53,17 +59,20 @@ export function parseSshHostInput(rawInput: string): ParsedHost | null {
 function parseSshUrl(input: string): ParsedHost | null {
   try {
     const url = new URL(input);
-    if (url.protocol !== "ssh:" || !url.hostname) return null;
+    if (url.protocol !== "ssh:" || !url.hostname) {
+      return null;
+    }
     // URL retains IPv6 brackets; ssh and DNS need bare addresses.
     const host = url.hostname.replace(/^\[|\]$/g, "");
     const port = url.port ? parsePort(url.port) : undefined;
     const username = decodeSshUrlUsername(url.username);
-    if (url.port && port === undefined)
+    if (url.port && port === undefined) {
       return {
         host,
         ...(username !== undefined ? { username } : {}),
         invalidPort: true,
       };
+    }
     return {
       host,
       ...(username !== undefined ? { username } : {}),
@@ -78,7 +87,9 @@ function parseSshUrlWithInvalidPort(input: string): ParsedHost | null {
   const match = input.match(
     /^ssh:\/\/(?:([^@/?#]*)@)?(\[[^\]]+\]|[^:/?#]+):([^/?#]*)(?:[/?#]|$)/i,
   );
-  if (!match) return null;
+  if (!match) {
+    return null;
+  }
 
   const rawHost = match[2]!;
   const host =
@@ -86,7 +97,9 @@ function parseSshUrlWithInvalidPort(input: string): ParsedHost | null {
       ? rawHost.slice(1, -1)
       : rawHost;
   const port = parsePort(match[3]!);
-  if (port !== undefined) return null;
+  if (port !== undefined) {
+    return null;
+  }
 
   const username = decodeSshUrlUsername(match[1] ?? "");
   return {
@@ -97,7 +110,9 @@ function parseSshUrlWithInvalidPort(input: string): ParsedHost | null {
 }
 
 function decodeSshUrlUsername(value: string): string | undefined {
-  if (!value) return undefined;
+  if (!value) {
+    return undefined;
+  }
   try {
     return decodeURIComponent(value);
   } catch {
@@ -126,8 +141,9 @@ function parseHostAndOptionalPort(input: string): ParsedHost {
   if (firstColon !== -1 && firstColon === input.lastIndexOf(":")) {
     const host = input.slice(0, firstColon);
     const port = parsePort(input.slice(firstColon + 1));
-    if (host)
+    if (host) {
       return port === undefined ? { host, invalidPort: true } : { host, port };
+    }
   }
 
   return { host: input };
@@ -135,7 +151,9 @@ function parseHostAndOptionalPort(input: string): ParsedHost {
 
 /** `22`, `2222`: the number. Anything else, or out of range: undefined. */
 function parsePort(value: string): number | undefined {
-  if (!/^\d+$/.test(value)) return undefined;
+  if (!/^\d+$/.test(value)) {
+    return undefined;
+  }
   const port = Number(value);
   return isValidPort(port) ? port : undefined;
 }
@@ -146,10 +164,11 @@ const HOST_OK = /^[^\s\0-\x1f\x7f-][^\s\0-\x1f\x7f]*$/u;
 /** The host of a record: trimmed, and refused (`host_invalid`) when ssh could not take it as one word. */
 export function hostOf(raw: string): string {
   const host = raw.trim();
-  if (!HOST_OK.test(host))
+  if (!HOST_OK.test(host)) {
     throw new Refusal(
       "host_invalid",
       "the host is one name, address or ssh config alias, with no space in it",
     );
+  }
   return host;
 }

@@ -25,8 +25,9 @@ describe("taskRunRank", () => {
     expect(taskRunRank("running")).toBe(0);
     expect(taskRunRank("starting")).toBe(0);
     expect(taskRunRank("queued")).toBe(1);
-    for (const over of [null, "completed", "failed", "interrupted"] as const)
+    for (const over of [null, "completed", "failed", "interrupted"] as const) {
       expect(taskRunRank(over)).toBe(2);
+    }
   });
 
   it("compares two tasks by it alone", () => {

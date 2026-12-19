@@ -40,7 +40,9 @@ const { record } = host.ssh.add(facts.labHost);
 host.ssh.connect(record.id);
 for (;;) {
   const connection = host.ssh.view(record).connection;
-  if (connection?.status === "connected") break;
+  if (connection?.status === "connected") {
+    break;
+  }
   if (
     connection?.status === "auth-failed" ||
     connection?.status === "reconnection-failed" ||

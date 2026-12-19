@@ -25,7 +25,7 @@ export function TaskWorkspace(props: {
   // On a phone the task comes in over the list and goes back off it, the list drawn while it
   // moves (`pushed`); another task taking its place comes in within it. The larger layouts
   // change at once.
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const push = pushed();
   /** The task going back off the list, drawn while it goes. */
   let leaving = "";
@@ -33,14 +33,18 @@ export function TaskWorkspace(props: {
    * frame shows the list or the task without the other. */
   const moving =
     <A extends unknown[]>(change: (...args: A) => void) =>
-    (...args: A) => {
+    (...args: A): void => {
       const was = props.taskId;
       change(...args);
       const id = props.taskId;
-      if (!phone() || id === was) return;
-      if (id && !was) void push.enter();
-      else if (id) push.swap("end");
-      else {
+      if (!phone() || id === was) {
+        return;
+      }
+      if (id && !was) {
+        void push.enter();
+      } else if (id) {
+        push.swap("end");
+      } else {
         leaving = was;
         void push.leave();
       }
@@ -48,7 +52,7 @@ export function TaskWorkspace(props: {
   const open = moving((id: string) => props.onOpen(id));
   const related = moving((id: string) => props.onRelatedTask(id));
   const close = moving(() => props.onClose());
-  const listHidden = () => !!props.taskId && !push.under();
+  const listHidden = (): boolean => !!props.taskId && !push.under();
   const detail = (id: string) => (
     <TaskDetail
       id={id}

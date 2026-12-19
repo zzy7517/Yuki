@@ -17,8 +17,9 @@ function invalid(reason: string): never {
  * running code, resolving references, or compiling user-supplied patterns.
  */
 function validate(node: unknown, depth = 0): Validator {
-  if (depth > 12 || !object(node))
+  if (depth > 12 || !object(node)) {
     invalid("Expected a schema object, at most 12 levels deep");
+  }
   const type = node.type;
   const keys =
     type === "object"
@@ -27,11 +28,13 @@ function validate(node: unknown, depth = 0): Validator {
         ? ["items"]
         : [];
   for (const key of Object.keys(node)) {
-    if (key !== "type" && key !== "description" && !keys.includes(key))
+    if (key !== "type" && key !== "description" && !keys.includes(key)) {
       invalid("Unsupported schema keyword: " + key);
+    }
   }
-  if (node.description !== undefined && typeof node.description !== "string")
+  if (node.description !== undefined && typeof node.description !== "string") {
     invalid("A schema description must be text");
+  }
   switch (type) {
     case "object": {
       const properties = node.properties;
@@ -45,10 +48,11 @@ function validate(node: unknown, depth = 0): Validator {
         new Set(required).size !== required.length ||
         (node.additionalProperties !== undefined &&
           typeof node.additionalProperties !== "boolean")
-      )
+      ) {
         invalid(
           "Check the schema properties, required list and additionalProperties flag",
         );
+      }
       const fields = new Map(
         Object.entries(properties).map(
           ([key, child]) => [key, validate(child, depth + 1)] as const,
@@ -81,17 +85,22 @@ function validate(node: unknown, depth = 0): Validator {
   }
 }
 
-export function structuredRequest(source: string) {
-  if (Buffer.byteLength(source, "utf8") > 16_384)
+export function structuredRequest(source: string): {
+  schema: Readonly<Record<string, unknown>>;
+  result(native: unknown, text?: string): string;
+} {
+  if (Buffer.byteLength(source, "utf8") > 16_384) {
     invalid("Schema exceeds 16 KiB");
+  }
   let schema: unknown;
   try {
     schema = JSON.parse(source);
   } catch {
     invalid("Schema must be valid JSON");
   }
-  if (!object(schema) || schema.type !== "object")
+  if (!object(schema) || schema.type !== "object") {
     invalid("The root schema must have type object");
+  }
   const matches = validate(schema);
   return {
     schema,
@@ -109,11 +118,12 @@ export function structuredRequest(source: string) {
           );
         }
       }
-      if (!matches(value))
+      if (!matches(value)) {
         throw new Refusal(
           "invalid_output",
           "The model did not return the requested JSON structure",
         );
+      }
       return JSON.stringify(value, null, 2);
     },
   };

@@ -28,7 +28,9 @@ export function answerInbox(host: ReturnType<typeof createHost>) {
     return found.map((item) => item.id);
   };
   host.call = (async (target: string, action: string, args?: unknown) => {
-    if (target !== "inbox") return undefined;
+    if (target !== "inbox") {
+      return undefined;
+    }
     const {
       ids = [],
       unread,
@@ -77,7 +79,9 @@ export function buttons(app: App): Rect[] {
   const out: Rect[] = [];
   for (let at = 0; ; at++) {
     const rect = app.layout(`role:button >> nth=${at}`);
-    if (!rect) return out;
+    if (!rect) {
+      return out;
+    }
     out.push(rect);
   }
 }

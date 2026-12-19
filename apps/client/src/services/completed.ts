@@ -9,8 +9,10 @@ const lit = signal<Record<string, boolean>>({});
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 
 /** `id` just came to be done: its row lights for a moment. */
-export function completed(id: string) {
-  if (reduceMotion()) return;
+export function completed(id: string): void {
+  if (reduceMotion()) {
+    return;
+  }
   lit.update((ids) => ({ ...ids, [id]: true }));
   clearTimeout(timers.get(id));
   timers.set(

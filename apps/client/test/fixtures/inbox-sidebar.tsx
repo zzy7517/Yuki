@@ -109,8 +109,9 @@ const conversations: ConversationSummary[] = [
 ];
 // Push the chat linked to inbox tasks below the fold to exercise navigation in a long list.
 if (many) {
-  for (let i = 1; i <= 30; i++)
+  for (let i = 1; i <= 30; i++) {
     conversations.push(chat("extra-" + i, "group", "Extra " + i, now + i));
+  }
 }
 const captainIdentity: CaptainIdentitySection = {
   agentId: "captain",
