@@ -799,3 +799,66 @@ test("Task #105 sequence: same-ID executor progress notes never hijack user/Lead
   expect(twoRuns.recipients.has("u1")).toBe(false);
   expect(twoRuns.recipients.get("u3")).toEqual(["xiaowan"]);
 });
+
+test("legacy progress and steers use the same running statuses outside the saved time window", () => {
+  for (const status of [
+    "working",
+    "waiting_for_input",
+    "stopping",
+    "done",
+  ] as const) {
+    for (const taskReport of [true, false]) {
+      const comment = (id: string, seq: number, agentId: string) =>
+        msg(id, {
+          seq,
+          author: "agent",
+          agentId,
+          rootMessageId: id,
+          createdAt: 100,
+        });
+      const run = comment("run", 1, "Ada");
+      const result = indexInserts([
+        { ...run, status, data: { taskRunId: "r", taskReport } },
+        comment("note", 2, "Ada"),
+        comment("steer", 3, "Bob"),
+      ]);
+      const executing = !taskReport && status !== "done";
+      expect(result.processProgress.has("run")).toBe(executing);
+      expect(result.processInserts.has("run")).toBe(executing);
+    }
+  }
+});
+
+test("legacy steering visits only its run and matching replies as history grows", () => {
+  const history: MessageView[] = [];
+  let reads = 0;
+  for (let i = 0; i < 100; i++) {
+    const id = "r" + i;
+    const seq = i * 2;
+    history.push(
+      msg(id, {
+        author: "agent",
+        agentId: "Ada",
+        rootMessageId: id,
+        seq,
+        data: { taskRunId: id },
+      }),
+      msg("s" + i, { seq: seq + 1, data: { into: id } }),
+    );
+  }
+  const measured = history.map((message) => ({
+    ...message,
+    get seq() {
+      reads++;
+      return message.seq;
+    },
+    get author() {
+      reads++;
+      return message.author;
+    },
+  }));
+  const result = indexInserts(measured);
+  expect(result.processInserts.size).toBe(100);
+  expect(result.processInserts.get("r99")?.[0]?.id).toBe("s99");
+  expect(reads).toBeLessThan(40 * history.length);
+});

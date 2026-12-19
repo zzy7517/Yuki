@@ -100,6 +100,48 @@ function savedSteerCount(message: MessageView): number {
   return count;
 }
 
+function isExecuting(reply: MessageView): boolean {
+  return (
+    reply.data.taskReport !== true &&
+    (reply.status === "working" ||
+      reply.status === "waiting_for_input" ||
+      reply.status === "stopping")
+  );
+}
+
+// In timeline order, each task reply starts a new window for legacy steer evidence.
+function taskSteerHistory(messages: MessageView[]) {
+  const maxJoinedSeqByReply = new Map<string, number>();
+  const explicitSteersByReply = new Map<string, number>();
+  let reply: MessageView | undefined;
+  for (const message of messages) {
+    if (isTaskRunReply(message)) {
+      reply = message;
+      continue;
+    }
+    if (!reply?.agentId || message.seq <= reply.seq || !canSteer(message))
+      continue;
+    const joined =
+      (joinedRepliesOf(message)[reply.agentId] === reply.id ||
+        stringList(message.data.joined).includes(reply.agentId)) &&
+      stringList(message.data.woke).length === 0;
+    const into = message.data.into;
+    if (joined) maxJoinedSeqByReply.set(reply.id, message.seq);
+    else if (
+      typeof into !== "string" ||
+      (into !== reply.id &&
+        into !== reply.replyToId &&
+        into !== reply.rootMessageId)
+    )
+      continue;
+    explicitSteersByReply.set(
+      reply.id,
+      (explicitSteersByReply.get(reply.id) ?? 0) + 1,
+    );
+  }
+  return { maxJoinedSeqByReply, explicitSteersByReply };
+}
+
 export function indexInserts(messages: MessageView[]) {
   const byId = new Map(messages.map((message) => [message.id, message]));
   const proposalByOpId = new Map<string, string>();
@@ -115,52 +157,8 @@ export function indexInserts(messages: MessageView[]) {
   const anchors = new Set(
     messages.filter(isAnchorCandidate).map((message) => message.id),
   );
-  // Precompute each task reply's span (until the next task reply) so mid-run progress notes
-  // and legacy comments written before host-side `data.joined` recording fold onto the right run.
-  const nextTaskReplySeq = new Map<string, number>();
-  let latestTaskReply: MessageView | undefined;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i]!;
-    if (isTaskRunReply(message)) {
-      nextTaskReplySeq.set(
-        message.id,
-        latestTaskReply ? latestTaskReply.seq : Infinity,
-      );
-      latestTaskReply = message;
-    }
-  }
-  const maxJoinedSeqByReply = new Map<string, number>();
-  const explicitSteersByReply = new Map<string, number>();
-  for (const reply of messages) {
-    if (!isTaskRunReply(reply) || !reply.agentId) continue;
-    const upper = nextTaskReplySeq.get(reply.id) ?? Infinity;
-    let maxJoinedSeq = -1;
-    let explicitCount = 0;
-    for (const other of messages) {
-      if (other.seq <= reply.seq || other.seq >= upper) continue;
-      if (!canSteer(other)) continue;
-      const joined = stringList(other.data.joined);
-      const joinedReplies = joinedRepliesOf(other);
-      const woke = stringList(other.data.woke);
-      if (
-        (joinedReplies[reply.agentId] === reply.id ||
-          joined.includes(reply.agentId)) &&
-        woke.length === 0
-      ) {
-        explicitCount += 1;
-        if (other.seq > maxJoinedSeq) maxJoinedSeq = other.seq;
-      } else if (
-        typeof other.data.into === "string" &&
-        (other.data.into === reply.id ||
-          other.data.into === reply.replyToId ||
-          other.data.into === reply.rootMessageId)
-      ) {
-        explicitCount += 1;
-      }
-    }
-    if (maxJoinedSeq > 0) maxJoinedSeqByReply.set(reply.id, maxJoinedSeq);
-    explicitSteersByReply.set(reply.id, explicitCount);
-  }
+  const { maxJoinedSeqByReply, explicitSteersByReply } =
+    taskSteerHistory(messages);
   const remainingLegacySteers = new Map<string, number>();
   const inferredAgents = new Map<string, string[]>();
   const resolveFoldTarget = (message: MessageView): string | undefined => {
@@ -269,11 +267,7 @@ export function indexInserts(messages: MessageView[]) {
     if (!isLegacyTaskComment(message) || !message.agentId) return undefined;
     const reply = lastTaskReplyByAgent.get(message.agentId);
     if (reply === undefined || reply.seq >= message.seq) return undefined;
-    const executing =
-      (reply.status === "working" ||
-        reply.status === "waiting_for_input" ||
-        reply.status === "stopping") &&
-      reply.data.taskReport !== true;
+    const executing = isExecuting(reply);
     const beforeLaterSteer =
       (maxJoinedSeqByReply.get(reply.id) ?? -1) > message.seq;
     const withinRunWindow =
@@ -331,11 +325,7 @@ export function indexInserts(messages: MessageView[]) {
       if (latest === undefined || reply.seq > latest.seq) latest = reply;
     }
     if (latest === undefined || !latest.agentId) return undefined;
-    const executing =
-      (latest.status === "working" ||
-        latest.status === "waiting_for_input" ||
-        latest.status === "stopping") &&
-      latest.data.taskReport !== true;
+    const executing = isExecuting(latest);
     const provenByLaterJoin =
       (maxJoinedSeqByReply.get(latest.id) ?? -1) > message.seq;
     let provenBySavedSteers = false;
@@ -426,6 +416,29 @@ export function indexInserts(messages: MessageView[]) {
     if (nextPrior) return next.seq > current.seq ? next : current;
     return next.seq < current.seq ? next : current;
   };
+  // A reply can be addressed directly or through its prompt. Resolve anchors only
+  // after folding, when all trigger and root rows have their final destinations.
+  const repliesByAnchor = new Map<string, MessageView[]>();
+  function addReply(anchor: string, reply: MessageView) {
+    const replies = repliesByAnchor.get(anchor) ?? [];
+    replies.push(reply);
+    repliesByAnchor.set(anchor, replies);
+  }
+  if (additions.size > 0) {
+    for (const reply of messages) {
+      if (
+        reply.author !== "agent" ||
+        reply.kind !== "message" ||
+        foldedProgress.has(reply.id) ||
+        (hasTaskRuns && isTaskCommentOnly(reply))
+      )
+        continue;
+      const anchor = resolveReplyAnchor(reply);
+      if (additions.has(anchor)) addReply(anchor, reply);
+      if (anchor !== reply.id && additions.has(reply.id))
+        addReply(reply.id, reply);
+    }
+  }
   for (const [anchorId, list] of additions) {
     const kept: MessageView[] = [];
     for (const insert of list) {
@@ -445,20 +458,10 @@ export function indexInserts(messages: MessageView[]) {
         }
       }
       if (chosen.size === 0) {
-        for (const reply of messages) {
-          if (
-            reply.id === insert.id ||
-            reply.author !== "agent" ||
-            reply.kind !== "message" ||
-            foldedProgress.has(reply.id)
-          )
-            continue;
-          if (hasTaskRuns && isTaskCommentOnly(reply)) continue;
+        for (const reply of repliesByAnchor.get(anchorId) ?? []) {
+          if (reply.id === insert.id) continue;
           if (agents !== undefined && !agents.includes(reply.agentId ?? ""))
             continue;
-          const anchored =
-            reply.id === anchorId || resolveReplyAnchor(reply) === anchorId;
-          if (!anchored) continue;
           const key = reply.agentId ?? reply.id;
           const current = chosen.get(key);
           chosen.set(
