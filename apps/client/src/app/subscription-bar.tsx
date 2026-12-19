@@ -46,6 +46,7 @@ const names = {
   cursor: "Cursor",
   codex: "Codex",
   claude: "Claude Code",
+  vibe: "Mistral Vibe",
 };
 const hour = 3600000;
 const timeoutMs = 40000;
@@ -110,6 +111,9 @@ function windowName(
   w: SubscriptionWindow,
 ) {
   if (source === "cursor") return uiText("subBilling");
+  if (source === "vibe") {
+    return `Vibe ${uiText("subBilling")}`;
+  }
   return pool.scope === "unknown" ? w.label : duration(w);
 }
 

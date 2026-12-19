@@ -28,6 +28,16 @@ test("the bottom strip separates both pools from independent accounts and refres
   await app.waitFor("text:Other Models");
   expect(app.texts()).toContain("3%");
 });
+test("Mistral Vibe shows the plan cycle and refreshes only its own budget", async () => {
+  const app = await workspace(1440);
+  await app.waitFor("text:Vibe Billing cycle");
+  await app.press("text:36%");
+  await app.waitFor("text:Mistral Vibe");
+  await app.press("label:Refresh subscription usage");
+  await app.waitFor("text:39%");
+  expect(app.texts()).toContain("42%");
+  expect(app.texts()).not.toContain("45%");
+});
 test("switching chats and tasks on one machine keeps the same subscription", async () => {
   const app = await open("./fixtures/leader-workspace.tsx", {
     platform: "web",

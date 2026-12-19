@@ -729,18 +729,24 @@ function Fixture(props: { skin: PaletteId }) {
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
     if (target === "subscription" && quota) {
-      if (
-        (args.force && args.source === "antigravity") ||
-        action === "setMagpie"
-      ) {
-        quota = allowances(
-          primary,
-          action === "setMagpie"
-            ? args.enabled === true
-            : quota.useMagpie === true,
-          !!args.force,
-        );
+      if (action === "setMagpie") {
+        quota = allowances(primary, args.enabled === true, false);
         sync();
+      } else if (args.force) {
+        const updated = allowances(
+          primary,
+          quota.useMagpie === true,
+          true,
+        ).readings.find((r) => r.source === args.source);
+        if (updated) {
+          quota = {
+            ...quota,
+            readings: quota.readings.map((r) =>
+              r.source === args.source ? updated : r,
+            ),
+          };
+          sync();
+        }
       }
       return quota as T;
     }

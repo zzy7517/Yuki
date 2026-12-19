@@ -2,8 +2,8 @@
  * The `subscription` target: what each machine's own clients say is left of their plans, kept here
  * so a page never asks a vendor on a repaint.
  *
- * Four sources (`subscription-usage.ts` in `@eta/client-contracts`): Antigravity, Cursor, Codex and
- * Claude Code. Each is read on the machine that holds its sign-in — this host's own, or the remote
+ * Five sources (`subscription-usage.ts` in `@eta/client-contracts`): Antigravity, Cursor, Codex,
+ * Claude Code and Mistral Vibe. Each is read on the machine that holds its sign-in — this host's own, or the remote
  * program's on an SSH host — so neither machine's credentials are ever used for the other, and a
  * reading of one machine is never served for another (the cache is keyed by both).
  *
@@ -123,7 +123,7 @@ export class SubscriptionUsage {
   }
 
   /**
-   * Ask one machine's sources again — the one named, or all four. `force` crosses the time a
+   * Ask one machine's sources again — the one named, or all five. `force` crosses the time a
    * reading stands, and not the floor between two asks.
    */
   async refresh(args: {
@@ -349,7 +349,12 @@ export class SubscriptionUsage {
       );
       const at = this.#now();
       if (read.kind === "failed") {
-        return failed(source, read.reason, at, previous);
+        return failed(
+          source,
+          read.reason,
+          at,
+          read.discardPrevious ? undefined : previous,
+        );
       }
       const reading = subscriptionReadingOf(source, read, at);
       // An empty response from an available reader isn't a sign-out.

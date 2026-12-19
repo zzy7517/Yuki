@@ -106,6 +106,10 @@ export function projectMagpie(cache: unknown, now: number): MagpieCards {
   const result: MagpieCards = {};
   const entries = Object.values(fields(cache)).map(fields);
   for (const source of SUBSCRIPTION_SOURCES) {
+    // Vibe's allowance comes from its native billing API only.
+    if (source === "vibe") {
+      continue;
+    }
     const matching = entries.filter(
       (e) =>
         fields(e.quota).provider ===

@@ -1,5 +1,5 @@
 /*
- * The `subscription` target: the four sources of a machine read where their sign-ins are, kept so a
+ * The `subscription` target: the five sources of a machine read where their sign-ins are, kept so a
  * page never asks a vendor on a repaint. The answers here are redacted shapes of what the runtimes
  * themselves report — Antigravity's two model groups, Cursor's two pools, Codex's and Claude's
  * windows — and no reading is a real account's.
@@ -299,6 +299,7 @@ describe("the cache a machine's readings are kept in", () => {
       "idle",
       "idle",
       "idle",
+      "idle",
     ]);
     expect(machines[0]?.readings.every((one) => one.pools.length === 0)).toBe(
       true,
@@ -377,7 +378,7 @@ describe("the cache a machine's readings are kept in", () => {
       now = NOW + minutes * 60_000;
       view = await refresh();
       const polls = Math.floor(minutes / 10);
-      expect(asks).toHaveLength(4 * (polls + 1));
+      expect(asks).toHaveLength(5 * (polls + 1));
       expect(readingOf(view, "cursor").sampledAt).toBe(NOW + polls * 600_000);
       if (polls === 1 || polls === 2) {
         expect(readingOf(view, "claude")).toMatchObject({
@@ -458,6 +459,23 @@ describe("the cache a machine's readings are kept in", () => {
     for (const source of ["claude", "codex"] as const) {
       expect(readingOf(restoredFile, source).pools).toEqual([]);
     }
+  });
+
+  it("drops the Vibe budget when a different sign-in fails its first read", async () => {
+    let now = NOW;
+    const { route } = routeOf({
+      vibe: async () =>
+        now === NOW
+          ? available([window("Vibe Code", 0.36)])
+          : { kind: "failed", reason: "timeout", discardPrevious: true },
+    });
+    const usage = new SubscriptionUsage(route, { now: () => now });
+    const args = { machineId: "this-machine", source: "vibe" } as const;
+    expect(readingOf(await usage.refresh(args), "vibe").sampledAt).toBe(NOW);
+    now += 600_000;
+    const reading = readingOf(await usage.refresh(args), "vibe");
+    expect(reading.pools).toEqual([]);
+    expect(reading.sampledAt).toBeUndefined();
   });
 
   it("asks one source once while it is being asked, however many ask", async () => {
@@ -734,8 +752,9 @@ describe("the subscription target on the wire", () => {
         section<SubscriptionMachine[]>(world.client, "subscription", "list") ??
         [];
       expect(machines).toHaveLength(1);
-      // Nothing has been asked yet: four sources, and none of them a reading of 0.
+      // Nothing has been asked yet: five sources, and none of them a reading of 0.
       expect(machines[0]?.readings.map((one) => one.status)).toEqual([
+        "idle",
         "idle",
         "idle",
         "idle",
@@ -761,8 +780,13 @@ describe("the subscription target on the wire", () => {
         "five_hour",
         "seven_day",
       ]);
-      // The other three are not offered by this host's registry: nothing to ask, not nothing used.
-      for (const source of ["antigravity", "cursor", "codex"] as const) {
+      // The other four are not offered by this host's registry: nothing to ask, not nothing used.
+      for (const source of [
+        "antigravity",
+        "cursor",
+        "codex",
+        "vibe",
+      ] as const) {
         expect(readingOf(asked, source)).toMatchObject({
           status: "unavailable",
           reason: "usage_unsupported",
