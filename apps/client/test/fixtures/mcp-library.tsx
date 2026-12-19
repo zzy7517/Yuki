@@ -21,10 +21,9 @@ import {
 } from "nsh";
 import { Workspace } from "../../src/app/workspace";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { palette, Palette, Screen } from "../../src/components";
+import { palette, Fonts, Palette, Screen } from "../../src/components";
 import type { Layout } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
-import { WindowTheme } from "../../src/components/window-style";
 import { McpSettings } from "../../src/pages/settings/mcp/server-list";
 import { createHost, Host } from "../../src/services/host";
 
@@ -498,7 +497,7 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
     const noop = () => {};
     return (
       <Palette.Provider value={c}>
-        <WindowTheme paletteId={paletteId} fonts={fonts}>
+        <Fonts.Provider value={fonts}>
           <Screen.Provider value={layout}>
             <Host.Provider value={host}>
               <If
@@ -532,7 +531,7 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
               <NotificationHost />
             </Host.Provider>
           </Screen.Provider>
-        </WindowTheme>
+        </Fonts.Provider>
       </Palette.Provider>
     );
   }

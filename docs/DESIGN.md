@@ -1,7 +1,7 @@
 # Yuki 客户端设计文档
 
 > **读取时机**：新增或修改客户端的任何界面、组件、布局、样式、动效或界面文案之前；改
-> `tokens.ts`、`theme.ts`、`palettes.ts`、`built-in-palettes.ts` 之前；改
+> `tokens.ts`、`theme.ts`、`palettes.ts` 之前；改
 > `apps/client/lint/ast-grep/rules/` 之前；评审
 > 别人改的一屏之前。
 > **适用路径**：`apps/client/src/**`（`components/`、`ui/`、`navigation/`、`pages/`、`i18n/`）、
@@ -45,7 +45,7 @@
 | 新页面、改壳、改导航               | `app/workspace.tsx`、`navigation/`；页面只管自己的内容                                                                           | §11           |
 | 界面文案、术语                     | `i18n/messages/*.ts` 的 `[en, zh]` 元组                                                                                          | §13、§14      |
 | 取一个数（颜色、间距、字号、圆角） | `components/tokens.ts`、`components/theme.ts`                                                                                    | §3 到 §8、§15 |
-| 改主题、主题的推导                 | `components/theme.ts`、`components/palettes.ts`、`built-in-palettes.ts`                                                          | §3            |
+| 改主题、主题的推导                 | `components/theme.ts`、`components/palettes.ts`                                                                                  | §3            |
 | 自己的主题：导入、导出、存本机     | `components/local-themes.ts`（主题只是数据）；外观页的主题卡在 `pages/settings/appearance.tsx`，小窗口在 `theme-preview.tsx`     | §3            |
 | 亮暗两套                           | 新颜色写进主题支持的每种模式，或由主题推出来                                                                                     | §3            |
 | 动效                               | `components/motion.ts` 的 `motion`，处处尊重 `reduceMotion()`                                                                    | §12           |
@@ -93,7 +93,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 3. 颜色
 
-默认的黑白主题用 `components/theme.ts` 的 `light` 和 `dark`，Windows XP 和 Windows 98 在 `components/built-in-palettes.ts`，桌面窗口自绘的标题栏和立体边线在 `components/window-style.tsx`。一个名字一对值、组件只说名字（`c().ink`、`tone="muted"`）。**必须**：组件里不写十六进制、`rgb()`，也不在 token 后面拼透明度（`${c().warning}1f`），要就加进两套里（§15 的 `design-color` 拦这个）。下表的值取自 `theme.ts`，改了那里这份表就旧了，以代码为准。
+默认的黑白主题用 `components/theme.ts` 的 `light` 和 `dark`，本地主题经 `components/palettes.ts` 的 `ofSet` 映射到相同的颜色角色。一个名字一对值、组件只说名字（`c().ink`、`tone="muted"`）。**必须**：组件里不写十六进制、`rgb()`，也不在 token 后面拼透明度（`${c().warning}1f`），要就加进两套里（§15 的 `design-color` 拦这个）。下表的值取自 `theme.ts`，改了那里这份表就旧了，以代码为准。
 
 | 名字                                                                | 用在哪                                                                                                                     | 亮                                              | 暗                                              |
 | ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- | ----------------------------------------------- |
@@ -130,9 +130,13 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - **主按钮一屏一个。** 它是这条路上唯一的肯定动作，底是 `brand`；这个底不拿去做装饰、悬停或次要动作。`button` 与它同色值，留给两件事：主题文件里的 `mauve` 读回来落在它上面，外观页的小窗口拿它画发送的那颗点。
 - **两套同时成立。** 新颜色在 `light` 和 `dark` 里都要能读；一个颜色的填充（`*Fill`）是它的 15% 混进底色（`palettes.ts` 的 `mix`），不是另挑一个色值。
 - **按主题支持的模式验收。** 通用界面要在默认主题下检查亮暗两套，单色模式主题只验它提供的那套；「复用了已有的颜色」不等于「两套都验过」。
-- **底色和状态色分开。** 黑白主题的页面、侧栏和边框用中性灰；经典窗口可用有色标题栏和立体边线，四种状态色的含义不变。
+- **底色和状态色分开。** 黑白主题的页面、侧栏和边框用中性灰，四种状态色的含义不变。
 
-**主题**（`components/palettes.ts`）：内置黑白（`default`）、Windows XP（`xp`）、Windows 98（`win98`）。黑白可选跟随系统、浅色或深色；XP 和 98 仅浅色。单模式主题只显示支持的模式，切回双模式时恢复原偏好。下方的小窗口按实际可用的模式预览标题栏、侧栏、聊天区和输入框。经典主题从 `ThemeColors` 的 19 个角色推导配色，再为输入框、边框和按钮文字补充专用颜色。每个支持的模式都过同一组对比度（`test/palettes.test.tsx`）：正文对页和外壳 7:1，说明对页、外壳、选中行 4.5:1，faint 对页 3:1，四个状态色对页 4.5:1，主按钮的字对底 4.5:1（悬停和按下时也一样），品牌色对选中行 3:1。用户自己的主题也用 `ThemeColors` 写，走同一个 `ofSet`。随客户端一起的 Catppuccin 和七套编辑器主题（Dracula、Nord、Gruvbox、Tokyo Night、Solarized、Rosé Pine、One）在 2026-12-11 撤掉了，那个包只剩角色表（§17）。**必须**：皮肤只改长相，不改内容。`classic(skin())` 的分支只许换样式（颜色、字体、边线、间距、图形），不许换画什么、按什么分组、什么顺序；内容的决定只有一份，各套皮肤共用（`test/chat-list-skins.test.tsx` 守住聊天列表这一条）。
+**主题**（[`components/palettes.ts`](../apps/client/src/components/palettes.ts)）：内置主题只有黑白（`default`），可选跟随系统、浅色或深色。外观页先显示黑白，再显示用户导入的主题。预览按实际可用的模式绘制标题栏、侧栏、聊天区和输入框。单模式主题只显示支持的模式，切回双模式时恢复原偏好。换主题只改配色，组件共用同一套布局、内容和交互。聊天列表的分组和顺序见 [chat-list-skins.test.tsx](../apps/client/test/chat-list-skins.test.tsx)。
+
+启动时 [`storedPalette`](../apps/client/src/app/appearance-preferences.ts) 保留 `local:` 开头的主题 ID，其余值都按黑白显示。已移除的主题（包括 `win98`、`xp`）也走这条规则。读取时不改写原值，不改变明暗模式、字体或聊天偏好。用户下次选择主题时才保存新 ID。启动和重载用例见 [appearance.test.tsx](../apps/client/test/appearance.test.tsx)。
+
+默认主题的亮暗两套都要通过对比度检查（[palettes.test.tsx](../apps/client/test/palettes.test.tsx)）：正文对页和外壳 7:1，说明对页、外壳、选中行 4.5:1，faint 对页 3:1，四个状态色对页 4.5:1，主按钮的字对底 4.5:1（悬停和按下时也一样），品牌色对选中行 3:1。
 
 **自己的主题**（`components/local-themes.ts`，id 是 `local:<id>`）：一份主题文件（`{ name, light, dark }`，每套是 `ThemeColors` 的 19 个角色的 `#rrggbb`，不是的就拒绝并说原因）经系统的文件选择器导入，存在本机（`Storage`，不进主机），和内置主题一样推出整张表；亮暗至少有一套，只有一套时卡片上写明「仅浅色 / 仅深色」。内置的和自己的都能导出（复制文件内容，或分享），自己的能删除（toast 里 5 秒内可撤销；正被选用的删掉以后回到默认主题）。主题只是数据，没有代码，以后别的设备和智能体做出来的主题都走这一条（§17）。
 
@@ -140,9 +144,9 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 侧栏、标题、消息、输入框共用比例字体 Geist（400、500、600）。行内代码、代码块、分支、路径、diff 行号、工作区编辑器和命令输出使用 JetBrains Mono（400、700）。两族共约 325 KB，均为仓库已有的 OFL 字体，来源见 [VENDORED.md](../VENDORED.md)。[同一段对话的改前改后截图和选型依据](design/fonts/README.md)。
 
-外观设置分别保存界面和等宽字体。由 `components/window-style.tsx` 的 `WindowTheme` 选择界面首选项，再由 `components/theme.ts` 统一补齐两条字体栈。缺字按字形回退。
+外观设置分别保存界面和等宽字体。`App.tsx` 通过 `Fonts.Provider` 传递用户偏好，`components/theme.ts` 统一补齐两条字体栈。缺字按字形回退。
 
-- 界面首选用户指定的字体。未指定时，XP 先用 Tahoma，98 先用 MS Sans Serif。接着依次尝试 Geist、`-apple-system`、BlinkMacSystemFont、Segoe UI、Roboto、系统中文、`system-ui`、`sans-serif`。
+- 界面首选用户指定的字体。未指定时，依次尝试 Geist、`-apple-system`、BlinkMacSystemFont、Segoe UI、Roboto、系统中文、`system-ui`、`sans-serif`。
 - 等宽依次尝试用户指定的等宽字体、JetBrains Mono、`ui-monospace`、Cascadia Mono、SF Mono、Menlo、Consolas、Liberation Mono、DejaVu Sans Mono、Noto Sans Mono、系统中文、`monospace`。保留 JetBrains Mono 的代码连字。
 - 两处的系统中文顺序都是 PingFang SC、Hiragino Sans GB、Microsoft YaHei、Noto Sans CJK SC、Noto Sans SC、Source Han Sans SC。emoji 由平台补字，图标仍用原来的图形资源。嵌入的 widget 只收到字体栈，依赖本机安装的字体。
 
@@ -198,7 +202,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 **必须**：行和表头不带圆角，一个角说「这浮在页面上」，行没有浮；贴边的东西（手机的抽屉、平板的侧抽屉、手机上整页的设置）不带圆角，它们没有角。**必须**：只有 `MenuFrame`（`components/menu.tsx`，`ActionMenu` 和各页自己的菜单都建在它上面）和 `Modal` 自己给手机抽屉留直角，别处不写 `borderRadius: 0`。不是抽屉的菜单，角（`lg`）和阴影（`shadow.popover`）由 `MenuFrame` 给，调用处不各写一遍，所以没有一个菜单是直角的或贴在页面上的。
 
-经典窗口（XP、98）的角由皮肤定，不由这把梯子定：原语和 2026-12-12 那一轮上梯子的盒子不直接读 `radius`，写 `corner(skin(), "md")`（`components/window-style.tsx`）。98 一律直角；XP 只有 `md` 和 `pill` 留一个 `sm` 的角，其余直角；黑白拿到的就是表里的值。**必须**：新加的角也这样写，不然切到 98 会冒出一个圆角。
+组件直接使用 `tokens.ts` 的 `radius`，例如控件写 `radius.md`，状态点写 `radius.pill`。
 
 ## 8. 层级
 
@@ -215,13 +219,11 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 **必须**：按下去的控件抬一缕，填进去的框是平的：`Field` 和下拉的框不带阴影；选中的按钮是按进去的，也不带；`ghost` 没有盒子，没东西可抬。**必须**：调用处不自己拼阴影，只读这把梯子；菜单的那一档由 `MenuFrame` 给（§7）。主按钮的面上另有一层光（`tokens.ts` 的 `sheen`，盖在底色上的一道 `backgroundImage`：上沿一抹白，过半就没了，底边一丝暗）。它只用黑和白的透明度，所以落在任何一套主题的品牌色上都成立，不带新的色相，也不算品牌色的第四处（§3）。
 
-经典窗口不走这把梯子的下两档：XP 和 98 的按钮、分段切换有自己的面（`buttonFace` 的渐变和立体边线），所以不带 `control`、`primary`，主按钮也没有 `sheen`；聊天的输入框和提问的卡不带 `shadow.card`。98 的菜单、浮层、下拉和对话框不带软阴影，靠立体边线站出来；XP 的照带。
-
 值已经是 `boxShadow` 要的那一列，调用处不再包一层数组。亮色是很淡的石板色；暗色的底近乎全黑，那样的影子几乎看不见，所以暗色是更深的贴边黑影加远层黑影，抬升还能读出来。调用处写 `shadow()`，换主题时重画。
 
 `layer` 说谁盖过谁：`sticky` 10（吸顶的条）、`island` 40（顶上那行状态，盖过所有页面和推进来的页，在对话框的幕下面）、`modal` 100（对话框和它的幕）、`toast` 1000；一个组件内部的顺序（1、2、3）是它自己的。
 
-**滚动条是应用自己画的**，不是系统的那一条（`components/scrollbar.ts` 的 `scrollbarTheme`；`App.tsx` 在根上用 `Scrollbar.setTheme` 设一次，换主题、换亮暗时重设）：一条 `pill` 的滑块（98 是直角，XP 是 `sm`，同 §7 的 `corner`），颜色是 `faint`（色表里最轻的记号，跟着每一套主题走；线色 `strong` 压在 `canvas` 和 `surface` 上不到 2:1，滚的时候找不到），6 宽、离边 2（`tokens.ts` 的 `scrollbar`），槽没有底色。滚的时候才出来，停下 `motion.scrollbar.idle` 以后淡出；滑块最短 32，内容再长也抓得住。**必须**：不给某一个滚动区另画一条；不要滚动条的地方照旧写 `scrollbar={false}`。
+**滚动条是应用自己画的**，不是系统的那一条（`components/scrollbar.ts` 的 `scrollbarTheme`；`App.tsx` 在根上用 `Scrollbar.setTheme` 设一次，换主题、换亮暗时重设）：一条 `pill` 的滑块，颜色是 `faint`（色表里最轻的记号，跟着每一套主题走；线色 `strong` 压在 `canvas` 和 `surface` 上不到 2:1，滚的时候找不到），6 宽、离边 2（`tokens.ts` 的 `scrollbar`），槽没有底色。滚的时候才出来，停下 `motion.scrollbar.idle` 以后淡出；滑块最短 32，内容再长也抓得住。**必须**：不给某一个滚动区另画一条；不要滚动条的地方照旧写 `scrollbar={false}`。
 
 ## 9. 状态标记
 
@@ -306,7 +308,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 
 ## 11. 三种布局的壳
 
-一个客户端，按窗口宽度选画法（`App.tsx`）：不到 600 是手机，不到 1200 是平板，再宽是桌面。`Screen` context 把它告诉每一处，字阶和菜单跟着变（§5、§12）。**必须**：一个新界面三种都成立，不是三种各写一份。
+一个客户端，按窗口宽度选画法（`App.tsx`）：不到 600 是手机，不到 1200 是平板，再宽是桌面。`Screen` context 把它告诉每一处，字阶和菜单跟着变（§5、§12）。**必须**：一个新界面三种都成立，不是三种各写一份。 Windows 和 Linux 无边框桌面窗口由 [`WindowCaption`](../apps/client/src/ui/window-caption.tsx) 绘制标题栏和窗口按钮。macOS 使用系统窗口按钮，Web 和手机布局没有独立窗口标题栏。
 
 |            | 桌面                                  | 平板                                  | 手机                                         |
 | ---------- | ------------------------------------- | ------------------------------------- | -------------------------------------------- |
@@ -551,6 +553,8 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - 搜不到东西的空状态只有一个按钮（§13）：项目页同时有搜索词、筛选和范围时，先给「清除搜索」，清了以后才给下一个（筛选、范围的控件一直在工具栏里）。
 
 ## 17. 决定记录
+
+**2026-12-19 · 移除 Windows 98 和 Windows XP 皮肤。** 旧配置回退规则见 §3。以下历史记录中的皮肤适配要求已失效。
 
 **2026-12-18 · 界面与代码重新分用两族字体。** 界面与正文用 Geist，机器文本保留 JetBrains Mono。沿用 12 月 17 日的深色抗锯齿规则和两项字体偏好，见 §4 和[截图对照](design/fonts/README.md)。
 

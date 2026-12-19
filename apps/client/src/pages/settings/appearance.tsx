@@ -1,11 +1,12 @@
 import type { LocalTheme } from "../../components/local-themes";
-import type { BuiltInPaletteId, PaletteId } from "../../components/palettes";
+import type { PaletteId } from "../../components/palettes";
 import { colorScheme, effect, signal, View } from "nsh";
 import {
   ActionItem,
   ActionMenu,
   Button,
   Field,
+  Fonts,
   grow,
   Label,
   palette,
@@ -21,7 +22,7 @@ import {
   removeLocalTheme,
   themeFile,
 } from "../../components/local-themes";
-import { onlyMode, paletteIds } from "../../components/palettes";
+import { onlyMode } from "../../components/palettes";
 import { showToast, undoMs } from "../../components/toast";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { control, icon, space } from "../../components/tokens";
@@ -39,11 +40,6 @@ import {
   SettingTitle,
 } from "../../ui";
 import { pickThemeFile, rolesOf } from "./theme-file";
-import {
-  FontPreferences,
-  Skin,
-  windowFont,
-} from "../../components/window-style";
 import { ThemeTile } from "./theme-preview";
 
 const themeLabels = {
@@ -59,11 +55,6 @@ const widthLabels = {
   wide: "full",
 } as const;
 export type ChatWidth = keyof typeof widthLabels;
-const paletteLabels = {
-  default: "paletteMono",
-  xp: "paletteXp",
-  win98: "paletteWin98",
-} as const;
 /** A font's field: a font's name is short, and the line under its name wants the rest. */
 const fontFieldWidth = 144;
 /** How tall the box holding an exported theme's file is, to scroll in. */
@@ -119,8 +110,8 @@ function FontRow(props: {
   onFonts: AppearanceProps["onFonts"];
 }) {
   const text = useText();
-  const fonts = FontPreferences();
-  const skin = Skin();
+  const fonts = Fonts();
+
   const name = () => fonts()[props.kind];
   const draft = signal(name());
   const invalid = signal(false);
@@ -148,11 +139,7 @@ function FontRow(props: {
     >
       <Field
         label={title()}
-        placeholder={
-          mono()
-            ? text("shippedMonoFont")
-            : (windowFont(skin()) ?? text("shippedFont"))
-        }
+        placeholder={mono() ? text("shippedMonoFont") : text("shippedFont")}
         value={draft()}
         maxLength={128}
         invalid={invalid()}
@@ -208,15 +195,9 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
   const chosenFile = (): LocalTheme =>
     localTheme(props.paletteId) ?? {
       id: "local-export",
-      name: text(paletteLabels[props.paletteId as BuiltInPaletteId]),
-      light:
-        fixedMode() === "dark"
-          ? undefined
-          : rolesOf(palette("light", props.paletteId)),
-      dark:
-        fixedMode() === "light"
-          ? undefined
-          : rolesOf(palette("dark", props.paletteId)),
+      name: text("paletteMono"),
+      light: rolesOf(palette("light")),
+      dark: rolesOf(palette("dark")),
     };
   async function importTheme() {
     const read = await pickThemeFile();
@@ -251,16 +232,16 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
   }
   const mode = () => (props.theme === "system" ? colorScheme() : props.theme);
   const tiles = () => {
-    const built = paletteIds.map((id) => (
+    const built = (
       <ThemeTile
-        label={text(paletteLabels[id])}
-        id={id}
+        label={text("paletteMono")}
+        id="default"
         mode={mode()}
-        selected={props.paletteId === id}
+        selected={props.paletteId === "default"}
         phone={phone}
-        onPress={() => props.onPalette(id)}
+        onPress={() => props.onPalette("default")}
       />
-    ));
+    );
     const own = localThemes().map((theme) => (
       <ThemeTile
         label={theme.name}
@@ -273,7 +254,7 @@ export function Appearance(props: AppearanceProps & { phone: boolean }) {
         onRemove={() => removeTheme(theme)}
       />
     ));
-    return [...built, ...own];
+    return [built, ...own];
   };
   return (
     <SmoothScroll style={grow} scrollbar={false}>

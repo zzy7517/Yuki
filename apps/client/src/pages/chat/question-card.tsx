@@ -5,8 +5,14 @@ import { canHover, touchSlop } from "../../components/menu";
 import { motion, curve } from "../../components/motion";
 import { shownWhile } from "../../components/pending";
 import { Spinner } from "../../components/spinner";
-import { classic, corner, Skin } from "../../components/window-style";
-import { control, icon, opacity, shadow, space } from "../../components/tokens";
+import {
+  control,
+  icon,
+  opacity,
+  radius,
+  shadow,
+  space,
+} from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 
@@ -43,7 +49,6 @@ export function Choice(props: {
   busy?: boolean;
   onPress: () => void;
 }) {
-  const skin = Skin();
   const c = colors();
   const interactive = () => !props.disabled && !props.busy;
   const waiting = shownWhile(() => !!props.busy);
@@ -82,7 +87,7 @@ export function Choice(props: {
             ? c().border
             : c().strong,
         // A control's box, as a button's (DESIGN §7).
-        borderRadius: corner(skin(), "md"),
+        borderRadius: radius.md,
         backgroundColor: props.selected ? c().ink : "transparent",
         opacity: props.disabled ? opacity.disabled : 1,
         cursor: interactive() ? "pointer" : "default",
@@ -136,7 +141,6 @@ export function QuestionFrame(props: {
   agentId: string | null;
   children: JSX.Element;
 }) {
-  const skin = Skin();
   const c = colors();
   const host = useHost();
   const name = () => host.agent(props.agentId)?.name ?? uiText("agent");
@@ -148,9 +152,9 @@ export function QuestionFrame(props: {
         borderColor: c().strong,
         // A card on the page, as the composer's box under it is (DESIGN §7, §8); its corner
         // cuts the header band.
-        borderRadius: corner(skin(), "lg"),
+        borderRadius: radius.lg,
         overflow: "hidden",
-        boxShadow: classic(skin()) ? undefined : shadow().card,
+        boxShadow: shadow().card,
         // A jump from the strip above the transcript lights the card up for a moment.
         backgroundColor: questionLit(props.id) ? c().warningFill : c().canvas,
         transitionProperty: "background-color",

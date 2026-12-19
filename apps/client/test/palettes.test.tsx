@@ -3,14 +3,22 @@ import { expect, test } from "nsh/test";
 import { storedPalette } from "../src/app/appearance-preferences";
 import { onlyMode, paletteIds } from "../src/components/palettes";
 import { palette, textSmoothing } from "../src/components/theme";
-import { captionControls, captionStyle } from "../src/components/window-style";
 
 const modes = ["light", "dark"] as const;
 
-test("Appearance offers just the neutral default and the two classic windows", () => {
-  expect([...paletteIds]).toEqual(["default", "xp", "win98"]);
+test("Appearance offers just the neutral default", () => {
+  expect([...paletteIds]).toEqual(["default"]);
   for (const id of paletteIds) expect(storedPalette(id)).toBe(id);
-  for (const retired of ["mono", "ironfire", "dusk", "vercel", "unknown", null])
+  for (const retired of [
+    "win98",
+    "xp",
+    "mono",
+    "ironfire",
+    "dusk",
+    "vercel",
+    "unknown",
+    null,
+  ])
     expect(storedPalette(retired)).toBe("default");
   expect(storedPalette("local:local-paper")).toBe("local:local-paper");
 });
@@ -81,23 +89,6 @@ function contrast(a: string, b: string) {
   return (light + 0.05) / (dark + 0.05);
 }
 
-test("classic caption focus, hovered icons and their hints keep contrast", () => {
-  for (const id of ["xp", "win98"] as const) {
-    const c = palette("light", id);
-    const bar = String(captionStyle(id, c).backgroundColor);
-    for (const close of [false, true]) {
-      const controls = captionControls(id, c, close);
-      expect(contrast(controls.ring, bar)).toBeGreaterThanOrEqual(3);
-      expect(
-        contrast(controls.buttonInk, controls.selected),
-      ).toBeGreaterThanOrEqual(3);
-      expect(contrast(controls.canvas, controls.ink)).toBeGreaterThanOrEqual(
-        4.5,
-      );
-    }
-  }
-});
-
 test("every palette reads, in both modes: its text, its four states and its brand", () => {
   // What docs/DESIGN.md §3 holds a palette to. The brand is held to it where it is drawn: the
   // ground of the primary button and of an unread count with the button's ink on it (the same
@@ -147,27 +138,8 @@ test("every palette reads, in both modes: its text, its four states and its bran
   expect(failing).toEqual([]);
 });
 
-test("only Mono switches colors; classic windows always draw the full light palette", () => {
+test("Mono follows both color modes", () => {
   expect(onlyMode("default")).toBe(undefined);
-  for (const id of ["xp", "win98"] as const) {
-    expect(onlyMode(id)).toBe("light");
-    expect(palette("dark", id)).toEqual(palette("light", id));
-  }
   for (const role of ["canvas", "surface", "ink"] as const)
     expect(palette("light")[role]).not.toBe(palette("dark")[role]);
-});
-
-test("each palette is drawn apart from the others", () => {
-  for (const mode of modes) {
-    const drawn = paletteIds.map((id) => ({ id, c: palette(mode, id) }));
-    for (const { id, c } of drawn) {
-      for (const { id: rest, c: r } of drawn) {
-        if (rest === id) continue;
-        const same = (
-          ["canvas", "surface", "selected", "ink", "brand"] as const
-        ).every((role) => r[role].toLowerCase() === c[role].toLowerCase());
-        expect([id, rest, same]).toEqual([id, rest, false]);
-      }
-    }
-  }
 });

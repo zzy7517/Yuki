@@ -8,9 +8,8 @@ import type {
 import type { Layout } from "../../src/components";
 import { colorScheme, mount, signal, Storage, View } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { palette, Palette, Screen } from "../../src/components";
+import { palette, Fonts, Palette, Screen } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
-import { WindowTheme } from "../../src/components/window-style";
 import { ChatList } from "../../src/navigation/chat-list";
 import { createHost, Host } from "../../src/services/host";
 import { answerArchives, list } from "./group-sort-groups";
@@ -258,7 +257,7 @@ void Promise.all([
     const c = () => palette(colorScheme(), paletteId());
     return (
       <Palette.Provider value={c}>
-        <WindowTheme paletteId={paletteId} fonts={fonts}>
+        <Fonts.Provider value={fonts}>
           <Screen.Provider value={() => resolvedLayout}>
             <Host.Provider value={host}>
               <View style={{ flex: 1 }}>
@@ -280,7 +279,7 @@ void Promise.all([
               <NotificationHost />
             </Host.Provider>
           </Screen.Provider>
-        </WindowTheme>
+        </Fonts.Provider>
       </Palette.Provider>
     );
   }

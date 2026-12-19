@@ -1,4 +1,3 @@
-import { corner, Skin } from "../../components/window-style";
 import type { ConversationResults } from "@eta/client-contracts";
 import { Scroll, signal, View } from "nsh";
 import { Button, colors, Icon, Label, row } from "../../components";
@@ -7,7 +6,14 @@ import { hint } from "../../components/controls";
 import { shownWhile } from "../../components/pending";
 import { Spinner } from "../../components/spinner";
 import { StatusDot } from "../../components/status-dot";
-import { avatar, control, icon, space, weight } from "../../components/tokens";
+import {
+  avatar,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { openChat } from "../../services/chat-opener";
 import { useHost } from "../../services/host";
@@ -18,7 +24,6 @@ function StopMemberReply(props: {
   messageId: string;
   name: string;
 }) {
-  const skin = Skin();
   const host = useHost();
   const c = colors();
   const pending = signal(false);
@@ -50,7 +55,7 @@ function StopMemberReply(props: {
         height: control.sm,
         borderWidth: 1,
         borderColor: c().strong,
-        borderRadius: corner(skin(), "sm"),
+        borderRadius: radius.sm,
         backgroundColor: c().canvas,
         cursor: "pointer",
       }}
@@ -86,7 +91,6 @@ export function ComposerRecipients(props: {
   onToggleRecipient: (agentId: string) => void;
   conversationId: string;
 }) {
-  const skin = Skin();
   const c = colors();
   const expanded = signal(false);
   const collapsed = () =>
@@ -172,7 +176,7 @@ export function ComposerRecipients(props: {
                   borderWidth: 1,
                   borderColor: c().border,
                   // A chip here is a control's box (DESIGN §7), its tick box a checkbox's.
-                  borderRadius: corner(skin(), "md"),
+                  borderRadius: radius.md,
                   cursor: "pointer",
                 }}
               >
@@ -184,7 +188,7 @@ export function ComposerRecipients(props: {
                     height: icon.md,
                     borderWidth: 1,
                     borderColor: c().strong,
-                    borderRadius: corner(skin(), "sm"),
+                    borderRadius: radius.sm,
                     backgroundColor: c().canvas,
                   }}
                 >
@@ -221,7 +225,7 @@ export function ComposerRecipients(props: {
                       flexShrink: 0,
                       borderWidth: 1,
                       borderColor: selected() ? c().ink : c().border,
-                      borderRadius: corner(skin(), "md"),
+                      borderRadius: radius.md,
                       overflow: "hidden",
                       backgroundColor: selected()
                         ? c().selected

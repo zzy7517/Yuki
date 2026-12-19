@@ -28,8 +28,7 @@ import {
 } from "../components";
 import { EmptyState } from "../components/empty-state";
 import { canHover, MenuRule } from "../components/menu";
-import { control, icon, space, weight } from "../components/tokens";
-import { classic, Skin } from "../components/window-style";
+import { control, icon, space } from "../components/tokens";
 import { chromeBackdrop, chromeSurface } from "../ui/desktop-frame";
 import { uiText, useText } from "../i18n";
 import { follow, useHost } from "../services/host";
@@ -99,7 +98,6 @@ import {
   shownWhenFolded,
 } from "./group-sections";
 import { RailButton } from "./rail-controls";
-import { ExplorerStatus, NavIcon } from "./explorer";
 
 /** A phone's section heading over the list ("Groups"), and a section's own heading there. */
 const sectionHeight = 36;
@@ -123,8 +121,6 @@ function SectionHeading(props: {
   layout: Layout;
 }) {
   const c = colors();
-  const skin = Skin();
-  const tree = () => props.layout !== "phone" && classic(skin());
   const label = uiText(sectionLabels[props.section]);
   return (
     <Disclosure.Root
@@ -135,19 +131,14 @@ function SectionHeading(props: {
         label={`${label} ${props.count}`}
         style={{
           height: props.layout === "phone" ? sectionHeight : headingHeight,
-          marginTop: tree() || props.layout === "phone" ? 0 : space[4],
-          paddingHorizontal: tree() ? space[12] : space[16],
+          marginTop: props.layout === "phone" ? 0 : space[4],
+          paddingHorizontal: space[16],
           flexShrink: 0,
           borderBottomWidth: props.layout === "phone" ? 1 : 0,
           borderColor: c().border,
         }}
       >
-        <If when={tree()} else={<Caption text={label} style={grow} />}>
-          <NavIcon name="folder" size={icon.md} />
-          <Label variant="small" weight={weight.strong} style={grow}>
-            {label}
-          </Label>
-        </If>
+        <Caption text={label} style={grow} />
         <Label variant="caption" tone="muted">
           {props.count}
         </Label>
@@ -205,9 +196,6 @@ export function ChatList(
   const named = (id: string) =>
     host.conversations().find((group) => group.id === id);
   const phone = () => props.layout === "phone";
-  const skin = Skin();
-  const explorer = () => !phone() && classic(skin());
-  const captionTools = () => props.layout === "desktop" && explorer();
   const projects = computed(
     () => new Map(host.projects().map((project) => [project.id, project])),
   );
@@ -392,7 +380,6 @@ export function ChatList(
   });
   const showProjectWork = (folder: ChatFolder) =>
     props.layout === "desktop" &&
-    !explorer() &&
     direct() &&
     singleLeader(host) &&
     !!folder.project;
@@ -565,7 +552,7 @@ export function ChatList(
   const rowOf = (
     group: () => ConversationSummary,
     dragged: boolean,
-    branch?: { continues: () => boolean },
+    branch = false,
     drag: ListDrag = flatDrag,
     /** A project's row in the rail (its main chat, under the project's name): the project's own choices stand first in the menu. */
     ofProject = false,
@@ -602,8 +589,7 @@ export function ChatList(
           .map((id) => projects().get(id)?.name ?? uiText("chatUnknownFolder"))
           .join(" · ")}
         locate={props.locate}
-        branch={Boolean(branch)}
-        continues={branch?.continues()}
+        branch={branch}
         note={
           pinned(group().id)
             ? host.agent(globalLeader()?.agentId)?.name
@@ -700,18 +686,18 @@ export function ChatList(
               }
             >
               {(chat) =>
-                rowOf(() => ({ ...chat(), name: person().name }), false, {
-                  continues: () => false,
-                })
+                rowOf(() => ({ ...chat(), name: person().name }), false, true)
               }
             </If>
           )}
         </Each>
         <Each of={other()} key={(chat) => chat.id}>
-          {(chat, index) =>
-            rowOf(() => (historical(chat()) ? chat() : titled(chat())), false, {
-              continues: () => index() + 1 < other().length,
-            })
+          {(chat) =>
+            rowOf(
+              () => (historical(chat()) ? chat() : titled(chat())),
+              false,
+              true,
+            )
           }
         </Each>
       </>
@@ -812,16 +798,7 @@ export function ChatList(
             </If>
             <If when={folderOpen(folder().id) && !byAgent()}>
               <Each of={topics()} key={(chat) => chat.id}>
-                {(chat, index) =>
-                  rowOf(
-                    chat,
-                    true,
-                    {
-                      continues: () => index() + 1 < topics().length,
-                    },
-                    drag,
-                  )
-                }
+                {(chat) => rowOf(chat, true, true, drag)}
               </Each>
             </If>
           </>
@@ -830,7 +807,7 @@ export function ChatList(
     </Each>
   );
   /**
-   * A folder's rows in the rail (the sidebar folded, and a classic skin's narrow tree), read as
+   * A folder's rows in the rail (the sidebar folded), read as
    * the expanded tree is: the project's own row first, then the topics under it. The project's
    * row is its main chat under the project's name, or, for a project that has no chat yet, the
    * page before the first message; so a project is reached, a topic of it is made and its menu
@@ -850,7 +827,7 @@ export function ChatList(
     return (
       <>
         <If when={row()}>
-          {(project) => rowOf(project, false, undefined, flatDrag, true)}
+          {(project) => rowOf(project, false, false, flatDrag, true)}
         </If>
         <If
           when={
@@ -881,11 +858,7 @@ export function ChatList(
             layout={props.layout}
           />
           <Each of={shownWorking()} key={(group) => group.id}>
-            {(group, index) =>
-              rowOf(group, false, {
-                continues: () => index() + 1 < shownWorking().length,
-              })
-            }
+            {(group) => rowOf(group, false, true)}
           </Each>
         </If>
         <Each of={rest()} key={(group) => group.id}>
@@ -913,13 +886,12 @@ export function ChatList(
         />
         <If when={!sectionFolded("archived")}>
           <Each of={archived()} key={(group) => group.id}>
-            {(group, index) => (
+            {(group) => (
               <GroupRow
                 group={titled(group())}
                 history={historical(group())}
                 layout={props.layout}
                 branch
-                continues={index() + 1 < archived().length}
                 selected={false}
                 onPress={() => {}}
                 restore={{
@@ -936,7 +908,7 @@ export function ChatList(
   return (
     <Compact when={!phone()}>
       <View
-        {...chromeBackdrop(skin(), props.layout === "tablet")}
+        {...chromeBackdrop(props.layout === "tablet")}
         style={{
           ...(phone() || props.layout === "desktop"
             ? grow
@@ -949,7 +921,7 @@ export function ChatList(
             ? c().canvas
             : props.layout === "desktop"
               ? "transparent"
-              : chromeSurface(skin(), c()),
+              : chromeSurface(c()),
           borderRightWidth: props.layout === "tablet" ? 1 : 0,
           borderColor: c().border,
         }}
@@ -1009,78 +981,73 @@ export function ChatList(
             onChange={query.set}
           />
         </If>
-        {/* A classic skin's collapsed rail has no tool of its own here: the window's caption has
-            them (palette, new chat), and the heading is not drawn. */}
-        <If when={!props.collapsed || !captionTools()}>
-          <View
-            testID="chat-list-head"
-            style={{
-              ...(phone() ? { flexShrink: 0 } : listHeader),
-              ...(!phone() ? { borderColor: c().border } : {}),
-              ...(props.collapsed
-                ? { justifyContent: "center", paddingHorizontal: 0 }
-                : {}),
-            }}
-          >
-            <If when={!phone()}>
-              <If
-                when={props.collapsed}
-                else={
-                  <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
-                    <If when={foldable().length > 0}>
-                      <Button
-                        label={foldLabel()}
-                        tooltip={foldLabel()}
-                        icon={canFold() ? "collapseAll" : "expandAll"}
-                        iconOnly
-                        tone="ghost"
-                        size={control.sm}
-                        iconSize={icon.sm}
-                        onPress={toggleFolders}
-                      />
-                    </If>
-                    {sortMenu()}
-                    <If when={!captionTools()}>
-                      <Button
-                        label={uiText("paletteOpen")}
-                        icon="search"
-                        iconOnly
-                        tone="ghost"
-                        size={control.sm}
-                        iconSize={icon.sm}
-                        iconTestID="sidebar-palette-icon"
-                        onPress={() => props.onPalette()}
-                      />
-                      <If when={props.layout === "desktop"}>
-                        <Button
-                          label={listCreateLabel()}
-                          tooltip={listCreateLabel()}
-                          icon="plus"
-                          iconOnly
-                          tone="ghost"
-                          size={control.sm}
-                          iconSize={icon.sm}
-                          iconTestID="sidebar-new-group-icon"
-                          onPress={create}
-                          style={{
-                            backgroundColor: "transparent",
-                            marginRight: newGroupButtonRightInset,
-                          }}
-                        />
-                      </If>
-                    </If>
-                  </View>
-                }
-              >
-                <RailButton
-                  label={listCreateLabel()}
-                  icon="plus"
-                  onPress={create}
-                />
-              </If>
+
+        <View
+          testID="chat-list-head"
+          style={{
+            ...(phone() ? { flexShrink: 0 } : listHeader),
+            ...(!phone() ? { borderColor: c().border } : {}),
+            ...(props.collapsed
+              ? { justifyContent: "center", paddingHorizontal: 0 }
+              : {}),
+          }}
+        >
+          <If when={!phone()}>
+            <If
+              when={props.collapsed}
+              else={
+                <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
+                  <If when={foldable().length > 0}>
+                    <Button
+                      label={foldLabel()}
+                      tooltip={foldLabel()}
+                      icon={canFold() ? "collapseAll" : "expandAll"}
+                      iconOnly
+                      tone="ghost"
+                      size={control.sm}
+                      iconSize={icon.sm}
+                      onPress={toggleFolders}
+                    />
+                  </If>
+                  {sortMenu()}
+                  <Button
+                    label={uiText("paletteOpen")}
+                    icon="search"
+                    iconOnly
+                    tone="ghost"
+                    size={control.sm}
+                    iconSize={icon.sm}
+                    iconTestID="sidebar-palette-icon"
+                    onPress={() => props.onPalette()}
+                  />
+                  <If when={props.layout === "desktop"}>
+                    <Button
+                      label={listCreateLabel()}
+                      tooltip={listCreateLabel()}
+                      icon="plus"
+                      iconOnly
+                      tone="ghost"
+                      size={control.sm}
+                      iconSize={icon.sm}
+                      iconTestID="sidebar-new-group-icon"
+                      onPress={create}
+                      style={{
+                        backgroundColor: "transparent",
+                        marginRight: newGroupButtonRightInset,
+                      }}
+                    />
+                  </If>
+                </View>
+              }
+            >
+              <RailButton
+                label={listCreateLabel()}
+                icon="plus"
+                onPress={create}
+              />
             </If>
-          </View>
-        </If>
+          </If>
+        </View>
         <If when={home()}>
           <View
             style={{
@@ -1177,9 +1144,6 @@ export function ChatList(
             </If>
           </If>
         </SmoothScroll>
-        <If when={explorer() && !props.collapsed}>
-          <ExplorerStatus />
-        </If>
         <If when={named(renaming())}>
           {(group) => (
             <RenameGroup

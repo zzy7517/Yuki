@@ -7,9 +7,8 @@ import type {
 import type { Layout } from "../../src/components";
 import { colorScheme, mount, signal, Storage, windowSize } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { Palette, SafeArea, palette } from "../../src/components";
+import { Fonts, Palette, SafeArea, palette } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
-import { WindowTheme } from "../../src/components/window-style";
 import { Workspace } from "../../src/app/workspace";
 import { Host, createHost } from "../../src/services/host";
 import { inboxTrail } from "../../src/services/inbox-trail";
@@ -258,7 +257,7 @@ void Promise.all([
     return (
       <Host.Provider value={host}>
         <Palette.Provider value={c}>
-          <WindowTheme paletteId={paletteId} fonts={fonts}>
+          <Fonts.Provider value={fonts}>
             <SafeArea style={{ backgroundColor: c().canvas }}>
               <Workspace
                 layout={layout()}
@@ -275,7 +274,7 @@ void Promise.all([
               />
               <NotificationHost />
             </SafeArea>
-          </WindowTheme>
+          </Fonts.Provider>
         </Palette.Provider>
       </Host.Provider>
     );

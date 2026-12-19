@@ -1,10 +1,9 @@
-import { classic, classicEdge, corner, Skin } from "../components/window-style";
 import type { ViewStyle } from "nsh";
 import type { TextVariant } from "../components/theme";
 import { View } from "nsh";
 import { colors, focusRing, row } from "../components/theme";
 import { chosenFade, hoverFade } from "../components/motion";
-import { border, shadow, space, weight } from "../components/tokens";
+import { border, radius, shadow, space, weight } from "../components/tokens";
 import { createRovingFocus } from "./behaviors";
 import { Label } from "./text";
 
@@ -16,13 +15,13 @@ interface TabOption<T extends string = string> {
 }
 
 /**
- * Underline, folder or vertical sidebar tablist backed by `createRovingFocus` (single tab-stop,
+ * Underline or vertical sidebar tablist backed by `createRovingFocus` (single tab-stop,
  * Arrow/Home/End keyboard navigation, focus-visible ring, `role="tablist"` + `role="tab"`).
  */
 export function Tabs<T extends string>(props: {
   options: readonly TabOption<T>[];
   value: T;
-  variant?: "underline" | "folder" | "sidebar";
+  variant?: "underline" | "sidebar";
   /** Equal-width tabs stretched across the bar (phone underline layout). */
   stretch?: boolean;
   labelVariant?: TextVariant;
@@ -31,7 +30,6 @@ export function Tabs<T extends string>(props: {
   onChange: (value: T) => void;
 }) {
   const c = colors();
-  const skin = Skin();
   const sidebar = () => props.variant === "sidebar";
   const roving = createRovingFocus<T>({
     orientation: props.variant === "sidebar" ? "vertical" : "horizontal",
@@ -95,9 +93,7 @@ export function Tabs<T extends string>(props: {
                         ? c().selected
                         : c().selectedSoft,
                     }
-                  : props.variant === "folder" && !option().disabled
-                    ? { backgroundColor: c().selected }
-                    : undefined
+                  : undefined
               }
               focusVisibleStyle={focusRing(c(), "inset")}
               style={
@@ -106,40 +102,24 @@ export function Tabs<T extends string>(props: {
                       ...row,
                       height: space[32],
                       paddingHorizontal: space[12],
-                      borderRadius: corner(skin(), "md"),
+                      borderRadius: radius.md,
                       backgroundColor: active() ? c().selected : "transparent",
                       cursor: option().disabled ? "default" : "pointer",
                       ...hoverFade(),
                       ...chosenFade(active()),
                     }
-                  : props.variant === "folder"
-                    ? {
-                        ...row,
-                        ...classicEdge(false),
-                        marginTop: active() ? space[4] : space[8],
-                        paddingHorizontal: space[8],
-                        borderBottomWidth: 0,
-                        backgroundColor: active() ? c().canvas : c().surface,
-                        ...(skin() === "xp" && active()
-                          ? {
-                              borderTopWidth: border.thick,
-                              borderTopColor: c().ring,
-                            }
-                          : {}),
-                        cursor: option().disabled ? "default" : "pointer",
-                      }
-                    : {
-                        ...row,
-                        gap: space[4],
-                        ...(props.stretch
-                          ? { flex: 1, justifyContent: "center" }
-                          : {}),
-                        borderBottomWidth: border.thick,
-                        borderColor: active() ? c().ink : "transparent",
-                        cursor: option().disabled ? "default" : "pointer",
-                        ...hoverFade(),
-                        ...chosenFade(active()),
-                      }
+                  : {
+                      ...row,
+                      gap: space[4],
+                      ...(props.stretch
+                        ? { flex: 1, justifyContent: "center" }
+                        : {}),
+                      borderBottomWidth: border.thick,
+                      borderColor: active() ? c().ink : "transparent",
+                      cursor: option().disabled ? "default" : "pointer",
+                      ...hoverFade(),
+                      ...chosenFade(active()),
+                    }
               }
             >
               <Label
@@ -195,7 +175,6 @@ export function Segmented<T extends string>(props: {
   onChange: (value: T) => void;
 }) {
   const c = colors();
-  const skin = Skin();
   const roving = createRovingFocus<T>({
     orientation: "horizontal",
     activeId: () => props.value,
@@ -217,14 +196,11 @@ export function Segmented<T extends string>(props: {
         height: props.height ?? space[24],
         borderWidth: props.bordered === false ? 0 : 1,
         borderColor: props.strong ? c().strong : c().border,
-        borderRadius: corner(skin(), "md"),
+        borderRadius: radius.md,
         overflow: "hidden",
         backgroundColor: props.bordered === false ? undefined : c().canvas,
         // A boxed switch is pressed like a button, and stands where one does (DESIGN §8).
-        boxShadow:
-          props.bordered === false || classic(skin())
-            ? undefined
-            : shadow().control,
+        boxShadow: props.bordered === false ? undefined : shadow().control,
         flexShrink: 0,
       }}
     >

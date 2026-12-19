@@ -1,6 +1,13 @@
-import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
+import {
+  colorScheme,
+  mount,
+  signal,
+  Text,
+  UrlScheme,
+  View,
+  windowSize,
+} from "nsh";
 import { Palette, palette, Screen } from "../../src/components";
-import { WindowTheme } from "../../src/components/window-style";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { createHost, Host } from "../../src/services/host";
 
@@ -20,11 +27,6 @@ const claude = {
 
 function Fixture() {
   const variant = UrlScheme.url() ?? "";
-  const skin = variant.includes("win98")
-    ? "win98"
-    : variant.includes("xp")
-      ? "xp"
-      : "default";
   const phone = windowSize().width < 600;
   const saved = signal("");
   const host = createHost();
@@ -107,20 +109,15 @@ function Fixture() {
   return (
     <Host.Provider value={host}>
       <Screen.Provider value={() => (phone ? "phone" : "desktop")}>
-        <Palette.Provider value={() => palette("light", skin)}>
-          <WindowTheme
-            paletteId={() => skin}
-            fonts={() => ({ interface: "", mono: "" })}
-          >
-            <View style={{ flex: 1 }}>
-              <Text>{saved()}</Text>
-              <AgentEditor
-                id={variant.includes("edit") ? "saved" : undefined}
-                phone={phone}
-                onClose={() => {}}
-              />
-            </View>
-          </WindowTheme>
+        <Palette.Provider value={() => palette(colorScheme())}>
+          <View style={{ flex: 1 }}>
+            <Text>{saved()}</Text>
+            <AgentEditor
+              id={variant.includes("edit") ? "saved" : undefined}
+              phone={phone}
+              onClose={() => {}}
+            />
+          </View>
         </Palette.Provider>
       </Screen.Provider>
     </Host.Provider>

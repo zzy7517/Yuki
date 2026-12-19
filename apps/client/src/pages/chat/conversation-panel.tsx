@@ -22,8 +22,14 @@ import {
 import { ModelSelect } from "../../components/model-select";
 import { hoverFade } from "../../components/motion";
 import { CloseButton } from "../../components/navigation-buttons";
-import { control, icon, shadow, space, weight } from "../../components/tokens";
-import { classic, corner, Skin } from "../../components/window-style";
+import {
+  control,
+  icon,
+  radius,
+  shadow,
+  space,
+  weight,
+} from "../../components/tokens";
 import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -105,7 +111,6 @@ export function ConversationPanel(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const skin = Skin();
   // A tab is drawn where the host has what fills it (the context's own parts likewise).
   const features = useFeatures();
   const tabs = () => panelTabs;
@@ -146,7 +151,7 @@ export function ConversationPanel(props: {
           role="region"
           focusable
           accessibilityLabel={uiText("panel")}
-          {...chromeBackdrop(skin(), !props.drawer)}
+          {...chromeBackdrop(!props.drawer)}
           ref={(node) => {
             panelNode = node;
           }}
@@ -154,7 +159,7 @@ export function ConversationPanel(props: {
           onFocusOut={() => holdsFocus.set(false)}
           style={{
             ...grow,
-            backgroundColor: chromeSurface(skin(), c(), !props.drawer),
+            backgroundColor: chromeSurface(c(), !props.drawer),
           }}
         >
           <GroupStatus waiting={waiting()} members={props.members} />
@@ -205,7 +210,7 @@ export function ConversationPanel(props: {
                       padding: space[2],
                       borderWidth: 1,
                       borderColor: c().border,
-                      borderRadius: corner(skin(), "md"),
+                      borderRadius: radius.md,
                       backgroundColor: c().overlay,
                     }}
                   >
@@ -232,15 +237,14 @@ export function ConversationPanel(props: {
                               gap: space[4],
                               height: space[24],
                               paddingHorizontal: space[12],
-                              borderRadius: corner(skin(), "sm"),
+                              borderRadius: radius.sm,
                               cursor: "pointer",
                               backgroundColor: selected()
                                 ? c().canvas
                                 : "transparent",
-                              boxShadow:
-                                selected() && !classic(skin())
-                                  ? shadow().control
-                                  : undefined,
+                              boxShadow: selected()
+                                ? shadow().control
+                                : undefined,
                               ...hoverFade(),
                             }}
                           >

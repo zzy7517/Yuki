@@ -24,7 +24,6 @@ import {
   space,
   weight,
 } from "../components/tokens";
-import { classic, classicEdge, Skin } from "../components/window-style";
 import { uiText } from "../i18n";
 import { relativeTime } from "../services/host";
 import { formatUnread } from "../services/unread";
@@ -37,7 +36,6 @@ import { RailEntry } from "./rail-controls";
 const groupRowHeight = { phone: 64, regular: space[32] } as const;
 /** A phone's group row: its members' faces, overlapped. */
 const facesWidth = 36;
-const branchHeight = "50%";
 
 export function GroupRow(props: {
   group: ConversationSummary;
@@ -60,8 +58,6 @@ export function GroupRow(props: {
   branch?: boolean;
   /** What the chat is besides its name (the global Leader's door), said quietly after it. */
   note?: string;
-  /** A branch's guide goes on to a sibling under the same heading. */
-  continues?: boolean;
   onPress: () => void;
   /**
    * An archived group's row: it opens nothing, its name is quiet, and "Restore group" stands at
@@ -117,13 +113,11 @@ export function GroupRow(props: {
   };
   const c = colors();
   const phone = () => props.layout === "phone";
-  const skin = Skin();
   const preview = () =>
     [props.project?.topicOf, props.group.preview || props.project?.leader]
       .filter(Boolean)
       .join(" · ");
-  const tree = () => !phone() && classic(skin());
-  const branched = () => tree() && Boolean(props.branch);
+
   const current = () => props.selected && !archived();
   const archived = () => !!props.restore;
   const unread = () =>
@@ -174,18 +168,14 @@ export function GroupRow(props: {
       onPanEnd={props.drag?.enabled() ? props.drag.gesture.onPanEnd : undefined}
       {...menu}
       hoverStyle={
-        archived() || (tree() && current())
+        archived()
           ? undefined
           : {
               backgroundColor:
-                current() || phone() || tree()
-                  ? c().selected
-                  : c().selectedSoft,
+                current() || phone() ? c().selected : c().selectedSoft,
             }
       }
-      focusVisibleStyle={
-        archived() ? undefined : focusRing(c(), tree() ? "inset" : "ring")
-      }
+      focusVisibleStyle={archived() ? undefined : focusRing(c())}
       style={{
         flexShrink: 0,
         cursor: archived()
@@ -195,49 +185,25 @@ export function GroupRow(props: {
             : "pointer",
         opacity: props.drag?.active() ? opacity.muted : undefined,
         ...hoverFade(),
-        ...(tree()
+        minHeight: phone() ? groupRowHeight.phone : groupRowHeight.regular,
+        justifyContent: phone() ? undefined : "center",
+        paddingVertical: phone() ? 0 : space[4],
+        gap: phone() ? space[12] : space[2],
+        borderBottomWidth: phone() ? border.hair : 0,
+        borderColor: c().border,
+        backgroundColor: current() ? c().selected : "transparent",
+        ...(phone()
           ? {
-              marginLeft: branched() ? space[32] : space[8],
-              marginRight: space[8],
-              minHeight: space[40],
-              paddingHorizontal: space[8],
-              paddingVertical: space[2],
-              borderWidth: border.hair,
-              borderColor: "transparent",
-              backgroundColor: current() ? c().input : "transparent",
-              ...(current()
-                ? {
-                    ...classicEdge(true),
-                    outlineStyle: "dotted",
-                    outlineColor: c().ink,
-                    outlineWidth: border.hair,
-                    outlineOffset: -space[2],
-                  }
-                : {}),
+              ...row,
+              paddingLeft: space[16],
+              paddingRight: space[12],
             }
           : {
-              minHeight: phone()
-                ? groupRowHeight.phone
-                : groupRowHeight.regular,
-              justifyContent: phone() ? undefined : "center",
-              paddingVertical: phone() ? 0 : space[4],
-              gap: phone() ? space[12] : space[2],
-              borderBottomWidth: phone() ? border.hair : 0,
-              borderColor: c().border,
-              backgroundColor: current() ? c().selected : "transparent",
-              ...(phone()
-                ? {
-                    ...row,
-                    paddingLeft: space[16],
-                    paddingRight: space[12],
-                  }
-                : {
-                    marginHorizontal: space[8],
-                    marginVertical: space[1],
-                    borderRadius: radius.md,
-                    paddingRight: space[8],
-                    paddingLeft: props.branch ? space[24] + space[4] : space[8],
-                  }),
+              marginHorizontal: space[8],
+              marginVertical: space[1],
+              borderRadius: radius.md,
+              paddingRight: space[8],
+              paddingLeft: props.branch ? space[24] + space[4] : space[8],
             }),
       }}
     >
@@ -332,15 +298,11 @@ export function GroupRow(props: {
       </If>
       <If when={!phone()}>
         <View style={{ ...row, gap: space[4] }}>
-          <If when={!tree() || props.group.directAgentId}>
-            <View style={row}>
-              <Each of={people()}>
-                {(person) => (
-                  <AgentFace id={person().agentId} size={avatar.sm} />
-                )}
-              </Each>
-            </View>
-          </If>
+          <View style={row}>
+            <Each of={people()}>
+              {(person) => <AgentFace id={person().agentId} size={avatar.sm} />}
+            </Each>
+          </View>
           <Label
             variant="small"
             lines={1}
@@ -376,7 +338,7 @@ export function GroupRow(props: {
               <If
                 when={props.running}
                 else={
-                  <If when={!tree() && showTime()}>
+                  <If when={showTime()}>
                     <Label variant="caption" tone="muted">
                       {time()}
                     </Label>
@@ -400,11 +362,6 @@ export function GroupRow(props: {
             )}
           </If>
         </View>
-        <If when={tree() && showTime()}>
-          <Label variant="caption" tone="muted" lines={1}>
-            {uiText("explorerLastMessage", { time: time() })}
-          </Label>
-        </If>
       </If>
     </View>
   );
@@ -417,34 +374,6 @@ export function GroupRow(props: {
       }}
       style={{ flexShrink: 0 }}
     >
-      <If when={branched() && !props.collapsed}>
-        <View
-          accessibilityElementsHidden
-          style={{
-            position: "absolute",
-            left: space[16] + space[2],
-            top: 0,
-            bottom: props.continues ? 0 : branchHeight,
-            borderLeftWidth: border.hair,
-            borderStyle: "dotted",
-            borderColor: c().strong,
-            pointerEvents: "none",
-          }}
-        />
-        <View
-          accessibilityElementsHidden
-          style={{
-            position: "absolute",
-            left: space[16] + space[2],
-            top: branchHeight,
-            width: space[12],
-            borderTopWidth: border.hair,
-            borderStyle: "dotted",
-            borderColor: c().strong,
-            pointerEvents: "none",
-          }}
-        />
-      </If>
       <If
         when={props.leaderWidth}
         else={
@@ -485,7 +414,7 @@ export function GroupRow(props: {
           />
         )}
       </If>
-      <If when={props.branch && !phone() && !tree() && !props.collapsed}>
+      <If when={props.branch && !phone() && !props.collapsed}>
         <View
           accessibilityElementsHidden
           style={{

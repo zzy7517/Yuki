@@ -1,6 +1,5 @@
 import type { ResizeEdge, WindowRef } from "nsh/desktop";
 import type { ViewProps, ViewStyle } from "nsh";
-import type { PaletteId } from "../components/palettes";
 import type { light } from "../components/theme";
 import { colorScheme, context, effect, Image, platform, View } from "nsh";
 import { currentWindow, isAvailable } from "nsh/desktop";
@@ -13,12 +12,6 @@ import {
   opacity,
   space,
 } from "../components/tokens";
-import {
-  captionButton,
-  classic,
-  inputFace,
-  Skin,
-} from "../components/window-style";
 import { useText } from "../i18n";
 import { hint } from "./tooltip";
 
@@ -45,8 +38,8 @@ export function trafficLightHeight(win?: WindowRef) {
   return win.titleBar().height || control.lg;
 }
 
-export function needsWindowCaption(skin: PaletteId, win?: WindowRef) {
-  return classic(skin) || (Boolean(win) && !nativeWindowControls);
+export function windowCaption(win?: WindowRef) {
+  return nativeWindowControls ? undefined : win;
 }
 
 export interface WindowChromeState {
@@ -71,7 +64,7 @@ export const WindowChrome = context<() => WindowChromeState>(
   () => noWindowChrome,
 );
 
-// Keep the frame choice independent of the skin. Restoring a removed frame at
+// Restoring a removed frame at
 // runtime crashes AppKit. A hidden title bar keeps its traffic lights, native
 // resizing and full-screen behavior while letting the app draw underneath.
 export function useDesktopFrame(): WindowRef | undefined {
@@ -85,8 +78,8 @@ export function useDesktopFrame(): WindowRef | undefined {
   return win;
 }
 
-export function desktopTranslucent(skin: PaletteId): boolean {
-  return isAvailable && colorScheme() === "dark" && !classic(skin);
+export function desktopTranslucent(): boolean {
+  return isAvailable && colorScheme() === "dark";
 }
 
 export function useWindowBackdrop(
@@ -104,10 +97,9 @@ export function useWindowBackdrop(
 }
 
 export function chromeBackdrop(
-  skin: PaletteId,
   enabled = true,
 ): Pick<ViewProps, "macos" | "windows"> {
-  if (!enabled || !desktopTranslucent(skin)) return {};
+  if (!enabled || !desktopTranslucent()) return {};
   return {
     macos: {
       backdrop: {
@@ -122,12 +114,8 @@ export function chromeBackdrop(
   };
 }
 
-export function chromeSurface(
-  skin: PaletteId,
-  c: typeof light,
-  enabled = true,
-): string {
-  return enabled && desktopTranslucent(skin) ? c.chrome : c.surface;
+export function chromeSurface(c: typeof light, enabled = true): string {
+  return enabled && desktopTranslucent() ? c.chrome : c.surface;
 }
 
 /** Let the OS handle each press, including snap layouts, zoom and close requests.
@@ -135,8 +123,6 @@ export function chromeSurface(
 export function WindowControls(props: { win: WindowRef }) {
   const text = useText();
   const c = colors();
-  const skin = Skin();
-  const xp = () => skin() === "xp";
   const restore = () => {
     const mode = props.win.state()?.mode;
     return mode === "maximized" || mode === "fullScreen";
@@ -164,17 +150,10 @@ export function WindowControls(props: { win: WindowRef }) {
               accessibilityLabel={label()}
               tooltip={hint(label(), c)}
               hoverStyle={{ backgroundColor: c().selected }}
-              activeStyle={
-                skin() === "xp"
-                  ? { opacity: opacity.muted }
-                  : classic(skin())
-                    ? inputFace(skin(), c())
-                    : { opacity: opacity.muted }
-              }
+              activeStyle={{ opacity: opacity.muted }}
               style={{
-                ...captionButton(skin(), action() === "close"),
                 width: space[24],
-                height: xp() ? space[24] : space[20],
+                height: space[20],
                 alignItems: "center",
                 justifyContent: "center",
                 marginLeft: action() === "close" ? space[2] : 0,
@@ -184,7 +163,7 @@ export function WindowControls(props: { win: WindowRef }) {
                 accessibilityElementsHidden
                 fadeDuration={0}
                 src={`data:image/svg+xml,${encodeURIComponent(
-                  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path fill="${xp() ? c().buttonInk : c().ink}" fill-rule="evenodd" d="${symbols[symbol()]}"/></svg>`,
+                  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path fill="${c().ink}" fill-rule="evenodd" d="${symbols[symbol()]}"/></svg>`,
                 )}`}
                 style={{
                   width: icon.sm,
@@ -200,7 +179,7 @@ export function WindowControls(props: { win: WindowRef }) {
   );
 }
 
-// An absolute child starts inside the frame. Reach back across the bevel, not
+// An absolute child starts inside the frame. Reach back across the frame border, not
 // into the buttons or the sidebar's own divider. Corners own both adjacent ends.
 const edge = -border.thick;
 const inset = space[8];

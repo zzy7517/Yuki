@@ -4,7 +4,6 @@ import type { ViewStyle } from "nsh";
 import type { SelectItem } from "nsh/base";
 import { Select } from "nsh/base";
 import { View } from "nsh";
-import { inputFace, corner, Skin } from "./window-style";
 import { AgentFace } from "./agent-face";
 import {
   colors,
@@ -18,7 +17,15 @@ import {
 } from "./theme";
 import { Button } from "../ui/button";
 import { Icon, Label } from "./text";
-import { avatar, control, icon, opacity, shadow, space } from "./tokens";
+import {
+  avatar,
+  control,
+  icon,
+  opacity,
+  radius,
+  shadow,
+  space,
+} from "./tokens";
 import { uiText } from "../i18n";
 import { useHost } from "../services/host";
 import { leaderCandidates } from "../services/leader";
@@ -54,7 +61,6 @@ export function LeaderSelect(props: {
   candidates?: () => AgentView[];
 }) {
   const c = colors();
-  const skin = Skin();
   const type = textFaces();
   const fonts = Fonts();
   const layout = Screen();
@@ -139,10 +145,10 @@ export function LeaderSelect(props: {
               minWidth: popupWidth,
               borderWidth: 1,
               borderColor: c().strong,
-              borderRadius: corner(skin(), "lg"),
+              borderRadius: radius.lg,
               overflow: "hidden",
               backgroundColor: c().canvas,
-              boxShadow: skin() === "win98" ? undefined : shadow().popover,
+              boxShadow: shadow().popover,
               maxHeight: popupHeight,
             }
       }
@@ -201,9 +207,8 @@ export function LeaderSelect(props: {
             paddingHorizontal: space[8],
             borderWidth: 1,
             borderColor: c().border,
-            borderRadius: corner(skin(), "md"),
+            borderRadius: radius.md,
             backgroundColor: c().input,
-            ...inputFace(skin(), c()),
             cursor: props.disabled ? "default" : "pointer",
             opacity: props.disabled ? opacity.disabled : undefined,
             ...props.triggerStyle,

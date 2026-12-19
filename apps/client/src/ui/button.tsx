@@ -1,4 +1,3 @@
-import { buttonFace, classic, corner, Skin } from "../components/window-style";
 import type { ViewRef, ViewStyle } from "nsh";
 import type { IconName } from "../components/icons";
 import type { light, TextVariant } from "../components/theme";
@@ -11,6 +10,7 @@ import { colors, densityDefaults, row } from "../components/theme";
 import {
   icon,
   opacity,
+  radius,
   shadow,
   sheen,
   space,
@@ -70,7 +70,6 @@ export function Button(props: {
   onPressUp?: () => void;
 }) {
   const color = colors();
-  const skin = Skin();
   const density = densityDefaults();
   const size = () => props.size ?? density().button;
   const picker = pickerTarget("Button", "apps/client/src/ui/button.tsx");
@@ -93,7 +92,6 @@ export function Button(props: {
    * the others' line at its strongest. */
   const pressed = (): ViewStyle | undefined => {
     if (props.exit || ghost()) return undefined;
-    if (classic(skin())) return buttonFace(skin(), color(), primary(), true);
     if (primary())
       return {
         backgroundColor: color().mutedInk,
@@ -154,32 +152,20 @@ export function Button(props: {
             : ghost()
               ? undefined
               : color().canvas,
-        borderRadius: corner(skin(), "md"),
+        borderRadius: radius.md,
         // A button stands a hair above what it sits on (DESIGN §8): the primary one takes the
         // light on its face, a boxed one a contact shadow. A chosen one is pressed in, and a
-        // ghost has no box to lift. A classic skin draws its own face (`buttonFace`), a bevel
-        // or a gradient, and takes neither.
-        backgroundImage: primary() && !classic(skin()) ? sheen : undefined,
-        boxShadow: classic(skin())
-          ? undefined
-          : primary()
-            ? shadow().primary
-            : ghost() || props.selected
-              ? undefined
-              : shadow().control,
+        // ghost has no box to lift.
+        backgroundImage: primary() ? sheen : undefined,
+        boxShadow: primary()
+          ? shadow().primary
+          : ghost() || props.selected
+            ? undefined
+            : shadow().control,
         opacity:
           props.disabled && props.dimDisabled !== false ? opacity.disabled : 1,
         cursor: press.interactive() ? "pointer" : "default",
         ...press.fade(),
-        ...(!ghost()
-          ? buttonFace(
-              skin(),
-              color(),
-              primary(),
-              !!props.selected,
-              press.hovered(),
-            )
-          : {}),
         ...props.style,
       }}
     >

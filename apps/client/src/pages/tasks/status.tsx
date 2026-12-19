@@ -1,15 +1,7 @@
 import type { BoardTaskStatus, BoardTaskView } from "@eta/client-contracts";
 import type { ViewRef } from "nsh";
 import { effect, Image, signal, View } from "nsh";
-import {
-  Caption,
-  colors,
-  focusRing,
-  Label,
-  row,
-  Screen,
-} from "../../components";
-import { classic, Skin } from "../../components/window-style";
+import { Caption, colors, focusRing, Label, row } from "../../components";
 import { motion, passing } from "../../components/motion";
 import { icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -77,23 +69,6 @@ const statusShapes: Record<BoardTaskStatus, string> = {
     '<circle cx="8" cy="8" r="7" fill="currentColor"/><path d="m5.5 5.5 5 5m0-5-5 5" stroke="white" stroke-width="1.4"/>',
 };
 
-// The tree's tiny file marks double as task symbols on the board. Their
-// silhouettes (hourglass, inspection lens, stop sign) also read without color.
-const desktopShapes: Record<BoardTaskStatus, string> = {
-  backlog:
-    '<path d="M2 2h12v12H2z" fill="none" stroke="currentColor" stroke-dasharray="2 2"/>',
-  todo: '<path d="M2 2h12v12H2z" fill="white" stroke="currentColor"/>',
-  in_progress:
-    '<path d="M3 2h10v2L9 8l4 4v2H3v-2l4-4-4-4z" fill="white" stroke="currentColor"/><path d="M2 1h12v2H2zm3 3h6L8 7zm3 5 4 4H4zm-6 4h12v2H2z" fill="currentColor"/>',
-  in_review:
-    '<circle cx="6" cy="6" r="4.5" fill="white" stroke="currentColor" stroke-width="2"/><path d="M9 9l5 5" stroke="currentColor" stroke-width="3"/>',
-  blocked:
-    '<path d="M5 1h6l4 4v6l-4 4H5l-4-4V5z" fill="currentColor"/><path d="M7 3h2v6H7zm0 8h2v2H7z" fill="white"/>',
-  done: '<path d="M2 2h12v12H2z" fill="white" stroke="currentColor"/><path d="M4 7l3 4 6-8" stroke="currentColor" stroke-width="2.5" fill="none"/>',
-  cancelled:
-    '<path d="M3 3l10 10M3 13 13 3" stroke="currentColor" stroke-width="3"/>',
-};
-
 export function taskNeedsAttention(task: BoardTaskView): boolean {
   return (
     !task.archivedAt &&
@@ -110,12 +85,8 @@ export function TaskGlyph(props: {
   testID?: string;
 }) {
   const c = colors();
-  const skin = Skin();
-  const layout = Screen();
   const shape = (status: BoardTaskStatus) =>
-    (layout() !== "phone" && classic(skin()) ? desktopShapes : statusShapes)[
-      status
-    ]
+    statusShapes[status]
       .replaceAll("currentColor", c()[tones[status]])
       .replaceAll("paper", c().canvas);
   // A status becoming another: the one leaving fades off the one arriving (`motion.check`), so

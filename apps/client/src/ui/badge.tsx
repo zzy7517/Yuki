@@ -4,10 +4,9 @@ import type { light } from "../components/theme";
 import { effect, reduceMotion, untracked, View } from "nsh";
 import { motion, passing } from "../components/motion";
 import { RollingNumber } from "../components/rolling-number";
-import { corner, Skin } from "../components/window-style";
 import { colors, row } from "../components/theme";
 import { formatUnread, unreadCap } from "../services/unread";
-import { icon, space } from "../components/tokens";
+import { icon, radius, space } from "../components/tokens";
 import { Icon, Label } from "./text";
 
 export { StatusDot, dotSize } from "../components/status-dot";
@@ -118,7 +117,6 @@ export function UnreadPill(props: {
   style?: ViewStyle;
 }) {
   const c = colors();
-  const skin = Skin();
   const rolling = () => Boolean(props.roll) && props.count <= unreadCap;
   return (
     <View
@@ -132,7 +130,7 @@ export function UnreadPill(props: {
         height: unreadPillSize,
         minWidth: unreadPillSize,
         paddingHorizontal: space[2],
-        borderRadius: corner(skin(), "pill"),
+        borderRadius: radius.pill,
         backgroundColor: c().brand,
         ...props.style,
       }}

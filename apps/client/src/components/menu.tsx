@@ -1,4 +1,3 @@
-import { corner, Skin } from "./window-style";
 import type { JSX, ViewStyle } from "nsh";
 import type { Layout } from "./theme";
 import {
@@ -197,7 +196,6 @@ export function MenuFrame(props: {
   scroll?: boolean;
   children?: JSX.Element;
 }) {
-  const skin = Skin();
   const c = colors();
   const layout = Screen();
   const sheet = () => menuPresentation(layout()) === "sheet";
@@ -237,9 +235,9 @@ export function MenuFrame(props: {
   // A popup floats, whoever opens it: it has the corner and the shadow of what floats
   // (DESIGN §7, §8), and its caller says the rest. A phone's sheet keeps its own edge.
   const popupStyle = (): ViewStyle => ({
-    borderRadius: corner(skin(), "lg"),
+    borderRadius: radius.lg,
     overflow: "hidden",
-    boxShadow: skin() === "win98" ? undefined : shadow().popover,
+    boxShadow: shadow().popover,
     ...props.popupStyle,
     ...rise().style,
   });

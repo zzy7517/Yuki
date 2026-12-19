@@ -7,10 +7,10 @@ import {
   avatar,
   control,
   opacity,
+  radius,
   space,
   weight,
 } from "../../../components/tokens";
-import { corner, Skin } from "../../../components/window-style";
 import { uiText } from "../../../i18n";
 import { createPressable } from "../../../ui/behaviors";
 import { Label } from "../../../ui/text";
@@ -35,7 +35,6 @@ export function AgentChip(props: {
   onPress: () => void;
 }) {
   const c = colors();
-  const skin = Skin();
   const blocked = () => props.why !== undefined;
   const press = createPressable({
     label: () => (blocked() ? `${props.label}: ${props.why}` : props.label),
@@ -66,7 +65,7 @@ export function AgentChip(props: {
         gap: space[4],
         borderWidth: 1,
         borderColor: props.selected ? c().ink : c().strong,
-        borderRadius: corner(skin(), "sm"),
+        borderRadius: radius.sm,
         backgroundColor: props.selected ? c().selected : undefined,
         opacity: blocked() ? opacity.disabled : 1,
         cursor: blocked() ? "default" : "pointer",

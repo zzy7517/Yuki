@@ -4,7 +4,6 @@ import {
   questionSubmission,
   answerWidth,
 } from "./question-card";
-import { corner, Skin } from "../../components/window-style";
 import type {
   CaptainOperationView,
   InboxResponse,
@@ -25,7 +24,7 @@ import {
   textStyle,
 } from "../../components";
 import { StatusDot } from "../../components/status-dot";
-import { control, space, weight } from "../../components/tokens";
+import { control, radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { relativeTime, useHost } from "../../services/host";
 import { Descriptions, Disclosure } from "../../ui";
@@ -632,7 +631,6 @@ export function PendingStrip(props: {
   more: number;
   onJump: (item: InteractionView) => void;
 }) {
-  const skin = Skin();
   const host = useHost();
   const c = colors();
   const text = () =>
@@ -655,7 +653,7 @@ export function PendingStrip(props: {
         paddingHorizontal: space[12],
         borderWidth: 1,
         borderColor: c().strong,
-        borderRadius: corner(skin(), "lg"),
+        borderRadius: radius.lg,
         backgroundColor: c().canvas,
         cursor: "pointer",
       }}
@@ -701,7 +699,6 @@ function ProposalCard(props: {
   operation: CaptainOperationView;
   keys?: boolean;
 }) {
-  const skin = Skin();
   const host = useHost();
   const c = colors();
   const op = () => props.operation;
@@ -741,7 +738,7 @@ function ProposalCard(props: {
       style={{
         borderWidth: 1,
         borderColor: c().border,
-        borderRadius: corner(skin(), "lg"),
+        borderRadius: radius.lg,
         overflow: "hidden",
       }}
     >
@@ -772,7 +769,7 @@ function ProposalCard(props: {
               paddingHorizontal: pending() ? space[4] : 0,
               borderWidth: pending() ? 1 : 0,
               borderColor: c().strong,
-              borderRadius: corner(skin(), "sm"),
+              borderRadius: radius.sm,
               flexShrink: 0,
             }}
           >

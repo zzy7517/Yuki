@@ -1,8 +1,6 @@
 import type { ViewStyle } from "nsh";
 import { View } from "nsh";
 import { border, radius, space } from "./tokens";
-import { Skin } from "./window-style";
-import { Screen } from "./theme";
 
 export const dotSize = space[8];
 
@@ -49,8 +47,6 @@ export function StatusDot(props: {
   /** The state failed or is blocked: a cross in the same colour, so it is not told by colour alone. */
   failed?: boolean;
 }) {
-  const skin = Skin();
-  const layout = Screen();
   const size = () => props.size ?? dotSize;
   const face = () =>
     dotFace({ failed: props.failed, running: props.running, size: size() });
@@ -61,8 +57,7 @@ export function StatusDot(props: {
       style={{
         width: size(),
         height: size(),
-        borderRadius:
-          layout() !== "phone" && skin() === "win98" ? 0 : radius.pill,
+        borderRadius: radius.pill,
         backgroundColor: face() === "disc" ? props.color : undefined,
         borderWidth: face() === "ring" ? border.hair : 0,
         borderColor: props.color,

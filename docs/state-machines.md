@@ -256,7 +256,7 @@ type RunEnd = {status:"completed"} | {status:"aborted"} | {status:"failed"; …}
 
 ### 门
 
-`inbox.*` 十个 op 无条件注册（tasks/index.ts:1659-1705），`inbox` 目标 eager。客户端 `pending: served("inbox","captain")` 在连上之后为 true。**布局分支**只有一处：行数上限 `classic(skin()) ? 3 : 5`（`inbox-section.tsx:56`）。
+`inbox.*` 十个 op 无条件注册（tasks/index.ts:1659-1705），`inbox` 目标 eager。客户端 `pending: served("inbox","captain")` 在连上之后为 true。桌面侧栏的收件箱默认展示两条，展开后可查看全部，见 [ADR-0006](adr/0006-desktop-sidebar-tasks.md) 和 [`InboxSection`](../apps/client/src/navigation/inbox-section.tsx)。
 
 ### TLC 结论
 

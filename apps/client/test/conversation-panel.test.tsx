@@ -297,39 +297,6 @@ test("in Chinese the edge button reads 收起面板", async () => {
   expect(app.shows("label:任务")).toBe(false);
 });
 
-for (const skin of ["win98", "xp"] as const) {
-  test(`${skin}: the panel's own button stays on the panel, not only in the caption`, async () => {
-    const app = await open(fixture, {
-      width: 1440,
-      height: 1000,
-      locale: "en-US",
-      platform: "web",
-      urlScheme: `eta://fixture/single?skin=${skin}`,
-    });
-    await app.waitFor("id:panel-strip");
-    expect(app.shows("id:fixture-caption")).toBe(true);
-    expect(app.shows("id:fixture-caption >> id:panel-edge")).toBe(false);
-    expect(app.shows("id:panel-edge")).toBe(true);
-    expect(app.shows("id:group-status")).toBe(false);
-    expect(app.accessibility("id:panel-edge")?.label).toBe("Show panel");
-    expect(app.shows("id:fixture-caption >> label:Show panel")).toBe(false);
-    expect(app.shows("id:fixture-caption >> label:Hide panel")).toBe(false);
-    await app.press("id:panel-edge");
-    await app.waitFor("id:group-status");
-    expect(app.shows("id:panel-strip")).toBe(false);
-    expect(app.shows("id:fixture-caption >> id:panel-edge")).toBe(false);
-    expect(app.shows("id:panel-edge")).toBe(true);
-    expect(app.storage()["eta.panel.explorer.open"]).toBe("true");
-    expect(app.storage()["eta.panel.open"]).toBe(undefined);
-    const edge = app.layout("id:panel-edge")!;
-    expect(edge.clipped).toBe(false);
-    await app.press("id:panel-edge");
-    await app.waitFor("id:panel-strip");
-    expect(app.accessibility("id:panel-edge")?.label).toBe("Show panel");
-    expect(app.storage()["eta.panel.explorer.open"]).toBe("false");
-  });
-}
-
 test("a tablet drawer and a phone info page do not gain the panel edge button", async () => {
   const tablet = await openAt("single", 834);
   expect(tablet.shows("id:panel-edge")).toBe(false);

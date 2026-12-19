@@ -4,7 +4,6 @@ import {
 } from "../../services/project-chats";
 import { SessionMenu } from "./native-actions";
 import { retryAction, type ConversationAccess } from "./conversation-policy";
-import { corner, Skin } from "../../components/window-style";
 import { chromeBackdrop, chromeSurface } from "../../ui/desktop-frame";
 import type {
   BoardTaskDetail,
@@ -14,18 +13,10 @@ import type {
   MessageView,
   ProjectView,
 } from "@eta/client-contracts";
-import type { JSX, Signal, ViewRef } from "nsh";
+import type { JSX, ViewRef } from "nsh";
 import type { Layout } from "../../components";
 import type { PanelTab } from "./conversation-panel";
-import {
-  cleanup,
-  computed,
-  effect,
-  signal,
-  untracked,
-  View,
-  windowSize,
-} from "nsh";
+import { computed, effect, signal, View, windowSize } from "nsh";
 import { useDesktopPanel } from "../../app/desktop-panel";
 import { paneWidth } from "../../app/pane-width";
 import {
@@ -56,7 +47,6 @@ import {
   opacity,
   radius,
   shadow,
-  sizes,
   space,
   weight,
 } from "../../components/tokens";
@@ -104,7 +94,6 @@ import { leaderRefusal } from "../../services/leader-refusal";
 
 /** The toast that says a late insert went in, as wide as the app's toasts. */
 const lateInsertWidth = 356;
-const captionToolsLimit = "45%";
 
 function FollowTask(props: { id: string }) {
   follow(() => `tasks.${props.id}`);
@@ -119,12 +108,10 @@ function FollowTask(props: { id: string }) {
 function LeaderSeat(props: {
   phone: boolean;
   id: string | null;
-  caption?: boolean;
   onChange?: () => void;
 }) {
   const host = useHost();
   const c = colors();
-  const skin = Skin();
   const hovered = signal(false);
   const name = () =>
     props.id ? (host.agent(props.id)?.name ?? props.id) : uiText("leaderUnset");
@@ -152,13 +139,9 @@ function LeaderSeat(props: {
         gap: space[4],
         paddingHorizontal: space[8],
         borderWidth: 1,
-        borderRadius: corner(skin(), "md"),
+        borderRadius: radius.md,
         borderColor: hovered() ? c().border : "transparent",
-        backgroundColor: hovered()
-          ? c().selectedSoft
-          : props.caption
-            ? c().canvas
-            : c().surface,
+        backgroundColor: hovered() ? c().selectedSoft : c().surface,
         flexShrink: 1,
         minWidth: 0,
         cursor: props.onChange ? "pointer" : "default",
@@ -192,7 +175,6 @@ export function Conversation(props: {
   contextTitle?: string;
   contextHeader?: () => JSX.Element;
   questionRuns?: readonly { sessionId: string | null }[];
-  caption?: Signal<(() => JSX.Element) | undefined>;
   captain?: boolean;
   phoneStatus?: (() => JSX.Element) | undefined;
   onBack?: () => void;
@@ -217,12 +199,10 @@ export function Conversation(props: {
   /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
   onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
 }) {
-  const skin = Skin();
   const host = useHost();
   const text = useText();
   const c = colors();
   const desktopPanel = useDesktopPanel();
-  const inCaption = () => !!props.caption;
   const panel = signal<PanelTab>("Context");
   const drawer = signal(false);
   const workspace = signal(false);
@@ -378,8 +358,7 @@ export function Conversation(props: {
     !browsing() && capabilities().panel && props.layout === "desktop";
   const panelOpen = () => panelColumn() && desktopPanel.open();
   // Folding unmounts this button and mounts the strip's: the one pressed keeps
-  // the focus, as the sidebar's toggle does. The caption's switch is the same
-  // state and does not take the focus from itself.
+  // the focus, as the sidebar's toggle does.
   let focusPanelEdge = false;
   function togglePanel(fromEdge = false) {
     if (fromEdge) focusPanelEdge = true;
@@ -687,7 +666,7 @@ export function Conversation(props: {
       {/* Older hosts keep the steward in the header. */}
       <If when={!leaderHost() && group()}>
         <StewardMenu
-          appearance={inCaption() ? "caption" : "seat"}
+          appearance="seat"
           conversationId={props.id}
           members={members()}
           current={leaderId()}
@@ -705,7 +684,6 @@ export function Conversation(props: {
         <LeaderSeat
           phone={phone()}
           id={leaderId()}
-          caption={inCaption()}
           onChange={
             props.onManageProject && project()
               ? () => props.onManageProject?.(project()!.id)
@@ -715,16 +693,14 @@ export function Conversation(props: {
       </If>
       {/* The faces of a chat of several (an older host's groups): this host's version names the
           Leader in the seat, and who took part is in the panel. */}
-      <If
-        when={!leaderHost() && !phone() && !inCaption() && members().length > 1}
-      >
+      <If when={!leaderHost() && !phone() && members().length > 1}>
         <View style={{ ...row, gap: space[8], marginLeft: space[4] }}>
           <Each of={members()} key={(entry) => entry.agentId}>
             {(entry) => <AgentFace id={entry().agentId} size={avatar.sm} />}
           </Each>
         </View>
       </If>
-      <If when={!phone() && !inCaption()}>
+      <If when={!phone()}>
         <View style={{ flex: 1 }} />
       </If>
       <If when={canBrowse()}>
@@ -736,8 +712,8 @@ export function Conversation(props: {
           iconTestID="chat-workspace-toggle"
           expanded={browsing()}
           tone="ghost"
-          labelTone={inCaption() ? "buttonInk" : "muted"}
-          size={phone() ? control.touch : inCaption() ? control.sm : control.md}
+          labelTone="muted"
+          size={phone() ? control.touch : control.md}
           iconSize={icon.md}
           onPress={() => workspace.set(!workspace())}
         />
@@ -749,9 +725,9 @@ export function Conversation(props: {
           icon="refresh"
           iconOnly
           tone="ghost"
-          labelTone={inCaption() ? "buttonInk" : "muted"}
+          labelTone="muted"
           hoverTone="ink"
-          size={phone() ? control.touch : inCaption() ? control.sm : control.md}
+          size={phone() ? control.touch : control.md}
           iconSize={icon.md}
           busy={clearingContext()}
           disabled={clearingContext() || archived()}
@@ -770,7 +746,7 @@ export function Conversation(props: {
         <SessionMenu kind="exportVoyage" members={members()} phone={phone()} />
       </If>
       {/* The desktop column already has this switch, on the panel and on the
-          strip it folds to. A second one in the caption sits against it. */}
+          strip it folds to. */}
       <If
         when={
           capabilities().panel && (!phone() || !props.captain) && !panelColumn()
@@ -783,14 +759,10 @@ export function Conversation(props: {
               <Button
                 label={phone() ? uiText("conversationInfo") : uiText("panel")}
                 icon={phone() ? "info" : "sidebar"}
-                iconOnly={phone() || inCaption()}
-                tone={phone() || inCaption() ? "ghost" : "plain"}
-                labelTone={inCaption() ? "buttonInk" : undefined}
-                tooltip={inCaption() ? uiText("panel") : undefined}
-                size={
-                  phone() ? control.touch : inCaption() ? control.sm : undefined
-                }
-                iconSize={phone() || inCaption() ? icon.md : undefined}
+                iconOnly={phone()}
+                tone={phone() ? "ghost" : "plain"}
+                size={phone() ? control.touch : undefined}
+                iconSize={phone() ? icon.md : undefined}
                 labelVariant="caption"
                 style={{ gap: space[4] }}
                 onPress={() => drawer.set(true)}
@@ -804,16 +776,16 @@ export function Conversation(props: {
               icon="sidebar"
               iconOnly
               tone="ghost"
-              labelTone={inCaption() ? "buttonInk" : "muted"}
+              labelTone="muted"
               hoverTone="ink"
-              size={inCaption() ? control.sm : control.md}
+              size={control.md}
               iconSize={icon.md}
               onPress={() => togglePanel()}
             />
           </If>
           <If
             when={
-              (props.layout === "tablet" || (inCaption() && !panelOpen())) &&
+              props.layout === "tablet" &&
               panelAttention(
                 host,
                 props.id,
@@ -829,8 +801,8 @@ export function Conversation(props: {
                 right: -3,
                 width: dotSize,
                 height: dotSize,
-                borderRadius: inCaption() ? 0 : radius.pill,
-                backgroundColor: inCaption() ? c().input : c().blue,
+                borderRadius: radius.pill,
+                backgroundColor: c().blue,
               }}
             />
           </If>
@@ -838,95 +810,42 @@ export function Conversation(props: {
       </If>
     </>
   );
-  // The desktop frame draws this conversation’s own commands, not a second
-  // copy of the menu state. Keep the editor and timeline mounted across skins.
-  effect(() => {
-    const slot = props.caption;
-    if (!slot) return;
-    const detailed = () => windowSize().width >= sizes.wideListAt;
-    const render = () => (
-      <View
-        testID="caption-chat"
-        style={{
-          ...row,
-          flex: 1,
-          minWidth: 0,
-          gap: detailed() ? space[12] : space[4],
-        }}
-      >
-        <Label
-          variant="small"
-          weight={weight.strong}
-          tone="buttonInk"
-          lines={1}
-          style={{ minWidth: 0, flexShrink: 1 }}
-        >
-          {title()}
-        </Label>
-        <If when={detailed() && timeline()}>
-          <Label variant="caption" tone="buttonInk" lines={1}>
-            {uiText("explorerMessages", {
-              count: String(messages().length) + (hasOlder() ? "+" : ""),
-            })}
-          </Label>
-        </If>
-        <View style={{ flex: 1 }} />
-        <View
-          desktop={{ windowDrag: false }}
-          style={{
-            ...row,
-            gap: space[4],
-            maxWidth: detailed() ? captionToolsLimit : undefined,
-            flexShrink: 1,
-          }}
-        >
-          {tools()}
-        </View>
-      </View>
-    );
-    slot.set(render);
-    cleanup(() => {
-      if (untracked(slot) === render) slot.set(undefined);
-    });
-  });
   return (
     <CardKeys.Provider value={keysTaker}>
       <View style={{ ...row, ...grow, alignItems: "stretch" }}>
         <View style={{ ...grow, backgroundColor: c().canvas }}>
-          <If when={!inCaption()}>
-            <Header
-              title={title()}
-              layout={props.layout}
-              onBack={props.onBack}
-              inset={
-                phone() ? (props.captain ? space[16] : undefined) : space[12]
-              }
-              end={phone() && !props.captain ? space[4] : undefined}
-              compact={phone() && !props.captain}
-              leading={
-                props.onExpandList ? (
-                  <RailButton
-                    label={text("expandSidebar")}
-                    icon="sidebar"
-                    size={control.md}
-                    iconSize={icon.md}
-                    expanded={false}
-                    attach={props.attachExpandList}
-                    onPress={() => props.onExpandList?.()}
-                  />
-                ) : undefined
-              }
-            >
-              <If when={phone() && props.captain}>
-                <Label variant="caption" tone="muted">
-                  {uiText(
-                    host.captain()?.status === "working" ? "working" : "idle",
-                  )}
-                </Label>
-              </If>
-              {tools()}
-            </Header>
-          </If>
+          <Header
+            title={title()}
+            layout={props.layout}
+            onBack={props.onBack}
+            inset={
+              phone() ? (props.captain ? space[16] : undefined) : space[12]
+            }
+            end={phone() && !props.captain ? space[4] : undefined}
+            compact={phone() && !props.captain}
+            leading={
+              props.onExpandList ? (
+                <RailButton
+                  label={text("expandSidebar")}
+                  icon="sidebar"
+                  size={control.md}
+                  iconSize={icon.md}
+                  expanded={false}
+                  attach={props.attachExpandList}
+                  onPress={() => props.onExpandList?.()}
+                />
+              ) : undefined
+            }
+          >
+            <If when={phone() && props.captain}>
+              <Label variant="caption" tone="muted">
+                {uiText(
+                  host.captain()?.status === "working" ? "working" : "idle",
+                )}
+              </Label>
+            </If>
+            {tools()}
+          </Header>
           {props.phoneStatus?.()}
           {props.contextHeader?.()}
           <If when={phone() && props.captain && approvals().length}>
@@ -1162,7 +1081,7 @@ export function Conversation(props: {
                     paddingHorizontal: space[16],
                     borderWidth: 1,
                     borderColor: c().border,
-                    borderRadius: corner(skin(), "lg"),
+                    borderRadius: radius.lg,
                     backgroundColor: c().canvas,
                     boxShadow: shadow().float,
                     cursor: "pointer",
@@ -1298,18 +1217,16 @@ export function Conversation(props: {
               // Folded, the column is only wide enough for the same button.
               // Not the sidebar's icon rail, and nothing else of the panel
               // moves into it. The status line is gone; the button stays in
-              // the tab row's place, so the press does not move it. Classic
-              // skins park the sidebar's toggle in the caption; this one
-              // stays on the panel.
+              // the tab row's place, so the press does not move it.
               <View
                 testID="panel-strip"
-                {...chromeBackdrop(skin())}
+                {...chromeBackdrop()}
                 style={{
                   width: control.md + border.hair,
                   flexShrink: 0,
                   borderLeftWidth: border.hair,
                   borderColor: c().border,
-                  backgroundColor: chromeSurface(skin(), c()),
+                  backgroundColor: chromeSurface(c()),
                 }}
               >
                 <View style={{ paddingTop: space[32], alignItems: "center" }}>

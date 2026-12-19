@@ -2,19 +2,24 @@ import { expect, open, test } from "nsh/test";
 
 const spinner = "label:Loading models…";
 const model = "label:Model";
-const creator = (variant: string, width = 1200) =>
+const creator = (
+  variant: string,
+  width = 1200,
+  colorScheme: "light" | "dark" = "light",
+) =>
   open("./fixtures/agent-models.tsx", {
     width,
     height: 900,
     locale: "en-US",
+    colorScheme,
     urlScheme: `eta://fixture/${variant}`,
     clock: {},
   });
 
-test("the model spinner stays inside the field across skins and widths", async () => {
-  for (const skin of ["default", "win98", "xp"]) {
+test("the model spinner stays inside the field across modes and widths", async () => {
+  for (const mode of ["light", "dark"] as const) {
     for (const width of [1200, 320]) {
-      const app = await creator(skin, width);
+      const app = await creator("default", width, mode);
       const before = app.layout(model)!;
       await app.clock!.runFor(500);
       const field = app.layout(model)!;
@@ -179,9 +184,9 @@ test("a runtime that has answered can be chosen while another is still listing",
 });
 
 test("the spinner on a runtime still listing stays off the value", async () => {
-  for (const skin of ["default", "win98", "xp"]) {
+  for (const mode of ["light", "dark"] as const) {
     for (const width of [1200, 320]) {
-      const app = await creator(`partial-${skin}`, width);
+      const app = await creator("partial", width, mode);
       await app.clock!.runFor(500);
       await app.press("label:Runtime");
       await app.press("label:Codex");

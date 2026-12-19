@@ -1,15 +1,13 @@
 import type { JSX, Point, ViewRef, ViewStyle } from "nsh";
 import type { IconName } from "../components/icons";
 import { View } from "nsh";
-import { colors, focusRing, Label } from "../components";
+import { colors, focusRing, Icon, Label } from "../components";
 import { hoverFade } from "../components/motion";
 import { dotSize } from "../components/status-dot";
 import { CornerMark } from "../components/corner-mark";
 import { uiText } from "../i18n";
 import { control, icon, radius, space } from "../components/tokens";
-import { corner, Skin } from "../components/window-style";
 import { formatUnread } from "../services/unread";
-import { NavIcon } from "./explorer";
 import { UnreadPill } from "../ui";
 
 /** A rail destination: its icon over its caption. */
@@ -35,7 +33,6 @@ export function RailButton(props: {
   onContextMenu?: (event: { position: Point }) => void;
 }) {
   const c = colors();
-  const skin = Skin();
   return (
     <View
       testID={props.testID}
@@ -61,7 +58,7 @@ export function RailButton(props: {
         alignItems: "center",
         justifyContent: "center",
         flexShrink: 0,
-        borderRadius: corner(skin(), "md"),
+        borderRadius: radius.md,
         backgroundColor: props.selected ? c().selected : "transparent",
         cursor: "pointer",
         ...hoverFade(),
@@ -75,7 +72,7 @@ export function RailButton(props: {
           position: "relative",
         }}
       >
-        <NavIcon
+        <Icon
           name={props.icon}
           size={props.iconSize ?? icon.md}
           tone={props.selected ? "ink" : "muted"}
@@ -118,7 +115,6 @@ export function RailEntry(props: {
   children: JSX.Element;
 }) {
   const c = colors();
-  const skin = Skin();
   return (
     <View
       role="button"
@@ -141,7 +137,7 @@ export function RailEntry(props: {
         paddingTop: space[4],
         paddingHorizontal: space[4],
         gap: space[2],
-        borderRadius: corner(skin(), "md"),
+        borderRadius: radius.md,
         backgroundColor: props.selected ? c().selected : "transparent",
         cursor: "pointer",
         ...hoverFade(),

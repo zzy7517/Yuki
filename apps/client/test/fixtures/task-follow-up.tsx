@@ -1,7 +1,14 @@
 import type { MessageView } from "@eta/client-contracts";
-import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
+import {
+  colorScheme,
+  mount,
+  signal,
+  Text,
+  UrlScheme,
+  View,
+  windowSize,
+} from "nsh";
 import { Button, Palette, palette, Screen } from "../../src/components";
-import { Skin } from "../../src/components/window-style";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createChatCache } from "../../src/services/chat-cache";
 import { createHost, Host } from "../../src/services/host";
@@ -54,11 +61,6 @@ const rows = [
 
 function Fixture() {
   const url = UrlScheme.url() ?? "";
-  const skin = url.includes("win98")
-    ? "win98"
-    : url.includes("xp")
-      ? "xp"
-      : "default";
   const layout = () => (windowSize().width < 600 ? "phone" : "desktop");
   const host = createHost();
   host.address.set({ origin: "http://example.invalid" });
@@ -192,38 +194,36 @@ function Fixture() {
   if (!offline) publish(url.includes("reopen") ? 8 : 2);
   return (
     <Host.Provider value={host}>
-      <Palette.Provider value={() => palette("light", skin)}>
-        <Skin.Provider value={() => skin}>
-          <Screen.Provider value={layout}>
-            <View style={{ flex: 1 }}>
-              <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-                <Button label="Ask" onPress={() => publish(4, true)} />
-                <Button label="Finish" onPress={() => publish(4)} />
-                <Button label="Next" onPress={() => publish(6)} />
-                <Button label="Report" onPress={() => publish(8)} />
-                <Button
-                  label={saved() ? "Saved" : "Save"}
-                  onPress={() => void cache.flush().then(() => saved.set(true))}
-                />
-                <Button label="Switch" onPress={() => open.set(!open())} />
-              </View>
-              <If when={deferred}>
-                <Text>{`Process requests: ${requests()}`}</Text>
-              </If>
-              <If when={open()}>
-                <Conversation
-                  id={chat}
-                  layout={layout()}
-                  access={{ kind: "task", writable: true }}
-                  onTask={() => {}}
-                  onRelatedTask={() => {}}
-                  onAccessLost={() => {}}
-                  onCloseTask={() => {}}
-                />
-              </If>
+      <Palette.Provider value={() => palette(colorScheme())}>
+        <Screen.Provider value={layout}>
+          <View style={{ flex: 1 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              <Button label="Ask" onPress={() => publish(4, true)} />
+              <Button label="Finish" onPress={() => publish(4)} />
+              <Button label="Next" onPress={() => publish(6)} />
+              <Button label="Report" onPress={() => publish(8)} />
+              <Button
+                label={saved() ? "Saved" : "Save"}
+                onPress={() => void cache.flush().then(() => saved.set(true))}
+              />
+              <Button label="Switch" onPress={() => open.set(!open())} />
             </View>
-          </Screen.Provider>
-        </Skin.Provider>
+            <If when={deferred}>
+              <Text>{`Process requests: ${requests()}`}</Text>
+            </If>
+            <If when={open()}>
+              <Conversation
+                id={chat}
+                layout={layout()}
+                access={{ kind: "task", writable: true }}
+                onTask={() => {}}
+                onRelatedTask={() => {}}
+                onAccessLost={() => {}}
+                onCloseTask={() => {}}
+              />
+            </If>
+          </View>
+        </Screen.Provider>
       </Palette.Provider>
     </Host.Provider>
   );

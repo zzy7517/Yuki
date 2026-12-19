@@ -4,8 +4,7 @@ import { View } from "nsh";
 import { uiText } from "../i18n";
 import { touchSlop } from "../components/menu";
 import { colors, row } from "../components/theme";
-import { icon, space, weight } from "../components/tokens";
-import { corner, Skin } from "../components/window-style";
+import { icon, radius, space, weight } from "../components/tokens";
 import { createPressable } from "./behaviors";
 import { Icon, Label } from "./text";
 
@@ -25,7 +24,6 @@ export function Chip(props: {
   onRemove?: () => void;
 }) {
   const c = colors();
-  const skin = Skin();
   const tone = () => props.tone ?? "neutral";
   const press = createPressable({
     label: () => props.accessibilityLabel ?? props.label,
@@ -63,7 +61,7 @@ export function Chip(props: {
         paddingRight: props.onRemove ? space[4] : space[8],
         borderWidth: 1,
         borderColor: borderColor(),
-        borderRadius: corner(skin(), "md"),
+        borderRadius: radius.md,
         backgroundColor: bg(),
         flexShrink: 0,
         ...props.style,
@@ -124,7 +122,7 @@ export function Chip(props: {
           style={{
             width: space[16],
             height: space[16],
-            borderRadius: corner(skin(), "sm"),
+            borderRadius: radius.sm,
             alignItems: "center",
             justifyContent: "center",
             cursor: "pointer",

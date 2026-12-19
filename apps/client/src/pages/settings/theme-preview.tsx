@@ -1,16 +1,15 @@
+import { captionStyle } from "../../ui/window-caption";
 import type { PaletteId } from "../../components/palettes";
 import { computed, View } from "nsh";
 import { palette, row } from "../../components/theme";
-import { border, control, icon, space, weight } from "../../components/tokens";
 import {
-  captionButton,
-  captionStyle,
-  classic,
-  classicEdge,
-  corner,
-  inputFace,
-  windowEdge,
-} from "../../components/window-style";
+  border,
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../components/tokens";
 import { useText } from "../../i18n";
 import { Button, Card, Icon, Label } from "../../ui";
 
@@ -26,7 +25,6 @@ const replyWidths = ["90%", "68%"] as const;
 /** Draw with the candidate's colors and edges, not those of the selected theme. */
 function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
   const c = computed(() => palette(props.mode, props.id));
-  const small = () => corner(props.id, "sm");
   return (
     <View
       testID="theme-preview"
@@ -35,37 +33,17 @@ function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
         height: previewHeight,
         overflow: "hidden",
         backgroundColor: c().canvas,
-        borderRadius: small(),
+        borderRadius: radius.sm,
         borderWidth: border.hair,
         borderColor: c().border,
-        ...windowEdge(props.id, c()),
       }}
     >
       <View
         style={{
-          ...row,
-          ...captionStyle(props.id, c()),
+          ...captionStyle(c()),
           height: space[12],
-          justifyContent: "flex-end",
-          paddingRight: space[2],
-          gap: space[1],
         }}
-      >
-        <If when={classic(props.id)}>
-          <Each of={["minimize", "maximize", "close"]}>
-            {(action) => (
-              <View
-                style={{
-                  ...captionButton(props.id, action() === "close"),
-                  width: space[8],
-                  height: space[8],
-                  borderRadius: props.id === "xp" ? space[1] : 0,
-                }}
-              />
-            )}
-          </Each>
-        </If>
-      </View>
+      />
       <View style={{ flex: 1, flexDirection: "row" }}>
         <View
           style={{
@@ -83,24 +61,16 @@ function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
               marginLeft: space[4],
               height: space[4],
               backgroundColor: c().muted,
-              borderRadius: small(),
+              borderRadius: radius.sm,
             }}
           />
           <View
             style={{
               height: space[12],
               justifyContent: "center",
-              ...(classic(props.id)
-                ? {
-                    ...classicEdge(true),
-                    marginHorizontal: space[4],
-                    backgroundColor: c().input,
-                  }
-                : {
-                    borderLeftWidth: border.thick,
-                    borderLeftColor: c().brand,
-                    backgroundColor: c().selected,
-                  }),
+              borderLeftWidth: border.thick,
+              borderLeftColor: c().brand,
+              backgroundColor: c().selected,
             }}
           >
             <View
@@ -108,7 +78,7 @@ function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
                 marginHorizontal: space[4],
                 height: space[4],
                 backgroundColor: c().ink,
-                borderRadius: small(),
+                borderRadius: radius.sm,
               }}
             />
           </View>
@@ -118,19 +88,9 @@ function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
               marginLeft: space[4],
               height: space[4],
               backgroundColor: c().strong,
-              borderRadius: small(),
+              borderRadius: radius.sm,
             }}
           />
-          <If when={classic(props.id)}>
-            <View style={{ flex: 1 }} />
-            <View
-              style={{
-                ...classicEdge(true),
-                height: space[8],
-                marginHorizontal: space[4],
-              }}
-            />
-          </If>
         </View>
         <View style={{ flex: 1, padding: space[8], gap: space[4] }}>
           <View
@@ -139,11 +99,8 @@ function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
               width: bubbleWidth,
               height: space[12],
               marginBottom: space[4],
-              backgroundColor: classic(props.id) ? c().input : c().selected,
-              ...(classic(props.id)
-                ? { borderWidth: border.hair, ...inputFace(props.id, c()) }
-                : {}),
-              borderRadius: small(),
+              backgroundColor: c().selected,
+              borderRadius: radius.sm,
             }}
           />
           <Each of={replyWidths}>
@@ -152,7 +109,7 @@ function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
                 style={{
                   width: width(),
                   height: space[4],
-                  borderRadius: small(),
+                  borderRadius: radius.sm,
                   backgroundColor: c().muted,
                 }}
               />
@@ -172,21 +129,20 @@ function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
                 top: 0,
                 left: 0,
                 right: 0,
-                bottom: classic(props.id) ? space[8] : 0,
+                bottom: 0,
                 borderWidth: border.hair,
-                borderRadius: small(),
+                borderRadius: radius.sm,
                 borderColor: c().strong,
                 backgroundColor: c().input,
-                ...inputFace(props.id, c()),
               }}
             />
             <View
               style={{
                 width: space[12],
-                height: classic(props.id) ? space[4] : space[8],
-                marginBottom: classic(props.id) ? 0 : space[4],
-                marginRight: classic(props.id) ? 0 : space[4],
-                borderRadius: small(),
+                height: space[8],
+                marginBottom: space[4],
+                marginRight: space[4],
+                borderRadius: radius.sm,
                 backgroundColor: c().brand,
               }}
             />

@@ -1,7 +1,6 @@
 import type { JSX, ViewRef, ViewStyle } from "nsh";
 import { View } from "nsh";
-import { colors, row, Screen } from "../components/theme";
-import { classic, Skin } from "../components/window-style";
+import { row } from "../components/theme";
 import { icon, space } from "../components/tokens";
 import {
   createDisclosure,
@@ -11,52 +10,12 @@ import {
 import { Icon, Label } from "./text";
 
 export function DisclosureMark(props: { open: boolean }) {
-  const skin = Skin();
-  const layout = Screen();
-  const c = colors();
   return (
-    <If
-      when={layout() !== "phone" && classic(skin())}
-      else={
-        <Icon
-          name={props.open ? "down" : "right"}
-          size={icon.sm}
-          tone={props.open ? "muted" : "faint"}
-        />
-      }
-    >
-      <View
-        accessibilityElementsHidden
-        style={{
-          width: icon.sm,
-          height: icon.sm,
-          flexShrink: 0,
-          alignItems: "center",
-          justifyContent: "center",
-          borderWidth: 1,
-          borderColor: c().strong,
-          backgroundColor: c().input,
-        }}
-      >
-        <View
-          style={{
-            width: space[8],
-            height: space[2],
-            backgroundColor: c().ink,
-          }}
-        />
-        <If when={!props.open}>
-          <View
-            style={{
-              position: "absolute",
-              width: space[2],
-              height: space[8],
-              backgroundColor: c().ink,
-            }}
-          />
-        </If>
-      </View>
-    </If>
+    <Icon
+      name={props.open ? "down" : "right"}
+      size={icon.sm}
+      tone={props.open ? "muted" : "faint"}
+    />
   );
 }
 

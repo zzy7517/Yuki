@@ -1,4 +1,3 @@
-import { inputFace, corner, Skin } from "../components/window-style";
 import type { LlmModel, ProvidersView } from "@eta/client-contracts";
 import type { TextStyle, ViewStyle } from "nsh";
 import type { SelectItem, SelectProps } from "nsh/base";
@@ -31,6 +30,7 @@ import {
   control,
   icon,
   opacity,
+  radius,
   shadow,
   space,
   weight,
@@ -70,7 +70,6 @@ export function LayoutSelect(
   },
 ) {
   const c = colors();
-  const skin = Skin();
   const type = textFaces();
   const fonts = Fonts();
   const layout = Screen();
@@ -237,9 +236,9 @@ export function LayoutSelect(
           backgroundColor: c().canvas,
           borderWidth: 1,
           borderColor: c().strong,
-          borderRadius: corner(skin(), "lg"),
+          borderRadius: radius.lg,
           overflow: "hidden",
-          boxShadow: skin() === "win98" ? undefined : shadow().popover,
+          boxShadow: shadow().popover,
           ...(props.popupStyle as ViewStyle | undefined),
         }}
         itemStyle={{
@@ -309,7 +308,6 @@ export function ModelSelect(props: {
   disabled?: boolean;
 }) {
   const c = colors();
-  const skin = Skin();
   const type = textFaces();
   const fonts = Fonts();
   const layout = Screen();
@@ -363,10 +361,10 @@ export function ModelSelect(props: {
               minWidth: popupWidth,
               borderWidth: 1,
               borderColor: c().strong,
-              borderRadius: corner(skin(), "lg"),
+              borderRadius: radius.lg,
               overflow: "hidden",
               backgroundColor: c().canvas,
-              boxShadow: skin() === "win98" ? undefined : shadow().popover,
+              boxShadow: shadow().popover,
               maxHeight: popupHeight,
             }
       }
@@ -454,9 +452,8 @@ export function ModelSelect(props: {
             paddingHorizontal: space[8],
             borderWidth: 1,
             borderColor: c().border,
-            borderRadius: corner(skin(), "md"),
+            borderRadius: radius.md,
             backgroundColor: c().input,
-            ...inputFace(skin(), c()),
             cursor: props.disabled ? "default" : "pointer",
             opacity: props.disabled ? opacity.disabled : undefined,
             ...props.triggerStyle,

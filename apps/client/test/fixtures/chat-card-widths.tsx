@@ -11,9 +11,14 @@ import { createAppearancePreferences } from "../../src/app/appearance-preference
 import type { ChatWidth } from "../../src/pages/settings/appearance";
 import { colorScheme, mount, signal, UrlScheme, windowSize } from "nsh";
 import { currentWindow } from "nsh/desktop";
-import { WindowTheme } from "../../src/components/window-style";
 import { Workspace } from "../../src/app/workspace";
-import { palette, Palette, SafeArea, Screen } from "../../src/components";
+import {
+  palette,
+  Fonts,
+  Palette,
+  SafeArea,
+  Screen,
+} from "../../src/components";
 import {
   AttachmentFiles,
   createAttachmentFiles,
@@ -189,7 +194,7 @@ function Fixture() {
   ];
   const chats: ConversationSummary[] = [
     { ...summary, name: "Yuki desktop", lastMessageAt: base.updatedAt },
-    { ...summary, id: "theme", name: "Windows themes", unread: 2 },
+    { ...summary, id: "theme", name: "Project notes", unread: 2 },
     {
       ...summary,
       id: "review",
@@ -263,7 +268,7 @@ function Fixture() {
       <PictureModes.Provider value={pictureMode}>
         <AttachmentFiles.Provider value={attachmentFiles}>
           <Palette.Provider value={c}>
-            <WindowTheme paletteId={paletteId} fonts={fonts}>
+            <Fonts.Provider value={fonts}>
               <Screen.Provider value={layout}>
                 <SafeArea style={{ backgroundColor: c().canvas }}>
                   <Workspace
@@ -281,7 +286,7 @@ function Fixture() {
                   />
                 </SafeArea>
               </Screen.Provider>
-            </WindowTheme>
+            </Fonts.Provider>
           </Palette.Provider>
         </AttachmentFiles.Provider>
       </PictureModes.Provider>

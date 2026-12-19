@@ -1,7 +1,6 @@
 import { View } from "nsh";
 import { colors, type light } from "../components/theme";
-import { space } from "../components/tokens";
-import { corner, Skin } from "../components/window-style";
+import { radius, space } from "../components/tokens";
 
 /** Keep small positive shares visible. The adjacent value stays exact. */
 export function meterPercent(value: number, max: number) {
@@ -24,13 +23,12 @@ export function Meter(props: {
   linear?: boolean;
 }) {
   const c = colors();
-  const skin = Skin();
   return (
     <View
       accessibilityElementsHidden
       style={{
         height: space[4],
-        borderRadius: corner(skin(), "sm"),
+        borderRadius: radius.sm,
         backgroundColor: props.linear ? c().border : c().surface,
         overflow: "hidden",
       }}

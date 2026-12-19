@@ -7,8 +7,7 @@ import type { Layout } from "../../src/components";
 import { appInfo, colorScheme, mount, signal, Storage, View } from "nsh";
 import { Button, Label } from "../../src/components";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { palette, Palette, Screen } from "../../src/components";
-import { WindowTheme } from "../../src/components/window-style";
+import { palette, Fonts, Palette, Screen } from "../../src/components";
 import { UpgradeOverlay } from "../../src/app/upgrade-overlay";
 import { UpdateSettings } from "../../src/pages/settings/updates/update";
 import { createHost, Host } from "../../src/services/host";
@@ -318,7 +317,7 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
   const c = () => palette(colorScheme(), paletteId());
   return (
     <Palette.Provider value={c}>
-      <WindowTheme paletteId={paletteId} fonts={fonts}>
+      <Fonts.Provider value={fonts}>
         <Screen.Provider value={() => resolved}>
           <Host.Provider value={host}>
             <View
@@ -341,7 +340,7 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
             </View>
           </Host.Provider>
         </Screen.Provider>
-      </WindowTheme>
+      </Fonts.Provider>
     </Palette.Provider>
   );
 }

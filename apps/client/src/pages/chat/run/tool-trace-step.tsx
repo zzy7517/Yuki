@@ -1,12 +1,17 @@
 import type { ToolBlock } from "@eta/client-contracts";
 import { computed, type JSX, View } from "nsh";
 import { Badge } from "../../../ui/badge";
-import { corner, Skin } from "../../../components/window-style";
 import { ToolPayload, ToolResult, toolIcon } from "./tool-result";
 import { colors, focusRing, Icon, Label, row } from "../../../components";
 import { canHover, touchScreen } from "../../../components/menu";
 import { Spinner } from "../../../components/spinner";
-import { control, icon, space, weight } from "../../../components/tokens";
+import {
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { DisclosureMark } from "../../../ui/disclosure";
 import { toolDescription } from "./run-timing";
@@ -23,7 +28,6 @@ export function ToolCallCard(props: {
   children?: JSX.Element;
 }) {
   const c = colors();
-  const skin = Skin();
   const hasPayload = () =>
     props.tool.input !== undefined ||
     props.tool.output !== undefined ||
@@ -38,7 +42,7 @@ export function ToolCallCard(props: {
               marginTop: props.first ? 0 : space[4],
               borderWidth: 1,
               borderColor: c().border,
-              borderRadius: corner(skin(), "lg"),
+              borderRadius: radius.lg,
               overflow: "hidden",
             }
       }

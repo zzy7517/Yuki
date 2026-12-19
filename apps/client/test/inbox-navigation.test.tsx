@@ -1,8 +1,7 @@
 import type { App } from "nsh/test";
 import type { PaletteId } from "../src/components/palettes";
 import { expect, open, test } from "nsh/test";
-import { paletteIds } from "../src/components/palettes";
-import { classic } from "../src/components/window-style";
+import { testThemes, themeStorage } from "./theme-storage";
 import { buttons, onLine } from "./fixtures/inbox-actions";
 
 // A task opened from the inbox is the same task page the list uses. The inbox
@@ -35,7 +34,7 @@ async function window(
     height,
     locale: "en-US",
     storage: {
-      "eta.appearance.palette": skin,
+      ...themeStorage(skin),
       ...(unread ? { unread: "true" } : {}),
     },
   });
@@ -189,18 +188,15 @@ async function inboxByPalette(app: App) {
 /** The expanded sidebar's width (`sizes.sidebar`) on a desktop. */
 const sidebarWidth = 288;
 
-for (const skin of paletteIds)
+for (const skin of testThemes)
   for (const [layout, width, height] of [
     ["desktop", 1440, 900],
     ["tablet", 1024, 800],
     ["phone", 390, 844],
   ] as const)
     test(`the inbox page's header has no "…" (${layout} ${width}px, skin ${skin})`, async () => {
-      // A desktop with its sidebar expanded, and a classic skin's sidebar on a tablet, keep the
-      // section's title for folding, so the page is come to by the palette. Elsewhere the bell
-      // (the rail's, the tab's) goes there.
-      const byPalette =
-        layout === "desktop" || (layout === "tablet" && classic(skin));
+      // The desktop title folds its section. Elsewhere the bell opens the page.
+      const byPalette = layout === "desktop";
       const app = await window(
         width,
         height,
@@ -231,13 +227,12 @@ for (const skin of paletteIds)
           (one) => one.x < sidebarWidth && onLine(one, title),
         );
         expect(row).toHaveLength(2);
-        // A modern skin reads title, then fold; a classic one keeps its tree mark on the left.
-        const [left, right] = classic(skin) ? [fold, title] : [title, fold];
-        expect(right.x - (left.x + left.width)).toBeLessThanOrEqual(4);
+
+        expect(fold.x - (title.x + title.width)).toBeLessThanOrEqual(4);
         // The row ends with one of them: past it there is room for the padding alone, not for a
         // 32-wide "…".
         expect(
-          sidebar.x + sidebar.width - (right.x + right.width),
+          sidebar.x + sidebar.width - (fold.x + fold.width),
         ).toBeLessThanOrEqual(9);
       }
     });

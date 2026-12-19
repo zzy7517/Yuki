@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { paletteIds } from "../src/components/palettes";
+import { testThemes, themeStorage } from "./theme-storage";
 
 // Settings › Update: what it says in each of its states, and that it says the same in every
 // skin and every layout (docs/DESIGN.md §3: a skin changes how it looks, never what it lists).
@@ -45,7 +45,7 @@ for (const [layout, width, height] of [
   for (const standing of Object.keys(words)) {
     test(`${standing}: the same words in every skin (${layout})`, async () => {
       const orders: Record<string, string[]> = {};
-      for (const skin of paletteIds) {
+      for (const skin of testThemes) {
         const app = await open(fixture, {
           platform: "linux",
           width,
@@ -56,7 +56,7 @@ for (const [layout, width, height] of [
             page: "settings",
             layout,
             standing,
-            "eta.appearance.palette": skin,
+            ...themeStorage(skin),
           },
         });
         await app.waitFor("id:update-checkout");
@@ -71,8 +71,8 @@ for (const [layout, width, height] of [
         );
         app.dispose();
       }
-      const baseline = orders[paletteIds[0]!]!;
-      for (const skin of paletteIds) expect(orders[skin]).toEqual(baseline);
+      const baseline = orders[testThemes[0]!]!;
+      for (const skin of testThemes) expect(orders[skin]).toEqual(baseline);
     });
   }
 }

@@ -59,8 +59,6 @@ const messages = {
   light: ["Light", "浅色"],
   dark: ["Dark", "深色"],
   paletteMono: ["Mono", "黑白"],
-  paletteXp: ["Windows XP", "Windows XP"],
-  paletteWin98: ["Windows 98", "Windows 98"],
   theme: ["Theme", "主题"],
   themeImport: ["Import theme", "导入主题"],
   themeExport: ["Export theme", "导出主题"],

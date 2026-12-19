@@ -20,7 +20,6 @@ import {
   noWindowChrome,
   WindowChrome,
 } from "../../ui/desktop-frame";
-import { Skin } from "../../components/window-style";
 import { WorkspacePanel } from "./workspace-panel";
 
 type DockProps = {
@@ -34,7 +33,6 @@ type DockProps = {
 /** Only the right pane changes. The timeline, its history cursor and composer stay mounted. */
 export function WorkspaceDock(props: DockProps) {
   const c = colors();
-  const skin = Skin();
   const phone = () => props.layout === "phone";
   const content = () => (
     <Compact>
@@ -66,13 +64,13 @@ export function WorkspaceDock(props: DockProps) {
       }
     >
       <View
-        {...chromeBackdrop(skin())}
+        {...chromeBackdrop()}
         style={{
           width: paneWidth("panel"),
           borderLeftWidth: 1,
           borderColor: c().border,
           flexShrink: 0,
-          backgroundColor: chromeSurface(skin(), c()),
+          backgroundColor: chromeSurface(c()),
         }}
       >
         <WindowChrome.Provider value={() => noWindowChrome}>

@@ -1,7 +1,7 @@
 import type { MessageView } from "@eta/client-contracts";
 import type { App } from "nsh/test";
 import { expect, open, test } from "nsh/test";
-import { paletteIds } from "../src/components/palettes";
+import { testThemes, themeStorage } from "./theme-storage";
 
 const title = "#83 Change avatars";
 const report = `${title}\n\nSubmitted [PR #68](https://example.com/pull/68) with 42 checks.`;
@@ -43,7 +43,7 @@ async function chat(
     platform: width === 1440 ? "macos" : "ios",
     locale: "en-US",
     storage: {
-      "eta.appearance.palette": skin,
+      ...themeStorage(skin),
       messages: JSON.stringify(messages),
       ...(direct ? { direct: "true" } : {}),
       ...(execution === true ? { legacyPRs: "true" } : {}),
@@ -169,7 +169,7 @@ async function detail(app: App, number = 83) {
   expect(app.shows("id:conversation-messages")).toBe(true);
 }
 
-for (const skin of paletteIds)
+for (const skin of testThemes)
   for (const width of [1440, 1024, 390])
     test(`report and folded card open the task page and return to the list (${skin}, ${width}px)`, async () => {
       const app = await chat(

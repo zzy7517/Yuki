@@ -1,4 +1,4 @@
-import { corner, Skin } from "../components/window-style";
+import { radius } from "../components/tokens";
 import type { JSX, ViewRef, ViewStyle } from "nsh";
 import { View } from "nsh";
 import { colors } from "../components/theme";
@@ -38,7 +38,6 @@ export function Card(props: {
   children?: JSX.Element;
 }) {
   const c = colors();
-  const skin = Skin();
   const press = createPressable({
     label: () => props.accessibilityLabel,
     selected: () => props.selected,
@@ -48,7 +47,7 @@ export function Card(props: {
   const baseStyle = (): ViewStyle => ({
     borderWidth: 1,
     borderColor: props.selected ? c().ink : c().border,
-    borderRadius: corner(skin(), "lg"),
+    borderRadius: radius.lg,
     backgroundColor: props.surface ? c()[props.surface] : undefined,
     padding: props.padding,
     gap: props.gap,

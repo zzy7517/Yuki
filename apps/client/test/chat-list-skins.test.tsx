@@ -1,9 +1,8 @@
 import { expect, open, test } from "nsh/test";
-import { paletteIds } from "../src/components/palettes";
-import { classic } from "../src/components/window-style";
+import { testThemes, themeStorage } from "./theme-storage";
 
 // Skins only change how the list looks, never what it lists, how it groups, or what order it
-// reads in (docs/DESIGN.md §3). Every built-in skin in `paletteIds` is exercised here so adding
+// reads in (docs/DESIGN.md §3). Each theme in `testThemes` is exercised here so adding
 // another skin automatically checks this invariant. A chat of one and a chat of several read in
 // that one list: the chat-or-group tabs that once split them are gone in every skin alike.
 
@@ -45,10 +44,10 @@ for (const [layout, width] of [
   ["desktop", 1280],
   ["tablet", 1024],
 ] as const) {
-  test(`all built-in skins show the same project tree without directory paths (${layout} ${width}px)`, async () => {
+  test(`both themes show the same project tree without directory paths (${layout} ${width}px)`, async () => {
     const orders: Record<string, string[]> = {};
 
-    for (const skin of paletteIds) {
+    for (const skin of testThemes) {
       const app = await open(fixture, {
         platform: "linux",
         width,
@@ -57,7 +56,7 @@ for (const [layout, width] of [
         clock: {},
         storage: {
           layout,
-          "eta.appearance.palette": skin,
+          ...themeStorage(skin),
         },
       });
       await app.waitFor("label:Standup");
@@ -69,9 +68,6 @@ for (const [layout, width] of [
       expect(app.shows("label:Chats")).toBe(false);
       expect(app.shows("label:Groups")).toBe(false);
       expect(app.shows("label:Group chats")).toBe(false);
-
-      // Classic skins keep their explorer status bar; modern skins do not draw it.
-      expect(app.shows("id:explorer-status")).toBe(classic(skin));
 
       // Each unarchived chat appears exactly once (including multi-project "Launch").
       for (const name of liveChats) {
@@ -90,15 +86,15 @@ for (const [layout, width] of [
       app.dispose();
     }
 
-    const baseline = orders[paletteIds[0]]!;
-    for (const skin of paletteIds) {
+    const baseline = orders[testThemes[0]]!;
+    for (const skin of testThemes) {
       expect(orders[skin]).toEqual(baseline);
     }
   });
 }
 
-test("classic skins still support manual drag reordering, sorting, and section folding", async () => {
-  for (const skin of paletteIds.filter((id) => classic(id))) {
+test("themes support manual drag reordering, sorting, and section folding", async () => {
+  for (const skin of testThemes) {
     const app = await open(fixture, {
       platform: "linux",
       width: 1280,
@@ -107,7 +103,7 @@ test("classic skins still support manual drag reordering, sorting, and section f
       clock: {},
       storage: {
         layout: "desktop",
-        "eta.appearance.palette": skin,
+        ...themeStorage(skin),
       },
     });
     await app.waitFor("label:Asking");

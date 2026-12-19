@@ -10,8 +10,14 @@ import {
 } from "../../components";
 import type { EtaEditorHandle } from "../../components/eta-editor/editor";
 import { motion } from "../../components/motion";
-import { control, icon, shadow, space, weight } from "../../components/tokens";
-import { corner, Skin } from "../../components/window-style";
+import {
+  control,
+  icon,
+  radius,
+  shadow,
+  space,
+  weight,
+} from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { createDismissable } from "../../ui/behaviors";
@@ -136,7 +142,6 @@ export function ComposerSessionTray(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const skin = Skin();
   const details = props.details;
   const goalBusy = signal(false);
   function updateGoal(action: "pause" | "resume" | "clear") {
@@ -161,7 +166,7 @@ export function ComposerSessionTray(props: {
           style={{
             borderWidth: 1,
             borderColor: c().border,
-            borderRadius: corner(skin(), "lg"),
+            borderRadius: radius.lg,
             backgroundColor: c().surface,
             overflow: "hidden",
           }}
