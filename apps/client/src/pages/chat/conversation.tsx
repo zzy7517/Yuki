@@ -189,6 +189,7 @@ export function Conversation(props: {
   id: string;
   layout: Layout;
   access?: ConversationAccess;
+  focusComposer?: boolean;
   contextTitle?: string;
   contextHeader?: () => JSX.Element;
   questionRuns?: readonly { sessionId: string | null }[];
@@ -1198,6 +1199,9 @@ export function Conversation(props: {
             <If when={capabilities().compose}>
               <Composer
                 draft={outbox}
+                autoFocus={
+                  props.focusComposer && !firstAsk() && !firstProposal()
+                }
                 agentPicker={agentPicker()}
                 id={props.id}
                 name={title()}

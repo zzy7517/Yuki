@@ -61,6 +61,7 @@ export function TaskDetail(props: TaskDetailProps) {
                     contextTitle={`#${state.task()?.number} ${state.task()?.title}`}
                     contextHeader={header}
                     access={state.access()}
+                    focusComposer={props.layout === "desktop" && !props.docked}
                     questionRuns={state.task()?.runs ?? []}
                   />
                   <TaskDetailDialogs
