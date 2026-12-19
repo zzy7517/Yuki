@@ -276,6 +276,17 @@ export class LeaderMemory {
     }
   }
 
+  /** Discard unsent text even if the project is restored before the next flush. */
+  discardProject(id: string): void {
+    const scope = projectScope(id);
+    const remaining = this.#queue.filter(
+      (item) => item.extract || item.scope !== scope,
+    );
+    if (remaining.length === this.#queue.length) return;
+    this.#saveQueue(remaining);
+    // The project update publishes the new queue count after commit.
+  }
+
   #saveQueue(queue: Pending[]): void {
     this.#deps.settings.set(PENDING, queue);
     this.#queue = queue;
@@ -455,17 +466,19 @@ export class LeaderMemory {
         : this.#queue
             .filter((item) => item.extract !== true && item.scope === scope)
             .slice(0, 8);
+      this.#status = "working";
+      this.#deps.changed();
+      const memory = await this.#get();
+      signal.throwIfAborted();
+      // Opening a provider can yield while a project is archived or a chat is deleted.
       const entries = extract
         ? []
-        : batch.flatMap(({ id }) => {
-            const entry = this.#deps.entry(id);
+        : batch.flatMap((item) => {
+            if (!this.#queue.includes(item)) return [];
+            const entry = this.#deps.entry(item.id);
             return entry?.scope === scope ? [entry] : [];
           });
       if (entries.length > 0 || extract) {
-        this.#status = "working";
-        this.#deps.changed();
-        const memory = await this.#get();
-        signal.throwIfAborted();
         const sessionId = extract
           ? first.id
           : await memory.write(scope, entries);
