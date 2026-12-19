@@ -45,6 +45,7 @@ import {
   type WindowChromeState,
   WindowResizeEdges,
 } from "../ui/desktop-frame";
+import { SubscriptionBar } from "./subscription-bar";
 import { paneWidth } from "./pane-width";
 import { PRODUCT } from "../product";
 import { Island } from "../components/island";
@@ -1420,6 +1421,20 @@ export function Workspace(props: {
                 </If>
               </View>
             </View>
+            <If when={host.can("subscription.refresh") && !setup()}>
+              <SubscriptionBar
+                phone={phone()}
+                hidden={phone() && keyboardShown()}
+                projectId={
+                  task()
+                    ? host.tasks().find((one) => one.id === task())?.projectId
+                    : page() === "chat" && (!phone() || mobileOpen())
+                      ? (pendingPage()?.id ??
+                        host.conversation(shownChat())?.projectId)
+                      : undefined
+                }
+              />
+            </If>
             {/* The keyboard covers the tab bar, as a native tab bar is: the space
           above it goes to the page and its input. */}
             <If when={phoneTabs()}>
