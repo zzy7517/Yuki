@@ -202,8 +202,10 @@ export class UsageLedger {
    * slice days in the viewer's local timezone and compute same-basis period-over-period changes.
    */
   hourly(now = this.#now()): UsageHourBucket[] {
-    const cutoff = now - HOURLY_WINDOW_MS;
-    const rows = this.#rowsSince(cutoff);
+    return this.#hourly(this.#rowsSince(now - HOURLY_WINDOW_MS));
+  }
+
+  #hourly(rows: readonly RawUsageRow[]): UsageHourBucket[] {
     const buckets = new Map<
       string,
       {
@@ -246,9 +248,10 @@ export class UsageLedger {
 
   /** Rolling windows + per-model breakdown for every agent with rows in the 30-day window. */
   agents(now = this.#now()): AgentUsage[] {
-    const cutoff30d = now - WINDOW_MS["30d"];
-    const rows = this.#rowsSince(cutoff30d);
+    return this.#agents(this.#rowsSince(now - WINDOW_MS["30d"]), now);
+  }
 
+  #agents(rows: readonly RawUsageRow[], now: number): AgentUsage[] {
     interface AgentBuild {
       agentId: string | null;
       windows: Record<UsageWindow, UsageAccumulator>;
@@ -318,8 +321,10 @@ export class UsageLedger {
 
   /** Daily totals in UTC (`YYYY-MM-DD`), oldest first, over the 30-day window (backwards-compat). */
   days(now = this.#now()): DayUsage[] {
-    const cutoff = now - WINDOW_MS["30d"];
-    const rows = this.#rowsSince(cutoff);
+    return this.#days(this.#rowsSince(now - WINDOW_MS["30d"]));
+  }
+
+  #days(rows: readonly RawUsageRow[]): DayUsage[] {
     const byDay = new Map<string, UsageAccumulator>();
     for (const row of rows) {
       const day = utcDayOf(row.at);
@@ -337,8 +342,10 @@ export class UsageLedger {
 
   /** Rolling windows by provider/runtime over the 30-day window. */
   providers(now = this.#now()): ProviderUsage[] {
-    const cutoff30d = now - WINDOW_MS["30d"];
-    const rows = this.#rowsSince(cutoff30d);
+    return this.#providers(this.#rowsSince(now - WINDOW_MS["30d"]), now);
+  }
+
+  #providers(rows: readonly RawUsageRow[], now: number): ProviderUsage[] {
     const byProvider = new Map<string, Record<UsageWindow, UsageAccumulator>>();
     const ensure = (provider: string) => {
       let entry = byProvider.get(provider);
@@ -377,8 +384,10 @@ export class UsageLedger {
 
   /** Per-model totals over the 30-day window, most tokens first. */
   models(now = this.#now()): ModelUsage[] {
-    const cutoff = now - WINDOW_MS["30d"];
-    const rows = this.#rowsSince(cutoff);
+    return this.#models(this.#rowsSince(now - WINDOW_MS["30d"]));
+  }
+
+  #models(rows: readonly RawUsageRow[]): ModelUsage[] {
     const byModel = new Map<
       string,
       { provider: string; model: string; acc: UsageAccumulator }
@@ -449,16 +458,22 @@ export class UsageLedger {
   /** Publish the `usage` target and actions on `wire`. Returns a teardown function. */
   register(wire: Wire, options?: { timer?: boolean | undefined }): () => void {
     const offs: Array<() => void> = [
-      publish(wire, "usage", {
-        agents: () => this.agents(),
-        days: () => this.days(),
-        providers: () => this.providers(),
-        models: () => this.models(),
-        routines: () => this.routines(),
-        hourly: () => this.hourly(),
-        since: () => this.since(),
-        customPrices: () => this.customPrices(),
-        pricing: () => this.pricingStatus(),
+      publish(wire, "usage", () => {
+        const now = this.#now();
+        const hourlyRows = this.#rowsSince(now - HOURLY_WINDOW_MS);
+        const cutoff = now - WINDOW_MS["30d"];
+        const recent = hourlyRows.filter((row) => row.at >= cutoff);
+        return {
+          agents: () => this.#agents(recent, now),
+          days: () => this.#days(recent),
+          providers: () => this.#providers(recent, now),
+          models: () => this.#models(recent),
+          routines: () => this.routines(),
+          hourly: () => this.#hourly(hourlyRows),
+          since: () => this.since(),
+          customPrices: () => this.customPrices(),
+          pricing: () => this.pricingStatus(),
+        };
       }),
       op(wire, "usage", "refreshPricing", async (): Promise<RefreshResult> => {
         const res = await this.#pricing.refresh(fetch, this.#now);

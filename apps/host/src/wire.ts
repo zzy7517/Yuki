@@ -25,7 +25,9 @@ import { createHash } from "node:crypto";
 export function publish(
   wire: Wire,
   target: string,
-  sections: Record<string, () => unknown>,
+  sections:
+    | Record<string, () => unknown>
+    | (() => Record<string, () => unknown>),
   options: { eager?: boolean } = {},
 ): () => void {
   return wire.stateOf(target, {
@@ -33,7 +35,9 @@ export function publish(
     project: () => {
       const values: Record<string, unknown> = {};
       const revisions: Record<string, string> = {};
-      for (const [name, read] of Object.entries(sections)) {
+      // A factory can share a single database read across sections of this projection.
+      const reads = typeof sections === "function" ? sections() : sections;
+      for (const [name, read] of Object.entries(reads)) {
         const value = read();
         values[name] = value;
         revisions[name] = revisionOf(value);

@@ -417,3 +417,31 @@ test("task annotation access distinguishes archived, missing worker, backlog, cl
     ),
   ).toContain("no available executor");
 });
+
+test("changed HEAD invalidates a working-tree comment even when its selected lines did not move", () => {
+  const status = (head: string): WorkspaceStatusView => ({
+    ...workingStatus,
+    comparison: {
+      branches: ["origin/main"],
+      target: "origin/main",
+      custom: false,
+      freshness: "cached",
+      state: "ahead",
+      targetOid: "5b3f1d09aa11",
+      committed: {
+        snapshot: "origin/main:5b3f1d09aa11:1234abcd9900:" + head,
+        changes: [],
+        truncated: false,
+      },
+    },
+  });
+  const point = { hunk: 0, row: 2, side: "auto" as const };
+  const before = status("9f8e7d6c5544"),
+    after = status("123456789abc");
+  expect(describeDiffBaseline(before)).not.toBe(describeDiffBaseline(after));
+  const selected = resolveDiffSelection(sampleDiff, point, point, before);
+  if (!selected) return expect(selected).toBeDefined();
+  expect(isSelectionStale(selected, sampleDiff, after, undefined, false)).toBe(
+    true,
+  );
+});

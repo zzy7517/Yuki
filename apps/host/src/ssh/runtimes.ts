@@ -198,7 +198,12 @@ export class Mirror {
     /** The seq of the first record this is to take, for a stream read again from its start. */
     first: number | null = null,
   ) {
-    this.kernel = createSessionKernel(sessionId);
+    // The kernel numbers locally from zero. Restore the daemon's numbering before
+    // retention and observer delivery so persisted cursors still refer to the same events.
+    this.kernel = createSessionKernel(
+      sessionId,
+      first ? (record) => ({ ...record, seq: record.seq + first }) : undefined,
+    );
     this.#first = first;
   }
 
@@ -216,13 +221,16 @@ export class Mirror {
    * before the first this takes; a throw for a hole.
    */
   apply(record: RawEvent): boolean {
+    if (this.gap) throw this.gap;
     if (this.#first !== null) {
       if (record.seq !== this.#first) return false;
+      this.#lastSeq = this.#first - 1;
       this.#first = null;
     }
     if (record.seq <= this.#lastSeq) return false;
     if (record.seq !== this.#lastSeq + 1) {
       this.gap = new GapError(this.sessionId, this.#lastSeq, record.seq);
+      this.#wake();
       throw this.gap;
     }
     const at = {
@@ -273,12 +281,17 @@ export class Mirror {
 
   /** Resolves once every record up to `seq` is applied (at once when they already are). */
   async until(seq: number, ms = 30_000): Promise<void> {
-    if (this.#lastSeq >= seq) return;
     await this.#wait(
       () => true,
       ms,
-      () => this.#lastSeq >= seq,
+      () => this.#lastSeq >= seq || this.#closed !== null || this.gap !== null,
     );
+    if (this.gap) throw this.gap;
+    if (this.#lastSeq < seq)
+      throw new Error(
+        this.#closed?.reason ??
+          `timed out replaying session ${this.sessionId} through record ${seq}`,
+      );
   }
 
   async #wait<T>(
@@ -1124,35 +1137,43 @@ export class RemoteRuntimes {
     const program = this.require();
     const sessionId = started.sessionId;
     program.forget(sessionId);
-    let mirror = new Mirror(sessionId, 0);
-    this.#mirrors.set(sessionId, mirror);
+    this.#mirrors.set(sessionId, new Mirror(sessionId, 0));
+    const { mirror, attached } = await this.#replay(sessionId);
+    return sealMirror(mirror, { ...started, lastSeq: attached.toSeq }, this);
+  }
+
+  /** Install the replay boundary before attaching: records can precede the RPC answer. */
+  async #replay(sessionId: string) {
+    const program = this.require();
     const attach = async (afterSeq: number): Promise<Attached> =>
       await this.rpc("session.attach", { sessionId, afterSeq }, 120_000);
-    let attached: Attached;
     try {
-      attached = await attach(-1).catch((error: unknown) => {
+      const attached = await attach(-1).catch((error: unknown) => {
         if (
           !(error instanceof RemoteRefusal) ||
           error.remoteCode !== ErrorCode.gap
         )
           throw error;
-        // Kept on the machine only from its `earliestSeq` record: that is the first this takes.
-        const earliest = Number(
-          (error.data as { earliestSeq?: unknown })?.earliestSeq ?? 0,
-        );
-        mirror = new Mirror(sessionId, earliest);
-        this.#mirrors.set(sessionId, mirror);
+        const earliest = (error.data as { earliestSeq?: number } | undefined)
+          ?.earliestSeq;
+        if (
+          earliest === undefined ||
+          !Number.isSafeInteger(earliest) ||
+          earliest <= 0
+        )
+          throw error;
+        this.#mirrors.set(sessionId, new Mirror(sessionId, earliest));
         return attach(earliest - 1);
       });
+      const mirror = this.hold(sessionId);
+      program.adopt(sessionId, attached.hostId, attached.dead, attached.reason);
+      await mirror.until(attached.toSeq);
+      return { mirror, attached };
     } catch (error) {
-      // Nothing is held of it: the next opening begins again.
       program.forget(sessionId);
       this.#mirrors.delete(sessionId);
       throw error;
     }
-    program.adopt(sessionId, started.hostId, attached.dead, attached.reason);
-    await mirror.until(attached.toSeq);
-    return sealMirror(mirror, { ...started, lastSeq: attached.toSeq }, this);
   }
 
   /**
@@ -1172,26 +1193,7 @@ export class RemoteRuntimes {
         >
       | undefined,
   ): Promise<Taken> {
-    const program = this.require();
-    // Everything the machine keeps: the stream is derived from the session's start where that
-    // is kept, and from the earliest record kept where it is not.
-    const attach = async (afterSeq: number): Promise<Attached> =>
-      await this.rpc("session.attach", { sessionId, afterSeq }, 120_000);
-    let attached: Attached;
-    try {
-      attached = await attach(-1);
-    } catch (error) {
-      if (
-        !(error instanceof RemoteRefusal) ||
-        error.remoteCode !== ErrorCode.gap
-      )
-        throw error;
-      const earliest = Number(
-        (error.data as { earliestSeq?: number })?.earliestSeq ?? 0,
-      );
-      attached = await attach(earliest - 1);
-    }
-    program.adopt(sessionId, attached.hostId, attached.dead, attached.reason);
+    const { mirror, attached } = await this.#replay(sessionId);
     // The host's tools the session was opened with are served from here again (a host that started
     // again has new ones), or, with none to serve them, answer nothing.
     const again = served ?? null;
@@ -1205,8 +1207,6 @@ export class RemoteRuntimes {
       if (match === null) this.#bridge.forget(bridge.bridgeId);
       else this.#bridge.register(bridge.bridgeId, match);
     }
-    const mirror = this.hold(sessionId);
-    await mirror.until(attached.toSeq);
     const session = sealMirror(
       mirror,
       { ...attached, lastSeq: attached.toSeq },

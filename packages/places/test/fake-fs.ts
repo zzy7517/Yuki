@@ -77,9 +77,8 @@ export function fakeFs(
     },
     async remove(path) {
       removed.push(path);
-      for (const dir of [...dirs])
-        if (dir === norm(path) || dir.startsWith(norm(path) + sep))
-          dirs.delete(dir);
+      if (childrenOf(path).length > 0) throw new Error("Directory not empty");
+      dirs.delete(norm(path));
     },
   };
 }

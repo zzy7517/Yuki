@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type {
@@ -9,6 +9,7 @@ import type {
 } from "@eta/client-contracts";
 import { assert, it, expect, vi } from "vitest";
 import { LeaderMemory, PERSONAL, preferenceText } from "../src/memory";
+import { Settings } from "../src/settings";
 import { cloudMemory } from "../src/memory/provider";
 import { World, runtimeOf, registryOf, section, until, refused } from "./world";
 
@@ -492,5 +493,87 @@ it("does not return a delayed personal memory page after the Leader chat changes
     response.resolve(Response.json({ data: { episodes: [], total_count: 0 } }));
     request.mockRestore();
     await world.stop();
+  }
+});
+
+it("does not export old queued text with a new key after SQLite aborts the change", async () => {
+  const w = await World.start({
+    runtimes: registryOf(
+      runtimeOf("codex", (turn) => {
+        turn.say("done");
+      }),
+    ),
+  });
+  const settings = new Settings(w.host.store);
+  const deps = {
+    dir: w.dataDir,
+    settings,
+    changed: () => {},
+    available: () => "missing" as const,
+    generate: async () => "",
+    entry: (id: string) => ({
+      id,
+      scope: "personal",
+      text: id === "fresh" ? "fresh-marker" : "previous-user-marker",
+      at: 1,
+    }),
+  };
+  let m: LeaderMemory | undefined;
+  const requests: string[] = [];
+  const mock = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/add"))
+        requests.push(
+          new Headers(init?.headers).get("Authorization") + " " + init?.body,
+        );
+      return Response.json({ data: {} });
+    });
+  try {
+    // Legacy installations have no file selector in the settings row.
+    settings.set("leader.memory", {
+      provider: "everos",
+      owner: "test-owner",
+      enabled: true,
+      revision: 1,
+    });
+    writeFileSync(join(w.dataDir, "everos.key"), "old-demo", { mode: 0o600 });
+    m = new LeaderMemory(deps);
+    m.enqueue("source");
+    expect(m.view().pending).toBe(1);
+    w.host.store.db.exec(
+      "CREATE TRIGGER stop_update BEFORE UPDATE ON setting WHEN NEW.key='leader.memory' BEGIN SELECT RAISE(ABORT,'write failed'); END",
+    );
+    const active = m;
+    expect(() =>
+      active.configure({ apiKey: "next-demo", enabled: false }),
+    ).toThrow("write failed");
+    m.stop();
+    // A crash before the commit could leave the inactive key in place.
+    writeFileSync(join(w.dataDir, "everos.key.next"), "next-demo", {
+      mode: 0o600,
+    });
+    m = new LeaderMemory(deps);
+    await m.flush();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toContain("old-demo");
+    expect(requests[0]).toContain("previous-user-marker");
+    expect(requests[0]).not.toContain("next-demo");
+    w.host.store.db.exec("DROP TRIGGER stop_update");
+    m.enqueue("old-pending");
+    m.configure({ apiKey: "next-demo", enabled: true });
+    m.stop();
+    m = new LeaderMemory(deps);
+    expect(m.view()).toMatchObject({ enabled: true, hasKey: true, pending: 0 });
+    m.enqueue("fresh");
+    await m.flush();
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toContain("next-demo");
+    expect(requests[1]).toContain("fresh-marker");
+    expect(requests[1]).not.toContain("previous-user-marker");
+  } finally {
+    m?.stop();
+    await w.stop();
+    mock.mockRestore();
   }
 });

@@ -170,6 +170,7 @@ function Fixture(props: { scenario: string }) {
   const activeTaskId = signal("t1");
   const diffVersion = signal(1);
   const diffGone = signal(false);
+  let archiveDuringDiff = false;
   let failNextSend = props.scenario === "failOnce";
   const sentCalls = signal<
     {
@@ -419,6 +420,7 @@ function Fixture(props: { scenario: string }) {
         );
       }
       if (action === "diff") {
+        if (archiveDuringDiff) mutateTask1({ archivedAt: createdAt + 1 });
         if (diffGone()) {
           throw new WireError("server", "no_such_change", {
             code: "no_such_change",
@@ -476,6 +478,12 @@ function Fixture(props: { scenario: string }) {
               <Button
                 label="Mutate diff"
                 onPress={() => diffVersion.update((v) => v + 1)}
+              />
+              <Button
+                label="Archive on next diff"
+                onPress={() => {
+                  archiveDuringDiff = true;
+                }}
               />
               <Button label="Drop diff" onPress={() => diffGone.set(true)} />
               <Button

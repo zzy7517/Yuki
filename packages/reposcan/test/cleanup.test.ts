@@ -87,6 +87,11 @@ function runnerOf(build: Build, program = "git"): GitRunner {
         const failure = error as NodeJS.ErrnoException & { stderr?: string };
         return {
           ok: false,
+          ...(error instanceof Error &&
+          "code" in error &&
+          typeof error.code === "number"
+            ? { exitCode: error.code }
+            : {}),
           why: failure.code === "ENOENT" ? "missing" : "refused",
           said:
             failure.code === "ENOENT"
@@ -282,7 +287,7 @@ describe("what a worktree holds", () => {
       await inspectWorktree(runner, { path: work, projectPath: project }),
     ).toMatchObject({ ahead: 0 });
 
-    // A later commit on main edits the exact same file: still proved landed via squash patch-id.
+    // A later commit on main edits the exact same file: still proved landed via its exact tree.
     writeFileSync(join(project, "feature.txt"), "part 1\npart 2\npolish\n");
     git(project, "commit", "--quiet", "-am", "Polish on main");
     expect(
@@ -660,4 +665,64 @@ describe("the worktrees no task claims", () => {
     await removeDeadWorktree(root, nested);
     expect(readdirSync(join(root, "p1"))).toEqual([]);
   });
+});
+
+it("preserves a branch with distinct whitespace inside a string", async () => {
+  const { project, work } = projectWithWorktree(scratch());
+  for (const [where, value] of [
+    [project, "ab"],
+    [work, "a b"],
+  ] as const) {
+    writeFileSync(join(where, "data.json"), JSON.stringify({ value }) + "\n");
+    git(where, "add", "data.json");
+    git(where, "commit", "-qm", "use " + value);
+  }
+  const input = {
+    path: work,
+    projectPath: project,
+    branch: "yuki/task-1",
+    deleteBranch: true,
+  };
+  const facts = await inspectWorktree(runnerOf("host"), input);
+  const result = await takeAwayWorktree(runnerOf("host"), input);
+  expect({ ahead: facts.ahead, result, branches: branchesOf(project) }).toEqual(
+    {
+      ahead: 1,
+      result: { result: "removed", branch: "kept" },
+      branches: ["yuki/task-1"],
+    },
+  );
+});
+it("does not replace the dependency with HEAD after a lookup timeout", async () => {
+  const dir = scratch();
+  const { project, work } = projectWithWorktree(dir);
+  writeFileSync(join(work, "dep"), "not in main");
+  git(work, "add", "dep");
+  git(work, "commit", "-qm", "add dep");
+  const runner = runnerOf("host");
+  const delayed: GitRunner = {
+    build: runner.build,
+    ask: async (args, cwd, what) =>
+      args[0] === "show-ref" && args.includes("refs/heads/yuki/task-1")
+        ? { ok: false, why: "timeout", said: "test timeout" }
+        : runner.ask(args, cwd, what),
+  };
+  expect(
+    (
+      await inspectWorktree(delayed, {
+        path: work,
+        projectPath: project,
+        base: "yuki/task-1",
+      })
+    ).ahead,
+  ).toBeNull();
+  await expect(
+    prepareWorktree(delayed, {
+      projectPath: project,
+      projectId: "alpha",
+      root: join(dir, "worktrees"),
+      number: 2,
+      base: "yuki/task-1",
+    }),
+  ).rejects.toThrow();
 });

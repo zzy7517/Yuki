@@ -16,7 +16,7 @@
  * the host before running this (it holds the store open), and run it on every machine that has
  * one. What it cannot reach is the remote directory on each SSH host: the next connection puts the
  * remote program there under the new name, and the old directory is left behind to delete by hand.
- * Paths in the store are rewritten wherever they name the old directory, including an agent's home
+ * Known path fields and recent places follow the new directory, including an agent's home
  * on an SSH host: that path is that user's, not this computer's.
  */
 import { DatabaseSync } from "node:sqlite";
@@ -57,14 +57,42 @@ const moves = [
   },
 ];
 
-/** The paths the store itself keeps, old and new. A directory's path is a prefix of another's. */
-const prefixes = [
-  { from: join(home, ".setsuna-remote"), to: join(home, ".yuki-remote") },
-  { from: join(home, ".setsuna"), to: join(home, ".yuki") },
-  // Any user's home, not only this computer's. The longer name is first.
-  { from: ".setsuna-remote", to: ".yuki-remote" },
-  { from: ".setsuna", to: ".yuki" },
+// The store may still use the pre-directory project and task schemas.
+const pathColumns = [
+  ["machine", "home"],
+  ["project", "path"],
+  ["directory", "path"],
+  ["session", "cwd"],
+  ["task", "worktree_path"],
+  ["task_workspace", "path"],
+  ["task_run", "workspace"],
+  ["ssh_host", "identity_file"],
+  ["skill", "source", "source_kind = 'folder'"],
+  ["setting", "value", "key = 'places.recent'"],
 ];
+
+function renamedPath(path) {
+  return typeof path === "string"
+    ? path.replace(
+        /(^|[\\/])\.setsuna(?=-remote(?:[\\/]|$)|[\\/]|$)/gu,
+        "$1.yuki",
+      )
+    : path;
+}
+
+function recentPlaces(value) {
+  const places = JSON.parse(value);
+  if (!Array.isArray(places)) return value;
+  let changed = false;
+  for (const place of places) {
+    if (typeof place?.path !== "string") continue;
+    const path = renamedPath(place.path);
+    if (path === place.path) continue;
+    place.path = path;
+    changed = true;
+  }
+  return changed ? JSON.stringify(places) : value;
+}
 
 /**
  * Where the store is read: after the moves it is under the new name; before them (a dry run moves
@@ -77,56 +105,51 @@ function storeToRewrite() {
   return !existsSync(moved) && existsSync(notMoved) ? notMoved : moved;
 }
 
-/**
- * Rewrites every text cell that holds an old path. Every table, every text column: the store's
- * shape is the host's to change, and a name lives wherever a path was written down.
- */
+/** Only rewrite known path fields. Messages and prompts can contain literal examples. */
 function rewritePaths(store) {
   if (!existsSync(store)) return 0;
   const db = new DatabaseSync(store, { readOnly: dryRun });
-  const tables = db
-    .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-    )
-    .all()
-    .map((row) => String(row.name));
-  let cells = 0;
-  if (!dryRun) db.exec("BEGIN");
-  for (const table of tables) {
-    const columns = db
-      .prepare(`PRAGMA table_info("${table}")`)
-      .all()
-      .filter((column) => String(column.type).toUpperCase().includes("TEXT"))
-      .map((column) => String(column.name));
-    for (const column of columns) {
-      for (const { from, to } of prefixes) {
-        const found = Number(
-          db
-            .prepare(
-              `SELECT count(*) AS n FROM "${table}" WHERE "${column}" LIKE ?`,
-            )
-            .get(`%${from}%`).n,
+  try {
+    let cells = 0;
+    if (!dryRun) db.exec("BEGIN");
+    db.function("renamed_path", renamedPath);
+    db.function("recent_places", recentPlaces);
+    for (const [table, column, filter] of pathColumns) {
+      const columns = db.prepare(`PRAGMA table_info("${table}")`).all();
+      if (!columns.some((row) => row.name === column)) continue;
+      const target = `"${table}"`;
+      const field = `"${column}"`;
+      const rewrite =
+        table === "setting"
+          ? `recent_places(${field})`
+          : `renamed_path(${field})`;
+      const condition = `${filter ? filter + " AND " : ""}${field} LIKE '%.setsuna%' AND ${rewrite} <> ${field}`;
+      const found = Number(
+        db
+          .prepare(`SELECT count(*) AS n FROM ${target} WHERE ${condition}`)
+          .get().n,
+      );
+      if (!found) continue;
+      cells += found;
+      console.log(
+        `  ${table}.${column}: ${found} cell(s) name an old directory`,
+      );
+      if (!dryRun)
+        db.exec(
+          `UPDATE ${target} SET ${field} = ${rewrite} WHERE ${condition}`,
         );
-        if (found === 0) continue;
-        cells += found;
-        console.log(`  ${table}.${column}: ${found} cell(s) name ${from}`);
-        if (!dryRun) {
-          db.prepare(
-            `UPDATE "${table}" SET "${column}" = replace("${column}", ?, ?)`,
-          ).run(from, to);
-        }
-      }
     }
+    if (!dryRun) {
+      db.exec("COMMIT");
+      const check = db.prepare("PRAGMA integrity_check").get();
+      console.log(
+        `  store after the rewrite: ${String(Object.values(check)[0])}`,
+      );
+    }
+    return cells;
+  } finally {
+    db.close();
   }
-  if (!dryRun) {
-    db.exec("COMMIT");
-    const check = db.prepare("PRAGMA integrity_check").get();
-    console.log(
-      `  store after the rewrite: ${String(Object.values(check)[0])}`,
-    );
-  }
-  db.close();
-  return cells;
 }
 
 let moved = 0;

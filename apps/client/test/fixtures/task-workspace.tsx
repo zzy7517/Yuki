@@ -1,3 +1,4 @@
+import { UpgradeOverlay } from "../../src/app/upgrade-overlay";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import type {
   BoardTaskDetail,
@@ -832,6 +833,27 @@ function Fixture(props: {
                     }
                   />
                   <Text>{canRestart()}</Text>
+                  <If
+                    when={UrlScheme.url()?.includes("reviewUpgrade=1") === true}
+                  >
+                    <Button
+                      label="Finish upgrade"
+                      onPress={() => {
+                        const result = {
+                          id: "u1",
+                          state: "done" as const,
+                          phase: "verifying" as const,
+                          from: "a123456",
+                          to: "5e6f53f",
+                          startedAt: Date.now(),
+                          log: [],
+                        };
+                        host.upgrade.set(result);
+                        host.upgradeOutcome.set(result);
+                      }}
+                    />
+                    <UpgradeOverlay layout="desktop" />
+                  </If>
                 </If>
               </View>
             </If>

@@ -77,6 +77,7 @@ export const gitHere = (git: string, limitMs = TIMEOUT_MS): GitRunner => ({
       return {
         ok: false,
         why: "refused",
+        ...(typeof failure.code === "number" ? { exitCode: failure.code } : {}),
         said:
           words !== ""
             ? words

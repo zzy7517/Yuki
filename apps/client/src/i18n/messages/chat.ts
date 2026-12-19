@@ -336,7 +336,8 @@ export const chatMessages = {
   queueDrop: ["Delete", "删除"],
   queueDropLabel: ["Delete this one: {{text}}", "删除这条：{{text}}"],
   queueDropping: ["deleting…", "正在删除…"],
-  queueTaken: ["{{names}} already read this one", "{{names}} 已经读到这条了"],
+  queueCannotRecall: ["Could not recall this message", "没能撤回这条消息"],
+  queueCannotDelete: ["Could not delete this message", "没能删除这条消息"],
   queuePullFailed: [
     "Could not pull it back: {{reason}}",
     "没能撤回：{{reason}}",

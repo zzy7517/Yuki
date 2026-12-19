@@ -81,6 +81,11 @@ function runnerOf(
         const words = (failure.stderr ?? "").trim();
         return {
           ok: false,
+          ...(error instanceof Error &&
+          "code" in error &&
+          typeof error.code === "number"
+            ? { exitCode: error.code }
+            : {}),
           why:
             failure.code === "ENOENT"
               ? "missing"

@@ -1,6 +1,7 @@
 import type { NativeUsage } from "@yuki/runtimes";
 import type { Usage } from "@eta/client-contracts";
-import { type SessionRecord, spokeIn } from "../sessions";
+import type { SessionRecord } from "../sessions";
+import { spokeIn } from "../sessions/spoke-in";
 import { usageBetween, type UsageDelta } from "../sessions/fold";
 import type { Store, Row } from "../store";
 import type { PriceCatalog } from "./pricing";

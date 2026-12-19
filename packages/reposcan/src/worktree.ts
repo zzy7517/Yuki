@@ -105,6 +105,7 @@ export type GitReply =
   | { readonly ok: true; readonly stdout: string }
   | {
       readonly ok: false;
+      readonly exitCode?: number;
       readonly why: "missing" | "timeout" | "refused";
       readonly said: string;
     };
@@ -165,6 +166,23 @@ export interface Worktree {
    * is now. Said so the task's timeline can say it; any other base that is not there is refused.
    */
   readonly baseGone?: true | undefined;
+}
+
+/** Only show-ref's explicit negative answer means a task branch is gone. */
+export async function taskBranchExists(
+  runner: GitRunner,
+  cwd: string,
+  branch: string,
+): Promise<boolean> {
+  const ref = `refs/heads/${branch}`;
+  const result = await runner.ask(
+    ["show-ref", "--verify", "--quiet", ref],
+    cwd,
+    `could not read ${ref} (show-ref --verify --quiet)`,
+  );
+  if (result.ok) return true;
+  if (result.why === "refused" && result.exitCode === 1) return false;
+  throw failed(runner, result);
 }
 
 /** The failure of a question git did not answer as asked, in the sentence of its kind. */
@@ -361,14 +379,7 @@ export async function prepareWorktree(
   const names =
     known === undefined ? branchNames(input.number, input.projectId) : [known];
   for (const branch of names) {
-    // Any way this question fails is a branch there is not, a worktree's not being made of it.
-    const exists = await ask(
-      ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
-      input.projectPath,
-      `could not make the worktree (show-ref --verify --quiet refs/heads/${branch})`,
-    )
-      .then(() => true)
-      .catch(() => false);
+    const exists = await taskBranchExists(runner, input.projectPath, branch);
     if (exists && branch !== known) continue;
     // The path comes before the base only once the branch is new (`worktree add -b <branch>
     // <path> <base>`), so a base is asked of only here. One that names a task's branch may be
@@ -379,12 +390,7 @@ export async function prepareWorktree(
     let from = base;
     let baseGone: true | undefined;
     if (!exists && base !== undefined && taskNumberIn(base) !== undefined) {
-      const there = await runner.ask(
-        ["show-ref", "--verify", "--quiet", `refs/heads/${base}`],
-        input.projectPath,
-        `could not make the worktree (show-ref --verify --quiet refs/heads/${base})`,
-      );
-      if (!there.ok) {
+      if (!(await taskBranchExists(runner, input.projectPath, base))) {
         from = undefined;
         baseGone = true;
       }

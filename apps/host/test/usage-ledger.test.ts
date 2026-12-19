@@ -2,8 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
+import { createWire } from "../src/pipe/wire-service";
 import { Store } from "../src/store";
 import { computeTaskUsage, computeTaskUsageBrief } from "../src/tasks/usage";
 import { RETENTION_DAYS, UsageLedger } from "../src/usage";
@@ -451,4 +452,61 @@ describe("UsageLedger and task usage queries", () => {
       cleanup();
     }
   });
+});
+
+it("projects both usage windows from one read and refreshes on the next snapshot", () => {
+  const { store, cleanup } = openTestStore();
+  try {
+    const now = Date.UTC(2026, 11, 12, 12);
+    const pricing = new PriceCatalog({
+      catalog: parseModelsDevApi({
+        anthropic: {
+          models: {
+            "claude-opus-5": {
+              id: "claude-opus-5",
+              cost: { input: 5, output: 25 },
+            },
+          },
+        },
+      }),
+    });
+    const ledger = new UsageLedger(store, { pricing, now: () => now });
+    const day = 86_400_000;
+    const insert = (age: number) =>
+      store.run(
+        `INSERT INTO usage(at,agent_id,provider,model,input,output,cache_read,cache_write,total,cache_reported,cost,price_known,status)
+       VALUES (?,'a1','claude','claude-opus-5',50,10,0,0,60,1,0,0,'ok')`,
+        now - age,
+      );
+    for (const age of [30 * day, 30 * day + 1, 65 * day, 65 * day + 1])
+      insert(age);
+    const wire = createWire();
+    const unregister = ledger.register(wire, { timer: false });
+    const spy = vi.spyOn(store, "all");
+    try {
+      for (const age of [0, day]) {
+        insert(age);
+        spy.mockClear();
+        const sections = wire.snapshot("usage")?.sections;
+        expect(
+          spy.mock.calls.filter(([sql]) =>
+            sql.includes("FROM usage WHERE at >="),
+          ),
+        ).toHaveLength(1);
+        expect(sections).toMatchObject({
+          agents: ledger.agents(),
+          days: ledger.days(),
+          providers: ledger.providers(),
+          models: ledger.models(),
+          hourly: ledger.hourly(),
+        });
+      }
+    } finally {
+      spy.mockRestore();
+      unregister();
+      wire.dispose();
+    }
+  } finally {
+    cleanup();
+  }
 });

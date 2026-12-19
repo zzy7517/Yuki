@@ -26,6 +26,8 @@
 
 用户在 SSH 主机详情点击安装时，[主机](../../apps/host/src/product.ts) 核对远端程序声明的 `worktree.layerfs` 和平台，只发送该平台的包信息。离线包由 [sendLayerPackage](../../apps/host/src/ssh/deploy.ts) 通过 SSH 传到远端用户目录。在线包由[远端服务](../../apps/remote/src/daemon/services.ts)下载。两者都会在远端校验 SHA-256 并试挂载。旧程序提示重连，离线时不能安装。[SSH 测试](../../apps/host/test/layerfs.test.ts)覆盖传输和两端设置隔离。
 
+主机重启接回会话或同一会话 ID 重新开流时，[RemoteRuntimes](../../apps/host/src/ssh/runtimes.ts) 从守护进程保留的第一条记录回放，保留远端序号与转录进度对齐。回放过程中出现断号、提前关闭或等不到目标记录时，主机会报告恢复失败。
+
 ## 约束
 
 - 参数以数组传给 `ssh`。远端脚本是 `sh -c` 加逐字引号。`ProxyCommand` 和 `Match exec` 仍会由登录 shell 在本机执行，所以只接受用户自己看得懂的配置。
@@ -35,6 +37,6 @@
 
 ## 现有验证命令
 
-- 不起真 ssh 的：`apps/host/test/ssh.test.ts`、`ssh-connection.test.ts`、`ssh-agents.test.ts`、`ssh-remote.test.ts`（`pnpm test` 会跑到）。
+- 不起真 ssh 的：`apps/host/test/ssh.test.ts`、`ssh-connection.test.ts`、`ssh-agents.test.ts`、`ssh-remote.test.ts`、`ssh-replay.test.ts`（`pnpm test` 会跑到）。
 - 对着实验 sshd 的：`apps/host/test/ssh.lab.test.ts`、`ssh.remote.lab.test.ts`。没有 `YUKI_SSH_LAB` / `YUKI_REMOTE_LAB` 时跳过。
 - 远端程序自己：`apps/remote/test/`。

@@ -14,7 +14,7 @@ import {
   charCount,
   MAX_MESSAGE_CHARS,
 } from "@eta/client-contracts/composer-draft";
-import { cleanup, computed, effect, signal, untracked } from "nsh";
+import { cleanup, computed, effect, signal, type Signal, untracked } from "nsh";
 import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -70,7 +70,18 @@ const annotations = new WeakMap<
   Map<string, WorkspaceAnnotationDraft>
 >();
 const ANNOTATIONS_MAX = 24;
+const draftFlags = new WeakMap<object, Signal<boolean>>();
+
 export function hasWorkspaceDrafts(host: object): boolean {
+  let flag = draftFlags.get(host);
+  if (!flag) {
+    flag = signal(anyDrafts(host));
+    draftFlags.set(host, flag);
+  }
+  return flag();
+}
+
+function anyDrafts(host: object): boolean {
   for (const files of sessions.get(host)?.values() ?? []) {
     if (files.size > 0) return true;
   }
@@ -162,15 +173,16 @@ const readings = new WeakMap<object, Map<string, Reading>>();
 const places = new WeakMap<object, Map<string, PlaceEntry>>();
 
 export function createWorkspaceState(
-  target: WorkspaceTarget,
+  defaultTarget: WorkspaceTarget,
   repos: readonly WorkspaceRepo[] = [],
 ) {
   const host = useHost();
   const address = host.address()?.origin;
-  /** The checkout a file or a diff is read from. The files tab uses `target`. */
-  const asked = signal(target);
-  const scopeRepos = repos.length > 1 ? repos : [{ target, label: "" }];
-  const same = (a: WorkspaceTarget, b: WorkspaceTarget) =>
+  /** The checkout a file or a diff is read from. The files tab always uses `defaultTarget`. */
+  const openedTarget = signal(defaultTarget);
+  const scopeRepos =
+    repos.length > 1 ? repos : [{ target: defaultTarget, label: "" }];
+  const sameTarget = (a: WorkspaceTarget, b: WorkspaceTarget) =>
     JSON.stringify(a) === JSON.stringify(b);
   const checkouts = signal<
     {
@@ -201,7 +213,8 @@ export function createWorkspaceState(
     }),
   );
   const activeStatus = () =>
-    checkouts().find((one) => same(one.repo.target, asked()))?.answer;
+    checkouts().find((one) => sameTarget(one.repo.target, openedTarget()))
+      ?.answer;
   const review = signal<Review | undefined>(undefined);
   const gitless = signal(false);
   const many = () => repos.length > 1;
@@ -261,16 +274,16 @@ export function createWorkspaceState(
     file()?.edit ? content(file()!) : undefined,
   );
   const dirty = () => original() !== undefined && original() !== text();
-  let turn = 0,
-    openedTurn = 0,
-    treeTurn = 0;
+  let statusRequestId = 0,
+    openedRequestId = 0,
+    treeRequestId = 0;
   let filesAsked = false;
   let alive = true;
   cleanup(() => {
     alive = false;
-    ++turn;
-    ++openedTurn;
-    ++treeTurn;
+    ++statusRequestId;
+    ++openedRequestId;
+    ++treeRequestId;
   });
   const changes = computed(() => sections().flatMap((one) => one.working));
   const working = (path: string) =>
@@ -278,7 +291,8 @@ export function createWorkspaceState(
   const plain = () => notGit(activeStatus() ?? status());
   const shown = computed(() => filterFiles(files() ?? [], query()));
   const listShown = () => opened() === undefined;
-  const scope = () => JSON.stringify([address, asked(), activeStatus()?.path]);
+  const scope = () =>
+    JSON.stringify([address, openedTarget(), activeStatus()?.path]);
   const cache = () => session.get(scope());
   const readCache = readings.get(host) ?? new Map<string, Reading>();
   readings.set(host, readCache);
@@ -287,7 +301,8 @@ export function createWorkspaceState(
   /** The checkout on disk: host, requested target, and resolved checkout path. */
   const checkoutOf = (checkout: WorkspaceTarget, dir: string) =>
     JSON.stringify([address, checkout, dir]);
-  const checkoutKey = () => checkoutOf(asked(), activeStatus()?.path ?? "");
+  const checkoutKey = () =>
+    checkoutOf(openedTarget(), activeStatus()?.path ?? "");
   /** The file exactly: from which checkout, which path, and against which snapshot. */
   const keyOf = (
     checkout: string,
@@ -373,15 +388,16 @@ export function createWorkspaceState(
     else entries.delete(base.path);
     if (entries.size) session.set(scope(), entries);
     else session.delete(scope());
+    draftFlags.get(host)?.set(anyDrafts(host));
     drafts.set([...entries.keys()]);
   }
 
   async function read(
     request?:
-      | { target: WorkspaceTarget; fetch: true }
+      | { target: WorkspaceTarget; fetch?: true }
       | { target: WorkspaceTarget; branch: string },
   ) {
-    const mine = ++turn;
+    const requestId = ++statusRequestId;
     reading.set(true);
     try {
       const answers = await Promise.all(
@@ -389,7 +405,7 @@ export function createWorkspaceState(
           // A selection or fetch belongs to one checkout. Preserve the other
           // snapshots, including their individual network failures.
           const previous = checkouts()[index];
-          if (request && previous && !same(request.target, repo.target))
+          if (request && previous && !sameTarget(request.target, repo.target))
             return previous;
           try {
             const answer =
@@ -400,7 +416,7 @@ export function createWorkspaceState(
                   })
                 : await host.call("taskWorkspace", "status", {
                     ...repo.target,
-                    ...(request ? { refreshRemote: true } : {}),
+                    ...(request?.fetch ? { refreshRemote: true } : {}),
                   });
             if (!Array.isArray(answer?.changes))
               throw new Error(uiText("workspaceFailed"));
@@ -410,10 +426,11 @@ export function createWorkspaceState(
           }
         }),
       );
-      if (mine !== turn) return;
+      if (requestId !== statusRequestId) return;
       checkouts.set(answers);
       const selected =
-        answers.find((row) => same(row.repo.target, target)) ?? answers[0];
+        answers.find((row) => sameTarget(row.repo.target, defaultTarget)) ??
+        answers[0];
       if (!selected?.answer) {
         if (selected?.problem) failure.set(selected.problem);
         if (!answers.some((row) => row.answer)) {
@@ -434,10 +451,10 @@ export function createWorkspaceState(
         return;
       }
       if (status() && status()?.path !== selected.answer.path) {
-        forgetCheckout(checkoutOf(target, status()?.path ?? ""));
+        forgetCheckout(checkoutOf(defaultTarget, status()?.path ?? ""));
         back();
         files.set(undefined);
-        ++treeTurn;
+        ++treeRequestId;
         if (filesAsked) void readFiles();
       }
       status.set(selected.answer);
@@ -448,32 +465,32 @@ export function createWorkspaceState(
           answers.every((row) => row.answer?.isGit === false),
       );
     } finally {
-      if (mine === turn) reading.set(false);
+      if (requestId === statusRequestId) reading.set(false);
     }
   }
 
   async function readFiles() {
     filesAsked = true;
-    const mine = ++treeTurn;
+    const requestId = ++treeRequestId;
     try {
-      const answer = await host.call("taskWorkspace", "tree", target);
-      if (mine !== treeTurn) return;
+      const answer = await host.call("taskWorkspace", "tree", defaultTarget);
+      if (requestId !== treeRequestId) return;
       files.set(answer.files);
       partial.set(answer.truncated);
       filesFailure.set(undefined);
     } catch (problem) {
-      if (mine === treeTurn) filesFailure.set(problem);
+      if (requestId === treeRequestId) filesFailure.set(problem);
     }
   }
 
   function back() {
     clearOpened();
-    asked.set(target);
+    openedTarget.set(defaultTarget);
     drafts.set([...(cache()?.keys() ?? [])]);
   }
 
   function clearOpened() {
-    ++openedTurn;
+    ++openedRequestId;
     review.set(undefined);
     opened.set(undefined);
     diff.set(undefined);
@@ -491,7 +508,7 @@ export function createWorkspaceState(
   ) {
     clearOpened();
     review.set(group);
-    const mine = openedTurn;
+    const requestId = openedRequestId;
     opened.set({ path, from, ...(committed ? { committed } : {}) });
     const checkout = checkoutKey();
     const key = keyOf(checkout, path, committed ?? null, from);
@@ -501,18 +518,18 @@ export function createWorkspaceState(
     if (known) diff.set(known);
     try {
       const answer = await host.call("taskWorkspace", "diff", {
-        ...asked(),
+        ...openedTarget(),
         path,
         ...(committed ? { committed } : {}),
         ...(from ? { from } : {}),
       });
-      if (mine !== openedTurn) return;
+      if (requestId !== openedRequestId) return;
       remember(key, { ...readCache.get(key), checkout, path, diff: answer });
       // The rows on screen are this answer already: keep the ones drawn, and their place.
       if (sameDiff(known, answer)) return;
       diff.set(answer);
     } catch (problem) {
-      if (mine !== openedTurn) return;
+      if (requestId !== openedRequestId) return;
       if (known) {
         dropReading(key, "diff");
         diff.set(undefined);
@@ -522,7 +539,7 @@ export function createWorkspaceState(
   }
 
   function open(path: string, from: string | null) {
-    asked.set(target);
+    openedTarget.set(defaultTarget);
     change.set(0);
     return opensOnDiff(status(), path)
       ? showDiff(path, from ?? working(path)?.from ?? null)
@@ -530,20 +547,20 @@ export function createWorkspaceState(
   }
 
   function openReference(path: string, at?: number) {
-    asked.set(target);
+    openedTarget.set(defaultTarget);
     change.set(0);
     void edit(path, at, true);
   }
 
   function openChange(item: ListedChange, group?: Review) {
-    asked.set(item.target);
+    openedTarget.set(item.target);
     change.set(0);
     return showDiff(item.path, item.from, item.committed, group);
   }
 
   async function edit(path: string, at?: number, preview = false) {
     clearOpened();
-    const mine = openedTurn;
+    const requestId = openedRequestId;
     const from = working(path)?.from ?? null;
     opened.set({ path, from, file: { line: at, preview } });
     const checkout = checkoutKey();
@@ -566,10 +583,10 @@ export function createWorkspaceState(
     }
     try {
       const answer = await host.call("taskWorkspace", "file", {
-        ...asked(),
+        ...openedTarget(),
         path,
       });
-      if (mine !== openedTurn) return;
+      if (requestId !== openedRequestId) return;
       remember(key, { ...readCache.get(key), checkout, path, file: answer });
       const liveDraft = initialDraft ?? cache()?.get(path);
       const userEdited =
@@ -587,7 +604,7 @@ export function createWorkspaceState(
       text.set(content(answer));
       file.set(answer);
     } catch (problem) {
-      if (mine !== openedTurn) return;
+      if (requestId !== openedRequestId) return;
       const hasDraft =
         initialDraft !== undefined || cache()?.has(path) === true;
       if (hasDraft) {
@@ -605,14 +622,14 @@ export function createWorkspaceState(
   async function reload() {
     const current = file();
     if (!current || saving()) return;
-    const mine = ++openedTurn;
+    const requestId = ++openedRequestId;
     const before = text();
     try {
       const latest = await host.call("taskWorkspace", "file", {
-        ...asked(),
+        ...openedTarget(),
         path: current.path,
       });
-      if (mine !== openedTurn || before !== text()) return;
+      if (requestId !== openedRequestId || before !== text()) return;
       if (!latest.edit) {
         disk.set(latest);
         issue.set(uiText("workspaceCannotReload"));
@@ -630,7 +647,7 @@ export function createWorkspaceState(
       disk.set(undefined);
       issue.set(undefined);
     } catch (problem) {
-      if (mine === openedTurn) issue.set(problem);
+      if (requestId === openedRequestId) issue.set(problem);
     }
   }
 
@@ -638,7 +655,7 @@ export function createWorkspaceState(
     const current = file();
     if (!current?.edit || saving() || !dirty() || !alive) return;
     const { path } = current;
-    const mine = ++openedTurn;
+    const requestId = ++openedRequestId;
     const sent = text();
     const entries = cache();
     const pending = entries?.get(path);
@@ -646,7 +663,7 @@ export function createWorkspaceState(
     issue.set(undefined);
     try {
       const answer = await host.call("taskWorkspace", "save", {
-        ...asked(),
+        ...openedTarget(),
         path,
         version: current.edit.version,
         text: sent,
@@ -655,26 +672,29 @@ export function createWorkspaceState(
       // What was read before the write is not what is on disk now.
       forget(path, checkoutKey());
       // Never erase newer edits, including those made after this panel was remounted.
-      if (entries && entries.get(path) === pending) entries.delete(path);
+      if (entries && entries.get(path) === pending) {
+        entries.delete(path);
+        draftFlags.get(host)?.set(anyDrafts(host));
+      }
       if (!alive) return;
-      if (mine === openedTurn) {
+      if (requestId === openedRequestId) {
         file.set(answer);
         update(text());
         disk.set(undefined);
       }
       await read();
       if (filesAsked) void readFiles();
-      if (mine === openedTurn && !dirty() && working(path))
+      if (requestId === openedRequestId && !dirty() && working(path))
         await showDiff(path, working(path)?.from ?? null);
     } catch (problem) {
-      if (mine !== openedTurn) return;
+      if (requestId !== openedRequestId) return;
       issue.set(problem);
       try {
         const latest = await host.call("taskWorkspace", "file", {
-          ...asked(),
+          ...openedTarget(),
           path,
         });
-        if (mine === openedTurn) disk.set(latest);
+        if (requestId === openedRequestId) disk.set(latest);
       } catch {
         /* the draft and the original failure stay visible while disconnected */
       }
@@ -684,12 +704,12 @@ export function createWorkspaceState(
   }
 
   async function refresh() {
-    const mine = openedTurn;
+    const requestId = openedRequestId;
     const readingStatus = read();
     if (filesAsked) void readFiles();
     await readingStatus;
     const at = opened();
-    if (at && mine === openedTurn && !saving() && !failure()) {
+    if (at && requestId === openedRequestId && !saving() && !failure()) {
       if (at.file) void edit(at.path, at.file.line, at.file.preview);
       else {
         const committed = at.committed
@@ -702,21 +722,25 @@ export function createWorkspaceState(
 
   async function commit() {
     const message = words().trim();
-    if (!target.taskId || !message || committing()) return;
+    if (!defaultTarget.taskId || !message || committing()) return;
     committing.set(true);
     notice.set("");
     try {
       const made = await host.call("taskWorkspace", "commit", {
-        taskId: target.taskId,
+        taskId: defaultTarget.taskId,
         message,
-        ...(target.directoryId ? { directoryId: target.directoryId } : {}),
-        ...(target.projectId ? { projectId: target.projectId } : {}),
+        ...(defaultTarget.directoryId
+          ? { directoryId: defaultTarget.directoryId }
+          : {}),
+        ...(defaultTarget.projectId
+          ? { projectId: defaultTarget.projectId }
+          : {}),
       });
       if (!alive) return;
       words.set("");
       // HEAD moved: drop cached diffs and places for this checkout only.
-      forgetCheckout(checkoutOf(target, status()?.path ?? ""));
-      forgetCheckout(checkoutOf(target, ""));
+      forgetCheckout(checkoutOf(defaultTarget, status()?.path ?? ""));
+      forgetCheckout(checkoutOf(defaultTarget, ""));
       showToast({ title: uiText("workspaceCommitted", { hash: made.commit }) });
       await read();
     } catch (problem) {
@@ -726,7 +750,7 @@ export function createWorkspaceState(
     }
   }
 
-  const taskId = target.taskId;
+  const taskId = defaultTarget.taskId;
   const canAnnotateDiff = () => Boolean(taskId);
   const annotationStore =
     annotations.get(host) ?? new Map<string, WorkspaceAnnotationDraft>();
@@ -741,8 +765,9 @@ export function createWorkspaceState(
   const activeRepo = (): string => {
     if (!many()) return "";
     return (
-      checkouts().find((one) => same(one.repo.target, asked()))?.repo.label ??
-      repos.find((one) => same(one.target, asked()))?.label ??
+      checkouts().find((one) => sameTarget(one.repo.target, openedTarget()))
+        ?.repo.label ??
+      repos.find((one) => sameTarget(one.target, openedTarget()))?.label ??
       ""
     );
   };
@@ -753,7 +778,7 @@ export function createWorkspaceState(
     return JSON.stringify([
       address,
       taskId,
-      asked(),
+      openedTarget(),
       Boolean(at.committed),
       at.path,
     ]);
@@ -982,6 +1007,8 @@ export function createWorkspaceState(
       return;
     const sentText = annotationPreview();
     if (sentText.trim() === "") return;
+    const at = opened();
+    if (!at) return;
     const attempt =
       current.attempt?.text === sentText &&
       current.attempt.conversationId === access.conversationId
@@ -991,19 +1018,61 @@ export function createWorkspaceState(
             conversationId: access.conversationId,
             id: crypto.randomUUID(),
           };
-    saveAnnotationDraft(key, { ...current, attempt });
     sendingAnnotation.set(true);
     annotationError.set("");
     try {
+      // Re-read this checkout only. A cached preview can outlive the diff,
+      // and another client can change the task while the host is reading.
+      const openedAt = openedRequestId;
+      const checking = read({ target: openedTarget() });
+      const statusRequest = statusRequestId;
+      await checking;
+      if (
+        !alive ||
+        openedRequestId !== openedAt ||
+        statusRequest !== statusRequestId
+      )
+        return;
+      const fresh = activeStatus();
+      if (!fresh) {
+        annotationError.set(uiText("workspaceFailed"));
+        return;
+      }
+      const committed = at.committed
+        ? (fresh.comparison?.committed?.snapshot ?? at.committed)
+        : undefined;
+      const loading = showDiff(at.path, at.from, committed, review());
+      const diffRequest = openedRequestId;
+      await loading;
+      if (
+        !alive ||
+        diffRequest !== openedRequestId ||
+        statusRequest !== statusRequestId ||
+        annotationKey() !== key ||
+        annotationStore.get(key) !== current ||
+        annotationStale()
+      )
+        return;
+      const recipient = annotationAccess();
+      if (
+        !recipient.writable ||
+        recipient.conversationId !== access.conversationId ||
+        recipient.executorId !== access.executorId
+      )
+        return;
+      const sent = { ...current, attempt };
+      saveAnnotationDraft(key, sent);
       await host.call<ConversationResults["send"]>("conversations", "send", {
-        conversationId: access.conversationId,
+        conversationId: recipient.conversationId,
+        expectedAgentId: recipient.executorId,
         clientId: attempt.id,
         text: sentText,
         mode:
-          access.workerBusy && annotationDelivery() === "queue"
+          recipient.workerBusy && annotationDelivery() === "queue"
             ? "queue"
             : "steer",
       });
+      if (annotationStore.get(key) !== sent) return;
       annotationStore.delete(key);
       annotationVersion.update((n) => n + 1);
       if (!alive) return;

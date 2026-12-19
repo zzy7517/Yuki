@@ -171,6 +171,12 @@ function names(text: string, name: string): boolean {
   return after === "" || !/[\p{L}\p{N}_]/u.test(after);
 }
 
+interface PendingRecall {
+  id: string;
+  /** True only when this input was withdrawn but its entire message could not be recalled. */
+  retry: Promise<boolean>;
+}
+
 interface SendInput {
   /**
    * The chat this is said in; or `projectId` with `main`, for the project's main chat — the one a
@@ -1917,21 +1923,16 @@ export class Engine {
     const agentId = reply.agentId;
     const agent = this.#agents.get(agentId);
     const trigger = this.#timeline.get(reply.replyToId ?? "");
-    let images: InputImage[] = [];
-    if (agent !== undefined && trigger !== undefined) {
-      const handing = await this.#files.handedTo(agent);
-      const files = filesOfRow(trigger);
-      if (handing.images && files.length > 0) {
-        const told = await this.#attachments.tell(
-          this.attachmentOwner(conversation),
-          files,
-          handing.onThisMachine,
-          { machineId: agent.machineId, images: handing.images },
-        );
-        images = [...told.images];
-      }
-    }
-    if (text.trim() === "" && images.length === 0) return false;
+    if (!agent || !trigger) return false;
+    // A withdrawal may need to deliver its turn here. Native queueing would
+    // let this newer input bypass that turn as soon as the runtime is idle.
+    if (this.#recalls.has(laneKey(conversation.id, agentId))) return false;
+    const files = (await this.#filesFor(conversation, [trigger], agent)).get(
+      trigger.id,
+    );
+    const input = [text, ...(files?.lines ?? [])].join("\n");
+    const images = files?.images ?? [];
+    if (input.trim() === "" && images.length === 0) return false;
     const direct = isSoloChat(
       conversation,
       this.#projects.get(conversation.projectId),
@@ -1939,7 +1940,7 @@ export class Engine {
     );
     return await this.#sessions.enqueue(
       participant.sessionId,
-      text,
+      input,
       reply.id,
       {
         ...(direct ? { origin: USER_ORIGIN } : {}),
@@ -1965,6 +1966,10 @@ export class Engine {
     );
   }
 
+  // Withdrawal can finish before the other recipients have answered. Keep each
+  // lane in place until the whole recall commits or needs normal delivery.
+  readonly #recalls = new Map<string, PendingRecall>();
+
   /** Wait for a held input's turn, and write it on the reply. */
   #scheduleHeld(
     conversationId: string,
@@ -1980,6 +1985,9 @@ export class Engine {
         )?.sessionId;
         if (sessionId == null) return;
         const outcome = await this.#sessions.waitHold(sessionId, replyId);
+        const recall = this.#recalls.get(key);
+        if (recall?.id === replyId && (await recall.retry))
+          return await this.#execute(replyId);
         const row = this.#timeline.get(replyId);
         if (row === undefined || ENDED.has(row.status) || outcome === undefined)
           return;
@@ -1997,6 +2005,7 @@ export class Engine {
           `[conversations] a queued turn could not be kept: ${messageOf(error)}`,
         );
       } finally {
+        if (this.#recalls.get(key)?.id === replyId) this.#recalls.delete(key);
         const running = this.#running.get(key);
         if (running?.replyId === replyId) {
           this.#running.delete(key);
@@ -2019,26 +2028,50 @@ export class Engine {
       message.author !== "user"
     )
       return false;
+    if (!this.#timeline.coversTail(messageId)) return false;
     const replies = this.#timeline.repliesTo(messageId);
-    if (
-      replies.length === 0 ||
-      replies.some(
-        (reply) => reply.status !== "queued" || reply.agentId === null,
-      )
-    )
-      return false;
+    if (!replies.length) return false;
+    const withdrawals = [];
     for (const reply of replies) {
+      if (reply.status !== "queued" || !reply.agentId) return false;
+      const lane = laneKey(conversationId, reply.agentId);
       const sessionId = this.#conversations.participant(
         conversationId,
-        reply.agentId ?? "",
+        reply.agentId,
       )?.sessionId;
-      if (sessionId == null) return false;
-      if (!(await this.#sessions.withdrawHold(sessionId, reply.id)))
-        return false;
+      if (!sessionId || this.#recalls.has(lane)) return false;
+      withdrawals.push({
+        lane,
+        sessionId,
+        id: reply.id,
+        withdrawn: false,
+        decision: Promise.withResolvers<boolean>(),
+      });
     }
-    if (!this.#timeline.dropTail(messageId)) return false;
-    this.#changed([conversationId]);
-    return true;
+    for (const item of withdrawals)
+      this.#recalls.set(item.lane, {
+        id: item.id,
+        retry: item.decision.promise,
+      });
+    let recalled = false;
+    try {
+      for (const item of withdrawals) {
+        item.withdrawn = await this.#sessions.withdrawHold(
+          item.sessionId,
+          item.id,
+        );
+        if (!item.withdrawn) return false;
+      }
+      // A later message may have arrived while the runtime was withdrawing.
+      recalled = this.#timeline.dropTail(messageId);
+      if (recalled) this.#changed([conversationId]);
+      return recalled;
+    } finally {
+      for (const item of withdrawals) {
+        item.decision.resolve(item.withdrawn && !recalled);
+        if (!item.withdrawn || recalled) this.#recalls.delete(item.lane);
+      }
+    }
   }
 
   /**
@@ -3328,9 +3361,22 @@ export class Engine {
   ): Promise<Briefing & { images: readonly InputImage[] }> {
     // The task scheduler delivers each pending message explicitly. Replaying
     // unseen rows here would leak queued messages into an earlier steer.
-    const rows = this.#scheduleFor(conversation)
+    const unseen = this.#scheduleFor(conversation)
       ? [trigger]
       : this.#timeline.after(conversation.id, participant.lastSeq);
+    // A queued trigger is already on the timeline, but its own turn will
+    // deliver it. Exclude its attachments as well as its text from history.
+    const deferred = new Set(
+      unseen
+        .filter(
+          (row) =>
+            row.status === "queued" &&
+            row.agentId === me.id &&
+            row.replyToId !== trigger.id,
+        )
+        .map((row) => row.replyToId),
+    );
+    const rows = unseen.filter((row) => !deferred.has(row.id));
     const shown = rows.some((row) => row.id === trigger.id)
       ? rows
       : [...rows, trigger];
