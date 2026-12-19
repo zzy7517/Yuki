@@ -261,6 +261,9 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         enabled: false,
       });
       expect(launch.params.config.mcp_servers.yuki.args).toContain("--bridge");
+      expect(
+        launch.params.config.mcp_servers.yuki.default_tools_approval_mode,
+      ).toBe("approve");
     } finally {
       await close();
     }
