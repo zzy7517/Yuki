@@ -7,6 +7,7 @@ import { Button, grow, Icon, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import { WorkspaceAnnotationBox } from "./workspace-annotation-box";
 import { WorkspaceEditor } from "./workspace-editor";
 import { DiffCounts, WorkspaceDiff } from "./workspace-diff";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
@@ -170,6 +171,9 @@ export function OpenedFile(props: { state: WorkspaceState }) {
       </If>
       <If when={state.diff()}>
         {(one) => <WorkspaceDiff view={one()} state={state} />}
+      </If>
+      <If when={state.file() === undefined}>
+        <WorkspaceAnnotationBox state={state} />
       </If>
       <If when={state.file()}>
         <WorkspaceEditor state={state} />

@@ -178,4 +178,102 @@ export const taskWorkspaceMessages = {
     "没有提交，这个目录不是 Git 仓库",
   ],
   workspaceCommitted: ["Committed {{hash}}", "已提交 {{hash}}"],
+  workspaceAnnotate: ["Add comment", "添加批注"],
+  workspaceAnnotateAdded: [
+    "Comment on added line {{line}}",
+    "批注新增第 {{line}} 行",
+  ],
+  workspaceAnnotateDeleted: [
+    "Comment on deleted line {{line}}",
+    "批注删除第 {{line}} 行",
+  ],
+  workspaceAnnotateBefore: [
+    "Comment on original line {{line}}",
+    "批注修改前第 {{line}} 行",
+  ],
+  workspaceAnnotateAfter: [
+    "Comment on updated line {{line}}",
+    "批注修改后第 {{line}} 行",
+  ],
+  workspaceAnnotateLine: ["Comment on line {{line}}", "批注第 {{line}} 行"],
+  workspaceSelectRange: ["Select range", "多选行"],
+  workspaceSelectEndLine: ["Select end line", "选择结束行"],
+  workspaceSelectEndHint: [
+    "Tap another line number in this hunk to complete the range",
+    "点击同一改动块中的另一行行号完成范围选择",
+  ],
+  workspaceCommentLabel: ["Feedback", "批注意见"],
+  workspaceCommentPlaceholder: [
+    "Describe what to change on the selected lines",
+    "说明选中代码行需要如何修改",
+  ],
+  workspacePreviewLabel: ["Message preview", "发送预览"],
+  workspaceResetPreview: ["Reset preview", "重置预览"],
+  workspaceUpdatePreview: ["Update preview", "更新预览"],
+  workspaceSendComment: ["Send feedback", "发送批注"],
+  workspaceRetryComment: ["Retry send", "重试发送"],
+  workspaceCommentSent: ["Feedback sent to {{name}}", "已向 {{name}} 发送批注"],
+  workspaceCommentSentGeneric: ["Feedback sent", "批注已发送"],
+  workspaceDiffSideBefore: ["Before, {{lines}}", "修改前 {{lines}}"],
+  workspaceDiffSideAfter: ["After, {{lines}}", "修改后 {{lines}}"],
+  workspaceDiffSideContextAfter: [
+    "Context · after, {{after}} (before, {{before}})",
+    "上下文 · 修改后 {{after}}（修改前 {{before}}）",
+  ],
+  workspaceDiffSideContextBefore: [
+    "Context · before, {{before}} (after, {{after}})",
+    "上下文 · 修改前 {{before}}（修改后 {{after}}）",
+  ],
+  workspaceDiffSideMixed: [
+    "Before, {{before}} / after, {{after}}",
+    "修改前 {{before}} / 修改后 {{after}}",
+  ],
+  workspaceLineSingle: ["line {{line}}", "第 {{line}} 行"],
+  workspaceLineRange: ["lines {{start}}-{{end}}", "第 {{start}}-{{end}} 行"],
+  workspaceRepoTag: ["Repo {{repo}}", "仓库 {{repo}}"],
+  workspaceBaselineWorkingBranch: [
+    "Uncommitted ({{head}} → working tree, branch {{branch}})",
+    "未提交（{{head}} → 工作区，分支 {{branch}}）",
+  ],
+  workspaceBaselineWorkingDetached: [
+    "Uncommitted ({{head}} → working tree)",
+    "未提交（{{head}} → 工作区）",
+  ],
+  workspaceBaselineCommittedRange: [
+    "Committed (base {{base}} → {{head}})",
+    "已提交（基准 {{base}} → {{head}}）",
+  ],
+  workspaceBaselineCommittedTarget: [
+    "Committed (base {{base}})",
+    "已提交（基准 {{base}}）",
+  ],
+  workspaceAnnotateTo: ["To {{name}}", "发给 {{name}}"],
+  workspaceAnnotateStale: [
+    "The diff changed since these lines were selected. Reselect lines before sending",
+    "代码差异已更新，请重新选择行后再发送",
+  ],
+  workspaceAnnotatePreviewStale: [
+    "Selected lines changed. Update or edit the preview before sending",
+    "选中行已更新，发送前请更新或核对预览",
+  ],
+  workspaceAnnotateArchived: [
+    "This task is archived. Unarchive it before sending feedback",
+    "任务已归档，取消归档后才能发送批注",
+  ],
+  workspaceAnnotateNoWorker: [
+    "This task has no available executor to receive feedback",
+    "当前任务没有可用执行者，无法发送批注",
+  ],
+  workspaceAnnotateBacklog: [
+    "Move this task out of Backlog before sending feedback",
+    "任务仍在积压中，移出积压后才能发送批注",
+  ],
+  workspaceAnnotateClosed: [
+    "This task is closed. Reopen it before sending feedback",
+    "任务已结束，改为进行中或待验收后才能发送批注",
+  ],
+  workspaceAnnotateParent: [
+    "This parent task tracks subtasks. Send feedback in a subtask",
+    "父任务按子任务汇总，请在对应子任务中发送批注",
+  ],
 };

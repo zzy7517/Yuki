@@ -20,10 +20,15 @@ import {
   View,
 } from "nsh";
 import { onWindows } from "../../app/platform";
-import { Button, colors, grow, Label, row } from "../../components";
+import { Button, colors, focusRing, grow, Label, row } from "../../components";
 import { wheelScroll } from "../../components/scroll-follow";
 import { border, control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
+import {
+  isRowInSelection,
+  lineAnnotateLabel,
+  type DiffSideChoice,
+} from "./workspace-annotation";
 import { countsOf } from "./workspace-tree";
 
 /*
@@ -59,6 +64,8 @@ interface Row {
   sign: "" | "+" | "-";
   text: string;
   compare?: string;
+  hunk?: number;
+  row?: number;
 }
 
 /**
@@ -109,19 +116,68 @@ function Line(props: {
   testID: string;
   wrap?: boolean;
   side?: "old" | "new";
+  selected?: boolean;
+  annotateTestID?: string;
+  annotateLabel?: string;
+  onAnnotate?: () => void;
+  onEdit?: () => void;
 }) {
   const c = colors();
   const parts = computed(() => inlineParts(props.line));
   const added = () => props.line.sign === "+";
   const removed = () => props.line.sign === "-";
+  const chosen = () => Boolean(props.selected);
   const number = (value: () => number | null): JSX.Element => (
     <Label
       variant="caption"
       mono
-      tone="faint"
+      tone={chosen() ? "ink" : "faint"}
       style={{ width: numberWidth, textAlign: "right", flexShrink: 0 }}
     >
       {value() === null ? "" : String(value())}
+    </Label>
+  );
+  const signLabel = (): JSX.Element => (
+    <Label
+      variant="small"
+      mono
+      weight={weight.strong}
+      tone={added() ? "green" : removed() ? "red" : "faint"}
+      style={{ width: signWidth, flexShrink: 0 }}
+    >
+      {props.line.sign}
+    </Label>
+  );
+  const codeLabel = (): JSX.Element => (
+    <Label
+      variant="small"
+      mono
+      style={props.wrap ? { flex: 1, minWidth: 0 } : whole}
+    >
+      <If when={parts()} else={props.line.text || " "}>
+        {(tokens) => (
+          <Each of={tokens()} key="index">
+            {(token) => (
+              <Text
+                style={
+                  token().added || token().removed
+                    ? {
+                        color: added() ? c().green : c().red,
+                        backgroundColor: mix(
+                          added() ? c().green : c().red,
+                          added() ? c().greenFill : c().redFill,
+                          0.18,
+                        ),
+                      }
+                    : undefined
+                }
+              >
+                {token().value}
+              </Text>
+            )}
+          </Each>
+        )}
+      </If>
     </Label>
   );
   return (
@@ -129,61 +185,86 @@ function Line(props: {
       testID={props.testID}
       style={{
         ...row,
-        ...(props.wrap ? { flex: 1, minWidth: 0 } : {}),
+        ...(props.wrap
+          ? { flex: 1, minWidth: 0 }
+          : props.onAnnotate || props.onEdit
+            ? { flexGrow: 1 }
+            : {}),
         alignItems: "baseline",
         gap: space[8],
         minHeight: space[20],
-        borderLeftWidth: props.line.sign ? border.thick : 0,
-        paddingLeft: props.line.sign ? 0 : border.thick,
-        borderColor: added() ? c().green : c().red,
-        backgroundColor: added()
-          ? c().greenFill
-          : removed()
-            ? c().redFill
-            : undefined,
+        borderLeftWidth: chosen() || props.line.sign ? border.thick : 0,
+        paddingLeft: chosen() || props.line.sign ? 0 : border.thick,
+        borderColor: chosen() ? c().blue : added() ? c().green : c().red,
+        backgroundColor: chosen()
+          ? c().selected
+          : added()
+            ? c().greenFill
+            : removed()
+              ? c().redFill
+              : undefined,
       }}
     >
-      <If when={props.side !== "new"}>{number(() => props.line.old)}</If>
-      <If when={props.side !== "old"}>{number(() => props.line.new)}</If>
-      <Label
-        variant="small"
-        mono
-        weight={weight.strong}
-        tone={added() ? "green" : removed() ? "red" : "faint"}
-        style={{ width: signWidth, flexShrink: 0 }}
+      <If
+        when={props.onAnnotate}
+        else={
+          <>
+            <If when={props.side !== "new"}>{number(() => props.line.old)}</If>
+            <If when={props.side !== "old"}>{number(() => props.line.new)}</If>
+            {signLabel()}
+          </>
+        }
       >
-        {props.line.sign}
-      </Label>
-      <Label
-        variant="small"
-        mono
-        style={props.wrap ? { flex: 1, minWidth: 0 } : whole}
-      >
-        <If when={parts()} else={props.line.text || " "}>
-          {(tokens) => (
-            <Each of={tokens()} key="index">
-              {(token) => (
-                <Text
-                  style={
-                    token().added || token().removed
-                      ? {
-                          color: added() ? c().green : c().red,
-                          backgroundColor: mix(
-                            added() ? c().green : c().red,
-                            added() ? c().greenFill : c().redFill,
-                            0.18,
-                          ),
-                        }
-                      : undefined
+        {(onAnnotate) => (
+          <View
+            role="button"
+            testID={props.annotateTestID}
+            accessibilityLabel={props.annotateLabel ?? ""}
+            accessibilityState={{ selected: chosen() }}
+            onPress={() => onAnnotate()()}
+            hoverStyle={{ backgroundColor: c().selected }}
+            focusVisibleStyle={focusRing(c(), "inset")}
+            style={{
+              ...row,
+              alignItems: "baseline",
+              gap: space[8],
+              flexShrink: 0,
+              cursor: "pointer",
+            }}
+          >
+            <If when={props.side !== "new"}>{number(() => props.line.old)}</If>
+            <If when={props.side !== "old"}>{number(() => props.line.new)}</If>
+            {signLabel()}
+          </View>
+        )}
+      </If>
+      <If when={props.onEdit} else={codeLabel()}>
+        {(onEdit) => (
+          <View
+            onPress={() => onEdit()()}
+            hoverStyle={{ backgroundColor: c().selected }}
+            style={
+              props.wrap
+                ? {
+                    ...row,
+                    alignItems: "baseline",
+                    flex: 1,
+                    minWidth: 0,
+                    cursor: "pointer",
                   }
-                >
-                  {token().value}
-                </Text>
-              )}
-            </Each>
-          )}
-        </If>
-      </Label>
+                : {
+                    ...row,
+                    alignItems: "baseline",
+                    flexGrow: 1,
+                    flexShrink: 0,
+                    cursor: "pointer",
+                  }
+            }
+          >
+            {codeLabel()}
+          </View>
+        )}
+      </If>
     </View>
   );
 }
@@ -252,8 +333,10 @@ type Pair = {
 export function reviewRows(view: WorkspaceDiffView, split: boolean) {
   let stop = -1;
   let index = 0;
-  const hunks = view.hunks.map((hunk) => {
-    const rows = rowsOfHunk(hunk);
+  const hunks = view.hunks.map((hunk, hunkIndex) => {
+    const rows = rowsOfHunk(hunk).map(
+      (one, rowIndex): Row => ({ ...one, hunk: hunkIndex, row: rowIndex }),
+    );
     const pairs: Pair[] = [];
     let next = Math.max(1, hunk.newStart);
     for (let i = 0; i < rows.length; ) {
@@ -615,6 +698,21 @@ export function WorkspaceDiff(props: {
               />
             </If>
           </If>
+          <If
+            when={
+              state.canAnnotateDiff() &&
+              unified().rows.some((entry) => entry.pair !== undefined)
+            }
+          >
+            <Button
+              label={uiText("workspaceAnnotate")}
+              icon="chat"
+              tone={state.annotation() ? "plain" : "ghost"}
+              size={control.md}
+              iconTestID="workspace-annotate-current"
+              onPress={() => state.annotateCurrent(current(), split())}
+            />
+          </If>
           <If when={!deleted()}>
             <Button
               label={uiText("workspaceOpen")}
@@ -793,34 +891,57 @@ function Lines(props: {
                 when={item().hidden}
                 else={
                   <If when={item().pair}>
-                    {(pair) => (
-                      <View
-                        onPress={
-                          props.deleted() || props.view().binary
-                            ? undefined
-                            : () => {
-                                const currentPair = pair();
-                                state.change.set(Math.max(0, currentPair.stop));
-                                void state.edit(
-                                  props.view().path,
-                                  currentPair.target,
-                                );
-                              }
-                        }
-                        style={{
-                          flexDirection: "row",
-                          cursor: props.deleted() ? undefined : "pointer",
-                        }}
-                        hoverStyle={{ backgroundColor: c().selected }}
-                      >
+                    {(pair) => {
+                      const canAnnotate = state.canAnnotateDiff();
+                      const canEdit = () =>
+                        !props.deleted() && !props.view().binary;
+                      const editAt = (targetLine: number) => {
+                        state.change.set(Math.max(0, pair().stop));
+                        void state.edit(props.view().path, targetLine);
+                      };
+                      const pickRow = (one: Row, side: DiffSideChoice) => {
+                        if (one.hunk === undefined || one.row === undefined)
+                          return;
+                        state.pickDiffLine({
+                          hunk: one.hunk,
+                          row: one.row,
+                          side,
+                        });
+                      };
+                      const rowSelected = (
+                        one: Row,
+                        renderSide?: "old" | "new",
+                      ) =>
+                        one.hunk !== undefined &&
+                        one.row !== undefined &&
+                        isRowInSelection(
+                          state.annotation()?.selection,
+                          one.hunk,
+                          one.row,
+                          one.sign,
+                          renderSide,
+                        );
+                      return (
                         <View
+                          onPress={
+                            !canAnnotate && canEdit()
+                              ? () => editAt(pair().target)
+                              : undefined
+                          }
                           style={{
                             ...row,
                             alignItems: "stretch",
                             ...(wrap
                               ? { width: "100%" }
                               : { minWidth: "100%" }),
+                            cursor:
+                              !canAnnotate && canEdit() ? "pointer" : undefined,
                           }}
+                          hoverStyle={
+                            !canAnnotate
+                              ? { backgroundColor: c().selected }
+                              : undefined
+                          }
                         >
                           <If
                             when={split}
@@ -831,6 +952,27 @@ function Lines(props: {
                                     line={left()}
                                     wrap={wrap}
                                     testID={`workspace-line-${pair().index}`}
+                                    selected={rowSelected(left())}
+                                    annotateTestID={
+                                      canAnnotate
+                                        ? `workspace-annotate-${pair().index}`
+                                        : undefined
+                                    }
+                                    annotateLabel={
+                                      canAnnotate
+                                        ? lineAnnotateLabel(left())
+                                        : undefined
+                                    }
+                                    onAnnotate={
+                                      canAnnotate
+                                        ? () => pickRow(left(), "auto")
+                                        : undefined
+                                    }
+                                    onEdit={
+                                      canAnnotate && canEdit()
+                                        ? () => editAt(pair().target)
+                                        : undefined
+                                    }
                                   />
                                 )}
                               </If>
@@ -851,6 +993,27 @@ function Lines(props: {
                                     side="old"
                                     wrap
                                     testID={`workspace-left-${pair().index}`}
+                                    selected={rowSelected(left(), "old")}
+                                    annotateTestID={
+                                      canAnnotate
+                                        ? `workspace-annotate-left-${pair().index}`
+                                        : undefined
+                                    }
+                                    annotateLabel={
+                                      canAnnotate
+                                        ? lineAnnotateLabel(left(), "old")
+                                        : undefined
+                                    }
+                                    onAnnotate={
+                                      canAnnotate
+                                        ? () => pickRow(left(), "old")
+                                        : undefined
+                                    }
+                                    onEdit={
+                                      canAnnotate && canEdit()
+                                        ? () => editAt(pair().target)
+                                        : undefined
+                                    }
                                   />
                                 )}
                               </If>
@@ -863,14 +1026,36 @@ function Lines(props: {
                                     side="new"
                                     wrap
                                     testID={`workspace-right-${pair().index}`}
+                                    selected={rowSelected(right(), "new")}
+                                    annotateTestID={
+                                      canAnnotate
+                                        ? `workspace-annotate-right-${pair().index}`
+                                        : undefined
+                                    }
+                                    annotateLabel={
+                                      canAnnotate
+                                        ? lineAnnotateLabel(right(), "new")
+                                        : undefined
+                                    }
+                                    onAnnotate={
+                                      canAnnotate
+                                        ? () => pickRow(right(), "new")
+                                        : undefined
+                                    }
+                                    onEdit={
+                                      canAnnotate && canEdit()
+                                        ? () =>
+                                            editAt(right().new ?? pair().target)
+                                        : undefined
+                                    }
                                   />
                                 )}
                               </If>
                             </View>
                           </If>
                         </View>
-                      </View>
-                    )}
+                      );
+                    }}
                   </If>
                 }
               >
