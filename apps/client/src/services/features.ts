@@ -8,6 +8,7 @@ import { useHost } from "./host";
  * panel tabs and Settings sections once the host has said hello.
  */
 export interface Features {
+  memory: () => boolean;
   /** Projects as a page of their own: the host adds them (`projects.add`). */
   projects: () => boolean;
   /** SSH hosts, as a page of Settings' own: the host adds them (`sshHosts.add`). */
@@ -48,6 +49,9 @@ export function useFeatures(): Features {
   return {
     // The list itself every host has (a conversation is made in a project); the page is for a
     // host that adds projects, and only that one offers it.
+    memory: () =>
+      host.can("conversations.setMemory") &&
+      host.can("conversations.testMemory"),
     projects: () => !host.everConnected() || host.can("projects.add"),
     sshHosts: () => !host.everConnected() || host.can("sshHosts.add"),
     channels: () => !host.everConnected() || host.can("channels.add"),

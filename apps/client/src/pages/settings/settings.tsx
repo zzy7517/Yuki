@@ -28,6 +28,7 @@ import { Appearance } from "./appearance";
 import { ArchiveSettings } from "./archive";
 import { Machines } from "./machines/machines";
 import { McpSettings } from "./mcp/server-list";
+import { MemoryPage } from "./memory";
 import { ChatSettings } from "./chats";
 import { settingsGroup, SettingsNavigation } from "./navigation";
 import { NotificationSettings } from "./notifications";
@@ -237,6 +238,9 @@ export function Settings(
               </If>
               <If when={current() === "Tasks"}>
                 <TaskSettings />
+              </If>
+              <If when={current() === "Memory"}>
+                <MemoryPage />
               </If>
               <If when={current() === "Chats"}>
                 <ChatSettings />

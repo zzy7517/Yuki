@@ -85,6 +85,8 @@ export const OPERATION_ACTIONS = {
     "setSettings",
     "regenerateName",
     "tryTitle",
+    "setMemory",
+    "testMemory",
     "update",
     "invite",
     "remove",

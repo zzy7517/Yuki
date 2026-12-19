@@ -47,7 +47,7 @@ import {
 } from "./world";
 import { reads } from "./sentence";
 import { anotherBuild, type Plan, repository, usual, yard } from "./sshyard";
-import { describe, expect, it } from "vitest";
+import { assert, describe, expect, it } from "vitest";
 
 interface Run {
   status: string;
@@ -213,6 +213,72 @@ const fakeClaude = (lab: {
 };
 
 describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
+  it("holds memory while its SSH model is offline and resumes with an isolated CLI", async () => {
+    const lab = await yard();
+    try {
+      fakeClaude(lab);
+      const { world } = lab;
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const { agent } = await world.call<AgentResults["create"]>(
+        "agents",
+        "create",
+        { name: "remote", runtime: "claude", machineId: host.machineId },
+      );
+      const log = join(lab.dir, "memory.log");
+      writeFileSync(
+        join(agent.home, ".yuki-script-cli.json"),
+        JSON.stringify({
+          TICK_MS: 10,
+          COUNT: 1,
+          LOG: log,
+          REPLY: "<observations>\\n* Use Chinese\\n</observations>",
+        }),
+      );
+      const { conversation } = await world.freeChat();
+      await world.call("conversations", "setGlobalLeader", {
+        conversationId: conversation.id,
+      });
+      await world.call("conversations", "setMemory", {
+        enabled: true,
+        provider: "mastra",
+        agentId: agent.id,
+      });
+      await lab.disconnect(host.id);
+      await lab.standing(host.id, "disconnected");
+      const message = await world.send({
+        conversationId: conversation.id,
+        text: "Use Chinese for reports",
+      });
+      const [reply] = message.replies;
+      assert.isDefined(reply);
+      await world.settled(conversation.id, reply.id, "done");
+      const memory = world.host.product.memory;
+      await memory.flush();
+      expect(memory.view()).toMatchObject({ pending: 1, status: "offline" });
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      await memory.flush();
+      await until(
+        () => memory.view().pending === 0,
+        "SSH memory to be organized",
+        20_000,
+      );
+      expect(await memory.note(["personal"], "report")).toContain(
+        "Use Chinese",
+      );
+      expect(readFileSync(log, "utf8")).toContain("--restricted");
+      expect(
+        world.host.store.all(
+          "SELECT retired,conversation_id FROM session WHERE agent_id = ?",
+          agent.id,
+        ),
+      ).toEqual([{ retired: 1, conversation_id: null }]);
+    } finally {
+      await lab.close();
+    }
+  });
   it("sends Leader restrictions through SSH and refuses a Codex sandbox mismatch before prompting", async () => {
     const lab = await yard({}, usual);
     const { world, addProject, close } = lab;

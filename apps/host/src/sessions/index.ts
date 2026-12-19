@@ -2475,6 +2475,9 @@ export class Sessions {
   async oneshot(
     agent: AgentSnapshot,
     input: {
+      /** Use the tool restrictions of a Leader with no host tools or questions. */
+      restricted?: boolean;
+      signal?: AbortSignal;
       /** The chat whose spending this is; null for a turn that belongs to no chat. */
       conversationId: string | null;
       /** Title requests use the agent's own directory. Structured output uses the selected project. */
@@ -2515,18 +2518,24 @@ export class Sessions {
       remoteSeq: null,
       chargedUsage: null,
     };
+    input.signal?.throwIfAborted();
     this.#insert(record);
     const started = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     // Said by the clock, and never taken back: from then on nothing more is asked of the runtime,
     // wherever its opening stands.
     let timedOut = false;
+    const cancel = () => {
+      void this.stop(record.id).catch(() => undefined);
+    };
+    input.signal?.addEventListener("abort", cancel, { once: true });
     const running = this.run(record, agent, input.prompt, input.name, {
+      ...(input.restricted ? { restrictFork: true } : {}),
       verbatim: true,
       outputSchema: input.outputSchema,
       // Asked once the runtime session is open and before it is given the words: a turn whose time
       // ran out while its session was still being opened asks nothing of it.
-      go: () => !timedOut,
+      go: () => !timedOut && !input.signal?.aborted,
     });
     // What is open for the turn is let go, as soon as there is something to let go of. It may be
     // nobody yet: a runtime session that was still being opened when the turn ran out of time.
@@ -2570,6 +2579,7 @@ export class Sessions {
       };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      input.signal?.removeEventListener("abort", cancel);
       // Over as soon as it answered, or as soon as its time ran out: the row says so, and its
       // process is let go now rather than when it goes idle.
       this.#store.run(

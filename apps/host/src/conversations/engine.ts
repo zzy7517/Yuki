@@ -198,6 +198,11 @@ interface SendInput {
 }
 
 interface EngineDeps {
+  memoryNote?: (
+    conversationId: string,
+    agentId: string,
+    messageId?: string,
+  ) => Promise<string>;
   projectWorkspace(project: ProjectRecord): Promise<ProjectWorkspace>;
   scheduleFor(
     conversation: ConversationRecord,
@@ -381,6 +386,7 @@ export class Engine {
   readonly #onCreated: ((conversationId: string) => void) | undefined;
   readonly #onRecover: (() => void) | undefined;
   readonly #globalLeader: EngineDeps["globalLeader"];
+  readonly #memoryNote: EngineDeps["memoryNote"];
   readonly #overview: EngineDeps["overview"];
   readonly #reports: EngineDeps["reports"];
   /** A direct chat's runtime question, by the reply that was running when it was asked. */
@@ -420,6 +426,7 @@ export class Engine {
     this.#onCreated = deps.onCreated;
     this.#onRecover = deps.onRecover;
     this.#globalLeader = deps.globalLeader;
+    this.#memoryNote = deps.memoryNote;
     this.#overview = deps.overview;
     this.#reports = deps.reports;
   }
@@ -440,6 +447,20 @@ export class Engine {
 
   get conversations(): Conversations {
     return this.#conversations;
+  }
+
+  async memoryNote(
+    conversationId: string,
+    agentId: string,
+    messageId?: string,
+  ) {
+    try {
+      return (
+        (await this.#memoryNote?.(conversationId, agentId, messageId)) ?? ""
+      );
+    } catch {
+      return "";
+    }
   }
 
   get timeline(): Timeline {
@@ -2473,6 +2494,10 @@ export class Engine {
               agent,
             ));
       const verbatim = transferred === undefined && command !== undefined;
+      const remembered =
+        !verbatim && trigger.author === "user" && !trigger.data.channel
+          ? await this.memoryNote(conversation.id, agent.id, trigger.id)
+          : "";
       // What the project shares of other agents' task reports, for a turn that is told its words
       // here: never for a slash command, which reaches the runtime as it was written.
       const reports =
@@ -2492,7 +2517,7 @@ export class Engine {
         {
           prompt: verbatim
             ? told.text
-            : `${carried ?? ""}${location.note}${this.#leaderNote(agent, conversation.id, project)}${reports?.text ?? ""}${told.text}`,
+            : `${carried ?? ""}${location.note}${this.#leaderNote(agent, conversation.id, project)}${reports?.text ?? ""}${remembered}${told.text}`,
           images: told.images,
           // The runtime took the words: what they told of is not told again.
           accepted:

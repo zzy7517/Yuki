@@ -26,6 +26,7 @@ export const sections = [
   ["SSH hosts", "hardDrives", "sshHosts"],
   ["Messaging", "chat", "channels"],
   ["Chats", "chat", "chats"],
+  ["Memory", "book", "memoryTitle"],
   ["MCP servers", "plug", "mcpServers"],
   ["Skills", "book", "skills"],
   ["Tasks", "tasks", "tasks"],
@@ -49,6 +50,7 @@ export type SettingsSection = (typeof sections)[number][0];
 export const settingSectionsOf = (
   features: Pick<
     Features,
+    | "memory"
     | "mcp"
     | "skills"
     | "tasks"
@@ -60,6 +62,8 @@ export const settingSectionsOf = (
 ): (typeof sections)[number][] =>
   sections.filter(([name]) => {
     switch (name) {
+      case "Memory":
+        return features.memory();
       case "MCP servers":
         return features.mcp();
       case "Skills":
@@ -180,6 +184,7 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           : { text: String(skills.length) };
       }
       case "Tasks":
+      case "Memory":
       case "Chats":
       case "Usage":
         return { text: "" };

@@ -29,6 +29,7 @@
  * in the directory it works in, `.yuki-script-cli.json`:
  *   TICK_MS     ms between the pieces of a turn (default 300)
  *   COUNT       pieces a turn (default 8)
+ *   REPLY       fixed text to return for each piece, e.g. a memory observation
  *   INIT_MS     ms after its start that it says it is initialized (default 300)
  *   TOOL        "call": every turn calls a tool of its first MCP server
  *   MODEL       the model it says it runs (default fake-sonnet; what the session asks, it runs)
@@ -208,7 +209,10 @@ async function runTurn(text) {
         content: [
           {
             type: "text",
-            text: `${firstWords(text)} piece ${String(piece)}/${String(count)} `,
+            text: knob(
+              "REPLY",
+              `${firstWords(text)} piece ${String(piece)}/${String(count)} `,
+            ),
           },
         ],
         stop_reason: "end_turn",

@@ -27,6 +27,7 @@ const groups = {
   "SSH hosts": "settingsConnections",
   Messaging: "settingsConnections",
   Chats: "settingsWork",
+  Memory: "settingsWork",
   Tasks: "settingsWork",
   Workspaces: "settingsWork",
   Usage: "settingsExecution",

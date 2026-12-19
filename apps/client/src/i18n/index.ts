@@ -15,6 +15,7 @@ const messages = {
   sshHosts: ["SSH hosts", "SSH 主机"],
   channels: ["Messaging", "外部聊天"],
   chats: ["Chats", "聊天"],
+  memoryTitle: ["Memory", "记忆"],
   mcpServers: ["MCP servers", "MCP 服务器"],
   skills: ["Skills", "技能"],
   runtimes: ["Runtimes", "运行方式"],

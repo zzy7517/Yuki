@@ -286,8 +286,12 @@ export class TaskConversation {
       return { ended: { status: "interrupted" } };
     let outcome;
     try {
+      const remembered =
+        execution.resumed === undefined
+          ? await engine.memoryNote(conversationId, agent.id)
+          : "";
       const input = {
-        prompt,
+        prompt: remembered + prompt,
         images,
         options: { taskRunId: run.id, hostQuestions: run.agentId === null },
         go: () =>

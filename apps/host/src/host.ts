@@ -581,6 +581,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
       // put back, which may take a while; then the runs and the replies, so each keeps what it
       // said and none is left going when the port closes; then the port, so nobody is left
       // waiting on it.
+      product.memory.stop();
       product.channels.stop();
       ssh.halt();
       await upgrade.halt();

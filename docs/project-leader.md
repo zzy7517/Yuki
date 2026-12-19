@@ -1,5 +1,7 @@
 # 项目 Leader、共享上下文与智能体协作：接口与不变量
 
+[长期记忆](subsystems/memory.md)说明首页和项目 Leader 如何在独立会话中沿用个人偏好与项目决定。
+
 ## 项目单聊（迁移 0039）
 
 主机支持 `conversations.openProjectChat` 时按 [ADR-0005](adr/0005-project-agent-chats.md) 实现。下文关于创建话题、点名路由、分叉和聊天独立选目录的规则只适用于旧版或历史记录。

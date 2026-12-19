@@ -564,8 +564,26 @@ export interface ConversationSections {
   timeline: TimelineSection;
 }
 
+export type MemoryProvider = "mastra" | "everos";
+export interface MemorySettings {
+  enabled: boolean;
+  provider: MemoryProvider;
+  agentId: string | null;
+  hasKey: boolean;
+  pending: number;
+  status: "idle" | "working" | "offline" | "failed";
+}
+/** The API key is write-only. An empty string removes it from the host. */
+export interface MemoryChange {
+  enabled?: boolean;
+  provider?: MemoryProvider;
+  agentId?: string | null;
+  apiKey?: string;
+}
+
 /** What the `conversations` target shows beside its list. */
 export interface ConversationListSections {
+  memory?: MemorySettings;
   list: ConversationSummary[];
   archiveCounts: { chat: number; group: number };
   settings: ChatNamingSettings;
@@ -1699,6 +1717,8 @@ export interface ConversationArgs {
    * again from its first message, and tidied again once when an agent was chosen for it.
    */
   regenerateName: { conversationId: string };
+  setMemory: MemoryChange;
+  testMemory: { provider: MemoryProvider; agentId?: string; apiKey?: string };
   /**
    * What an agent would answer for a sample title, for `试一次` in the settings: the title it
    * gives and how long it took. Nothing is written, and nothing of a chat is read.
@@ -1777,6 +1797,8 @@ export interface ConversationResults {
   create: { conversation: ConversationSummary };
   setSettings: { settings: ChatNamingSettings };
   regenerateName: { conversation: ConversationSummary };
+  setMemory: { memory: MemorySettings };
+  testMemory: { ok: boolean };
   /** `title` is null when the agent gave no usable title (no `error`) or the turn failed (`error` says why). */
   tryTitle: { title: string | null; elapsedMs: number; error?: string };
   update: { conversation: ConversationSummary };
