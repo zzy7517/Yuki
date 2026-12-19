@@ -386,6 +386,7 @@ describe("the cache a machine's readings are kept in", () => {
     const usage = new SubscriptionUsage(route);
     const args = { machineId: "this-machine", source: "codex" } as const;
     const pending = usage.refresh(args);
+    await until(() => !first, "old account read to begin");
     usage.invalidate(args.machineId, args.source);
     await usage.refresh(args);
     release(available([window("Weekly", 0.9)]));

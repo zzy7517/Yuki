@@ -32,7 +32,7 @@ import {
   type SubscriptionReading,
   type SubscriptionSource,
 } from "@eta/client-contracts";
-import type { AccountRead } from "@yuki/runtimes";
+import type { AccountRead, MagpieCards } from "@yuki/runtimes";
 import type { Wire } from "../pipe/wire-service";
 import { op, publish, Refusal } from "../wire";
 import { subscriptionReadingOf } from "./reading";
@@ -57,6 +57,11 @@ export class SourceFailure extends Error {
 export interface SubscriptionRoute {
   /** Every machine whose readings this host keeps, this one first. */
   machines: () => readonly string[];
+  magpie?: {
+    enabled: (id: string) => boolean;
+    set: (id: string, on: boolean) => void;
+    read: (id: string, on: boolean) => Promise<MagpieCards | null>;
+  };
   /** One source of one machine, asked where its sign-in is. Throws `SourceFailure` to say why. */
   read: (
     machineId: string,
@@ -75,6 +80,16 @@ export class SubscriptionUsage {
   readonly #route: SubscriptionRoute;
   readonly #now: () => number;
   readonly #timeoutMs: number;
+  readonly #cards = new Map<
+    string,
+    {
+      at: number;
+      detected: boolean;
+      readings: Partial<Record<SubscriptionSource, SubscriptionReading>>;
+    }
+  >();
+  readonly #accountChangedAt = new Map<string, number>();
+  readonly #loading = new Map<string, Promise<MagpieCards | null>>();
   readonly #kept = new Map<string, Kept>();
   readonly #flights = new Map<string, Promise<SubscriptionReading>>();
 
@@ -94,9 +109,13 @@ export class SubscriptionUsage {
   machines(): SubscriptionMachine[] {
     return this.#route.machines().map((machineId) => ({
       machineId,
+      magpieDetected: this.#cards.get(machineId)?.detected ?? false,
+      useMagpie: this.#route.magpie?.enabled(machineId) ?? false,
       readings: SUBSCRIPTION_SOURCES.map(
         (source) =>
-          this.#kept.get(key(machineId, source))?.reading ?? idle(source),
+          this.#cards.get(machineId)?.readings[source] ??
+          this.#kept.get(key(machineId, source))?.reading ??
+          idle(source),
       ),
     }));
   }
@@ -114,21 +133,102 @@ export class SubscriptionUsage {
     if (!this.#route.machines().includes(machineId)) {
       throw new Refusal("unknown_machine", "No such machine", { machineId });
     }
+    await this.#loadCards(machineId, args.force === true);
     const sources =
       args.source === undefined ? SUBSCRIPTION_SOURCES : [args.source];
     await Promise.all(
-      sources.map((source) =>
-        this.#ask(machineId, source, args.force === true),
+      sources.map(
+        (source) =>
+          this.#cards.get(machineId)?.readings[source] ??
+          this.#ask(machineId, source, args.force === true),
       ),
     );
     const view = this.machines().find((one) => one.machineId === machineId);
     return view ?? { machineId, readings: sources.map(idle) };
   }
 
+  // Keep saved cards separate so switching readers cannot bypass the native
+  // request floor, transfer samples between accounts, or refresh credentials.
+  async #loadCards(id: string, force: boolean) {
+    const magpie = this.#route.magpie;
+    if (!magpie) return;
+    const at = this.#now();
+    const cached = this.#cards.get(id);
+    if (
+      cached &&
+      at - cached.at < (force ? SUBSCRIPTION_FLOOR_MS : SUBSCRIPTION_STANDS_MS)
+    )
+      return;
+    const enabled = magpie.enabled(id);
+    const pending =
+      this.#loading.get(id) ??
+      within(magpie.read(id, enabled), 3000).catch(() => null);
+    this.#loading.set(id, pending);
+    const cards = await pending;
+    if (this.#loading.get(id) !== pending) return;
+    this.#loading.delete(id);
+    const readings: Partial<Record<SubscriptionSource, SubscriptionReading>> =
+      {};
+    for (const source of SUBSCRIPTION_SOURCES) {
+      const card = cards?.[source];
+      if (
+        !enabled ||
+        !card ||
+        card.sampledAt <= (this.#accountChangedAt.get(key(id, source)) ?? 0)
+      )
+        continue;
+      const reading = subscriptionReadingOf(
+        source,
+        {
+          kind: "snapshot",
+          snapshot: {
+            kind: "available",
+            windows: card.windows,
+            rateLimited: false,
+          },
+        },
+        at,
+      );
+      if (reading.status === "ok")
+        readings[source] = {
+          ...reading,
+          sampledAt: card.sampledAt,
+          viaMagpie: true,
+        };
+    }
+    this.#cards.set(id, { at, detected: cards !== null, readings });
+  }
+
   /** Publish the target and what it answers. Returns a teardown function. */
   register(wire: Wire): () => void {
     const offs: Array<() => void> = [
       publish(wire, "subscription", { list: () => this.machines() }),
+      op(
+        wire,
+        "subscription",
+        "setMagpie",
+        async (args) => {
+          const id = args.string("machineId");
+          const enabled = args.optionalBoolean("enabled");
+          const magpie = this.#route.magpie;
+          if (
+            !magpie ||
+            enabled === undefined ||
+            !this.#route.machines().includes(id) ||
+            (enabled && !this.#cards.get(id)?.detected)
+          )
+            throw new Refusal("unavailable", "Magpie unavailable");
+          if (enabled !== magpie.enabled(id)) {
+            magpie.set(id, enabled);
+            this.#loading.delete(id);
+            this.#cards.delete(id);
+          }
+          const result = await this.refresh({ machineId: id });
+          wire.pushNow("subscription");
+          return result;
+        },
+        { unordered: true },
+      ),
       op(
         wire,
         "subscription",
@@ -159,6 +259,10 @@ export class SubscriptionUsage {
 
   invalidate(machineId: string, source: SubscriptionSource) {
     const id = key(machineId, source);
+    this.#accountChangedAt.set(id, this.#now());
+    this.#loading.delete(machineId);
+    const cards = this.#cards.get(machineId);
+    if (cards) delete cards.readings[source];
     this.#kept.delete(id);
     this.#flights.delete(id);
   }

@@ -74,6 +74,7 @@ import {
 import type { RustAccelerationService } from "./rust-acceleration";
 import {
   accountUsageOf,
+  magpieCards,
   RUNTIME_UNNAMED,
   RuntimeAdmin,
   adminRequest,
@@ -846,6 +847,16 @@ export function registerProduct(deps: ProductDeps): Product {
   const subscription = new SubscriptionUsage(
     {
       machines: () => [primary.id, ...ssh.machineViews().map((one) => one.id)],
+      magpie: {
+        enabled: (id) => settings.get(`subscription.magpie.${id}`) === true,
+        set: (id, on) => settings.set(`subscription.magpie.${id}`, on),
+        read: async (id, enabled) =>
+          id === primary.id
+            ? magpieCards(enabled)
+            : ssh
+                .requireRuntimes(id)
+                .rpc("runtime.magpieCards", { enabled }, 3000),
+      },
       read: async (machineId, source, timeoutMs) => {
         if (machineId !== primary.id) {
           try {

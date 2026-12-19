@@ -143,6 +143,7 @@ export type SubscriptionStatus = "idle" | "ok" | "unavailable" | "error";
 /** One source, on one machine. */
 export interface SubscriptionReading {
   source: SubscriptionSource;
+  viaMagpie?: boolean;
   status: SubscriptionStatus;
   /** The pools this reading holds, by the runtime's own groups. Kept on a transient error. */
   pools: SubscriptionPool[];
@@ -161,6 +162,8 @@ export interface SubscriptionReading {
 /** One machine's sources, as the page following this target reads them. */
 export interface SubscriptionMachine {
   machineId: string;
+  magpieDetected?: boolean;
+  useMagpie?: boolean;
   readings: SubscriptionReading[];
 }
 

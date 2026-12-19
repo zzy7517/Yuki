@@ -33,3 +33,4 @@ export { dictate, validRecording } from "./dictation";
 
 export { RuntimeAdmin, adminRequest } from "./admin";
 export { isLeaderLaunch, leaderOptions } from "./leader";
+export { magpieCards, type MagpieCards } from "./magpie-usage";

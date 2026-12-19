@@ -1592,6 +1592,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         id,
         await services.admin(text(params, "runtimeId"), params.request),
       ),
+    "runtime.magpieCards": async (client, id, params) =>
+      respond(client, id, await services.magpieCards(params.enabled === true)),
     "runtime.accountUsage": async (client, id, params) =>
       respond(
         client,

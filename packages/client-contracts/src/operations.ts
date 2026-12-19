@@ -226,7 +226,7 @@ export const OPERATION_ACTIONS = {
     "importConfig",
   ],
   /** Plan allowances a machine's own clients report; see `subscription-usage.ts`. */
-  subscription: ["refresh"],
+  subscription: ["refresh", "setMagpie"],
   tasks: [
     "usage",
     "create",
@@ -321,6 +321,7 @@ export interface OperationResults extends UnknownResults {
   subscription: {
     /** The machine's readings as they stand after the ask, the one asked and the others kept. */
     refresh: SubscriptionMachine;
+    setMagpie: SubscriptionMachine;
   };
   tasks: TaskResults;
   taskWorkspace: TaskWorkspaceResults;
@@ -557,6 +558,7 @@ export interface UsageArgs {
  * one source holds a forced ask off too.
  */
 export interface SubscriptionArgs {
+  setMagpie: { machineId: string; enabled: boolean };
   refresh: {
     machineId: string;
     source?: SubscriptionSource;

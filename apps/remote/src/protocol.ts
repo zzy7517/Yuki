@@ -202,6 +202,12 @@ export interface Methods {
     import("@eta/client-contracts").RuntimeAdminResult,
     typeof ErrorCode.unknown_runtime
   >;
+  /** Detect Magpie and optionally read only saved, redacted subscription windows. */
+  readonly "runtime.magpieCards": Method<
+    { readonly enabled: boolean },
+    import("@yuki/runtimes").MagpieCards | null,
+    typeof ErrorCode.unknown_runtime
+  >;
   /**
    * One runtime's own plan allowance, read on the machine that holds its sign-in: a snapshot with
    * its pools and windows (`AccountRead` in `@yuki/runtimes`), or that this machine cannot be asked.
