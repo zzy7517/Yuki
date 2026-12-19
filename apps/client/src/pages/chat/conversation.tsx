@@ -53,6 +53,7 @@ import {
 import { uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
 import { WorkspaceDock } from "./workspace-dock";
+import { createWorkspaceLinks, type OpenReference } from "./workspace-links";
 import { conversationProjects, projectsOf } from "../../services/bindings";
 import { follow, useHost } from "../../services/host";
 import { useSshHosts } from "../../services/ssh-hosts";
@@ -175,6 +176,7 @@ export function Conversation(props: {
   focusComposer?: boolean;
   contextTitle?: string;
   contextHeader?: () => JSX.Element;
+  onOpenFile?: OpenReference;
   questionRuns?: readonly { sessionId: string | null }[];
   captain?: boolean;
   phoneStatus?: (() => JSX.Element) | undefined;
@@ -210,6 +212,7 @@ export function Conversation(props: {
   const canBrowse = () =>
     !props.contextHeader && !props.captain && host.can("taskWorkspace.save");
   const browsing = () => canBrowse() && workspace();
+  const links = createWorkspaceLinks(canBrowse, () => workspace.set(true));
   const invite = signal(false);
   const removing = signal<string | undefined>(undefined);
   const member = signal<{ id: string; session: string }>();
@@ -969,6 +972,9 @@ export function Conversation(props: {
             <View testID="conversation-messages" style={grow}>
               <ConversationTimeline
                 globalLeader={globalHome()}
+                onOpenFile={
+                  props.contextHeader ? props.onOpenFile : links.open()
+                }
                 directory={
                   directAgent() && !coordinationMachines(host, project())
                     ? projectChatLocation(project())
@@ -1211,6 +1217,7 @@ export function Conversation(props: {
         <If when={browsing()}>
           <WorkspaceDock
             layout={props.layout}
+            pending={links.pending}
             owner={{ conversationId: props.id }}
             byDirectory={!!(info() ?? summary())?.directoryIds}
             ids={

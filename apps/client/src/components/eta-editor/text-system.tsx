@@ -173,6 +173,7 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
         const part = plugin.view?.shown?.(context);
         return part ? [part] : [];
       });
+      const onLinkPress = shown.find((part) => part.onLinkPress)?.onLinkPress;
       const renderers = { ...own.renderers };
       for (const part of shown)
         for (const [name, draw] of Object.entries(part.renderCustom ?? {}))
@@ -249,7 +250,8 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
               selectShown(self, event.text, read);
               props.onSelectionChange?.({ ...event, read });
             }}
-            links="open"
+            links={onLinkPress ? "report" : "open"}
+            onLinkPress={({ url }) => onLinkPress?.(url)}
             styles={styles(own.plugins, theme(), props.variant ?? "body")}
             renderCustom={(read) => {
               const node = direct()

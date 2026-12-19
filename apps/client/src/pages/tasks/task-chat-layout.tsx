@@ -10,6 +10,10 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { StewardMenu } from "../chat/members";
 import { WorkspaceDock } from "../chat/workspace-dock";
+import {
+  createWorkspaceLinks,
+  type OpenReference,
+} from "../chat/workspace-links";
 import { workspaceOf } from "../chat/workspace-policy";
 import { StatusSelect } from "./status-select";
 
@@ -19,7 +23,10 @@ export function TaskChatLayout(props: {
   state: TaskDetailState;
   layout: Layout;
   docked?: boolean;
-  children: (header: () => JSX.Element) => JSX.Element;
+  children: (
+    header: () => JSX.Element,
+    open: () => OpenReference | undefined,
+  ) => JSX.Element;
 }) {
   const state = props.state;
   const host = useHost();
@@ -39,8 +46,11 @@ export function TaskChatLayout(props: {
       .filter((one) => one.mode === "local" || one.path !== null)
       .map((one) => one.directoryId ?? one.projectId);
   };
-  const workspaceShown = () =>
-    workspaceOpen() && !props.docked && workspaceToRead() !== undefined;
+  const canBrowse = () => !props.docked && workspaceToRead() !== undefined;
+  const workspaceShown = () => workspaceOpen() && canBrowse();
+  const links = createWorkspaceLinks(canBrowse, () =>
+    workspaceChosen.set(true),
+  );
   const workspace = computed(() => {
     const item = state.task();
     if (!item?.workspace) return { label: "", mono: false };
@@ -130,7 +140,7 @@ export function TaskChatLayout(props: {
             when={item().archivedAt}
             else={
               <>
-                <If when={!props.docked && workspaceToRead() !== undefined}>
+                <If when={canBrowse()}>
                   <Button
                     label={uiText("workspacePanel")}
                     icon="sidebar"
@@ -180,10 +190,11 @@ export function TaskChatLayout(props: {
         backgroundColor: c().canvas,
       }}
     >
-      <View style={grow}>{props.children(header)}</View>
+      <View style={grow}>{props.children(header, links.open)}</View>
       <If when={workspaceShown()}>
         <WorkspaceDock
           layout={props.layout}
+          pending={links.pending}
           owner={{ taskId: props.id }}
           byDirectory={!!state.task()?.directoryIds}
           ids={ids()}

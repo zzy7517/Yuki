@@ -66,6 +66,8 @@ export interface ViewPart {
 
 /** A plugin's part in one shown text (`ViewPart.shown`). */
 export interface ShownPart {
+  /** Handle link presses here instead of asking the system to open every URL. */
+  onLinkPress?: (url: string) => void;
   /** Whether `document` and `after` have anything to do in this text (its Markdown and what its
    * blocks stand for); when no part has, the view reads the Markdown itself, which is fastest.
    * Without it, they always have. */

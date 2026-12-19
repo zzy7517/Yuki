@@ -175,9 +175,10 @@ export function OpenedFile(props: { state: WorkspaceState }) {
       <If when={state.file() === undefined}>
         <WorkspaceAnnotationBox state={state} />
       </If>
-      <If when={state.file()}>
-        <WorkspaceEditor state={state} />
-      </If>
+      {/* A new jump can reuse the same cached file. Give it a fresh initial position. */}
+      <Each of={state.file() ? [at()] : []}>
+        {() => <WorkspaceEditor state={state} />}
+      </Each>
     </View>
   );
 }

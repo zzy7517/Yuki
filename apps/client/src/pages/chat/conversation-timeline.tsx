@@ -7,6 +7,7 @@ import type { JSX, ListRef, ViewRef } from "nsh";
 import type { ReadingPosition } from "../../services/chat-cache";
 import type { DeliveryActions } from "./composer-delivery";
 import type { TaskRoleContext } from "./task-role";
+import type { OpenReference } from "./workspace-links";
 import { isCaptainOutcome } from "@eta/client-contracts";
 import {
   cleanup,
@@ -63,6 +64,7 @@ const followHold = 150;
 
 export function ConversationTimeline(props: {
   globalLeader?: boolean;
+  onOpenFile?: OpenReference;
   directory?: string;
   /** Every project the group is bound to, the first first, for the form that confirms a draft. */
   projectNames?: string[];
@@ -632,6 +634,7 @@ export function ConversationTimeline(props: {
               >
                 <Message
                   item={message()}
+                  onOpenFile={props.onOpenFile}
                   onReadDraft={readDraft}
                   registerAction={registerAction}
                   additions={props.additions.get(message().id) ?? []}

@@ -1,7 +1,8 @@
 import type { WorkspaceTarget } from "@eta/client-contracts";
-import { Scroll, View } from "nsh";
+import { effect, Scroll, type Signal, untracked, View } from "nsh";
 import { Button, colors, grow, Icon, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
+import { showToast } from "../../components/toast";
 import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -9,6 +10,7 @@ import { Field, Segmented } from "../../ui";
 import { ChangesPane } from "./workspace-changes";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { FilesPane } from "./workspace-files";
+import { inWorkspace, type FileReference } from "./workspace-links";
 import { OpenedFile } from "./workspace-opened";
 import {
   branchWords,
@@ -25,12 +27,39 @@ import {
 /** One panel per bound project. Only task targets offer commit-all. */
 export function WorkspacePanel(props: {
   target: WorkspaceTarget;
+  pending: Signal<FileReference | undefined>;
+  select: (id: string) => void;
   transparent?: boolean;
   repos?: readonly WorkspaceRepo[];
 }) {
   const host = useHost();
   const c = colors();
   const state = createWorkspaceState(props.target, props.repos ?? []);
+  effect(() => {
+    const file = props.pending();
+    if (!file || !state.status()) return;
+    const sections = state.sections();
+    const match = inWorkspace(
+      file,
+      sections.map((one) => one.answer?.path),
+    );
+    const repo = match && sections[match.index];
+    const id = repo?.repo.target.directoryId ?? repo?.repo.target.projectId;
+    if (id && id !== (props.target.directoryId ?? props.target.projectId)) {
+      // The panel for that checkout will take the request once it has read its own status.
+      props.select(id);
+      return;
+    }
+    props.pending.set(undefined);
+    if (!match || !repo?.answer) {
+      showToast({
+        title: uiText(match ? "workspaceUnavailable" : "workspaceBadPath"),
+        tone: "red",
+      });
+      return;
+    }
+    untracked(() => state.openReference(match.path, file.line));
+  });
 
   /** Where the workspace is said to be: its branch, and the way to ask again. */
   function Head() {

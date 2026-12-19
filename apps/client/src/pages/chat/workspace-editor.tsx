@@ -17,20 +17,45 @@ import { FailureLine } from "./workspace-failure";
 import { opensOnDiff, workspaceProblem } from "./workspace-policy";
 import type { WorkspaceState } from "./workspace-state";
 
-function Preview(props: { file: WorkspaceFileView; state?: WorkspaceState }) {
+function Preview(props: {
+  file: WorkspaceFileView;
+  state?: WorkspaceState;
+  onEdit?: () => void;
+}) {
   return (
     <>
-      <Label variant="small" tone="muted" style={{ padding: space[8] }}>
-        {uiText(
-          props.file.kind === "missing"
-            ? "workspaceDeleted"
-            : props.file.kind === "binary"
-              ? "workspaceFileBinary"
-              : props.file.truncated
-                ? "workspaceFileTooBig"
-                : "workspaceReadOnly",
-        )}
-      </Label>
+      <If
+        when={props.file.edit && props.onEdit}
+        else={
+          <Label variant="small" tone="muted" style={{ padding: space[8] }}>
+            {uiText(
+              props.file.kind === "missing"
+                ? "workspaceDeleted"
+                : props.file.kind === "binary"
+                  ? "workspaceFileBinary"
+                  : props.file.truncated
+                    ? "workspaceFileTooBig"
+                    : "workspaceReadOnly",
+            )}
+          </Label>
+        }
+      >
+        <View
+          style={{
+            ...row,
+            justifyContent: "flex-end",
+            paddingHorizontal: space[8],
+          }}
+        >
+          <Button
+            label={uiText("edit")}
+            icon="pencil"
+            tone="plain"
+            size={control.md}
+            onPress={() => props.onEdit?.()}
+          />
+        </View>
+      </If>
       <If when={props.file.kind === "text"}>
         <WorkspaceFile file={props.file} state={props.state} />
       </If>
@@ -44,6 +69,8 @@ export function WorkspaceEditor(props: { state: WorkspaceState }) {
   const layout = Screen();
   const confirm = signal(false);
   const comparing = signal(false);
+  // References open on numbered lines. A draft already in progress resumes in the editor.
+  const preview = signal(state.opened()?.file?.preview && !state.dirty());
   const path = () => state.file()!.path;
   let timer: ReturnType<typeof setTimeout> | undefined;
   // The line this editor was opened on, once it has taken the reader there: a file of 8000
@@ -53,8 +80,14 @@ export function WorkspaceEditor(props: { state: WorkspaceState }) {
   keymap.bind("mod+s", () => void state.save(), { when: "always" });
   return (
     <If
-      when={state.file()?.edit}
-      else={<Preview file={state.file()!} state={state} />}
+      when={state.file()?.edit && !preview()}
+      else={
+        <Preview
+          file={state.file()!}
+          state={state}
+          onEdit={() => preview.set(false)}
+        />
+      }
     >
       <View
         style={{
@@ -148,7 +181,7 @@ export function WorkspaceEditor(props: { state: WorkspaceState }) {
         }}
         style={{ flex: 1, minHeight: 0, fontFamily: monoFontFamily(fonts()) }}
         inputRef={(node) => {
-          const at = state.line();
+          const at = state.opened()?.file?.line ?? 1;
           const token = `${path()}#${at}#${state.file()?.edit?.version ?? ""}`;
           if (at <= 1 || taken === token) return;
           taken = token;
