@@ -24,6 +24,10 @@ import { createAvatarDraw } from "./avatar";
 
 export interface AgentEditorProps {
   id?: string;
+  initial?: AgentView | undefined;
+  fixedMachine?: boolean;
+  memory?: boolean;
+  onFollow?: (() => void) | undefined;
   phone: boolean;
   tablet?: boolean;
   onClose: () => void;
@@ -35,7 +39,7 @@ export interface AgentEditorProps {
    * The machine a new agent is to run on, chosen before the form opened (where a group's first
    * project is); changed here as any other choice is. None: this computer.
    */
-  machineId?: string;
+  machineId?: string | undefined;
   /** An agent once it is made, before the form closes: whoever opened the form for one takes it up. */
   onCreated?: (agent: AgentView) => void;
 }
@@ -54,15 +58,19 @@ interface RuntimeSlot {
 export function createAgentForm(props: AgentEditorProps) {
   const host = useHost();
   const saved = props.id ? host.agent(props.id) : undefined;
+  const initial = saved ?? props.initial;
+  const runtimeOnly = !props.id && host.can("agents.resolveRuntime");
   const name = signal(saved?.name ?? "");
   const instructions = signal(saved?.instructions ?? "");
-  const model = signal(saved?.model ?? "");
-  const runtime = signal<AgentRuntime>(saved?.runtime ?? AGENT_RUNTIMES[0]);
+  const model = signal(initial?.model ?? "");
+  const runtime = signal<AgentRuntime>(
+    initial?.runtime ?? (props.memory ? "claude" : AGENT_RUNTIMES[0]),
+  );
   const plugins = signal(saved?.plugins ?? []);
   const machineId = signal<string | null>(
-    props.machineId ?? saved?.machineId ?? null,
+    props.machineId ?? initial?.machineId ?? null,
   );
-  const thinking = signal<ThinkingLevel | null>(saved?.thinkingLevel ?? null);
+  const thinking = signal<ThinkingLevel | null>(initial?.thinkingLevel ?? null);
   /** The level the last change of model or runtime cleared, because the new one does not take it. */
   const thinkingCleared = signal<ThinkingLevel | undefined>(undefined);
   const busy = signal(false);
@@ -111,7 +119,13 @@ export function createAgentForm(props: AgentEditorProps) {
   });
   const canDelete = () =>
     !!saved && saved.systemRole !== "captain" && host.can("agents.delete");
-  const canSave = () => !busy() && !!name().trim() && machineId() !== null;
+  const canSave = () =>
+    !busy() &&
+    (runtimeOnly
+      ? !runtimeReasonOf(runtime()) &&
+        (!props.memory || runtime() === "claude" || runtime() === "codex")
+      : !!name().trim()) &&
+    machineId() !== null;
   follow(() => "machines");
   // An SSH host's machine is a choice whenever the host keeps connections (the third phase's
   // host keeps one and puts its program there), connected or not: the row says which it is, and
@@ -200,6 +214,8 @@ export function createAgentForm(props: AgentEditorProps) {
         runtime(),
       ]),
     ];
+    if (props.memory)
+      return all.filter((id) => id === "claude" || id === "codex");
     return [
       ...all.filter((id) => !runtimeReasonOf(id)),
       ...all.filter((id) => runtimeReasonOf(id)),
@@ -244,8 +260,17 @@ export function createAgentForm(props: AgentEditorProps) {
     ? computed(() => host.state().status === "open" && canProbe())
     : canProbe;
   let probeId = 0;
+  let lastMachine = machineId();
   effect(() => {
     const machine = machineId();
+    if (runtimeOnly && lastMachine && machine !== lastMachine) {
+      untracked(() => {
+        model.set("");
+        thinking.set(null);
+        thinkingCleared.set(undefined);
+      });
+    }
+    lastMachine = machine;
     const available = probeAvailable();
     // The asks write `slots` as each runtime answers. Reading or writing that
     // here would subscribe this effect and start the asks again on every reply.
@@ -343,7 +368,7 @@ export function createAgentForm(props: AgentEditorProps) {
   }
   // Start with the first known runtime. Only move an automatic choice when the
   // machine has said another runtime can run.
-  let automatic = creating;
+  let automatic = creating && !initial;
   effect(() => {
     if (!automatic || !runtimeReasonOf(runtime())) return;
     const first = runtimeList().find((id) => {
@@ -394,6 +419,23 @@ export function createAgentForm(props: AgentEditorProps) {
 
   async function save() {
     if (!canSave()) return;
+    if (runtimeOnly) {
+      busy.set(true);
+      const result = await host.action(() =>
+        host.call<AgentResults["resolveRuntime"]>("agents", "resolveRuntime", {
+          machineId: machineId(),
+          runtime: runtime(),
+          model: runtimeModel(),
+          thinkingLevel: thinking(),
+        }),
+      );
+      busy.set(false);
+      if (result) {
+        props.onCreated?.(result.agent);
+        close();
+      }
+      return;
+    }
     const fields: AgentFields = {
       name: name().trim(),
       instructions: instructions(),
@@ -458,6 +500,8 @@ export function createAgentForm(props: AgentEditorProps) {
   }
 
   return {
+    runtimeOnly,
+    fixedMachine: props.fixedMachine,
     name,
     instructions,
     model,

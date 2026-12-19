@@ -141,6 +141,87 @@ describe("one agent as global Leader, project Leader and task executor", () => {
     await world?.stop();
   });
 
+  it("dispatches temporary Workers with project defaults, overrides and task-only skills", async () => {
+    world = await World.start({ runtimes: registryOf(model.runtime) });
+    const resolve = async (model: string) =>
+      (
+        await world.call<{ agent: { id: string } }>(
+          "agents",
+          "resolveRuntime",
+          { runtime: "claude", model },
+        )
+      ).agent.id;
+    const home = await resolve("claude:home");
+    const pinned = await resolve("claude:project");
+    const { globalLeader } = await world.call<
+      ConversationResults["ensureGlobalLeader"]
+    >("conversations", "ensureGlobalLeader", { agentId: home });
+    const path = join(world.dataDir, "worker");
+    repository(path);
+    const { project } = await world.call<{ project: ProjectView }>(
+      "projects",
+      "create",
+      { path, leaderAgentId: pinned },
+    );
+    const id = globalLeader.conversationId;
+    await world.follow("conversations." + id);
+    await world.call("conversations", "setLeaderInstructions", {
+      instructions: "LEADER-ONLY-TEXT",
+    });
+    expect(await askIn(world, id, "RAW")).toContain("LEADER-ONLY-TEXT");
+    const draft = (title: string, args: Record<string, unknown>) =>
+      askIn(
+        world,
+        id,
+        "CALL draft_task " +
+          JSON.stringify({
+            project: project.id,
+            title,
+            goal: "review",
+            acceptance: "done",
+            ...args,
+          }),
+      );
+    expect(await draft("default", {})).toMatch(/draft/i);
+    expect(
+      await draft("custom", {
+        runtime: "claude",
+        model: "special",
+        thinkingLevel: "high",
+        skills: ["code-review"],
+      }),
+    ).toMatch(/draft/i);
+    const rows = world.timeline(id).filter((row) => row.kind === "task_draft");
+    expect(rows[0]?.data).toMatchObject({ assignee: pinned });
+    const worker = world.agents().find((a) => a.model === "claude:special");
+    expect(worker).toMatchObject({
+      runtimeOnly: true,
+      thinkingLevel: "high",
+      instructions: "",
+    });
+    expect(rows[1]?.data).toMatchObject({
+      assignee: worker?.id,
+      description: expect.stringContaining("code-review"),
+    });
+    expect(JSON.stringify(rows[1]?.data)).not.toContain("LEADER-ONLY-TEXT");
+    const { task } = await world.call<TaskResults["confirmDraft"]>(
+      "tasks",
+      "confirmDraft",
+      {
+        conversationId: id,
+        messageId: rows[1]!.id,
+        edits: { status: "backlog" },
+      },
+    );
+    expect(task.assigneeAgentId).toBe(worker?.id);
+    expect(await draft("bad", { model: "special", assignee: home })).toContain(
+      "either",
+    );
+    expect(
+      await draft("mismatch", { runtime: "claude", model: "codex:wrong" }),
+    ).toContain("runtime:modelId");
+  });
+
   it("keeps the door, the project's context and the task's run apart, and gives the door's view to nobody else", async () => {
     world = await World.start({ runtimes: registryOf(model.runtime) });
     const ada = (await world.agent("Ada")).id;

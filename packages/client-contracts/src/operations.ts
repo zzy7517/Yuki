@@ -70,6 +70,7 @@ import type {
 export const OPERATION_ACTIONS = {
   collaboration: ["list", "cancel"],
   agents: [
+    "resolveRuntime",
     "setDefault",
     "create",
     "update",
@@ -105,6 +106,7 @@ export const OPERATION_ACTIONS = {
     "sendProjectMain",
     "switchProjectAgent",
     "switchTaskAgent",
+    "setLeaderInstructions",
     "switchGlobalLeader",
     "setGlobalLeader",
     "answerAsk",
@@ -160,6 +162,7 @@ export const OPERATION_ACTIONS = {
     "createFresh",
     "update",
     "createEmpty",
+    "setRuntime",
     "setLeader",
     "addDirectory",
     "removeDirectory",
@@ -582,6 +585,12 @@ export interface SubscriptionArgs {
  * the machine offers; `machineId` is the machine it runs on, absent being this host's.
  */
 export interface AgentArgs {
+  resolveRuntime: {
+    runtime: string;
+    machineId?: string | null;
+    model?: string | null;
+    thinkingLevel?: string | null;
+  };
   setDefault: { agentId: string | null };
   runtimeAccount: { runtime: string; machineId?: string };
   runtimeAdmin: RuntimeAdminArgs;

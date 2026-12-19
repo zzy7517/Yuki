@@ -2175,6 +2175,22 @@ export class Engine {
     return this.#conversations.remove(conversationId, agentId);
   }
 
+  requireIdleProjectChat(id: string): void {
+    if (
+      this.#timeline.active(id).length ||
+      this.occupancies().some((one) => one.conversationId === id) ||
+      this.#store.value(
+        "SELECT 1 FROM agent_request WHERE from_conversation_id = ? AND brought_at IS NULL AND status IN ('queued', 'working') LIMIT 1",
+        id,
+      ) ||
+      [...this.#answering.values()].some((one) => one.conversationId === id)
+    )
+      throw new Refusal(
+        "leader_busy",
+        "Wait for the reply to finish before switching.",
+      );
+  }
+
   /** Launching can take seconds. Recheck the chat and occupancy before
    * committing so concurrent sends and competing switches cannot lose a turn. */
   async switchProjectAgent(
@@ -2212,18 +2228,7 @@ export class Engine {
           "The chat changed. Select the agent again.",
         );
       this.#addressableIn(here, next);
-      if (
-        this.#timeline.active(id).length ||
-        this.#store.value(
-          "SELECT 1 FROM agent_request WHERE from_conversation_id = ? AND brought_at IS NULL AND status IN ('queued', 'working') LIMIT 1",
-          id,
-        ) ||
-        [...this.#answering.values()].some((one) => one.conversationId === id)
-      )
-        throw new Refusal(
-          "leader_busy",
-          "Wait for the reply to finish before switching.",
-        );
+      this.requireIdleProjectChat(id);
     };
     check();
     if (previous === next) return;
@@ -2280,6 +2285,7 @@ export class Engine {
     conversationId: string,
     agentId: string | null,
     mode: "interrupt" | "idleOnly" = "interrupt",
+    changed?: () => void,
   ): Promise<ConversationRecord> {
     const conversation = this.#conversations.require(conversationId);
     const project = this.#projects.require(conversation.projectId);
@@ -2318,10 +2324,13 @@ export class Engine {
           await this.#halt(conversationId, member.agentId);
       }
     }
-    this.#conversations.setSteward(conversationId, agentId, {
-      agentOf: (id) => this.#agents.get(id),
-      project,
-      ...(nextProject === undefined ? {} : { nextProject }),
+    this.#store.transaction(() => {
+      this.#conversations.setSteward(conversationId, agentId, {
+        agentOf: (id) => this.#agents.get(id),
+        project,
+        ...(nextProject === undefined ? {} : { nextProject }),
+      });
+      changed?.();
     });
     // The agent who left still holds a session. Drop it. The next wake is given every
     // message (`messageHandoff`): that session has none of them.

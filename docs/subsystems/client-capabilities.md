@@ -22,6 +22,10 @@
 2. `useFeatures` 和各页的 `host.can("…")` 决定导航、按钮和设置节在不在。
 3. 用户的操作经 `host.call` 发给主机。主机没登记的操作，客户端不应画出入口。
 
+## 运行配置
+
+`agents.resolveRuntime` 启用[运行配置选择器](../../apps/client/src/pages/settings/agents/runtime.tsx)。客户端按主机给出的模型和思考等级绘制选项。项目覆盖使用 `projects.setRuntime`，Leader 提示词使用 `conversations.setLeaderInstructions`。不提供这些能力的旧主机沿用现有的具名智能体入口。详见[项目 Leader](../project-leader.md)。
+
 ## 更新与重连
 
 「设置 → 更新」由 `upgrade.check` 控制。[更新说明](../../README.md#更新)列出更新范围和核验步骤。[registerUpgrade](../../apps/host/src/upgrade/index.ts) 返回的 [UpgradeCheckView](../../packages/client-contracts/src/product.ts) 中，`runningCommit` 与 [startHost](../../apps/host/src/host.ts) 交给 `/version` 和监督进程的启动提交相同，旧主机缺字段或值为空时显示未知。`commit` 表示检查时磁盘上的检出。原生应用另用 nsh 的 `appInfo()` 显示运行代码的版本与构建号。

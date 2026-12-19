@@ -732,6 +732,22 @@ export class Conversations {
     return this.participants(conversationId).length === 1;
   }
 
+  /** Preserve the project timeline when a configuration replaces its recipient.
+   * The old uniqueness key may already belong to a historical direct chat. */
+  keepMain(chat: ConversationRecord, agentId: string, replacing: boolean) {
+    this.#store.run(
+      "UPDATE conversation SET main = 0 WHERE project_id = ? AND main = 1",
+      chat.projectId,
+    );
+    const existing = this.directOf(chat.projectId, agentId);
+    this.#store.run(
+      "UPDATE conversation SET main = 1, direct_agent_id = ? WHERE id = ?",
+      existing && existing.id !== chat.id ? chat.directAgentId! : agentId,
+      chat.id,
+    );
+    if (replacing) this.switchProjectAgent(chat.id, agentId);
+  }
+
   /** Keep the unique project contact and main marker. From here on the
    * conversation has a private session, even when switching back. */
   switchProjectAgent(id: string, agentId: string): void {

@@ -23,6 +23,7 @@ import { control, icon, space } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { useLoadState } from "../../services/load-status";
+import { LeaderSettings } from "./leader-settings";
 import { AgentEditor } from "./agents/editor";
 import { Appearance } from "./appearance";
 import { ArchiveSettings } from "./archive";
@@ -30,9 +31,13 @@ import { Machines } from "./machines/machines";
 import { McpSettings } from "./mcp/server-list";
 import { MemoryPage } from "./memory";
 import { ChatSettings } from "./chats";
-import { settingsGroup, SettingsNavigation } from "./navigation";
+import {
+  settingsGroup,
+  SettingsNavigation,
+  useSectionTitle,
+} from "./navigation";
 import { NotificationSettings } from "./notifications";
-import { sections, useSettingsOverview } from "./overview";
+import { useSettingsOverview } from "./overview";
 import { RuntimeList } from "./runtimes/runtime-list";
 import { SshHostsPane } from "./ssh/ssh-hosts";
 import { ChannelsSettings } from "./channels/channels";
@@ -62,8 +67,7 @@ export function Settings(
   if (props.layout === "desktop")
     createDismissable({ onDismiss: props.onClose });
   const text = useText();
-  const sectionTitle = (name: SettingsSection) =>
-    text(sections.find(([key]) => key === name)![2]);
+  const sectionTitle = useSectionTitle();
   const section = signal<SettingsSection | undefined>(
     props.layout === "phone" && props.initial === "Agents"
       ? undefined
@@ -76,7 +80,9 @@ export function Settings(
   );
   const agentsLoad = useLoadState({ targets: () => ["agents"] });
   const sectionCount = (name: SettingsSection) =>
-    (name === "Agents" ? host.people().length : undefined) || undefined;
+    (name === "Agents" && !host.can("agents.resolveRuntime")
+      ? host.people().length
+      : undefined) || undefined;
   const sectionHint = (name: SettingsSection) =>
     name === "Runtimes" ? uiText("runtimesHint") : undefined;
   /** Panes that draw their own header instead of the section header. */
@@ -93,7 +99,7 @@ export function Settings(
     tall() ? { paddingHorizontal: space[12], gap: space[4] } : undefined;
   const actions = (name: SettingsSection) => (
     <>
-      <If when={name === "Agents"}>
+      <If when={name === "Agents" && !host.can("agents.resolveRuntime")}>
         <Button
           label={uiText("new")}
           size={actionSize()}
@@ -152,7 +158,18 @@ export function Settings(
                   {actions(current())}
                 </SectionHeader>
               </If>
-              <If when={current() === "Agents"}>
+              <If
+                when={
+                  current() === "Agents" && host.can("agents.resolveRuntime")
+                }
+              >
+                <LeaderSettings phone={phone()} />
+              </If>
+              <If
+                when={
+                  current() === "Agents" && !host.can("agents.resolveRuntime")
+                }
+              >
                 <If
                   when={host.people().length}
                   else={
@@ -240,7 +257,7 @@ export function Settings(
                 <TaskSettings />
               </If>
               <If when={current() === "Memory"}>
-                <MemoryPage />
+                <MemoryPage phone={phone()} />
               </If>
               <If when={current() === "Chats"}>
                 <ChatSettings />

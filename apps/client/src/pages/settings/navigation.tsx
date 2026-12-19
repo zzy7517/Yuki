@@ -10,9 +10,11 @@ import {
 } from "../../components";
 import { StatusDot } from "../../components/status-dot";
 import { icon, radius, space, weight } from "../../components/tokens";
+import { useHost } from "../../services/host";
 import { uiText, useText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import {
+  sections,
   settingSectionsOf,
   type SettingsSection,
   type useSettingsOverview,
@@ -41,6 +43,15 @@ export function settingsGroup(name: SettingsSection) {
   return uiText(groups[name]);
 }
 
+export function useSectionTitle() {
+  const host = useHost();
+  const text = useText();
+  return (name: SettingsSection) =>
+    name === "Agents" && host.can("agents.resolveRuntime")
+      ? uiText("leader")
+      : text(sections.find(([key]) => key === name)![2]);
+}
+
 const navWidth = 192;
 const navRow = 32;
 const phoneNavRow = 48;
@@ -51,7 +62,7 @@ export function SettingsNavigation(props: {
   onSelect: (section: SettingsSection) => void;
 }) {
   const c = colors();
-  const text = useText();
+  const sectionTitle = useSectionTitle();
   // The sections the host has (`settingSectionsOf` leaves out the rest), read as the host says.
   const features = useFeatures();
   const available = computed(() => {
@@ -108,7 +119,7 @@ export function SettingsNavigation(props: {
                 {(item) => (
                   <View
                     role="button"
-                    accessibilityLabel={text(item()[2])}
+                    accessibilityLabel={sectionTitle(item()[0])}
                     accessibilityState={{
                       selected: props.current === item()[0],
                     }}
@@ -151,7 +162,7 @@ export function SettingsNavigation(props: {
                           : "mutedInk"
                       }
                     >
-                      {text(item()[2])}
+                      {sectionTitle(item()[0])}
                     </Label>
                     <If when={props.phone}>
                       <View style={{ flex: 1 }} />

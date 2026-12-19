@@ -1,3 +1,4 @@
+import { RuntimeButton } from "./agents/runtime";
 import type {
   AgentView,
   MachineView,
@@ -26,7 +27,7 @@ import { SettingGroup, SettingRow, settingTriggerStyle } from "../../ui";
 const service = (choice: MemoryProvider): string =>
   uiText(choice === "mastra" ? "memoryLocal" : "memoryCloud");
 
-export function MemoryPage(): JSX.Element {
+export function MemoryPage(props: { phone?: boolean }): JSX.Element {
   const host = useHost();
   const heading = useText();
   const saving = signal(false);
@@ -164,32 +165,48 @@ export function MemoryPage(): JSX.Element {
             hint={uiText("memoryModelHint")}
           >
             <If
-              when={agents().length > 0}
+              when={host.can("agents.resolveRuntime")}
               else={
-                <Label variant="small" tone="muted">
-                  {uiText("memoryMissing")}
-                </Label>
+                <If
+                  when={agents().length > 0}
+                  else={
+                    <Label variant="small" tone="muted">
+                      {uiText("memoryMissing")}
+                    </Label>
+                  }
+                >
+                  <ActionMenu
+                    label={uiText("memoryModel")}
+                    value={selectedLabel()}
+                    triggerStyle={settingTriggerStyle()}
+                  >
+                    <Each of={agents()}>
+                      {(agent) => (
+                        <ActionItem
+                          label={label(agent())}
+                          checked={current()?.agentId === agent().id}
+                          onSelect={() => {
+                            if (current()?.agentId !== agent().id) {
+                              void save({
+                                agentId: agent().id,
+                                enabled: false,
+                              });
+                            }
+                          }}
+                        />
+                      )}
+                    </Each>
+                  </ActionMenu>
+                </If>
               }
             >
-              <ActionMenu
-                label={uiText("memoryModel")}
-                value={selectedLabel()}
-                triggerStyle={settingTriggerStyle()}
-              >
-                <Each of={agents()}>
-                  {(agent) => (
-                    <ActionItem
-                      label={label(agent())}
-                      checked={current()?.agentId === agent().id}
-                      onSelect={() => {
-                        if (current()?.agentId !== agent().id) {
-                          void save({ agentId: agent().id, enabled: false });
-                        }
-                      }}
-                    />
-                  )}
-                </Each>
-              </ActionMenu>
+              <RuntimeButton
+                phone={props.phone}
+                current={current()?.agentId}
+                memory
+                disabled={saving()}
+                onSelect={(agentId) => void save({ agentId, enabled: false })}
+              />
             </If>
           </SettingRow>
         </If>

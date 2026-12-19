@@ -456,6 +456,13 @@ const tasks: BoardTaskView[] = [
 
 const withUsage = address.includes("quota");
 const ops = [
+  ...(address.includes("runtime-mode")
+    ? [
+        "agents.resolveRuntime",
+        "projects.setRuntime",
+        "conversations.setLeaderInstructions",
+      ]
+    : []),
   ...(address.includes("memory") ? ["conversations.readMemory"] : []),
   ...(withUsage
     ? ["subscription.refresh", "subscription.setMagpie", "usage.refreshPricing"]
@@ -743,6 +750,21 @@ function Fixture(props: { skin: PaletteId }) {
       `call:${target}.${action} ${JSON.stringify(payload) ?? ""}`,
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
+    if (target === "projects" && action === "setRuntime") {
+      const project = projects().find((one) => one.id === args.projectId)!;
+      const next = {
+        ...project,
+        leaderAgentId: String(args.agentId ?? "ada"),
+        followsHome: args.agentId === null,
+      };
+      projects.update((all) =>
+        all.map((one) => (one === project ? next : one)),
+      );
+      sync();
+      return { project: next } as T;
+    }
+    if (target === "agents" && action === "resolveRuntime")
+      return { agent: agents.find((one) => one.id === "ben") } as T;
     if (target === "conversations" && action === "readMemory") {
       return {
         provider: "mastra",

@@ -1340,6 +1340,7 @@ function ComposerBody(
                   if (props.pendingProject)
                     void edit({
                       pendingAgentId:
+                        host.can("projects.setRuntime") ||
                         id === props.pendingProject.leaderAgentId
                           ? undefined
                           : id,

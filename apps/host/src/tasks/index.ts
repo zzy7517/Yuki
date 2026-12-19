@@ -20,6 +20,8 @@
  * `projectId` on `create`: a task made from a project's page works in that project with no
  * conversation above it, and `create` says where it works as it does for a conversation's.
  */
+import { workerRuntime } from "./worker-runtime";
+import type { RuntimeBindings } from "../runtime-bindings";
 import type {
   InboxResponse,
   InboxResults,
@@ -336,6 +338,8 @@ function indexesOf(value: unknown, what: string): number[] | undefined {
 }
 
 interface TasksDeps {
+  bindings: RuntimeBindings;
+  runtimeIds: (machineId: string) => string[];
   engine: Engine;
   showChat: (id: string) => () => void;
   store: Store;
@@ -1206,6 +1210,11 @@ export class Tasks {
     )
       throw new Error("The conversation is gone.");
     const shared = {
+      workerRuntime: workerRuntime(
+        this.#deps.bindings,
+        this.#deps.agents,
+        this.#deps.projects,
+      ),
       board: this.board,
       agentOf: (id: string) => this.#deps.agents.get(id),
       proposals: this.#proposals,
@@ -1227,6 +1236,8 @@ export class Tasks {
           {
             ...shared,
             agents: this.#deps.agents,
+            runtimeOnly: (id) => this.#deps.bindings.has(id),
+            runtimeIds: this.#deps.runtimeIds,
             machineOf: this.#deps.machineOf,
             projects: this.#deps.projects,
             conversations: this.#deps.conversations,

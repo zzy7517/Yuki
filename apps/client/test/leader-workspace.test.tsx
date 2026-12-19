@@ -1992,3 +1992,69 @@ test("single Leader tablet and phone expose a single New free chat action", asyn
   await phone.waitFor("text:Chat with Ada");
   phone.dispose();
 });
+
+test("configure the Leader directly from the composer without naming or creating a person", async () => {
+  const app = await workspace({ address: "global-home-bound-runtime-mode" });
+  await app.waitFor("text:Hi.");
+  await app.type(input, "Carry on");
+  await app.press("id:runtime-picker");
+  await app.waitFor("text:Runtime configuration");
+  expect(app.shows("text:Name")).toBe(false);
+  expect(app.shows("text:From a template")).toBe(false);
+  await app.press("label:Apply");
+  expect(app.value(input)).toBe("Carry on");
+  expect(called(app, "call:agents.resolveRuntime ")).toBe(true);
+  expect(called(app, "call:agents.create ")).toBe(false);
+  expect(
+    called(
+      app,
+      'call:conversations.switchGlobalLeader {"conversationId":"free-ada","previousAgentId":"ada","agentId":"ben"}',
+    ),
+  ).toBe(true);
+});
+
+test("a project runtime can be pinned and reset before the first send", async () => {
+  const app = await workspace({
+    address: pendingPicker + "-runtime-mode",
+    conversation: "project:api",
+  });
+  await app.waitFor("id:runtime-picker");
+  await app.type(input, "Keep this draft");
+  await app.press("id:runtime-picker");
+  await app.waitFor("label:Apply");
+  expect(app.shows("text:This computer")).toBe(true);
+  await app.press("label:Apply");
+  await app.waitUntil(() => called(app, "call:projects.setRuntime "));
+  expect(calls(app).find((one) => one.includes("resolveRuntime "))).toContain(
+    '"machineId":"m-local"',
+  );
+  expect(app.value(input)).toBe("Keep this draft");
+  await app.press("id:runtime-picker");
+  await app.waitFor("label:Follow Leader");
+  await app.press("label:Follow Leader");
+  await app.waitUntil(
+    () =>
+      calls(app).filter((one) => one.includes("projects.setRuntime "))
+        .length === 2,
+  );
+  expect(called(app, "call:conversations.send")).toBe(false);
+  expect(app.value(input)).toBe("Keep this draft");
+});
+
+test("Leader settings offer a runtime and instructions in place of the roster", async () => {
+  const app = await workspace({ address: "global-home-bound-runtime-mode" });
+  await app.waitFor("text:Hi.");
+  await app.press(side + "label:Settings");
+  await app.waitFor("id:settings-page >> text:Default runtime");
+  expect(app.shows("id:settings-page >> text:Instructions")).toBe(true);
+  expect(app.shows("id:settings-page >> text:Ben")).toBe(false);
+  expect(app.shows("id:settings-page >> text:Agents")).toBe(false);
+  await app.type("id:settings-page >> label:Instructions", "Use short reports");
+  await app.press("id:settings-page >> label:Save");
+  await app.waitUntil(() =>
+    called(
+      app,
+      'call:conversations.setLeaderInstructions {"instructions":"Use short reports"}',
+    ),
+  );
+});

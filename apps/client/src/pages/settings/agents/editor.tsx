@@ -61,7 +61,10 @@ export function AgentEditor(props: AgentEditorProps) {
   const tab = signal<AgentTab>("general");
   const step = signal<1 | 2>(1);
   const deleting = signal(false);
-  const title = () => saved?.name ?? localizedText("New agent", "新建智能体");
+  const title = () =>
+    form.runtimeOnly
+      ? localizedText("Runtime configuration", "运行配置")
+      : (saved?.name ?? localizedText("New agent", "新建智能体"));
   /** Wide editors pin the row under the Instructions and Plugins tabs; the phone lists it after them. */
   const pinned = () => !props.phone && tab() !== "general";
   function deleteRow() {
@@ -166,7 +169,7 @@ export function AgentEditor(props: AgentEditorProps) {
             </Label>
           </If>
         </View>
-        <If when={creating && props.onTemplates}>
+        <If when={creating && !form.runtimeOnly && props.onTemplates}>
           <Button
             label={localizedText("From a template", "从模版创建")}
             icon="book"
@@ -283,55 +286,57 @@ export function AgentEditor(props: AgentEditorProps) {
           </View>
         }
       >
-        <View
-          style={{
-            ...row,
-            height: space[40],
-            flexShrink: 0,
-            gap: space[12],
-            paddingHorizontal: space[16],
-            borderBottomWidth: 1,
-            borderColor: c().border,
-          }}
-        >
-          <View style={{ ...row, gap: space[8] }}>
-            <Label variant="caption" tone="muted">{`${step()}/2`}</Label>
-            <Label variant="small" weight={weight.strong}>
-              {step() === 1
-                ? localizedText("Name and model", "名称与模型")
-                : uiText("instructions")}
-            </Label>
-          </View>
-          <Label
-            variant="small"
-            tone="muted"
-            style={{ flex: 1, textAlign: "right" }}
+        <If when={!form.runtimeOnly}>
+          <View
+            style={{
+              ...row,
+              height: space[40],
+              flexShrink: 0,
+              gap: space[12],
+              paddingHorizontal: space[16],
+              borderBottomWidth: 1,
+              borderColor: c().border,
+            }}
           >
-            {step() === 1
-              ? localizedText("Next: Instructions", "下一步：指令")
-              : uiText("lastStep")}
-          </Label>
-          <View style={{ ...row, gap: space[4] }}>
-            <View
-              style={{
-                width: space[8],
-                height: space[8],
-                borderRadius: radius.pill,
-                backgroundColor: step() === 1 ? c().ink : c().faint,
-              }}
-            />
-            <View
-              style={{
-                width: space[8],
-                height: space[8],
-                borderRadius: radius.pill,
-                borderWidth: step() === 2 ? 0 : 1,
-                borderColor: c().strong,
-                backgroundColor: step() === 2 ? c().ink : undefined,
-              }}
-            />
+            <View style={{ ...row, gap: space[8] }}>
+              <Label variant="caption" tone="muted">{`${step()}/2`}</Label>
+              <Label variant="small" weight={weight.strong}>
+                {step() === 1
+                  ? localizedText("Name and model", "名称与模型")
+                  : uiText("instructions")}
+              </Label>
+            </View>
+            <Label
+              variant="small"
+              tone="muted"
+              style={{ flex: 1, textAlign: "right" }}
+            >
+              {step() === 1
+                ? localizedText("Next: Instructions", "下一步：指令")
+                : uiText("lastStep")}
+            </Label>
+            <View style={{ ...row, gap: space[4] }}>
+              <View
+                style={{
+                  width: space[8],
+                  height: space[8],
+                  borderRadius: radius.pill,
+                  backgroundColor: step() === 1 ? c().ink : c().faint,
+                }}
+              />
+              <View
+                style={{
+                  width: space[8],
+                  height: space[8],
+                  borderRadius: radius.pill,
+                  borderWidth: step() === 2 ? 0 : 1,
+                  borderColor: c().strong,
+                  backgroundColor: step() === 2 ? c().ink : undefined,
+                }}
+              />
+            </View>
           </View>
-        </View>
+        </If>
         <SmoothScroll
           style={props.phone ? grow : { flexShrink: 1 }}
           scrollbar={false}
@@ -357,6 +362,18 @@ export function AgentEditor(props: AgentEditorProps) {
           borderColor: c().border,
         }}
       >
+        <If when={props.onFollow}>
+          <Button
+            label={localizedText("Follow Leader", "跟随 Leader")}
+            disabled={busy()}
+            tone="ghost"
+            onPress={() => {
+              props.onFollow?.();
+              close();
+            }}
+          />
+          <View style={{ flex: 1 }} />
+        </If>
         <Button
           label={uiText("cancel")}
           exit
@@ -383,11 +400,15 @@ export function AgentEditor(props: AgentEditorProps) {
           />
         </If>
         <If
-          when={creating && step() === 1}
+          when={creating && !form.runtimeOnly && step() === 1}
           else={
             <Button
               label={
-                creating ? localizedText("Create", "创建") : uiText("save")
+                form.runtimeOnly
+                  ? localizedText("Apply", "应用配置")
+                  : creating
+                    ? localizedText("Create", "创建")
+                    : uiText("save")
               }
               tone="primary"
               disabled={!canSave() && !busy()}

@@ -3243,6 +3243,11 @@ export class Sessions {
         one.record.purpose === "chat",
     );
     await Promise.all(live.map((one) => this.#letGo(one)));
+    return this.retireIdleConversation(conversationId);
+  }
+
+  /** Switch an idle project entry atomically. Shared project sessions survive. */
+  retireIdleConversation(conversationId: string): string[] {
     const records = this.#store
       .all<Row>(
         `SELECT ${COLUMNS} FROM session WHERE conversation_id = ? AND purpose = 'chat' AND retired = 0`,
@@ -3261,6 +3266,8 @@ export class Sessions {
       );
     });
     for (const record of records) {
+      const live = this.#live.get(record.id);
+      if (live) void this.#letGo(live);
       this.#hide(record.id);
       this.#changed(record.id);
     }
