@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { MemoryChange, MemorySettings } from "@eta/client-contracts";
+import type {
+  ConversationResults,
+  MemoryChange,
+  MemorySettings,
+} from "@eta/client-contracts";
 import type { Settings } from "../settings";
 import {
   type Entry,
@@ -17,6 +21,7 @@ interface Pending {
   scope: string;
 }
 interface Configuration {
+  revision: number;
   enabled: boolean;
   provider: MemorySettings["provider"];
   agentId: string | null;
@@ -83,6 +88,10 @@ export class LeaderMemory {
     const owner =
       typeof raw.owner === "string" && raw.owner.length > 0 ? raw.owner : null;
     this.#config = {
+      revision:
+        typeof raw.revision === "number" && Number.isSafeInteger(raw.revision)
+          ? raw.revision
+          : 0,
       enabled:
         raw.enabled === true &&
         owner !== null &&
@@ -113,6 +122,7 @@ export class LeaderMemory {
       enabled,
       provider,
       agentId,
+      revision: this.#config.revision,
       hasKey: Boolean(this.#key),
       pending: this.#queue.length,
       status: this.#status,
@@ -139,7 +149,13 @@ export class LeaderMemory {
     ) {
       throw new Error("Choose a memory runtime or enter the service key first");
     }
-    const config = { ...this.#config, enabled, provider, agentId };
+    const config = {
+      ...this.#config,
+      enabled,
+      provider,
+      agentId,
+      revision: this.#config.revision + 1,
+    };
     if (key !== this.#key) {
       const temp = `${this.#keyPath}.${randomUUID()}`;
       writeFileSync(temp, key, { mode: 0o600, flag: "wx" });
@@ -232,14 +248,15 @@ export class LeaderMemory {
     if (provider === "everos") {
       return cloudMemory(this.#key, owner, signal);
     }
-    if (agentId === null) {
-      throw new Error("Choose a memory runtime");
-    }
     const { localMemory } = await import("./mastra");
     signal.throwIfAborted();
     return localMemory(
       join(this.#deps.dir, "leader-memory.db"),
-      this.#deps.generate.bind(this.#deps, agentId),
+      agentId === null
+        ? (): never => {
+            throw new Error("Choose a memory runtime");
+          }
+        : this.#deps.generate.bind(this.#deps, agentId),
       signal,
     );
   }
@@ -255,6 +272,34 @@ export class LeaderMemory {
       }
       throw error;
     }
+  }
+
+  // Explicit viewing is independent of automatic collection and prompt injection.
+  async inspect(
+    scope: string,
+    page: number,
+  ): Promise<ConversationResults["readMemory"]> {
+    const { provider, enabled } = this.#config;
+    if (this.#stopped || (provider === "everos" && !this.#key)) {
+      throw new Error("Memory unavailable");
+    }
+    if (
+      provider === "mastra" &&
+      !statSync(join(this.#deps.dir, "leader-memory.db"), {
+        throwIfNoEntry: false,
+      })
+    ) {
+      return { provider, enabled, text: "", hasMore: false };
+    }
+    const until = AbortSignal.any([
+      this.#controller.signal,
+      AbortSignal.timeout(15_000),
+    ]);
+    const memory = await this.#get();
+    until.throwIfAborted();
+    const result = await memory.inspect(scope, page, until);
+    until.throwIfAborted();
+    return { provider, enabled, ...result };
   }
 
   async note(scopes: string[], query: string): Promise<string> {

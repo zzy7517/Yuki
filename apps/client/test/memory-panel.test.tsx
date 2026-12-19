@@ -1,0 +1,162 @@
+import { expect, open, test } from "nsh/test";
+
+const show = (mode: string) =>
+  open("./fixtures/memory-panel.tsx", {
+    width: 360,
+    height: 760,
+    platform: mode === "phone" ? "ios" : "macos",
+    locale: mode === "phone" ? "zh-CN" : "en-US",
+    storage: { mode },
+  });
+
+test("the project panel only reads on demand and clears on collapse or service switch", async () => {
+  const app = await show("local");
+  await app.waitFor("text:Reads 0");
+  expect(app.shows("label:Project memory")).toBe(true);
+  await app.press("label:Project memory");
+  await app.waitFor("text:alpha observation 1");
+  await app.press("label:Refresh memory");
+  await app.waitFor("text:Reads 2");
+  await app.press("label:Project memory");
+  expect(app.shows("text:alpha observation 1")).toBe(false);
+  await app.press("label:Project memory");
+  await app.waitFor("text:Reads 3");
+  await app.press("label:Switch service");
+  expect(app.shows("text:alpha observation 1")).toBe(false);
+});
+
+test("a phone shows personal memory even when collection is disabled", async () => {
+  const app = await show("phone");
+  await app.waitFor("label:个人记忆");
+  await app.press("label:个人记忆");
+  await app.waitFor("text:home observation 1");
+  expect(app.shows("label:项目记忆")).toBe(false);
+});
+
+test("a late reply from another project never replaces this project's memory", async () => {
+  const app = await show("slow");
+  await app.waitFor("label:Project memory");
+  await app.press("label:Project memory");
+  await app.waitFor("text:Loading memory…");
+  await app.press("label:Switch project");
+  await app.press("label:Project memory");
+  await app.waitFor("text:beta observation 1");
+  await app.press("label:Release");
+  await app.waitFor("text:Released");
+  expect(app.shows("text:alpha observation 1")).toBe(false);
+  expect(app.shows("text:beta observation 1")).toBe(true);
+});
+
+test("EverOS pages can be read in both directions and refreshed in place", async () => {
+  const app = await show("cloud");
+  await app.waitFor("label:Project memory");
+  await app.press("label:Project memory");
+  await app.waitFor("text:alpha observation 1");
+  expect(app.enabled("label:Previous page")).toBe(false);
+  await app.press("label:Next page");
+  await app.waitFor("text:alpha observation 2");
+  expect(app.shows("text:Page 2")).toBe(true);
+  expect(app.enabled("label:Next page")).toBe(false);
+  await app.press("label:Refresh memory");
+  await app.waitFor("text:Reads 3");
+  expect(app.shows("text:alpha observation 2")).toBe(true);
+  await app.press("label:Previous page");
+  await app.waitFor("text:alpha observation 1");
+});
+
+test("without a cloud key the panel points to settings and makes no request", async () => {
+  const app = await show("noKey");
+  await app.waitFor("label:Project memory");
+  await app.press("label:Project memory");
+  await app.waitFor(
+    "text:Add an EverOS Cloud key in Settings › Memory to view saved memories",
+  );
+  expect(app.shows("text:Reads 0")).toBe(true);
+});
+
+test("an empty page differs from a failed request, and a failed request can be retried", async () => {
+  const app = await show("error");
+  await app.waitFor("label:Project memory");
+  await app.press("label:Project memory");
+  await app.waitFor("text:Could not load memory");
+  expect(app.shows("text:No memories saved yet")).toBe(false);
+  expect(app.shows("text:secret diagnostic")).toBe(false);
+  await app.press("label:Refresh memory");
+  await app.waitFor("text:alpha observation 1");
+  expect(app.shows("text:Could not load memory")).toBe(false);
+});
+
+test("an empty scope has no fake memories or page controls", async () => {
+  const app = await show("empty");
+  await app.waitFor("label:Project memory");
+  await app.press("label:Project memory");
+  await app.waitFor("text:No memories saved yet");
+  expect(app.shows("label:Next page")).toBe(false);
+});
+
+for (const mode of ["legacy", "worker", "archived"]) {
+  test(mode + " conversations do not offer memory", async () => {
+    const app = await show(mode);
+    await app.waitFor("text:Nothing is waiting for you");
+    expect(app.shows("label:Project memory")).toBe(false);
+    expect(app.shows("label:Personal memory")).toBe(false);
+    expect(app.shows("text:Reads 0")).toBe(true);
+  });
+}
+
+test("a refresh failure keeps the last read page", async () => {
+  const app = await show("refreshError");
+  await app.waitFor("label:Project memory");
+  await app.press("label:Project memory");
+  await app.waitFor("text:alpha observation 1");
+  await app.press("label:Refresh memory");
+  await app.waitFor("text:Could not load memory");
+  expect(app.shows("text:alpha observation 1")).toBe(true);
+});
+
+test("a new key in another window hides the previous account's observations", async () => {
+  const app = await show("cloud");
+  await app.waitFor("label:Project memory");
+  await app.press("label:Project memory");
+  await app.waitFor("text:alpha observation 1");
+  await app.press("label:Change key");
+  expect(app.shows("text:alpha observation 1")).toBe(false);
+  expect(app.shows("text:Reads 1")).toBe(true);
+});
+
+const workspace = (width: number) =>
+  open("./fixtures/leader-workspace.tsx", {
+    width,
+    height: 844,
+    platform: "web",
+    locale: "en-US",
+    urlScheme:
+      "eta://fixture/direct-project-single-leader-global-home-bound-memory/",
+  });
+
+test("the real desktop workspace reaches both Leader scopes and leaves the uncreated project alone", async () => {
+  const app = await workspace(1440);
+  await app.waitFor("text:Hi.");
+  await app.press("label:Personal memory");
+  await app.waitFor("text:Memory of free-ada");
+  await app.press("id:desktop-sidebar >> label:site");
+  await app.press("id:project-chat-site");
+  await app.waitFor("label:Project memory");
+  expect(app.shows("text:Memory of free-ada")).toBe(false);
+  await app.press("label:Project memory");
+  await app.waitFor("text:Memory of main-site");
+  await app.press("id:desktop-sidebar >> label:api");
+  await app.press("id:project-chat-api");
+  await app.waitFor("text:Chat with Ada");
+  expect(app.shows("label:Project memory")).toBe(false);
+  expect(app.shows("text:Memory of main-site")).toBe(false);
+});
+
+test("on phones the Leader memory opens from Conversation info", async () => {
+  const app = await workspace(390);
+  await app.waitFor("text:Hi.");
+  await app.press("label:Conversation info");
+  await app.waitFor("label:Personal memory");
+  await app.press("label:Personal memory");
+  await app.waitFor("text:Memory of free-ada");
+});

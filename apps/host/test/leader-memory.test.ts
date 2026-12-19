@@ -10,7 +10,7 @@ import type {
 import { assert, it, expect, vi } from "vitest";
 import { LeaderMemory, PERSONAL, preferenceText } from "../src/memory";
 import { cloudMemory } from "../src/memory/provider";
-import { World, runtimeOf, registryOf, section, until } from "./world";
+import { World, runtimeOf, registryOf, section, until, refused } from "./world";
 
 it.each(["claude", "codex"])(
   "keeps new Leader messages across independent restricted %s sessions, and keeps project scope separate",
@@ -47,7 +47,19 @@ it.each(["claude", "codex"])(
         assert.isDefined(response);
         await world.settled(conversationId, response.id, "done");
       };
+      const inspect = (conversationId: string, page = 1) =>
+        world.call<ConversationResults["readMemory"]>(
+          "conversations",
+          "readMemory",
+          { conversationId, page },
+        );
       expect(memory.view().enabled).toBe(false);
+      expect(await inspect(id)).toEqual({
+        provider: "mastra",
+        enabled: false,
+        text: "",
+        hasMore: false,
+      });
       await ask(id, "before-enabled");
       expect(memory.view().pending).toBe(0);
       const options = { enabled: true, agentId: agent.id, provider: "mastra" };
@@ -92,6 +104,16 @@ it.each(["claude", "codex"])(
       expect(calls.at(-1)).not.toContain("A prefers squash");
       const worker = await world.agent("Worker", runtimeId);
       const workerChat = await world.workerChat(project.id, worker.id);
+      const beforeRead = calls.length;
+      const personal = await inspect(id);
+      const saved = await inspect(projectChat);
+      expect(personal.text).toContain("user prefers Chinese");
+      expect(personal.text).not.toContain("A prefers squash");
+      expect(saved.text).toContain("A prefers squash");
+      expect(saved.text).not.toContain("user prefers Chinese");
+      expect(calls).toHaveLength(beforeRead);
+      await refused(inspect(workerChat.id), "memory_scope");
+      await refused(inspect(id, 0), "invalid_page");
       await ask(workerChat.id, "Which conventions apply?");
       expect(calls.at(-1)).toContain("A prefers squash");
       expect(calls.at(-1)).not.toContain("user prefers Chinese");
@@ -123,7 +145,8 @@ it.each(["claude", "codex"])(
       const taskChat = world.host.product.tasks.board.detail(
         task.id,
       )?.executionConversationId;
-      assert.isString(taskChat);
+      assert.isDefined(taskChat);
+      await refused(inspect(taskChat), "memory_scope");
       await world.call("conversations", "switchTaskAgent", {
         conversationId: taskChat,
         previousAgentId: worker.id,
@@ -137,10 +160,12 @@ it.each(["claude", "codex"])(
       expect(secondBrief()).not.toContain("user prefers Chinese");
       const other = await world.freeChat("Other", runtimeId);
       const pending = memory.view().pending;
+      await refused(inspect(other.conversation.id), "memory_scope");
       await ask(other.conversation.id, "private");
       expect(memory.view().pending).toBe(pending);
       expect(calls.at(-1)).not.toContain("user prefers Chinese");
       await world.call("conversations", "setMemory", { enabled: false });
+      expect(await inspect(id)).toEqual({ ...personal, enabled: false });
       await ask(id, "paused");
       expect(calls.at(-1)).not.toContain("user prefers Chinese");
       expect(await memory.note([PERSONAL], "test")).toBe("");
@@ -167,6 +192,13 @@ it.each(["claude", "codex"])(
         ),
       ).not.toContain("private-key");
       expect(JSON.stringify(switched)).not.toContain("private-key");
+      const replaced = await world.call<ConversationResults["setMemory"]>(
+        "conversations",
+        "setMemory",
+        { apiKey: "another-key" },
+      );
+      expect(replaced.memory.revision).not.toEqual(switched.memory.revision);
+      expect(replaced.memory.hasKey).toBe(true);
       await world.call("conversations", "setMemory", { apiKey: "" });
       expect(memory.view().hasKey).toBe(false);
       await expect(
@@ -342,5 +374,123 @@ it("only repeats the cloud flush after a partial failure and restart", async () 
     memory.stop();
     request.mockRestore();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("pages through saved EverOS episodes without searching, writing, or mixing scopes", async () => {
+  const signal = new AbortController().signal;
+  const full = "policy ".repeat(850);
+  const entry = {
+    app_id: "yuki",
+    project_id: "project-a",
+    user_id: "owner",
+    episode: full,
+  };
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(
+      Response.json({
+        data: {
+          episodes: Array.from({ length: 20 }, (_, i) => ({
+            ...entry,
+            episode: String(i),
+          })),
+          total_count: 21,
+        },
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        data: { episodes: [entry], total_count: 21 },
+      }),
+    );
+  const cloud = cloudMemory("test-key", "owner", signal, request);
+  expect((await cloud.inspect("project-a", 1, signal)).hasMore).toBe(true);
+  expect(await cloud.inspect("project-a", 2, signal)).toEqual({
+    text: full,
+    hasMore: false,
+  });
+  expect(request).toHaveBeenCalledTimes(2);
+  const second = request.mock.calls[1];
+  assert.isDefined(second);
+  expect(second[0]).toBe("https://api.evermind.ai/api/v2/memory/get");
+  expect(JSON.parse(String(second[1]?.body))).toEqual({
+    app_id: "yuki",
+    project_id: "project-a",
+    user_id: "owner",
+    memory_type: "episode",
+    page: 2,
+    page_size: 20,
+  });
+  for (const invalid of [
+    { project_id: "personal" },
+    { app_id: "other" },
+    { user_id: "other" },
+    { episode: null },
+  ]) {
+    request.mockResolvedValueOnce(
+      Response.json({
+        data: { episodes: [{ ...entry, ...invalid }], total_count: 1 },
+      }),
+    );
+    await expect(cloud.inspect("project-a", 1, signal)).rejects.toThrow(
+      "Invalid memory entry",
+    );
+  }
+  request.mockResolvedValueOnce(Response.json({ data: { episodes: [] } }));
+  await expect(cloud.inspect("project-a", 1, signal)).rejects.toThrow(
+    "Invalid memory page",
+  );
+});
+
+it("does not return a delayed personal memory page after the Leader chat changes", async () => {
+  const world = await World.start({
+    runtimes: registryOf(runtimeOf("claude", (turn) => turn.say("done"))),
+  });
+  const started = Promise.withResolvers<void>();
+  const response = Promise.withResolvers<Response>();
+  const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+    started.resolve();
+    return response.promise;
+  });
+  try {
+    const { conversation } = await world.freeChat("A");
+    const other = await world.freeChat("B");
+    const setLeader = (conversationId: string) =>
+      world.call("conversations", "setGlobalLeader", { conversationId });
+    await setLeader(conversation.id);
+    await world.call("conversations", "setMemory", {
+      provider: "everos",
+      enabled: false,
+    });
+    const read = () =>
+      world.call("conversations", "readMemory", {
+        conversationId: conversation.id,
+      });
+    await refused(read(), "memory_unavailable");
+    expect(request).not.toHaveBeenCalled();
+    await world.call("conversations", "setMemory", {
+      apiKey: "private-key",
+      enabled: false,
+    });
+    const pending = refused(read(), "memory_scope");
+    await started.promise;
+    await setLeader(other.conversation.id);
+    response.resolve(
+      Response.json({
+        data: {
+          episodes: [
+            { app_id: "yuki", project_id: "personal", episode: "Private" },
+          ],
+          total_count: 1,
+        },
+      }),
+    );
+    await pending;
+    expect(request).toHaveBeenCalledTimes(1);
+  } finally {
+    response.resolve(Response.json({ data: { episodes: [], total_count: 0 } }));
+    request.mockRestore();
+    await world.stop();
   }
 });

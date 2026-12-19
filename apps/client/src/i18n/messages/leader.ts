@@ -4,6 +4,23 @@
  */
 export const leaderMessages = {
   leader: ["Leader", "Leader"],
+  memoryPersonal: ["Personal memory", "个人记忆"],
+  memoryProject: ["Project memory", "项目记忆"],
+  memoryLoading: ["Loading memory…", "正在读取记忆…"],
+  memoryReload: ["Refresh memory", "刷新记忆"],
+  memoryReadFailed: ["Could not load memory", "没能读取记忆"],
+  memoryEmpty: ["No memories saved yet", "还没有保存的记忆"],
+  memoryPaused: [
+    "Memory is off. Saved memories are still available.",
+    "记忆已关闭，仍可查看已有记忆",
+  ],
+  memoryNeedKey: [
+    "Add an EverOS Cloud key in Settings › Memory to view saved memories",
+    "在「设置」的「记忆」中添加 EverOS Cloud 密钥后即可查看",
+  ],
+  memoryPrevious: ["Previous page", "上一页"],
+  memoryNext: ["Next page", "下一页"],
+  memoryPage: ["Page {{page}}", "第 {{page}} 页"],
   projectHistory: ["Chat history", "历史对话"],
   projectHistoryHint: [
     "This conversation is read-only. Open the project or choose an agent to continue.",

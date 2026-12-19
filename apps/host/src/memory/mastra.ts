@@ -101,10 +101,14 @@ export async function localMemory(
       observation: { model, bufferTokens: false },
       reflection: { model },
     });
+    const read = async (scope: string): Promise<string> => {
+      const row = await processor.getRecord(scope, scope);
+      return row?.activeObservations ?? "";
+    };
     return {
-      async read(scope) {
-        const row = await processor.getRecord(scope, scope);
-        return row?.activeObservations ?? "";
+      read,
+      async inspect(scope, page) {
+        return { text: page === 1 ? await read(scope) : "", hasMore: false };
       },
       async write(scope, entries: Entry[]) {
         signal.throwIfAborted();
