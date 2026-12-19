@@ -383,7 +383,11 @@ export async function world(options: WorldOptions = {}): Promise<World> {
           if (!reply.ok) {
             // A failure with no code is not one a client translates: its words are shown as they are.
             if (reply.problem === undefined) throw new Error(reply.error);
-            throw new Refused(reply.problem, reply.error);
+            const { code, params } = reply.problem;
+            throw new Refused(
+              params === undefined ? { code } : { code, params },
+              reply.error,
+            );
           }
           return reply.result as T;
         },

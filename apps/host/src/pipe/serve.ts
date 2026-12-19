@@ -56,10 +56,11 @@ function requestOf(incoming: IncomingMessage): Request {
       incoming.rawHeaders[at] ?? "",
       incoming.rawHeaders[at + 1] ?? "",
     );
+  const method = incoming.method;
   return new Request(
     `http://${headers.get("host") ?? "localhost"}${incoming.url ?? "/"}`,
     {
-      method: incoming.method,
+      ...(typeof method === "string" ? { method } : {}),
       headers,
     },
   );
