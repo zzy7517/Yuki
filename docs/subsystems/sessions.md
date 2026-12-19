@@ -39,6 +39,10 @@
 
 撤回只对时间线末尾、所有回复仍由运行时排队保管的消息生效。如果等待撤回时有新消息到达，或有接收者未同意撤回，保留原消息，已撤出运行时的回复在原位置改走普通投递。撤回失败不表示对方已经读过。回归用例见 [held-messages.test.ts](../../apps/host/test/held-messages.test.ts)。
 
+## 运行时用量
+
+本机与 SSH 机器都使用 [codexRequests](../../packages/runtimes/src/native-usage.ts) 读取 Codex 原生日志。事件类型可写在载荷之后。响应按回合和输入、输出数量寻找对应计数，逐条核对可选的缓存和推理用量。累计计数的差额只在同一回合内扣减，压缩记录单独统计。见[解析测试](../../packages/runtimes/test/native-usage.test.ts)和[记账测试](../../apps/host/test/request-usage.test.ts)。
+
 ## 约束
 
 - 给人看的失败原因是一句英文，不含状态码和堆栈。运行时原话留在日志和该行的 `error` 里。

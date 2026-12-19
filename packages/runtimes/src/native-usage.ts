@@ -101,17 +101,11 @@ export async function codexRequests(
     crlfDelay: Infinity,
   });
   for await (const line of lines) {
-    // Skip conversation, tools and output before decoding JSON.
+    // Skip tool output and conversation text before decoding. Both type
+    // fields may follow a long payload, and their order is unspecified.
     if (
-      !/"type"\s*:\s*"(session_meta|turn_context|token_usage_record|compacted|event_msg)"/.test(
-        line.slice(0, 256),
-      )
-    )
-      continue;
-    if (
-      line.slice(0, 256).includes('"event_msg"') &&
-      !/"type"\s*:\s*"(token_count|task_started|thread_settings_applied)"/.test(
-        line.slice(0, 512),
+      !/"type"\s*:\s*"(session_meta|turn_context|token_usage_record|compacted|token_count|task_started|thread_settings_applied)"/.test(
+        line,
       )
     )
       continue;
@@ -213,22 +207,31 @@ export async function codexRequests(
       tokens,
     });
   }
+  // Preserve file order among compatible observations. Optional usage details
+  // can be absent on either side, so only index the two mandatory totals.
+  const signature = ({ turn, tokens }: NativeUsage) =>
+    JSON.stringify([turn, tokens.input, tokens.output]);
+  const exact = Map.groupBy(checkpoints.values(), signature);
   for (const [response, request] of responses) {
     if (compacted.has(response)) continue;
-    for (const [key, count] of checkpoints) {
-      if (request.turn !== count.turn || !same(request.tokens, count.tokens))
-        continue;
-      request.checkpoint = key;
-      checkpoints.delete(key);
-      break;
-    }
+    const candidates = exact.get(signature(request));
+    if (!candidates) continue;
+    const count = candidates.find((one) => same(request.tokens, one.tokens));
+    if (!count) continue;
+    request.checkpoint = count.key;
+    candidates.splice(candidates.indexOf(count), 1);
+    checkpoints.delete(count.key);
   }
   // A checkpoint with no last value can cover several named responses.
   // Keep just its residual. Explicit compactions use a separate counter.
+  const deltas = Map.groupBy(
+    [...checkpoints.values()].filter((count) => count.source === "delta"),
+    (count) => count.turn,
+  );
   for (const [response, request] of responses) {
     if (request.checkpoint || compacted.has(response)) continue;
-    for (const [key, count] of checkpoints) {
-      if (count.source !== "delta" || request.turn !== count.turn) continue;
+    for (const count of deltas.get(request.turn) ?? []) {
+      if (!checkpoints.has(count.key)) continue;
       const a = count.tokens,
         b = request.tokens;
       if (
@@ -240,7 +243,7 @@ export async function codexRequests(
         continue;
       const rest = difference(a, b);
       if ((rest.cacheRead ?? 0) + (rest.cacheWrite ?? 0) > rest.input) continue;
-      if (!rest.input && !rest.output) checkpoints.delete(key);
+      if (!rest.input && !rest.output) checkpoints.delete(count.key);
       else count.tokens = rest;
       break;
     }
