@@ -16,6 +16,14 @@
 - 禁掉运行时自带的、会把问题问到没人的地方的工具：`disallowedToolsFor`（同文件 `sessions/index.ts`）。
 - 聊天这一侧何时把一句用户的话送进会话：`apps/host/src/conversations/engine.ts`。
 
+## 会话名称
+
+跟随会话名称时，单聊和项目聊天先用首条消息起名。任务执行会话也不预设名称，任务页始终保留任务编号和标题。主机从本地和 SSH 的根会话读取[原生标题](../../apps/host/src/sessions/title.ts)，包括打开和恢复时的通知。
+
+在「设置 › 聊天」选择取名配置后，[ChatTitles.afterTurn](../../apps/host/src/conversations/title.ts) 在成功的一轮结束时检查是否缺少名称。仍是临时标题的聊天用首条消息，未命名的任务执行会话用任务请求，各自最多自动问一次。没有配置、失败或超时就保留原来的名称。迟到的原生名称优先，手动命名的聊天不再跟随。显式选择「再加一次精修」仍直接请求精修聊天标题。
+
+[Sessions](../../apps/host/src/sessions/index.ts) 按会话保存任务执行名称。续跑共享名称，重跑从空名称开始。任务详情的 `runs[].sessionTitle` 可缺省，界面只显示最近一次执行者的会话名。审阅会话不触发取名请求。验证见 `session-title.test.ts`、`chat-title.test.ts` 和 `task-runs.test.ts`。
+
 ## 主要运行路径
 
 1. 聊天或任务需要一个执行者时，`Sessions` 按智能体的运行时和机器打开会话。本机用装在这台机器上的 CLI；SSH 主机用 `ThinRuntime`，进程在那边。

@@ -58,6 +58,7 @@ import {
   type Turn,
   World,
   refused,
+  puppet,
   registryOf,
   runtimeOf,
   type WorldOptions,
@@ -485,6 +486,68 @@ async function yard(options: {
     ).tasks[0]!;
   return { world, repo, agent, others, project, conversation, task };
 }
+
+it.each([true, false])(
+  "names a task session independently (native title: %s)",
+  async (native) => {
+    const p = puppet("claude");
+    const launch = vi.spyOn(p.runtime, "session");
+    const asked: string[] = [];
+    const namer = runtimeOf("codex", (turn) => {
+      asked.push(turn.input);
+      turn.say("Generated name");
+    });
+    const { world, task, others } = await yard({
+      runtimes: [p.runtime, namer],
+      plain: true,
+      others: [{ name: "Namer", runtime: "codex" }],
+    });
+    try {
+      await world.call("conversations", "setSettings", {
+        mode: "session",
+        agentId: others[0]!.id,
+      });
+      let later!: () => void;
+      p.play((emit, send) => {
+        later = () =>
+          send({
+            type: "system",
+            subtype: "session_title_changed",
+            title: "Later name",
+          });
+        if (native)
+          send({
+            type: "system",
+            subtype: "session_title_changed",
+            title: "Fix  login",
+          });
+        send({
+          type: "system",
+          subtype: "session_title_changed",
+          title: "...",
+        });
+        emit({ kind: "text_delta", messageId: "one", text: "Done" });
+        emit({ kind: "turn_ended", outcome: { kind: "completed" } });
+      });
+      const made = await task({ title: "Original task" });
+      const detail = () => world.host.product.tasks.board.detail(made.id);
+      await until(
+        () =>
+          detail()?.runs[0]?.sessionTitle ===
+          (native ? "Fix login" : "Generated name"),
+        "the task session title",
+      );
+      expect(launch.mock.calls[0]![1].name).toBeUndefined();
+      expect(asked).toHaveLength(native ? 0 : 1);
+      if (!native) expect(asked[0]).toContain("Original task");
+      later();
+      expect(detail()?.runs[0]?.sessionTitle).toBe("Later name");
+      expect(detail()?.title).toBe("Original task");
+    } finally {
+      await world.stop();
+    }
+  },
+);
 
 /** Where a run works, in the words it is told. */
 const workingIn = (cwd: string, branch: string | null): string =>

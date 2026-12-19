@@ -238,6 +238,7 @@ describe("the migration that gives a project one Leader and an agent one context
         "0040-home-leader",
         "0041-worker-delegation",
         "0042-project-rust-acceleration",
+        "0043-session-native-title",
       ]);
       expect(columns("project")).toContain("leader_agent_id");
       expect(counts(db)).toEqual(was.rows);

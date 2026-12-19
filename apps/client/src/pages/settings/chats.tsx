@@ -56,8 +56,7 @@ export function ChatSettings() {
       ? agent.name
       : `${agent.name} · ${machine}`;
   };
-  const chosenAgent = () =>
-    agents().find((agent) => agent.id === naming().agentId);
+  const chosenAgent = () => host.agent(naming().agentId);
   const modeLabel = (value: ChatNamingMode): string => {
     switch (value) {
       case "off":
@@ -180,11 +179,8 @@ export function ChatSettings() {
                 : uiText("chatNamingAgent")
             }
             hint={
-              host.can("agents.resolveRuntime")
-                ? localizedText(
-                    "Used to generate chat titles.",
-                    "用于生成聊天标题。",
-                  )
+              mode() === "session"
+                ? uiText("chatNamingFallbackHint")
                 : uiText("chatNamingAgentHint")
             }
           >

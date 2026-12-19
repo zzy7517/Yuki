@@ -24,6 +24,16 @@ const sent = (app: Awaited<ReturnType<typeof openAt>>) =>
 
 const panel = "id:workspace-panel";
 
+test("the executor shows its latest session name alongside the task title", async () => {
+  const app = await openAt("named");
+  await app.waitFor("id:task-chat-context");
+  expect(app.texts().some((text) => text.includes("Login handler"))).toBe(true);
+  expect(app.texts().some((text) => text.includes("Build the login API"))).toBe(
+    true,
+  );
+  expect(app.texts().join(" ")).not.toContain("Review notes");
+});
+
 /** A row of a diff or of a file is drawn, inside the 900 points a test's screen is tall. */
 async function inView(app: Awaited<ReturnType<typeof openAt>>, id: string) {
   await app.waitUntil(() => {

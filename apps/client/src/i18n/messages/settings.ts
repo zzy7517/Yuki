@@ -498,6 +498,10 @@ export const settingsMessages = {
     "再加一次精修",
   ],
   chatNamingAgent: ["Who tidies the title", "用谁取名"],
+  chatNamingFallbackHint: [
+    "If the first turn ends without a session title, this agent receives the first message or task request once. Leave blank to skip.",
+    "首轮结束还没有会话名称时，把首条消息或任务请求发给这位智能体，只问一次。不选就不发送。",
+  ],
   chatNamingAgentHint: [
     "The chat's first message is sent to that agent, which may be on another machine or use another provider. Each chat is asked once.",
     "会把聊天的第一条消息发给这位智能体，它可能在另一台机器上，或用的是另一个模型服务。每个聊天只问一次。",

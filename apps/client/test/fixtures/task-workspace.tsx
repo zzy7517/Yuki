@@ -288,7 +288,22 @@ function taskOf(scenario: string): BoardTaskDetail {
       ? { directoryIds: ["web", "api"] }
       : {}),
     originConversationId: "group",
-    runs: [],
+    runs:
+      scenario === "named"
+        ? [
+            { agentId: null, sessionId: "first", sessionTitle: "Old session" },
+            {
+              agentId: null,
+              sessionId: "second",
+              sessionTitle: "Login handler",
+            },
+            {
+              agentId: "reviewer",
+              sessionId: "review",
+              sessionTitle: "Review notes",
+            },
+          ]
+        : [],
   } as unknown as BoardTaskDetail;
 }
 

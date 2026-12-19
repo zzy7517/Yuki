@@ -78,6 +78,9 @@ const recordOf = (row: RunRow): RunRecord => ({
   queueReason: row.queue_reason as TaskQueueReason | null,
   machineId: row.machine_id,
   sessionId: row.session_id,
+  ...(typeof row.session_title === "string"
+    ? { sessionTitle: row.session_title }
+    : {}),
   continuesRunId: row.continues_run_id,
   workspace: row.workspace,
   nudged: row.nudged === 1,
@@ -178,7 +181,8 @@ export class TaskRunStore {
   ofTask(taskId: string): RunRecord[] {
     return this.#store
       .all<RunRow>(
-        "SELECT * FROM task_run WHERE task_id = ? ORDER BY created_at, rowid",
+        `SELECT r.*, s.session_title FROM task_run r LEFT JOIN session s ON s.id = r.session_id
+         WHERE r.task_id = ? ORDER BY r.created_at, r.rowid`,
         taskId,
       )
       .map(recordOf);

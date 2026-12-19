@@ -23,6 +23,9 @@ test("a host that keeps nothing follows the session title", async () => {
   // The default, without anything stored: no error, and no agent chosen.
   await app.waitFor("text:Follow the session title");
   expect(app.shows("text:No agent")).toBe(true);
+  expect(
+    app.texts().some((text) => text.includes("without a session title")),
+  ).toBe(true);
   // Nothing to try yet.
   expect(app.enabled("label:Try it once")).toBe(false);
 });

@@ -248,7 +248,7 @@ export interface ChatNamingSettings {
    * asks a separate agent to tidy the first-message title once.
    */
   mode: ChatNamingMode;
-  /** The agent that tidies the title, when `mode` is `refined`; null when none was chosen. */
+  /** Optional fallback after a turn without a native title in session mode, or immediate tidy in refined mode. */
   agentId: string | null;
   /**
    * Where a model would be chosen instead of an agent, once the host reaches a model of its own.
