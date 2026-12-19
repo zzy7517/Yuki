@@ -2281,7 +2281,13 @@ describe("the daemon", { timeout: 90_000 }, () => {
       "the session only open to be let go",
       10_000,
     );
-    await until(() => !living(idleCli), "its CLI to be gone", 10_000);
+    // The OS can reap the CLI before the daemon processes exit and logs the close.
+    await until(
+      () =>
+        !living(idleCli) && saidOf(one, idle.sessionId, "closed").length > 0,
+      "its CLI to be gone and its session logged closed",
+      10_000,
+    );
     expect(saidOf(one, idle.sessionId, "closed")).toEqual([
       expect.stringContaining(
         "let go: nothing under way with no host connected",
