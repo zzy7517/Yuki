@@ -2505,6 +2505,40 @@ describe("what a run does not change", () => {
     }
   });
 
+  it("continues a Worker on another runtime binding in its existing chat and workspace", async () => {
+    const first = model(finishes("Existing result."));
+    const next = model(finishes("New result."));
+    const { world, task, agent } = await yard({
+      runtimes: [claude(first.turn), codex(next.turn)],
+    });
+    try {
+      const made = await task({ title: "Continue" });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow("conversations." + chat);
+      const before = await runIs(world, made.id, "completed");
+      const { agent: binding } = await world.call<
+        AgentResults["resolveRuntime"]
+      >("agents", "resolveRuntime", {
+        runtime: "codex",
+        model: "codex:worker",
+        thinkingLevel: "high",
+      });
+      await world.call("conversations", "switchTaskAgent", {
+        conversationId: chat,
+        previousAgentId: agent.id,
+        agentId: binding.id,
+      });
+      await world.sendTask(made.id, { text: "Continue from the first report" });
+      const after = await runIs(world, made.id, "completed", 1);
+      expect(after.sessionId).not.toBe(before.sessionId);
+      expect(after.workspace).toBe(before.workspace);
+      expect(next.told[0]?.input).toContain("Existing result.");
+      expect(world.timeline(chat).at(-1)?.agentId).toBe(binding.id);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("retries a failed initial task without repeating its brief", async () => {
     const ada = model(fails, finishes("Recovered."));
     const { world, task } = await yard({
@@ -4150,6 +4184,39 @@ describe("the host's tools", () => {
       await world.stop();
     }
   }, 20_000);
+
+  it("lets a Worker use a different model and skill for just its child", async () => {
+    const delegate: Act = async (turn, tools) => {
+      const mine = served(tools);
+      await mine.call("create_subtask", {
+        title: "Child",
+        goal: "Check this",
+        acceptance: "Run tests",
+        status: "backlog",
+        model: "review",
+        skills: ["code-review"],
+      });
+      await mine.call("finish_task", { summary: "Delegated" });
+      turn.say("Reported.");
+    };
+    const ada = model(delegate);
+    const { world, task, agent } = await yard({ runtimes: [claude(ada.turn)] });
+    try {
+      await world.call("tasks", "setSettings", { createTasksDirectly: true });
+      const parent = await task({ title: "Parent" });
+      await page(world, parent.id);
+      await runIs(world, parent.id, "completed");
+      const above = await taskIs(world, parent.id, "in_review");
+      const child = await page(world, above.children![0]!.taskId);
+      expect(child.description).toContain("code-review");
+      expect(above.assigneeAgentId).toBe(agent.id);
+      expect(
+        world.agents().find((one) => one.id === child.assigneeAgentId),
+      ).toMatchObject({ runtimeOnly: true, model: "claude:review" });
+    } finally {
+      await world.stop();
+    }
+  });
 
   it("keeps a delegating Worker executable after direct dispatch and restart, including with nested Workers", async () => {
     const results: { text: string; refused: boolean }[] = [];

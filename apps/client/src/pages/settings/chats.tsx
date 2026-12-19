@@ -1,3 +1,4 @@
+import { RuntimeButton } from "./agents/runtime";
 import type {
   AgentView,
   ChatNamingMode,
@@ -18,7 +19,7 @@ import {
 } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { space } from "../../components/tokens";
-import { uiText } from "../../i18n";
+import { localizedText, uiText } from "../../i18n";
 import { machineOfAgent } from "../../services/agent-machine";
 import { useHost } from "../../services/host";
 import { SettingGroup, SettingRow, settingTriggerStyle } from "../../ui";
@@ -173,38 +174,72 @@ export function ChatSettings() {
           </SettingRow>
           <SettingRow
             wide
-            name={uiText("chatNamingAgent")}
-            hint={uiText("chatNamingAgentHint")}
+            name={
+              host.can("agents.resolveRuntime")
+                ? localizedText("Title runtime", "标题生成配置")
+                : uiText("chatNamingAgent")
+            }
+            hint={
+              host.can("agents.resolveRuntime")
+                ? localizedText(
+                    "Used to generate chat titles.",
+                    "用于生成聊天标题。",
+                  )
+                : uiText("chatNamingAgentHint")
+            }
           >
-            <ActionMenu
-              label={uiText("chatNamingAgent")}
-              value={
-                chosenAgent()
-                  ? agentLabel(chosenAgent()!)
-                  : uiText("chatNamingAgentNone")
-              }
-              triggerStyle={settingTriggerStyle()}
-            >
-              <ActionItem
-                label={uiText("chatNamingAgentNone")}
-                checked={naming().agentId === null}
-                onSelect={() => {
-                  if (naming().agentId !== null) void save({ agentId: null });
-                }}
-              />
-              <Each of={agents()}>
-                {(agent) => (
+            <If
+              when={host.can("agents.resolveRuntime")}
+              else={
+                <ActionMenu
+                  label={uiText("chatNamingAgent")}
+                  value={
+                    chosenAgent()
+                      ? agentLabel(chosenAgent()!)
+                      : uiText("chatNamingAgentNone")
+                  }
+                  triggerStyle={settingTriggerStyle()}
+                >
                   <ActionItem
-                    label={agentLabel(agent())}
-                    checked={agent().id === naming().agentId}
+                    label={uiText("chatNamingAgentNone")}
+                    checked={naming().agentId === null}
                     onSelect={() => {
-                      if (agent().id !== naming().agentId)
-                        void save({ agentId: agent().id });
+                      if (naming().agentId !== null)
+                        void save({ agentId: null });
                     }}
                   />
-                )}
-              </Each>
-            </ActionMenu>
+                  <Each of={agents()}>
+                    {(agent) => (
+                      <ActionItem
+                        label={agentLabel(agent())}
+                        checked={agent().id === naming().agentId}
+                        onSelect={() => {
+                          if (agent().id !== naming().agentId)
+                            void save({ agentId: agent().id });
+                        }}
+                      />
+                    )}
+                  </Each>
+                </ActionMenu>
+              }
+            >
+              <View style={{ ...row }}>
+                <RuntimeButton
+                  current={naming().agentId}
+                  phone={layout() === "phone"}
+                  disabled={saving()}
+                  onSelect={(agentId) => void save({ agentId })}
+                />
+                <If when={naming().agentId}>
+                  <Button
+                    tone="ghost"
+                    label={uiText("chatNamingAgentNone")}
+                    disabled={saving()}
+                    onPress={() => void save({ agentId: null })}
+                  />
+                </If>
+              </View>
+            </If>
           </SettingRow>
           <SettingRow
             wide

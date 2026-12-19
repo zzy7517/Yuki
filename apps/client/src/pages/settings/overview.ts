@@ -130,7 +130,11 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
   ): { text: string; tone?: "warning" | "red" } => {
     switch (name) {
       case "Agents":
-        return { text: String(host.people().length) };
+        return {
+          text: host.can("agents.resolveRuntime")
+            ? ""
+            : String(host.people().length),
+        };
       case "Machines":
         return {
           text: uiText("machinesOnlineCount", {

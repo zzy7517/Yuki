@@ -30,6 +30,7 @@ export type AgentStatus = "idle" | "working" | "waiting_for_input";
  * steward; a private chat with the agent is a conversation in that project.
  */
 export interface AgentView {
+  runtimeOnly?: boolean;
   /** Published on the host’s agent list. */
   isDefault?: boolean;
   id: string;
@@ -144,6 +145,7 @@ export interface ProjectDirectoryView {
  * Stewards belong to groups, not projects (`ConversationSummary.stewardId`).
  */
 export interface ProjectView {
+  followsHome?: boolean;
   id: string;
   /** The machine the project's directories are on. */
   machineId: string;
@@ -585,6 +587,7 @@ export interface MemoryChange {
 
 /** What the `conversations` target shows beside its list. */
 export interface ConversationListSections {
+  leaderInstructions?: string;
   memory?: MemorySettings;
   list: ConversationSummary[];
   archiveCounts: { chat: number; group: number };
@@ -808,6 +811,9 @@ export interface AgentFields {
 
 /** Valid requests from a client. The server still validates untrusted JSON at runtime. */
 interface AgentArgs {
+  resolveRuntime: Pick<AgentFields, "machineId" | "model" | "thinkingLevel"> & {
+    runtime: AgentRuntime;
+  };
   setDefault: { agentId: string | null };
   /**
    * Makes the agent, its workspace directory and its home project, on `machineId`'s machine.
@@ -837,6 +843,7 @@ interface AgentArgs {
   runtimeAdmin: RuntimeAdminArgs;
 }
 export interface AgentResults {
+  resolveRuntime: { agent: AgentView };
   setDefault: { agentId: string | null };
   create: { agent: AgentView };
   update: {
@@ -1341,6 +1348,11 @@ export interface NestedScan {
 }
 
 export interface ProjectArgs {
+  setRuntime: {
+    projectId: string;
+    previousAgentId: string | null;
+    agentId: string | null;
+  };
   /**
    * The machine defaults to the primary. The path is read by that machine's rules (`~`, drives,
    * backslashes: `places.resolve`) and must be an existing directory there. The project is at
@@ -1466,6 +1478,7 @@ export interface ProjectArgs {
   scanNested: { path: string; machineId?: string };
 }
 export interface ProjectResults {
+  setRuntime: { project: ProjectView };
   /** `existed` when the machine already had a project at that path: that one is returned. */
   create: { project: ProjectView; existed: boolean };
   /** `existed` when the directory, its root or its checkout was a project already: that one is returned. */
@@ -1497,6 +1510,7 @@ const CONVERSATION_ACTIONS = OPERATION_ACTIONS.conversations;
 type ConversationAction = (typeof CONVERSATION_ACTIONS)[number];
 
 export interface ConversationArgs {
+  setLeaderInstructions: { instructions: string };
   /** Open or restore this agent's one chat in the project. It uses all project directories, primary first. */
   openProjectChat: {
     projectId: string;
@@ -1797,6 +1811,7 @@ export interface HistoryResult {
 }
 
 export interface ConversationResults {
+  setLeaderInstructions: { instructions: string };
   openProjectChat: { conversation: ConversationSummary };
   create: { conversation: ConversationSummary };
   setSettings: { settings: ChatNamingSettings };

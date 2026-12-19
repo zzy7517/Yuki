@@ -1,3 +1,4 @@
+import { RuntimeButton } from "../settings/agents/runtime";
 import { DirectoryPicker } from "../projects/directories";
 import { createDirectoryChoice } from "../projects/directory-choice";
 import type { TaskResults } from "@eta/client-contracts";
@@ -116,6 +117,13 @@ export function NewTask(props: {
     const picked = agent();
     if (picked && candidates.some((entry) => entry.id === picked))
       return picked;
+    if (host.can("agents.resolveRuntime")) {
+      const id = selectedParent()?.projectId ?? shownProjectId();
+      const leader = host
+        .projects()
+        .find((project) => project.id === id)?.leaderAgentId;
+      return candidates.find((entry) => entry.id === leader)?.id ?? "";
+    }
     if (free()) {
       const bound = leaderOf(effectiveGroup() ?? { stewardId: null });
       return !picked && bound && candidates.some((one) => one.id === bound)
@@ -287,27 +295,42 @@ export function NewTask(props: {
             </ActionMenu>
           </NewTaskRow>
           <NewTaskRow label={uiText("executor")}>
-            <ActionMenu
-              label={uiText("executor")}
-              value={host.agent(executor())?.name ?? uiText("notSet")}
-              valueTone={executor() ? undefined : "muted"}
-              truncateValue
-              popupWidth={propertyMenuWidth}
-              triggerStyle={box()}
-              empty={
-                eligiblePeople().length ? undefined : uiText("noAgentsToPick")
+            <If
+              when={host.can("agents.resolveRuntime")}
+              else={
+                <ActionMenu
+                  label={uiText("executor")}
+                  value={host.agent(executor())?.name ?? uiText("notSet")}
+                  valueTone={executor() ? undefined : "muted"}
+                  truncateValue
+                  popupWidth={propertyMenuWidth}
+                  triggerStyle={box()}
+                  empty={
+                    eligiblePeople().length
+                      ? undefined
+                      : uiText("noAgentsToPick")
+                  }
+                >
+                  <Each of={eligiblePeople()} key={(entry) => entry.id}>
+                    {(entry) => (
+                      <ActionItem
+                        label={entry().name}
+                        checked={executor() === entry().id}
+                        onSelect={() => agent.set(entry().id)}
+                      />
+                    )}
+                  </Each>
+                </ActionMenu>
               }
             >
-              <Each of={eligiblePeople()} key={(entry) => entry.id}>
-                {(entry) => (
-                  <ActionItem
-                    label={entry().name}
-                    checked={executor() === entry().id}
-                    onSelect={() => agent.set(entry().id)}
-                  />
-                )}
-              </Each>
-            </ActionMenu>
+              <RuntimeButton
+                current={executor()}
+                machineId={projectMachineId()}
+                disabled={!projectMachineId()}
+                phone={props.phone}
+                onSelect={agent.set}
+              />
+            </If>
           </NewTaskRow>
           <If
             when={free() && ((!parent() && !shownProjectId()) || !executor())}

@@ -1,3 +1,4 @@
+import { RuntimeButton } from "../settings/agents/runtime";
 import type {
   BoardTaskView,
   MessageView,
@@ -341,30 +342,44 @@ export function TaskDraftDetail(props: {
             </FormField>
             <FormField label={uiText("executor")}>
               <View style={{ ...row }}>
-                <ActionMenu
-                  label={uiText("executor")}
-                  value={assigneeName()}
-                  truncateValue
-                  triggerStyle={{
-                    minWidth: executorWidth,
-                    maxWidth: "100%",
-                    height: props.phone ? control.touch : control.md,
-                    paddingHorizontal: space[8],
-                  }}
-                  empty={
-                    candidates().length ? undefined : uiText("noAgentsToPick")
+                <If
+                  when={host.can("agents.resolveRuntime")}
+                  else={
+                    <ActionMenu
+                      label={uiText("executor")}
+                      value={assigneeName()}
+                      truncateValue
+                      triggerStyle={{
+                        minWidth: executorWidth,
+                        maxWidth: "100%",
+                        height: props.phone ? control.touch : control.md,
+                        paddingHorizontal: space[8],
+                      }}
+                      empty={
+                        candidates().length
+                          ? undefined
+                          : uiText("noAgentsToPick")
+                      }
+                    >
+                      <Each of={candidates()} key={(entry) => entry.id}>
+                        {(entry) => (
+                          <ActionItem
+                            label={entry().name}
+                            checked={assignee() === entry().id}
+                            onSelect={() => assignee.set(entry().id)}
+                          />
+                        )}
+                      </Each>
+                    </ActionMenu>
                   }
                 >
-                  <Each of={candidates()} key={(entry) => entry.id}>
-                    {(entry) => (
-                      <ActionItem
-                        label={entry().name}
-                        checked={assignee() === entry().id}
-                        onSelect={() => assignee.set(entry().id)}
-                      />
-                    )}
-                  </Each>
-                </ActionMenu>
+                  <RuntimeButton
+                    current={assignee()}
+                    machineId={projectMachineIds()[0]}
+                    phone={props.phone}
+                    onSelect={assignee.set}
+                  />
+                </If>
               </View>
             </FormField>
             <FormField label={uiText("draftWorkspace")}>

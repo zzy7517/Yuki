@@ -1,3 +1,4 @@
+import { RuntimeButton } from "../settings/agents/runtime";
 import type { ConversationInfo, GlobalLeaderView } from "@eta/client-contracts";
 import { showToast } from "../../components/toast";
 import type { ViewRef } from "nsh";
@@ -13,7 +14,7 @@ import {
 } from "../../components";
 import { LeaderSelect } from "../../components/leader-select";
 import { control, icon, space } from "../../components/tokens";
-import { uiText, useText } from "../../i18n";
+import { localizedText, uiText, useText } from "../../i18n";
 import { RailButton } from "../../navigation/rail-controls";
 import { useHost } from "../../services/host";
 import { refusalCode } from "../../services/leader-refusal";
@@ -33,6 +34,7 @@ export function GlobalLeaderHome(props: {
   const c = colors();
   const busy = signal(false);
   const failure = signal("");
+  const runtime = () => host.can("agents.resolveRuntime");
   const choose = signal(false);
   const ready = () =>
     host.state().status === "open" && !!host.state().targets.agents;
@@ -56,7 +58,7 @@ export function GlobalLeaderHome(props: {
   }
   let attempted = false;
   effect(() => {
-    if (attempted || !ready() || !host.people().length) return;
+    if (runtime() || attempted || !ready() || !host.people().length) return;
     attempted = true;
     untracked(() => void ensure());
   });
@@ -93,37 +95,56 @@ export function GlobalLeaderHome(props: {
           style={{ width: "100%", maxWidth: dialogWidth.sm, gap: space[12] }}
         >
           <If
-            when={ready() && (choose() || !host.people().length)}
+            when={ready() && (runtime() || choose() || !host.people().length)}
             else={<Label tone="muted">{uiText("globalLeaderOpening")}</Label>}
           >
-            <Label variant="subtitle">{uiText("globalLeaderChoose")}</Label>
-            <Label tone="muted">{uiText("globalLeaderScope")}</Label>
+            <Label variant="subtitle">
+              {runtime()
+                ? localizedText("Configure Leader", "配置 Leader")
+                : uiText("globalLeaderChoose")}
+            </Label>
+            <Label tone="muted">
+              {runtime()
+                ? uiText("globalLeaderGreeting")
+                : uiText("globalLeaderScope")}
+            </Label>
             <If when={failure()}>
               <Label tone="red">{failure()}</Label>
             </If>
-            <If when={host.people().length}>
-              <LeaderSelect
-                value={undefined}
-                machineId={undefined}
-                candidates={host.people}
-                accessibilityLabel={uiText("globalLeaderChoose")}
-                triggerStyle={{ height: phone() ? control.touch : control.md }}
+            <If when={runtime()}>
+              <RuntimeButton
+                phone={phone()}
                 disabled={busy()}
-                onChange={(id) => void ensure(id)}
+                onSelect={(id) => void ensure(id)}
               />
             </If>
-            <Button
-              label={uiText("leaderNewAgent")}
-              icon="plus"
-              tone={host.people().length ? "ghost" : "primary"}
-              size={phone() ? control.touch : control.md}
-              disabled={busy()}
-              onPress={() => {
-                attempted = true;
-                choose.set(true);
-                props.onCreateAgent((id) => void ensure(id));
-              }}
-            />
+            <If when={!runtime()}>
+              <If when={host.people().length}>
+                <LeaderSelect
+                  value={undefined}
+                  machineId={undefined}
+                  candidates={host.people}
+                  accessibilityLabel={uiText("globalLeaderChoose")}
+                  triggerStyle={{
+                    height: phone() ? control.touch : control.md,
+                  }}
+                  disabled={busy()}
+                  onChange={(id) => void ensure(id)}
+                />
+              </If>
+              <Button
+                label={uiText("leaderNewAgent")}
+                icon="plus"
+                tone={host.people().length ? "ghost" : "primary"}
+                size={phone() ? control.touch : control.md}
+                disabled={busy()}
+                onPress={() => {
+                  attempted = true;
+                  choose.set(true);
+                  props.onCreateAgent((id) => void ensure(id));
+                }}
+              />
+            </If>
           </If>
         </View>
       </View>

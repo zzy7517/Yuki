@@ -103,6 +103,7 @@ import {
   leaderOf,
 } from "./conversations/scope";
 import { structuredRequest } from "./sessions/structured";
+import { RuntimeBindings } from "./runtime-bindings";
 import { Settings } from "./settings";
 import { LeaderMemory, PERSONAL, preferenceText, projectScope } from "./memory";
 import type { SshHosts } from "./ssh/hosts";
@@ -572,7 +573,8 @@ export function registerProduct(deps: ProductDeps): Product {
         door.agentId === who.agentId &&
         door.conversationId === who.conversationId;
       const line = tasks.overview(whole ? "all" : led.map((one) => one.id));
-      return line === "" ? undefined : line;
+      const instructions = leaderInstructions();
+      return [instructions, line].filter(Boolean).join("\n\n") || undefined;
     },
     // The task reports a project shares with its agents (`tasks/shared-reports.ts`), made below.
     reports: {
@@ -584,6 +586,16 @@ export function registerProduct(deps: ProductDeps): Product {
   });
   // The default is host-owned and only consulted for new bindings.
   const settings = new Settings(store);
+  const leaderInstructions = () => {
+    const value = settings.get("leader.instructions");
+    return typeof value === "string" ? value : "";
+  };
+  const bindings = new RuntimeBindings(
+    agents,
+    settings,
+    (id) => machineOf(id),
+    listsMoved,
+  );
   /**
    * What a project shares with its agents of each other's task reports (`ADR-0004`): told to a
    * turn in front of its words, by how far that agent got in the project's reports. News only
@@ -723,8 +735,36 @@ export function registerProduct(deps: ProductDeps): Product {
     );
   });
 
+  const checkIdle = (chat: ConversationRecord) =>
+    engine.requireIdleProjectChat(chat.id);
+  const keepMain = (chat: ConversationRecord, next: string) => {
+    const replacing = directRecipient(chat) !== next;
+    if (replacing) sessions.retireIdleConversation(chat.id);
+    engine.conversations.keepMain(chat, next, replacing);
+  };
+  const inheritedChats = (next: string) =>
+    bindings.has(next)
+      ? projects.list().flatMap((project) => {
+          if (
+            project.kind !== "project" ||
+            project.leaderAgentId === next ||
+            !projects.followsHome(project.id)
+          )
+            return [];
+          const chat = engine.conversations.mainOf(project.id);
+          return chat?.directAgentId && !chat.archived ? [chat] : [];
+        })
+      : [];
   const syncLeader = () =>
-    projects.followHomeLeader(() => globalLeader()?.agentId ?? null);
+    store.transaction(() => {
+      const next = globalLeader()?.agentId;
+      const chats = next ? inheritedChats(next) : [];
+      const changed = projects.followHomeLeader(
+        () => globalLeader()?.agentId ?? null,
+      );
+      if (next) for (const chat of chats) keepMain(chat, next);
+      return changed;
+    });
   // A pre-Leader installation keeps its existing routes until the first home
   // selection. Explicitly clearing that selection also clears project routes.
   if (settings.get("leader.globalChat") !== undefined) syncLeader();
@@ -832,6 +872,11 @@ export function registerProduct(deps: ProductDeps): Product {
 
   const pricing = deps.pricing ?? new PriceCatalog();
   const tasks: Tasks = new Tasks({
+    bindings,
+    runtimeIds: (machineId) =>
+      machineId === primary.id
+        ? [...runtimes.listed()]
+        : [...ssh.requireRuntimes(machineId).listed()],
     engine,
     showChat: (id) => {
       showConversation(id);
@@ -1028,6 +1073,7 @@ export function registerProduct(deps: ProductDeps): Product {
     const selected = defaultAgent();
     return agents.list().map((agent) => ({
       ...agents.view(agent, statuses.get(agent.id) ?? "idle"),
+      ...(bindings.has(agent.id) ? { runtimeOnly: true } : {}),
       ...(agent.id === selected ? { isDefault: true } : {}),
     }));
   };
@@ -1117,6 +1163,7 @@ export function registerProduct(deps: ProductDeps): Product {
         // How chats are named after what is said in them: the settings are the host's own, and
         // every client reads the same ones whatever machine it is on.
         settings: () => namingSettings(settings),
+        leaderInstructions,
         memory: () => memory.view(),
         // The free chat that is the global Leader's door, and every agent at work in a project's chat.
         globalLeader,
@@ -1228,6 +1275,21 @@ export function registerProduct(deps: ProductDeps): Product {
       },
       { unordered: true },
     ),
+    op(
+      wire,
+      "agents",
+      "resolveRuntime",
+      async (args) => ({
+        agent: await bindings.resolve(agentFields(args, false)),
+      }),
+      { unordered: true },
+    ),
+    op(wire, "conversations", "setLeaderInstructions", (args) => {
+      const instructions = args.string("instructions").trim();
+      settings.set("leader.instructions", instructions);
+      wire.pushNow("conversations");
+      return { instructions };
+    }),
     op(wire, "agents", "setDefault", (args) => {
       const agentId =
         args.raw("agentId") === null ? null : args.string("agentId");
@@ -1238,6 +1300,7 @@ export function registerProduct(deps: ProductDeps): Product {
     }),
     op(wire, "agents", "update", async (args) => {
       const agentId = args.string("agentId");
+      bindings.checkEditable(agentId);
       const before = agents.require(agentId);
       const fields = agentFields(args, false);
       const avatarSeed = args.optionalString("avatarSeed");
@@ -1291,6 +1354,7 @@ export function registerProduct(deps: ProductDeps): Product {
     }),
     op(wire, "agents", "delete", async (args) => {
       const agentId = args.string("agentId");
+      bindings.checkEditable(agentId);
       agents.require(agentId);
       // A Leader is who a project's messages go to, and the global Leader is who its chat is
       // with: neither can be taken away and leave a message for nobody, or a door to someone
@@ -1545,6 +1609,49 @@ export function registerProduct(deps: ProductDeps): Product {
       projectMoved();
       return { project: projects.view(project) };
     }),
+    op(wire, "projects", "setRuntime", (args) => {
+      const id = args.string("projectId");
+      const project = projects.require(id);
+      const agentId = args.nullableString("agentId");
+      if (
+        agentId === undefined ||
+        project.leaderAgentId !== args.nullableString("previousAgentId")
+      )
+        throw new Refusal("leader_changed", "Select the configuration again.");
+      if (project.archived)
+        throw new Refusal("project_archived", "Restore the project first.");
+      if (agentId === null && !globalLeader())
+        throw new Refusal("global_leader_required", "Configure Leader first.");
+      if (agentId !== null) {
+        if (!bindings.has(agentId))
+          throw new Refusal(
+            "unknown_runtime",
+            "Choose a runtime configuration.",
+          );
+        membersOn([project], [agentId]);
+      }
+      const chat = engine.conversations.mainOf(id);
+      const updated = store.transaction(() => {
+        if (chat) checkIdle(chat);
+        const result = projects.setRuntime(id, agentId);
+        if (
+          chat?.directAgentId &&
+          !chat.archived &&
+          result.leaderAgentId &&
+          result.leaderAgentId !== project.leaderAgentId
+        )
+          keepMain(chat, result.leaderAgentId);
+        return result;
+      });
+      projectMoved();
+      moved(
+        engine.conversations
+          .list()
+          .filter((one) => one.projectId === id)
+          .map((one) => one.id),
+      );
+      return { project: projects.view(updated) };
+    }),
     /**
      * The project's Leader. What was already accepted keeps who it was given to: replies queued,
      * turns under way and tasks made stay theirs. Only messages to come are the new Leader's. An
@@ -1759,7 +1866,10 @@ export function registerProduct(deps: ProductDeps): Product {
       throw new Refusal("unknown_agent", "Choose a project agent.", {
         id: agentId,
       });
-    const current = engine.conversations.directOf(project.id, agentId);
+    const current =
+      (project.leaderAgentId === agentId
+        ? engine.conversations.mainOf(project.id)
+        : undefined) ?? engine.conversations.directOf(project.id, agentId);
     if (current)
       return current.archived
         ? engine.conversations.update(current.id, { archived: false })
@@ -2223,6 +2333,7 @@ export function registerProduct(deps: ProductDeps): Product {
             "global_leader_required",
             "Choose an agent for the global Leader chat.",
           );
+        inheritedChats(agent.id).forEach(checkIdle);
         const chat = createFreeChat(agent);
         settings.set("leader.globalChat", chat.id);
         return {
@@ -2256,8 +2367,8 @@ export function registerProduct(deps: ProductDeps): Product {
         );
       const createdHome = projects.homeOf(next.id) === undefined;
       membersOn([agents.ensureHome(next.id)], [next.id]);
-      await engine.appoint(id, next.id, "idleOnly");
-      refreshLeader();
+      inheritedChats(next.id).forEach(checkIdle);
+      await engine.appoint(id, next.id, "idleOnly", refreshLeader);
       if (createdHome) wire.pushNow("projects");
       wire.pushNow("channels");
       moved([id]);
@@ -2274,6 +2385,10 @@ export function registerProduct(deps: ProductDeps): Product {
           "not_a_free_chat",
           "The global Leader's door must be an unarchived free chat with one ordinary agent.",
           { conversationId: asked },
+        );
+      if (asked)
+        inheritedChats(engine.conversations.require(asked).stewardId!).forEach(
+          checkIdle,
         );
       settings.set("leader.globalChat", asked);
       refreshLeader();

@@ -886,9 +886,24 @@ export function Message(props: {
   effect(() => {
     if (!active()) stopping.set(false);
   });
-  const replyName = () =>
-    host.agent(item().agentId)?.name ??
-    (item().author === "captain" ? "Captain" : uiText("agent"));
+  const replyName = () => {
+    const config = host.agent(item().agentId);
+    if (config?.runtimeOnly && !props.taskContext) {
+      const chat = host.conversation(item().conversationId);
+      if (
+        chat?.isMain ||
+        host.section<{ conversationId: string } | null>(
+          "conversations",
+          "globalLeader",
+        )?.conversationId === item().conversationId
+      )
+        return uiText("leader");
+    }
+    return (
+      config?.name ??
+      (item().author === "captain" ? "Captain" : uiText("agent"))
+    );
+  };
   const replyRole = () => resolveTaskMessageRole(item(), props.taskContext);
   const accessibleReplyName = () => senderWithRole(replyName(), replyRole());
   /** The row's actions (insert, copy) show on hover, on focus inside, and always where

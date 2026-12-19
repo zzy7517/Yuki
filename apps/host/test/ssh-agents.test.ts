@@ -356,6 +356,49 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
     }
   });
 
+  it("pins a runtime to the SSH project machine and checks connectivity again on reuse", async () => {
+    const lab = await yard({}, usual);
+    const { world, close, addProject } = lab;
+    try {
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const resolve = (runtime: string, machineId?: string) =>
+        world.call<AgentResults["resolveRuntime"]>("agents", "resolveRuntime", {
+          runtime,
+          machineId,
+        });
+      const local = (await resolve("claude")).agent;
+      await world.call("conversations", "ensureGlobalLeader", {
+        agentId: local.id,
+      });
+      const { project } = await addProject(host.machineId, "~/repo");
+      const set = (agentId: string | null, previousAgentId: string) =>
+        world.call("projects", "setRuntime", {
+          projectId: project.id,
+          agentId,
+          previousAgentId,
+        });
+      await refused(set(local.id, local.id), "agent_other_machine");
+      const far = (await resolve("scripted", host.machineId)).agent;
+      expect(far).toMatchObject({
+        machineId: host.machineId,
+        runtimeOnly: true,
+      });
+      expect(await set(far.id, local.id)).toMatchObject({
+        project: { followsHome: false, leaderAgentId: far.id },
+      });
+      await lab.disconnect(host.id);
+      await lab.standing(host.id, "disconnected");
+      await refused(resolve("scripted", host.machineId), "machine_offline");
+      expect(await set(null, far.id)).toMatchObject({
+        project: { followsHome: true, leaderAgentId: local.id },
+      });
+    } finally {
+      await close();
+    }
+  });
+
   it("coordinates a project on another machine only from the Leader's own home", async () => {
     const lab = await yard({}, usual);
     const { world, close, addProject } = lab;

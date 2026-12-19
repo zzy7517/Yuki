@@ -786,7 +786,10 @@ export function ChatGreeting(props: {
   directory?: string | undefined;
 }) {
   const host = useHost();
-  const name = () => host.agent(props.agentId)?.name ?? uiText("agent");
+  const name = () =>
+    props.globalLeader && host.can("agents.resolveRuntime")
+      ? uiText("leader")
+      : (host.agent(props.agentId)?.name ?? uiText("agent"));
   return (
     <View
       style={{

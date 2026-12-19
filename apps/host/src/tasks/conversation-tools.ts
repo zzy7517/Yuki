@@ -35,6 +35,11 @@
  * is untouched: it is the message a woken agent reads, said on every wake, and a paragraph of tool
  * guidance there would drown the message it is about.
  */
+import {
+  workerProperties,
+  withSkills,
+  type WorkerRuntime,
+} from "./worker-runtime";
 import type {
   BoardTaskView,
   TaskDraftData,
@@ -79,6 +84,9 @@ import { readingTool } from "./tools";
 
 /** What the chat's tools need: the board, the host's agents, and the conversation they speak in. */
 export interface ConversationToolDeps {
+  workerRuntime?: WorkerRuntime;
+  runtimeOnly?: (id: string) => boolean;
+  runtimeIds?: (machineId: string) => string[];
   machineOf?: MachineOf;
   board: Pick<
     TaskBoard,
@@ -163,7 +171,7 @@ export const DISPATCH_INSTRUCTIONS = [
     "entry files in `decided`, concrete verifiable `acceptance` criteria, and clear scope " +
     "boundaries (what to change and what not to touch). Keep tightly coupled changes in one " +
     "task; split only when boundaries are clean, using `depends_on` for order.",
-  "In a free chat, keep the current agent unless the user explicitly requests another. " +
+  "Default to the project runtime. Override runtime, model, thinkingLevel or skills only as needed. " +
     "Ask which code project to use if unclear, even if only one exists. If the machines differ, " +
     "ask the user to choose a compatible project or executor. Never substitute either silently. " +
     "For external DMs, only report work requested here. Confirm drafts in Yuki.",
@@ -457,13 +465,29 @@ export function conversationTools(
         const all = codeProjects();
         if (all.length === 0) return "This host has no projects.";
         const led = ledProjects();
+        const runtimes = (project: ProjectRecord) => {
+          if (
+            !deps.runtimeIds ||
+            !isMachineOnline(project.machineId) ||
+            !led?.some((one) => one.id === project.id)
+          )
+            return "";
+          try {
+            return (
+              " Worker runtimes: " +
+              deps.runtimeIds(project.machineId).join(", ")
+            );
+          } catch {
+            return " Runtime list unavailable.";
+          }
+        };
         const lines = all.map(
           (one) =>
             `- ${one.name} (${one.id}), ${one.primary?.path ?? "no directory"}, on ${deps.machineName(one.machineId)} (${isMachineOnline(one.machineId) ? "online" : "offline"}), ${
               one.leaderAgentId === null
                 ? "no Leader yet"
                 : `led by ${nameOf(one.leaderAgentId)} (${one.leaderAgentId})`
-            }${led?.some((item) => item.id === one.id) ? "; directories: " + one.directories.map((dir) => dir.id + " " + dir.path).join(", ") : ""}`,
+            }${led?.some((item) => item.id === one.id) ? "; directories: " + one.directories.map((dir) => dir.id + " " + dir.path).join(", ") : ""}${runtimes(one)}`,
         );
         return `Projects of this host:\n${lines.join("\n")}`;
       } catch (error) {
@@ -502,42 +526,56 @@ export function conversationTools(
           );
           atWork.set(one.agentId, listed);
         }
-        const lines = agents.list().map((agent) => {
-          const why = whyNotEligible(agent);
-          const machine = machineOf(agent);
-          const status = statuses.get(agent.id) ?? "idle";
-          const leads = projects
-            .filter(
-              (one) => one.kind === "project" && one.leaderAgentId === agent.id,
-            )
-            .map((one) => `"${one.name}"`);
-          const role = [
-            ...(leads.length === 0 ? [] : [`Leader of ${leads.join(", ")}`]),
-            ...(door !== null && door.agentId === agent.id
-              ? ["global Leader, in the free chat that is its door"]
-              : []),
-          ].join(" and ");
-          const busy =
-            status === "working"
-              ? "working on something"
-              : status === "waiting_for_input"
-                ? "waiting for the user"
-                : "idle";
-          const availability =
-            why !== undefined
-              ? `cannot take it here, ${why}`
-              : general
-                ? `online, can take work in projects on ${deps.machineName(machine)} (assignee must be on the same machine as the target project)`
-                : "can take work in this chat";
-          return (
-            `- ${agent.name} (${agent.id}), ${agent.runtime} on ${deps.machineName(machine)}` +
-            `${role === "" ? "" : `, ${role}`}, ${busy}${
-              (atWork.get(agent.id) ?? []).length === 0
-                ? ""
-                : ` (${(atWork.get(agent.id) ?? []).join("; ")})`
-            }: ${availability}`
-          );
-        });
+        const lines = agents
+          .list()
+          .filter(
+            (agent) =>
+              !deps.runtimeOnly?.(agent.id) ||
+              agent.id === door?.agentId ||
+              atWork.has(agent.id) ||
+              projects.some(
+                (project) =>
+                  project.kind === "project" &&
+                  project.leaderAgentId === agent.id,
+              ),
+          )
+          .map((agent) => {
+            const why = whyNotEligible(agent);
+            const machine = machineOf(agent);
+            const status = statuses.get(agent.id) ?? "idle";
+            const leads = projects
+              .filter(
+                (one) =>
+                  one.kind === "project" && one.leaderAgentId === agent.id,
+              )
+              .map((one) => `"${one.name}"`);
+            const role = [
+              ...(leads.length === 0 ? [] : [`Leader of ${leads.join(", ")}`]),
+              ...(door !== null && door.agentId === agent.id
+                ? ["global Leader, in the free chat that is its door"]
+                : []),
+            ].join(" and ");
+            const busy =
+              status === "working"
+                ? "working on something"
+                : status === "waiting_for_input"
+                  ? "waiting for the user"
+                  : "idle";
+            const availability =
+              why !== undefined
+                ? `cannot take it here, ${why}`
+                : general
+                  ? `online, can take work in projects on ${deps.machineName(machine)} (assignee must be on the same machine as the target project)`
+                  : "can take work in this chat";
+            return (
+              `- ${agent.name} (${agent.id}), ${agent.runtime} on ${deps.machineName(machine)}` +
+              `${role === "" ? "" : `, ${role}`}, ${busy}${
+                (atWork.get(agent.id) ?? []).length === 0
+                  ? ""
+                  : ` (${(atWork.get(agent.id) ?? []).join("; ")})`
+              }: ${availability}`
+            );
+          });
         return lines.length === 0
           ? "This host has no agents."
           : `Agents of this host:\n${lines.join("\n")}`;
@@ -921,7 +959,7 @@ export function conversationTools(
       "session and worktree. Call it when the user asks for code changes, bug fixes, tests, " +
       "deep investigation, or work to be handed to an agent, never on your own just to move a " +
       "casual discussion along, and never for quick lookups you can answer yourself. Without " +
-      "assignee the work is assigned to you as a separate Worker task. In a general chat (not " +
+      "assignee a fresh Worker uses the project configuration or the specified runtime/model/skills. In a general chat (not " +
       "bound to a project), pass `project` from list_projects. Its answer says whether it is a " +
       "draft the user confirms or, when they have turned drafts off in the settings, the task " +
       "itself. Write the goal, known facts/boundaries, and acceptance for a reader who knows " +
@@ -948,6 +986,7 @@ export function conversationTools(
             "The target project, by id or name, as list_projects names them. Required when this " +
             "chat is not bound to a project; optional in a project chat to dispatch work to another project",
         },
+        ...workerProperties,
         assignee: {
           type: "string",
           description:
@@ -991,18 +1030,18 @@ export function conversationTools(
       ["title", "goal", "acceptance"],
       true,
     ),
-    handler(input) {
+    async handler(input) {
       try {
         conversation();
         const title = stringOf(input, "title")?.trim() ?? "";
         if (title === "") throw new Error("a task needs a title");
-        const description = proposedDescription(input);
+        const description = withSkills(proposedDescription(input), input);
         const asked = stringOf(input, "assignee")?.trim() ?? "";
         const resolved =
           asked === "" ? undefined : resolveAssignee(asked, agents);
         if (asked !== "" && resolved === undefined)
           throw new Error(`no agent is ${asked}`);
-        const assignee = resolved ?? who.agentId;
+
         const askedParent = stringOf(input, "parent")?.trim() ?? "";
         const parent = askedParent === "" ? undefined : taskOf(askedParent);
         const askedProject = stringOf(input, "project")?.trim() ?? "";
@@ -1032,6 +1071,20 @@ export function conversationTools(
         // What the board would refuse is said now, before a card or a draft is written: a subtask
         // works in its parent's projects, an explicit target project uses that one, and else this
         // chat's projects.
+        const projectId =
+          targetProject?.id ??
+          (parent ? projectsOf(parent)[0] : boundProject()?.id) ??
+          null;
+        const source = conversation().id;
+        const selected = await deps.workerRuntime?.(
+          input,
+          projectId,
+          who.agentId,
+        );
+        if (role() !== leaderAtOpen || conversation().id !== source)
+          throw new Error("Leader changed. Retry in a new turn.");
+        if (projectId) authorize(projectId);
+        const assignee = selected ?? resolved ?? who.agentId;
         deps.assigneeFits(
           conversation().id,
           assignee,

@@ -379,8 +379,15 @@ export function Workspace(props: {
       host.state().ops.length > 0 && !host.can("machines.rename")
         ? true
         : known("machines");
+    const inherited = project?.leaderAgentId ?? globalLeader()?.agentId;
+    const runtime = host.can("agents.resolveRuntime");
+    const people = host.people();
     return planDirectChat({
-      agents: host.people(),
+      agents: runtime
+        ? people
+            .filter((one) => one.id === inherited || one.id === lastChatAgent())
+            .map((one) => ({ ...one, isDefault: one.id === inherited }))
+        : people,
       rememberedId: lastChatAgent(),
       projectMachineId: project?.machineId,
       primaryId: primaryMachineId(),
@@ -671,6 +678,7 @@ export function Workspace(props: {
     host.state().status === "open" &&
     Boolean(host.state().targets.agents) &&
     Boolean(host.state().targets.conversations) &&
+    !host.can("agents.resolveRuntime") &&
     !host.people().length &&
     !host.conversations().some((item) => item.kind === "group");
   // Only what the host has is followed (`services/features`): a target it lacks is not asked for.
@@ -917,6 +925,7 @@ export function Workspace(props: {
       if (
         start.page === "chat" &&
         !phone() &&
+        !host.can("agents.resolveRuntime") &&
         !host.people().length &&
         !host.conversations().some((item) => item.kind === "group")
       )

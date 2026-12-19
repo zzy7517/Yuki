@@ -177,27 +177,43 @@ export function AgentGeneral(props: {
       <If when={avatar}>
         <AvatarRow draw={avatar!} stacked={stacked()} phone={phoneEditor()} />
       </If>
-      <EditorRow
-        label={uiText("name")}
-        stack={stacked()}
-        phone={phoneEditor()}
-        width={nameWidth}
-      >
-        <Field
+      <If when={!props.form.runtimeOnly}>
+        <EditorRow
           label={uiText("name")}
-          value={name()}
-          onChange={name.set}
-          placeholder={
-            creating
-              ? localizedText("e.g. Code review", "例如：代码审查")
-              : undefined
-          }
-          maxLength={agentNameLimit}
-          inputRef={creating ? focusOnOpen : undefined}
-          style={fieldStyle()}
-        />
-      </EditorRow>
-      <MachineField form={props.form} />
+          stack={stacked()}
+          phone={phoneEditor()}
+          width={nameWidth}
+        >
+          <Field
+            label={uiText("name")}
+            value={name()}
+            onChange={name.set}
+            placeholder={
+              creating
+                ? localizedText("e.g. Code review", "例如：代码审查")
+                : undefined
+            }
+            maxLength={agentNameLimit}
+            inputRef={creating ? focusOnOpen : undefined}
+            style={fieldStyle()}
+          />
+        </EditorRow>
+      </If>
+      <If
+        when={!props.form.fixedMachine}
+        else={
+          <EditorRow label={uiText("runsOn")} stack={stacked()}>
+            <Label>
+              {props.form
+                .machines()
+                .find((item) => item.id === props.form.machineId())?.name ??
+                props.form.machineId()}
+            </Label>
+          </EditorRow>
+        }
+      >
+        <MachineField form={props.form} />
+      </If>
       <If when={!creating && props.form.saved?.runtime !== runtime()}>
         <Label
           style={{ paddingHorizontal: space[16], paddingTop: space[8] }}

@@ -73,6 +73,7 @@ export interface ProjectRecord {
    * Null until a Leader is chosen and for agent homes.
    */
   leaderAgentId: string | null;
+  followsHome?: boolean;
   /** Whether the agents of the project are told, at the start of a turn of their own, of the task reports they have not seen. */
   shareReports: boolean;
   /** Project-level Rust build acceleration override: inherit host setting, enable, or disable. */
@@ -89,7 +90,7 @@ export interface ProjectRecord {
 }
 
 const COLUMNS =
-  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports, rust_acceleration";
+  "id, machine_id, name, kind, owner_agent_id, archived, description, created_at, updated_at, leader_agent_id, share_reports, rust_acceleration, follows_home";
 
 const DIRECTORY_COLUMNS = "id, machine_id, path, git, created_at, updated_at";
 
@@ -123,6 +124,7 @@ function recordOf(row: Row, directories: DirectoryRecord[]): ProjectRecord {
     kind: row.kind as ProjectRecord["kind"],
     ownerAgentId: (row.owner_agent_id as string | null) ?? null,
     leaderAgentId: (row.leader_agent_id as string | null) ?? null,
+    followsHome: Number(row.follows_home) === 1,
     shareReports: Number(row.share_reports) === 1,
     rustAcceleration:
       row.rust_acceleration === "enabled" ||
@@ -939,6 +941,19 @@ export class Projects {
     return { ...record, leaderAgentId };
   }
 
+  setRuntime(id: string, agentId: string | null) {
+    const current = this.require(id);
+    this.#checkEditable(current);
+    this.#store.run(
+      "UPDATE project SET leader_agent_id = ?, follows_home = ?, updated_at = ? WHERE id = ?",
+      agentId ?? this.#homeLeader(),
+      agentId === null ? 1 : 0,
+      this.#now(),
+      id,
+    );
+    return this.require(id);
+  }
+
   /**
    * The project's Leader: who a message that names nobody goes to, in every chat of the
    * project. `check` is asked first and refuses what cannot be (an agent there is not, one that
@@ -1269,6 +1284,7 @@ export class Projects {
         input.kind === "project"
           ? (input.leaderAgentId ?? this.#homeLeader())
           : null,
+      followsHome: input.kind === "project" && !input.leaderAgentId,
       shareReports: false,
       rustAcceleration: "inherit",
       archived: false,
@@ -1356,6 +1372,9 @@ export class Projects {
       kind: record.kind,
       ownerAgentId: record.ownerAgentId,
       leaderAgentId: record.leaderAgentId,
+      ...(record.kind === "project"
+        ? { followsHome: record.followsHome ?? this.followsHome(record.id) }
+        : {}),
       shareReports: record.shareReports,
       rustAcceleration: record.rustAcceleration,
       archived: record.archived,

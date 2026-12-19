@@ -32,6 +32,11 @@
  *   through a supported runtime and continue the same turn. Reviewers cannot ask.
  * - Nothing is said of published artifacts, in a description or on a timeline: this host has none.
  */
+import {
+  workerProperties,
+  withSkills,
+  type WorkerRuntime,
+} from "./worker-runtime";
 import type {
   BoardTaskView,
   TaskActivityView,
@@ -85,6 +90,7 @@ interface TaskReadingDeps {
 
 /** What the tools need: the board's rules, the runner's, and a name for an agent. */
 interface TaskToolDeps extends TaskReadingDeps {
+  workerRuntime?: WorkerRuntime;
   board: Pick<
     TaskBoard,
     | "find"
@@ -619,6 +625,7 @@ function runTools(
           type: "string",
           description: "How it will be judged done",
         },
+        ...workerProperties,
         assignee: {
           type: "string",
           description:
@@ -651,14 +658,26 @@ function runTools(
       ["title", "goal", "acceptance"],
       true,
     ),
-    handler(input) {
+    async handler(input) {
       try {
         runner.requireGoing(workingRun(), "the draft was not written");
         const archived = archivedNotice.before(who.taskId);
         const title = stringOf(input, "title")?.trim() ?? "";
         if (title === "") throw new Error("a draft needs a title");
         const asked = stringOf(input, "assignee")?.trim() ?? "";
-        const assignee = asked === "" ? undefined : deps.agentNamed(asked);
+        const description = withSkills(described(input), input);
+        const run = workingRun();
+        const selected = await deps.workerRuntime?.(
+          input,
+          task().projectId,
+          who.agentId,
+        );
+        runner.requireGoing(run, "the draft was not written");
+        const assignee = selected
+          ? { id: selected, name: nameOf(selected) }
+          : asked === ""
+            ? undefined
+            : deps.agentNamed(asked);
         if (asked !== "" && assignee === undefined)
           throw new Error(`no agent is ${asked}`);
         // What the board would refuse when the user confirms the draft is said now, before a row
@@ -686,7 +705,7 @@ function runTools(
         });
         const data: TaskDraftData = {
           title,
-          description: described(input),
+          description,
           workspace,
           status,
           ...(assignee === undefined ? {} : { assignee: assignee.id }),

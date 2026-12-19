@@ -514,7 +514,7 @@ function PlanCard(props: {
 }
 
 /** Adding to a plan: a step at its end, a subtask, or a wait between two of its tasks. */
-function createPlanEditing(owner: () => string | undefined) {
+function createPlanEditing(owner: (parent: string) => string | undefined) {
   const host = useHost();
   const saving = signal(false);
   const adding = signal<
@@ -526,7 +526,7 @@ function createPlanEditing(owner: () => string | undefined) {
   const dependent = signal("");
   async function create() {
     const target = adding();
-    const assignee = owner();
+    const assignee = target && owner(target.parent);
     if (!target || !assignee || !stepTitle().trim() || saving()) return;
     saving.set(true);
     const result = await host.action(() =>
@@ -746,7 +746,16 @@ export function TaskPlanBoard(props: {
 }) {
   const c = colors();
   const host = useHost();
-  const editing = createPlanEditing(() => host.people()[0]?.id);
+  const editing = createPlanEditing((parent) => {
+    if (!host.can("agents.resolveRuntime")) return host.people()[0]?.id;
+    const task = host.tasks().find((one) => one.id === parent);
+    const project = host.projects().find((one) => one.id === task?.projectId);
+    const leader = host.agent(project?.leaderAgentId);
+    return leader &&
+      (leader.machineId ?? host.primaryId()) === project?.machineId
+      ? leader.id
+      : (task?.assigneeAgentId ?? undefined);
+  });
   /** The parents among the tasks, each with its children among them, and standalone chains; in one pass. */
   const groups = computed(() => {
     const items = props.items;

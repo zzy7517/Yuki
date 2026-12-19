@@ -47,6 +47,7 @@ import { statusName, TaskGlyph } from "../tasks/status";
 import { TaskWorkspace } from "../tasks/task-workspace";
 import { projectFailure, type ProjectFailure } from "./project-failure";
 import { ProjectSkills } from "./project-skills";
+import { ProjectRuntime } from "../settings/agents/runtime";
 import { LeaderSelect } from "../../components/leader-select";
 import { ToggleSwitch } from "../../components/toggle-switch";
 import { CollaborationList } from "../chat/agent-request";
@@ -523,6 +524,15 @@ export function ProjectDetail(props: {
       >
         {/* Who answers for the project, and what its agents are told: this host's version */}
         <If when={leaderHost()}>
+          <If when={host.can("projects.setRuntime")}>
+            <RailSection
+              label={uiText("leader")}
+              folded={isFolded("leader")}
+              onToggle={() => fold("leader")}
+            >
+              <ProjectRuntime project={project()} phone={phone()} />
+            </RailSection>
+          </If>
           <If when={!singleLeader(host)}>
             <RailSection
               label={uiText("leader")}

@@ -1,3 +1,4 @@
+import { RuntimeButton } from "../settings/agents/runtime";
 import type {
   MachineView,
   MemberView,
@@ -86,10 +87,31 @@ export function StewardMenu(props: {
   let turn = 0;
   const activeSteward = () =>
     pending() !== undefined ? pending() : (props.current ?? null);
+  const project = () =>
+    props.pendingProject ??
+    props.taskProject ??
+    host
+      .projects()
+      .find(
+        (one) =>
+          one.id ===
+          host.conversations().find((chat) => chat.id === props.conversationId)
+            ?.projectId,
+      );
+  const main = () =>
+    !props.taskProject &&
+    (props.pendingProject ||
+      (props.projectChat &&
+        project()?.mainConversationId === props.conversationId))
+      ? project()
+      : undefined;
+  const runtime = () =>
+    host.can("agents.resolveRuntime") && props.appearance === "composer";
   function choose(agentId: string | null) {
     if (props.disabled) return;
-    if (agentId === activeSteward()) return;
-    if (props.pendingProject) {
+    const target = runtime() ? main() : undefined;
+    if (agentId === activeSteward() && !target?.followsHome) return;
+    if (props.pendingProject && !target) {
       if (agentId) props.onChosen?.(agentId);
       return;
     }
@@ -101,12 +123,18 @@ export function StewardMenu(props: {
         : props.leader
           ? "switchGlobalLeader"
           : undefined;
-    if (switchOp && (previousAgentId == null || agentId == null)) return;
+    if (!target && switchOp && (previousAgentId == null || agentId == null))
+      return;
     const currentTurn = ++turn;
     pending.set(agentId);
     props.onSwitching?.(true);
-    const request =
-      switchOp && previousAgentId != null && agentId != null
+    const request = target
+      ? host.call("projects", "setRuntime", {
+          projectId: target.id,
+          previousAgentId: target.leaderAgentId ?? null,
+          agentId,
+        })
+      : switchOp && previousAgentId != null && agentId != null
         ? host.call("conversations", switchOp, {
             conversationId: props.conversationId,
             previousAgentId,
@@ -122,7 +150,7 @@ export function StewardMenu(props: {
       .then(() => {
         if (turn !== currentTurn) return;
         if (agentId) props.onChosen?.(agentId);
-        if (switchOp) pending.set(undefined);
+        if (target || switchOp) pending.set(undefined);
         else
           setTimeout(() => {
             if (turn === currentTurn) pending.set(undefined);
@@ -219,6 +247,24 @@ export function StewardMenu(props: {
   const answering = () => activeSteward() ?? props.members[0]?.agentId;
   const answeringName = () => host.agent(answering())?.name ?? uiText("agent");
 
+  if (runtime())
+    return (
+      <RuntimeButton
+        phone={props.phone}
+        current={answering()}
+        disabled={props.disabled}
+        machineId={
+          props.taskProject?.machineId ??
+          (props.projectChat || props.pendingProject
+            ? project()?.machineId
+            : undefined)
+        }
+        onSelect={choose}
+        onFollow={
+          main()?.followsHome === false ? () => choose(null) : undefined
+        }
+      />
+    );
   return (
     <MenuFrame
       scroll
