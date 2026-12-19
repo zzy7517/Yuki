@@ -235,10 +235,6 @@ export const sshMessages = {
   ],
 
   /* The form, and the config's aliases that fill it */
-  sshHostsHint: [
-    "Machines you reach over ssh: their folders open as projects, and agents, chats and tasks run on them.",
-    "通过 ssh 连接的机器：它的目录可以添加为项目，智能体、聊天和任务可以在上面运行。",
-  ],
   sshTest: ["Test connection", "测试连接"],
   sshTesting: ["Testing…", "正在测试…"],
   sshHostActions: ["Actions for {{name}}", "{{name}} 的操作"],

@@ -12,6 +12,7 @@ import { StatusDot } from "../../components/status-dot";
 import { icon, radius, space, weight } from "../../components/tokens";
 import { useHost } from "../../services/host";
 import { uiText, useText } from "../../i18n";
+import { SettingsHostPicker } from "./host-picker";
 import { useFeatures } from "../../services/features";
 import {
   sections,
@@ -26,7 +27,6 @@ const groups = {
   Skills: "settingsExecution",
   Machines: "settingsConnections",
   Runtimes: "settingsConnections",
-  "SSH hosts": "settingsConnections",
   Messaging: "settingsConnections",
   Chats: "settingsWork",
   Memory: "settingsWork",
@@ -39,8 +39,21 @@ const groups = {
   Update: "settingsPreferences",
 } as const satisfies Record<SettingsSection, string>;
 
-export function settingsGroup(name: SettingsSection) {
-  return uiText(groups[name]);
+type Scope = ReturnType<typeof useSettingsOverview>["scope"];
+type Group =
+  | (typeof groups)[SettingsSection]
+  | "sshHostLabel"
+  | "settingsTools";
+
+function groupOf(name: SettingsSection, scope: Scope): Group {
+  if (scope.includes(name)) return "sshHostLabel";
+  if (groups[name] === "settingsExecution" && scope.includes("Agents"))
+    return "settingsTools";
+  return groups[name];
+}
+
+export function settingsGroup(name: SettingsSection, scope: Scope) {
+  return uiText(groupOf(name, scope));
 }
 
 export function useSectionTitle() {
@@ -57,6 +70,7 @@ const navRow = 32;
 const phoneNavRow = 48;
 export function SettingsNavigation(props: {
   current?: SettingsSection;
+  scope: Scope;
   phone: boolean;
   summary: ReturnType<typeof useSettingsOverview>["summary"];
   onSelect: (section: SettingsSection) => void;
@@ -67,8 +81,22 @@ export function SettingsNavigation(props: {
   const features = useFeatures();
   const available = computed(() => {
     const items = settingSectionsOf(features);
-    return [...new Set(Object.values(groups))].flatMap((group) => {
-      const entries = items.filter(([name]) => groups[name] === group);
+    const withPicker = props.scope.enabled();
+    const order: Group[] = withPicker
+      ? [
+          "sshHostLabel",
+          props.scope.includes("Agents")
+            ? "settingsTools"
+            : "settingsExecution",
+          "settingsConnections",
+          "settingsWork",
+          "settingsPreferences",
+        ]
+      : [...new Set(Object.values(groups))];
+    return order.flatMap((group) => {
+      const entries = items.filter(
+        ([name]) => groupOf(name, props.scope) === group,
+      );
       return entries.length ? [{ group, entries }] : [];
     });
   });
@@ -115,6 +143,9 @@ export function SettingsNavigation(props: {
                   {uiText(group().group)}
                 </Label>
               </View>
+              <If when={group().group === "sshHostLabel"}>
+                <SettingsHostPicker scope={props.scope} phone={props.phone} />
+              </If>
               <Each of={group().entries} key={(item) => item[0]}>
                 {(item) => (
                   <View

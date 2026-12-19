@@ -1,5 +1,7 @@
 export const settingsMessages = {
   settingsLanguageAndFonts: ["Language and fonts", "语言与字体"],
+  settingsAllHosts: ["All hosts", "全部主机"],
+  settingsTools: ["Tools", "工具"],
   settingsExecution: ["Agents and tools", "智能体与工具"],
   settingsConnections: ["Connections", "连接"],
   settingsWork: ["Workspace", "工作区"],
@@ -248,6 +250,10 @@ export const settingsMessages = {
   ],
   runtimeModels: ["Models", "模型"],
   runtimeModelUsage: ["Model usage", "模型用量"],
+  runtimeHostWeekUsage: [
+    "{{usage}} tokens over 7 days including today",
+    "含今天在内的 7 天共使用 {{usage}} tokens",
+  ],
   runtimeWeekUsage: [
     "{{usage}} tokens in the last 7 days, every machine together",
     "最近 7 天 {{usage}} tokens，所有机器合计",

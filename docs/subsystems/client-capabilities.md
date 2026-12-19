@@ -14,6 +14,12 @@
 
 测试夹具（`apps/client/test/fixtures/`）可以写一份假的 `ops`，因为那是在冒充一台主机。`apps/client/src` 里不能写。守卫是 `apps/host/test/architecture-boundaries.test.ts`。
 
+[设置 → 机器](../../apps/client/src/pages/settings/machines/machines.tsx)先列本机。主机声明 `sshHosts.add` 时，同页显示 [SSH 主机](../../apps/client/src/pages/settings/ssh/ssh-hosts.tsx)。`machines.list` 中的 SSH 机器只通过对应的 `sshHosts.list` 行展示。手机目录的在线数按 `machines.list` 的在线状态统计。点击本机名称打开本机详情，点击 SSH 主机名称打开远端详情（需 `sshHosts.details`）。[设置测试](../../apps/client/test/ssh-hosts.test.tsx)覆盖三种布局和两种详情的机器 ID。
+
+设置里有多台可选机器或能添加 SSH 主机时，[主机选择器](../../apps/client/src/pages/settings/host-picker.tsx)默认显示「全部主机」。同一次打开设置期间，[运行方式、用量和工作区](../../apps/client/src/pages/settings/overview.ts)共享选择。旧版智能体列表随主机筛选，提供 `agents.resolveRuntime` 的主机显示全局 Leader 设置，默认配置和提示词不随筛选变化。选择离线主机不会发起连接。机器管理始终列出所有机器。
+
+[用量](../../apps/client/src/pages/settings/machine-usage.ts)按智能体固定的机器归属筛选小时记录，未指定机器的智能体归本机。无法关联智能体的记录和旧版本的汇总数据只在「全部主机」中统计。模型价格由所有主机共用。工作区扫描、清理规则、立即清理和历史记录也属于全部主机，单台主机下仍可单独删除工作区。见[用量与智能体测试](../../apps/client/test/usage-settings.test.tsx)、[运行方式测试](../../apps/client/test/runtimes.test.tsx)和[工作区测试](../../apps/client/test/workspaces.test.tsx)。
+
 [LayerFS 设置](../../apps/client/src/pages/settings/layerfs-panel.tsx)在主机声明 `layerfs.status` 时显示。安装和停用分别检查 `layerfs.install`、`layerfs.disable`。客户端只提供机器 ID，状态和安装包由主机决定。[设置测试](../../apps/client/test/layerfs.test.tsx)覆盖中英文、手机和指定机器的操作。
 
 ## 主要运行路径

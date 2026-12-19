@@ -23,10 +23,10 @@ import { follow, relativeTime, useHost } from "../../../services/host";
 import { problemText } from "../../../services/problem-text";
 import { TaskGlyph } from "../../tasks/status";
 import { EntityRow, leadingBoxWidth, SectionHeader } from "../section";
+import { LayerPanel } from "../layerfs-panel";
 import { RustAccelerationPanel } from "../rust-acceleration-panel";
 import { SettingRow } from "../setting-row";
 import { RemoveMachine } from "./machine-dialogs";
-import { machineStatus } from "./machines";
 
 /** A machine's detail dialog off phones. */
 const detailHeight = 488;
@@ -274,6 +274,11 @@ export function MachineDetail(props: {
           </Label>
         </If>
         <If when={props.item.kind === "primary"}>
+          <LayerPanel
+            machineId={props.item.id}
+            online={props.item.status === "online"}
+            phone={props.phone}
+          />
           <RustAccelerationPanel
             machineId={props.item.id}
             machineName={props.item.name}
@@ -292,6 +297,14 @@ export function MachineDetail(props: {
       </If>
     </Modal>
   );
+}
+
+export function machineStatus(item: MachineView) {
+  if (item.status === "pending") return uiText("machinePending");
+  if (item.status === "offline") return uiText("machineOffline");
+  if (item.build === "outdated") return uiText("machineNeedsUpdate");
+  if (item.build === "updating") return uiText("updating");
+  return uiText("machineOnline");
 }
 
 export function machineSystem(os: string | null) {

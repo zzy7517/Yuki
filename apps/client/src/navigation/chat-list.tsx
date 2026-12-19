@@ -383,8 +383,7 @@ export function ChatList(
     direct() &&
     singleLeader(host) &&
     !!folder.project;
-  const hasWork = (folder: ChatFolder) =>
-    showProjectWork(folder) || projectTasks().has(folder.id);
+  const hasWork = (folder: ChatFolder) => projectTasks().has(folder.id);
   const foldable = computed(() =>
     folders().filter(
       (folder) =>
@@ -703,17 +702,18 @@ export function ChatList(
       </>
     );
   };
-  /** The main chat belongs to the dedicated LEAD row where present, otherwise the heading. */
+  /** A project heading opens its main chat even when the tree is folded. */
   const projectTree = () => (
     <Each of={folders()} key={(folder) => folder.id}>
       {(folder) => {
         const chats = () => folder().chats;
         const main = () => mainOf(folder());
         const pending = () => !!props.project && props.project === folder().id;
-        const mainSelected = () => pending() || main()?.id === props.selected;
+        const tasksFolded = signal(false);
         const headingSelected = () =>
           asChat() && folder().id !== freeChats
-            ? !showProjectWork(folder()) && mainSelected()
+            ? (pending() || main()?.id === props.selected) &&
+              !props.selectedTask
             : pending() || chats().some((chat) => chat.id === props.selected);
         const byAgent = () => direct() && !!folder().project;
         const tasks = () => projectTasks().get(folder().id) ?? [];
@@ -738,6 +738,8 @@ export function ChatList(
               asChat={asChat()}
               direct={byAgent()}
               work={showProjectWork(folder()) ? tasks() : undefined}
+              tasksFolded={tasksFolded()}
+              onToggleTasks={() => tasksFolded.set(!tasksFolded())}
               phone={phone()}
               hasTopics={
                 topics().length > 0 ||
@@ -753,17 +755,9 @@ export function ChatList(
               onManageProject={props.onManageProject}
             />
             <If when={folderOpen(folder().id) && byAgent()}>
-              <If when={showProjectWork(folder())}>
+              <If when={showProjectWork(folder()) && !tasksFolded()}>
                 <ProjectWork
-                  project={folder().project!}
                   tasks={tasks()}
-                  mainRunning={
-                    !!main()?.participants.some((person) =>
-                      memberWorking(person.status),
-                    )
-                  }
-                  selected={mainSelected() && !props.selectedTask}
-                  onOpenChat={() => props.onOpenProject?.(folder().id)}
                   selectedTask={props.selectedTask}
                   onOpenTask={(id) => props.onOpenTask?.(id)}
                 />

@@ -654,7 +654,7 @@ export function SubscriptionBar(props: {
   );
 }
 
-export function MagpieSetting() {
+export function MagpieSetting(props: { machineId?: string } = {}) {
   const host = useHost();
   follow(() => "subscription");
   const pending = signal(false);
@@ -677,7 +677,11 @@ export function MagpieSetting() {
     <Each
       of={host
         .list<SubscriptionMachine>("subscription")
-        .filter((m) => m.magpieDetected || m.useMagpie)}
+        .filter(
+          (m) =>
+            (!props.machineId || props.machineId === m.machineId) &&
+            (m.magpieDetected || m.useMagpie),
+        )}
       key={(m) => m.machineId}
     >
       {(m) => {

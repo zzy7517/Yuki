@@ -504,7 +504,11 @@ export function sshFakeHost(variant: string): {
     host.state.update((prev) => ({
       ...prev,
       status: "open",
-      ops: [...opsOf(variant), ...extra.ops],
+      ops: [
+        ...opsOf(variant),
+        ...extra.ops,
+        ...(variant.includes("combined") ? ["layerfs.status"] : []),
+      ],
       targets: {
         ...prev.targets,
         ...extra.targets,
@@ -513,7 +517,24 @@ export function sshFakeHost(variant: string): {
           revisions: {},
           sections: { config: emptyProviders },
         },
-        machines: list([studio]),
+        // Like product.ts, publish the same SSH computer in both lists.
+        machines: list<MachineView>([
+          studio,
+          ...(variant.includes("combined")
+            ? hosts.map(
+                (one): MachineView => ({
+                  ...studio,
+                  kind: "ssh",
+                  id: one.machineId,
+                  name: one.name,
+                  status:
+                    one.connection?.status === "connected"
+                      ? "online"
+                      : "offline",
+                }),
+              )
+            : []),
+        ]),
         ...(extra.targets.projects ? {} : { projects: list(projects) }),
         // What names a session by, where the host says whose it is ("sessions-named").
         ...(variant.includes("sessions-named")
@@ -715,6 +736,7 @@ export function sshFakeHost(variant: string): {
 
   host.call = async <T>(target: string, action: string, args?: unknown) => {
     log(target, action, args);
+    if (target === "layerfs" && action === "status") return "available" as T;
     const input = (args ?? {}) as Record<string, string>;
     if (target === "sshHosts" && action === "configHosts")
       return {

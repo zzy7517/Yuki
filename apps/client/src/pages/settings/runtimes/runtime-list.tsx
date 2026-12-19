@@ -6,7 +6,7 @@ import type {
 } from "@eta/client-contracts";
 import type { JSX } from "nsh";
 import type { RuntimeListing } from "./listing";
-import { signal, View } from "nsh";
+import { computed, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../../components";
 import { EmptyState } from "../../../components/empty-state";
 import { ListSkeleton } from "../../../components/loading-skeleton";
@@ -26,6 +26,8 @@ import {
   SectionHeader,
   WarningLine,
 } from "../section";
+import { useMachineUsage } from "../machine-usage";
+import { addLocalDays, localDayKey } from "../../../usage";
 import { tokens } from "../setting-row";
 import { reachable } from "./listing";
 import { runtimeLogo } from "../../../components/runtime-logos";
@@ -212,7 +214,7 @@ function RuntimeDetail(props: {
   listing: RuntimeListing;
   machine: MachineView;
   runtime: AgentRuntimeInfo;
-  weekTokens: number | undefined;
+  weekUsage: string | undefined;
   phone: boolean;
 }) {
   const c = colors();
@@ -264,11 +266,11 @@ function RuntimeDetail(props: {
           />
         )}
       </If>
-      <If when={props.weekTokens}>
-        {(total) => (
+      <If when={props.weekUsage}>
+        {(summary) => (
           <Part title={uiText("runtimeModelUsage")}>
             <Label variant="small" tone="muted">
-              {uiText("runtimeWeekUsage", { usage: tokens(total()) })}
+              {summary()}
             </Label>
           </Part>
         )}
@@ -317,7 +319,7 @@ function RuntimeRow(props: {
   listing: RuntimeListing;
   machine: MachineView;
   runtime: AgentRuntimeInfo;
-  weekTokens: number | undefined;
+  weekUsage: string | undefined;
   phone: boolean;
 }) {
   const c = colors();
@@ -366,7 +368,7 @@ function RuntimeRow(props: {
           listing={props.listing}
           machine={props.machine}
           runtime={props.runtime}
-          weekTokens={props.weekTokens}
+          weekUsage={props.weekUsage}
           phone={props.phone}
         />
       </If>
@@ -378,7 +380,7 @@ function RuntimeRow(props: {
 function MachineRuntimes(props: {
   listing: RuntimeListing;
   machine: MachineView;
-  usage: ReadonlyMap<string, ProviderUsage> | undefined;
+  usage: ReadonlyMap<string, string>;
   phone: boolean;
 }) {
   const c = colors();
@@ -475,9 +477,7 @@ function MachineRuntimes(props: {
                     listing={props.listing}
                     machine={props.machine}
                     runtime={item()}
-                    weekTokens={
-                      props.usage?.get(item().id)?.windows["7d"].total
-                    }
+                    weekUsage={props.usage.get(item().id)}
                     phone={props.phone}
                   />
                 )}
@@ -495,25 +495,56 @@ function MachineRuntimes(props: {
  * first. An offline machine keeps its group. Management runs on the selected machine.
  */
 export function RuntimeList(props: {
+  machineId?: string;
   listing: RuntimeListing;
   phone: boolean;
 }) {
   const host = useHost();
   follow(() => "usage");
-  /** Each provider's usage; an external runtime's runs count under its id (`claude`, ...). */
-  const usage = () => {
-    const providers = host.section<readonly ProviderUsage[]>(
-      "usage",
-      "providers",
-    );
-    return providers === undefined
-      ? undefined
-      : new Map(providers.map((entry) => [entry.provider, entry]));
+  const hourly = useMachineUsage(() => props.machineId);
+  const usage = computed(() => {
+    const labels = new Map<string, string>();
+    if (!props.machineId) {
+      for (const entry of host.section<ProviderUsage[]>("usage", "providers") ??
+        []) {
+        const total = entry.windows["7d"].total;
+        if (total)
+          labels.set(
+            entry.provider,
+            uiText("runtimeWeekUsage", { usage: tokens(total) }),
+          );
+      }
+      return labels;
+    }
+    // Match the seven local calendar days shown in Usage for this host.
+    const today = localDayKey(Date.now());
+    const start = addLocalDays(today, -6);
+    const totals = new Map<string, number>();
+    for (const bucket of hourly() ?? []) {
+      const day = localDayKey(bucket.hour);
+      if (day >= start && day <= today)
+        totals.set(
+          bucket.provider,
+          (totals.get(bucket.provider) ?? 0) + bucket.total,
+        );
+    }
+    for (const [provider, total] of totals) {
+      labels.set(
+        provider,
+        uiText("runtimeHostWeekUsage", { usage: tokens(total) }),
+      );
+    }
+    return labels;
+  });
+  const machines = () => {
+    const all = props.listing.machines();
+    if (props.machineId)
+      return all.filter((machine) => machine.id === props.machineId);
+    return [
+      ...all.filter(reachable),
+      ...all.filter((machine) => !reachable(machine)),
+    ];
   };
-  const machines = () => [
-    ...props.listing.machines().filter(reachable),
-    ...props.listing.machines().filter((machine) => !reachable(machine)),
-  ];
   const load = useLoadState({ targets: () => ["machines"] });
   return (
     <>

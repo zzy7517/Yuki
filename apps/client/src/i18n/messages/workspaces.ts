@@ -3,6 +3,10 @@
  * is kept, what the last looks did, and taking one away by hand.
  */
 export const workspacesMessages = {
+  workspacesAllHostsHint: [
+    "Select All hosts to scan worktrees, manage cleanup rules or view history",
+    "切换到「全部主机」可扫描工作区、管理清理规则和查看历史",
+  ],
   workspacesRules: ["When a worktree goes", "工作区什么时候删"],
   workspacesList: ["Worktrees", "工作区列表"],
   cleanupHistory: ["View history", "查看历史"],

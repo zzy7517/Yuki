@@ -3,13 +3,14 @@ import type {
   UsageHourBucket,
   UsagePricingStatus,
 } from "@eta/client-contracts";
-import { mount, signal, View, windowSize } from "nsh";
+import { mount, signal, UrlScheme, View, windowSize } from "nsh";
 import type { Layout } from "../../src/components";
 import { Screen } from "../../src/components";
 
 function layoutOf(width: number): Layout {
   return width >= 1200 ? "desktop" : width >= 600 ? "tablet" : "phone";
 }
+import { Settings } from "../../src/pages/settings/settings";
 import { UsageSettings } from "../../src/pages/settings/usage";
 import { createHost, Host } from "../../src/services/host";
 
@@ -108,6 +109,10 @@ const initialHourly: UsageHourBucket[] = [
 
 function Fixture() {
   const host = createHost();
+  const variant = UrlScheme.url() ?? "";
+  const scoped = variant.includes("machines");
+  host.everConnected.set(true);
+  const noop = () => {};
   const calls = signal<string[]>([]);
   const customPrices = signal<CustomModelPrice[]>([]);
   const hourly = signal<UsageHourBucket[]>(initialHourly);
@@ -121,15 +126,45 @@ function Fixture() {
     host.state.update((state) => ({
       ...state,
       status: "open",
+      ops: variant.includes("runtime-mode")
+        ? ["agents.resolveRuntime"]
+        : state.ops,
       targets: {
         ...state.targets,
+        machines: {
+          version: 1,
+          revisions: {},
+          sections: {
+            list: [
+              {
+                id: "local",
+                name: "studio",
+                kind: "primary",
+                status: "online",
+              },
+              { id: "remote", name: "devbox", kind: "ssh", status: "offline" },
+            ],
+          },
+        },
         agents: {
           version: 1,
           revisions: {},
           sections: {
             list: [
-              { id: "ada", name: "Ada" },
-              { id: "bo", name: "Bo" },
+              {
+                id: "ada",
+                name: "Ada",
+                machineId: null,
+                runtime: "claude",
+                instructions: "",
+              },
+              {
+                id: "bo",
+                name: "Bo",
+                machineId: "remote",
+                runtime: "codex",
+                instructions: "",
+              },
             ],
           },
         },
@@ -138,11 +173,18 @@ function Fixture() {
           revisions: {},
           sections: {
             agents: [],
-            days: [],
+            days: variant.includes("legacy")
+              ? [
+                  {
+                    ...bucket(0, {}),
+                    day: new Date(now).toISOString().slice(0, 10),
+                  },
+                ]
+              : [],
             providers: [],
             models: [],
             routines: [],
-            hourly: hourly(),
+            ...(variant.includes("legacy") ? {} : { hourly: hourly() }),
             since: now - 25 * 86_400_000,
             customPrices: customPrices(),
             pricing,
@@ -205,7 +247,27 @@ function Fixture() {
     <Host.Provider value={host}>
       <Screen.Provider value={layout}>
         <View style={{ flex: 1 }}>
-          <UsageSettings phone={layout() === "phone"} />
+          <If
+            when={scoped}
+            else={<UsageSettings phone={layout() === "phone"} />}
+          >
+            <Settings
+              initial="Usage"
+              layout={layout()}
+              theme="light"
+              chatWidth="standard"
+              chatRail
+              paletteId="default"
+              onTheme={noop}
+              onPalette={noop}
+              onChatWidth={noop}
+              onChatRail={noop}
+              onFonts={noop}
+              onConnect={noop}
+              onTask={noop}
+              onClose={noop}
+            />
+          </If>
           <View testID="call-log" />
         </View>
       </Screen.Provider>

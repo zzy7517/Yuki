@@ -52,7 +52,7 @@ function statusMeta(
 
 /**
  * Per-host management panel for optional Rust build acceleration (huacnlee/cargo).
- * Used for both the local primary machine (`MachineDetail` / `Machines`) and each SSH host
+ * Used for both the local primary machine (`MachineDetail`) and each SSH host
  * (`SshDetailsDialog`), keeping each host strictly isolated.
  */
 export function RustAccelerationPanel(props: {
