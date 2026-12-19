@@ -50,7 +50,16 @@ const runner: GitRunner = {
     try {
       return { ok: true, stdout: git(cwd, ...args) };
     } catch (error) {
-      return { ok: false, why: "refused", said: String(error) };
+      return {
+        ok: false,
+        ...(error instanceof Error &&
+        "status" in error &&
+        typeof error.status === "number"
+          ? { exitCode: error.status }
+          : {}),
+        why: "refused",
+        said: String(error),
+      };
     }
   },
 };

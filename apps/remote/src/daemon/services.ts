@@ -255,6 +255,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
         return {
           ok: false,
           why: "refused",
+          ...(run.code === null ? {} : { exitCode: run.code }),
           said:
             run.stderr.trim() ||
             `git ${args.join(" ")} in ${cwd} answered ${run.code}`,

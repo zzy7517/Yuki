@@ -57,7 +57,12 @@ import { basename, dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
 import { taskNumberIn } from "./branches";
-import { failed, type GitRunner, isDirectory } from "./worktree";
+import {
+  failed,
+  type GitRunner,
+  isDirectory,
+  taskBranchExists,
+} from "./worktree";
 
 const run = promisify(execFile);
 
@@ -244,12 +249,11 @@ async function baseThere(
   const base = baseOf(input, checkout);
   if (base === null || checkout === undefined) return base;
   if (taskNumberIn(base) === undefined) return base;
-  const there = await runner.ask(
-    ["show-ref", "--verify", "--quiet", `refs/heads/${base}`],
-    checkout,
-    `could not read the worktree's base (show-ref --verify --quiet refs/heads/${base})`,
-  );
-  return there.ok ? base : "HEAD";
+  try {
+    return (await taskBranchExists(runner, checkout, base)) ? base : "HEAD";
+  } catch {
+    return null;
+  }
 }
 
 /**

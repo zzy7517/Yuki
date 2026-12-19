@@ -87,6 +87,11 @@ function runnerOf(build: Build, program = "git"): GitRunner {
         const failure = error as NodeJS.ErrnoException & { stderr?: string };
         return {
           ok: false,
+          ...(error instanceof Error &&
+          "code" in error &&
+          typeof error.code === "number"
+            ? { exitCode: error.code }
+            : {}),
           why: failure.code === "ENOENT" ? "missing" : "refused",
           said:
             failure.code === "ENOENT"
@@ -660,4 +665,38 @@ describe("the worktrees no task claims", () => {
     await removeDeadWorktree(root, nested);
     expect(readdirSync(join(root, "p1"))).toEqual([]);
   });
+});
+
+it("does not replace the dependency with HEAD after a lookup timeout", async () => {
+  const dir = scratch();
+  const { project, work } = projectWithWorktree(dir);
+  writeFileSync(join(work, "dep"), "not in main");
+  git(work, "add", "dep");
+  git(work, "commit", "-qm", "add dep");
+  const runner = runnerOf("host");
+  const delayed: GitRunner = {
+    build: runner.build,
+    ask: async (args, cwd, what) =>
+      args[0] === "show-ref" && args.includes("refs/heads/yuki/task-1")
+        ? { ok: false, why: "timeout", said: "test timeout" }
+        : runner.ask(args, cwd, what),
+  };
+  expect(
+    (
+      await inspectWorktree(delayed, {
+        path: work,
+        projectPath: project,
+        base: "yuki/task-1",
+      })
+    ).ahead,
+  ).toBeNull();
+  await expect(
+    prepareWorktree(delayed, {
+      projectPath: project,
+      projectId: "alpha",
+      root: join(dir, "worktrees"),
+      number: 2,
+      base: "yuki/task-1",
+    }),
+  ).rejects.toThrow();
 });
