@@ -45,6 +45,7 @@ import {
   View,
   windowSize,
 } from "nsh";
+import { focus } from "nsh/base";
 import { useFocusArea } from "../../app/focus-areas";
 
 import {
@@ -100,6 +101,7 @@ import { deliveries } from "./outbox";
 import { addressedIn, type Addressing } from "./addressing";
 
 interface ComposerProps {
+  autoFocus?: boolean;
   agentPicker?: "leader" | "project" | "chat" | undefined;
   draft?: ReturnType<typeof openComposerDraft>;
   id: string;
@@ -380,8 +382,10 @@ function ComposerBody(
     focus: () => editor.focus(),
     focused: () => editor.focused(),
   });
-  // A chat opened again with a draft in it takes the keyboard, to go on writing.
+  // Choose the initial caret before mounting. A later refresh must not move it.
   const resume = untracked(() => !isBlankDoc(editor.doc())) && !blocked();
+  const startWriting = props.autoFocus && !blocked();
+  if (startWriting && resume) editor.session.run(focus("end"));
 
   const text = computed(() => {
     editor.revision();
@@ -1270,7 +1274,7 @@ function ComposerBody(
             label={uiText("message")}
             placeholder={uiText("messageWithCount", { name: props.name })}
             editable={!props.blocked && !offline()}
-            autoFocus={resume}
+            autoFocus={resume || startWriting}
             maxHeight={
               // Of the screen above the keyboard while it is up.
               (windowSize().height - keyboardFrame().height) * 0.4

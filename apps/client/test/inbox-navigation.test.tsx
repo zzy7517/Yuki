@@ -108,6 +108,22 @@ test("on a desktop with the sidebar expanded a sidebar row opens the task page, 
   );
 });
 
+test("desktop task input takes the first key and resumes at the end of its own draft", async () => {
+  const app = await window(1440, 900, "default", "web");
+  const input = "id:task-chat >> id:eta-editor";
+  // type() and compose() focus their target, masking a lost first keystroke.
+  for (const [row, key, expected] of [
+    [rowA, "a", "a"],
+    [rowB, "b", "b"],
+    [rowA, "c", "ac"],
+  ] as const) {
+    await app.press(`id:desktop-sidebar >> ${row}`);
+    await app.waitFor(input);
+    await app.keyboard.press(key);
+    expect(app.texts()).toContain(expected);
+  }
+});
+
 test("Back from desktop settings returns to the open task", async () => {
   const app = await window(1440, 900, "default", "web");
   await app.press(`id:desktop-sidebar >> ${rowA}`);
