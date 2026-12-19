@@ -1,5 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type {
   ConversationResults,
@@ -20,7 +26,9 @@ interface Pending {
   id: string;
   scope: string;
 }
+type KeyFile = "everos.key" | "everos.key.next";
 interface Configuration {
+  keyFile: KeyFile | null;
   revision: number;
   enabled: boolean;
   provider: MemorySettings["provider"];
@@ -66,7 +74,6 @@ export function preferenceText(text: string): boolean {
 // current owner before exporting any text, including after a restart.
 export class LeaderMemory {
   readonly #deps: Dependencies;
-  readonly #keyPath: string;
   #config: Configuration;
   #key: string;
   #queue: Pending[];
@@ -80,14 +87,21 @@ export class LeaderMemory {
 
   constructor(deps: Dependencies) {
     this.#deps = deps;
-    this.#keyPath = join(deps.dir, "everos.key");
-    this.#key = secret(this.#keyPath);
     const stored = deps.settings.get(SETTINGS);
     const raw = objectValue(stored) ? stored : {};
     const agentId = typeof raw.agentId === "string" ? raw.agentId : null;
     const owner =
       typeof raw.owner === "string" && raw.owner.length > 0 ? raw.owner : null;
+    // Older settings used everos.key exclusively. Never select a file just because it exists.
+    const keyFile =
+      raw.keyFile === undefined && owner !== null
+        ? "everos.key"
+        : raw.keyFile === "everos.key" || raw.keyFile === "everos.key.next"
+          ? raw.keyFile
+          : null;
+    this.#key = keyFile ? secret(join(deps.dir, keyFile)) : "";
     this.#config = {
+      keyFile,
       revision:
         typeof raw.revision === "number" && Number.isSafeInteger(raw.revision)
           ? raw.revision
@@ -149,24 +163,41 @@ export class LeaderMemory {
     ) {
       throw new Error("Choose a memory runtime or enter the service key first");
     }
+    // Write the inactive slot first. The transaction selects the key and its
+    // queue together, even when a crash leaves both files on disk.
+    const previous = this.#config.keyFile;
+    const keyFile: KeyFile | null =
+      key === this.#key
+        ? previous
+        : !key
+          ? null
+          : previous === "everos.key"
+            ? "everos.key.next"
+            : "everos.key";
     const config = {
       ...this.#config,
+      keyFile,
       enabled,
       provider,
       agentId,
       revision: this.#config.revision + 1,
     };
-    if (key !== this.#key) {
-      const temp = `${this.#keyPath}.${randomUUID()}`;
-      writeFileSync(temp, key, { mode: 0o600, flag: "wx" });
-      renameSync(temp, this.#keyPath);
+    if (keyFile && keyFile !== previous) {
+      const path = join(this.#deps.dir, keyFile);
+      const temp = path + "." + randomUUID();
+      writeFileSync(temp, key, { mode: 0o600, flag: "wx", flush: true });
+      renameSync(temp, path);
     }
-    this.#deps.settings.transaction(() => {
-      this.#deps.settings.set(SETTINGS, config);
-      if (changed) {
-        this.#deps.settings.set(PENDING, []);
-      }
-    });
+    try {
+      this.#deps.settings.transaction(() => {
+        this.#deps.settings.set(SETTINGS, config);
+        if (changed) this.#deps.settings.set(PENDING, []);
+      });
+    } catch (error) {
+      if (keyFile && keyFile !== previous) this.#discardKey(keyFile);
+      throw error;
+    }
+    if (previous && previous !== keyFile) this.#discardKey(previous);
     if (changed) {
       this.#queue = [];
     }
@@ -178,6 +209,14 @@ export class LeaderMemory {
     this.#schedule();
     this.#deps.changed();
     return this.view();
+  }
+
+  #discardKey(file: KeyFile): void {
+    try {
+      rmSync(join(this.#deps.dir, file), { force: true });
+    } catch {
+      // Inactive files cannot be read by this configuration.
+    }
   }
 
   async test(
