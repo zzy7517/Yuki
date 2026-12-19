@@ -79,6 +79,37 @@ const claudeTitle = (title: string) => ({
 });
 
 describe("following a session in the chat list", () => {
+  it("skips the configured naming agent when the runtime names the chat", async () => {
+    const p = puppet("claude");
+    const launch = vi.spyOn(p.runtime, "session");
+    const one = await World.start({ runtimes: registryOf(p.runtime) });
+    try {
+      const { agent, conversation } = await one.chat();
+      await one.call("conversations", "setSettings", { agentId: agent.id });
+      p.play((emit, send) => {
+        send(claudeTitle("Native name"));
+        emit({ kind: "text_delta", text: "Done", messageId: "one" });
+        emit({ kind: "turn_ended", outcome: { kind: "completed" } });
+      });
+      const sent = await one.send({
+        conversationId: conversation.id,
+        text: "Find the bug",
+      });
+      await one.settled(conversation.id, sent.replies[0]!.id, "done");
+      expect(
+        one.conversations().find((item) => item.id === conversation.id)?.name,
+      ).toBe("Native name");
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect(
+        one.host.store.value(
+          "SELECT count(*) FROM session WHERE purpose = 'naming'",
+        ),
+      ).toBe(0);
+    } finally {
+      await one.stop();
+    }
+  });
+
   it("shows a fallback before the title, tracks changes after the turn, and respects a rename", async () => {
     const p = puppet("claude");
     const launch = vi.spyOn(p.runtime, "session");
@@ -100,7 +131,7 @@ describe("following a session in the chat list", () => {
         conversationId: id,
         text: "Fix the login bug",
       });
-      await one.settled(id, sent.message.id, "done");
+      await one.settled(id, sent.replies[0]!.id, "done");
       expect(chat()).toMatchObject({
         name: "Fix the login bug",
         nameSource: "derived",
@@ -173,7 +204,7 @@ describe("following a session in the chat list", () => {
         conversationId: id,
         text: "First message",
       });
-      await one.settled(id, sent.message.id, "done");
+      await one.settled(id, sent.replies[0]!.id, "done");
       expect(one.conversations().find((c) => c.id === id)?.name).toBe(
         "Existing thread",
       );
@@ -207,7 +238,7 @@ describe("following a session in the chat list", () => {
         emit({ kind: "turn_ended", outcome: { kind: "completed" } });
       });
       const sent = await one.send({ conversationId: topic.id, text: "Hi" });
-      await one.settled(topic.id, sent.message.id, "done");
+      await one.settled(topic.id, sent.replies[0]!.id, "done");
       await until(
         () =>
           one.conversations().find((c) => c.id === topic.id)?.name ===
@@ -235,7 +266,7 @@ describe("following a session in the chat list", () => {
           conversationId: conversation.id,
           text: "First message",
         });
-        await one.settled(conversation.id, sent.message.id, "done");
+        await one.settled(conversation.id, sent.replies[0]!.id, "done");
         expect(
           one.conversations().find((c) => c.id === conversation.id)?.name,
         ).toBe(mode === "off" ? conversation.name : "First message");

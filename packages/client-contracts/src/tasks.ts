@@ -366,6 +366,8 @@ export interface TaskRunView {
   machineId: string | null;
   /** The session it works in (`sessions.<id>` is its live transcript); null until it has started. */
   sessionId: string | null;
+  /** Runtime title or generated fallback for this run's session, absent on older hosts or until named. */
+  sessionTitle?: string;
   /**
    * The run whose session this one carries on, when it was woken by a comment instead of opening a
    * session of its own. Two runs with one session read as one line of work: the second knows what

@@ -70,6 +70,9 @@ export function TaskChatLayout(props: {
       .projects()
       .find((p) => p.id === task.projectId && p.kind === "project");
   };
+  // A rerun starts unnamed. Never borrow a previous run's or a reviewer's title.
+  const sessionTitle = () =>
+    state.task()?.runs.findLast((run) => run.agentId === null)?.sessionTitle;
   const header = () => (
     <View
       testID="task-chat-context"
@@ -91,6 +94,7 @@ export function TaskChatLayout(props: {
             </If>
             <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
               {state.executor()?.name}
+              <If when={sessionTitle()}>{(title) => ` · ${title()}`}</If>
             </Label>
           </>
         }

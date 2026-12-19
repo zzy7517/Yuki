@@ -191,6 +191,30 @@ describe("a chat named through an agent", () => {
     }
   });
 
+  it("asks once after a completed turn without a session title", async () => {
+    const model = claude("Fallback title");
+    const one = await World.start({ runtimes: registryOf(model.runtime) });
+    try {
+      const { agent, conversation } = await one.chat();
+      await one.call("conversations", "setSettings", {
+        mode: "session",
+        agentId: agent.id,
+      });
+      for (const text of ["Fix the login bug", "More context"]) {
+        const sent = await one.send({ conversationId: conversation.id, text });
+        await one.settled(conversation.id, sent.replies[0]!.id, "done");
+        await until(
+          () => nameOf(one, conversation.id) === "Fallback title",
+          "fallback title",
+        );
+      }
+      expect(model.asked).toHaveLength(1);
+      expect(model.asked[0]).toContain("Fix the login bug");
+    } finally {
+      await one.stop();
+    }
+  });
+
   it("keeps the derived title when the agent fails, and says so once", async () => {
     const asked: string[] = [];
     const failing = runtimeOf("claude", (turn) => {

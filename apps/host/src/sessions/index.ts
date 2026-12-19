@@ -88,6 +88,7 @@ import { aggregateSessionUsage } from "../usage/aggregate";
 import { PriceCatalog } from "../usage/pricing";
 import { NativeChildren } from "./native-children";
 import { Children } from "./children";
+import { cleanSessionTitle } from "../conversations/naming";
 import { sessionTitle } from "./title";
 import { restored, SessionContext, type ContextSaved } from "./context";
 import {
@@ -140,6 +141,7 @@ const NOTHING_TO_STOP: ReadonlySet<string> = new Set([
 export type SessionPurpose = "chat" | "task" | "naming";
 
 interface SessionTitles {
+  afterTurn(record: SessionRecord, runId: string | null): Promise<void>;
   followsSession(record: SessionRecord): boolean;
   fromSession(record: SessionRecord, title: string): void;
 }
@@ -821,10 +823,7 @@ export class Live {
     // events oar read out of them (observers hear a record in the order they came). An instance
     // of an agent's context in a project is titled too: the title names the chat of the turn the
     // runtime titled it in (`Titles.chatOf`), not whichever chat was open first.
-    const onTitle =
-      record.purpose === "chat" && record.taskId === null
-        ? options.onTitle
-        : undefined;
+    const onTitle = record.purpose === "chat" ? options.onTitle : undefined;
     // An open/resume reply may be the only frame with a title. With no cursor oar
     // only delivers future frames. Keep the separate event stream at its existing position.
     const frameCursor =
@@ -2955,7 +2954,7 @@ export class Sessions {
       onChange: (open) => this.#changed(open.record.id),
       onIdle: (open) => void this.#letGo(open),
       onContext: (open, saved) => this.#saveContext(open.record, saved),
-      onTitle: this.#titles?.fromSession.bind(this.#titles),
+      onTitle: this.#onTitle,
       skipBefore: record.remoteSeq ?? -1,
       // The turn is begun before the replay, as one still going there is, so that what it said
       // from where the transcript stood is folded into it and not passed over.
@@ -3813,7 +3812,7 @@ export class Sessions {
       onChange: (open) => this.#changed(open.record.id),
       onIdle: (open) => void this.#letGo(open),
       onContext: (open, saved) => this.#saveContext(open.record, saved),
-      onTitle: this.#titles?.fromSession.bind(this.#titles),
+      onTitle: this.#onTitle,
       tools,
       remote: remote !== null,
       images: options.images,
@@ -3902,7 +3901,9 @@ export class Sessions {
       (record.nativeId === null || !keeps);
     // Supplying a name can suppress automatic titles or echo our own label on resume.
     const label =
-      refused.name === undefined && !this.#titles?.followsSession(record)
+      refused.name === undefined &&
+      record.taskId === null &&
+      !this.#titles?.followsSession(record)
         ? sessionName(name)
         : undefined;
     // Resolve local Rust acceleration activation up front; remote sessions resolve on the SSH host.
@@ -4347,6 +4348,13 @@ export class Sessions {
             turn.fold.id + ":%",
           );
         }
+        if (record.purpose === "chat" && end.status === "completed") {
+          void this.#titles
+            ?.afterTurn(record, turn.taskRunId)
+            .catch((error) =>
+              this.#warn(`[naming] fallback failed: ${messageOf(error)}`),
+            );
+        }
         await this.reconcile(record, turn.taskRunId, remote, live.session);
       },
     };
@@ -4560,6 +4568,56 @@ export class Sessions {
     this.#shown.get(sessionId)?.();
     this.#shown.delete(sessionId);
     this.#tasksOf.delete(sessionId);
+  }
+
+  // Task runs can share a session. Keep its name on that session, never on the task.
+  readonly #onTitle = (record: SessionRecord, raw: string): void => {
+    if (record.taskId === null) {
+      this.#titles?.fromSession(record, raw);
+      return;
+    }
+    // A resumed session can echo the label older hosts supplied.
+    if (
+      raw.startsWith("#") &&
+      raw ===
+        this.#store.value(
+          "SELECT name FROM conversation WHERE id = ?",
+          record.conversationId,
+        )
+    )
+      return;
+    const title = cleanSessionTitle(raw);
+    if (!title) return;
+    this.setTaskSessionTitle(record, title, "session");
+  };
+
+  /** Claim the one paid attempt for an unnamed executor session, even across continuations. */
+  claimTaskTitle(id: string, runId: string): boolean {
+    return (
+      this.#store.run(
+        `UPDATE session SET title_attempted = 1
+       WHERE id = ? AND retired = 0 AND session_title IS NULL AND title_attempted = 0
+         AND EXISTS (SELECT 1 FROM task_run WHERE id = ? AND session_id = session.id AND agent_id IS NULL)`,
+        id,
+        runId,
+      ).changes > 0
+    );
+  }
+
+  setTaskSessionTitle(
+    record: SessionRecord,
+    title: string,
+    source: "session" | "model",
+  ): void {
+    const { changes } = this.#store.run(
+      `UPDATE session SET session_title = ? WHERE id = ? AND retired = 0 AND session_title IS NOT ?
+       AND (session_title IS NULL OR ? = 'session')`,
+      title,
+      record.id,
+      title,
+      source,
+    );
+    if (changes) this.#wire.push(`tasks.${record.taskId}`);
   }
 
   #changed(sessionId: string): void {

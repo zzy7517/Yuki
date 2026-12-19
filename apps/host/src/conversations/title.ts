@@ -211,6 +211,38 @@ export class ChatTitles {
     );
   }
 
+  /** Give native titles the whole turn. A later notification still wins over a paid answer. */
+  async afterTurn(record: SessionRecord, runId: string | null): Promise<void> {
+    const naming = namingSettings(this.#settings);
+    if (
+      naming.mode !== "session" ||
+      !naming.agentId ||
+      this.#sessions.requestOf(record) !== null
+    )
+      return;
+    const id = ChatTitles.chatOf(record);
+    if (!id) return;
+    if (record.taskId === null) {
+      if (this.followsSession(record)) await this.#refine(id, "session");
+      return;
+    }
+    if (!runId) return;
+    const agent = this.#agents.get(naming.agentId);
+    if (!agent) return;
+    const first = this.#timeline.firstUserMessage(id);
+    const words = first && messageWords(first).trim();
+    if (!words || !this.#sessions.claimTaskTitle(record.id, runId)) return;
+    const result = await this.#tidy(agent, id, words);
+    if (result.kind !== "title") {
+      this.#warn(
+        `[naming] task session kept its label: ${result.kind === "failed" ? result.why : "empty title"}`,
+      );
+      return;
+    }
+    if (namingSettings(this.#settings).mode === "session")
+      this.#sessions.setTaskSessionTitle(record, result.title, "model");
+  }
+
   fromSession(record: SessionRecord, raw: string): void {
     // A turn woken for a request of another agent answers as a chat of the project, and its
     // tools act for it; a title its runtime gives is not that chat's name to take.
@@ -335,14 +367,17 @@ export class ChatTitles {
   }
 
   /**
-   * The one tidy a chat gets, when an agent was chosen for it (`mode: "refined"`): the agent is
+   * The one tidy a chat gets, either immediately or after a turn without a title: the agent is
    * asked for a title in a session of its own, and the title replaces the derived one only while
    * the chat still reads as it did when it was asked. A failure of any kind leaves the derived
    * title, says so in the log, and is not asked again.
    */
-  async #refine(conversationId: string): Promise<void> {
+  async #refine(
+    conversationId: string,
+    mode: "refined" | "session" = "refined",
+  ): Promise<void> {
     const naming = namingSettings(this.#settings);
-    if (naming.mode !== "refined" || naming.agentId === null) return;
+    if (naming.mode !== mode || naming.agentId === null) return;
     const conversation = this.#conversations.get(conversationId);
     if (conversation === undefined || conversation.kind !== "group") return;
     // One tidy a chat: what was tried is kept, whether it answered or not.
@@ -380,6 +415,7 @@ export class ChatTitles {
       );
       return;
     }
+    if (namingSettings(this.#settings).mode !== mode) return;
     const written = this.#conversations.setRefinedTitle(
       conversationId,
       observed,
