@@ -25,7 +25,7 @@ index e9aa5738009fdf1d1d5e2d8444cd9f69440a3076..3db019bf1ceff34095298530b5842b9d
      const unsupported = (options.disallowedTools ?? []).filter((name) => !/^mcp__[\w]+__.+$/u.test(name));
      if (unsupported.length > 0) {
          throw new UnsupportedOptionError("disallowedTools", `codex only filters MCP tools qualified as mcp__server__tool; built-in or unqualified names have no native deny channel: ${JSON.stringify(unsupported)}`);
-@@ -14,6 +15,20 @@ export function validateCodexToolDenials(options) {
+@@ -14,6 +15,24 @@ export function validateCodexToolDenials(options) {
  export function codexToolDenialsConfig(options, effective) {
      validateCodexToolDenials(options);
      const configured = asRecord(effective.mcp_servers) ?? {};
@@ -41,7 +41,11 @@ index e9aa5738009fdf1d1d5e2d8444cd9f69440a3076..3db019bf1ceff34095298530b5842b9d
 +        if (!disabled.includes("shell_tool") || disabled.some(key => effective.features?.[key] !== false)) {
 +            throw new UnsupportedOptionError("launchArgs", "Codex did not confirm Leader tool restrictions");
 +        }
-+        return Object.fromEntries(Object.keys(configured).map(name => [name, { enabled: false }]));
++        // Read-only Codex cannot prompt under "never". Trust only the host bridge
++        // after ruling out an inherited server with the same name.
++        const overrides = Object.fromEntries(Object.keys(configured).map(name => [name, { enabled: false }]));
++        if (options.mcpServers?.length === 1) overrides.yuki = { default_tools_approval_mode: "approve" };
++        return overrides;
 +    }
      const servers = [...new Set([...Object.keys(configured), ...(options.mcpServers ?? []).map((server) => server.name)])];
      const groups = new Map();

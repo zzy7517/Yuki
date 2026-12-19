@@ -1003,6 +1003,8 @@ function stale(dist: string, root: string): boolean {
     let most = 0;
     let entries;
     try {
+      const info = statSync(dir);
+      if (info.isFile()) return info.mtimeMs;
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
       return 0;
@@ -1010,7 +1012,7 @@ function stale(dist: string, root: string): boolean {
     for (const entry of entries) {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) most = Math.max(most, newest(path));
-      else if (/\.(ts|mts|cjs|mjs|json)$/.test(entry.name)) {
+      else if (/\.(ts|mts|cjs|mjs|json|patch)$/.test(entry.name)) {
         try {
           most = Math.max(most, statSync(path).mtimeMs);
         } catch {
@@ -1023,6 +1025,9 @@ function stale(dist: string, root: string): boolean {
   for (const part of [
     "apps/remote/src",
     "apps/remote/package.json",
+    "patches",
+    "pnpm-lock.yaml",
+    "packages/runtimes/src",
     "scripts/remote.mjs",
     "packages/reposcan/src",
     "packages/places/src",
