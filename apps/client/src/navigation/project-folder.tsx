@@ -53,7 +53,7 @@ export function RunningChats(props: { count?: number }) {
   );
 }
 
-/** The fold's arrow, a target of its own: the name beside it opens the chat, not the fold. */
+/** The arrow stays separate from the draggable name. */
 function FoldArrow(props: {
   phone?: boolean;
   open: boolean;
@@ -90,29 +90,17 @@ function FoldArrow(props: {
   );
 }
 
-/**
- * A project's row in the sidebar. On this host's version it is the project's main chat: the
- * fold's arrow, the name (which opens the chat), "+" (a new topic, made at once) and "…" (the
- * project) are each their own target, and the row carries the main chat's selected state and
- * unread. On an older host, and for the free chats' folder, the row is a heading that folds.
- */
+/** With a LEAD row, the project name only folds the tree. Other main chats keep their entry here. */
 export function ProjectHeading(props: {
   folder: ChatFolder;
   open: boolean;
-  selected: string;
-  /** The project whose main chat is open and has no chat yet (the Leader version). */
-  project?: string;
-  /** This host has the main chat: the row is it. */
+  selected: boolean;
   asChat: boolean;
   hasTopics: boolean;
   /** Modern desktop projects with a dedicated LEAD row. */
   work?: BoardTaskView[];
   direct?: boolean;
   phone?: boolean;
-  /** The main chat's id, once the project has one: the row is selected while that chat is open,
-   * or while the project's main chat is open before it has a chat (`project`). A topic of the
-   * project open, the row is not: the topic's own row is. */
-  main?: string;
   /** How many of the folder's chats have someone at work. */
   running: number;
   /** Whether the main chat itself has someone at work. */
@@ -128,13 +116,7 @@ export function ProjectHeading(props: {
   const id = () => props.folder.id;
   const free = () => id() === freeChats;
   const live = () => !free() && props.asChat;
-  // The pending main chat's project (`project`; "" while none is, which is the free folder's id).
-  const pending = () => !!props.project && props.project === id();
-  const current = () =>
-    live()
-      ? pending() || (props.main !== undefined && props.selected === props.main)
-      : props.folder.chats.some((chat) => chat.id === props.selected) ||
-        pending();
+  const opensChat = () => live() && !props.work;
   const draggable = () => canHover && !free();
   const held = props.drag.gesture(id());
   const topicLabel = () =>
@@ -147,10 +129,17 @@ export function ProjectHeading(props: {
       ref={(node) => props.drag.register(id(), node)}
       role="button"
       accessibilityLabel={props.folder.name}
+      accessibilityHint={
+        props.work
+          ? uiText(props.open ? "chatFoldProject" : "chatExpandProject", {
+              project: props.folder.name,
+            })
+          : undefined
+      }
       accessibilityState={
-        live()
-          ? { selected: current() }
-          : { expanded: props.open, selected: current() }
+        opensChat()
+          ? { selected: props.selected }
+          : { expanded: props.open, selected: props.selected }
       }
       tooltip={hint(
         props.direct
@@ -158,7 +147,7 @@ export function ProjectHeading(props: {
           : props.folder.project?.display,
         c,
       )}
-      onPress={live() ? () => props.onOpenProject?.(id()) : fold}
+      onPress={opensChat() ? () => props.onOpenProject?.(id()) : fold}
       onPressDown={held.onPressDown}
       onPanStart={draggable() ? held.onPanStart : undefined}
       onPanEnd={draggable() ? held.onPanEnd : undefined}
@@ -180,19 +169,21 @@ export function ProjectHeading(props: {
         <NavIcon
           name={free() ? "chat" : "folder"}
           size={icon.md}
-          tone={current() ? "ink" : "muted"}
+          tone={props.selected ? "ink" : "muted"}
         />
       </If>
       <Label
         variant={props.work ? "body" : "small"}
         weight={
-          props.work && (props.open || current() || props.work.length)
+          props.work && (props.open || props.selected || props.work.length)
             ? weight.strong
-            : current()
+            : props.selected
               ? weight.medium
               : weight.regular
         }
-        tone={props.work || current() || props.unread > 0 ? "ink" : "mutedInk"}
+        tone={
+          props.work || props.selected || props.unread > 0 ? "ink" : "mutedInk"
+        }
         lines={1}
         style={{ flex: 1, minWidth: 0 }}
       >
@@ -213,7 +204,12 @@ export function ProjectHeading(props: {
   const hovered = signal(false);
   const focused = signal(false);
   const showCreate = () =>
-    !live() || !canHover || touchScreen || current() || hovered() || focused();
+    !live() ||
+    !canHover ||
+    touchScreen ||
+    props.selected ||
+    hovered() ||
+    focused();
   const topic = () => (
     <Button
       label={topicLabel()}
@@ -257,7 +253,7 @@ export function ProjectHeading(props: {
                 : space[8] - (control.sm - icon.sm) / 2,
               borderRadius: radius.md,
             }),
-        backgroundColor: current()
+        backgroundColor: props.selected
           ? c().selected
           : canHover && hovered()
             ? c().selectedSoft
@@ -321,7 +317,8 @@ export function ProjectHeading(props: {
           <ProjectWorkSummary
             projectId={id()}
             tasks={tasks()}
-            runningChats={props.open ? 0 : props.running}
+            folded={!props.open}
+            runningChats={props.running}
           />
         )}
       </If>

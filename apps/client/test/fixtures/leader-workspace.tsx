@@ -632,7 +632,11 @@ function Fixture(props: { skin: PaletteId }) {
             },
             task("duo", 483, "Review B", "free-ada", "duo"),
           ]
-        : tasks,
+        : address.includes("two-running")
+          ? tasks
+              .filter((t) => t.id === "task-main" || t.id === "task-topic")
+              .map((t) => ({ ...t, runStatus: "running" as const }))
+          : tasks,
   );
   let quota = withUsage ? allowances(primary, false, false) : undefined;
   const sync = () =>
