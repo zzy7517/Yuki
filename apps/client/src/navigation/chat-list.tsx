@@ -172,7 +172,7 @@ export interface ChatListProps {
   onPalette: () => void;
   /** The project whose main chat is open and has no chat yet (the Leader version). */
   project?: string;
-  /** A project's name pressed: its main chat opens (the Leader version's host). */
+  /** Open the project's main chat, including the page before its first message. */
   onOpenProject?: (projectId: string) => void;
   /** The project's settings, from its row's menu. */
   onManageProject?: (projectId: string) => void;
@@ -212,8 +212,7 @@ export function ChatList(
     () => new Map(host.projects().map((project) => [project.id, project])),
   );
   /**
-   * This host has the Leader: a project's row is its main chat, and the chats under it are the
-   * other topics. An older host lists every chat under its project, as before.
+   * Leader hosts give the main chat a dedicated entry. Older hosts list all chats as topics.
    */
   const asChat = () => hasLeader(host);
   const direct = () => hasProjectChats(host);
@@ -718,16 +717,18 @@ export function ChatList(
       </>
     );
   };
-  /**
-   * The projects, each a row with the other topics of it under it. On this host's version the
-   * row is the project's main chat (its selected state and unread are the main chat's) and the
-   * main chat is not listed again under it; an older host lists every chat of the project.
-   */
+  /** The main chat belongs to the dedicated LEAD row where present, otherwise the heading. */
   const projectTree = () => (
     <Each of={folders()} key={(folder) => folder.id}>
       {(folder) => {
         const chats = () => folder().chats;
         const main = () => mainOf(folder());
+        const pending = () => !!props.project && props.project === folder().id;
+        const mainSelected = () => pending() || main()?.id === props.selected;
+        const headingSelected = () =>
+          asChat() && folder().id !== freeChats
+            ? !showProjectWork(folder()) && mainSelected()
+            : pending() || chats().some((chat) => chat.id === props.selected);
         const byAgent = () => direct() && !!folder().project;
         const tasks = () => projectTasks().get(folder().id) ?? [];
         const topics = () =>
@@ -747,8 +748,7 @@ export function ChatList(
             <ProjectHeading
               folder={folder()}
               open={folderOpen(folder().id)}
-              selected={props.selected}
-              project={props.project}
+              selected={headingSelected()}
               asChat={asChat()}
               direct={byAgent()}
               work={showProjectWork(folder()) ? tasks() : undefined}
@@ -758,7 +758,6 @@ export function ChatList(
                 contacts(folder()).length > 0 ||
                 hasWork(folder())
               }
-              main={main()?.id}
               running={working()}
               mainRunning={main() ? running(main()!) : false}
               unread={unread()}
@@ -777,6 +776,8 @@ export function ChatList(
                       memberWorking(person.status),
                     )
                   }
+                  selected={mainSelected() && !props.selectedTask}
+                  onOpenChat={() => props.onOpenProject?.(folder().id)}
                   selectedTask={props.selectedTask}
                   onOpenTask={(id) => props.onOpenTask?.(id)}
                 />
