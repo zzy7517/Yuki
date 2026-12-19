@@ -13,7 +13,8 @@ import {
 import { useText } from "../../i18n";
 import { Button, Card, Icon, Label } from "../../ui";
 
-const previewHeight = 104;
+const minTileWidth = 168;
+const maxTileWidth = 224;
 const tileWidth = "33.333%";
 const phoneTileWidth = "50%";
 const sidebarWidth = "28%";
@@ -30,7 +31,8 @@ function ThemeWindow(props: { id: PaletteId; mode: "light" | "dark" }) {
       testID="theme-preview"
       accessibilityElementsHidden
       style={{
-        height: previewHeight,
+        width: "100%",
+        aspectRatio: "16 / 10",
         overflow: "hidden",
         backgroundColor: c().canvas,
         borderRadius: radius.sm,
@@ -168,6 +170,8 @@ export function ThemeTile(props: {
     <View
       style={{
         width: props.phone ? phoneTileWidth : tileWidth,
+        minWidth: props.phone ? undefined : minTileWidth,
+        maxWidth: maxTileWidth,
         padding: space[4],
       }}
     >

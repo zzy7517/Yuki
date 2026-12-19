@@ -274,3 +274,16 @@ test("the page says the same in Chinese, and on a phone", async () => {
   await app.press("label:浅色");
   await app.waitFor("text:Chosen: light default");
 });
+
+test("phone theme previews fit two across and keep imported themes aligned", async () => {
+  const app = await page({ phone: "1", [storeKey]: JSON.stringify(own) });
+  await app.waitFor("label:Harbor");
+  const mono = app.layout("label:Mono >> id:theme-preview")!;
+  const harbor = app.layout("label:Harbor >> id:theme-preview")!;
+  expect(mono.y).toBe(harbor.y);
+  expect(mono.x + mono.width).toBeLessThan(harbor.x);
+  expect(harbor.clipped).toBe(false);
+  expect(harbor.height).toBe(mono.height);
+  expect(Math.abs(mono.height - (mono.width * 10) / 16)).toBeLessThan(1);
+  app.dispose();
+});

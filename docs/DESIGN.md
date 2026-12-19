@@ -132,7 +132,7 @@ Yuki 是一个多智能体工作台。界面的形状由这几件事决定，不
 - **按主题支持的模式验收。** 通用界面要在默认主题下检查亮暗两套，单色模式主题只验它提供的那套；「复用了已有的颜色」不等于「两套都验过」。
 - **底色和状态色分开。** 黑白主题的页面、侧栏和边框用中性灰，四种状态色的含义不变。
 
-**主题**（[`components/palettes.ts`](../apps/client/src/components/palettes.ts)）：内置主题只有黑白（`default`），可选跟随系统、浅色或深色。外观页先显示黑白，再显示用户导入的主题。预览按实际可用的模式绘制标题栏、侧栏、聊天区和输入框。单模式主题只显示支持的模式，切回双模式时恢复原偏好。换主题只改配色，组件共用同一套布局、内容和交互。聊天列表的分组和顺序见 [chat-list-skins.test.tsx](../apps/client/test/chat-list-skins.test.tsx)。
+**主题**（[`components/palettes.ts`](../apps/client/src/components/palettes.ts)）：内置主题只有黑白（`default`），可选跟随系统、浅色或深色。外观页先显示黑白，再显示用户导入的主题。[主题预览](../apps/client/src/pages/settings/theme-preview.tsx)按实际可用的模式绘制标题栏、侧栏、聊天区和输入框。预览窗口保持 16∶10，卡片连同外边距最宽 224，手机每行两张。单模式主题只显示支持的模式，切回双模式时恢复原偏好。换主题只改配色，组件共用同一套布局、内容和交互。聊天列表的分组和顺序见 [chat-list-skins.test.tsx](../apps/client/test/chat-list-skins.test.tsx)。
 
 启动时 [`storedPalette`](../apps/client/src/app/appearance-preferences.ts) 保留 `local:` 开头的主题 ID，其余值都按黑白显示。已移除的主题（包括 `win98`、`xp`）也走这条规则。读取时不改写原值，不改变明暗模式、字体或聊天偏好。用户下次选择主题时才保存新 ID。启动和重载用例见 [appearance.test.tsx](../apps/client/test/appearance.test.tsx)。
 
