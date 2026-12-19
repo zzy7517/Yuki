@@ -6,6 +6,7 @@
  * is what `deps.ts` makes of an install that finished, of one that did not, and of a lockfile that
  * changed under a tree that was kept from the old one.
  */
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -71,6 +72,45 @@ function scriptPnpm(body: string): void {
   writeFileSync(file, `#!/bin/sh\n${body}\n`);
   chmodSync(file, 0o755);
   process.env.PATH = `${bin}:${savedPath ?? ""}`;
+}
+
+/**
+ * A `cp` of this test's, first on the PATH, that meets a filesystem with no reflink: asking for
+ * one makes the destination's files and none of their bytes, and fails — what GNU `cp` leaves on
+ * `ext4` and on `tmpfs`. Any other way is this machine's own `cp`.
+ */
+function scriptCp(): void {
+  const real = execFileSync("sh", ["-c", "command -v cp"], {
+    encoding: "utf8",
+  }).trim();
+  const bin = somewhere("cp-bin");
+  const file = join(bin, "cp");
+  writeFileSync(
+    file,
+    `#!/bin/sh
+reflink=""
+from=""
+to=""
+for one in "$@"; do
+  case "$one" in
+    --reflink=*) reflink="$one" ;;
+    *) from="$to"; to="$one" ;;
+  esac
+done
+if [ "$reflink" = "--reflink=always" ]; then
+  mkdir -p "$to"
+  ( cd "$from" && find . -type f -print ) | while IFS= read -r one; do
+    mkdir -p "$to/$(dirname "$one")"
+    : > "$to/$one"
+  done
+  printf 'cp: failed to clone: Operation not supported\\n' >&2
+  exit 1
+fi
+exec "${real}" "$@"
+`,
+  );
+  chmodSync(file, 0o755);
+  process.env.PATH = `${bin}:${process.env.PATH ?? ""}`;
 }
 
 beforeEach(() => {
@@ -323,6 +363,54 @@ describe("giving a worktree its dependencies", () => {
     // Written into, the same: a kept tree is not a worktree's to change.
     writeFileSync(join(first, "node_modules", "by-the-manager.txt"), "changed");
     expect(readFileSync(keptFile, "utf8")).toBe("installed");
+  });
+
+  it("clones the whole tree where the filesystem cannot share its bytes", async () => {
+    scriptPnpm(
+      `mkdir -p node_modules\nprintf installed > node_modules/by-the-manager.txt`,
+    );
+    // A volume with no reflink of its own, as `ext4` and `tmpfs` have none: `cp` makes the
+    // destination's files and fails, and only the plain copy it falls back to is the tree.
+    scriptCp();
+    const first = project("plain-first");
+    const second = project("plain-second");
+    const cache = somewhere("cache");
+
+    const one = await prepareDeps({
+      projectPath: first,
+      worktreePath: first,
+      cacheRoot: cache,
+      projectId: "project",
+      warn,
+    });
+    expect(one).toEqual({ kind: "installed", directories: 1 });
+    // Kept is the tree that was installed, not the empty files a reflink attempt left.
+    expect(
+      readFileSync(
+        join(
+          await keptTree(cache, first),
+          "node_modules",
+          "by-the-manager.txt",
+        ),
+        "utf8",
+      ),
+    ).toBe("installed");
+
+    const two = await prepareDeps({
+      projectPath: second,
+      worktreePath: second,
+      cacheRoot: cache,
+      projectId: "project",
+      warn,
+    });
+    expect(two).toEqual({ kind: "cloned", directories: 1 });
+    expect(
+      readFileSync(join(second, "node_modules", "by-the-manager.txt"), "utf8"),
+    ).toBe("installed");
+    // Copied over the tree, not into it: nothing of the failed attempt is left beside the file.
+    expect(readdirSync(join(second, "node_modules"))).toEqual([
+      "by-the-manager.txt",
+    ]);
   });
 
   it("installs once for two tasks of one project that start together", async () => {

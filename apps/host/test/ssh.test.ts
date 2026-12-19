@@ -2357,7 +2357,9 @@ describe("on the host", () => {
     } finally {
       await close();
     }
-  });
+    // A connection put on the machine and taken down again, and the wait `close` gives a daemon
+    // whose pid file a disconnect left behind: the neighbours that connect declare as much.
+  }, 15_000);
 
   it("refuses a group whose projects are not all on one machine, naming the one that is not", async () => {
     const { lab, connect, standing, addProject, world, close } = await yard(

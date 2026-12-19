@@ -1,6 +1,6 @@
 import type { AgentView, ConversationSummary } from "@eta/client-contracts";
 import type { Layout } from "../../src/components";
-import { mount, View, windowSize } from "nsh";
+import { mount, Storage, View, windowSize } from "nsh";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -83,7 +83,11 @@ const tools = [
   { name: "mention", description: "Say something to other members." },
 ];
 
-function Fixture() {
+/**
+ * Which member the phone's info sheet inspects: the chat's own active agent, the one its header
+ * and composer are about. A test names the member whose Context it reads.
+ */
+function Fixture(props: { directAgentId?: string | undefined }) {
   const host = createHost();
   host.state.update((s) => ({
     ...s,
@@ -111,7 +115,12 @@ function Fixture() {
       "sessions.s-cody": state({ transcript, prompt, tools }),
       "sessions.s-eve": state({ transcript: { messages: [] } }),
       "conversations.group": state({
-        info: summary,
+        info: {
+          ...summary,
+          ...(props.directAgentId === undefined
+            ? {}
+            : { directAgentId: props.directAgentId }),
+        },
         timeline: { messages: [], hasMore: false, held: [] },
       }),
     },
@@ -161,4 +170,9 @@ function Fixture() {
     </Host.Provider>
   );
 }
-mount(Fixture);
+async function main() {
+  const active = await Storage.getItem("active");
+  mount(() => <Fixture directAgentId={active === null ? undefined : active} />);
+}
+
+void main();

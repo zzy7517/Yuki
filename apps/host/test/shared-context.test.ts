@@ -567,7 +567,12 @@ describe("a context across directories", () => {
   });
 
   it("does a turn's work as the turn's chat says: its project, its origin, and the directories it was given", async () => {
-    world = await World.start({ runtimes: registryOf(runtime) });
+    // The board alone: a task this turn makes is read here, and a run of its own would be another
+    // turn told what this one was, in the same list.
+    world = await World.start({
+      runtimes: registryOf(runtime),
+      taskRuns: false,
+    });
     const ada = await world.agent("Ada");
     const { project, a, b, aId, bIdOfP } = await two(world, ada.id);
     await world.call("tasks", "setSettings", { createTasksDirectly: true });
