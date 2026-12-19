@@ -170,6 +170,8 @@ export type DepsOutcome =
   | { readonly kind: "failed"; readonly said: string };
 
 export interface DepsInput {
+  /** Populate a shared snapshot from completed cache entries without running project scripts. */
+  readonly cachedOnly?: boolean;
   /** The project's own directory: the checkout the worktree was made of. */
   readonly projectPath: string;
   /** The worktree the task works in: where the dependencies go. */
@@ -224,6 +226,7 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
     // Something is already there: the executor made it, or an earlier run of this task did. Left
     // alone, and kept if it is not kept yet — it cost what it cost, and the next task can have it.
     if (existsSync(target)) {
+      if (input.cachedOnly) continue;
       if (
         !(await keptHere(entry, point)) &&
         (await keepIfNoOneElseIs(input, point, entry))
@@ -248,6 +251,7 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
       continue;
     }
 
+    if (input.cachedOnly) continue;
     // Nothing kept and nothing installed: the host installs, once, and keeps what came out. One
     // directory at a time, since a monorepo's `apps/a` and `apps/b` install apart. A task that
     // arrives while another is installing this lockfile waits for the marker and clones what it

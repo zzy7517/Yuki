@@ -42,6 +42,7 @@
  * repository is gone git cannot speak of at all: it is plain files under Yuki's own root, and
  * goes as those when the user insists (`removeDeadWorktree`), by the name of its directory alone.
  */
+import { hasLayer, takeLayer } from "./layerfs";
 import { execFile } from "node:child_process";
 import {
   lstat,
@@ -178,7 +179,7 @@ export async function inspectWorktree(
   const checkout = (await hasDirectory(input.projectPath))
     ? input.projectPath
     : undefined;
-  const ahead = await aheadOf(runner, input, checkout, ask);
+  const ahead = await aheadOf(runner, input, checkout, ask, head?.trim());
   const atRisk = await atRiskFiles(runner, { path, checkout }, ask);
   return {
     state: "present",
@@ -261,6 +262,7 @@ async function aheadOf(
   input: InspectInput,
   checkout: string | undefined,
   ask: Ask,
+  head: string | undefined,
 ): Promise<number | null> {
   const base = await baseThere(runner, input, checkout);
   if (base === null) return null;
@@ -271,15 +273,30 @@ async function aheadOf(
   );
   if (commit === null || commit.trim() === "") return null;
   const baseCommit = commit.trim();
+  // A merged task may have never fetched the newer base. Compare in the checkout
+  // when it already has both objects, without fetching into either repository.
+  const inProject =
+    checkout &&
+    head &&
+    (await hasLayer(input.path)) &&
+    (
+      await runner.ask(
+        ["cat-file", "-e", head + "^{commit}"],
+        checkout,
+        "looking for the task commit",
+      )
+    ).ok;
+  const cwd = inProject ? checkout : input.path;
+  const tip = inProject ? head : "HEAD";
   const count = await ask(
-    ["rev-list", "--count", `${baseCommit}..HEAD`],
-    input.path,
+    ["rev-list", "--count", `${baseCommit}..${tip}`],
+    cwd,
     "could not read the worktree's base (rev-list --count)",
   );
   if (count === null || !/^\d+$/.test(count.trim())) return null;
   const n = Number(count.trim());
   if (n === 0) return 0;
-  return (await landedInBase(runner, input.path, baseCommit, "HEAD")) ? 0 : n;
+  return (await landedInBase(runner, cwd, baseCommit, tip)) ? 0 : n;
 }
 
 /**
@@ -769,6 +786,8 @@ export async function takeAwayWorktree(
   const status = await ask(["status", "--porcelain"], input.path);
   if (status.trim() !== "" && input.discardChanges !== true)
     return { result: "kept", why: "uncommitted" };
+  const layer = await takeLayer(runner, input);
+  if (layer) return layer;
   await ask(
     [
       "worktree",
@@ -932,5 +951,7 @@ export async function removeDeadWorktree(
   const flat = parent === base && WORKTREE_DIR.test(name);
   const nested = dirname(parent) === base && /^task-\d+$/.test(name);
   if (!flat && !nested) throw new Error(`not a worktree of ${root}: ${path}`);
+  if (await hasLayer(within))
+    throw new Error("A mounted workspace cannot be removed as plain files");
   await rm(within, { recursive: true, force: true });
 }

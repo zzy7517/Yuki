@@ -37,6 +37,7 @@ import type {
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
@@ -1188,6 +1189,57 @@ describe("a task's execution chat", () => {
 });
 
 describe("a task's run", () => {
+  it.skipIf(process.platform === "win32")(
+    "keeps the task path and saves the worker's uncommitted files in LayerFS at the end of the run",
+    async () => {
+      const ada = model(async (turn, tools) => {
+        writeFileSync(join(turn.options.cwd!, "draft"), "not committed");
+        await finishes("Draft ready.")(turn, tools);
+      });
+      const { world, task, repo } = await yard({
+        runtimes: [claude(ada.turn)],
+      });
+      try {
+        const cli = join(world.dataDir, "layerfs");
+        copyFileSync(
+          join(
+            import.meta.dirname,
+            "../../../packages/reposcan/test/fixtures/layerfs.cjs",
+          ),
+          cli,
+        );
+        chmodSync(cli, 0o700);
+        vi.stubEnv("YUKI_LAYERFS_BIN", cli);
+        const made = await task({ title: "Draft" });
+        await page(world, made.id);
+        const run = await runIs(world, made.id, "completed");
+        const root = join(world.dataDir, "worktrees");
+        expect(run.workspace).toBe(join(root, "task-1"));
+        expect(ada.told[0]?.cwd).toBe(run.workspace);
+        expect(ada.told[0]?.input).toContain("independent Git repository");
+        expect(heldTask(world, made.id)?.workspace).toMatchObject({
+          mode: "worktree",
+          path: run.workspace,
+          branch: "yuki/task-1",
+        });
+        expect(worktrees(repo)).toEqual([{ path: repo, branch: "main" }]);
+        const { project, id } = JSON.parse(
+          readFileSync(join(root, ".layerfs/task-1.json"), "utf8"),
+        );
+        expect(
+          readFileSync(
+            join(root, ".layerfs/runtime", project, id, "draft"),
+            "utf8",
+          ),
+        ).toBe("not committed");
+      } finally {
+        vi.unstubAllEnvs();
+        await world.stop();
+      }
+    },
+    20000,
+  );
+
   it("starts in a worktree of the project, and the task is in progress", async () => {
     const looked = latch();
     const ada = model(async (turn, tools) => {

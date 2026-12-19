@@ -21,6 +21,8 @@ import type {
   AgentFields,
   ConversationArgs,
   GlobalLeaderView,
+  LayerAction,
+  LayerStatus,
   MachineView,
   PlaceListing,
   PlaceRef,
@@ -33,7 +35,13 @@ import {
   isThinkingLevel,
   parseChatAnswer,
 } from "@eta/client-contracts";
-import { prepareProjectWorkspace } from "@yuki/reposcan";
+import { sendLayerPackage } from "./ssh/deploy";
+import {
+  prepareProjectWorkspace,
+  layerPackageDir,
+  layerPackages,
+  manageLayer,
+} from "@yuki/reposcan";
 import { PlaceError } from "@eta/places";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -2845,6 +2853,86 @@ export function registerProduct(deps: ProductDeps): Product {
     ),
   );
 
+  // The client selects a machine, never a binary, a download origin or a path.
+  const installing = new Set<string>();
+  const layer = async (
+    machineId: string,
+    action: LayerAction,
+  ): Promise<LayerStatus> => {
+    if (installing.has(machineId)) return "installing";
+    if (action === "install") installing.add(machineId);
+    try {
+      const local = machineId === primary.id;
+      if (!local && !ssh.byMachine(machineId))
+        throw new Refusal("unknown_machine", "Unknown machine");
+      if (!local && !ssh.online(machineId)) return "offline";
+      const packages =
+        action === "disable" ? {} : await layerPackages(deps.dataDir);
+      if (local)
+        return await manageLayer(
+          deps.worktreesDir,
+          action,
+          packages,
+          undefined,
+          layerPackageDir(deps.dataDir),
+        );
+      const program = ssh.requireProgram(machineId);
+      if (!program.hello.capabilities.includes("worktree.layerfs"))
+        return "upgrade";
+      const target = program.hello.platform + "-" + program.hello.arch;
+      const pin = packages[target];
+      const selected = pin ? { [target]: pin } : {};
+      if (action === "install" && pin?.url === "") {
+        const state = await program.request("worktree.layerfs", {
+          action: "status",
+          packages: selected,
+        });
+        if (state === "installable") {
+          const link = ssh.linkOf(machineId);
+          if (!link) return "offline";
+          try {
+            await sendLayerPackage(
+              link,
+              layerPackageDir(deps.dataDir),
+              pin.sha256,
+            );
+          } catch {
+            return "downloadFailed";
+          }
+        }
+      }
+      return await program.request(
+        "worktree.layerfs",
+        { action, packages: selected },
+        action === "install" ? 30 * 60_000 : 15_000,
+      );
+    } finally {
+      if (action === "install") installing.delete(machineId);
+    }
+  };
+  offs.push(
+    op(
+      wire,
+      "layerfs",
+      "status",
+      (args) => layer(args.string("machineId"), "status"),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "layerfs",
+      "install",
+      (args) => layer(args.string("machineId"), "install"),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "layerfs",
+      "disable",
+      (args) => layer(args.string("machineId"), "disable"),
+      { unordered: true },
+    ),
+  );
   offs.push(
     deps.rustAcceleration.register(),
     op(

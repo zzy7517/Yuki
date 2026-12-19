@@ -30,6 +30,7 @@ import type {
   AgentResults,
   AgentView,
   ConversationResults,
+  HistoryResult,
   ProjectResults,
   SshHostResults,
   TaskResults,
@@ -76,6 +77,26 @@ const runIs = async (
   );
   return runOf(world, taskId)!;
 };
+
+// The scripted CLI ends with a tool call and no final text. When the host
+// is offline the report cannot arrive. ADR-0002 forbids a second automatic turn.
+async function expectMissedReport(
+  world: World,
+  taskId: string,
+  sessionId: string,
+) {
+  expect(await runIs(world, taskId, "failed")).toMatchObject({
+    error: "The run ended without a reply or a task report.",
+    reported: 0,
+    session_id: sessionId,
+  });
+  expect(
+    world.host.store.value<string>(
+      "SELECT status FROM task WHERE id = ?",
+      taskId,
+    ),
+  ).toBe("in_progress");
+}
 
 /** An agent on the machine, as a page makes one. */
 const farAgent = async (
@@ -754,10 +775,20 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         status: "done",
         data: { runFrom: reply.data.runFrom },
       });
-      const transcript = JSON.stringify([
-        replies[0]!.data.process,
-        replies[0]!.text,
-      ]);
+      // The task page folds process text. Read the same details the client opens.
+      expect(replies[0]!.data.processDeferred).toBe(true);
+      const details = await next.call<HistoryResult>(
+        "conversations",
+        "history",
+        {
+          conversationId: chat,
+          aroundMessageId: reply.id,
+          limit: 1,
+          includeProcess: true,
+        },
+      );
+      const full = details.messages.find((one) => one.id === reply.id)!;
+      const transcript = JSON.stringify([full.data.process, full.text]);
       expect(
         [...transcript.matchAll(/piece (\d+)\/100/g)].map((match) =>
           Number(match[1]),
@@ -901,12 +932,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       next = await lab.again();
       await standing(next, host.id, "connected");
       await next.follow(`sessions.${sessionId}`);
-      const run = await runIs(next, task.id, "completed");
-      expect(run).toMatchObject({
-        error: null,
-        reported: 1,
-        session_id: sessionId,
-      });
+      await expectMissedReport(next, task.id, sessionId);
       // The whole turn is in the transcript from its first piece, read from what the machine kept.
       await until(
         () => pieces(next!, sessionId).length >= 100,
@@ -915,14 +941,6 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       );
       expect(pieces(next, sessionId).slice(0, 100)).toEqual(
         Array.from({ length: 100 }, (_value, at) => at + 1),
-      );
-      await until(
-        () =>
-          next!.host.store.value<string>(
-            "SELECT status FROM task WHERE id = ?",
-            task.id,
-          ) === "in_review",
-        "the task to be in review",
       );
     } finally {
       await next?.stop();
@@ -965,24 +983,17 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       await new Promise((resolve) => setTimeout(resolve, 3_000));
       // The host starts again: the turn that went on there is read into the transcript, where
       // before it was passed over, and is the run's; its report could not reach the host that was
-      // not there, so the run asks for it once more, and ends.
+      // not there. The host must not start another turn to ask for it.
       next = await lab.again();
       await standing(next, host.id, "connected");
       await next.follow(`sessions.${sessionId}`);
-      const run = await runIs(next, task.id, "completed");
-      expect(run).toMatchObject({
-        error: null,
-        reported: 1,
-        session_id: sessionId,
-      });
+      await expectMissedReport(next, task.id, sessionId);
       await until(
-        () => pieces(next!, sessionId).length >= 16,
-        "both turns on the page",
+        () => pieces(next!, sessionId).length >= 8,
+        "the recovered turn on the page",
         10_000,
       );
-      expect(pieces(next, sessionId).slice(0, 8)).toEqual([
-        1, 2, 3, 4, 5, 6, 7, 8,
-      ]);
+      expect(pieces(next, sessionId)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     } finally {
       await next?.stop();
       await lab.stopDaemon();
@@ -1062,16 +1073,11 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         "the remote program there is another build with what a session said that no host has read yet: it is kept until it is read, and this build takes its place at the next connection",
       );
       await next.follow(`sessions.${sessionId}`);
-      const run = await runIs(next, task.id, "completed");
-      expect(run).toMatchObject({
-        error: null,
-        reported: 1,
-        session_id: sessionId,
-      });
+      await expectMissedReport(next, task.id, sessionId);
       expect(pieces(next, sessionId).slice(0, 20)).toEqual(
         Array.from({ length: 20 }, (_value, at) => at + 1),
       );
-      // Read now, and nothing under way: the session the run opened anew is only open, so the
+      // Read now, and nothing under way: no new turn was started, so the
       // next connection puts the new build in its place at once, letting that session go.
       await next.call("sshHosts", "disconnect", { hostId: host.id });
       await next.call("sshHosts", "connect", { hostId: host.id });

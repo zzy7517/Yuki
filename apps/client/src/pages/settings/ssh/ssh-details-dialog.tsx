@@ -26,6 +26,7 @@ import {
   dotSize,
   StatusDot,
 } from "../../../ui";
+import { LayerPanel } from "../layerfs-panel";
 import { RustAccelerationPanel } from "../rust-acceleration-panel";
 
 /** Recent lines visible before expanding the full log. */
@@ -534,6 +535,11 @@ export function SshDetailsDialog(props: {
             </If>
           </If>
         </View>
+        <LayerPanel
+          machineId={props.item.machineId}
+          online={sshUp(props.item)}
+          phone={phone()}
+        />
         <RustAccelerationPanel
           machineId={props.item.machineId}
           machineName={props.item.name}

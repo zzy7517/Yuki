@@ -325,9 +325,19 @@ export class TaskWorkspace {
     const where = await this.#where(taskId, directoryId);
     if (where.repository === false)
       throw new Refusal("not_a_repository", "No repository here");
-    return {
-      commit: await commitAll(where, words),
-    };
+    const commit = await commitAll(where, words);
+    if (
+      this.#deps.tasks().find((one) => one.id === taskId)?.workspaceMode ===
+      "worktree"
+    )
+      await where.machine.checkpoint?.(where.path).catch((error) => {
+        // A failed checkpoint cannot undo a Git commit or justify committing it twice.
+        this.#warn(
+          "[tasks] could not checkpoint the committed workspace: " +
+            String(error),
+        );
+      });
+    return { commit };
   }
 
   async #where(owner: Owner, directoryId?: string): Promise<BoundCheckout> {

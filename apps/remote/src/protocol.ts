@@ -50,6 +50,8 @@ import type {
   MachinePlaceOp,
   MachinePlaceReply,
   NestedScan,
+  LayerAction,
+  LayerStatus,
   RustHostProbe,
   RustSessionActivation,
 } from "@eta/client-contracts";
@@ -330,9 +332,22 @@ export interface Methods {
     },
     typeof ErrorCode.runtime_error
   >;
+  readonly "worktree.layerfs": Method<
+    {
+      readonly action: LayerAction;
+      readonly packages: import("@yuki/reposcan").LayerPackages;
+    },
+    LayerStatus,
+    typeof ErrorCode.runtime_error
+  >;
+  readonly "worktree.checkpoint": Method<
+    { readonly path: string },
+    { readonly saved: boolean },
+    typeof ErrorCode.runtime_error
+  >;
   readonly "worktree.list": Method<
     { readonly projectPath: string; readonly root?: string },
-    { readonly worktrees: readonly Worktree[] },
+    { readonly worktrees: readonly string[] },
     typeof ErrorCode.runtime_error
   >;
   /** What a worktree holds, read before anything is done to it (`@yuki/reposcan`'s `cleanup.ts`). */
