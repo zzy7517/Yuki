@@ -52,7 +52,11 @@ import { settled } from "./src/components/pending";
 import { scrollbarTheme } from "./src/components/scrollbar";
 import { icon, space } from "./src/components/tokens";
 import { createLanguagePreference, LanguageSettings, uiText } from "./src/i18n";
-import { resumeComposerOutbox } from "./src/pages/chat/composer-draft";
+import { hasWorkspaceDrafts } from "./src/pages/chat/workspace-state";
+import {
+  composerReadyToRestart,
+  resumeComposerOutbox,
+} from "./src/pages/chat/composer-draft";
 import { Connection, WorkspaceSkeleton } from "./src/pages/connection";
 import { SshPromptDialog } from "./src/pages/settings/ssh/ssh-prompt-dialog";
 import {
@@ -104,6 +108,9 @@ function pairingAddress(
 function App() {
   const host = createHost();
   resumeComposerOutbox(host);
+  host.mac.setGuard(
+    async () => (await composerReadyToRestart()) && !hasWorkspaceDrafts(host),
+  );
   const pictureMode = createPictureMode();
   const notifications = createNotificationPreferences();
   const attachmentFiles = createAttachmentFiles(host);

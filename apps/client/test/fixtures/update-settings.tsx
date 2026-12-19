@@ -2,9 +2,10 @@ import type {
   UpgradeCheckView,
   UpgradeStatusView,
 } from "@eta/client-contracts";
+import type { WireSocketEvents } from "@eta/client-contracts/wire";
 import type { Layout } from "../../src/components";
-import { colorScheme, mount, signal, Storage, View } from "nsh";
-import { Label } from "../../src/components";
+import { appInfo, colorScheme, mount, signal, Storage, View } from "nsh";
+import { Button, Label } from "../../src/components";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import { palette, Palette, Screen } from "../../src/components";
 import { WindowTheme } from "../../src/components/window-style";
@@ -16,12 +17,12 @@ import { createHost, Host } from "../../src/services/host";
 // `layout` is `phone`, `tablet`, or `desktop` (default `desktop`);
 // `eta.appearance.palette` picks the skin (default `default`); `standing` is `up-to-date`,
 // `behind`, `failed`, `blocked`, or `none` (nothing checked); `page` is `settings`, `overlay`,
-// or `watch` (poll the stub network);
+// `watch` (poll the stub network), or `connected` (also drive the real wire);
 // for the overlay, `phase` and `state` (a state other than `running` is shown as how the update
 // that was followed ended), `unreachable` (`1`: the host is away), and `error` (any word).
 
 const first = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4";
-const second = "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e";
+const second = "b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4ef";
 
 const busy = [
   { kind: "task" as const, number: 7, name: "Tidy the inbox" },
@@ -119,8 +120,17 @@ const views: Record<string, UpgradeCheckView> = {
 };
 
 void Promise.all(
-  ["page", "layout", "standing", "phase", "state", "unreachable", "error"].map(
-    (key) => Storage.getItem(key).then((value) => [key, value ?? ""] as const),
+  [
+    "mac",
+    "page",
+    "layout",
+    "standing",
+    "phase",
+    "state",
+    "unreachable",
+    "error",
+  ].map((key) =>
+    Storage.getItem(key).then((value) => [key, value ?? ""] as const),
   ),
 ).then((entries) => {
   const props: Record<string, string> = Object.fromEntries(entries);
@@ -138,23 +148,146 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
       : "desktop";
   const paletteId = signal(storedPalette(props.skin));
   const fonts = signal({ interface: "", mono: "" });
-  const host = createHost();
-  host.state.update((state) => ({
-    ...state,
-    status: "open",
-    ops: ["upgrade.check", "upgrade.start", "upgrade.cancel"],
-  }));
-  const sent = signal<string[]>([]);
-  host.call = (async (target: string, action: string, args?: unknown) => {
-    sent.update((all) => [
-      ...all,
-      `${target}.${action} ${JSON.stringify(args)}`,
-    ]);
-    if (target === "upgrade" && action === "start") return { id: "u1" };
-    return {};
-  }) as typeof host.call;
   const page = stored.page || "settings";
-  if (page === "watch") {
+  const sent = signal<string[]>([]);
+  const sockets: WireSocketEvents[] = [];
+  const mac = stored.mac;
+  let started = false;
+  const record = (event: string) => sent.update((all) => [...all, event]);
+  const host = createHost({
+    ...(mac
+      ? {
+          macInstaller: {
+            version: mac === "reopened" ? "1.2.0" : "1.1.0",
+            commit: mac === "reopened" ? second : first,
+            async check() {
+              record("manifest");
+              if (mac === "slow")
+                await new Promise((resolve) => setTimeout(resolve, 4000));
+              if (mac === "signature") throw new Error("Invalid signature");
+              if (mac === "current") return null;
+              const base =
+                mac === "both"
+                  ? "https://github.com/example/yuki-downloads/releases/download"
+                  : "https://fixture.invalid";
+              return {
+                version: "1.2.0",
+                url: `${base}/v1.2.0-${mac === "bad-tag" ? "dev" : second}/Yuki-1.2.0-macos-aarch64.tar.gz`,
+                canInstall: mac !== "readonly",
+                shell: false,
+              };
+            },
+            async download() {
+              record("download");
+              if (mac === "slow-download")
+                await new Promise((resolve) => setTimeout(resolve, 4000));
+              if (mac === "corrupt") throw new Error("Wrong hash");
+            },
+            async install() {
+              record("restart");
+              if (mac === "install") throw new Error("Install refused");
+              await new Promise<void>(() => {});
+            },
+          },
+        }
+      : {}),
+    openSocket: (_address, events) => {
+      sockets.push(events);
+      if (mac === "both" && sockets.length > 1) setTimeout(greet, 2000);
+      return {
+        close: () => {},
+        send: (raw) => {
+          const { target, action, requestId, args } = JSON.parse(raw);
+          if (target !== "upgrade") return;
+          record(
+            mac && action === "start"
+              ? `start ${args.release} ${args.force}`
+              : action,
+          );
+          if (action === "start") started = true;
+          const old =
+            mac &&
+            !started &&
+            !["app-only", "install", "reopened", "modified"].includes(mac);
+          if (stored.standing === "current") {
+            events.message(
+              JSON.stringify({
+                type: "reply",
+                ok: false,
+                requestId,
+                error:
+                  action === "start" ? "Already at upstream" : "Check failed",
+                problem: {
+                  code:
+                    action === "start"
+                      ? "upgrade_up_to_date"
+                      : "upgrade_check_failed",
+                },
+              }),
+            );
+            return;
+          }
+          events.message(
+            JSON.stringify({
+              type: "reply",
+              ok: true,
+              requestId,
+              result:
+                action === "start"
+                  ? { id: "u1" }
+                  : {
+                      ...upToDate,
+                      ...(old ? views.behind : {}),
+                      releasePin: true,
+                      ...(mac === "modified"
+                        ? { blocked: "dirty", dirty: ["README.md"] }
+                        : {}),
+                      commit: old ? first : second,
+                      target: second,
+                      runningCommit: old || mac === "wrong" ? first : second,
+                    },
+            }),
+          );
+        },
+      };
+    },
+  });
+  host.mac.setGuard(
+    async () => mac !== "dirty" && !(mac === "late-draft" && started),
+  );
+  const greet = () =>
+    sockets.at(-1)?.message(
+      JSON.stringify({
+        type: "hello",
+        state: {},
+        mounted: [],
+        ops: ["upgrade.check", "upgrade.start", "upgrade.cancel"].map(
+          (name) => ({ name }),
+        ),
+      }),
+    );
+  if (page !== "connected") {
+    host.state.update((state) => ({
+      ...state,
+      status: "open",
+      ops: ["upgrade.check", "upgrade.start", "upgrade.cancel"],
+    }));
+    host.call = (async (target: string, action: string, args?: unknown) => {
+      sent.update((all) => [
+        ...all,
+        `${target}.${action} ${JSON.stringify(args)}`,
+      ]);
+      if (target === "upgrade" && action === "start") return { id: "u1" };
+      return {};
+    }) as typeof host.call;
+  }
+  if (page === "connected") {
+    host.start({ origin: "http://fixture.invalid", token: "private-token" });
+    greet();
+    host.upgradeCheck.set(
+      mac ? { ...views.behind!, releasePin: true } : views.behind,
+    );
+  } else if (page === "watch") {
     host.watchUpgrade({ origin: "http://example.invalid" });
   } else if (page === "settings") {
     if (stored.standing !== "none")
@@ -188,12 +321,19 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
       <WindowTheme paletteId={paletteId} fonts={fonts}>
         <Screen.Provider value={() => resolved}>
           <Host.Provider value={host}>
-            <View style={{ flex: 1 }}>
-              <If when={page === "settings"}>
+            <View
+              testID={appInfo().development ? "development" : "release"}
+              style={{ flex: 1 }}
+            >
+              <If when={page === "settings" || page === "connected"}>
                 <UpdateSettings layout={resolved} />
               </If>
               <If when={page !== "settings"}>
                 <UpgradeOverlay layout={resolved} />
+              </If>
+              <If when={page === "connected"}>
+                <Button label="Drop" onPress={() => sockets.at(-1)?.close()} />
+                <Button label="Greet" onPress={greet} />
               </If>
               <View testID="sent">
                 <Label>{sent().join(" | ")}</Label>

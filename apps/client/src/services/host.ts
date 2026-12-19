@@ -48,6 +48,7 @@ import {
   problemHasDetail,
   problemText,
 } from "./problem-text";
+import { createMacUpdate, type MacInstaller } from "./mac-update";
 import { createUpgradeWatch } from "./upgrade-watch";
 
 export interface HostAddress {
@@ -188,7 +189,11 @@ const RECONNECT_GRACE_MS = 2_000;
  */
 const GIVEN_UP_RETRY_MS = 60_000;
 
+// upgrade.check and upgrade.start each include a Git fetch of up to 60 s.
+export const upgradeTimeout = { timeoutMs: 120_000 };
+
 export interface HostOptions {
+  macInstaller?: MacInstaller;
   /** How a socket to `address` is opened; a test supplies its own. */
   openSocket?: (address: HostAddress, events: WireSocketEvents) => WireSocket;
 }
@@ -212,8 +217,34 @@ export function createHost(options: HostOptions = {}) {
   const failures = signal(0);
   const paused = signal(false);
   const lastOnline = signal<number | null>(null);
-  const upgrades = createUpgradeWatch();
+  const upgrades = createUpgradeWatch(recheckUpgrade);
+  const upgradeChecking = signal(false);
+  let checkGeneration = 0;
+  let recheckPending = false;
   const upgradeCheck = signal<UpgradeCheckView>();
+  const mac = createMacUpdate(
+    {
+      origin: () => untracked(address)?.origin,
+      online: () => untracked(state).status === "open",
+      status: () => untracked(upgrades.status),
+      check: () =>
+        call<UpgradeCheckView>("upgrade", "check", {}, upgradeTimeout),
+      start: (release) =>
+        call<{ id: string }>(
+          "upgrade",
+          "start",
+          { release, force: false },
+          upgradeTimeout,
+        ),
+      follow: (id) => {
+        upgrades.follow(id);
+        const status = untracked(upgrades.status);
+        if (status?.id === id && status.state !== "running") recheckUpgrade();
+      },
+    },
+    options.macInstaller,
+  );
+  cleanup(mac.reset);
   let wire: Wire | undefined;
   const subscriptionWire = signal<Wire | undefined>(undefined);
 
@@ -284,6 +315,15 @@ export function createHost(options: HostOptions = {}) {
     void cache?.flush();
     cache = undefined;
     if (!options.keepWorkspace) everConnected.set(false);
+    const previous = untracked(address);
+    if (
+      !next ||
+      previous?.origin !== next.origin ||
+      previous.token !== next.token
+    ) {
+      recheckPending = false;
+      mac.reset();
+    }
     address.set(next);
     state.set(initialWireState());
     error.set("");
@@ -292,7 +332,7 @@ export function createHost(options: HostOptions = {}) {
     failures.set(0);
     paused.set(false);
     hasConnected.set(false);
-    upgradeCheck.set(undefined);
+    resetUpgradeCheck();
     upgrades.start(next);
     if (!next) {
       subscriptionWire.set(undefined);
@@ -336,8 +376,11 @@ export function createHost(options: HostOptions = {}) {
           hasConnected.set(true);
           everConnected.set(true);
           failures.set(0);
-          if (untracked(state).ops.includes("upgrade.check"))
+          if (untracked(state).ops.includes("upgrade.check")) {
+            void mac.restore();
             upgrades.refresh();
+            if (recheckPending) recheckUpgrade();
+          }
         },
         dropped: upgrades.refresh,
         attemptFailed: () => {
@@ -515,10 +558,55 @@ export function createHost(options: HostOptions = {}) {
     }
   }
 
+  function resetUpgradeCheck() {
+    checkGeneration++;
+    upgradeChecking.set(false);
+    upgradeCheck.set(undefined);
+  }
+
+  // HTTP can report the result on either side of hello. Wait for both, even
+  // if the user has already dismissed the result. Never replay upgrade.start.
+  function recheckUpgrade() {
+    resetUpgradeCheck();
+    const connection = untracked(state);
+    const status = untracked(upgrades.status);
+    // A failed rollback may prevent any future hello. Show its recovery
+    // instructions as soon as the supervisor reports the failure.
+    if (status && status.state !== "running" && status.state !== "done")
+      mac.checked(undefined);
+    recheckPending =
+      connection.status !== "open" || status?.state === "running";
+    if (wire && !recheckPending && connection.ops.includes("upgrade.check"))
+      void action(checkUpgrade);
+  }
+
   async function checkUpgrade() {
-    const activeWire = wire;
-    const result = await call<UpgradeCheckView>("upgrade", "check", {});
-    if (wire === activeWire) upgradeCheck.set(result);
+    if (
+      untracked(upgradeChecking) ||
+      untracked(upgrades.status)?.state === "running"
+    )
+      return;
+    const generation = checkGeneration;
+    upgradeChecking.set(true);
+    try {
+      const result = await call<UpgradeCheckView>(
+        "upgrade",
+        "check",
+        {},
+        upgradeTimeout,
+      );
+      if (generation === checkGeneration) {
+        upgradeCheck.set(result);
+        mac.checked(result);
+      }
+    } catch (problem) {
+      if (generation === checkGeneration) {
+        mac.checked(undefined);
+        throw problem;
+      }
+    } finally {
+      if (generation === checkGeneration) upgradeChecking.set(false);
+    }
   }
 
   const archiveCounts = () =>
@@ -562,12 +650,16 @@ export function createHost(options: HostOptions = {}) {
       wire?.onEvent(target, listener) ?? (() => {}),
     action,
     optimistic,
+    mac,
     upgrade: upgrades.status,
     upgradeUnreachable: upgrades.unreachable,
     upgradeOutcome: upgrades.outcome,
     acknowledgeUpgrade: upgrades.acknowledge,
     upgradeCheck,
+    upgradeChecking,
     checkUpgrade,
+    recheckUpgrade,
+    followUpgrade: upgrades.follow,
     watchUpgrade: upgrades.start,
     refreshUpgrade: upgrades.refresh,
     retry: () => {

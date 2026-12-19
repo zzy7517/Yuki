@@ -33,6 +33,13 @@ export type WorkspaceState = ReturnType<typeof createWorkspaceState>;
 type Review = { items: ListedChange[]; index: number };
 type Draft = { base: WorkspaceFileView; text: string };
 const sessions = new WeakMap<object, Map<string, Map<string, Draft>>>();
+export function hasWorkspaceDrafts(host: object): boolean {
+  for (const files of sessions.get(host)?.values() ?? []) {
+    if (files.size > 0) return true;
+  }
+  return false;
+}
+
 export function content(file: WorkspaceFileView) {
   return file.lines.join("\n") + (file.edit?.finalNewline ? "\n" : "");
 }

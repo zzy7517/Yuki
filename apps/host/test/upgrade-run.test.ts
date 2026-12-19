@@ -193,6 +193,50 @@ async function serving(host: Host): Promise<void> {
 }
 
 describe("an update, as the host does it", () => {
+  it("refuses to switch to a different release if upstream moves while waiting", async () => {
+    const { one, first, second } = behind();
+    const supervisor = await boss();
+    let quiet = false;
+    const started = await start(one, supervisor, {
+      busy: () => (quiet ? [] : [{ kind: "task", number: 1, name: "Wait" }]),
+    });
+    const client = connect(`${started.host.url.replace(/^http/, "ws")}/ws`);
+    try {
+      await client.greeted;
+      await client.wire.call("upgrade", "start", { release: second });
+      await until(() => (statusOf(started)?.busy?.length ?? 0) > 0, "waiting");
+      one.publish({ "README.md": "three\n" }, "not yet released");
+      quiet = true;
+      await started.host.upgrade.idle();
+      expect(one.head()).toBe(first);
+      expect(supervisor.asked()).toBeUndefined();
+      expect(one.calls()).toEqual([]);
+      expect(statusOf(started)).toMatchObject({
+        state: "failed",
+        phase: "fetching",
+      });
+    } finally {
+      client.close();
+    }
+  }, 60_000);
+
+  it("rejects unknown, non-forward and non-commit release targets before installation", async () => {
+    const { one, first, second } = behind();
+    const tip = one.publish({ "README.md": "three\n" }, "latest");
+    const started = await start(one, await boss());
+    for (const release of ["HEAD", "a".repeat(40), first, second]) {
+      await expect(started.host.upgrade.start(false, release)).rejects.toThrow(
+        /release/,
+      );
+    }
+    expect(one.head()).toBe(first);
+    expect(one.calls()).toEqual([]);
+    await started.host.upgrade.start(false, tip);
+    await started.host.upgrade.idle();
+    expect(one.head()).toBe(tip);
+    expect(started.exited()).toBe(true);
+  }, 60_000);
+
   it("brings the branch forward, installs, builds, and hands the restart to the supervisor: each step in the status file", async () => {
     const { one, first, second } = behind();
     const supervisor = await boss();

@@ -1,10 +1,12 @@
 import type { UpgradeCheckView } from "@eta/client-contracts";
 import type { JSX } from "nsh";
 import { signal, View } from "nsh";
+import { showToast } from "../../../components/toast";
 import { row } from "../../../components";
 import { control, space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
-import { useHost } from "../../../services/host";
+import { useHost, upgradeTimeout } from "../../../services/host";
+import { refusalCode } from "../../../services/leader-refusal";
 import { problemText } from "../../../services/problem-text";
 import { Button, Label, Modal } from "../../../ui";
 import { busyCounts, busyName, shortCommit } from "./view-model";
@@ -21,6 +23,7 @@ const NAMED = 4;
 export function UpdateConfirm(props: {
   view: UpgradeCheckView;
   phone: boolean;
+  together: boolean;
   onClose: () => void;
 }) {
   const host = useHost();
@@ -33,14 +36,31 @@ export function UpdateConfirm(props: {
 
   async function start(force: boolean): Promise<void> {
     if (busy()) return;
+    if (props.together) {
+      props.onClose();
+      void host.mac.start();
+      return;
+    }
     busy.set(true);
     problem.set(undefined);
     try {
-      await host.call<{ id: string }>("upgrade", "start", { force });
-      // The status file says `running` now: read it at once, and the app's own screen takes over.
-      host.refreshUpgrade();
+      const { id } = await host.call<{ id: string }>(
+        "upgrade",
+        "start",
+        {
+          force,
+        },
+        upgradeTimeout,
+      );
+      host.followUpgrade(id);
       props.onClose();
     } catch (error) {
+      if (refusalCode(error) === "upgrade_up_to_date") {
+        props.onClose();
+        showToast({ title: uiText("updateUpToDate") });
+        host.recheckUpgrade();
+        return;
+      }
       problem.set(problemText(error, host.names));
     } finally {
       busy.set(false);
@@ -49,6 +69,9 @@ export function UpdateConfirm(props: {
 
   const body = (): JSX.Element => (
     <>
+      <If when={props.together}>
+        <Label variant="body">{uiText("macConfirm")}</Label>
+      </If>
       <If when={underWay().length > 0}>
         <Label weight={weight.strong} variant="small">
           {uiText("theRestartWouldStop")}
@@ -72,9 +95,11 @@ export function UpdateConfirm(props: {
       <Label variant="small" tone="muted">
         {uiText("updateHostAway")}
       </Label>
-      <Label variant="small" tone="muted">
-        {uiText("updateNothingLost")}
-      </Label>
+      <If when={!props.together}>
+        <Label variant="small" tone="muted">
+          {uiText("updateNothingLost")}
+        </Label>
+      </If>
       <If when={problem()}>
         <Label variant="small" tone="red">
           {problem()}
@@ -94,8 +119,8 @@ export function UpdateConfirm(props: {
   );
   const now = (): JSX.Element => (
     <Button
-      label={uiText("restartNow")}
-      tone={underWay().length > 0 ? "plain" : "primary"}
+      label={props.together ? uiText("macProceed") : uiText("restartNow")}
+      tone={!props.together && underWay().length > 0 ? "plain" : "primary"}
       size={props.phone ? control.touch : control.md}
       disabled={busy()}
       onPress={() => void start(true)}
@@ -112,7 +137,11 @@ export function UpdateConfirm(props: {
   );
   return (
     <Modal
-      title={uiText("updateConfirmTitle", { commit: target() })}
+      title={
+        props.together
+          ? uiText("macTitle")
+          : uiText("updateConfirmTitle", { commit: target() })
+      }
       phone={props.phone}
       sheet={props.phone}
       plainSheetHeader={props.phone}
@@ -137,7 +166,7 @@ export function UpdateConfirm(props: {
               }}
             >
               {cancel()}
-              <If when={underWay().length > 0}>{wait()}</If>
+              <If when={!props.together && underWay().length > 0}>{wait()}</If>
               {now()}
             </View>
           </View>
@@ -152,7 +181,9 @@ export function UpdateConfirm(props: {
           }}
         >
           <Label style={{ flex: 1 }}>
-            {uiText("updateConfirmTitle", { commit: target() })}
+            {props.together
+              ? uiText("macTitle")
+              : uiText("updateConfirmTitle", { commit: target() })}
           </Label>
         </View>
         <View style={{ paddingHorizontal: space[16], gap: space[8] }}>
@@ -167,7 +198,7 @@ export function UpdateConfirm(props: {
           }}
         >
           {cancel()}
-          <If when={underWay().length > 0}>{wait()}</If>
+          <If when={!props.together && underWay().length > 0}>{wait()}</If>
           {now()}
         </View>
       </If>

@@ -11,13 +11,96 @@ export const updatesMessages = {
   updateNeverChecked: ["Not checked yet", "还没有检查过"],
   updateRunningNow: ["An update is under way", "更新正在进行"],
   updateCheckedAt: ["Checked {{time}}", "{{time}} 检查过"],
-  updateUpToDate: ["Up to date", "已是最新版本"],
-  updateAvailable: ["Update available", "有可用更新"],
+  updateUpToDate: ["No new commits", "没有新提交"],
+  updateHostRunning: ["Host running {{commit}}", "主机正在运行 {{commit}}"],
+  updateHostUnknown: ["Host commit unknown", "无法确认主机正在运行的提交"],
+  updateHostCheckout: ["Host checkout", "主机检出"],
+  updateCheckout: ["Checkout · {{name}}", "主机检出 · {{name}}"],
+  updateApp: ["App {{version}}", "应用版本 {{version}}"],
+  updateAppUnknown: ["App version unknown", "应用版本未知"],
+  updateBuild: ["Build {{build}}", "构建号 {{build}}"],
+  macTitle: ["Update app and host", "更新应用和主机"],
+  macLegacy: [
+    "Check the host first. Older hosts need a separate update before both can update together.",
+    "请先检查主机。旧版主机需先单独更新一次，之后才能一起更新。",
+  ],
+  macHostOnly: [
+    "Update both to the latest signed release. Updating just the host leaves this app unchanged.",
+    "可一起更新到最新的签名版本。只更新主机会保留当前应用。",
+  ],
+  macConfirm: [
+    "Save your work first. Yuki will verify the download, wait for host work to finish and restart the host if needed. The app will then close and reopen if it needs an update.",
+    "请先保存工作。Yuki 会校验下载，等待任务结束，按需重启主机。应用有新版时会自动退出并重新打开。",
+  ],
+  macProceed: ["Update both", "一起更新"],
+  macChecking: ["Checking the signed release…", "正在检查签名版本…"],
+  macDownloading: [
+    "Downloading and verifying {{version}}…",
+    "正在下载并校验 {{version}}…",
+  ],
+  macVerifying: [
+    "Waiting for the host to confirm its running version…",
+    "正在等待主机确认运行版本…",
+  ],
+  macInstalling: [
+    "Reopening Yuki {{version}}…",
+    "正在重新打开 Yuki {{version}}…",
+  ],
+  macStop: ["Keep this app open", "保留当前应用"],
+  macCurrent: [
+    "App {{version}} and host are both running {{commit}}.",
+    "应用 {{version}} 和主机都在运行 {{commit}}。",
+  ],
+  macUnsaved: [
+    "Save workspace files and finish pending messages and uploads first.",
+    "请先保存工作区文件，处理未完成的消息和上传。",
+  ],
+  macReadOnly: [
+    "Install a writable copy of Yuki and try again.",
+    "请把 Yuki 安装到可写目录后重试。",
+  ],
+  macReleaseMismatch: [
+    "Check the release and the host branch. The release must match the latest upstream commit.",
+    "请核对发布版本与主机分支，发布版本应与上游最新提交一致。",
+  ],
+  macCheckFailed: ["Could not check for updates.", "无法检查更新。"],
+  macDownloadFailed: [
+    "Download or verification failed. Neither app nor host changed.",
+    "下载或校验失败，应用和主机均未更改。",
+  ],
+  macHostUnverified: [
+    "Host version unconfirmed. The app stayed open. Check the last host result.",
+    "未确认主机版本，应用已保持打开。请查看上次主机更新结果。",
+  ],
+  macInstallFailed: [
+    "Host ready. App installation failed. Check the installed version and try again.",
+    "主机已就绪，应用安装失败。请核对安装版本后重试。",
+  ],
+  macLaunchFailed: [
+    "Could not confirm both versions after reopening. Check the app version and the running host commit.",
+    "重新打开后未能确认两端版本。请核对应用版本和主机运行提交。",
+  ],
+  updateNative: [
+    "This app stays open. To update it, save your work and install a new build separately.",
+    "应用会保持打开。要更新应用，请保存工作后单独安装新版。",
+  ],
+  updateDevelopment: [
+    "This development app stays open. To update it, save your work and run it again from updated source.",
+    "开发版应用会保持打开。要更新应用，请保存工作后用新源码重新启动。",
+  ],
+  updateVerifyHost: [
+    "Check the running host commit in Settings before trying again.",
+    "请先在设置中核对主机正在运行的提交，再决定是否重试。",
+  ],
+  updateUnconfirmed: ["Host update unconfirmed", "主机更新结果未确认"],
+  updateFrom: ["From {{commit}}", "原提交 {{commit}}"],
+  updateLast: ["Last update · {{result}}", "上次更新 · {{result}}"],
+  updateAvailable: ["Host update available", "主机有可用更新"],
   updateChecking: ["Checking…", "正在检查…"],
   checkForUpdates: ["Check for updates", "检查更新"],
   whatsNew: ["What's new", "更新内容"],
   updateMoreCommits: ["and {{count}} more", "还有 {{count}} 个"],
-  updateAndRestart: ["Update and restart", "更新并重启"],
+  updateAndRestart: ["Update and restart host", "更新并重启主机"],
   updateRestartTo: ["Restart to finish", "重启以完成更新"],
   // ---- The remote program on the SSH hosts
   updateRemotePrograms: ["Remote program on SSH hosts", "SSH 主机上的远端程序"],
@@ -66,13 +149,13 @@ export const updatesMessages = {
   ],
   // ---- Asking before the restart
   updateConfirmTitle: [
-    "Update to {{commit}} and restart?",
-    "更新到 {{commit}} 并重启？",
+    "Update the host to {{commit}} and restart it?",
+    "将主机更新到 {{commit}} 并重启？",
   ],
   theRestartWouldStop: ["The restart would stop:", "重启会中断这些工作："],
   updateBusyCount: [
-    "On this computer: {{tasks}} running tasks, {{replies}} replies being written",
-    "这台电脑上：{{tasks}} 个任务在跑，{{replies}} 条回复写到一半",
+    "On the connected host: {{tasks}} running tasks, {{replies}} replies being written",
+    "所连主机上：{{tasks}} 个任务在跑，{{replies}} 条回复写到一半",
   ],
   updateRemoteKeepsOn: [
     "Runs on SSH hosts keep going and are read again after the restart. The remote program is updated with the host.",
@@ -96,7 +179,7 @@ export const updatesMessages = {
   updateStepBuild: ["Build", "打包"],
   updateStepRestart: ["Restart", "重启"],
   updateStepCheck: ["Check", "检查"],
-  updateScreenTitle: ["Updating Yuki", "正在更新 Yuki"],
+  updateScreenTitle: ["Updating the host", "正在更新主机"],
   updateScreenSub: [
     "The host goes on serving until the restart, then is away for a few seconds",
     "重启之前主机照常服务，重启时断开几秒",
@@ -119,12 +202,8 @@ export const updatesMessages = {
     "仍在尝试重新连接 · {{elapsed}}",
   ],
   // ---- How it ended
-  updateDoneStatus: ["Updated to {{commit}}", "已更新到 {{commit}}"],
-  updateDoneTitle: ["Updated to {{commit}}", "已更新到 {{commit}}"],
-  updateDoneBody: [
-    "The page is about to load the new version.",
-    "页面马上换成新版本。",
-  ],
+  updateDoneTitle: ["Host updated to {{commit}}", "主机已更新到 {{commit}}"],
+  updateDoneBody: ["Reloading this page.", "正在重新加载页面。"],
   updateManualReload: [
     "The host updated, but this page hasn't switched. Choose Reload or refresh this tab in your browser.",
     "主机已更新，当前页面未能自动切换。请点「重新加载」，或用浏览器刷新当前标签页。",

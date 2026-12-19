@@ -2,6 +2,19 @@ import type { UpgradeStatusView } from "@eta/client-contracts";
 import type { HostAddress } from "./host";
 import { signal, Storage, untracked } from "nsh";
 
+/** The host also finishes with done when a second fetch found nothing to install. */
+export function verifiedUpdate(status: UpgradeStatusView): boolean {
+  return (
+    status.state === "done" &&
+    status.phase === "verifying" &&
+    !status.failedPhase &&
+    !status.error &&
+    !!status.from.trim() &&
+    !!status.to?.trim() &&
+    status.to !== status.from
+  );
+}
+
 const activeInterval = 600;
 const idleInterval = 20_000;
 // The supervisor can wait two minutes for the new host, then two more for the way back, so a
@@ -107,7 +120,7 @@ function storageKey(address: HostAddress): string | undefined {
   }
 }
 
-export function createUpgradeWatch() {
+export function createUpgradeWatch(onFinished: () => void) {
   const status = signal<UpgradeStatusView>();
   const unreachable = signal(false);
   let current: Probe | undefined;
@@ -115,6 +128,7 @@ export function createUpgradeWatch() {
   // page came back during it. Its end is kept apart (`outcome`): a status that ended long ago,
   // read by the idle asking, is the Update page's to show and never a screen of its own.
   let followed: string | undefined;
+  let consumed: string | undefined;
   /** How the upgrade that was followed ended, until the user puts it away. */
   const outcome = signal<UpgradeStatusView>();
 
@@ -128,6 +142,7 @@ export function createUpgradeWatch() {
       // Consume this run once. Idle polls still update Settings, but must not
       // restart navigation or reopen an outcome the user already dismissed.
       followed = undefined;
+      consumed = next.id;
       outcome.set(next);
     }
   }
@@ -209,9 +224,18 @@ export function createUpgradeWatch() {
         taken(undefined);
         forget(probe);
       } else {
+        // A whole run can fit between polls during a disconnect. Recheck once
+        // for a changed result, never for repeated reads of an old one.
+        const result = reply.status;
+        const ended =
+          result &&
+          result.state !== "running" &&
+          (followed === result.id ||
+            (probe.supported && previous?.id !== result.id));
         probe.supported = true;
         probe.seenAt = Date.now();
-        taken(reply.status ?? undefined);
+        taken(result ?? undefined);
+        if (ended) onFinished();
         if (reply.status?.state === "running")
           remember(probe, reply.status, previous);
         else if (probe.savedAt || !previous) forget(probe);
@@ -260,6 +284,7 @@ export function createUpgradeWatch() {
     status.set(undefined);
     outcome.set(undefined);
     followed = undefined;
+    consumed = undefined;
     unreachable.set(false);
     if (current) {
       void restore(current);
@@ -272,8 +297,12 @@ export function createUpgradeWatch() {
     unreachable,
     start,
     refresh,
-    /** The upgrade being followed, while there is one. */
-    following: () => followed,
+    // A short run may already have ended by the first poll after upgrade.start.
+    follow(id: string) {
+      if (!current || consumed === id) return;
+      followed = id;
+      refresh();
+    },
     outcome,
     /** The user has seen how the followed upgrade ended. */
     acknowledge: () => outcome.set(undefined),

@@ -1254,7 +1254,11 @@ export interface UpgradeCommit {
 }
 
 export interface UpgradeCheckView {
-  /** What is running: the checkout's commit, its branch and when the commit was made; the commit and the branch are null with no git. */
+  /** The process's startup commit, as in /version. Older hosts omit it. */
+  runningCommit?: string | null;
+  /** This host understands upgrade.start's release pin. Older hosts ignore extra arguments. */
+  releasePin?: boolean;
+  /** The checkout on disk at check time, which may have moved since startup. */
   commit: string | null;
   branch: string | null;
   commitAt: string | null;
@@ -1289,7 +1293,7 @@ export interface UpgradeCheckView {
 export interface UpgradeArgs {
   check: Record<string, never>;
   /** `force` restarts over work that is going on this machine instead of waiting for it. */
-  start: { force?: boolean };
+  start: { force?: boolean; release?: string };
   cancel: Record<string, never>;
 }
 

@@ -10,10 +10,14 @@ import { control, icon, space, weight } from "../components/tokens";
 import { uiText } from "../i18n";
 import {
   busyName,
+  completionText,
+  nativeUpdateNote,
   shortCommit,
   STEPS,
   stepOf,
 } from "../pages/settings/updates/view-model";
+import { verifiedUpdate } from "../services/upgrade-watch";
+import { Modal } from "../ui";
 import { useHost } from "../services/host";
 
 /*
@@ -48,7 +52,10 @@ const CANCELLABLE: readonly string[] = [
 
 function stepState(status: UpgradeStatusView, index: number) {
   const { state, phase, failedPhase } = status;
-  if (state === "done") return index <= stepOf(phase) ? "done" : "pending";
+  if (state === "done") {
+    if (verifiedUpdate(status)) return "done";
+    return phase === "fetching" && index <= stepOf(phase) ? "done" : "pending";
+  }
   // An older supervisor did not record whether startup or verification failed.
   if (phase === "rolling-back" && !failedPhase) return "pending";
   const current = stepOf(failedPhase ?? phase);
@@ -65,6 +72,39 @@ const subject = (
   status?.state === "running" ? status : outcome;
 
 export function UpgradeOverlay(props: { layout: Layout }) {
+  const host = useHost();
+  const close = () => {
+    host.mac.dismiss();
+    host.acknowledgeUpgrade();
+  };
+  return (
+    <If
+      when={!!host.mac.message() && host.upgrade()?.state !== "running"}
+      else={<HostUpgradeOverlay layout={props.layout} />}
+    >
+      <Modal
+        title={uiText("macTitle")}
+        phone={props.layout === "phone"}
+        modalFocus
+        dismissible={!host.mac.installing()}
+        onClose={close}
+      >
+        <View style={{ gap: space[16], paddingTop: space[12] }}>
+          <Label variant="body">{host.mac.message()}</Label>
+          <If when={!host.mac.installing()}>
+            <Button
+              label={host.mac.busy() ? uiText("macStop") : uiText("backToYuki")}
+              tone="primary"
+              onPress={close}
+            />
+          </If>
+        </View>
+      </Modal>
+    </If>
+  );
+}
+
+function HostUpgradeOverlay(props: { layout: Layout }) {
   const host = useHost();
   const c = colors();
   const type = textFaces();
@@ -93,10 +133,7 @@ export function UpgradeOverlay(props: { layout: Layout }) {
   const needsReload = () => {
     const result = outcome();
     return (
-      platform.os === "web" &&
-      result?.state === "done" &&
-      result.to !== undefined &&
-      result.to !== result.from
+      platform.os === "web" && result !== undefined && verifiedUpdate(result)
     );
   };
   const manual = signal(false);
@@ -128,11 +165,10 @@ export function UpgradeOverlay(props: { layout: Layout }) {
       return rollingBack()
         ? uiText("updateScreenRollingBack", { commit: from() })
         : uiText("updateScreenTitle");
-    switch (at()?.state) {
+    const result = at();
+    switch (result?.state) {
       case "done":
-        return at()?.from === at()?.to
-          ? uiText("updateUpToDate")
-          : uiText("updateDoneTitle", { commit: to() });
+        return completionText(result);
       case "failed":
         return uiText("updateFailedStatus");
       case "rolled-back":
@@ -148,9 +184,15 @@ export function UpgradeOverlay(props: { layout: Layout }) {
     }
   };
   const body = (): string => {
-    switch (at()?.state) {
+    const result = at();
+    switch (result?.state) {
       case "done":
-        if (!needsReload()) return "";
+        if (!verifiedUpdate(result))
+          return result.to && result.to === result.from
+            ? ""
+            : uiText("updateVerifyHost");
+        if (!needsReload())
+          return host.mac.enabled ? uiText("macHostOnly") : nativeUpdateNote();
         return manual()
           ? uiText("updateManualReload")
           : uiText("updateDoneBody");
@@ -306,6 +348,13 @@ export function UpgradeOverlay(props: { layout: Layout }) {
             </Label>
           </If>
           <View style={{ ...row, gap: space[8], paddingTop: space[8] }}>
+            <If when={host.mac.busy() && running()}>
+              <Button
+                label={uiText("macStop")}
+                tone="plain"
+                onPress={() => host.mac.dismiss()}
+              />
+            </If>
             <If when={canCancel()}>
               <Button
                 label={uiText("cancelUpdate")}

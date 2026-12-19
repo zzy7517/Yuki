@@ -4,7 +4,7 @@ import type {
   UpgradeStatusView,
 } from "@eta/client-contracts";
 import type { Layout } from "../../../components";
-import { signal, untracked, View } from "nsh";
+import { effect, platform, signal, untracked, View } from "nsh";
 import {
   Button,
   colors,
@@ -21,7 +21,10 @@ import { useHost } from "../../../services/host";
 import { SettingCell, SettingGroup, SettingRow } from "../../../ui";
 import { UpdateConfirm } from "./confirm";
 import {
+  appVersion,
   blockText,
+  completionText,
+  nativeUpdateNote,
   checkoutName,
   commitTime,
   shortCommit,
@@ -145,10 +148,9 @@ function remoteTone(
 
 /** How the last update ended, in a line: for the row that remembers it. */
 export function outcomeText(status: UpgradeStatusView): string {
-  const commit = shortCommit(status.to ?? status.from);
   switch (status.state) {
     case "done":
-      return uiText("updateDoneStatus", { commit });
+      return completionText(status);
     case "failed":
       return uiText("updateFailedStatus");
     case "rolled-back":
@@ -168,9 +170,6 @@ export function outcomeText(status: UpgradeStatusView): string {
   }
 }
 
-/** Whether the host is being asked where the checkout stands: the header's button turns, and the row says so. */
-export const updateChecking = signal(false);
-
 /**
  * Asks the host where the checkout stands: for the section's header button, and for the app's
  * own look a minute after it connects. A call that fails says why in the banner.
@@ -178,42 +177,89 @@ export const updateChecking = signal(false);
 export async function checkForUpdates(
   host: ReturnType<typeof useHost>,
 ): Promise<void> {
-  if (untracked(updateChecking)) return;
-  updateChecking.set(true);
-  try {
-    await host.action(() => host.checkUpgrade());
-    // What an update left in its status file may be new too.
-    host.refreshUpgrade();
-  } finally {
-    updateChecking.set(false);
-  }
+  await host.action(host.checkUpgrade);
+  host.refreshUpgrade();
 }
 
 export function UpdateSettings(props: { layout: Layout }) {
   const host = useHost();
   const c = colors();
   const phone = () => props.layout === "phone";
-  const confirming = signal(false);
+  const confirming = signal<"host" | "both">();
   const view = (): UpgradeCheckView | undefined => host.upgradeCheck();
   const status = () => host.upgrade();
-  const standing = () => standingOf(view(), updateChecking(), status());
+  // A reconnect invalidates the checkout the user was asked about.
+  effect(() => {
+    if (!view()) confirming.set(undefined);
+  });
+  const standing = () => standingOf(view(), host.upgradeChecking(), status());
   const commits = () => shownCommits(view());
-  const at = () => commitTime(view()?.commitAt ?? null);
+  const checkout = () => {
+    const name = checkoutName(view());
+    if (!name) return uiText("updateHostCheckout");
+    const at = commitTime(view()?.commitAt ?? null);
+    return uiText("updateCheckout", { name: at ? `${name} · ${at}` : name });
+  };
   // Opened with nothing checked yet: asked for once. (The app looks on its own a minute after it
   // connects; a check that failed says why in the banner, and is asked for again by hand.)
-  if (untracked(host.upgradeCheck) === undefined && !untracked(updateChecking))
+  if (
+    untracked(host.upgradeCheck) === undefined &&
+    !untracked(host.upgradeChecking)
+  )
     void checkForUpdates(host);
   return (
     <View style={grow}>
       <SmoothScroll style={grow} scrollbar={false} testID="update-settings">
-        <SettingGroup>
+        <If when={platform.os !== "web"}>
+          <SettingGroup title={appVersion()}>
+            <Note
+              text={
+                host.mac.enabled
+                  ? uiText(view()?.releasePin ? "macHostOnly" : "macLegacy")
+                  : nativeUpdateNote()
+              }
+            />
+            <If
+              when={
+                host.mac.enabled &&
+                host.can("upgrade.start") &&
+                view()?.releasePin
+              }
+            >
+              <SettingCell
+                style={{
+                  paddingHorizontal: space[16],
+                  paddingVertical: space[12],
+                  alignItems: "flex-end",
+                }}
+              >
+                <Button
+                  label={uiText("macTitle")}
+                  tone="primary"
+                  busy={host.mac.busy()}
+                  onPress={() => confirming.set("both")}
+                />
+              </SettingCell>
+            </If>
+          </SettingGroup>
+        </If>
+        <SettingGroup title={host.address()?.origin}>
+          <If when={view()}>
+            {(current) => (
+              <Note
+                text={
+                  current().runningCommit
+                    ? uiText("updateHostRunning", {
+                        commit: shortCommit(current().runningCommit),
+                      })
+                    : uiText("updateHostUnknown")
+                }
+              />
+            )}
+          </If>
           <SettingRow
             testID="update-checkout"
-            name={
-              at() === ""
-                ? checkoutName(view())
-                : `${checkoutName(view())} · ${at()}`
-            }
+            name={checkout()}
             hint={standingWord(standing(), view()?.behind ?? 0)}
           >
             <StandingMark standing={standing()} />
@@ -229,9 +275,9 @@ export function UpdateSettings(props: { layout: Layout }) {
             >
               <Button
                 label={uiText("updateAndRestart")}
-                tone="primary"
+                tone={host.mac.enabled ? "plain" : "primary"}
                 size={phone() ? control.touch : control.md}
-                onPress={() => confirming.set(true)}
+                onPress={() => confirming.set("host")}
               />
             </SettingCell>
           </If>
@@ -271,11 +317,11 @@ export function UpdateSettings(props: { layout: Layout }) {
             {(last) => (
               <SettingRow
                 testID="update-last"
-                name={outcomeText(last())}
+                name={uiText("updateLast", { result: outcomeText(last()) })}
                 hint={last().error}
               >
                 <Label variant="small" tone="muted" mono>
-                  {shortCommit(last().from)}
+                  {uiText("updateFrom", { commit: shortCommit(last().from) })}
                 </Label>
               </SettingRow>
             )}
@@ -346,9 +392,10 @@ export function UpdateSettings(props: { layout: Layout }) {
       <If when={confirming() ? view() : undefined}>
         {(current) => (
           <UpdateConfirm
+            together={confirming() === "both"}
             view={current()}
             phone={phone()}
-            onClose={() => confirming.set(false)}
+            onClose={() => confirming.set(undefined)}
           />
         )}
       </If>
