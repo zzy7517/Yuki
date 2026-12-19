@@ -1660,6 +1660,55 @@ describe("the daemon", { timeout: 90_000 }, () => {
     client.end();
   });
 
+  it("refuses an in-flight attach if replay falls behind the ring, then allows a fresh attach", async () => {
+    const one = await daemon({ ackWindow: 2, retainBytes: 6_000 });
+    const owner = await Client.open(one.paths.socket);
+    const watcher = await Client.open(one.paths.socket);
+    const ack = (client: Client) =>
+      client.socket.write(
+        encodeFrame(FrameType.KeepAlive, 1, client.records.length, ""),
+      );
+    owner.socket.on("data", () => ack(owner));
+    try {
+      const { sessionId } = await owner.ask<{ sessionId: string }>(
+        "session.start",
+        sessionStart(one, "slow-reader", {
+          YUKI_SCRIPT_TICK_MS: "10",
+          YUKI_SCRIPT_COUNT: "60",
+        }),
+      );
+      const pending = watcher.request("session.attach", {
+        sessionId,
+        afterSeq: -1,
+      });
+      await until(() => watcher.records.length === 2, "the full replay window");
+      await owner.ask("session.control", {
+        sessionId,
+        op: "prompt",
+        args: { input: "a long turn" },
+      });
+      await until(
+        () => eventsOf(owner, sessionId).some((e) => e.kind === "turn_ended"),
+        "the turn",
+      );
+      ack(watcher);
+      const reply = await pending;
+      expect(watcher.notes.some((n) => n.method === "session.gap")).toBe(true);
+      expect(reply.error?.code).toBe(ErrorCode.gap);
+      const lastSeq = owner.lastSeq(sessionId);
+      expect(
+        await watcher.ask("session.attach", {
+          sessionId,
+          afterSeq: lastSeq - 1,
+        }),
+      ).toMatchObject({ replayed: 1, toSeq: lastSeq });
+      expect(watcher.lastSeq(sessionId)).toBe(lastSeq);
+    } finally {
+      watcher.end();
+      owner.end();
+    }
+  }, 30_000);
+
   it("sends a host no more records than it has acknowledged, and goes on as the acks come", async () => {
     const one = await daemon({ ackWindow: 2 });
     const client = await Client.open(one.paths.socket);

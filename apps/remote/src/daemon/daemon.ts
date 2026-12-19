@@ -134,6 +134,8 @@ export interface DaemonEnd {
 const LET_GO = "let go: nothing under way with no host connected";
 
 interface Entry {
+  /** A missing record invalidates replies for this reader until its next attach. */
+  readonly gaps: WeakMap<Client, RefusalShape>;
   readonly sessionId: string;
   readonly hostId: string;
   readonly runtimeId: string;
@@ -165,9 +167,9 @@ type Handling = (
 ) => void | Promise<void>;
 
 interface Deferred {
-  readonly sessionId: string | null;
+  readonly sessionId: string;
   readonly targetSeq: number;
-  readonly run: () => void;
+  readonly run: (gap?: RefusalShape) => void;
 }
 
 interface Bridge {
@@ -466,22 +468,26 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         if (!entry.ring.has(sent)) {
           // The client fell behind what the ring keeps: it must attach again from further on.
           client.attached.delete(sessionId);
-          client.writer.write(
-            encodeJson(
-              {
-                jsonrpc: "2.0",
-                method: "session.gap",
-                params: {
-                  sessionId,
-                  sentSeq: sent,
-                  earliestSeq: entry.ring.firstSeq,
-                  lastSeq: entry.ring.lastSeq,
-                },
-              },
-              nextId(),
-              0,
-            ),
-          );
+          const data = {
+            sessionId,
+            sentSeq: sent,
+            earliestSeq: entry.ring.firstSeq,
+            lastSeq: entry.ring.lastSeq,
+          };
+          const gap = {
+            code: ErrorCode.gap,
+            message:
+              "The session advanced past the replay window. Attach again from the available records.",
+            data,
+          };
+          entry.gaps.set(client, gap);
+          notify(client, "session.gap", data);
+          // Refuse pending replies before a new attach can clear the gap.
+          for (const waiting of [...client.deferred]) {
+            if (waiting.sessionId !== sessionId) continue;
+            client.deferred.splice(client.deferred.indexOf(waiting), 1);
+            waiting.run(gap);
+          }
           continue;
         }
         const record = entry.ring.next(sent);
@@ -494,13 +500,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       }
       // Replies wait for the records that precede them.
       for (const waiting of [...client.deferred]) {
-        // A session the client was detached from (it closed after its last record) owes nothing more.
-        const sent =
-          waiting.sessionId === null
-            ? 0
-            : (client.attached.get(waiting.sessionId) ??
-              Number.MAX_SAFE_INTEGER);
-        if (sent < waiting.targetSeq) continue;
+        // A normal close removes the cursor only after sending the last record.
+        const sent = client.attached.get(waiting.sessionId);
+        if (sent !== undefined && sent < waiting.targetSeq) continue;
         client.deferred.splice(client.deferred.indexOf(waiting), 1);
         waiting.run();
         progress = true;
@@ -513,29 +515,6 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const nextId = (): number => {
     frameCounter = (frameCounter + 1) >>> 0;
     return frameCounter;
-  };
-
-  /** Write a frame once the client has been sent every record up to `targetSeq` of one session. */
-  const replyAfter = (
-    client: Client,
-    sessionId: string | null,
-    targetSeq: number,
-    frame: Buffer,
-  ): void => {
-    if (client.closed) return;
-    if (sessionId === null) {
-      client.writer.write(frame);
-      return;
-    }
-    const sent = client.attached.get(sessionId);
-    if (sent !== undefined && sent >= targetSeq) client.writer.write(frame);
-    else
-      client.deferred.push({
-        sessionId,
-        targetSeq,
-        run: () => client.writer.write(frame),
-      });
-    pump(client);
   };
 
   const respond = (client: Client, id: number, result: unknown): void => {
@@ -551,32 +530,28 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     sessionId: string,
     targetSeq: number,
   ): void => {
-    replyAfter(
-      client,
-      sessionId,
-      targetSeq,
-      encodeJson({ jsonrpc: "2.0", id, result }, nextId(), 0),
-    );
-  };
-  const reject = (client: Client, id: number, shape: RefusalShape): void => {
-    replyAfter(
-      client,
-      null,
-      -1,
-      encodeJson(
-        {
-          jsonrpc: "2.0",
-          id,
-          error: {
-            code: shape.code,
-            message: shape.message,
-            ...(shape.data === undefined ? {} : { data: shape.data }),
-          },
+    if (client.closed) return;
+    const gap = entries.get(sessionId)?.gaps.get(client);
+    if (gap) return reject(client, id, gap);
+    const frame = encodeJson({ jsonrpc: "2.0", id, result }, nextId(), 0);
+    const sent = client.attached.get(sessionId);
+    if (sent === undefined || sent >= targetSeq) client.writer.write(frame);
+    else
+      client.deferred.push({
+        sessionId,
+        targetSeq,
+        run: (missed) => {
+          if (missed) reject(client, id, missed);
+          else client.writer.write(frame);
         },
-        nextId(),
-        0,
-      ),
-    );
+      });
+    pump(client);
+  };
+  const reject = (client: Client, id: number, error: RefusalShape): void => {
+    if (!client.closed)
+      client.writer.write(
+        encodeJson({ jsonrpc: "2.0", id, error }, nextId(), 0),
+      );
   };
   const notify = (
     client: Client,
@@ -657,7 +632,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       client.deferred.push({
         sessionId: entry.sessionId,
         targetSeq: lastSeq,
-        run: () => {
+        run: (gap) => {
+          if (gap) return;
           notify(client, "session.closed", {
             sessionId: entry.sessionId,
             reason: entry.reason,
@@ -945,6 +921,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     });
     for (const record of initial) ring.push(record);
     const entry: Entry = {
+      gaps: new WeakMap(),
       sessionId: session.id,
       hostId,
       runtimeId,
@@ -1705,6 +1682,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         client.bridges.add(bridge.bridgeId);
         tookOver += 1;
       }
+      entry.gaps.delete(client);
       client.attached.set(sessionId, afterSeq);
       if (afterSeq > entry.readTo) entry.readTo = afterSeq;
       const toSeq = entry.ring.lastSeq;
@@ -1751,6 +1729,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     },
     "session.control": async (client, id, params) => {
       const entry = requireEntry(params);
+      const gap = entry.gaps.get(client);
+      if (gap) return reject(client, id, gap);
       const outcome = await control(entry, params);
       if ("deferred" in outcome) {
         const targetSeq = outcome.targetSeq;
