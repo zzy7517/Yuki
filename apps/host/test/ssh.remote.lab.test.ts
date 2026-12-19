@@ -49,7 +49,6 @@ import type {
 import { describe, expect, it } from "vitest";
 import { bundleOf, type RemoteBundle } from "../src/ssh/deploy";
 import { NODE_BUILDS, NODE_VERSION, sha256Of } from "../src/ssh/node-runtime";
-import type { Hello } from "@yuki/remote/protocol";
 import { controlSocket } from "../src/ssh/run";
 import { CLAUDE, registryOf, section, until, World } from "./world";
 

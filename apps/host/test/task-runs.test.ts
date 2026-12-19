@@ -1193,7 +1193,7 @@ describe("a task's run", () => {
       await holdsUntil(turn, looked);
       await finishes("Added hello.txt.")(turn, tools);
     });
-    const { world, repo, agent, project, conversation, task } = await yard({
+    const { world, repo, agent, conversation, task } = await yard({
       runtimes: [claude(ada.turn)],
     });
     try {
@@ -1907,7 +1907,7 @@ describe("a task's run", () => {
       if (number < 3) await holdsUntil(turn, gates[number - 1]!);
       await finishes("Done.")(turn, tools);
     });
-    const { world, project, conversation, task } = await yard({
+    const { world, conversation, task } = await yard({
       runtimes: [claude(ada.turn)],
     });
     try {
@@ -3466,7 +3466,7 @@ describe("the host's tools", () => {
         turn.say("Hello.");
       },
     );
-    const { world, project, conversation, task } = await yard({
+    const { world, conversation, task } = await yard({
       runtimes: [claude(ada.turn)],
     });
     try {
@@ -4657,7 +4657,14 @@ describe("the agent at work", () => {
     /** What each turn's session was opened with. */
     const opened: { model?: string; resume?: string }[] = [];
     const ada = model(async (turn, tools) => {
-      opened.push({ model: turn.options.model, resume: turn.options.resume });
+      opened.push({
+        ...(turn.options.model === undefined
+          ? {}
+          : { model: turn.options.model }),
+        ...(turn.options.resume === undefined
+          ? {}
+          : { resume: turn.options.resume }),
+      });
       const number = numberOf(turn.input);
       // A first turn of a task waits; a continuation does not.
       if (!turn.input.includes(", again."))
@@ -4941,7 +4948,7 @@ describe("a run that is still starting", () => {
       );
       chmodSync(slow, 0o755);
       const ada = model(finishes("Never said."));
-      const { world, project, task } = await yard({
+      const { world, task } = await yard({
         runtimes: [slowToOpen(claude(ada.turn), 800)],
         git: slow,
       });
@@ -5800,7 +5807,7 @@ describe("a task in several directories", { timeout: 30_000 }, () => {
 
   it("takes away the one that is clean, and keeps the one with work left in it", async () => {
     const ada = model(finishes("Done."));
-    const { world, web, webDirectoryId, api, task } = await pair({
+    const { world, webDirectoryId, api, task } = await pair({
       runtimes: [claude(ada.turn)],
     });
     try {

@@ -138,20 +138,6 @@ export function lab(): Lab {
     YUKI_LAB_ENTRY: join(hostDir, "src", "main.ts"),
     YUKI_LAB_TSX: join(hostDir, "node_modules", "tsx", "dist"),
   });
-  const marks = (file: string): string[] =>
-    exists(join(dir, file))
-      ? readFileSync(join(dir, file), "utf8")
-          .split(/\s+/)
-          .filter((word) => word !== "")
-      : [];
-  const exists = (path: string): boolean => {
-    try {
-      readFileSync(path);
-      return true;
-    } catch {
-      return false;
-    }
-  };
   return {
     dir,
     checkout,

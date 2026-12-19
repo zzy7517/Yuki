@@ -173,7 +173,10 @@ export function projectCursorUsage(payload: unknown): AccountUsageSnapshot {
       label: pool.name,
       id: pool.id,
       usedRatio,
-      ...cycle,
+      ...(cycle.durationMs === undefined
+        ? {}
+        : { durationMs: cycle.durationMs }),
+      ...(cycle.resetsAt === undefined ? {} : { resetsAt: cycle.resetsAt }),
       scope: { kind: "models", name: pool.name },
     });
   }
@@ -189,7 +192,10 @@ export function projectCursorUsage(payload: unknown): AccountUsageSnapshot {
       label: "Plan",
       id: "plan",
       usedRatio,
-      ...cycle,
+      ...(cycle.durationMs === undefined
+        ? {}
+        : { durationMs: cycle.durationMs }),
+      ...(cycle.resetsAt === undefined ? {} : { resetsAt: cycle.resetsAt }),
       scope: { kind: "account" },
     });
   }

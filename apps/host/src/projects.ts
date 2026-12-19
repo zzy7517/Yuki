@@ -241,6 +241,10 @@ interface ProjectsOptions {
   probe?: Probe;
 }
 
+function isRustAccelerationMode(value: string): value is RustAccelerationMode {
+  return RUST_ACCELERATION_MODES.some((mode) => mode === value);
+}
+
 export class Projects {
   readonly #store: Store;
   readonly #home: string;
@@ -854,7 +858,7 @@ export class Projects {
       description?: string;
       archived?: boolean;
       shareReports?: boolean;
-      rustAcceleration?: RustAccelerationMode;
+      rustAcceleration?: string;
     },
   ): ProjectRecord {
     const current = this.require(id);
@@ -863,10 +867,8 @@ export class Projects {
       change.rustAcceleration !== undefined
     )
       this.#checkEditable(current);
-    if (
-      change.rustAcceleration !== undefined &&
-      !RUST_ACCELERATION_MODES.includes(change.rustAcceleration)
-    ) {
+    const requested = change.rustAcceleration;
+    if (requested !== undefined && !isRustAccelerationMode(requested)) {
       throw new Refusal(
         "invalid_rust_acceleration",
         `rustAcceleration must be one of ${RUST_ACCELERATION_MODES.join(", ")}`,
@@ -890,8 +892,7 @@ export class Projects {
       archived: change.archived ?? current.archived,
     };
     const shareReports = change.shareReports ?? current.shareReports;
-    const rustAcceleration =
-      change.rustAcceleration ?? current.rustAcceleration;
+    const rustAcceleration = requested ?? current.rustAcceleration;
     if (
       next.name === current.name &&
       next.description === current.description &&

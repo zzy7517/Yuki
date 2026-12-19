@@ -33,7 +33,6 @@ import type {
   UpgradeBlock,
   UpgradeBusy,
   UpgradeCheckView,
-  UpgradeCommit,
   UpgradeRemoteView,
   UpgradeStatusView,
 } from "@eta/client-contracts";
