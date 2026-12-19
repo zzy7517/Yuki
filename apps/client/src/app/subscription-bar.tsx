@@ -32,7 +32,6 @@ import { follow, useHost } from "../services/host";
 import {
   Button,
   hint,
-  Icon,
   Label,
   Meter,
   Modal,
@@ -47,6 +46,7 @@ const names = {
   cursor: "Cursor",
   codex: "Codex",
   claude: "Claude Code",
+  vibe: "Mistral Vibe",
 };
 const hour = 3600000;
 const timeoutMs = 40000;
@@ -111,10 +111,22 @@ function windowName(
   w: SubscriptionWindow,
 ) {
   if (source === "cursor") return uiText("subBilling");
+  if (source === "vibe") {
+    return `Vibe ${uiText("subBilling")}`;
+  }
   return pool.scope === "unknown" ? w.label : duration(w);
 }
 
-function summary(reading: SubscriptionReading, now: number) {
+interface Summary {
+  reading: SubscriptionReading;
+  peak: number;
+  label: string;
+}
+
+function summary(
+  reading: SubscriptionReading,
+  now: number,
+): Summary | undefined {
   let peak: number | undefined;
   let label = "";
   for (const pool of reading.pools) {
@@ -127,7 +139,7 @@ function summary(reading: SubscriptionReading, now: number) {
         .join(" ");
     }
   }
-  return { peak, label };
+  return peak === undefined ? undefined : { reading, peak, label };
 }
 
 function Mark(props: { source: SubscriptionSource }) {
@@ -142,24 +154,21 @@ function Mark(props: { source: SubscriptionSource }) {
 }
 
 function Segment(props: {
-  reading: SubscriptionReading;
+  data: Summary;
   now: number;
   compact: boolean;
   phone: boolean;
   open: () => void;
 }) {
   const c = colors();
-  const data = computed(() => summary(props.reading, props.now));
+  const data = (): Summary => props.data;
   const title = () =>
     [
-      names[props.reading.source],
+      names[data().reading.source],
       data().label,
       percentage(data().peak),
-      props.reading.pools.length > 0 &&
-      subscriptionIsStale(props.reading, props.now)
-        ? uiText("subStale")
-        : "",
-      props.reading.status === "ok" ? "" : problem(props.reading),
+      subscriptionIsStale(data().reading, props.now) ? uiText("subStale") : "",
+      data().reading.status === "ok" ? "" : problem(data().reading),
     ]
       .filter(Boolean)
       .join(" · ");
@@ -189,7 +198,7 @@ function Segment(props: {
         cursor: "pointer",
       }}
     >
-      <Mark source={props.reading.source} />
+      <Mark source={data().reading.source} />
       <View
         style={{
           flexDirection: props.phone ? "column" : "row",
@@ -207,32 +216,20 @@ function Segment(props: {
             {data().label}
           </Label>
         </If>
-        <If when={!props.compact && data().peak !== undefined}>
+        <If when={!props.compact}>
           <View style={{ width: space[40] }}>
             <Meter
               linear
-              value={data().peak ?? 0}
+              value={data().peak}
               max={1}
               tone={data().peak === 1 ? "warningInk" : "mutedInk"}
             />
           </View>
         </If>
-        <Label
-          variant="small"
-          weight={weight.medium}
-          tone={data().peak === undefined ? "muted" : "ink"}
-        >
+        <Label variant="small" weight={weight.medium} tone="ink">
           {percentage(data().peak)}
         </Label>
       </View>
-      <If
-        when={
-          props.reading.status === "error" ||
-          subscriptionIsStale(props.reading, props.now)
-        }
-      >
-        <Icon name="warning" size={icon.sm} tone="warningInk" />
-      </If>
     </View>
   );
 }
@@ -443,54 +440,77 @@ export function SubscriptionBar(props: {
     host
       .list<SubscriptionMachine>("subscription")
       .find((m) => m.machineId === machine()?.id);
-  const readings = computed(() =>
-    SUBSCRIPTION_SOURCES.map(
-      (source): SubscriptionReading =>
-        current()?.readings.find((r) => r.source === source) ?? {
-          source,
-          status: "idle",
-          pools: [],
-          rateLimited: false,
-        },
-    ),
-  );
-  const selected = signal<SubscriptionSource | null>(null);
-  const busy = signal(false);
-  const failed = signal(false);
   const now = signal(Date.now());
+  const visible = computed(() => {
+    const readings = current()?.readings;
+    return SUBSCRIPTION_SOURCES.flatMap((source) => {
+      const reading = readings?.find((r) => r.source === source);
+      if (
+        !reading ||
+        reading.status === "idle" ||
+        reading.status === "unavailable"
+      ) {
+        return [];
+      }
+      return summary(reading, now()) ?? [];
+    });
+  });
+  const selected = signal<SubscriptionSource | null>(null);
+  const busy = signal<SubscriptionSource[]>([]);
+  const failed = signal<SubscriptionSource | null>(null);
+  const detail = computed(
+    () => visible().find((item) => item.reading.source === selected())?.reading,
+  );
+  effect(() => {
+    if (selected() && !detail()) {
+      selected.set(null);
+    }
+  });
   const compact = () => windowSize().width < fullWidth;
   const tick = setInterval(() => now.set(Date.now()), 30_000);
   cleanup(() => clearInterval(tick));
   let generation = 0;
-  async function refresh(force: boolean) {
+  async function refresh(source?: SubscriptionSource): Promise<void> {
     const machineId = machine()?.id;
-    if (!machineId || !online() || busy()) return;
-    const request = ++generation;
-    const before = readings();
-    busy.set(true);
+    if (!machineId || !online() || (source && busy().includes(source))) {
+      return;
+    }
+    const request = generation;
+    const before = current()?.readings.find((r) => r.source === source);
+    if (source) {
+      busy.update((sources) => [...sources, source]);
+    }
     try {
       const result = await host.call(
         "subscription",
         "refresh",
-        { machineId, force },
+        source
+          ? { machineId, source, force: true }
+          : { machineId, force: false },
         { timeoutMs },
       );
       if (request !== generation) return;
-      failed.set(false);
+      if (!source || failed() === source) {
+        failed.set(null);
+      }
       now.set(Date.now());
       if (
-        force &&
-        result.readings.every((r) =>
-          before.some(
-            (old) => old.source === r.source && old.readAt === r.readAt,
-          ),
-        )
+        source &&
+        selected() === source &&
+        before &&
+        result.readings.find((r) => r.source === source)?.readAt ===
+          before.readAt
       )
         showToast({ title: uiText("subCached") });
     } catch {
-      if (request === generation) failed.set(true);
+      // A transport failure doesn't replace any of the host's samples.
+      if (source && request === generation) {
+        failed.set(source);
+      }
     } finally {
-      if (request === generation) busy.set(false);
+      if (source && request === generation) {
+        busy.update((sources) => sources.filter((s) => s !== source));
+      }
     }
   }
   const active = computed(() => (online() ? machine()?.id : undefined));
@@ -499,15 +519,13 @@ export function SubscriptionBar(props: {
   });
   effect(() => {
     const id = active();
+    selected.set(null);
     generation++;
-    busy.set(false);
-    failed.set(false);
+    busy.set([]);
+    failed.set(null);
     if (!id) return;
-    untracked(() => void refresh(false));
-    const timer = setInterval(
-      () => void refresh(false),
-      SUBSCRIPTION_STANDS_MS,
-    );
+    untracked(() => void refresh());
+    const timer = setInterval(() => void refresh(), SUBSCRIPTION_STANDS_MS);
     cleanup(() => clearInterval(timer));
   });
   // A completed login discards the previous account's sample on the host.
@@ -530,35 +548,23 @@ export function SubscriptionBar(props: {
       // Invalidate the old account's in-flight UI state too. Only the host
       // subscription publishes readings, never a late RPC return value.
       generation++;
-      busy.set(false);
-      failed.set(false);
-      untracked(() => void refresh(false));
+      busy.set([]);
+      failed.set(null);
+      untracked(() => void refresh());
     }
   });
-  const status = () =>
-    !online()
-      ? uiText("subOffline")
-      : failed()
-        ? uiText("subFailed")
-        : uiText("subUsed");
-  const refreshButton = () => (
-    <Button
-      label={uiText("subRefresh")}
-      tooltip={uiText("subRefresh")}
-      iconOnly
-      icon="refresh"
-      tone="ghost"
-      labelTone="muted"
-      size={control.md}
-      busy={busy()}
-      spinIcon
-      disabled={!online()}
-      onPress={() => void refresh(true)}
-    />
-  );
+  const status = (source?: SubscriptionSource): string => {
+    if (!online()) {
+      return uiText("subOffline");
+    }
+    if (source && failed() === source) {
+      return uiText("subFailed");
+    }
+    return uiText(source || compact() ? "subUsed" : "subPeak");
+  };
   return (
     <>
-      <If when={!props.hidden}>
+      <If when={!props.hidden && visible().length > 0}>
         <View
           testID="subscription-bar"
           style={{
@@ -573,7 +579,7 @@ export function SubscriptionBar(props: {
           }}
         >
           <Label variant="small" tone="muted" lines={1}>
-            {online() && !failed() && !compact() ? uiText("subPeak") : status()}
+            {status()}
           </Label>
           <If when={machine()?.kind === "ssh"}>
             <Label
@@ -595,20 +601,19 @@ export function SubscriptionBar(props: {
             }}
           >
             <View style={row}>
-              <Each of={readings()} key={(r) => r.source}>
+              <Each of={visible()} key={(item) => item.reading.source}>
                 {(r) => (
                   <Segment
-                    reading={r()}
+                    data={r()}
                     compact={compact()}
                     phone={props.phone}
                     now={now()}
-                    open={() => selected.set(r().source)}
+                    open={() => selected.set(r().reading.source)}
                   />
                 )}
               </Each>
             </View>
           </Scroll>
-          {refreshButton()}
         </View>
       </If>
       <If when={selected()}>
@@ -616,20 +621,31 @@ export function SubscriptionBar(props: {
           <Modal
             phone={props.phone}
             title={uiText("subTitle")}
-            subtitle={[machine()?.name, status()].join(" · ")}
-            headerActions={refreshButton()}
+            subtitle={[machine()?.name, status(source())].join(" · ")}
+            headerActions={
+              <Button
+                label={uiText("subRefresh")}
+                tooltip={uiText("subRefresh")}
+                iconOnly
+                icon="refresh"
+                tone="ghost"
+                labelTone="muted"
+                size={control.md}
+                busy={busy().includes(source())}
+                spinIcon
+                disabled={!online()}
+                onPress={() => void refresh(source())}
+              />
+            }
             modalFocus
             onClose={() => selected.set(null)}
           >
             <SmoothScroll
               style={{ flexShrink: 1, maxHeight: windowSize().height * 0.72 }}
             >
-              <Each
-                of={readings().filter((r) => r.source === source())}
-                key={(r) => r.source}
-              >
+              <If when={detail()}>
                 {(r) => <Details reading={r()} now={now()} />}
-              </Each>
+              </If>
             </SmoothScroll>
           </Modal>
         )}

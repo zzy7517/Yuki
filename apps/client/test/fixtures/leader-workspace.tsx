@@ -632,7 +632,11 @@ function Fixture(props: { skin: PaletteId }) {
             },
             task("duo", 483, "Review B", "free-ada", "duo"),
           ]
-        : tasks,
+        : address.includes("two-running")
+          ? tasks
+              .filter((t) => t.id === "task-main" || t.id === "task-topic")
+              .map((t) => ({ ...t, runStatus: "running" as const }))
+          : tasks,
   );
   let quota = withUsage ? allowances(primary, false, false) : undefined;
   const sync = () =>
@@ -729,15 +733,24 @@ function Fixture(props: { skin: PaletteId }) {
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
     if (target === "subscription" && quota) {
-      if (args.force || action === "setMagpie") {
-        quota = allowances(
-          primary,
-          action === "setMagpie"
-            ? args.enabled === true
-            : quota.useMagpie === true,
-          !!args.force,
-        );
+      if (action === "setMagpie") {
+        quota = allowances(primary, args.enabled === true, false);
         sync();
+      } else if (args.force) {
+        const updated = allowances(
+          primary,
+          quota.useMagpie === true,
+          true,
+        ).readings.find((r) => r.source === args.source);
+        if (updated) {
+          quota = {
+            ...quota,
+            readings: quota.readings.map((r) =>
+              r.source === args.source ? updated : r,
+            ),
+          };
+          sync();
+        }
       }
       return quota as T;
     }

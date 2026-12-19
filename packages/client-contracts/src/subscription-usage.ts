@@ -1,10 +1,10 @@
 /**
  * The `subscription` target: what each of a machine's own clients says is left of its plan.
  *
- * Four sources, each read on the machine that holds its sign-in: Antigravity (`antigravity`), whose
+ * Five sources, each read on the machine that holds its sign-in: Antigravity (`antigravity`), whose
  * allowance is two pools of models (Gemini, Claude and GPT); Cursor (`cursor`), whose allowance is
- * two pools too (its own models, other models); Codex (`codex`); and Claude Code (`claude`). A
- * separate Claude or Codex account is its own reading, never a pool of Antigravity's.
+ * two pools too (its own models, other models); Codex (`codex`); Claude Code (`claude`); and
+ * Mistral Vibe (`vibe`). A separate Claude or Codex account is its own reading, never a pool of Antigravity's.
  *
  * Three rules the shapes here keep, because a page that broke them would lie:
  *
@@ -27,6 +27,7 @@ export const SUBSCRIPTION_SOURCES = [
   "cursor",
   "codex",
   "claude",
+  "vibe",
 ] as const;
 export type SubscriptionSource = (typeof SUBSCRIPTION_SOURCES)[number];
 
@@ -41,7 +42,7 @@ export function isSubscriptionSource(
 }
 
 /** How long a reading stands before an unforced refresh asks the runtime again. */
-export const SUBSCRIPTION_STANDS_MS = 5 * 60_000;
+export const SUBSCRIPTION_STANDS_MS = 10 * 60_000;
 /** The least time between two asks of one source on one machine, a forced refresh included. */
 export const SUBSCRIPTION_FLOOR_MS = 30_000;
 

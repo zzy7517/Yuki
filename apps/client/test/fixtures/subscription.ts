@@ -67,6 +67,12 @@ export function allowances(
         viaMagpie: magpie,
         pools: [pool("", 12, 28)],
       },
+      {
+        ...common,
+        source: "vibe",
+        status: "ok",
+        pools: [pool("", updated ? 39 : 36)],
+      },
     ],
   };
 }

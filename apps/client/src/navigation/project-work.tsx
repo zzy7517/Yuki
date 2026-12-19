@@ -45,6 +45,7 @@ function AlertMark(props: { label: string; testID: string }) {
 /** The green count describes tasks, separate from the chat's unread pill. */
 export function ProjectWorkSummary(props: {
   projectId: string;
+  folded: boolean;
   runningChats: number;
   tasks: BoardTaskView[];
 }) {
@@ -58,7 +59,7 @@ export function ProjectWorkSummary(props: {
       : uiText("chatRunningCount", { count: props.runningChats });
   return (
     <>
-      <If when={active() || props.runningChats}>
+      <If when={props.folded && (active() || props.runningChats)}>
         <View
           testID={`project-running-${props.projectId}`}
           accessibilityLabel={summary()}
@@ -153,11 +154,13 @@ function ProjectTask(props: {
   );
 }
 
-/** The project title still opens its chat. Only the task rows fold here. */
+/** The chat and the task disclosure are independent keyboard and pointer targets. */
 export function ProjectWork(props: {
   project: ProjectView;
   tasks: BoardTaskView[];
   mainRunning: boolean;
+  selected: boolean;
+  onOpenChat: () => void;
   selectedTask?: string;
   onOpenTask: (id: string) => void;
 }) {
@@ -175,9 +178,9 @@ export function ProjectWork(props: {
     });
   const description = () =>
     [
+      props.project.name,
       name() ? `${uiText("leader")} · ${name()}` : uiText("leaderUnset"),
       props.mainRunning ? uiText("running") : undefined,
-      count() ? uiText("projectTaskCount", { count: count() }) : undefined,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -185,55 +188,90 @@ export function ProjectWork(props: {
     <>
       <View
         testID={`project-lead-${props.project.id}`}
-        role={count() ? "button" : undefined}
-        accessibilityLabel={count() ? toggle() : description()}
-        accessibilityHint={count() ? description() : undefined}
-        accessibilityState={count() ? { expanded: !folded() } : undefined}
-        tooltip={hint(description(), c)}
-        onPress={count() ? () => folded.set(!folded()) : undefined}
-        hoverStyle={count() ? { backgroundColor: c().selectedSoft } : undefined}
-        focusVisibleStyle={focusRing(c(), "inset")}
         style={{
           ...row,
-          ...hoverFade(),
           height: space[32],
           flexShrink: 0,
           marginLeft: space[24],
           marginRight: space[8],
-          paddingHorizontal: space[8],
-          gap: space[8],
-          borderRadius: radius.md,
-          cursor: count() ? "pointer" : "default",
         }}
       >
-        <View style={{ width: icon.sm, alignItems: "center", flexShrink: 0 }}>
-          <StatusDot
-            color={props.mainRunning ? c().green : c().muted}
-            running={!props.mainRunning}
-          />
-        </View>
-        <If when={name()}>
-          <Label variant="caption" weight={weight.strong} tone="mutedInk">
-            {uiText("projectLeadShort")}
-          </Label>
-        </If>
-        <Label
-          lines={1}
-          variant="small"
-          tone="muted"
-          style={{ flex: 1, minWidth: 0 }}
+        <View
+          testID={`project-chat-${props.project.id}`}
+          role="button"
+          accessibilityLabel={description()}
+          accessibilityHint={uiText("openMainChat")}
+          accessibilityState={{ selected: props.selected }}
+          tooltip={hint(`${uiText("openMainChat")} · ${description()}`, c)}
+          onPress={props.onOpenChat}
+          focusVisibleStyle={focusRing(c(), "inset")}
+          hoverStyle={{
+            backgroundColor: props.selected ? c().selected : c().selectedSoft,
+          }}
+          style={{
+            ...row,
+            ...hoverFade(),
+            flex: 1,
+            minWidth: 0,
+            height: "100%",
+            paddingHorizontal: space[8],
+            gap: space[8],
+            borderRadius: radius.md,
+            cursor: "pointer",
+            backgroundColor: props.selected ? c().selected : "transparent",
+          }}
         >
-          {name() ?? uiText("leaderUnset")}
-        </Label>
-        <If when={count()}>
-          <Label variant="small" tone="muted">
-            {count()}
+          <View style={{ width: icon.sm, alignItems: "center", flexShrink: 0 }}>
+            <StatusDot
+              color={props.mainRunning ? c().green : c().muted}
+              running={!props.mainRunning}
+            />
+          </View>
+          <If when={name()}>
+            <Label variant="caption" weight={weight.strong} tone="mutedInk">
+              {uiText("projectLeadShort")}
+            </Label>
+          </If>
+          <Label
+            lines={1}
+            variant="small"
+            tone={props.selected ? "ink" : "muted"}
+            weight={props.selected ? weight.medium : weight.regular}
+            style={{ flex: 1, minWidth: 0 }}
+          >
+            {name() ?? uiText("leaderUnset")}
           </Label>
-          <Icon
-            name={folded() ? "right" : "down"}
-            size={icon.sm}
-            tone="muted"
-          />
+        </View>
+        <If when={count()}>
+          <View
+            role="button"
+            accessibilityLabel={toggle()}
+            accessibilityHint={uiText("projectTaskCount", { count: count() })}
+            accessibilityState={{ expanded: !folded() }}
+            tooltip={hint(toggle(), c)}
+            onPress={() => folded.set(!folded())}
+            focusVisibleStyle={focusRing(c(), "inset")}
+            hoverStyle={{ backgroundColor: c().selectedSoft }}
+            style={{
+              ...row,
+              ...hoverFade(),
+              height: "100%",
+              flexShrink: 0,
+              paddingHorizontal: space[8],
+              gap: space[8],
+              borderRadius: radius.md,
+              cursor: "pointer",
+            }}
+          >
+            <Label variant="small" tone="muted">
+              {count()}
+            </Label>
+            <Icon
+              name={folded() ? "right" : "down"}
+              size={icon.sm}
+              tone="muted"
+            />
+          </View>
         </If>
       </View>
       <If when={!folded()}>

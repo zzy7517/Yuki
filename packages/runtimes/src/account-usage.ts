@@ -22,11 +22,14 @@ export type AccountUsageFailureReason =
 /** A read that failed in a way a caller names, carrying no runtime text or response body. */
 export class AccountUsageError extends Error {
   readonly reason: AccountUsageFailureReason;
+  /** The reader cannot attribute an earlier sample to this sign-in. */
+  readonly discardPrevious: boolean;
 
-  constructor(reason: AccountUsageFailureReason) {
+  constructor(reason: AccountUsageFailureReason, discardPrevious = false) {
     super(reason);
     this.name = "AccountUsageError";
     this.reason = reason;
+    this.discardPrevious = discardPrevious;
   }
 }
 
@@ -39,7 +42,11 @@ export type AccountRead =
   | { readonly kind: "snapshot"; readonly snapshot: AccountUsageSnapshot }
   | { readonly kind: "not_installed" }
   | { readonly kind: "no_reader" }
-  | { readonly kind: "failed"; readonly reason: AccountUsageFailureReason };
+  | {
+      readonly kind: "failed";
+      readonly reason: AccountUsageFailureReason;
+      readonly discardPrevious?: boolean;
+    };
 
 /** How long a runtime's installation probe may take, whatever the read is given. */
 const PROBE_MS = 20_000;
@@ -70,6 +77,8 @@ export async function accountUsageOf(
   } catch (error) {
     return {
       kind: "failed",
+      ...(error instanceof AccountUsageError &&
+        error.discardPrevious && { discardPrevious: true }),
       reason:
         error instanceof AccountUsageError ? error.reason : "provider_error",
     };
