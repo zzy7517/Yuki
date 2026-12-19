@@ -164,6 +164,7 @@ export const OPERATION_ACTIONS = {
     "files",
     "scanNested",
   ],
+  layerfs: ["status", "install", "disable"],
   rustAcceleration: [
     "status",
     "setEnabled",
@@ -290,6 +291,7 @@ export interface OperationResults extends UnknownResults {
   mcp: McpResults;
   places: PlacesResults;
   projects: ProjectResults;
+  layerfs: Record<LayerAction, LayerStatus>;
   rustAcceleration: RustAccelerationResults;
   sessions: {
     subagent: { id: string };
@@ -375,6 +377,7 @@ export interface OperationArgs extends UnknownArgs {
   mcp: McpArgs;
   places: PlaceArgs;
   projects: ProjectArgs;
+  layerfs: Record<LayerAction, { machineId: string }>;
   rustAcceleration: RustAccelerationArgs;
   sessions: SessionArgs;
   skills: SkillLibraryArgs;
@@ -940,3 +943,23 @@ export type ProviderCall = {
     args: ProviderArgs[A];
   };
 }[ProviderAction];
+
+/** Per execution machine. Only future workspace allocation follows this setting. */
+export type LayerAction = "status" | "install" | "disable";
+export type LayerStatus =
+  | "automatic"
+  | "enabled"
+  | "disabled"
+  | "available"
+  | "installable"
+  | "installing"
+  | "unsupported"
+  | "needsFuse"
+  | "noPackage"
+  | "locked"
+  | "verifyFailed"
+  | "checksumFailed"
+  | "downloadFailed"
+  | "offline"
+  | "upgrade"
+  | "failed";

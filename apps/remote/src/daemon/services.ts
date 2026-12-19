@@ -41,6 +41,8 @@ import {
   type GitRunner,
   gitEnv,
   checkpointWorkspace,
+  manageLayer,
+  parseLayerPackages,
   inspectWorktree,
   leftoverWorktrees,
   listWorktrees,
@@ -420,6 +422,20 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
             warn,
           });
           return made;
+        }
+        if (method === "worktree.layerfs") {
+          const action = params.action;
+          if (
+            action !== "status" &&
+            action !== "install" &&
+            action !== "disable"
+          )
+            throw badRequest("Unknown LayerFS action");
+          return await manageLayer(
+            paths.worktrees,
+            action,
+            parseLayerPackages(params.packages),
+          );
         }
         if (method === "worktree.checkpoint") {
           const saved = await checkpointWorkspace(

@@ -33,7 +33,8 @@
  */
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { pipeline } from "node:stream/promises";
+import { createReadStream, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { SshConnectionStage, SshFailure } from "@eta/client-contracts";
 import { Refusal } from "../wire";
@@ -241,6 +242,37 @@ function transferScript(remote: string, bytes: number, sha256: string): string {
     'mv -f "$f.part" "$f"',
     `printf '%s\\n' "$f"`,
   ].join("\n");
+}
+
+/** Stream a bundled LayerFS archive. Only its verified digest enters the SSH command. */
+export async function sendLayerPackage(
+  link: LinkAccess,
+  dir: string,
+  digest: string,
+): Promise<void> {
+  if (!HASH.test(digest)) throw new Error("Invalid LayerFS digest");
+  const name = digest + ".tar.gz";
+  const path = join(dir, name);
+  const bytes = sizeOf(path);
+  if (bytes <= 0 || bytes > 2 * 1024 ** 3)
+    throw new Error("Invalid LayerFS package size");
+  const stream = await link.stream(
+    transferScript(at("tools", "layerfs", name), bytes, digest),
+  );
+  const timer = setTimeout(() => stream.kill(), 15 * 60_000);
+  try {
+    await pipeline(createReadStream(path), stream.stdin);
+    const result = await stream.done;
+    const checked = afterFence(result.stdout, FENCE)[0];
+    if (
+      result.code !== 0 ||
+      (checked !== digest && checked !== "bytes=" + bytes)
+    )
+      throw new Error("LayerFS transfer failed");
+  } finally {
+    clearTimeout(timer);
+    if (!stream.ended()) stream.kill();
+  }
 }
 
 /** What a transfer said of itself, read after the fence. */

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { constants } from "node:fs";
-import { access, realpath, stat, statfs } from "node:fs/promises";
+import { access, readFile, realpath, stat, statfs } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { gitEnv } from "./git";
@@ -21,44 +21,124 @@ async function find(name: string): Promise<string | undefined> {
   return undefined;
 }
 
-// Discovery applies to new tasks only. A saved mount must never turn into a fresh checkout.
-export async function layerBinary(root: string): Promise<string | undefined> {
+export interface LayerSettings {
+  enabled: boolean;
+  packageId?: string;
+}
+
+export async function layerSettings(
+  root: string,
+): Promise<LayerSettings | undefined> {
+  const raw = await readFile(
+    join(root, ".layerfs", "settings.json"),
+    "utf8",
+  ).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (raw === undefined) return undefined;
+  const value: unknown = JSON.parse(raw);
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !("enabled" in value) ||
+    typeof value.enabled !== "boolean"
+  )
+    throw new Error("Invalid LayerFS settings");
+  if (!("packageId" in value)) return { enabled: value.enabled };
+  if (
+    typeof value.packageId !== "string" ||
+    !/^[a-f0-9]{64}$/.test(value.packageId)
+  )
+    throw new Error("Invalid LayerFS package");
+  return { enabled: value.enabled, packageId: value.packageId };
+}
+
+export function packageFolder(root: string, id: string): string {
+  return join(root, ".layerfs", "tools", id);
+}
+
+export async function layerRequirements(
+  root: string,
+): Promise<"unsupported" | "needsFuse" | undefined> {
+  if (
+    process.getuid?.() === 0 ||
+    !["x64", "arm64"].includes(process.arch) ||
+    !["linux", "darwin"].includes(process.platform)
+  )
+    return "unsupported";
+  if (process.platform === "darwin") return undefined;
+  const volume = await statfs(root).catch(() => undefined);
+  if (!volume || ![0xef53, 0x58465342, 0x9123683e].includes(volume.type >>> 0))
+    return "unsupported";
+  const helper = await find("fusermount3");
+  const permissions = helper && (await stat(helper));
+  if (!permissions || permissions.uid !== 0 || !(permissions.mode & 0o4000))
+    return "needsFuse";
+  return access("/dev/fuse", constants.R_OK | constants.W_OK).then(
+    () => undefined,
+    () => "needsFuse",
+  );
+}
+
+export async function completeLayerBinary(cli: string): Promise<boolean> {
+  if (!(await executable(cli))) return false;
+  const folder = dirname(await realpath(cli));
+  if (process.platform === "darwin")
+    return executable(join(folder, "layerfs-daemon"));
+  const arch = process.arch === "x64" ? "x86_64" : "aarch64";
+  const bundle = join(folder, "..", "bundle", "linux-" + arch);
+  return (
+    (await executable(join(bundle, "layerfs-daemon"))) &&
+    (await stat(join(bundle, "bundle.json")).then(
+      (s) => s.isFile(),
+      () => false,
+    ))
+  );
+}
+
+export async function installedLayer(
+  root: string,
+  settings?: LayerSettings,
+): Promise<string | undefined> {
   const selected = process.env.YUKI_LAYERFS_BIN;
+  if (selected === "") return undefined;
   if (selected !== undefined) {
-    if (selected === "") return undefined;
     if (!isAbsolute(selected))
       throw new Error("Expected an absolute LayerFS executable path");
     return selected;
   }
-  if (process.platform !== "linux" || process.getuid?.() === 0)
-    return undefined;
+  if (settings?.packageId) {
+    const bin = join(packageFolder(root, settings.packageId), "bin", "layerfs");
+    return (await completeLayerBinary(bin)) ? bin : undefined;
+  }
   const cli = await find("layerfs");
-  if (!cli) return undefined;
-  // The v2 SQLite Store requires a local ext4, XFS or Btrfs volume on Linux.
-  const volume = await statfs(root).catch(() => undefined);
-  if (!volume || ![0xef53, 0x58465342, 0x9123683e].includes(volume.type >>> 0))
-    return undefined;
-  const helper = await find("fusermount3");
-  if (!helper) return undefined;
-  const permissions = await stat(helper);
-  if (permissions.uid !== 0 || !(permissions.mode & 0o4000)) return undefined;
-  const folder = dirname(await realpath(cli));
+  return cli && (await completeLayerBinary(cli)) ? cli : undefined;
+}
 
-  if (process.arch !== "x64" && process.arch !== "arm64") return undefined;
-  const arch = process.arch === "x64" ? "x86_64" : "aarch64";
-  const bundle = join(folder, "..", "bundle", "linux-" + arch);
-  if (!(await executable(join(bundle, "layerfs-daemon")))) return undefined;
+// Disabling the backend never strands a task that already owns a layer.
+export async function layerBinary(
+  root: string,
+  existing = false,
+): Promise<string | undefined> {
+  const settings = await layerSettings(root);
+  if (!existing && settings?.enabled === false) return undefined;
   if (
-    !(await stat(join(bundle, "bundle.json")).then(
-      (s) => s.isFile(),
-      () => false,
-    ))
+    !settings &&
+    process.platform !== "linux" &&
+    process.env.YUKI_LAYERFS_BIN === undefined &&
+    !existing
   )
     return undefined;
-  return access("/dev/fuse", constants.R_OK | constants.W_OK).then(
-    () => cli,
-    () => undefined,
-  );
+  const bin = await installedLayer(root, settings);
+  if (
+    bin &&
+    !existing &&
+    process.env.YUKI_LAYERFS_BIN === undefined &&
+    (await layerRequirements(root))
+  )
+    return undefined;
+  return bin;
 }
 
 function parse(text: string): Record<string, unknown> {

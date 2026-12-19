@@ -57,3 +57,10 @@ export {
   type ProjectWorkspace,
 } from "./project-workspace";
 export { checkpointWorkspace } from "./layerfs";
+export {
+  layerPackageDir,
+  layerPackages,
+  manageLayer,
+  parseLayerPackages,
+  type LayerPackages,
+} from "./layerfs-install";

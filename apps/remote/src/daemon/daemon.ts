@@ -1803,6 +1803,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       ),
     "worktree.create": worktrees("worktree.create"),
     "worktree.remove": worktrees("worktree.remove"),
+    "worktree.layerfs": worktrees("worktree.layerfs"),
     "worktree.checkpoint": worktrees("worktree.checkpoint"),
     "worktree.list": worktrees("worktree.list"),
     "worktree.inspect": worktrees("worktree.inspect"),

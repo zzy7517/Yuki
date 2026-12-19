@@ -34,6 +34,8 @@ const save = ({ path, project, branch }) => {
 };
 const commit = "a".repeat(64);
 switch (family + "." + op) {
+  case "home.get":
+    answer({ state: "ready", version: "2.0.0" });
   case "home.init":
     answer({ home: root });
   case "store.get":

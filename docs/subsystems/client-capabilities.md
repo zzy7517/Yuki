@@ -14,6 +14,8 @@
 
 测试夹具（`apps/client/test/fixtures/`）可以写一份假的 `ops`，因为那是在冒充一台主机。`apps/client/src` 里不能写。守卫是 `apps/host/test/architecture-boundaries.test.ts`。
 
+[LayerFS 设置](../../apps/client/src/pages/settings/layerfs-panel.tsx)在主机声明 `layerfs.status` 时显示。安装和停用分别检查 `layerfs.install`、`layerfs.disable`。客户端只提供机器 ID，状态和安装包由主机决定。[设置测试](../../apps/client/test/layerfs.test.tsx)覆盖中英文、手机和指定机器的操作。
+
 ## 主要运行路径
 
 1. 套接字连上，第一帧是 hello。`Wire.hello` 记下 `ops` 和当时的 state。

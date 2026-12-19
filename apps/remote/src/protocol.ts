@@ -50,6 +50,8 @@ import type {
   MachinePlaceOp,
   MachinePlaceReply,
   NestedScan,
+  LayerAction,
+  LayerStatus,
   RustHostProbe,
   RustSessionActivation,
 } from "@eta/client-contracts";
@@ -328,6 +330,14 @@ export interface Methods {
       readonly result: WorktreeRemoval;
       readonly branch?: "deleted" | "kept";
     },
+    typeof ErrorCode.runtime_error
+  >;
+  readonly "worktree.layerfs": Method<
+    {
+      readonly action: LayerAction;
+      readonly packages: import("@yuki/reposcan").LayerPackages;
+    },
+    LayerStatus,
     typeof ErrorCode.runtime_error
   >;
   readonly "worktree.checkpoint": Method<

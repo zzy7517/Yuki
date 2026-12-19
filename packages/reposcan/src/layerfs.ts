@@ -90,7 +90,7 @@ async function git(
 
 // Serialize Store initialization and each workspace separately. Different mounts can overlap.
 const pending = new Map<string, Promise<void>>();
-async function serialized<T>(
+export async function serializeLayer<T>(
   key: string,
   action: () => Promise<T>,
 ): Promise<T> {
@@ -121,7 +121,7 @@ async function temporary<T>(
 }
 
 async function cliFor(path: string): Promise<LayerCli> {
-  const bin = await layerBinary(dirname(resolve(path)));
+  const bin = await layerBinary(dirname(resolve(path)), true);
   if (!bin)
     throw new Error("The saved workspace needs LayerFS on this machine");
   return new LayerCli(bin, rootOf(path));
@@ -158,7 +158,7 @@ export async function checkpointWorkspace(
   root: string,
 ): Promise<boolean> {
   if (dirname(resolve(path)) !== resolve(root)) return false;
-  return serialized(fileOf(path), async () => {
+  return serializeLayer(fileOf(path), async () => {
     const layer = await read(path);
     if (!layer) {
       await checkOrphan(path);
@@ -323,7 +323,7 @@ async function seed(
   const project =
     "tasks/p" +
     hash(input.projectId, input.projectPath, sha, origin ?? "", refs);
-  await serialized(cli.root, () =>
+  await serializeLayer(cli.root, () =>
     temporary(cli.root, async (dir) => {
       await cli.seed(project, async () => {
         // Import only the selected Git history and tracked files. Never walk the project directory.
@@ -468,7 +468,7 @@ export async function prepareLayer(
   base?: string,
   baseGone?: true,
 ): Promise<Worktree | undefined> {
-  return serialized(fileOf(path), async () => {
+  return serializeLayer(fileOf(path), async () => {
     let layer = await read(path);
     const created = !layer || !layer.ready || !(await mounted(path));
     if (!layer) {
@@ -534,7 +534,7 @@ export async function takeLayer(
   input: TakingInput,
 ): Promise<WorktreeTaking | undefined> {
   const { path } = input;
-  return serialized(fileOf(path), async () => {
+  return serializeLayer(fileOf(path), async () => {
     const layer = await read(path);
     if (!layer) {
       await checkOrphan(path);

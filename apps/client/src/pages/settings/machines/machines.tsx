@@ -24,6 +24,7 @@ import { relativeTime, useHost } from "../../../services/host";
 import { useLoadState } from "../../../services/load-status";
 import { problemText } from "../../../services/problem-text";
 import { emptyStyle, SectionHeader } from "../section";
+import { LayerPanel } from "../layerfs-panel";
 import { RustAccelerationPanel } from "../rust-acceleration-panel";
 import { MachineDetail, machineSystem } from "./machine-detail";
 import { RemoveMachine } from "./machine-dialogs";
@@ -300,12 +301,19 @@ export function Machines(props: {
         </Each>
         <If when={visible().find((item) => item.kind === "primary")}>
           {(primary) => (
-            <RustAccelerationPanel
-              machineId={primary().id}
-              machineName={primary().name}
-              online={primary().status === "online"}
-              phone={phone()}
-            />
+            <>
+              <LayerPanel
+                machineId={primary().id}
+                online={primary().status === "online"}
+                phone={phone()}
+              />
+              <RustAccelerationPanel
+                machineId={primary().id}
+                machineName={primary().name}
+                online={primary().status === "online"}
+                phone={phone()}
+              />
+            </>
           )}
         </If>
       </SmoothScroll>

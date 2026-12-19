@@ -971,6 +971,20 @@ describe("the daemon", { timeout: 90_000 }, () => {
         expect(await client.ask("worktree.list", { projectPath })).toEqual({
           worktrees: expect.arrayContaining([projectPath, path]),
         });
+        expect(
+          await client.ask("worktree.layerfs", {
+            action: "disable",
+            packages: {},
+          }),
+        ).toBe("disabled");
+        const second = await client.ask("worktree.create", {
+          ...input,
+          number: 8,
+        });
+        expect(second).not.toMatchObject({ layerfs: true });
+        expect(
+          existsSync(join(one.paths.root, "worktrees", "task-8", ".git")),
+        ).toBe(true);
         expect(await client.ask("worktree.checkpoint", { path })).toEqual({
           saved: true,
         });
@@ -984,6 +998,12 @@ describe("the daemon", { timeout: 90_000 }, () => {
           branch: "yuki/task-7",
         });
         expect(readFileSync(join(path, "README.md"), "utf8")).toContain("Repo");
+        expect(
+          await client.ask("worktree.layerfs", {
+            action: "install",
+            packages: {},
+          }),
+        ).toBe("enabled");
       } finally {
         client.end();
       }
