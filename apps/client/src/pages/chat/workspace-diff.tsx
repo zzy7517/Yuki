@@ -4,18 +4,11 @@ import type {
   WorkspaceFileView,
 } from "@eta/client-contracts";
 import type { JSX, TextStyle } from "nsh";
-import type { WorkspaceState } from "./workspace-state";
-import {
-  type ListRef,
-  cleanup,
-  effect,
-  keymap,
-  List,
-  Scroll,
-  signal,
-  View,
-} from "nsh";
+import type { WorkspacePlaceKind, WorkspaceState } from "./workspace-state";
+import { type ListRef, effect, keymap, List, Scroll, signal, View } from "nsh";
+import { onWindows } from "../../app/platform";
 import { Button, colors, grow, Label, row } from "../../components";
+import { wheelScroll } from "../../components/scroll-follow";
 import { control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { countsOf } from "./workspace-tree";
@@ -87,17 +80,16 @@ function Line(props: {
   side?: "old" | "new";
 }) {
   const c = colors();
-  const line = props.line;
-  const added = line.sign === "+";
-  const removed = line.sign === "-";
-  const number = (value: number | null): JSX.Element => (
+  const added = () => props.line.sign === "+";
+  const removed = () => props.line.sign === "-";
+  const number = (value: () => number | null): JSX.Element => (
     <Label
       variant="caption"
       mono
       tone="faint"
       style={{ width: numberWidth, textAlign: "right", flexShrink: 0 }}
     >
-      {value === null ? "" : String(value)}
+      {value() === null ? "" : String(value())}
     </Label>
   );
   return (
@@ -109,31 +101,31 @@ function Line(props: {
         alignItems: "baseline",
         gap: space[8],
         minHeight: space[20],
-        backgroundColor: added
+        backgroundColor: added()
           ? c().greenFill
-          : removed
+          : removed()
             ? c().redFill
             : undefined,
       }}
     >
-      <If when={props.side !== "new"}>{number(line.old)}</If>
-      <If when={props.side !== "old"}>{number(line.new)}</If>
+      <If when={props.side !== "new"}>{number(() => props.line.old)}</If>
+      <If when={props.side !== "old"}>{number(() => props.line.new)}</If>
       <Label
         variant="small"
         mono
         weight={weight.strong}
-        tone={added ? "green" : removed ? "red" : "faint"}
+        tone={added() ? "green" : removed() ? "red" : "faint"}
         style={{ width: signWidth, flexShrink: 0 }}
       >
-        {line.sign}
+        {props.line.sign}
       </Label>
       <Label
         variant="small"
         mono
-        tone={added ? "green" : removed ? "red" : "ink"}
+        tone={added() ? "green" : removed() ? "red" : "ink"}
         style={props.wrap ? { flex: 1, minWidth: 0 } : whole}
       >
-        {line.text === "" ? " " : line.text}
+        {props.line.text === "" ? " " : props.line.text}
       </Label>
     </View>
   );
@@ -154,18 +146,21 @@ function More(props: { text: string }) {
 
 /**
  * The code's width, as the platform lays its widest line out: a row of no height, cut to
- * nothing, that the list above sizes itself to. Measured once per file, so the wide rows below
- * do not widen the scroller as they come and narrow it as they go.
+ * nothing, that the list above sizes itself to. Measured once per file (and re-measured if the
+ * file updates), so the wide rows below do not widen the scroller as they come and narrow it as
+ * they go.
  */
 function Ruler(props: { text: string; onWidth: (width: number) => void }) {
+  const report = (width: number) => props.onWidth(Math.ceil(width) + gutter);
   return (
     <View style={{ height: 0, overflow: "hidden", flexDirection: "row" }}>
       <View
         ref={(node) => {
           void node.measure().then((size) => {
-            if (size) props.onWidth(Math.ceil(size.bounds.size.width) + gutter);
+            if (size) report(size.bounds.size.width);
           });
         }}
+        onLayout={(event) => report(event.bounds.size.width)}
         style={{ alignSelf: "flex-start", flexDirection: "row" }}
       >
         <Label variant="small" mono style={whole}>
@@ -176,11 +171,13 @@ function Ruler(props: { text: string; onWidth: (width: number) => void }) {
   );
 }
 
-/** How wide a text is in the code's own columns: a wide character (a Han one) takes two. */
+/** How wide a text is in the code's own columns: tabs advance to 8-column stops, CJK takes two. */
 function columnsOf(text: string) {
   let columns = 0;
-  for (const character of text)
-    columns += (character.codePointAt(0) ?? 0) > 0x2e7f ? 2 : 1;
+  for (const character of text) {
+    if (character === "\t") columns += 8 - (columns % 8);
+    else columns += (character.codePointAt(0) ?? 0) > 0x2e7f ? 2 : 1;
+  }
   return columns;
 }
 
@@ -263,16 +260,17 @@ interface Drawing {
 
 const drawings = new WeakMap<
   WorkspaceDiffView,
-  { normal: Drawing; split: Drawing }
+  { normal?: Drawing; split?: Drawing }
 >();
 
 function drawingOf(view: WorkspaceDiffView, split: boolean): Drawing {
   let both = drawings.get(view);
   if (!both) {
-    both = { normal: draw(view, false), split: draw(view, true) };
+    both = {};
     drawings.set(view, both);
   }
-  return split ? both.split : both.normal;
+  if (split) return (both.split ??= draw(view, true));
+  return (both.normal ??= draw(view, false));
 }
 
 function draw(view: WorkspaceDiffView, split: boolean): Drawing {
@@ -281,20 +279,76 @@ function draw(view: WorkspaceDiffView, split: boolean): Drawing {
   const stops: number[] = [];
   let widest = "";
   let wide = 0;
+  const consider = (text: string) => {
+    const columns = columnsOf(text);
+    if (columns > wide) {
+      wide = columns;
+      widest = text;
+    }
+  };
   for (const hunk of hunks) {
+    consider(hunk.heading);
     rows.push({ key: `h${rows.length}`, heading: hunk.heading });
     for (const pair of hunk.pairs) {
       if (pair.anchor) stops[pair.stop] = rows.length;
-      const text = (split ? (pair.left ?? pair.right)! : pair.left!).text;
-      const columns = columnsOf(text);
-      if (columns > wide) {
-        wide = columns;
-        widest = text;
-      }
+      const text = split ? (pair.left ?? pair.right)?.text : pair.left?.text;
+      if (text !== undefined) consider(text);
       rows.push({ key: `r${rows.length}`, pair });
     }
   }
   return { count, rows, stops, widest };
+}
+
+/** Map a visible row index between unified and split drawings of the same diff. */
+function mapRow(
+  fromDrawing: Drawing,
+  fromIndex: number,
+  toDrawing: Drawing,
+): number {
+  if (fromDrawing.rows.length === 0 || toDrawing.rows.length === 0) return 0;
+  const clamped = Math.max(0, Math.min(fromIndex, fromDrawing.rows.length - 1));
+  const at = fromDrawing.rows[clamped];
+  if (!at) return 0;
+  if (at.heading !== undefined) {
+    let ordinal = 0;
+    for (let i = 0; i < clamped; i++)
+      if (fromDrawing.rows[i]?.heading !== undefined) ordinal++;
+    let seen = 0;
+    for (let i = 0; i < toDrawing.rows.length; i++) {
+      if (toDrawing.rows[i]?.heading !== undefined) {
+        if (seen === ordinal) return i;
+        seen++;
+      }
+    }
+    return 0;
+  }
+  const pair = at.pair;
+  if (!pair) return 0;
+  for (let i = 0; i < toDrawing.rows.length; i++) {
+    const candidate = toDrawing.rows[i]?.pair;
+    if (!candidate) continue;
+    if (candidate.target >= pair.target && candidate.stop >= pair.stop)
+      return i;
+  }
+  return Math.max(0, toDrawing.rows.length - 1);
+}
+
+const widestFiles = new WeakMap<WorkspaceFileView, string>();
+
+function widestOf(file: WorkspaceFileView): string {
+  const cached = widestFiles.get(file);
+  if (cached !== undefined) return cached;
+  let widest = "";
+  let wide = 0;
+  for (const line of file.lines) {
+    const columns = columnsOf(line);
+    if (columns > wide) {
+      wide = columns;
+      widest = line;
+    }
+  }
+  widestFiles.set(file, widest);
+  return widest;
 }
 
 /** How tall a row is before it is measured: one line of the code's small text. */
@@ -305,25 +359,26 @@ export function WorkspaceDiff(props: {
   view: WorkspaceDiffView;
   state: WorkspaceState;
 }) {
-  const { state, view } = props;
+  const { state } = props;
+  const view = () => props.view;
   const width = signal(0);
   const wide = () => width() >= splitAt;
   const mode = () =>
     wide() && state.split() ? "split" : state.wrap() ? "wrap" : "normal";
   const deleted = () =>
-    view.change === "deleted" ||
-    state.activeStatus()?.changes.find((one) => one.path === view.path)
+    view().change === "deleted" ||
+    state.activeStatus()?.changes.find((one) => one.path === view().path)
       ?.change === "deleted";
-  const c = colors();
   const split = () => mode() === "split";
   const wrap = () => mode() !== "normal";
-  const unified = drawingOf(view, false);
-  const { count } = unified;
-  const current = () => Math.min(state.change(), Math.max(0, count - 1));
+  const unified = () => drawingOf(view(), false);
+  const count = () => unified().count;
+  const current = () => Math.min(state.change(), Math.max(0, count() - 1));
   const jump = signal(0);
   function go(to: number) {
-    if (!count) return;
-    state.change.set((to + count) % count);
+    const total = count();
+    if (!total) return;
+    state.change.set((to + total) % total);
     jump.update((n) => n + 1);
   }
   keymap.bind({
@@ -332,17 +387,41 @@ export function WorkspaceDiff(props: {
   });
   // Where the code's widest line ends, once the platform has laid it out.
   const code = signal(0);
-  const place = keeper(state);
+  const kindOf = (isSplit: boolean): WorkspacePlaceKind =>
+    isSplit ? "diff-split" : "diff";
+  const place = keeper(state, () => kindOf(split()));
   // The row the list is made at: where the reader left this file, or the change they jump
   // to. A list draws the rows near its viewport, so one made at a row has it from the first
   // frame; a jump makes the list anew at the row it names, and a mode change (whose rows are
-  // another height) at the row the reader is on.
-  const at = (stop = current()) => drawingOf(view, split()).stops[stop] ?? 0;
-  const opening = signal(place.start(at()));
+  // another height) preserves the row the reader is currently on.
+  const at = (stop = current(), isSplit = split()) =>
+    drawingOf(view(), isSplit).stops[stop] ?? 0;
+  let lastSplit = split();
+  let lastOpening = place.start(at());
   const made = signal(0);
   function jumpTo(stop: number) {
-    opening.set(at(stop));
+    const row = at(stop);
+    lastOpening = row;
+    place.mark(row);
     made.update((n) => n + 1);
+  }
+  function openingFor(): number {
+    const nowSplit = split();
+    if (nowSplit !== lastSplit) {
+      const prevRow = state.place(kindOf(lastSplit)) ?? lastOpening;
+      const mapped = mapRow(
+        drawingOf(view(), lastSplit),
+        prevRow,
+        drawingOf(view(), nowSplit),
+      );
+      lastSplit = nowSplit;
+      lastOpening = mapped;
+      place.mark(mapped);
+      return mapped;
+    }
+    const start = place.start(at());
+    lastOpening = start;
+    return start;
   }
   // A jump makes the list anew at the row it names. The first run is the one that made it,
   // which opened it on the row the reader left, not on their change.
@@ -360,16 +439,16 @@ export function WorkspaceDiff(props: {
       style={{ ...grow, minHeight: 0 }}
       onLayout={(event) => width.set(event.bounds.size.width)}
     >
-      <If when={view.binary}>
+      <If when={view().binary}>
         <More text={uiText("workspaceFileBinary")} />
       </If>
       <If when={deleted()}>
         <More text={uiText("workspaceDeleted")} />
       </If>
-      <If when={view.truncated}>
+      <If when={view().truncated}>
         <More text={uiText("workspaceDiffTooBig")} />
       </If>
-      <If when={!view.binary && !count && !deleted() && !view.truncated}>
+      <If when={!view().binary && !count() && !deleted() && !view().truncated}>
         <More
           text={uiText(
             state.opened()?.committed
@@ -378,7 +457,7 @@ export function WorkspaceDiff(props: {
           )}
         />
       </If>
-      <If when={!view.binary}>
+      <If when={!view().binary}>
         <View
           style={{
             ...row,
@@ -387,7 +466,7 @@ export function WorkspaceDiff(props: {
             flexShrink: 0,
           }}
         >
-          <If when={count > 0}>
+          <If when={count() > 0}>
             <Button
               size={control.md}
               tone="ghost"
@@ -401,7 +480,10 @@ export function WorkspaceDiff(props: {
               tooltip={uiText("workspacePrev")}
               onPress={() => go(current() - 1)}
             />
-            <Label mono variant="caption">{`${current() + 1}/${count}`}</Label>
+            <Label
+              mono
+              variant="caption"
+            >{`${current() + 1}/${count()}`}</Label>
             <Button
               size={control.md}
               tone="ghost"
@@ -440,8 +522,8 @@ export function WorkspaceDiff(props: {
               iconTestID="workspace-edit"
               onPress={() =>
                 void state.edit(
-                  view.path,
-                  unified.rows.find(
+                  view().path,
+                  unified().rows.find(
                     (row) => row.pair?.anchor && row.pair.stop === current(),
                   )?.pair?.target ?? 1,
                 )
@@ -454,7 +536,7 @@ export function WorkspaceDiff(props: {
             <Lines
               view={view}
               state={state}
-              drawing={split() ? drawingOf(view, true) : unified}
+              drawing={() => (split() ? drawingOf(view(), true) : unified())}
               split={split()}
               wrap={wrap()}
               code={() => code()}
@@ -462,7 +544,7 @@ export function WorkspaceDiff(props: {
                 if (width !== code()) code.set(width);
               }}
               place={place}
-              opening={opening()}
+              opening={openingFor()}
               deleted={deleted}
             />
           )}
@@ -473,33 +555,46 @@ export function WorkspaceDiff(props: {
 }
 
 /**
- * A reader's place in one file: the row at the top of it, kept in the panel's state for the
- * next time the file is opened, and given to the list it is drawn in as the row it opens at.
+ * A reader's place in one file or diff: the row at the top of it, kept in the panel's state for
+ * the next time the view is opened, and given to the list it is drawn in as the row it opens at.
  */
-function keeper(state: WorkspaceState) {
+function keeper(
+  state: WorkspaceState | undefined,
+  kind: () => WorkspacePlaceKind,
+) {
   let list: ListRef | undefined;
+  let generation = 0;
   return {
     ref: (node: ListRef) => {
       list = node;
     },
     /** The row to open at: where they left, or the first of what they asked to see. */
     start(fallback: number) {
-      return state.place() ?? fallback;
+      return state?.place(kind()) ?? fallback;
     },
     /** Where it came to rest: what their eyes are on, for the next time. */
     keep() {
+      if (!state) return;
+      const mine = generation;
+      const currentKind = kind();
       void list?.measureScrollPosition().then((at) => {
-        if (at) state.rememberPlace(at.index);
+        if (at && mine === generation)
+          state.rememberPlace(at.index, currentKind);
       });
+    },
+    /** Record a programmatic jump so returning to this view lands at the jump. */
+    mark(row: number) {
+      ++generation;
+      state?.rememberPlace(row, kind());
     },
   };
 }
 
 /** One view's rows in one mode: the scroller around them, its sideways range, and the list. */
 function Lines(props: {
-  view: WorkspaceDiffView;
+  view: () => WorkspaceDiffView;
   state: WorkspaceState;
-  drawing: Drawing;
+  drawing: () => Drawing;
   split: boolean;
   wrap: boolean;
   /** The code's own width, once its widest line is laid out. */
@@ -510,17 +605,26 @@ function Lines(props: {
   opening: number;
   deleted: () => boolean;
 }) {
-  const { state, view, drawing, split, wrap, place } = props;
+  const { state, split, wrap, place } = props;
   const c = colors();
+  let listNode: ListRef | undefined;
+  const glide = wheelScroll((offset, animated) =>
+    listNode?.scrollToOffset({ offset, animated }),
+  );
   const rows = () => (
     <List
-      each={drawing.rows}
+      each={props.drawing().rows}
       keyExtractor={(row) => row.key}
       initialScrollIndex={props.opening}
       estimatedItemSize={estimated}
       testID="workspace-diff"
-      ref={place.ref}
-      onScrollEnd={place.keep}
+      ref={(node) => {
+        listNode = node;
+        place.ref(node);
+      }}
+      scrollEventThrottle={onWindows ? 16 : undefined}
+      onScroll={onWindows ? glide.onScroll : undefined}
+      onScrollEnd={() => place.keep()}
       style={
         wrap
           ? { ...grow, minHeight: 0 }
@@ -533,14 +637,95 @@ function Lines(props: {
       contentStyle={{ paddingVertical: space[4] }}
       header={
         <If when={!wrap}>
-          <Ruler text={drawing.widest} onWidth={props.onWidth} />
+          <Ruler text={props.drawing().widest} onWidth={props.onWidth} />
         </If>
       }
     >
       {(item) => {
-        const one = item();
-        if (one.heading !== undefined)
-          return (
+        const rowView = (
+          <If
+            when={item().heading !== undefined}
+            else={
+              <If when={item().pair}>
+                {(pair) => (
+                  <View
+                    onPress={
+                      props.deleted() || props.view().binary
+                        ? undefined
+                        : () => {
+                            const currentPair = pair();
+                            state.change.set(Math.max(0, currentPair.stop));
+                            void state.edit(
+                              props.view().path,
+                              currentPair.target,
+                            );
+                          }
+                    }
+                    style={{
+                      flexDirection: "row",
+                      cursor: props.deleted() ? undefined : "pointer",
+                    }}
+                    hoverStyle={{ backgroundColor: c().selected }}
+                  >
+                    <View
+                      style={{
+                        ...row,
+                        alignItems: "stretch",
+                        minWidth: "100%",
+                      }}
+                    >
+                      <If
+                        when={split}
+                        else={
+                          <If when={pair().left}>
+                            {(left) => (
+                              <Line
+                                line={left()}
+                                wrap={wrap}
+                                testID={`workspace-line-${pair().index}`}
+                              />
+                            )}
+                          </If>
+                        }
+                      >
+                        <View
+                          style={{
+                            flex: 1,
+                            minWidth: 0,
+                            borderRightWidth: 1,
+                            borderColor: c().border,
+                          }}
+                        >
+                          <If when={pair().left}>
+                            {(left) => (
+                              <Line
+                                line={left()}
+                                side="old"
+                                wrap
+                                testID={`workspace-left-${pair().index}`}
+                              />
+                            )}
+                          </If>
+                        </View>
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <If when={pair().right}>
+                            {(right) => (
+                              <Line
+                                line={right()}
+                                side="new"
+                                wrap
+                                testID={`workspace-right-${pair().index}`}
+                              />
+                            )}
+                          </If>
+                        </View>
+                      </If>
+                    </View>
+                  </View>
+                )}
+              </If>
+            }
+          >
             <View
               style={{
                 flexDirection: "row",
@@ -558,81 +743,15 @@ function Lines(props: {
                   paddingVertical: space[2],
                 }}
               >
-                {one.heading}
+                {item().heading ?? ""}
               </Label>
             </View>
-          );
-        const pair = one.pair!;
-        const body = (
-          <View
-            style={{
-              ...row,
-              alignItems: "stretch",
-              minWidth: "100%",
-            }}
-          >
-            <If
-              when={split}
-              else={
-                <Line
-                  line={pair.left!}
-                  wrap={wrap}
-                  testID={`workspace-line-${pair.index}`}
-                />
-              }
-            >
-              <View
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  borderRightWidth: 1,
-                  borderColor: c().border,
-                }}
-              >
-                <If when={pair.left}>
-                  {(item) => (
-                    <Line
-                      line={item()}
-                      side="old"
-                      wrap
-                      testID={`workspace-left-${pair.index}`}
-                    />
-                  )}
-                </If>
-              </View>
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <If when={pair.right}>
-                  {(item) => (
-                    <Line
-                      line={item()}
-                      side="new"
-                      wrap
-                      testID={`workspace-right-${pair.index}`}
-                    />
-                  )}
-                </If>
-              </View>
-            </If>
-          </View>
+          </If>
         );
-        return (
-          <View
-            onPress={
-              props.deleted() || view.binary
-                ? undefined
-                : () => {
-                    state.change.set(Math.max(0, pair.stop));
-                    void state.edit(view.path, pair.target);
-                  }
-            }
-            style={{
-              flexDirection: "row",
-              cursor: props.deleted() ? undefined : "pointer",
-            }}
-            hoverStyle={{ backgroundColor: c().selected }}
-          >
-            {body}
-          </View>
+        return onWindows ? (
+          <View onWheel={glide.onWheel}>{rowView}</View>
+        ) : (
+          rowView
         );
       }}
     </List>
@@ -661,29 +780,29 @@ export function WorkspaceFile(props: {
   file: WorkspaceFileView;
   state?: WorkspaceState;
 }) {
-  const file = props.file;
+  const file = () => props.file;
   // The code's width, once its widest line is laid out, and the words themselves.
   const code = signal(0);
-  const place = keeper(props.state!);
-  let widest = "";
-  let wide = 0;
-  for (const line of file.lines) {
-    const columns = columnsOf(line);
-    if (columns > wide) {
-      wide = columns;
-      widest = line;
-    }
-  }
+  const place = keeper(props.state, () => "file");
+  let listNode: ListRef | undefined;
+  const glide = wheelScroll((offset, animated) =>
+    listNode?.scrollToOffset({ offset, animated }),
+  );
   return (
     <Scroll horizontal style={{ ...grow, minHeight: 0 }}>
       <List
-        each={file.lines}
+        each={file().lines}
         keyExtractor={(_, index) => String(index)}
         initialScrollIndex={place.start(0)}
         estimatedItemSize={estimated}
         testID="workspace-file"
-        ref={place.ref}
-        onScrollEnd={place.keep}
+        ref={(node) => {
+          listNode = node;
+          place.ref(node);
+        }}
+        scrollEventThrottle={onWindows ? 16 : undefined}
+        onScroll={onWindows ? glide.onScroll : undefined}
+        onScrollEnd={() => place.keep()}
         style={{
           height: "100%",
           minWidth: "100%",
@@ -692,14 +811,14 @@ export function WorkspaceFile(props: {
         contentStyle={{ paddingVertical: space[4] }}
         header={
           <Ruler
-            text={widest}
+            text={widestOf(file())}
             onWidth={(width) => {
               if (width !== code()) code.set(width);
             }}
           />
         }
         footer={
-          <If when={file.truncated}>
+          <If when={file().truncated}>
             <More text={uiText("workspaceFileTooBig")} />
           </If>
         }
@@ -709,12 +828,19 @@ export function WorkspaceFile(props: {
           </Label>
         }
       >
-        {(text, at) => (
-          <Line
-            line={{ old: at() + 1, new: null, sign: "", text: text() }}
-            testID={`workspace-file-line-${at()}`}
-          />
-        )}
+        {(text, at) => {
+          const rowView = (
+            <Line
+              line={{ old: at() + 1, new: null, sign: "", text: text() }}
+              testID={`workspace-file-line-${at()}`}
+            />
+          );
+          return onWindows ? (
+            <View onWheel={glide.onWheel}>{rowView}</View>
+          ) : (
+            rowView
+          );
+        }}
       </List>
     </Scroll>
   );

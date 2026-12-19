@@ -149,14 +149,17 @@ export function WorkspaceEditor(props: { state: WorkspaceState }) {
         style={{ flex: 1, minHeight: 0, fontFamily: monoFontFamily(fonts()) }}
         inputRef={(node) => {
           const at = state.line();
-          if (at <= 1 || taken === path() + "#" + at) return;
-          taken = path() + "#" + at;
+          const token = `${path()}#${at}#${state.file()?.edit?.version ?? ""}`;
+          if (at <= 1 || taken === token) return;
+          taken = token;
+          clearTimeout(timer);
           timer = setTimeout(() => {
+            if (state.dirty()) return;
             const lines = state.text().split("\n");
             const index = Math.min(at, lines.length) - 1;
             let start = 0;
             for (let line = 0; line < index; line++)
-              start += lines[line]!.length + 1;
+              start += (lines[line]?.length ?? 0) + 1;
             node.focus();
             node.setSelection(start, start);
           }, 50);

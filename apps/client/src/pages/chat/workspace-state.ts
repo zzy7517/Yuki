@@ -37,15 +37,28 @@ export function content(file: WorkspaceFileView) {
   return file.lines.join("\n") + (file.edit?.finalNewline ? "\n" : "");
 }
 
+export type WorkspacePlaceKind = "diff" | "diff-split" | "file";
+
 /*
  * What the panel last read, so opening a file or a diff it read before paints in the frame the
  * reader clicks in: the rows are drawn from here first, and the host is still asked, so a change
  * on disk replaces them at once. A reading is kept under everything that decides what it reads —
- * the host, the checkout, the path, the committed snapshot and what it is compared against — so a
- * hit is the same file and never another; saving, or reading again, drops the ones it changes.
- * Deliberately memory-only, bounded: the rows of a few files, not a session's whole reading.
+ * the host, the checkout and its resolved directory, the path, the committed snapshot and what it
+ * is compared against — so a hit is the same file and never another; saving, or reading again,
+ * drops only the entries for that checkout. Deliberately memory-only, bounded: the rows of a few
+ * files, not a session's whole reading.
  */
-type Reading = { diff?: WorkspaceDiffView; file?: WorkspaceFileView };
+type Reading = {
+  checkout: string;
+  path: string;
+  diff?: WorkspaceDiffView;
+  file?: WorkspaceFileView;
+};
+type PlaceEntry = {
+  checkout: string;
+  path: string;
+  row: number;
+};
 const READINGS_MAX = 24;
 
 /**
@@ -59,9 +72,11 @@ function sameDiff(a: WorkspaceDiffView | undefined, b: WorkspaceDiffView) {
   if (a.plus !== b.plus || a.minus !== b.minus) return false;
   if (a.hunks.length !== b.hunks.length) return false;
   for (let h = 0; h < a.hunks.length; h++) {
-    const one = a.hunks[h]!;
-    const other = b.hunks[h]!;
+    const one = a.hunks[h];
+    const other = b.hunks[h];
     if (
+      !one ||
+      !other ||
       one.oldStart !== other.oldStart ||
       one.newStart !== other.newStart ||
       one.oldLines !== other.oldLines ||
@@ -71,9 +86,10 @@ function sameDiff(a: WorkspaceDiffView | undefined, b: WorkspaceDiffView) {
     )
       return false;
     for (let i = 0; i < one.lines.length; i++) {
-      const line = one.lines[i]!;
-      const pair = other.lines[i]!;
-      if (line.kind !== pair.kind || line.text !== pair.text) return false;
+      const line = one.lines[i];
+      const pair = other.lines[i];
+      if (!line || !pair || line.kind !== pair.kind || line.text !== pair.text)
+        return false;
     }
   }
   return true;
@@ -89,6 +105,8 @@ function sameFile(a: WorkspaceFileView | undefined, b: WorkspaceFileView) {
   )
     return false;
   if ((a.edit?.version ?? "") !== (b.edit?.version ?? "")) return false;
+  if ((a.edit?.finalNewline ?? false) !== (b.edit?.finalNewline ?? false))
+    return false;
   if (Boolean(a.edit) !== Boolean(b.edit)) return false;
   if (a.lines.length !== b.lines.length) return false;
   for (let i = 0; i < a.lines.length; i++)
@@ -96,8 +114,8 @@ function sameFile(a: WorkspaceFileView | undefined, b: WorkspaceFileView) {
   return true;
 }
 const readings = new WeakMap<object, Map<string, Reading>>();
-/** Where the reader's eyes were in each of them: the row at the top of its list. */
-const places = new WeakMap<object, Map<string, number>>();
+/** Where the reader's eyes were in each view: the row at the top of its list. */
+const places = new WeakMap<object, Map<string, PlaceEntry>>();
 
 export function createWorkspaceState(
   target: WorkspaceTarget,
@@ -215,36 +233,87 @@ export function createWorkspaceState(
   const cache = () => session.get(scope());
   const readCache = readings.get(host) ?? new Map<string, Reading>();
   readings.set(host, readCache);
-  const readPlaces = places.get(host) ?? new Map<string, number>();
+  const readPlaces = places.get(host) ?? new Map<string, PlaceEntry>();
   places.set(host, readPlaces);
-  /** The file exactly: from which host, which checkout, and against which snapshot. */
-  const keyOf = (path: string, committed: string | null, from: string | null) =>
-    JSON.stringify([address, asked(), path, committed, from]);
-  const openedKey = () => {
+  /** The checkout on disk: host, requested target, and resolved checkout path. */
+  const checkoutOf = (checkout: WorkspaceTarget, dir: string) =>
+    JSON.stringify([address, checkout, dir]);
+  const checkoutKey = () => checkoutOf(asked(), activeStatus()?.path ?? "");
+  /** The file exactly: from which checkout, which path, and against which snapshot. */
+  const keyOf = (
+    checkout: string,
+    path: string,
+    committed: string | null,
+    from: string | null,
+  ) => JSON.stringify([checkout, path, committed, from]);
+  const openedKey = (kind: WorkspacePlaceKind = "file") => {
     const at = opened();
-    return at ? keyOf(at.path, at.committed ?? null, at.from ?? null) : "";
+    if (!at) return "";
+    const base =
+      kind === "file"
+        ? keyOf(checkoutKey(), at.path, null, null)
+        : keyOf(checkoutKey(), at.path, at.committed ?? null, at.from ?? null);
+    return JSON.stringify([base, kind]);
   };
   /** The file an answer was read for: what the panel draws before it asks again. */
   function remember(key: string, reading: Reading) {
     readCache.delete(key);
     readCache.set(key, reading);
-    while (readCache.size > READINGS_MAX)
-      readCache.delete(readCache.keys().next().value!);
+    while (readCache.size > READINGS_MAX) {
+      const oldest = readCache.keys().next().value;
+      if (oldest === undefined) break;
+      readCache.delete(oldest);
+    }
   }
-  /** A file whose bytes changed under its reading: the next opening reads it anew. */
-  function forget(path: string) {
-    for (const key of [...readCache.keys()])
-      if ((JSON.parse(key) as unknown[])[2] === path) readCache.delete(key);
+  /** A file whose bytes changed under its reading: only entries in this checkout are dropped. */
+  function forget(path: string, checkout = checkoutKey()) {
+    for (const [key, entry] of [...readCache.entries()])
+      if (entry.checkout === checkout && entry.path === path)
+        readCache.delete(key);
   }
-  /** The row at the top of the file that is open: where its reader's eyes are. */
-  const place = () => readPlaces.get(openedKey());
-  function rememberPlace(row: number) {
-    const key = openedKey();
-    if (!key || readPlaces.get(key) === row) return;
+  /** Drop cached readings and positions for one checkout (after a commit or directory switch). */
+  function forgetCheckout(checkout: string) {
+    for (const [key, entry] of [...readCache.entries()])
+      if (entry.checkout === checkout) readCache.delete(key);
+    for (const [key, entry] of [...readPlaces.entries()])
+      if (entry.checkout === checkout) readPlaces.delete(key);
+  }
+  /** Drop only one cached field (`diff` or `file`) when a fresh read fails. */
+  function dropReading(key: string, field: "diff" | "file") {
+    const existing = readCache.get(key);
+    if (!existing) return;
+    if (field === "diff") {
+      if (existing.file)
+        readCache.set(key, {
+          checkout: existing.checkout,
+          path: existing.path,
+          file: existing.file,
+        });
+      else readCache.delete(key);
+    } else if (existing.diff) {
+      readCache.set(key, {
+        checkout: existing.checkout,
+        path: existing.path,
+        diff: existing.diff,
+      });
+    } else {
+      readCache.delete(key);
+    }
+  }
+  /** The row at the top of the file or diff that is open: where its reader's eyes are. */
+  const place = (kind: WorkspacePlaceKind = "file") =>
+    readPlaces.get(openedKey(kind))?.row;
+  function rememberPlace(row: number, kind: WorkspacePlaceKind = "file") {
+    const at = opened();
+    const key = openedKey(kind);
+    if (!at || !key || readPlaces.get(key)?.row === row) return;
     readPlaces.delete(key);
-    readPlaces.set(key, row);
-    while (readPlaces.size > READINGS_MAX)
-      readPlaces.delete(readPlaces.keys().next().value!);
+    readPlaces.set(key, { checkout: checkoutKey(), path: at.path, row });
+    while (readPlaces.size > READINGS_MAX) {
+      const oldest = readPlaces.keys().next().value;
+      if (oldest === undefined) break;
+      readPlaces.delete(oldest);
+    }
   }
   function update(value: string) {
     text.set(value);
@@ -316,6 +385,7 @@ export function createWorkspaceState(
         return;
       }
       if (status() && status()?.path !== selected.answer.path) {
+        forgetCheckout(checkoutOf(target, status()?.path ?? ""));
         back();
         files.set(undefined);
         ++treeTurn;
@@ -374,7 +444,8 @@ export function createWorkspaceState(
     review.set(group);
     const mine = openedTurn;
     opened.set({ path, from, ...(committed ? { committed } : {}) });
-    const key = keyOf(path, committed ?? null, from);
+    const checkout = checkoutKey();
+    const key = keyOf(checkout, path, committed ?? null, from);
     // What this file's diff was when it was last read is on screen in this frame; the answer
     // still comes, and replaces it if the file changed under it.
     const known = readCache.get(key)?.diff;
@@ -387,12 +458,17 @@ export function createWorkspaceState(
         ...(from ? { from } : {}),
       });
       if (mine !== openedTurn) return;
+      remember(key, { ...readCache.get(key), checkout, path, diff: answer });
       // The rows on screen are this answer already: keep the ones drawn, and their place.
       if (sameDiff(known, answer)) return;
-      remember(key, { ...readCache.get(key), diff: answer });
       diff.set(answer);
     } catch (problem) {
-      if (mine === openedTurn) openedFailure.set(problem);
+      if (mine !== openedTurn) return;
+      if (known) {
+        dropReading(key, "diff");
+        diff.set(undefined);
+      }
+      openedFailure.set(problem);
     }
   }
 
@@ -416,16 +492,22 @@ export function createWorkspaceState(
     const from = working(path)?.from ?? null;
     line.set(at);
     opened.set({ path, from });
-    const key = keyOf(path, null, from);
-    const draft = cache()?.get(path);
+    const checkout = checkoutKey();
+    const key = keyOf(checkout, path, null, null);
+    const initialDraft = cache()?.get(path);
     const known = readCache.get(key)?.file;
-    if (draft) {
-      text.set(draft.text);
-      file.set(draft.base);
-    } else if (known) {
+    const initialText = initialDraft
+      ? initialDraft.text
+      : known
+        ? content(known)
+        : undefined;
+    if (initialDraft) {
+      text.set(initialDraft.text);
+      file.set(initialDraft.base);
+    } else if (known && initialText !== undefined) {
       // The words of the last reading, drawn at once: the editor opens on them, and the
-      // answer below replaces them if the file changed.
-      text.set(content(known));
+      // answer below replaces them only if the file changed and the reader has not typed yet.
+      text.set(initialText);
       file.set(known);
     }
     try {
@@ -434,19 +516,35 @@ export function createWorkspaceState(
         path,
       });
       if (mine !== openedTurn) return;
-      if (draft) {
-        if (answer.edit?.version !== draft.base.edit?.version) {
+      remember(key, { ...readCache.get(key), checkout, path, file: answer });
+      const liveDraft = initialDraft ?? cache()?.get(path);
+      const userEdited =
+        liveDraft !== undefined ||
+        (initialText !== undefined && text() !== initialText);
+      if (userEdited) {
+        const base = liveDraft?.base ?? known;
+        if (answer.edit?.version !== base?.edit?.version) {
           disk.set(answer);
           issue.set(uiText("workspaceChanged"));
         }
         return;
       }
-      remember(key, { ...readCache.get(key), file: answer });
       if (sameFile(known, answer)) return;
       text.set(content(answer));
       file.set(answer);
     } catch (problem) {
-      if (mine === openedTurn) (draft ? issue : openedFailure).set(problem);
+      if (mine !== openedTurn) return;
+      const hasDraft =
+        initialDraft !== undefined || cache()?.has(path) === true;
+      if (hasDraft) {
+        issue.set(problem);
+        return;
+      }
+      if (known) {
+        dropReading(key, "file");
+        file.set(undefined);
+      }
+      openedFailure.set(problem);
     }
   }
 
@@ -466,8 +564,13 @@ export function createWorkspaceState(
         issue.set(uiText("workspaceCannotReload"));
         return;
       }
-      forget(current.path);
-      remember(openedKey(), { file: latest });
+      const checkout = checkoutKey();
+      forget(current.path, checkout);
+      remember(keyOf(checkout, current.path, null, null), {
+        checkout,
+        path: current.path,
+        file: latest,
+      });
       file.set(latest);
       update(content(latest));
       disk.set(undefined);
@@ -496,7 +599,7 @@ export function createWorkspaceState(
       });
       if (!answer.edit) throw new Error(uiText("workspaceReadOnly"));
       // What was read before the write is not what is on disk now.
-      forget(path);
+      forget(path, checkoutKey());
       // Never erase newer edits, including those made after this panel was remounted.
       if (entries && entries.get(path) === pending) entries.delete(path);
       if (!alive) return;
@@ -557,9 +660,9 @@ export function createWorkspaceState(
       });
       if (!alive) return;
       words.set("");
-      // HEAD moved: the diffs against it are not the ones read before.
-      readCache.clear();
-      readPlaces.clear();
+      // HEAD moved: drop cached diffs and places for this checkout only.
+      forgetCheckout(checkoutOf(target, status()?.path ?? ""));
+      forgetCheckout(checkoutOf(target, ""));
       showToast({ title: uiText("workspaceCommitted", { hash: made.commit }) });
       await read();
     } catch (problem) {
