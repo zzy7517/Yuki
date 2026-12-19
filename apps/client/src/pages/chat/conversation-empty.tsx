@@ -67,7 +67,9 @@ export function ConversationEmpty(props: {
   return (
     <If
       when={props.onExpandList}
-      else={<View style={{ ...grow, backgroundColor: c().canvas }}>{page()}</View>}
+      else={
+        <View style={{ ...grow, backgroundColor: c().canvas }}>{page()}</View>
+      }
     >
       <View style={{ ...grow, backgroundColor: c().canvas }}>
         <Header

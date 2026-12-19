@@ -1,11 +1,11 @@
 id: interaction-style
 valid:
   - 'const style = { transitionProperty: "color, background-color" };'
-  - '<View style={{ backgroundColor: c.scrim }} />'
+  - "<View style={{ backgroundColor: c.scrim }} />"
   - 'const filter = { status: "all" };'
   - 'const style = { textTransform: "none" };'
 invalid:
   - '<View style={{ transitionProperty: "all" }} />'
   - "const style = { 'textTransform': 'uppercase' };"
   - 'const style = { backdropFilter: "blur(8px)" };'
-  - 'const style = { WebkitBackdropFilter: blur };'
+  - "const style = { WebkitBackdropFilter: blur };"

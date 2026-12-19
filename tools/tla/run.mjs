@@ -203,7 +203,8 @@ async function check(java, jar, name) {
   // TLC drops a trace artifact beside the spec when it finds a counter-example. It is not a
   // source, and `.gitignore` here covers it, but a clean checkout should stay clean anyway.
   for (const leftover of readdirSync(here)) {
-    if (leftover.includes("_TTrace_")) rmSync(join(here, leftover), { force: true });
+    if (leftover.includes("_TTrace_"))
+      rmSync(join(here, leftover), { force: true });
   }
   const failed =
     run.status !== 0 ||
