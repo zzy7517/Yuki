@@ -4074,13 +4074,11 @@ export class Sessions {
     const open =
       runtime instanceof ThinRuntime
         ? (built: SessionOptions) =>
-            runtime.runtimes.open(
-              runtime,
-              installation,
-              built,
-              record.id,
-              remoteRust,
-            )
+            runtime.runtimes.open(runtime, installation, built, record.id, {
+              ...remoteRust,
+              runtimeLibrary:
+                record.purpose !== "naming" && !this.isLeader(record),
+            })
         : (built: SessionOptions) => runtime.session(installation, built);
     const kept: Kept = {
       effort: true,

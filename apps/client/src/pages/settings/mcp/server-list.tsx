@@ -36,7 +36,7 @@ import {
   ToggleSwitch,
 } from "../../../ui";
 import { createPressable } from "../../../ui/behaviors";
-import { AgentChips, type ChipAgent } from "../library/agent-chips";
+import { AgentChips, assignedTo, type ChipAgent } from "../library/agent-chips";
 import { Discover, type DiscoverItem } from "../library/discover";
 import {
   AgentFaces,
@@ -44,7 +44,7 @@ import {
   BringInMenu,
   PickBar,
 } from "../library/found";
-import { emptyStyle, LetterBox, SectionHeader } from "../section";
+import { emptyStyle, LetterBox, LibraryGlyph, SectionHeader } from "../section";
 import { detailOf, statusOf, type Status } from "./health";
 import {
   draftOf,
@@ -84,14 +84,19 @@ const TOOLS_MS = 300;
  * The page can show one agent's rows. Then what the MCP Registry lists, to be added. Nothing of
  * a value, a header or a token is shown.
  */
-export function McpSettings(props: { layout: Layout; onBack: () => void }) {
+export function McpSettings(props: {
+  picker?: import("nsh").JSX.Element | undefined;
+  targets?: import("../skills/library").LibraryTarget[] | undefined;
+  layout: Layout;
+  onBack: () => void;
+}) {
   const host = useHost();
   const text = useText();
   follow(() => (host.can("mcp.add") ? "mcp" : undefined));
   follow(() => "agents");
   const phone = () => props.layout === "phone";
   const servers = () => host.list<McpServerView>("mcp");
-  const agents = () => host.people();
+  const agents = () => props.targets ?? host.people();
   const load = useLoadState({ targets: () => ["mcp"] });
   const query = signal("");
   const editor = signal<{ draft: Draft; existing?: McpServerView } | undefined>(
@@ -155,7 +160,15 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
     untracked(
       () =>
         void host.call("mcp", "found", {}).then(
-          (result) => found.set(result.servers),
+          (result) =>
+            found.set(
+              props.targets
+                ? result.servers.map((one) => ({
+                    ...one,
+                    has: one.from.map((place) => "runtime:" + place.runtime),
+                  }))
+                : result.servers,
+            ),
           () => undefined,
         ),
     );
@@ -165,7 +178,11 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
   // ones it already has of their own. Searched and chosen at once.
   const whose = signal<string | undefined>(undefined);
   const theirs = (ids: readonly string[]): boolean =>
-    whose() === undefined || ids.includes(whose() ?? "");
+    whose() === undefined ||
+    assignedTo(
+      agents().find((target) => target.id === whose()),
+      ids,
+    );
   const shown = () =>
     servers().filter((one) => matches(one) && theirs(one.agents));
   const foundShown = () => found().filter((one) => theirs(one.has));
@@ -180,8 +197,14 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
     servers().filter((one) => theirs(one.agents)).length;
   /** How many rows are an agent's: the servers ticked for it, and the ones it already has. */
   const rowsOf = (id: string | undefined): number =>
-    servers().filter((one) => id === undefined || one.agents.includes(id))
-      .length +
+    servers().filter(
+      (one) =>
+        id === undefined ||
+        assignedTo(
+          agents().find((target) => target.id === id),
+          one.agents,
+        ),
+    ).length +
     found().filter((one) => id === undefined || one.has.includes(id)).length;
   /** The one line of the list when nothing is shown: the search's doing, or the agent's. */
   const nothing = (): string =>
@@ -211,7 +234,17 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
   const importOne = (one: McpFoundView, given?: string[]) =>
     host.call("mcp", "import", {
       key: one.key,
-      ...(given === undefined ? {} : { agents: given }),
+      ...(props.targets
+        ? {
+            agents:
+              given ??
+              agents()
+                .map((t) => t.id)
+                .filter((id) => !one.has.includes(id)),
+          }
+        : given === undefined
+          ? {}
+          : { agents: given }),
     });
   /** Brought in for the agents chosen in its menu; what it was given to is said. */
   const bring = async (one: McpFoundView, given?: string[]): Promise<void> => {
@@ -322,16 +355,28 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
 
   return (
     <View style={grow}>
-      <Header
-        title={text("mcpServers")}
-        onBack={phone() ? props.onBack : undefined}
-      />
+      <If when={phone() || !props.targets}>
+        <Header
+          title={text("mcpServers")}
+          onBack={phone() ? props.onBack : undefined}
+        >
+          {props.picker}
+        </Header>
+      </If>
       <SmoothScroll style={grow}>
         <View style={{ paddingBottom: space[24] }}>
           <SectionHeader
-            title={uiText("mcpInLibrary")}
+            title={
+              props.targets && !phone()
+                ? text("mcpServers")
+                : uiText("mcpInLibrary")
+            }
             count={whoseOf() || undefined}
-            description={uiText("mcpServersHint")}
+            description={uiText(
+              host.can("agents.library")
+                ? "mcpServersHintRuntime"
+                : "mcpServersHint",
+            )}
             phone={phone()}
           >
             <If when={!phone()}>
@@ -382,7 +427,11 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
                   }}
                   empty={{
                     title: uiText("mcpEmptyTitle"),
-                    description: uiText("mcpEmptyHint"),
+                    description: uiText(
+                      host.can("agents.library")
+                        ? "mcpEmptyHintRuntime"
+                        : "mcpEmptyHint",
+                    ),
                   }}
                 />
               </View>
@@ -395,6 +444,7 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
                 <Each of={shown()} key={(one) => one.id}>
                   {(one) => (
                     <ServerRow
+                      targets={agents()}
                       item={one()}
                       last={shown()[shown().length - 1]?.id === one().id}
                       canEdit={host.can("mcp.update")}
@@ -415,9 +465,17 @@ export function McpSettings(props: { layout: Layout; onBack: () => void }) {
           <If when={foundShown().length > 0}>
             <View style={{ paddingTop: space[16] }}>
               <SectionHeader
-                title={uiText("mcpInAgents")}
+                title={uiText(
+                  host.can("agents.library")
+                    ? "mcpInAgentsRuntime"
+                    : "mcpInAgents",
+                )}
                 count={foundShown().length}
-                description={uiText("mcpInAgentsHint")}
+                description={uiText(
+                  host.can("agents.library")
+                    ? "mcpInAgentsHintRuntime"
+                    : "mcpInAgentsHint",
+                )}
                 phone={phone()}
               >
                 <If
@@ -585,6 +643,7 @@ type Change = Omit<McpArgs["update"], "id">;
  * status opens lists each tool with a switch.
  */
 function ServerRow(props: {
+  targets: readonly ChipAgent[];
   item: McpServerView;
   last: boolean;
   canEdit: boolean;
@@ -710,78 +769,117 @@ function ServerRow(props: {
       }}
     >
       <View
+        hoverStyle={canHover ? { backgroundColor: c().selected } : undefined}
         style={{
-          ...row,
-          gap: space[8],
-          paddingHorizontal: space[12],
-          paddingTop: space[8],
+          flexDirection:
+            props.targets.some((one) => one.id.startsWith("runtime:")) &&
+            !touchScreen
+              ? "row"
+              : "column",
+          alignItems: "stretch",
         }}
       >
-        <LetterBox name={item().name} />
-        <View
-          role="button"
-          accessibilityLabel={uiText("mcpEdit", { name: item().name })}
-          accessibilityState={name.accessibilityState()}
-          onMouseEnter={name.onMouseEnter}
-          onMouseLeave={name.onMouseLeave}
-          onPress={name.press}
-          hoverStyle={name.hoverStyle()}
-          focusVisibleStyle={name.focusVisibleStyle()}
-          hitSlop={space[4]}
-          style={{
-            flexShrink: 1,
-            minWidth: 0,
-            paddingHorizontal: space[4],
-            marginHorizontal: -space[4],
-          }}
-        >
-          <Label weight={weight.medium} lines={1}>
-            {item().name}
-          </Label>
+        <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
+          <View
+            style={{
+              ...row,
+              gap: space[8],
+              paddingHorizontal: space[12],
+              paddingTop: space[8],
+            }}
+          >
+            <If
+              when={host.can("agents.library")}
+              else={<LetterBox name={item().name} />}
+            >
+              <LibraryGlyph
+                kind={item().transport === "stdio" ? "terminal" : "globe"}
+              />
+            </If>
+            <View
+              role="button"
+              accessibilityLabel={uiText("mcpEdit", { name: item().name })}
+              accessibilityState={name.accessibilityState()}
+              onMouseEnter={name.onMouseEnter}
+              onMouseLeave={name.onMouseLeave}
+              onPress={name.press}
+              hoverStyle={name.hoverStyle()}
+              focusVisibleStyle={name.focusVisibleStyle()}
+              hitSlop={space[4]}
+              style={{
+                flexShrink: 1,
+                minWidth: 0,
+                paddingHorizontal: space[4],
+                marginHorizontal: -space[4],
+              }}
+            >
+              <Label
+                mono={host.can("agents.library")}
+                weight={weight.medium}
+                lines={1}
+              >
+                {item().name}
+              </Label>
+            </View>
+            <StatusPill
+              status={status()}
+              expanded={open()}
+              onPress={() => open.set(!open())}
+            />
+            <ToggleSwitch
+              label={uiText("mcpEnabled")}
+              checked={on()}
+              compact
+              disabled={!props.canEdit}
+              onChange={(value) => {
+                pending.set({ ...pending(), enabled: value });
+                void write({ enabled: value }, () => undefined);
+              }}
+            />
+          </View>
+          <View
+            style={{
+              paddingLeft: under,
+              paddingRight: space[12],
+              paddingBottom: space[8],
+              gap: space[4],
+            }}
+          >
+            <If when={item().about !== null}>
+              <Label variant="small" tone="mutedInk" lines={1}>
+                {item().about ?? ""}
+              </Label>
+            </If>
+            <Label variant="small" mono tone="muted" lines={1}>
+              {lineOf(item())}
+            </Label>
+          </View>
         </View>
-        <StatusPill
-          status={status()}
-          expanded={open()}
-          onPress={() => open.set(!open())}
-        />
-        <ToggleSwitch
-          label={uiText("mcpEnabled")}
-          checked={on()}
-          compact
-          disabled={!props.canEdit}
-          onChange={(value) => {
-            pending.set({ ...pending(), enabled: value });
-            void write({ enabled: value }, () => undefined);
-          }}
-        />
-      </View>
-      <View
-        style={{
-          paddingLeft: under,
-          paddingRight: space[12],
-          paddingBottom: space[8],
-          gap: space[4],
-        }}
-      >
-        <If when={item().about !== null}>
-          <Label variant="small" tone="mutedInk" lines={1}>
-            {item().about ?? ""}
-          </Label>
+        <If when={props.targets.length > 0}>
+          <View
+            style={{
+              justifyContent: "center",
+              paddingLeft: space[8],
+              paddingRight: space[12],
+              paddingVertical: space[4],
+            }}
+          >
+            <AgentChips
+              agents={props.targets}
+              compact={props.targets.some((one) =>
+                one.id.startsWith("runtime:"),
+              )}
+              ticked={ticked()}
+              disabled={!props.canEdit}
+              all
+              id={(agent) => `mcp-chip-${item().id}-${agent}`}
+              onChange={(next) => {
+                pending.set({ ...pending(), agents: next });
+                void write({ agents: next }, () => undefined);
+              }}
+            />
+          </View>
         </If>
-        <Label variant="small" mono tone="muted" lines={1}>
-          {lineOf(item())}
-        </Label>
-        <AgentChips
-          agents={host.people()}
-          ticked={ticked()}
-          disabled={!props.canEdit}
-          all
-          id={(agent) => `mcp-chip-${item().id}-${agent}`}
-          onChange={(next) => {
-            pending.set({ ...pending(), agents: next });
-            void write({ agents: next }, () => undefined);
-          }}
-        />
       </View>
       <If when={open()}>
         <View
@@ -1068,7 +1166,9 @@ function FoundRow(props: {
           // An agent already has it through its own runtime, which keeps a file it was found in.
           how={(one) =>
             uiText("mcpHasOwn", {
-              runtime: runtimeName(host.agent(one.id)?.runtime ?? ""),
+              runtime: one.id.startsWith("runtime:")
+                ? one.name
+                : runtimeName(host.agent(one.id)?.runtime ?? ""),
             })
           }
           disabled={props.disabled}

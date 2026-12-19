@@ -141,6 +141,8 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
     includes: (name: SettingsSection) =>
       enabled() &&
       ((name === "Agents" && !host.can("agents.resolveRuntime")) ||
+        (host.can("agents.library") &&
+          (name === "MCP servers" || name === "Skills")) ||
         name === "Runtimes" ||
         name === "Usage" ||
         name === "Workspaces"),
@@ -181,6 +183,8 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           ),
         };
       case "MCP servers": {
+        if (scope.includes(name) && selected()?.kind !== "primary")
+          return { text: "" };
         const servers = host.list<McpServerView>("mcp");
         const needsLogin = servers.filter(
           (item) => item.auth === "needs_login",
@@ -193,6 +197,8 @@ export function useSettingsOverview(theme: () => AppearanceProps["theme"]) {
           : { text: String(servers.length) };
       }
       case "Skills": {
+        if (scope.includes(name) && selected()?.kind !== "primary")
+          return { text: "" };
         // How many there are, or how many stand somewhere they were not put, in an agent's
         // folder or a project's.
         const skills = host.list<SkillView>("skills");

@@ -1,5 +1,7 @@
 import type { JSX } from "nsh";
-import { View } from "nsh";
+import { cleanup, signal, View } from "nsh";
+import { runtimeLogo } from "../../../components/runtime-logos";
+import { LetterBox } from "../section";
 import { AgentFace } from "../../../components/agent-face";
 import { canHover, touchScreen } from "../../../components/menu";
 import { colors, row } from "../../../components/theme";
@@ -15,8 +17,42 @@ import { uiText } from "../../../i18n";
 import { createPressable } from "../../../ui/behaviors";
 import { Label } from "../../../ui/text";
 
-/** Who can be given a skill or a server, as a row's list of chips shows it. */
+export function TargetFace(props: { id: string }) {
+  const runtime = () => props.id.slice(8);
+  return (
+    <If
+      when={props.id.startsWith("runtime:")}
+      else={<AgentFace id={props.id} size={avatar.sm} />}
+    >
+      <LetterBox
+        bare
+        name={runtime()}
+        size={avatar.sm}
+        logo={runtimeLogo(runtime(), runtime())}
+      />
+    </If>
+  );
+}
+
+/** Preserve existing per-agent grants until the user explicitly changes that runtime. */
+export function assignedTo(
+  target: ChipAgent | undefined,
+  ids: readonly string[],
+): boolean {
+  return (
+    target !== undefined &&
+    (ids.includes(target.id) ||
+      target.legacy?.some((id) => ids.includes(id)) === true)
+  );
+}
+export function withoutTarget(
+  target: ChipAgent,
+  ids: readonly string[],
+): string[] {
+  return ids.filter((id) => id !== target.id && !target.legacy?.includes(id));
+}
 export interface ChipAgent {
+  legacy?: readonly string[];
   id: string;
   name: string;
 }
@@ -26,6 +62,8 @@ export interface ChipAgent {
  * unticks it. Built on `createPressable`, as `ui/chip.tsx` is, with room for the face.
  */
 export function AgentChip(props: {
+  compact?: boolean | undefined;
+  disabled?: boolean | undefined;
   face?: string | null | undefined;
   label: string;
   selected: boolean;
@@ -35,9 +73,9 @@ export function AgentChip(props: {
   onPress: () => void;
 }) {
   const c = colors();
-  const blocked = () => props.why !== undefined;
+  const blocked = () => props.disabled === true || props.why !== undefined;
   const press = createPressable({
-    label: () => (blocked() ? `${props.label}: ${props.why}` : props.label),
+    label: () => (props.why ? `${props.label}: ${props.why}` : props.label),
     disabled: blocked,
     selected: () => props.selected,
     // It is already lit: a hover darkens nothing but its line.
@@ -60,13 +98,19 @@ export function AgentChip(props: {
       style={{
         ...row,
         height: space[24],
-        paddingLeft: space[4],
-        paddingRight: space[8],
+        width: props.compact ? space[24] : undefined,
+        justifyContent: props.compact ? "center" : undefined,
+        paddingLeft: props.compact ? 0 : space[4],
+        paddingRight: props.compact ? 0 : space[8],
         gap: space[4],
         borderWidth: 1,
         borderColor: props.selected ? c().ink : c().strong,
         borderRadius: radius.sm,
-        backgroundColor: props.selected ? c().selected : undefined,
+        backgroundColor: props.selected
+          ? c().selected
+          : props.compact
+            ? c().surface
+            : undefined,
         opacity: blocked() ? opacity.disabled : 1,
         cursor: blocked() ? "default" : "pointer",
         flexShrink: 0,
@@ -74,15 +118,25 @@ export function AgentChip(props: {
       }}
     >
       <If when={props.face !== undefined && props.face !== null}>
-        {() => <AgentFace id={props.face ?? undefined} size={avatar.sm} />}
+        {() => (
+          <View
+            style={{
+              opacity: props.compact && !props.selected ? opacity.disabled : 1,
+            }}
+          >
+            <TargetFace id={props.face ?? ""} />
+          </View>
+        )}
       </If>
-      <Label
-        variant="small"
-        weight={props.selected ? weight.strong : weight.regular}
-        lines={1}
-      >
-        {props.label}
-      </Label>
+      <If when={!props.compact}>
+        <Label
+          variant="small"
+          weight={props.selected ? weight.strong : weight.regular}
+          lines={1}
+        >
+          {props.label}
+        </Label>
+      </If>
     </View>
   );
 }
@@ -93,6 +147,7 @@ export function AgentChip(props: {
  * every agent or takes it from all.
  */
 export function AgentChips(props: {
+  compact?: boolean;
   agents: readonly ChipAgent[];
   ticked: readonly string[];
   /** Why an agent cannot be ticked, where it cannot; undefined where it can. */
@@ -103,32 +158,48 @@ export function AgentChips(props: {
   id?: ((agent: string) => string) | undefined;
   onChange: (ticked: string[]) => void;
 }): JSX.Element {
-  const ticked = () => new Set(props.ticked);
+  const expanded = signal(false);
+  // Give a quick click time to land before spreading the icons under the pointer.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const collapse = () => {
+    clearTimeout(timer);
+    expanded.set(false);
+  };
+  cleanup(() => clearTimeout(timer));
+
   /** Those that can be ticked: "All" gives it to them, and to nobody who cannot. */
   const able = () =>
     props.agents.filter((agent) => props.blocked?.(agent.id) === undefined);
   const everyone = () =>
-    able().length > 0 && able().every((agent) => ticked().has(agent.id));
-  const toggle = (id: string) => {
+    able().length > 0 &&
+    able().every((agent) => assignedTo(agent, props.ticked));
+  const toggle = (target: ChipAgent) => {
     if (props.disabled) return;
-    const now = ticked();
-    if (now.has(id)) now.delete(id);
-    else now.add(id);
-    props.onChange([...now]);
+    props.onChange(
+      assignedTo(target, props.ticked)
+        ? withoutTarget(target, props.ticked)
+        : [...props.ticked, target.id],
+    );
   };
   return (
     <View
+      onMouseEnter={() => {
+        if (props.compact && canHover)
+          timer = setTimeout(() => expanded.set(true), 180);
+      }}
+      onMouseLeave={collapse}
       style={{
         flexDirection: "row",
         flexWrap: "wrap",
         alignItems: "center",
-        gap: space[4],
+        gap: props.compact ? 0 : space[4],
       }}
     >
       <If when={props.all && props.agents.length > 1}>
         <AgentChip
           testID={props.id?.("all")}
           label={uiText("libraryEveryAgent")}
+          disabled={props.disabled || able().length === 0}
           selected={everyone()}
           onPress={() =>
             props.onChange(everyone() ? [] : able().map((agent) => agent.id))
@@ -137,14 +208,30 @@ export function AgentChips(props: {
       </If>
       <Each of={props.agents} key={(agent) => agent.id}>
         {(agent) => (
-          <AgentChip
-            testID={props.id?.(agent().id)}
-            face={agent().id}
-            label={agent().name}
-            selected={ticked().has(agent().id)}
-            why={props.blocked?.(agent().id)}
-            onPress={() => toggle(agent().id)}
-          />
+          <View
+            style={{
+              marginLeft:
+                props.compact &&
+                canHover &&
+                !expanded() &&
+                agent().id !== props.agents[0]?.id
+                  ? -space[8]
+                  : props.compact
+                    ? space[4]
+                    : 0,
+            }}
+          >
+            <AgentChip
+              testID={props.id?.(agent().id)}
+              disabled={props.disabled}
+              compact={props.compact}
+              face={agent().id}
+              label={agent().name}
+              selected={assignedTo(agent(), props.ticked)}
+              why={props.blocked?.(agent().id)}
+              onPress={() => toggle(agent())}
+            />
+          </View>
         )}
       </Each>
     </View>

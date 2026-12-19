@@ -2,12 +2,20 @@
 // agents and placed in the skills folder each runtime already reads (docs/DESIGN.md §13).
 export const skillLibraryMessages = {
   // The pane.
+  libraryHintRuntime: [
+    "Select runtimes to install skills on this machine",
+    "选择运行时，将技能安装到这台主机",
+  ],
   libraryHint: [
     "Keep skills in one place and tick the agents whose new sessions read them",
     "技能放在一处，勾上要用它的智能体，新会话就能读到",
   ],
   libraryAdd: ["Add skill", "添加技能"],
   libraryEmptyTitle: ["No skills in the library yet", "资源库里还没有技能"],
+  libraryEmptyHintRuntime: [
+    "Create a skill or import from a folder or Git repository",
+    "新建技能，或从文件夹或 Git 仓库导入",
+  ],
   libraryEmptyHint: [
     "Add one from a folder or a repository, bring in one your agents already have, make a new one, or take one from Discover below",
     "从文件夹或仓库添加一个、带进智能体本来就有的、新建一个，或者从下面的「发现」里挑一个",
@@ -57,6 +65,10 @@ export const skillLibraryMessages = {
     "两项都可不填。留空就取仓库的顶层文件夹和它当前的分支",
   ],
   // The skill dialog.
+  libraryAgentsHintRuntime: [
+    "New sessions read skills from the selected runtime folders",
+    "新会话会从选中的运行时目录读取技能",
+  ],
   libraryAgentsHint: [
     "New sessions of the ticked agents read it. Sessions already open do not",
     "勾上的智能体的新会话会读到它，已经打开的会话不会",
@@ -71,6 +83,7 @@ export const skillLibraryMessages = {
     "这种运行方式没有技能文件夹",
   ],
   libraryWhere: ["Where it is", "放在哪里"],
+  libraryNotPlacedRuntime: ["No runtime selected", "还没有选择运行时"],
   libraryNotPlaced: [
     "Not placed for any agent yet",
     "还没有放进任何智能体的技能文件夹",
@@ -125,6 +138,10 @@ export const skillLibraryMessages = {
   ],
   libraryRemove: ["Remove skill", "移除技能"],
   libraryRemoveTitle: ["Remove {{name}}?", "移除 {{name}}？"],
+  libraryRemoveBodyRuntime: [
+    "Remove this skill from the library and its runtime folders on this machine",
+    "从这台主机的资源库和已安装的运行时目录中移除此技能",
+  ],
   libraryRemoveBody: [
     "It leaves the library and every agent it was placed for. What Yuki did not put there stays",
     "它会从资源库和放过它的每个智能体那里拿走。不是 Yuki 放的东西不动",
@@ -211,6 +228,10 @@ export const skillLibraryMessages = {
   libraryNewName: ["Name", "名字"],
   libraryNewPlaceholder: ["release-notes", "release-notes"],
   libraryNewDescription: ["What it is for", "它是做什么的"],
+  libraryNewDescriptionPlaceholderRuntime: [
+    "What this skill does",
+    "这个技能能做什么",
+  ],
   libraryNewDescriptionPlaceholder: [
     "One line, said to the agents that can use it",
     "一句话，会说给能用它的智能体",
@@ -247,7 +268,12 @@ export const skillLibraryMessages = {
     "Each of these is opened by pressing it, and updated from there",
     "点开它，在里面更新",
   ],
+  libraryInAgentsRuntime: ["Installed on this machine", "主机上已有的技能"],
   libraryInAgents: ["In your agents", "智能体自己就有的"],
+  libraryInAgentsHintRuntime: [
+    "Import skills from runtime folders and leave links in their place",
+    "从运行时目录导入技能，并在原处保留链接",
+  ],
   libraryInAgentsHint: [
     "Skills in the agents' own skills folders. Brought in, the library keeps it and a link stands where it was",
     "在各智能体自己的技能目录里。带进来后由资源库保管，原地换成链接",

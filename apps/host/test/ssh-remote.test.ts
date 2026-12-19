@@ -433,6 +433,42 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
     }
   });
 
+  it("keeps same-name MCP servers and skill roots on the selected machine", async () => {
+    const lab = await yard({}, usual);
+    try {
+      const { world } = lab;
+      const { host } = await lab.lab();
+      await lab.connect(host.id);
+      await lab.standing(host.id, "connected");
+      const machineId = host.machineId;
+      const input = {
+        name: "manual",
+        transport: "stdio",
+        command: "local-manual",
+        agents: ["runtime:codex"],
+      };
+      await world.call("mcp", "add", input);
+      const request = { target: "mcp", machineId };
+      expect(await world.call("agents", "library", request)).toMatchObject({
+        sections: { list: [] },
+      });
+      expect(
+        await world.call("agents", "library", {
+          ...request,
+          action: "add",
+          input: { ...input, command: "remote-manual" },
+        }),
+      ).toMatchObject({ sections: { list: [{ command: "remote-manual" }] } });
+      expect(
+        await world.call("agents", "library", { machineId, target: "skills" }),
+      ).toMatchObject({ sections: { roots: { machineId } } });
+      await lab.disconnect(host.id);
+      await expect(world.call("agents", "library", request)).rejects.toThrow();
+    } finally {
+      await lab.close();
+    }
+  });
+
   it("answers its places there, by the same code as this machine's", async () => {
     const lab = await yard({}, usual);
     try {

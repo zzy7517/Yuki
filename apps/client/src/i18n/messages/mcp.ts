@@ -3,6 +3,10 @@
 export const mcpMessages = {
   // The pane.
   mcpInLibrary: ["In the library", "资源库里的"],
+  mcpServersHintRuntime: [
+    "Choose which runtimes can use each server in new sessions",
+    "选择哪些运行时可以在新会话中使用服务器",
+  ],
   mcpServersHint: [
     "A command or a URL on this host, ticked for the agents whose new sessions receive it. One command runs once.",
     "主机上的一条命令或一个地址，勾给哪些智能体，它们的新会话就能用。同一条命令只跑一份。",
@@ -13,6 +17,10 @@ export const mcpMessages = {
   mcpEmptyTitle: ["No MCP servers yet", "还没有 MCP 服务器"],
   loadingMcpServers: ["Loading MCP servers…", "正在读取 MCP 服务器…"],
   mcpDidNotLoad: ["MCP servers didn't load", "MCP 服务器没加载出来"],
+  mcpEmptyHintRuntime: [
+    "Add a command or URL, paste JSON or import from this machine",
+    "添加命令或网址、粘贴 JSON，或从这台主机导入",
+  ],
   mcpEmptyHint: [
     "Add one here, paste its JSON, bring in one your agents already have, or take one from Discover below",
     "在这里添加一个、粘贴它的 JSON、带进智能体本来就有的，或者从下面的「发现」里挑一个",
@@ -44,7 +52,12 @@ export const mcpMessages = {
   mcpWhyProtocol: ["Not an MCP server", "不是 MCP 服务器"],
   mcpWhyStopped: ["Interrupted", "被打断"],
   // In your agents.
+  mcpInAgentsRuntime: ["Configured on this machine", "主机上已有的服务器"],
   mcpInAgents: ["In your agents", "智能体自己就有的"],
+  mcpInAgentsHintRuntime: [
+    "Import a copy and keep the original runtime configuration",
+    "导入副本，保留运行时的原始配置",
+  ],
   mcpInAgentsHint: [
     "Found in the agents' own configuration. Bring one in and a copy is kept here; their files are not touched, and the agents that already have it are left unticked",
     "在各智能体自己的配置里找到的。带进来后这里留一份副本，不改它们的文件；本来就有的智能体默认不勾",
@@ -141,6 +154,10 @@ export const mcpMessages = {
   ],
   // The sign-in.
   mcpSignIn: ["Sign in", "登录"],
+  mcpSignInHintRuntime: [
+    "Sign in to use this server in the selected runtimes",
+    "登录后，选中的运行时可以使用此服务器",
+  ],
   mcpSignInHint: [
     "Sign in once, and the agents given this server can use its tools",
     "登录一次，勾了这个服务器的智能体就能用它的工具",
@@ -152,6 +169,10 @@ export const mcpMessages = {
   mcpPasteInstead: ["Paste the address instead", "改成粘贴地址"],
   mcpSignedIn: ["Signed in", "已登录"],
   mcpConfirmSignOut: ["Sign out of {{server}}?", "退出 {{server}} 的登录？"],
+  mcpSignOutHintRuntime: [
+    "Sign out of this server for all runtimes on this machine",
+    "这台主机上的所有运行时都会退出此服务器",
+  ],
   mcpSignOutHint: [
     "This signs out every agent using this server",
     "使用这个服务器的所有智能体都会退出登录",
@@ -172,7 +193,9 @@ export const mcpMessages = {
   libraryPickAll: ["Select all", "全选"],
   libraryPicked: ["{{count}} picked", "已选 {{count}} 项"],
   // Whose rows the page shows.
+  libraryAgentFilterRuntime: ["All runtimes", "全部运行时"],
   libraryAgentFilter: ["All agents", "全部 Agent"],
+  libraryAgentFilterMenuRuntime: ["Filter by runtime", "按运行时筛选"],
   libraryAgentFilterMenu: ["Filter by agent", "按智能体筛选"],
   discoverAdd: ["Add", "添加"],
   discoverFailed: ["Couldn't search. Try again", "没搜出来，再试一次"],

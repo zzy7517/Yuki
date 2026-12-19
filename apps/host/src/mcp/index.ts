@@ -53,6 +53,7 @@ export { HUB_NAME } from "./hub";
 export { IDLE_MS } from "./backend";
 
 interface McpDeps {
+  primary?: string;
   store: Store;
   wire: Wire;
   warn?: (message: string) => void;
@@ -66,7 +67,14 @@ interface McpDeps {
   home?: string | undefined;
   env?: Record<string, string | undefined> | undefined;
   /** The agents, to know which runtimes are at work when a server is brought in. */
-  agents?: { list(): readonly AgentRecord[] } | undefined;
+  agents?:
+    | {
+        get?(
+          id: string,
+        ): Pick<AgentRecord, "machineId" | "runtime"> | undefined;
+        list(): readonly AgentRecord[];
+      }
+    | undefined;
   /** The MCP Registry's search; a test's own unless the real one. */
   registry?: string | undefined;
 }
@@ -159,7 +167,12 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
   const fetchImpl = deps.fetch ?? fetch;
   const home = deps.home ?? homedir();
   const env = deps.env ?? process.env;
-  const catalog = new Catalog(deps.store, now);
+  const catalog = new Catalog(deps.store, now, (id) => {
+    const one = deps.agents?.get?.(id);
+    return one && (one.machineId ?? deps.primary) === deps.primary
+      ? "runtime:" + one.runtime
+      : undefined;
+  });
   const oauth = new OAuth(fetchImpl, now);
   const pool = new BackendPool({
     catalog,
@@ -338,6 +351,9 @@ export async function startMcp(deps: McpDeps): Promise<McpService> {
   return {
     list: views,
     serversFor(agentId: string, runtime: string): McpServer[] {
+      const agent = deps.agents?.get?.(agentId);
+      if (deps.primary && agent?.machineId && agent.machineId !== deps.primary)
+        return [];
       const shared = catalog.sharedFor(agentId);
       const direct = catalog.directFor(agentId);
       const out: McpServer[] = [];

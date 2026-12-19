@@ -85,7 +85,7 @@ export interface McpServerView {
   url: string | null;
   /** Header names, not their values. */
   headerNames: string[];
-  /** Agents this server is ticked for, by id. */
+  /** Machine-local runtime:<id> assignments and legacy agent ids. */
   agents: string[];
   /** Tool names the router neither lists nor runs. */
   disabledTools: string[];

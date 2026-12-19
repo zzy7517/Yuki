@@ -60,7 +60,7 @@ export interface SkillPlacementView {
   runtime: string | null;
   /** The folder, absolute. */
   directory: string;
-  /** The ticked agents whose runtime reads this folder. Empty for a project. */
+  /** Runtime keys and legacy agent ids that requested this folder. Empty for a project. */
   agents: string[];
   state: SkillPlacementState;
   /** What stands there, when `state` is `conflict`. */
@@ -75,7 +75,7 @@ export interface SkillView {
   name: string;
   description: string;
   source: SkillSource;
-  /** The agents it is ticked for, by id. */
+  /** Machine-local runtime:<id> assignments and legacy agent ids. */
   agents: string[];
   /** Changed in the library since it was added or last updated. */
   edited: boolean;

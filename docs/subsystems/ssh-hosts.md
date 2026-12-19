@@ -40,3 +40,13 @@
 - 不起真 ssh 的：`apps/host/test/ssh.test.ts`、`ssh-connection.test.ts`、`ssh-agents.test.ts`、`ssh-remote.test.ts`、`ssh-replay.test.ts`（`pnpm test` 会跑到）。
 - 对着实验 sshd 的：`apps/host/test/ssh.lab.test.ts`、`ssh.remote.lab.test.ts`。没有 `YUKI_SSH_LAB` / `YUKI_REMOTE_LAB` 时跳过。
 - 远端程序自己：`apps/remote/test/`。
+
+## MCP 和技能
+
+[设置页](../../apps/client/src/pages/settings/library/machine-library.tsx) 按机器 ID 创建独立视图。主机声明 `agents.library` 后，本机继续订阅原有的 `mcp` 和 `skills`。选 SSH 主机时，[主机](../../apps/host/src/product.ts) 通过 `runtime.library` 把操作交给对应的远端程序。断线或远端不支持时不会回退到本机。切换机器会卸载旧视图，远端返回的序号用于丢弃较晚到达的旧快照。
+
+[远端资源库](../../apps/remote/src/daemon/library.ts) 在远端根目录的 `library` 下保存自己的 SQLite 数据库和技能文件。发现、检查、登录、启动 MCP 和放置技能都使用该机器的环境。设置页的运行时选择在原有 `agents` 字段保存为 `runtime:<id>`。已有本机智能体分配保留原范围，取消对应运行时也会清掉旧分配。项目级技能仍由项目页管理。
+
+普通 SSH 会话启动时由[远端程序](../../apps/remote/src/daemon/daemon.ts) 按运行时加入远端的 MCP。主机的任务工具仍走桥接，本机资源库不会转发。Leader 和命名会话不接入远端资源库。改动共享的主机资源库或迁移会使远端打包缓存失效。
+
+验证用 `pnpm exec vitest run apps/remote/test/library.test.ts apps/remote/test/daemon.test.ts apps/host/test/mcp.test.ts` 和 `pnpm test:client test/machine-library.test.tsx`。

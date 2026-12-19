@@ -331,6 +331,7 @@ export class Catalog {
   constructor(
     private readonly store: Store,
     private readonly now: () => number = Date.now,
+    private readonly runtimeKey?: (id: string) => string | undefined,
   ) {}
 
   list(): McpRowView[] {
@@ -356,21 +357,26 @@ export class Catalog {
     return row;
   }
 
-  /** Enabled servers ticked for this agent that the router serves (not a direct command). */
+  private assigned(id: string) {
+    const key = this.runtimeKey?.(id);
+    return (row: McpRow) =>
+      row.agents.includes(id) ||
+      (key !== undefined && row.agents.includes(key));
+  }
+
   sharedFor(agentId: string): McpRow[] {
+    const assigned = this.assigned(agentId);
     return this.#rows().filter(
-      (row) => row.enabled && !row.direct && row.agents.includes(agentId),
+      (row) => row.enabled && !row.direct && assigned(row),
     );
   }
 
   /** Enabled direct commands ticked for this agent: the session starts them itself. */
   directFor(agentId: string): McpRow[] {
+    const assigned = this.assigned(agentId);
     return this.#rows().filter(
       (row) =>
-        row.enabled &&
-        row.direct &&
-        row.transport === "stdio" &&
-        row.agents.includes(agentId),
+        row.enabled && row.direct && row.transport === "stdio" && assigned(row),
     );
   }
 

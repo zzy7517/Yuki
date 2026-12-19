@@ -70,6 +70,7 @@ import type {
 export const OPERATION_ACTIONS = {
   collaboration: ["list", "cancel"],
   agents: [
+    "library",
     "resolveRuntime",
     "setDefault",
     "create",
@@ -579,12 +580,26 @@ export interface SubscriptionArgs {
 
 /* ------------------------------------------------------------------ agents */
 
+/** Read one remote library, optionally applying a catalog operation before taking its snapshot. */
+export type LibraryRequest = {
+  machineId: string;
+  target: "mcp" | "skills";
+  action?: string;
+  input?: unknown;
+};
+export interface LibraryReply {
+  sequence: number;
+  sections: Record<string, unknown>;
+  result?: unknown;
+}
+
 /**
  * What an agent call reads. An agent runs on one machine for good (`machine_fixed`): its
  * directory, its chats and its sessions are there. `runtime` and `model` together name a model
  * the machine offers; `machineId` is the machine it runs on, absent being this host's.
  */
 export interface AgentArgs {
+  library: LibraryRequest;
   resolveRuntime: {
     runtime: string;
     machineId?: string | null;

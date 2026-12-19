@@ -167,7 +167,19 @@ const bundle = (entry, out, bannerText, licenses) =>
     plugins: [cjsMetaPlugin],
     banner: { js: bannerText },
     external,
-    define: defines(licenses),
+    define: {
+      ...defines(licenses),
+      __LIBRARY_SQL__: JSON.stringify(
+        ["0025-mcp-catalog", "0026-skill-library", "0034-mcp-about"]
+          .map((name) =>
+            readFileSync(
+              join(root, "apps/host/src/migrations", name + ".sql"),
+              "utf8",
+            ),
+          )
+          .join("\n"),
+      ),
+    },
     minify,
     legalComments: "eof",
     metafile: true,
