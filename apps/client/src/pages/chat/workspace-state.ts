@@ -1,14 +1,35 @@
 import type {
+  BoardTaskDetail,
+  ConversationInfo,
+  ConversationResults,
+  MemberView,
   WorkspaceTarget,
   WorkspaceDiffView,
   WorkspaceChangeView,
   WorkspaceFileView,
   WorkspaceStatusView,
 } from "@eta/client-contracts";
+import { executorOf } from "@eta/client-contracts";
+import {
+  charCount,
+  MAX_MESSAGE_CHARS,
+} from "@eta/client-contracts/composer-draft";
 import { cleanup, computed, effect, signal, untracked } from "nsh";
 import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import {
+  annotationSendErrorText,
+  compatibleSelectionSides,
+  defaultAnchorInDiff,
+  formatDiffAnnotation,
+  isSelectionStale,
+  resolveDiffSelection,
+  resolveTaskAnnotationAccess,
+  type DiffLinePointer,
+  type DiffSelection,
+  type TaskAnnotationAccess,
+} from "./workspace-annotation";
 import { commitFailure, notGit, opensOnDiff } from "./workspace-policy";
 import { filterFiles } from "./workspace-tree";
 
@@ -32,7 +53,23 @@ export type WorkspaceState = ReturnType<typeof createWorkspaceState>;
 // Keep the original version with each draft, even if reopening finds different bytes.
 type Review = { items: ListedChange[]; index: number };
 type Draft = { base: WorkspaceFileView; text: string };
+export interface WorkspaceAnnotationDraft {
+  originView: WorkspaceDiffView;
+  originRepo: string;
+  start: DiffLinePointer;
+  end: DiffLinePointer;
+  selection: DiffSelection;
+  feedback: string;
+  customPreview: string | null;
+  previewNeedsUpdate: boolean;
+  attempt?: { text: string; conversationId: string; id: string } | undefined;
+}
 const sessions = new WeakMap<object, Map<string, Map<string, Draft>>>();
+const annotations = new WeakMap<
+  object,
+  Map<string, WorkspaceAnnotationDraft>
+>();
+const ANNOTATIONS_MAX = 24;
 export function hasWorkspaceDrafts(host: object): boolean {
   for (const files of sessions.get(host)?.values() ?? []) {
     if (files.size > 0) return true;
@@ -679,6 +716,303 @@ export function createWorkspaceState(
     }
   }
 
+  const taskId = target.taskId;
+  const canAnnotateDiff = () => Boolean(taskId);
+  const annotationStore =
+    annotations.get(host) ?? new Map<string, WorkspaceAnnotationDraft>();
+  annotations.set(host, annotationStore);
+  const annotationVersion = signal(0);
+  const extendingRange = signal(false);
+  const sendingAnnotation = signal(false);
+  const annotationError = signal("");
+  const annotationFocus = signal(0);
+  const annotationDelivery = signal<"steer" | "queue">("steer");
+
+  const activeRepo = (): string => {
+    if (!many()) return "";
+    return (
+      checkouts().find((one) => same(one.repo.target, asked()))?.repo.label ??
+      repos.find((one) => same(one.target, asked()))?.label ??
+      ""
+    );
+  };
+
+  const annotationKey = (): string => {
+    const at = opened();
+    if (!taskId || !at || file() !== undefined) return "";
+    return JSON.stringify([
+      address,
+      taskId,
+      asked(),
+      Boolean(at.committed),
+      at.path,
+    ]);
+  };
+
+  effect(() => {
+    annotationKey();
+    extendingRange.set(false);
+    annotationError.set("");
+  });
+
+  function saveAnnotationDraft(key: string, entry: WorkspaceAnnotationDraft) {
+    annotationStore.delete(key);
+    annotationStore.set(key, entry);
+    while (annotationStore.size > ANNOTATIONS_MAX) {
+      const oldest = annotationStore.keys().next().value;
+      if (oldest === undefined) break;
+      annotationStore.delete(oldest);
+    }
+    annotationVersion.update((n) => n + 1);
+  }
+
+  const annotation = computed((): WorkspaceAnnotationDraft | undefined => {
+    annotationVersion();
+    const key = annotationKey();
+    return key ? annotationStore.get(key) : undefined;
+  });
+
+  const annotationAccess = computed((): TaskAnnotationAccess => {
+    if (!taskId) return { writable: false, reason: "no_worker" };
+    const detail = host.section<BoardTaskDetail>(`tasks.${taskId}`, "task");
+    const fallback = host.tasks().find((one) => one.id === taskId);
+    const currentTask = detail ?? fallback;
+    if (!currentTask) {
+      return host.state().missing[`tasks.${taskId}`]
+        ? { writable: false, reason: "no_worker" }
+        : { writable: false, reason: "loading" };
+    }
+    const agentId = executorOf(currentTask);
+    const agent = agentId ? host.agent(agentId) : undefined;
+    const execChatId =
+      detail?.executionConversationId ??
+      (fallback && "executionConversationId" in fallback
+        ? (fallback as BoardTaskDetail).executionConversationId
+        : undefined);
+    const convTarget = execChatId ? `conversations.${execChatId}` : "";
+    const convInfo = convTarget
+      ? host.section<ConversationInfo>(convTarget, "info")
+      : undefined;
+    const convSummary = execChatId ? host.conversation(execChatId) : undefined;
+    const convMembers = convTarget
+      ? (host.section<MemberView[]>(convTarget, "members") ??
+        convSummary?.participants)
+      : undefined;
+    return resolveTaskAnnotationAccess({
+      task: {
+        id: currentTask.id,
+        status: currentTask.status,
+        archivedAt: currentTask.archivedAt,
+        executionConversationId: execChatId,
+        hasChildren:
+          Boolean(detail?.children?.length) ||
+          Boolean(currentTask.subtasks && currentTask.subtasks.total > 0),
+        runsWithChildren: currentTask.runsWithChildren,
+      },
+      executor: agent ? { id: agent.id, name: agent.name } : undefined,
+      conversationArchived: Boolean(
+        convInfo?.archived ?? convSummary?.archived,
+      ),
+      members: convMembers,
+      connected: host.state().status === "open",
+    });
+  });
+
+  const annotationStale = computed((): boolean => {
+    const current = annotation();
+    if (!current) return false;
+    return isSelectionStale(
+      current.selection,
+      diff(),
+      activeStatus(),
+      opened()?.committed,
+      openedFailure() !== undefined,
+    );
+  });
+
+  const annotationFormatted = computed(() => {
+    const current = annotation();
+    if (!current) return undefined;
+    return formatDiffAnnotation({
+      view: current.originView,
+      repo: current.originRepo,
+      selection: current.selection,
+      feedback: current.feedback,
+    });
+  });
+
+  const annotationPreview = computed((): string => {
+    const current = annotation();
+    if (!current) return "";
+    return current.customPreview ?? annotationFormatted()?.message ?? "";
+  });
+
+  const annotationTooLong = computed((): boolean => {
+    const value = annotationPreview();
+    return (
+      value.length > MAX_MESSAGE_CHARS && charCount(value) > MAX_MESSAGE_CHARS
+    );
+  });
+
+  const canSendAnnotation = computed((): boolean => {
+    const current = annotation();
+    const access = annotationAccess();
+    if (!current || !access.writable || sendingAnnotation()) return false;
+    if (annotationStale() || current.previewNeedsUpdate || annotationTooLong())
+      return false;
+    const hasContent =
+      current.feedback.trim() !== "" ||
+      (current.customPreview !== null && current.customPreview.trim() !== "");
+    return hasContent && annotationPreview().trim() !== "";
+  });
+
+  function pickDiffLine(pointer: DiffLinePointer) {
+    const currentView = diff();
+    const key = annotationKey();
+    if (!currentView || !key || sendingAnnotation()) return;
+    const existing = annotationStore.get(key);
+    const canExtend =
+      extendingRange() &&
+      existing !== undefined &&
+      existing.start.hunk === pointer.hunk &&
+      compatibleSelectionSides(existing.start.side, pointer.side);
+    const nextStart = canExtend ? existing.start : pointer;
+    const nextEnd = pointer;
+    extendingRange.set(false);
+    const nextSelection = resolveDiffSelection(
+      currentView,
+      nextStart,
+      nextEnd,
+      activeStatus(),
+      opened()?.committed,
+    );
+    if (!nextSelection) return;
+    const hadCustom = existing !== undefined && existing.customPreview !== null;
+    saveAnnotationDraft(key, {
+      originView: currentView,
+      originRepo: activeRepo(),
+      start: nextStart,
+      end: nextEnd,
+      selection: nextSelection,
+      feedback: existing?.feedback ?? "",
+      customPreview: existing?.customPreview ?? null,
+      previewNeedsUpdate: hadCustom,
+      attempt: existing?.attempt,
+    });
+    annotationError.set("");
+    if (!existing) annotationFocus.update((n) => n + 1);
+  }
+
+  function annotateCurrent(stopIndex: number, isSplit: boolean) {
+    if (sendingAnnotation()) return;
+    if (annotation() && !annotationStale()) {
+      annotationFocus.update((n) => n + 1);
+      return;
+    }
+    const currentView = diff();
+    if (!currentView) return;
+    const pointer = defaultAnchorInDiff(currentView, stopIndex, isSplit);
+    if (pointer) {
+      pickDiffLine(pointer);
+      annotationFocus.update((n) => n + 1);
+    }
+  }
+
+  function setAnnotationFeedback(value: string) {
+    const key = annotationKey();
+    const existing = key ? annotationStore.get(key) : undefined;
+    if (!key || !existing || sendingAnnotation()) return;
+    saveAnnotationDraft(key, {
+      ...existing,
+      feedback: value,
+    });
+    annotationError.set("");
+  }
+
+  function setAnnotationPreview(value: string) {
+    const key = annotationKey();
+    const existing = key ? annotationStore.get(key) : undefined;
+    if (!key || !existing || sendingAnnotation()) return;
+    saveAnnotationDraft(key, {
+      ...existing,
+      customPreview: value,
+      previewNeedsUpdate: false,
+    });
+    annotationError.set("");
+  }
+
+  function resetAnnotationPreview() {
+    const key = annotationKey();
+    const existing = key ? annotationStore.get(key) : undefined;
+    if (!key || !existing || sendingAnnotation()) return;
+    saveAnnotationDraft(key, {
+      ...existing,
+      customPreview: null,
+      previewNeedsUpdate: false,
+    });
+    annotationError.set("");
+  }
+
+  function cancelAnnotation() {
+    if (sendingAnnotation()) return;
+    const key = annotationKey();
+    if (key && annotationStore.delete(key)) {
+      annotationVersion.update((n) => n + 1);
+    }
+    extendingRange.set(false);
+    annotationError.set("");
+  }
+
+  async function sendAnnotation() {
+    if (!canSendAnnotation() || !alive || !taskId) return;
+    const key = annotationKey();
+    const current = key ? annotationStore.get(key) : undefined;
+    const access = annotationAccess();
+    if (!key || !current || !access.writable || access.taskId !== taskId)
+      return;
+    const sentText = annotationPreview();
+    if (sentText.trim() === "") return;
+    const attempt =
+      current.attempt?.text === sentText &&
+      current.attempt.conversationId === access.conversationId
+        ? current.attempt
+        : {
+            text: sentText,
+            conversationId: access.conversationId,
+            id: crypto.randomUUID(),
+          };
+    saveAnnotationDraft(key, { ...current, attempt });
+    sendingAnnotation.set(true);
+    annotationError.set("");
+    try {
+      await host.call<ConversationResults["send"]>("conversations", "send", {
+        conversationId: access.conversationId,
+        clientId: attempt.id,
+        text: sentText,
+        mode:
+          access.workerBusy && annotationDelivery() === "queue"
+            ? "queue"
+            : "steer",
+      });
+      annotationStore.delete(key);
+      annotationVersion.update((n) => n + 1);
+      if (!alive) return;
+      extendingRange.set(false);
+      annotationError.set("");
+      showToast({
+        title: access.executorName
+          ? uiText("workspaceCommentSent", { name: access.executorName })
+          : uiText("workspaceCommentSentGeneric"),
+      });
+    } catch (problem) {
+      if (alive) {
+        annotationError.set(annotationSendErrorText(problem, host.names));
+      }
+    } finally {
+      sendingAnnotation.set(false);
+    }
+  }
+
   effect(() => void untracked(read));
   effect(() => {
     if (tab() === "files" && !filesAsked) void untracked(readFiles);
@@ -735,5 +1069,25 @@ export function createWorkspaceState(
     showDiff,
     place,
     rememberPlace,
+    canAnnotateDiff,
+    annotation,
+    annotationAccess,
+    annotationStale,
+    annotationFormatted,
+    annotationPreview,
+    annotationTooLong,
+    canSendAnnotation,
+    extendingRange,
+    sendingAnnotation,
+    annotationError,
+    annotationFocus,
+    annotationDelivery,
+    pickDiffLine,
+    annotateCurrent,
+    setAnnotationFeedback,
+    setAnnotationPreview,
+    resetAnnotationPreview,
+    cancelAnnotation,
+    sendAnnotation,
   };
 }

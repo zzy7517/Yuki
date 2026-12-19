@@ -93,6 +93,18 @@ function Projects(props: DockProps) {
         .find((p) => p.directories?.some((d) => d.id === key));
       if (owner?.kind === "agent_home") return uiText("workspaceHome");
       const directory = owner?.directories?.find((d) => d.id === key);
+      if (
+        directory &&
+        props.ids.some((otherId) => {
+          if (otherId === key) return false;
+          const other = host
+            .projects()
+            .flatMap((p) => p.directories ?? [])
+            .find((d) => d.id === otherId);
+          return other?.display === directory.display;
+        })
+      )
+        return directory.path || key;
       return directory?.display ?? key;
     }
     const project = host.projects().find((p) => p.id === key);
