@@ -178,8 +178,8 @@ for (const width of [1440, 390]) {
     const inserted = app.layout("id:steered-insert")!;
     const live = app.layout("id:process-window")!;
     const time = app.layout("id:steered-insert-time")!;
-    expect(earlier.y).toBeLessThan(inserted.y);
-    expect(inserted.y + inserted.height).toBeLessThanOrEqual(live.y);
+    expect(earlier.y + earlier.height + 20).toBeLessThanOrEqual(inserted.y);
+    expect(inserted.y + inserted.height + 20).toBeLessThanOrEqual(live.y);
     expect(time.y).toBeGreaterThanOrEqual(inserted.y);
     expect(time.y + time.height).toBeLessThanOrEqual(
       inserted.y + inserted.height,

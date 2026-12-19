@@ -652,7 +652,7 @@ function ProcessFlow(props: {
         : `insert-${piece.message.id}`;
   const isTask = () => props.taskContext?.isTask === true;
   return (
-    <View style={{ gap: replyBlockGap, alignSelf: "stretch" }}>
+    <View style={{ gap: space[20], alignSelf: "stretch" }}>
       <Each of={props.pieces} key={pieceKey}>
         {(piece, index) => {
           // Which kind a key has does not change. The steps/messages do: read them through the

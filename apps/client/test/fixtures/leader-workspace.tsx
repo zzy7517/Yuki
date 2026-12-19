@@ -1099,6 +1099,9 @@ function Fixture(props: { skin: PaletteId }) {
           onConnect={noop}
         />
       </View>
+      <If when={address.includes("quota-log")}>
+        <Text>{`refreshes:${calls().filter((call) => call.startsWith("call:subscription.refresh")).length}`}</Text>
+      </If>
       <If when={!withUsage}>
         <Button
           label="Elsewhere: api main"

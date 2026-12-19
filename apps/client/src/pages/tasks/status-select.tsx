@@ -10,7 +10,8 @@ import {
   Label,
   row,
 } from "../../components";
-import { control, icon, radius, space, weight } from "../../components/tokens";
+import { control, icon, space, weight } from "../../components/tokens";
+import { corner, Skin } from "../../components/window-style";
 import { uiText } from "../../i18n";
 import { StatusOptions, TaskMenu } from "./menu";
 import { statusName, TaskGlyph, tones } from "./status";
@@ -52,6 +53,7 @@ export function StatusSelect(props: {
   quiet?: boolean;
 }) {
   const c = colors();
+  const skin = Skin();
   const { change, changing, status, statusError } = props.state;
   const tint = () =>
     statusFill[props.item.status as keyof typeof statusFill] as
@@ -89,7 +91,7 @@ export function StatusSelect(props: {
           maxWidth: "100%",
           paddingHorizontal: space[8],
           marginLeft: props.quiet ? -space[8] : undefined,
-          borderRadius: props.quiet ? radius.sm : undefined,
+          borderRadius: corner(skin(), props.quiet ? "sm" : "md"),
           gap: space[4],
           borderWidth: props.quiet ? 0 : 1,
           borderColor: tint() ? c()[tones[props.item.status]] : c().strong,

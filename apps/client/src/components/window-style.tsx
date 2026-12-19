@@ -4,7 +4,7 @@ import type { light } from "./theme";
 import { context } from "nsh";
 import { mix } from "./palettes";
 import { Fonts } from "./theme";
-import { border, control, radius } from "./tokens";
+import { border, control, radius, space } from "./tokens";
 
 export const Skin = context<() => PaletteId>(() => "default");
 export const classic = (skin: PaletteId) => skin === "xp" || skin === "win98";
@@ -45,7 +45,7 @@ export function WindowTheme(props: {
 
 export function corner(skin: PaletteId, size: keyof typeof radius) {
   if (skin === "win98") return 0;
-  if (skin === "xp") return size === "md" || size === "pill" ? radius.sm : 0;
+  if (skin === "xp") return size === "md" || size === "pill" ? space[4] : 0;
   return radius[size];
 }
 
@@ -140,7 +140,7 @@ export function captionButton(skin: PaletteId, close: boolean): ViewStyle {
   if (!classic(skin)) return {};
   if (skin === "win98") return { backgroundColor: face, ...bevel(face, false) };
   return {
-    borderRadius: radius.sm,
+    borderRadius: space[4],
     borderWidth: border.hair,
     borderColor: white,
     backgroundColor: close ? closeRed : luna,

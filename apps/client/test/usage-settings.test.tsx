@@ -9,7 +9,7 @@ test("Settings › Usage links range, include cache reads toggle, cross-filters,
     locale: "en-US",
     platform: "web",
   });
-  await app.waitFor("text:Usage");
+  await app.waitFor("text:Overview");
 
   // Default 7d range shows combined 7d tokens (220.0k), partial cost ($0.4700+), unpriced banner, and both agents.
   const initialTexts = app.texts();
@@ -19,6 +19,18 @@ test("Settings › Usage links range, include cache reads toggle, cross-filters,
   expect(initialTexts).toContain("local-ft-model");
   expect(initialTexts).toContain("Ada");
   expect(initialTexts).toContain("Bo");
+
+  await app.press("label:By model");
+  await app.waitFor("text:claude-opus-5");
+  await app.press("label:Cost");
+  await app.waitFor("text:Cost ↓");
+  await app.press("label:By provider");
+  await app.waitFor("label:zhipuai");
+  await app.press("label:zhipuai");
+  await app.waitFor("text:Provider: zhipuai");
+  await app.press("label:Remove Provider: zhipuai");
+  await app.press("label:Tokens");
+  await app.press("label:By agent");
 
   // Switching to Today links KPIs AND agent list (only Ada ran today: 110.0k, $0.3500, no Bo).
   await app.press("label:Today");

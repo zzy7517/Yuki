@@ -53,7 +53,7 @@ export const tracked = (step: keyof typeof tracking, size: number) =>
 export const border = { hair: 1, thick: 2 } as const;
 
 /**
- * Corner radii (the design's own ladder, 4/6/8/12 — the one scale here that is not on the 4 grid,
+ * Corner radii (the design's own ladder, 6/10/12/16 — the one scale here that is not on the 4 grid,
  * because a corner reads as a corner at this step and not at the next one up): for what floats
  * — a card, a board's column and its cards, a menu, a band — and for the box of a control (a
  * button, an input, a select), never for a row or a table's column head, whose corner would say
@@ -61,7 +61,7 @@ export const border = { hair: 1, thick: 2 } as const;
  * square, `md` for a control, `lg` for a card and what floats over the page, `xl` for a dialog.
  * `pill` is half the height of what it wraps: a status badge, a switch, a radio.
  */
-export const radius = { sm: 4, md: 6, lg: 8, xl: 12, pill: 999 } as const;
+export const radius = { sm: 6, md: 10, lg: 12, xl: 16, pill: 999 } as const;
 
 /** A view drawn faded: `disabled` (what cannot be used now), `muted` (what is there but not the
  * point). */
