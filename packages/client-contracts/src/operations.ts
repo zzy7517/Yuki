@@ -53,6 +53,10 @@ import type {
 import type { SessionHistoryResult, SessionImage } from "./types";
 import type { CustomModelPrice } from "./usage";
 import type {
+  SubscriptionMachine,
+  SubscriptionSource,
+} from "./subscription-usage";
+import type {
   WorkspacesRemoveResult,
   WorkspacesRunNowResult,
   WorkspacesScanResult,
@@ -221,6 +225,8 @@ export const OPERATION_ACTIONS = {
     "resolveConfigHost",
     "importConfig",
   ],
+  /** Plan allowances a machine's own clients report; see `subscription-usage.ts`. */
+  subscription: ["refresh", "setMagpie"],
   tasks: [
     "usage",
     "create",
@@ -312,6 +318,11 @@ export interface OperationResults extends UnknownResults {
   };
   skills: SkillLibraryResults;
   sshHosts: SshHostResults;
+  subscription: {
+    /** The machine's readings as they stand after the ask, the one asked and the others kept. */
+    refresh: SubscriptionMachine;
+    setMagpie: SubscriptionMachine;
+  };
   tasks: TaskResults;
   taskWorkspace: TaskWorkspaceResults;
   usage: {
@@ -367,6 +378,7 @@ export interface OperationArgs extends UnknownArgs {
   sessions: SessionArgs;
   skills: SkillLibraryArgs;
   sshHosts: SshHostArgs;
+  subscription: SubscriptionArgs;
   tasks: TaskArgs;
   taskWorkspace: TaskWorkspaceArgs;
   upgrade: UpgradeArgs;
@@ -535,6 +547,22 @@ export interface UsageArgs {
   deleteCustomPrice: {
     provider?: string;
     model: string;
+  };
+}
+
+/* -------------------------------------------------------------- subscription */
+
+/**
+ * What a subscription call asks: one source of one machine, or every source of it when `source`
+ * is absent. `force` asks again inside the time a reading stands; the floor between two asks of
+ * one source holds a forced ask off too.
+ */
+export interface SubscriptionArgs {
+  setMagpie: { machineId: string; enabled: boolean };
+  refresh: {
+    machineId: string;
+    source?: SubscriptionSource;
+    force?: boolean;
   };
 }
 

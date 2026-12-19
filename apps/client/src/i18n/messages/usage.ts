@@ -1,5 +1,37 @@
 /** Token and cost usage across Settings › Usage, Tasks, and Chat. */
 export const usageMessages = {
+  subTitle: ["Subscription usage", "订阅用量"],
+  subUsed: ["Used", "已用"],
+  subRefresh: ["Refresh subscription usage", "刷新订阅用量"],
+  subOffline: ["Offline", "已断线"],
+  subFailed: ["Could not refresh usage", "用量刷新失败"],
+  subStale: ["Last reading", "上次读数"],
+  subReset: ["Resets {{time}}", "{{time}} 重置"],
+  subSample: ["Read {{time}}", "{{time}} 采样"],
+  subWeek: ["wk", "周"],
+  subDays: ["{{n}}d", "{{n}} 天"],
+  subHours: ["{{n}}h", "{{n}}h"],
+  subMinutes: ["{{n}}m", "{{n}} 分钟"],
+  subCursor: ["Cursor Models", "Cursor 模型"],
+  subBilling: ["Billing cycle", "账期"],
+  subNoData: ["No reading", "暂无读数"],
+  subNotInstalled: ["CLI not installed", "未安装命令行工具"],
+  subSignIn: ["Sign in to the CLI", "需登录命令行工具"],
+  subUnsupported: ["Usage unavailable", "无法读取额度"],
+  subLimit: ["Too many requests", "请求过于频繁"],
+  subTimeout: ["Request timed out", "读取超时"],
+  subNoPlan: ["No subscription", "无订阅"],
+  subMagpie: ["Use Magpie", "使用 Magpie"],
+  subMagpieHint: [
+    "Prefer recent saved quotas on {{name}}. Fall back to native readings",
+    "优先用「{{name}}」上近期保存的额度，缺失时使用原生读数",
+  ],
+  subMagpieFailed: ["Could not change the usage source", "未能切换用量来源"],
+  subCached: [
+    "Using cached readings. Wait 30 seconds between refreshes",
+    "正在使用缓存，刷新间隔为 30 秒",
+  ],
+
   usageView: ["View", "视图"],
   usageShowTokens: ["Show token usage", "显示 token 用量"],
   usageShowTokensHint: [

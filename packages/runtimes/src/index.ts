@@ -4,6 +4,11 @@
  */
 export { cursorRuntime } from "./cursor-cli";
 export {
+  accountUsageOf,
+  type AccountRead,
+  type AccountUsageFailureReason,
+} from "./account-usage";
+export {
   collapseCursorModels,
   projectCursorModels,
   resolveCursorModelId,
@@ -28,3 +33,4 @@ export { dictate, validRecording } from "./dictation";
 
 export { RuntimeAdmin, adminRequest } from "./admin";
 export { isLeaderLaunch, leaderOptions } from "./leader";
+export { magpieCards, type MagpieCards } from "./magpie-usage";

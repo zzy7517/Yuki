@@ -28,7 +28,11 @@ import type {
   RustAccelerationMode,
   ThinkingLevel,
 } from "@eta/client-contracts";
-import { isThinkingLevel, parseChatAnswer } from "@eta/client-contracts";
+import {
+  isSubscriptionSource,
+  isThinkingLevel,
+  parseChatAnswer,
+} from "@eta/client-contracts";
 import { prepareProjectWorkspace } from "@yuki/reposcan";
 import { PathRules, PlaceError } from "@eta/places";
 import { readFile } from "node:fs/promises";
@@ -69,6 +73,8 @@ import {
 } from "./projects";
 import type { RustAccelerationService } from "./rust-acceleration";
 import {
+  accountUsageOf,
+  magpieCards,
   RUNTIME_UNNAMED,
   RuntimeAdmin,
   adminRequest,
@@ -100,6 +106,7 @@ import { SharedReports } from "./tasks/shared-reports";
 import { registerChannels } from "./channels";
 import { UsageLedger } from "./usage";
 import { PriceCatalog } from "./usage/pricing";
+import { SourceFailure, SubscriptionUsage } from "./subscription";
 import { op, publish, Refusal } from "./wire";
 import type { Wire } from "./pipe/wire-service";
 
@@ -835,6 +842,44 @@ export function registerProduct(deps: ProductDeps): Product {
       }
     },
   });
+  // Plan allowances, read where each source's sign-in is: this machine's own clients here, and a
+  // machine that runs the remote program's there (`runtime.accountUsage` over the connection).
+  const subscription = new SubscriptionUsage(
+    {
+      machines: () => [primary.id, ...ssh.machineViews().map((one) => one.id)],
+      magpie: {
+        enabled: (id) => settings.get(`subscription.magpie.${id}`) === true,
+        set: (id, on) => settings.set(`subscription.magpie.${id}`, on),
+        read: async (id, enabled) =>
+          id === primary.id
+            ? magpieCards(enabled)
+            : ssh
+                .requireRuntimes(id)
+                .rpc("runtime.magpieCards", { enabled }, 3000),
+      },
+      read: async (machineId, source, timeoutMs) => {
+        if (machineId !== primary.id) {
+          try {
+            const remote = ssh.requireRuntimes(machineId);
+            if (!remote.get(source)) return { kind: "no_reader" };
+            return await remote.rpc(
+              "runtime.accountUsage",
+              { runtimeId: source, timeoutMs },
+              timeoutMs + 5_000,
+            );
+          } catch {
+            // Not linked, its program not running, or the answer never came: nothing of another
+            // machine's stands in for it, and nothing of it is used for this one.
+            throw new SourceFailure("machine_offline");
+          }
+        }
+        const runtime = runtimes.seats.get(source)?.runtime;
+        if (runtime === undefined) return { kind: "no_reader" };
+        return await accountUsageOf(runtime, { timeoutMs });
+      },
+    },
+    { now: deps.now },
+  );
   if (deps.usageHook !== undefined) {
     deps.usageHook.onUsage = (record) => {
       wire.push("usage");
@@ -879,19 +924,35 @@ export function registerProduct(deps: ProductDeps): Product {
     raw: unknown,
   ) => {
     const request = adminRequest(raw);
+    const after = (
+      result: import("@eta/client-contracts").RuntimeAdminResult,
+    ) => {
+      if (
+        isSubscriptionSource(runtimeId) &&
+        result.kind === "done" &&
+        (result.status === "logged_in" || result.status === "logged_out")
+      ) {
+        subscription.invalidate(machineId ?? primary.id, runtimeId);
+        wire.pushNow("subscription");
+      }
+      return result;
+    };
     if (machineId !== undefined && machineId !== primary.id) {
       const remote = ssh.requireRuntimes(machineId);
       if (!remote.get(runtimeId))
         throw new Refusal("unknown_runtime", "Unknown machine runtime");
-      return remote.rpc("runtime.admin", { runtimeId, request }, 660_000);
+      return after(
+        await remote.rpc("runtime.admin", { runtimeId, request }, 660_000),
+      );
     }
     const runtime = runtimes.seats.get(runtimeId)?.runtime;
     if (!runtime)
       throw new Refusal("unknown_runtime", "Unknown machine runtime");
-    return admin.run(runtime, request);
+    return after(await admin.run(runtime, request));
   };
   offs.push(
     usage.register(wire, { timer: deps.timer }),
+    subscription.register(wire),
     publish(wire, "agents", { list: agentViews }, { eager: true }),
     // This machine, and the SSH hosts: each online while the remote program runs on it.
     publish(

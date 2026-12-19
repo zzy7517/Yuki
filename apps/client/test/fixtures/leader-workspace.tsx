@@ -29,6 +29,7 @@ import type { PaletteId } from "../../src/components/palettes";
 import { WindowTheme } from "../../src/components/window-style";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import { Workspace } from "../../src/app/workspace";
+import { allowances } from "./subscription";
 import { createHost, Host } from "../../src/services/host";
 
 // The whole workspace on the Leader version's host (`docs/project-leader.md`): a project's row in
@@ -454,7 +455,11 @@ const tasks: BoardTaskView[] = [
     : []),
 ];
 
+const withUsage = address.includes("quota");
 const ops = [
+  ...(withUsage
+    ? ["subscription.refresh", "subscription.setMagpie", "usage.refreshPricing"]
+    : []),
   ...(address.includes("sidebar") ? ["projects.add", "inbox.markRead"] : []),
   "projects.setLeader",
   "projects.update",
@@ -629,10 +634,11 @@ function Fixture(props: { skin: PaletteId }) {
           ]
         : tasks,
   );
+  let quota = withUsage ? allowances(primary, false, false) : undefined;
   const sync = () =>
     host.state.update((state) => ({
       ...state,
-      status: "open",
+      status: address.includes("quota-offline") ? "reconnecting" : "open",
       ops,
       targets: {
         ...state.targets,
@@ -645,6 +651,7 @@ function Fixture(props: { skin: PaletteId }) {
               }),
             }
           : {}),
+        ...(quota ? { subscription: target({ list: [quota] }) } : {}),
         machines: target({ list: machines }),
         projects: target({
           list: projects(),
@@ -721,6 +728,19 @@ function Fixture(props: { skin: PaletteId }) {
       `call:${target}.${action} ${JSON.stringify(payload) ?? ""}`,
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
+    if (target === "subscription" && quota) {
+      if (args.force || action === "setMagpie") {
+        quota = allowances(
+          primary,
+          action === "setMagpie"
+            ? args.enabled === true
+            : quota.useMagpie === true,
+          !!args.force,
+        );
+        sync();
+      }
+      return quota as T;
+    }
     if (target === "conversations" && action === "openProjectChat") {
       const agentId = String(args.agentId);
       const projectId = String(args.projectId);
@@ -1079,66 +1099,72 @@ function Fixture(props: { skin: PaletteId }) {
           onConnect={noop}
         />
       </View>
-      <Button
-        label="Elsewhere: api main"
-        onPress={() => makeChat("new-main", "api", "api main", true)}
-      />
-      <Button
-        label="Finish first message"
-        onPress={() => {
-          finishFirst?.();
-          finishFirst = undefined;
-        }}
-      />
-      <If when={recent}>
+      <If when={!withUsage}>
         <Button
-          label="Progress on B"
-          onPress={() => {
-            work.update((all) =>
-              all.map((t) =>
-                t.id === "duo"
-                  ? {
-                      ...t,
-                      comments: 1,
-                      lastActivityAt: now + 2000,
-                      updatedAt: now + 2000,
-                    }
-                  : t,
-              ),
-            );
-            sync();
-          }}
+          label="Elsewhere: api main"
+          onPress={() => makeChat("new-main", "api", "api main", true)}
         />
         <Button
-          label="Refresh metadata"
+          label="Finish first message"
           onPress={() => {
-            projects.update((all) =>
-              [...all].reverse().map((p) => ({ ...p, updatedAt: now + 3000 })),
-            );
-            chats.update((all) =>
-              all.map((c) =>
-                c.id === "main-site" ? { ...c, updatedAt: now + 3000 } : c,
-              ),
-            );
-            sync();
+            finishFirst?.();
+            finishFirst = undefined;
           }}
         />
-      </If>
-      <If when={address.includes("global-home-wait")}>
-        <Button label="Finish global chat" onPress={() => finishHome?.()} />
-      </If>
-      <Text>{`at:${url()}`}</Text>
-      <Text>{calls().join("\n")}</Text>
-      <Text>{`topics:${madeTopics().join(",")}`}</Text>
-      <If when={address.includes("two-empty") ? made()["new-main"] : undefined}>
-        {(chat) => <Text>{`created:${chat().info.projectId}`}</Text>}
+        <If when={recent}>
+          <Button
+            label="Progress on B"
+            onPress={() => {
+              work.update((all) =>
+                all.map((t) =>
+                  t.id === "duo"
+                    ? {
+                        ...t,
+                        comments: 1,
+                        lastActivityAt: now + 2000,
+                        updatedAt: now + 2000,
+                      }
+                    : t,
+                ),
+              );
+              sync();
+            }}
+          />
+          <Button
+            label="Refresh metadata"
+            onPress={() => {
+              projects.update((all) =>
+                [...all]
+                  .reverse()
+                  .map((p) => ({ ...p, updatedAt: now + 3000 })),
+              );
+              chats.update((all) =>
+                all.map((c) =>
+                  c.id === "main-site" ? { ...c, updatedAt: now + 3000 } : c,
+                ),
+              );
+              sync();
+            }}
+          />
+        </If>
+        <If when={address.includes("global-home-wait")}>
+          <Button label="Finish global chat" onPress={() => finishHome?.()} />
+        </If>
+        <Text>{`at:${url()}`}</Text>
+        <Text>{calls().join("\n")}</Text>
+        <Text>{`topics:${madeTopics().join(",")}`}</Text>
+        <If
+          when={address.includes("two-empty") ? made()["new-main"] : undefined}
+        >
+          {(chat) => <Text>{`created:${chat().info.projectId}`}</Text>}
+        </If>
       </If>
     </Host.Provider>
   );
   // The skin storage names (`eta.appearance.palette`), as the app wears it. The default is what
   // the app reads without a provider of its own. The tree is made where it is put: a provider is
   // found through the place its children were made in.
-  return skin() === "default" ? (
+  return skin() === "default" && !withUsage ? (
     tree()
   ) : (
     <Palette.Provider value={() => palette(colorScheme(), skin())}>

@@ -57,6 +57,7 @@ import {
   type UsageRangeKey,
 } from "../../usage";
 import { KpiCard, Meter } from "../../ui";
+import { MagpieSetting } from "../../app/subscription-bar";
 import { UsageDailyChart } from "./usage-chart";
 import { type CustomPriceDraft, UsagePriceDialog } from "./usage-price-dialog";
 
@@ -284,6 +285,9 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
 
   return (
     <SmoothScroll style={grow}>
+      <If when={host.can("subscription.setMagpie")}>
+        <MagpieSetting />
+      </If>
       <View style={{ padding: space[16], gap: space[16] }}>
         {/* Header + catalog actions */}
         <View

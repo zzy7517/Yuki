@@ -25,6 +25,7 @@ import type {
   NestedScan,
   RustHostProbe,
 } from "@eta/client-contracts";
+import { isSubscriptionSource } from "@eta/client-contracts";
 import { Places } from "@eta/places";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -61,7 +62,14 @@ import {
   walkProjectFiles,
 } from "../project-files";
 import { runProgram } from "../run";
-import { offered, RuntimeAdmin, type Registry } from "@yuki/runtimes";
+import {
+  accountUsageOf,
+  magpieCards,
+  offered,
+  RuntimeAdmin,
+  type AccountRead,
+  type Registry,
+} from "@yuki/runtimes";
 import {
   detectRustAcceleration,
   installRustAcceleration,
@@ -150,6 +158,9 @@ interface Services {
   models(runtimeId: string, installation: unknown): Promise<ListModelsResult>;
   admin(runtimeId: string, request: unknown): Promise<unknown>;
   closeAdmin(): void;
+  /** One runtime's plan allowance, read here where its sign-in is; nothing is written. */
+  magpieCards: typeof magpieCards;
+  accountUsage(runtimeId: string, timeoutMs: unknown): Promise<AccountRead>;
   authStatus(runtimeId: string, installation: unknown): Promise<unknown>;
   /** What the daemon has under way for `daemon.status`. */
   placesRunning(): string[];
@@ -539,6 +550,17 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     },
     admin: (runtimeId, request) => admin.run(runtimeOf(runtimeId), request),
     closeAdmin: () => admin.dispose(),
+    magpieCards,
+    accountUsage: async (runtimeId, timeoutMs) => {
+      if (!isSubscriptionSource(runtimeId))
+        throw badRequest("Unknown subscription source");
+      return accountUsageOf(runtimeOf(runtimeId), {
+        timeoutMs:
+          typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
+            ? Math.max(1, Math.min(30_000, timeoutMs))
+            : 30_000,
+      });
+    },
     async authStatus(runtimeId, installation) {
       const runtime = runtimeOf(runtimeId);
       if (runtime.authStatus === undefined)

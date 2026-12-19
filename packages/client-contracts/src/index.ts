@@ -28,6 +28,7 @@ export * from "./runtime-inventory";
 export * from "./rust-acceleration";
 export * from "./skill-files";
 export * from "./skill-library";
+export * from "./subscription-usage";
 export * from "./system-notice";
 export * from "./task-order";
 export * from "./task-workspace";
