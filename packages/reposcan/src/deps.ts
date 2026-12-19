@@ -656,18 +656,37 @@ async function release(entry: string): Promise<void> {
  * (`--reflink=always`); where the filesystem has none it falls back to `--reflink=auto` (a plain
  * copy). macOS asks for a `clonefile` (`-c`). Preferring `always` stops a silent full copy when
  * the volume supports sharing but `auto` would still succeed as a heavyweight duplicate.
+ *
+ * A copy that fails leaves the destination it was making: `cp` clones file by file, so a volume
+ * with no reflink (`ext4`, `tmpfs`, a container's overlay) holds the tree's files with none of
+ * their bytes, and the fallback would copy *into* that directory rather than over it
+ * (`<to>/<from>`), succeeding while `<to>` stays hollow. What a failed attempt made is taken away
+ * first, so this ends with either the whole tree at `to`, or no `to` at all: a kept tree is read
+ * as an install that finished, and one that is half made must never be kept as one.
  */
 async function cloneTree(from: string, to: string): Promise<void> {
   await mkdir(dirname(to), { recursive: true });
   if (process.platform === "linux") {
     try {
-      await run("cp", ["-a", "--reflink=always", from, to]);
+      await copying(["-a", "--reflink=always", from, to], to);
+      return;
     } catch {
-      await run("cp", ["-a", "--reflink=auto", from, to]);
+      // No reflink on this filesystem: a plain copy is the whole tree, only slower to make.
     }
+    await copying(["-a", "--reflink=auto", from, to], to);
     return;
   }
-  await run("cp", ["-a", "-c", from, to]);
+  await copying(["-a", "-c", from, to], to);
+}
+
+/** One copy of a tree: `cp` with these arguments, and nothing of it left at `to` if it failed. */
+async function copying(args: readonly string[], to: string): Promise<void> {
+  try {
+    await run("cp", [...args]);
+  } catch (error) {
+    await rm(to, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 /** Group key for LRU bounding: normalises legacy unnamed entries with the same directory prefix. */

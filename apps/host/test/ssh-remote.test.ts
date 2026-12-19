@@ -437,13 +437,30 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
     const lab = await yard({}, usual);
     try {
       const { world } = lab;
+      // A `gh` of the test's own, signed out, put on the machine before it is reached: the
+      // machine is this computer's, so a `gh` of this computer's would answer for it — and would
+      // keep a device id of its own in the home the test made (`.local/state/gh`), which a
+      // listing of that home then reads as an entry of it.
+      const bin = join(lab.dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, "gh"),
+        `#!/bin/sh
+case "$1 $2" in
+  "--version ") printf 'gh version 2.0.0 (2020-01-01)\\n' ;;
+  "auth status") printf 'You are not logged into any GitHub hosts.\\n' >&2; exit 1 ;;
+  *) exit 1 ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+      lab.ssh.plan({ path: `${bin}:${process.env.PATH}` });
       const { host } = await lab.lab();
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
       const machineId = host.machineId;
       // Everything goes through the program: nothing more is asked of ssh.
       const asked = lab.ssh.over().length;
-      // What gh is on the "host" is this machine's own business (the fake runs its scripts here).
       const capabilities = await world.call<PlaceCapabilities>(
         "places",
         "capabilities",
@@ -455,7 +472,7 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
         flavor: "posix",
         home: lab.home,
         git: true,
-        gh: expect.stringMatching(/^(missing|signed_out|ready)$/),
+        gh: "signed_out",
         mkdir: true,
         cloneParent: { path: lab.home, display: "~" },
       });
@@ -531,17 +548,12 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
         join(lab.home, "srv"),
       );
       // Listing repositories is gh's there, as here: with none signed in, said as this machine says it.
-      if (capabilities.gh !== "ready")
-        expect(
-          await world.call<ReposResult>("places", "repos", {
-            machineId,
-            query: "",
-          }),
-        ).toEqual({
-          available: false,
-          reason:
-            capabilities.gh === "missing" ? "gh_missing" : "gh_signed_out",
-        });
+      expect(
+        await world.call<ReposResult>("places", "repos", {
+          machineId,
+          query: "",
+        }),
+      ).toEqual({ available: false, reason: "gh_signed_out" });
       // A clone runs there, its progress published here, and ends as this machine's does.
       const origin = join(lab.dir, "origin.git");
       repository(join(lab.dir, "seed"));
