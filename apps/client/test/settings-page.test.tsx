@@ -69,3 +69,25 @@ test("Escape leaves an editor before it leaves desktop settings", async () => {
   await app.waitFor("label:Task draft");
   app.dispose();
 });
+
+test("theme previews keep a compact window shape when settings resize", async () => {
+  const app = await open(fixture, {
+    platform: "web",
+    width: 1440,
+    height: 900,
+    locale: "en-US",
+  });
+  await app.waitFor("label:Task draft");
+  await app.press("label:Settings");
+  const preview = "label:Mono >> id:theme-preview";
+  for (const width of [1440, 1920, 820, 640]) {
+    await app.setViewport(width, 900);
+    await app.press("label:Appearance");
+    await app.waitFor(preview);
+    const box = app.layout(preview)!;
+    expect(box.clipped).toBe(false);
+    expect(Math.abs(box.height - (box.width * 10) / 16)).toBeLessThan(1);
+    expect(box.width).toBeLessThanOrEqual(224);
+  }
+  app.dispose();
+});
