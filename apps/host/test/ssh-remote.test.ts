@@ -481,6 +481,19 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
         path: "~",
         files: true,
       });
+      // TEMPORARY DIAGNOSTIC: what made an entry the fixture did not.
+      {
+        const at = join(lab.home, ".local");
+        const tree = existsSync(at)
+          ? readdirSync(at, { recursive: true }).map(String)
+          : ["<absent>"];
+        const stat = existsSync(at)
+          ? lstatSync(at).uid + ":" + lstatSync(at).gid
+          : "-";
+        throw new Error(
+          `DIAG local=${JSON.stringify(tree)} owner=${stat} home=${lab.home} path=${String(process.env.PATH)}`,
+        );
+      }
       // As this machine's own listing gives them (`Places.list` there): by kind and name.
       expect(
         listed.entries
