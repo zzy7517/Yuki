@@ -209,7 +209,13 @@ export function createWorkspaceState(
   sessions.set(host, session);
   const tab = signal<WorkspaceTab>("changes");
   const opened = signal<
-    { path: string; from: string | null; committed?: string } | undefined
+    | {
+        path: string;
+        from: string | null;
+        committed?: string;
+        file?: { line?: number; preview: boolean };
+      }
+    | undefined
   >(undefined);
   const diff = signal<WorkspaceDiffView | undefined>(undefined);
   const file = signal<WorkspaceFileView | undefined>(undefined);
@@ -248,7 +254,6 @@ export function createWorkspaceState(
   const issue = signal<unknown>(undefined);
   const disk = signal<WorkspaceFileView | undefined>(undefined);
   const drafts = signal<string[]>([]);
-  const line = signal(1);
   const change = signal(0);
   const wrap = signal(false);
   const split = signal(false);
@@ -521,7 +526,13 @@ export function createWorkspaceState(
     change.set(0);
     return opensOnDiff(status(), path)
       ? showDiff(path, from ?? working(path)?.from ?? null)
-      : edit(path, 1);
+      : edit(path);
+  }
+
+  function openReference(path: string, at?: number) {
+    asked.set(target);
+    change.set(0);
+    void edit(path, at, true);
   }
 
   function openChange(item: ListedChange, group?: Review) {
@@ -530,12 +541,11 @@ export function createWorkspaceState(
     return showDiff(item.path, item.from, item.committed, group);
   }
 
-  async function edit(path: string, at: number) {
+  async function edit(path: string, at?: number, preview = false) {
     clearOpened();
     const mine = openedTurn;
     const from = working(path)?.from ?? null;
-    line.set(at);
-    opened.set({ path, from });
+    opened.set({ path, from, file: { line: at, preview } });
     const checkout = checkoutKey();
     const key = keyOf(checkout, path, null, null);
     const initialDraft = cache()?.get(path);
@@ -680,7 +690,7 @@ export function createWorkspaceState(
     await readingStatus;
     const at = opened();
     if (at && mine === openedTurn && !saving() && !failure()) {
-      if (file()) void edit(at.path, line());
+      if (at.file) void edit(at.path, at.file.line, at.file.preview);
       else {
         const committed = at.committed
           ? (activeStatus()?.comparison?.committed?.snapshot ?? at.committed)
@@ -1046,6 +1056,7 @@ export function createWorkspaceState(
     readFiles,
     refresh,
     open,
+    openReference,
     openChange,
     many,
     gitless,
@@ -1061,7 +1072,6 @@ export function createWorkspaceState(
     saving,
     issue,
     disk,
-    line,
     change,
     wrap,
     split,

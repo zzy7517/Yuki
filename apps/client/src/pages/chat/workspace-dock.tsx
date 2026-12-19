@@ -1,4 +1,4 @@
-import { signal, View } from "nsh";
+import { cleanup, signal, type Signal, View } from "nsh";
 import {
   colors,
   Compact,
@@ -21,17 +21,20 @@ import {
   WindowChrome,
 } from "../../ui/desktop-frame";
 import { WorkspacePanel } from "./workspace-panel";
+import type { FileReference } from "./workspace-links";
 
 type DockProps = {
   owner: { taskId: string } | { conversationId: string };
   ids: string[];
   byDirectory?: boolean;
   layout: Layout;
+  pending: Signal<FileReference | undefined>;
   close: () => void;
 };
 
 /** Only the right pane changes. The timeline, its history cursor and composer stay mounted. */
 export function WorkspaceDock(props: DockProps) {
+  cleanup(() => props.pending.set(undefined));
   const c = colors();
   const phone = () => props.layout === "phone";
   const content = () => (
@@ -41,6 +44,7 @@ export function WorkspaceDock(props: DockProps) {
         ids={props.ids}
         byDirectory={props.byDirectory}
         layout={props.layout}
+        pending={props.pending}
         close={props.close}
       />
     </Compact>
@@ -151,7 +155,10 @@ function Projects(props: DockProps) {
             items={props.ids.map((key) => ({ value: key, title: name(key) }))}
             value={id()}
             trigger={label()}
-            onChange={({ value }) => chosen.set(value ?? "")}
+            onChange={({ value }) => {
+              props.pending.set(undefined);
+              chosen.set(value ?? "");
+            }}
           />
         </If>
         <Each
@@ -168,6 +175,8 @@ function Projects(props: DockProps) {
           {(target) => (
             <WorkspacePanel
               target={target()}
+              pending={props.pending}
+              select={chosen.set}
               transparent={props.layout === "desktop"}
               repos={props.ids.map((key) => ({
                 label: name(key),

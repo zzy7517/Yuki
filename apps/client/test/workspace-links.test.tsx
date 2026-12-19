@@ -1,0 +1,190 @@
+import { expect, open, test } from "nsh/test";
+import { fileReference, inWorkspace } from "../src/pages/chat/workspace-links";
+
+function chat(scenario: string, reply: string, width = 1440) {
+  return open("./fixtures/task-workspace.tsx", {
+    width,
+    height: 900,
+    locale: "en-US",
+    platform: "web",
+    storage: { scenario, reply },
+  });
+}
+
+test("an agent's file link opens the named project in the chat workspace", async () => {
+  const app = await chat(
+    "group",
+    "[Server source](/server/src/login.ts#L2)\n\n[Docs](https://example.org/guide)",
+  );
+  await app.waitFor("text:Server source");
+  expect(app.shows("id:workspace-panel")).toBe(false);
+  await app.press("text:Server source");
+  await app.waitFor("id:workspace-file");
+  expect(app.texts()).toContain("Server file");
+  expect(app.texts()).toContain("src/login.ts");
+  expect(app.openedUrls()).toEqual([]);
+  await app.press("text:Docs");
+  expect(app.openedUrls()).toEqual(["https://example.org/guide"]);
+});
+
+test("a task reference opens the file at the cited line even when git lists a change", async () => {
+  const app = await chat("long", "`src/login.ts:129`", 390);
+  await app.waitFor("text:src/login.ts:129");
+  await app.press("text:src/login.ts:129");
+  await app.waitFor("id:workspace-file");
+  await app.waitUntil(() => {
+    const line = app.layout("id:workspace-file-line-128");
+    return !!line && line.y > 0 && line.y < 900;
+  });
+  expect(app.texts().join(" ")).toContain("taskWorkspace.file src/login.ts");
+  expect(app.openedUrls()).toEqual([]);
+});
+
+test("links in lists and inline code open in the task checkout even after viewing a different one", async () => {
+  const app = await chat(
+    "twins",
+    "- [API](/w/api/src/login.ts:4:2)\n- src/login.ts:3\n- `README.md`",
+  );
+  await app.waitFor("text:API");
+  await app.press("text:API");
+  await app.waitFor("id:workspace-file");
+  expect(app.texts()).toContain("/w/api");
+  expect(app.texts().join(" ")).toContain(
+    "taskWorkspace.file api src/login.ts",
+  );
+  await app.press("text:src/login.ts:3");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("taskWorkspace.file web src/login.ts"),
+  );
+  expect(app.texts()).toContain("/w/web");
+  await app.press("text:README.md");
+  await app.waitUntil(() =>
+    app.texts().join(" ").includes("taskWorkspace.file web README.md"),
+  );
+  expect(app.openedUrls()).toEqual([]);
+});
+
+test("another link to the open file moves the preview and closing consumes the jump", async () => {
+  const app = await chat(
+    "longEdit",
+    "[Start](./src/login.ts#L2)\n\n[Later](file:///w/task-2/src/login.ts#L129-L133)",
+  );
+  await app.waitFor("text:Start");
+  await app.press("text:Start");
+  await app.waitFor("id:workspace-file-line-1");
+  await app.press("text:Later");
+  await app.waitUntil(() => {
+    const line = app.layout("id:workspace-file-line-128");
+    return !!line && line.y > 0 && line.y < 900;
+  });
+  expect(app.shows("label:File contents")).toBe(false);
+  await app.press("id:workspace-back");
+  await app.waitFor("label:src/login.ts");
+  await app.press("id:workspace-refresh");
+  expect(app.shows("id:workspace-file")).toBe(false);
+});
+
+test("a second link preserves the unsaved words of the first file", async () => {
+  const app = await chat(
+    "edit",
+    "[Login](src/login.ts)\n\n[Notes](docs/hello%20world.md)",
+  );
+  await app.waitFor("text:Login");
+  await app.press("text:Login");
+  await app.waitFor("id:workspace-file");
+  await app.press("id:workspace-panel >> label:Edit");
+  await app.waitFor("label:File contents");
+  await app.type("label:File contents", "Draft only");
+  await app.press("text:Notes");
+  await app.waitFor("text:docs/hello world.md");
+  await app.press("text:Login");
+  await app.waitFor("label:File contents");
+  expect(app.value("label:File contents")).toContain("Draft only");
+  expect(app.texts().join(" ")).not.toContain("taskWorkspace.save");
+});
+
+test("unbound absolute paths and traversal never open a file or a system URL", async () => {
+  const app = await chat(
+    "changes",
+    "[Unbound](/w/task-20/src/login.ts)\n\n[Parent](%2e%2e/outside.txt)",
+  );
+  await app.waitFor("text:Unbound");
+  await app.press("text:Unbound");
+  await app.press("text:Parent");
+  expect(app.texts().join(" ")).not.toContain("taskWorkspace.file");
+  expect(app.openedUrls()).toEqual([]);
+});
+
+test("a path in Chinese prose opens on a tablet and code examples stay plain", async () => {
+  const app = await chat(
+    "home",
+    "见：src/设置.ts:2。\n\n`cat src/设置.ts`\n\n```ts\nsrc/example.ts\n```",
+    960,
+  );
+  await app.waitFor("text:src/设置.ts:2");
+  expect(app.spanStyle("text:src/设置.ts:2").underline).toBe(true);
+  expect(app.spanStyle("text:cat src/设置.ts").underline).toBe(false);
+  expect(app.spanStyle("text:src/example.ts").underline).toBe(false);
+  await app.press("text:src/设置.ts:2");
+  await app.waitFor("id:workspace-file");
+  expect(app.texts()).toContain("src/设置.ts");
+});
+
+test("hosts without workspace calls keep inline paths as code and external links work", async () => {
+  const app = await chat(
+    "old",
+    "`src/login.ts:2`\n\n[Docs](https://example.org/guide)",
+  );
+  await app.waitFor("text:src/login.ts:2");
+  expect(app.spanStyle("text:src/login.ts:2").underline).toBe(false);
+  await app.press("text:Docs");
+  expect(app.openedUrls()).toEqual(["https://example.org/guide"]);
+  expect(app.texts().join(" ")).not.toContain("taskWorkspace.");
+});
+
+test("file references decode line numbers and match the closest whole workspace root", () => {
+  expect(fileReference("./lib/a%20b.ts:12:4")).toEqual({
+    path: "lib/a b.ts",
+    line: 12,
+  });
+  expect(fileReference("file:///C:/Repo/a.ts#L4C3-L8C6")).toEqual({
+    path: "C:/Repo/a.ts",
+    line: 4,
+  });
+  expect(fileReference("C:\\Repo\\src\\file.ts:7")).toEqual({
+    path: "C:/Repo/src/file.ts",
+    line: 7,
+  });
+  expect(inWorkspace({ path: "C:/Repo/src/file.ts" }, ["c:\\repo"])).toEqual({
+    index: 0,
+    path: "src/file.ts",
+  });
+  const roots = ["/opt/repo", "/opt/repo/app/"];
+  expect(inWorkspace({ path: "/opt/repo/app/readme.md" }, roots)).toEqual({
+    index: 1,
+    path: "readme.md",
+  });
+  expect(inWorkspace({ path: "/opt/repo-copy/readme.md" }, roots)).toBe(
+    undefined,
+  );
+});
+
+test("invalid references never become a workspace path", () => {
+  for (const value of [
+    "#heading",
+    "https://example.org/a.txt",
+    "mailto:user@example.org",
+    "javascript:alert(1)",
+    "../other.txt",
+    "dir/%2e%2e/outside",
+    "..%5Csecret",
+    ".git/config",
+    "file://other/path",
+    "//host/a.txt",
+    "bad%ZZ.md",
+    "bad%00.md",
+    "a.ts:0",
+    "a.ts#L9999999999999999999999",
+  ])
+    expect(fileReference(value)).toBe(undefined);
+});

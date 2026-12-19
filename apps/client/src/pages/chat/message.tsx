@@ -10,10 +10,11 @@ import type {
   ViewCore,
 } from "@eta/client-contracts";
 import type { JSX, ViewRef } from "nsh";
-import type { TextSelection } from "../../components/eta-editor";
+import type { TextPlugin, TextSelection } from "../../components/eta-editor";
 import type { DeliveryActions } from "./composer-delivery";
 import type { ProcessSegment, RunFlowPiece } from "./process-segments";
 import type { TaskMessageRole, TaskRoleContext } from "./task-role";
+import { replyFiles, type OpenReference } from "./workspace-links";
 import {
   askOf,
   captainProposalOf,
@@ -253,12 +254,14 @@ function SenderIdentity(props: {
   );
 }
 
+type MessagePlugins = (message: MessageView) => TextPlugin[];
+
 function InsertedRows(props: {
   additions: MessageView[];
   leadingDivider: boolean;
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
-  plugins: Parameters<typeof chatText.View>[0]["plugins"];
+  pluginsFor: MessagePlugins;
 }) {
   const host = useHost();
   const c = colors();
@@ -298,7 +301,7 @@ function InsertedRows(props: {
             </Label>
             <chatText.View
               text={props.textOf(addition())}
-              plugins={props.plugins}
+              plugins={props.pluginsFor(addition())}
               label={uiText("insertedMessage")}
             />
           </View>
@@ -313,7 +316,7 @@ function InsertedBlock(props: {
   phone: boolean;
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
-  plugins: Parameters<typeof chatText.View>[0]["plugins"];
+  pluginsFor: MessagePlugins;
 }) {
   const c = colors();
   return (
@@ -334,7 +337,7 @@ function InsertedBlock(props: {
           leadingDivider={false}
           taskContext={props.taskContext}
           textOf={props.textOf}
-          plugins={props.plugins}
+          pluginsFor={props.pluginsFor}
         />
       </View>
     </If>
@@ -357,7 +360,7 @@ function TurnSteps(props: {
   initialStamp: () => string;
   onViewMore: () => void;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
-  plugins: Parameters<typeof chatText.View>[0]["plugins"];
+  pluginsFor: MessagePlugins;
 }) {
   return (
     <ProcessFlow
@@ -368,7 +371,7 @@ function TurnSteps(props: {
       renderResumedHeader={props.renderResumedHeader}
       initialStamp={props.initialStamp}
       textOf={props.textOf}
-      plugins={props.plugins}
+      pluginsFor={props.pluginsFor}
       segment={(segment) => (
         <TurnSegment
           detail={props.detail}
@@ -386,7 +389,7 @@ function ProgressReport(props: {
   phone: boolean;
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
-  plugins: Parameters<typeof chatText.View>[0]["plugins"];
+  pluginsFor: MessagePlugins;
 }) {
   const host = useHost();
   const c = colors();
@@ -443,7 +446,7 @@ function ProgressReport(props: {
         >
           <chatText.View
             text={props.textOf(props.message())}
-            plugins={props.plugins}
+            plugins={props.pluginsFor(props.message())}
             label={uiText("replyOf", { name: accessibleSender() })}
           />
         </LineRoom.Provider>
@@ -458,7 +461,7 @@ function SteeredInsert(props: {
   phone: boolean;
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
-  plugins: Parameters<typeof chatText.View>[0]["plugins"];
+  pluginsFor: MessagePlugins;
 }) {
   const host = useHost();
   const c = colors();
@@ -546,7 +549,7 @@ function SteeredInsert(props: {
             >
               <chatText.View
                 text={props.textOf(props.message())}
-                plugins={props.plugins}
+                plugins={props.pluginsFor(props.message())}
                 label={uiText("replyOf", { name: accessibleSender() })}
               />
             </LineRoom.Provider>
@@ -588,7 +591,7 @@ function SteeredInsert(props: {
           <LineRoom.Provider value={lineRoom}>
             <chatText.View
               text={props.textOf(props.message())}
-              plugins={props.plugins}
+              plugins={props.pluginsFor(props.message())}
               label={uiText("insertedMessage")}
             />
           </LineRoom.Provider>
@@ -633,7 +636,7 @@ function ProcessFlow(props: {
   initialStamp: () => string;
   renderResumedHeader: (stamp?: string) => JSX.Element;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
-  plugins: Parameters<typeof chatText.View>[0]["plugins"];
+  pluginsFor: MessagePlugins;
   segment: (segment: () => ProcessSegment) => JSX.Element;
 }) {
   const pieceKey = (piece: RunFlowPiece): string =>
@@ -668,7 +671,7 @@ function ProcessFlow(props: {
                     phone={props.phone}
                     taskContext={props.taskContext}
                     textOf={props.textOf}
-                    plugins={props.plugins}
+                    pluginsFor={props.pluginsFor}
                   />
                 )}
               </If>
@@ -687,7 +690,7 @@ function ProcessFlow(props: {
                     phone={props.phone}
                     taskContext={props.taskContext}
                     textOf={props.textOf}
-                    plugins={props.plugins}
+                    pluginsFor={props.pluginsFor}
                   />
                 )}
               </If>
@@ -799,6 +802,7 @@ function TurnSegment(props: {
 
 export function Message(props: {
   item: MessageView;
+  onOpenFile?: OpenReference;
   additions: MessageView[];
   /** Inserts that cut this reply, in the order they were sent. Drawn between its processes. */
   inserts?: MessageView[];
@@ -1031,6 +1035,9 @@ export function Message(props: {
   };
   // A mention opens its member; a file saves, a picture opens.
   const shown = [shownMentions(props.onMember), shownFiles()];
+  const agentPlugins = [...shown, replyFiles(() => props.onOpenFile)];
+  const pluginsFor: MessagePlugins = (message) =>
+    message.author === "agent" ? agentPlugins : shown;
   const stamp = () => messageTime(item().createdAt, props.phone);
   // While it works, everything is in the window and nothing outside it.
   const widgets = () =>
@@ -1401,7 +1408,7 @@ export function Message(props: {
                 leadingDivider={true}
                 taskContext={props.taskContext}
                 textOf={stored}
-                plugins={shown}
+                pluginsFor={pluginsFor}
               />
             </LineRoom.Provider>
           </View>
@@ -1573,7 +1580,7 @@ export function Message(props: {
               phone={props.phone}
               taskContext={props.taskContext}
               textOf={stored}
-              plugins={shown}
+              pluginsFor={pluginsFor}
             />
             <If when={props.canInsert || props.inserting}>
               <View
@@ -1684,7 +1691,7 @@ export function Message(props: {
                 )}
                 onViewMore={() => process.set(true)}
                 textOf={stored}
-                plugins={shown}
+                pluginsFor={pluginsFor}
               />
             </If>
           }
@@ -1741,7 +1748,7 @@ export function Message(props: {
               </View>
             )}
             textOf={stored}
-            plugins={shown}
+            pluginsFor={pluginsFor}
             segment={(segment) => (
               <ReasoningPanel
                 steps={() => segment().steps}
@@ -1890,7 +1897,7 @@ export function Message(props: {
                       text: report()?.body ?? text(),
                       mentions: mentionRefs(),
                     }}
-                    plugins={shown}
+                    plugins={pluginsFor(item())}
                     streaming={active()}
                     label={uiText("replyOf", {
                       name: accessibleReplyName(),
@@ -1921,7 +1928,7 @@ export function Message(props: {
                 phone={props.phone}
                 taskContext={props.taskContext}
                 textOf={stored}
-                plugins={shown}
+                pluginsFor={pluginsFor}
               />
             </View>
           )}
@@ -2024,7 +2031,7 @@ export function Message(props: {
             phone={props.phone}
             taskContext={props.taskContext}
             textOf={stored}
-            plugins={shown}
+            pluginsFor={pluginsFor}
           />
         </If>
       </If>
