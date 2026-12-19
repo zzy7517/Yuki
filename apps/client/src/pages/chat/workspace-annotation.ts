@@ -145,7 +145,10 @@ export function diffBaselineToken(
     status?.branch ?? null,
     status?.comparison?.target ?? null,
     status?.comparison?.targetOid ?? null,
-    isCommitted ? (status?.comparison?.committed?.snapshot ?? null) : null,
+    isCommitted
+      ? (status?.comparison?.committed?.snapshot ?? null)
+      : (parseSnapshot(status?.comparison?.committed?.snapshot)?.head ?? null),
+    status?.path ?? null,
   ]);
 }
 
