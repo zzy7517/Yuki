@@ -123,7 +123,13 @@ test("8000 lines of a read-only file open at once, and scroll", async () => {
   const at = Date.now();
   for (let i = 0; i < 20; i++) await app.scroll("id:workspace-file", 600);
   report("scroll 8000 read-only lines x20", measure(before, at, app));
-  // The rows moved with the reader: the top of the file is not drawn any more.
+  // The rows moved with the reader: the top of the file is gone and row 600's real text is drawn.
+  expect(app.shows("id:workspace-file-line-0")).toBe(false);
+  expect(app.shows("id:workspace-file-line-600")).toBe(true);
+  expect(app.texts()).toContain(
+    '  const row600 = { at: 600, label: "line 600" };',
+  );
+  expect(app.texts()).not.toContain(firstLine);
   report("first line drawn", {
     drawn: app.shows("id:workspace-file-line-0") ? 1 : 0,
   });
@@ -145,6 +151,12 @@ test("a diff as long as the host sends opens at once, and scrolls", async () => 
   const at = Date.now();
   for (let i = 0; i < 20; i++) await app.scroll("id:workspace-diff", 600);
   report("scroll 2500-row diff x20", measure(before, at, app));
+  // Recycled diff rows show the real scrolled hunk 1 lines (around list row 600 -> row1100), not frozen hunk 0 rows.
+  expect(app.shows("id:workspace-line-0")).toBe(false);
+  expect(app.texts()).not.toContain(firstLine);
+  expect(app.texts()).toContain(
+    '  const row1100 = { at: 1100, label: "line 1100" };',
+  );
 
   // The first change, from wherever the scroller rests: where the reader asked to be.
   await app.wait(500);
@@ -156,6 +168,7 @@ test("a diff as long as the host sends opens at once, and scrolls", async () => 
     const row = app.layout("id:workspace-line-3");
     return row !== null && row.y >= 0 && row.y < 900;
   });
+  expect(app.texts()).toContain('  const row3 = { at: 3, label: "line 3" };');
 });
 
 test("a line far wider than the panel keeps the code's width as it scrolls", async () => {
@@ -170,8 +183,9 @@ test("a line far wider than the panel keeps the code's width as it scrolls", asy
   const top = app.layout("id:workspace-file-line-0")!;
   expect(top.width).toBeGreaterThan(4000);
   for (let i = 0; i < 20; i++) await app.scroll("id:workspace-file", 600);
-  const near = app.layout("id:workspace-file-line-39");
-  expect(near === null || near.width === top.width).toBe(true);
+  const visible = app.layout("id:workspace-file-line-600");
+  expect(visible).not.toBeNull();
+  expect(visible!.width).toBe(top.width);
 });
 
 test("switching from one file to another and back", async () => {
@@ -205,15 +219,16 @@ test("the answers that come back out of order never show the wrong file", async 
   // The big file's answer is 300 ms behind the plain file's: asked for first, it lands last.
   const slow = app.press("label:src/big.ts");
   await app.wait(20);
-  const back = await app.press("id:workspace-back").then(
-    () => true,
-    () => false,
-  );
-  if (back) await app.press("label:src/plain.ts");
+  await app.waitFor("id:workspace-back");
+  await app.press("id:workspace-back");
+  await app.waitFor("label:src/plain.ts");
+  await app.press("label:src/plain.ts");
   await slow.catch(() => undefined);
   await app.wait(400);
-  // Whatever came last, what shows is what was asked for last.
-  if (back) expect(app.texts()).toContain("src/plain.ts");
+  // Whatever came last, what shows is what was asked for last, never the late diff.
+  expect(app.texts()).toContain("src/plain.ts");
+  expect(app.shows("id:workspace-diff")).toBe(false);
+  expect(app.shows("label:File contents")).toBe(true);
 });
 
 test("a reader comes back to the line they left", async () => {
@@ -228,6 +243,9 @@ test("a reader comes back to the line they left", async () => {
   // first rows of the file are not drawn at all.
   expect(app.shows("id:workspace-file-line-600")).toBe(true);
   expect(app.shows("id:workspace-file-line-0")).toBe(false);
+  expect(app.texts()).toContain(
+    '  const row600 = { at: 600, label: "line 600" };',
+  );
   await app.press("id:workspace-back");
   await app.waitFor("label:src/plain.ts");
   await app.press("label:src/plain.ts");
@@ -235,4 +253,7 @@ test("a reader comes back to the line they left", async () => {
   // The same lines are under their eyes again: not the top of the file.
   expect(app.shows("id:workspace-file-line-600")).toBe(true);
   expect(app.shows("id:workspace-file-line-0")).toBe(false);
+  expect(app.texts()).toContain(
+    '  const row600 = { at: 600, label: "line 600" };',
+  );
 });

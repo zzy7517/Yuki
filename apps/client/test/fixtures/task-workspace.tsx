@@ -34,7 +34,10 @@ import { createHost, Host } from "../../src/services/host";
  * "big"                    as many lines as the host previews, and as many diff rows as it sends;
  *                          a name with "Read" in it is not writable, one with "Wide" has a line
  *                          far wider than the panel; "bigSlow" answers the big file 300 ms late
- *                          and the plain one at once.
+ *                          and the plain one at once;
+ * "changing"               each file and diff changes on disk between the first and second read,
+ *                          with a short delay on the second read so cache-first rendering and
+ *                          in-flight typing are exercised.
  *
  * Every call is written to the "Sent:" line.
  */
@@ -306,10 +309,12 @@ function Fixture(props: {
     chat ||
     scenario === "edit" ||
     scenario === "offline" ||
-    scenario === "conflict";
+    scenario === "conflict" ||
+    scenario === "changing";
   const choices = new Map<string, string>();
   let saved = "";
   let conflict = false;
+  const readCounts = new Map<string, number>();
   const sent = signal<string[]>([]);
   host.state.update((state) => ({
     ...state,
@@ -400,6 +405,61 @@ function Fixture(props: {
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
     if (target !== "taskWorkspace") return undefined;
+    if (scenario === "changing") {
+      if (action === "status") return status;
+      if (action === "tree")
+        return {
+          files: ["src/login.ts", "src/util.ts", "src/editable.ts"],
+          truncated: false,
+        };
+      if (action === "diff") {
+        const key = `diff:${call.path}`;
+        const n = (readCounts.get(key) ?? 0) + 1;
+        readCounts.set(key, n);
+        if (n >= 2) await new Promise((done) => setTimeout(done, 250));
+        return {
+          ...loginDiff,
+          path: call.path!,
+          hunks: [
+            {
+              ...loginDiff.hunks[0]!,
+              lines: [{ kind: "add", text: `diff version ${n}` }],
+            },
+          ],
+        };
+      }
+      if (action === "file") {
+        const key = `file:${call.path}`;
+        const n = (readCounts.get(key) ?? 0) + 1;
+        readCounts.set(key, n);
+        if (call.path === "src/editable.ts") {
+          if (n >= 2) await new Promise((done) => setTimeout(done, 150));
+          return {
+            path: call.path,
+            kind: "text",
+            lines:
+              n >= 2
+                ? [
+                    `editable version ${n}`,
+                    ...Array.from(
+                      { length: 80 },
+                      (_, i) => `disk row ${i + 1}`,
+                    ),
+                  ]
+                : [`editable version ${n}`],
+            truncated: false,
+            edit: { version: `v${n}`, finalNewline: false },
+          };
+        }
+        if (n >= 2) await new Promise((done) => setTimeout(done, 250));
+        return {
+          path: call.path!,
+          kind: "text",
+          lines: [`readonly version ${n}`],
+          truncated: false,
+        };
+      }
+    }
     if (scenario.startsWith("big")) {
       // "bigSlow" answers the big file's diff 300 ms late and the plain file at once: two
       // reads of one panel whose answers come back out of order.

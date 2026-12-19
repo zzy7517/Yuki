@@ -381,8 +381,10 @@ test("scroll all the way down a long file", async () => {
   // until the reader scrolls to it.
   expect(app.shows("id:workspace-file-line-179")).toBe(false);
   await app.scroll("id:workspace-file", 10000);
-  // The rows moved with them, down to the file's last line: no blank pane at the end.
+  // The rows moved with them, down to the file's last line and its real text.
   await app.waitUntil(() => app.shows("id:workspace-file-line-179"));
+  expect(app.texts()).toContain("file line 179");
+  expect(app.texts()).not.toContain("file line 0");
 });
 
 test("scroll all the way down a long diff", async () => {
@@ -396,12 +398,10 @@ test("scroll all the way down a long diff", async () => {
   // change at the end of the file, is not drawn until the reader gets to it.
   expect(app.shows("id:workspace-line-179")).toBe(false);
   await app.scroll("id:workspace-diff", 10000);
-  // Its rows are a press away from the editor, which the test engine cannot drag: the panel's
-  // own step down to the next change takes the reader to the end of the file.
-  await app.press("text:↓");
-  await app.waitFor("text:2/2");
-  // The end of the file is drawn there, and in view: no blank pane at the bottom.
+  // Scrolling alone reaches the end of the diff with recycled cells showing the real last row.
   await inView(app, "id:workspace-line-179");
+  expect(app.texts()).toContain("diff row 179");
+  expect(app.texts()).not.toContain("diff row 0");
 });
 
 test("changes list every checkout, including one where only the second has a change", async () => {
@@ -575,4 +575,82 @@ test("comparison never offers to commit a squash and keeps local changes on a fa
   );
   expect(app.shows("label:src/login.ts")).toBe(true);
   expect(app.shows("label:Commit message")).toBe(true);
+});
+
+test("cached diff and read-only file update on screen when disk changes", async () => {
+  const app = await openAt("changing");
+  await app.waitFor("label:src/login.ts");
+  await app.press("label:src/login.ts");
+  await app.waitFor("text:diff version 1");
+  await app.press("id:workspace-back");
+  await app.waitFor("label:src/login.ts");
+  // Reopening shows the cached diff first, then replaces it in place with version 2.
+  const reopenDiff = app.press("label:src/login.ts");
+  await app.waitFor("text:diff version 1");
+  await reopenDiff;
+  await app.waitFor("text:diff version 2");
+  expect(app.texts()).not.toContain("diff version 1");
+
+  await app.press("id:workspace-back");
+  await app.waitFor("label:Files");
+  await app.press("label:Files");
+  await app.waitFor("label:src/util.ts");
+  await app.press("label:src/util.ts");
+  await app.waitFor("text:readonly version 1");
+  await app.press("id:workspace-back");
+  await app.waitFor("label:src/util.ts");
+  const reopenFile = app.press("label:src/util.ts");
+  await app.waitFor("text:readonly version 1");
+  await reopenFile;
+  await app.waitFor("text:readonly version 2");
+  expect(app.texts()).not.toContain("readonly version 1");
+});
+
+test("typing in a cached editable file is never overwritten by a later disk response and disk compare scrolls safely", async () => {
+  const app = await openAt("changing");
+  await app.waitFor("label:Files");
+  await app.press("label:Files");
+  await app.waitFor("label:src/editable.ts");
+  await app.press("label:src/editable.ts");
+  await app.waitFor("label:File contents");
+  expect(app.value("label:File contents")).toBe("editable version 1");
+  await app.press("id:workspace-back");
+  await app.waitFor("label:src/editable.ts");
+  // Reopening paints cached version 1 immediately; type before version 2 arrives (150ms).
+  await app.press("label:src/editable.ts");
+  await app.waitFor("label:File contents");
+  await app.type("label:File contents", " user edit");
+  await app.waitFor("label:Compare with disk");
+  // The user's typed text is kept, never clobbered by version 2.
+  expect(app.value("label:File contents")).toBe("editable version 1 user edit");
+  // Opening and scrolling the stateless disk comparison never throws and renders scrolled disk rows.
+  await app.press("label:Compare with disk");
+  await app.waitFor("text:editable version 2");
+  await app.scroll("id:workspace-file", 2000);
+  await app.waitUntil(() => app.texts().includes("disk row 79"));
+});
+
+test("scrolling a diff before jumping to a change preserves the jumped change across edit and mode toggle", async () => {
+  const app = await openAt("longEdit", 1024);
+  await app.waitFor("id:task-workspace-toggle");
+  await app.press("id:task-workspace-toggle");
+  await app.waitFor("label:src/login.ts");
+  await app.press("label:src/login.ts");
+  await app.waitFor("text:1/2");
+  // Record a manual scroll position near the top first.
+  await app.scroll("id:workspace-diff", 200);
+  await app.wait(150);
+  // Jump to change 2/2 (line 179), edit, and return to Diff: must stay at change 2/2.
+  await app.keyboard.press("f7");
+  await app.waitFor("text:2/2");
+  await inView(app, "id:workspace-line-179");
+  await app.press("id:workspace-edit");
+  await app.waitFor("label:File contents");
+  await app.press("label:Diff");
+  await app.waitFor("text:2/2");
+  await inView(app, "id:workspace-line-179");
+  // Toggling Wrap keeps the reader at change 2/2 instead of jumping back to row 0.
+  await app.press("text:Wrap");
+  await inView(app, "id:workspace-line-179");
+  expect(app.texts()).toContain("diff row 179");
 });
