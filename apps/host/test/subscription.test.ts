@@ -368,6 +368,33 @@ describe("the cache a machine's readings are kept in", () => {
     expect(asks).toHaveLength(1);
   });
 
+  it("discards in-flight readings when the machine's account changes", async () => {
+    let release!: (value: AccountRead) => void;
+    const old = new Promise<AccountRead>((resolve) => {
+      release = resolve;
+    });
+    let first = true;
+    const { route } = routeOf({
+      codex: () => {
+        if (first) {
+          first = false;
+          return old;
+        }
+        return Promise.resolve(available([window("Weekly", 0.1)]));
+      },
+    });
+    const usage = new SubscriptionUsage(route);
+    const args = { machineId: "this-machine", source: "codex" } as const;
+    const pending = usage.refresh(args);
+    usage.invalidate(args.machineId, args.source);
+    await usage.refresh(args);
+    release(available([window("Weekly", 0.9)]));
+    await pending;
+    expect(
+      readingOf(usage.machines()[0]!, "codex").pools[0]?.windows[0]?.usedRatio,
+    ).toBe(0.1);
+  });
+
   it("keeps each machine's readings to that machine", async () => {
     const { route, asks } = routeOf(
       {

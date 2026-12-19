@@ -38,7 +38,7 @@ import {
   SteerIdleError,
   type CursorHookSession,
 } from "./cursor-hooks";
-import { cursorAccountUsage } from "./cursor-account-usage";
+import { cursorAccountUsage, cursorEnvironment } from "./cursor-account-usage";
 import {
   createSessionKernel,
   sealSession,
@@ -954,11 +954,7 @@ function childEnv(
   home: string,
   xdg: string,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
-  for (const [name, value] of Object.entries(overlay ?? {})) {
-    if (value === null) delete env[name];
-    else env[name] = value;
-  }
+  const env = cursorEnvironment(overlay, base);
   env.HOME = home;
   env.XDG_CONFIG_HOME = xdg;
   if (process.platform === "win32") env.USERPROFILE = home;

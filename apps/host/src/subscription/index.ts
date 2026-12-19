@@ -24,6 +24,7 @@
 import {
   isSubscriptionSource,
   SUBSCRIPTION_FLOOR_MS,
+  SUBSCRIPTION_FAILURE_REASONS,
   SUBSCRIPTION_SOURCES,
   SUBSCRIPTION_STANDS_MS,
   type SubscriptionFailureReason,
@@ -156,6 +157,12 @@ export class SubscriptionUsage {
     };
   }
 
+  invalidate(machineId: string, source: SubscriptionSource) {
+    const id = key(machineId, source);
+    this.#kept.delete(id);
+    this.#flights.delete(id);
+  }
+
   async #ask(
     machineId: string,
     source: SubscriptionSource,
@@ -173,19 +180,21 @@ export class SubscriptionUsage {
     ) {
       return kept.reading;
     }
-    const run = this.#take(machineId, source, askedAt, kept?.reading);
+    const run = this.#take(machineId, source, kept?.reading);
     this.#flights.set(id, run);
     try {
-      return await run;
+      const reading = await run;
+      if (this.#flights.get(id) === run)
+        this.#kept.set(id, { reading, askedAt });
+      return reading;
     } finally {
-      this.#flights.delete(id);
+      if (this.#flights.get(id) === run) this.#flights.delete(id);
     }
   }
 
   async #take(
     machineId: string,
     source: SubscriptionSource,
-    askedAt: number,
     previous: SubscriptionReading | undefined,
   ): Promise<SubscriptionReading> {
     let reading: SubscriptionReading;
@@ -201,7 +210,6 @@ export class SubscriptionUsage {
     } catch (error) {
       reading = failed(source, reasonOf(error), this.#now(), previous);
     }
-    this.#kept.set(key(machineId, source), { reading, askedAt });
     return reading;
   }
 }
@@ -221,7 +229,7 @@ function failed(
   at: number,
   previous: SubscriptionReading | undefined,
 ): SubscriptionReading {
-  const kept = previous?.status === "ok" ? previous : undefined;
+  const kept = previous?.sampledAt !== undefined ? previous : undefined;
   return {
     source,
     status: "error",
@@ -238,16 +246,8 @@ function failed(
 function reasonOf(error: unknown): SubscriptionFailureReason {
   if (error instanceof SourceFailure) return error.reason;
   const reason = (error as { reason?: unknown } | null)?.reason;
-  if (
-    reason === "rate_limited" ||
-    reason === "unreadable" ||
-    reason === "timeout" ||
-    reason === "provider_error" ||
-    reason === "machine_offline" ||
-    reason === "unknown"
-  ) {
-    return reason;
-  }
+  for (const code of SUBSCRIPTION_FAILURE_REASONS)
+    if (code === reason) return code;
   // A machine the host has no runtime of that name for is not a failed read of a real one.
   const code = (error as { problem?: { code?: unknown } } | null)?.problem
     ?.code;

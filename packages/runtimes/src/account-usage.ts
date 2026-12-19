@@ -8,7 +8,7 @@
  */
 import type {
   AccountUsageSnapshot,
-  AvailableInstallation,
+  AccountUsageWindow,
   Runtime,
 } from "@botiverse/oar";
 
@@ -49,15 +49,23 @@ export async function accountUsageOf(
   runtime: Runtime,
   options: { timeoutMs: number },
 ): Promise<AccountRead> {
-  const found = await installationOf(runtime, options.timeoutMs);
-  if (found === null) return { kind: "not_installed" };
   const read = runtime.accountUsage;
-  if (read === undefined) return { kind: "no_reader" };
+  if (!read) return { kind: "no_reader" };
+  const deadline = Date.now() + options.timeoutMs;
   try {
-    const snapshot = await read(found, {
-      timeoutMs: options.timeoutMs,
-      limitResetDetails: false,
+    const found = await runtime.installation?.({
+      timeoutMs: Math.min(options.timeoutMs, PROBE_MS),
     });
+    const timeoutMs = deadline - Date.now();
+    if (timeoutMs <= 0) return { kind: "failed", reason: "timeout" };
+    if (found?.kind === "unsupported") return { kind: "no_reader" };
+    if (found?.kind !== "available") return { kind: "not_installed" };
+    const snapshot = publicSnapshot(
+      await read(found, {
+        timeoutMs,
+        limitResetDetails: false,
+      }),
+    );
     return { kind: "snapshot", snapshot };
   } catch (error) {
     return {
@@ -68,17 +76,64 @@ export async function accountUsageOf(
   }
 }
 
-/** What the machine has installed of it, or null when it is not installed (or cannot be asked). */
-async function installationOf(
-  runtime: Runtime,
-  timeoutMs: number,
-): Promise<AvailableInstallation | null> {
-  try {
-    const snapshot = await runtime.installation?.({
-      timeoutMs: Math.min(timeoutMs, PROBE_MS),
-    });
-    return snapshot?.kind === "available" ? snapshot : null;
-  } catch {
-    return null;
+/** Copy only quota fields before crossing even the daemon-to-host boundary. */
+function publicSnapshot(snapshot: AccountUsageSnapshot): AccountUsageSnapshot {
+  switch (snapshot.kind) {
+    case "unavailable":
+      return { kind: snapshot.kind, reason: snapshot.reason };
+    case "unsupported":
+      return {
+        kind: snapshot.kind,
+        ...(snapshot.reason && { reason: snapshot.reason }),
+      };
+    case "reauth_required":
+      return {
+        kind: snapshot.kind,
+        ...(snapshot.reason && { reason: snapshot.reason }),
+      };
+    case "available": {
+      const windows: AccountUsageWindow[] = [];
+      for (const {
+        label,
+        id,
+        scope,
+        usedRatio,
+        durationMs,
+        resetsAt,
+      } of snapshot.windows) {
+        if (scope && scope.kind !== "account" && !publicName(scope.name))
+          continue;
+        windows.push({
+          label: publicName(label) ? label : "Limit",
+          usedRatio,
+          ...(id && publicName(id) && { id }),
+          ...(scope && {
+            scope:
+              scope.kind === "account"
+                ? { kind: "account" }
+                : { kind: scope.kind, name: scope.name },
+          }),
+          ...(durationMs && Number.isFinite(durationMs) && { durationMs }),
+          ...(resetsAt &&
+            Number.isFinite(Date.parse(resetsAt)) && { resetsAt }),
+        });
+      }
+      return {
+        kind: "available",
+        windows,
+        rateLimited: snapshot.rateLimited,
+        ...(snapshot.plan &&
+          /^(?:free|pro|plus|business|enterprise|team|max|ultra|go|edu)$/i.test(
+            snapshot.plan,
+          ) && { plan: snapshot.plan }),
+      };
+    }
   }
+}
+
+function publicName(value: string): boolean {
+  return (
+    /^[\p{L}\p{N} .·()_:/&+-]{1,96}$/u.test(value) &&
+    !/(?:bearer|token|secret|sk-|[a-z0-9_-]{32})/i.test(value)
+  );
 }

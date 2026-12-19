@@ -144,7 +144,7 @@ export type SubscriptionStatus = "idle" | "ok" | "unavailable" | "error";
 export interface SubscriptionReading {
   source: SubscriptionSource;
   status: SubscriptionStatus;
-  /** The pools this reading holds, by the runtime's own groups. Empty unless `status` is `ok`. */
+  /** The pools this reading holds, by the runtime's own groups. Kept on a transient error. */
   pools: SubscriptionPool[];
   /** When the pools were read (epoch ms). The reading is as old as this says it is. */
   sampledAt?: number;

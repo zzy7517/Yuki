@@ -28,7 +28,11 @@ import type {
   RustAccelerationMode,
   ThinkingLevel,
 } from "@eta/client-contracts";
-import { isThinkingLevel, parseChatAnswer } from "@eta/client-contracts";
+import {
+  isSubscriptionSource,
+  isThinkingLevel,
+  parseChatAnswer,
+} from "@eta/client-contracts";
 import { prepareProjectWorkspace } from "@yuki/reposcan";
 import { PathRules, PlaceError } from "@eta/places";
 import { readFile } from "node:fs/promises";
@@ -909,16 +913,31 @@ export function registerProduct(deps: ProductDeps): Product {
     raw: unknown,
   ) => {
     const request = adminRequest(raw);
+    const after = (
+      result: import("@eta/client-contracts").RuntimeAdminResult,
+    ) => {
+      if (
+        isSubscriptionSource(runtimeId) &&
+        result.kind === "done" &&
+        (result.status === "logged_in" || result.status === "logged_out")
+      ) {
+        subscription.invalidate(machineId ?? primary.id, runtimeId);
+        wire.pushNow("subscription");
+      }
+      return result;
+    };
     if (machineId !== undefined && machineId !== primary.id) {
       const remote = ssh.requireRuntimes(machineId);
       if (!remote.get(runtimeId))
         throw new Refusal("unknown_runtime", "Unknown machine runtime");
-      return remote.rpc("runtime.admin", { runtimeId, request }, 660_000);
+      return after(
+        await remote.rpc("runtime.admin", { runtimeId, request }, 660_000),
+      );
     }
     const runtime = runtimes.seats.get(runtimeId)?.runtime;
     if (!runtime)
       throw new Refusal("unknown_runtime", "Unknown machine runtime");
-    return admin.run(runtime, request);
+    return after(await admin.run(runtime, request));
   };
   offs.push(
     usage.register(wire, { timer: deps.timer }),

@@ -157,10 +157,6 @@ export function projectCursorUsage(payload: unknown): AccountUsageSnapshot {
   if (plan === null)
     return { kind: "unsupported", reason: "quota_unavailable" };
   const cycle = cycleOf(root);
-  const at = {
-    ...(cycle.durationMs === undefined ? {} : { durationMs: cycle.durationMs }),
-    ...(cycle.resetsAt === undefined ? {} : { resetsAt: cycle.resetsAt }),
-  };
   const windows: AccountUsageWindow[] = [];
   const pools = [
     { id: "cursor-models", name: CURSOR_MODELS_POOL, field: "autoPercentUsed" },
@@ -177,7 +173,7 @@ export function projectCursorUsage(payload: unknown): AccountUsageSnapshot {
       label: pool.name,
       id: pool.id,
       usedRatio,
-      ...at,
+      ...cycle,
       scope: { kind: "models", name: pool.name },
     });
   }
@@ -193,7 +189,7 @@ export function projectCursorUsage(payload: unknown): AccountUsageSnapshot {
       label: "Plan",
       id: "plan",
       usedRatio,
-      ...at,
+      ...cycle,
       scope: { kind: "account" },
     });
   }
@@ -281,6 +277,7 @@ async function ask(token: string, timeoutMs: number): Promise<Response> {
       : `WorkosCursorSessionToken=${encodeURIComponent(subject)}%3A%3A${token}`;
   try {
     return await fetch(USAGE_SUMMARY_URL, {
+      redirect: "error",
       headers: {
         Accept: "application/json",
         Origin: "https://cursor.com",

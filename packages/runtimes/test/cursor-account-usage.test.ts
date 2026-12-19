@@ -60,22 +60,6 @@ function windowsOf(snapshot: AccountUsageSnapshot): AccountUsageWindow[] {
 }
 
 describe("cursor's plan allowance", () => {
-  const dirs: string[] = [];
-
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
-    dirs.length = 0;
-  });
-
-  function signInHome(stored: unknown): string {
-    const home = mkdtempSync(join(tmpdir(), "yuki-cursor-"));
-    dirs.push(home);
-    mkdirSync(join(home, ".cursor"), { recursive: true });
-    writeFileSync(join(home, ".cursor", "auth.json"), JSON.stringify(stored));
-    return home;
-  }
-
   it("reads the two pools, and keeps a pool that is really at 0", () => {
     const snapshot = projectCursorUsage(SUMMARY);
     const windows = windowsOf(snapshot);
@@ -181,6 +165,7 @@ describe("cursor's plan allowance", () => {
 });
 
 describe("cursor's sign-in", () => {
+  afterEach(() => vi.unstubAllGlobals());
   const dirs: string[] = [];
 
   afterEach(() => {
@@ -226,20 +211,23 @@ describe("cursor's sign-in", () => {
   });
 
   it("reports a missing sign-in, an expired one, and a refused one, and renews nothing", async () => {
+    vi.stubGlobal("fetch", vi.fn());
     expect(
       await cursorAccountUsage(INSTALLATION, {
-        env: { HOME: home(), XDG_CONFIG_HOME: null },
+        env: { HOME: home(), APPDATA: null, XDG_CONFIG_HOME: null },
       }),
     ).toEqual({ kind: "reauth_required", reason: "credentials_missing" });
     expect(
       await cursorAccountUsage(INSTALLATION, {
         env: {
           HOME: home({ accessToken: token(1_000) }),
+          APPDATA: null,
           XDG_CONFIG_HOME: null,
         },
       }),
     ).toEqual({ kind: "unavailable", reason: "access_token_expired" });
 
+    expect(fetch).not.toHaveBeenCalled();
     const asked: string[] = [];
     vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
       asked.push(
@@ -249,7 +237,11 @@ describe("cursor's sign-in", () => {
     });
     expect(
       await cursorAccountUsage(INSTALLATION, {
-        env: { HOME: home({ accessToken: token() }), XDG_CONFIG_HOME: null },
+        env: {
+          HOME: home({ accessToken: token() }),
+          APPDATA: null,
+          XDG_CONFIG_HOME: null,
+        },
       }),
     ).toEqual({ kind: "reauth_required", reason: "credentials_rejected" });
     // The dashboard is asked with the cookie its own app uses: the subject, then the token.
@@ -261,7 +253,11 @@ describe("cursor's sign-in", () => {
   it("reads a reply into the pools, and names its own failures", async () => {
     vi.stubGlobal("fetch", async () => Response.json(SUMMARY));
     const snapshot = await cursorAccountUsage(INSTALLATION, {
-      env: { HOME: home({ accessToken: token() }), XDG_CONFIG_HOME: null },
+      env: {
+        HOME: home({ accessToken: token() }),
+        APPDATA: null,
+        XDG_CONFIG_HOME: null,
+      },
     });
     expect(windowsOf(snapshot).map((one) => one.id)).toEqual([
       "cursor-models",
@@ -271,7 +267,11 @@ describe("cursor's sign-in", () => {
     vi.stubGlobal("fetch", async () => new Response("{}", { status: 429 }));
     await expect(
       cursorAccountUsage(INSTALLATION, {
-        env: { HOME: home({ accessToken: token() }), XDG_CONFIG_HOME: null },
+        env: {
+          HOME: home({ accessToken: token() }),
+          APPDATA: null,
+          XDG_CONFIG_HOME: null,
+        },
       }),
     ).rejects.toMatchObject({ reason: "rate_limited" });
 
@@ -281,7 +281,11 @@ describe("cursor's sign-in", () => {
     );
     await expect(
       cursorAccountUsage(INSTALLATION, {
-        env: { HOME: home({ accessToken: token() }), XDG_CONFIG_HOME: null },
+        env: {
+          HOME: home({ accessToken: token() }),
+          APPDATA: null,
+          XDG_CONFIG_HOME: null,
+        },
       }),
     ).rejects.toMatchObject({ reason: "provider_error" });
   });

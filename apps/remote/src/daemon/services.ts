@@ -25,6 +25,7 @@ import type {
   NestedScan,
   RustHostProbe,
 } from "@eta/client-contracts";
+import { isSubscriptionSource } from "@eta/client-contracts";
 import { Places } from "@eta/places";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -547,13 +548,16 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     },
     admin: (runtimeId, request) => admin.run(runtimeOf(runtimeId), request),
     closeAdmin: () => admin.dispose(),
-    accountUsage: (runtimeId, timeoutMs) =>
-      accountUsageOf(runtimeOf(runtimeId), {
+    accountUsage: async (runtimeId, timeoutMs) => {
+      if (!isSubscriptionSource(runtimeId))
+        throw badRequest("Unknown subscription source");
+      return accountUsageOf(runtimeOf(runtimeId), {
         timeoutMs:
           typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
-            ? timeoutMs
+            ? Math.max(1, Math.min(30_000, timeoutMs))
             : 30_000,
-      }),
+      });
+    },
     async authStatus(runtimeId, installation) {
       const runtime = runtimeOf(runtimeId);
       if (runtime.authStatus === undefined)
