@@ -303,13 +303,14 @@ export class Conversations {
    * The chat a message to a project's main chat is written in. The one there is, when there is
    * one; else one that is not written yet, in the directories the project starts chats in. What
    * is written is for `write` to do, in the transaction the first message is written in: the chat
-   * and the message are made together, nothing is made when the message is refused, and a main
-   * chat made by another client meanwhile is the one written to. `write` names the chat's id, and
+   * and the message are made together, nothing is made when the message is refused, and a concurrent
+   * creation invalidates the draft and its routing plan. `write` names the chat's id, and
    * says with `made` whether this call is the one that made the chat.
    */
   mainChat(
     projectId: string,
     deps: {
+      recipient: string | undefined;
       project: ProjectRecord;
       /** The directories the chat works in, the first one first; at least one. */
       directories: readonly DirectoryRecord[];
@@ -332,10 +333,17 @@ export class Conversations {
         "Choose a Leader before opening the main chat.",
         { projectId },
       );
+    // Keep the project entry on the Leader. A different first recipient has
+    // the same private context as a handoff, without a preceding Leader turn.
+    const agentIds =
+      deps.recipient !== undefined && deps.recipient !== leader
+        ? [deps.recipient]
+        : [];
     const draft = this.#draft(
       {
         directoryIds: deps.directories.map((one) => one.id),
-        agentIds: [],
+        agentIds,
+        ownContext: agentIds.length > 0,
         directAgentId: leader,
         main: true,
       },
@@ -345,8 +353,12 @@ export class Conversations {
       record: draft,
       write: () => {
         const again = this.mainOf(projectId);
-        if (again !== undefined) return { id: again.id, made: false };
-        this.#insert(draft, deps, []);
+        if (again !== undefined)
+          throw new Refusal(
+            "leader_changed",
+            "The chat changed. Check the agent and send again.",
+          );
+        this.#insert(draft, deps, agentIds);
         return { id: draft.id, made: true };
       },
     };

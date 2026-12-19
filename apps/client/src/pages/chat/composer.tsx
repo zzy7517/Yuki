@@ -23,6 +23,7 @@ import type {
   MemberView,
   MessageView,
   ProjectResults,
+  ProjectView,
 } from "@eta/client-contracts";
 import type { DocNode } from "@eta/client-contracts/composer-doc";
 import type { MenuItem } from "@eta/client-contracts/composer-menu";
@@ -103,6 +104,7 @@ import { addressedIn, type Addressing } from "./addressing";
 interface ComposerProps {
   autoFocus?: boolean;
   agentPicker?: "leader" | "project" | "chat" | undefined;
+  pendingProject?: ProjectView;
   draft?: ReturnType<typeof openComposerDraft>;
   id: string;
   name: string;
@@ -799,6 +801,7 @@ function ComposerBody(
       sent.attachments.map((file) => file.id),
     );
     const mentions = props.group ? targetAtSend.mentions : undefined;
+    const entry = props.pendingProject?.leaderAgentId;
     edit({
       sticky: props.group ? targetAtSend.sticky : undefined,
       outgoing: [
@@ -810,10 +813,8 @@ function ComposerBody(
             ...(props.agentPicker === "project" && props.leader
               ? { expectedAgentId: props.leader }
               : {}),
-            ...(singleLeader(host) &&
-            isPendingMainChat(conversationId) &&
-            props.leader
-              ? { expectedLeaderId: props.leader }
+            ...(entry && (singleLeader(host) || props.agentPicker === "project")
+              ? { expectedLeaderId: entry }
               : {}),
             blocks: sent.blocks,
             mentions,
@@ -1352,6 +1353,7 @@ function ComposerBody(
                 current={props.leader}
                 leader={props.agentPicker === "leader"}
                 projectChat={props.agentPicker === "project"}
+                pendingProject={props.pendingProject}
                 disabled={
                   blocked() ||
                   switching() ||
@@ -1360,6 +1362,13 @@ function ComposerBody(
                 }
                 onSwitching={switching.set}
                 onChosen={(id) => {
+                  if (props.pendingProject)
+                    void edit({
+                      pendingAgentId:
+                        id === props.pendingProject.leaderAgentId
+                          ? undefined
+                          : id,
+                    });
                   if (props.agentPicker === "chat") rememberChatAgent(id);
                   editor.focus();
                 }}

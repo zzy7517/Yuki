@@ -149,7 +149,7 @@ export function projectRecipients(
  * A project's main chat before its first message: there is no chat yet, so the page that opens
  * on it, and the draft kept for it, go by this name (`project:<projectId>`; the address bar says
  * it as `?conversation=project%3A<id>`). The first message sent from it is addressed to the
- * project and makes the chat (`conversations.send` with `projectId` and `main`).
+ * project and makes the chat (`projectId` and `main`, with the chosen recipient if any).
  */
 const pendingMain = "project:";
 export const pendingMainChat = (projectId: string) => pendingMain + projectId;

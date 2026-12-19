@@ -481,7 +481,10 @@ export class Engine {
    * that `write` makes with the message. A project with no directory has nowhere a chat can
    * start (`project_has_no_directory`).
    */
-  #mainChat(projectId: string): {
+  #mainChat(
+    projectId: string,
+    recipient?: string,
+  ): {
     record: ConversationRecord;
     write: () => { id: string; made: boolean };
   } {
@@ -495,7 +498,15 @@ export class Engine {
         { projectId },
       );
     this.#projects.requirePrimary(project);
+    // #routeInProject checks the recipient's machine before writing.
+    if (
+      recipient !== undefined &&
+      recipient !== project.leaderAgentId &&
+      this.#agents.require(recipient).systemRole
+    )
+      throw new Refusal("unknown_agent", "Choose a project agent.");
     return this.#conversations.mainChat(projectId, {
+      recipient,
       project,
       directories: project.directories,
       agentOf: (id) => this.#agents.get(id),
@@ -923,7 +934,7 @@ export class Engine {
     const making =
       input.projectId === undefined
         ? undefined
-        : this.#mainChat(input.projectId);
+        : this.#mainChat(input.projectId, input.expectedAgentId);
     /** The main chat this message made, once the message stands: told of after the write, not inside it. */
     let madeChat: string | undefined;
     let conversation =
@@ -980,8 +991,8 @@ export class Engine {
       .map((one) => one.agentId);
     if (
       inProject &&
-      conversation.directAgentId &&
       input.expectedAgentId !== undefined &&
+      (conversation.directAgentId || making) &&
       input.expectedAgentId !== directRecipient(conversation)
     )
       throw new Refusal(

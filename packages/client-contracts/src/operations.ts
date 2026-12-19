@@ -99,6 +99,7 @@ export const OPERATION_ACTIONS = {
     "inventory",
     "resetContext",
     "ensureGlobalLeader",
+    "sendProjectMain",
     "switchProjectAgent",
     "switchGlobalLeader",
     "setGlobalLeader",

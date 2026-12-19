@@ -1836,6 +1836,113 @@ describe("one direct chat per project agent", () => {
     return conversation;
   };
 
+  it("sends the first main message once to the chosen agent without taking over their own chat", async () => {
+    const prompts: string[] = [];
+    world = await World.start({
+      runtimes: registryOf(
+        CLAUDE,
+        runtimeOf("codex", (turn) => {
+          prompts.push(turn.input);
+          turn.say("Done");
+        }),
+      ),
+    });
+    const ada = await world.agent("Ada");
+    const bob = await world.agent("Bob", "codex");
+    const project = await ledProject(world, ada.id);
+    const other = await open(project.id, bob.id);
+    const separate = await world.send({
+      conversationId: other.id,
+      text: "Private",
+    });
+    await world.settled(other.id, separate.replies[0]!.id, "done");
+    const send = () =>
+      world.call<ConversationResults["send"]>(
+        "conversations",
+        "sendProjectMain",
+        {
+          projectId: project.id,
+          main: true,
+          expectedLeaderId: ada.id,
+          expectedAgentId: bob.id,
+          clientId: "chosen-first",
+          text: "Start here",
+        },
+      );
+    const first = await send();
+    const id = first.message.conversationId;
+    world.client.wire.subscribe(`conversations.${id}`);
+    expect(first.replies.map((reply) => reply.agentId)).toEqual([bob.id]);
+    expect((await send()).message.id).toBe(first.message.id);
+    await world.settled(id, first.replies[0]!.id, "done");
+    expect(prompts).toHaveLength(2);
+    expect(prompts.at(-1)).toContain("Start here");
+    expect(prompts.at(-1)).not.toContain("Private");
+    expect(await world.session(id, bob.id)).not.toBe(
+      await world.session(other.id, bob.id),
+    );
+    expect(projectOf(world, project.id)).toMatchObject({
+      leaderAgentId: ada.id,
+      mainConversationId: id,
+    });
+    expect(await open(project.id, ada.id)).toMatchObject({
+      id,
+      isMain: true,
+      leaderId: bob.id,
+      directAgentId: bob.id,
+      projectEntryAgentId: ada.id,
+      ownContext: true,
+    });
+    expect((await open(project.id, bob.id)).id).toBe(other.id);
+    await world.call("conversations", "switchProjectAgent", {
+      conversationId: id,
+      previousAgentId: bob.id,
+      agentId: ada.id,
+    });
+    const next = await world.send({
+      conversationId: id,
+      text: "Continue",
+      expectedAgentId: ada.id,
+    });
+    expect(next.replies.map((reply) => reply.agentId)).toEqual([ada.id]);
+    await world.settled(id, next.replies[0]!.id, "done");
+    expect(
+      world
+        .timeline(id)
+        .filter((row) => row.author === "user")
+        .map((row) => row.text),
+    ).toEqual(["Start here", "Continue"]);
+  });
+
+  it("rejects a stale first recipient without creating or switching the main chat", async () => {
+    world = await World.start({ runtimes: registryOf(CLAUDE) });
+    const ada = await world.agent("Ada");
+    const bob = await world.agent("Bob");
+    const project = await ledProject(world, ada.id);
+    const send = (expectedAgentId: string, expectedLeaderId = ada.id) =>
+      world.call("conversations", "sendProjectMain", {
+        projectId: project.id,
+        main: true,
+        expectedLeaderId,
+        expectedAgentId,
+        text: "Only for Bob",
+        clientId: "stale-first",
+      });
+    await refused(send("gone"), "unknown_agent");
+    await refused(send(bob.id, bob.id), "leader_changed");
+    expect(projectOf(world, project.id)?.mainConversationId).toBeNull();
+    const { chatId, sent } = await toMain(world, project.id, "Other window");
+    await world.settled(chatId, sent.replies[0]!.id, "done");
+    await refused(send(bob.id), "leader_changed");
+    expect(summaryOf(world, chatId)?.directAgentId).toBe(ada.id);
+    expect(
+      world
+        .timeline(chatId)
+        .filter((row) => row.author === "user")
+        .map((row) => row.text),
+    ).toEqual(["Other window"]);
+  });
+
   it("hands a project chat to a fresh session once, without moving the project or another chat", async () => {
     const prompts: string[] = [];
     const runtimes = registryOf(
