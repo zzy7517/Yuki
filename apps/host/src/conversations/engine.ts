@@ -1917,21 +1917,13 @@ export class Engine {
     const agentId = reply.agentId;
     const agent = this.#agents.get(agentId);
     const trigger = this.#timeline.get(reply.replyToId ?? "");
-    let images: InputImage[] = [];
-    if (agent !== undefined && trigger !== undefined) {
-      const handing = await this.#files.handedTo(agent);
-      const files = filesOfRow(trigger);
-      if (handing.images && files.length > 0) {
-        const told = await this.#attachments.tell(
-          this.attachmentOwner(conversation),
-          files,
-          handing.onThisMachine,
-          { machineId: agent.machineId, images: handing.images },
-        );
-        images = [...told.images];
-      }
-    }
-    if (text.trim() === "" && images.length === 0) return false;
+    if (!agent || !trigger) return false;
+    const files = (await this.#filesFor(conversation, [trigger], agent)).get(
+      trigger.id,
+    );
+    const input = [text, ...(files?.lines ?? [])].join("\n");
+    const images = files?.images ?? [];
+    if (input.trim() === "" && images.length === 0) return false;
     const direct = isSoloChat(
       conversation,
       this.#projects.get(conversation.projectId),
@@ -1939,7 +1931,7 @@ export class Engine {
     );
     return await this.#sessions.enqueue(
       participant.sessionId,
-      text,
+      input,
       reply.id,
       {
         ...(direct ? { origin: USER_ORIGIN } : {}),
