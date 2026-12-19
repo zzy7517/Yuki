@@ -44,7 +44,6 @@ import { section, until } from "./world";
 import { reads } from "./sentence";
 import { anotherBuild, FENCE, repository, usual, yard } from "./sshyard";
 import { sha256Of } from "../src/ssh/node-runtime";
-import type { Hello } from "@yuki/remote/protocol";
 import { describe, expect, it } from "vitest";
 
 /** The build the host sends, as its build says of it. */

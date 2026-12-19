@@ -25,12 +25,7 @@
 import { SessionNotFoundError } from "@botiverse/oar";
 import type { RawEvent, Runtime } from "@botiverse/oar";
 import type { ScriptedTurn } from "@botiverse/oar/testing";
-import type {
-  ConversationResults,
-  ConversationSummary,
-  ProjectResults,
-  ProjectView,
-} from "@eta/client-contracts";
+import type { ProjectResults } from "@eta/client-contracts";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,7 +33,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { applyMigrations, loadMigrations, openDatabase } from "../src/db";
-import { section, until } from "./client";
+import { until } from "./client";
 import { toolsOf } from "./tools";
 import { World, refused, registryOf, runtimeOf } from "./world";
 
@@ -368,7 +363,7 @@ describe("what an agent's turn speaks for", () => {
   it("answers a request in its context in the project, main chat or none, and the chat is not told again afterwards", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
-    const { ada, bob, p, main } = await stage(world);
+    const { bob, main } = await stage(world);
     const q = await ledProject(world, bob.id, folder());
     const qMain = await toMain(world, q.id, "first words of Q");
     const side = await topic(world, q.id, "In Q");
@@ -421,7 +416,7 @@ describe("what an agent's turn speaks for", () => {
     const titles = titled(model.runtime);
     model.hooks.title = () => titles.title("TITLE FROM ANOTHER AGENTS REQUEST");
     world = await World.start({ runtimes: registryOf(titles.runtime) });
-    const { ada, bob, p, main } = await stage(world);
+    const { bob, main } = await stage(world);
     const q = await ledProject(world, bob.id, folder());
     const qMain = await toMain(world, q.id, "first words of Q");
     const before = summaryOf(world, qMain)?.name;
@@ -451,7 +446,7 @@ describe("what an agent's turn speaks for", () => {
   it("speaks for no chat in a project that has none, whatever chat the agent last worked in", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
-    const { ada, bob, main } = await stage(world);
+    const { bob, main } = await stage(world);
     const q = await ledProject(world, bob.id, folder());
     const first = await topic(world, q.id, "An old topic");
     await say(world, first.id, "warm up");
@@ -499,7 +494,7 @@ describe("what an agent's turn speaks for", () => {
     const model = brain();
     const flaky = losing(model.runtime);
     world = await World.start({ runtimes: registryOf(flaky.runtime) });
-    const ada = await world.agent("Ada");
+    await world.agent("Ada");
     const bob = await world.agent("Bob");
     const p = await ledProject(world, bob.id, folder());
     const a = await topic(world, p.id, "Topic A");
@@ -548,7 +543,7 @@ describe("what an agent's turn speaks for", () => {
   it("answers a request with a task of the project answered for, and with no other", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
-    const { ada, bob, p, main } = await stage(world);
+    const { ada, bob, main } = await stage(world);
     const q = await ledProject(world, bob.id, folder());
     const qMain = await toMain(world, q.id, "first words of Q");
     // Task #1 is Ada's, of another project.
@@ -582,7 +577,7 @@ describe("what an agent's turn speaks for", () => {
   it("does not hold the one who asked to a chain of answers that ended", async () => {
     const model = brain();
     world = await World.start({ runtimes: registryOf(model.runtime) });
-    const { ada, bob, p, main } = await stage(world);
+    const { bob, main } = await stage(world);
     const q = await ledProject(world, bob.id, folder());
     await toMain(world, q.id, "first words of Q");
     // The answer's words say CHAINON: the turn that handles it asks once more (a link of depth 1).
@@ -790,7 +785,7 @@ describe("a topic forked from a reply", () => {
       path: b,
     });
     const p = world.projects().find((one) => one.id === project.id)!;
-    const [dirA, dirB] = (p.directories ?? []).map((one) => one.id);
+    const [, dirB] = (p.directories ?? []).map((one) => one.id);
     await toMain(world, p.id, "ALPHA is the convention");
     const branch = (
       await world.legacyTopic(p.id, "Branch", undefined, [bob.id], true)

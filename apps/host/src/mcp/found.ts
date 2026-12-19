@@ -512,13 +512,19 @@ function serversOf(file: McpFile): Omit<Found, "key" | "from">[] {
       for (const [name, value] of rows) {
         if (tomlTable(value) === undefined || name === "") continue;
         const row = tomlTable(value)!;
+        const transport = text(row.transport);
+        const command = text(row.command);
+        const args = strings(row.args);
+        const env = table(row.env);
+        const url = text(row.url);
+        const headers = table(row.headers) ?? table(row.http_headers);
         const made = entry(text(row.name) ?? name, {
-          transport: text(row.transport),
-          command: text(row.command),
-          args: strings(row.args),
-          env: table(row.env),
-          url: text(row.url),
-          headers: table(row.headers) ?? table(row.http_headers),
+          ...(transport !== undefined ? { transport } : {}),
+          ...(command !== undefined ? { command } : {}),
+          ...(args !== undefined ? { args } : {}),
+          ...(env !== undefined ? { env } : {}),
+          ...(url !== undefined ? { url } : {}),
+          ...(headers !== undefined ? { headers } : {}),
         });
         if (made !== undefined) out.push(made);
       }
@@ -530,17 +536,23 @@ function serversOf(file: McpFile): Omit<Found, "key" | "from">[] {
       for (const [name, value] of Object.entries(tomlLike(doc.mcp))) {
         if (!isTable(value)) continue;
         const kind = text(value.type);
+        const transport = kind === "remote" ? "http" : kind;
+        const command = Array.isArray(value.command)
+          ? value.command[0]
+          : text(value.command);
+        const args = Array.isArray(value.command)
+          ? strings(value.command.slice(1))
+          : undefined;
+        const env = table(value.environment);
+        const url = text(value.url);
+        const headers = table(value.headers);
         const made = entry(name, {
-          transport: kind === "remote" ? "http" : kind,
-          command: Array.isArray(value.command)
-            ? value.command[0]
-            : text(value.command),
-          args: Array.isArray(value.command)
-            ? strings(value.command.slice(1))
-            : undefined,
-          env: table(value.environment),
-          url: text(value.url),
-          headers: table(value.headers),
+          ...(transport !== undefined ? { transport } : {}),
+          ...(command !== undefined ? { command } : {}),
+          ...(args !== undefined ? { args } : {}),
+          ...(env !== undefined ? { env } : {}),
+          ...(url !== undefined ? { url } : {}),
+          ...(headers !== undefined ? { headers } : {}),
         });
         if (made !== undefined) out.push(made);
       }
@@ -548,16 +560,22 @@ function serversOf(file: McpFile): Omit<Found, "key" | "from">[] {
     }
     for (const [name, value] of Object.entries(tomlLike(doc.mcpServers))) {
       if (!isTable(value)) continue;
+      const transport = text(value.type);
+      const command = text(value.command);
+      const args = strings(value.args);
+      const env = table(value.env);
+      // The Gemini CLI writes a streamable server's address as `httpUrl` and an SSE one's as `url`.
+      const url =
+        text(file.shape === "gemini" ? value.httpUrl : value.url) ??
+        text(value.url);
+      const headers = table(value.headers);
       const made = entry(name, {
-        transport: text(value.type),
-        command: text(value.command),
-        args: strings(value.args),
-        env: table(value.env),
-        // The Gemini CLI writes a streamable server's address as `httpUrl` and an SSE one's as `url`.
-        url:
-          text(file.shape === "gemini" ? value.httpUrl : value.url) ??
-          text(value.url),
-        headers: table(value.headers),
+        ...(transport !== undefined ? { transport } : {}),
+        ...(command !== undefined ? { command } : {}),
+        ...(args !== undefined ? { args } : {}),
+        ...(env !== undefined ? { env } : {}),
+        ...(url !== undefined ? { url } : {}),
+        ...(headers !== undefined ? { headers } : {}),
       });
       if (made !== undefined) out.push(made);
     }

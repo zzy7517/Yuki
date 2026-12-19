@@ -3,6 +3,7 @@ import type { RawEvent } from "@botiverse/oar";
 function object(value: unknown): Record<string, unknown> | undefined {
   if (value !== null && typeof value === "object" && !Array.isArray(value))
     return value as Record<string, unknown>;
+  return undefined;
 }
 
 /** Only native metadata for the root session. Codex can broadcast other threads' names. */

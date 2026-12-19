@@ -26,7 +26,7 @@ import type {
   SkillRuntimeRoot,
 } from "@eta/client-contracts";
 import { lstatSync, readFileSync, readlinkSync } from "node:fs";
-import { mkdir, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdir, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { copyFolder } from "./files";
 import { dirname, join, resolve } from "node:path";
 
