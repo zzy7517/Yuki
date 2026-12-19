@@ -187,7 +187,7 @@ export function projectCursorModels(
 ): ModelEntry[] {
   return collapseCursorModels(raw).map((model) => ({
     id: model.id,
-    displayName: model.name === model.id ? undefined : model.name,
+    ...(model.name === model.id ? {} : { displayName: model.name }),
     ...(model.default === true ? { default: true as const } : {}),
     ...(model.efforts.length > 0 ? { effortLevels: model.efforts } : {}),
     ...(model.defaultEffort !== undefined

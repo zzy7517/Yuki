@@ -42,7 +42,6 @@ import type {
   UserQuestionAnswer,
 } from "@botiverse/oar";
 import type {
-  AttachmentView,
   ChatAnswer,
   ChatAsk,
   InboxResponse,
@@ -1282,6 +1281,7 @@ export class Engine {
       !this.#scheduleOf(reply)?.reported(reply)
     )
       return running;
+    return;
   }
 
   /** A queued input or a scheduler may still own the reply. Apply the
