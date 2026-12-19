@@ -1,3 +1,4 @@
+import { storedPalette } from "../../src/app/appearance-preferences";
 import type {
   BoardTaskDetail,
   WorkspaceDiffView,
@@ -7,7 +8,6 @@ import { WireError } from "@eta/client-contracts/wire";
 import { hasWorkspaceDrafts } from "../../src/pages/chat/workspace-state";
 import { Button } from "../../src/ui";
 import { Conversation } from "../../src/pages/chat/conversation";
-import { Skin } from "../../src/components/window-style";
 import type { PaletteId } from "../../src/components/palettes";
 import { Screen, Palette, palette, type Layout } from "../../src/components";
 import {
@@ -742,48 +742,44 @@ function Fixture(props: {
     <Host.Provider value={host}>
       <Screen.Provider value={layout}>
         <Palette.Provider value={() => palette(colorScheme(), props.skin)}>
-          <Skin.Provider value={() => props.skin}>
-            <View style={{ flex: 1 }}>
-              <If when={!props.capture}>
-                <View style={{ flexDirection: "row", gap: 8, padding: 4 }}>
-                  <Text
-                    style={{ flex: 1 }}
-                  >{`Sent: ${sent().join(", ")}`}</Text>
-                  <If when={scenario === "home"}>
-                    <Button
-                      label="Check restart"
-                      onPress={() =>
-                        canRestart.set(
-                          hasWorkspaceDrafts(host) ? "Blocked" : "Ready",
-                        )
-                      }
-                    />
-                    <Text>{canRestart()}</Text>
-                  </If>
-                </View>
-              </If>
-              <If
-                when={chat}
-                else={
-                  <TaskDetail
-                    id="t2"
-                    layout={layout()}
-                    onClose={noop}
-                    onTask={noop}
+          <View style={{ flex: 1 }}>
+            <If when={!props.capture}>
+              <View style={{ flexDirection: "row", gap: 8, padding: 4 }}>
+                <Text style={{ flex: 1 }}>{`Sent: ${sent().join(", ")}`}</Text>
+                <If when={scenario === "home"}>
+                  <Button
+                    label="Check restart"
+                    onPress={() =>
+                      canRestart.set(
+                        hasWorkspaceDrafts(host) ? "Blocked" : "Ready",
+                      )
+                    }
                   />
-                }
-              >
-                <Conversation
-                  id="execution"
+                  <Text>{canRestart()}</Text>
+                </If>
+              </View>
+            </If>
+            <If
+              when={chat}
+              else={
+                <TaskDetail
+                  id="t2"
                   layout={layout()}
+                  onClose={noop}
                   onTask={noop}
-                  onRelatedTask={noop}
-                  onAccessLost={noop}
-                  onCloseTask={noop}
                 />
-              </If>
-            </View>
-          </Skin.Provider>
+              }
+            >
+              <Conversation
+                id="execution"
+                layout={layout()}
+                onTask={noop}
+                onRelatedTask={noop}
+                onAccessLost={noop}
+                onCloseTask={noop}
+              />
+            </If>
+          </View>
         </Palette.Provider>
       </Screen.Provider>
     </Host.Provider>
@@ -794,9 +790,9 @@ async function startFixture() {
   const url = new URLSearchParams(UrlScheme.url()?.split("?")[1] ?? "");
   const scenario =
     url.get("scenario") ?? (await Storage.getItem("scenario")) ?? "changes";
-  const skin = (url.get("skin") ??
-    (await Storage.getItem("skin")) ??
-    "default") as PaletteId;
+  const skin = storedPalette(
+    url.get("skin") ?? (await Storage.getItem("skin")),
+  );
   mount(() => (
     <Fixture scenario={scenario} skin={skin} capture={url.has("capture")} />
   ));

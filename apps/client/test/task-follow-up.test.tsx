@@ -24,13 +24,13 @@ function check(app: App, end: number) {
   expect(app.shows("text:Closing.")).toBe(false);
 }
 
-for (const skin of ["default", "win98", "xp"]) {
+for (const mode of ["light", "dark"] as const) {
   for (const width of [1200, 390]) {
-    test(`task follow-ups preserve the original report across a shrinking page (${skin}, ${width})`, async () => {
+    test(`task follow-ups preserve the original report across a shrinking page (${mode}, ${width})`, async () => {
       const options = {
         width,
         height: 1450,
-        urlScheme: "eta://fixture/" + skin,
+        colorScheme: mode,
       };
       const app = await open(fixture, options);
       await app.waitFor("text:" + report);

@@ -19,10 +19,10 @@ import {
   control,
   icon,
   opacity,
+  radius,
   space,
   weight,
 } from "../../../components/tokens";
-import { corner, Skin } from "../../../components/window-style";
 import { uiText, useText } from "../../../i18n";
 import {
   ActionItem,
@@ -56,7 +56,6 @@ function FaceBox(props: {
   children?: JSX.Element;
 }) {
   const c = colors();
-  const skin = Skin();
   return (
     <View
       testID={props.testID}
@@ -69,7 +68,7 @@ function FaceBox(props: {
         justifyContent: "center",
         borderWidth: border.hair,
         borderColor: props.lit ? c().ink : c().strong,
-        borderRadius: corner(skin(), "sm"),
+        borderRadius: radius.sm,
         backgroundColor: props.lit ? c().selected : undefined,
         opacity: props.lit ? 1 : opacity.disabled,
       }}
@@ -253,7 +252,6 @@ export function BringInMenu(props: {
   onBring: (agents: string[] | undefined) => void;
 }) {
   const c = colors();
-  const skin = Skin();
   const text = useText();
   const open = signal(false);
   const ticked = signal(new Set<string>());
@@ -342,7 +340,7 @@ export function BringInMenu(props: {
             gap: space[4],
             borderWidth: border.hair,
             borderColor: c().strong,
-            borderRadius: corner(skin(), "md"),
+            borderRadius: radius.md,
             opacity: props.disabled ? opacity.disabled : undefined,
             cursor: props.disabled ? "default" : "pointer",
             ...hoverFade(),

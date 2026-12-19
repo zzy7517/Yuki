@@ -9,6 +9,7 @@ import {
   ActionItem,
   colors,
   focusRing,
+  Icon,
   Label,
   PaneHandle,
   row,
@@ -44,8 +45,6 @@ import {
 } from "../ui/desktop-frame";
 import { InboxSection } from "./inbox-section";
 import { ChatList } from "./chat-list";
-import { classic, classicEdge, Skin } from "../components/window-style";
-import { NavIcon } from "./explorer";
 import { RailButton } from "./rail-controls";
 import { YukiMark } from "./yuki-mark";
 
@@ -101,24 +100,11 @@ export function NavItem(props: {
     "NavItem",
     "apps/client/src/navigation/sidebar.tsx",
   );
-  const skin = Skin();
-  const tree = () => wide() && classic(skin());
   const wide = () => props.layout === "desktop";
   const phone = () => props.layout === "phone";
   /** How many are unread behind this destination, past the cap the way the badge writes it
    * (`99+`); the count's digits roll to a new one in place (`RollingNumber`). */
   const counting = () => props.count ?? 0;
-  /** What the row keeps to the left of its content, the chosen row's edge taken out of it
-   * (`chosenEdge`). */
-  const inset = () =>
-    tree()
-      ? space[8]
-      : props.flush
-        ? space[16]
-        : props.compact
-          ? space[12]
-          : space[8];
-  const modernWide = () => wide() && !tree();
   return (
     <View
       {...picker}
@@ -135,52 +121,35 @@ export function NavItem(props: {
         backgroundColor:
           props.selected && !phone()
             ? c().selected
-            : modernWide()
+            : wide()
               ? c().selectedSoft
               : c().selected,
       }}
-      focusVisibleStyle={focusRing(c(), modernWide() ? "inset" : "ring")}
+      focusVisibleStyle={focusRing(c(), wide() ? "inset" : "ring")}
       style={{
         ...(wide() ? row : { alignItems: "center", justifyContent: "center" }),
-        height: tree()
-          ? itemHeight.wide
-          : wide()
-            ? props.compact
-              ? (props.compactHeight ?? space[32])
-              : props.flush
-                ? space[32]
-                : itemHeight.wide
-            : phone()
-              ? itemHeight.phone
-              : itemHeight.rail,
-        width:
-          tree() || modernWide()
-            ? undefined
-            : phone()
-              ? phoneItemWidth
-              : "100%",
+        height: wide()
+          ? props.compact
+            ? (props.compactHeight ?? space[32])
+            : props.flush
+              ? space[32]
+              : itemHeight.wide
+          : phone()
+            ? itemHeight.phone
+            : itemHeight.rail,
+        width: wide() ? undefined : phone() ? phoneItemWidth : "100%",
         flexShrink: 0,
-        // Modern desktop sidebar uses Tone UI inset rounded rows (`marginHorizontal: 8` +
-        // `paddingHorizontal: 8` = 16px left & right guides). Classic tree and mobile keep theirs.
-        ...(modernWide()
+        // Desktop sidebar uses Tone UI inset rounded rows (`marginHorizontal: 8` +
+        // `paddingHorizontal: 8` = 16px left & right guides).
+        ...(wide()
           ? {
               marginHorizontal: space[8],
               paddingHorizontal: space[8],
               borderRadius: radius.md,
               ...hoverFade(),
             }
-          : wide()
-            ? { paddingRight: inset(), paddingLeft: inset() }
-            : { paddingHorizontal: 0 }),
-        ...(tree()
-          ? {
-              marginHorizontal: space[8],
-              ...(props.selected
-                ? classicEdge(true)
-                : { borderWidth: border.hair, borderColor: "transparent" }),
-            }
-          : {}),
-        gap: tree() ? space[8] : wide() ? space[8] : space[4],
+          : { paddingHorizontal: 0 }),
+        gap: wide() ? space[8] : space[4],
         backgroundColor:
           props.selected && !phone() ? c().selected : "transparent",
         cursor: "pointer",
@@ -189,7 +158,7 @@ export function NavItem(props: {
       <If
         when={props.dot}
         else={
-          <NavIcon
+          <Icon
             name={props.item[2]}
             size={
               wide()
@@ -209,7 +178,7 @@ export function NavItem(props: {
           style={{ position: "relative" }}
           testID={`sidebar-nav-dot-${props.item[0]}`}
         >
-          <NavIcon
+          <Icon
             name={props.item[2]}
             size={
               wide()
@@ -234,7 +203,7 @@ export function NavItem(props: {
         tone={props.selected ? "ink" : wide() ? "mutedInk" : "muted"}
         weight={
           props.selected
-            ? tree() || phone()
+            ? phone()
               ? weight.strong
               : weight.medium
             : weight.regular
@@ -247,21 +216,17 @@ export function NavItem(props: {
           on the brand (`ui/badge.tsx`). */}
       <If when={counting() > 0}>
         <If
-          when={wide() && !tree()}
+          when={wide()}
           else={
             <UnreadPill
               testID={`sidebar-nav-count-${props.item[0]}`}
               count={counting()}
               roll
-              style={
-                tree()
-                  ? undefined
-                  : {
-                      position: "absolute",
-                      top: phone() ? space[8] : space[4],
-                      left: phone() ? "56%" : "62%",
-                    }
-              }
+              style={{
+                position: "absolute",
+                top: phone() ? space[8] : space[4],
+                left: phone() ? "56%" : "62%",
+              }}
             />
           }
         >
@@ -300,8 +265,6 @@ export function DesktopSidebar(
   props: Navigation &
     Omit<ChatListProps, "layout"> & {
       collapsed: boolean;
-      /** A small window should not inherit a much wider desktop's saved width. */
-      fixedWidth?: number;
       onToggle: () => void;
       /** The task open on the task page, so its inbox row stays highlighted. */
       taskId: string;
@@ -314,15 +277,14 @@ export function DesktopSidebar(
   const host = useHost();
   /** An update to bring, as the last check said: the mark on the way to Settings. */
   const updateWaiting = () => host.upgradeCheck()?.available === true;
-  const skin = Skin();
   const chrome = WindowChrome();
-  const sidebarWidth = () => props.fixedWidth ?? paneWidth("sidebar");
+  const sidebarWidth = () => paneWidth("sidebar");
   const leader = () => host.can("conversations.ensureGlobalLeader");
   // Keep the pinned chat near the upper third by varying the real controls,
   // never by leaving a blank spacer above it. The native title bar already
   // provides part of that height on macOS.
   const extra = () => {
-    if (!leader() || classic(skin())) return 0;
+    if (!leader()) return 0;
     const available = windowSize().height - chrome().topInset;
     return Math.max(
       -space[4],
@@ -381,7 +343,7 @@ export function DesktopSidebar(
       role="region"
       focusable
       accessibilityLabel={uiText("sidebarLabel")}
-      {...chromeBackdrop(skin())}
+      {...chromeBackdrop()}
       ref={(node) => {
         sidebarNode = node;
       }}
@@ -393,72 +355,70 @@ export function DesktopSidebar(
         flexShrink: 0,
         borderRightWidth: 1,
         borderColor: c().border,
-        backgroundColor: chromeSurface(skin(), c()),
+        backgroundColor: chromeSurface(c()),
       }}
     >
-      <If when={!classic(skin())}>
-        <If when={chrome().topInset > 0}>
-          <View
-            testID="sidebar-traffic-lights"
-            desktop={{ windowDrag: true }}
-            style={{ height: chrome().topInset, flexShrink: 0 }}
+      <If when={chrome().topInset > 0}>
+        <View
+          testID="sidebar-traffic-lights"
+          desktop={{ windowDrag: true }}
+          style={{ height: chrome().topInset, flexShrink: 0 }}
+        />
+      </If>
+      <View
+        desktop={chrome().drag ? { windowDrag: true } : undefined}
+        style={{
+          ...row,
+          justifyContent: props.collapsed ? "center" : "space-between",
+          height: space[40] + extra(),
+          paddingHorizontal: props.collapsed ? space[4] : space[16],
+          flexShrink: 0,
+        }}
+      >
+        <If when={props.collapsed}>
+          <RailButton
+            label={text("expandSidebar")}
+            icon="sidebar"
+            size={control.md}
+            iconSize={icon.md}
+            expanded={false}
+            attach={attachToggle}
+            onPress={toggleSidebar}
           />
         </If>
-        <View
-          desktop={chrome().drag ? { windowDrag: true } : undefined}
-          style={{
-            ...row,
-            justifyContent: props.collapsed ? "center" : "space-between",
-            height: space[40] + extra(),
-            paddingHorizontal: props.collapsed ? space[4] : space[16],
-            flexShrink: 0,
-          }}
-        >
-          <If when={props.collapsed}>
+        <If when={!props.collapsed}>
+          <View
+            style={{
+              ...row,
+              width: "100%",
+              justifyContent: "space-between",
+            }}
+          >
+            {/* Yuki's own wordmark (DESIGN §17): its mark and the name as it is written, not a
+                small-caps shout. */}
+            <View
+              accessibilityLabel={PRODUCT}
+              style={{ ...row, alignItems: "center", gap: space[8] }}
+            >
+              <YukiMark size={markSize} testID="sidebar-mark" />
+              <Label variant="subtitle" weight={weight.strong} tone="ink">
+                {PRODUCT}
+              </Label>
+            </View>
             <RailButton
-              label={text("expandSidebar")}
+              label={text("collapseSidebar")}
               icon="sidebar"
               size={control.md}
               iconSize={icon.md}
-              expanded={false}
+              iconTestID="sidebar-collapse-icon"
+              expanded
+              style={{ marginRight: collapseButtonRightInset }}
               attach={attachToggle}
               onPress={toggleSidebar}
             />
-          </If>
-          <If when={!props.collapsed}>
-            <View
-              style={{
-                ...row,
-                width: "100%",
-                justifyContent: "space-between",
-              }}
-            >
-              {/* Yuki's own wordmark (DESIGN §17): its mark and the name as it is written, not a
-                small-caps shout. */}
-              <View
-                accessibilityLabel={PRODUCT}
-                style={{ ...row, alignItems: "center", gap: space[8] }}
-              >
-                <YukiMark size={markSize} testID="sidebar-mark" />
-                <Label variant="subtitle" weight={weight.strong} tone="ink">
-                  {PRODUCT}
-                </Label>
-              </View>
-              <RailButton
-                label={text("collapseSidebar")}
-                icon="sidebar"
-                size={control.md}
-                iconSize={icon.md}
-                iconTestID="sidebar-collapse-icon"
-                expanded
-                style={{ marginRight: collapseButtonRightInset }}
-                attach={attachToggle}
-                onPress={toggleSidebar}
-              />
-            </View>
-          </If>
-        </View>
-      </If>
+          </View>
+        </If>
+      </View>
       <View
         web={{ element: "nav" }}
         style={{
@@ -466,15 +426,15 @@ export function DesktopSidebar(
           // in it has anything to give (`chatListLeast`).
           flexShrink: props.collapsed ? 0 : 1,
           // The sections are one group with one line under it, over the chat list: no line
-          // between one section and the next (DESIGN §11). A classic window's tree has none.
-          borderBottomWidth: props.collapsed || !classic(skin()) ? 1 : 0,
+          // between one section and the next (DESIGN §11).
+          borderBottomWidth: 1,
           borderColor: c().border,
           ...(props.collapsed
             ? { alignItems: "center", paddingVertical: space[8], gap: space[4] }
             : {
                 minHeight: 0,
                 paddingVertical: space[4],
-                gap: classic(skin()) ? 0 : space[2],
+                gap: space[2],
               }),
         }}
       >
@@ -562,16 +522,12 @@ export function DesktopSidebar(
         when={props.collapsed}
         else={
           <View
-            style={
-              classic(skin())
-                ? { flexShrink: 0 }
-                : {
-                    flexShrink: 0,
-                    paddingVertical: space[4],
-                    borderTopWidth: 1,
-                    borderColor: c().border,
-                  }
-            }
+            style={{
+              flexShrink: 0,
+              paddingVertical: space[4],
+              borderTopWidth: 1,
+              borderColor: c().border,
+            }}
           >
             <NavItem
               item={["settings", "settings", "settings"]}
@@ -603,7 +559,7 @@ export function DesktopSidebar(
           />
         </View>
       </If>
-      <If when={!props.collapsed && !props.fixedWidth}>
+      <If when={!props.collapsed}>
         <PaneHandle pane="sidebar" />
       </If>
       <If when={inboxMenu()}>

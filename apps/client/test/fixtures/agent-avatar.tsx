@@ -1,9 +1,8 @@
 import type { AgentView } from "@eta/client-contracts";
-import { mount, signal, Storage, Text, View } from "nsh";
+import { colorScheme, mount, signal, Storage, Text, View } from "nsh";
 import { Button, Palette, palette, Screen } from "../../src/components";
 import { AgentFace } from "../../src/components/agent-face";
 import { ToastStack } from "../../src/components/toast";
-import { WindowTheme } from "../../src/components/window-style";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 import { createHost, Host } from "../../src/services/host";
 
@@ -12,7 +11,6 @@ function Fixture(props: {
   save: string;
   phone: boolean;
   runtime: string;
-  skin: "default" | "win98" | "xp";
 }) {
   const host = createHost();
   const sent = signal<string[]>([]);
@@ -69,36 +67,31 @@ function Fixture(props: {
   return (
     <Host.Provider value={host}>
       <Screen.Provider value={() => (props.phone ? "phone" : "desktop")}>
-        <Palette.Provider value={() => palette("light", props.skin)}>
-          <WindowTheme
-            paletteId={() => props.skin}
-            fonts={() => ({ interface: "", mono: "" })}
-          >
-            <View style={{ flex: 1 }}>
-              <Text>{`Sent: ${sent().join(" ")}`}</Text>
-              <Text>{`Kept: ${agent().avatarSeeds.join(" ")}`}</Text>
-              <ToastStack phone={() => props.phone} />
-              <If
-                when={editing()}
-                else={
-                  <View>
-                    <AgentFace id="a1" testID="saved-face" />
-                    <Button label="Reopen" onPress={() => editing.set(true)} />
-                    <Button
-                      label="Switch runtime"
-                      onPress={() => put({ ...agent(), runtime: "vibe" })}
-                    />
-                  </View>
-                }
-              >
-                <AgentEditor
-                  id="a1"
-                  phone={props.phone}
-                  onClose={() => editing.set(false)}
-                />
-              </If>
-            </View>
-          </WindowTheme>
+        <Palette.Provider value={() => palette(colorScheme())}>
+          <View style={{ flex: 1 }}>
+            <Text>{`Sent: ${sent().join(" ")}`}</Text>
+            <Text>{`Kept: ${agent().avatarSeeds.join(" ")}`}</Text>
+            <ToastStack phone={() => props.phone} />
+            <If
+              when={editing()}
+              else={
+                <View>
+                  <AgentFace id="a1" testID="saved-face" />
+                  <Button label="Reopen" onPress={() => editing.set(true)} />
+                  <Button
+                    label="Switch runtime"
+                    onPress={() => put({ ...agent(), runtime: "vibe" })}
+                  />
+                </View>
+              }
+            >
+              <AgentEditor
+                id="a1"
+                phone={props.phone}
+                onClose={() => editing.set(false)}
+              />
+            </If>
+          </View>
         </Palette.Provider>
       </Screen.Provider>
     </Host.Provider>
@@ -111,15 +104,13 @@ void Promise.all([
   Storage.getItem("save"),
   Storage.getItem("phone"),
   Storage.getItem("runtime"),
-  Storage.getItem("skin"),
-]).then(([seeds, save, phone, runtime, skin]) =>
+]).then(([seeds, save, phone, runtime]) =>
   mount(() => (
     <Fixture
       seeds={seeds ? JSON.parse(seeds) : []}
       save={save ?? "ok"}
       phone={phone === "1"}
       runtime={runtime ?? "acp.custom"}
-      skin={skin === "win98" || skin === "xp" ? skin : "default"}
     />
   )),
 );

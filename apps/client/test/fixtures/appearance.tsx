@@ -1,5 +1,6 @@
 import { colorScheme, mount, Storage, Text, View } from "nsh";
 import { createAppearancePreferences } from "../../src/app/appearance-preferences";
+import { Fonts } from "../../src/components/theme";
 import { NotificationHost } from "../../src/components/notifications";
 import { Appearance } from "../../src/pages/settings/appearance";
 import { createHost, Host } from "../../src/services/host";
@@ -29,20 +30,23 @@ function Fixture(props: { phone: boolean }) {
       <PictureModes.Provider value={createPictureMode()}>
         <View style={{ flex: 1 }}>
           <Text>{`Chosen: ${prefs.theme()} ${prefs.paletteId()}`}</Text>
+          <Text>{`Preferences: ${prefs.chatWidth()} ${prefs.chatRail()}`}</Text>
           <Text>{`Scheme: ${colorScheme()}`}</Text>
           <View style={{ width: props.phone ? 390 : 544, flex: 1 }}>
-            <Appearance
-              phone={props.phone}
-              theme={prefs.theme()}
-              onTheme={prefs.changeTheme}
-              paletteId={prefs.paletteId()}
-              onPalette={prefs.changePalette}
-              chatWidth={prefs.chatWidth()}
-              onChatWidth={prefs.changeChatWidth}
-              chatRail={prefs.chatRail()}
-              onChatRail={prefs.changeChatRail}
-              onFonts={prefs.changeFonts}
-            />
+            <Fonts.Provider value={prefs.fonts}>
+              <Appearance
+                phone={props.phone}
+                theme={prefs.theme()}
+                onTheme={prefs.changeTheme}
+                paletteId={prefs.paletteId()}
+                onPalette={prefs.changePalette}
+                chatWidth={prefs.chatWidth()}
+                onChatWidth={prefs.changeChatWidth}
+                chatRail={prefs.chatRail()}
+                onChatRail={prefs.changeChatRail}
+                onFonts={prefs.changeFonts}
+              />
+            </Fonts.Provider>
           </View>
         </View>
         <NotificationHost />

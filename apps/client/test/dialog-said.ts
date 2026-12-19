@@ -22,11 +22,7 @@ export function addedTexts(app: Readable, page: readonly string[]): string[] {
 }
 
 /**
- * What a dialog says and offers to press, without the order a skin draws it in. A classic
- * window (XP, Windows 98) puts its title and its Close button first; the default header comes
- * last. So the list is sorted, and holds every text the dialog adds to the page and every node
- * of its tree with its state: a skin that changes a word, a choice, or whether one can be
- * pressed is caught by comparing two of these.
+ * Compare the dialog's text, controls and their states independently of drawing order.
  *
  * `page` is what the app showed before the dialog was opened. One dialog is to be open, or
  * `dialog` names the one asked for among a few (`role:dialog >> nth=1`).

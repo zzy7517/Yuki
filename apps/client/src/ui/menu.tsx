@@ -1,4 +1,3 @@
-import { corner, Skin } from "../components/window-style";
 import type { JSX, ViewStyle } from "nsh";
 import type { IconName } from "../components/icons";
 import type { light } from "../components/theme";
@@ -17,7 +16,14 @@ import {
   useMenu,
 } from "../components/menu";
 import { colors, focusRing, grow, row, Screen } from "../components/theme";
-import { control, icon, opacity, space, weight } from "../components/tokens";
+import {
+  control,
+  icon,
+  opacity,
+  radius,
+  space,
+  weight,
+} from "../components/tokens";
 import { useText } from "../i18n";
 import { Button } from "./button";
 import { Icon, Label } from "./text";
@@ -64,7 +70,6 @@ export function ActionMenu(props: {
   children?: JSX.Element;
 }) {
   const c = colors();
-  const skin = Skin();
   const picker = pickerTarget("ActionMenu", "apps/client/src/ui/menu.tsx");
   const text = useText();
   const open = signal(false);
@@ -141,7 +146,7 @@ export function ActionMenu(props: {
             opacity: props.disabled ? opacity.disabled : undefined,
             borderWidth: value() ? 1 : 0,
             borderColor: c().strong,
-            borderRadius: corner(skin(), "md"),
+            borderRadius: radius.md,
             ...(pressed()
               ? {
                   outlineWidth: 1,

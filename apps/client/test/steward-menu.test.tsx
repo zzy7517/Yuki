@@ -1,51 +1,36 @@
-import type { PaletteId } from "../src/components/palettes";
 import { expect, open, test } from "nsh/test";
 import { palette } from "../src/components/theme";
 
 const fixture = "./fixtures/steward-menu.tsx";
 const rgba = (hex: string) => `${hex.toLowerCase()}ff`;
 
-for (const paletteId of [
-  "default",
-  "xp",
-  "win98",
-] as const satisfies readonly PaletteId[])
-  for (const scheme of ["light", "dark"] as const)
-    test(`steward picker hovers without fill and shifts label from muted to ink (${paletteId}/${scheme})`, async () => {
-      const c = palette(scheme, paletteId);
-      const app = await open(fixture, {
-        platform: "macos",
-        width: 1280,
-        height: 800,
-        locale: "en-US",
-        colorScheme: scheme,
-        storage: { palette: paletteId },
-      });
-      await app.waitFor("label:Steward");
-
-      expect(
-        app.viewStyle("label:Steward")?.backgroundColor ?? null,
-      ).toBeNull();
-      expect(app.spanStyle("label:Steward >> text:Ada").color).toBe(
-        rgba(c.muted),
-      );
-
-      await app.hover("label:Steward");
-      expect(
-        app.viewStyle("label:Steward")?.backgroundColor ?? null,
-      ).toBeNull();
-      expect(app.spanStyle("label:Steward >> text:Ada").color).toBe(
-        rgba(c.ink),
-      );
-
-      await app.hover("text:Website redesign");
-      expect(
-        app.viewStyle("label:Steward")?.backgroundColor ?? null,
-      ).toBeNull();
-      expect(app.spanStyle("label:Steward >> text:Ada").color).toBe(
-        rgba(c.muted),
-      );
+for (const scheme of ["light", "dark"] as const)
+  test(`steward picker hovers without fill and shifts label from muted to ink (${scheme})`, async () => {
+    const c = palette(scheme);
+    const app = await open(fixture, {
+      platform: "macos",
+      width: 1280,
+      height: 800,
+      locale: "en-US",
+      colorScheme: scheme,
     });
+    await app.waitFor("label:Steward");
+
+    expect(app.viewStyle("label:Steward")?.backgroundColor ?? null).toBeNull();
+    expect(app.spanStyle("label:Steward >> text:Ada").color).toBe(
+      rgba(c.muted),
+    );
+
+    await app.hover("label:Steward");
+    expect(app.viewStyle("label:Steward")?.backgroundColor ?? null).toBeNull();
+    expect(app.spanStyle("label:Steward >> text:Ada").color).toBe(rgba(c.ink));
+
+    await app.hover("text:Website redesign");
+    expect(app.viewStyle("label:Steward")?.backgroundColor ?? null).toBeNull();
+    expect(app.spanStyle("label:Steward >> text:Ada").color).toBe(
+      rgba(c.muted),
+    );
+  });
 
 test("steward picker opens, switches steward, stays visible with no steward, and omits saving/saved indicators", async () => {
   const c = palette("light", "default");

@@ -11,8 +11,13 @@
 import { View } from "nsh";
 import { colors, focusRing, Label, row } from "../../components";
 import { hoverFade } from "../../components/motion";
-import { border, opacity, space, weight } from "../../components/tokens";
-import { corner, Skin } from "../../components/window-style";
+import {
+  border,
+  opacity,
+  radius,
+  space,
+  weight,
+} from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import {
   exactTokens,
@@ -173,7 +178,6 @@ export function UsageDailyChart(props: {
   onSelectDay: (day: string | null) => void;
 }) {
   const c = colors();
-  const skin = Skin();
   const maxVal = () => {
     let m = 0;
     for (const p of props.series) {
@@ -367,8 +371,8 @@ export function UsageDailyChart(props: {
                         width: "100%",
                         maxWidth: chartMaxBarWidth,
                         overflow: "hidden",
-                        borderTopLeftRadius: corner(skin(), "sm"),
-                        borderTopRightRadius: corner(skin(), "sm"),
+                        borderTopLeftRadius: radius.sm,
+                        borderTopRightRadius: radius.sm,
                       }}
                     >
                       <Each of={stacked()} key={(s) => s.key}>

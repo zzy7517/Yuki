@@ -11,9 +11,8 @@ import type {
 import type { Page } from "../../src/navigation/routes";
 import { colorScheme, mount, signal, Storage, UrlScheme, View } from "nsh";
 import { storedPalette } from "../../src/app/appearance-preferences";
-import { Label, Palette, palette, row } from "../../src/components";
+import { Label, Fonts, Palette, palette, row } from "../../src/components";
 import { NotificationHost } from "../../src/components/notifications";
-import { WindowTheme } from "../../src/components/window-style";
 import { DesktopSidebar } from "../../src/navigation/sidebar";
 import { Pending } from "../../src/pages/chat/pending";
 import { createHost, Host } from "../../src/services/host";
@@ -243,7 +242,7 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
     const c = () => palette(colorScheme(), paletteId());
     return (
       <Palette.Provider value={c}>
-        <WindowTheme paletteId={paletteId} fonts={fonts}>
+        <Fonts.Provider value={fonts}>
           <Host.Provider value={host}>
             <View style={{ ...row, flex: 1, alignItems: "stretch" }}>
               <DesktopSidebar
@@ -282,7 +281,7 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
             </View>
             <NotificationHost />
           </Host.Provider>
-        </WindowTheme>
+        </Fonts.Provider>
       </Palette.Provider>
     );
   }

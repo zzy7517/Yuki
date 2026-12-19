@@ -7,8 +7,7 @@ import { cleanup, computed, type JSX, Scroll, signal, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import { touchScreen } from "../../components/menu";
 import { StatusDot } from "../../components/status-dot";
-import { control, space, weight } from "../../components/tokens";
-import { corner, Skin } from "../../components/window-style";
+import { control, radius, space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { Disclosure } from "../../ui/disclosure";
@@ -147,7 +146,6 @@ export function ContextTray(props: {
 
 function SourceList(props: { report: ContextBreakdown }) {
   const c = colors();
-  const skin = Skin();
   const filter = signal<Filter>("all");
   const rows = computed(() =>
     props.report.categories.map((category, index) => ({
@@ -195,7 +193,7 @@ function SourceList(props: { report: ContextBreakdown }) {
           ...row,
           height: space[8],
           backgroundColor: c().border,
-          borderRadius: corner(skin(), "sm"),
+          borderRadius: radius.sm,
           overflow: "hidden",
         }}
       >

@@ -1,37 +1,35 @@
 import { expect, open, test } from "nsh/test";
-import { paletteIds } from "../src/components/palettes";
+import { testThemes, themeStorage } from "./theme-storage";
 import { addedTexts, saidInDialog } from "./dialog-said";
 
 // A skin changes how the Skills pane looks, never what it says (docs/DESIGN.md §3): every
-// built-in skin lists the same skills with the same marks, opens a skill's dialog with the
+// theme lists the same skills with the same marks, opens a skill's dialog with the
 // same words and the same choices to press, shows the same under the pointer, says who
 // already reads what the agents have of their own, opens the same picker, and opens the two
-// dialogs that add with the same in them. Every skin in `paletteIds` is exercised, so
+// dialogs that add with the same in them. Every skin in `testThemes` is exercised, so
 // another one is checked the day it is added.
 
 const fixture = "./fixtures/skill-library.tsx";
 
-test("every built-in skin lists the same skills, says the same of one that is opened, and the same of the two that add", async () => {
+test("both themes show the same skills, details and add dialogs", async () => {
   const lists: Record<string, string[]> = {};
   const dialogs: Record<string, string[]> = {};
   const hovered: Record<string, unknown> = {};
   const adders: Record<string, string[]> = {};
   const pickers: Record<string, unknown[]> = {};
-  for (const skin of paletteIds) {
+  for (const skin of testThemes) {
     const app = await open(fixture, {
       platform: "linux",
       width: 1280,
       height: 900,
       locale: "en-US",
-      storage: { "eta.appearance.palette": skin },
+      storage: themeStorage(skin),
     });
     await app.waitFor("label:Add skill");
     lists[skin] = app.texts();
     await app.press("label:deploy");
     await app.waitFor("text:Where it is");
-    // The dialog, after the pane's own header. Its title is drawn once in every skin: first,
-    // in a classic window caption, or last, in the default header; it is left out of the
-    // comparison, and counted.
+    // Count the title separately from the rest of the dialog.
     const texts = app.texts();
     const body = texts.slice(texts.lastIndexOf("Skills") + 1);
     expect(body.filter((text) => text === "deploy")).toHaveLength(1);
@@ -83,8 +81,8 @@ test("every built-in skin lists the same skills, says the same of one that is op
     adders[skin].push(...saidInDialog(app, page));
     app.dispose();
   }
-  const first = paletteIds[0];
-  for (const skin of paletteIds) {
+  const first = testThemes[0];
+  for (const skin of testThemes) {
     expect(lists[skin]).toEqual(lists[first]);
     expect(dialogs[skin]).toEqual(dialogs[first]);
     expect(hovered[skin]).toEqual(hovered[first]);

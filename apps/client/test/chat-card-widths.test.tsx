@@ -1,3 +1,4 @@
+import { themeStorage } from "./theme-storage";
 import { expect, open, test } from "nsh/test";
 import { control, sizes } from "../src/components/tokens";
 
@@ -118,9 +119,10 @@ test("the status line hangs centered under the top bar, and its text is not cut"
   app.dispose();
 });
 
-test("classic windows change the frame without losing the chat or the settings page", async () => {
+test("switching themes preserves settings navigation, the chat draft and card widths", async () => {
   const app = await open(fixture, {
     platform: "web",
+    storage: themeStorage("default"),
     width: 1280,
     height: 800,
     locale: "en-US",
@@ -129,41 +131,33 @@ test("classic windows change the frame without losing the chat or the settings p
   await app.waitFor("label:Task draft");
   await app.press("label:Settings");
   await app.press("text:Appearance");
-  await app.press("label:Windows XP");
-  await app.waitUntil(() => app.count("id:window-caption") === 1);
+  await app.waitFor("label:Harbor");
+  await app.press("label:Harbor");
+  expect(app.storage()["eta.appearance.palette"]).toBe("local:local-harbor");
+  expect(app.count("id:window-caption")).toBe(0);
   const current = "id:settings-page >> label:Appearance";
   const other = "id:settings-page >> label:Notifications";
   await app.hover(other);
   expect(app.accessibility(current)?.selected).toBe(true);
   expect(app.accessibility(other)?.selected).toBe(false);
   expect(app.layout(current)!.clipped).toBe(false);
-  await app.press("label:Windows 98");
-  expect(app.layout(current)!.clipped).toBe(false);
   await app.press("id:settings-page >> label:Back");
   await app.waitFor("label:Task draft");
-  await app.waitUntil(() => app.count("id:window-caption") === 1);
-  const bar = app.layout("id:window-caption")!;
-  expect(app.shows("id:window-minimize")).toBe(false);
-  expect(app.shows("id:caption-chat")).toBe(true);
-  expect(app.shows("label:Show panel")).toBe(true);
+  assertAligned(app, taskCardLabel);
+  expect(app.shows("label:Hide panel")).toBe(true);
+  await app.press("id:panel-edge");
+  await app.waitFor("label:Show panel");
+  expect(app.storage()["eta.panel.open"]).toBe("false");
   await app.press("id:panel-edge");
   await app.waitFor("label:Hide panel");
-  await app.press("id:panel-edge");
-  expect(app.storage()["eta.panel.explorer.open"]).toBe("false");
-  expect(app.storage()["eta.panel.open"]).toBe(undefined);
-  const status = app.layout("id:island-capsule")!;
-  expect(status.y).toBeGreaterThanOrEqual(bar.y);
-  expect(status.y + status.height).toBeLessThanOrEqual(bar.y + bar.height);
-  // Still inside the bar, and the 13/18 line is not cut by it.
-  expect(status.clipped).toBe(false);
-  expect(status.height).toBeGreaterThanOrEqual(18);
   const editor = app.layout("id:eta-editor")!;
   await app.type("id:eta-editor", "Keep this draft");
   expect(app.layout("id:eta-editor")).toEqual(editor);
-  await app.press("id:window-caption >> label:Appearance");
+  await app.press("label:Settings");
+  await app.press("text:Appearance");
   await app.waitFor("label:Mono");
   await app.press("label:Mono");
-  // The workspace caption leaves with the classic skin.
+  expect(app.storage()["eta.appearance.palette"]).toBe("default");
   await app.waitUntil(() => app.count("id:window-caption") === 0);
   await app.press("id:settings-page >> label:Back");
   await app.waitFor("label:Task draft");
@@ -172,9 +166,10 @@ test("classic windows change the frame without losing the chat or the settings p
   app.dispose();
 });
 
-test("macOS keeps system controls when switching to classic skins and back", async () => {
+test("macOS keeps system controls when switching to a local theme and back", async () => {
   const app = await open(fixture, {
     platform: "macos",
+    storage: themeStorage("default"),
     width: 1280,
     height: 800,
     locale: "en-US",
@@ -182,12 +177,10 @@ test("macOS keeps system controls when switching to classic skins and back", asy
   await app.waitFor("label:Settings");
   await app.press("label:Settings");
   await app.press("text:Appearance");
-  for (const skin of ["Windows 98", "Windows XP", "Mono"]) {
+  for (const skin of ["Harbor", "Mono"]) {
     await app.waitFor(`label:${skin}`);
     await app.press(`label:${skin}`);
-    await app.waitUntil(
-      () => app.count("id:window-caption") === (skin === "Mono" ? 0 : 1),
-    );
+    await app.waitUntil(() => app.count("id:window-caption") === 0);
     expect(app.count("id:window-close")).toBe(0);
     expect(app.count("id:window-maximize")).toBe(0);
   }
@@ -234,56 +227,45 @@ for (const mode of ["normal", "maximized", "fullScreen"] as const) {
   });
 }
 
-for (const [id, platform] of [
-  ["win98", "macos"],
-  ["win98", "linux"],
-  ["xp", "windows"],
-] as const) {
-  test(`${id} on ${platform}: desktop window commands and project tree track the open chat`, async () => {
+for (const platform of ["macos", "linux", "windows"] as const) {
+  test(`${platform}: desktop window commands and project navigation survive layout changes`, async () => {
     const app = await open(fixture, {
       platform,
       width: 1280,
       height: 800,
       locale: "en-US",
-      storage: { "eta.appearance.palette": id },
+      storage: themeStorage("local:local-harbor"),
       urlScheme: "eta://fixture?folders=1",
     });
-    await app.waitFor("id:caption-chat");
+    await app.waitFor("id:sidebar-mark");
     for (const action of ["minimize", "maximize", "close"]) {
       expect(app.count(`id:window-${action}`)).toBe(
         platform === "macos" ? 0 : 1,
       );
     }
-    expect(app.shows("id:caption-chat >> text:Messages: 5")).toBe(true);
-    expect(app.shows("id:explorer-status >> text:Projects: 1")).toBe(true);
-    expect(app.shows("id:explorer-status >> text:Chats: 4")).toBe(true);
-    expect(app.shows("id:desktop-sidebar >> label:Yuki")).toBe(true);
-    await app.press("label:Windows themes");
-    await app.waitFor("id:caption-chat >> text:Windows themes");
-    expect(app.shows("id:caption-chat >> text:Messages: 2+")).toBe(true);
+    await app.press("label:Project notes");
+    await app.waitUntil(
+      () =>
+        app.accessibility("id:desktop-sidebar >> label:Project notes")
+          ?.selected === true,
+    );
     await app.press("label:Collapse sidebar");
-    expect(app.shows("id:explorer-status")).toBe(false);
-    await app.press("label:Expand sidebar");
-    await app.waitFor("id:explorer-status");
-    await app.setViewport(1024, 668);
-    expect(app.shows("id:caption-chat >> text:Messages: 2+")).toBe(true);
-    expect(app.count("id:explorer-status")).toBe(1);
-    await app.setViewport(600, 680);
     await app.waitFor("label:Expand sidebar");
-    expect(app.shows("id:explorer-status")).toBe(false);
-    expect(app.layout("id:conversation-messages")!.width).toBeGreaterThan(480);
+    await app.press("label:Expand sidebar");
+    await app.waitFor("label:Collapse sidebar");
+    await app.setViewport(1024, 668);
+    expect(app.shows("id:desktop-sidebar")).toBe(false);
+    await app.setViewport(600, 680);
     if (platform !== "macos")
       expect(app.layout("id:window-close")!.clipped).toBe(false);
-    await app.press("label:Expand sidebar");
-    await app.press("label:Yuki desktop");
-    await app.waitFor("label:Expand sidebar");
-    expect(app.shows("id:caption-chat >> text:Yuki desktop")).toBe(true);
     await app.setViewport(390, 844);
     expect(app.shows("id:window-caption")).toBe(false);
     expect(app.shows("id:desktop-sidebar")).toBe(false);
     await app.setViewport(1280, 800);
-    await app.waitFor("id:explorer-status");
-    expect(app.count("id:caption-chat")).toBe(1);
+    await app.waitFor("id:sidebar-mark");
+    expect(
+      app.accessibility("id:desktop-sidebar >> label:Project notes")?.selected,
+    ).toBe(true);
     expect(app.count("id:window-close")).toBe(platform === "macos" ? 0 : 1);
     app.dispose();
   });

@@ -23,6 +23,7 @@ import { Workspace } from "./src/app/workspace";
 import { showsWorkspace } from "./src/app/workspace-gate";
 import {
   Button,
+  Fonts,
   grow,
   Label,
   palette,
@@ -37,11 +38,10 @@ import {
   ElementPickerOverlay,
   ElementPicking,
 } from "./src/components/element-picker";
-import { WindowTheme } from "./src/components/window-style";
 import { PRODUCT } from "./src/product";
 import {
   desktopTranslucent,
-  needsWindowCaption,
+  windowCaption,
   trafficLightHeight,
   useDesktopFrame,
   useWindowBackdrop,
@@ -268,12 +268,9 @@ function App() {
   const c = computed(() => palette(colorScheme(), paletteId()));
   // The connection and loading screens use the same frame as the workspace.
   const win = useDesktopFrame();
-  const translucent = () =>
-    layout() !== "phone" && desktopTranslucent(paletteId());
+  const translucent = () => layout() !== "phone" && desktopTranslucent();
   useWindowBackdrop(win, translucent);
-  // The scroll bars are the app's own, redrawn in the palette's colours when it changes, and
-  // with the corner its skin gives a pill.
-  effect(() => Scrollbar.setTheme(scrollbarTheme(c(), paletteId())));
+  effect(() => Scrollbar.setTheme(scrollbarTheme(c())));
   return (
     <LanguageSettings.Provider value={language}>
       <ElementPicking.Provider value={elementPicker}>
@@ -282,7 +279,7 @@ function App() {
             <NotificationPreferences.Provider value={notifications}>
               <AttachmentFiles.Provider value={attachmentFiles}>
                 <Palette.Provider value={c}>
-                  <WindowTheme paletteId={paletteId} fonts={fonts}>
+                  <Fonts.Provider value={fonts}>
                     <Screen.Provider value={layout}>
                       <SafeArea
                         testID="app-safe-area"
@@ -320,20 +317,22 @@ function App() {
                             >
                               <If
                                 when={
-                                  layout() !== "phone" &&
-                                  needsWindowCaption(paletteId(), win)
+                                  layout() !== "phone"
+                                    ? windowCaption(win)
+                                    : undefined
                                 }
                               >
-                                <WindowCaption
-                                  workspace
-                                  win={win}
-                                  title={PRODUCT}
-                                />
+                                {(native) => (
+                                  <WindowCaption
+                                    win={native()}
+                                    title={PRODUCT}
+                                  />
+                                )}
                               </If>
                               <If
                                 when={
                                   layout() !== "phone" &&
-                                  !needsWindowCaption(paletteId(), win) &&
+                                  !windowCaption(win) &&
                                   trafficLightHeight(win) > 0
                                 }
                               >
@@ -393,7 +392,7 @@ function App() {
                       <ElementPickerOverlay />
                       {attachmentFiles.writer()}
                     </Screen.Provider>
-                  </WindowTheme>
+                  </Fonts.Provider>
                 </Palette.Provider>
               </AttachmentFiles.Provider>
             </NotificationPreferences.Provider>

@@ -1,9 +1,3 @@
-import {
-  corner,
-  inputFace,
-  inputFocus,
-  Skin,
-} from "../components/window-style";
 import type { InputRef, JSX, TextStyle, ViewStyle } from "nsh";
 import { effect, reduceMotion, signal, untracked, View } from "nsh";
 import { Input } from "nsh/base";
@@ -18,7 +12,7 @@ import {
   textSmoothing,
   textStyle,
 } from "../components/theme";
-import { control, space, weight } from "../components/tokens";
+import { control, radius, space, weight } from "../components/tokens";
 import { Label } from "./text";
 
 /**
@@ -117,7 +111,6 @@ export function Field(
     const size = props.style?.fontSize;
     return Math.max(type("subtitle").size, typeof size === "number" ? size : 0);
   };
-  const skin = Skin();
   const fonts = Fonts();
   const picker = pickerTarget("Field", "apps/client/src/ui/input.tsx", false);
   return (
@@ -165,11 +158,7 @@ export function Field(
         composing = false;
         props.onBlur?.();
       }}
-      focusStyle={
-        props.invalid
-          ? { borderColor: color().red }
-          : inputFocus(skin(), color())
-      }
+      focusStyle={{ borderColor: props.invalid ? color().red : color().ink }}
       style={{
         color: color().ink,
         placeholderColor: props.compact ? color().faint : color().muted,
@@ -182,10 +171,9 @@ export function Field(
         paddingVertical: props.compact ? 0 : space[4],
         borderWidth: 1,
         borderColor: props.compact ? color().strong : color().border,
-        borderRadius: corner(skin(), "md"),
+        borderRadius: radius.md,
         ...(props.multiline ? { overflow: "hidden" as const } : {}),
         ...errorWash(),
-        ...(!props.invalid ? inputFace(skin(), color()) : {}),
         ...props.style,
         // Compact styles must not shrink phone input text or mask an error.
         ...(layout() === "phone"

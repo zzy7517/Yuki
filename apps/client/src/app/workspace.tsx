@@ -5,7 +5,7 @@ import type {
   InboxItemView,
   MachineView,
 } from "@eta/client-contracts";
-import type { JSX, ViewRef } from "nsh";
+import type { ViewRef } from "nsh";
 import type { PaletteCommand } from "../components/command-palette";
 import type { Layout } from "../components";
 import type { PaletteId } from "../components/palettes";
@@ -26,17 +26,11 @@ import {
 } from "nsh";
 import { BackHandler } from "nsh/mobile";
 import { colors, fill, grow, keyboardShown, row, sizes } from "../components";
-import { space } from "../components/tokens";
-import {
-  Skin,
-  captionHeight,
-  classic,
-  windowEdge,
-} from "../components/window-style";
+import { border, control, space } from "../components/tokens";
 import { WindowCaption } from "../ui/window-caption";
 import {
   nativeWindowControls,
-  needsWindowCaption,
+  windowCaption,
   noWindowChrome,
   trafficLightHeight,
   trafficLightWidth,
@@ -136,18 +130,10 @@ export function Workspace(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const skin = Skin();
   const windowTitle = signal<string>(PRODUCT);
-  // All skins share the workspace caption outside the phone layout.
-  const framed = () =>
-    props.layout !== "phone" && needsWindowCaption(skin(), win);
-  // The float is positioned against this view, the whole window. The caption's
-  // trailing slot is only the space beside the title, so mounting the line
-  // there puts it on the right and cuts it to the bar. Classic skins keep it
-  // in the bar, as a control.
-  const islandInCaption = () => framed() && classic(skin());
   const win = useDesktopFrame();
-  const chatCaption = signal<(() => JSX.Element) | undefined>(undefined);
+  const framed = () =>
+    props.layout !== "phone" ? windowCaption(win) : undefined;
   const start = workspaceLocation();
   const page = signal<Page>(
     start.page === "settings" || start.page === "onboard" ? "chat" : start.page,
@@ -176,20 +162,11 @@ export function Workspace(props: {
   // Only a breakpoint change should remount the workspace and reset the settings section.
   const layout = computed(() => props.layout);
   const desktopSettings = () => layout() === "desktop" && !!settings();
-  // Classic chat uses one sidebar instead of a rail plus a separate chat
-  // list: the project tree stays the classic windows' own. Keep the tablet
-  // drawer and other pages' tablet navigation.
-  const explorer = () =>
-    framed() &&
-    classic(skin()) &&
-    (props.layout === "desktop" || (page() === "chat" && !settings()));
-  const sidebar = () => props.layout === "desktop" || explorer();
-  const narrowTree = () => explorer() && windowSize().width < sizes.wideListAt;
-  const narrowCollapsed = signal(true);
+  const sidebar = () => props.layout === "desktop";
+
   /** A tablet's group list folded away, so the conversation takes the width. */
   const listFolded = signal(false);
-  const listHidden = () =>
-    props.layout === "tablet" && !explorer() && listFolded();
+  const listHidden = () => props.layout === "tablet" && listFolded();
   // The button that folds the list and the one that brings it back are two views: the one pressed
   // is gone once the list changes, so the other takes the focus, as the desktop toggle does.
   let focusListToggle = false;
@@ -202,8 +179,7 @@ export function Workspace(props: {
     focusListToggle = false;
     node.focus();
   }
-  const desktopRail = () =>
-    sidebar() && (narrowTree() ? narrowCollapsed() : collapsed());
+  const desktopRail = () => sidebar() && collapsed();
   const leftColumnWidth = () => {
     if (sidebar()) return desktopRail() ? sizes.rail : paneWidth("sidebar");
     if (props.layout === "tablet") return sizes.rail;
@@ -225,8 +201,7 @@ export function Workspace(props: {
     ...chrome(),
     headerLeftInset: 0,
   });
-  const toggleSidebar = () =>
-    (narrowTree() ? narrowCollapsed : collapsed).set(!desktopRail());
+  const toggleSidebar = () => collapsed.set(!desktopRail());
   const narrowChat = () =>
     props.layout === "desktop" &&
     desktopRail() &&
@@ -593,7 +568,6 @@ export function Workspace(props: {
     }
     openTask("");
     page.set("chat");
-    if (narrowTree()) narrowCollapsed.set(true);
     projectChat.set(projectId);
     conversation.set("");
     showConversation(true);
@@ -798,7 +772,6 @@ export function Workspace(props: {
     settings.set(undefined);
     settingsPush.settle();
     page.set("chat");
-    if (narrowTree()) narrowCollapsed.set(true);
     if (conversation() && conversation() !== id) previous.push(conversation());
     projectChat.set("");
     conversation.set(id);
@@ -1086,7 +1059,6 @@ export function Workspace(props: {
             {(id) => (
               <Conversation
                 id={id()}
-                caption={explorer() ? chatCaption : undefined}
                 onReadDraft={() => mobileOpen.set(true)}
                 captain={false}
                 layout={props.layout}
@@ -1162,30 +1134,21 @@ export function Workspace(props: {
       <FocusAreas.Provider value={areas}>
         <WindowChrome.Provider value={chrome}>
           <View
-            style={{ ...grow, ...(framed() ? windowEdge(skin(), c()) : {}) }}
+            style={{
+              ...grow,
+              ...(framed()
+                ? { borderWidth: border.hair, borderColor: c().border }
+                : {}),
+            }}
           >
-            <If when={framed() && desktopSettings()}>
-              <WindowCaption workspace win={win} title={PRODUCT} />
-            </If>
-            <If when={framed() && !desktopSettings()}>
-              <WindowCaption
-                workspace
-                win={win}
-                title={windowTitle()}
-                // The expanded sidebar already draws the portrait and the name.
-                wordmark={classic(skin()) || !sidebar() || desktopRail()}
-                collapsed={desktopRail()}
-                onToggleSidebar={explorer() ? toggleSidebar : undefined}
-                createLabel={createChatLabel()}
-                onCreate={explorer() ? () => createChat() : undefined}
-                onSearch={classic(skin()) ? () => palette.set(true) : undefined}
-                onAppearance={
-                  classic(skin()) ? () => showSettings("Appearance") : undefined
-                }
-              >
-                <If when={chatCaption()}>{(render) => render()()}</If>
-                <If when={islandInCaption()}>{status()}</If>
-              </WindowCaption>
+            <If when={framed()}>
+              {(native) => (
+                <WindowCaption
+                  win={native()}
+                  title={desktopSettings() ? PRODUCT : windowTitle()}
+                  wordmark={desktopSettings() || !sidebar() || desktopRail()}
+                />
+              )}
             </If>
             <If
               when={
@@ -1228,7 +1191,6 @@ export function Workspace(props: {
                   onManageProject={(id) => manage({ id, n: Date.now() })}
                   onTopicDirectories={(id) => topicFolders.set({ topic: id })}
                   collapsed={desktopRail()}
-                  fixedWidth={narrowTree() ? narrowListWidth : undefined}
                   onToggle={toggleSidebar}
                   taskId={task()}
                   onOpenInboxTask={openOnTaskPage}
@@ -1464,7 +1426,7 @@ export function Workspace(props: {
                       pointerEvents: settingsPush.leaving() ? "none" : "auto",
                       zIndex: paneOrder.settings,
                       left: props.layout === "tablet" ? sizes.rail : 0,
-                      top: framed() ? captionHeight(skin()) : 0,
+                      top: framed() ? control.lg : 0,
                       bottom: phoneTabs() ? sizes.phoneNav : 0,
                     }}
                   >
@@ -1604,12 +1566,8 @@ export function Workspace(props: {
                 );
               }}
             </If>
-            <If
-              when={!desktopSettings() && !islandInCaption() && !inlineStatus()}
-            >
-              {status()}
-            </If>
-            <If when={framed() && !nativeWindowControls ? win : undefined}>
+            <If when={!desktopSettings() && !inlineStatus()}>{status()}</If>
+            <If when={framed()}>
               {(native) => <WindowResizeEdges win={native()} />}
             </If>
             <Attention

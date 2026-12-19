@@ -24,6 +24,6 @@
 
 ## 界面示例
 
-以下为工作区测试页面的示例数据。
+以下是工作区测试页的历史截图。平板和桌面示例中的旧主题已移除。
 
-[手机文件树（默认）](files-phone.png) · [平板并排差异（Win98）](split-tablet.png) · [桌面编辑器（XP）](editor-desktop.png)
+[手机文件树（默认）](files-phone.png) · [平板并排差异](split-tablet.png) · [桌面编辑器](editor-desktop.png)

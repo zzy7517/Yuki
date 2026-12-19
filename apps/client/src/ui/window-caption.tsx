@@ -1,245 +1,77 @@
-import type { JSX } from "nsh";
-import { Image, View, windowSize } from "nsh";
 import type { WindowRef } from "nsh/desktop";
+import type { ViewStyle } from "nsh";
+import { Image, View, windowSize } from "nsh";
 import logo from "../../assets/Yuki-Logo.png";
-import { colors, Palette, row } from "../components/theme";
+import { colors, row } from "../components/theme";
+import type { light } from "../components/theme";
 import {
-  captionButton,
-  captionControls,
-  captionHeight,
-  captionStyle,
-  classic,
-  Skin,
-  titleInk,
-} from "../components/window-style";
-import { control, icon, sizes, space, weight } from "../components/tokens";
-import { useText } from "../i18n";
-import { Button } from "./button";
-import { Icon, Label } from "./text";
+  border,
+  control,
+  icon,
+  sizes,
+  space,
+  weight,
+} from "../components/tokens";
+import { Label } from "./text";
 import {
   chromeBackdrop,
   desktopTranslucent,
-  nativeWindowControls,
-  trafficLightWidth,
   WindowControls,
 } from "./desktop-frame";
 
-/** Search, appearance, and the sidebar toggle. One cluster, so the quiet bar can park it at the end. */
-function CaptionActions(props: {
-  collapsed?: boolean;
-  onToggleSidebar?: () => void;
-  createLabel?: string;
-  onCreate?: () => void;
-  onClose?: () => void;
-  onSearch?: () => void;
-  onAppearance?: () => void;
-}) {
-  const skin = Skin();
-  const text = useText();
-  const sidebar = () =>
-    text(props.collapsed ? "expandSidebar" : "collapseSidebar");
-  return (
-    <View
-      desktop={{ windowDrag: false }}
-      style={{ ...row, flexShrink: 0, gap: space[4] }}
-    >
-      <If when={props.onToggleSidebar}>
-        <Button
-          label={sidebar()}
-          tooltip={sidebar()}
-          labelTone="buttonInk"
-          icon="sidebar"
-          iconOnly
-          tone="ghost"
-          expanded={!props.collapsed}
-          size={control.sm}
-          onPress={() => props.onToggleSidebar?.()}
-        />
-      </If>
-      <If when={props.onSearch}>
-        <Button
-          label={text("search")}
-          tooltip={text("search")}
-          labelTone="buttonInk"
-          icon="search"
-          iconOnly
-          tone="ghost"
-          size={control.sm}
-          onPress={() => props.onSearch?.()}
-        />
-      </If>
-      <If when={props.onCreate}>
-        <Button
-          label={props.createLabel ?? text("newGroup")}
-          tooltip={props.createLabel}
-          labelTone="buttonInk"
-          icon="pencil"
-          iconOnly
-          tone="ghost"
-          size={control.sm}
-          onPress={() => props.onCreate?.()}
-        />
-      </If>
-      <If when={props.onAppearance}>
-        <Button
-          label={text("appearance")}
-          tooltip={text("appearance")}
-          labelTone="buttonInk"
-          icon="palette"
-          iconOnly
-          tone="ghost"
-          size={control.sm}
-          onPress={() => props.onAppearance?.()}
-        />
-      </If>
-      <If when={props.onClose}>
-        <Button
-          label={text("close")}
-          tooltip={text("close")}
-          labelTone="buttonInk"
-          icon="close"
-          iconOnly
-          tone="ghost"
-          exit
-          size={control.sm}
-          style={captionButton(skin(), true)}
-          onPress={() => props.onClose?.()}
-        />
-      </If>
-    </View>
-  );
+export function captionStyle(c: typeof light, focused = true): ViewStyle {
+  return {
+    backgroundColor: focused ? c.surface : c.canvas,
+    borderBottomWidth: border.hair,
+    borderBottomColor: c.border,
+  };
 }
 
-/** The workspace owns the desktop frame. Dialog captions only close their dialog. */
+/** Windows and Linux use an app-drawn caption for the frameless desktop window. */
 export function WindowCaption(props: {
   title: string;
-  children?: JSX.Element;
-  workspace?: boolean;
-  win?: WindowRef;
-  collapsed?: boolean;
-  /**
-   * The portrait and the name. Off when the sidebar already shows them, so the
-   * corner is not two faces and two "Yuki"s.
-   */
+  win: WindowRef;
+  /** The expanded sidebar already shows the portrait and name. */
   wordmark?: boolean;
-  onToggleSidebar?: () => void;
-  createLabel?: string;
-  onCreate?: () => void;
-  onClose?: () => void;
-  onSearch?: () => void;
-  onAppearance?: () => void;
 }) {
-  const skin = Skin();
   const c = colors();
-  // The classic captions paint their own grounds, so their title and actions read in white on
-  // them; every other skin's caption is a quiet bar of the palette itself, read in its own ink.
-  const classicBar = () => classic(skin());
-  const showWordmark = () => props.wordmark !== false;
-  // On macOS the tools follow the traffic lights on the left.
-  const trailingActions = () =>
-    !!props.workspace && !classicBar() && !nativeWindowControls;
-  const caption = () => (classicBar() ? { ...c(), ink: titleInk } : { ...c() });
-  // A filled button's ink is the wrong color for a ghost on this bar: in the dark theme it is
-  // black, so the icons disappeared into the black caption.
-  const controls = () =>
-    props.workspace
-      ? classicBar()
-        ? { ...c(), buttonInk: titleInk, ring: titleInk, selected: c().brand }
-        : { ...c(), buttonInk: c().ink }
-      : captionControls(skin(), c(), !!props.onClose);
   return (
     <View
       testID="window-caption"
-      desktop={{ windowDrag: !!props.win }}
-      {...chromeBackdrop(skin(), !!props.workspace && !classicBar())}
+      desktop={{ windowDrag: true }}
+      {...chromeBackdrop()}
       style={{
         ...row,
-        ...captionStyle(skin(), c(), props.win?.state()?.focused ?? true),
-        ...(props.workspace && !classicBar() && desktopTranslucent(skin())
-          ? { backgroundColor: c().chrome }
-          : {}),
+        ...captionStyle(c(), props.win.state()?.focused ?? true),
+        ...(desktopTranslucent() ? { backgroundColor: c().chrome } : {}),
         flexShrink: 0,
-        height: captionHeight(skin()),
-        paddingLeft: space[8] + trafficLightWidth(props.win),
+        height: control.lg,
+        paddingLeft: space[8],
         paddingRight: space[4],
         gap: space[4],
       }}
     >
-      <If when={showWordmark()}>
-        <Palette.Provider value={caption}>
-          <If
-            when={props.workspace}
-            else={<Icon name="appWindow" size={icon.md} />}
-          >
-            <Image
-              src={logo}
-              fadeDuration={0}
-              accessibilityElementsHidden
-              style={{ width: icon.md, height: icon.md }}
-            />
-          </If>
-          <Label
-            variant="small"
-            lines={1}
-            weight={weight.strong}
-            style={
-              props.workspace
-                ? {
-                    marginRight:
-                      windowSize().width >= sizes.wideListAt
-                        ? space[16]
-                        : space[4],
-                  }
-                : { flex: 1 }
-            }
-          >
-            {props.title}
-          </Label>
-        </Palette.Provider>
-      </If>
-      <If when={!trailingActions()}>
-        <Palette.Provider value={controls}>
-          <CaptionActions
-            collapsed={props.collapsed}
-            onToggleSidebar={props.onToggleSidebar}
-            createLabel={props.createLabel}
-            onCreate={props.onCreate}
-            onClose={props.onClose}
-            onSearch={props.onSearch}
-            onAppearance={props.onAppearance}
-          />
-        </Palette.Provider>
-      </If>
-      <If when={props.workspace}>
-        <View
+      <If when={props.wordmark !== false}>
+        <Image
+          src={logo}
+          fadeDuration={0}
+          accessibilityElementsHidden
+          style={{ width: icon.md, height: icon.md }}
+        />
+        <Label
+          variant="small"
+          lines={1}
+          weight={weight.strong}
           style={{
-            ...row,
-            flex: 1,
-            minWidth: 0,
-            justifyContent: "flex-end",
-            gap: space[8],
-            marginHorizontal: showWordmark() ? space[8] : 0,
+            marginRight:
+              windowSize().width >= sizes.wideListAt ? space[16] : space[4],
           }}
         >
-          {props.children}
-          <If when={trailingActions()}>
-            <Palette.Provider value={controls}>
-              <CaptionActions
-                collapsed={props.collapsed}
-                onToggleSidebar={props.onToggleSidebar}
-                createLabel={props.createLabel}
-                onCreate={props.onCreate}
-                onClose={props.onClose}
-                onSearch={props.onSearch}
-                onAppearance={props.onAppearance}
-              />
-            </Palette.Provider>
-          </If>
-        </View>
-        <If when={nativeWindowControls ? undefined : props.win}>
-          {(native) => <WindowControls win={native()} />}
-        </If>
+          {props.title}
+        </Label>
       </If>
+      <View style={{ flex: 1 }} />
+      <WindowControls win={props.win} />
     </View>
   );
 }

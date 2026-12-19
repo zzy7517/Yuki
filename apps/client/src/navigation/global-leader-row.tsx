@@ -6,7 +6,6 @@ import { touchScreen } from "../components/menu";
 import { hoverFade } from "../components/motion";
 import { StatusDot } from "../components/status-dot";
 import { border, radius, space, weight } from "../components/tokens";
-import { corner, Skin } from "../components/window-style";
 import { uiText } from "../i18n";
 import { clock, relativeTime } from "../services/host";
 import { formatUnread } from "../services/unread";
@@ -30,7 +29,6 @@ export function GlobalLeaderRow(props: {
   onMenu?: (at: Point) => void;
 }) {
   const c = colors();
-  const skin = Skin();
   const narrow = () => props.width < sizes.sidebar;
   const face = () =>
     props.collapsed ? railPortrait : narrow() ? space[48] : portrait;
@@ -84,7 +82,7 @@ export function GlobalLeaderRow(props: {
         paddingHorizontal: props.collapsed ? 0 : space[8],
         gap: narrow() ? space[8] : space[12],
         justifyContent: "center",
-        borderRadius: corner(skin(), "lg"),
+        borderRadius: radius.lg,
         backgroundColor: props.selected ? c().selected : "transparent",
         cursor: "pointer",
       }}

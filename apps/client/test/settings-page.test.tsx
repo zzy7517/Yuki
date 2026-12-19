@@ -33,7 +33,7 @@ test("desktop settings fill the window and keep the section on resize", async ()
   checkPage(1280, 800);
   expect(app.layout(agent)!.width).toBe(1280 - 192);
   await app.press("label:Appearance");
-  await app.waitFor("label:Windows XP");
+  await app.waitFor("label:Mono");
   expect(app.count("text:Preferences")).toBe(2);
   expect(app.shows("text:Agents and tools")).toBe(true);
   expect(app.layout("label:Conversation rail")!.clipped).toBe(false);
@@ -43,7 +43,7 @@ test("desktop settings fill the window and keep the section on resize", async ()
   expect(app.accessibility("label:Appearance")?.selected).toBe(true);
   await app.scroll(`${page} >> label:Agents`, 600);
   expect(app.layout("label:Appearance")!.clipped).toBe(false);
-  await app.scroll("label:Windows XP", 900);
+  await app.scroll("label:Mono", 900);
   expect(app.layout("label:Conversation rail")!.clipped).toBe(false);
   await app.press(back);
   await app.waitFor("label:Task draft");

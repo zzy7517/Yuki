@@ -1,8 +1,7 @@
 import type { App } from "nsh/test";
 import type { PaletteId } from "../src/components/palettes";
 import { expect, open, test } from "nsh/test";
-import { paletteIds } from "../src/components/palettes";
-import { classic } from "../src/components/window-style";
+import { testThemes, themeStorage } from "./theme-storage";
 import { buttons, onLine } from "./fixtures/inbox-actions";
 
 // The inbox on a desktop with the sidebar expanded: the rows are the sidebar's section and the
@@ -26,7 +25,7 @@ async function window(height = 900, many = false, skin: PaletteId = "default") {
     height,
     locale: "en-US",
     ...(many ? { urlScheme: "eta://fixture/inbox-sidebar/many" } : {}),
-    storage: { "eta.appearance.palette": skin },
+    storage: themeStorage(skin),
   });
   await app.waitFor("text:Design review");
   return app;
@@ -79,7 +78,7 @@ test("opening an inbox notification scrolls the linked conversation into view", 
 
 /** What the title row is in a skin, read off the window: the title, its fold, and where the row
  * ends. With a "…" at the right of the row (#63's own shape) the row ended 36 further in. */
-function titleRow(app: App, skin: PaletteId) {
+function titleRow(app: App) {
   const sidebar = app.layout("id:desktop-sidebar")!;
   const title = app.layout("id:desktop-sidebar >> label:Inbox")!;
   const fold = app.layout("label:Collapse")!;
@@ -87,13 +86,12 @@ function titleRow(app: App, skin: PaletteId) {
   const row = buttons(app).filter(
     (one) => one.x < sidebarWidth && onLine(one, title),
   );
-  // A modern skin reads title, then fold; a classic one keeps its tree mark on the left.
-  const [left, right] = classic(skin) ? [fold, title] : [title, fold];
+
   return {
     row,
-    gap: right.x - (left.x + left.width),
+    gap: fold.x - (title.x + title.width),
     // Past the last of them there is room for the row's padding alone, not for a 32-wide "…".
-    after: sidebar.x + sidebar.width - (right.x + right.width),
+    after: sidebar.x + sidebar.width - (fold.x + fold.width),
   };
 }
 /** The buttons drawn after the page header's count, on its line: where the header's "…" was. */
@@ -104,12 +102,12 @@ const afterCount = (app: App) => {
   );
 };
 
-test("the section's title row is the title and its fold, and the page's header ends with its count: no '…', in every built-in skin", async () => {
-  for (const skin of paletteIds) {
+test("the section's title row is the title and its fold, and the page's header ends with its count: no '…', in both themes", async () => {
+  for (const skin of testThemes) {
     const app = await window(900, false, skin);
-    expect(titleRow(app, skin).row).toHaveLength(2);
-    expect(titleRow(app, skin).gap).toBeLessThanOrEqual(4);
-    expect(titleRow(app, skin).after).toBeLessThanOrEqual(9);
+    expect(titleRow(app).row).toHaveLength(2);
+    expect(titleRow(app).gap).toBeLessThanOrEqual(4);
+    expect(titleRow(app).after).toBeLessThanOrEqual(9);
     expect(app.shows("label:Inbox options")).toBe(false);
     expect(afterCount(app)).toEqual([]);
     // One thing is called Inbox, the section's title. The header's "…" was a second.

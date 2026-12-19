@@ -1,11 +1,10 @@
 import type { ThemeColors } from "@eta/client-contracts/themes";
 import type { light } from "./theme";
-import { builtInPalettes } from "./built-in-palettes";
-import { isLocalId, localTheme } from "./local-themes";
+import { localTheme } from "./local-themes";
 
-/** Appearance lists the neutral default, both classic windows, then local themes. */
-export const paletteIds = ["default", "xp", "win98"] as const;
-export type BuiltInPaletteId = (typeof paletteIds)[number];
+/** Appearance lists the neutral default, then local themes. */
+export const paletteIds = ["default"] as const;
+type BuiltInPaletteId = (typeof paletteIds)[number];
 /** A theme of the user's own (`./local-themes`), as Appearance names it. */
 type LocalPaletteId = `local:${string}`;
 export type PaletteId = BuiltInPaletteId | LocalPaletteId;
@@ -92,12 +91,7 @@ export function ofSet(t: ThemeColors, mode: "light" | "dark"): Colors {
 
 type Mode = "light" | "dark";
 
-function setsFor(id: PaletteId) {
-  if (id === "default") return undefined;
-  return isLocalId(id) ? localTheme(id) : builtInPalettes[id];
-}
-
-function singleMode(sets: ReturnType<typeof setsFor>): Mode | undefined {
+function singleMode(sets: ReturnType<typeof localTheme>): Mode | undefined {
   if (sets?.light && !sets.dark) return "light";
   if (sets?.dark && !sets.light) return "dark";
   return undefined;
@@ -105,15 +99,14 @@ function singleMode(sets: ReturnType<typeof setsFor>): Mode | undefined {
 
 /** An absent or still-loading theme places no restriction on the user's preference. */
 export function onlyMode(id: PaletteId) {
-  return singleMode(setsFor(id));
+  return singleMode(localTheme(id));
 }
 
 /** The whole palette follows the available mode, including the dialog scrims. */
 export function setPalette(id: PaletteId, preferred: Mode): Colors | undefined {
-  const sets = setsFor(id);
+  const sets = localTheme(id);
   const mode = singleMode(sets) ?? preferred;
   const set = sets?.[mode];
   if (!set) return undefined;
-  const palette = ofSet(set, mode);
-  return "ui" in set && set.ui ? { ...palette, ...set.ui } : palette;
+  return ofSet(set, mode);
 }

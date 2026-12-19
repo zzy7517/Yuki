@@ -1,28 +1,13 @@
 import type { ChannelView } from "@eta/client-contracts";
-import {
-  colorScheme,
-  mount,
-  View,
-  windowSize,
-  UrlScheme,
-  signal,
-  Text,
-} from "nsh";
+import { colorScheme, mount, View, windowSize, signal, Text } from "nsh";
 import { Palette, palette, Screen, type Layout } from "../../src/components";
-import { Skin } from "../../src/components/window-style";
 import { ChannelsSettings } from "../../src/pages/settings/channels/channels";
 import { createHost, Host } from "../../src/services/host";
 import { AgentEditor } from "../../src/pages/settings/agents/editor";
 
 function Fixture() {
   const host = createHost();
-  const url = UrlScheme.url() ?? "";
-  const skin = url.includes("win98")
-    ? "win98"
-    : url.includes("xp")
-      ? "xp"
-      : "default";
-  const c = () => palette(colorScheme(), skin);
+  const c = () => palette(colorScheme());
   const layout = (): Layout =>
     windowSize().width < 600
       ? "phone"
@@ -169,46 +154,44 @@ function Fixture() {
   return (
     <Host.Provider value={host}>
       <Palette.Provider value={c}>
-        <Skin.Provider value={() => skin}>
-          <Screen.Provider value={layout}>
+        <Screen.Provider value={layout}>
+          <View
+            style={{
+              flex: 1,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: c().canvas,
+            }}
+          >
             <View
               style={{
-                flex: 1,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: c().canvas,
+                width: "100%",
+                maxWidth: layout() === "desktop" ? 560 : 800,
+                height: layout() === "desktop" ? 576 : "100%",
               }}
             >
-              <View
-                style={{
-                  width: "100%",
-                  maxWidth: layout() === "desktop" ? 560 : 800,
-                  height: layout() === "desktop" ? 576 : "100%",
-                }}
-              >
-                <ChannelsSettings
-                  phone={layout() === "phone"}
-                  onAgent={editor.set}
-                  onConversation={opened.set}
-                  onBack={() => {}}
-                />
-                <If when={opened() && !url.includes("skin=")}>
-                  <Text>{opened()}</Text>
-                </If>
-                <If when={editor()}>
-                  {(id) => (
-                    <AgentEditor
-                      id={id()}
-                      phone={layout() === "phone"}
-                      tablet={layout() === "tablet"}
-                      onClose={() => editor.set("")}
-                    />
-                  )}
-                </If>
-              </View>
+              <ChannelsSettings
+                phone={layout() === "phone"}
+                onAgent={editor.set}
+                onConversation={opened.set}
+                onBack={() => {}}
+              />
+              <If when={opened()}>
+                <Text>{opened()}</Text>
+              </If>
+              <If when={editor()}>
+                {(id) => (
+                  <AgentEditor
+                    id={id()}
+                    phone={layout() === "phone"}
+                    tablet={layout() === "tablet"}
+                    onClose={() => editor.set("")}
+                  />
+                )}
+              </If>
             </View>
-          </Screen.Provider>
-        </Skin.Provider>
+          </View>
+        </Screen.Provider>
       </Palette.Provider>
     </Host.Provider>
   );

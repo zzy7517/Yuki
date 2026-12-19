@@ -1,7 +1,7 @@
 import type { PaletteId } from "../components/palettes";
 import type { ChatWidth, Theme } from "../pages/settings/appearance";
 import { effect, setColorScheme, signal, Storage } from "nsh";
-import { onlyMode, paletteIds } from "../components/palettes";
+import { onlyMode } from "../components/palettes";
 import { isLocalId } from "../components/local-themes";
 const themeKey = "eta.appearance";
 
@@ -40,9 +40,7 @@ const paletteKey = "eta.appearance.palette";
 
 /** Resolve retired candidates on read, without rewriting the user's original preference. */
 export function storedPalette(stored: string | null): PaletteId {
-  if (stored && isLocalId(stored)) return stored;
-  // Mono is now the default. Old ids, including "mono", resolve to it.
-  return paletteIds.find((id) => id === stored) ?? "default";
+  return stored && isLocalId(stored) ? stored : "default";
 }
 
 export function createAppearancePreferences() {

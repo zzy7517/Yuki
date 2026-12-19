@@ -17,7 +17,7 @@ async function editing(
     save?: "ok" | "fail" | "hold";
     phone?: boolean;
     runtime?: string;
-    skin?: string;
+    mode?: "light" | "dark";
   } = {},
 ) {
   const app = await open("./fixtures/agent-avatar.tsx", {
@@ -26,12 +26,12 @@ async function editing(
     locale: "en-US",
     platform: options.phone ? "ios" : "web",
     clock: {},
+    colorScheme: options.mode ?? "light",
     storage: {
       seeds: JSON.stringify(options.seeds ?? []),
       save: options.save ?? "ok",
       phone: options.phone ? "1" : "0",
       runtime: options.runtime ?? "acp.custom",
-      skin: options.skin ?? "default",
     },
   });
   await app.waitFor(reset);
@@ -59,11 +59,11 @@ async function reopen(app: App) {
 }
 
 for (const phone of [false, true]) {
-  for (const skin of ["default", "win98", "xp"]) {
-    test(`avatar controls on ${phone ? "phone" : "desktop"} in ${skin}`, async () => {
+  for (const mode of ["light", "dark"] as const) {
+    test(`avatar controls on ${phone ? "phone" : "desktop"} in ${mode}`, async () => {
       const app = await editing({
         phone,
-        skin,
+        mode,
         seeds: ["char:🦊", "pattern:1"],
       });
       expect(app.count("id:avatar:char")).toBe(1);

@@ -1,6 +1,4 @@
-import type { BuiltInPaletteId } from "../../src/components/palettes";
-import { mount, Storage, View } from "nsh";
-import { paletteIds } from "../../src/components/palettes";
+import { colorScheme, mount, View } from "nsh";
 import { Button, Palette, palette } from "../../src/components";
 import { space } from "../../src/components/tokens";
 import { NavItem } from "../../src/navigation/sidebar";
@@ -8,12 +6,12 @@ import { Segmented } from "../../src/ui";
 
 // The three places a palette's brand shows (docs/DESIGN.md §3), each on its own: a primary
 // button, a row chosen in the sidebar (beside one that is not) and an unread count over an icon;
-// and what is not one of them, a chosen segment. Storage `palette` names the palette, drawn dark.
+// and what is not one of them, a chosen segment.
 const noop = () => {};
 
-function Fixture(props: { paletteId: BuiltInPaletteId }) {
+function Fixture() {
   return (
-    <Palette.Provider value={() => palette("dark", props.paletteId)}>
+    <Palette.Provider value={() => palette(colorScheme())}>
       <View style={{ gap: space[8], padding: space[8] }}>
         <Button label="Create chat" tone="primary" onPress={noop} />
         <NavItem
@@ -48,8 +46,4 @@ function Fixture(props: { paletteId: BuiltInPaletteId }) {
   );
 }
 
-void Storage.getItem("palette").then((stored) =>
-  mount(() => (
-    <Fixture paletteId={paletteIds.find((id) => id === stored) ?? "default"} />
-  )),
-);
+mount(Fixture);

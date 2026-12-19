@@ -17,14 +17,12 @@ import {
   chromeSurface,
   WindowChrome,
 } from "../ui/desktop-frame";
-import { Skin } from "../components/window-style";
 
 export function TabletRail(props: Navigation) {
   const c = colors();
   const host = useHost();
   const features = useFeatures();
   const chrome = WindowChrome();
-  const skin = Skin();
   const check = () =>
     host.tasks().filter((task) => task.status === "in_review").length;
   const chats = () => chatUnreadTotal(host.conversations());
@@ -34,7 +32,7 @@ export function TabletRail(props: Navigation) {
   return (
     <View
       web={{ element: "nav" }}
-      {...chromeBackdrop(skin())}
+      {...chromeBackdrop()}
       style={{
         width: sizes.rail,
         height: "100%",
@@ -43,7 +41,7 @@ export function TabletRail(props: Navigation) {
         gap: space[4],
         borderRightWidth: 1,
         borderColor: c().border,
-        backgroundColor: chromeSurface(skin(), c()),
+        backgroundColor: chromeSurface(c()),
       }}
     >
       <If when={chrome().topInset > 0}>

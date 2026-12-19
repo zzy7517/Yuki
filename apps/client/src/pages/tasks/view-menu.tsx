@@ -1,4 +1,3 @@
-import { corner, Skin } from "../../components/window-style";
 import { signal, View } from "nsh";
 import {
   Button,
@@ -10,7 +9,7 @@ import {
   row,
 } from "../../components";
 import { canHover, inSheet, MenuFrame, MenuRow } from "../../components/menu";
-import { control, icon, space, weight } from "../../components/tokens";
+import { control, icon, radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { setUsageShown, usageShown } from "./usage";
 
@@ -23,7 +22,6 @@ import { setUsageShown, usageShown } from "./usage";
 const menuWidth = 260;
 
 export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
-  const skin = Skin();
   const c = colors();
   const open = signal(false);
   const on = () => usageShown();
@@ -83,7 +81,7 @@ export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
                 gap: space[4],
                 flexShrink: 0,
                 cursor: "pointer",
-                borderRadius: corner(skin(), "md"),
+                borderRadius: radius.md,
                 backgroundColor: open() ? c().selected : undefined,
               }}
             >
@@ -135,7 +133,6 @@ export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
 
 /** The one row: what it does, under its name, and a switch that says whether it is on. */
 function UsageRow(props: { phone?: boolean; on: boolean }) {
-  const skin = Skin();
   const c = colors();
   const sheet = () => inSheet() || !!props.phone;
   return (
@@ -177,7 +174,7 @@ function UsageRow(props: { phone?: boolean; on: boolean }) {
           borderWidth: 1,
           borderColor: props.on ? c().ink : c().strong,
           // A switch is a pill, track and knob (DESIGN §7).
-          borderRadius: corner(skin(), "pill"),
+          borderRadius: radius.pill,
           backgroundColor: props.on ? c().ink : c().canvas,
         }}
       >
@@ -185,7 +182,7 @@ function UsageRow(props: { phone?: boolean; on: boolean }) {
           style={{
             width: space[12],
             height: space[12],
-            borderRadius: corner(skin(), "pill"),
+            borderRadius: radius.pill,
             backgroundColor: props.on ? c().buttonInk : c().muted,
           }}
         />

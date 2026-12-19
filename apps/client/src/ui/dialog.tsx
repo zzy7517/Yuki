@@ -1,4 +1,3 @@
-import { classic, windowEdge, corner, Skin } from "../components/window-style";
 import type { JSX, ViewStyle } from "nsh";
 import type { DialogProps } from "nsh/base";
 import { cleanup, computed, Overlay, signal, View, windowSize } from "nsh";
@@ -15,6 +14,7 @@ import {
   control,
   icon,
   layer,
+  radius,
   shadow,
   space,
   weight,
@@ -22,7 +22,6 @@ import {
 import { createDismissable } from "./behaviors";
 import { CloseButton } from "./button";
 import { noWindowChrome, WindowChrome } from "./desktop-frame";
-import { WindowCaption } from "./window-caption";
 import { Header } from "./header";
 import { Label } from "./text";
 
@@ -120,7 +119,6 @@ export function Modal(props: {
   onClose: () => void;
 }) {
   const color = colors();
-  const skin = Skin();
   const from =
     props.phonePage || (props.side && !props.phone) ? "end" : "below";
   const pace = props.phone ? "phone" : "window";
@@ -154,13 +152,6 @@ export function Modal(props: {
   const sideDrawer = () => Boolean(props.side) && !props.phone;
   const centred = () => !props.phone && !props.side;
   const stepHeader = () => Boolean(props.stepHeader) && centred();
-  const caption = () =>
-    centred() &&
-    classic(skin()) &&
-    !props.hideHeader &&
-    !props.compact &&
-    !props.headerActions &&
-    !props.subtitle;
   const popupStyle = (): ViewStyle => ({
     width: props.phone ? "100%" : (props.width ?? dialogWidth.md),
     maxWidth: "100%",
@@ -169,12 +160,11 @@ export function Modal(props: {
     backgroundColor: color().canvas,
     borderWidth: props.phonePage || sideDrawer() ? 0 : 1,
     borderLeftWidth: props.phonePage ? 0 : 1,
-    borderColor: color().strong,
-    borderRadius: centred() ? corner(skin(), "xl") : undefined,
+    borderColor: centred() ? color().border : color().strong,
+    borderRadius: centred() ? radius.xl : undefined,
     overflow: "hidden",
-    boxShadow: centred() && skin() !== "win98" ? shadow().modal : undefined,
+    boxShadow: centred() ? shadow().modal : undefined,
     ...(props.compact ? { padding: space[16] } : {}),
-    ...(centred() ? windowEdge(skin(), color()) : {}),
     ...props.panelStyle,
     ...lift.style(),
     pointerEvents: leaving() ? "none" : "auto",
@@ -242,13 +232,7 @@ export function Modal(props: {
               </If>
             </View>
           </If>
-          <If when={caption()}>
-            <WindowCaption
-              title={props.title}
-              onClose={props.dismissible === false ? undefined : close}
-            />
-          </If>
-          <If when={!props.hideHeader && !props.compact && !caption()}>
+          <If when={!props.hideHeader && !props.compact}>
             <Header
               title={props.title}
               subtitle={props.subtitle}

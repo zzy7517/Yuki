@@ -3,7 +3,6 @@ import type {
   MemberView,
   MessageView,
 } from "@eta/client-contracts";
-import type { PaletteId } from "../../src/components/palettes";
 import {
   colorScheme,
   mount,
@@ -14,7 +13,6 @@ import {
   windowSize,
 } from "nsh";
 import { Palette, palette } from "../../src/components";
-import { Skin } from "../../src/components/window-style";
 import { NotificationHost } from "../../src/components/notifications";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
@@ -52,7 +50,6 @@ const message = (
 
 function Fixture(props: {
   initialSteward: string | null;
-  paletteId: PaletteId;
   failSteward: boolean;
   agentHome: boolean;
   /** A bot (one member) rather than a chat of several; "?members=one" or Storage "members". */
@@ -188,27 +185,25 @@ function Fixture(props: {
     return {} as T;
   };
 
-  const c = () => palette(colorScheme(), props.paletteId);
+  const c = () => palette(colorScheme());
   const noop = () => {};
 
   return (
     <Host.Provider value={host}>
       <Palette.Provider value={c}>
-        <Skin.Provider value={() => props.paletteId}>
-          <View style={{ flex: 1, backgroundColor: c().canvas }}>
-            <Conversation
-              id="group"
-              // A phone's own bar and sheet where the window is one: the picker is drawn the same
-              // way on every layout.
-              layout={windowSize().width < 600 ? "phone" : "desktop"}
-              onTask={noop}
-              onRelatedTask={noop}
-              onAccessLost={noop}
-              onCloseTask={noop}
-            />
-            <NotificationHost />
-          </View>
-        </Skin.Provider>
+        <View style={{ flex: 1, backgroundColor: c().canvas }}>
+          <Conversation
+            id="group"
+            // A phone's own bar and sheet where the window is one: the picker is drawn the same
+            // way on every layout.
+            layout={windowSize().width < 600 ? "phone" : "desktop"}
+            onTask={noop}
+            onRelatedTask={noop}
+            onAccessLost={noop}
+            onCloseTask={noop}
+          />
+          <NotificationHost />
+        </View>
       </Palette.Provider>
     </Host.Provider>
   );
@@ -221,21 +216,17 @@ async function main() {
   );
   const rawSteward =
     params.get("steward") ?? (await Storage.getItem("steward"));
-  const rawPalette =
-    params.get("palette") ?? (await Storage.getItem("palette"));
   const rawFail =
     params.get("failSteward") ?? (await Storage.getItem("failSteward"));
   const rawHome = params.get("home") ?? (await Storage.getItem("home"));
   const rawMembers =
     params.get("members") ?? (await Storage.getItem("members"));
   const initialSteward = rawSteward === "none" ? null : (rawSteward ?? "ada");
-  const paletteId = (rawPalette as PaletteId | null) ?? "default";
   const failSteward = rawFail === "true";
   const agentHome = rawHome === "true";
   mount(() => (
     <Fixture
       initialSteward={initialSteward}
-      paletteId={paletteId}
       failSteward={failSteward}
       agentHome={agentHome}
       oneMember={rawMembers === "one"}

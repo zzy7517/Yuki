@@ -180,7 +180,7 @@ test("switching conversations updates drafts, active agent and metrics cleanly",
 });
 
 test("narrow phone viewport folds secondary cache and cost details and keeps all controls inside bounds across skins", async () => {
-  for (const variant of ["idle", "idle-dark", "idle-xp", "idle-win98"]) {
+  for (const variant of ["idle", "idle-dark"]) {
     const app = await open(fixture, {
       width: 390,
       height: 844,

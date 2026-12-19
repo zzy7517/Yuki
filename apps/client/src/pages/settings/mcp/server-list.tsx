@@ -14,8 +14,13 @@ import { StatusDot } from "../../../components/status-dot";
 import { EmptyState } from "../../../components/empty-state";
 import { canHover, touchScreen } from "../../../components/menu";
 import { showToast } from "../../../components/toast";
-import { control, icon, space, weight } from "../../../components/tokens";
-import { corner, Skin } from "../../../components/window-style";
+import {
+  control,
+  icon,
+  radius,
+  space,
+  weight,
+} from "../../../components/tokens";
 import { uiText, useText } from "../../../i18n";
 import { problemDetail } from "../../../services/problem-text";
 import { follow, useHost } from "../../../services/host";
@@ -901,7 +906,6 @@ function StatusPill(props: {
   onPress: () => void;
 }) {
   const c = colors();
-  const skin = Skin();
   const press = createPressable({
     label: () => props.status.label,
     expanded: () => props.expanded,
@@ -952,7 +956,7 @@ function StatusPill(props: {
         height: control.sm,
         paddingLeft: space[8],
         paddingRight: space[8],
-        borderRadius: corner(skin(), "pill"),
+        borderRadius: radius.pill,
         backgroundColor: fill(),
         flexShrink: 1,
         cursor: "pointer",

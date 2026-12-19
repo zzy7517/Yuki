@@ -3,8 +3,7 @@ import type { IconName } from "../components/icons";
 import type { light } from "../components/theme";
 import { View } from "nsh";
 import { colors, row } from "../components/theme";
-import { icon, space, weight } from "../components/tokens";
-import { corner, Skin } from "../components/window-style";
+import { icon, radius, space, weight } from "../components/tokens";
 import { Icon, Label } from "./text";
 
 type CalloutTone = "info" | "success" | "warning" | "danger" | "neutral";
@@ -41,7 +40,6 @@ export function Callout(props: {
   style?: ViewStyle;
 }) {
   const c = colors();
-  const skin = Skin();
   const tone = () => props.tone ?? "neutral";
   const palette = () => toneStyles[tone()];
   const glyph = () => props.icon ?? palette().defaultIcon;
@@ -60,7 +58,7 @@ export function Callout(props: {
         backgroundColor: props.inline ? undefined : c().surface,
         borderWidth: props.inline ? 0 : 1,
         borderColor: c().border,
-        borderRadius: corner(skin(), "lg"),
+        borderRadius: radius.lg,
         ...props.style,
       }}
     >

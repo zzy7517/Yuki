@@ -10,8 +10,6 @@ import { mount, signal, Text, UrlScheme, View, windowSize } from "nsh";
 import { useDesktopPanel } from "../../src/app/desktop-panel";
 import type { Layout } from "../../src/components";
 import { Button, Palette, palette, Screen } from "../../src/components";
-import type { PaletteId } from "../../src/components/palettes";
-import { WindowTheme } from "../../src/components/window-style";
 import { Conversation } from "../../src/pages/chat/conversation";
 import { createHost, Host } from "../../src/services/host";
 
@@ -55,11 +53,6 @@ function Fixture() {
   const isHighContext = url.includes("high-context");
   const withDetails = url.includes("details");
   const isDark = url.includes("dark");
-  const skin: PaletteId = url.includes("win98")
-    ? "win98"
-    : url.includes("xp")
-      ? "xp"
-      : "default";
   const initialPanelOpen = url.includes("panel-open");
   const showControls = !url.includes("clean");
 
@@ -553,70 +546,65 @@ function Fixture() {
     const w = windowSize().width;
     return w < 600 ? "phone" : w < 1000 ? "tablet" : "desktop";
   };
-  const activePalette = () => palette(isDark ? "dark" : "light", skin);
+  const activePalette = () => palette(isDark ? "dark" : "light");
   const noop = () => {};
 
   return (
     <Host.Provider value={host}>
-      <WindowTheme
-        paletteId={() => skin}
-        fonts={() => ({ interface: "", mono: "" })}
-      >
-        <Palette.Provider value={activePalette}>
-          <Screen.Provider value={layout}>
-            <View
-              style={{
-                flex: 1,
-                backgroundColor: activePalette().canvas,
-              }}
-            >
-              <If when={showControls}>
-                <View style={{ flexDirection: "row", gap: 4, padding: 4 }}>
-                  <Button
-                    label="Switch chat"
-                    onPress={() =>
-                      activeConv.set(
-                        activeConv() === "conv-a" ? "conv-b" : "conv-a",
-                      )
-                    }
-                  />
-                  <Button
-                    label="Toggle running"
-                    onPress={() => {
-                      running.set(!running());
-                      syncState();
-                    }}
-                  />
-                  <Button
-                    label="Record Bo reply"
-                    onPress={() => {
-                      boReplied.set(true);
-                      syncState();
-                    }}
-                  />
-                </View>
-              </If>
-              <View style={{ flex: 1, minHeight: 0 }}>
-                <Each of={[activeConv()]} key={(id) => id}>
-                  {(id) => (
-                    <Conversation
-                      id={id()}
-                      layout={layout()}
-                      onTask={noop}
-                      onRelatedTask={noop}
-                      onAccessLost={noop}
-                      onCloseTask={noop}
-                    />
-                  )}
-                </Each>
+      <Palette.Provider value={activePalette}>
+        <Screen.Provider value={layout}>
+          <View
+            style={{
+              flex: 1,
+              backgroundColor: activePalette().canvas,
+            }}
+          >
+            <If when={showControls}>
+              <View style={{ flexDirection: "row", gap: 4, padding: 4 }}>
+                <Button
+                  label="Switch chat"
+                  onPress={() =>
+                    activeConv.set(
+                      activeConv() === "conv-a" ? "conv-b" : "conv-a",
+                    )
+                  }
+                />
+                <Button
+                  label="Toggle running"
+                  onPress={() => {
+                    running.set(!running());
+                    syncState();
+                  }}
+                />
+                <Button
+                  label="Record Bo reply"
+                  onPress={() => {
+                    boReplied.set(true);
+                    syncState();
+                  }}
+                />
               </View>
-              <If when={showControls}>
-                <Text testID="calls-log">{calls().join("\n")}</Text>
-              </If>
+            </If>
+            <View style={{ flex: 1, minHeight: 0 }}>
+              <Each of={[activeConv()]} key={(id) => id}>
+                {(id) => (
+                  <Conversation
+                    id={id()}
+                    layout={layout()}
+                    onTask={noop}
+                    onRelatedTask={noop}
+                    onAccessLost={noop}
+                    onCloseTask={noop}
+                  />
+                )}
+              </Each>
             </View>
-          </Screen.Provider>
-        </Palette.Provider>
-      </WindowTheme>
+            <If when={showControls}>
+              <Text testID="calls-log">{calls().join("\n")}</Text>
+            </If>
+          </View>
+        </Screen.Provider>
+      </Palette.Provider>
     </Host.Provider>
   );
 }

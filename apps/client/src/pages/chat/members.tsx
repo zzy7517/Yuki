@@ -15,7 +15,6 @@ import {
   row,
   SmoothScroll,
 } from "../../components";
-import { buttonFace, corner, Skin } from "../../components/window-style";
 import { AgentFace } from "../../components/agent-face";
 import { CheckControl } from "../../components/check-control";
 import { EmptyState } from "../../components/empty-state";
@@ -36,6 +35,7 @@ import {
   control,
   icon,
   opacity,
+  radius,
   shadow,
   space,
   weight,
@@ -66,7 +66,7 @@ export function StewardMenu(props: {
   conversationId: string;
   members: MemberView[];
   current?: string | null;
-  appearance?: "seat" | "caption" | "composer";
+  appearance?: "seat" | "composer";
   phone?: boolean;
   leader?: boolean;
   projectChat?: boolean;
@@ -76,7 +76,6 @@ export function StewardMenu(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const skin = Skin();
   const pending = signal<string | null | undefined>(undefined);
   let turn = 0;
   const activeSteward = () =>
@@ -232,7 +231,7 @@ export function StewardMenu(props: {
               flexShrink: 1,
               paddingHorizontal: space[8],
               gap: space[4],
-              borderRadius: corner(skin(), "md"),
+              borderRadius: radius.md,
               backgroundColor: open() ? c().selected : undefined,
               opacity: props.disabled ? opacity.disabled : 1,
               cursor: props.disabled ? "default" : "pointer",
@@ -263,11 +262,8 @@ export function StewardMenu(props: {
               gap: space[4],
               paddingHorizontal: space[8],
               borderWidth: 1,
-              borderRadius: corner(skin(), "md"),
+              borderRadius: radius.md,
               borderColor: open() ? c().strong : c().border,
-              backgroundColor:
-                props.appearance === "caption" ? c().canvas : undefined,
-              ...buttonFace(skin(), c(), false, open(), hovered()),
               flexShrink: 1,
               minWidth: 0,
               cursor: "pointer",

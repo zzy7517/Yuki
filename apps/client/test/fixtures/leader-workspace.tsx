@@ -24,9 +24,8 @@ import {
   View,
   windowSize,
 } from "nsh";
-import { Button, palette, Palette } from "../../src/components";
+import { Button, palette, Fonts, Palette } from "../../src/components";
 import type { PaletteId } from "../../src/components/palettes";
-import { WindowTheme } from "../../src/components/window-style";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import { Workspace } from "../../src/app/workspace";
 import { allowances } from "./subscription";
@@ -1184,9 +1183,7 @@ function Fixture(props: { skin: PaletteId }) {
     tree()
   ) : (
     <Palette.Provider value={() => palette(colorScheme(), skin())}>
-      <WindowTheme paletteId={skin} fonts={fonts}>
-        {tree()}
-      </WindowTheme>
+      <Fonts.Provider value={fonts}>{tree()}</Fonts.Provider>
     </Palette.Provider>
   );
 }

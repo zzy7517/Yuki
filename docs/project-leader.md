@@ -561,7 +561,7 @@ These are counts. An open task is not one that needs the person: the inbox's row
   「首条消息之前」的行（否则第一条消息会落进被归档的聊天）。不另建第二条主聊天。
 - **桌面侧栏**（`navigation/chat-list.tsx` 的 `showProjectWork`、`project-folder.tsx` 的 `ProjectHeading`、`project-work.tsx` 的 `ProjectWork`）：有独立 LEAD 行时，项目名与左箭头只展开或收起项目。LEAD 和姓名打开主聊天并承载选中态，即使没有任务也能进入。右侧任务总数和箭头只折叠或展开任务，点任务打开详情。项目行展开时显示主聊天未读，收起时汇总未读。
 - **兼容入口**：没有独立 LEAD 行时，支持主聊天的项目仍由项目名打开主聊天。手机列表在话题下方标明项目，空项目显示 Leader。
-  折叠箭头、名字、「+ 新话题」、「… 项目操作」各有各的点击区域。折叠成窄条时（经典皮肤的窄树同）项目名下面一行是主聊天，
+  折叠箭头、名字、「+ 新话题」、「… 项目操作」各有各的点击区域。折叠成窄条时，项目名下面一行是主聊天，
   或者「首条消息之前」的行，带着项目的菜单；其他话题是它下面的行。项目分组、折叠、最近活动排序、手动排序、拖拽、未读、收件箱定位都保留。
   指向别的聊天、任务、审批、收件箱、历史链接的导航照常，不被主聊天重定向吞掉。
 - **没有 单聊 / 群聊 的分法**：没有人数筛选、没有建群向导（`pages/new-group` 删了）、没有强制选成员、没有群主管理。
@@ -599,7 +599,7 @@ These are counts. An open task is not one that needs the person: the inbox's row
   Leader 参与过时直接在名字旁标注，尚未参与时单独显示在参与记录上方。两种情况都能去项目设置里更换。
   同一智能体在项目的普通话题之间共享上下文，从回复分出的话题单独标明使用独立上下文。
   未读浮条跳过当前可见的聊天，保留侧栏和列表的未读计数。手机聊天页给其他未读通知留出一行。
-- **测试**：`leader-workspace.test.tsx`（工作区的行为）、`leader-skins.test.tsx`（每套皮肤 × 桌面 / 平板 / 手机，折叠栏和经典皮肤的窄树）、
+- **测试**：`leader-workspace.test.tsx`（工作区的行为）、`leader-skins.test.tsx`（默认和本地主题下的桌面、平板、手机及折叠栏）、
   `composer-leader.test.tsx`、`leader-settings.test.tsx`、`add-project-leader.test.tsx`、`leader.test.tsx`（文案和拒绝码）、
   `addressing.test.ts`、`leader-pick.test.ts`。
 - **没做的**：「首条消息之前」的那一页上不能带附件（上传要聊天的 id）；Android 的返回键在那一页和手机的信息页上没在真机上验；

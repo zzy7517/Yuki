@@ -1,8 +1,7 @@
 import type { RunBlock } from "@eta/client-contracts";
 import { computed, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
-import { control, space, weight } from "../../components/tokens";
-import { corner, Skin } from "../../components/window-style";
+import { control, radius, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { Disclosure } from "../../ui/disclosure";
 import { ProcessStep, ProcessWindow } from "./process-step";
@@ -29,7 +28,6 @@ export function ReasoningPanel(props: {
   sendNowBusy?: () => boolean;
 }) {
   const c = colors();
-  const skin = Skin();
   const count = () => props.steps().length;
   const failures = computed(
     () =>
@@ -50,7 +48,7 @@ export function ReasoningPanel(props: {
       style={{
         borderWidth: 1,
         borderColor: c().border,
-        borderRadius: corner(skin(), "lg"),
+        borderRadius: radius.lg,
         backgroundColor: c().surface,
         overflow: "hidden",
       }}

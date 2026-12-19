@@ -27,7 +27,6 @@ import {
 } from "../components/tokens";
 import { uiText } from "../i18n";
 import { hint, UnreadPill } from "../ui";
-import { NavIcon } from "./explorer";
 import { foldProjects } from "./group-sort-preference";
 import { freeChats } from "./project-tree";
 import { signal, View } from "nsh";
@@ -166,7 +165,7 @@ export function ProjectHeading(props: {
     >
       {children}
       <If when={!props.work}>
-        <NavIcon
+        <Icon
           name={free() ? "chat" : "folder"}
           size={icon.md}
           tone={props.selected ? "ink" : "muted"}

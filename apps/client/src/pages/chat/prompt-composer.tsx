@@ -4,10 +4,8 @@ import { type JSX, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import { hint } from "../../components/controls";
 import type { EtaEditorHandle } from "../../components/eta-editor/editor";
-import { mix } from "../../components/palettes";
 import { RollingNumber } from "../../components/rolling-number";
 import { control, icon, radius, space, weight } from "../../components/tokens";
-import { corner, Skin } from "../../components/window-style";
 import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
 import {
@@ -55,7 +53,6 @@ export function AttachmentSummary(props: {
 export function PromptComposerActions(props: {
   phone: boolean;
   height: number;
-  separate: boolean;
   blocked: boolean;
   /** Still allow @ and editing while the project or addressee prevents sending. */
   routingBlocked: boolean;
@@ -73,13 +70,7 @@ export function PromptComposerActions(props: {
   onStop?: () => void;
   children?: JSX.Element;
 }) {
-  const c = colors();
-  const skin = Skin();
-  const controlSize = () =>
-    props.phone ? control.lg : props.separate ? control.sm : control.md;
-  const sendSize = () => (props.separate ? control.sm : control.lg);
-  const pillStyle = () =>
-    props.separate ? undefined : { borderRadius: corner(skin(), "pill") };
+  const controlSize = () => (props.phone ? control.lg : control.md);
   // Running with nothing drafted: the primary button stops the reply directly.
   // Running with a draft: Send stays primary (steer/queue) and a secondary Stop sits beside it.
   const primaryStop = () => props.writing && props.blank && !!props.onStop;
@@ -90,12 +81,9 @@ export function PromptComposerActions(props: {
       style={{
         ...row,
         height: props.height,
-        backgroundColor: props.separate
-          ? mix(c().input, c().canvas, 0.35)
-          : undefined,
         paddingLeft: space[8],
         paddingRight: space[8],
-        paddingBottom: props.separate ? 0 : space[4],
+        paddingBottom: space[4],
         gap: space[4],
       }}
     >
@@ -115,8 +103,8 @@ export function PromptComposerActions(props: {
             labelTone="muted"
             hoverTone="ink"
             size={controlSize()}
-            icon={props.separate ? "clip" : "plus"}
-            iconSize={props.separate ? icon.sm : icon.md}
+            icon="plus"
+            iconSize={icon.md}
             iconOnly
             disabled={props.blocked || props.composing}
             onPress={props.onAttach}
@@ -155,9 +143,9 @@ export function PromptComposerActions(props: {
             tone="plain"
             labelTone="mutedInk"
             hoverTone="ink"
-            size={sendSize()}
+            size={control.lg}
             iconSize={icon.sm}
-            style={pillStyle()}
+            style={{ borderRadius: radius.pill }}
             disabled={props.blocked || props.composing}
             onPress={() => props.onStop?.()}
           />
@@ -168,15 +156,14 @@ export function PromptComposerActions(props: {
             <Button
               label={uiText("send")}
               tooltip={uiText("send")}
-              icon={props.separate ? "send" : "arrowUp"}
+              icon="arrowUp"
               iconOnly
-              size={sendSize()}
-              iconSize={props.separate ? icon.sm : icon.md}
+              size={control.lg}
+              iconSize={icon.md}
               labelWeight={weight.regular}
-              style={props.separate ? undefined : { borderRadius: radius.pill }}
-              tone={props.separate ? "plain" : "primary"}
+              style={{ borderRadius: radius.pill }}
+              tone="primary"
               dimDisabled={
-                props.separate ||
                 props.routingBlocked ||
                 props.uploading > 0 ||
                 props.failed > 0 ||
@@ -192,10 +179,10 @@ export function PromptComposerActions(props: {
             tooltip={uiText("composerStopReplyShortcut")}
             icon="stop"
             iconOnly
-            size={sendSize()}
+            size={control.lg}
             iconSize={icon.sm}
-            style={pillStyle()}
-            tone={props.separate ? "plain" : "primary"}
+            style={{ borderRadius: radius.pill }}
+            tone="primary"
             disabled={props.blocked || props.composing}
             onPress={() => props.onStop?.()}
           />

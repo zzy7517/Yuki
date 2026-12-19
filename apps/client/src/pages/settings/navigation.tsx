@@ -1,4 +1,3 @@
-import { classic, corner, Skin } from "../../components/window-style";
 import { computed, View } from "nsh";
 import {
   colors,
@@ -10,8 +9,7 @@ import {
   SmoothScroll,
 } from "../../components";
 import { StatusDot } from "../../components/status-dot";
-import { chosenEdge } from "../../components/theme";
-import { control, icon, space, weight } from "../../components/tokens";
+import { icon, radius, space, weight } from "../../components/tokens";
 import { uiText, useText } from "../../i18n";
 import { useFeatures } from "../../services/features";
 import {
@@ -52,7 +50,6 @@ export function SettingsNavigation(props: {
   onSelect: (section: SettingsSection) => void;
 }) {
   const c = colors();
-  const skin = Skin();
   const text = useText();
   // The sections the host has (`settingSectionsOf` leaves out the rest), read as the host says.
   const features = useFeatures();
@@ -78,7 +75,7 @@ export function SettingsNavigation(props: {
           ? grow
           : {
               width: navWidth,
-              backgroundColor: classic(skin()) ? c().canvas : c().surface,
+              backgroundColor: c().surface,
               flexShrink: 0,
               borderRightWidth: 1,
               borderColor: c().border,
@@ -89,7 +86,7 @@ export function SettingsNavigation(props: {
       <View
         style={{
           padding: props.phone ? 0 : space[8],
-          gap: props.phone || classic(skin()) ? 0 : space[2],
+          gap: props.phone ? 0 : space[2],
         }}
       >
         <Each of={available()} key={(entry) => entry.group}>
@@ -119,24 +116,13 @@ export function SettingsNavigation(props: {
                     hoverStyle={{ backgroundColor: c().selectedSoft }}
                     style={{
                       ...row,
-                      height: props.phone
-                        ? phoneNavRow
-                        : classic(skin())
-                          ? control.md
-                          : navRow,
+                      height: props.phone ? phoneNavRow : navRow,
                       paddingHorizontal: props.phone ? space[16] : space[12],
                       gap: props.phone ? space[12] : space[8],
                       // Inset in its column off a phone, so it has a corner; a phone's rows run edge to edge.
-                      borderRadius: props.phone ? 0 : corner(skin(), "md"),
+                      borderRadius: props.phone ? 0 : radius.md,
                       borderBottomWidth: props.phone ? 1 : 0,
                       borderColor: c().border,
-                      ...(!props.phone && classic(skin())
-                        ? chosenEdge(
-                            c(),
-                            props.current === item()[0],
-                            space[12],
-                          )
-                        : {}),
                       backgroundColor:
                         props.current === item()[0] ? c().selected : undefined,
                       cursor: "pointer",

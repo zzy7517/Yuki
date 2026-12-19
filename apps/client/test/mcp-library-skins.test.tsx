@@ -1,27 +1,27 @@
 import { expect, open, test } from "nsh/test";
-import { paletteIds } from "../src/components/palettes";
+import { testThemes, themeStorage } from "./theme-storage";
 import { addedTexts, saidInDialog } from "./dialog-said";
 
 // A skin changes how the MCP servers pane looks, never what it says (docs/DESIGN.md §3): every
-// built-in skin lists the same servers with the same status, opens the same list of tools, and
+// theme lists the same servers with the same status, opens the same list of tools, and
 // opens the editor, the question about removing, and the add dialog with the same in them,
 // says who already has what the agents have of their own, and opens the same picker.
-// Every skin in `paletteIds` is exercised, so another one is checked the day it is added.
+// Every skin in `testThemes` is exercised, so another one is checked the day it is added.
 
 const fixture = "./fixtures/mcp-library.tsx";
 
-test("every built-in skin lists the same servers, opens the same tools, and the same editor", async () => {
+test("both themes list the same servers and open the same tools and editor", async () => {
   const lists: Record<string, string[]> = {};
   const tools: Record<string, string[]> = {};
   const editors: Record<string, string[]> = {};
   const pickers: Record<string, unknown[]> = {};
-  for (const skin of paletteIds) {
+  for (const skin of testThemes) {
     const app = await open(fixture, {
       platform: "linux",
       width: 1280,
       height: 900,
       locale: "en-US",
-      storage: { "eta.appearance.palette": skin },
+      storage: themeStorage(skin),
     });
     await app.waitFor("label:Add server");
     await app.waitFor("text:1 tool");
@@ -80,8 +80,8 @@ test("every built-in skin lists the same servers, opens the same tools, and the 
     editors[skin].push(...saidInDialog(app, page));
     app.dispose();
   }
-  const first = paletteIds[0];
-  for (const skin of paletteIds) {
+  const first = testThemes[0];
+  for (const skin of testThemes) {
     expect(lists[skin]).toEqual(lists[first]);
     expect(tools[skin]).toEqual(tools[first]);
     expect(editors[skin]).toEqual(editors[first]);

@@ -1,4 +1,3 @@
-import { corner, Skin } from "../components/window-style";
 import type { JSX, ViewStyle } from "nsh";
 import { reduceMotion, View } from "nsh";
 import { Checkbox as BaseCheckbox, Switch as BaseSwitch } from "nsh/base";
@@ -46,7 +45,6 @@ export function CheckControl(props: {
   children?: JSX.Element;
 }) {
   const c = colors();
-  const skin = Skin();
   return (
     <BaseCheckbox
       accessibilityLabel={props.label}
@@ -65,8 +63,7 @@ export function CheckControl(props: {
         flexShrink: 0,
         borderWidth: 1,
         borderColor: c().strong,
-        borderRadius:
-          props.role === "radio" ? radius.pill : corner(skin(), "sm"),
+        borderRadius: props.role === "radio" ? radius.pill : radius.sm,
         backgroundColor: props.outlineOnly
           ? "transparent"
           : props.checked

@@ -1,8 +1,7 @@
-import { classic, corner, inputFace, Skin } from "../components/window-style";
 import type { JSX, TextStyle, ViewStyle } from "nsh";
 import { View } from "nsh";
 import { colors, row, Screen, textFaces, textStyle } from "../components/theme";
-import { border, control, space, weight } from "../components/tokens";
+import { border, control, radius, space, weight } from "../components/tokens";
 import { Label } from "./text";
 
 /** A setting's row off a phone: a 24px control with 8 over it and under. */
@@ -63,7 +62,6 @@ export function SettingGroup(props: {
   children?: JSX.Element;
 }) {
   const c = colors();
-  const skin = Skin();
   return (
     <>
       <If when={props.title}>
@@ -76,7 +74,7 @@ export function SettingGroup(props: {
           marginBottom: space[12],
           borderWidth: border.hair,
           borderColor: c().border,
-          borderRadius: corner(skin(), "lg"),
+          borderRadius: radius.lg,
           overflow: "hidden",
           ...props.style,
         }}
@@ -190,12 +188,7 @@ function settingControl(width: number | undefined): ViewStyle {
 
 /** A menu's trigger at a setting's end (an `ActionMenu`'s `triggerStyle`). */
 export function settingTriggerStyle(width?: number): ViewStyle {
-  const skin = Skin();
-  const c = colors();
   return {
-    ...(classic(skin())
-      ? { backgroundColor: c().input, ...inputFace(skin(), c()) }
-      : {}),
     ...settingControl(width),
     paddingLeft: space[12],
     paddingRight: space[8],

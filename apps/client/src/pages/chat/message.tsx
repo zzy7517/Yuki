@@ -43,12 +43,6 @@ import {
   Label,
   row,
 } from "../../components";
-import {
-  classic,
-  corner,
-  inputFace,
-  Skin,
-} from "../../components/window-style";
 import { AgentFace } from "../../components/agent-face";
 import { EmptyState } from "../../components/empty-state";
 import { faceColor } from "../../components/face-color";
@@ -66,6 +60,7 @@ import {
   control,
   icon,
   opacity,
+  radius,
   space,
   weight,
 } from "../../components/tokens";
@@ -175,7 +170,6 @@ function InsertTrigger(props: {
   onInsertClose?: () => void;
   insertPanel?: () => JSX.Element;
 }) {
-  const skin = Skin();
   const c = colors();
   return (
     <If when={props.canInsert || props.inserting}>
@@ -200,7 +194,7 @@ function InsertTrigger(props: {
               paddingHorizontal: space[8],
               borderWidth: 1,
               borderColor: props.inserting ? c().ink : c().border,
-              borderRadius: corner(skin(), "sm"),
+              borderRadius: radius.sm,
               cursor: "pointer",
             }}
           >
@@ -322,14 +316,13 @@ function InsertedBlock(props: {
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
 }) {
   const c = colors();
-  const skin = Skin();
   return (
     <If when={props.additions.length > 0}>
       <View
         style={{
           borderWidth: 1,
           borderColor: c().border,
-          borderRadius: corner(skin(), "lg"),
+          borderRadius: radius.lg,
           overflow: "hidden",
           backgroundColor: props.phone ? c().selected : c().surface,
           paddingVertical: space[8],
@@ -469,7 +462,6 @@ function SteeredInsert(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const skin = Skin();
   const pictureModes = PictureModes();
   const rowWidth = signal(0);
   const share = () => (props.phone ? bubbleShare.phone : bubbleShare.desktop);
@@ -586,7 +578,7 @@ function SteeredInsert(props: {
                 : undefined,
             borderWidth: 1,
             borderColor: c().border,
-            borderRadius: corner(skin(), "xl"),
+            borderRadius: radius.xl,
             overflow: "hidden",
             backgroundColor: props.phone ? c().selected : c().surface,
             paddingVertical: space[8],
@@ -852,7 +844,6 @@ export function Message(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const skin = Skin();
   /** The reply's whole run is open in the run panel. */
   const process = signal(false);
   /**
@@ -1098,11 +1089,7 @@ export function Message(props: {
   const busy = signal(false);
   const rowWidth = signal(0);
   const share = () => (props.phone ? bubbleShare.phone : bubbleShare.desktop);
-  const recessed = () => !props.phone && classic(skin());
-  const bubbleBorderAndPadding = () =>
-    2 *
-    (space[12] +
-      (recessed() && skin() === "win98" ? border.thick : border.hair));
+  const bubbleBorderAndPadding = () => 2 * (space[12] + border.hair);
   const measured = () => rowWidth() > 0;
   const lineRoom = () =>
     measured()
@@ -1283,7 +1270,7 @@ export function Message(props: {
               paddingHorizontal: space[4],
               borderWidth: 1,
               borderColor: c().border,
-              borderRadius: corner(skin(), "sm"),
+              borderRadius: radius.sm,
             }}
           >
             <Label variant="caption" tone="faint">
@@ -1298,7 +1285,7 @@ export function Message(props: {
             paddingHorizontal: space[4],
             borderWidth: 1,
             borderColor: c().warning,
-            borderRadius: corner(skin(), "sm"),
+            borderRadius: radius.sm,
           }}
         >
           <Label variant="caption" tone="warningInk">
@@ -1375,16 +1362,13 @@ export function Message(props: {
                   : undefined,
               borderWidth: 1,
               borderColor: props.delivery?.failure ? c().red : c().border,
-              borderRadius: corner(skin(), "xl"),
+              borderRadius: radius.xl,
               overflow: "hidden",
-              ...(recessed() ? inputFace(skin(), c()) : {}),
               backgroundColor: props.delivery?.failure
                 ? c().redFill
                 : props.phone
                   ? c().selected
-                  : recessed()
-                    ? c().input
-                    : c().surface,
+                  : c().surface,
               opacity:
                 props.delivery && !props.delivery.failure ? opacity.muted : 1,
               paddingVertical: space[8],

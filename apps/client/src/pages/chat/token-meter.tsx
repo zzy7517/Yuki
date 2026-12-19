@@ -6,8 +6,7 @@ import { View } from "nsh";
 import { colors, Icon, Label, row } from "../../components";
 import type { EtaEditorHandle } from "../../components/eta-editor/editor";
 import { canHover, touchSlop } from "../../components/menu";
-import { control, icon, space, weight } from "../../components/tokens";
-import { corner, Skin } from "../../components/window-style";
+import { control, icon, radius, space, weight } from "../../components/tokens";
 import { formatLocale, uiText } from "../../i18n";
 import { createPressable } from "../../ui/behaviors";
 import { Meter } from "../../ui/meter";
@@ -62,7 +61,6 @@ export function TokenMeter(props: {
   onToggle: () => void;
 }) {
   const c = colors();
-  const skin = Skin();
   const { context, usage } = props.details;
   const usageSummary = () => {
     const u = usage();
@@ -118,7 +116,7 @@ export function TokenMeter(props: {
         height: control.sm,
         gap: space[8],
         cursor: "pointer",
-        borderRadius: corner(skin(), "md"),
+        borderRadius: radius.md,
         backgroundColor: props.active ? c().selected : undefined,
       }}
     >

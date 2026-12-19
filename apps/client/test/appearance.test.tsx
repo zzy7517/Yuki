@@ -72,13 +72,13 @@ function below(
 }
 
 test("changing mode only updates previews that support it", async () => {
-  const app = await page();
+  const app = await page({ [storeKey]: JSON.stringify(own) });
   expect(app.shows("label:System")).toBe(true);
   expect(app.shows("label:Light")).toBe(true);
   expect(app.shows("label:Dark")).toBe(true);
-  expect(
-    app.viewStyle("label:Windows XP >> id:theme-preview")?.backgroundColor,
-  ).toBe("#ece9d8ff");
+  expect(app.viewStyle("label:Day >> id:theme-preview")?.backgroundColor).toBe(
+    "#fffaf3ff",
+  );
   expect(app.viewStyle("label:Mono >> id:theme-preview")?.backgroundColor).toBe(
     "#080809ff",
   );
@@ -86,18 +86,20 @@ test("changing mode only updates previews that support it", async () => {
   expect(app.viewStyle("label:Mono >> id:theme-preview")?.backgroundColor).toBe(
     "#fdfdfcff",
   );
-  expect(
-    app.viewStyle("label:Windows XP >> id:theme-preview")?.backgroundColor,
-  ).toBe("#ece9d8ff");
+  expect(app.viewStyle("label:Day >> id:theme-preview")?.backgroundColor).toBe(
+    "#fffaf3ff",
+  );
   await app.waitFor("text:Chosen: light default");
   await app.press("label:System");
   await app.waitFor("text:Chosen: system default");
 });
 
-test("the three built-ins are shown in order and can be selected", async () => {
+test("Mono is the only built-in theme", async () => {
   const app = await page();
-  expect(app.count("id:theme-preview")).toBe(3);
+  expect(app.count("id:theme-preview")).toBe(1);
   for (const gone of [
+    "Windows XP",
+    "Windows 98",
     "Snow",
     "Ironfire",
     "Limewash",
@@ -108,30 +110,16 @@ test("the three built-ins are shown in order and can be selected", async () => {
     "Dracula",
   ])
     expect(app.shows(`label:${gone}`)).toBe(false);
-  expect(below(app, "Windows XP", "Mono")).toBe(true);
-  expect(below(app, "Windows 98", "Windows XP")).toBe(true);
-  for (const [name, id] of [
-    ["Windows XP", "xp"],
-    ["Windows 98", "win98"],
-    ["Mono", "default"],
-  ]) {
-    await app.press(`label:${name}`);
-    await app.waitFor(`text:Chosen: dark ${id}`);
-    await app.waitFor(`text:Scheme: ${id === "default" ? "dark" : "light"}`);
-    expect(app.shows("label:Dark")).toBe(id === "default");
-    expect(app.shows("label:System")).toBe(id === "default");
-    expect(app.shows("text:Light only")).toBe(id !== "default");
-    expect(app.storage()["eta.appearance"]).toBe("dark");
-  }
+  expect(app.shows("label:Mono")).toBe(true);
 });
 
 test("single-mode themes preserve system preference and export only the available colors", async () => {
-  const app = await page();
+  const app = await page({ [storeKey]: JSON.stringify(own) });
   await app.press("label:System");
-  await app.press("label:Windows XP");
+  await app.press("label:Day");
   await app.press("label:Export theme");
   await app.waitFor("text:Export theme");
-  const json = app.texts().find((line) => line.includes('"base": "#ece9d8"'));
+  const json = app.texts().find((line) => line.includes('"base": "#fffaf3"'));
   expect(Object.keys(JSON.parse(json!))).toEqual(["name", "light"]);
   await app.press("label:Close");
   await app.press("label:Mono");
@@ -139,23 +127,48 @@ test("single-mode themes preserve system preference and export only the availabl
   expect(app.shows("label:System")).toBe(true);
 });
 
-test("a saved Windows theme ignores a dark system until switching back to Mono", async () => {
-  const app = await open(fixture, {
-    width: 390,
-    height: 800,
-    locale: "zh-CN",
-    colorScheme: "dark",
-    storage: { phone: "1", "eta.appearance.palette": "win98" },
-  });
-  await app.waitFor("text:Chosen: system win98");
-  await app.waitFor("text:Scheme: light");
-  expect(app.shows("text:仅浅色")).toBe(true);
-  expect(app.shows("label:深色")).toBe(false);
-  await app.press("label:黑白");
-  await app.waitFor("text:Scheme: dark");
-  await app.setColorScheme("light");
-  await app.waitFor("text:Scheme: light");
-});
+for (const id of ["win98", "xp"]) {
+  for (const mode of ["system", "light", "dark"]) {
+    test(`saved ${id} falls back to Mono on startup and reload in ${mode} mode`, async () => {
+      let storage: Record<string, string> = {
+        "eta.appearance.palette": id,
+        "eta.appearance": mode,
+        "eta.chat.width": "compact",
+        "eta.chat.rail": "true",
+        "eta.appearance.fonts": JSON.stringify({
+          interface: "Arial",
+          mono: "Menlo",
+        }),
+        [storeKey]: JSON.stringify(own),
+      };
+      for (let boot = 0; boot < 2; boot++) {
+        const app = await open(fixture, {
+          width: 1024,
+          height: 800,
+          locale: "en-US",
+          colorScheme: "dark",
+          storage,
+        });
+        await app.waitFor("label:Harbor");
+        expect(app.texts()).toContain(`Chosen: ${mode} default`);
+        expect(app.texts()).toContain(
+          `Scheme: ${mode === "light" ? "light" : "dark"}`,
+        );
+        expect(app.texts()).toContain("Preferences: compact true");
+        expect(app.value("label:Interface font")).toBe("Arial");
+        expect(app.value("label:Monospace font")).toBe("Menlo");
+        if (mode === "system") {
+          await app.setColorScheme("light");
+          await app.waitFor("text:Scheme: light");
+        }
+        for (const [key, value] of Object.entries(storage))
+          expect(app.storage()[key]).toBe(value);
+        storage = app.storage();
+        app.dispose();
+      }
+    });
+  }
+}
 
 test("a dark-only local theme temporarily overrides a light preference", async () => {
   const night = { id: "local-night", name: "Night", dark: set("#101116") };
@@ -173,12 +186,23 @@ test("a dark-only local theme temporarily overrides a light preference", async (
 test("a theme of the user's own comes after the built-in ones, and is chosen by its id", async () => {
   const app = await page({ [storeKey]: JSON.stringify(own) });
   await app.waitFor("label:Harbor");
-  expect(below(app, "Harbor", "Windows 98")).toBe(true);
+  expect(below(app, "Harbor", "Mono")).toBe(true);
   expect(below(app, "Day", "Harbor")).toBe(true);
   // A theme with one set says so on its tile, and once chosen, on the mode row.
   expect(app.texts()).toContain("Light only");
   await app.press("label:Harbor");
   await app.waitFor("text:Chosen: dark local:local-harbor");
+  const reloaded = await open(fixture, {
+    width: 1024,
+    height: 800,
+    locale: "en-US",
+    storage: app.storage(),
+  });
+  await reloaded.waitFor("text:Chosen: dark local:local-harbor");
+  expect(
+    reloaded.viewStyle("label:Harbor >> id:theme-preview")?.backgroundColor,
+  ).toBe("#1f1d2eff");
+  reloaded.dispose();
   expect(app.shows("label:Dark")).toBe(true);
   await app.press("label:Day");
   await app.waitFor("text:Chosen: dark local:local-day");
@@ -240,11 +264,7 @@ test("the page says the same in Chinese, and on a phone", async () => {
   expect(app.shows("label:浅色")).toBe(true);
   expect(app.shows("label:深色")).toBe(true);
   expect(app.shows("label:黑白")).toBe(true);
-  expect(app.shows("label:Windows XP")).toBe(true);
-  expect(app.shows("label:Windows 98")).toBe(true);
-  expect(app.layout("label:Windows 98")!.y).toBeGreaterThan(
-    app.layout("label:黑白")!.y,
-  );
+  expect(app.count("id:theme-preview")).toBe(1);
   expect(app.texts()).toContain("主题");
   expect(app.texts()).toContain("导入主题");
   expect(app.texts()).toContain("导出主题");

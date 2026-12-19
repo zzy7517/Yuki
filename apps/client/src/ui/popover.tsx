@@ -1,10 +1,9 @@
-import { corner, Skin, windowEdge } from "../components/window-style";
 import type { JSX, ViewStyle } from "nsh";
 import { reduceMotion } from "nsh";
 import { Popover as BasePopover } from "nsh/base";
 import { menuMotion } from "../components/motion";
 import { colors } from "../components/theme";
-import { shadow, space } from "../components/tokens";
+import { radius, shadow, space } from "../components/tokens";
 
 /**
  * Anchored popover wrapping `nsh/base` `Popover` with the client's tokens and `menuMotion`
@@ -23,7 +22,6 @@ export function Popover(props: {
   children?: JSX.Element;
 }) {
   const c = colors();
-  const skin = Skin();
   const motionAlign = () => (props.align === "end" ? "end" : "start");
   const rise = () => menuMotion(motionAlign(), reduceMotion());
   return (
@@ -37,16 +35,10 @@ export function Popover(props: {
       popupStyle={{
         borderWidth: 1,
         borderColor: c().border,
-        borderRadius: corner(skin(), "lg"),
+        borderRadius: radius.lg,
         backgroundColor: c().canvas,
-        ...(skin() === "win98"
-          ? windowEdge(skin(), c())
-          : {
-              boxShadow:
-                props.elevation === "popover"
-                  ? shadow().popover
-                  : shadow().float,
-            }),
+        boxShadow:
+          props.elevation === "popover" ? shadow().popover : shadow().float,
         ...props.popupStyle,
         ...rise().style,
       }}

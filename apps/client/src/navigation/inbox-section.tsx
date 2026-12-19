@@ -2,10 +2,10 @@ import type { BoardTaskStatus, InboxItemView } from "@eta/client-contracts";
 import { signal, View } from "nsh";
 import {
   Button,
-  chosenEdge,
   SmoothScroll,
   colors,
   focusRing,
+  Icon,
   Label,
   row,
 } from "../components";
@@ -13,10 +13,7 @@ import { AgentFace } from "../components/agent-face";
 import { hoverFade } from "../components/motion";
 import { StatusDot } from "../components/status-dot";
 import { icon, radius, space, weight } from "../components/tokens";
-import { classic, Skin } from "../components/window-style";
-import { UnreadPill } from "../ui/badge";
 import { DisclosureMark } from "../ui/disclosure";
-import { NavIcon } from "./explorer";
 import { uiText, useText } from "../i18n";
 import { TaskGlyph } from "../pages/tasks/status";
 import { rowFocus, openFromInbox } from "../services/inbox-trail";
@@ -58,9 +55,6 @@ export function InboxSection(props: {
   const c = colors();
   const text = useText();
   const expanded = signal(false);
-  const skin = Skin();
-  const tree = () => classic(skin());
-  const limit = () => previewCount;
   const load = useLoadState({ targets: () => ["inbox"] });
   const items = () => host.list<InboxItemView>("inbox", "items");
   const now = () => Date.now();
@@ -69,12 +63,12 @@ export function InboxSection(props: {
   const unread = () => rows().filter((item) => item.unread).length;
   const visible = () => {
     const all = rows();
-    if (expanded() || all.length <= limit()) return all;
-    const head = all.slice(0, limit());
+    if (expanded() || all.length <= previewCount) return all;
+    const head = all.slice(0, previewCount);
     // The task being looked at stays in view when new rows push it past the count.
     const current = all.find((item) => item.taskId === props.taskId);
     if (current && !head.some((item) => item.id === current.id))
-      return [...head.slice(0, limit() - 1), current];
+      return [...head.slice(0, previewCount - 1), current];
     return head;
   };
   const hidden = () => rows().length - visible().length;
@@ -112,31 +106,20 @@ export function InboxSection(props: {
       testID="sidebar-inbox-section"
       style={{
         flexShrink: 1,
-        minHeight:
-          folded() || (tree() && !items().length)
-            ? titleHeight()
-            : titleHeight() + rowHeight,
+        minHeight: folded() ? titleHeight() : titleHeight() + rowHeight,
       }}
     >
       <View
         style={{
           ...row,
-          flexDirection: tree() ? "row-reverse" : "row",
           flexShrink: 0,
           height: titleHeight(),
           gap: space[4],
           backgroundColor: props.selected ? c().selected : "transparent",
-          ...(tree()
-            ? {
-                paddingRight: space[8],
-                ...chosenEdge(c(), props.selected, space[8]),
-              }
-            : {
-                marginHorizontal: space[8],
-                paddingLeft: space[8],
-                paddingRight: 0,
-                borderRadius: radius.md,
-              }),
+          marginHorizontal: space[8],
+          paddingLeft: space[8],
+          paddingRight: 0,
+          borderRadius: radius.md,
         }}
       >
         <View
@@ -145,24 +128,20 @@ export function InboxSection(props: {
           accessibilityState={{ expanded: !folded() }}
           onPress={() => inboxSectionFolded.set(!folded())}
           hoverStyle={{
-            backgroundColor: props.selected
-              ? c().selected
-              : tree()
-                ? c().selected
-                : c().selectedSoft,
+            backgroundColor: props.selected ? c().selected : c().selectedSoft,
           }}
           focusVisibleStyle={focusRing(c(), "inset")}
           style={{
             ...row,
             flex: 1,
             height: titleHeight(),
-            gap: tree() ? space[4] : space[8],
-            borderRadius: tree() ? 0 : radius.md,
+            gap: space[8],
+            borderRadius: radius.md,
             cursor: "pointer",
             ...hoverFade(),
           }}
         >
-          <NavIcon
+          <Icon
             name="bell"
             size={icon.sm}
             tone={props.selected ? "ink" : "muted"}
@@ -177,20 +156,9 @@ export function InboxSection(props: {
             {text("pending")}
           </Label>
           <If when={unread() > 0}>
-            <If
-              when={tree()}
-              else={
-                <Label variant="small" tone="blue">
-                  {formatUnread(unread())}
-                </Label>
-              }
-            >
-              <UnreadPill
-                count={unread()}
-                label={formatUnread(unread())}
-                roll
-              />
-            </If>
+            <Label variant="small" tone="blue">
+              {formatUnread(unread())}
+            </Label>
           </If>
         </View>
         <View
@@ -222,8 +190,8 @@ export function InboxSection(props: {
                   tone="muted"
                   style={{
                     flexShrink: 0,
-                    paddingHorizontal: tree() ? space[32] : space[12],
-                    paddingVertical: tree() ? space[4] : space[8],
+                    paddingHorizontal: space[12],
+                    paddingVertical: space[8],
                   }}
                 >
                   {uiText("inboxSectionEmpty")}
@@ -248,9 +216,7 @@ export function InboxSection(props: {
                         hoverStyle={{
                           backgroundColor: current()
                             ? c().selected
-                            : tree()
-                              ? c().selected
-                              : c().selectedSoft,
+                            : c().selectedSoft,
                         }}
                         focusVisibleStyle={focusRing(c(), "inset")}
                         style={{
@@ -260,17 +226,10 @@ export function InboxSection(props: {
                           backgroundColor: current()
                             ? c().selected
                             : "transparent",
-                          ...(tree()
-                            ? {
-                                paddingRight: space[8],
-                                ...chosenEdge(c(), current(), space[32]),
-                              }
-                            : {
-                                marginHorizontal: space[8],
-                                marginVertical: space[1],
-                                paddingHorizontal: space[8],
-                                borderRadius: radius.md,
-                              }),
+                          marginHorizontal: space[8],
+                          marginVertical: space[1],
+                          paddingHorizontal: space[8],
+                          borderRadius: radius.md,
                           cursor: "pointer",
                           ...hoverFade(),
                         }}
@@ -319,7 +278,9 @@ export function InboxSection(props: {
                   }}
                 </Each>
               </SmoothScroll>
-              <If when={expanded() ? rows().length > limit() : hidden() > 0}>
+              <If
+                when={expanded() ? rows().length > previewCount : hidden() > 0}
+              >
                 <InboxAction
                   label={
                     expanded()

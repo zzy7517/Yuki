@@ -19,17 +19,7 @@ import { screenInsets } from "./safe-area";
 import { StatusDot } from "./status-dot";
 import { Caption, Label } from "./text";
 import { colors, focusRing, row, textFaces } from "./theme";
-import { buttonFace, classic, corner, Skin, titleInk } from "./window-style";
-import {
-  border,
-  control,
-  layer,
-  radius,
-  shadow,
-  sizes,
-  space,
-  weight,
-} from "./tokens";
+import { border, layer, radius, shadow, space, weight } from "./tokens";
 
 // The island (docs/DESIGN.md §17): one line for unread tasks and unread group chats, and — pressed
 // — the few newest of those, each a press away from where it lives. One unread thing is named;
@@ -42,12 +32,7 @@ import {
 
 /** The open card's width: wide enough for a task's title beside its number. */
 const islandWidth = 320;
-/**
- * Where the line stands, under the window's own caption, with air beneath it.
- * The parent has to be the workspace (the whole window). The caption's trailing
- * slot is only the space beside the title, so a float mounted there sits on the
- * right and is cut off by the bar.
- */
+/** Float below the header, centered across the whole workspace. */
 const islandTop = space[48];
 
 /** One row of the open card: the thing's title, its number, and the word for what it is. */
@@ -172,12 +157,9 @@ export function Island(props: {
 }) {
   const c = colors();
   const insets = screenInsets();
-  const skin = Skin();
   const type = textFaces();
-  const inCaption = () => !props.phone && classic(skin());
   // `small` is 13/18. The float is that line, the air around it, and the hair
-  // border, so the pill does not cut the glyphs. A fixed control height would
-  // be the caption's own and would clip them.
+  // border, so the pill does not cut the glyphs.
   const floatHeight = () => type("small").line + space[8] + border.hair * 2;
   const notes = NotificationPreferences();
   const open = signal(false);
@@ -224,17 +206,15 @@ export function Island(props: {
                 paddingVertical: view() ? space[4] : 0,
                 backgroundColor: c().canvas,
               }
-            : inCaption()
-              ? { flexShrink: 0 }
-              : {
-                  position: "absolute",
-                  top: insets().top + islandTop,
-                  left: 0,
-                  right: 0,
-                  alignItems: "center",
-                  zIndex: layer.island,
-                  pointerEvents: "box-none",
-                }
+            : {
+                position: "absolute",
+                top: insets().top + islandTop,
+                left: 0,
+                right: 0,
+                alignItems: "center",
+                zIndex: layer.island,
+                pointerEvents: "box-none",
+              }
         }
       >
         <If when={view()}>
@@ -254,38 +234,21 @@ export function Island(props: {
                     what: phrases().join(" · "),
                   })}
                   accessibilityState={{ expanded: open() }}
-                  hoverStyle={
-                    inCaption()
-                      ? buttonFace(skin(), c(), false, open(), true)
-                      : { borderColor: c().strong }
-                  }
-                  focusVisibleStyle={focusRing(
-                    inCaption() ? { ...c(), ring: titleInk } : c(),
-                  )}
+                  hoverStyle={{ borderColor: c().strong }}
+                  focusVisibleStyle={focusRing(c())}
                   style={{
                     ...row,
                     gap: space[8],
-                    maxWidth: props.phone
-                      ? width()
-                      : inCaption()
-                        ? islandWidth
-                        : undefined,
-                    // Classic stays a 24px control inside the bar, still taller
-                    // than the 18px line. The float sizes to the line.
-                    height: inCaption() ? control.sm : floatHeight(),
-                    paddingVertical: inCaption() ? undefined : space[4],
-                    paddingHorizontal: inCaption() ? space[8] : space[12],
+                    maxWidth: props.phone ? width() : undefined,
+                    height: floatHeight(),
+                    paddingVertical: space[4],
+                    paddingHorizontal: space[12],
                     overflow: "visible",
                     borderWidth: border.hair,
                     borderColor: c().border,
-                    borderRadius: inCaption()
-                      ? corner(skin(), "md")
-                      : radius.pill,
+                    borderRadius: radius.pill,
                     backgroundColor: c().canvas,
-                    boxShadow: inCaption() ? undefined : shadow().float,
-                    ...(inCaption()
-                      ? buttonFace(skin(), c(), false, open())
-                      : {}),
+                    boxShadow: shadow().float,
                     cursor: "pointer",
                   }}
                 >
@@ -298,12 +261,7 @@ export function Island(props: {
                   >
                     {lead()}
                   </Label>
-                  <If
-                    when={
-                      rest() &&
-                      (!inCaption() || windowSize().width >= sizes.wideListAt)
-                    }
-                  >
+                  <If when={rest()}>
                     <Label
                       variant="small"
                       tone="muted"

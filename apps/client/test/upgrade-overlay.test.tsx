@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { paletteIds } from "../src/components/palettes";
+import { testThemes, themeStorage } from "./theme-storage";
 
 // The update's own screen: the six steps while the update is under way, what the current step
 // waits for, the host away, the way back; and how each ending is said, with the way on. The same
@@ -23,7 +23,7 @@ for (const [layout, width, height] of [
 ] as const) {
   test(`under way: the steps and the tail of the log, the same in every skin (${layout})`, async () => {
     const orders: Record<string, string[]> = {};
-    for (const skin of paletteIds) {
+    for (const skin of testThemes) {
       const app = await open(fixture, {
         platform: "linux",
         width,
@@ -33,7 +33,7 @@ for (const [layout, width, height] of [
         storage: {
           page: "overlay",
           layout,
-          "eta.appearance.palette": skin,
+          ...themeStorage(skin),
         },
       });
       await app.waitFor("text:Updating the host");
@@ -47,8 +47,8 @@ for (const [layout, width, height] of [
       expect(app.shows("label:Cancel update")).toBe(true);
       app.dispose();
     }
-    const baseline = orders[paletteIds[0]!]!;
-    for (const skin of paletteIds) expect(orders[skin]).toEqual(baseline);
+    const baseline = orders[testThemes[0]!]!;
+    for (const skin of testThemes) expect(orders[skin]).toEqual(baseline);
     expect(baseline).toEqual(steps);
   });
 }
