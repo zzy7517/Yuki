@@ -294,7 +294,7 @@ function gate() {
 }
 
 describe("an open runtime session", () => {
-  it("allows the queued outcome to be claimed once, even after withdrawal", async () => {
+  it("returns a stable outcome for each accepted input, even after withdrawal", async () => {
     const p = puppet();
     Object.assign(p.session, {
       queue: async (text: string) => {
@@ -305,25 +305,23 @@ describe("an open runtime session", () => {
     });
     const { live } = open(p);
     for (const id of ["reject", "throws"]) {
-      expect(await live.enqueue(id, id)).toBe(false);
-      expect(live.waitHold(id)).toBeUndefined();
+      expect(await live.enqueue(id, id)).toBeUndefined();
     }
-    expect(await live.enqueue("later", "a")).toBe(true);
+    const later = await live.enqueue("later", "a");
+    expect((await live.enqueue("later", "a"))?.done).toBe(later?.done);
     expect(await live.withdrawHold("a")).toBe(true);
-    await expect(live.waitHold("a")).resolves.toMatchObject({
+    await expect(later?.done).resolves.toMatchObject({
       end: { status: "aborted" },
     });
-    expect(live.waitHold("a")).toBeUndefined();
-    expect(await live.enqueue("soon", "b")).toBe(true);
-    const waiting = live.waitHold("b");
+    const waiting = (await live.enqueue("soon", "b"))?.done;
     expect(await live.withdrawHold("b")).toBe(true);
     await expect(waiting).resolves.toMatchObject({
       end: { status: "aborted" },
     });
-    expect(live.waitHold("b")).toBeUndefined();
+    expect(waiting).not.toBe(later?.done);
   });
 
-  it("keeps a finished queued turn until the consumer claims it", async () => {
+  it("keeps the outcome of a finished queued turn with its caller", async () => {
     const p = puppet();
     Object.assign(p.session, { queue: async () => ({ kind: "accepted" }) });
     const { live } = open(p);
@@ -338,13 +336,12 @@ describe("an open runtime session", () => {
     });
     const first = live.prompt("first");
     await started.held;
-    expect(await live.enqueue("queued", "q")).toBe(true);
+    const queued = await live.enqueue("queued", "q");
     release.open();
     await first;
-    await expect(live.waitHold("q")).resolves.toMatchObject({
+    await expect(queued?.done).resolves.toMatchObject({
       end: { status: "completed" },
     });
-    expect(live.waitHold("q")).toBeUndefined();
   });
 
   it("writes the runtime's messages under the model it named, in the run that named it", async () => {

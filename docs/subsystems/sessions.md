@@ -35,6 +35,8 @@
 
 [Engine](../../apps/host/src/conversations/engine.ts) 把排队消息的正文、文件说明和运行时支持的图片交给下一轮。插话组装上下文时略过仍在等这个智能体处理的用户消息。任务的输入仍由任务调度器逐条投递。
 
+[Live.enqueue](../../apps/host/src/sessions/index.ts) 在运行时接受排队输入时返回该轮的完成结果句柄。会话结束后，排队方仍能通过它等到结果。[HeldRecalls](../../apps/host/src/conversations/recall.ts) 按接收者暂留投递顺序，直到所有撤回请求和时间线删除有了结果。
+
 撤回只对时间线末尾、所有回复仍由运行时排队保管的消息生效。如果等待撤回时有新消息到达，或有接收者未同意撤回，保留原消息，已撤出运行时的回复在原位置改走普通投递。撤回失败不表示对方已经读过。回归用例见 [held-messages.test.ts](../../apps/host/test/held-messages.test.ts)。
 
 ## 约束
