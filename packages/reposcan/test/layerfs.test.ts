@@ -1,0 +1,353 @@
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  checkpointWorkspace,
+  inspectWorktree,
+  gitEnv,
+  removeDeadWorktree,
+  prepareDeps,
+  depsRoot,
+  type GitRunner,
+  prepareWorktree,
+  takeAwayWorktree,
+} from "../src";
+
+let dir = "";
+let native = false;
+const project = () => join(dir, "project");
+const root = () => join(dir, "workspaces");
+const home = () => join(root(), ".layerfs", "runtime");
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync(
+    "git",
+    [
+      "-C",
+      cwd,
+      "-c",
+      "user.name=Tests",
+      "-c",
+      "user.email=test@example.invalid",
+      ...args,
+    ],
+    { encoding: "utf8", env: gitEnv(process.env), stdio: "pipe" },
+  ).trim();
+const runner: GitRunner = {
+  build: "host",
+  async ask(args, cwd) {
+    try {
+      return { ok: true, stdout: git(cwd, ...args) };
+    } catch (error) {
+      return { ok: false, why: "refused", said: String(error) };
+    }
+  },
+};
+const make = (number: number, base?: string) =>
+  prepareWorktree(runner, {
+    projectPath: project(),
+    root: root(),
+    projectId: "alpha",
+    number,
+    base,
+  });
+const take = (path: string) =>
+  takeAwayWorktree(runner, { projectPath: project(), path });
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "yuki-layer-test-"));
+  const cli = join(dir, "layerfs");
+  copyFileSync(join(import.meta.dirname, "fixtures/layerfs.cjs"), cli);
+  chmodSync(cli, 0o700);
+  vi.stubEnv("YUKI_LAYERFS_BIN", cli);
+  git(dir, "init", "-q", "-b", "main", project());
+  writeFileSync(join(project(), "f"), "base");
+  writeFileSync(join(project(), ".gitignore"), ".env\n");
+  git(project(), "add", ".");
+  git(project(), "commit", "-qm", "base");
+  git(
+    project(),
+    "remote",
+    "add",
+    "origin",
+    "git@example.invalid:sample/app.git",
+  );
+  git(project(), "update-ref", "refs/remotes/origin/main", "HEAD");
+  writeFileSync(join(project(), ".env"), "private");
+  writeFileSync(join(project(), "f"), "dirty");
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  if (native) {
+    // A failed mount may still be serving files. Never recurse into a native test root.
+    native = false;
+    console.info("Retained native LayerFS test directory", dir);
+  } else rmSync(dir, { recursive: true, force: true });
+});
+
+it.skipIf(process.platform === "win32")(
+  "forks independent repositories from a clean SHA and resumes a saved branch",
+  async () => {
+    const [a, b] = await Promise.all([make(1), make(2)]);
+    expect(git(a.path, "rev-parse", "--git-common-dir")).toBe(".git");
+    expect(git(a.path, "remote", "get-url", "origin")).toBe(
+      "git@example.invalid:sample/app.git",
+    );
+    expect(git(a.path, "rev-parse", "origin/main")).toBe(
+      git(project(), "rev-parse", "HEAD"),
+    );
+    expect(existsSync(join(a.path, ".env"))).toBe(false);
+    expect(readFileSync(join(a.path, "f"), "utf8")).toBe("base");
+    expect(git(project(), "worktree", "list", "--porcelain")).not.toContain(
+      a.path,
+    );
+    for (const task of [a, b]) {
+      writeFileSync(join(task.path, "f"), task.branch);
+      git(task.path, "add", "f");
+    }
+    expect(git(a.path, "show", ":f")).toBe(a.branch);
+    expect(git(b.path, "show", ":f")).toBe(b.branch);
+    expect((await take(a.path)).result).toBe("kept");
+    git(a.path, "commit", "-qm", "work");
+    const tip = git(a.path, "rev-parse", "HEAD");
+    const child = await make(3, a.branch);
+    expect(git(child.path, "rev-parse", "HEAD")).toBe(tip);
+    expect(readFileSync(join(project(), "f"), "utf8")).toBe("dirty");
+    expect((await take(a.path)).result).toBe("removed");
+    expect(existsSync(a.path)).toBe(false);
+    const next = await make(4, a.branch);
+    expect(git(next.path, "rev-parse", "HEAD")).toBe(tip);
+    const again = await make(1);
+    expect(git(again.path, "rev-parse", "HEAD")).toBe(tip);
+    expect(git(again.path, "branch", "--show-current")).toBe(a.branch);
+    expect((await make(2)).created).toBe(false);
+    expect(git(b.path, "show", ":f")).toBe(b.branch);
+  },
+  30000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "keeps a workspace when checkpoint or unmount fails",
+  async () => {
+    const a = await make(1);
+    for (const file of ["fail-save", "busy"]) {
+      writeFileSync(join(home(), file), "");
+      await expect(take(a.path)).rejects.toThrow();
+      expect(git(a.path, "branch", "--show-current")).toBe(a.branch);
+      rmSync(join(home(), file));
+    }
+    expect((await take(a.path)).result).toBe("removed");
+  },
+  20000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "reuses a seed per commit, respecting an older SHA and a missing task base",
+  async () => {
+    const sha = git(project(), "rev-parse", "HEAD");
+    git(project(), "commit", "-qam", "next");
+    const first = await make(1, sha);
+    const second = await make(2, sha);
+    expect(git(first.path, "rev-parse", "HEAD")).toBe(sha);
+    expect(git(second.path, "rev-parse", "HEAD")).toBe(sha);
+    expect(readdirSync(join(home(), "tasks"))).toHaveLength(1);
+    const third = await make(3, "yuki/task-99");
+    expect(third.baseGone).toBe(true);
+    expect(git(third.path, "rev-parse", "HEAD")).toBe(
+      git(project(), "rev-parse", "HEAD"),
+    );
+    expect(readdirSync(join(home(), "tasks"))).toHaveLength(2);
+    await expect(make(4, "no-base")).rejects.toThrow();
+    expect(existsSync(join(root(), "task-4"))).toBe(false);
+  },
+  20000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "seeds only completed lockfile caches and never imports arbitrary ignored files",
+  async () => {
+    writeFileSync(join(project(), "package.json"), '{"name":"test"}');
+    writeFileSync(join(project(), "pnpm-lock.yaml"), "lockfileVersion: '9.0'");
+    git(project(), "add", "package.json", "pnpm-lock.yaml");
+    git(project(), "commit", "-qm", "deps");
+    mkdirSync(join(project(), "node_modules"));
+    writeFileSync(join(project(), "node_modules", "library"), "kept");
+    await prepareDeps({
+      projectPath: project(),
+      worktreePath: project(),
+      cacheRoot: depsRoot(root()),
+      projectId: "alpha",
+      warn: () => {},
+    });
+    writeFileSync(join(project(), "node_modules", "library"), "unrelated");
+    const first = await make(1);
+    expect(
+      readFileSync(join(first.path, "node_modules", "library"), "utf8"),
+    ).toBe("kept");
+    expect(existsSync(join(first.path, ".env"))).toBe(false);
+  },
+  15000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "restores the last checkpoint with staged and unstaged changes after loss of the mount",
+  async () => {
+    const first = await make(1);
+    writeFileSync(join(first.path, "f"), "staged");
+    git(first.path, "add", "f");
+    writeFileSync(join(first.path, "f"), "dirty");
+    expect(await checkpointWorkspace(first.path, root())).toBe(true);
+    const id = readFileSync(join(first.path, ".git/yuki-layerfs"), "utf8");
+    rmSync(first.path, { recursive: true });
+    rmSync(join(home(), id + ".json"));
+    vi.stubEnv("YUKI_LAYERFS_BIN", "");
+    await expect(make(1)).rejects.toThrow();
+    expect(existsSync(first.path)).toBe(false);
+    vi.stubEnv("YUKI_LAYERFS_BIN", join(dir, "layerfs"));
+    writeFileSync(join(home(), "fail-mount"), "");
+    await expect(make(1)).rejects.toThrow();
+    expect(git(project(), "worktree", "list", "--porcelain")).not.toContain(
+      first.path,
+    );
+    await expect(removeDeadWorktree(root(), first.path)).rejects.toThrow();
+    rmSync(join(home(), "fail-mount"));
+    const reopened = await make(1);
+    expect(git(reopened.path, "show", ":f")).toBe("staged");
+    expect(readFileSync(join(reopened.path, "f"), "utf8")).toBe("dirty");
+  },
+  15000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "retains unpublished commits on discard and retires only a proven landed task branch",
+  async () => {
+    const first = await make(1);
+    git(first.path, "commit", "--allow-empty", "-qm", "private");
+    const tip = git(first.path, "rev-parse", "HEAD");
+    writeFileSync(join(first.path, "f"), "discard");
+    const input = {
+      path: first.path,
+      projectPath: project(),
+      branch: first.branch,
+      deleteBranch: true,
+    };
+    expect(
+      await takeAwayWorktree(runner, { ...input, discardChanges: true }),
+    ).toEqual({ result: "removed", branch: "kept" });
+    await make(1);
+    expect(git(first.path, "rev-parse", "HEAD")).toBe(tip);
+    expect(git(first.path, "status", "--porcelain")).toBe("");
+    git(project(), "fetch", first.path, "HEAD:refs/heads/landed");
+    expect(
+      await takeAwayWorktree(runner, { ...input, base: "landed" }),
+    ).toEqual({ result: "removed", branch: "deleted" });
+    expect(existsSync(join(root(), ".layerfs/task-1.json"))).toBe(false);
+  },
+  20000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "keeps legacy tasks on the same checkout and refuses to snapshot credential-bearing origins",
+  async () => {
+    vi.stubEnv("YUKI_LAYERFS_BIN", "");
+    const original = await make(7);
+    vi.stubEnv("YUKI_LAYERFS_BIN", join(dir, "layerfs"));
+    expect(await make(7)).toEqual({ ...original, created: false });
+    git(
+      project(),
+      "remote",
+      "set-url",
+      "origin",
+      "https://user:secret@example.invalid/app.git",
+    );
+    await expect(make(8)).rejects.toThrow();
+    expect(existsSync(home())).toBe(false);
+  },
+);
+
+it.skipIf(process.platform === "win32")(
+  "delivers a branch to a bare remote and starts the next task from the updated local checkout",
+  async () => {
+    const remote = join(dir, "origin.git");
+    git(dir, "init", "--bare", "-q", "-b", "main", remote);
+    git(project(), "remote", "set-url", "origin", remote);
+    git(project(), "push", "origin", "main");
+    git(project(), "remote", "set-head", "origin", "main");
+    const first = await make(1);
+    expect(git(first.path, "symbolic-ref", "refs/remotes/origin/HEAD")).toBe(
+      "refs/remotes/origin/main",
+    );
+    writeFileSync(join(first.path, "feature"), "delivered");
+    git(first.path, "add", "feature");
+    git(first.path, "commit", "-qm", "feature");
+    git(first.path, "push", "-u", "origin", "HEAD");
+    const tip = git(first.path, "rev-parse", "HEAD");
+    expect(git(remote, "rev-parse", first.branch)).toBe(tip);
+    expect(git(project(), "rev-parse", "HEAD")).not.toBe(tip);
+    expect(git(first.path, "diff", "--name-only", "origin/main...HEAD")).toBe(
+      "feature",
+    );
+    git(project(), "fetch", "origin");
+    git(project(), "merge", "--ff-only", "origin/" + first.branch);
+    expect(git((await make(2)).path, "rev-parse", "HEAD")).toBe(tip);
+    git(project(), "commit", "--allow-empty", "-qm", "later");
+    const facts = await inspectWorktree(runner, {
+      path: first.path,
+      projectPath: project(),
+    });
+    expect(facts.ahead).toBe(0);
+    expect(git(first.path, "rev-parse", "HEAD")).toBe(tip);
+  },
+  20000,
+);
+
+it.skipIf(process.platform === "win32")(
+  "never treats a mount with a missing record as a normal directory",
+  async () => {
+    const first = await make(1);
+    rmSync(join(root(), ".layerfs/task-1.json"));
+    await expect(make(1)).rejects.toThrow();
+    await expect(checkpointWorkspace(first.path, root())).rejects.toThrow();
+    await expect(removeDeadWorktree(root(), first.path)).rejects.toThrow();
+    await expect(take(first.path)).rejects.toThrow();
+    expect(readFileSync(join(first.path, "f"), "utf8")).toBe("base");
+  },
+);
+
+// Run explicitly on a prepared host. Keep even a successful Store until its daemon exits.
+it.skipIf(process.env.YUKI_TEST_LAYERFS_NATIVE !== "1")(
+  "native LayerFS mounts keep concurrent commits separate across unmount and reopen",
+  async () => {
+    native = true;
+    vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
+    const [a, b] = await Promise.all([make(1), make(2)]);
+    expect(a.layerfs && b.layerfs).toBe(true);
+    for (const task of [a, b]) {
+      writeFileSync(join(task.path, "f"), task.branch);
+      git(task.path, "add", "f");
+    }
+    for (const task of [a, b]) {
+      expect(git(task.path, "show", ":f")).toBe(task.branch);
+      git(task.path, "commit", "-qm", task.branch);
+      expect((await take(task.path)).result).toBe("removed");
+    }
+    expect(readFileSync(join(project(), "f"), "utf8")).toBe("dirty");
+    for (const number of [1, 2]) {
+      const task = await make(number);
+      expect(git(task.path, "show", "HEAD:f")).toBe(task.branch);
+      expect((await take(task.path)).result).toBe("removed");
+    }
+  },
+  180000,
+);

@@ -20,6 +20,7 @@ import type { MachinePlaceOp } from "@eta/client-contracts";
 import type { PathRules } from "@eta/places";
 import type { NestedScan } from "@eta/client-contracts";
 import {
+  checkpointWorkspace,
   depsRoot,
   prepareDeps,
   scanNested,
@@ -107,6 +108,8 @@ export interface Machine {
   scanNested(path: string): Promise<NestedScan>;
   /** A new agent's own directory on the machine: made, and named as the machine writes it. */
   agentHome(id: string): Promise<{ id: string; home: string }>;
+  /** Save an independent task workspace when the machine supports it. */
+  checkpoint?(path: string): Promise<void>;
   /** A task's worktree on the machine, made or found. */
   worktree(wanted: WorktreeWanted): Promise<Worktree>;
   /**
@@ -191,6 +194,9 @@ function here(deps: MachineDeps): Machine {
       const home = join(deps.agentsHome, id);
       await mkdir(home, { recursive: true });
       return { id, home };
+    },
+    checkpoint: async (path) => {
+      await checkpointWorkspace(path, deps.worktreesDir);
     },
     worktree: (wanted) =>
       prepareWorktree(deps.git, { ...wanted, root: deps.worktreesDir }),
@@ -291,6 +297,16 @@ function there(
       id,
       home: (await ssh.agentHome(machineId, id)).path,
     }),
+    checkpoint: async (path) => {
+      // A reattached run may still be served by a pre-LayerFS daemon.
+      if (
+        !ssh
+          .requireProgram(machineId)
+          .hello.capabilities.includes("worktree.checkpoint")
+      )
+        return;
+      await ssh.worktree(machineId, "worktree.checkpoint", { path });
+    },
     worktree: (wanted) =>
       ssh.worktree(machineId, "worktree.create", {
         projectPath: wanted.projectPath,

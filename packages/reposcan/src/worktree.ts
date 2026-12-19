@@ -32,6 +32,7 @@
  * directory is in a work tree the same way, and both are one now. Of the build is where a page
  * reads git's own words (`WORDS`) alone.
  */
+import { layerPaths, prepareLayer } from "./layerfs";
 import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { branchNames, branchOf, projectMark, taskNumberIn } from "./branches";
@@ -156,6 +157,7 @@ export interface Worktree {
   readonly branch: string;
   /** Made by this call, and not found from an earlier run. */
   readonly created: boolean;
+  readonly layerfs?: true;
   /**
    * Made from the project's checkout though the task named a base: the base was a task's branch
    * (`taskNumberIn`) that is no longer in the repository — taken with its worktree once its work
@@ -309,6 +311,18 @@ export async function prepareWorktree(
       ? remembered
       : allocated;
   const cwd = prefix === "" ? path : join(path, prefix);
+  const layer = async (branch?: string, start?: string, gone?: true) => {
+    try {
+      return await prepareLayer(runner, input, path, cwd, branch, start, gone);
+    } catch (error) {
+      throw new WorktreeFailure(
+        "The task workspace could not be opened. " + WORDS[build],
+        String(error),
+      );
+    }
+  };
+  const saved = path === allocated ? await layer() : undefined;
+  if (saved) return saved;
   // Made by an earlier run and still there: it is used as it is, on whatever branch it was made
   // (the first of the task's names, or one with the project's mark), which is read of it.
   // A directory with no `.git` of its own is not that worktree (`rev-parse` would answer for a
@@ -375,6 +389,8 @@ export async function prepareWorktree(
         baseGone = true;
       }
     }
+    const mounted = await layer(branch, exists ? branch : base, baseGone);
+    if (mounted) return mounted;
     const made = await runner.ask(
       exists
         ? ["worktree", "add", path, branch]
@@ -408,6 +424,7 @@ export async function prepareWorktree(
 export async function listWorktrees(
   runner: GitRunner,
   projectPath: string,
+  root?: string,
 ): Promise<string[]> {
   const answer = await runner.ask(
     ["worktree", "list", "--porcelain"],
@@ -415,8 +432,9 @@ export async function listWorktrees(
     "could not list the worktrees",
   );
   if (!answer.ok) throw failed(runner, answer);
-  return answer.stdout
+  const paths = answer.stdout
     .split("\n")
     .filter((line) => line.startsWith("worktree "))
     .map((line) => line.slice("worktree ".length));
+  return root ? [...paths, ...(await layerPaths(root, projectPath))] : paths;
 }

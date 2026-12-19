@@ -22,6 +22,8 @@
 4. 在那边建的智能体，会话在那边开。主机这边的 `ThinRuntime` 只转发，`--version` 和安装情况都在那边问。
 5. 点断开不打断正在跑的会话。主机自己停时先收掉它起的 ssh 主连接。
 
+远端的 `worktree.create`、`worktree.checkpoint`、`worktree.inspect` 和 `worktree.remove` 由 daemon 在执行机本地处理。[任务工作空间](tasks.md#layerfs-工作空间)的 LayerFS 探测、挂载和保存都在远端进行。主机不传项目文件或本机工具路径，部署远端程序也不安装 LayerFS。
+
 ## 约束
 
 - 参数以数组传给 `ssh`。远端脚本是 `sh -c` 加逐字引号。`ProxyCommand` 和 `Match exec` 仍会由登录 shell 在本机执行，所以只接受用户自己看得懂的配置。

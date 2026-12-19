@@ -1089,7 +1089,16 @@ export class TaskRunner implements TaskRuns {
       return {
         ended: { status: "failed", error: "The task's project is gone." },
       };
-    if (resume) return live.start(task, agent, { resume: true });
+    if (resume) {
+      const paths =
+        task.workspaceMode === "worktree"
+          ? task.workspaces.flatMap((one) => (one.path ? [one.path] : []))
+          : [];
+      return this.#withCheckpoints(project.machineId, paths, () =>
+        live.start(task, agent, { resume: true }),
+      );
+    }
+    const layers: string[] = [];
 
     // Every directory it works in, the first first: each has to be there, and on the machine this
     // run works on, since one session has one machine under it. Built here, and filled with the
@@ -1205,6 +1214,10 @@ export class TaskRunner implements TaskRuns {
         }
         if (made.baseGone === true && base !== null)
           await this.#noteBaseGone(task, base, at === 0 ? undefined : one.name);
+        if (made.layerfs) {
+          layers.push(made.path);
+          one.independent = true;
+        }
         one.cwd = made.cwd;
         one.branch = made.branch;
         if (before?.path !== made.path)
@@ -1227,25 +1240,74 @@ export class TaskRunner implements TaskRuns {
         });
       }
     }
-    return live.start(task, agent, {
-      where,
-      started: () => {
-        const cwd = where[0]!.cwd;
-        runs.running(run.id);
-        if (
-          !reviewing &&
-          task.status !== "in_progress" &&
-          !board.isPlan(task.id)
-        )
-          board.update(task.id, { status: "in_progress" }, SYSTEM);
-        board.runEvent(task.id, {
-          kind: "run_started",
-          runId: run.id,
-          data: { workspace: cwd },
-          ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
-        });
-      },
-    });
+    return this.#withCheckpoints(machineId, layers, () =>
+      live.start(task, agent, {
+        where,
+        started: () => {
+          const cwd = where[0]!.cwd;
+          runs.running(run.id);
+          if (
+            !reviewing &&
+            task.status !== "in_progress" &&
+            !board.isPlan(task.id)
+          )
+            board.update(task.id, { status: "in_progress" }, SYSTEM);
+          board.runEvent(task.id, {
+            kind: "run_started",
+            runId: run.id,
+            data: { workspace: cwd },
+            ...(actorOf(run) === undefined ? {} : { actor: actorOf(run) }),
+          });
+        },
+      }),
+    );
+  }
+
+  /** Keep the run active until the last save has settled so cleanup cannot race it. */
+  async #withCheckpoints(
+    machineId: string,
+    paths: readonly string[],
+    run: () => Promise<{ ended: Ended }>,
+  ): Promise<{ ended: Ended }> {
+    if (paths.length === 0) return run();
+    const machine = this.#deps.machineOf(machineId);
+    if (!machine.checkpoint) return run();
+    const save = async (): Promise<boolean> => {
+      const results = await Promise.allSettled(
+        paths.map((path) => machine.checkpoint?.(path)),
+      );
+      for (const result of results)
+        if (result.status === "rejected")
+          this.#deps.warn(
+            "[tasks] workspace checkpoint failed: " + messageOf(result.reason),
+          );
+      return results.every((result) => result.status === "fulfilled");
+    };
+    let pending: Promise<boolean> | undefined;
+    const timer = setInterval(() => {
+      pending ??= save().finally(() => {
+        pending = undefined;
+      });
+    }, 60_000);
+    timer.unref();
+    let result: { ended: Ended };
+    let saved: boolean;
+    try {
+      result = await run();
+    } finally {
+      clearInterval(timer);
+      await pending;
+      saved = (this.#closing && this.#elsewhere(machineId)) || (await save());
+    }
+    if (!saved && result.ended.status === "completed")
+      return {
+        ended: {
+          status: "failed",
+          error:
+            "The workspace could not be saved. Check the host log before closing it.",
+        },
+      };
+    return result;
   }
 
   /**

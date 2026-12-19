@@ -5,6 +5,8 @@ import { defineConfig } from "vitest/config";
 // client's tests are nsh's: they open the app on an engine (`nsh test`, `pnpm test:client`).
 export default defineConfig({
   test: {
+    // Never mount real task filesystems during the offline suite.
+    env: { YUKI_LAYERFS_BIN: "" },
     include: [
       "apps/host/test/**/*.test.ts",
       "apps/remote/test/**/*.test.ts",

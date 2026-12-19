@@ -40,6 +40,7 @@ import {
   depsRoot,
   type GitRunner,
   gitEnv,
+  checkpointWorkspace,
   inspectWorktree,
   leftoverWorktrees,
   listWorktrees,
@@ -420,6 +421,13 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           });
           return made;
         }
+        if (method === "worktree.checkpoint") {
+          const saved = await checkpointWorkspace(
+            directory(params.path, "path"),
+            paths.worktrees,
+          );
+          return { saved };
+        }
         if (method === "worktree.inspect")
           // What the worktree holds, by the rules of `@yuki/reposcan`'s `cleanup.ts`: the
           // same read as on the host's own machine, of the files that are on this one.
@@ -457,6 +465,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
             worktrees: await listWorktrees(
               worktrees,
               directory(params.projectPath, "projectPath"),
+              root,
             ),
           };
         if (method === "worktree.leftovers")

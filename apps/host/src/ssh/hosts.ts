@@ -864,7 +864,9 @@ export class SshHosts {
         params,
         method === "worktree.create"
           ? DEPS_INSTALL_TIMEOUT_MS + WORKTREE_CREATE_MARGIN_MS
-          : undefined,
+          : method === "worktree.checkpoint" || method === "worktree.remove"
+            ? WORKTREE_CREATE_MARGIN_MS
+            : undefined,
       );
     } catch (error) {
       if (

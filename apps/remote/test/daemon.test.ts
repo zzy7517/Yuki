@@ -16,6 +16,8 @@ import {
   spawnSync,
 } from "node:child_process";
 import {
+  chmodSync,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -939,6 +941,55 @@ describe("the daemon", { timeout: 90_000 }, () => {
     );
     client.end();
   });
+
+  it.skipIf(process.platform === "win32")(
+    "creates, checkpoints and reopens a LayerFS repository on the execution machine",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "yuki-layer-test-"));
+      dirs.push(dir);
+      const cli = join(dir, "layerfs");
+      copyFileSync(
+        join(
+          import.meta.dirname,
+          "../../../packages/reposcan/test/fixtures/layerfs.cjs",
+        ),
+        cli,
+      );
+      chmodSync(cli, 0o700);
+      const one = await daemon({ env: { YUKI_LAYERFS_BIN: cli } });
+      const client = await Client.open(one.paths.socket);
+      try {
+        const projectPath = join(one.dir, "project");
+        repository(projectPath);
+        const input = { projectPath, projectId: "p1", number: 7 };
+        const path = join(one.paths.root, "worktrees", "task-7");
+        expect(await client.ask("worktree.create", input)).toMatchObject({
+          path,
+          layerfs: true,
+          branch: "yuki/task-7",
+        });
+        expect(await client.ask("worktree.list", { projectPath })).toEqual({
+          worktrees: expect.arrayContaining([projectPath, path]),
+        });
+        expect(await client.ask("worktree.checkpoint", { path })).toEqual({
+          saved: true,
+        });
+        expect(
+          await client.ask("worktree.remove", { path, projectPath }),
+        ).toEqual({ result: "removed" });
+        expect(existsSync(path)).toBe(false);
+        expect(await client.ask("worktree.create", input)).toMatchObject({
+          path,
+          layerfs: true,
+          branch: "yuki/task-7",
+        });
+        expect(readFileSync(join(path, "README.md"), "utf8")).toContain("Repo");
+      } finally {
+        client.end();
+      }
+    },
+    30000,
+  );
 
   it("makes a task's worktree under its root, the same one when asked again, and removes it when clean", async () => {
     const one = await daemon();

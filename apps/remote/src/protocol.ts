@@ -330,9 +330,14 @@ export interface Methods {
     },
     typeof ErrorCode.runtime_error
   >;
+  readonly "worktree.checkpoint": Method<
+    { readonly path: string },
+    { readonly saved: boolean },
+    typeof ErrorCode.runtime_error
+  >;
   readonly "worktree.list": Method<
     { readonly projectPath: string; readonly root?: string },
-    { readonly worktrees: readonly Worktree[] },
+    { readonly worktrees: readonly string[] },
     typeof ErrorCode.runtime_error
   >;
   /** What a worktree holds, read before anything is done to it (`@yuki/reposcan`'s `cleanup.ts`). */

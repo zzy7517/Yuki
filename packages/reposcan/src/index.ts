@@ -56,3 +56,4 @@ export {
   prepareProjectWorkspace,
   type ProjectWorkspace,
 } from "./project-workspace";
+export { checkpointWorkspace } from "./layerfs";

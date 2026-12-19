@@ -34,15 +34,18 @@ export interface Where {
   cwd: string;
   /** The worktree's branch; null in `local`. */
   branch: string | null;
+  independent?: boolean;
 }
 
 /**
  * Where a run works, in the words it is told.
  */
-const workingIn = (cwd: string, branch: string | null): string =>
-  branch === null
-    ? `You work in the project's directory, ${cwd}, itself: your changes are made in place.`
-    : `You work in ${cwd}, a git worktree of the project on the branch ${branch}. Commit your work there; the worktree stays after you finish, for the user to review. The worktree is a new checkout: files the project ignores (node_modules, .env) are not in it, so install whatever the task needs.`;
+const workingIn = ({ cwd, branch, independent }: Where): string =>
+  independent
+    ? `You work in ${cwd}, an independent Git repository on branch ${branch}. Commit your work here. Local commits stay in this workspace. Push or open a pull request only when authorized.`
+    : branch === null
+      ? `You work in the project's directory, ${cwd}, itself: your changes are made in place.`
+      : `You work in ${cwd}, a git worktree of the project on the branch ${branch}. Commit your work there; the worktree stays after you finish, for the user to review. The worktree is a new checkout: files the project ignores (node_modules, .env) are not in it, so install whatever the task needs.`;
 
 /**
  * Where a run works when its task works in several directories: a sentence, and then what
@@ -51,14 +54,13 @@ const workingIn = (cwd: string, branch: string | null): string =>
 const workingInAll = (where: readonly Where[]): string => {
   const first = where[0];
   if (first === undefined) return "";
-  if (where.length === 1) return workingIn(first.cwd, first.branch);
-  const each =
-    first.branch === null
+  if (where.length === 1) return workingIn(first);
+  const each = where.some((one) => one.independent)
+    ? "each in a separate workspace"
+    : first.branch === null
       ? "each in a directory of its own"
       : "each in a git worktree of its own";
-  const lines = where.map(
-    (one) => `- ${one.name} — ${workingIn(one.cwd, one.branch)}`,
-  );
+  const lines = where.map((one) => `- ${one.name} — ${workingIn(one)}`);
   return `This task works in ${where.length} directories, ${each}. Your session starts in the first; go into the others by these paths.\n\n${lines.join("\n")}`;
 };
 

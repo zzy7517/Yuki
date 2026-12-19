@@ -2,7 +2,7 @@
 
 ## 职责与边界
 
-任务由智能体在它的工作目录里执行。是 git 仓库时，每个任务在自己的 worktree 里改；不是 git 仓库时，直接改项目目录。执行者用主机的工具汇报、提问和派活。客户端只显示主机已经登记的任务操作。
+任务由智能体在它的工作目录里执行。是 Git 仓库时，每个隔离任务在独立目录里改，目录可由 LayerFS 或 Git worktree 提供；不是 git 仓库时，直接改项目目录。执行者用主机的工具汇报、提问和派活。客户端只显示主机已经登记的任务操作。
 
 不在这一页里的：项目 Leader 怎么读汇报（[任务汇报](../task-reports.md)）、目录契约（[项目目录](../project-directories.md)）、状态机的 TLA 模型（[状态机](../state-machines.md)）、会话怎么跑一轮（[会话引擎](sessions.md)）。
 
@@ -19,21 +19,33 @@
 ## 主要运行路径
 
 1. 任务有了执行者，又处在能做的状态，`Tasks` 排一次运行。
-2. 本机：`workspace.ts` 在数据目录的 `worktrees/` 下建 worktree，分支从 `gitEnv` 洗净的环境里问 git。SSH 主机上的活由远端程序按同一套 `@yuki/reposcan` 规则建在 `~/.yuki-remote/worktrees/`（见 [SSH 主机](ssh-hosts.md)）。
+2. 本机：`workspace.ts` 在数据目录的 `worktrees/` 下准备任务目录，分支从 `gitEnv` 洗净的环境里问 git。SSH 主机上的活由远端程序按同一套 `@yuki/reposcan` 规则建在 `~/.yuki-remote/worktrees/`（见 [SSH 主机](ssh-hosts.md)）。
 3. 执行者的会话只属于这个任务。它调用 `get_task`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。`finish_task` 把任务送进待验收。
 4. 完成、取消或归档时停运行。worktree 删不删由 `cleanup.ts` 的规则决定，不在删除过程中往同一个 worktree 里开新运行。
+
+## LayerFS 工作空间
+
+客户端、任务表和主机间协议继续使用 `worktree` 表示隔离模式，目录、分支名和子目录 cwd 沿用原规则。`local` 仍在项目目录工作。已有 Git worktree 原地复用。
+
+- 选择引擎见 [layerfs-cli.ts](../../packages/reposcan/src/layerfs-cli.ts)。新任务在普通用户的 Linux 执行机上检查本地任务盘（ext4、XFS、Btrfs），并查找 [LayerFS 2.0](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md)、配套 daemon 和 Linux bundle、setuid fusermount3 及可读写的 /dev/fuse。缺少条件时沿用 Git。macOS 默认沿用 Git。执行机可用环境变量 `YUKI_LAYERFS_BIN` 指向实验 CLI 的绝对路径，空值关闭新建。已有 LayerFS 记录必须用原引擎恢复，无法打开时保留现场，禁止改用空检出。
+- [prepareLayer](../../packages/reposcan/src/layerfs.ts) 在执行机的 `worktrees/.layerfs/` 保管任务记录和私有 Store。按目录、Git 提交、origin 和远端跟踪引用选择基础快照。从本地 Git 对象检出跟踪文件，仅复用已完成的锁文件依赖缓存。冷安装仍在任务目录中进行。主目录的脏文件、忽略文件和 Git 配置不会整目录导入。含凭据的 HTTPS origin 会被拒绝。
+- 从基础快照 fork 并挂载后创建独立 Git 分支。每个目录有自己的 HEAD、index、refs 和对象库。面板在该目录执行 Git。依赖任务可从同目录上游任务已提交的本地分支开始，已卸载时从快照导出读取。项目仓库不会自动收到 Worker 的提交，向远端交付仍需获授权的 push 和 PR。新任务默认跟随项目检出 HEAD，合并远端 PR 不会自动更新本地 HEAD。
+- 运行中每分钟、结束时、面板提交后和正常卸载前尝试保存文件系统快照。**保存范围含任务中新写入的忽略文件**，勿把凭据写入任务目录。工作区保存和 Git 提交彼此独立。守护进程崩溃时只能恢复最近成功保存的内容。主机离线期间不会调度远端定时保存。
+- [清理](../../packages/reposcan/src/cleanup.ts)先按原规则检查。保存失败或挂载忙时停止，不强制卸载。正常清理卸载目录，保留快照供重开。请求删除分支时还需确认项目仓库已包含该提交且任务没有其他本地分支、标签或 stash。无法证明合入就保留。卸载目录不代表 Store 物理空间已释放，不应手动递归删除挂载目录。
 
 ## 约束
 
 - 建和收 worktree 的 git 走洗净的环境，避免 `GIT_DIR` 把任务建到另一个仓库里。洗净函数有不止一处，见 [development.md](../development.md) 里的搜索记录。任务这条路径用的是 `gitEnv`。
 - 依赖还没交付、或 SSH 主机没连上时，运行排队，不在错误的机器上开工。
 - 失败和中断不改任务状态。没有汇报、没有等待答复、也没有最终正文时，这次运行算失败。
-- worktree 是新检出。被忽略的文件不在里面。
+- 新检出不带项目目录里的未跟踪文件，依赖可以来自已有缓存。
 
 ## 现有验证命令
 
 - `pnpm test` 里的 `apps/host/test/task-runs.test.ts`、`tasks.test.ts`、`worktree.test.ts`、`cleanup.test.ts`、`cleanup-run.test.ts`、`workspaces.test.ts`。
 - 规则本身：`packages/reposcan/test/worktree.test.ts`、`packages/reposcan/test/cleanup.test.ts`。
+- LayerFS 离线验证用临时目录、真实 Git 和模拟 v2 CLI。运行 `pnpm exec vitest run packages/reposcan/test/layerfs.test.ts apps/host/test/task-runs.test.ts apps/remote/test/daemon.test.ts`。这组测试没有调用内核挂载。
+- 真挂载验收需在已准备好的 Linux 上单独运行 `YUKI_TEST_LAYERFS_NATIVE=1 pnpm exec vitest run packages/reposcan/test/layerfs.test.ts -t "native LayerFS"`。它在临时目录创建合成仓库，并行挂载两个任务，分别暂存、提交、卸载和重开。指定的临时盘也要满足 Store 要求。结束后会打印并保留测试目录，确认挂载解除且 daemon 退出后再清理。断连挂载若仍报 I/O 错误则停止，保留记录供人工检查。
 - 状态机：`pnpm tla`。
 
 这些命令现在就能跑。没有单独的任务端到端发布流水线。
