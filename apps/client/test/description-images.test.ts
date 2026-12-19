@@ -1,8 +1,6 @@
 import { expect, test } from "nsh/test";
-import {
-  attachmentIdOfSrc,
-  attachmentIdsInMarkdown,
-} from "../src/pages/tasks/description-images";
+import { attachmentIdOfSrc } from "../src/services/pictures";
+import { attachmentIdsInMarkdown } from "../src/pages/tasks/description-images";
 
 test("attachmentIdsInMarkdown reads Multica-style inline images", () => {
   expect(attachmentIdsInMarkdown("plain text")).toEqual([]);
@@ -20,4 +18,11 @@ test("attachmentIdOfSrc recognises host attachment paths", () => {
   );
   expect(attachmentIdOfSrc("https://cdn.example/x.png")).toBeUndefined();
   expect(attachmentIdOfSrc("/other/a1")).toBeUndefined();
+});
+
+test("malformed attachment escapes leave the other images readable", () => {
+  expect(attachmentIdOfSrc("/attachments/%zz")).toBeUndefined();
+  expect(
+    attachmentIdsInMarkdown("![bad](/attachments/%zz) ![ok](/attachments/a1)"),
+  ).toEqual(["a1"]);
 });

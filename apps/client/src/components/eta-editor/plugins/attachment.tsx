@@ -3,10 +3,10 @@ import type { Signal } from "nsh";
 import type { RichNodeViewProps } from "nsh/base";
 import type { EtaEditorHandle } from "../editor";
 import type { TextPlugin } from "../plugin";
-import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS } from "@eta/client-contracts";
+import { MAX_ATTACHMENTS } from "@eta/client-contracts";
 import { DOC_NODES, docToDraft } from "@eta/client-contracts/composer-doc";
 import { fileSize } from "@eta/client-contracts/composer-draft";
-import { computed, effect, Picker, signal } from "nsh";
+import { computed, effect, signal } from "nsh";
 import { defineExtension, insertContent } from "nsh/base";
 import { uiText } from "../../../i18n";
 import { AttachmentFiles } from "../../../services/attachment-files";
@@ -16,12 +16,11 @@ import {
   fileSize as pictureSize,
   useAttachmentPictures,
 } from "../../../services/pictures";
-import { problemText } from "../../../services/problem-text";
 import { hint } from "../../controls";
 import { Lightbox, picturePreview } from "../../picture-viewer";
 import { colors } from "../../theme";
 import { showToast } from "../../toast";
-import { isBmp, pastedFile } from "../bmp-to-png";
+import { fileInput, refusal } from "../file-input";
 import { Chip } from "../chip";
 import { oneStep } from "../step";
 import { standIn } from "../view-source";
@@ -41,13 +40,6 @@ export interface Uploads {
 }
 
 const isImage = (type: string) => type.startsWith("image/");
-
-/** Why a file over the size limit cannot go. */
-export const tooLarge = (name: string) =>
-  uiText("composerFileTooLarge", {
-    name,
-    limit: `${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`,
-  });
 
 function FileView(input: {
   view: RichNodeViewProps;
@@ -266,21 +258,7 @@ export function attachment(options: {
   /** The lightbox's picture, by its block id. */
   const open = signal<string>();
   let handle: EtaEditorHandle | undefined;
-  function insert(files: File[], editor: EtaEditorHandle) {
-    if (options.blocked?.()) return true;
-    // A Windows screenshot comes as a BMP, which neither the models nor Chromium take.
-    if (files.some(isBmp)) {
-      void Promise.all(
-        files.map((file) =>
-          pastedFile(file).catch((error: unknown) =>
-            refusedFile(file.name, problemText(error)),
-          ),
-        ),
-      ).then((converted) => place(converted, editor));
-      return true;
-    }
-    return place(files, editor);
-  }
+  const { insert, pick } = fileInput(place, options.blocked);
   function place(files: File[], editor: EtaEditorHandle) {
     const room = MAX_ATTACHMENTS - attachmentCount(editor);
     const nodes = files.map((file, index) => {
@@ -375,22 +353,7 @@ export function attachment(options: {
         );
       },
     },
-    async pick(editor) {
-      if (options.blocked?.()) return;
-      const chosen = await Picker.pickFiles({
-        multiple: true,
-        maxSize: MAX_ATTACHMENT_BYTES,
-      });
-      insert(
-        chosen.map(
-          (item) =>
-            // Over the size limit the picker gives no bytes: the block says why.
-            item.file ?? refusedFile(item.name, tooLarge(item.name)),
-        ),
-        editor,
-      );
-      editor.focus();
-    },
+    pick,
   };
 }
 
@@ -424,23 +387,4 @@ function PictureLightbox(props: {
       }
     />
   );
-}
-
-const refused = new WeakMap<File, string>();
-
-/** A file that cannot go (unreadable, too large to read): its block shows `error`. */
-export function refusedFile(name: string, error: string): File {
-  const file = new File([], name);
-  refused.set(file, error);
-  return file;
-}
-
-/** Why a file cannot go, before uploading it; nothing when it can. */
-function refusal(file: File, index: number, room: number): string | undefined {
-  const error = refused.get(file);
-  if (error) return error;
-  if (index >= room)
-    return uiText("attachmentCountLimit", { count: MAX_ATTACHMENTS });
-  if (file.size > MAX_ATTACHMENT_BYTES) return tooLarge(file.name);
-  return undefined;
 }
