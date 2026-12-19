@@ -1,3 +1,4 @@
+import * as workspace from "../src/tasks/workspace";
 /*
  * Tasks run (`tasks/runner.ts` with `runs.ts`, `workspace.ts` and `tools.ts`): a task made
  * workable is queued, started in a worktree of its project, at work in a session of its own that
@@ -7463,3 +7464,98 @@ describe("a task's question to the user", () => {
     }
   }, 30_000);
 });
+
+it("keeps a replacement branch when the checkout has changed since the last run", async () => {
+  const { world, repo, project, task } = await yard({
+    runtimes: [claude(model(finishes("Done.")).turn)],
+  });
+  try {
+    const made = await task({ title: "Rename" });
+    await page(world, made.id);
+    const cwd = (await runIs(world, made.id, "completed")).workspace!;
+    const original = git(cwd, "branch", "--show-current");
+    git(cwd, "branch", "-m", "my-work");
+    git(repo, "branch", original);
+    expect(
+      await world.call("workspaces", "remove", {
+        keys: [`task:${made.id}:${project.primaryDirectoryId}`],
+        deleteBranches: true,
+      }),
+    ).toMatchObject({ rows: [{ outcome: "removed" }] });
+    expect(git(repo, "branch", "--list", original)).toBe(original);
+  } finally {
+    await world.stop();
+  }
+}, 30_000);
+
+it.each(["renamed", "switched"])(
+  "tracks a %s branch on rerun without taking ownership of it",
+  async (change) => {
+    const ada = model(finishes("Done."));
+    const { world, repo, project, task } = await yard({
+      runtimes: [claude(ada.turn)],
+    });
+    try {
+      const first = await task({ title: "First" });
+      await page(world, first.id);
+      const cwd = (await runIs(world, first.id, "completed")).workspace!;
+      const branch =
+        change === "renamed"
+          ? "renamed"
+          : "yuki/task-1-" +
+            project.primaryDirectoryId!.replaceAll("-", "").slice(0, 8);
+      if (change === "renamed") git(cwd, "branch", "-m", branch);
+      else git(cwd, "switch", "-q", "-c", branch);
+      await world.call("tasks", "rerun", { taskId: first.id });
+      await until(() => runsOf(world, first.id).length === 2, "two runs");
+      expect((await runIs(world, first.id, "completed")).workspace).toBe(cwd);
+      expect(heldTask(world, first.id)!.workspace.branch).toBe(branch);
+      expect(
+        await world.call("workspaces", "remove", {
+          keys: [`task:${first.id}:${project.primaryDirectoryId}`],
+          deleteBranches: true,
+        }),
+      ).toMatchObject({ rows: [{ outcome: "removed" }] });
+      expect(git(repo, "branch", "--list", branch)).toBe(branch);
+    } finally {
+      await world.stop();
+    }
+  },
+  30000,
+);
+
+it("stops before preparing the next directory and remembers the first worktree", async () => {
+  const ada = model(finishes("Done."));
+  const { world, web, api, task } = await pair({
+    runtimes: [claude(ada.turn)],
+  });
+  const started = latch();
+  const release = latch();
+  const prepare = workspace.prepareWorktree;
+  const spy = vi
+    .spyOn(workspace, "prepareWorktree")
+    .mockImplementationOnce(async (...args) => {
+      started.open();
+      await release.wait;
+      return prepare(...args);
+    });
+  try {
+    const made = await task({ title: "Both" });
+    await page(world, made.id);
+    await started.wait;
+    await world.call("tasks", "interrupt", {
+      taskId: made.id,
+      runId: runOf(world, made.id)!.id,
+    });
+    release.open();
+    await runIs(world, made.id, "interrupted");
+    expect(worktrees(web.path)).toHaveLength(2);
+    expect(heldTask(world, made.id)!.workspace.branch).toBe("yuki/task-1");
+    expect(worktrees(api.path)).toHaveLength(1);
+    expect(ada.told).toEqual([]);
+  } finally {
+    release.open();
+    spy.mockRestore();
+    await world.stop();
+  }
+}, 30000);

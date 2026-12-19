@@ -33,6 +33,8 @@ Leader 的 `draft_task` 和 Worker 的 `draft_task`、`create_subtask` 支持指
 3. 执行者的会话只属于这个任务。它调用 `get_task`、`update_task`、`comment_task`、`ask_user`、`finish_task`（以及草稿和子任务那两个）。`finish_task` 把任务送进待验收。
 4. 完成、取消或归档时停运行。worktree 删不删由 `cleanup.ts` 的规则决定，不在删除过程中往同一个 worktree 里开新运行。
 
+[执行器](../../apps/host/src/tasks/runner.ts)逐个准备目录。中途停止时，保留正在准备的目录完成后的记录，下次运行可以复用，不再开始后续目录。本机与 SSH 重跑时，即使路径没变，也会按工作树返回的分支更新任务详情和依赖任务的起点。[任务记录](../../apps/host/src/tasks/store.ts)按目录记住分支是否变过。[清理](../../apps/host/src/tasks/cleanup.ts)只允许删除符合任务命名规则、没有记录到分支变更且清理前核对一致的分支。旧记录从升级时的分支开始跟踪。
+
 [准备工作树](../../packages/reposcan/src/worktree.ts)时，只有 Git 确认任务分支不存在才允许回退到项目当前提交。分支查询超时或失败会停止创建。[清理](../../packages/reposcan/src/cleanup.ts)时，起点无法确认就保留分支。普通 Git worktree 删除分支前，若提交不在基线历史中，还需要证明模拟合并不改变基线树，或在分叉后的基线历史中找到完全相同的文件树。历史比较最多检查最近 256 个提交，更早合入后又改过的分支可能保留。
 
 ## LayerFS 工作空间

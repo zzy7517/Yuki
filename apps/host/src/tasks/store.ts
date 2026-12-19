@@ -39,6 +39,7 @@ interface TaskWorkspaceRecord {
   path: string | null;
   /** `yuki/task-<number>`, or a name of its own; null until made, and in `local`. */
   branch: string | null;
+  branchChanged?: true;
 }
 
 /** A task as stored: the view, and the description only its own page shows. */
@@ -397,13 +398,14 @@ export class TaskStore {
   #workspacesByTask(): Map<string, TaskWorkspaceRecord[]> {
     const out = new Map<string, TaskWorkspaceRecord[]>();
     for (const row of this.#store.all<Row>(
-      "SELECT task_id, directory_id, path, branch FROM task_workspace ORDER BY task_id, position",
+      "SELECT task_id, directory_id, path, branch, branch_changed FROM task_workspace ORDER BY task_id, position",
     )) {
       const taskId = row.task_id as string;
       const one: TaskWorkspaceRecord = {
         directoryId: row.directory_id as string,
         path: (row.path as string | null) ?? null,
         branch: (row.branch as string | null) ?? null,
+        ...(row.branch_changed === 1 ? { branchChanged: true as const } : {}),
       };
       const known = out.get(taskId);
       if (known === undefined) out.set(taskId, [one]);
@@ -416,13 +418,14 @@ export class TaskStore {
   #workspacesOf(taskId: string): TaskWorkspaceRecord[] {
     return this.#store
       .all<Row>(
-        "SELECT directory_id, path, branch FROM task_workspace WHERE task_id = ? ORDER BY position",
+        "SELECT directory_id, path, branch, branch_changed FROM task_workspace WHERE task_id = ? ORDER BY position",
         taskId,
       )
       .map((row) => ({
         directoryId: row.directory_id as string,
         path: (row.path as string | null) ?? null,
         branch: (row.branch as string | null) ?? null,
+        ...(row.branch_changed === 1 ? { branchChanged: true as const } : {}),
       }));
   }
 
@@ -588,7 +591,9 @@ export class TaskStore {
     const now = Date.now();
     this.#store.transaction(() => {
       this.#store.run(
-        "UPDATE task_workspace SET path = ?, branch = ? WHERE task_id = ? AND directory_id = ?",
+        `UPDATE task_workspace SET branch_changed = branch_changed OR (branch IS NOT NULL AND branch <> ?),
+          path = ?, branch = ? WHERE task_id = ? AND directory_id = ?`,
+        branch,
         path,
         branch,
         id,
