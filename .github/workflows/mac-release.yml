@@ -50,10 +50,9 @@ jobs:
         if: ${{ !inputs.publish }}
         env:
           YUKI_MAC_RELEASE_REPO: example/yuki-downloads
-          YUKI_MAC_KEY: ${{ runner.temp }}/test.secret
         run: |
-          node scripts/nsh.mjs keygen "$RUNNER_TEMP/test"
-          node scripts/mac-release.mjs "$VERSION" "$BUILD" --smoke
+          node scripts/nsh.mjs keygen "$RUNNER_TEMP/yuki"
+          node scripts/mac-release.mjs --smoke
 
       - name: Prepare a temporary signing keychain
         if: inputs.publish
@@ -84,17 +83,14 @@ jobs:
       - name: Build, sign and notarize
         if: inputs.publish
         env:
-          YUKI_MAC_KEY: ${{ runner.temp }}/yuki.secret
           YUKI_MAC_IDENTITY: ${{ vars.YUKI_MAC_IDENTITY }}
-          YUKI_MAC_KEYCHAIN: ${{ runner.temp }}/yuki.keychain-db
-          YUKI_MAC_NOTARY_PROFILE: yuki
           YUKI_MAC_RELEASE_REPO: ${{ vars.YUKI_MAC_RELEASE_REPO }}
-        run: node scripts/mac-release.mjs "$VERSION" "$BUILD"
+        run: node scripts/mac-release.mjs
 
       - name: Remove temporary keys
         if: always()
         run: |
-          rm -f "$RUNNER_TEMP"/{test.secret,test.pub,yuki.p12,yuki.secret,yuki.pub}
+          rm -f "$RUNNER_TEMP"/{yuki.p12,yuki.secret,yuki.pub}
           if [[ -f "$RUNNER_TEMP/yuki.keychain-db" ]]; then
             security delete-keychain "$RUNNER_TEMP/yuki.keychain-db"
           fi
@@ -103,6 +99,5 @@ jobs:
         if: success() && inputs.publish
         env:
           YUKI_MAC_RELEASE_REPO: ${{ vars.YUKI_MAC_RELEASE_REPO }}
-          YUKI_MAC_UPDATE_PUBLIC: ${{ vars.YUKI_MAC_UPDATE_PUBLIC }}
           YUKI_MAC_RELEASE_TOKEN: ${{ secrets.YUKI_MAC_RELEASE_TOKEN }}
         run: node scripts/mac-publish.mjs

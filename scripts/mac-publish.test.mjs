@@ -12,9 +12,7 @@ const env = {
   GITHUB_SHA: "a".repeat(40),
   YUKI_MAC_RELEASE_REPO: repository,
   YUKI_MAC_RELEASE_TOKEN: "test-token",
-  YUKI_MAC_UPDATE_PUBLIC: "test-key",
   VERSION: "1.10.0",
-  BUILD: "12",
 };
 const tag = `v1.10.0-${env.GITHUB_SHA}`;
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -26,7 +24,7 @@ function fixture(
   const output = mkdtempSync(join(tmpdir(), "mac-publish-"));
   t.after(() => rmSync(output, { recursive: true, force: true }));
   const dir = join(output, tag);
-  mkdirSync(join(dir, tag), { recursive: true });
+  mkdirSync(dir);
   const platforms = {};
   for (const arch of ["aarch64", "x86_64"]) {
     const name = `Yuki-1.10.0-macos-${arch}.tar.gz`;
@@ -34,7 +32,7 @@ function fixture(
       url: `https://github.com/${repository}/releases/download/${tag}/${name}`,
       sha256: digest("archive"),
     };
-    writeFileSync(join(dir, tag, name), "archive");
+    writeFileSync(join(dir, name), "archive");
   }
   writeFileSync(
     join(dir, "latest.json"),
@@ -154,10 +152,7 @@ test("leave failed uploads, damaged or missing files unpublished", async (t) => 
       rmSync(join(dir, "latest.json.sig"));
     }
     if (failure === "changed") {
-      writeFileSync(
-        join(dir, tag, "Yuki-1.10.0-macos-x86_64.tar.gz"),
-        "broken",
-      );
+      writeFileSync(join(dir, "Yuki-1.10.0-macos-x86_64.tar.gz"), "broken");
     }
     await assert.rejects(
       run(),

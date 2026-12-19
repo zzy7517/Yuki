@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Build on a Mac locally or in CI. Publishing the result is a separate step.
+// Build on the GitHub macOS runner. Publishing the result is a separate step.
 import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
@@ -103,29 +103,24 @@ async function main() {
     throw new Error("Use a clean release checkout");
   }
   const commit = git("rev-parse", "HEAD");
-  const key = realpathSync(required("YUKI_MAC_KEY"));
+  const temp = required("RUNNER_TEMP");
+  const key = realpathSync(join(temp, "yuki.secret"));
   if (key.startsWith(root + sep)) {
     throw new Error("Keep the signing key outside the checkout");
   }
-  if (!key.endsWith(".secret")) {
-    throw new Error("Use the .secret file from nsh keygen");
-  }
-  const publicKey = readFileSync(`${key.slice(0, -7)}.pub`, "utf8").trim();
+  const publicKey = readFileSync(join(temp, "yuki.pub"), "utf8").trim();
   if (publicKey === readFileSync(key, "utf8").trim()) {
     throw new Error("The public and private keys must be different");
   }
-  const smoke = process.argv[4] === "--smoke";
+  const smoke = process.argv[2] === "--smoke";
   const identity = smoke ? undefined : required("YUKI_MAC_IDENTITY");
   if (identity && !identity.startsWith("Developer ID Application: ")) {
     throw new Error("Use a Developer ID Application identity");
   }
-  const profile = smoke ? undefined : required("YUKI_MAC_NOTARY_PROFILE");
-  const version = process.argv[2];
-  const { tag, assets, config } = releaseConfig({
-    version,
-    build: Number(process.argv[3]),
+  const { tag, assets, config, archives, zip } = releaseConfig({
+    version: process.env.VERSION,
+    build: Number(process.env.BUILD),
     commit,
-    feed: process.env.YUKI_MAC_FEED,
     repository: process.env.YUKI_MAC_RELEASE_REPO,
     publicKey,
   });
@@ -155,19 +150,18 @@ async function main() {
       "arm64",
       "x86_64",
     );
-    if (profile) {
-      const zip = join(dir, "Yuki.zip");
-      run("ditto", "-c", "-k", "--keepParent", bundle, zip);
+    if (identity) {
+      const submission = join(dir, "Yuki.zip");
+      run("ditto", "-c", "-k", "--keepParent", bundle, submission);
       run(
         "xcrun",
         "notarytool",
         "submit",
-        zip,
+        submission,
         "--keychain-profile",
-        profile,
-        ...(process.env.YUKI_MAC_KEYCHAIN
-          ? ["--keychain", process.env.YUKI_MAC_KEYCHAIN]
-          : []),
+        "yuki",
+        "--keychain",
+        join(temp, "yuki.keychain-db"),
         "--wait",
       );
       run("xcrun", "stapler", "staple", bundle);
@@ -175,13 +169,12 @@ async function main() {
     }
     run("codesign", "--verify", "--deep", "--strict", bundle);
     // nsh made archives before stapling. Only ship the stapled bytes.
-    const dist = join(dir, "feed");
-    const archives = ["aarch64", "x86_64"].map((arch) =>
-      join(dist, tag, `Yuki-${version}-macos-${arch}.tar.gz`),
-    );
-    mkdirSync(join(dist, tag), { recursive: true });
-    run("tar", "-czf", archives[0], "-C", build, "Yuki.app");
-    copyFileSync(archives[0], archives[1]);
+    const dist = join(dir, "release");
+    mkdirSync(dist);
+    run("ditto", "-c", "-k", "--keepParent", bundle, join(dist, zip));
+    const files = archives.map(({ name }) => join(dist, name));
+    run("tar", "-czf", files[0], "-C", build, "Yuki.app");
+    copyFileSync(files[0], files[1]);
     nsh(
       "update-manifest",
       "--entry",
@@ -192,27 +185,17 @@ async function main() {
       assets,
       "--out",
       dist,
-      ...archives,
+      ...files,
     );
     if (git("rev-parse", "HEAD") !== commit || git("status", "--porcelain")) {
       throw new Error("Checkout changed while packaging");
-    }
-    if (config.updater.github) {
-      run(
-        "ditto",
-        "-c",
-        "-k",
-        "--keepParent",
-        bundle,
-        join(dist, `Yuki-${version}-universal.zip`),
-      );
     }
     if (smoke) {
       console.log("Test package verified. Discarding the ad hoc build.");
       return;
     }
     renameSync(dist, join(out, tag));
-    console.log(`Signed feed ready at ${join(out, tag)}`);
+    console.log(`Signed release ready at ${join(out, tag)}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

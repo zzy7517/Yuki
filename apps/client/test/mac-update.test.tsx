@@ -144,3 +144,29 @@ test("show recovery instructions if the host never reconnects after a failed rol
     `manifest | download | check | start ${commit} false`,
   );
 });
+
+test("a download finishing after cancellation cannot touch the host", async () => {
+  const { app } = await launch("slow-download");
+  await app.waitFor("text:/Downloading and verifying/");
+  await app.press("label:Keep this app open");
+  await app.clock!.runFor(5000);
+  expect(app.texts()).toContain("manifest | download");
+});
+
+test("cancelling a joint update lets the user choose just the host", async () => {
+  const app = await open("./fixtures/update-settings.tsx", {
+    platform: "macos",
+    locale: "en-US",
+    clock: {},
+    storage: { page: "connected", mac: "both" },
+    network: { "*/upgrade/status": { status: 204 } },
+  });
+  await app.waitFor("label:Update app and host");
+  await app.press("label:Update app and host");
+  await app.press("label:Cancel");
+  await app.press("label:Update and restart host");
+  await app.waitFor("label:Wait for them, then restart");
+  expect(app.shows("label:Update both")).toBe(false);
+  await app.press("label:Wait for them, then restart");
+  await app.waitUntil(() => app.texts().includes("start undefined false"));
+});

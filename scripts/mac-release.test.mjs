@@ -13,7 +13,7 @@ import { releaseConfig } from "./mac-release-config.mjs";
 import { stage } from "./mac-release.mjs";
 
 const root = resolve(import.meta.dirname, "..");
-const feed = "https://updates.example.invalid/yuki";
+const repository = "example/yuki-downloads";
 const version = "1.2.0";
 const build = 2;
 const commit = execFileSync("git", ["rev-parse", "HEAD"], {
@@ -21,11 +21,12 @@ const commit = execFileSync("git", ["rev-parse", "HEAD"], {
   encoding: "utf8",
 }).trim();
 
-test("reject insecure sources, ambiguous versions and non-commit tags", () => {
+test("require a GitHub repository, stable version, commit and signing key", () => {
   for (const invalid of [
-    { feed: "http://bad.invalid" },
-    { feed: "https://bad.invalid/?token=secret" },
-    { feed: "https://name@bad.invalid/" },
+    { repository: undefined, feed: "https://example.invalid/releases" },
+    { repository: "a/.." },
+    { repository: "example/name?token" },
+    { repository: "https://example.invalid" },
     { version: "0.2.0-rc.1" },
     { build: 0 },
     { commit: "main" },
@@ -35,39 +36,28 @@ test("reject insecure sources, ambiguous versions and non-commit tags", () => {
       releaseConfig({
         version,
         build,
-        feed,
+        repository,
         commit,
-        publicKey: "example",
+        publicKey: "key",
         ...invalid,
       }),
     );
   }
 });
 
-const repository = "example/yuki-downloads";
-
-test("select exactly one feed and pin GitHub assets to the source commit", () => {
-  const options = { version, build, commit, publicKey: "key" };
-  const github = releaseConfig({ ...options, repository });
-  assert.deepEqual(github.config.updater, {
-    github: repository,
+test("pin GitHub assets to the source commit", () => {
+  const { config, assets } = releaseConfig({
+    version,
+    build,
+    commit,
+    repository,
     publicKey: "key",
   });
+  assert.deepEqual(config.updater, { github: repository, publicKey: "key" });
   assert.equal(
-    github.assets,
+    assets,
     `https://github.com/${repository}/releases/download/v${version}-${commit}`,
   );
-  const manual = releaseConfig({ ...options, feed });
-  assert.equal(manual.config.updater.url, `${feed}/latest.json`);
-  assert.equal(manual.assets, `${feed}/${manual.tag}`);
-  for (const invalid of [
-    {},
-    { repository, feed },
-    { repository: "a/.." },
-    { repository: "example/name?token" },
-  ]) {
-    assert.throws(() => releaseConfig({ ...options, ...invalid }));
-  }
 });
 
 test("nsh stages a release and signs the exact platform paths, refusing a different key", async () => {

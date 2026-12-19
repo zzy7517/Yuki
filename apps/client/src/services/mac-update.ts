@@ -148,9 +148,9 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
         failure = uiText("macDownloadFailed");
         message.set(uiText("macDownloading", { version }));
         await runtime.download(job.signal);
+        if (!active()) return;
       }
       failure = uiText("macHostUnverified");
-      await ready();
       message.set(uiText("macVerifying"));
       const view = await connection.check();
       await ready();
@@ -183,12 +183,13 @@ export function createMacUpdate(connection: Connection, runtime = installer()) {
           !matches(after, commit)
         )
           throw new Error(failure);
+        // The user could have edited a file while waiting for the host.
+        if (update) await ready();
       }
       if (!update) {
         finish(uiText("macCurrent", { version, commit: commit.slice(0, 7) }));
         return;
       }
-      await ready();
       failure = uiText("macInstallFailed");
       // Write before exit, even if the next launch cannot reach this host.
       const receipt: Receipt = { version, commit, origin };

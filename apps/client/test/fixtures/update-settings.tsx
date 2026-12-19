@@ -179,6 +179,8 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
             },
             async download() {
               record("download");
+              if (mac === "slow-download")
+                await new Promise((resolve) => setTimeout(resolve, 4000));
               if (mac === "corrupt") throw new Error("Wrong hash");
             },
             async install() {

@@ -1,9 +1,9 @@
 // Only the explicitly approved workflow step gets a token for the downloads repo.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { releaseConfig } from "./mac-release-config.mjs";
+import { releaseTarget } from "./mac-release-config.mjs";
 
 function older(tag, version) {
   const match = /^v(\d+\.\d+\.\d+)-[0-9a-f]{40}$/u.exec(tag);
@@ -33,31 +33,20 @@ export async function publish(env, output, request = fetch) {
   ) {
     throw new Error("Use a separate downloads repository under the same owner");
   }
-  const { tag, assets } = releaseConfig({
+  const { tag, assets, zip, archives } = releaseTarget({
     version,
     commit,
     repository,
-    build: Number(env.BUILD),
-    publicKey: env.YUKI_MAC_UPDATE_PUBLIC,
   });
   const dir = join(output, tag);
-  const files = [
-    "latest.json",
-    "latest.json.sig",
-    `Yuki-${version}-universal.zip`,
-  ];
+  const manifest = JSON.parse(readFileSync(join(dir, "latest.json"), "utf8"));
   const hashes = new Map();
-  const manifest = JSON.parse(readFileSync(join(dir, files[0]), "utf8"));
-  for (const arch of ["aarch64", "x86_64"]) {
-    const file = `Yuki-${version}-macos-${arch}.tar.gz`;
-    if (
-      manifest.version !== version ||
-      manifest.platforms[`macos-${arch}`]?.url !== `${assets}/${file}`
-    ) {
+  for (const { platform, name } of archives) {
+    const entry = manifest.platforms[platform];
+    if (manifest.version !== version || entry?.url !== `${assets}/${name}`) {
       throw new Error("Signed manifest does not match this release");
     }
-    hashes.set(file, manifest.platforms[`macos-${arch}`].sha256);
-    files.push(join(tag, file));
+    hashes.set(name, entry.sha256);
   }
 
   async function api(path, method, body) {
@@ -109,15 +98,19 @@ export async function publish(env, output, request = fetch) {
     name: `Yuki ${version}`,
     draft: true,
     target_commitish: repo.default_branch,
-    body: `macOS · Apple silicon / Intel · Yuki-${version}-universal.zip`,
+    body: `macOS · Apple silicon / Intel · ${zip}`,
   });
   if (!draft.draft || !Number.isSafeInteger(draft.id)) {
     throw new Error("Expected a draft release");
   }
   const path = `/releases/${draft.id}`;
-  for (const file of files) {
-    const name = basename(file);
-    const bytes = readFileSync(join(dir, file));
+  for (const name of [
+    "latest.json",
+    "latest.json.sig",
+    zip,
+    ...hashes.keys(),
+  ]) {
+    const bytes = readFileSync(join(dir, name));
     const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
     if (
       bytes.length === 0 ||

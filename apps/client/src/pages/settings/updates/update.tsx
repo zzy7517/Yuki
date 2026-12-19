@@ -185,16 +185,12 @@ export function UpdateSettings(props: { layout: Layout }) {
   const host = useHost();
   const c = colors();
   const phone = () => props.layout === "phone";
-  const confirming = signal(false);
-  const together = signal(false);
+  const confirming = signal<"host" | "both">();
   const view = (): UpgradeCheckView | undefined => host.upgradeCheck();
   const status = () => host.upgrade();
   // A reconnect invalidates the checkout the user was asked about.
   effect(() => {
-    if (!view()) {
-      confirming.set(false);
-      together.set(false);
-    }
+    if (!view()) confirming.set(undefined);
   });
   const standing = () => standingOf(view(), host.upgradeChecking(), status());
   const commits = () => shownCommits(view());
@@ -241,10 +237,7 @@ export function UpdateSettings(props: { layout: Layout }) {
                   label={uiText("macTitle")}
                   tone="primary"
                   busy={host.mac.busy()}
-                  onPress={() => {
-                    together.set(true);
-                    confirming.set(true);
-                  }}
+                  onPress={() => confirming.set("both")}
                 />
               </SettingCell>
             </If>
@@ -284,10 +277,7 @@ export function UpdateSettings(props: { layout: Layout }) {
                 label={uiText("updateAndRestart")}
                 tone={host.mac.enabled ? "plain" : "primary"}
                 size={phone() ? control.touch : control.md}
-                onPress={() => {
-                  together.set(false);
-                  confirming.set(true);
-                }}
+                onPress={() => confirming.set("host")}
               />
             </SettingCell>
           </If>
@@ -402,10 +392,10 @@ export function UpdateSettings(props: { layout: Layout }) {
       <If when={confirming() ? view() : undefined}>
         {(current) => (
           <UpdateConfirm
-            together={together()}
+            together={confirming() === "both"}
             view={current()}
             phone={phone()}
-            onClose={() => confirming.set(false)}
+            onClose={() => confirming.set(undefined)}
           />
         )}
       </If>
