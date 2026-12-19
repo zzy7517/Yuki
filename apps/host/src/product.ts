@@ -88,9 +88,15 @@ import {
 } from "./sessions";
 import { machineInSentence } from "./sessions/failure";
 import { exportVoyage } from "./sessions/voyage";
-import { chatType, isSoloChat, leaderOf } from "./conversations/scope";
+import {
+  chatType,
+  directRecipient,
+  isSoloChat,
+  leaderOf,
+} from "./conversations/scope";
 import { structuredRequest } from "./sessions/structured";
 import { Settings } from "./settings";
+import { LeaderMemory, PERSONAL, preferenceText, projectScope } from "./memory";
 import type { SshHosts } from "./ssh/hosts";
 import { shellQuote } from "./ssh/run";
 import { messageOf, newId, type Store } from "./store";
@@ -179,6 +185,7 @@ interface ProductDeps {
 }
 
 export interface Product {
+  memory: LeaderMemory;
   engine: Engine;
   /** The files messages and comments carry: its rows, its directory, and what readers are told. */
   attachments: Attachments;
@@ -460,7 +467,45 @@ export function registerProduct(deps: ProductDeps): Product {
   let ended:
     | ((reply: import("./conversations/store").MessageRecord) => void)
     | undefined;
-  const engine = new EngineClass({
+  const engine: Engine = new EngineClass({
+    memoryNote: async (conversationId, agentId, messageId) => {
+      if (!memory.view().enabled) return "";
+      const chat = engine.conversations.get(conversationId);
+      if (!chat || chat.archived) return "";
+      const project = projects.get(chat.projectId);
+      if (!project) return "";
+      const row = messageId ? engine.timeline.get(messageId) : undefined;
+      if (
+        messageId &&
+        (!row ||
+          row.author !== "user" ||
+          row.data.channel ||
+          row.conversationId !== chat.id)
+      )
+        return "";
+      // Workers never receive personal memory. Do not send a task brief or
+      // private worker conversation to the cloud as a search string.
+      if (
+        project.kind === "project" &&
+        (chat.taskId || directRecipient(chat) === agentId)
+      ) {
+        const scope = projectScope(project.id);
+        if (!chat.taskId && chat.main && project.leaderAgentId === agentId) {
+          return memory.note(
+            [PERSONAL, scope],
+            row?.text ?? "project preferences",
+          );
+        }
+        return memory.note(
+          [scope],
+          "Project decisions and working conventions",
+        );
+      }
+      const door = globalLeader();
+      return door?.conversationId === chat.id && door.agentId === agentId
+        ? memory.note([PERSONAL], row?.text ?? "preferences")
+        : "";
+    },
     projectWorkspace: (project) => {
       const directories = project.directories.map((one) => one.path);
       return project.machineId === primary.id
@@ -570,6 +615,71 @@ export function registerProduct(deps: ProductDeps): Product {
       : null;
   };
 
+  const memory: LeaderMemory = new LeaderMemory({
+    settings,
+    dir: deps.dataDir,
+    changed: () => wire.pushNow("conversations"),
+    available: (id) => {
+      const agent = agents.get(id);
+      if (
+        !agent ||
+        agent.systemRole ||
+        (agent.runtime !== "claude" && agent.runtime !== "codex")
+      )
+        return "missing";
+      return agent.machineId &&
+        agent.machineId !== primary.id &&
+        !ssh.online(agent.machineId)
+        ? "offline"
+        : "ready";
+    },
+    generate: async (id, prompt, signal) => {
+      const agent = agents.require(id);
+      const cwd = projects.requirePrimary(agents.ensureHome(id)).path;
+      const answer = await sessions.oneshot(agent, {
+        cwd,
+        conversationId: null,
+        prompt,
+        name: "Yuki memory",
+        timeoutMs: 90000,
+        restricted: true,
+        signal,
+      });
+      if (
+        answer.timedOut ||
+        answer.end.status !== "completed" ||
+        !answer.text.trim()
+      )
+        throw new Error("Memory model unavailable");
+      return answer.text;
+    },
+    entry: (id) => {
+      const row = engine.timeline.get(id);
+      if (
+        !row ||
+        row.author !== "user" ||
+        row.kind !== "message" ||
+        row.status !== "done" ||
+        row.data.channel ||
+        !preferenceText(row.text)
+      )
+        return;
+      const chat = engine.conversations.get(row.conversationId);
+      if (!chat || chat.taskId || chat.archived) return;
+      const entry = { id, text: row.text, at: row.createdAt };
+      if (globalLeader()?.conversationId === chat.id)
+        return { ...entry, scope: PERSONAL };
+      const project = projects.get(chat.projectId);
+      if (
+        project?.kind === "project" &&
+        chat.main &&
+        project.leaderAgentId &&
+        directRecipient(chat) === project.leaderAgentId
+      )
+        return { ...entry, scope: projectScope(project.id) };
+      return;
+    },
+  });
   sessions.useLeaderPolicy((record) => {
     if (record.taskId !== null) return false;
     const chat = record.conversationId
@@ -669,6 +779,7 @@ export function registerProduct(deps: ProductDeps): Product {
   });
   sessions.useChatTitles(titles);
   onUserMessage = (conversationId, messageId) => {
+    memory.enqueue(messageId);
     void titles.afterUserMessage(conversationId, messageId);
   };
   const places = new Places({
@@ -982,6 +1093,7 @@ export function registerProduct(deps: ProductDeps): Product {
         // How chats are named after what is said in them: the settings are the host's own, and
         // every client reads the same ones whatever machine it is on.
         settings: () => namingSettings(settings),
+        memory: () => memory.view(),
         // The free chat that is the global Leader's door, and every agent at work in a project's chat.
         globalLeader,
         occupied: () => engine.occupancies(),
@@ -1826,6 +1938,39 @@ export function registerProduct(deps: ProductDeps): Product {
       engine.publishConversation(record.id);
       return { conversation: views.summary(record) };
     }),
+    op(wire, "conversations", "setMemory", (args) => {
+      const enabled = args.optionalBoolean("enabled");
+      const provider = args.optionalString("provider");
+      if (
+        provider !== undefined &&
+        provider !== "mastra" &&
+        provider !== "everos"
+      )
+        throw new Error("Unknown memory provider");
+      const agentId = args.nullableString("agentId");
+      const apiKey = args.optionalString("apiKey");
+      return {
+        memory: memory.configure({
+          ...(enabled === undefined ? {} : { enabled }),
+          ...(provider === undefined ? {} : { provider }),
+          ...(agentId === undefined ? {} : { agentId }),
+          ...(apiKey === undefined ? {} : { apiKey }),
+        }),
+      };
+    }),
+    op(
+      wire,
+      "conversations",
+      "testMemory",
+      async (args) => ({
+        ok: await memory.test(
+          args.string("provider"),
+          args.optionalString("agentId"),
+          args.optionalString("apiKey"),
+        ),
+      }),
+      { unordered: true },
+    ),
     op(wire, "conversations", "setSettings", (args) => {
       const naming = saveNamingSettings(settings, {
         mode: args.raw("mode"),
@@ -2846,6 +2991,7 @@ export function registerProduct(deps: ProductDeps): Product {
       return [...tasksAtWork, ...replies];
     },
     channels,
+    memory,
     dispose(): void {
       channels.dispose();
       for (const off of offs.reverse()) off();

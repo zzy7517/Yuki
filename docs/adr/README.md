@@ -13,3 +13,4 @@
 | [0005](0005-project-agent-chats.md)              | 项目内每位智能体一条单聊，使用项目的全部目录                          | Accepted                                        |
 | [0006](0006-desktop-sidebar-tasks.md)            | 桌面侧栏以全局 Leader 代替「聊天」，收件箱默认展示两条                | Accepted                                        |
 | [0007](0007-rust-worktree-build-acceleration.md) | Rust 跨 Worktree 构建加速：私有目录托管 `huacnlee/cargo` 与会话级注入 | Accepted                                        |
+| [0008](0008-leader-memory.md)                    | Leader 记忆与执行配置分离                                             | 已确认方向，分阶段实施                          |
