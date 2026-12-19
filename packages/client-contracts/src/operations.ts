@@ -101,6 +101,7 @@ export const OPERATION_ACTIONS = {
     "ensureGlobalLeader",
     "sendProjectMain",
     "switchProjectAgent",
+    "switchTaskAgent",
     "switchGlobalLeader",
     "setGlobalLeader",
     "answerAsk",

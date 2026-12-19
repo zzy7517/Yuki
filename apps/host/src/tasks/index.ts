@@ -1819,6 +1819,65 @@ export class Tasks {
         return { message };
       }),
 
+      op(wire, "conversations", "switchTaskAgent", (args) => {
+        const id = args.string("conversationId");
+        const previous = args.string("previousAgentId");
+        const next = args.string("agentId");
+        const { engine, agents, projects, store } = this.#deps;
+        const chat = engine.conversations.require(id);
+        const task = chat.taskId ? board.find(chat.taskId) : undefined;
+        const project = task?.projectId
+          ? projects.get(task.projectId)
+          : undefined;
+        if (
+          !task ||
+          !project ||
+          project.kind !== "project" ||
+          project.archived ||
+          chat.archived ||
+          task.archivedAt ||
+          board.isPlan(task.id) ||
+          project.id !== chat.projectId
+        )
+          throw new Refusal(
+            "task_unavailable",
+            "Choose a task with an executor.",
+          );
+        if (executorOf(task) !== previous || chat.stewardId !== previous)
+          throw new Refusal(
+            "leader_changed",
+            "The executor changed. Select the agent again.",
+          );
+        if (
+          this.#runs.openOf(task.id).length ||
+          engine.timeline.active(id).length ||
+          this.#questions.waiting(task.id) ||
+          engine.queue.inputs(id, null).length
+        )
+          throw new Refusal(
+            "leader_busy",
+            "Finish the pending work before switching agents.",
+          );
+        if (agents.require(next).systemRole)
+          throw new Refusal("unknown_agent", "Choose a project agent.");
+        if (previous !== next) {
+          this.#executorOn(next, project.id);
+          store.transaction(() => {
+            store.run(
+              "UPDATE task SET assignee_agent = ?, updated_at = ? WHERE id = ?",
+              next,
+              this.#deps.now?.() ?? Date.now(),
+              task.id,
+            );
+            engine.conversations.switchProjectAgent(id, next);
+          });
+          wire.pushNow("tasks");
+          wire.pushNow(`tasks.${task.id}`);
+          wire.pushNow(`conversations.${id}`);
+        }
+        return { taskId: task.id };
+      }),
+
       op(wire, "tasks", "update", (args): TaskResults["update"] => ({
         task: board.update(args.string("taskId"), fieldsOf(args), USER),
       })),

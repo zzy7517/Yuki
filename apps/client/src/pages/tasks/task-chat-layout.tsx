@@ -8,6 +8,7 @@ import { AgentFace } from "../../components/agent-face";
 import { control, icon, space } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { StewardMenu } from "../chat/members";
 import { WorkspaceDock } from "../chat/workspace-dock";
 import { workspaceOf } from "../chat/workspace-policy";
 import { StatusSelect } from "./status-select";
@@ -53,6 +54,22 @@ export function TaskChatLayout(props: {
       mono: !project?.name,
     };
   });
+  // A cancelled task has no composer. Let the user pick who will run it before reopening.
+  const cancelledProject = () => {
+    const task = state.task();
+    if (
+      task?.status !== "cancelled" ||
+      task.archivedAt ||
+      !task.executionConversationId ||
+      !state.executor() ||
+      (task.children?.length && !task.runsWithChildren) ||
+      !host.can("conversations.switchTaskAgent")
+    )
+      return;
+    return host
+      .projects()
+      .find((p) => p.id === task.projectId && p.kind === "project");
+  };
   const header = () => (
     <View
       testID="task-chat-context"
@@ -65,12 +82,30 @@ export function TaskChatLayout(props: {
         borderColor: c().border,
       }}
     >
-      <If when={state.executor()}>
-        {(agent) => <AgentFace id={agent().id} size={icon.md} />}
+      <If
+        when={cancelledProject()}
+        else={
+          <>
+            <If when={state.executor()}>
+              {(agent) => <AgentFace id={agent().id} size={icon.md} />}
+            </If>
+            <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
+              {state.executor()?.name}
+            </Label>
+          </>
+        }
+      >
+        {(project) => (
+          <StewardMenu
+            appearance="composer"
+            phone={state.phone()}
+            conversationId={state.task()?.executionConversationId ?? ""}
+            current={state.executor()?.id}
+            members={[]}
+            taskProject={project()}
+          />
+        )}
       </If>
-      <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
-        {state.executor()?.name}
-      </Label>
       <Label
         variant="caption"
         mono={workspace().mono}

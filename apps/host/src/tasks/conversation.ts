@@ -179,6 +179,20 @@ export class TaskConversation {
         input.message_id ? [input.message_id] : [],
       );
       const words: Said[] = [];
+      // Reuse the project chat excerpt. Leave the current request to the input queue.
+      if (
+        !reviewing &&
+        previous &&
+        this.deps.sessions.get(previous)?.agentId !== agent.id
+      ) {
+        const first = inputIds[0];
+        const before = first ? engine.timeline.get(first)?.seq : undefined;
+        const history = engine.handoffBefore(
+          conversationId,
+          before ?? Number.MAX_SAFE_INTEGER,
+        );
+        if (history) words.push({ text: history });
+      }
       for (const input of inputs) {
         if (input.message_id) {
           const message = engine.timeline.get(input.message_id);

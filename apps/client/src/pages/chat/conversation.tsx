@@ -254,7 +254,14 @@ export function Conversation(props: {
       ?.conversationId === props.id;
   const globalHome = () =>
     door() && host.can("conversations.ensureGlobalLeader");
+  const taskProject = () =>
+    props.access?.kind === "task" &&
+    project()?.kind === "project" &&
+    host.can("conversations.switchTaskAgent")
+      ? project()
+      : undefined;
   const agentPicker = () => {
+    if (taskProject()) return "task";
     if (!capabilities().chooseAgent) return undefined;
     if (directAgent())
       return host.can("conversations.switchProjectAgent")
@@ -1122,6 +1129,7 @@ export function Conversation(props: {
                   props.focusComposer && !firstAsk() && !firstProposal()
                 }
                 agentPicker={agentPicker()}
+                taskProject={taskProject()}
                 id={props.id}
                 name={title()}
                 members={members()}

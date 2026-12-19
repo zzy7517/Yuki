@@ -56,6 +56,7 @@ import { reads } from "./sentence";
 import {
   type Turn,
   World,
+  refused,
   registryOf,
   runtimeOf,
   type WorldOptions,
@@ -2359,6 +2360,99 @@ describe("what a run does not change", () => {
       await world.stop();
     }
   });
+  it("can reassign a cancelled task before reopening without starting a run", async () => {
+    const { world, task, agent, others } = await yard({
+      runtimes: [claude(model(fails).turn)],
+      others: [{ name: "Ben", runtime: "claude" }],
+      plain: true,
+    });
+    try {
+      const made = await task({ title: "Greet" });
+      const conversationId = (await page(world, made.id))
+        .executionConversationId!;
+      await runIs(world, made.id, "failed");
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        status: "cancelled",
+      });
+      await world.call("conversations", "switchTaskAgent", {
+        conversationId,
+        previousAgentId: agent.id,
+        agentId: others[0]!.id,
+      });
+      await until(
+        () => heldTask(world, made.id)?.assigneeAgentId === others[0]!.id,
+        "new executor",
+      );
+      expect(heldTask(world, made.id)?.status).toBe("cancelled");
+      expect(runsOf(world, made.id)).toHaveLength(1);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("hands a failed follow-up to another agent in the same task chat and worktree", async () => {
+    const ada = model(finishes("First result."), fails);
+    const ben = model(finishes("Recovered."));
+    const { world, task, agent, others } = await yard({
+      runtimes: [claude(ada.turn), codex(ben.turn)],
+      others: [{ name: "Ben", runtime: "codex" }],
+    });
+    try {
+      const made = await task({ title: "Greet", description: "Say hello." });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      await runIs(world, made.id, "completed");
+      await world.sendTask(made.id, { text: "Also in French" });
+      const failed = await runIs(world, made.id, "failed", 1);
+      const reply = world
+        .timeline(chat)
+        .find((row) => row.data.taskRunId === failed.id)!;
+      const change = {
+        conversationId: chat,
+        previousAgentId: agent.id,
+        agentId: others[0]!.id,
+      };
+      await world.call("conversations", "switchTaskAgent", change);
+      await refused(
+        world.call("conversations", "switchTaskAgent", change),
+        "leader_changed",
+      );
+      await until(
+        () => heldTask(world, made.id)?.assigneeAgentId === change.agentId,
+        "new task executor",
+      );
+      expect(ben.told).toHaveLength(0);
+      await refused(
+        world.call("conversations", "send", {
+          conversationId: chat,
+          text: "Stale",
+          expectedAgentId: agent.id,
+        }),
+        "leader_changed",
+      );
+      expect(world.members(chat).map((m) => m.agentId)).toEqual([
+        change.agentId,
+      ]);
+      await world.call("conversations", "retry", {
+        conversationId: chat,
+        messageId: reply.id,
+      });
+      const next = await runIs(world, made.id, "completed", 2);
+      expect(next.sessionId).not.toBe(failed.sessionId);
+      expect(next.workspace).toBe(failed.workspace);
+      expect(ben.told).toHaveLength(1);
+      expect(ben.told[0]!.input).toContain("First result.");
+      expect(ben.told[0]!.input.match(/Also in French/g)).toHaveLength(1);
+      expect(
+        world.timeline(chat).find((row) => row.id === reply.id)?.agentId,
+      ).toBe(agent.id);
+      expect(world.timeline(chat).at(-1)?.agentId).toBe(change.agentId);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("retries a failed initial task without repeating its brief", async () => {
     const ada = model(fails, finishes("Recovered."));
     const { world, task } = await yard({
@@ -2585,6 +2679,14 @@ describe("runs by hand", () => {
       const made = await task({ title: "Greet" });
       await page(world, made.id);
       await runIs(world, made.id, "running");
+      await refused(
+        world.call("conversations", "switchTaskAgent", {
+          conversationId: heldTask(world, made.id)!.executionConversationId!,
+          previousAgentId: made.assigneeAgentId!,
+          agentId: made.assigneeAgentId!,
+        }),
+        "leader_busy",
+      );
       await expect(
         world.call("tasks", "rerun", { taskId: made.id }),
       ).rejects.toThrow(/this task already has a run that has not ended/);

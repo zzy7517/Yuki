@@ -306,6 +306,8 @@ function Fixture(props: {
   host.address.set({ origin: "http://example.invalid" });
   const scenario = props.scenario || "changes";
   const task = taskOf(scenario);
+  const switchable = scenario === "handoff" || scenario === "cancelled";
+  if (scenario === "cancelled") task.status = "cancelled";
   const group = scenario === "group";
   const chat = group || scenario === "home" || scenario === "old";
   const modern =
@@ -322,7 +324,11 @@ function Fixture(props: {
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: modern && scenario !== "old" ? ["taskWorkspace.save"] : [],
+    ops: switchable
+      ? ["conversations.switchTaskAgent"]
+      : modern && scenario !== "old"
+        ? ["taskWorkspace.save"]
+        : [],
     targets: {
       ...state.targets,
       projects: {
@@ -333,6 +339,7 @@ function Fixture(props: {
             {
               id: "p1",
               name: "Portal",
+              machineId: "dev",
               path: "/project",
               kind: scenario === "home" ? "agent_home" : "project",
             },
@@ -343,7 +350,22 @@ function Fixture(props: {
       agents: {
         version: 1,
         revisions: {},
-        sections: { list: [{ id: "ada", name: "Ada" }] },
+        sections: {
+          list: [
+            { id: "ada", name: "Ada", machineId: "dev" },
+            ...(switchable
+              ? [
+                  {
+                    id: "ben",
+                    name: "Ben",
+                    machineId: "dev",
+                    runtime: "codex",
+                  },
+                  { id: "far", name: "Other machine", machineId: "elsewhere" },
+                ]
+              : []),
+          ],
+        },
       },
       tasks: {
         version: 1,
@@ -407,6 +429,18 @@ function Fixture(props: {
       ...sent(),
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
+    if (target === "conversations" && action === "switchTaskAgent") {
+      const pick = args as {
+        conversationId: string;
+        previousAgentId: string;
+        agentId: string;
+      };
+      sent.set([
+        ...sent(),
+        [pick.conversationId, pick.previousAgentId, pick.agentId].join("/"),
+      ]);
+      return { taskId: task.id };
+    }
     if (target !== "taskWorkspace") return undefined;
     if (scenario === "changing") {
       if (action === "status") return status;
