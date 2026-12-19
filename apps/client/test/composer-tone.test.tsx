@@ -236,3 +236,50 @@ test("slash commands, IME composition guard, and multi-line drafts continue work
     app.texts().join("\n").includes('"text":"第一行\\n第二行"'),
   );
 });
+
+test("context sources are requested explicitly and can be filtered without mixing in cumulative usage", async () => {
+  const app = await open(fixture, {
+    width: 1100,
+    height: 820,
+    locale: "en-US",
+    platform: "web",
+    urlScheme: "eta://fixture/details",
+  });
+  await app.waitFor("id:composer-token-meter");
+  await app.press("id:composer-token-meter");
+  await app.waitFor("id:composer-tray-usage");
+  expect(app.texts().join("")).not.toContain("sessions.breakdown");
+  await app.press("label:Context sources");
+  await app.waitFor("id:context-sources");
+  expect(app.texts().join("")).toContain(
+    'sessions.breakdown {"session":"sess-ada"}',
+  );
+  await app.press("label:Memory files · 8,000");
+  expect(app.texts()).toContain("AGENTS.md");
+  await app.press("label:On demand");
+  expect(app.texts()).not.toContain("Memory files");
+  expect(app.texts()).toContain("MCP tools");
+  await app.press("id:composer-tray-usage >> label:Back");
+  expect(app.shows("id:context-sources")).toBe(false);
+  await app.press("label:Steps 1/2");
+  await app.press("id:composer-tray-steps >> label:Stop");
+  expect(app.texts().join("")).toContain(
+    'sessions.stopTask {"session":"sess-ada","taskId":"step-2"}',
+  );
+});
+
+test("unavailable context sources retain the live reading and totals", async () => {
+  const app = await open(fixture, {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    platform: "web",
+    urlScheme: "eta://fixture/details-empty",
+  });
+  await app.waitFor("id:composer-token-meter");
+  await app.press("id:composer-token-meter");
+  await app.press("label:Context sources");
+  await app.waitFor("text:No source details from this session");
+  expect(app.texts()).toContain("114,200,000 tokens");
+  expect(app.shows("id:context-sources")).toBe(false);
+});

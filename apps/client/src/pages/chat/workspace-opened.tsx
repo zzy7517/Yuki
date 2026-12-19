@@ -2,8 +2,8 @@
  * A file opened over either list: its name and its path, then its diff where git lists it as
  * changed and its words where it does not (`workspace-diff.tsx`), with the way back to the list.
  */
-import { View } from "nsh";
-import { Button, grow, Label, row } from "../../components";
+import { Scroll, View } from "nsh";
+import { Button, grow, Icon, Label, row } from "../../components";
 import { EmptyState } from "../../components/empty-state";
 import { control, icon, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
@@ -12,7 +12,8 @@ import { DiffCounts, WorkspaceDiff } from "./workspace-diff";
 import { FailureLine, failedWords, readingWords } from "./workspace-failure";
 import { openedFailure } from "./workspace-policy";
 import type { WorkspaceState } from "./workspace-state";
-import { baseName } from "./workspace-tree";
+import { Segmented } from "../../ui/tabs";
+import { baseName, countsOf } from "./workspace-tree";
 
 export function OpenedFile(props: { state: WorkspaceState }) {
   const state = props.state;
@@ -27,6 +28,43 @@ export function OpenedFile(props: { state: WorkspaceState }) {
   }
   return (
     <View style={{ ...grow, minHeight: 0 }}>
+      <If when={state.review()}>
+        {(group) => (
+          <If when={group().items.length > 1 && group().items.length <= 12}>
+            <View style={{ paddingHorizontal: space[8], paddingTop: space[8] }}>
+              <Scroll horizontal scrollbar={false}>
+                <Segmented
+                  value={String(group().index)}
+                  height={control.md}
+                  labelVariant="caption"
+                  boldActive
+                  options={group().items.map((item, index) => {
+                    const counts = countsOf(item);
+                    const short = baseName(item.path);
+                    const name = group().items.some(
+                      (other) =>
+                        other !== item && baseName(other.path) === short,
+                    )
+                      ? item.path
+                      : short;
+                    return {
+                      value: String(index),
+                      label:
+                        item.plus < 0 || item.minus < 0
+                          ? name
+                          : `${name}  +${counts.plus} −${counts.minus}`,
+                    };
+                  })}
+                  onChange={(value) => {
+                    if (Number(value) !== group().index)
+                      move(Number(value) - group().index);
+                  }}
+                />
+              </Scroll>
+            </View>
+          </If>
+        )}
+      </If>
       <View
         style={{
           ...row,
@@ -47,6 +85,7 @@ export function OpenedFile(props: { state: WorkspaceState }) {
           iconTestID="workspace-back"
           onPress={() => state.back()}
         />
+        <Icon name="file" size={icon.md} tone="muted" />
         <Label
           variant="small"
           mono

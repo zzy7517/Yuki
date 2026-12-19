@@ -3,13 +3,26 @@ import type {
   WorkspaceDiffView,
   WorkspaceFileView,
 } from "@eta/client-contracts";
+import { diffWordsWithSpace } from "diff";
+import { Segmented } from "../../ui/tabs";
+import { mix } from "../../components/palettes";
 import type { JSX, TextStyle } from "nsh";
 import type { WorkspacePlaceKind, WorkspaceState } from "./workspace-state";
-import { type ListRef, effect, keymap, List, Scroll, signal, View } from "nsh";
+import {
+  type ListRef,
+  Text,
+  computed,
+  effect,
+  keymap,
+  List,
+  Scroll,
+  signal,
+  View,
+} from "nsh";
 import { onWindows } from "../../app/platform";
 import { Button, colors, grow, Label, row } from "../../components";
 import { wheelScroll } from "../../components/scroll-follow";
-import { control, space, weight } from "../../components/tokens";
+import { border, control, space, weight } from "../../components/tokens";
 import { uiText } from "../../i18n";
 import { countsOf } from "./workspace-tree";
 
@@ -37,7 +50,7 @@ const numberWidth = 32;
 const signWidth = 16;
 
 /** What a row's numbers and sign take before its words: what a line's own width comes after. */
-const gutter = numberWidth * 2 + signWidth + space[8] * 3;
+const gutter = border.thick + numberWidth * 2 + signWidth + space[8] * 3;
 
 /** One row of a file, as it is drawn: where it is in the old and the new file, and its words. */
 interface Row {
@@ -45,6 +58,7 @@ interface Row {
   new: number | null;
   sign: "" | "+" | "-";
   text: string;
+  compare?: string;
 }
 
 /**
@@ -72,6 +86,23 @@ export function hunkHeading(hunk: WorkspaceDiffHunk): string {
   return `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@ ${hunk.heading}`;
 }
 
+/** Word comparison runs only for visible, short pairs. Keep the original string for layout and navigation. */
+function inlineParts(line: Row) {
+  if (!line.compare || line.text.length + line.compare.length > 2000)
+    return undefined;
+  const removed = line.sign === "-";
+  const changes = diffWordsWithSpace(
+    removed ? line.text : line.compare,
+    removed ? line.compare : line.text,
+    { maxEditLength: 256 },
+  );
+  if (
+    !changes?.some((part) => !part.added && !part.removed && part.value.trim())
+  )
+    return undefined;
+  return changes.filter((part) => (removed ? !part.added : !part.removed));
+}
+
 /** One row: its numbers, its sign and its text, on the ground of what it did. */
 function Line(props: {
   line: Row;
@@ -80,6 +111,7 @@ function Line(props: {
   side?: "old" | "new";
 }) {
   const c = colors();
+  const parts = computed(() => inlineParts(props.line));
   const added = () => props.line.sign === "+";
   const removed = () => props.line.sign === "-";
   const number = (value: () => number | null): JSX.Element => (
@@ -101,6 +133,9 @@ function Line(props: {
         alignItems: "baseline",
         gap: space[8],
         minHeight: space[20],
+        borderLeftWidth: props.line.sign ? border.thick : 0,
+        paddingLeft: props.line.sign ? 0 : border.thick,
+        borderColor: added() ? c().green : c().red,
         backgroundColor: added()
           ? c().greenFill
           : removed()
@@ -122,10 +157,32 @@ function Line(props: {
       <Label
         variant="small"
         mono
-        tone={added() ? "green" : removed() ? "red" : "ink"}
         style={props.wrap ? { flex: 1, minWidth: 0 } : whole}
       >
-        {props.line.text === "" ? " " : props.line.text}
+        <If when={parts()} else={props.line.text || " "}>
+          {(tokens) => (
+            <Each of={tokens()} key="index">
+              {(token) => (
+                <Text
+                  style={
+                    token().added || token().removed
+                      ? {
+                          color: added() ? c().green : c().red,
+                          backgroundColor: mix(
+                            added() ? c().green : c().red,
+                            added() ? c().greenFill : c().redFill,
+                            0.18,
+                          ),
+                        }
+                      : undefined
+                  }
+                >
+                  {token().value}
+                </Text>
+              )}
+            </Each>
+          )}
+        </If>
       </Label>
     </View>
   );
@@ -220,6 +277,14 @@ export function reviewRows(view: WorkspaceDiffView, split: boolean) {
       const block = rows.slice(i, end);
       const old = block.filter((r) => r.sign === "-");
       const fresh = block.filter((r) => r.sign === "+");
+      for (let j = 0; j < Math.min(old.length, fresh.length); j++) {
+        const before = old[j],
+          after = fresh[j];
+        if (before && after) {
+          before.compare = after.text;
+          after.compare = before.text;
+        }
+      }
       const count = split ? Math.max(old.length, fresh.length) : block.length;
       for (let j = 0; j < count; j++) {
         const left = split ? old[j] : block[j];
@@ -246,6 +311,7 @@ interface Drawn {
   key: string;
   heading?: string;
   pair?: Pair;
+  hidden?: number;
 }
 
 /** What one view and one mode draw: the rows, where each stop is among them, and the widest
@@ -256,6 +322,7 @@ interface Drawing {
   rows: Drawn[];
   stops: number[];
   widest: string;
+  folds: Map<number, number>;
 }
 
 const drawings = new WeakMap<
@@ -296,7 +363,21 @@ function draw(view: WorkspaceDiffView, split: boolean): Drawing {
       rows.push({ key: `r${rows.length}`, pair });
     }
   }
-  return { count, rows, stops, widest };
+  const folds = new Map<number, number>();
+  for (let i = 0; i < rows.length; ) {
+    if (rows[i]?.pair?.left?.sign !== "") {
+      i++;
+      continue;
+    }
+    const start = i;
+    while (rows[i]?.pair?.left?.sign === "") i++;
+    if (i - start < 6) continue;
+    const head = rows[start - 1]?.heading !== undefined ? start : start + 2;
+    const tail =
+      i === rows.length || rows[i]?.heading !== undefined ? i : i - 2;
+    folds.set(head, tail - head);
+  }
+  return { count, rows, stops, widest, folds };
 }
 
 /** Map a visible row index between unified and split drawings of the same diff. */
@@ -375,6 +456,7 @@ export function WorkspaceDiff(props: {
   const count = () => unified().count;
   const current = () => Math.min(state.change(), Math.max(0, count() - 1));
   const jump = signal(0);
+  const folded = signal(false);
   function go(to: number) {
     const total = count();
     if (!total) return;
@@ -462,7 +544,9 @@ export function WorkspaceDiff(props: {
           style={{
             ...row,
             gap: space[4],
+            flexWrap: "wrap",
             paddingHorizontal: space[4],
+            paddingVertical: space[4],
             flexShrink: 0,
           }}
         >
@@ -501,14 +585,33 @@ export function WorkspaceDiff(props: {
                 onPress={() => state.wrap.set(!state.wrap())}
               />
             </If>
-            <If when={wide()}>
+            <If when={unified().folds.size > 0}>
               <Button
                 size={control.md}
                 tone="ghost"
+                icon={folded() ? "expandAll" : "collapseAll"}
+                iconOnly
                 label={uiText(
-                  state.split() ? "workspaceUnified" : "workspaceSplit",
+                  folded() ? "workspaceShowContext" : "workspaceFoldContext",
                 )}
-                onPress={() => state.split.set(!state.split())}
+                tooltip={uiText(
+                  folded() ? "workspaceShowContext" : "workspaceFoldContext",
+                )}
+                onPress={() => folded.set(!folded())}
+              />
+            </If>
+            <If when={wide()}>
+              <Segmented
+                options={[
+                  { value: "unified", label: uiText("workspaceUnified") },
+                  { value: "split", label: uiText("workspaceSplit") },
+                ]}
+                value={split() ? "split" : "unified"}
+                onChange={(value) => state.split.set(value === "split")}
+                height={control.md}
+                labelVariant="caption"
+                subtle
+                boldActive
               />
             </If>
           </If>
@@ -539,6 +642,7 @@ export function WorkspaceDiff(props: {
               drawing={() => (split() ? drawingOf(view(), true) : unified())}
               split={split()}
               wrap={wrap()}
+              folded={folded()}
               code={() => code()}
               onWidth={(width) => {
                 if (width !== code()) code.set(width);
@@ -573,13 +677,13 @@ function keeper(
       return state?.place(kind()) ?? fallback;
     },
     /** Where it came to rest: what their eyes are on, for the next time. */
-    keep() {
+    keep(sourceIndex: (index: number) => number = (index) => index) {
       if (!state) return;
       const mine = generation;
       const currentKind = kind();
       void list?.measureScrollPosition().then((at) => {
         if (at && mine === generation)
-          state.rememberPlace(at.index, currentKind);
+          state.rememberPlace(sourceIndex(at.index), currentKind);
       });
     },
     /** Record a programmatic jump so returning to this view lands at the jump. */
@@ -597,6 +701,7 @@ function Lines(props: {
   drawing: () => Drawing;
   split: boolean;
   wrap: boolean;
+  folded: boolean;
   /** The code's own width, once its widest line is laid out. */
   code: () => number;
   onWidth: (width: number) => void;
@@ -611,11 +716,46 @@ function Lines(props: {
   const glide = wheelScroll((offset, animated) =>
     listNode?.scrollToOffset({ offset, animated }),
   );
+  // Stored positions always refer to the full drawing, including rows currently folded.
+  const expanded = signal(new Set<string>());
+  effect(() => {
+    props.folded;
+    props.view();
+    expanded.set(new Set<string>());
+  });
+  const projection = computed(() => {
+    const { rows, folds } = props.drawing();
+    if (!props.folded || !folds.size) return undefined;
+    const shown: Drawn[] = [];
+    const source: number[] = [];
+    for (let i = 0; i < rows.length; ) {
+      const entry = rows[i]!;
+      const hidden = folds.get(i);
+      source.push(i);
+      if (hidden && !expanded().has("fold-" + entry.key)) {
+        shown.push({ key: "fold-" + entry.key, hidden });
+        i += hidden;
+      } else {
+        shown.push(entry);
+        i++;
+      }
+    }
+    return { shown, source };
+  });
+  const start = () => {
+    const indices = projection()?.source;
+    return indices
+      ? Math.max(
+          0,
+          indices.findLastIndex((i) => i <= props.opening),
+        )
+      : props.opening;
+  };
   const rows = () => (
     <List
-      each={props.drawing().rows}
+      each={projection()?.shown ?? props.drawing().rows}
       keyExtractor={(row) => row.key}
-      initialScrollIndex={props.opening}
+      initialScrollIndex={start()}
       estimatedItemSize={estimated}
       testID="workspace-diff"
       ref={(node) => {
@@ -624,7 +764,10 @@ function Lines(props: {
       }}
       scrollEventThrottle={onWindows ? 16 : undefined}
       onScroll={onWindows ? glide.onScroll : undefined}
-      onScrollEnd={() => place.keep()}
+      onScrollEnd={() => {
+        const source = projection()?.source;
+        place.keep((index) => source?.[index] ?? index);
+      }}
       style={
         wrap
           ? { ...grow, minHeight: 0 }
@@ -646,90 +789,112 @@ function Lines(props: {
           <If
             when={item().heading !== undefined}
             else={
-              <If when={item().pair}>
-                {(pair) => (
-                  <View
-                    onPress={
-                      props.deleted() || props.view().binary
-                        ? undefined
-                        : () => {
-                            const currentPair = pair();
-                            state.change.set(Math.max(0, currentPair.stop));
-                            void state.edit(
-                              props.view().path,
-                              currentPair.target,
-                            );
-                          }
-                    }
-                    style={{
-                      flexDirection: "row",
-                      cursor: props.deleted() ? undefined : "pointer",
-                    }}
-                    hoverStyle={{ backgroundColor: c().selected }}
-                  >
-                    <View
-                      style={{
-                        ...row,
-                        alignItems: "stretch",
-                        minWidth: "100%",
-                      }}
-                    >
-                      <If
-                        when={split}
-                        else={
-                          <If when={pair().left}>
-                            {(left) => (
-                              <Line
-                                line={left()}
-                                wrap={wrap}
-                                testID={`workspace-line-${pair().index}`}
-                              />
-                            )}
-                          </If>
+              <If
+                when={item().hidden}
+                else={
+                  <If when={item().pair}>
+                    {(pair) => (
+                      <View
+                        onPress={
+                          props.deleted() || props.view().binary
+                            ? undefined
+                            : () => {
+                                const currentPair = pair();
+                                state.change.set(Math.max(0, currentPair.stop));
+                                void state.edit(
+                                  props.view().path,
+                                  currentPair.target,
+                                );
+                              }
                         }
+                        style={{
+                          flexDirection: "row",
+                          cursor: props.deleted() ? undefined : "pointer",
+                        }}
+                        hoverStyle={{ backgroundColor: c().selected }}
                       >
                         <View
                           style={{
-                            flex: 1,
-                            minWidth: 0,
-                            borderRightWidth: 1,
-                            borderColor: c().border,
+                            ...row,
+                            alignItems: "stretch",
+                            ...(wrap
+                              ? { width: "100%" }
+                              : { minWidth: "100%" }),
                           }}
                         >
-                          <If when={pair().left}>
-                            {(left) => (
-                              <Line
-                                line={left()}
-                                side="old"
-                                wrap
-                                testID={`workspace-left-${pair().index}`}
-                              />
-                            )}
+                          <If
+                            when={split}
+                            else={
+                              <If when={pair().left}>
+                                {(left) => (
+                                  <Line
+                                    line={left()}
+                                    wrap={wrap}
+                                    testID={`workspace-line-${pair().index}`}
+                                  />
+                                )}
+                              </If>
+                            }
+                          >
+                            <View
+                              style={{
+                                flex: 1,
+                                minWidth: 0,
+                                borderRightWidth: 1,
+                                borderColor: c().border,
+                              }}
+                            >
+                              <If when={pair().left}>
+                                {(left) => (
+                                  <Line
+                                    line={left()}
+                                    side="old"
+                                    wrap
+                                    testID={`workspace-left-${pair().index}`}
+                                  />
+                                )}
+                              </If>
+                            </View>
+                            <View style={{ flex: 1, minWidth: 0 }}>
+                              <If when={pair().right}>
+                                {(right) => (
+                                  <Line
+                                    line={right()}
+                                    side="new"
+                                    wrap
+                                    testID={`workspace-right-${pair().index}`}
+                                  />
+                                )}
+                              </If>
+                            </View>
                           </If>
                         </View>
-                        <View style={{ flex: 1, minWidth: 0 }}>
-                          <If when={pair().right}>
-                            {(right) => (
-                              <Line
-                                line={right()}
-                                side="new"
-                                wrap
-                                testID={`workspace-right-${pair().index}`}
-                              />
-                            )}
-                          </If>
-                        </View>
-                      </If>
-                    </View>
-                  </View>
-                )}
+                      </View>
+                    )}
+                  </If>
+                }
+              >
+                <Button
+                  label={uiText("workspaceExpandLines", {
+                    count: item().hidden ?? 0,
+                  })}
+                  icon="expandAll"
+                  size={control.md}
+                  tone="ghost"
+                  labelVariant="caption"
+                  onPress={() =>
+                    expanded.update((current) =>
+                      new Set(current).add(item().key),
+                    )
+                  }
+                />
               </If>
             }
           >
             <View
               style={{
                 flexDirection: "row",
-                backgroundColor: c().selected,
+                backgroundColor: c().surface,
                 minWidth: "100%",
               }}
             >
@@ -738,7 +903,7 @@ function Lines(props: {
                 mono
                 tone="muted"
                 style={{
-                  ...whole,
+                  ...(wrap ? { flex: 1, minWidth: 0 } : whole),
                   paddingHorizontal: space[8],
                   paddingVertical: space[2],
                 }}

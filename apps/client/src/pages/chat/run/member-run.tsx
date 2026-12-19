@@ -487,6 +487,7 @@ export function MemberRun(props: {
                 <TranscriptLine
                   session={props.session ?? ""}
                   block={block()}
+                  durationMs={timing()?.durations.get(block().id)}
                   senderLabel={savedInsertMeta().get(block().id)?.senderLabel}
                   attachments={savedInsertMeta().get(block().id)?.attachments}
                   firstTool={

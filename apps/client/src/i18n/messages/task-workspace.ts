@@ -33,6 +33,12 @@ export const taskWorkspaceMessages = {
   workspaceMetadata: ["No text changes", "无文本改动"],
   workspaceWorking: ["Uncommitted", "未提交"],
   workspaceBranchChanges: ["Committed", "已提交"],
+  workspaceFoldContext: ["Fold context", "折叠上下文"],
+  workspaceShowContext: ["Show context", "显示上下文"],
+  workspaceExpandLines: [
+    "Show {{count}} hidden lines",
+    "展开隐藏的 {{count}} 行",
+  ],
   workspaceViewAll: ["View all", "查看全部"],
   workspacePrevFile: ["Previous file", "上一个文件"],
   workspaceNextFile: ["Next file", "下一个文件"],

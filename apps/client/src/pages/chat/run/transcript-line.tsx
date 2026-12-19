@@ -7,7 +7,6 @@ import type {
 import type { Signal } from "nsh";
 import type { ShownPicture } from "../../../components/picture-cards";
 import { fileSize } from "@eta/client-contracts/composer-draft";
-import { fullOutputOf } from "@eta/client-contracts/tool-shape";
 import { computed, signal, View } from "nsh";
 import { Caption, colors, Label, Markdown, row } from "../../../components";
 import { SavedFileChip } from "../../../components/eta-editor/plugins/attachment";
@@ -18,12 +17,12 @@ import { uiText } from "../../../i18n";
 import { useHost } from "../../../services/host";
 import { PictureModes } from "../../../services/picture-mode";
 import { isPicture, useAttachmentPictures } from "../../../services/pictures";
-import { ToolTraceStep } from "./tool-trace-step";
-import { ToolInput, ToolOutput } from "./tool-code";
+import { ToolCallCard } from "./tool-trace-step";
 
 export function TranscriptLine(props: {
   session: string;
   block: LogBlock;
+  durationMs?: number;
   senderLabel?: string;
   attachments?: AttachmentView[];
   firstTool: boolean;
@@ -39,10 +38,6 @@ export function TranscriptLine(props: {
     props.block.type === "tool" || props.block.type === "user"
       ? (props.block.images ?? [])
       : [];
-  const output = () => {
-    const entry = tool();
-    return entry && (fullOutputOf(entry) ?? entry.output);
-  };
   return (
     <If
       when={tool()}
@@ -110,52 +105,18 @@ export function TranscriptLine(props: {
       }
     >
       {(entry) => (
-        <View
-          style={{
-            borderTopWidth: props.firstTool ? 1 : 0,
-            borderLeftWidth: 1,
-            borderRightWidth: 1,
-            borderBottomWidth: 1,
-            borderColor: c().border,
-          }}
+        <ToolCallCard
+          first={props.firstTool}
+          durationMs={props.durationMs}
+          tool={entry()}
+          expanded={props.opened}
+          selected={props.selected}
+          onToggle={props.onToggle}
         >
-          <ToolTraceStep
-            tool={entry()}
-            expanded={props.opened}
-            selected={props.selected}
-            onToggle={props.onToggle}
-          />
-          <If when={props.opened}>
-            <View
-              style={{
-                padding: space[12],
-                gap: space[4],
-                backgroundColor: c().surface,
-              }}
-            >
-              <If when={entry().input !== undefined}>
-                <Caption text={uiText("runInput")} />
-                <ToolInput name={entry().name} input={entry().input} />
-              </If>
-              <If when={output()}>
-                <Caption text={uiText("runOutput")} />
-                <ToolOutput text={String(output())} />
-              </If>
-              <If when={images().length}>
-                <TranscriptImages session={props.session} images={images} />
-              </If>
-              <If
-                when={
-                  entry().input === undefined && !output() && !images().length
-                }
-              >
-                <Label variant="caption" tone="muted">
-                  {uiText("noRunDetails")}
-                </Label>
-              </If>
-            </View>
+          <If when={images().length}>
+            <TranscriptImages session={props.session} images={images} />
           </If>
-        </View>
+        </ToolCallCard>
       )}
     </If>
   );

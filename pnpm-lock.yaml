@@ -240,6 +240,9 @@ importers:
       '@eta/client-contracts':
         specifier: '*'
         version: link:../../packages/client-contracts
+      diff:
+        specifier: ^9.0.0
+        version: 9.0.0
       es-module-lexer:
         specifier: 2.3.2
         version: 2.3.2

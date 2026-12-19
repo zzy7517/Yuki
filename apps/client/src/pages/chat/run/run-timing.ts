@@ -30,7 +30,11 @@ interface Segment {
 const normalized = (value: string) =>
   value.toLowerCase().replace(/[^a-z]/g, "");
 
-function toolKind(name: string, input: unknown, coarse: boolean): RunKind {
+export function toolKind(
+  name: string,
+  input: unknown,
+  coarse = false,
+): Exclude<RunKind, "model"> {
   if (coarse) return "tool";
   const key = normalized(name.split("__").at(-1) ?? name);
   if (key === "esmrun" || key === "esmrunandkeep") {
@@ -169,7 +173,13 @@ export function transcriptTiming(
     });
     reached = end;
   }
-  return { segments, totals, blocksByKind, elapsed };
+  const durations = new Map<string, number>();
+  for (const [id, tool] of tools) {
+    const end = tool.end || liveTime;
+    if (end !== undefined && end > tool.start)
+      durations.set(id, end - tool.start);
+  }
+  return { segments, totals, blocksByKind, elapsed, durations };
 }
 
 export function runDuration(ms: number) {

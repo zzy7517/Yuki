@@ -8,16 +8,27 @@
 
 ### 已用到的业务组件
 
-| Tone 参考                                                                     | 在 Yuki 中的落点                                                                     | 可观察的行为                                                                               |
-| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
-| [Descriptions](https://tonenote.chendahuang.com/r/tone/api/descriptions.md)   | [只读详情](../apps/client/src/ui/descriptions.tsx) 用于 SSH 主机、任务草稿、审批参数 | 宽屏左侧标签对齐，手机给长路径整行空间。内容可选中                                         |
-| [Approval Card](https://tonenote.chendahuang.com/r/tone/api/approval-card.md) | [提议卡和审批页](../apps/client/src/pages/chat/approvals.tsx)                        | 卡片与手机页展示相同参数，提交时锁住另一个动作。沿用主机提供的审批状态，未引入额外授权方式 |
-| [Tool Trace](https://tonenote.chendahuang.com/r/tone/api/tool-trace.md)       | [工具步骤](../apps/client/src/pages/chat/run/tool-trace-step.tsx)                    | 同一工具在实时过程和执行记录里使用同一名称。实时步骤有输出才可展开，记录还能查看输入和图片 |
-| [Code Block](https://tonenote.chendahuang.com/r/tone/api/code-block.md)       | [只读片段](../apps/client/src/ui/code-block.tsx) 用于主机日志和命令说明              | 日志先显示最后八行，展开可读全文。折叠时复制也保留全部原文和行尾                           |
-| [KPI Card](https://tonenote.chendahuang.com/r/tone/api/kpi-card.md)           | [指标卡](../apps/client/src/ui/kpi-card.tsx) 用于用量页四个指标                      | 比较值保留参照区间，窄屏可以换行。缺失值与零值由业务层区分                                 |
-| [Meter](https://tonenote.chendahuang.com/r/tone/api/meter.md)                 | [比例条](../apps/client/src/ui/meter.tsx) 用于按智能体、服务商比较用量               | 同组共用最大值，零保持空白，正值保留可见宽度。精确数值写在旁边                             |
+| Tone 参考                                                                     | 在 Yuki 中的落点                                                                     | 可观察的行为                                                                                           |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| [Descriptions](https://tonenote.chendahuang.com/r/tone/api/descriptions.md)   | [只读详情](../apps/client/src/ui/descriptions.tsx) 用于 SSH 主机、任务草稿、审批参数 | 宽屏左侧标签对齐，手机给长路径整行空间。内容可选中                                                     |
+| [Approval Card](https://tonenote.chendahuang.com/r/tone/api/approval-card.md) | [提议卡和审批页](../apps/client/src/pages/chat/approvals.tsx)                        | 卡片与手机页展示相同参数，提交时锁住另一个动作。沿用主机提供的审批状态，未引入额外授权方式             |
+| [Tool Trace](https://tonenote.chendahuang.com/r/tone/api/tool-trace.md)       | [工具步骤](../apps/client/src/pages/chat/run/tool-trace-step.tsx)                    | 同一工具在实时过程和执行记录里使用同一名称。实时步骤有输入、输出或详情时可展开，执行记录还可以查看图片 |
+| [Code Block](https://tonenote.chendahuang.com/r/tone/api/code-block.md)       | [只读片段](../apps/client/src/ui/code-block.tsx) 用于主机日志和命令说明              | 日志先显示最后八行，展开可读全文。折叠时复制也保留全部原文和行尾                                       |
+| [KPI Card](https://tonenote.chendahuang.com/r/tone/api/kpi-card.md)           | [指标卡](../apps/client/src/ui/kpi-card.tsx) 用于用量页四个指标                      | 比较值保留参照区间，窄屏可以换行。缺失值与零值由业务层区分                                             |
+| [Meter](https://tonenote.chendahuang.com/r/tone/api/meter.md)                 | [比例条](../apps/client/src/ui/meter.tsx) 用于按智能体、服务商比较用量               | 同组共用最大值，零保持空白，正值保留可见宽度。精确数值写在旁边                                         |
 
-### 本轮接入的七组组件
+### 会话与工作区
+
+聊天和任务会话都使用 `Conversation`。输入框的状态行和详情共用[会话订阅](../apps/client/src/pages/chat/session-details.ts)，用量、计划和子智能体跟随当前智能体切换。
+
+| Tone 参考                                                                                      | nsh 实现                                                                                                                   | 核查方式                                                                                                                                                                    |
+| ---------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Tool Call Card](https://tonenote.chendahuang.com/r/tone/docs/tool-call-card.md)               | [工具卡](../apps/client/src/pages/chat/run/tool-trace-step.tsx)和[结果](../apps/client/src/pages/chat/run/tool-result.tsx) | [结构化结果](../apps/client/test/process-step.test.tsx)验证表格和外链，[命令与复制](../apps/client/test/tool-input.test.tsx)验证退出码、原文和 JSON。审批沿用已有的提议卡。 |
+| [Context Tray](https://tonenote.chendahuang.com/r/tone/docs/context-tray.md)                   | [用量](../apps/client/src/pages/chat/token-meter.tsx)和[上下文来源](../apps/client/src/pages/chat/context-tray.tsx)        | [会话测试](../apps/client/test/composer-tone.test.tsx)覆盖手动查询、按运行时分类筛选和来源不可用。运行时只提供读取接口，按需加载的内容不计入已用量。                        |
+| [Settings Workspace](https://tonenote.chendahuang.com/r/tone/docs/settings-workspace-block.md) | [设置导航](../apps/client/src/pages/settings/navigation.tsx)和[工作区](../apps/client/src/pages/settings/settings.tsx)     | [设置测试](../apps/client/test/settings-page.test.tsx)验证分组、选中项和窗口缩放。各项沿用自己的保存方式。                                                                  |
+| [Diff Viewer](https://tonenote.chendahuang.com/r/tone/docs/diff-viewer.md)                     | [差异](../apps/client/src/pages/chat/workspace-diff.tsx)和[文件切换](../apps/client/src/pages/chat/workspace-opened.tsx)   | [工作区测试](../apps/client/test/task-workspace.test.tsx)覆盖折叠、改动定位、视图切换和编辑。审阅磁盘上的改动时保留显式保存。                                               |
+
+### 其他七组组件
 
 沿用 nsh 的编辑器、列表、拖动与数据订阅。下表中的组件名对应 Tone 的交互规范，链接指向实现和回归用例。
 

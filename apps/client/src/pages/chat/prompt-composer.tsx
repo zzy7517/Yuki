@@ -1,35 +1,17 @@
-import type {
-  ConversationMemberUsage,
-  ConversationUsage,
-  GenerationRate,
-  NativeChildView,
-  StoredTask,
-} from "@eta/client-contracts";
+import type { GenerationRate } from "@eta/client-contracts";
 import { MAX_ATTACHMENTS } from "@eta/client-contracts";
 import { type JSX, View } from "nsh";
-import { Button, colors, Icon, Label, row } from "../../components";
-import { useContextUsage } from "../../components/context-ring";
+import { Button, colors, Label, row } from "../../components";
 import { hint } from "../../components/controls";
 import { mix } from "../../components/palettes";
 import { RollingNumber } from "../../components/rolling-number";
 import { control, icon, radius, space, weight } from "../../components/tokens";
 import { corner, Skin } from "../../components/window-style";
-import { formatLocale, uiText } from "../../i18n";
+import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
-import { ProgressRing } from "../../ui/progress-ring";
-import {
-  exactTokens,
-  formatCost,
-  formatHitRateValue,
-  formatUsd,
-  hitRateValue,
-  tokens,
-} from "../../usage";
-import {
-  ComposerSessionPills,
-  type SessionDetailKind,
-} from "./composer-session-details";
-import type { Goal } from "./native-goal";
+import { ComposerSessionPills } from "./composer-session-details";
+import type { SessionDetailKind, SessionDetails } from "./session-details";
+import { TokenMeter } from "./token-meter";
 
 /** Individual files keep their retry and remove controls in the editor. */
 export function AttachmentSummary(props: {
@@ -220,89 +202,23 @@ export function PromptComposerActions(props: {
   );
 }
 
-type ScopedUsage = Pick<
-  ConversationUsage | ConversationMemberUsage,
-  | "requests"
-  | "input"
-  | "output"
-  | "cacheRead"
-  | "cacheWrite"
-  | "total"
-  | "cost"
-  | "unpriced"
-  | "cacheReportedPrompt"
-  | "cacheReportedRead"
-  | "cacheSavings"
->;
-
-function usageBreakdownTooltip(u: ScopedUsage): string {
-  const locale = formatLocale();
-  const lines = [
-    uiText("usageBreakdown", {
-      input: exactTokens(u.input, locale),
-      output: exactTokens(u.output, locale),
-      cache: exactTokens(u.cacheRead + u.cacheWrite, locale),
-    }),
-  ];
-  if (u.cost !== null && u.cost > 0) {
-    lines.push(
-      `${uiText("usageCost")}: ${formatCost(u.cost, u.unpriced, locale)}`,
-    );
-  }
-  const hit = hitRateValue(u.cacheReportedRead, u.cacheReportedPrompt);
-  if (hit !== null) {
-    lines.push(`${uiText("usageCacheHitRate")}: ${formatHitRateValue(hit)}`);
-  }
-  if (u.cacheSavings !== undefined && u.cacheSavings > 0) {
-    lines.push(
-      `${uiText("usageCacheSavings")}: ${formatUsd(u.cacheSavings, { locale })}`,
-    );
-  }
-  if (u.unpriced > 0) {
-    lines.push(uiText("usageUnpricedCount", { count: String(u.unpriced) }));
-  }
-  return lines.join("\n");
-}
-
-function contextMetricTone(fraction: number): "muted" | "warning" | "red" {
-  if (fraction >= 0.9) return "red";
-  if (fraction >= 0.7) return "warning";
-  return "muted";
-}
-
-/**
- * Compact secondary telemetry strip beneath the composer card.
- * Shows only the current active agent's available metrics (generation rate, tokens &
- * cache hit rate, context ring percentage) plus active session details (steps, subagents,
- * native goal) and folds secondary details on narrow widths without fabricating missing data.
- */
+/** Secondary telemetry and controls for the current session. */
 export function ComposerStatusBar(props: {
-  conversationId: string;
-  /** Current active agent in this conversation; usage is scoped strictly to it so switching agents starts fresh in chat while global usage keeps history. */
-  agentId?: string | undefined;
-  contextSessionId?: string | undefined;
+  details: SessionDetails;
   rateSessionId?: string | undefined;
-  /** True while the active agent is generating. */
-  writing?: boolean;
   narrow: boolean;
-  expandedDetail?: SessionDetailKind | null;
-  onToggleDetail?: (kind: SessionDetailKind) => void;
+  expandedDetail: SessionDetailKind | null;
+  onToggleDetail: (kind: SessionDetailKind) => void;
 }) {
+  const details = props.details;
   const host = useHost();
   const c = colors();
   // Avoid issuing a second `sessions.resync` when rate and context share the same session.
   followSession(() =>
-    props.rateSessionId && props.rateSessionId !== props.contextSessionId
+    props.rateSessionId && props.rateSessionId !== details.session()
       ? props.rateSessionId
       : undefined,
   );
-  const context = useContextUsage(() => props.contextSessionId);
-
-  const validContext = () => {
-    const current = context();
-    return current && current.shortLabel !== "N/A" ? current : undefined;
-  };
-
   const validRate = () => {
     const id = props.rateSessionId;
     if (!id) return undefined;
@@ -320,56 +236,12 @@ export function ComposerStatusBar(props: {
     return current;
   };
 
-  const validUsage = (): ScopedUsage | undefined => {
-    const current =
-      host.section<ConversationUsage | null>(
-        `conversations.${props.conversationId}`,
-        "usage",
-      ) ?? undefined;
-    if (!current) return undefined;
-    // Scope strictly to the active agent when per-member usage is present so switching
-    // agents never carries the previous agent's usage forward in the chat bar.
-    const scoped: ScopedUsage | undefined =
-      props.agentId && current.members && current.members.length > 0
-        ? current.members.find((m) => m.agentId === props.agentId)
-        : current;
-    if (!scoped || (scoped.total <= 0 && scoped.requests <= 0)) {
-      return undefined;
-    }
-    return scoped;
-  };
-
-  const hasSessionDetails = () => {
-    const sid = props.contextSessionId;
-    if (!sid || !props.onToggleDetail) return false;
-    const target = `sessions.${sid}`;
-    const steps = host.list<StoredTask>(target, "tasks");
-    const children =
-      host.section<NativeChildView[]>(target, "nativeChildren") ?? [];
-    const goal = host.section<Goal | null>(target, "nativeGoal");
-    return steps.length > 0 || children.length > 0 || !!goal;
-  };
-
-  const usageSummary = (u: ScopedUsage) => {
-    const parts = [uiText("usageTok", { count: tokens(u.total) })];
-    if (!props.narrow) {
-      if (u.cost !== null && u.cost > 0) {
-        parts.push(formatCost(u.cost, u.unpriced, formatLocale()));
-      }
-      const hit = hitRateValue(u.cacheReportedRead, u.cacheReportedPrompt);
-      if (hit !== null) {
-        parts.push(
-          uiText("composerCacheHitCompact", { rate: formatHitRateValue(hit) }),
-        );
-      }
-    }
-    return parts.join(" · ");
-  };
-
   const visible = () =>
-    Boolean(
-      validRate() || validUsage() || validContext() || hasSessionDetails(),
-    );
+    validRate() ||
+    details.available("usage") ||
+    details.available("steps") ||
+    details.available("subagents") ||
+    details.available("goal");
   const [rateBefore, rateAfter] = uiText("memberRate", {
     rate: "\u0000",
   }).split("\u0000");
@@ -383,7 +255,7 @@ export function ComposerStatusBar(props: {
           ...row,
           justifyContent: "center",
           flexWrap: "wrap",
-          gap: props.narrow ? space[8] : space[12],
+          gap: space[4],
           paddingTop: space[2],
           paddingHorizontal: space[8],
           minWidth: 0,
@@ -437,69 +309,20 @@ export function ComposerStatusBar(props: {
             );
           }}
         </If>
-        <If when={validUsage()}>
-          {(u) => (
-            <View
-              testID="composer-metric-usage"
-              role="text"
-              accessible
-              accessibilityLabel={usageSummary(u())}
-              tooltip={hint(usageBreakdownTooltip(u()), c)}
-              style={{
-                ...row,
-                gap: space[4],
-                flexShrink: 1,
-                minWidth: 0,
-              }}
-            >
-              <Icon name="database" size={icon.sm} tone="muted" />
-              <Label
-                variant="caption"
-                tone="muted"
-                lines={1}
-                style={{ flexShrink: 1, minWidth: 0 }}
-              >
-                {usageSummary(u())}
-              </Label>
-            </View>
-          )}
+        <If when={details.available("usage")}>
+          <TokenMeter
+            details={details}
+            active={props.expandedDetail === "usage"}
+            narrow={props.narrow}
+            onToggle={() => props.onToggleDetail("usage")}
+          />
         </If>
-        <If when={validContext()}>
-          {(current) => {
-            const label = () =>
-              uiText("contextRing", { detail: current().detail });
-            const pct = () => Math.round(current().fraction * 100);
-            return (
-              <View
-                testID="composer-metric-context"
-                role="text"
-                accessible
-                accessibilityLabel={label()}
-                tooltip={hint(label(), c)}
-                style={{ ...row, gap: space[4], flexShrink: 0 }}
-              >
-                <ProgressRing value={pct()} size="xs" tone="usage" />
-                <Label
-                  variant="caption"
-                  tone={contextMetricTone(current().fraction)}
-                  mono
-                >
-                  {current().shortLabel}
-                </Label>
-              </View>
-            );
-          }}
-        </If>
-        <If when={props.onToggleDetail}>
-          {(toggle) => (
-            <ComposerSessionPills
-              sessionId={props.contextSessionId}
-              active={props.expandedDetail ?? null}
-              narrow={props.narrow}
-              onToggle={toggle()}
-            />
-          )}
-        </If>
+        <ComposerSessionPills
+          details={details}
+          active={props.expandedDetail}
+          narrow={props.narrow}
+          onToggle={props.onToggleDetail}
+        />
       </View>
     </If>
   );

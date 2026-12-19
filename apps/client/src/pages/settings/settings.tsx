@@ -7,6 +7,8 @@ import {
   colors,
   grow,
   Header,
+  Icon,
+  Label,
   Modal,
   row,
   SmoothScroll,
@@ -14,6 +16,7 @@ import {
 import { onlyMode } from "../../components/palettes";
 import { EmptyState } from "../../components/empty-state";
 import { ListSkeleton } from "../../components/loading-skeleton";
+import { Badge } from "../../ui/badge";
 import { createDismissable } from "../../ui/behaviors";
 import { noWindowChrome, WindowChrome } from "../../ui/desktop-frame";
 import { control, icon, space } from "../../components/tokens";
@@ -26,7 +29,7 @@ import { ArchiveSettings } from "./archive";
 import { Machines } from "./machines/machines";
 import { McpSettings } from "./mcp/server-list";
 import { ChatSettings } from "./chats";
-import { SettingsNavigation } from "./navigation";
+import { settingsGroup, SettingsNavigation } from "./navigation";
 import { NotificationSettings } from "./notifications";
 import { sections, useSettingsOverview } from "./overview";
 import { RuntimeList } from "./runtimes/runtime-list";
@@ -310,6 +313,31 @@ export function Settings(
             title={text("settings")}
             layout={props.layout}
             background="canvas"
+            titleSlot={
+              <View style={{ ...row, gap: space[8], minWidth: 0 }}>
+                <Label variant="small" tone="muted">
+                  {text("settings")}
+                </Label>
+                <If when={section()}>
+                  {(current) => (
+                    <>
+                      <Icon name="right" size={icon.sm} tone="faint" />
+                      <Label variant="small" tone="muted">
+                        {settingsGroup(current())}
+                      </Label>
+                      <Icon name="right" size={icon.sm} tone="faint" />
+                      <Label
+                        variant="small"
+                        lines={1}
+                        style={{ flexShrink: 1 }}
+                      >
+                        {sectionTitle(current())}
+                      </Label>
+                    </>
+                  )}
+                </If>
+              </View>
+            }
             inset={
               props.layout === "desktop"
                 ? Math.max(space[16], chrome().trafficLights + space[8])
@@ -331,7 +359,12 @@ export function Settings(
                 onPress={props.onClose}
               />
             }
-          />
+          >
+            <If when={section() === "Appearance"}>
+              <View style={{ flex: 1 }} />
+              <Badge label={summary("Appearance").text} icon="palette" />
+            </If>
+          </Header>
           {content()}
         </View>
       }

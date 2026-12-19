@@ -1,23 +1,90 @@
 import type { ToolBlock } from "@eta/client-contracts";
-import { computed, View } from "nsh";
-import {
-  Caption,
-  colors,
-  focusRing,
-  Icon,
-  Label,
-  row,
-} from "../../../components";
+import { computed, type JSX, View } from "nsh";
+import { Badge } from "../../../ui/badge";
+import { corner, Skin } from "../../../components/window-style";
+import { ToolPayload, ToolResult, toolIcon } from "./tool-result";
+import { colors, focusRing, Icon, Label, row } from "../../../components";
 import { canHover, touchScreen } from "../../../components/menu";
 import { Spinner } from "../../../components/spinner";
-import { control, icon, space } from "../../../components/tokens";
+import { control, icon, space, weight } from "../../../components/tokens";
 import { uiText } from "../../../i18n";
 import { DisclosureMark } from "../../../ui/disclosure";
 import { toolDescription } from "./run-timing";
 
-/** A live step can lack output. Transcript rows can also open their input and images. */
-export function ToolTraceStep(props: {
+/** Compact rows live inside the reasoning panel. The transcript also shows inputs and images. */
+export function ToolCallCard(props: {
   tool: ToolBlock;
+  durationMs?: number;
+  expanded: boolean;
+  onToggle: () => void;
+  selected?: boolean;
+  compact?: boolean;
+  first?: boolean;
+  children?: JSX.Element;
+}) {
+  const c = colors();
+  const skin = Skin();
+  const hasPayload = () =>
+    props.tool.input !== undefined ||
+    props.tool.output !== undefined ||
+    props.tool.details !== undefined;
+  const expandable = () => !props.compact || hasPayload();
+  return (
+    <View
+      style={
+        props.compact
+          ? { borderBottomWidth: 1, borderColor: c().border }
+          : {
+              marginTop: props.first ? 0 : space[4],
+              borderWidth: 1,
+              borderColor: c().border,
+              borderRadius: corner(skin(), "lg"),
+              overflow: "hidden",
+            }
+      }
+    >
+      <ToolTraceStep
+        tool={props.tool}
+        durationMs={props.durationMs}
+        expanded={props.expanded}
+        selected={props.selected}
+        compact={props.compact}
+        onToggle={expandable() ? props.onToggle : undefined}
+      />
+      <If when={props.expanded && expandable()}>
+        <View
+          style={{
+            paddingHorizontal: space[12],
+            paddingVertical: space[8],
+            gap: space[8],
+            backgroundColor: c().canvas,
+            borderTopWidth: 1,
+            borderColor: c().border,
+          }}
+        >
+          <ToolResult
+            tool={props.tool}
+            output={props.tool.output}
+            compact={props.compact}
+          />
+          {props.children}
+          <If when={hasPayload()}>
+            <ToolPayload tool={props.tool} />
+          </If>
+          <If when={!hasPayload() && !props.tool.images?.length}>
+            <Label variant="caption" tone="muted">
+              {uiText("noRunDetails")}
+            </Label>
+          </If>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function ToolTraceStep(props: {
+  tool: ToolBlock;
+  durationMs?: number;
   expanded: boolean;
   onToggle?: () => void;
   selected?: boolean;
@@ -25,6 +92,11 @@ export function ToolTraceStep(props: {
 }) {
   const c = colors();
   const title = computed(() => toolTitle(props.tool));
+  const duration = () => {
+    const ms = props.durationMs;
+    if (ms === undefined || !Number.isFinite(ms) || ms < 0) return "";
+    return ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : Math.round(ms) + "ms";
+  };
   const label = () =>
     [title().name, title().detail].filter(Boolean).join(" · ");
   const running = () => props.tool.status === "running";
@@ -52,29 +124,44 @@ export function ToolTraceStep(props: {
       onPress={props.onToggle}
       hoverStyle={
         props.onToggle && canHover
-          ? { backgroundColor: c().selected }
+          ? { backgroundColor: c().selectedSoft }
           : undefined
       }
       focusVisibleStyle={props.onToggle ? focusRing(c(), "inset") : undefined}
       style={{
         ...row,
-        minHeight: touchScreen ? control.touch : control.lg,
+        minHeight: touchScreen
+          ? control.touch
+          : props.compact
+            ? control.lg
+            : space[40],
         paddingHorizontal: space[12],
-        gap: space[4],
+        gap: space[8],
         cursor: props.onToggle ? "pointer" : "default",
-        borderBottomWidth: props.compact ? 1 : 0,
-        borderColor: c().border,
-        backgroundColor: props.selected ? c().selected : undefined,
+        backgroundColor: props.selected ? c().selected : c().surface,
       }}
     >
-      <If when={props.onToggle !== undefined}>
-        <DisclosureMark open={props.expanded} />
-      </If>
+      <View style={{ width: icon.sm }}>
+        <If when={props.onToggle !== undefined}>
+          <DisclosureMark open={props.expanded} />
+        </If>
+      </View>
+      <Icon
+        name={toolIcon(props.tool, title().name)}
+        size={icon.md}
+        tone="muted"
+      />
       <If
         when={props.compact}
         else={
           <>
-            <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
+            <Label
+              variant="caption"
+              mono
+              weight={weight.strong}
+              lines={1}
+              style={{ flexShrink: 1 }}
+            >
               {title().name}
             </Label>
             <Label
@@ -85,32 +172,45 @@ export function ToolTraceStep(props: {
             >
               {title().detail ? `· ${title().detail}` : ""}
             </Label>
-            <Caption text={status()} tone={failed() ? "red" : "muted"} />
           </>
         }
       >
         <Label variant="small" lines={1} style={{ flex: 1, minWidth: 0 }}>
           {label()}
         </Label>
-        <View
-          testID={
-            running() ? "step-spinner" : failed() ? "step-failed" : "step-check"
+      </If>
+      <View
+        testID={
+          running() ? "step-spinner" : failed() ? "step-failed" : "step-check"
+        }
+        accessibilityElementsHidden
+      >
+        <If
+          when={running()}
+          else={
+            <Icon
+              name={failed() ? "warning" : "check"}
+              size={icon.md}
+              tone={failed() ? "red" : "green"}
+            />
           }
-          accessibilityElementsHidden
         >
-          <If
-            when={running()}
-            else={
-              <Icon
-                name={failed() ? "warning" : "check"}
-                size={icon.md}
-                tone={failed() ? "red" : "green"}
-              />
-            }
-          >
-            <Spinner size={icon.md} tone="ink" />
-          </If>
-        </View>
+          <Spinner size={icon.md} tone="ink" />
+        </If>
+      </View>
+      <If when={!props.compact}>
+        <Badge
+          size="caption"
+          label={status()}
+          textTone={failed() ? "red" : running() ? "blue" : "mutedInk"}
+        />
+        <If when={duration()}>
+          {(value) => (
+            <Label variant="caption" mono tone="muted">
+              {value()}
+            </Label>
+          )}
+        </If>
       </If>
     </View>
   );

@@ -38,3 +38,18 @@ test("a tool with output opens and closes by its accessible name", async () => {
   await app.press(step);
   expect(app.texts()).not.toContain("Rendered result");
 });
+
+test("structured tool results expose only web links and render SQL nulls", async () => {
+  const app = await open("./fixtures/process-step.tsx", {
+    width: 800,
+    height: 900,
+  });
+  await app.press("label:web_search · docs");
+  expect(app.texts()).toContain("Unsafe URL");
+  expect(app.count("role:link")).toBe(1);
+  await app.press("label:Documentation");
+  expect(app.openedUrls()).toEqual(["https://example.org/docs"]);
+  await app.press("label:sql · select name from users");
+  expect(app.texts()).toContain("NULL");
+  expect(app.texts()).toContain("Rows 2 · Columns 1");
+});

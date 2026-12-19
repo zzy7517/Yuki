@@ -1,3 +1,4 @@
+import { uiText } from "../../../i18n";
 import { View } from "nsh";
 import { colors, Label, SmoothScroll, textFaces } from "../../../components";
 import { codeText } from "../../../components/eta-editor";
@@ -14,17 +15,38 @@ function languageOf(name: string, input: unknown): string {
   return SHELL_TOOLS.test(name) ? "bash" : "";
 }
 
+export function serialize(value: unknown) {
+  const seen = new WeakSet<object>();
+  try {
+    return (
+      JSON.stringify(
+        value,
+        (_key, value: unknown) => {
+          if (typeof value === "bigint") return String(value) + "n";
+          if (value && typeof value === "object") {
+            if (seen.has(value)) return "[Circular]";
+            seen.add(value);
+          }
+          return value;
+        },
+        2,
+      ) ?? uiText("noRunDetails")
+    );
+  } catch {
+    return uiText("noRunDetails");
+  }
+}
+
 /** A tool call's input as it reads: an object as JSON indented by 2, text as it is. */
 function inputText(input: unknown): string {
-  return typeof input === "string" ? input : JSON.stringify(input, null, 2);
+  return typeof input === "string" ? input : serialize(input);
 }
 
 /** `code` as one fenced code block in `language`: the fence longer than any run of backticks in it. */
 function fenced(code: string, language: string): string {
-  const longest = Math.max(
-    0,
-    ...(code.match(/`+/g) ?? []).map((run) => run.length),
-  );
+  let longest = 0;
+  for (const run of code.matchAll(/`+/g))
+    longest = Math.max(longest, run[0].length);
   const fence = "`".repeat(Math.max(3, longest + 1));
   return `${fence}${language}\n${code.replace(/\n+$/, "")}\n${fence}`;
 }
