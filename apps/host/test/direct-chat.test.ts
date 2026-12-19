@@ -113,10 +113,15 @@ function claude(options: { turn: Turn; compact?: () => void }): {
     refusedSessionOptions: refused,
     session: async (installation, sessionOptions, context) => {
       opened.push(sessionOptions);
+      const withoutFork = ({
+        fork: _fork,
+        resume: _resume,
+        ...rest
+      }: SessionOptions): SessionOptions => rest;
       const built =
         sessionOptions.fork === undefined
           ? sessionOptions
-          : { ...sessionOptions, fork: undefined, resume: undefined };
+          : withoutFork(sessionOptions);
       const session = await inner.session(installation, built, context);
       if (options.compact === undefined) return session;
       return new Proxy(session, {

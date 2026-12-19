@@ -183,6 +183,9 @@ export function reconcileRequests(
             (r.finished_at === null || Number(r.finished_at) >= at),
         )?.id ??
         runId;
+      const providerCost = match?.providerCost;
+      const status = match?.status;
+      const error = match?.error;
       const inserted = charge(store, pricing, record, {
         key,
         thread,
@@ -197,9 +200,9 @@ export function reconcileRequests(
         cacheReported:
           tokens.cacheRead !== undefined || tokens.cacheWrite !== undefined,
         cacheWrite1h: match?.cacheWrite1h ?? null,
-        providerCost: match?.providerCost,
-        status: match?.status,
-        error: match?.error,
+        ...(providerCost !== undefined ? { providerCost } : {}),
+        ...(status !== undefined ? { status } : {}),
+        ...(error !== undefined ? { error } : {}),
       });
       if (!inserted) continue;
       added++;

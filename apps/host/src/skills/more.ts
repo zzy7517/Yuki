@@ -249,7 +249,10 @@ export async function install(
       await take(key, dir, { kind: "folder", path: dir });
     }
   else {
-    const address = library.address(from.url, { ref: from.ref ?? undefined });
+    const address = library.address(
+      from.url,
+      from.ref === null ? {} : { ref: from.ref },
+    );
     await library.fetched(address, async (got) => {
       const root = rootOf(got.dir, address.subPath);
       for (const key of asked) {

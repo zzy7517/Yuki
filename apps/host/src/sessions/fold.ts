@@ -28,7 +28,6 @@ import type {
   FailureClass,
   TokenTotals,
   ToolOutputPart,
-  UsageReport,
 } from "@botiverse/oar";
 import type {
   AgentMessage,

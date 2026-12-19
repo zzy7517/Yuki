@@ -261,7 +261,9 @@ class StdioBackend implements Backend {
     });
     // A server that went away refuses what is written to it; its going away is what is said.
     child.stdin.on("error", () => undefined);
-    child.onExit((code, problem) =>
+    child.onExit((code, problem) => {
+      const exited = code ?? undefined;
+      const tail = lastLines(this.#tail);
       this.#fail(
         problem === "ENOENT"
           ? new McpFailure("notfound", `${this.command} is not on the PATH`)
@@ -270,10 +272,13 @@ class StdioBackend implements Backend {
               code === null
                 ? "the MCP server could not start"
                 : "the MCP server stopped",
-              { code: code ?? undefined, tail: lastLines(this.#tail) },
+              {
+                ...(exited !== undefined ? { code: exited } : {}),
+                ...(tail !== undefined ? { tail } : {}),
+              },
             ),
-      ),
-    );
+      );
+    });
   }
 
   async list(): Promise<RemoteTool[]> {
