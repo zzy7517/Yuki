@@ -36,6 +36,7 @@ import { useHost } from "../../services/host";
 import { useFeatures } from "../../services/features";
 import { Proposal, Question } from "./approvals";
 import { ConversationMembers } from "./member-list";
+import { MemoryPanel, memoryScope } from "./memory-panel";
 import { GroupStatus } from "./panel-status";
 import { SectionHeading } from "./section-heading";
 
@@ -110,6 +111,7 @@ export function ConversationPanel(props: {
   edge?: JSX.Element;
 }) {
   const host = useHost();
+  const memory = () => memoryScope(host, props.id, props.info);
   const c = colors();
   // A tab is drawn where the host has what fills it (the context's own parts likewise).
   const features = useFeatures();
@@ -320,6 +322,11 @@ export function ConversationPanel(props: {
               </View>
             </If>
             <If when={panel() === "Context"}>
+              <If when={memory()}>
+                {(scope) => (
+                  <MemoryPanel id={props.id} scope={scope()} phone={false} />
+                )}
+              </If>
               <ConversationMembers
                 members={props.members}
                 group={props.group}
@@ -330,7 +337,9 @@ export function ConversationPanel(props: {
                 onToggleSteps={props.onToggleSteps}
                 onInvite={props.onInvite}
                 onRemove={props.onRemove}
-                hasOtherContent={Boolean(props.captain || waiting() > 0)}
+                hasOtherContent={Boolean(
+                  props.captain || waiting() > 0 || memory(),
+                )}
               />
             </If>
           </SmoothScroll>

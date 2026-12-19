@@ -4,6 +4,11 @@ export interface Entry {
   text: string;
 }
 export interface Provider {
+  inspect(
+    scope: string,
+    page: number,
+    signal: AbortSignal,
+  ): Promise<{ text: string; hasMore: boolean }>;
   read(scope: string, query: string, signal: AbortSignal): Promise<string>;
   write(scope: string, entries: Entry[]): Promise<string | void>;
   flush?(scope: string, sessionId: string): Promise<void>;
@@ -57,6 +62,46 @@ export function cloudMemory(
     return result.data;
   };
   return {
+    async inspect(scope, page, until) {
+      // Structured retrieval reads saved episodes, independent of search ranking.
+      const pageSize = 20;
+      const data = await post(
+        "get",
+        scope,
+        {
+          user_id: owner,
+          memory_type: "episode",
+          page,
+          page_size: pageSize,
+        },
+        until,
+      );
+      const total = data.total_count;
+      if (
+        !Array.isArray(data.episodes) ||
+        typeof total !== "number" ||
+        !Number.isSafeInteger(total) ||
+        total < data.episodes.length
+      ) {
+        throw new TypeError("Invalid memory page");
+      }
+      const text = data.episodes
+        .map((item: unknown) => {
+          if (
+            !objectValue(item) ||
+            item.app_id !== "yuki" ||
+            item.project_id !== scope ||
+            (item.user_id !== undefined && item.user_id !== owner) ||
+            typeof item.episode !== "string" ||
+            !item.episode.trim()
+          ) {
+            throw new TypeError("Invalid memory entry");
+          }
+          return item.episode;
+        })
+        .join("\n\n");
+      return { text, hasMore: page * pageSize < total };
+    },
     async read(scope, query, until) {
       const data = await post(
         "search",

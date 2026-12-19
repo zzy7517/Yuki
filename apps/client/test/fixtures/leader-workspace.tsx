@@ -456,6 +456,7 @@ const tasks: BoardTaskView[] = [
 
 const withUsage = address.includes("quota");
 const ops = [
+  ...(address.includes("memory") ? ["conversations.readMemory"] : []),
   ...(withUsage
     ? ["subscription.refresh", "subscription.setMagpie", "usage.refreshPricing"]
     : []),
@@ -742,6 +743,14 @@ function Fixture(props: { skin: PaletteId }) {
       `call:${target}.${action} ${JSON.stringify(payload) ?? ""}`,
     ]);
     const args = (payload ?? {}) as Record<string, unknown>;
+    if (target === "conversations" && action === "readMemory") {
+      return {
+        provider: "mastra",
+        enabled: true,
+        hasMore: false,
+        text: `Memory of ${String(args.conversationId)}`,
+      } as T;
+    }
     if (target === "subscription" && quota) {
       if (action === "setMagpie") {
         quota = allowances(primary, args.enabled === true, false);

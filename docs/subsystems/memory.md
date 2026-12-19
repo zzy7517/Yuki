@@ -15,10 +15,19 @@
 
 普通聊天从 [Engine](../../apps/host/src/conversations/engine.ts) 组装提示词时读取，任务在[发起新的一轮](../../apps/host/src/tasks/conversation.ts)时读取。已在运行的会话加入的补充消息不重新组装提示词。项目范围使用稳定的项目 ID，不跟随路径、模型或 SSH 机器。整理只处理文字，不送附件、工具输出、汇报、助手回复或历史聊天。超过 16000 字符、常见密钥格式和命令跳过。模式筛选无法保证识别所有秘密。
 
+## 阅读已保存的记忆
+
+在桌面聊天的[右侧边栏](../../apps/client/src/pages/chat/conversation-panel.tsx)或手机的[聊天信息](../../apps/client/src/pages/chat/conversation-info.tsx)中，展开[个人记忆或项目记忆](../../apps/client/src/pages/chat/memory-panel.tsx)即可阅读和刷新。默认收起，旧主机未提供 `conversations.readMemory` 时隐藏。面板按需请求内容，记忆正文不进入聊天列表、消息记录或通用状态推送。关闭自动记忆后仍可主动阅读。
+
+- [主机](../../apps/host/src/product.ts)根据聊天 ID 确认范围，响应前再次检查。首页只显示个人记忆，项目主聊天只显示本项目记忆。任务、其他聊天、已归档的聊天和已归档的项目都不能读取。尚无主聊天的项目不会为了阅读创建聊天。
+- [Mastra](../../apps/host/src/memory/mastra.ts) 展示当前有效观察的完整文本，不受聊天注入长度限制。读取不需要调用模型或等待 SSH 重连。已有观察经反思压缩后，面板显示压缩后的版本。
+- [EverOS Cloud](../../apps/host/src/memory/provider.ts) 在用户展开时通过 [v2 get](https://docs.evermind.ai/api-reference/memory/get-memories-%5Boss-+-cloud%5D) 读取相同用户与项目的 episode 正文，每页最多 20 条。需要已保存的密钥。读取不发送聊天原文，不触发提炼。
+- 展开期间可以刷新。切换聊天或保存记忆配置会重置面板，避免迟到的响应显示在另一处。读取失败时显示错误，保留本次展开已成功读取的页面。面板只读，不提供编辑、删除或恢复旧版本的操作。
+
 ## 存储与传输
 
 - [Mastra](../../apps/host/src/memory/mastra.ts) 按需加载。观察和反思共用所选 Claude Code 或 Codex 配置，复用其机器、模型、思考等级和登录，消耗该运行时的额度。每次使用独立的受限会话，不挂载 Yuki 工具，不继续用户的会话。SSH 配置会将待整理文字和同一范围的既有观察发送到该机器。结果存在 Yuki 主机数据目录的 `leader-memory.db`。本地存储不保证模型推理离线。
-- [EverOS Cloud](../../apps/host/src/memory/provider.ts) 使用 v2 的 add、flush 和 search。API 密钥保存在主机数据目录的 `everos.key`，在支持 POSIX 权限的系统上文件权限为 0600。客户端只能读到是否已配置。开启后符合条件的用户消息和检索文字会发给云端。Worker 的检索用固定的项目约定查询，不直接上传任务描述。取回的记忆会随提示词送给实际回复的运行时。
+- [EverOS Cloud](../../apps/host/src/memory/provider.ts) 使用 v2 的 add、flush、search 和 get。API 密钥保存在主机数据目录的 `everos.key`，在支持 POSIX 权限的系统上文件权限为 0600。客户端只能读到是否已配置。开启后符合条件的用户消息和检索文字会发给云端。Worker 的检索用固定的项目约定查询，不直接上传任务描述。取回的记忆会随提示词送给实际回复的运行时。
 - 提示中的记忆是历史资料，服从当前指令，不改变执行权限。已进入模型上下文的内容不会因关闭开关而从原生会话撤回。
 
 ## 后台处理和失败
@@ -32,5 +41,6 @@
 - `pnpm exec vitest run apps/host/test/leader-memory.test.ts`
 - `pnpm exec vitest run apps/host/test/ssh-agents.test.ts -t "holds memory"`
 - `pnpm test:client test/leader-memory.test.tsx --release`
+- `pnpm test:client test/memory-panel.test.tsx --release`
 
 使用临时数据目录、本地 libSQL、脚本化模型、模拟 SSH 和模拟云端响应。不验证真实模型的提炼质量或云端配额。

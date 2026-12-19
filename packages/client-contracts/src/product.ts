@@ -566,6 +566,8 @@ export interface ConversationSections {
 
 export type MemoryProvider = "mastra" | "everos";
 export interface MemorySettings {
+  /** Changes when another client saves the configuration, including a replacement key. */
+  revision?: number;
   enabled: boolean;
   provider: MemoryProvider;
   agentId: string | null;
@@ -1717,6 +1719,8 @@ export interface ConversationArgs {
    * again from its first message, and tidied again once when an agent was chosen for it.
    */
   regenerateName: { conversationId: string };
+  /** Inspect the saved observations for the current Leader chat, one page at a time. */
+  readMemory: { conversationId: string; page?: number };
   setMemory: MemoryChange;
   testMemory: { provider: MemoryProvider; agentId?: string; apiKey?: string };
   /**
@@ -1797,6 +1801,12 @@ export interface ConversationResults {
   create: { conversation: ConversationSummary };
   setSettings: { settings: ChatNamingSettings };
   regenerateName: { conversation: ConversationSummary };
+  readMemory: {
+    provider: MemoryProvider;
+    enabled: boolean;
+    text: string;
+    hasMore: boolean;
+  };
   setMemory: { memory: MemorySettings };
   testMemory: { ok: boolean };
   /** `title` is null when the agent gave no usable title (no `error`) or the turn failed (`error` says why). */

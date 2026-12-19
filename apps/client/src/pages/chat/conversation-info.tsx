@@ -17,6 +17,7 @@ import { uiText } from "../../i18n";
 import { hasLeader } from "../../services/conversation-kind";
 import { useHost } from "../../services/host";
 import { GlobalLeaderSetting } from "./global-leader-home";
+import { MemoryPanel, memoryScope } from "./memory-panel";
 
 const rowHeight = 52;
 const infoEmpty = {
@@ -42,6 +43,7 @@ export function PhoneConversationInfo(props: {
   onTask: (id: string) => void;
 }) {
   const host = useHost();
+  const memory = () => memoryScope(host, props.id, props.info);
   const c = colors();
   const leaderHost = () => hasLeader(host);
   const free = () => props.info?.type === "free";
@@ -87,13 +89,16 @@ export function PhoneConversationInfo(props: {
         />
       </View>
       <SmoothScroll style={grow} scrollbar={false}>
+        <If when={memory()}>
+          {(scope) => <MemoryPanel id={props.id} scope={scope()} phone />}
+        </If>
         <If when={showGlobalLeader()}>
           <GlobalLeaderSetting info={props.info} phone />
         </If>
         <If
           when={activeMember()?.sessionId ? activeMember() : undefined}
           else={
-            <If when={!showGlobalLeader()}>
+            <If when={!showGlobalLeader() && !memory()}>
               <EmptyState
                 size="row"
                 status="empty"

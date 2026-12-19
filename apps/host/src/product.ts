@@ -623,6 +623,22 @@ export function registerProduct(deps: ProductDeps): Product {
       : null;
   };
 
+  // This scope is for a human opening the panel. Project chats never expose
+  // personal observations, even if the same agent answers both chats.
+  const visibleMemoryScope = (id: string): string | undefined => {
+    if (globalLeader()?.conversationId === id) {
+      return PERSONAL;
+    }
+    const chat = engine.conversations.get(id);
+    if (!chat?.main || chat.archived || chat.taskId !== undefined) {
+      return;
+    }
+    const project = projects.get(chat.projectId);
+    return project?.kind === "project" && !project.archived
+      ? projectScope(project.id)
+      : undefined;
+  };
+
   const memory: LeaderMemory = new LeaderMemory({
     settings,
     dir: deps.dataDir,
@@ -1946,6 +1962,33 @@ export function registerProduct(deps: ProductDeps): Product {
       engine.publishConversation(record.id);
       return { conversation: views.summary(record) };
     }),
+    op(
+      wire,
+      "conversations",
+      "readMemory",
+      async (args) => {
+        const id = args.string("conversationId");
+        const page = args.optionalInteger("page") ?? 1;
+        if (page < 1 || !Number.isSafeInteger(page)) {
+          throw new Refusal("invalid_page", "Choose a valid memory page.");
+        }
+        const scope = visibleMemoryScope(id);
+        if (scope === undefined) {
+          throw new Refusal("memory_scope", "Open a Leader chat.");
+        }
+        const result = await memory.inspect(scope, page).catch(() => {
+          throw new Refusal(
+            "memory_unavailable",
+            "Could not read saved memories.",
+          );
+        });
+        if (visibleMemoryScope(id) !== scope) {
+          throw new Refusal("memory_scope", "Open a Leader chat.");
+        }
+        return result;
+      },
+      { unordered: true },
+    ),
     op(wire, "conversations", "setMemory", (args) => {
       const enabled = args.optionalBoolean("enabled");
       const provider = args.optionalString("provider");

@@ -87,6 +87,7 @@ export const OPERATION_ACTIONS = {
     "tryTitle",
     "setMemory",
     "testMemory",
+    "readMemory",
     "update",
     "invite",
     "remove",
