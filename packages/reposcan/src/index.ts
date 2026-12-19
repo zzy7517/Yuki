@@ -21,6 +21,7 @@ export {
   insideWorktree,
   type InstallPoint,
   lockfileKey,
+  MAX_KEPT_PER_DIRECTORY,
   prepareDeps,
 } from "./deps";
 export { MAX_DEPTH, MAX_REPOSITORIES, scanNested } from "./scan";

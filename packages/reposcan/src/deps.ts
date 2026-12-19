@@ -49,7 +49,15 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
-import { mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  open,
+  readFile,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -67,6 +75,13 @@ export const DEPS_INSTALL_TIMEOUT_MS = 15 * 60 * 1000;
 
 /** How much of an install's own noise is kept, in bytes. */
 const INSTALL_MAX_BUFFER = 8 * 1024 * 1024;
+
+/**
+ * How many kept lockfile snapshots are retained per `(project, directory)` before the least
+ * recently used ones are evicted. Keeps active branches fast without letting churning lockfiles
+ * (especially Yarn / npm trees that do not deduplicate across snapshots) accumulate indefinitely.
+ */
+export const MAX_KEPT_PER_DIRECTORY = 3;
 
 /** How often a waiting task looks again for the marker, or for the lock to be given up. */
 const HOLD_POLL_MS = 500;
@@ -223,6 +238,7 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
       await release(entry);
       try {
         await cloneTree(join(entry, DEPENDENCIES), target);
+        await touchMarker(entry);
         cloned += 1;
       } catch (error) {
         input.warn(
@@ -246,6 +262,7 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
         }
         try {
           await cloneTree(join(entry, DEPENDENCIES), target);
+          await touchMarker(entry);
           cloned += 1;
         } catch (error) {
           input.warn(
@@ -254,15 +271,28 @@ export async function prepareDeps(input: DepsInput): Promise<DepsOutcome> {
         }
         continue;
       }
+      const seeded = await seedFromSibling(input, point, entry, target);
+      if (!(await install(input, point))) {
+        if (seeded) {
+          await rm(target, { recursive: true, force: true }).catch(() => {});
+        }
+        continue;
+      }
       if (!holding) {
         // Waited out a dead lock, or could not make one: install here, keep nothing — the entry
         // belongs to whoever next holds the lock, not to a task that never took it.
-        if (!(await install(input, point))) continue;
         continue;
       }
-      if (!(await install(input, point))) continue;
       // Kept only by the task that held the lock: another task's entry is not this one's to take.
-      if (await keep(input, point, entry)) kept += 1;
+      if (await keep(input, point, entry)) {
+        kept += 1;
+        await pruneDirectoryOverflow(
+          join(input.cacheRoot, input.projectId),
+          point.directory,
+          entry,
+          MAX_KEPT_PER_DIRECTORY,
+        );
+      }
     } finally {
       if (holding) await release(entry);
     }
@@ -367,6 +397,26 @@ function directorySegment(directory: string): string {
     .join(FOLDED);
 }
 
+interface KeptMarker {
+  directory?: unknown;
+  lockfile?: unknown;
+}
+
+/** Read a kept entry's marker JSON, or null if absent or unreadable. */
+async function readMarker(entry: string): Promise<KeptMarker | null> {
+  try {
+    const parsed: unknown = JSON.parse(
+      await readFile(join(entry, MARKER), "utf8"),
+    );
+    if (typeof parsed !== "object" || parsed === null) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Whether the kept tree at this entry is the one this directory installs: the marker names the
  * directory it was kept from and is written last, so a marker that reads back names a whole tree of
@@ -374,12 +424,76 @@ function directorySegment(directory: string): string {
  * and is installed and kept again rather than cloned into the wrong place.
  */
 async function keptHere(entry: string, point: InstallPoint): Promise<boolean> {
+  const marker = await readMarker(entry);
+  return marker?.directory === point.directory;
+}
+
+/** Refresh a kept entry's marker mtime on clone so LRU eviction tracks last use, not creation. */
+async function touchMarker(entry: string): Promise<void> {
+  const now = new Date();
+  await utimes(join(entry, MARKER), now, now).catch(() => {});
+}
+
+/**
+ * Find the most recently used completed sibling cache entry for the same `(project, directory,
+ * lockfile manager)` and CoW-clone it into `target` before running an incremental install.
+ * On reflink/clonefile filesystems this costs ~0 extra disk blocks and preserves physical extent
+ * sharing for every unchanged package (especially valuable for Yarn / npm lockfile updates).
+ * Returns `true` only when `target` was populated from a sibling; any failure leaves `target`
+ * clean so a normal full install runs.
+ */
+async function seedFromSibling(
+  input: DepsInput,
+  point: InstallPoint,
+  targetEntry: string,
+  target: string,
+): Promise<boolean> {
+  const projectDir = join(input.cacheRoot, input.projectId);
+  let entries;
   try {
-    const marker = JSON.parse(await readFile(join(entry, MARKER), "utf8")) as {
-      directory?: unknown;
-    };
-    return marker.directory === point.directory;
+    entries = readdirSync(projectDir, { withFileTypes: true });
   } catch {
+    return false;
+  }
+  const now = Date.now();
+  let bestPath: string | null = null;
+  let bestMtime = -1;
+  for (const item of entries) {
+    if (!item.isDirectory()) continue;
+    const candidate = join(projectDir, item.name);
+    if (candidate === targetEntry) continue;
+    // Skip an entry whose install is actively writing to it.
+    const lock = `${candidate}${LOCKING}`;
+    try {
+      if (now - statSync(lock).mtimeMs < HOLD_STALE_MS) continue;
+    } catch {
+      // No active lock.
+    }
+    const marker = await readMarker(candidate);
+    if (
+      marker === null ||
+      marker.directory !== point.directory ||
+      marker.lockfile !== point.lockfile
+    ) {
+      continue;
+    }
+    let mtimeMs: number;
+    try {
+      mtimeMs = statSync(join(candidate, MARKER)).mtimeMs;
+    } catch {
+      continue;
+    }
+    if (mtimeMs > bestMtime) {
+      bestMtime = mtimeMs;
+      bestPath = candidate;
+    }
+  }
+  if (bestPath === null) return false;
+  try {
+    await cloneTree(join(bestPath, DEPENDENCIES), target);
+    return true;
+  } catch {
+    await rm(target, { recursive: true, force: true }).catch(() => {});
     return false;
   }
 }
@@ -552,20 +666,93 @@ async function cloneTree(from: string, to: string): Promise<void> {
   await run("cp", ["-a", "-c", from, to]);
 }
 
+/** Group key for LRU bounding: normalises legacy unnamed entries with the same directory prefix. */
+function directoryGroupOf(
+  entryNameStr: string,
+  marker: KeptMarker | null,
+): string {
+  if (typeof marker?.directory === "string") {
+    return directorySegment(marker.directory);
+  }
+  const splitAt = entryNameStr.lastIndexOf(SPLIT);
+  return splitAt >= 0 ? entryNameStr.slice(0, splitAt) : "";
+}
+
 /**
- * Take away the kept trees nothing has cloned for a while. A tree is a function of the directory it
- * was installed in and the lockfiles it was installed from, and a lockfile a branch no longer has
- * is a tree nothing asks for again; the marker's own time is what says when it was last kept, so a
- * branch that comes back keeps what it had. A tree an install is holding is left where it is
- * (`LOCKING`, younger than `HOLD_STALE_MS`): the marker is written last, and the sweep would
- * otherwise read an install still being cloned into its entry as one that never finished. A lock
- * older than that is a holder that died, the same one `hold` takes; it is removed and the entry is
- * judged by its marker, or as unfinished when it has none.
+ * Trim excess snapshots for one `(project, directory)` right after a new snapshot is kept, so
+ * both local and SSH remote `.deps` caches stay bounded even between periodic sweeps.
+ */
+async function pruneDirectoryOverflow(
+  projectDir: string,
+  directory: string,
+  keepEntry: string,
+  maxPerDirectory: number,
+  now: number = Date.now(),
+): Promise<number> {
+  if (maxPerDirectory <= 0) return 0;
+  let entries;
+  try {
+    entries = readdirSync(projectDir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const group = directorySegment(directory);
+  const candidates: { path: string; name: string; mtimeMs: number }[] = [];
+  for (const item of entries) {
+    if (!item.isDirectory()) continue;
+    const at = join(projectDir, item.name);
+    if (at === keepEntry) continue;
+    const lock = `${at}${LOCKING}`;
+    try {
+      if (now - statSync(lock).mtimeMs < HOLD_STALE_MS) continue;
+    } catch {
+      // No active lock.
+    }
+    const marker = await readMarker(at);
+    if (directoryGroupOf(item.name, marker) !== group) continue;
+    let mtimeMs = 0;
+    try {
+      mtimeMs = statSync(join(at, MARKER)).mtimeMs;
+    } catch {
+      mtimeMs = 0;
+    }
+    candidates.push({ path: at, name: item.name, mtimeMs });
+  }
+  // `keepEntry` itself occupies one slot, so at most `maxPerDirectory - 1` siblings stay.
+  const keepSiblings = Math.max(0, maxPerDirectory - 1);
+  if (candidates.length <= keepSiblings) return 0;
+  candidates.sort(
+    (left, right) =>
+      right.mtimeMs - left.mtimeMs || right.name.localeCompare(left.name),
+  );
+  let evicted = 0;
+  for (const stale of candidates.slice(keepSiblings)) {
+    try {
+      await rm(stale.path, { recursive: true, force: true });
+      evicted += 1;
+    } catch {
+      // Left for the next sweep.
+    }
+  }
+  return evicted;
+}
+
+/**
+ * Take away the kept trees nothing has cloned for a while, and cap the number of snapshots kept
+ * per `(project, directory)` (`maxPerDirectory`, least recently used evicted first). A tree is a
+ * function of the directory it was installed in and the lockfiles it was installed from, and a
+ * lockfile a branch no longer has is a tree nothing asks for again; the marker's own time is what
+ * says when it was last kept or cloned, so a branch that comes back keeps what it had. A tree an
+ * install is holding is left where it is (`LOCKING`, younger than `HOLD_STALE_MS`): the marker is
+ * written last, and the sweep would otherwise read an install still being cloned into its entry as
+ * one that never finished. A lock older than that is a holder that died, the same one `hold`
+ * takes; it is removed and the entry is judged by its marker, or as unfinished when it has none.
  */
 export async function evictStale(
   cacheRoot: string,
   olderThanMs: number,
   now: number = Date.now(),
+  maxPerDirectory: number = MAX_KEPT_PER_DIRECTORY,
 ): Promise<number> {
   let evicted = 0;
   let projects;
@@ -583,6 +770,10 @@ export async function evictStale(
     } catch {
       continue;
     }
+    const keptByGroup = new Map<
+      string,
+      { path: string; name: string; mtimeMs: number }[]
+    >();
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const at = join(projectDir, entry.name);
@@ -599,13 +790,50 @@ export async function evictStale(
         // taken: the entry stays for the next sweep.
         if (existsSync(lock)) continue;
       }
+      let mtimeMs: number | null = null;
       try {
-        if (now - statSync(join(at, MARKER)).mtimeMs < olderThanMs) continue;
+        mtimeMs = statSync(join(at, MARKER)).mtimeMs;
       } catch {
         // No marker: an install that did not finish, and nothing worth keeping either way.
       }
+      if (mtimeMs !== null && now - mtimeMs < olderThanMs) {
+        const marker = await readMarker(at);
+        const group = directoryGroupOf(entry.name, marker);
+        const list = keptByGroup.get(group) ?? [];
+        list.push({ path: at, name: entry.name, mtimeMs });
+        keptByGroup.set(group, list);
+        continue;
+      }
       try {
         await rm(at, { recursive: true, force: true });
+        evicted += 1;
+      } catch {
+        // Left for the next sweep.
+      }
+    }
+    if (maxPerDirectory > 0) {
+      evicted += await evictOverflowGroups(keptByGroup, maxPerDirectory);
+    }
+  }
+  return evicted;
+}
+
+async function evictOverflowGroups(
+  keptByGroup: Map<string, { path: string; name: string; mtimeMs: number }[]>,
+  maxPerDirectory: number,
+): Promise<number> {
+  let evicted = 0;
+  for (const items of keptByGroup.values()) {
+    if (items.length <= maxPerDirectory) {
+      continue;
+    }
+    items.sort(
+      (left, right) =>
+        right.mtimeMs - left.mtimeMs || right.name.localeCompare(left.name),
+    );
+    for (const overflow of items.slice(maxPerDirectory)) {
+      try {
+        await rm(overflow.path, { recursive: true, force: true });
         evicted += 1;
       } catch {
         // Left for the next sweep.
