@@ -16,7 +16,7 @@ import type {
   SubscriptionSource,
 } from "@eta/client-contracts";
 import { describe, expect, it } from "vitest";
-import type { AccountRead } from "@yuki/runtimes";
+import { accountUsageOf, type AccountRead } from "@yuki/runtimes";
 import {
   SourceFailure,
   SubscriptionUsage,
@@ -424,6 +424,17 @@ describe("the cache a machine's readings are kept in", () => {
     expect(readingOf(failed, "codex").pools).toHaveLength(1);
     // Why it stopped moving is a code; nothing the vendor said crosses the wire.
     expect(JSON.stringify(failed)).not.toContain("secret-value");
+    now += 60_000;
+    const again = await usage.refresh({
+      machineId: "this-machine",
+      source: "codex",
+      force: true,
+    });
+    expect(readingOf(again, "codex")).toMatchObject({
+      status: "error",
+      sampledAt: NOW,
+      pools: readingOf(failed, "codex").pools,
+    });
   });
 
   it("names no runtime's own words when an ask fails in a way it did not classify", async () => {
@@ -545,6 +556,21 @@ describe("the subscription target on the wire", () => {
         { plan: "max" },
       ),
   };
+
+  it("strips identities before the remote daemon sends its reply", async () => {
+    const email = "hidden@example.invalid";
+    for (const snapshot of [
+      snapshotOf([window("Weekly", 0.5)], { email, plan: email }),
+      { kind: "reauth_required", lastAccount: { email } } as const,
+    ]) {
+      const reply = await accountUsageOf(
+        { ...claude, accountUsage: async () => snapshot },
+        { timeoutMs: 1000 },
+      );
+      expect(reply.kind).toBe("snapshot");
+      expect(JSON.stringify(reply)).not.toContain(email);
+    }
+  });
 
   it("publishes every source of the machine, and answers what was asked of it", async () => {
     const world = await World.start({
