@@ -244,6 +244,7 @@ export const OPERATION_ACTIONS = {
     "archive",
     "interrupt",
     "rerun",
+    "setRuntime",
     "unarchive",
     "addDependency",
     "removeDependency",
@@ -498,6 +499,7 @@ export interface TaskArgs {
   archive: { taskId: string; stopRuns?: boolean };
   interrupt: { taskId: string; runId: string };
   rerun: { taskId: string };
+  setRuntime: { taskId: string; runtime: string | null };
   /** One id or a list of them, and at least one. */
   unarchive: { taskId?: string; taskIds?: string[] };
   addDependency: { taskId: string; dependsOn: string; requireDone?: boolean };

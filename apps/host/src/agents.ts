@@ -139,6 +139,25 @@ export class Agents {
     this.#now = deps.now ?? Date.now;
   }
 
+  requireRuntime(runtime: string, machineId: string): void {
+    if (machineId === this.#primary.id) {
+      if (!isAgentRuntime(runtime) || !this.#installed(runtime))
+        throw new Refusal(
+          "unknown_runtime",
+          `this machine has no runtime ${runtime}`,
+          { runtime },
+        );
+    } else if (
+      // What a client may name is the clients' vocabulary here; there, it is what the machine has.
+      this.#ssh?.requireRuntimes(machineId).get(runtime) === undefined
+    )
+      throw new Refusal(
+        "unknown_runtime",
+        `that SSH host has no runtime ${runtime}`,
+        { runtime, machineId },
+      );
+  }
+
   get(id: string): AgentRecord | undefined {
     const row = this.#store.get<Row>(
       `SELECT ${COLUMNS} FROM agent WHERE id = ?`,
@@ -497,22 +516,7 @@ export class Agents {
       this.#ssh.requireRuntimes(machineId);
     }
     const runtime = had(fields.runtime, current?.runtime ?? "");
-    if (machineId === this.#primary.id) {
-      if (!isAgentRuntime(runtime) || !this.#installed(runtime))
-        throw new Refusal(
-          "unknown_runtime",
-          `this machine has no runtime ${runtime}`,
-          { runtime },
-        );
-    } else if (
-      // What a client may name is the clients' vocabulary here; there, it is what the machine has.
-      this.#ssh?.requireRuntimes(machineId).get(runtime) === undefined
-    )
-      throw new Refusal(
-        "unknown_runtime",
-        `that SSH host has no runtime ${runtime}`,
-        { runtime, machineId },
-      );
+    this.requireRuntime(runtime, machineId);
     const switching = runtime !== current?.runtime;
     const asked = had(
       fields.model,

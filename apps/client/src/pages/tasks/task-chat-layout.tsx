@@ -10,6 +10,7 @@ import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
 import { WorkspaceDock } from "../chat/workspace-dock";
 import { workspaceOf } from "../chat/workspace-policy";
+import { TaskRuntime } from "./task-runtime";
 import { StatusSelect } from "./status-select";
 
 /** Keyed by conversation so a different task starts with its own workspace and panel state. */
@@ -21,6 +22,17 @@ export function TaskChatLayout(props: {
   children: (header: () => JSX.Element) => JSX.Element;
 }) {
   const state = props.state;
+  const canChooseRuntime = () => {
+    const item = state.task();
+    return (
+      !!item?.projectId &&
+      !item.archivedAt &&
+      !!state.executor() &&
+      (!item.children?.length || item.runsWithChildren) &&
+      host.can("tasks.setRuntime") &&
+      host.can("agents.runtimes")
+    );
+  };
   const host = useHost();
   const c = colors();
   /** Whether the workspace is shown, once the reader has said so with the button in the chat's bar. */
@@ -68,9 +80,16 @@ export function TaskChatLayout(props: {
       <If when={state.executor()}>
         {(agent) => <AgentFace id={agent().id} size={icon.md} />}
       </If>
-      <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
-        {state.executor()?.name}
-      </Label>
+      <If
+        when={canChooseRuntime()}
+        else={
+          <Label variant="small" lines={1} style={{ flexShrink: 1 }}>
+            {state.executor()?.name}
+          </Label>
+        }
+      >
+        <TaskRuntime state={state} />
+      </If>
       <Label
         variant="caption"
         mono={workspace().mono}

@@ -1918,6 +1918,48 @@ export class Tasks {
         ),
       })),
 
+      op(wire, "tasks", "setRuntime", (args): TaskResults["setRuntime"] => {
+        const taskId = args.string("taskId");
+        const runtime = args.nullableString("runtime");
+        if (runtime === undefined)
+          throw new Refusal("bad_args", "Specify a runtime or null.");
+        const task = board.detail(taskId);
+        if (!task || task.archivedAt || board.isPlan(taskId))
+          throw new Refusal(
+            "task_unavailable",
+            "Select an unarchived task with an executor.",
+          );
+        if (this.#runs.openOf(taskId).length)
+          throw new Refusal(
+            "task_unavailable",
+            "Wait for the task to stop before switching runtimes.",
+          );
+        const agentId = executorOf(task);
+        if (!agentId || !task.projectId)
+          throw new Refusal(
+            "task_unavailable",
+            "This task has no available executor.",
+          );
+        const agent = this.#deps.agents.require(agentId);
+        if (runtime !== null) {
+          this.#executorOn(agentId, task.projectId);
+          this.#deps.agents.requireRuntime(
+            runtime,
+            agent.machineId ?? this.#deps.primary.id,
+          );
+        }
+        this.#deps.store.run(
+          "UPDATE task SET runtime_override = ? WHERE id = ?",
+          runtime === agent.runtime ? null : runtime,
+          taskId,
+        );
+        wire.pushNow(`tasks.${taskId}`);
+        const updated = board.detail(taskId);
+        if (!updated)
+          throw new Refusal("unknown_task", "The task no longer exists.");
+        return { task: updated };
+      }),
+
       // A new run, in a session that remembers nothing, on the worktree the task already has.
       op(wire, "tasks", "rerun", (args): TaskResults["rerun"] => {
         const { task, run } = this.#runner.rerun(args.string("taskId"));

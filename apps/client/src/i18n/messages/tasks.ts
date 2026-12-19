@@ -1,4 +1,11 @@
 export const tasksMessages = {
+  taskRuntime: ["Task runtime", "任务运行方式"],
+  taskRuntimeDefault: ["Follow agent", "跟随智能体"],
+  taskRuntimeHint: [
+    "Next run · new session, default model",
+    "切换后，下次执行用默认模型新开会话",
+  ],
+  taskRuntimeNone: ["No other runtime available", "没有其他可用的运行方式"],
   taskJustNow: ["Just now", "刚刚"],
   taskMinuteAgo: ["1 minute ago", "1 分钟前"],
   taskMinutesAgo: ["{{count}} minutes ago", "{{count}} 分钟前"],

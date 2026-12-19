@@ -56,6 +56,7 @@ import { reads } from "./sentence";
 import {
   type Turn,
   World,
+  refused,
   registryOf,
   runtimeOf,
   type WorldOptions,
@@ -2359,6 +2360,92 @@ describe("what a run does not change", () => {
       await world.stop();
     }
   });
+  it("can select a runtime before reopening a cancelled task without starting it", async () => {
+    const ada = model(fails);
+    const next = model(finishes("Done."));
+    const { world, task } = await yard({
+      runtimes: [claude(ada.turn), codex(next.turn)],
+      plain: true,
+    });
+    try {
+      const made = await task({ title: "Paused" });
+      await page(world, made.id);
+      await runIs(world, made.id, "failed");
+      await world.call("tasks", "update", {
+        taskId: made.id,
+        status: "cancelled",
+      });
+      const { task: changed } = await world.call<TaskResults["setRuntime"]>(
+        "tasks",
+        "setRuntime",
+        { taskId: made.id, runtime: "codex" },
+      );
+      expect(changed).toMatchObject({
+        status: "cancelled",
+        runtimeOverride: "codex",
+        runStatus: "failed",
+      });
+      expect(next.told).toHaveLength(0);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it("switches only the failed task to a fresh runtime on retry", async () => {
+    const before = model(fails, finishes("Back."));
+    const after = model(finishes("Recovered."));
+    const { world, task, agent } = await yard({
+      runtimes: [claude(before.turn), codex(after.turn)],
+    });
+    try {
+      const made = await task({
+        title: "Retry elsewhere",
+        description: "Keep this brief.",
+      });
+      const chat = (await page(world, made.id)).executionConversationId!;
+      await world.follow(`conversations.${chat}`);
+      const failed = await runIs(world, made.id, "failed");
+      const reply = world.timeline(chat).at(-1)!;
+      const change = (runtime: string | null) =>
+        world.call<TaskResults["setRuntime"]>("tasks", "setRuntime", {
+          taskId: made.id,
+          runtime,
+        });
+      await refused(change("missing"), "unknown_runtime");
+      expect((await change("codex")).task.runtimeOverride).toBe("codex");
+      await until(
+        () => heldTask(world, made.id)?.runtimeOverride === "codex",
+        "runtime updated",
+      );
+      expect(after.told).toHaveLength(0);
+      expect(
+        world.host.store.value(
+          "SELECT runtime FROM agent WHERE id = ?",
+          agent.id,
+        ),
+      ).toBe("claude");
+      await world.call("conversations", "retry", {
+        conversationId: chat,
+        messageId: reply.id,
+      });
+      const second = await runIs(world, made.id, "completed", 1);
+      expect(second.sessionId).not.toBe(failed.sessionId);
+      expect(second.workspace).toBe(failed.workspace);
+      expect(after.told[0]!.input).toContain("Keep this brief.");
+      expect(
+        world
+          .timeline(chat)
+          .some((m) => m.id === reply.id && m.status === "failed"),
+      ).toBe(true);
+      expect((await change(null)).task.runtimeOverride).toBeUndefined();
+      await world.sendTask(made.id, { text: "Continue" });
+      await runIs(world, made.id, "completed", 2);
+      expect(before.told).toHaveLength(2);
+    } finally {
+      await world.stop();
+    }
+  });
+
   it("retries a failed initial task without repeating its brief", async () => {
     const ada = model(fails, finishes("Recovered."));
     const { world, task } = await yard({
@@ -2585,6 +2672,10 @@ describe("runs by hand", () => {
       const made = await task({ title: "Greet" });
       await page(world, made.id);
       await runIs(world, made.id, "running");
+      await refused(
+        world.call("tasks", "setRuntime", { taskId: made.id, runtime: null }),
+        "task_unavailable",
+      );
       await expect(
         world.call("tasks", "rerun", { taskId: made.id }),
       ).rejects.toThrow(/this task already has a run that has not ended/);

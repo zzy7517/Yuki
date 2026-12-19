@@ -705,3 +705,16 @@ test("a closed workspace with an unsaved draft prevents app restart until saved"
   await app.press("label:Check restart");
   expect(app.texts()).toContain("Ready");
 });
+
+test("a task selects a runtime on its executor's machine without sending a message", async () => {
+  for (const width of [1440, 390]) {
+    const app = await openAt("runtime", width);
+    await app.waitFor("label:Task runtime");
+    await app.press("label:Task runtime");
+    await app.waitFor("label:Codex");
+    await app.press("label:Codex");
+    await app.waitUntil(() => sent(app).includes("t2=codex"));
+    expect(sent(app)).not.toContain("rerun");
+    expect(sent(app)).not.toContain("conversations.send");
+  }
+});

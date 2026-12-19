@@ -322,7 +322,12 @@ function Fixture(props: {
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: modern && scenario !== "old" ? ["taskWorkspace.save"] : [],
+    ops:
+      scenario === "runtime"
+        ? ["tasks.setRuntime", "agents.runtimes"]
+        : modern && scenario !== "old"
+          ? ["taskWorkspace.save"]
+          : [],
     targets: {
       ...state.targets,
       projects: {
@@ -343,7 +348,11 @@ function Fixture(props: {
       agents: {
         version: 1,
         revisions: {},
-        sections: { list: [{ id: "ada", name: "Ada" }] },
+        sections: {
+          list: [
+            { id: "ada", name: "Ada", runtime: "claude", machineId: "dev" },
+          ],
+        },
       },
       tasks: {
         version: 1,
@@ -407,6 +416,27 @@ function Fixture(props: {
       ...sent(),
       `${target}.${action} ${[scope.directoryId, call.path ?? call.message ?? ""].filter((part) => part !== undefined && part !== "").join(" ")}`.trim(),
     ]);
+    if (target === "agents" && action === "runtimes") {
+      const probe = args as { machineId: string; runtime?: string };
+      if (probe.machineId !== "dev") throw new Error("Wrong machine");
+      return probe.runtime
+        ? {
+            runtimes: [
+              {
+                id: probe.runtime,
+                label: "Codex",
+                status: "available",
+                models: [],
+              },
+            ],
+          }
+        : { ids: ["claude", "codex"], runtimes: [] };
+    }
+    if (target === "tasks" && action === "setRuntime") {
+      const change = args as { taskId: string; runtime: string };
+      sent.set([...sent(), change.taskId + "=" + change.runtime]);
+      return { task: { ...task, runtimeOverride: change.runtime } };
+    }
     if (target !== "taskWorkspace") return undefined;
     if (scenario === "changing") {
       if (action === "status") return status;
