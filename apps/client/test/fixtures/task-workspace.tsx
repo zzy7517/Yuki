@@ -2,6 +2,7 @@ import { UpgradeOverlay } from "../../src/app/upgrade-overlay";
 import { storedPalette } from "../../src/app/appearance-preferences";
 import type {
   BoardTaskDetail,
+  MessageView,
   WorkspaceDiffView,
   WorkspaceStatusView,
 } from "@eta/client-contracts";
@@ -316,6 +317,7 @@ function Fixture(props: {
   scenario: string;
   skin: PaletteId;
   capture: boolean;
+  reply: string | null;
 }) {
   const host = createHost();
   const canRestart = signal("");
@@ -337,14 +339,39 @@ function Fixture(props: {
   let conflict = false;
   const readCounts = new Map<string, number>();
   const sent = signal<string[]>([]);
+  const messages: MessageView[] = props.reply
+    ? [
+        {
+          id: "reply",
+          conversationId: "execution",
+          seq: 1,
+          kind: "message",
+          author: "agent",
+          agentId: "ada",
+          text: props.reply,
+          thinking: "",
+          status: "done",
+          revision: 1,
+          rootMessageId: null,
+          replyToId: null,
+          mentions: [],
+          createdAt: start,
+          updatedAt: start,
+          data: {},
+        },
+      ]
+    : [];
   host.state.update((state) => ({
     ...state,
     status: "open",
-    ops: switchable
-      ? ["conversations.switchTaskAgent"]
-      : modern && scenario !== "old"
-        ? ["taskWorkspace.save"]
-        : [],
+    ops:
+      props.reply && scenario !== "old"
+        ? ["taskWorkspace.status", "taskWorkspace.file", "taskWorkspace.save"]
+        : switchable
+          ? ["conversations.switchTaskAgent"]
+          : modern && scenario !== "old"
+            ? ["taskWorkspace.save"]
+            : [],
     targets: {
       ...state.targets,
       projects: {
@@ -418,7 +445,7 @@ function Fixture(props: {
             name: group ? "Web team" : "Ada",
             projectIds: group ? ["p1", "p2"] : ["p1"],
           },
-          timeline: { messages: [], hasMore: false, held: [] },
+          timeline: { messages, hasMore: false, held: [] },
         },
       },
     },
@@ -864,8 +891,14 @@ async function startFixture() {
   const skin = storedPalette(
     url.get("skin") ?? (await Storage.getItem("skin")),
   );
+  const reply = await Storage.getItem("reply");
   mount(() => (
-    <Fixture scenario={scenario} skin={skin} capture={url.has("capture")} />
+    <Fixture
+      scenario={scenario}
+      skin={skin}
+      capture={url.has("capture")}
+      reply={reply}
+    />
   ));
 }
 void startFixture();

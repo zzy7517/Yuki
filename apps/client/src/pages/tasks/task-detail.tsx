@@ -47,7 +47,7 @@ export function TaskDetail(props: TaskDetailProps) {
               state={state}
               docked={props.docked}
             >
-              {(header) => (
+              {(header, open) => (
                 <>
                   <Conversation
                     id={id()}
@@ -60,6 +60,7 @@ export function TaskDetail(props: TaskDetailProps) {
                     onCloseTask={props.onClose}
                     contextTitle={`#${state.task()?.number} ${state.task()?.title}`}
                     contextHeader={header}
+                    onOpenFile={open()}
                     access={state.access()}
                     focusComposer={props.layout === "desktop" && !props.docked}
                     questionRuns={state.task()?.runs ?? []}

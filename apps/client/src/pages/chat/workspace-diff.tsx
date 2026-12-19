@@ -1134,6 +1134,7 @@ export function WorkspaceFile(props: {
   // The code's width, once its widest line is laid out, and the words themselves.
   const code = signal(0);
   const place = keeper(props.state, () => "file");
+  const citedLine = props.state?.opened()?.file?.line;
   let listNode: ListRef | undefined;
   const glide = wheelScroll((offset, animated) =>
     listNode?.scrollToOffset({ offset, animated }),
@@ -1143,7 +1144,11 @@ export function WorkspaceFile(props: {
       <List
         each={file().lines}
         keyExtractor={(_, index) => String(index)}
-        initialScrollIndex={place.start(0)}
+        initialScrollIndex={
+          citedLine === undefined
+            ? place.start(0)
+            : Math.max(0, Math.min(citedLine, file().lines.length) - 1)
+        }
         estimatedItemSize={estimated}
         testID="workspace-file"
         ref={(node) => {
@@ -1182,6 +1187,7 @@ export function WorkspaceFile(props: {
           const rowView = (
             <Line
               line={{ old: at() + 1, new: null, sign: "", text: text() }}
+              selected={at() + 1 === citedLine}
               testID={`workspace-file-line-${at()}`}
             />
           );
