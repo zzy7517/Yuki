@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { layerBinary } from "../src/layerfs/cli";
-import { layerPackages, manageLayer } from "../src/layerfs";
+import { layerGuide, layerPackages, manageLayer } from "../src/layerfs";
 
 let root: string;
 beforeEach(() => {
@@ -132,4 +132,20 @@ it("rejects untrusted package URLs and reports missing prerequisites", async () 
   expect(
     await manageLayer(root, "install", {}, async () => "needsFuse" as const),
   ).toBe("needsFuse");
+});
+
+it("checks an unused task root without creating it, downloading packages or changing settings", async () => {
+  vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
+  vi.stubEnv("PATH", "");
+  const fetcher = vi.fn();
+  vi.stubGlobal("fetch", fetcher);
+  const directory = join(root, "new", "worktrees");
+  const guide = await layerGuide(directory, {});
+  expect(guide.status).toBe(await manageLayer(directory, "status"));
+  expect(guide.checks).toMatchObject({
+    installed: false,
+    system: expect.any(String),
+  });
+  expect(existsSync(join(root, "new"))).toBe(false);
+  expect(fetcher).not.toHaveBeenCalled();
 });

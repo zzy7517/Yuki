@@ -275,9 +275,9 @@ export function MachineDetail(props: {
         </If>
         <If when={props.item.kind === "primary"}>
           <LayerPanel
+            machineName={props.item.name}
             machineId={props.item.id}
             online={props.item.status === "online"}
-            phone={props.phone}
           />
           <RustAccelerationPanel
             machineId={props.item.id}

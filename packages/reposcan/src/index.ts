@@ -58,6 +58,7 @@ export {
 } from "./project-workspace";
 export {
   checkpointWorkspace,
+  layerGuide,
   layerPackageDir,
   layerPackages,
   manageLayer,

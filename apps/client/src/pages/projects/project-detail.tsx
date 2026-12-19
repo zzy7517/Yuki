@@ -47,6 +47,7 @@ import { statusName, TaskGlyph } from "../tasks/status";
 import { TaskWorkspace } from "../tasks/task-workspace";
 import { projectFailure, type ProjectFailure } from "./project-failure";
 import { ProjectSkills } from "./project-skills";
+import { LayerPanel } from "../settings/layerfs-panel";
 import { ProjectRuntime } from "../settings/agents/runtime";
 import { LeaderSelect } from "../../components/leader-select";
 import { ToggleSwitch } from "../../components/toggle-switch";
@@ -595,6 +596,29 @@ export function ProjectDetail(props: {
                 {uiText("shareReportsHint")}
               </Label>
             </View>
+          </RailSection>
+        </If>
+        <If
+          when={
+            host.can("layerfs.status") &&
+            project().kind === "project" &&
+            !project().archived &&
+            hasDirectory() &&
+            (project().git === true ||
+              project().directories?.some((d) => d.git === true))
+          }
+        >
+          <RailSection
+            label={uiText("layerTitle")}
+            folded={isFolded("layerfs")}
+            onToggle={() => fold("layerfs")}
+          >
+            <LayerPanel
+              project
+              machineId={project().machineId}
+              machineName={remote()?.name ?? uiText("projectThisMachine")}
+              online={!link()}
+            />
           </RailSection>
         </If>
         <If when={rustSupported() && project().kind === "project"}>

@@ -21,8 +21,8 @@ import type {
   AgentFields,
   ConversationArgs,
   GlobalLeaderView,
+  LayerGuide,
   LayerAction,
-  LayerStatus,
   MachineView,
   PlaceListing,
   PlaceRef,
@@ -38,6 +38,7 @@ import {
 import { sendLayerPackage } from "./ssh/deploy";
 import {
   prepareProjectWorkspace,
+  layerGuide,
   layerPackageDir,
   layerPackages,
   manageLayer,
@@ -3015,31 +3016,51 @@ export function registerProduct(deps: ProductDeps): Product {
   const installing = new Set<string>();
   const layer = async (
     machineId: string,
-    action: LayerAction,
-  ): Promise<LayerStatus> => {
-    if (installing.has(machineId)) return "installing";
+    action: LayerAction | "guide",
+  ): Promise<LayerGuide> => {
+    if (installing.has(machineId)) return { status: "installing" };
     if (action === "install") installing.add(machineId);
     try {
       const local = machineId === primary.id;
       if (!local && !ssh.byMachine(machineId))
         throw new Refusal("unknown_machine", "Unknown machine");
-      if (!local && !ssh.online(machineId)) return "offline";
+      if (!local && !ssh.online(machineId)) return { status: "offline" };
       const packages =
         action === "disable" ? {} : await layerPackages(deps.dataDir);
-      if (local)
-        return await manageLayer(
-          deps.worktreesDir,
-          action,
-          packages,
-          undefined,
-          layerPackageDir(deps.dataDir),
-        );
+      if (local) {
+        if (action === "guide")
+          return await layerGuide(deps.worktreesDir, packages);
+        return {
+          status: await manageLayer(
+            deps.worktreesDir,
+            action,
+            packages,
+            undefined,
+            layerPackageDir(deps.dataDir),
+          ),
+        };
+      }
       const program = ssh.requireProgram(machineId);
       if (!program.hello.capabilities.includes("worktree.layerfs"))
-        return "upgrade";
+        return { status: "upgrade" };
       const target = program.hello.platform + "-" + program.hello.arch;
       const pin = packages[target];
       const selected = pin ? { [target]: pin } : {};
+      if (action === "guide") {
+        if (!program.hello.capabilities.includes("worktree.layerGuide"))
+          return {
+            status: await program.request(
+              "worktree.layerfs",
+              { action: "status", packages: selected },
+              15_000,
+            ),
+          };
+        return await program.request(
+          "worktree.layerGuide",
+          { packages: selected },
+          15_000,
+        );
+      }
       if (action === "install" && pin?.url === "") {
         const state = await program.request("worktree.layerfs", {
           action: "status",
@@ -3047,7 +3068,7 @@ export function registerProduct(deps: ProductDeps): Product {
         });
         if (state === "installable") {
           const link = ssh.linkOf(machineId);
-          if (!link) return "offline";
+          if (!link) return { status: "offline" };
           try {
             await sendLayerPackage(
               link,
@@ -3055,15 +3076,17 @@ export function registerProduct(deps: ProductDeps): Product {
               pin.sha256,
             );
           } catch {
-            return "downloadFailed";
+            return { status: "downloadFailed" };
           }
         }
       }
-      return await program.request(
-        "worktree.layerfs",
-        { action, packages: selected },
-        action === "install" ? 30 * 60_000 : 15_000,
-      );
+      return {
+        status: await program.request(
+          "worktree.layerfs",
+          { action, packages: selected },
+          action === "install" ? 30 * 60_000 : 15_000,
+        ),
+      };
     } finally {
       if (action === "install") installing.delete(machineId);
     }
@@ -3072,22 +3095,29 @@ export function registerProduct(deps: ProductDeps): Product {
     op(
       wire,
       "layerfs",
+      "guide",
+      (args) => layer(args.string("machineId"), "guide"),
+      { unordered: true },
+    ),
+    op(
+      wire,
+      "layerfs",
       "status",
-      (args) => layer(args.string("machineId"), "status"),
+      async (args) => (await layer(args.string("machineId"), "status")).status,
       { unordered: true },
     ),
     op(
       wire,
       "layerfs",
       "install",
-      (args) => layer(args.string("machineId"), "install"),
+      async (args) => (await layer(args.string("machineId"), "install")).status,
       { unordered: true },
     ),
     op(
       wire,
       "layerfs",
       "disable",
-      (args) => layer(args.string("machineId"), "disable"),
+      async (args) => (await layer(args.string("machineId"), "disable")).status,
       { unordered: true },
     ),
   );

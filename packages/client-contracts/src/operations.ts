@@ -171,7 +171,7 @@ export const OPERATION_ACTIONS = {
     "files",
     "scanNested",
   ],
-  layerfs: ["status", "install", "disable"],
+  layerfs: ["status", "guide", "install", "disable"],
   rustAcceleration: [
     "status",
     "setEnabled",
@@ -298,7 +298,7 @@ export interface OperationResults extends UnknownResults {
   mcp: McpResults;
   places: PlacesResults;
   projects: ProjectResults;
-  layerfs: Record<LayerAction, LayerStatus>;
+  layerfs: Record<LayerAction, LayerStatus> & { guide: LayerGuide };
   rustAcceleration: RustAccelerationResults;
   sessions: {
     subagent: { id: string };
@@ -384,7 +384,7 @@ export interface OperationArgs extends UnknownArgs {
   mcp: McpArgs;
   places: PlaceArgs;
   projects: ProjectArgs;
-  layerfs: Record<LayerAction, { machineId: string }>;
+  layerfs: Record<LayerAction | "guide", { machineId: string }>;
   rustAcceleration: RustAccelerationArgs;
   sessions: SessionArgs;
   skills: SkillLibraryArgs;
@@ -976,3 +976,16 @@ export type LayerStatus =
   | "offline"
   | "upgrade"
   | "failed";
+
+/** Read-only checks on the Worker machine. The client owns all copyable commands. */
+export interface LayerChecks {
+  system: string;
+  manager?: "apt" | "dnf";
+  block?: "platform" | "user" | "disk";
+  device?: boolean;
+  helper?: "ready" | "permissions" | "missing";
+}
+export interface LayerGuide {
+  status: LayerStatus;
+  checks?: LayerChecks & { installed: boolean };
+}

@@ -4,7 +4,8 @@
 
 | 想了解什么                                | 从哪里看                     |
 | ----------------------------------------- | ---------------------------- |
-| 系统条件、机器设置和 LayerFS 命令         | [cli.ts](cli.ts)             |
+| 系统、磁盘与 FUSE 条件                    | [checks.ts](checks.ts)       |
+| 机器设置和 LayerFS 命令                   | [cli.ts](cli.ts)             |
 | 安装包校验、试挂载、启用和停用            | [install.ts](install.ts)     |
 | Git 基线、任务挂载、保存、恢复与卸载      | [workspace.ts](workspace.ts) |
 | 同一 Store 初始化和同一工作空间的操作顺序 | [serialize.ts](serialize.ts) |

@@ -536,9 +536,9 @@ export function SshDetailsDialog(props: {
           </If>
         </View>
         <LayerPanel
+          machineName={props.item.name}
           machineId={props.item.machineId}
           online={sshUp(props.item)}
-          phone={phone()}
         />
         <RustAccelerationPanel
           machineId={props.item.machineId}

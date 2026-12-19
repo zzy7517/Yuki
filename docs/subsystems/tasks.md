@@ -39,6 +39,7 @@ Leader 的 `draft_task` 和 Worker 的 `draft_task`、`create_subtask` 支持指
 
 客户端、任务表和主机间协议继续使用 `worktree` 表示隔离模式，目录、分支名和子目录 cwd 沿用原规则。`local` 仍在项目目录工作。已有 Git worktree 原地复用。
 
+- [系统检查](../../packages/reposcan/src/layerfs/checks.ts)由任务分配和安装引导共用。引导通过 [layerGuide](../../packages/reposcan/src/layerfs/install.ts) 额外识别执行机的发行版、FUSE 设备和工具。第一次查看时按最近的已有父目录检查磁盘，不创建任务目录、下载安装包或试挂载。
 - 选择引擎见 [layerfs/cli.ts](../../packages/reposcan/src/layerfs/cli.ts)。新任务在普通用户的 Linux 执行机上检查本地任务盘（ext4、XFS、Btrfs），并查找 [LayerFS 2.0](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.0/docs/install/README.md)、配套 daemon 和 Linux bundle、setuid fusermount3 及可读写的 /dev/fuse。缺少条件时沿用 Git。macOS 默认沿用 Git。执行机可用环境变量 `YUKI_LAYERFS_BIN` 指向实验 CLI 的绝对路径，空值禁用 CLI，连已有 LayerFS 任务也无法打开。已有 LayerFS 记录必须用原引擎恢复，无法打开时保留现场，禁止改用空检出。
 - [按机器安装和停用](../layerfs-install.md)由 [manageLayer](../../packages/reposcan/src/layerfs/install.ts) 处理。主机或远端程序在自己的任务盘上试挂载和保存，成功才写入 `worktrees/.layerfs/settings.json`。设置页的停用只改变后续新建，已有任务仍可用原引擎保存、重开和清理。macOS 可以在验证后启用。安装包不随 Git 仓库传播。
 - [prepareLayer](../../packages/reposcan/src/layerfs/workspace.ts) 在执行机的 `worktrees/.layerfs/` 保管任务记录和私有 Store。按目录、Git 提交、origin 和远端跟踪引用选择基础快照。从本地 Git 对象检出跟踪文件，仅复用已完成的锁文件依赖缓存。冷安装仍在任务目录中进行。主目录的脏文件、忽略文件和 Git 配置不会整目录导入。含凭据的 HTTPS origin 会被拒绝。

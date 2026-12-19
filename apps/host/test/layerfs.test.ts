@@ -26,6 +26,15 @@ it.skipIf(process.platform === "win32")(
         )!,
       };
       expect(await world.call("layerfs", "status", remote)).toBe("offline");
+      expect(await world.call("layerfs", "guide", remote)).toEqual({
+        status: "offline",
+      });
+      vi.stubEnv("YUKI_LAYERFS_BIN", undefined);
+      const before = await world.call("layerfs", "status", local);
+      expect(await world.call("layerfs", "guide", local)).toMatchObject({
+        status: before,
+        checks: { system: expect.any(String), installed: expect.any(Boolean) },
+      });
       await expect(
         world.call("layerfs", "disable", { machineId: "missing" }),
       ).rejects.toThrow();
@@ -47,6 +56,12 @@ it.skipIf(process.platform === "win32")(
         "the SSH daemon",
         30000,
       );
+      expect(
+        world.host.ssh.requireProgram(host.machineId).hello.capabilities,
+      ).toContain("worktree.layerGuide");
+      expect(await world.call("layerfs", "guide", remote)).toMatchObject({
+        status: await world.call("layerfs", "status", remote),
+      });
       const bytes = Buffer.alloc(333333, 0x7f);
       const digest = createHash("sha256").update(bytes).digest("hex");
       const name = digest + ".tar.gz";

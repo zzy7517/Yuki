@@ -41,6 +41,7 @@ import {
   type GitRunner,
   gitEnv,
   checkpointWorkspace,
+  layerGuide,
   manageLayer,
   parseLayerPackages,
   inspectWorktree,
@@ -424,6 +425,11 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           });
           return made;
         }
+        if (method === "worktree.layerGuide")
+          return await layerGuide(
+            paths.worktrees,
+            parseLayerPackages(params.packages),
+          );
         if (method === "worktree.layerfs") {
           const action = params.action;
           if (
