@@ -14,7 +14,7 @@ import {
   charCount,
   MAX_MESSAGE_CHARS,
 } from "@eta/client-contracts/composer-draft";
-import { cleanup, computed, effect, signal, untracked } from "nsh";
+import { cleanup, computed, effect, signal, type Signal, untracked } from "nsh";
 import { showToast } from "../../components/toast";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
@@ -70,7 +70,18 @@ const annotations = new WeakMap<
   Map<string, WorkspaceAnnotationDraft>
 >();
 const ANNOTATIONS_MAX = 24;
+const draftFlags = new WeakMap<object, Signal<boolean>>();
+
 export function hasWorkspaceDrafts(host: object): boolean {
+  let flag = draftFlags.get(host);
+  if (!flag) {
+    flag = signal(anyDrafts(host));
+    draftFlags.set(host, flag);
+  }
+  return flag();
+}
+
+function anyDrafts(host: object): boolean {
   for (const files of sessions.get(host)?.values() ?? []) {
     if (files.size > 0) return true;
   }
@@ -368,6 +379,7 @@ export function createWorkspaceState(
     else entries.delete(base.path);
     if (entries.size) session.set(scope(), entries);
     else session.delete(scope());
+    draftFlags.get(host)?.set(anyDrafts(host));
     drafts.set([...entries.keys()]);
   }
 
@@ -645,7 +657,10 @@ export function createWorkspaceState(
       // What was read before the write is not what is on disk now.
       forget(path, checkoutKey());
       // Never erase newer edits, including those made after this panel was remounted.
-      if (entries && entries.get(path) === pending) entries.delete(path);
+      if (entries && entries.get(path) === pending) {
+        entries.delete(path);
+        draftFlags.get(host)?.set(anyDrafts(host));
+      }
       if (!alive) return;
       if (mine === openedTurn) {
         file.set(answer);

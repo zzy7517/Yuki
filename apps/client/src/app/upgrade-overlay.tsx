@@ -17,6 +17,7 @@ import {
   stepOf,
 } from "../pages/settings/updates/view-model";
 import { verifiedUpdate } from "../services/upgrade-watch";
+import { hasWorkspaceDrafts } from "../pages/chat/workspace-state";
 import { Modal } from "../ui";
 import { useHost } from "../services/host";
 
@@ -116,7 +117,15 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
   const unreachable = () => host.upgradeUnreachable();
   const away = () => running() && unreachable();
   const rollingBack = () => status()?.phase === "rolling-back";
-  const shown = () => about() !== undefined;
+  const needsReload = () => {
+    const result = outcome();
+    return (
+      platform.os === "web" && result !== undefined && verifiedUpdate(result)
+    );
+  };
+  // Leave the workspace accessible until the last unsaved file has been saved or discarded.
+  const deferred = () => needsReload() && hasWorkspaceDrafts(host);
+  const shown = () => about() !== undefined && (running() || !deferred());
   const clock = signal(Date.now());
   // When the host went away, for "still trying": the moment this saw it away.
   const goneSince = signal<number | undefined>(undefined);
@@ -130,21 +139,16 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
     const timer = setInterval(() => clock.set(Date.now()), tickMs);
     return () => clearInterval(timer);
   });
-  const needsReload = () => {
-    const result = outcome();
-    return (
-      platform.os === "web" && result !== undefined && verifiedUpdate(result)
-    );
-  };
   const manual = signal(false);
   effect(() => {
     manual.set(false);
-    if (!needsReload()) return;
+    if (!needsReload() || deferred()) return;
     const result = outcome()!;
     const fallback = () => {
       if (outcome() === result) manual.set(true);
     };
     const timer = setTimeout(() => {
+      if (running() || deferred()) return;
       void pageHost.call("reloadAfterUpgrade", result.id).then((accepted) => {
         if (!accepted) fallback();
       }, fallback);
@@ -373,6 +377,7 @@ function HostUpgradeOverlay(props: { layout: Layout }) {
                 tone="primary"
                 size={phone() ? control.touch : control.md}
                 onPress={() => {
+                  if (running() || deferred()) return;
                   if (needsReload())
                     void pageHost.call("reloadAfterUpgrade").catch(() => {});
                   else host.acknowledgeUpgrade();
