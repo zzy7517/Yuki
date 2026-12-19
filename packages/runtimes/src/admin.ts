@@ -100,12 +100,7 @@ async function account(
       .then((auth) => {
         if (auth.kind === "logged_in") {
           const { email, plan, method } = auth.account ?? {};
-          result.auth = {
-            kind: auth.kind,
-            ...(email !== undefined ? { email } : {}),
-            ...(plan !== undefined ? { plan } : {}),
-            ...(method !== undefined ? { method } : {}),
-          };
+          result.auth = { kind: auth.kind, email, plan, method };
         } else result.auth = { kind: auth.kind };
       })
       .catch(() => {
@@ -116,48 +111,32 @@ async function account(
       .then((usage) => {
         if (usage.kind === "available") {
           const { plan, email, rateLimited, windows, credits } = usage;
-          const resetsAvailable = usage.limitResets?.available;
           result.usage = {
             kind: "available",
-            ...(plan !== undefined ? { plan } : {}),
-            ...(email !== undefined ? { email } : {}),
+            plan,
+            email,
             rateLimited,
             windows: windows.map(({ label, usedRatio, resetsAt }) => ({
               label,
               usedRatio,
-              ...(resetsAt !== undefined ? { resetsAt } : {}),
+              resetsAt,
             })),
-            ...(resetsAvailable !== undefined ? { resetsAvailable } : {}),
+            resetsAvailable: usage.limitResets?.available,
             ...(credits
               ? {
                   credits: {
                     available: credits.available,
-                    ...(credits.unlimited !== undefined
-                      ? { unlimited: credits.unlimited }
-                      : {}),
-                    ...(credits.balance !== undefined
-                      ? { balance: credits.balance }
-                      : {}),
+                    unlimited: credits.unlimited,
+                    balance: credits.balance,
                   },
                 }
               : {}),
           };
-        } else if (
-          usage.kind === "unavailable" ||
-          usage.kind === "reauth_required"
-        ) {
-          const reason = usage.reason;
+        } else
           result.usage = {
-            kind: "reauth_required",
-            ...(reason !== undefined ? { reason } : {}),
+            kind: usage.kind === "unavailable" ? "reauth_required" : usage.kind,
+            reason: usage.reason,
           };
-        } else {
-          const reason = usage.reason;
-          result.usage = {
-            kind: usage.kind,
-            ...(reason !== undefined ? { reason } : {}),
-          };
-        }
       })
       .catch(() => {
         result.usage = { kind: "error", detail: "usage_unavailable" };
@@ -171,7 +150,7 @@ class SignIn {
   readonly ticket = randomUUID();
   #view: Pending = { kind: "pending", ticket: this.ticket };
   #finish: RuntimeAdminResult | undefined;
-  #answer: ((text: string) => void) | undefined = undefined;
+  #answer?: (text: string) => void;
   get result(): RuntimeAdminResult {
     return this.#finish ?? this.#view;
   }
@@ -203,17 +182,12 @@ class SignIn {
       }
       const url = event.kind === "auth_url" ? event.url : event.verificationUri;
       if (!/^https?:\/\//i.test(url)) return;
-      const code = event.kind === "device_code" ? event.userCode : undefined;
-      const instructions =
-        event.kind === "auth_url" ? event.instructions : undefined;
-      const prompt = this.#view.prompt;
       this.#view = {
-        kind: "pending",
-        ticket: this.ticket,
+        ...this.#view,
         url,
-        ...(prompt !== undefined ? { prompt } : {}),
-        ...(code !== undefined ? { code } : {}),
-        ...(instructions !== undefined ? { instructions } : {}),
+        code: event.kind === "device_code" ? event.userCode : undefined,
+        instructions:
+          event.kind === "auth_url" ? event.instructions : undefined,
       };
     },
     prompt: (ask: ProviderLoginPrompt) =>
@@ -421,11 +395,10 @@ export class RuntimeAdmin {
           runtime.install
         ) {
           actions.push("plan");
-          const lines = runtime.installLines?.map(({ line, description }) => ({
+          view.lines = runtime.installLines?.map(({ line, description }) => ({
             line,
             description,
           }));
-          if (lines !== undefined) view.lines = lines;
         }
         if (updatable && runtime.checkUpdate) actions.push("check");
         if (updatable && runtime.upgrade) actions.push("upgrade");

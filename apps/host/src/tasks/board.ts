@@ -270,9 +270,7 @@ const viewOf = (task: TaskRecord, graph: TaskGraph): BoardTaskView => ({
     : { directoryIds: task.workspaces.map((one) => one.directoryId) }),
   workspaceMode: task.workspaceMode,
   runStatus: task.runStatus,
-  ...(task.runStartedAt !== undefined
-    ? { runStartedAt: task.runStartedAt }
-    : {}),
+  runStartedAt: task.runStartedAt,
   // Why its run waits, for a card to say ("waits for a machine to come up"); null when none does.
   queueReason: task.queueReason ?? null,
   dependsOn: dependsOnOf(graph, task.id),
@@ -283,9 +281,7 @@ const viewOf = (task: TaskRecord, graph: TaskGraph): BoardTaskView => ({
   comments: task.comments,
   createdAt: task.createdAt,
   updatedAt: task.updatedAt,
-  ...(task.lastActivityAt !== undefined
-    ? { lastActivityAt: task.lastActivityAt }
-    : {}),
+  lastActivityAt: task.lastActivityAt,
   archivedAt: task.archivedAt ?? null,
   archivedBy: task.archivedBy ?? null,
 });

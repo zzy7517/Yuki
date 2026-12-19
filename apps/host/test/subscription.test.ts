@@ -64,20 +64,17 @@ function window(
     resetsAt?: string;
   } = {},
 ): AccountUsageWindow {
-  const base = { label, usedRatio };
-  const withId = options.id === undefined ? base : { ...base, id: options.id };
-  const withDuration =
-    options.durationMs === undefined
-      ? withId
-      : { ...withId, durationMs: options.durationMs };
-  const withScope =
-    options.scope === undefined
-      ? withDuration
-      : { ...withDuration, scope: options.scope };
-  if (options.resetsAt === undefined) return withScope;
   return {
-    ...withScope,
-    resetsAt: options.resetsAt as NonNullable<AccountUsageWindow["resetsAt"]>,
+    label,
+    usedRatio,
+    ...(options.id === undefined ? {} : { id: options.id }),
+    ...(options.durationMs === undefined
+      ? {}
+      : { durationMs: options.durationMs }),
+    ...(options.scope === undefined ? {} : { scope: options.scope }),
+    ...(options.resetsAt === undefined
+      ? {}
+      : { resetsAt: options.resetsAt as AccountUsageWindow["resetsAt"] }),
   };
 }
 

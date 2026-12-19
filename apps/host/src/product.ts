@@ -25,6 +25,7 @@ import type {
   PlaceRef,
   PlaceResolved,
   ProjectView,
+  RustAccelerationMode,
   ThinkingLevel,
 } from "@eta/client-contracts";
 import {
@@ -33,7 +34,7 @@ import {
   parseChatAnswer,
 } from "@eta/client-contracts";
 import { prepareProjectWorkspace } from "@yuki/reposcan";
-import { PlaceError } from "@eta/places";
+import { PathRules, PlaceError } from "@eta/places";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { Agents, type AgentSnapshot } from "./agents";
@@ -87,7 +88,12 @@ import {
 } from "./sessions";
 import { machineInSentence } from "./sessions/failure";
 import { exportVoyage } from "./sessions/voyage";
-import { chatType, isSoloChat, leaderOf } from "./conversations/scope";
+import {
+  chatType,
+  isSoloChat,
+  leaderOf,
+  ownsContext,
+} from "./conversations/scope";
 import { structuredRequest } from "./sessions/structured";
 import { Settings } from "./settings";
 import type { SshHosts } from "./ssh/hosts";
@@ -224,7 +230,7 @@ function agentFields(args: Args, whole: boolean): Partial<AgentFields> {
     ...(persona === undefined ? {} : { persona }),
     ...(runtime === undefined
       ? {}
-      : { runtime: runtime as Exclude<AgentFields["runtime"], undefined> }),
+      : { runtime: runtime as AgentFields["runtime"] }),
     ...(model === undefined ? {} : { model }),
     ...(level === undefined
       ? {}
@@ -1389,17 +1395,14 @@ export function registerProduct(deps: ProductDeps): Product {
     op(wire, "projects", "update", (args) => {
       const id = args.string("projectId");
       const before = projects.require(id);
-      const name = args.optionalString("name");
-      const description = args.optionalString("description");
-      const archived = args.optionalBoolean("archived");
-      const shareReports = args.optionalBoolean("shareReports");
-      const rustAcceleration = args.optionalString("rustAcceleration");
       const project = projects.update(id, {
-        ...(name !== undefined ? { name } : {}),
-        ...(description !== undefined ? { description } : {}),
-        ...(archived !== undefined ? { archived } : {}),
-        ...(shareReports !== undefined ? { shareReports } : {}),
-        ...(rustAcceleration !== undefined ? { rustAcceleration } : {}),
+        name: args.optionalString("name"),
+        description: args.optionalString("description"),
+        archived: args.optionalBoolean("archived"),
+        shareReports: args.optionalBoolean("shareReports"),
+        rustAcceleration: args.optionalString("rustAcceleration") as
+          | RustAccelerationMode
+          | undefined,
       });
       // Turned on: what was reported before is not news. Turned off, nothing more is told, and
       // what agents were already told is not taken back (`tasks/shared-reports.ts`).
@@ -1848,14 +1851,11 @@ export function registerProduct(deps: ProductDeps): Product {
           chosen.map((one) => one.id),
         );
       }
-      const name = args.optionalString("name");
-      const goal = args.optionalString("goal");
-      const decided = args.optionalString("decided");
       const record = engine.conversations.update(id, {
-        ...(name !== undefined ? { name } : {}),
-        ...(goal !== undefined ? { goal } : {}),
-        ...(decided !== undefined ? { decided } : {}),
-        ...(archived !== undefined ? { archived } : {}),
+        name: args.optionalString("name"),
+        goal: args.optionalString("goal"),
+        decided: args.optionalString("decided"),
+        archived,
       });
       moved([id]);
       wire.pushNow("channels");
@@ -2257,8 +2257,6 @@ export function registerProduct(deps: ProductDeps): Product {
         const beforeSeq = args.optionalInteger("beforeSeq");
         const afterSeq = args.optionalInteger("afterSeq");
         const aroundMessageId = args.optionalString("aroundMessageId");
-        const includeProcess = args.optionalBoolean("includeProcess");
-        const limit = args.optionalInteger("limit");
         if (
           [beforeSeq, afterSeq, aroundMessageId].filter(
             (value) => value !== undefined,
@@ -2266,11 +2264,11 @@ export function registerProduct(deps: ProductDeps): Product {
         )
           throw new Refusal("bad_args", "Choose one history cursor");
         return views.history(id, {
-          ...(beforeSeq !== undefined ? { beforeSeq } : {}),
-          ...(afterSeq !== undefined ? { afterSeq } : {}),
-          ...(aroundMessageId !== undefined ? { aroundMessageId } : {}),
-          ...(includeProcess !== undefined ? { includeProcess } : {}),
-          ...(limit !== undefined ? { limit } : {}),
+          beforeSeq,
+          afterSeq,
+          aroundMessageId,
+          includeProcess: args.optionalBoolean("includeProcess"),
+          limit: args.optionalInteger("limit"),
         });
       },
       { unordered: true },
@@ -2604,11 +2602,10 @@ export function registerProduct(deps: ProductDeps): Product {
     }),
     op(wire, "sessions", "setGoal", async (args) => {
       const budget = args.optionalInteger("tokenBudget");
-      const status = args.optionalString("status");
       return {
         set: await sessions.setGoal(sessionOf(args).id, {
           objective: args.string("objective"),
-          ...(status !== undefined ? { status } : {}),
+          status: args.optionalString("status"),
           ...(budget === undefined ? {} : { tokenBudget: budget }),
         }),
       };

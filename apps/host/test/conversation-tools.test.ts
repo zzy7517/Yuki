@@ -714,11 +714,7 @@ describe("the tools of a chat session", () => {
       {
         ...deps,
         assigneeFits(conversationId, agentId, parentId) {
-          fitsCalls.push(
-            parentId === undefined
-              ? { conversationId, agentId }
-              : { conversationId, agentId, parentId },
-          );
+          fitsCalls.push({ conversationId, agentId, parentId });
           if (parentId === parent.id && agentId === "lin")
             throw new Error("Lin runs on gpu-box, not the parent's machine");
         },

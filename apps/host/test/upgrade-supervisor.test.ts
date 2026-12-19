@@ -243,7 +243,7 @@ const version = async (port: number): Promise<{ commit: string }> =>
   };
 
 /** The second host's port, when it is not the first's. */
-async function nextPort(was: number): Promise<number> {
+async function nextPort(run: Run, was: number): Promise<number> {
   for (const end = Date.now() + 60_000; (await up(was)) !== 200; ) {
     if (Date.now() > end) throw new Error("the host did not come up again");
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -313,7 +313,7 @@ describe("an update through the supervisor", () => {
     const end = await settled(run);
     expect(end).toMatchObject({ id, state: "done", from: first, to: second });
     // The new host, on the port the old one had.
-    const now = await nextPort(was);
+    const now = await nextPort(run, was);
     expect(now).toBe(was);
     expect(await up(now)).toBe(200);
     expect(await version(now)).toEqual({
@@ -377,7 +377,7 @@ describe("an update through the supervisor", () => {
     expect(end).toMatchObject({ id, state: "rolled-back", from: first });
     expect(end.failedPhase).toBe("restarting");
     expect(end.error).toContain("did not hold");
-    const now = await nextPort(was);
+    const now = await nextPort(run, was);
     expect(now).toBe(was);
     expect(await version(now)).toEqual({
       name: "yuki",
@@ -441,7 +441,7 @@ describe("an update through the supervisor", () => {
     expect(end.log.join("\n")).not.toContain("ending it");
     // The host that was not asked for is gone before anything is put back: the old one has the
     // port, and the database from before the update, whole.
-    const now = await nextPort(was);
+    const now = await nextPort(run, was);
     expect(await version(now)).toEqual({
       name: "yuki",
       version: "0.1.0",
@@ -503,7 +503,7 @@ describe("an update through the supervisor", () => {
     const end = await settled(run);
     expect(end.state).toBe("rolled-back");
     expect(end.error).toContain("it ended as it was checked");
-    const now = await nextPort(was);
+    const now = await nextPort(run, was);
     expect(await version(now)).toEqual({
       name: "yuki",
       version: "0.1.0",

@@ -125,6 +125,14 @@ async function place(world: World, name = "Ada") {
   return { agent, dir, project, conversation };
 }
 
+/** Two directories on this machine, as projects: `web` and `api`, in that order. */
+async function twoProjects(
+  world: World,
+): Promise<[ProjectView | undefined, ProjectView | undefined]> {
+  const made = await threeProjects(world);
+  return [made[0], made[1]];
+}
+
 /** Three directories on this machine, as projects: `web`, `api` and `other`. */
 async function threeProjects(
   world: World,

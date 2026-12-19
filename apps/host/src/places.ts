@@ -175,26 +175,20 @@ export class Places {
         async (args) => {
           const listing = await this.#asked<PlaceListing>(args, () => {
             const files = args.optionalBoolean("files") === true;
-            const path = args.optionalString("path");
-            return {
-              op: "list",
-              ...(path !== undefined ? { path } : {}),
-              files,
-            };
+            return { op: "list", path: args.optionalString("path"), files };
           });
           return this.#listed(listing, this.#named(args));
         },
         { unordered: true },
       ),
       op(this.#wire, "places", "search", async (args) => {
-        const found = await this.#asked<PlaceSearchResult>(args, () => {
-          const limit = args.optionalInteger("limit");
-          return {
-            op: "search",
-            query: args.string("query"),
-            ...(limit !== undefined ? { limit } : {}),
-          };
-        });
+        const found = await this.#asked<PlaceSearchResult>(args, () => ({
+          op: "search",
+          query: args.string("query"),
+          ...(args.optionalInteger("limit") === undefined
+            ? {}
+            : { limit: args.optionalInteger("limit") }),
+        }));
         return this.#found(found, this.#named(args));
       }),
       op(this.#wire, "places", "mkdir", (args) =>

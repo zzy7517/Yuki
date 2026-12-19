@@ -23,6 +23,7 @@ import type {
   WorkspaceChangeKind,
   WorkspaceChangeView,
   WorkspaceDiffHunk,
+  WorkspaceDiffLine,
   WorkspaceDiffView,
   WorkspaceStatusView,
 } from "@eta/client-contracts";

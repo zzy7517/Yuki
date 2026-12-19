@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { STANDING_SAID, standingOf } from "../src/tasks/standing";
+import { until } from "./client";
 import { toolsOf } from "./tools";
 import { World, registryOf, runtimeOf } from "./world";
 
@@ -510,7 +511,7 @@ describe("a Leader's view of the project's tasks", () => {
         `- #${staged.parent.number} \\[todo\\] .* — does not run itself: its status is its subtasks' — subtasks 0/3 done — `,
       ),
     );
-    for (const _child of staged.children)
+    for (const one of staged.children)
       expect(all).toContain(`subtask of #${staged.parent.number}`);
     // One made on the project's page and said in a free chat is the project's, and says where.
     const linked = all

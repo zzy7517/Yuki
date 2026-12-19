@@ -312,10 +312,7 @@ export class OAuth {
         });
       });
       server.listen(0, "127.0.0.1", () => {
-        if (settled) {
-          server.close();
-          return;
-        }
+        if (settled) return server.close();
         settled = true;
         const { port } = server.address() as AddressInfo;
         const timer = setTimeout(() => server.close(), WAIT_MS);

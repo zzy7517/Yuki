@@ -731,7 +731,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         : undefined;
     return {
       objective: text(options, "objective"),
-      ...(status === undefined ? {} : { status }),
+      ...(status === undefined
+        ? {}
+        : { status: status as GoalSetOptions["status"] }),
       ...(tokenBudget === undefined ? {} : { tokenBudget }),
     };
   };

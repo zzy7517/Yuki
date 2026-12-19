@@ -2727,8 +2727,7 @@ function routeKey(route: SshWay): string {
     };
     let unknown = false;
     // One pass, as OpenSSH expands: what a token became is not read again.
-    const expanded = raw.replace(/%(.)/g, (token: string) => {
-      const name = token.slice(1);
+    const expanded = raw.replace(/%(.)/g, (token: string, name: string) => {
       if (Object.hasOwn(tokens, name)) return tokens[name]!;
       unknown = true;
       return "";

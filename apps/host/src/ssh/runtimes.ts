@@ -78,6 +78,7 @@ import {
   type RuntimeBrand,
   type RuntimePlatform,
   type Session,
+  type SessionCapabilities,
   type SessionCapabilityDeclaration,
   type SessionOptions,
   type SessionResources,
@@ -154,14 +155,10 @@ function rebuildRemoteError(error: RemoteRefusal): Error {
           native: {},
         },
       );
-    case "runtime_failure": {
-      const status = data.status;
-      return new RuntimeFailureError(
-        data.failure as never,
-        error.message,
-        typeof status === "number" ? { status } : {},
-      );
-    }
+    case "runtime_failure":
+      return new RuntimeFailureError(data.failure as never, error.message, {
+        status: data.status as number | undefined,
+      });
     case "model_confirmation":
       return new ModelConfirmationError(error.message, {
         requested: String(data.requested),
@@ -582,46 +579,28 @@ export class ThinRuntime implements Runtime {
     return this.#inventory?.execution ?? null;
   }
 
-  get minVersion(): string {
-    const version = this.#inventory?.minVersion;
-    if (version !== undefined) return version;
-    // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
-    return version;
+  get minVersion(): string | undefined {
+    return this.#inventory?.minVersion;
   }
 
-  get verifiedPlatforms(): readonly RuntimePlatform[] {
-    const platforms = this.#inventory?.verifiedPlatforms;
-    if (platforms !== undefined) return platforms;
-    // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
-    return platforms;
+  get verifiedPlatforms(): readonly RuntimePlatform[] | undefined {
+    return this.#inventory?.verifiedPlatforms;
   }
 
-  get refusedSessionOptions(): Record<string, string> {
-    const options = this.#inventory?.refusedSessionOptions;
-    if (options !== undefined) return options;
-    // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
-    return options;
+  get refusedSessionOptions(): Record<string, string> | undefined {
+    return this.#inventory?.refusedSessionOptions;
   }
 
-  get resumedSessionOptions(): ResumedSessionOptions {
-    const options = this.#inventory?.resumedSessionOptions;
-    if (options !== undefined) return options;
-    // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
-    return options;
+  get resumedSessionOptions(): ResumedSessionOptions | undefined {
+    return this.#inventory?.resumedSessionOptions;
   }
 
-  get mcpToolsListChanged(): McpToolsListChanged {
-    const changed = this.#inventory?.mcpToolsListChanged;
-    if (changed !== undefined) return changed;
-    // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
-    return changed;
+  get mcpToolsListChanged(): McpToolsListChanged | undefined {
+    return this.#inventory?.mcpToolsListChanged;
   }
 
-  get manualCompaction(): ManualCompaction {
-    const compaction = this.#inventory?.manualCompaction;
-    if (compaction !== undefined) return compaction;
-    // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
-    return compaction;
+  get manualCompaction(): ManualCompaction | undefined {
+    return this.#inventory?.manualCompaction;
   }
 
   /** Pure and synchronous, as the contract asks: what the last inventory said for this runtime. */
@@ -916,10 +895,7 @@ export class RemoteRuntimes {
       return kept.inventory;
     const inventory = await this.rpc(
       "runtime.inventory",
-      {
-        runtimeId,
-        ...(options === undefined ? {} : { options }),
-      },
+      { runtimeId, options },
       120_000,
     );
     this.#inventories.set(runtimeId, { at: this.#now(), inventory });

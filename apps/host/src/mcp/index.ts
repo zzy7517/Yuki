@@ -107,22 +107,6 @@ function draftOf(args: Args, creating: boolean): McpDraft {
     args.raw("disabledTools") === undefined
       ? undefined
       : args.strings("disabledTools");
-  const command =
-    args.raw("command") === undefined
-      ? undefined
-      : args.nullableString("command");
-  const listed =
-    args.raw("args") === undefined ? undefined : args.strings("args");
-  const url =
-    args.raw("url") === undefined ? undefined : args.nullableString("url");
-  const enabled =
-    args.raw("enabled") === undefined
-      ? undefined
-      : args.optionalBoolean("enabled");
-  const direct =
-    args.raw("direct") === undefined
-      ? undefined
-      : args.optionalBoolean("direct");
   // A line, or `null` to clear it; left out, it stays as it was.
   const said = args.raw("about");
   if (said !== undefined && said !== null && typeof said !== "string")
@@ -131,14 +115,22 @@ function draftOf(args: Args, creating: boolean): McpDraft {
   return {
     ...(name === undefined ? {} : { name }),
     ...(transport === undefined ? {} : { transport }),
-    ...(command === undefined ? {} : { command }),
-    ...(listed === undefined ? {} : { args: listed }),
+    ...(args.raw("command") === undefined
+      ? {}
+      : { command: args.nullableString("command") }),
+    ...(args.raw("args") === undefined ? {} : { args: args.strings("args") }),
     ...(env === undefined ? {} : { env }),
-    ...(url === undefined ? {} : { url }),
+    ...(args.raw("url") === undefined
+      ? {}
+      : { url: args.nullableString("url") }),
     ...(headers === undefined ? {} : { headers }),
     ...(agents === undefined ? {} : { agents }),
-    ...(enabled === undefined ? {} : { enabled }),
-    ...(direct === undefined ? {} : { direct }),
+    ...(args.raw("enabled") === undefined
+      ? {}
+      : { enabled: args.optionalBoolean("enabled") }),
+    ...(args.raw("direct") === undefined
+      ? {}
+      : { direct: args.optionalBoolean("direct") }),
     ...(disabled === undefined ? {} : { disabledTools: disabled }),
     ...(about === undefined ? {} : { about }),
   };

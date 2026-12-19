@@ -14,6 +14,7 @@
  * The model is a script; what it is told and what its tools answer are read from the host.
  */
 import type {
+  ConversationResults,
   ConversationSummary,
   ProjectResults,
 } from "@eta/client-contracts";
@@ -508,7 +509,7 @@ describe("a context across directories", () => {
       taskRuns: false,
     });
     const ada = await world.agent("Ada");
-    const { project, other, b, aId, bIdOfP } = await two(world, ada.id);
+    const { project, other, a, b, aId, bIdOfP } = await two(world, ada.id);
     const wide = await topic(world, project.id, "Wide", [aId, bIdOfP]);
     const one = await world.send({
       conversationId: wide.id,

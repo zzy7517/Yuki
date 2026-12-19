@@ -135,7 +135,7 @@ export class Views {
         : undefined;
     return {
       // An execution chat is the task's, opened through the task: no kind for the chat list.
-      ...(type === "task" ? {} : { type }),
+      type: type === "task" ? undefined : type,
       isMain: inProject && conversation.main,
       ...(conversation.directAgentId && leaderId
         ? { directAgentId: leaderId }

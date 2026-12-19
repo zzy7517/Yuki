@@ -38,7 +38,6 @@ import {
   type DeliverResult,
   type Event,
   type GoalSetOptions,
-  type GoalStatus,
   type InputImage,
   type InputOptions,
   type InputOrigin,
@@ -48,6 +47,7 @@ import {
   type Session,
   type SessionOptions,
   type SessionUsage,
+  type TokenTotals,
   type TurnOutcome,
   type UserQuestionAnswer,
 } from "@botiverse/oar";
@@ -93,6 +93,7 @@ import { restored, SessionContext, type ContextSaved } from "./context";
 import {
   type ChargedBaseline,
   type UsageDelta,
+  emptyUsage,
   Fold,
   parseChargedBaseline,
   type RunEnd,
@@ -638,12 +639,8 @@ export class Live {
     taskRunId: string | null,
   ) => void;
   readonly #onChange: (live: Live) => void;
-  readonly #onEnd:
-    | ((live: Live, turn: Turn, end: RunEnd) => Promise<void>)
-    | undefined;
-  readonly #onSpan:
-    | ((thread: string, span: string, run: string) => void)
-    | undefined;
+  readonly #onEnd?: (live: Live, turn: Turn, end: RunEnd) => Promise<void>;
+  readonly #onSpan?: (thread: string, span: string, run: string) => void;
   readonly #replayedUsage: number;
   readonly #spans = new Set<string>();
   readonly #onIdle: (live: Live) => void;
@@ -1803,22 +1800,6 @@ interface SessionHistory {
 }
 
 /**
- * Known goal statuses, plus any other non-empty native status. `GoalStatus` keeps those
- * other statuses visible; omission is only for a blank one.
- */
-function isGoalStatus(value: string): value is GoalStatus {
-  return (
-    value === "active" ||
-    value === "paused" ||
-    value === "blocked" ||
-    value === "usageLimited" ||
-    value === "budgetLimited" ||
-    value === "complete" ||
-    value !== ""
-  );
-}
-
-/**
  * The sessions the host keeps, and the runtime sessions it has open.
  */
 export class Sessions {
@@ -2022,10 +2003,9 @@ export class Sessions {
       // On an SSH machine the host's tools cross as a stdio server the machine starts
       // (`ssh/runtimes.ts`): a runtime that takes those, and no credentials with them, is given
       // them all the same.
-      if (machine === null) return refused;
-      const cleared = { ...refused };
-      delete cleared.mcpServerCredentials;
-      return cleared;
+      return machine === null
+        ? refused
+        : { ...refused, mcpServerCredentials: undefined };
     } catch {
       return {};
     }
@@ -2840,7 +2820,6 @@ export class Sessions {
         projectId: record.projectId,
         ...turn,
       });
-    return;
   }
 
   /**
@@ -3132,11 +3111,7 @@ export class Sessions {
     const goal = this.#live.get(recordId)?.session.goal;
     const objective = options.objective.trim();
     if (goal === undefined || objective === "") return false;
-    const trimmed = options.status?.trim();
-    const status =
-      trimmed !== undefined && trimmed !== "" && isGoalStatus(trimmed)
-        ? trimmed
-        : undefined;
+    const status = options.status?.trim();
     const budget = options.tokenBudget;
     const tokenBudget =
       typeof budget === "number" && Number.isInteger(budget) && budget > 0
@@ -3144,7 +3119,9 @@ export class Sessions {
         : undefined;
     const asked: GoalSetOptions = {
       objective,
-      ...(status === undefined ? {} : { status }),
+      ...(status === undefined || status === ""
+        ? {}
+        : { status: status as GoalSetOptions["status"] }),
       ...(tokenBudget === undefined ? {} : { tokenBudget }),
     };
     try {
