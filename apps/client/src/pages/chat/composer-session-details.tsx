@@ -1,4 +1,5 @@
-import { signal, View } from "nsh";
+import { effect, signal, View, windowSize } from "nsh";
+import { HoverCard } from "nsh/base";
 import {
   Button,
   colors,
@@ -7,15 +8,23 @@ import {
   row,
   SmoothScroll,
 } from "../../components";
-import { control, icon, space, weight } from "../../components/tokens";
+import type { EtaEditorHandle } from "../../components/eta-editor/editor";
+import { motion } from "../../components/motion";
+import { control, icon, shadow, space, weight } from "../../components/tokens";
 import { corner, Skin } from "../../components/window-style";
 import { uiText } from "../../i18n";
 import { useHost } from "../../services/host";
+import { createDismissable } from "../../ui/behaviors";
+import { dialogWidth } from "../../ui/dialog";
 import { AgentTree } from "./children";
 import { AgentPlan } from "./member-steps";
 import { changeGoal, goalDetail } from "./native-goal";
-import type { SessionDetails, SessionDetailKind } from "./session-details";
-import { TokenBreakdown } from "./token-meter";
+import type {
+  SessionDetails,
+  SessionDetailKind,
+  SessionPillKind,
+} from "./session-details";
+import { TokenBreakdown, TokenMeter } from "./token-meter";
 
 const trayMaxHeight = 200;
 const usageMaxHeight = 272;
@@ -26,11 +35,67 @@ const icons = {
   usage: "database",
 } as const;
 
+/** Hovering over usage must not collapse an open steps, subagents or goal tray. */
+export function ComposerUsageCard(props: {
+  details: SessionDetails;
+  editor?: EtaEditorHandle;
+  narrow: boolean;
+}) {
+  const open = signal(false);
+  const close = () => open.set(false);
+  effect(() => {
+    props.details.agentId();
+    props.details.session();
+    close();
+  });
+
+  function UsageTray() {
+    createDismissable({ onDismiss: close });
+    return (
+      <ComposerSessionTray
+        details={props.details}
+        kind="usage"
+        archived={false}
+        onClose={close}
+      />
+    );
+  }
+
+  return (
+    <HoverCard
+      open={open()}
+      placement="top"
+      offset={space[4]}
+      openDelay={motion.menuIn}
+      margin={space[8]}
+      popupStyle={{
+        width: Math.min(dialogWidth.md, windowSize().width - space[16]),
+        boxShadow: shadow().popover,
+      }}
+      onOpenChange={(event) => {
+        // TokenMeter handles touch and keyboard activation once.
+        if (event.reason !== "triggerPress") open.set(event.open);
+      }}
+      trigger={
+        <TokenMeter
+          details={props.details}
+          editor={props.editor}
+          active={open()}
+          narrow={props.narrow}
+          onToggle={() => open.set(!open())}
+        />
+      }
+    >
+      <UsageTray />
+    </HoverCard>
+  );
+}
+
 export function ComposerSessionPills(props: {
   details: SessionDetails;
-  active: SessionDetailKind | null;
+  active: SessionPillKind | null;
   narrow: boolean;
-  onToggle: (kind: SessionDetailKind) => void;
+  onToggle: (kind: SessionPillKind) => void;
 }) {
   const kinds = ["steps", "subagents", "goal"] as const;
   return (

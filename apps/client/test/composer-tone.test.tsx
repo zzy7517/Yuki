@@ -242,11 +242,11 @@ test("context sources are requested explicitly and can be filtered without mixin
     width: 1100,
     height: 820,
     locale: "en-US",
-    platform: "web",
+    platform: "macos",
     urlScheme: "eta://fixture/details",
   });
   await app.waitFor("id:composer-token-meter");
-  await app.press("id:composer-token-meter");
+  await app.hover("id:composer-metric-context");
   await app.waitFor("id:composer-tray-usage");
   expect(app.texts().join("")).not.toContain("sessions.breakdown");
   await app.press("label:Context sources");
@@ -273,7 +273,7 @@ test("unavailable context sources retain the live reading and totals", async () 
     width: 390,
     height: 844,
     locale: "en-US",
-    platform: "web",
+    platform: "ios",
     urlScheme: "eta://fixture/details-empty",
   });
   await app.waitFor("id:composer-token-meter");
@@ -282,4 +282,70 @@ test("unavailable context sources retain the live reading and totals", async () 
   await app.waitFor("text:No source details from this session");
   expect(app.texts()).toContain("114,200,000 tokens");
   expect(app.shows("id:context-sources")).toBe(false);
+});
+
+test("hovering usage or context opens one interactive tray without moving the editor", async () => {
+  const app = await open(fixture, {
+    width: 1280,
+    height: 820,
+    locale: "en-US",
+    platform: "macos",
+    urlScheme: "eta://fixture/details",
+  });
+  const tray = "id:composer-tray-usage";
+  await app.waitFor("id:composer-token-meter");
+  await app.press("label:Steps 1/2");
+  await app.waitFor("id:composer-tray-steps");
+  const before = app.layout(input);
+  await app.hover("id:composer-metric-usage");
+  await app.waitFor(tray);
+  await app.wait(700);
+  expect(app.texts().join("")).not.toContain("in 2,100,000 · out 180,000");
+  expect(app.shows("id:composer-tray-steps")).toBe(true);
+  expect(app.layout(input)).toEqual(before);
+  expect(app.texts()).toContain("114,200,000 tokens");
+  await app.press("id:composer-token-meter");
+  expect(app.count(tray)).toBe(1);
+  await app.hover("label:Context sources");
+  await app.wait(600);
+  expect(app.texts().join("")).not.toContain("sessions.breakdown");
+  await app.press("label:Context sources");
+  await app.waitFor("id:context-sources");
+  await app.hover("label:Switch chat");
+  await app.waitUntil(() => !app.shows(tray));
+
+  await app.hover("id:composer-metric-context");
+  await app.waitFor(tray);
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => !app.shows(tray));
+  await app.press("id:composer-token-meter");
+  expect(app.shows(tray)).toBe(false);
+});
+
+test("touch toggles the same usage tray and switching chats clears it", async () => {
+  const app = await open(fixture, {
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    platform: "ios",
+    urlScheme: "eta://fixture/idle",
+  });
+  const meter = "id:composer-token-meter";
+  const tray = "id:composer-tray-usage";
+  await app.waitFor(meter);
+  await app.press(meter);
+  await app.waitFor(tray);
+  const box = app.layout(tray)!;
+  expect(box.x).toBeGreaterThanOrEqual(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(390);
+  await app.press(meter);
+  expect(app.shows(tray)).toBe(false);
+  await app.press(meter);
+  await app.waitFor(tray);
+  await app.press("label:Switch chat");
+  await app.waitFor("id:composer-metric-context >> text:12%");
+  expect(app.shows(tray)).toBe(false);
+  await app.press(meter);
+  await app.waitFor(tray);
+  expect(app.texts()).not.toContain("114,200,000 tokens");
 });

@@ -3,15 +3,18 @@ import { MAX_ATTACHMENTS } from "@eta/client-contracts";
 import { type JSX, View } from "nsh";
 import { Button, colors, Label, row } from "../../components";
 import { hint } from "../../components/controls";
+import type { EtaEditorHandle } from "../../components/eta-editor/editor";
 import { mix } from "../../components/palettes";
 import { RollingNumber } from "../../components/rolling-number";
 import { control, icon, radius, space, weight } from "../../components/tokens";
 import { corner, Skin } from "../../components/window-style";
 import { uiText } from "../../i18n";
 import { followSession, useHost } from "../../services/host";
-import { ComposerSessionPills } from "./composer-session-details";
-import type { SessionDetailKind, SessionDetails } from "./session-details";
-import { TokenMeter } from "./token-meter";
+import {
+  ComposerSessionPills,
+  ComposerUsageCard,
+} from "./composer-session-details";
+import type { SessionPillKind, SessionDetails } from "./session-details";
 
 /** Individual files keep their retry and remove controls in the editor. */
 export function AttachmentSummary(props: {
@@ -205,10 +208,11 @@ export function PromptComposerActions(props: {
 /** Secondary telemetry and controls for the current session. */
 export function ComposerStatusBar(props: {
   details: SessionDetails;
+  editor?: EtaEditorHandle;
   rateSessionId?: string | undefined;
   narrow: boolean;
-  expandedDetail: SessionDetailKind | null;
-  onToggleDetail: (kind: SessionDetailKind) => void;
+  expandedDetail: SessionPillKind | null;
+  onToggleDetail: (kind: SessionPillKind) => void;
 }) {
   const details = props.details;
   const host = useHost();
@@ -310,11 +314,10 @@ export function ComposerStatusBar(props: {
           }}
         </If>
         <If when={details.available("usage")}>
-          <TokenMeter
+          <ComposerUsageCard
             details={details}
-            active={props.expandedDetail === "usage"}
+            editor={props.editor}
             narrow={props.narrow}
-            onToggle={() => props.onToggleDetail("usage")}
           />
         </If>
         <ComposerSessionPills
