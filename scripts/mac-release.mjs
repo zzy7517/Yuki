@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// Build a release locally on a Mac. Only the notarization submission goes to
-// Apple. Publishing a feed is a separate operation, never part of this command.
+// Build on a Mac locally or in CI. Publishing the result is a separate step.
 import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
@@ -16,43 +15,10 @@ import {
 import { join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { RELEASES, VERSION, installArchiveToCache } from "./nsh.mjs";
+import { releaseConfig } from "./mac-release-config.mjs";
 import { writeAssets } from "./client-assets.mjs";
 
 const root = resolve(import.meta.dirname, "..");
-
-export function releaseConfig({ version, build, feed, publicKey, commit }) {
-  if (
-    !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version) ||
-    !Number.isSafeInteger(build) ||
-    build < 1 ||
-    build > 2147483647 ||
-    !/^[0-9a-f]{40}$/.test(commit)
-  )
-    throw new Error("Expected a stable version, positive build and Git commit");
-  const base = new URL(feed);
-  if (
-    base.protocol !== "https:" ||
-    base.username ||
-    base.password ||
-    base.search ||
-    base.hash ||
-    !publicKey.trim()
-  )
-    throw new Error(
-      "Expected an HTTPS feed directory and an update public key",
-    );
-  const directory = base.href.replace(/\/+$/, "");
-  const tag = `v${version}-${commit}`;
-  return {
-    tag,
-    assets: `${directory}/${tag}`,
-    config: {
-      version,
-      build,
-      updater: { url: `${directory}/latest.json`, publicKey: publicKey.trim() },
-    },
-  };
-}
 
 function run(command, ...args) {
   execFileSync(command, args, {
@@ -69,7 +35,7 @@ function universalTools(dir) {
   const runner = join("macos", "nsh-macos-app");
   const bins = {};
   const inputs = ["arm64", "x64"].map((arch) => {
-    const release = RELEASES["darwin-" + arch];
+    const release = RELEASES[`darwin-${arch}`];
     const archivePath = join(dir, release.archive);
     run(
       "curl",
@@ -100,7 +66,9 @@ function universalTools(dir) {
 
 function required(name) {
   const value = process.env[name]?.trim();
-  if (!value) throw new Error(`Missing ${name}`);
+  if (!value) {
+    throw new Error(`Missing ${name}`);
+  }
   return value;
 }
 
@@ -126,31 +94,39 @@ export async function stage(dir, commit, config) {
 }
 
 async function main() {
-  if (process.platform !== "darwin")
+  if (process.platform !== "darwin") {
     throw new Error("Build and notarize on a Mac");
+  }
   const git = (...args) =>
     execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
-  if (git("status", "--porcelain"))
+  if (git("status", "--porcelain")) {
     throw new Error("Use a clean release checkout");
+  }
   const commit = git("rev-parse", "HEAD");
   const key = realpathSync(required("YUKI_MAC_KEY"));
-  if (key.startsWith(root + sep))
+  if (key.startsWith(root + sep)) {
     throw new Error("Keep the signing key outside the checkout");
-  if (!key.endsWith(".secret"))
+  }
+  if (!key.endsWith(".secret")) {
     throw new Error("Use the .secret file from nsh keygen");
-  const publicKey = readFileSync(key.slice(0, -7) + ".pub", "utf8").trim();
-  if (publicKey === readFileSync(key, "utf8").trim())
+  }
+  const publicKey = readFileSync(`${key.slice(0, -7)}.pub`, "utf8").trim();
+  if (publicKey === readFileSync(key, "utf8").trim()) {
     throw new Error("The public and private keys must be different");
-  const identity = required("YUKI_MAC_IDENTITY");
-  if (!identity.startsWith("Developer ID Application: "))
+  }
+  const smoke = process.argv[4] === "--smoke";
+  const identity = smoke ? undefined : required("YUKI_MAC_IDENTITY");
+  if (identity && !identity.startsWith("Developer ID Application: ")) {
     throw new Error("Use a Developer ID Application identity");
-  const profile = required("YUKI_MAC_NOTARY_PROFILE");
+  }
+  const profile = smoke ? undefined : required("YUKI_MAC_NOTARY_PROFILE");
   const version = process.argv[2];
   const { tag, assets, config } = releaseConfig({
     version,
     build: Number(process.argv[3]),
     commit,
-    feed: required("YUKI_MAC_FEED"),
+    feed: process.env.YUKI_MAC_FEED,
+    repository: process.env.YUKI_MAC_RELEASE_REPO,
     publicKey,
   });
   const out = join(root, "apps/client/dist-macos");
@@ -168,8 +144,7 @@ async function main() {
       "macos",
       "--arch",
       "universal",
-      "--sign",
-      identity,
+      ...(identity ? ["--sign", identity] : []),
       "--out",
       build,
     );
@@ -180,19 +155,24 @@ async function main() {
       "arm64",
       "x86_64",
     );
-    const zip = join(dir, "Yuki.zip");
-    run("ditto", "-c", "-k", "--keepParent", bundle, zip);
-    run(
-      "xcrun",
-      "notarytool",
-      "submit",
-      zip,
-      "--keychain-profile",
-      profile,
-      "--wait",
-    );
-    run("xcrun", "stapler", "staple", bundle);
-    run("xcrun", "stapler", "validate", bundle);
+    if (profile) {
+      const zip = join(dir, "Yuki.zip");
+      run("ditto", "-c", "-k", "--keepParent", bundle, zip);
+      run(
+        "xcrun",
+        "notarytool",
+        "submit",
+        zip,
+        "--keychain-profile",
+        profile,
+        ...(process.env.YUKI_MAC_KEYCHAIN
+          ? ["--keychain", process.env.YUKI_MAC_KEYCHAIN]
+          : []),
+        "--wait",
+      );
+      run("xcrun", "stapler", "staple", bundle);
+      run("xcrun", "stapler", "validate", bundle);
+    }
     run("codesign", "--verify", "--deep", "--strict", bundle);
     // nsh made archives before stapling. Only ship the stapled bytes.
     const dist = join(dir, "feed");
@@ -214,8 +194,23 @@ async function main() {
       dist,
       ...archives,
     );
-    if (git("rev-parse", "HEAD") !== commit || git("status", "--porcelain"))
+    if (git("rev-parse", "HEAD") !== commit || git("status", "--porcelain")) {
       throw new Error("Checkout changed while packaging");
+    }
+    if (config.updater.github) {
+      run(
+        "ditto",
+        "-c",
+        "-k",
+        "--keepParent",
+        bundle,
+        join(dist, `Yuki-${version}-universal.zip`),
+      );
+    }
+    if (smoke) {
+      console.log("Test package verified. Discarding the ad hoc build.");
+      return;
+    }
     renameSync(dist, join(out, tag));
     console.log(`Signed feed ready at ${join(out, tag)}`);
   } finally {
@@ -223,5 +218,9 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
   await main();
+}

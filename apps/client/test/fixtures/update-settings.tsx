@@ -166,9 +166,13 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
                 await new Promise((resolve) => setTimeout(resolve, 4000));
               if (mac === "signature") throw new Error("Invalid signature");
               if (mac === "current") return null;
+              const base =
+                mac === "both"
+                  ? "https://github.com/example/yuki-downloads/releases/download"
+                  : "https://fixture.invalid";
               return {
                 version: "1.2.0",
-                url: `https://fixture.invalid/v1.2.0-${mac === "bad-tag" ? "dev" : second}/Yuki-1.2.0-macos-aarch64.tar.gz`,
+                url: `${base}/v1.2.0-${mac === "bad-tag" ? "dev" : second}/Yuki-1.2.0-macos-aarch64.tar.gz`,
                 canInstall: mac !== "readonly",
                 shell: false,
               };

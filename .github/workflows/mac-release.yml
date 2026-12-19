@@ -1,0 +1,108 @@
+name: Mac release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: App version (e.g. 1.2.0)
+        required: true
+        type: string
+      build:
+        description: Increasing build number
+        required: true
+        type: string
+      publish:
+        description: Sign, notarize and publish publicly to GitHub Releases
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-release
+  cancel-in-progress: false
+
+jobs:
+  mac:
+    if: github.ref == 'refs/heads/main'
+    environment: mac-release
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ inputs.version }}
+      BUILD: ${{ inputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - name: Check the release tools
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          node --test scripts/mac-*.test.mjs
+
+      - name: Test universal packaging with a disposable key
+        if: ${{ !inputs.publish }}
+        env:
+          YUKI_MAC_RELEASE_REPO: example/yuki-downloads
+          YUKI_MAC_KEY: ${{ runner.temp }}/test.secret
+        run: |
+          node scripts/nsh.mjs keygen "$RUNNER_TEMP/test"
+          node scripts/mac-release.mjs "$VERSION" "$BUILD" --smoke
+
+      - name: Prepare a temporary signing keychain
+        if: inputs.publish
+        env:
+          CERTIFICATE: ${{ secrets.MAC_CERTIFICATE_P12_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          UPDATE_SECRET: ${{ secrets.YUKI_MAC_UPDATE_SECRET }}
+          UPDATE_PUBLIC: ${{ vars.YUKI_MAC_UPDATE_PUBLIC }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keychain="$RUNNER_TEMP/yuki.keychain-db"
+          password="$(openssl rand -hex 32)"
+          printf '%s' "$CERTIFICATE" | base64 -D > "$RUNNER_TEMP/yuki.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/yuki.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          xcrun notarytool store-credentials yuki --keychain "$keychain" --apple-id "$APPLE_ID" --team-id "$TEAM_ID" --password "$APPLE_PASSWORD"
+          printf '%s\n' "$UPDATE_SECRET" > "$RUNNER_TEMP/yuki.secret"
+          printf '%s\n' "$UPDATE_PUBLIC" > "$RUNNER_TEMP/yuki.pub"
+
+      - name: Build, sign and notarize
+        if: inputs.publish
+        env:
+          YUKI_MAC_KEY: ${{ runner.temp }}/yuki.secret
+          YUKI_MAC_IDENTITY: ${{ vars.YUKI_MAC_IDENTITY }}
+          YUKI_MAC_KEYCHAIN: ${{ runner.temp }}/yuki.keychain-db
+          YUKI_MAC_NOTARY_PROFILE: yuki
+          YUKI_MAC_RELEASE_REPO: ${{ vars.YUKI_MAC_RELEASE_REPO }}
+        run: node scripts/mac-release.mjs "$VERSION" "$BUILD"
+
+      - name: Remove temporary keys
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP"/{test.secret,test.pub,yuki.p12,yuki.secret,yuki.pub}
+          if [[ -f "$RUNNER_TEMP/yuki.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/yuki.keychain-db"
+          fi
+
+      - name: Publish verified assets to the public downloads repository
+        if: success() && inputs.publish
+        env:
+          YUKI_MAC_RELEASE_REPO: ${{ vars.YUKI_MAC_RELEASE_REPO }}
+          YUKI_MAC_UPDATE_PUBLIC: ${{ vars.YUKI_MAC_UPDATE_PUBLIC }}
+          YUKI_MAC_RELEASE_TOKEN: ${{ secrets.YUKI_MAC_RELEASE_TOKEN }}
+        run: node scripts/mac-publish.mjs
