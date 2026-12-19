@@ -31,8 +31,6 @@
 
 新的一页要有：职责与边界、事实来源、主要运行路径、状态转移、重要约束、现有的验证命令。跟失败和兼容有关的也写上。写下的是现在的行为，提议放在 issue 或 PR 里。
 
-来源：magpie `docs/subsystems/README.md`「Maintain a reference」。
-
 ## 说明一个 PR 的语义变更
 
 对每个受影响的子系统，写清看得见的变化：什么触发、之前怎样、之后怎样。接口、状态、兼容和失败行为有变化就写上。链到受影响的参考、实现和验证。重构若保持已写下的行为，就直说。
@@ -40,8 +38,6 @@
 例如改任务的 worktree 起点，要写明哪种输入会换分支名、本机和 SSH 主机各走哪一个实现、哪条测试覆盖这次转移。
 
 这是作者写给审阅者的说明，审阅者拿 diff 和周围的代码核对。它不是自动证明的兼容结论。
-
-来源：magpie `docs/subsystems/README.md`「Describe a PR's semantic changes」。
 
 ## 审一次改动
 
@@ -51,5 +47,3 @@
 4. 核对引用的测试或运行证据是不是在练声称的那个行为。没跑的检查要写出来。
 
 只更新文档不能证明实现。行为变化仍然要有现有的测试和运行证据。
-
-来源：magpie `docs/subsystems/README.md`「Review a change」的四步。magpie 那一步里的 plugin / built-in 归属，换成 Setsuna 的「本机还是 SSH 主机上的远端程序」。

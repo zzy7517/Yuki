@@ -28,8 +28,8 @@ jobs:
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --ignore-scripts
-      # `pnpm lint` (oxlint) is configured at oar's strength and is not in
-      # this gate yet. See docs/development.md.
+      # `pnpm lint` (oxlint) is configured and is not in this gate yet.
+      # See docs/development.md.
       - name: Commit gate
         run: pnpm run check
         env:

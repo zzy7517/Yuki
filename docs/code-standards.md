@@ -2,13 +2,9 @@
 
 这些规则来自审阅里反复要人改的地方。审阅者逐条看，对不上的就在评论里写明是哪一条。子系统的改动怎么描述、怎么审，在[子系统参考](subsystems/README.md)。
 
-条文用中文。每条保留来源仓库、文件和原文标题。例证提交号是 **magpie 的事故**，不是 Setsuna 的。
-
-来源总览：magpie `docs/code-standards.md`；TypeScript 与测试约定里标了 oar 的，来自 oar `docs/development.md`。
+条文用中文。例证提交号不是 Setsuna 的提交。
 
 ## 一次改动里有什么
-
-来源：magpie `docs/code-standards.md`「What a change contains」。
 
 | 规则                                           | 审阅者看什么                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -28,8 +24,6 @@
 
 ## 测试
 
-来源：magpie `docs/code-standards.md`「Tests」。只有 Go 才能执行的检查保留规则本意，验收命令改成 Setsuna 能跑的，不装假的 `-race`。
-
 | 规则                                               | 审阅者看什么                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 修复必须有一条撤回后会失败的测试。                 | 审阅者把旧代码放回去跑这条测试，测试必须失败。PR 说明里写它失败时说了什么。一条以某项保证为名的测试，在这项保证被人手弄破时要变红。magpie：#1318 的 `TestHistoryWriteHoldsNoWaiter` 在持有等待者时仍然通过（#1358）。10-12 `bbe8825c0` 的备忘测试在驱逐被反过来之后仍然通过（`9dd5917a4`）。10-13 `e21b1dbc1` 的测试在丢掉 `is_error` 之后仍然通过（`cc93b566e`）。                                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -39,10 +33,10 @@
 | main 上的红测试现在就是 bug。                      | 「在 origin/main 上同样失败」不是基线，「全量跑失败、单独跑通过」也不是。在原因上修好，或者单独开一个指出原因的 issue，用它自己的一次提交，然后再在上面继续发。magpie 从 10-05 到 10-07 有几十个提交越过红测试发出去。有些是真 bug：数据竞态（`a45b3e09`）、测试顺序（`bfe8bcaf`）、点击滚动自 `5d871723` 起就红着，而 `dcbae2ef`、`76d82528`、`b2345078` 从旁边越过。magpie 在把一条 Go 测试叫成偶发之前要跑 `go test -race -count=20 -run X`。Setsuna 没有 `-race`。把一条测试叫成偶发之前，用提交门同一条命令单独跑它多次（`pnpm exec vitest run <文件> -t <名字>`，客户端则是 `pnpm test:client` 里对应的那条），并写明次数。不要装一个假的竞态检测器。                                                                                                         |
 | 红的 issue 读到最后一条评论，上面的补丁先拿走。    | 在开 issue、评论或越过一条红之前，搜测试的名字并读每一条评论。「又看到了」不是在处理它，新开一张单也不是：谁把 main 上的红记下来，谁就接，或者写明谁已经接了。那里贴出的补丁先审、先移植，再考虑另写一份。magpie：#1794 在有人接之前得到了四条「又看到了」（10-12）。#2444 上 ump45nose 的补丁放了 22 小时，两个会话在评论，直到 CI 在 `f191d6423` 变红（10-17）。JoeyWu-tech 的 #3568 带着重现旧红的测试等了三天，直到 `0a7633136` 的 CI 变红、`11c427eaa` 把它移植过去（10-28）。#9893 由审阅开出、没有主人，ubuntu CI 连续三个提交变红；yishu-ziyu 一小时后贴的补丁在 `331d091c52` 移植（12-12）。                                                                                                                                                               |
 | 检查「值已经消失」时先去掉占位符。                 | 子串检查先剥掉占位符和替身，或者找一个端口、id、时间、哈希或随机名字拼不出来的值（只有字母，并且比几个字符长）。magpie：`6c099edd` 的 `"ops"` 出现在占位符的后缀里（`{{HOSTNAME_mlopsiy3}}`，`f0453192`，10-10）。11-10 一个端口、然后一个 route_id 含着 `TestSearchAPIFailureKeepsNoURL` 的 `"4410"`（`17b9b5b03`）。11-15 `TestMoreKinds` 的 `"ops"` 在编出来的用户名 `zpxopsat` 里（#4345，11-12 以「重跑就过」归档）；一个被发现会拼出它的键能重现这条红。                                                                                                                                                                                                                                                                                                      |
-| 测试不碰真机器上的活配置。                         | Setsuna 的数据目录是 `~/.yuki`，不是 `~/.config/magpie`。测试用临时目录，不读不写活的 `~/.yuki`，也不碰活的智能体配置。magpie 的条文是临时 `HOME` 加钉住的 Go 缓存，见它的 `provider-plugins.md`。Setsuna 不使用那份 Go 片段。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| 测试不碰真机器上的活配置。                         | Setsuna 的数据目录是 `~/.yuki`。测试用临时目录，不读不写活的 `~/.yuki`，也不碰活的智能体配置。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | 测试拉起的进程或计时器在测试结束时停掉。           | 测试启动的假进程、异步刷新或计时器，在测试返回之前停掉或等完，否则它会写进下一条测试的目录，或转上好几天。每条测试都会走过的那个助手，在下一条测试开始之前、也在把临时目录交回去之前，停掉或等完还在外面的东西：一个读数据目录的写，跑起来时会落在测试外面。magpie：`TestClaudeSignInByPaste` 的假进程轮询了两天（`38a0f470`）。10-11 一个比测试活得更久的 CLI 身份询问弄破了下一条（#1524）：`4ee3a76b` 只修了 `internal/gateway`，`9c377231` 经标记修了每个包，而 gateway 自己从没设过这个标记（`a349de82`）。#6761 的插件宿主（11-15）；11-27 `fakeReach` 在早先一条测试留下的探针下丢掉了 `reach.m`，在 CI 上让 `internal/agent` 恐慌（`5456743b7`）；`pageHome` 的分片写比它的测试活得久（#4390，`bcb683af5`）。                                               |
 | 路径或规则因系统而异时每个系统都要测。             | 设置目录变量（`HOME`、`XDG_*`、`APPDATA`）的测试，要在任何东西从它读路径之前设上，把代码会读的每个变量都交给沙箱，并在代码有系统开关的地方强制走到那个开关。路径或规则因系统而异的改动，除了你正在用的系统，还要在会跑到的另一个系统上跑；那个系统的机器不在时，写明，并等 CI 上对应的 job，再在那之上继续建。magpie 用 `wsl-run` 和 macOS。Setsuna 没有 `wsl-run`。CI 的提交门跑在 ubuntu 上。magpie：`ee7a9b24a`（10-11）从沙箱没设的 `XDG_DATA_HOME` 读了 Grok App 的目录（`f38f65030`）。`8472f8a096`（12-04）只拿走了 Linux 靠目录探测到的那些智能体的程序（#8993）。`32a6edd7ae`（12-05）在把文件放进 Linux 上会移动的那个目录之后才设 `XDG_CONFIG_HOME`（#9038）。                                                                                           |
-| 新增的客户端检查要跑那些扫全部客户端文件的守卫。   | `apps/client` 下新增或改了检查时，跑 `pnpm lint:client`。它扫全部客户端文件（`scripts/check-design-values.ts` 和 ast-grep，对齐 `docs/DESIGN.md`），只跑新文件会漏掉。magpie 的对应物是 CI cli job 里「GUI guards that need no browser」（nav-timeout、i18n-keys、i18n-en-no-cjk），以及 `TestGUITestPagesLoadWithAMinute`。那些事故：cli job 在 11-18 从 `cf20df721` 红到 `2acc2660e`，12-02 三次，12-09 在 `cfa7838ad6` 直到 `decf35d977`；12-11 `618218c831` 加了 `panel-routing-hover.test.cjs`，只在 Routing 文件旁边跑了它和 `go test ./internal/gui`，cli job 红到 `6b8f7e6c6b`。Setsuna 不跑那三份 i18n 守卫，也不把 `setDefaultNavigationTimeout` 写成要求。                                                                                               |
+| 新增的客户端检查要跑那些扫全部客户端文件的守卫。   | `apps/client` 下新增或改了检查时，跑 `pnpm lint:client`。它扫全部客户端文件（`scripts/check-design-values.ts` 和 ast-grep，对齐 `docs/DESIGN.md`），只跑新文件会漏掉。                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | 一台机器同时只跑一份全量套件。                     | 一份全量 `pnpm test` 或 `pnpm test:client` 要等这台机器上已经在跑的那一份。跟另一份套件并排跑出来的记录不算通过。它的红各自写明 issue，而不是「这份改动没碰的文件」。magpie：10-16 一个会话的三份套件在负载 300 到 400 上全部超时（#2557）。10-17 三份 `go test ./...` 和大约 35 个 GUI 跑者共用一台机器，一份跑的 Go 缓存被另一份在中途裁掉（#2544、#2645）。11-16 `64c426158` 在 mica 上跟另一个会话的全量套件并排跑了整个 GUI 套件，推上去时有 90 条红，只按页面点了名。                                                                                                                                                                                                                                                                                         |
 | 记录写的是已经跑完的结果。                         | 正文写的是已经结束的那次跑的结果。「推的时候还在跑」或「写下时 N 条进去了、M 条红」不是记录，里面的每条红都要有 issue。「推完再跑，结果随后写」是没有会话会守的承诺。套件没法先跑完时，跑那些画出或调用这次改动所搬动的东西的文件和包，并写明全量没跑。magpie：`ca9b5048e`（10-28）在跑还在继续时记下 531 过、5 红，而不在这五条里的 routing-model-rest 后来 20 次里 20 次红（`a8098a886`）。11-18 `97e0ecdaa` 记下 3736 条进去、127 红，只给一部分文件开了 issue，其余留给另一个会话重跑。`9b538a3f3` 的 GUI 套件（12-02）让 #4388 红了五周。12-04 的 routing 栈（`52346d8107` 到 `300aaac156`）让 group-share 和 routing-group-planbars（#8998）在每次跑上都红。`0e3c70b787`（12-04）和 `7a7a01a0c4`（12-05，「在 mote 上排队……推的时候还没完」）哪里都没写结果。 |
 | 进程全局的字节数不是一次调用的成本。               | magpie 用 `runtime.MemStats` 的 `TotalAlloc` 和 `Mallocs`，它们把每个 goroutine 和进程长大的每一笔都算进去，所以多轮里的最小值能去掉突发，去不掉稳定的成本。在一条红之后提高或改写这种上限之前，用整包运行对单独的测试运行做对比（`pprof -base`），把差出来的东西在原因上去掉。Setsuna 没有 `runtime.MemStats`，也没有 `-race`。不要用 `process.memoryUsage()` 或堆的总量当作一次调用的成本。要比就在同一次进程里对基线做差，并且用提交门同一条 `pnpm test` 跑。magpie：#8886（12-02）和 #7032 红在那份拷贝上，`internal/gui` 里 144 个活着的变量每次读 401KB；`8c00b130f5` 五次轮询的最小值（12-04）让 #7032 在 macOS CI 上一直红到 `00bf1c0852`（12-06）。                                                                                                        |
@@ -55,12 +49,10 @@
 
 一次改动只有在下面每一项都有着落时才合入或发布。写明哪些跑了、打出了什么。没跑的项写成没跑，不能省略。
 
-来源：magpie `docs/code-standards.md`「Acceptance criteria」。Go 命令已换成 Setsuna 的命令。
-
 1. **一条没有这次改动就会失败的测试。** 把旧代码放回去，跑新测试。它必须给出点名那个行为的失败。编译错误或跳过的测试不算。写明哪条测试失败、失败时说了什么。然后把改动放回来，确认测试通过。
-2. **测试不碰活的数据目录。** 根 vitest 和客户端 nsh 测试使用临时目录。不读不写活的 `~/.yuki`。magpie 的 `GOPATH` / `GOMODCACHE` / `GOCACHE` 片段不用于 Setsuna。
-3. **提交门。** 跑 `pnpm run check`。它现在包括类型检查（主机、远端程序、各个包、客户端 `nsh check`）、`dprint check`、`pnpm lint:client`、根 `pnpm test` 和 `pnpm test:client`。`pnpm lint`（`oxlint --type-aware --deny-warnings`）已按 oar 的强度装上，现有树还过不了，所以这道门先不跑它；验收里写成没跑。树清完后再接进 `pnpm run check`。详见 [development.md](development.md) 的 oxlint 一节。命令链要在失败时停住。跑整道门，不只跑你以为碰过的包：守卫测试住在改动没碰的地方。改动若结束了「代码一直当成总是真」的某件事，测试里也要搜，不只搜调用方。magpie 用 `gofmt -l`、`go vet`、`GOOS=linux` / `GOOS=windows` 和 `go test -tags nogui ./...`，那些命令不用于 Setsuna。它越过守卫的例子仍是这条的出处：10-13 的 `6fa3109ea`、`43d8a5633`、`5617281f5`、`cdb7b5ff7`；12-06 `865726e644`；12-09 `7e9e7d515a`、`7ba8026897`；12-11 `fcd590f9de`；12-13 `d7a85c7896`。Windows 专有行为要在会编译并运行那些测试的环境里跑；只做交叉编译不算。Setsuna 的 CI 提交门跑在 ubuntu 上，没有单独的 Windows 测试机。碰了 Windows 专有路径却没在 Windows 上跑，就写成没跑。
-4. **界面规则。** 改了客户端的设计值或用户可见文案时跑 `pnpm lint:client`。不要求 Playwright 双引擎，也不要求五语言。magpie 验收第 4 条「GUI tests in both engines」不搬，见下面 GUI 章。
+2. **测试不碰活的数据目录。** 根 vitest 和客户端 nsh 测试使用临时目录。不读不写活的 `~/.yuki`。
+3. **提交门。** 跑 `pnpm run check`。它现在包括类型检查（主机、远端程序、各个包、客户端 `nsh check`）、`dprint check`、`pnpm lint:client`、根 `pnpm test` 和 `pnpm test:client`。`pnpm lint`（`oxlint --type-aware --deny-warnings`）已经装上，现有树还过不了，所以这道门先不跑它；验收里写成没跑。树清完后再接进 `pnpm run check`。详见 [development.md](development.md) 的 oxlint 一节。命令链要在失败时停住。跑整道门，不只跑你以为碰过的包：守卫测试住在改动没碰的地方。改动若结束了「代码一直当成总是真」的某件事，测试里也要搜，不只搜调用方。越过守卫的例子：10-13 的 `6fa3109ea`、`43d8a5633`、`5617281f5`、`cdb7b5ff7`；12-06 `865726e644`；12-09 `7e9e7d515a`、`7ba8026897`；12-11 `fcd590f9de`；12-13 `d7a85c7896`。Windows 专有行为要在会编译并运行那些测试的环境里跑；只做交叉编译不算。Setsuna 的 CI 提交门跑在 ubuntu 上，没有单独的 Windows 测试机。碰了 Windows 专有路径却没在 Windows 上跑，就写成没跑。
+4. **界面规则。** 改了客户端的设计值或用户可见文案时跑 `pnpm lint:client`。
 5. **能对着真实的东西核对就核对。** 改了某个运行时或 SSH 路径时，能在沙箱数据目录里对着真实安装或实验 sshd 看的，就看。不要碰正在跑的活主机或活的 `~/.yuki`。做不到就写明没试。没对着真实的东西试过的，不要在那之上继续建，也不要告诉用户它已经能用。平台报告在那个平台上核对。只做类型检查不是测试。magpie：10-08 `bbf99143` 写了「没在 Linux 上试」然后弄破了 Linux 的 vet。`a24458ca`（#1063）、`5d0c1dca`（MSIX 没试，明文写了）和 #1328 是写法上的例子。
 6. **界面条文**见 [GUI](#gui)。设计值来自 token，文案对齐 `docs/DESIGN.md`，由 `client:lint` 执行。
 
@@ -68,13 +60,9 @@ PR 只有在维护者把它拉下来、合进当前的 `main`、并在结果上�
 
 `gh` 不能直连时，按仓库约定经本机代理调用，合入命令本身不变。
 
-magpie 验收里「一次发布要有 31 个资源、标成 Latest」不搬。Setsuna 的更新是把这份检出快进到上游，不是那样的发布。来源标题仍是 magpie「A release counts only when all of these hold」，这里只说明不搬的原因。
-
 ## 审 PR
 
 这些来自最近的审阅。适用的每一条都要看。
-
-来源：magpie `docs/code-standards.md`「Reviewing a PR」。
 
 - **跑它。** 拉下头，合进当前的 `main`（有冲突就解决），跑验收。只读 diff 不是审阅。
 - **故意弄破它。** 撤回修复，或用几种方式弄破它守卫的代码，确认新测试每一处都抓得住。审阅者可以自己加审阅用的测试。
@@ -89,30 +77,20 @@ magpie 验收里「一次发布要有 31 个资源、标成 Latest」不搬。Se
 - **审阅指出的问题不要照原样合入。** 自己的新测试失败的 PR 不合。审阅点了名的问题先修，或者在同一次合入里开出 issue。「先这样留着」写在合入正文里两边都不是。
 - **PR 守住它的目标。** 无关的测试和重构各自开 PR。评论点函数的名，不点行号。夹具的名字和它代表的东西一致。
 
-magpie 这一章里的 `agentenv.Vars`、双引擎 GUI 通过数，Setsuna 没有对应物，不写成要求。
-
 ## TypeScript
-
-来源：magpie `docs/code-standards.md`「Go」，改成 Setsuna 的 TypeScript，强度对齐 oar `tsconfig.base.json` 和 `.oxlintrc.json`。不写 `gofmt`、`go vet`、`-race`。
 
 - 继承 `tsconfig.base.json` 的工程使用：`strict`、`noUncheckedIndexedAccess`、`exactOptionalPropertyTypes`、`noImplicitOverride`、`noImplicitReturns`、`noFallthroughCasesInSwitch`、`noUnusedLocals`、`noUnusedParameters`、`useUnknownInCatchVariables`、`verbatimModuleSyntax`、`isolatedModules`。客户端的类型检查是 `nsh check`，不继承这份基座。
 - oxlint 的类别 `correctness`、`suspicious`、`pedantic`、`perf`、`style` 都是 error。禁止 `any`（`typescript/no-explicit-any`），禁止非空断言（`typescript/no-non-null-assertion`），类型断言 `assertionStyle: never`（`typescript/consistent-type-assertions`），全部 `no-unsafe-*`，显式返回类型，switch 穷尽（`typescript/switch-exhaustiveness-check`），`typescript/strict-boolean-expressions`。命令是 `pnpm lint`，也就是 `oxlint --type-aware --deny-warnings`。现有源码还没修到能过这道命令，提交门先不跑它。
-- oar 关掉的风格噪音同样关掉：魔法数字、`id-length`、`sort-keys`、函数长度、`max-params`、`max-statements`、`sort-imports` 等。见根上的 `.oxlintrc.json`。
-- 对照过 oar `feat/vibe-3-2-3`（`308d4cc2`）和 `origin/main`（`aea7f20`）：这三份门禁文件没有更严的一边。`docs/development.md` 只有示例版本号不同。
+- 关掉的风格噪音：魔法数字、`id-length`、`sort-keys`、函数长度、`max-params`、`max-statements`、`sort-imports` 等。见根上的 `.oxlintrc.json`。
 - 注释说这段代码是干什么的，一两句。点函数的名，不写会过期的行号。
 - 不用 `any` 绕过新的编译选项。类型错误修到 `tsc` 变绿。
 
 ## GUI
 
-来源：magpie `docs/code-standards.md`「GUI」。只保留 Setsuna 真正有的规则。
-
 - 设计值来自 token，不在组件里写死另一套数。`pnpm lint:client` 执行（`apps/client/scripts/check-design-values.ts` 和 ast-grep），对齐 [docs/DESIGN.md](DESIGN.md)。
-- 用户可见文案对齐 [docs/DESIGN.md](DESIGN.md)，并由 `client:lint` 扫描。Setsuna 没有 `i18n.js`，也没有五语言表。不要编造语言文件。
-- 不把 Playwright 双引擎、禁止原生 `<select>`、点击不滚动、色条、分段控件顺序、图标几何对齐写成 Setsuna 的规范。那些是 magpie 的产品表面。
+- 用户可见文案对齐 [docs/DESIGN.md](DESIGN.md)，并由 `client:lint` 扫描。不要编造语言文件。
 
 ## 提交
-
-来源：magpie `docs/code-standards.md`「Commits」。
 
 提交说明先点明改了哪一块，然后用平白的行为写用户现在看到什么。给出 issue 号或报告人。正文写怎么验证的，以及没有这次改动时哪条测试会失败。
 
