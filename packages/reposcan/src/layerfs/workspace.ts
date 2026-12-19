@@ -13,11 +13,12 @@ import {
   unlink,
 } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { LayerCli, layerBinary } from "./layerfs-cli";
-import { depsRoot, prepareDeps } from "./deps";
-import { projectMark } from "./branches";
-import type { GitRunner, Worktree, WorktreeInput } from "./worktree";
-import type { TakingInput, WorktreeTaking } from "./cleanup";
+import { LayerCli, layerBinary } from "./cli";
+import { serializeLayer } from "./serialize";
+import { depsRoot, prepareDeps } from "../deps";
+import { projectMark } from "../branches";
+import type { GitRunner, Worktree, WorktreeInput } from "../worktree";
+import type { TakingInput, WorktreeTaking } from "../cleanup";
 
 const hash = (...parts: string[]): string =>
   createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 32);
@@ -86,26 +87,6 @@ async function git(
   const reply = await runner.ask(args, cwd, "preparing the task repository");
   if (!reply.ok) throw new Error(reply.said);
   return reply.stdout.trim();
-}
-
-// Serialize Store initialization and each workspace separately. Different mounts can overlap.
-const pending = new Map<string, Promise<void>>();
-export async function serializeLayer<T>(
-  key: string,
-  action: () => Promise<T>,
-): Promise<T> {
-  const before = pending.get(key) ?? Promise.resolve();
-  const result = before.then(action);
-  const done = result.then(
-    () => undefined,
-    () => undefined,
-  );
-  pending.set(key, done);
-  try {
-    return await result;
-  } finally {
-    if (pending.get(key) === done) pending.delete(key);
-  }
 }
 
 async function temporary<T>(

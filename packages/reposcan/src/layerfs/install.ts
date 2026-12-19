@@ -23,9 +23,8 @@ import {
   layerSettings,
   packageFolder,
   type LayerSettings,
-} from "./layerfs-cli";
-
-import { serializeLayer } from "./layerfs";
+} from "./cli";
+import { serializeLayer } from "./serialize";
 
 const run = promisify(execFile);
 const busy = new Set<string>();

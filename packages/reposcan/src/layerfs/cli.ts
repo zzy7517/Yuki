@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import { access, readFile, realpath, stat, statfs } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { gitEnv } from "./git";
+import { gitEnv } from "../git";
 
 const run = promisify(execFile);
 const executable = async (path: string): Promise<boolean> =>

@@ -14,8 +14,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { layerBinary } from "../src/layerfs-cli";
-import { layerPackages, manageLayer } from "../src/layerfs-install";
+import { layerBinary } from "../src/layerfs/cli";
+import { layerPackages, manageLayer } from "../src/layerfs";
 
 let root: string;
 beforeEach(() => {
