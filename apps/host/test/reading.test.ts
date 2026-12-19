@@ -294,6 +294,59 @@ function gate() {
 }
 
 describe("an open runtime session", () => {
+  it("allows the queued outcome to be claimed once, even after withdrawal", async () => {
+    const p = puppet();
+    Object.assign(p.session, {
+      queue: async (text: string) => {
+        if (text === "throws") throw new Error("offline");
+        return { kind: text === "reject" ? "rejected" : "accepted" };
+      },
+      withdraw: async () => ({ kind: "accepted" }),
+    });
+    const { live } = open(p);
+    for (const id of ["reject", "throws"]) {
+      expect(await live.enqueue(id, id)).toBe(false);
+      expect(live.waitHold(id)).toBeUndefined();
+    }
+    expect(await live.enqueue("later", "a")).toBe(true);
+    expect(await live.withdrawHold("a")).toBe(true);
+    await expect(live.waitHold("a")).resolves.toMatchObject({
+      end: { status: "aborted" },
+    });
+    expect(live.waitHold("a")).toBeUndefined();
+    expect(await live.enqueue("soon", "b")).toBe(true);
+    const waiting = live.waitHold("b");
+    expect(await live.withdrawHold("b")).toBe(true);
+    await expect(waiting).resolves.toMatchObject({
+      end: { status: "aborted" },
+    });
+    expect(live.waitHold("b")).toBeUndefined();
+  });
+
+  it("keeps a finished queued turn until the consumer claims it", async () => {
+    const p = puppet();
+    Object.assign(p.session, { queue: async () => ({ kind: "accepted" }) });
+    const { live } = open(p);
+    const started = gate();
+    const release = gate();
+    p.play(async (emit) => {
+      started.open();
+      await release.held;
+      end(emit);
+      emit({ kind: "text_delta", text: "second", messageId: "m2" });
+      end(emit);
+    });
+    const first = live.prompt("first");
+    await started.held;
+    expect(await live.enqueue("queued", "q")).toBe(true);
+    release.open();
+    await first;
+    await expect(live.waitHold("q")).resolves.toMatchObject({
+      end: { status: "completed" },
+    });
+    expect(live.waitHold("q")).toBeUndefined();
+  });
+
   it("writes the runtime's messages under the model it named, in the run that named it", async () => {
     const p = puppet("claude");
     const { live, commits } = open(p, "claude");

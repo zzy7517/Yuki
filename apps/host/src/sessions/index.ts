@@ -1019,19 +1019,23 @@ export class Live {
         ...inputExtras(this.#images ? images : [], hooks.origin),
       });
     } catch {
+      this.#heldDone.delete(holdId);
       this.#dropHold(holdId, { end: { status: "aborted" }, rows: [] });
       return false;
     }
     if (taken.kind === "rejected") {
+      this.#heldDone.delete(holdId);
       this.#dropHold(holdId, { end: { status: "aborted" }, rows: [] });
       return false;
     }
     return true;
   }
 
-  /** The turn that delivers a held input, once it has run. */
+  /** The single consumer claims the outcome, even if the turn has already ended. */
   waitHold(holdId: string): Promise<RunOutcome> | undefined {
-    return this.#heldDone.get(holdId);
+    const done = this.#heldDone.get(holdId);
+    this.#heldDone.delete(holdId);
+    return done;
   }
 
   /** Take a held input back before its turn starts. False when it is already running or gone. */
