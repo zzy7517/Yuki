@@ -52,23 +52,28 @@ export function TaskWorkspaceBoard(props: {
   onOpen: (id: string) => void;
 }) {
   const c = colors();
-  const tablet = () => props.layout === "tablet";
+  const tablet = (): boolean => props.layout === "tablet";
   const boardDrag = props.drag;
   /** The column the pointer carries a held card over: it washes under it, over the pointer's
    * fade (`hoverFade`), and goes back when the card is dropped or put down. */
-  const tinted = (status: BoardTaskStatus) =>
+  const tinted = (status: BoardTaskStatus): boolean =>
     Boolean(boardDrag.active()) && boardDrag.over() === status;
   const grouped = computed(() => {
     const columns = new Map<BoardTaskStatus, BoardTaskView[]>();
     for (const task of props.items) {
       const group = columns.get(task.status);
-      if (group) group.push(task);
-      else columns.set(task.status, [task]);
+      if (group) {
+        group.push(task);
+      } else {
+        columns.set(task.status, [task]);
+      }
     }
     return columns;
   });
-  const column = (status: BoardTaskStatus) => grouped().get(status) ?? [];
-  const folded = (status: BoardTaskStatus) => props.folded.includes(status);
+  const column = (status: BoardTaskStatus): BoardTaskView[] =>
+    grouped().get(status) ?? [];
+  const folded = (status: BoardTaskStatus): boolean =>
+    props.folded.includes(status);
   return (
     <Scroll
       horizontal

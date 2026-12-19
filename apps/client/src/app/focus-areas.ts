@@ -20,13 +20,16 @@ export function createFocusAreas() {
   const areas = signal<FocusArea[]>([]);
   const register = (area: FocusArea) => {
     areas.set([...areas().filter((one) => one.id !== area.id), area]);
-    return () => areas.set(areas().filter((one) => one !== area));
+    return (): void =>
+      areas.set(areas().filter((one): boolean => one !== area));
   };
-  const next = (backward = false) => {
+  const next = (backward = false): void => {
     const list = areaOrder
       .map((id) => areas().find((area) => area.id === id))
       .filter((area): area is FocusArea => area !== undefined);
-    if (list.length === 0) return;
+    if (list.length === 0) {
+      return;
+    }
     const current = list.findIndex((area) => area.focused());
     const at =
       current === -1
@@ -44,8 +47,10 @@ export type FocusAreas = ReturnType<typeof createFocusAreas>;
 export const FocusAreas = context<FocusAreas | undefined>(undefined);
 
 /** Registers an area for as long as the component that calls this is drawn. */
-export function useFocusArea(area: FocusArea) {
+export function useFocusArea(area: FocusArea): void {
   const areas = FocusAreas();
-  if (!areas) return;
+  if (!areas) {
+    return;
+  }
   cleanup(areas.register(area));
 }

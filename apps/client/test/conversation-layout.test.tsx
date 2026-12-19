@@ -25,7 +25,7 @@ const states = [
   ["short", "text:Pong."],
 ] as const;
 
-for (const [name, width, height] of sizes)
+for (const [name, width, height] of sizes) {
   for (const [scenario, content] of states)
     test(`${scenario}: the message area holds it and the composer comes after (${name})`, async () => {
       const app = await open(fixture, {
@@ -53,6 +53,7 @@ for (const [name, width, height] of sizes)
         expect(title.fontWeight).toBe(600);
       }
     });
+}
 
 test("the chat rail offers a jump for both the prompt and the agent reply", async () => {
   const app = await open(fixture, {
@@ -101,7 +102,7 @@ test("a timeline that never comes says so after its patience, though other state
   expect(app.shows(`${messages} >> ${skeleton}`)).toBe(false);
 });
 
-for (const [name, width, height] of sizes)
+for (const [name, width, height] of sizes) {
   test(`a queued message waits above the composer, not in the transcript, until a lane takes it (${name})`, async () => {
     const app = await open(fixture, {
       width,
@@ -121,8 +122,9 @@ for (const [name, width, height] of sizes)
     await app.waitFor(`${messages} >> text:Queued words`);
     expect(app.shows("label:Queued message: Queued words")).toBe(false);
   });
+}
 
-for (const [name, width, height] of sizes)
+for (const [name, width, height] of sizes) {
   test(`inserted via the inline popover, a message renders under the target message before the reply (${name})`, async () => {
     const app = await open(fixture, {
       width,
@@ -158,11 +160,12 @@ for (const [name, width, height] of sizes)
       expect(time.x + time.width).toBeLessThanOrEqual(width);
     }
   });
+}
 
 for (const [name, width, height] of [
   ["desktop", 1440, 900],
   ["phone", 390, 844],
-] as const)
+] as const) {
   test(`Captain review card offers inline Insert and renders Inserted below the card before Captain's reply (${name})`, async () => {
     const app = await open(fixture, {
       width,
@@ -196,6 +199,7 @@ for (const [name, width, height] of [
       expect(time.x + time.width).toBeLessThanOrEqual(width);
     }
   });
+}
 
 test("the desktop panel remembers both positions and never marks its button with pending work", async () => {
   const options = {
@@ -244,7 +248,7 @@ test("the tablet panel button still marks pending work, since its panel is in a 
 for (const [width, button] of [
   [834, "Panel"],
   [390, "Conversation info"],
-] as const)
+] as const) {
   test(`the ${width}px chat keeps its own panel entry`, async () => {
     const app = await open(fixture, {
       width,
@@ -259,3 +263,4 @@ for (const [width, button] of [
     expect(app.shows("label:Resize panel")).toBe(false);
     expect(app.storage()["eta.panel.open"]).toBe("false");
   });
+}

@@ -55,8 +55,10 @@ export function processPieces(
   // The insert belongs to the steer that cut the process, so it is emitted there: after the
   // process it ended, and before the one it started. An empty process is not emitted, and the
   // inserts that met on it stay in that gap.
-  const takeInsert = () => {
-    if (steerAt < insertCount) pieces.push({ type: "insert", index: steerAt });
+  const takeInsert = (): void => {
+    if (steerAt < insertCount) {
+      pieces.push({ type: "insert", index: steerAt });
+    }
     steerAt += 1;
   };
   for (const step of steps) {
@@ -64,20 +66,28 @@ export function processPieces(
       segment.steps.push(step);
       continue;
     }
-    if (segment.steps.length > 0) pieces.push({ type: "segment", segment });
+    if (segment.steps.length > 0) {
+      pieces.push({ type: "segment", segment });
+    }
     takeInsert();
     segment = { id: step.id, steps: [] };
   }
-  if (segment.steps.length > 0 || keepEmptyTail)
+  if (segment.steps.length > 0 || keepEmptyTail) {
     pieces.push({ type: "segment", segment });
-  if (steerAt >= insertCount) return pieces;
+  }
+  if (steerAt >= insertCount) {
+    return pieces;
+  }
   const extra: ProcessPiece[] = [];
-  for (let index = steerAt; index < insertCount; index++)
+  for (let index = steerAt; index < insertCount; index++) {
     extra.push({ type: "insert", index });
+  }
   const last = pieces.at(-1);
-  if (last?.type === "segment" && last.segment.steps.length === 0)
+  if (last?.type === "segment" && last.segment.steps.length === 0) {
     pieces.splice(pieces.length - 1, 0, ...extra);
-  else pieces.push(...extra);
+  } else {
+    pieces.push(...extra);
+  }
   return pieces;
 }
 
@@ -88,7 +98,9 @@ export type RunFlowPiece =
   | { type: "progress"; message: MessageView };
 
 function isCommentTaskCall(step: RunBlock): boolean {
-  if (step.type !== "tool" || step.status === "failed") return false;
+  if (step.type !== "tool" || step.status === "failed") {
+    return false;
+  }
   const bare = step.name.split("__").at(-1) ?? step.name;
   return bare === "comment_task";
 }
@@ -127,8 +139,10 @@ export function runFlowPieces(
   let segment: ProcessSegment = { id: "start", steps: [] };
   let eventAt = 0;
 
-  const flushSegment = () => {
-    if (segment.steps.length > 0) pieces.push({ type: "segment", segment });
+  const flushSegment = (): void => {
+    if (segment.steps.length > 0) {
+      pieces.push({ type: "segment", segment });
+    }
   };
 
   for (const step of steps) {
@@ -161,8 +175,9 @@ export function runFlowPieces(
   }
 
   if (eventAt >= events.length) {
-    if (segment.steps.length > 0 || keepEmptyTail)
+    if (segment.steps.length > 0 || keepEmptyTail) {
       pieces.push({ type: "segment", segment });
+    }
     return pieces;
   }
 

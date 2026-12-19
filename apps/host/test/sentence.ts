@@ -6,12 +6,18 @@
  * held to it in the tests, so that a page never falls back to saying only that something failed.
  */
 export function reads(text: string): boolean {
-  if (text.length > 240 || text.includes("\n")) return false;
-  if (/\b(?:E[A-Z]{3,}|[A-Za-z]*Error|undefined|null|NaN)\b/.test(text))
+  if (text.length > 240 || text.includes("\n")) {
     return false;
-  if (/(?:^|\s)at\s.+:\d+|[{}[\]<>]|\bHTTP\s?\d{3}\b|\b[45]\d\d\b/.test(text))
+  }
+  if (/\b(?:E[A-Z]{3,}|[A-Za-z]*Error|undefined|null|NaN)\b/.test(text)) {
     return false;
-  if (/[㐀-鿿]/.test(text)) return true;
+  }
+  if (/(?:^|\s)at\s.+:\d+|[{}[\]<>]|\bHTTP\s?\d{3}\b|\b[45]\d\d\b/.test(text)) {
+    return false;
+  }
+  if (/[㐀-鿿]/.test(text)) {
+    return true;
+  }
   // A host's own words ("disk full", "the plugin name is taken"): starting with a letter and more
   // than one word. A lone token ("boom", "EACCES") reads as a code.
   return /^\p{L}/u.test(text.trim()) && text.trim().split(/\s+/).length >= 2;

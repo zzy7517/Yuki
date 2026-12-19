@@ -355,7 +355,9 @@ describe("waking", () => {
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const before = sockets.length;
       last().events.close();
-      while (sockets.length === before) vi.advanceTimersByTime(50);
+      while (sockets.length === before) {
+        vi.advanceTimersByTime(50);
+      }
     }
     last().events.close();
     const before = sockets.length;

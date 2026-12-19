@@ -85,7 +85,9 @@ async function askGit(
   what: string,
 ): Promise<string> {
   const reply = await checkout.machine.git(args, checkout.path, what);
-  if (reply.ok) return reply.stdout;
+  if (reply.ok) {
+    return reply.stdout;
+  }
   throw new Refusal("git_failed", `git would not answer: ${reply.said}`, {
     detail: reply.said.slice(0, 300),
   });
@@ -102,7 +104,9 @@ async function askedGit(
   what: string,
 ): Promise<string | undefined> {
   const reply = await checkout.machine.git(args, checkout.path, what);
-  if (reply.ok) return reply.stdout;
+  if (reply.ok) {
+    return reply.stdout;
+  }
   checkout.warn(`[taskWorkspace] ${what}: ${reply.said}`);
   return undefined;
 }
@@ -126,7 +130,7 @@ export async function isRepository(checkout: Checkout): Promise<boolean> {
  * (`not_a_repository`), before git is asked for anything it could not answer.
  */
 export async function requireRepository(checkout: Checkout): Promise<void> {
-  if (!(await isRepository(checkout)))
+  if (!(await isRepository(checkout))) {
     throw new Refusal(
       "not_a_repository",
       "the workspace is not a Git repository",
@@ -134,6 +138,7 @@ export async function requireRepository(checkout: Checkout): Promise<void> {
         path: checkout.path,
       },
     );
+  }
 }
 
 /* ---------------------------------------------------------------- the status */
@@ -168,7 +173,7 @@ export async function readCheckoutStatus(
       problem instanceof Refusal &&
       problem.problem.code === "git_failed" &&
       !(await isRepository(checkout))
-    )
+    ) {
       return {
         isGit: false,
         branch: null,
@@ -178,12 +183,13 @@ export async function readCheckoutStatus(
         minus: 0,
         truncated: false,
       };
+    }
     throw problem;
   }
   const { branch, entries } = readStatus(asked);
   const counted = await countedChanges(checkout);
   // Before the first commit even a staged addition has no HEAD to count against.
-  const newFile = (one: StatusEntry) =>
+  const newFile = (one: StatusEntry): boolean =>
     one.change === "untracked" ||
     (one.change === "added" && !counted.has(one.path));
   const untracked = entries.filter(newFile);
@@ -232,7 +238,9 @@ export async function readCheckoutEntry(
     ["status", "--porcelain=v1", "-z", "--", path],
     "reading the file's status",
   );
-  if (asked === undefined) return undefined;
+  if (asked === undefined) {
+    return undefined;
+  }
   return readStatus(asked).entries.find((one) => one.path === path);
 }
 
@@ -269,11 +277,17 @@ async function countedChanges(
     "counting what changed",
   );
   const counts = new Map<string, { plus: number; minus: number }>();
-  if (out === undefined) return counts;
+  if (out === undefined) {
+    return counts;
+  }
   for (const line of out.split("\n")) {
-    if (line === "") continue;
+    if (line === "") {
+      continue;
+    }
     const cut = line.split("\t");
-    if (cut.length < 3) continue;
+    if (cut.length < 3) {
+      continue;
+    }
     const [plus, minus, ...named] = cut;
     const path = named.join("\t");
     counts.set(path, {
@@ -294,8 +308,9 @@ async function newLinesOf(
   paths: string[],
 ): Promise<{ counts: Map<string, { plus: number; minus: number }> }> {
   const counts = new Map<string, { plus: number; minus: number }>();
-  for (let at = 0; at < paths.length; at += GREP_BATCH)
+  for (let at = 0; at < paths.length; at += GREP_BATCH) {
     await countLines(checkout, paths.slice(at, at + GREP_BATCH), counts);
+  }
   return { counts };
 }
 
@@ -331,8 +346,9 @@ async function countLines(
     what,
   );
   if (!reply.ok) {
-    if (reply.said !== `${what} (exit 1)`)
+    if (reply.said !== `${what} (exit 1)`) {
       checkout.warn(`[taskWorkspace] ${what}: ${reply.said}`);
+    }
     return;
   }
   const binary = new Set<string>();
@@ -342,12 +358,19 @@ async function countLines(
       continue;
     }
     const of = paths.find((one) => line.startsWith(`${one}:`));
-    if (of === undefined) continue;
+    if (of === undefined) {
+      continue;
+    }
     const known = counts.get(of);
-    if (known === undefined) counts.set(of, { plus: 1, minus: 0 });
-    else known.plus += 1;
+    if (known === undefined) {
+      counts.set(of, { plus: 1, minus: 0 });
+    } else {
+      known.plus += 1;
+    }
   }
-  for (const one of binary) counts.set(one, { plus: -1, minus: -1 });
+  for (const one of binary) {
+    counts.set(one, { plus: -1, minus: -1 });
+  }
 }
 
 /* ---------------------------------------------------------------- a diff and a commit */
@@ -380,7 +403,9 @@ export async function readCheckoutDiff(
     ],
     "reading the file's diff",
   );
-  if (out !== undefined) return readDiff(path, out);
+  if (out !== undefined) {
+    return readDiff(path, out);
+  }
   // An unborn branch has no HEAD. On a populated checkout, a failed diff is
   // an error, never evidence that all lines are new.
   if (
@@ -389,8 +414,9 @@ export async function readCheckoutDiff(
       ["rev-parse", "--verify", "HEAD"],
       "checking the diff base",
     )
-  )
+  ) {
     throw new Refusal("git_failed", "Could not read this diff");
+  }
   return undefined;
 }
 
@@ -423,7 +449,9 @@ export async function commitAll(
   // Git says "nothing to commit" on its standard output, which a question that failed does
   // not carry back — least of all from a machine reached over SSH. So it is asked of the
   // status first, and of the status again where the commit failed without a word of its own.
-  if (!(await anythingToCommit(checkout))) throw nothing();
+  if (!(await anythingToCommit(checkout))) {
+    throw nothing();
+  }
   const made = await checkout.machine.git(
     ["commit", "-m", message],
     checkout.path,
@@ -435,13 +463,15 @@ export async function commitAll(
     if (
       /nothing to commit/.test(made.said) ||
       (wordless && !(await anythingToCommit(checkout)))
-    )
+    ) {
       throw nothing();
-    if (NO_AUTHOR.test(made.said))
+    }
+    if (NO_AUTHOR.test(made.said)) {
       throw new Refusal(
         "git_identity_missing",
         'Git has no author configured on that machine. Run `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"` there, then try again.',
       );
+    }
     throw new Refusal(
       "git_failed",
       `the commit could not be made: ${made.said}`,
@@ -470,7 +500,9 @@ function linesOf(out: string): string[] {
  */
 export function rowsOf(out: string): string[] {
   const rows = out.split("\n");
-  if (rows.at(-1) === "") rows.pop();
+  if (rows.at(-1) === "") {
+    rows.pop();
+  }
   return rows;
 }
 
@@ -484,10 +516,13 @@ function readStatus(out: string): {
   let branch: string | null = null;
   if (records[0]?.startsWith("## ")) {
     const told = records[0]!.slice(3);
-    if (told.startsWith("No commits yet on "))
+    if (told.startsWith("No commits yet on ")) {
       branch = told.slice("No commits yet on ".length).trim();
-    else if (told === "HEAD" || told.startsWith("HEAD ")) branch = null;
-    else branch = told.split("...")[0]!.split(" ")[0]!;
+    } else if (told === "HEAD" || told.startsWith("HEAD ")) {
+      branch = null;
+    } else {
+      branch = told.split("...")[0]!.split(" ")[0]!;
+    }
     first = 1;
   }
   const entries: StatusEntry[] = [];
@@ -495,7 +530,9 @@ function readStatus(out: string): {
     const record = records[at]!;
     const letters = record.slice(0, 2);
     const path = record.slice(3);
-    if (path === "") continue;
+    if (path === "") {
+      continue;
+    }
     let from: string | null = null;
     if (letters[0] === "R" || letters[0] === "C") {
       from = records[at + 1] ?? null;
@@ -517,18 +554,27 @@ function readStatus(out: string): {
 /** The two letters of a change, as the panel names what happened. */
 function changeOf(letters: string): WorkspaceChangeKind {
   const [index, tree] = letters;
-  if (index === "?") return "untracked";
+  if (index === "?") {
+    return "untracked";
+  }
   if (
     index === "U" ||
     tree === "U" ||
     (index === "A" && tree === "A") ||
     (index === "D" && tree === "D")
-  )
+  ) {
     return "conflicted";
+  }
   const letter = index !== " " ? index : tree;
-  if (letter === "A" || letter === "C") return "added";
-  if (letter === "D") return "deleted";
-  if (letter === "R") return "renamed";
+  if (letter === "A" || letter === "C") {
+    return "added";
+  }
+  if (letter === "D") {
+    return "deleted";
+  }
+  if (letter === "R") {
+    return "renamed";
+  }
   return "modified";
 }
 
@@ -569,13 +615,17 @@ export function readDiff(
     }
     if (!hunk && line.startsWith("--- ")) {
       const named = line.slice(4);
-      if (named === "/dev/null") fresh = true;
-      else if (named.startsWith("a/") && named.slice(2) !== path)
+      if (named === "/dev/null") {
+        fresh = true;
+      } else if (named.startsWith("a/") && named.slice(2) !== path) {
         from = named.slice(2);
+      }
       continue;
     }
     if (!hunk && line.startsWith("+++ ")) {
-      if (line.slice(4) === "/dev/null") gone = true;
+      if (line.slice(4) === "/dev/null") {
+        gone = true;
+      }
       continue;
     }
     const headed = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$/.exec(
@@ -593,7 +643,9 @@ export function readDiff(
       hunks.push(hunk);
       continue;
     }
-    if (hunk === undefined || line === "") continue;
+    if (hunk === undefined || line === "") {
+      continue;
+    }
     const kind = line.startsWith("+")
       ? "add"
       : line.startsWith("-")
@@ -601,22 +653,31 @@ export function readDiff(
         : "context";
     // A context line always starts with its space; what does not is git's own note (`\ No
     // newline at end of file`), which is not a line of either file.
-    if (kind === "context" && !line.startsWith(" ")) continue;
+    if (kind === "context" && !line.startsWith(" ")) {
+      continue;
+    }
     if (shown >= DIFF_LINES_MAX) {
       truncated = true;
       continue;
     }
     shown += 1;
     const text = line.slice(1).replace(/\r$/, "");
-    if (text.length > LINE_CHARS_MAX) truncated = true;
-    if (kind === "add") plus += 1;
-    else if (kind === "del") minus += 1;
+    if (text.length > LINE_CHARS_MAX) {
+      truncated = true;
+    }
+    if (kind === "add") {
+      plus += 1;
+    } else if (kind === "del") {
+      minus += 1;
+    }
     hunk.lines.push({
       kind,
       text: text.length > LINE_CHARS_MAX ? text.slice(0, LINE_CHARS_MAX) : text,
     });
   }
-  if (!seen) return undefined;
+  if (!seen) {
+    return undefined;
+  }
   return {
     path,
     from,

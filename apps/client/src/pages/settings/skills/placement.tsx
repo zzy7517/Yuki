@@ -33,22 +33,26 @@ export function PlacementLine(props: {
   /** Only how it stands and what can be chosen: a narrow column has no room for the folder. */
   brief?: boolean;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
-  const one = () => props.placement;
-  const tone = () => placementTone(one().state);
-  const runtime = () => placementRuntime(one().runtime);
-  const names = () =>
+  const one = (): SkillPlacementView => props.placement;
+  const tone = (): {
+    color: "green" | "muted" | "warning" | "red";
+    failed: boolean;
+  } => placementTone(one().state);
+  const runtime = (): string | undefined => placementRuntime(one().runtime);
+  const names = (): string =>
     one()
       .agents.map((id) => props.agentName?.(id) ?? id)
       .join(", ");
-  const choose = () => props.onResolve;
-  const choosing = () =>
+  const choose = (): ((choice: PlacementChoice) => void) | undefined =>
+    props.onResolve;
+  const choosing = (): boolean =>
     choose() !== undefined &&
     (one().state === "conflict" || one().state === "kept");
-  const detail = () => one().detail;
+  const detail = (): string | null => one().detail;
   /** What stands in the way; a folder, when the host did not say what. */
-  const stands = () => {
+  const stands = (): string => {
     const what = one().conflict;
     return what === null
       ? uiText("libraryConflictFolder")

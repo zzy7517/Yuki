@@ -1081,7 +1081,9 @@ describe("keeping the connection", () => {
         () => pids.every((pid) => !living(pid)),
         "the killed host's masters to be gone",
       );
-      for (const socket of masters) expect(existsSync(socket)).toBe(false);
+      for (const socket of masters) {
+        expect(existsSync(socket)).toBe(false);
+      }
       const held = readdirSync(own(world))
         .filter((name) => name.startsWith("m-"))
         .map((socket) =>

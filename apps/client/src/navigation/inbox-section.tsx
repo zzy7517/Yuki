@@ -53,45 +53,54 @@ export function InboxSection(props: {
   onOpenTask: (id: string) => void;
   onConversation: (id: string) => void;
 }) {
-  const titleHeight = () => props.height ?? headerHeight;
+  const titleHeight = (): number => props.height ?? headerHeight;
   const host = useHost();
   const c = colors();
   const text = useText();
   const expanded = signal(false);
   const skin = Skin();
-  const tree = () => classic(skin());
-  const limit = () => previewCount;
+  const tree = (): boolean => classic(skin());
+  const limit = (): number => previewCount;
   const load = useLoadState({ targets: () => ["inbox"] });
-  const items = () => host.list<InboxItemView>("inbox", "items");
-  const now = () => Date.now();
+  const items = (): InboxItemView[] =>
+    host.list<InboxItemView>("inbox", "items");
+  const now = (): number => Date.now();
   /** The rows of the open list, newest first. The count beside the title is of these. */
-  const rows = () => selectOpenRows(items(), now());
-  const unread = () => rows().filter((item) => item.unread).length;
-  const visible = () => {
+  const rows = (): InboxItemView[] => selectOpenRows(items(), now());
+  const unread = (): number =>
+    rows().filter((item): boolean => item.unread).length;
+  const visible = (): InboxItemView[] => {
     const all = rows();
-    if (expanded() || all.length <= limit()) return all;
+    if (expanded() || all.length <= limit()) {
+      return all;
+    }
     const head = all.slice(0, limit());
     // The task being looked at stays in view when new rows push it past the count.
     const current = all.find((item) => item.taskId === props.taskId);
-    if (current && !head.some((item) => item.id === current.id))
+    if (current && !head.some((item) => item.id === current.id)) {
       return [...head.slice(0, limit() - 1), current];
+    }
     return head;
   };
-  const hidden = () => rows().length - visible().length;
-  const folded = () => inboxSectionFolded();
+  const hidden = (): number => rows().length - visible().length;
+  const folded = (): boolean => inboxSectionFolded();
 
-  function openRow(item: InboxItemView) {
-    if (item.conversationId) props.onLocate?.(item.conversationId);
-    if (item.unread && !item.archived)
+  function openRow(item: InboxItemView): void {
+    if (item.conversationId) {
+      props.onLocate?.(item.conversationId);
+    }
+    if (item.unread && !item.archived) {
       void host
         .call("inbox", "markRead", { ids: [item.id], unread: false })
         .catch(() => {});
+    }
     if (item.kind === "draft" && item.conversationId) {
-      if (item.messageId)
+      if (item.messageId) {
         rowFocus.set({
           conversationId: item.conversationId,
           messageId: item.messageId,
         });
+      }
       props.onConversation(item.conversationId);
       return;
     }
@@ -233,7 +242,7 @@ export function InboxSection(props: {
               <SmoothScroll style={{ flexShrink: 1, minHeight: rowHeight }}>
                 <Each of={visible()} key={(item) => item.id}>
                   {(item) => {
-                    const current = () =>
+                    const current = (): boolean =>
                       props.taskId !== "" && item().taskId === props.taskId;
                     return (
                       <View

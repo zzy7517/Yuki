@@ -537,8 +537,11 @@ describe("a chat named through an agent", () => {
     const prompts: string[] = [];
     const base = runtimeOf("claude", (turn) => {
       prompts.push(turn.input);
-      if (turn.input.includes(ASKED_FOR_A_TITLE)) turn.say("Login bug fix");
-      else turn.say("Here you go.");
+      if (turn.input.includes(ASKED_FOR_A_TITLE)) {
+        turn.say("Login bug fix");
+      } else {
+        turn.say("Here you go.");
+      }
     });
     const observed: Runtime = {
       ...base,

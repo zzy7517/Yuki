@@ -25,7 +25,7 @@ export function ConversationEmpty(props: {
   const host = useHost();
   const text = useText();
   const c = colors();
-  const noCaptain = () =>
+  const noCaptain = (): boolean =>
     host.state().ops.length > 0 && !host.can("captain.direct");
   const page = () => (
     <EmptyState

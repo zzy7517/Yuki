@@ -33,9 +33,10 @@ const QUIET_ENV = {
  */
 function cloneEnv(): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env))
+  for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && !isGuardedEnvKey(key.toLowerCase()))
       env[key] = value;
+  }
   return { ...env, ...QUIET_ENV };
 }
 
@@ -48,22 +49,26 @@ export function classifyCloneFailure(stderr: string): PlaceError {
     .slice(-3)
     .join("\n")
     .slice(0, 500);
-  if (/already exists and is not an empty directory/i.test(text))
+  if (/already exists and is not an empty directory/i.test(text)) {
     return new PlaceError("exists");
+  }
   if (
     /repository .* not found|not found[^\n]*repository|could not find repository|does not appear to be a git repository|ERROR: Repository not found/i.test(
       text,
     )
-  )
+  ) {
     return new PlaceError("repo_not_found", detail);
+  }
   if (
     /authentication failed|could not read username|could not read password|permission denied \(publickey|host key verification failed|terminal prompts disabled|invalid username or password|returned error: 40[13]/i.test(
       text,
     )
-  )
+  ) {
     return new PlaceError("auth", detail);
-  if (classifyNetwork(text) !== undefined)
+  }
+  if (classifyNetwork(text) !== undefined) {
     return new PlaceError("network", detail);
+  }
   return new PlaceError("other", detail === "" ? "git clone failed" : detail);
 }
 
@@ -83,7 +88,9 @@ export async function clone(input: {
 }): Promise<void> {
   const typed = input.url.trim();
   // Neither a remote git can clone nor `owner/repo` (an option dressed as a URL included).
-  if (!isCloneable(typed)) throw new PlaceError("invalid");
+  if (!isCloneable(typed)) {
+    throw new PlaceError("invalid");
+  }
   const shorthand = !isGitRemote(typed);
   const viaGh = shorthand && input.protocol === undefined && input.useGh;
   let protocol = input.protocol;
@@ -116,7 +123,9 @@ export async function clone(input: {
       : {}),
     progress: ({ stage, progress }) => {
       const key = `${stage}:${progress}`;
-      if (key === last) return;
+      if (key === last) {
+        return;
+      }
       last = key;
       input.onProgress?.({ phase: stage, percent: progress });
     },
@@ -134,14 +143,21 @@ function failureOf(
   error: unknown,
   signal: AbortSignal | undefined,
 ): PlaceError {
-  if (signal?.aborted === true) return new PlaceError("cancelled");
+  if (signal?.aborted === true) {
+    return new PlaceError("cancelled");
+  }
   if (error instanceof GitPluginError) {
-    if (error.plugin === "abort") return new PlaceError("cancelled");
-    if (error.plugin === "timeout") return new PlaceError("timeout");
+    if (error.plugin === "abort") {
+      return new PlaceError("cancelled");
+    }
+    if (error.plugin === "timeout") {
+      return new PlaceError("timeout");
+    }
   }
   const message = error instanceof Error ? error.message : String(error);
   // simple-git says so when the program itself could not be started.
-  if (/\bENOENT\b/.test(message) && !/fatal:/.test(message))
+  if (/\bENOENT\b/.test(message) && !/fatal:/.test(message)) {
     return new PlaceError("no_git");
+  }
   return classifyCloneFailure(message);
 }

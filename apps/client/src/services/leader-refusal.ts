@@ -29,7 +29,10 @@ const joined = (params: Record<string, unknown>, key: string): string[] => {
         .filter(Boolean)
     : [];
 };
-const named = (params: Record<string, unknown>, key: string) => {
+const named = (
+  params: Record<string, unknown>,
+  key: string,
+): string | undefined => {
   const value = params[key];
   return typeof value === "string" && value !== "" ? value : undefined;
 };
@@ -95,8 +98,12 @@ export function leaderRefusal(problem: unknown): LeaderRefusal | undefined {
 /** The agents a refusal for busy agents names: `busy` when it says them, else the one it names. */
 export function busyAgents(problem: unknown): string[] {
   const refused = leaderRefusal(problem);
-  if (refused?.code !== "agent_busy") return [];
-  if (refused.agentIds.length) return refused.agentIds;
+  if (refused?.code !== "agent_busy") {
+    return [];
+  }
+  if (refused.agentIds.length) {
+    return refused.agentIds;
+  }
   const params =
     (problem instanceof WireError ? problem.problem?.params : undefined) ?? {};
   return typeof params.agentId === "string" ? [params.agentId] : [];
@@ -126,7 +133,9 @@ export function leaderRefusalText(
   names: RefusalNames = {},
 ): string | undefined {
   const refused = leaderRefusal(problem);
-  if (!refused) return undefined;
+  if (!refused) {
+    return undefined;
+  }
   switch (refused.code) {
     case "leader_required":
       return uiText("leaderRequiredTitle");

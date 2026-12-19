@@ -13,7 +13,7 @@ export function EditorRow(props: {
   phone?: boolean;
   width?: number;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -49,6 +49,6 @@ export function EditorRow(props: {
 }
 
 /** The creator opens each step with its first field focused, as the design draws it. */
-export function focusOnOpen(node: ViewRef) {
+export function focusOnOpen(node: ViewRef): void {
   setTimeout(() => node.focus(), 50);
 }

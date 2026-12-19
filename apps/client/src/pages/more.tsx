@@ -14,7 +14,7 @@ export function More(props: { layout: Layout; onSettings: () => void }) {
   const c = colors();
   const host = useHost();
   /** An update to bring, as the last check said: the mark on the way to Settings. */
-  const updateWaiting = () => host.upgradeCheck()?.available === true;
+  const updateWaiting = (): boolean => host.upgradeCheck()?.available === true;
   return (
     <View style={{ ...grow, backgroundColor: c().canvas }}>
       <Header title={text("more")} layout={props.layout} />

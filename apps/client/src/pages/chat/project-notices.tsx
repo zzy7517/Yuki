@@ -34,11 +34,12 @@ export function ProjectNotices(props: {
   onManageProject?: ((projectId: string) => void) | undefined;
   /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
   onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const phone = () => props.layout === "phone";
-  const noLeader = () => !props.worker && props.project.leaderAgentId === null;
-  const noFolder = () =>
+  const phone = (): boolean => props.layout === "phone";
+  const noLeader = (): boolean =>
+    !props.worker && props.project.leaderAgentId === null;
+  const noFolder = (): boolean =>
     props.project.directories !== undefined &&
     props.project.directories.length === 0;
   return (
@@ -136,7 +137,7 @@ function Notice(props: {
   phone: boolean;
   testID: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -168,11 +169,13 @@ function LeaderPicker(props: {
   phone: boolean;
   project: ProjectView;
   onCreateAgent?: ((machineId: string | undefined) => void) | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const busy = signal(false);
-  function choose(agentId: string) {
-    if (busy() || agentId === props.project.leaderAgentId) return;
+  function choose(agentId: string): void {
+    if (busy() || agentId === props.project.leaderAgentId) {
+      return;
+    }
     busy.set(true);
     void host
       .optimistic(props.project.id, { leaderAgentId: agentId }, () =>
@@ -213,7 +216,8 @@ function LeaderPicker(props: {
       onChange={choose}
       onCreateAgent={
         props.onCreateAgent
-          ? () => props.onCreateAgent?.(props.project.machineId)
+          ? (): void | undefined =>
+              props.onCreateAgent?.(props.project.machineId)
           : undefined
       }
     />

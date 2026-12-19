@@ -18,10 +18,14 @@ export function mergeMcpServers(
   catalog: readonly McpServer[],
 ): McpServer[] {
   const out: McpServer[] = [];
-  if (yuki !== undefined) out.push(yuki);
+  if (yuki !== undefined) {
+    out.push(yuki);
+  }
   const taken = yuki?.name;
   for (const server of catalog) {
-    if (server.name === taken) continue;
+    if (server.name === taken) {
+      continue;
+    }
     out.push(server);
   }
   return out;

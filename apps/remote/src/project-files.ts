@@ -73,8 +73,9 @@ export const workspaceFilesFs: ProjectFilesFs = {
   readdir: nodeProjectFilesFs.readdir,
   isDirectory: async (path) => {
     const entry = await lstat(path);
-    if (!entry.isFile() && !entry.isDirectory())
+    if (!entry.isFile() && !entry.isDirectory()) {
       throw new Error("not a regular file");
+    }
     return entry.isDirectory();
   },
 };
@@ -105,7 +106,9 @@ export async function walkProjectFiles(
         continue;
       }
       for (const name of names) {
-        if (SKIPPED.has(name)) continue;
+        if (SKIPPED.has(name)) {
+          continue;
+        }
         found.push(directory === "" ? name : directory + separator + name);
       }
     }
@@ -122,8 +125,11 @@ export async function walkProjectFiles(
       } catch {
         continue;
       }
-      if (directory) deeper.push(path);
-      else files.push(path);
+      if (directory) {
+        deeper.push(path);
+      } else {
+        files.push(path);
+      }
       // One past the cap says there is more without walking the rest.
       if (files.length > max) {
         truncated = true;

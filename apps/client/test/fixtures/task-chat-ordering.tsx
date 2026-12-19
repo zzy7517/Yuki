@@ -67,7 +67,9 @@ const toolRows = (
       content: [{ type: "toolCall", id, name, arguments: input }],
     } as unknown as AgentMessage,
   };
-  if (status === "running") return [start];
+  if (status === "running") {
+    return [start];
+  }
   return [
     start,
     {

@@ -63,7 +63,9 @@ export function menuEngine(
   presentation: MenuPresentation,
   desktop: boolean = platform.desktop,
 ): MenuEngine {
-  if (presentation === "popup") return desktop ? "menu" : "popover";
+  if (presentation === "popup") {
+    return desktop ? "menu" : "popover";
+  }
   return "sheet";
 }
 
@@ -72,8 +74,10 @@ interface MediaQueryHost {
 }
 
 /** Whether a browser's primary pointer matches `query`, else `fallback`. */
-function pointerMatches(query: string, fallback: boolean) {
-  if (platform.os !== "web") return fallback;
+function pointerMatches(query: string, fallback: boolean): boolean {
+  if (platform.os !== "web") {
+    return fallback;
+  }
   const match = (globalThis as MediaQueryHost).matchMedia?.(query);
   return match ? match.matches : fallback;
 }
@@ -98,9 +102,13 @@ export const canHover = pointerMatches("(hover: hover)", platform.desktop);
 export const touchRow = control.touch;
 
 /** Expand a compact control's hit area without moving the surrounding labels. */
-export function touchSlop(height: ViewStyle["height"], coarse = touchScreen) {
-  if (!coarse || typeof height !== "number" || height >= control.touch)
+export function touchSlop(
+  height: ViewStyle["height"],
+  coarse = touchScreen,
+): number | undefined {
+  if (!coarse || typeof height !== "number" || height >= control.touch) {
     return undefined;
+  }
   return Math.ceil((control.touch - height) / 2);
 }
 
@@ -134,17 +142,25 @@ const MenuHost = context<{
 });
 
 /** Whether the menu around it is a sheet: rows take the sheet's padding. */
-export function inSheet() {
+export function inSheet(): boolean {
   return MenuHost().sheet;
 }
 
 /** The menu around a row: to open a submenu's page, go back, or close, as the engine does it. */
-export function useMenu() {
+export function useMenu(): {
+  native: boolean;
+  sheet: boolean;
+  close: () => void;
+  page: () => string | undefined;
+  push: (id: string) => void;
+  back: () => void;
+  pages: Map<string, MenuPage>;
+} {
   return MenuHost();
 }
 
 /** The grabber at the top of a sheet. */
-function Grabber() {
+function Grabber(): JSX.Element {
   const c = colors();
   return (
     <View
@@ -196,34 +212,38 @@ export function MenuFrame(props: {
    */
   scroll?: boolean;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const skin = Skin();
   const c = colors();
   const layout = Screen();
-  const sheet = () => menuPresentation(layout()) === "sheet";
-  const engine = () => {
+  const sheet = (): boolean => menuPresentation(layout()) === "sheet";
+  const engine = (): MenuEngine => {
     const drawn = menuEngine(menuPresentation(layout()));
     return props.scroll && drawn === "menu" ? "popover" : drawn;
   };
   const own = signal(false);
-  const opened = () => !props.disabled && (props.open ?? own());
-  const change = (next: boolean) => {
-    if (next && props.disabled) return;
+  const opened = (): boolean => !props.disabled && (props.open ?? own());
+  const change = (next: boolean): void => {
+    if (next && props.disabled) {
+      return;
+    }
     own.set(next);
     props.onOpenChange?.(next);
   };
-  const close = () => change(false);
+  const close = (): void => change(false);
   // The page of a submenu shown in place of the root's rows (DESIGN §11: a submenu in a sheet or
   // a popover replaces the page and has a back header). At the root, Back closes the menu.
   const page = signal<string | undefined>(undefined);
   const pages = new Map<string, MenuPage>();
-  const back = () => (page() ? page.set(undefined) : close());
+  const back = (): void => (page() ? page.set(undefined) : close());
   // A menu that closed is at its root next time.
   effect(() => {
-    if (!opened()) page.set(undefined);
+    if (!opened()) {
+      page.set(undefined);
+    }
   });
   /** A close asked from outside the rows (the backdrop, Escape) leaves a page before the menu. */
-  const asked = (next: boolean) => {
+  const asked = (next: boolean): void => {
     if (!next && page()) {
       page.set(undefined);
       return;
@@ -231,7 +251,8 @@ export function MenuFrame(props: {
     change(next);
   };
   const surfaceInsets = screenInsets();
-  const bottomInset = () => Math.max(safeArea().bottom, surfaceInsets().bottom);
+  const bottomInset = (): number =>
+    Math.max(safeArea().bottom, surfaceInsets().bottom);
   // A popup grows out of its trigger's corner and goes back into it.
   const rise = () => menuMotion(props.align ?? "start", reduceMotion());
   // A popup floats, whoever opens it: it has the corner and the shadow of what floats
@@ -259,11 +280,11 @@ export function MenuFrame(props: {
   };
   // The popover's rows scroll within the room on its side, as a menu's do.
   const room = signal<number | undefined>(undefined);
-  const shown = () => {
+  const shown = (): MenuPage | undefined => {
     const id = page();
     return id ? pages.get(id) : undefined;
   };
-  const contentBody = (native: boolean) => (
+  const contentBody = (native: boolean): JSX.Element => (
     <>
       <If when={sheet()}>
         <Grabber />
@@ -296,23 +317,35 @@ export function MenuFrame(props: {
       </Compact>
     </>
   );
-  const host = (native: boolean) => ({
+  const host = (
+    native: boolean,
+  ): {
+    native: boolean;
+    sheet: boolean;
+    close: () => void;
+    page: () => string | undefined;
+    push: (id: string) => void;
+    back: () => void;
+    pages: Map<string, MenuPage>;
+  } => ({
     native,
     sheet: sheet(),
     close,
-    page: () => page(),
-    push: (id: string) => {
-      if (!native) page.set(id);
+    page: (): string | undefined => page(),
+    push: (id: string): void => {
+      if (!native) {
+        page.set(id);
+      }
     },
     back,
     pages,
   });
-  const content = (native: boolean) => (
+  const content = (native: boolean): JSX.Element => (
     <MenuHost.Provider value={host(native)}>
       {contentBody(native)}
     </MenuHost.Provider>
   );
-  const viaMenu = () => (
+  const viaMenu = (): JSX.Element => (
     <Menu
       placement="bottom"
       align={props.align ?? "start"}
@@ -329,7 +362,7 @@ export function MenuFrame(props: {
       {content(true)}
     </Menu>
   );
-  const viaPopover = () => (
+  const viaPopover = (): JSX.Element => (
     <MenuHost.Provider value={host(false)}>
       <Popover
         placement="bottom"
@@ -356,7 +389,7 @@ export function MenuFrame(props: {
   );
   // One node. A phone sheet is the trigger and a closed sheet; in a row that spaces its
   // children out, those two shared the gap and the trigger stood in the middle.
-  const viaSheet = () => (
+  const viaSheet = (): JSX.Element => (
     <View style={{ flexShrink: 1, minWidth: 0, maxWidth: "100%" }}>
       <View
         role="button"
@@ -405,7 +438,7 @@ export function MenuFrame(props: {
  * The row above a submenu's page: Back, and the page's name. In a sheet it stands where the
  * menu's own title row does, under the grabber; in a popover it is the first row.
  */
-function MenuBack(props: { title: string; onBack: () => void }) {
+function MenuBack(props: { title: string; onBack: () => void }): JSX.Element {
   const c = colors();
   return (
     <View
@@ -448,7 +481,7 @@ function MenuBack(props: { title: string; onBack: () => void }) {
 
 /** A menu with nothing to choose: one muted line, no art, no button. In a menu the platform
  * draws, a disabled item holds it. */
-function MenuEmpty(props: { text: string; native: boolean }) {
+function MenuEmpty(props: { text: string; native: boolean }): JSX.Element {
   const line = (
     <EmptyState
       size="menu"
@@ -487,7 +520,7 @@ export function MenuRow(props: {
   style: ViewStyle;
   onSelect: () => void;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = MenuHost();
   const hover = canHover ? { backgroundColor: c().selected } : undefined;
@@ -514,7 +547,9 @@ export function MenuRow(props: {
           }}
           disabled={props.disabled}
           onPress={() => {
-            if (props.closeOnSelect !== false) host.close();
+            if (props.closeOnSelect !== false) {
+              host.close();
+            }
             props.onSelect();
           }}
           hoverStyle={host.sheet ? hover : canHover ? fill : undefined}
@@ -545,7 +580,7 @@ export function MenuRow(props: {
 }
 
 /** A rule between a `MenuFrame`'s groups. */
-export function MenuRule(props: { style: ViewStyle }) {
+export function MenuRule(props: { style: ViewStyle }): JSX.Element {
   return (
     <If when={MenuHost().native} else={<View style={props.style} />}>
       <MenuSeparator style={props.style} />
@@ -565,17 +600,19 @@ export function MenuSub(props: {
   /** The row at the root. It opens the page itself where the menu is not NSH's (`useMenu`). */
   trigger: JSX.Element;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const host = MenuHost();
   // Its page is left with the menu for as long as the row is drawn (the root stays mounted
   // while a page is shown, so this holds then too).
-  const content = () => props.children;
+  const content = (): JSX.Element => props.children;
   host.pages.set(props.id, { title: props.title, content });
   cleanup(() => {
-    if (host.pages.get(props.id)?.content === content)
+    if (host.pages.get(props.id)?.content === content) {
       host.pages.delete(props.id);
+    }
   });
-  if (host.native)
+  if (host.native) {
     return <Submenu trigger={props.trigger}>{props.children}</Submenu>;
+  }
   return props.trigger;
 }

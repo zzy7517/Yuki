@@ -75,9 +75,13 @@ export function sshOfFetch(
   env: NodeJS.ProcessEnv,
   kept?: string | undefined,
 ): NodeJS.ProcessEnv {
-  if (env.GIT_SSH_COMMAND !== undefined || env.GIT_SSH !== undefined) return {};
+  if (env.GIT_SSH_COMMAND !== undefined || env.GIT_SSH !== undefined) {
+    return {};
+  }
   const command = kept?.trim() ?? "";
-  if (command === "") return { GIT_SSH_COMMAND: SSH_BATCH };
+  if (command === "") {
+    return { GIT_SSH_COMMAND: SSH_BATCH };
+  }
   return isSsh(command)
     ? { GIT_SSH_COMMAND: `${command} -oBatchMode=yes` }
     : {};
@@ -146,8 +150,12 @@ export function gitRunner(options: GitOptions): GitRun {
 /** The last line of what a command said on its error stream, or that it said nothing. */
 export function said(end: GitEnd): string {
   const last = end.err.trim().split("\n").at(-1)?.trim();
-  if (end.stopped) return "it was stopped";
-  if (end.timedOut) return "it did not answer in time";
+  if (end.stopped) {
+    return "it was stopped";
+  }
+  if (end.timedOut) {
+    return "it did not answer in time";
+  }
   return last === "" || last === undefined
     ? `git ended with ${end.code}`
     : last;
@@ -184,7 +192,9 @@ export async function isCheckout(run: GitRun): Promise<boolean> {
  */
 export async function branchOf(run: GitRun): Promise<Branch | null> {
   const commit = await run(["rev-parse", "--verify", "HEAD"]);
-  if (commit.code !== 0) return null;
+  if (commit.code !== 0) {
+    return null;
+  }
   const symbolic = await run(["symbolic-ref", "--quiet", "HEAD"]);
   const branch = symbolic.code === 0 ? symbolic.out.trim() : null;
   let upstream: string | null = null;
@@ -195,7 +205,9 @@ export async function branchOf(run: GitRun): Promise<Branch | null> {
       "--symbolic-full-name",
       "@{upstream}",
     ]);
-    if (tracking.code === 0) upstream = tracking.out.trim();
+    if (tracking.code === 0) {
+      upstream = tracking.out.trim();
+    }
   }
   const at = await run(["show", "-s", "--format=%cI", "HEAD"]);
   return {
@@ -217,7 +229,9 @@ export async function changedFiles(run: GitRun, limit = 20): Promise<string[]> {
     "--porcelain=v1",
     "--untracked-files=normal",
   ]);
-  if (status.code !== 0) return [];
+  if (status.code !== 0) {
+    return [];
+  }
   return status.out
     .split("\n")
     .filter((line) => line !== "")
@@ -236,8 +250,9 @@ export async function fetchUpstream(
   ms: number,
   signal?: AbortSignal,
 ): Promise<GitStep<void>> {
-  if (branch.upstream === null || branch.branch === null)
+  if (branch.upstream === null || branch.branch === null) {
     return failed("the branch has no upstream");
+  }
   const at = branch.upstream.indexOf("/");
   const remote = branch.upstream.slice(0, at);
   const theirs = branch.upstream.slice(at + 1);
@@ -245,7 +260,9 @@ export async function fetchUpstream(
     ["fetch", "--no-tags", "--no-recurse-submodules", remote, theirs],
     { ms, ...(signal === undefined ? {} : { signal }) },
   );
-  if (fetched.code === 0) return { ok: true, value: undefined };
+  if (fetched.code === 0) {
+    return { ok: true, value: undefined };
+  }
   return failed(`the upstream could not be reached: ${said(fetched)}`);
 }
 
@@ -268,7 +285,9 @@ export async function counts(
     "--count",
     `${from}...${to}`,
   ]);
-  if (list.code !== 0) return { behind: 0, ahead: 0 };
+  if (list.code !== 0) {
+    return { behind: 0, ahead: 0 };
+  }
   const [ahead, behind] = list.out.trim().split(/\s+/).map(Number);
   return { behind: behind ?? 0, ahead: ahead ?? 0 };
 }
@@ -288,7 +307,9 @@ export async function commitsBetween(
     "--format=%H%x1f%s%x1f%cI",
     `${from}..${to}`,
   ]);
-  if (log.code !== 0) return [];
+  if (log.code !== 0) {
+    return [];
+  }
   return log.out
     .split("\n")
     .filter((line) => line !== "")
@@ -326,7 +347,9 @@ export async function fastForward(
     ["merge", "--ff-only", "--no-edit", "--quiet", to],
     signal === undefined ? undefined : { signal },
   );
-  if (merged.code === 0) return { ok: true, value: undefined };
+  if (merged.code === 0) {
+    return { ok: true, value: undefined };
+  }
   return failed(`the checkout could not be moved forward: ${said(merged)}`);
 }
 
@@ -340,7 +363,9 @@ export async function goBack(
   commit: string,
 ): Promise<GitStep<void>> {
   const reset = await run(["reset", "--keep", commit]);
-  if (reset.code === 0) return { ok: true, value: undefined };
+  if (reset.code === 0) {
+    return { ok: true, value: undefined };
+  }
   return failed(
     `the checkout could not be put back on ${commit.slice(0, 7)}: ${said(reset)}`,
   );

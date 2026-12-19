@@ -34,16 +34,16 @@ export function ChatSettings() {
   const saving = signal(false);
   const trying = signal(false);
   const tried = signal<ConversationResults["tryTitle"] | undefined>(undefined);
-  const supported = () => host.can("conversations.setSettings");
+  const supported = (): boolean => host.can("conversations.setSettings");
   const naming = (): ChatNamingSettings =>
     host.section<ChatNamingSettings>("conversations", "settings") ?? {
       mode: "session",
       agentId: null,
       model: null,
     };
-  const mode = () => naming().mode;
-  const agents = () => host.people();
-  const primaryId = () =>
+  const mode = (): "derived" | "session" | "off" | "refined" => naming().mode;
+  const agents = (): AgentView[] => host.people();
+  const primaryId = (): string | undefined =>
     host.list<MachineView>("machines").find((one) => one.kind === "primary")
       ?.id;
   /** An agent as the list names it: what it is called, and the machine it runs on. */
@@ -55,7 +55,7 @@ export function ChatSettings() {
       ? agent.name
       : `${agent.name} · ${machine}`;
   };
-  const chosenAgent = () =>
+  const chosenAgent = (): AgentView | undefined =>
     agents().find((agent) => agent.id === naming().agentId);
   const modeLabel = (value: ChatNamingMode): string => {
     switch (value) {
@@ -72,16 +72,20 @@ export function ChatSettings() {
   async function save(change: {
     mode?: ChatNamingMode;
     agentId?: string | null;
-  }) {
-    if (saving()) return;
+  }): Promise<void> {
+    if (saving()) {
+      return;
+    }
     saving.set(true);
     tried.set(undefined);
     await host.action(() => host.call("conversations", "setSettings", change));
     saving.set(false);
   }
-  async function tryOnce() {
+  async function tryOnce(): Promise<void> {
     const agent = chosenAgent();
-    if (trying() || agent === undefined) return;
+    if (trying() || agent === undefined) {
+      return;
+    }
     trying.set(true);
     tried.set(undefined);
     const answer = await host.action(() =>
@@ -102,20 +106,24 @@ export function ChatSettings() {
     | { text: string; tone: "muted" | "red" }
     | undefined => {
     const answer = tried();
-    if (answer === undefined) return undefined;
+    if (answer === undefined) {
+      return undefined;
+    }
     const time = took(answer.elapsedMs);
-    if (answer.title !== null)
+    if (answer.title !== null) {
       return {
         text: `${uiText("chatNamingTryTitle", { title: answer.title })} · ${time}`,
         tone: "muted",
       };
+    }
     // The turn failed (the agent could not be asked, ran out of time, or failed): said as one,
     // and why is said under the name (`triedWhy`).
-    if (answer.error !== undefined && answer.error !== "")
+    if (answer.error !== undefined && answer.error !== "") {
       return {
         text: `${uiText("chatNamingFailed")} · ${time}`,
         tone: "red",
       };
+    }
     return {
       text: `${uiText("chatNamingTryEmpty")} · ${time}`,
       tone: "muted",
@@ -164,7 +172,9 @@ export function ChatSettings() {
                     label={modeLabel(choice())}
                     checked={choice() === mode()}
                     onSelect={() => {
-                      if (choice() !== mode()) void save({ mode: choice() });
+                      if (choice() !== mode()) {
+                        void save({ mode: choice() });
+                      }
                     }}
                   />
                 )}
@@ -189,7 +199,9 @@ export function ChatSettings() {
                 label={uiText("chatNamingAgentNone")}
                 checked={naming().agentId === null}
                 onSelect={() => {
-                  if (naming().agentId !== null) void save({ agentId: null });
+                  if (naming().agentId !== null) {
+                    void save({ agentId: null });
+                  }
                 }}
               />
               <Each of={agents()}>
@@ -198,8 +210,9 @@ export function ChatSettings() {
                     label={agentLabel(agent())}
                     checked={agent().id === naming().agentId}
                     onSelect={() => {
-                      if (agent().id !== naming().agentId)
+                      if (agent().id !== naming().agentId) {
                         void save({ agentId: agent().id });
+                      }
                     }}
                   />
                 )}

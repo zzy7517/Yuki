@@ -29,7 +29,9 @@ let dir: string | undefined;
 afterEach(() => {
   child?.kill("SIGKILL");
   child = undefined;
-  if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  if (dir !== undefined) {
+    rmSync(dir, { recursive: true, force: true });
+  }
   dir = undefined;
 });
 

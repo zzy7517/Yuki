@@ -10,7 +10,7 @@ export interface ReadingPosition {
   offset: number;
 }
 
-interface RecentChat {
+export interface RecentChat {
   id: string;
   timeline?: TimelineSection;
   position?: ReadingPosition;
@@ -27,9 +27,11 @@ interface Snapshot {
 const maxCharacters = 1_000_000;
 const maxChats = 4;
 
-function keyFor(address: HostAddress) {
+function keyFor(address: HostAddress): string | undefined {
   const prefix = `yuki.chat-preview.v1:${address.origin}`;
-  if (!address.token) return prefix;
+  if (!address.token) {
+    return prefix;
+  }
   try {
     return (
       prefix +
@@ -49,8 +51,9 @@ function parse(raw: string): Snapshot | undefined {
     !saved.machine ||
     !Array.isArray(saved.recent) ||
     saved.recent.length > maxChats
-  )
+  ) {
     return;
+  }
   if (
     saved.list &&
     (!Array.isArray(saved.list) ||
@@ -60,16 +63,20 @@ function parse(raw: string): Snapshot | undefined {
           typeof row.name === "string" &&
           Array.isArray(row.participants),
       ))
-  )
+  ) {
     return;
+  }
   for (const chat of saved.recent) {
-    if (typeof chat.id !== "string") return;
+    if (typeof chat.id !== "string") {
+      return;
+    }
     if (
       chat.position &&
       (typeof chat.position.id !== "string" ||
         !Number.isFinite(chat.position.offset))
-    )
+    ) {
       return;
+    }
     if (
       chat.timeline &&
       (!Array.isArray(chat.timeline.messages) ||
@@ -82,34 +89,53 @@ function parse(raw: string): Snapshot | undefined {
             Array.isArray(row.mentions) &&
             row.data,
         ))
-    )
+    ) {
       return;
+    }
   }
   return saved;
 }
 
-export function createChatCache(address: HostAddress) {
+export function createChatCache(address: HostAddress): {
+  load: () => Promise<void>;
+  flush: () => Promise<void>;
+  hasList: () => boolean;
+  identify(machine: string | undefined): void;
+  list: () => ConversationSummary[] | undefined;
+  rememberList(list: ConversationSummary[]): void;
+  read: (id: string) => RecentChat | undefined;
+  rememberTimeline(id: string, timeline: TimelineSection): void;
+  rememberPosition(id: string, position: ReadingPosition | undefined): void;
+} {
   const key = keyFor(address);
   let saved: Snapshot | undefined;
   let current: Snapshot | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let writes = Promise.resolve();
 
-  async function load() {
-    if (!key) return;
+  async function load(): Promise<void> {
+    if (!key) {
+      return;
+    }
     try {
       const raw = await Storage.getItem(key);
-      if (raw && !current) saved = parse(raw);
+      if (raw && !current) {
+        saved = parse(raw);
+      }
     } catch {
       // Storage is optional. A fresh subscription repairs a malformed preview.
     }
   }
 
-  function flush() {
-    if (timer === undefined) return writes;
+  function flush(): Promise<void> {
+    if (timer === undefined) {
+      return writes;
+    }
     clearTimeout(timer);
     timer = undefined;
-    if (!current || !key) return writes;
+    if (!current || !key) {
+      return writes;
+    }
     const { machine, list, recent } = current;
     const snapshot: Snapshot = { machine, list, recent: [] };
     let remaining = maxCharacters - JSON.stringify(snapshot).length;
@@ -128,7 +154,9 @@ export function createChatCache(address: HostAddress) {
       ) {
         const messages = chat.timeline.messages.map((row) => {
           const { activity } = row.data;
-          if (!row.data.taskRunId || !Array.isArray(activity)) return row;
+          if (!row.data.taskRunId || !Array.isArray(activity)) {
+            return row;
+          }
           return {
             ...row,
             data: {
@@ -160,12 +188,16 @@ export function createChatCache(address: HostAddress) {
     return writes;
   }
 
-  function schedule() {
-    if (key && timer === undefined) timer = setTimeout(flush, 500);
+  function schedule(): void {
+    if (key && timer === undefined) {
+      timer = setTimeout(flush, 500);
+    }
   }
 
-  function update(id: string, fields: Partial<RecentChat>) {
-    if (!current) return;
+  function update(id: string, fields: Partial<RecentChat>): void {
+    if (!current) {
+      return;
+    }
     const recent = current.recent;
     const index = recent.findIndex((chat) => chat.id === id);
     const previous = index < 0 ? undefined : recent.splice(index, 1)[0];
@@ -177,9 +209,9 @@ export function createChatCache(address: HostAddress) {
   return {
     load,
     flush,
-    hasList: () => Boolean(saved?.list || current?.list),
+    hasList: (): boolean => Boolean(saved?.list || current?.list),
     // Only an authenticated hello identifies the data directory behind this address.
-    identify(machine: string | undefined) {
+    identify(machine: string | undefined): void {
       if (!machine || machine !== current?.machine) {
         current = !machine
           ? undefined
@@ -189,14 +221,17 @@ export function createChatCache(address: HostAddress) {
         saved = undefined;
       }
     },
-    list: () => current?.list,
-    rememberList(list: ConversationSummary[]) {
-      if (!current || current.list === list) return;
+    list: (): ConversationSummary[] | undefined => current?.list,
+    rememberList(list: ConversationSummary[]): void {
+      if (!current || current.list === list) {
+        return;
+      }
       current.list = list;
       schedule();
     },
-    read: (id: string) => current?.recent.find((chat) => chat.id === id),
-    rememberTimeline(id: string, timeline: TimelineSection) {
+    read: (id: string): RecentChat | undefined =>
+      current?.recent.find((chat): boolean => chat.id === id),
+    rememberTimeline(id: string, timeline: TimelineSection): void {
       // Held messages and the outbox belong to the live subscription and composer.
       update(id, {
         timeline: {
@@ -206,7 +241,7 @@ export function createChatCache(address: HostAddress) {
         },
       });
     },
-    rememberPosition(id: string, position: ReadingPosition | undefined) {
+    rememberPosition(id: string, position: ReadingPosition | undefined): void {
       update(id, { position });
     },
   };

@@ -28,13 +28,17 @@ function StopMemberReply(props: {
     conversationId: props.conversationId,
     messageId: props.messageId,
   };
-  async function stop() {
-    if (pending()) return;
+  async function stop(): Promise<void> {
+    if (pending()) {
+      return;
+    }
     pending.set(true);
     const result = await host.action(() =>
       host.call<ConversationResults["stop"]>("conversations", "stop", target),
     );
-    if (result === undefined) pending.set(false);
+    if (result === undefined) {
+      pending.set(false);
+    }
   }
   return (
     <View
@@ -89,39 +93,48 @@ export function ComposerRecipients(props: {
   const skin = Skin();
   const c = colors();
   const expanded = signal(false);
-  const collapsed = () =>
+  const collapsed = (): boolean =>
     props.tablet && props.agents.length > 3 && !expanded();
   // With no scrollbar, a right-edge fade says the row goes on: it shows
   // while chips are hidden past the right edge.
   const viewport = signal(0);
   const content = signal(0);
   const offset = signal(0);
-  const more = () => content() - offset() - viewport() > 1;
-  const everyone = () =>
+  const more = (): boolean => content() - offset() - viewport() > 1;
+  const everyone = (): boolean =>
     props.everyone === true && props.mentions?.length === props.agents.length;
-  const waiting = () =>
+  const waiting = (): boolean | undefined =>
     !!props.waitsFor || !!props.occupied || props.unavailable;
-  const defaultRecipient = () =>
+  const defaultRecipient = (): boolean =>
     props.recipients.length === 1 && props.recipients[0] === props.leader;
-  const status = () => {
-    if (props.unavailable) return uiText("chooseWhoShouldReply");
+  const status = (): string => {
+    if (props.unavailable) {
+      return uiText("chooseWhoShouldReply");
+    }
     if (props.occupied) {
       const { name, chat } = props.occupied;
       return chat
         ? uiText("recipientBusyLine", { name, chat })
         : uiText("agentBusyOneTitle", { names: name });
     }
-    if (props.waitsFor)
+    if (props.waitsFor) {
       return uiText("waitsUntilFinishes", { names: props.waitsFor });
-    if (!props.names) return uiText("chooseWhoShouldReply");
-    if (!props.everyone) return uiText("sendingTo", { names: props.names });
+    }
+    if (!props.names) {
+      return uiText("chooseWhoShouldReply");
+    }
+    if (!props.everyone) {
+      return uiText("sendingTo", { names: props.names });
+    }
     return uiText(
       props.recipients.length > 1 ? "recipientsReply" : "recipientReplies",
       { names: props.names },
     );
   };
-  const chipHeight = () => (props.phone ? control.touch : control.md);
-  const runningIn = (id: string) =>
+  const chipHeight = (): 28 | 44 => (props.phone ? control.touch : control.md);
+  const runningIn = (
+    id: string,
+  ): { id: string; activeReplyId?: string | undefined } | undefined =>
     props.running.find((entry) => entry.id === id);
   return (
     <View
@@ -202,12 +215,12 @@ export function ComposerRecipients(props: {
               key={(agent) => agent.id}
             >
               {(agent) => {
-                const id = () => agent().id;
-                const selected = () => props.recipients.includes(id());
-                const running = () => !!runningIn(id());
-                const name = () => agent().name || uiText("agent");
+                const id = (): string => agent().id;
+                const selected = (): boolean => props.recipients.includes(id());
+                const running = (): boolean => !!runningIn(id());
+                const name = (): string => agent().name || uiText("agent");
                 // Keep the name visible. The tooltip and the picker give the full location.
-                const busyIn = () => agent().busyIn;
+                const busyIn = (): string | undefined => agent().busyIn;
                 // The chip keeps only its border; the button fills it, padding inside, so its
                 // hover reaches the border, and the chip's corner cuts it. A running reply's
                 // stop button sits beside the button, past its right padding (the old gap),

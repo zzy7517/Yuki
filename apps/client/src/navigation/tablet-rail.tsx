@@ -25,10 +25,10 @@ export function TabletRail(props: Navigation) {
   const features = useFeatures();
   const chrome = WindowChrome();
   const skin = Skin();
-  const check = () =>
+  const check = (): number =>
     host.tasks().filter((task) => task.status === "in_review").length;
-  const chats = () => chatUnreadTotal(host.conversations());
-  const inbox = () =>
+  const chats = (): number => chatUnreadTotal(host.conversations());
+  const inbox = (): number =>
     inboxOpenUnread(host.list<InboxItemView>("inbox", "items"));
   const inboxMenu = signal<Point | undefined>(undefined);
   return (
@@ -71,7 +71,7 @@ export function TabletRail(props: Navigation) {
             onPress={() => props.onNavigate(item()[0])}
             onContextMenu={
               item()[0] === "pending"
-                ? (event) => inboxMenu.set(event.position)
+                ? (event): void => inboxMenu.set(event.position)
                 : undefined
             }
           />
@@ -105,7 +105,9 @@ export function TabletRail(props: Navigation) {
                 )
                 .then((result) => {
                   const ids = result?.ids ?? [];
-                  if (ids.length === 0) return;
+                  if (ids.length === 0) {
+                    return;
+                  }
                   showToast({
                     title: uiText("inboxReadToast"),
                     duration: undoMs,

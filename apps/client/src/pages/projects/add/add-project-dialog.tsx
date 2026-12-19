@@ -37,6 +37,7 @@ import {
   sshVerbLabel,
   useSshConnections,
   useSshSaid,
+  type SshStatus,
 } from "../../../services/ssh-hosts";
 import {
   type HostChoice,
@@ -80,7 +81,7 @@ const cardHeight = 64;
 
 /** The ways in the order the arrow keys walk them. */
 const ways = (): AddWay[] => ["browse", "clone", "create"];
-const wayTitle = (way: AddWay) =>
+const wayTitle = (way: AddWay): string =>
   way === "browse"
     ? uiText("apBrowseMenu")
     : way === "clone"
@@ -114,11 +115,11 @@ export function AddProjectDialog(props: {
   onAdded: (id: string) => void;
   /** Opens the agent creator on a machine, where there is nobody to choose a Leader from. */
   onCreateAgent?: (machineId: string | undefined) => void;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   /** This host makes a project with its Leader together: one is chosen as the project is. */
-  const withLeader = () => hasLeader(host) && !singleLeader(host);
+  const withLeader = (): boolean => hasLeader(host) && !singleLeader(host);
   /** The host chosen, as the picker names it (this computer by the primary machine's id). */
   const value = signal<string | undefined>(props.machineId);
   const choices = useHostChoices();
@@ -152,18 +153,18 @@ export function AddProjectDialog(props: {
   /** A way's form is replaced by the folder browser, which is taller than the form. */
   const picking = signal(false);
 
-  const choice = () => {
+  const choice = (): HostChoice | undefined => {
     const all = choices();
     return all.find((one) => isHostChoice(value(), one, all[0]!));
   };
   /** The machine a project goes on; the primary's own id for this computer. */
-  const machineId = () => choice()?.machineId;
-  const ssh = () => choice()?.ssh;
-  const remote = () => ssh() !== undefined;
+  const machineId = (): string | undefined => choice()?.machineId;
+  const ssh = (): SshHostView | undefined => choice()?.ssh;
+  const remote = (): boolean => ssh() !== undefined;
   /** The machine as places and projects name it: this computer is named by nothing. */
-  const place = () => (remote() ? machineId() : undefined);
+  const place = (): string | undefined => (remote() ? machineId() : undefined);
   /** Whether the host chosen can be asked for a folder now. */
-  const ready = () => {
+  const ready = (): boolean => {
     const one = ssh();
     return one === undefined || !keeps() || sshUp(one);
   };
@@ -179,7 +180,9 @@ export function AddProjectDialog(props: {
   const fromStart = signal(held() !== undefined);
   effect(() => {
     const way = held();
-    if (way === undefined || !ready()) return;
+    if (way === undefined || !ready()) {
+      return;
+    }
     held.set(undefined);
     failure.set(undefined);
     step.set(way);
@@ -192,10 +195,10 @@ export function AddProjectDialog(props: {
   });
 
   /** Whether the start says how the host chosen is being connected, or why it is not up. */
-  const panel = () =>
+  const panel = (): boolean =>
     step() === "add" && ssh() !== undefined && keeps() && !ready();
   /** The dialog's height off phones: the browser's while it is shown, whichever step it stands in for. */
-  const height = () => {
+  const height = (): number => {
     const base =
       (step() === "clone" || step() === "create") && picking()
         ? dialogHeight.browse
@@ -212,21 +215,24 @@ export function AddProjectDialog(props: {
    * offers the agent creator).
    */
   const leader = useProjectLeader(() => (remote() ? machineId() : undefined));
-  const leaderAgentId = () => (withLeader() ? leader.chosen() : undefined);
+  const leaderAgentId = (): string | undefined =>
+    withLeader() ? leader.chosen() : undefined;
   /** Whether a project can be made now: a Leader is picked, where the host has them. */
-  const leaderReady = () => !withLeader() || !!leader.chosen();
-  const leaderField = () =>
+  const leaderReady = (): boolean => !withLeader() || !!leader.chosen();
+  const leaderField = (): JSX.Element =>
     withLeader() ? (
       <LeaderField
         leader={leader}
         machineId={place()}
         phone={phone()}
         onCreateAgent={
-          props.onCreateAgent ? () => props.onCreateAgent?.(place()) : undefined
+          props.onCreateAgent
+            ? (): void | undefined => props.onCreateAgent?.(place())
+            : undefined
         }
       />
     ) : undefined;
-  const title = () =>
+  const title = (): string =>
     step() === "add"
       ? uiText("apStartTitle")
       : step() === "browse"
@@ -237,8 +243,10 @@ export function AddProjectDialog(props: {
             ? uiText("apCreateTitle")
             : uiText("apNestedTitle");
 
-  function close() {
-    if (busy()?.stop) return;
+  function close(): void {
+    if (busy()?.stop) {
+      return;
+    }
     beforeLeave?.();
     props.onClose();
   }
@@ -246,15 +254,22 @@ export function AddProjectDialog(props: {
    * Back: to the start, clearing what the way had. A way the menu opened has no start behind
    * it and closes instead, unless the start was shown for its host's connection.
    */
-  function back() {
-    if (busy()?.stop) return;
+  function back(): void {
+    if (busy()?.stop) {
+      return;
+    }
     beforeLeave?.();
     failure.set(undefined);
-    if (props.way !== undefined && !fromStart()) props.onClose();
-    else step.set("add");
+    if (props.way !== undefined && !fromStart()) {
+      props.onClose();
+    } else {
+      step.set("add");
+    }
   }
-  function go(way: AddWay) {
-    if (beforeLeave) return;
+  function go(way: AddWay): void {
+    if (beforeLeave) {
+      return;
+    }
     failure.set(undefined);
     step.set(way);
   }
@@ -263,7 +278,7 @@ export function AddProjectDialog(props: {
     folder: PlaceRef,
     machine: string | undefined,
     label: string,
-  ) {
+  ): Promise<void> {
     busy.set({ label });
     failure.set(undefined);
     try {
@@ -275,7 +290,7 @@ export function AddProjectDialog(props: {
     }
   }
   /** A folder chosen: looked into for repositories first, where the host can; then added, offered as several, or asked about. */
-  async function picked(folder: PlaceRef) {
+  async function picked(folder: PlaceRef): Promise<void> {
     const machine = place();
     if (!host.can("projects.scanNested")) {
       void addFolder(folder, machine, uiText("apOpening"));
@@ -309,7 +324,9 @@ export function AddProjectDialog(props: {
       failure.set(projectFailure(problem));
       return;
     }
-    if (!looking) return;
+    if (!looking) {
+      return;
+    }
     if (found.itself) {
       await addFolder(folder, machine, uiText("apOpening"));
       return;
@@ -327,7 +344,7 @@ export function AddProjectDialog(props: {
     });
   }
   /** The repositories chosen in a folder, each a project; one toast says how many. */
-  async function importThese(paths: string[]) {
+  async function importThese(paths: string[]): Promise<void> {
     busy.set({ label: uiText("apImporting") });
     failure.set(undefined);
     let first: string | undefined;
@@ -347,9 +364,14 @@ export function AddProjectDialog(props: {
         count += 1;
       }
       toastAddedMany(count);
-      if (leaderAgentId()) rememberLeader(host, leaderAgentId());
-      if (first !== undefined) props.onAdded(first);
-      else busy.set(undefined);
+      if (leaderAgentId()) {
+        rememberLeader(host, leaderAgentId());
+      }
+      if (first !== undefined) {
+        props.onAdded(first);
+      } else {
+        busy.set(undefined);
+      }
     } catch (problem) {
       busy.set(undefined);
       failure.set(projectFailure(problem));
@@ -361,15 +383,21 @@ export function AddProjectDialog(props: {
   keymap.bind(
     {
       down: () => {
-        if (step() !== "add" || busy() || !ready()) return;
+        if (step() !== "add" || busy() || !ready()) {
+          return;
+        }
         active.set(Math.min(active() + 1, ways().length - 1));
       },
       up: () => {
-        if (step() !== "add" || busy() || !ready()) return;
+        if (step() !== "add" || busy() || !ready()) {
+          return;
+        }
         active.set(Math.max(active() - 1, 0));
       },
       enter: () => {
-        if (step() !== "add" || busy() || !ready()) return;
+        if (step() !== "add" || busy() || !ready()) {
+          return;
+        }
         go(ways()[active()]!);
       },
     },
@@ -522,7 +550,7 @@ function WayCard(props: {
   enter: boolean;
   closed?: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -562,7 +590,7 @@ function WayCard(props: {
 }
 
 /** What is being done, with its way to stop it. Drawn only once it is worth saying (DESIGN §12). */
-function BusyBar(props: { busy: Busy }) {
+function BusyBar(props: { busy: Busy }): JSX.Element {
   const c = colors();
   return (
     <View
@@ -603,17 +631,17 @@ function ConnectionPanel(props: {
   host: SshHostView;
   connecting: boolean;
   onRetry: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   /** The connection is under way: the host says so, or this page started it and the host has not said so yet. */
-  const underway = () => props.connecting || sshSettling(props.host);
+  const underway = (): boolean => props.connecting || sshSettling(props.host);
   /** The panel says the host as it stood while the connection is too young to be said of (DESIGN §12), then as it is; the button is not to be pressed from the first moment. */
   const said = useSshSaid(() => props.host, underway);
-  const status = () => sshStatus(said.host(), true);
-  const notes = () => sshConnectionNotes(said.host());
+  const status = (): SshStatus => sshStatus(said.host(), true);
+  const notes = (): string[] => sshConnectionNotes(said.host());
   // A host never connected, or disconnected, is connected from here too: the panel is where the
   // person is told the host is not up.
-  const retry = () =>
+  const retry = (): boolean =>
     status().verb === "connect" ||
     status().verb === "reconnect" ||
     status().verb === "retry" ||
@@ -733,13 +761,13 @@ function StartStep(props: {
   /** The new project's Leader, drawn under the host. */
   leader?: JSX.Element;
   onWay: (way: AddWay) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const ssh = () => props.choice?.ssh;
+  const ssh = (): SshHostView | undefined => props.choice?.ssh;
   /** The bar that says what is being done waits for `motion.reveal`, as any visible loading does (DESIGN §12); the cards are closed from the first moment. It goes as soon as the work ends: its words are of the present. */
   const saying = shownWhile(() => props.busy !== undefined);
-  const bar = () => (saying() ? props.busy : undefined);
-  const cards = () => [
+  const bar = (): Busy | undefined => (saying() ? props.busy : undefined);
+  const cards = (): { way: AddWay; detail: string }[] => [
     {
       way: "browse" as AddWay,
       detail: props.remote
@@ -749,7 +777,7 @@ function StartStep(props: {
     { way: "clone" as AddWay, detail: uiText("apCloneDetail") },
     { way: "create" as AddWay, detail: uiText("apCreateDetail") },
   ];
-  const closed = () => props.busy !== undefined || !props.ready;
+  const closed = (): boolean => props.busy !== undefined || !props.ready;
   return (
     <SmoothScroll style={grow} scrollbar={false}>
       <View
@@ -853,18 +881,18 @@ function NestedStep(props: {
   onBack: () => void;
   onOpenFolder: () => void;
   onImport: (paths: string[]) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   /** The repositories not chosen; all are until one is put away. */
   const unticked = signal<string[]>([]);
   /** The bar that says what is being done waits for `motion.reveal` (DESIGN §12), as on the start. */
   const saying = shownWhile(() => props.busy !== undefined);
-  const bar = () => (saying() ? props.busy : undefined);
-  const chosen = () =>
+  const bar = (): Busy | undefined => (saying() ? props.busy : undefined);
+  const chosen = (): { path: string; name: string }[] =>
     props.repositories.filter((one) => !unticked().includes(one.path));
-  const all = () => chosen().length === props.repositories.length;
-  const none = () => chosen().length === 0;
-  const tick = (path: string, on: boolean) =>
+  const all = (): boolean => chosen().length === props.repositories.length;
+  const none = (): boolean => chosen().length === 0;
+  const tick = (path: string, on: boolean): void =>
     unticked.update((now) =>
       on ? now.filter((one) => one !== path) : [...now, path],
     );
@@ -1034,7 +1062,7 @@ function OpenAsFolder(props: {
   busy: boolean;
   onClose: () => void;
   onOpen: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <Modal

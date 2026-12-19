@@ -15,11 +15,18 @@ import type {
 
 /** 2,431,906 -> "2.4M", 12,345 -> "12.3k", 0 -> "0", null/undefined -> "—". */
 export function tokens(count: number | null | undefined): string {
-  if (count === null || count === undefined || !Number.isFinite(count))
+  if (count === null || count === undefined || !Number.isFinite(count)) {
     return "—";
-  if (count >= 1_000_000_000) return `${(count / 1_000_000_000).toFixed(1)}B`;
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
-  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  }
+  if (count >= 1_000_000_000) {
+    return `${(count / 1_000_000_000).toFixed(1)}B`;
+  }
+  if (count >= 1_000_000) {
+    return `${(count / 1_000_000).toFixed(1)}M`;
+  }
+  if (count >= 1_000) {
+    return `${(count / 1_000).toFixed(1)}k`;
+  }
   return String(Math.round(count));
 }
 
@@ -28,8 +35,9 @@ export function exactTokens(
   count: number | null | undefined,
   locale?: string,
 ): string {
-  if (count === null || count === undefined || !Number.isFinite(count))
+  if (count === null || count === undefined || !Number.isFinite(count)) {
     return "—";
+  }
   return Math.round(count).toLocaleString(locale);
 }
 
@@ -47,12 +55,18 @@ export function formatUsd(
   cost: number | null | undefined,
   options?: FormatUsdOptions,
 ): string {
-  if (cost === null || cost === undefined || !Number.isFinite(cost)) return "—";
+  if (cost === null || cost === undefined || !Number.isFinite(cost)) {
+    return "—";
+  }
   const plus = options?.partial === true ? "+" : "";
-  if (cost === 0) return `$0.00${plus}`;
+  if (cost === 0) {
+    return `$0.00${plus}`;
+  }
   const sign = cost < 0 ? "-" : "";
   const abs = Math.abs(cost);
-  if (abs > 0 && abs < 0.01) return `${sign}<$0.01${plus}`;
+  if (abs > 0 && abs < 0.01) {
+    return `${sign}<$0.01${plus}`;
+  }
   const rounded = Number(abs.toPrecision(4));
   const text =
     rounded >= 100
@@ -103,17 +117,24 @@ export function hitRateValue(
  * steps to 1 or 2 decimals (clamped to `99.99%` / `0.01%`).
  */
 export function formatHitRateValue(rate: number | null | undefined): string {
-  if (rate === null || rate === undefined || !Number.isFinite(rate)) return "—";
+  if (rate === null || rate === undefined || !Number.isFinite(rate)) {
+    return "—";
+  }
   const h = Math.max(0, Math.min(1, rate));
   let s = "";
   let v = 0;
   for (let d = 0; d <= 2; d++) {
     s = (100 * h).toFixed(d);
     v = Number.parseFloat(s);
-    if (h <= 0 || h >= 1 || (v > 0 && v < 100)) break;
+    if (h <= 0 || h >= 1 || (v > 0 && v < 100)) {
+      break;
+    }
   }
-  if (h < 1 && v >= 100) s = "99.99";
-  else if (h > 0 && v <= 0) s = "0.01";
+  if (h < 1 && v >= 100) {
+    s = "99.99";
+  } else if (h > 0 && v <= 0) {
+    s = "0.01";
+  }
   return `${s}%`;
 }
 
@@ -127,11 +148,16 @@ export function formatHitRate(
 
 /** Format a period-over-period relative change (`0.12` -> `"+12%"`, `-0.08` -> `"-8%"`, `null` -> `"—"`). */
 export function formatDelta(change: number | null | undefined): string {
-  if (change === null || change === undefined || !Number.isFinite(change))
+  if (change === null || change === undefined || !Number.isFinite(change)) {
     return "—";
-  if (change > 9.99) return ">+999%";
+  }
+  if (change > 9.99) {
+    return ">+999%";
+  }
   const pct = Math.round(change * 100);
-  if (pct === 0) return "0%";
+  if (pct === 0) {
+    return "0%";
+  }
   return pct > 0 ? `+${pct}%` : `${pct}%`;
 }
 
@@ -140,9 +166,13 @@ export function formatDelta(change: number | null | undefined): string {
  * `< 1m`: `42s`; `< 1h`: `3m 05s`; `< 1d`: `2h 00m`; `>= 1d`: `1d 02h 00m`.
  */
 export function formatDuration(ms: number | undefined): string {
-  if (ms === undefined || !Number.isFinite(ms)) return "—";
+  if (ms === undefined || !Number.isFinite(ms)) {
+    return "—";
+  }
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  if (totalSeconds < 60) return `${totalSeconds}s`;
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
   const totalMinutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   if (totalMinutes < 60) {

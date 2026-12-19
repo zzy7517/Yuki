@@ -20,17 +20,19 @@ import { textFaces } from "./theme";
 // to, and when; the engine keeps a turning wheel's speed when its target changes under it.
 
 /** `x` brought into [-5, 5): how far a digit is from a wheel's position, the short way round. */
-export function wrap(x: number) {
+export function wrap(x: number): number {
   return ((((x + 5) % 10) + 10) % 10) - 5;
 }
 
-const mod10 = (x: number) => ((x % 10) + 10) % 10;
+const mod10 = (x: number): number => ((x % 10) + 10) % 10;
 
 /** How many digits a wheel turns from `from` to `to`: forward (up) or backward (down) round the
  * ring, never the other way; 0 when they are the same. */
-export function turn(from: number, to: number, up: boolean) {
+export function turn(from: number, to: number, up: boolean): number {
   const forward = mod10(to - from);
-  if (forward === 0) return 0;
+  if (forward === 0) {
+    return 0;
+  }
   return up ? forward : forward - 10;
 }
 
@@ -99,7 +101,11 @@ export function retarget(wheels: Wheel[], from: number, to: number): Wheel[] {
 
 /** A spring that settles in about `period` milliseconds without passing its target: critically
  * damped, in `Animated.spring`'s `stiffness`, `damping` and `mass`. */
-function settlesIn(period: number) {
+function settlesIn(period: number): {
+  stiffness: number;
+  damping: number;
+  mass: number;
+} {
   const omega = (2 * Math.PI) / (period / 1000);
   return { stiffness: omega * omega, damping: 2 * omega, mass: 1 };
 }
@@ -126,8 +132,8 @@ export function RollingNumber(props: {
   tone?: keyof typeof light;
 }) {
   const faces = textFaces();
-  const variant = () => props.variant ?? "caption";
-  const face = () => faces(variant());
+  const variant = (): TextVariant => props.variant ?? "caption";
+  const face = (): TextFace => faces(variant());
   const wheels = signal<Wheel[]>([]);
   /** The value the wheels are at, or are turning to. */
   let shown = -1;
@@ -135,13 +141,15 @@ export function RollingNumber(props: {
   shown = untracked(() => props.value);
   effect(() => {
     const value = props.value;
-    if (value === shown) return;
+    if (value === shown) {
+      return;
+    }
     const from = shown;
     shown = value;
     wheels.set(retarget(untracked(wheels), from, value));
   });
   /** A wheel that faded away leaves the list. */
-  const drop = (place: number) =>
+  const drop = (place: number): void =>
     wheels.update((all) => all.filter((wheel) => wheel.place !== place));
   return (
     <View
@@ -194,26 +202,39 @@ function DigitWheel(props: {
       rolling.set(false);
       fading.set(false);
       shownPresence = present;
-      if (present === 0) untracked(() => props.onGone(data().place));
+      if (present === 0) {
+        untracked(() => props.onGone(data().place));
+      }
       return;
     }
-    const turn = () => {
-      if (mine !== runs) return;
+    const turn = (): void => {
+      if (mine !== runs) {
+        return;
+      }
       rolling.set(true);
       void pos.spring(target, rollSpring).then(({ finished }) => {
-        if (mine === runs && finished) rolling.set(false);
+        if (mine === runs && finished) {
+          rolling.set(false);
+        }
       });
     };
-    if (data().delay > 0) delay = setTimeout(turn, data().delay);
-    else turn();
+    if (data().delay > 0) {
+      delay = setTimeout(turn, data().delay);
+    } else {
+      turn();
+    }
     if (present !== shownPresence) {
       shownPresence = present;
       fading.set(true);
       void presence.spring(present, fadeSpring).then(({ finished }) => {
-        if (mine !== runs || !finished) return;
+        if (mine !== runs || !finished) {
+          return;
+        }
         fading.set(false);
         // Faded away whole: its place is gone.
-        if (present === 0) props.onGone(data().place);
+        if (present === 0) {
+          props.onGone(data().place);
+        }
       });
     }
   });
@@ -230,9 +251,9 @@ function DigitWheel(props: {
     </Label>
   );
   // A digit fades out once it is half a line plus `fade` em from the middle, in lines.
-  const reach = () =>
+  const reach = (): number =>
     0.5 + (motion.counter.fade * props.face().size) / props.face().line;
-  const overhang = () => motion.counter.fade * props.face().size;
+  const overhang = (): number => motion.counter.fade * props.face().size;
   /** Each digit's place and fade, derived from the wheel's position where they are drawn. */
   const offsets = computed(() => {
     const line = props.face().line;

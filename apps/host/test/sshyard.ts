@@ -344,8 +344,12 @@ await main();
       let most = 0;
       try {
         for (const line of readFileSync(times, "utf8").split("\n")) {
-          if (line.startsWith("s ")) now += 1;
-          if (line.startsWith("e ")) now -= 1;
+          if (line.startsWith("s ")) {
+            now += 1;
+          }
+          if (line.startsWith("e ")) {
+            now -= 1;
+          }
           most = Math.max(most, now);
         }
       } catch {
@@ -572,13 +576,18 @@ export async function yard(
     const pidFile = join(home, ".yuki-remote", "run", "agent-1.pid");
     // Nothing was ever put there: no daemon to stop. Something was, and no pid file is there
     // yet: a daemon the host was starting as the test ended writes one a moment after it is up.
-    if (!existsSync(join(home, ".yuki-remote"))) return;
+    if (!existsSync(join(home, ".yuki-remote"))) {
+      return;
+    }
     for (
       const end = Date.now() + 3_000;
       !existsSync(pidFile) && Date.now() < end;
-    )
+    ) {
       await new Promise((resolve) => setTimeout(resolve, 20));
-    if (!existsSync(pidFile)) return;
+    }
+    if (!existsSync(pidFile)) {
+      return;
+    }
     const pid = Number(readFileSync(pidFile, "utf8").split(" ")[0]);
     try {
       process.kill(pid, "SIGTERM");
@@ -593,7 +602,9 @@ export async function yard(
       } catch {
         living = false;
       }
-      if (!living) return;
+      if (!living) {
+        return;
+      }
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     try {
@@ -605,7 +616,9 @@ export async function yard(
   const close = async () => {
     // Every host started here, the one a test moved to with `again` too: its connection to the
     // "host" would else outlive the test.
-    for (const one of worlds) await one.stop();
+    for (const one of worlds) {
+      await one.stop();
+    }
     await stopDaemon();
     rmSync(dir, { recursive: true, force: true });
   };

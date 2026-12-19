@@ -36,9 +36,11 @@ import { uploadTaskFiles } from "../../services/upload-queue";
 import { createDescription, DescriptionBox } from "../tasks/description-box";
 import { Segmented } from "../tasks/segmented";
 
-export function draftTitle(message: MessageView) {
+export function draftTitle(message: MessageView): string {
   const title = message.data.title;
-  if (typeof title === "string" && title.trim()) return title;
+  if (typeof title === "string" && title.trim()) {
+    return title;
+  }
   return message.text.trim() ? message.text : uiText("draftNoTitle");
 }
 
@@ -50,7 +52,7 @@ const dialogHeight = "85%";
 
 /** A task's title as a toast's second line: long ones are cut. */
 const TOAST_TITLE_MAX = 80;
-function toastTitle(title: string) {
+function toastTitle(title: string): string {
   const line = title.replace(/\s+/g, " ").trim();
   return line.length > TOAST_TITLE_MAX
     ? `${line.slice(0, TOAST_TITLE_MAX - 1).trimEnd()}…`
@@ -77,7 +79,8 @@ export function TaskDraftDetail(props: {
   const host = useHost();
   const color = colors();
   const type = textFaces();
-  const data = () => props.message.data as unknown as Partial<TaskDraftData>;
+  const data = (): Partial<TaskDraftData> =>
+    props.message.data as unknown as Partial<TaskDraftData>;
   const initialTitle =
     typeof props.message.data.title === "string"
       ? props.message.data.title
@@ -91,7 +94,7 @@ export function TaskDraftDetail(props: {
   );
   const workspace = signal<TaskWorkspaceMode>(data().workspace ?? "worktree");
   /** The machines the draft's projects are on: who can run the task has to run on every one of them. */
-  const projectMachineIds = () => {
+  const projectMachineIds = (): string[] => {
     const projects = host.projects();
     const explicit = data().projectId;
     if (typeof explicit === "string" && explicit !== "") {
@@ -101,14 +104,18 @@ export function TaskDraftDetail(props: {
       return target?.machineId ? [target.machineId] : [];
     }
     const conversation = host.conversation(props.message.conversationId);
-    if (conversation === undefined) return [];
+    if (conversation === undefined) {
+      return [];
+    }
     const ids = conversation.projectIds ?? [conversation.projectId];
     const machines = new Set<string>();
     for (const id of ids) {
       const project = projects.find(
         (entry) => entry.id === id && entry.kind !== "agent_home",
       );
-      if (project?.machineId) machines.add(project.machineId);
+      if (project?.machineId) {
+        machines.add(project.machineId);
+      }
     }
     return [...machines];
   };
@@ -129,14 +136,17 @@ export function TaskDraftDetail(props: {
             ),
       );
     const chosen = assignee();
-    if (chosen === "" || people.some((entry) => entry.id === chosen))
+    if (chosen === "" || people.some((entry) => entry.id === chosen)) {
       return people;
+    }
     const named = host.agent(chosen);
     return named === undefined ? people : [named, ...people];
   };
-  const assigneeName = () => {
+  const assigneeName = (): string => {
     const id = assignee();
-    if (id === "") return uiText("unassigned");
+    if (id === "") {
+      return uiText("unassigned");
+    }
     return host.state().missing.agents ? id : (host.agent(id)?.name ?? id);
   };
   const busy = signal(false);
@@ -148,8 +158,8 @@ export function TaskDraftDetail(props: {
   cleanup(() => {
     open = false;
   });
-  const discarded = () => data().discarded === true;
-  const pending = () => !discarded();
+  const discarded = (): boolean => data().discarded === true;
+  const pending = (): boolean => !discarded();
   const description = createDescription({
     text: data().description ?? "",
     agents: () =>
@@ -158,7 +168,7 @@ export function TaskDraftDetail(props: {
       ),
     onSubmit: () => void confirm(),
   });
-  const canConfirm = () =>
+  const canConfirm = (): boolean =>
     pending() &&
     Boolean(title().trim()) &&
     !description.tooLong() &&
@@ -166,8 +176,10 @@ export function TaskDraftDetail(props: {
     // A host that cannot decide a draft has nothing to confirm it with.
     host.can("tasks.confirmDraft") &&
     host.state().status === "open";
-  async function confirm() {
-    if (!canConfirm()) return;
+  async function confirm(): Promise<void> {
+    if (!canConfirm()) {
+      return;
+    }
     busy.set(true);
     failure.set("");
     const text = description.read();
@@ -220,10 +232,12 @@ export function TaskDraftDetail(props: {
       ),
       body: toastTitle(task.title),
     });
-    if (open) props.onClose();
+    if (open) {
+      props.onClose();
+    }
   }
   /** A row of a project the task targets: explicit cross-project target when set, else the group's. */
-  const execution = () => {
+  const execution = (): { label: string; value: string }[] => {
     const explicit = data().projectId;
     const names =
       typeof explicit === "string" && explicit !== ""
@@ -238,11 +252,15 @@ export function TaskDraftDetail(props: {
       value: name,
     }));
     const base = data().base;
-    if (base) items.push({ label: uiText("draftBase"), value: base });
+    if (base) {
+      items.push({ label: uiText("draftBase"), value: base });
+    }
     return items;
   };
-  const taskName = (id: string) => {
-    if (host.state().missing.tasks) return id;
+  const taskName = (id: string): string => {
+    if (host.state().missing.tasks) {
+      return id;
+    }
     const task =
       host.tasks().find((task) => task.id === id) ??
       host

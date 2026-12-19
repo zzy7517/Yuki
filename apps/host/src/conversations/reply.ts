@@ -48,8 +48,13 @@ function resultText(
 
 /** The exit status a result carries, when it carries one. */
 function exitCodeOf(details: JsonValue | undefined): number | undefined {
-  if (typeof details !== "object" || details === null || Array.isArray(details))
+  if (
+    typeof details !== "object" ||
+    details === null ||
+    Array.isArray(details)
+  ) {
     return undefined;
+  }
   const code = (details as Record<string, JsonValue | undefined>).exitCode;
   return typeof code === "number" ? code : undefined;
 }
@@ -76,15 +81,16 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
     briefing = false;
     if (row.role === "assistant") {
       for (const part of row.content) {
-        if (part.type === "thinking")
+        if (part.type === "thinking") {
           blocks.push({
             type: "thinking",
             id: `step${at++}`,
             text: part.thinking,
           });
-        else if (part.type === "text") {
-          if (part.text !== "")
+        } else if (part.type === "text") {
+          if (part.text !== "") {
             blocks.push({ type: "text", id: `step${at++}`, text: part.text });
+          }
         } else {
           // A call the run ended before the result of stays failed (see `fold.ts`).
           const call: ToolActivity = {
@@ -105,24 +111,33 @@ export function replyOf(rows: readonly AgentMessage[]): ReplyText {
       }
       continue;
     }
-    if (row.role !== "toolResult") continue;
+    if (row.role !== "toolResult") {
+      continue;
+    }
     const call = calls.get(row.toolCallId);
-    if (call === undefined) continue;
+    if (call === undefined) {
+      continue;
+    }
     const output = resultText(row);
-    if (output !== "") call.output = output.slice(0, MAX_OUTPUT);
+    if (output !== "") {
+      call.output = output.slice(0, MAX_OUTPUT);
+    }
     call.status = row.isError ? "failed" : "completed";
     const exitCode = exitCodeOf(row.details);
-    if (exitCode !== undefined) call.details = { exitCode };
+    if (exitCode !== undefined) {
+      call.details = { exitCode };
+    }
     const index = blocks.findIndex(
       (block) => block.type === "tool" && block.id === call.id,
     );
-    if (index >= 0)
+    if (index >= 0) {
       blocks[index] = {
         type: "tool",
         ...call,
         input: call.input ?? {},
         output: call.output,
       };
+    }
   }
   const { steps: process, answer } = splitReply(blocks);
   return {
@@ -154,11 +169,14 @@ function shown(arguments_: Record<string, unknown>): unknown {
 
 /** A call's arguments with long values cut: enough to see what it asked for. */
 function compact(value: unknown, depth = 0): unknown {
-  if (depth > 12) return "…";
-  if (typeof value === "string")
+  if (depth > 12) {
+    return "…";
+  }
+  if (typeof value === "string") {
     return value.length > MAX_VALUE
       ? `${value.slice(0, MAX_VALUE)}… (${value.length} characters)`
       : value;
+  }
   if (Array.isArray(value)) {
     const kept = value
       .slice(0, MAX_ITEMS)
@@ -167,12 +185,13 @@ function compact(value: unknown, depth = 0): unknown {
       ? [...kept, `… (${value.length - MAX_ITEMS} more)`]
       : kept;
   }
-  if (typeof value === "object" && value !== null)
+  if (typeof value === "object" && value !== null) {
     return Object.fromEntries(
       Object.entries(value).map(([key, item]) => [
         key,
         compact(item, depth + 1),
       ]),
     );
+  }
   return value;
 }

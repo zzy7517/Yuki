@@ -84,7 +84,9 @@ export class KnownHosts {
       asked = this.#ask(route, byAlias);
       // Not said: not kept, and asked again next time (ssh may be installed since).
       asked.catch(() => {
-        if (this.#asked.get(key) === asked) this.#asked.delete(key);
+        if (this.#asked.get(key) === asked) {
+          this.#asked.delete(key);
+        }
       });
       this.#asked.set(key, asked);
     }
@@ -113,7 +115,9 @@ export class KnownHosts {
       configArgs(route.host, this.#options),
       CONFIG_MS,
     ).catch(() => undefined);
-    if (said === undefined || said.code !== 0) return this.#default(route);
+    if (said === undefined || said.code !== 0) {
+      return this.#default(route);
+    }
     const resolved = parseSshGOutput(said.stdout, this.#world());
     return {
       hostname: resolved.hostname,

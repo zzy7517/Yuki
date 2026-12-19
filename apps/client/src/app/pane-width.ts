@@ -24,7 +24,9 @@ const keys: Record<Pane, string> = {
 /** `width` rounded and held to the pane's range; a value that is not a number is the default. */
 export function clampPaneWidth(pane: Pane, width: number): number {
   const { min, max, fallback } = paneLimits[pane];
-  if (!Number.isFinite(width)) return fallback;
+  if (!Number.isFinite(width)) {
+    return fallback;
+  }
   return Math.min(max, Math.max(min, Math.round(width)));
 }
 
@@ -33,7 +35,9 @@ export function parsePaneWidth(
   pane: Pane,
   raw: string | null | undefined,
 ): number | undefined {
-  if (!raw?.trim()) return undefined;
+  if (!raw?.trim()) {
+    return undefined;
+  }
   const value = Number(raw);
   return Number.isFinite(value) ? clampPaneWidth(pane, value) : undefined;
 }
@@ -43,7 +47,11 @@ export function parsePaneWidth(
  * edge, so dragging right widens it; the panel's and the task page's rail are on their left edge,
  * so dragging left does.
  */
-export function draggedPaneWidth(pane: Pane, start: number, delta: number) {
+export function draggedPaneWidth(
+  pane: Pane,
+  start: number,
+  delta: number,
+): number {
   return clampPaneWidth(
     pane,
     pane === "sidebar" ? start + delta : start - delta,
@@ -58,10 +66,12 @@ const widths = {
 const touched = { sidebar: false, panel: false, task: false };
 let loaded = false;
 
-function load() {
-  if (loaded) return;
+function load(): void {
+  if (loaded) {
+    return;
+  }
   loaded = true;
-  for (const pane of ["sidebar", "panel", "task"] as const)
+  for (const pane of ["sidebar", "panel", "task"] as const) {
     void Storage.getItem(keys[pane])
       .then((raw) => {
         const stored = parsePaneWidth(pane, raw);
@@ -69,6 +79,7 @@ function load() {
         if (stored !== undefined && !touched[pane]) widths[pane].set(stored);
       })
       .catch(() => {});
+  }
 }
 
 /** The pane's width now: the reader's, else the default. */

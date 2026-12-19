@@ -18,7 +18,28 @@ export function HostFields(props: {
 }) {
   const c = colors();
   const type = textFaces();
-  const fieldStyle = () =>
+  const fieldStyle = ():
+    | {
+        flex: number;
+        height: number;
+        borderWidth: number;
+        paddingHorizontal: number;
+        fontSize: number;
+      }
+    | {
+        flex: number;
+        height: 44;
+        paddingHorizontal: 12;
+        borderWidth?: undefined;
+        fontSize?: undefined;
+      }
+    | {
+        flex: number;
+        height: 32;
+        borderWidth?: undefined;
+        paddingHorizontal?: undefined;
+        fontSize?: undefined;
+      } =>
     props.plain
       ? {
           flex: 1,

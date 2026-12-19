@@ -622,7 +622,7 @@ export function sshFakeHost(variant: string): {
   // With "self-reconnect" in the URL, `lab`'s connection drops by itself two seconds in and is
   // brought back by the host a second later, as a connection that dropped is: a row that is on
   // screen meanwhile sees it come and go. The drop is logged (`self.drop`), for a test to wait by.
-  if (variant.includes("self-reconnect"))
+  if (variant.includes("self-reconnect")) {
     setTimeout(() => {
       hosts = hosts.map((one) =>
         one.id === "s-lab"
@@ -654,23 +654,24 @@ export function sshFakeHost(variant: string): {
         publish();
       }, 1000);
     }, 2000);
+  }
 
   /** The connection a connect comes to, a moment later, as a real one does. */
   function comeUp(id: string) {
     const one = hosts.find((entry) => entry.id === id)!;
     let next: SshHostView;
-    if (one.id === "s-nas")
+    if (one.id === "s-nas") {
       next = {
         ...one,
         connection: connection("auth-failed", { failure: refused, at: now }),
       };
-    else if (one.id === "s-vault")
+    } else if (one.id === "s-vault") {
       // Tried again, it stops before signing in as before: the key is still not the one trusted.
       next = {
         ...one,
         connection: connection("error", { failure: changedKey, at: now }),
       };
-    else
+    } else {
       next = {
         ...one,
         home: "/home/ada",
@@ -682,6 +683,7 @@ export function sshFakeHost(variant: string): {
           program: one.id === "s-lab" ? programOf(variant) : undefined,
         }),
       };
+    }
     hosts = hosts.map((entry) => (entry.id === id ? next : entry));
     publish();
   }
@@ -716,7 +718,7 @@ export function sshFakeHost(variant: string): {
   host.call = async <T>(target: string, action: string, args?: unknown) => {
     log(target, action, args);
     const input = (args ?? {}) as Record<string, string>;
-    if (target === "sshHosts" && action === "configHosts")
+    if (target === "sshHosts" && action === "configHosts") {
       return {
         hosts: variant.includes("in-sync")
           ? configHosts.map((one) => ({ ...one, alreadyAdded: true }))
@@ -725,7 +727,8 @@ export function sshFakeHost(variant: string): {
             : configHosts,
         configPath: "/home/dev/.ssh/config",
       } as T;
-    if (target === "sshHosts" && action === "resolveConfigHost")
+    }
+    if (target === "sshHosts" && action === "resolveConfigHost") {
       return {
         alias: input.alias,
         hostname: edgeConfig.hostname,
@@ -735,6 +738,7 @@ export function sshFakeHost(variant: string): {
         proxyCommand: "",
         jumpHost: "",
       } satisfies SshConfigHostResolved as T;
+    }
     if (target === "sshHosts" && action === "connect") {
       // A host up already, or being brought up, is left as it is.
       const current = hosts.find((one) => one.id === input.hostId)?.connection
@@ -743,8 +747,9 @@ export function sshFakeHost(variant: string): {
         current &&
         current !== "disconnected" &&
         !["auth-failed", "error", "reconnection-failed"].includes(current)
-      )
+      ) {
         return { host: hosts.find((one) => one.id === input.hostId) } as T;
+      }
       hosts = hosts.map((one) =>
         one.id === input.hostId
           ? {
@@ -762,9 +767,11 @@ export function sshFakeHost(variant: string): {
       await new Promise((done) =>
         setTimeout(done, variant.includes("connect-slow") ? 1500 : 60),
       );
-      if (variant.includes("prompt") && input.hostId === "s-box")
+      if (variant.includes("prompt") && input.hostId === "s-box") {
         ask(input.hostId);
-      else comeUp(input.hostId);
+      } else {
+        comeUp(input.hostId);
+      }
       return { host: hosts.find((one) => one.id === input.hostId) } as T;
     }
     if (target === "sshHosts" && action === "disconnect") {
@@ -785,7 +792,7 @@ export function sshFakeHost(variant: string): {
       const asked = prompt;
       prompt = null;
       const declined = !input.value;
-      if (asked)
+      if (asked) {
         hosts = hosts.map((entry) =>
           entry.id === asked.hostId
             ? {
@@ -796,10 +803,11 @@ export function sshFakeHost(variant: string): {
               }
             : entry,
         );
+      }
       publish();
       return {} as T;
     }
-    if (target === "sshHosts" && action === "details")
+    if (target === "sshHosts" && action === "details") {
       return {
         host: hosts.find((one) => one.id === input.hostId),
         log: [
@@ -808,21 +816,24 @@ export function sshFakeHost(variant: string): {
           "program 9f2c71e started (pid 4821)",
         ].join("\n"),
       } as T;
+    }
     if (target === "sshHosts" && action === "sessions") {
       // Refused as a place on that computer is: not connected, or not something it can do.
       if (
         hosts.find((one) => one.id === input.hostId)?.connection?.status !==
         "connected"
-      )
+      ) {
         throw new WireError("server", "not_connected", {
           code: "not_connected",
           params: {},
         });
-      if (variant.includes("sessions-refused"))
+      }
+      if (variant.includes("sessions-refused")) {
         throw new WireError("server", "unsupported", {
           code: "unsupported",
           params: {},
         });
+      }
       await new Promise((done) => setTimeout(done, 60));
       return { sessions: sessions() } as T;
     }
@@ -842,11 +853,12 @@ export function sshFakeHost(variant: string): {
           },
         );
       }
-      if (variant.includes("sessions-fail"))
+      if (variant.includes("sessions-fail")) {
         throw new WireError("server", "the session is gone already", {
           code: "not_found",
           params: { sessionId: input.sessionId },
         });
+      }
       sessions.set(
         sessions().map((one) =>
           one.sessionId === input.sessionId ? { ...one, live: false } : one,
@@ -889,11 +901,12 @@ export function sshFakeHost(variant: string): {
     }
     if (target === "sshHosts" && action === "add") {
       // A key file that is not there on this machine is refused.
-      if (input.identityFile === "/nope/id")
+      if (input.identityFile === "/nope/id") {
         throw new WireError("server", "identity_missing", {
           code: "identity_missing",
           params: { path: input.identityFile },
         });
+      }
       const added: SshHostView = {
         ...base,
         id: "s-added",

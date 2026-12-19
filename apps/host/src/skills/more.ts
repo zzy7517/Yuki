@@ -56,7 +56,9 @@ const NO_SKILL =
 function skillsAll(folder: string): string[] {
   const found: string[] = [];
   const walk = (dir: string, under: string, depth: number): void => {
-    if (depth > DEPTH || found.length >= SHOWN) return;
+    if (depth > DEPTH || found.length >= SHOWN) {
+      return;
+    }
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -64,13 +66,20 @@ function skillsAll(folder: string): string[] {
       return;
     }
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
+      if (!entry.isDirectory()) {
+        continue;
+      }
       // Not anybody's to read as a skill: what is hidden, and what a package manager keeps.
-      if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+      if (entry.name.startsWith(".") || entry.name === "node_modules") {
+        continue;
+      }
       const path = join(dir, entry.name);
       const relative = under === "" ? entry.name : `${under}/${entry.name}`;
-      if (skillFile(path) !== undefined) found.push(relative);
-      else walk(path, relative, depth + 1);
+      if (skillFile(path) !== undefined) {
+        found.push(relative);
+      } else {
+        walk(path, relative, depth + 1);
+      }
     }
   };
   walk(folder, "", 1);
@@ -108,8 +117,9 @@ function candidates(
 /** The repository's top, from the folder a fetch gives (the top itself, or the folder asked for in it). */
 function rootOf(dir: string, subPath: string | null): string {
   let root = dir;
-  for (const part of (subPath ?? "").split("/"))
+  for (const part of (subPath ?? "").split("/")) {
     if (part !== "") root = dirname(root);
+  }
   return root;
 }
 
@@ -123,10 +133,11 @@ export async function probe(
   where: string,
 ): Promise<SkillLibraryResults["probe"]> {
   const shown = where.trim();
-  if (shown === "")
+  if (shown === "") {
     throw new Refusal("noSkill", "write where to look for skills", {
       detail: "a folder on this computer, or a repository's address",
     });
+  }
   const path = resolve(withHome(shown, library.home()));
   const isFolder = (): boolean => {
     try {
@@ -137,8 +148,9 @@ export async function probe(
   };
   if (isFolder()) {
     const folders = skillFile(path) === undefined ? skillsAll(path) : [""];
-    if (folders.length === 0)
+    if (folders.length === 0) {
       throw new Refusal("noSkill", `${shown} ${NO_SKILL}`, { path: shown });
+    }
     return {
       from: { kind: "folder", path },
       candidates: candidates(library, path, folders),
@@ -149,10 +161,11 @@ export async function probe(
     shown.startsWith("/") ||
     shown.startsWith("~") ||
     /^[A-Za-z]:[\\/]/.test(shown)
-  )
+  ) {
     throw new Refusal("notAFolder", `${shown} is not a folder`, {
       path: shown,
     });
+  }
   const address = library.address(shown);
   return await library.fetched(address, async (got) => {
     // The repository's own skills, or only the folder a page of it named.
@@ -162,8 +175,9 @@ export async function probe(
         : skillFile(got.dir) === undefined
           ? []
           : [address.subPath];
-    if (folders.length === 0)
+    if (folders.length === 0) {
       throw new Refusal("noSkill", `${shown} ${NO_SKILL}`, { path: shown });
+    }
     return {
       from: { kind: "git", url: address.url, ref: address.ref },
       candidates: candidates(
@@ -184,25 +198,29 @@ function safeKey(key: string): void {
     (key !== "" &&
       (key.startsWith("/") ||
         parts.some((part) => part === "" || part === "." || part === "..")));
-  if (bad)
+  if (bad) {
     throw new Refusal("badPath", `${key} does not name a folder inside it`, {
       key,
     });
+  }
 }
 
 /** Where skills were looked for, as the call sent it back. */
 function fromOf(value: unknown, home: string): SkillFrom {
-  if (typeof value !== "object" || value === null)
+  if (typeof value !== "object" || value === null) {
     throw new TypeError("skills.install: from is a folder or a repository");
+  }
   const one = value as Record<string, unknown>;
-  if (one.kind === "folder" && typeof one.path === "string")
+  if (one.kind === "folder" && typeof one.path === "string") {
     return { kind: "folder", path: resolve(withHome(one.path, home)) };
-  if (one.kind === "git" && typeof one.url === "string")
+  }
+  if (one.kind === "git" && typeof one.url === "string") {
     return {
       kind: "git",
       url: one.url,
       ref: typeof one.ref === "string" ? one.ref : null,
     };
+  }
   throw new TypeError("skills.install: from is a folder or a repository");
 }
 
@@ -220,9 +238,12 @@ export async function install(
 ): Promise<SkillLibraryResults["install"]> {
   const from = fromOf(rawFrom, library.home());
   const asked = [...new Set(keys)];
-  for (const key of asked) safeKey(key);
-  if (asked.length === 0)
+  for (const key of asked) {
+    safeKey(key);
+  }
+  if (asked.length === 0) {
     throw new Refusal("noSkill", "choose at least one skill to add", {});
+  }
   const skills: SkillView[] = [];
   const failed: { key: string; why: string }[] = [];
   const take = async (
@@ -243,12 +264,12 @@ export async function install(
       failed.push({ key, why: said(error) });
     }
   };
-  if (from.kind === "folder")
+  if (from.kind === "folder") {
     for (const key of asked) {
       const dir = key === "" ? from.path : join(from.path, ...key.split("/"));
       await take(key, dir, { kind: "folder", path: dir });
     }
-  else {
+  } else {
     const address = library.address(
       from.url,
       from.ref === null ? {} : { ref: from.ref },
@@ -271,7 +292,9 @@ export async function install(
       }
     });
   }
-  if (skills.length > 0) library.changed();
+  if (skills.length > 0) {
+    library.changed();
+  }
   return { skills, failed };
 }
 
@@ -302,7 +325,9 @@ export function found(library: Library): SkillLibraryResults["found"] {
     for (const entry of entries) {
       const path = join(place.directory, entry.name);
       // One that goes by a library skill's name stands in the way of it: that skill says so.
-      if (library.taken(entry.name) || skillFile(path) === undefined) continue;
+      if (library.taken(entry.name) || skillFile(path) === undefined) {
+        continue;
+      }
       let real: string;
       try {
         real = realpathSync(path);
@@ -310,9 +335,13 @@ export function found(library: Library): SkillLibraryResults["found"] {
         continue;
       }
       // This host's own: a link into the library, or a copy it made and marked.
-      if (real.startsWith(own)) continue;
+      if (real.startsWith(own)) {
+        continue;
+      }
       try {
-        if (statSync(join(real, MARKER)).isFile()) continue;
+        if (statSync(join(real, MARKER)).isFile()) {
+          continue;
+        }
       } catch {
         // No marker: somebody's own.
       }
@@ -359,12 +388,13 @@ export function importSkill(
   const real = resolve(key);
   return library.serial(`import:${real}`, async () => {
     const one = found(library).skills.find((skill) => skill.key === real);
-    if (one === undefined)
+    if (one === undefined) {
       throw new Refusal(
         "notFound",
         `${key} is not in any of the agents' skills folders now`,
         { key },
       );
+    }
     return await library.adopt(one, agents);
   });
 }
@@ -372,9 +402,14 @@ export function importSkill(
 /* ---------------------------------------------------------------- a skill's other files */
 
 /** The skill's folder is there to be read: a refusal says so when it is not. */
-function there(library: Library, id: string) {
+function there(
+  library: Library,
+  id: string,
+): { row: SkillRow; folder: string } {
   const row = library.require(id);
-  if (!library.here(library.folderOf(row.id))) throw library.missingOf(row);
+  if (!library.here(library.folderOf(row.id))) {
+    throw library.missingOf(row);
+  }
   return { row, folder: library.folderOf(row.id) };
 }
 
@@ -386,7 +421,9 @@ export async function files(
   const { folder } = there(library, id);
   const out: SkillFileView[] = [];
   const walk = async (dir: string, under: string): Promise<void> => {
-    if (out.length >= FILES_SHOWN) return;
+    if (out.length >= FILES_SHOWN) {
+      return;
+    }
     const entries = await readdir(dir, { withFileTypes: true });
     // A folder's own files first, then what is in its folders; each by name.
     entries.sort(
@@ -395,13 +432,19 @@ export async function files(
         a.name.localeCompare(b.name),
     );
     for (const entry of entries) {
-      if (out.length >= FILES_SHOWN) return;
+      if (out.length >= FILES_SHOWN) {
+        return;
+      }
       const path = join(dir, entry.name);
       const relative = under === "" ? entry.name : `${under}/${entry.name}`;
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) await walk(path, relative);
-      else if (entry.isFile())
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        await walk(path, relative);
+      } else if (entry.isFile()) {
         out.push({ path: relative, size: (await stat(path)).size });
+      }
     }
   };
   await walk(folder, "");
@@ -417,25 +460,30 @@ export async function readFileOf(
   const { folder } = there(library, id);
   const relative = path.replace(/\\/g, "/");
   safeKey(relative);
-  if (relative === "")
+  if (relative === "") {
     throw new Refusal("badPath", "write which file of the skill", { path });
+  }
   const file = resolve(folder, ...relative.split("/"));
-  if (!file.startsWith(`${folder}${sep}`))
+  if (!file.startsWith(`${folder}${sep}`)) {
     throw new Refusal("badPath", `${path} is not inside the skill's folder`, {
       path,
     });
+  }
   const entry = await lstat(file).catch(() => undefined);
-  if (entry === undefined || entry.isSymbolicLink() || !entry.isFile())
+  if (entry === undefined || entry.isSymbolicLink() || !entry.isFile()) {
     throw new Refusal("notAFile", `${path} is not a file of the skill`, {
       path,
     });
-  if (entry.size > FILE_MAX)
+  }
+  if (entry.size > FILE_MAX) {
     throw new Refusal("tooLarge", `${path} is larger than a page shows`, {
       path,
     });
+  }
   const text = await readFile(file, "utf8");
-  if (text.includes("\0"))
+  if (text.includes("\0")) {
     throw new Refusal("notText", `${path} is not a text file`, { path });
+  }
   return { path: relative, text };
 }
 
@@ -495,8 +543,9 @@ export async function updateAll(
         await library.look(row.id);
         waiting = library.require(row.id).update;
       }
-      if (waiting?.state === "available")
+      if (waiting?.state === "available") {
         await library.bring(row.id, replaceEdited);
+      }
     } catch (error) {
       failed.push({ id: row.id, why: said(error) });
     }

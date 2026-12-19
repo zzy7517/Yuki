@@ -43,7 +43,9 @@ export class Running {
   }
 
   stop(): void {
-    if (!this.#accepting) return;
+    if (!this.#accepting) {
+      return;
+    }
     this.#accepting = false;
     void this.sessions.stop(this.sessionId);
   }

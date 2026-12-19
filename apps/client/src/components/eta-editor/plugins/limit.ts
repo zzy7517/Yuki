@@ -22,7 +22,7 @@ export function limit(
     editor: {
       plugins: [characterCount()],
       setup(editor) {
-        const check = () => {
+        const check = (): void => {
           const text = docText(editor.doc());
           tooLong.set(text.length > max && charCount(text) > max);
         };

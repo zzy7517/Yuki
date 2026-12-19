@@ -126,8 +126,9 @@ for (const [width, height] of sizes) {
       "Pi, Not installed",
       "Antigravity, Not signed in",
       "Gemini CLI, Probe failed",
-    ])
+    ]) {
       expect(app.count(`label:${runtime}`)).toBeGreaterThan(0);
+    }
     expect(app.count("label:Codex, Available")).toBe(1);
     expect(texts).toContain(
       "The runtimes on attic are listed here once it's back online.",
@@ -274,10 +275,11 @@ test("Orca runtime logos keep their own colours or take the theme ink", () => {
   );
   for (const id of ["codex", "pi", "opencode", "grok"]) {
     const mark = runtimeLogo(id, id)!;
-    for (const ink of ["#ffffff", "#000000"])
+    for (const ink of ["#ffffff", "#000000"]) {
       expect(decodeURIComponent(String(logoSource(mark, ink)))).toContain(
         `fill="${ink}"`,
       );
+    }
   }
   for (const id of [
     "vibe",
@@ -288,8 +290,9 @@ test("Orca runtime logos keep their own colours or take the theme ink", () => {
     "acp.kimi",
   ]) {
     const mark = runtimeLogo(id, id);
-    if (!mark || typeof mark === "string")
+    if (!mark || typeof mark === "string") {
       throw new Error(`Missing asset for ${id}`);
+    }
     expect(mark.size.width).toBe(mark.size.height);
     expect(mark.size.width).toBeGreaterThan(0);
     expect(logoSource(mark, "#ffffff")).toBe(mark);

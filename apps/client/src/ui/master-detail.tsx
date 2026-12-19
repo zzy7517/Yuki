@@ -12,11 +12,15 @@ export function MasterDetailNav(props: {
   onSelect: (id: string) => void;
 }) {
   const position = computed(() => props.ids.indexOf(props.selectedId));
-  function move(by: -1 | 1) {
+  function move(by: -1 | 1): void {
     const index = position();
-    if (index < 0) return;
+    if (index < 0) {
+      return;
+    }
     const id = props.ids[index + by];
-    if (id) props.onSelect(id);
+    if (id) {
+      props.onSelect(id);
+    }
   }
   return (
     <If when={props.ids.length > 1 && position() >= 0}>

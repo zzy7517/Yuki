@@ -9,7 +9,9 @@ import { templates } from "./catalog";
 export function templateLinkId(
   url: string | null | undefined,
 ): string | undefined {
-  if (!url) return undefined;
+  if (!url) {
+    return undefined;
+  }
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -19,9 +21,12 @@ export function templateLinkId(
   let id: string | null = null;
   if (parsed.protocol === "eta:") {
     const action = parsed.hostname || parsed.pathname.replace(/^\/+/, "");
-    if (action === "template") id = parsed.searchParams.get("id");
-  } else if (parsed.protocol === "http:" || parsed.protocol === "https:")
+    if (action === "template") {
+      id = parsed.searchParams.get("id");
+    }
+  } else if (parsed.protocol === "http:" || parsed.protocol === "https:") {
     id = parsed.searchParams.get("template");
+  }
   return id && templates.some((template) => template.id === id)
     ? id
     : undefined;
@@ -36,9 +41,13 @@ export const requestedTemplate = signal<string | undefined>(undefined);
  */
 export function takeTemplateFromPage(): string | undefined {
   const current = UrlScheme.url();
-  if (platform.os !== "web" || !current) return undefined;
+  if (platform.os !== "web" || !current) {
+    return undefined;
+  }
   const url = new URL(current);
-  if (!url.searchParams.has("template")) return undefined;
+  if (!url.searchParams.has("template")) {
+    return undefined;
+  }
   url.searchParams.delete("template");
   UrlScheme.setUrl(url.href);
   return templateLinkId(current);

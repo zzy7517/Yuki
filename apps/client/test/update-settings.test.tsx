@@ -72,7 +72,9 @@ for (const [layout, width, height] of [
         app.dispose();
       }
       const baseline = orders[paletteIds[0]!]!;
-      for (const skin of paletteIds) expect(orders[skin]).toEqual(baseline);
+      for (const skin of paletteIds) {
+        expect(orders[skin]).toEqual(baseline);
+      }
     });
   }
 }

@@ -84,21 +84,25 @@ function checkedDraftTimeout(
   current: TaskDraftTimeout,
   input: unknown,
 ): TaskDraftTimeout {
-  if (typeof input !== "object" || input === null || Array.isArray(input))
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
     throw new Error("draftTimeout is an object of enabled, minutes and action");
+  }
   const raw = input as Record<string, unknown>;
-  if (raw.enabled !== undefined && typeof raw.enabled !== "boolean")
+  if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
     throw new Error(
       `draftTimeout.enabled is true or false, not ${JSON.stringify(raw.enabled)}`,
     );
-  if (raw.minutes !== undefined && !isMinutes(raw.minutes))
+  }
+  if (raw.minutes !== undefined && !isMinutes(raw.minutes)) {
     throw new Error(
       `draftTimeout.minutes is a whole number from ${TASK_DRAFT_TIMEOUT_MINUTES.min} to ${TASK_DRAFT_TIMEOUT_MINUTES.max}, not ${JSON.stringify(raw.minutes)}`,
     );
-  if (raw.action !== undefined && !isAction(raw.action))
+  }
+  if (raw.action !== undefined && !isAction(raw.action)) {
     throw new Error(
       `draftTimeout.action is one of ${TASK_DRAFT_TIMEOUT_ACTIONS.join(", ")}, not ${JSON.stringify(raw.action)}`,
     );
+  }
   return {
     enabled: raw.enabled ?? current.enabled,
     minutes: raw.minutes ?? current.minutes,
@@ -116,7 +120,7 @@ export function boardSettings(
   const createTasksDirectly =
     settings.get(CREATE_TASKS_DIRECTLY_SETTING) === true;
   const draftTimeout = draftTimeoutOf(settings.get(DRAFT_TIMEOUT_SETTING));
-  if (stored === null)
+  if (stored === null) {
     return {
       archiveAfterDays: null,
       reactToResults,
@@ -124,6 +128,7 @@ export function boardSettings(
       createTasksDirectly,
       draftTimeout,
     };
+  }
   return {
     archiveAfterDays: (TASK_ARCHIVE_DAYS as readonly unknown[]).includes(stored)
       ? (stored as TaskArchiveDays)
@@ -170,43 +175,53 @@ export function saveBoardSettings(
   if (
     input.reactToResults !== undefined &&
     typeof input.reactToResults !== "boolean"
-  )
+  ) {
     throw new Error(
       `reactToResults is true or false, not ${JSON.stringify(input.reactToResults)}`,
     );
+  }
   if (
     input.autoAnswerAsks !== undefined &&
     typeof input.autoAnswerAsks !== "boolean"
-  )
+  ) {
     throw new Error(
       `autoAnswerAsks is true or false, not ${JSON.stringify(input.autoAnswerAsks)}`,
     );
+  }
   if (
     input.createTasksDirectly !== undefined &&
     typeof input.createTasksDirectly !== "boolean"
-  )
+  ) {
     throw new Error(
       `createTasksDirectly is true or false, not ${JSON.stringify(input.createTasksDirectly)}`,
     );
+  }
   const days = input.archiveAfterDays;
   if (
     days !== undefined &&
     days !== null &&
     !(TASK_ARCHIVE_DAYS as readonly unknown[]).includes(days)
-  )
+  ) {
     throw new Error(
       `archiveAfterDays is one of ${TASK_ARCHIVE_DAYS.join(", ")} or null, not ${JSON.stringify(days)}`,
     );
+  }
   return settings.transaction(() => {
-    if (days !== undefined) settings.set(ARCHIVE_AFTER_SETTING, days);
-    if (input.reactToResults !== undefined)
+    if (days !== undefined) {
+      settings.set(ARCHIVE_AFTER_SETTING, days);
+    }
+    if (input.reactToResults !== undefined) {
       settings.set(REACT_TO_RESULTS_SETTING, input.reactToResults);
-    if (input.autoAnswerAsks !== undefined)
+    }
+    if (input.autoAnswerAsks !== undefined) {
       settings.set(AUTO_ANSWER_ASKS_SETTING, input.autoAnswerAsks);
-    if (input.createTasksDirectly !== undefined)
+    }
+    if (input.createTasksDirectly !== undefined) {
       settings.set(CREATE_TASKS_DIRECTLY_SETTING, input.createTasksDirectly);
-    if (draftTimeout !== undefined)
+    }
+    if (draftTimeout !== undefined) {
       settings.set(DRAFT_TIMEOUT_SETTING, draftTimeout);
+    }
     return boardSettings(settings);
   });
 }
@@ -239,7 +254,9 @@ export class TaskArchiver {
 
   /** Look now, and every hour until `stop`; a clock left off (`timer: false`) looks never here. */
   start(): void {
-    if (this.#deps.timer === false || this.#interval !== undefined) return;
+    if (this.#deps.timer === false || this.#interval !== undefined) {
+      return;
+    }
     this.sweep();
     this.#interval = setInterval(() => this.sweep(), HOUR);
     // An hourly tidy is no reason for a process to stay up.
@@ -247,7 +264,9 @@ export class TaskArchiver {
   }
 
   stop(): void {
-    if (this.#interval !== undefined) clearInterval(this.#interval);
+    if (this.#interval !== undefined) {
+      clearInterval(this.#interval);
+    }
     this.#interval = undefined;
   }
 
@@ -271,7 +290,9 @@ export class TaskArchiver {
       void this.#deps.keptDeps.evict(now).catch(() => {});
     }
     const { archiveAfterDays } = boardSettings(this.#deps.settings);
-    if (archiveAfterDays === null) return [];
+    if (archiveAfterDays === null) {
+      return [];
+    }
     try {
       return this.#deps.board.archiveStale(archiveAfterDays, now);
     } catch (error) {

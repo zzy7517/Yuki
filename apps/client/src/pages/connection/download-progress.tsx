@@ -9,9 +9,11 @@ import { cardWidth } from "./visuals";
 
 export function DownloadStatus(props: { layout: Layout }) {
   const c = colors();
-  const stats = () => localProgress();
-  const mb = (size: number) => Math.round(size / (1024 * 1024));
-  const percent = () =>
+  const stats = ():
+    | { version?: string; received?: number; total?: number }
+    | undefined => localProgress();
+  const mb = (size: number): number => Math.round(size / (1024 * 1024));
+  const percent = (): number =>
     stats()?.total
       ? Math.max(
           0,

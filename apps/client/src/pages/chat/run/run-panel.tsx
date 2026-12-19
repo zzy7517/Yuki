@@ -19,8 +19,8 @@ export function RunPanel(props: {
   hideHeader?: boolean;
   children: JSX.Element;
   onClose: () => void;
-}) {
-  const desktop = () => windowSize().width >= 1200;
+}): JSX.Element {
+  const desktop = (): boolean => windowSize().width >= 1200;
   return (
     <Modal
       title={props.title}

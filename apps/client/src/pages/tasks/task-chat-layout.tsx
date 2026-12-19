@@ -19,41 +19,48 @@ export function TaskChatLayout(props: {
   layout: Layout;
   docked?: boolean;
   children: (header: () => JSX.Element) => JSX.Element;
-}) {
+}): JSX.Element {
   const state = props.state;
   const host = useHost();
   const c = colors();
   /** Whether the workspace is shown, once the reader has said so with the button in the chat's bar. */
   const workspaceChosen = signal<boolean | undefined>(undefined);
-  const workspaceOpen = () => workspaceChosen() ?? props.layout === "desktop";
+  const workspaceOpen = (): boolean =>
+    workspaceChosen() ?? props.layout === "desktop";
   /** The task's workspace there is to read, as its page says of it; undefined while there is none. */
-  const workspaceToRead = () => {
+  const workspaceToRead = (): { projectId: string } | undefined => {
     const item = state.task();
     return item?.workspace ? workspaceOf(item) : undefined;
   };
-  const ids = () => {
+  const ids = (): string[] => {
     const item = state.task();
-    if (!item?.workspace) return [];
+    if (!item?.workspace) {
+      return [];
+    }
     return workspacesOf(item)
       .filter((one) => one.mode === "local" || one.path !== null)
       .map((one) => one.directoryId ?? one.projectId);
   };
-  const workspaceShown = () =>
+  const workspaceShown = (): boolean =>
     workspaceOpen() && !props.docked && workspaceToRead() !== undefined;
   const workspace = computed(() => {
     const item = state.task();
-    if (!item?.workspace) return { label: "", mono: false };
-    if (item.workspace.branch != null)
+    if (!item?.workspace) {
+      return { label: "", mono: false };
+    }
+    if (item.workspace.branch != null) {
       return { label: item.workspace.branch, mono: true };
-    if (item.workspace.mode === "worktree")
+    }
+    if (item.workspace.mode === "worktree") {
       return { label: uiText("draftWorktree"), mono: false };
+    }
     const project = host.projects().find((p) => p.id === item.projectId);
     return {
       label: project?.name || project?.path || "",
       mono: !project?.name,
     };
   });
-  const header = () => (
+  const header = (): JSX.Element => (
     <View
       testID="task-chat-context"
       style={{

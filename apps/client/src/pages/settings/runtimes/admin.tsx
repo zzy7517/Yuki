@@ -36,9 +36,9 @@ export function RuntimeAdminPanel(props: {
   const notice = signal("");
   const error = signal("");
   const answer = signal("");
-  const actions = () => props.account.actions ?? [];
-  const has = (action: RuntimeAction) => actions().includes(action);
-  const supported = () =>
+  const actions = (): RuntimeAction[] => props.account.actions ?? [];
+  const has = (action: RuntimeAction): boolean => actions().includes(action);
+  const supported = (): boolean =>
     host.can("agents.runtimeAdmin") && actions().length > 0;
   const visible = () =>
     choices()?.providers.filter((p) =>
@@ -50,7 +50,7 @@ export function RuntimeAdminPanel(props: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const runtime = props.runtime;
   const machine = props.machine;
-  const send = (request: RuntimeAdminRequest) =>
+  const send = (request: RuntimeAdminRequest): Promise<RuntimeAdminResult> =>
     host.call<RuntimeAdminResult>(
       "agents",
       "runtimeAdmin",
@@ -66,24 +66,30 @@ export function RuntimeAdminPanel(props: {
             : 70_000,
       },
     );
-  const cancel = (ticket: string) =>
+  const cancel = (ticket: string): undefined =>
     void send({ action: "cancel", ticket }).catch(() => {});
   cleanup(() => {
     disposed = true;
     clearTimeout(timer);
     const login = pending();
-    if (login) cancel(login.ticket);
+    if (login) {
+      cancel(login.ticket);
+    }
     answer.set("");
   });
-  const refresh = () => props.listing.loadAccount(machine, runtime, true);
-  const failed = (reason: string) => {
+  const refresh = (): void => props.listing.loadAccount(machine, runtime, true);
+  const failed = (reason: string): void => {
     error.set(uiText("failed") + " · " + reason);
     const login = pending();
-    if (login) cancel(login.ticket);
+    if (login) {
+      cancel(login.ticket);
+    }
     pending.set(undefined);
   };
-  async function run(request: RuntimeAdminRequest) {
-    if (busy() || disposed) return;
+  async function run(request: RuntimeAdminRequest): Promise<void> {
+    if (busy() || disposed) {
+      return;
+    }
     busy.set(true);
     clearTimeout(timer);
     confirm.set(undefined);
@@ -94,7 +100,9 @@ export function RuntimeAdminPanel(props: {
     try {
       const value = await send(request);
       if (disposed) {
-        if (value.kind === "pending") cancel(value.ticket);
+        if (value.kind === "pending") {
+          cancel(value.ticket);
+        }
         return;
       }
       if (value.kind === "failed") {
@@ -117,23 +125,25 @@ export function RuntimeAdminPanel(props: {
               request: { action: "upgrade" },
               details: [value.installed + " → " + value.latest],
             });
-          } else
+          } else {
             notice.set(
               value.available
                 ? value.installed + " → " + value.latest
                 : tr("Up to date", "已是最新版") + " · " + value.installed,
             );
+          }
           break;
         case "providers":
           filter.set("");
           choices.set(value);
           break;
         case "pending":
-          if (!value.prompt)
+          if (!value.prompt) {
             timer = setTimeout(
               () => void run({ action: "poll", ticket: value.ticket }),
               1100,
             );
+          }
           break;
         case "done":
           notice.set(
@@ -148,20 +158,23 @@ export function RuntimeAdminPanel(props: {
           break;
       }
     } catch {
-      if (!disposed)
+      if (!disposed) {
         failed(tr("Could not reach the runtime", "无法连接运行时"));
+      }
     } finally {
       busy.set(false);
     }
   }
-  function propose(label: string, request: RuntimeAdminRequest) {
+  function propose(label: string, request: RuntimeAdminRequest): void {
     error.set("");
     notice.set("");
     confirm.set({ label, request });
   }
-  const respond = (text: string) => {
+  const respond = (text: string): void => {
     const login = pending();
-    if (!text.trim() || !login?.prompt) return;
+    if (!text.trim() || !login?.prompt) {
+      return;
+    }
     void run({
       action: "answer",
       ticket: login.ticket,
@@ -179,8 +192,8 @@ export function RuntimeAdminPanel(props: {
       onPress={onPress}
     />
   );
-  const signIn = () => tr("Sign in", "登录");
-  const signOut = () => tr("Sign out", "退出登录");
+  const signIn = (): string => tr("Sign in", "登录");
+  const signOut = (): string => tr("Sign out", "退出登录");
   return (
     <If when={supported()}>
       <View style={{ gap: space[4] }}>

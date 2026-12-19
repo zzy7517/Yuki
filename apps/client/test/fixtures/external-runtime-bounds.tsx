@@ -381,22 +381,30 @@ function Fixture() {
     },
   }));
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
-    if (target === "agents" && action === "runtimes") return { runtimes } as T;
-    if (target === "places" && action === "capabilities")
+    if (target === "agents" && action === "runtimes") {
+      return { runtimes } as T;
+    }
+    if (target === "places" && action === "capabilities") {
       return { git: true, gh: "missing" } as T;
+    }
     if (target === "places" && action === "resolve") {
       const raw = (args as { raw?: string } | undefined)?.raw ?? "";
       return { path: raw, display: raw, exists: true, directory: true } as T;
     }
-    if (target === "places" && action === "search") return { matches: [] } as T;
-    if (target === "places" && action === "list")
+    if (target === "places" && action === "search") {
+      return { matches: [] } as T;
+    }
+    if (target === "places" && action === "list") {
       return { path: "/", entries: [], parent: null } as T;
+    }
     log.push(`${target}.${action} ${JSON.stringify(args ?? {})}`);
     calls.set([...log]);
-    if (target === "conversations" && action === "create")
+    if (target === "conversations" && action === "create") {
       return { conversation: primaryGroup } as T;
-    if (target === "tasks" && action === "create")
+    }
+    if (target === "tasks" && action === "create") {
       return { created: [primaryTask] } as T;
+    }
     return {} as T;
   };
 

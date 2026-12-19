@@ -24,7 +24,9 @@ export function createDataTable<T>(options: {
       .split(/\s+/)
       .filter(Boolean);
     const found = options.source().filter((item) => {
-      if (!words.length) return true;
+      if (!words.length) {
+        return true;
+      }
       const fields = options.fields(item).map((value) => value.toLowerCase());
       return words.every((word) =>
         fields.some((field) => field.includes(word)),
@@ -41,7 +43,7 @@ export function createDataTable<T>(options: {
   return {
     rows,
     order,
-    cycleOrder: () =>
+    cycleOrder: (): void =>
       order.set(
         order() === "source" ? "asc" : order() === "asc" ? "desc" : "source",
       ),
@@ -56,7 +58,7 @@ export function DataTableToolbar(props: {
   order?: Order;
   onSort?: () => void;
 }) {
-  const label = () =>
+  const label = (): string =>
     uiText(
       props.order === "asc"
         ? "tableAscending"

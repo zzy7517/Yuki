@@ -40,9 +40,13 @@ describe("an SSH machine's runtimes", () => {
       notify: () => undefined,
       request: async (method: string, params: { runtimeId?: string }) => {
         const id = params.runtimeId ?? "";
-        if (method === "runtime.inventory") return inventory(id);
+        if (method === "runtime.inventory") {
+          return inventory(id);
+        }
         if (method === "runtime.models") {
-          if (id === "codex") await gate;
+          if (id === "codex") {
+            await gate;
+          }
           return {
             kind: "ok",
             models: [

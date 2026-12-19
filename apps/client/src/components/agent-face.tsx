@@ -42,47 +42,60 @@ export function AgentFace(props: {
   const host = Host();
   const density = densityDefaults();
   const c = colors();
-  const size = () => props.size ?? density().avatar;
-  const seed = () => {
-    if (props.seed !== undefined && props.seed !== "") return props.seed;
+  const size = (): number => props.size ?? density().avatar;
+  const seed = (): string => {
+    if (props.seed !== undefined && props.seed !== "") {
+      return props.seed;
+    }
     return host?.agent(props.id)?.avatarSeed ?? "";
   };
-  const name = () => host?.agent(props.id)?.name ?? props.id ?? "";
+  const name = (): string => host?.agent(props.id)?.name ?? props.id ?? "";
   const avatar = () => avatarOf(seed());
-  const box = () => ({
+  const box = (): {
+    width: number;
+    height: number;
+    borderRadius: 999;
+    flexShrink: number;
+  } => ({
     width: size(),
     height: size(),
     borderRadius: radius.pill,
     flexShrink: 0,
   });
-  const fill = () => avatarFill(name());
-  const text = () => {
+  const fill = (): string => avatarFill(name());
+  const text = (): string => {
     const one = avatar();
-    if (one.kind === "char") return one.text;
+    if (one.kind === "char") {
+      return one.text;
+    }
     return one.kind === "image" || one.kind === "pattern"
       ? ""
       : avatarInitial(name());
   };
-  const pattern = () => {
+  const pattern = (): number => {
     const one = avatar();
     return one.kind === "pattern" ? one.number : 1;
   };
-  const pictureSrc = () => {
+  const pictureSrc = (): string => {
     const one = avatar();
     return one.kind === "image" ? one.src : "";
   };
   const runtimeSrc = () => {
-    if (avatar().kind !== "runtime" && avatar().kind !== "default") return "";
+    if (avatar().kind !== "runtime" && avatar().kind !== "default") {
+      return "";
+    }
     const runtime = host?.agent(props.id)?.runtime ?? "";
     const mark = runtime === "" ? undefined : runtimeLogo(runtime, runtime);
-    if (mark === undefined) return "";
+    if (mark === undefined) {
+      return "";
+    }
     return logoSource(mark, c().ink);
   };
   const picture = (src: string) => (
     <Image src={src} fadeDuration={0} style={box()} />
   );
   // Match Orca's 14px glyph in a 16px chat avatar. Square marks keep their corners.
-  const markSide = () => Math.max(1, Math.round(size() * 0.875));
+  const markSide = (): number => Math.max(1, Math.round(size() * 0.875));
   const drawn = (
     <If
       when={avatar().kind === "image"}

@@ -129,17 +129,25 @@ const USER: TaskActor = { kind: "user", agentId: null };
 const workspaceSettingsOf = (args: Args): Partial<WorkspaceCleanupSettings> => {
   const patch: Partial<WorkspaceCleanupSettings> = {};
   const finished = args.optionalBoolean("finished");
-  if (finished !== undefined) patch.finished = finished;
+  if (finished !== undefined) {
+    patch.finished = finished;
+  }
   const merged = args.nullableInteger("merged");
-  if (merged !== undefined)
+  if (merged !== undefined) {
     patch.merged = merged as WorkspaceCleanupSettings["merged"];
+  }
   const idle = args.nullableInteger("idle");
-  if (idle !== undefined) patch.idle = idle as WorkspaceCleanupSettings["idle"];
+  if (idle !== undefined) {
+    patch.idle = idle as WorkspaceCleanupSettings["idle"];
+  }
   const keepIgnoredFiles = args.optionalBoolean("keepIgnoredFiles");
-  if (keepIgnoredFiles !== undefined) patch.keepIgnoredFiles = keepIgnoredFiles;
+  if (keepIgnoredFiles !== undefined) {
+    patch.keepIgnoredFiles = keepIgnoredFiles;
+  }
   const deleteMergedBranch = args.optionalBoolean("deleteMergedBranch");
-  if (deleteMergedBranch !== undefined)
+  if (deleteMergedBranch !== undefined) {
     patch.deleteMergedBranch = deleteMergedBranch;
+  }
   return patch;
 };
 
@@ -180,7 +188,9 @@ async function isRepository(path: string, git = GIT): Promise<boolean> {
     // A code that is not a number is a process that did not start (there is no git) or one that
     // was killed (the time ran out). A number is git's own answer, and it is no.
     const code = (error as { code?: unknown }).code;
-    if (typeof code !== "number") throw new Error("the machine did not answer");
+    if (typeof code !== "number") {
+      throw new Error("the machine did not answer");
+    }
     return false;
   }
   return true;
@@ -188,39 +198,49 @@ async function isRepository(path: string, git = GIT): Promise<boolean> {
 
 /** `archived` as a call sends it: absent is the board without the archived tasks. */
 function archivedFilterOf(value: unknown): TaskArchivedFilter | undefined {
-  if (value === undefined) return undefined;
-  if (!(TASK_ARCHIVED_FILTERS as readonly unknown[]).includes(value))
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!(TASK_ARCHIVED_FILTERS as readonly unknown[]).includes(value)) {
     throw new TypeError(
       `tasks.list: archived is ${TASK_ARCHIVED_FILTERS.join(" or ")}`,
     );
+  }
   return value as TaskArchivedFilter;
 }
 
 /** `inbox.answer`'s response, as the contract has it; a shape it does not have is refused. */
 function responseOf(value: unknown): InboxResponse {
-  if (!isObject(value))
+  if (!isObject(value)) {
     throw new TypeError("inbox.answer: response must be an object");
-  if (value.kind === "none") return { kind: "none" };
+  }
+  if (value.kind === "none") {
+    return { kind: "none" };
+  }
   if (value.kind === "freeform") {
-    if (typeof value.text !== "string")
+    if (typeof value.text !== "string") {
       throw new TypeError("inbox.answer: response.text must be a string");
+    }
     return { kind: "freeform", text: value.text };
   }
-  if (value.kind !== "selection")
+  if (value.kind !== "selection") {
     throw new TypeError(
       "inbox.answer: response.kind is selection, freeform or none",
     );
+  }
   const selections = value.selections;
   if (
     !Array.isArray(selections) ||
     !selections.every((one) => typeof one === "string")
-  )
+  ) {
     throw new TypeError(
       "inbox.answer: response.selections must be a list of strings",
     );
+  }
   const comment = value.comment;
-  if (comment !== undefined && typeof comment !== "string")
+  if (comment !== undefined && typeof comment !== "string") {
     throw new TypeError("inbox.answer: response.comment must be a string");
+  }
   return {
     kind: "selection",
     selections: selections as string[],
@@ -252,9 +272,12 @@ function draftEditsOf(args: Args): FieldsInput & {
   projectId?: string | undefined;
 } {
   const raw = args.raw("edits");
-  if (raw === undefined || raw === null) return {};
-  if (!isObject(raw))
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (!isObject(raw)) {
     throw new TypeError("tasks.confirmDraft: edits must be an object");
+  }
   const edits = new Args<TaskDraftEdits>({
     op: "call",
     target: "tasks",
@@ -266,10 +289,11 @@ function draftEditsOf(args: Args): FieldsInput & {
     workspace !== undefined &&
     workspace !== "worktree" &&
     workspace !== "local"
-  )
+  ) {
     throw new TypeError(
       `tasks.confirmDraft: edits.workspace is worktree or local, not ${JSON.stringify(workspace)}`,
     );
+  }
   const projectId = edits.optionalString("projectId");
   return {
     ...fieldsOf(edits),
@@ -281,19 +305,22 @@ function draftEditsOf(args: Args): FieldsInput & {
 
 /** A string of `tasks.create`: `tasks.create: <what> must be a string`. */
 function stringOf(value: unknown, what: string): string {
-  if (typeof value !== "string")
+  if (typeof value !== "string") {
     throw new TypeError(`tasks.create: ${what} must be a string`);
+  }
   return value;
 }
 
 /** `create`'s `tasks`: what each one is, as the board reads it (`NewTaskInput`). */
 function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
   const raw = args.raw("tasks");
-  if (!Array.isArray(raw) || raw.length === 0)
+  if (!Array.isArray(raw) || raw.length === 0) {
     throw new TypeError("tasks.create: tasks must be a list of at least one");
+  }
   return raw.map((entry, i) => {
-    if (!isObject(entry))
+    if (!isObject(entry)) {
       throw new TypeError(`tasks.create: tasks[${i}] must be an object`);
+    }
     const one = new Args<NewTaskInput>({
       op: "call",
       target: "tasks",
@@ -301,17 +328,19 @@ function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
       args: entry,
     });
     const dependsOn = entry.dependsOn ?? [];
-    if (!Array.isArray(dependsOn))
+    if (!Array.isArray(dependsOn)) {
       throw new TypeError(`tasks.create: tasks[${i}].dependsOn must be a list`);
+    }
     return {
       title: one.string("title"),
       description: one.optionalString("description"),
       assignee: one.string("assignee"),
       dependsOn: dependsOn.map((edge, j): DependencyInput => {
-        if (!isObject(edge) || typeof edge.task !== "string")
+        if (!isObject(edge) || typeof edge.task !== "string") {
           throw new TypeError(
             `tasks.create: tasks[${i}].dependsOn[${j}] needs a task`,
           );
+        }
         return { task: edge.task, requireDone: edge.requireDone === true };
       }),
       after: indexesOf(entry.after, `tasks[${i}].after`),
@@ -326,12 +355,15 @@ function newTasksOf(args: Args<TaskArgs["create"]>): NewTaskInput[] {
 
 /** A list of batch indexes; absent is none. */
 function indexesOf(value: unknown, what: string): number[] | undefined {
-  if (value === undefined) return undefined;
+  if (value === undefined) {
+    return undefined;
+  }
   if (
     !Array.isArray(value) ||
     !value.every((n) => typeof n === "number" && Number.isInteger(n))
-  )
+  ) {
     throw new TypeError(`tasks.create: ${what} must be a list of integers`);
+  }
   return value as number[];
 }
 
@@ -456,7 +488,8 @@ export class Tasks {
     this.#attachments = deps.attachments;
     const git = deps.git ?? GIT;
     this.#isRepository =
-      deps.isRepository ?? ((path) => isRepository(path, git));
+      deps.isRepository ??
+      ((path): Promise<boolean> => isRepository(path, git));
     const tasks = new TaskStore(deps.store);
     const runs = new TaskRunStore(deps.store);
     this.#runs = runs;
@@ -487,36 +520,46 @@ export class Tasks {
       attachments: deps.attachments,
       projects: deps.projects,
       // Whoever is to work in a project is to run on the machine it is on (`#executorOn`).
-      executorFits: (agentId, projectId) =>
-        this.#executorOn(agentId, projectId),
-      onCompleted: (task) => this.#onTaskCompleted(task),
+      executorFits: (agentId, projectId): void => {
+        this.#executorOn(agentId, projectId);
+      },
+      onCompleted: (task): void => {
+        this.#onTaskCompleted(task);
+      },
     });
     // The setting is read at each proposal, not when a session opens: turning it on or off is in
     // effect for the next one, and no chat or run has to be opened again (`archiver.ts`).
     this.#proposals = new TaskProposals({
       board: this.board,
       drafts: deps.drafts,
-      directly: () => createTasksDirectly(deps.settings),
+      directly: (): boolean => createTasksDirectly(deps.settings),
     });
     // The worktrees of every machine, and the rules that take them away (`cleanup.ts`): what was
     // the runner's own cleanup, now on the wire, with the rules the user switches on.
     this.#cleanup = new WorkspaceCleanup({
-      machines: () => this.#machines(),
-      tasks: () => tasks.list(),
-      projects: () => deps.projects.list(),
-      running: (taskId) => this.#runner.active(taskId),
+      machines: (): WorkspaceMachine[] => this.#machines(),
+      tasks: (): TaskRecord[] => tasks.list(),
+      projects: (): ProjectRecord[] => deps.projects.list(),
+      running: (taskId): boolean => this.#runner.active(taskId),
       // The runner is made below, and asked when a worktree is done being taken: a run it kept
       // waiting for that starts then.
-      settled: () => this.#runner.pump(),
-      hasChildren: (taskId) => tasks.hasChildren(taskId),
-      letGo: (taskId) => deps.sessions.letGoTask(taskId),
-      clearWorktree: (taskId, directoryId) =>
-        tasks.clearWorktree(taskId, directoryId),
+      settled: (): void => {
+        this.#runner.pump();
+      },
+      hasChildren: (taskId): boolean => tasks.hasChildren(taskId),
+      letGo: (taskId): void => {
+        deps.sessions.letGoTask(taskId);
+      },
+      clearWorktree: (taskId, directoryId): void => {
+        tasks.clearWorktree(taskId, directoryId);
+      },
       settings: deps.settings,
       store: deps.store,
       localRoot: deps.worktreesDir,
       warn: deps.warn,
-      onChange: () => deps.wire.pushNow("workspaces"),
+      onChange: (): void => {
+        deps.wire.pushNow("workspaces");
+      },
       ...(deps.now === undefined ? {} : { now: deps.now }),
     });
     // A task's workspace as its chat's panel reads it (`task-workspace.ts`): what git says of
@@ -535,12 +578,12 @@ export class Tasks {
           }
         );
       },
-      machineForAgent: (id) => {
+      machineForAgent: (id): string | undefined => {
         const agent = deps.agents.get(id);
         return agent ? (agent.machineId ?? deps.primary.id) : undefined;
       },
-      tasks: () => tasks.list(),
-      projects: () => deps.projects.list(),
+      tasks: (): TaskRecord[] => tasks.list(),
+      projects: (): ProjectRecord[] => deps.projects.list(),
       machineOf: deps.machineOf,
       primaryId: deps.primary.id,
       warn: deps.warn,
@@ -556,24 +599,25 @@ export class Tasks {
       runs,
       agents: deps.agents,
       attachments: deps.attachments,
-      machine: () => deps.primary,
+      machine: (): MachineRecord => deps.primary,
       machineOf: deps.machineOf,
       projects: deps.projects,
       conversations: deps.conversations,
       sessions: deps.sessions,
       runtimeLabel: deps.runtimeLabel,
-      isFreeChat: (id) => {
+      isFreeChat: (id): boolean => {
         const source = deps.conversations.get(id);
         if (
           !source ||
           deps.projects.get(source.projectId)?.kind !== "agent_home"
-        )
+        ) {
           return false;
+        }
         // Global Leader chats receive one completion notice when a task is marked `done`,
         // not a copy on every Worker `finish_task` / follow-up reply.
         return deps.globalLeader?.()?.conversationId !== id;
       },
-      alreadyDelivered: (conversationId, taskId) =>
+      alreadyDelivered: (conversationId, taskId): boolean =>
         Number(
           deps.store.value<number>(
             `SELECT COUNT(*) FROM message
@@ -586,7 +630,8 @@ export class Tasks {
         ) > 0,
       post: deps.post,
       warn: deps.warn,
-      reactToResults: () => boardSettings(deps.settings).reactToResults,
+      reactToResults: (): boolean =>
+        boardSettings(deps.settings).reactToResults,
       ...(ssh === undefined
         ? {}
         : {
@@ -597,9 +642,12 @@ export class Tasks {
                   ? undefined
                   : ssh.machineView(record);
               },
-              standing: (machineId) => ssh.standing(machineId),
-              onChange: (handler) => ssh.onChange(handler),
-              note: (machineId, line) => ssh.noteMachine(machineId, line),
+              standing: (machineId): "online" | "trying" | "down" =>
+                ssh.standing(machineId),
+              onChange: (handler): (() => void) => ssh.onChange(handler),
+              note: (machineId, line): void => {
+                ssh.noteMachine(machineId, line);
+              },
             },
           }),
     });
@@ -611,7 +659,9 @@ export class Tasks {
       runner: this.#runner,
       warn: deps.warn,
       ...(deps.now === undefined ? {} : { now: deps.now }),
-      onChange: () => deps.wire.pushNow("inbox"),
+      onChange: (): void => {
+        deps.wire.pushNow("inbox");
+      },
     });
     this.#inbox = new TaskInbox(deps.store, deps.now, () =>
       deps.wire.pushNow("inbox"),
@@ -646,18 +696,22 @@ export class Tasks {
     directoryIds: readonly string[],
   ): Promise<TaskWorkspaceMode> {
     const project = this.#deps.projects.get(projectId);
-    if (project === undefined)
+    if (project === undefined) {
       throw new Error("a project this task works in is gone");
-    if (directoryIds.length === 0)
+    }
+    if (directoryIds.length === 0) {
       throw new Error(
         `${project.name} works in no directory: add one to the project before working in it`,
       );
+    }
     for (const id of directoryIds) {
       const directory = this.#deps.projects.directory(id);
-      if (directory === undefined)
+      if (directory === undefined) {
         throw new Error("a directory this task works in is gone");
-      if ((await this.workspaceIn(project, directory)) === "local")
+      }
+      if ((await this.workspaceIn(project, directory)) === "local") {
         return "local";
+      }
     }
     return "worktree";
   }
@@ -675,14 +729,16 @@ export class Tasks {
    * tasks is made there, and their sessions run there.
    */
   #onThisMachine(project: ProjectRecord | undefined): void {
-    if (project !== undefined && !this.#onThisHost(project.machineId))
+    if (project !== undefined && !this.#onThisHost(project.machineId)) {
       this.#deps.ssh?.requireRuntimes(project.machineId);
+    }
   }
 
   /** A task a call names, before anything is read or written: a refusal when there is none. */
   #knownTask(taskId: string): void {
-    if (this.board.find(taskId) === undefined)
+    if (this.board.find(taskId) === undefined) {
       throw new Refusal("unknown_task", `no task is ${taskId}`, { id: taskId });
+    }
   }
 
   /**
@@ -700,10 +756,13 @@ export class Tasks {
     const project =
       projectId === null ? undefined : this.#deps.projects.get(projectId);
     const agent = this.#deps.agents.get(agentId);
-    if (project === undefined || agent === undefined) return;
+    if (project === undefined || agent === undefined) {
+      return;
+    }
     const machineId = agent.machineId ?? this.#deps.primary.id;
-    if (machineId !== project.machineId)
+    if (machineId !== project.machineId) {
       throw agentOtherMachine(agent, machineId);
+    }
   }
 
   /**
@@ -713,7 +772,9 @@ export class Tasks {
   #executorsOn(tasks: readonly NewTaskInput[], projectId: string): void {
     for (const entry of tasks) {
       const agentId = resolveAssignee(entry.assignee, this.#deps.agents);
-      if (agentId === undefined) continue;
+      if (agentId === undefined) {
+        continue;
+      }
       this.#agentOn(agentId, projectId);
     }
   }
@@ -776,18 +837,21 @@ export class Tasks {
         // speak of goes as plain files, whatever a moment ago said of it.
         removeDead: async (path) => {
           const read = await inspectWorktree(git, { path });
-          if (read.state !== "unreadable")
+          if (read.state !== "unreadable") {
             throw new Error(
               read.state === "missing"
                 ? "there is no such directory"
                 : "git reads this worktree: it is not removed as plain files",
             );
+          }
           await removeDeadWorktree(root, path);
         },
       },
     ];
     const ssh = this.#deps.ssh;
-    if (ssh === undefined) return out;
+    if (ssh === undefined) {
+      return out;
+    }
     for (const record of ssh.list()) {
       const view = ssh.machineView(record);
       const id = view.id;
@@ -822,11 +886,15 @@ export class Tasks {
           });
           // The program's words are the rule's own (`WorktreeTaking`): kept for work not committed,
           // gone, or not there. A worktree it kept is the one way of `kept`.
-          if (answer.result === "kept")
+          if (answer.result === "kept") {
             return { result: "kept", why: "uncommitted" };
-          if (answer.result === "absent") return { result: "absent" };
-          if (answer.result !== "removed")
+          }
+          if (answer.result === "absent") {
+            return { result: "absent" };
+          }
+          if (answer.result !== "removed") {
             throw new Error(`${view.name} did not take ${input.path} away`);
+          }
           return {
             result: "removed",
             branch:
@@ -850,7 +918,9 @@ export class Tasks {
    */
   #agentNamed(name: string): { id: string; name: string } | undefined {
     const wanted = name.trim();
-    if (wanted === "") return undefined;
+    if (wanted === "") {
+      return undefined;
+    }
     const all = this.#deps.agents.list();
     const found =
       all.find((agent) => agent.id === wanted) ??
@@ -866,7 +936,9 @@ export class Tasks {
     subtask: boolean,
   ): string {
     const task = this.board.find(taskId);
-    if (task === undefined) throw new Error(`no such task: ${taskId}`);
+    if (task === undefined) {
+      throw new Error(`no such task: ${taskId}`);
+    }
     // A project-page task has no source chat. A task dispatched from the home
     // Leader or another project must not delegate into its source's workspace.
     const source = task.conversationId
@@ -876,8 +948,9 @@ export class Tasks {
       source && !source.archived && source.projectId === task.projectId
         ? source.id
         : this.#deps.engine.conversations.taskChatId(taskId);
-    if (!conversationId)
+    if (!conversationId) {
       throw new Error("This task has no conversation to hold a proposal.");
+    }
     resolveAssignee(
       agentId,
       this.#deps.agents,
@@ -938,8 +1011,9 @@ export class Tasks {
           title?: string;
           discarded?: boolean;
         };
-        if (typeof data.title === "string" && data.title !== "")
+        if (typeof data.title === "string" && data.title !== "") {
           title = data.title;
+        }
         discarded = data.discarded === true;
       } catch {
         // A draft whose data is not JSON still takes a row, under its text.
@@ -1063,8 +1137,9 @@ export class Tasks {
         GROUP BY t.project_id, i.kind`,
       now,
       ...ids,
-    ))
+    )) {
       addInbox(row.project_id, row.kind, Number(row.n));
+    }
     const ofChats = all
       ? ""
       : ` AND c.project_id IN (${ids.map(() => "?").join(", ")})`;
@@ -1075,8 +1150,9 @@ export class Tasks {
         GROUP BY c.project_id`,
       now,
       ...ids,
-    ))
+    )) {
       addInbox(row.project_id, "draft", Number(row.n));
+    }
 
     const sum = (
       rows: { status: string; run: string; n: number }[],
@@ -1114,7 +1190,9 @@ export class Tasks {
           return n === 0 ? "" : `${n} ${n === 1 ? one : many}`;
         })
         .filter((part) => part !== "");
-      if (total === 0 && inboxSaid.length === 0) return "";
+      if (total === 0 && inboxSaid.length === 0) {
+        return "";
+      }
       return [
         total === 0
           ? "no open tasks"
@@ -1127,11 +1205,15 @@ export class Tasks {
     };
     if (!all) {
       const project = ids[0];
-      if (project === undefined) return "";
+      if (project === undefined) {
+        return "";
+      }
       const said = clause(project);
       // A project with nothing open and nothing waiting on the person has no line to take up a
       // turn with.
-      if (said === "") return "";
+      if (said === "") {
+        return "";
+      }
       const named = this.#deps.projects.get(project);
       return [
         `[project tasks — "${named?.name ?? project}": every open task of the project, whoever made it and whichever chat it came from. ${said}]`,
@@ -1203,8 +1285,9 @@ export class Tasks {
     if (
       !conversation &&
       (scope?.projectId === undefined || conversationIdOf() !== null)
-    )
+    ) {
       throw new Error("The conversation is gone.");
+    }
     const shared = {
       board: this.board,
       agentOf: (id: string) => this.#deps.agents.get(id),
@@ -1260,7 +1343,9 @@ export class Tasks {
           {
             agentId,
             conversationId:
-              scope === undefined ? (conversationId ?? "") : () => scope.chat(),
+              scope === undefined
+                ? (conversationId ?? "")
+                : (): string | null => scope.chat(),
             ...(scope?.projectId === undefined
               ? {}
               : { projectId: scope.projectId }),
@@ -1276,8 +1361,12 @@ export class Tasks {
 
   /** What a machine is called in a sentence: this one, or the SSH host's own name. */
   #machineName(machineId: string | null | undefined): string {
-    if (machineId === null || machineId === undefined) return "another machine";
-    if (this.#onThisHost(machineId)) return this.#deps.primary.name;
+    if (machineId === null || machineId === undefined) {
+      return "another machine";
+    }
+    if (this.#onThisHost(machineId)) {
+      return this.#deps.primary.name;
+    }
     return this.#deps.ssh?.byMachine(machineId)?.label ?? machineId;
   }
 
@@ -1294,8 +1383,9 @@ export class Tasks {
     projectId?: string,
   ): void {
     const conversation = this.#deps.conversations.get(conversationId);
-    if (conversation === undefined)
+    if (conversation === undefined) {
       throw new Error(`no such conversation: ${conversationId}`);
+    }
     const place = this.board.whereTheyWork({
       conversationId,
       ...(parentId === undefined ? {} : { parent: parentId }),
@@ -1352,7 +1442,7 @@ export class Tasks {
 
   /** The task scheduler owns the worktree and the MCP report. A message must
    * wake that session exactly once, never a second session in the project root. */
-  #requireExecutor(taskId: string) {
+  #requireExecutor(taskId: string): void {
     const task = this.board.detail(taskId);
     if (
       !task ||
@@ -1362,11 +1452,12 @@ export class Tasks {
       !task.executionConversationId ||
       !this.#deps.engine.conversations.require(task.executionConversationId)
         .stewardId
-    )
+    ) {
       throw new Refusal(
         "task_unavailable",
         "This task has no available executor.",
       );
+    }
   }
 
   /** Bind board rules to the execution conversation only. The source
@@ -1375,15 +1466,18 @@ export class Tasks {
     conversation: ConversationRecord,
   ): ConversationSchedule | undefined {
     const { taskId, stewardId, id: conversationId } = conversation;
-    if (!taskId) return;
+    if (!taskId) {
+      return;
+    }
     return {
       owner: { kind: "task", id: taskId },
       mentions: (requested) => {
-        if (requested.some((id) => id !== stewardId))
+        if (requested.some((id) => id !== stewardId)) {
           throw new Refusal(
             "task_executor_only",
             "Only the task executor can answer here.",
           );
+        }
         return [];
       },
       record: (write) => {
@@ -1393,7 +1487,9 @@ export class Tasks {
       pump: () => this.#runner.pump(),
       stop: (reply) => {
         const runId = reply.data.taskRunId;
-        if (typeof runId === "string") this.#runner.interrupt(taskId, runId);
+        if (typeof runId === "string") {
+          this.#runner.interrupt(taskId, runId);
+        }
       },
       reported: (reply) => reply.data.taskReport === true,
       recovers: (reply) =>
@@ -1401,8 +1497,9 @@ export class Tasks {
         this.#runs.isOpen(taskId, reply.data.taskRunId),
       retry: (failed, source) => {
         this.#requireExecutor(taskId);
-        if (typeof failed.data.taskRunId !== "string")
+        if (typeof failed.data.taskRunId !== "string") {
           throw new Refusal("task_unavailable", "The task is unavailable.");
+        }
         const ids = failed.data.inputIds;
         const inputs =
           Array.isArray(ids) && ids.length
@@ -1413,11 +1510,12 @@ export class Tasks {
                   !row ||
                   row.conversationId !== conversationId ||
                   row.kind !== "message"
-                )
+                ) {
                   throw new Refusal(
                     "unknown_message",
                     "An input of this turn is missing.",
                   );
+                }
                 return row;
               })
             : [source];
@@ -1432,28 +1530,34 @@ export class Tasks {
     const board = this.board;
     // Old clients send the owning project. Follow the saved cwd even after a primary
     // change. An explicit secondary project still has to pass the panel's scope checks.
-    const panelDirectory = (args: Args) => {
+    const panelDirectory = (args: Args): string | undefined => {
       const requested = args.optionalString("directoryId");
       const legacy = args.optionalString("projectId");
-      if (requested !== undefined || legacy === undefined) return requested;
+      if (requested !== undefined || legacy === undefined) {
+        return requested;
+      }
       const owner = workspaceOwner(args);
       const projectId =
         typeof owner === "string"
           ? board.find(owner)?.projectId
           : this.#deps.conversations.get(owner.conversationId)?.projectId;
-      if (legacy === projectId) return undefined;
+      if (legacy === projectId) {
+        return undefined;
+      }
       const primary = this.#deps.projects.get(legacy)?.directories[0];
-      if (!primary)
+      if (!primary) {
         throw new Refusal("no_workspace", "This workspace is unavailable");
+      }
       return primary.id;
     };
     // A parent's status is a copy of what its subtasks make: one the last process left stale is
     // made again now, before anything is shown.
     const corrected = board.reconcile();
-    if (corrected.length > 0)
+    if (corrected.length > 0) {
       this.#deps.warn(
         `[tasks] corrected the status of ${corrected.length} parent task(s) from their subtasks`,
       );
+    }
     // What the process before left going cannot be going: it ended with it. Said before anything
     // starts.
     this.#runner.recover();
@@ -1474,7 +1578,9 @@ export class Tasks {
       });
       hourly = setInterval(
         () => {
-          if (!anyRuleOn(this.#cleanup.settings())) return;
+          if (!anyRuleOn(this.#cleanup.settings())) {
+            return;
+          }
           void this.#cleanup.run("hourly").catch((error: unknown) => {
             this.#deps.warn(
               `[workspaces] the hourly look failed: ${messageOf(error)}`,
@@ -1493,7 +1599,9 @@ export class Tasks {
     /** A task's page, from its creation (or the startup) until it is deleted. */
     const shown = new Map<string, () => void>();
     const show = (id: string, mode: "new" | "restore"): void => {
-      if (shown.has(id)) return;
+      if (shown.has(id)) {
+        return;
+      }
       const chatId = this.#chats.ensure(id, mode);
       const closeChat = chatId ? this.#deps.showChat(chatId) : undefined;
       const closeTask = publish(wire, `tasks.${id}`, {
@@ -1509,10 +1617,12 @@ export class Tasks {
       });
     };
     // Every task has its page, archived or not.
-    for (const task of board.list({ archived: "include" }))
+    for (const task of board.list({ archived: "include" })) {
       show(task.id, "restore");
-    for (const task of board.list({ archived: "include" }))
+    }
+    for (const task of board.list({ archived: "include" })) {
       this.#syncInbox(task.id);
+    }
     this.#scanDrafts();
 
     const offs = [
@@ -1543,21 +1653,29 @@ export class Tasks {
         { eager: true },
       ),
       board.onChange(({ taskId, kind }) => {
-        if (kind === "created") show(taskId, "new");
+        if (kind === "created") {
+          show(taskId, "new");
+        }
         if (kind === "removed") {
           shown.get(taskId)?.();
           shown.delete(taskId);
           this.#inbox.archive([taskId]);
-        } else this.#syncInbox(taskId);
+        } else {
+          this.#syncInbox(taskId);
+        }
         wire.pushNow("tasks");
         if (kind !== "removed") {
           wire.pushNow(`tasks.${taskId}`);
           const id = this.#chats.id(taskId);
-          if (id) wire.pushNow(`conversations.${id}`);
+          if (id) {
+            wire.pushNow(`conversations.${id}`);
+          }
         }
       }),
-      () => {
-        for (const off of shown.values()) off();
+      (): void => {
+        for (const off of shown.values()) {
+          off();
+        }
         shown.clear();
       },
 
@@ -1588,12 +1706,13 @@ export class Tasks {
               "SELECT DISTINCT session_id,machine_id FROM task_run WHERE task_id=? AND session_id IS NOT NULL",
               id,
             );
-            for (const run of sessions)
+            for (const run of sessions) {
               await this.#deps.sessions.recoverUsage?.(
                 run.session_id,
                 null,
                 run.machine_id,
               );
+            }
           }
           return {
             usage: computeTaskUsage(
@@ -1615,17 +1734,23 @@ export class Tasks {
           const parent = args.optionalString("parent");
           const conversationId = args.optionalString("conversationId");
           const asked = args.optionalString("workspace");
-          if (asked !== undefined && asked !== "local" && asked !== "worktree")
+          if (
+            asked !== undefined &&
+            asked !== "local" &&
+            asked !== "worktree"
+          ) {
             throw new TypeError("tasks.create: workspace is local or worktree");
+          }
           // A task made from a project's page belongs to the project it names; under a parent or
           // in a project chat the project is theirs. A free chat supplies only the source.
           const named = args.optionalString("projectId");
           const project =
             named === undefined ? undefined : this.#deps.projects.get(named);
-          if (named !== undefined && project === undefined)
+          if (named !== undefined && project === undefined) {
             throw new Refusal("unknown_project", `no project is ${named}`, {
               id: named,
             });
+          }
           const source =
             conversationId && this.#deps.conversations.get(conversationId);
           const free =
@@ -1636,11 +1761,12 @@ export class Tasks {
             ((free && !project) ||
               project?.kind === "agent_home" ||
               project?.archived)
-          )
+          ) {
             throw new Refusal(
               "project_required",
               "Choose an active code project on the agent's machine. The free chat stays the source.",
             );
+          }
           const owns =
             project !== undefined &&
             parent === undefined &&
@@ -1711,12 +1837,13 @@ export class Tasks {
         const already = this.#deps.drafts.madeBy(conversationId, messageId);
         if (already !== undefined) {
           const made = this.board.detail(already.taskId);
-          if (made === undefined)
+          if (made === undefined) {
             throw new Refusal(
               "unknown_task",
               `the task this draft made is gone: ${already.taskId}`,
               { id: already.taskId },
             );
+          }
           return { task: made, message: already.row };
         }
         const { row, data } = this.#deps.drafts.require(
@@ -1726,7 +1853,7 @@ export class Tasks {
         // Who does it: the user's own choice in the form, else the draft's, else the agent that
         // proposed it, which does the work itself.
         const assignee = edits.assignee ?? data.assignee ?? row.agentId ?? "";
-        if (assignee === "")
+        if (assignee === "") {
           throw new Refusal(
             "draft_no_executor",
             "this draft names no executor",
@@ -1734,33 +1861,37 @@ export class Tasks {
               id: messageId,
             },
           );
+        }
         const targetProjectId = edits.projectId ?? data.projectId;
         if (targetProjectId !== undefined) {
           const targetProject = this.#deps.projects.get(targetProjectId);
-          if (targetProject === undefined)
+          if (targetProject === undefined) {
             throw new Refusal(
               "unknown_project",
               `no project is ${targetProjectId}`,
               { id: targetProjectId },
             );
-          if (targetProject.kind === "agent_home" || targetProject.archived)
+          }
+          if (targetProject.kind === "agent_home" || targetProject.archived) {
             throw new Refusal(
               "invalid_project",
               "Choose an active code project outside the agent home directory.",
               { id: targetProjectId },
             );
+          }
         } else if (data.parentId === undefined) {
           const conv = this.#deps.conversations.get(conversationId);
           const first =
             conv === undefined
               ? undefined
               : this.#deps.projects.get(conv.projectId);
-          if (first?.kind === "agent_home")
+          if (first?.kind === "agent_home") {
             throw new Refusal(
               "project_required",
               "this chat is not bound to a project; choose a target project before creating a task",
               { id: messageId },
             );
+          }
         }
         const [task] = this.board.make(
           {
@@ -1800,10 +1931,11 @@ export class Tasks {
           },
           USER,
         );
-        if (task === undefined)
+        if (task === undefined) {
           throw new Refusal("draft_no_task", "the draft made no task", {
             id: messageId,
           });
+        }
         const message = this.#deps.drafts.confirmed(row, task);
         wire.pushNow(`conversations.${conversationId}`);
         return { task, message };
@@ -1863,8 +1995,9 @@ export class Tasks {
           const file = await this.#attachments.read(
             args.string("attachmentId"),
           );
-          if (file === undefined)
+          if (file === undefined) {
             throw new Refusal("not_found", "there is no such file");
+          }
           return {
             contentType: file.attachment.contentType,
             data: (await readFile(file.path)).toString("base64"),
@@ -1884,8 +2017,9 @@ export class Tasks {
 
       op(wire, "tasks", "link", (args): TaskResults["link"] => {
         const conversationId = args.nullableString("conversationId");
-        if (conversationId === undefined)
+        if (conversationId === undefined) {
           throw new Error("tasks.link needs conversationId (or null)");
+        }
         return {
           task: board.link(args.string("taskId"), conversationId, USER),
         };
@@ -1893,8 +2027,9 @@ export class Tasks {
 
       op(wire, "tasks", "setParent", (args): TaskResults["setParent"] => {
         const parent = args.nullableString("parent");
-        if (parent === undefined)
+        if (parent === undefined) {
           throw new Error("tasks.setParent needs parent (or null)");
+        }
         return { task: board.setParent(args.string("taskId"), parent, USER) };
       }),
 
@@ -1932,8 +2067,9 @@ export class Tasks {
           ...(one === undefined ? [] : [one]),
           ...args.strings("taskIds"),
         ];
-        if (ids.length === 0)
+        if (ids.length === 0) {
           throw new Error("tasks.unarchive needs taskId or taskIds");
+        }
         return { tasks: board.unarchive(ids, USER) };
       }),
 
@@ -1985,16 +2121,19 @@ export class Tasks {
         "workspaceFor",
         async (args): Promise<TaskResults["workspaceFor"]> => {
           const parent = args.optionalString("parent");
-          if (parent !== undefined && parent.trim() !== "")
+          if (parent !== undefined && parent.trim() !== "") {
             return { mode: board.workspaceOf(parent) };
+          }
           const conversationId = args.optionalString("conversationId");
-          if (conversationId === undefined)
+          if (conversationId === undefined) {
             throw new TypeError(
               "tasks.workspaceFor needs a parent or a conversationId",
             );
+          }
           const conversation = this.#deps.conversations.get(conversationId);
-          if (conversation === undefined)
+          if (conversation === undefined) {
             throw new Error("this conversation is gone");
+          }
           return {
             mode: await this.workspaceFor(
               conversation.projectId,
@@ -2122,7 +2261,9 @@ export class Tasks {
 
       op(wire, "taskWorkspace", "save", (args) => {
         const text = args.optionalString("text");
-        if (text === undefined) throw new Refusal("bad_args", "Missing text");
+        if (text === undefined) {
+          throw new Refusal("bad_args", "Missing text");
+        }
         return this.#workspacePanel.save(
           workspaceOwner(args),
           args.string("path"),
@@ -2153,7 +2294,9 @@ export class Tasks {
           const id = args.string("id");
           const response = responseOf(args.raw("response"));
           const chat = await this.#deps.answerChat?.(id, response);
-          if (chat !== undefined) return chat;
+          if (chat !== undefined) {
+            return chat;
+          }
           return await this.#questions.answer(id, response);
         },
       ),
@@ -2195,15 +2338,23 @@ export class Tasks {
     ];
 
     // Runs are taken once everything a run tells is there to be told.
-    if (this.#deps.runs !== false) this.#runner.attach();
+    if (this.#deps.runs !== false) {
+      this.#runner.attach();
+    }
 
     return () => {
-      if (hourly !== undefined) clearInterval(hourly);
-      if (inboxClock !== undefined) clearInterval(inboxClock);
+      if (hourly !== undefined) {
+        clearInterval(hourly);
+      }
+      if (inboxClock !== undefined) {
+        clearInterval(inboxClock);
+      }
       this.#cleanup.stop();
       this.#archiver.stop();
       this.#runner.detach();
-      for (const off of offs.reverse()) off();
+      for (const off of offs.reverse()) {
+        off();
+      }
     };
   }
 
@@ -2213,8 +2364,9 @@ export class Tasks {
     if (
       originId === null ||
       this.#deps.globalLeader?.()?.conversationId !== originId
-    )
+    ) {
       return;
+    }
     const chatId = this.#chats.id(task.id);
     const latest = chatId
       ? (this.#deps.store.get<{ agent_id: string | null; text: string }>(
@@ -2237,7 +2389,9 @@ export class Tasks {
       : undefined;
     const agentId =
       latest?.agent_id ?? executorOf(task) ?? task.createdBy.agentId;
-    if (!agentId) return;
+    if (!agentId) {
+      return;
+    }
     const summary = latest?.text?.trim() ?? "";
     const text = summary
       ? `#${task.number} ${task.title}\n\n${summary}`
@@ -2251,7 +2405,9 @@ export class Tasks {
       originId,
       task.id,
     );
-    if (lastPosted?.text === text) return;
+    if (lastPosted?.text === text) {
+      return;
+    }
     deliverCompletion(
       { post: this.#deps.post, warn: this.#deps.warn },
       task,
@@ -2261,10 +2417,14 @@ export class Tasks {
   }
 }
 
-function workspaceOwner(args: Args) {
+function workspaceOwner(args: Args): string | { conversationId: string } {
   const task = args.optionalString("taskId");
   const conversationId = args.optionalString("conversationId");
-  if (task && conversationId === undefined) return task;
-  if (conversationId && task === undefined) return { conversationId };
+  if (task && conversationId === undefined) {
+    return task;
+  }
+  if (conversationId && task === undefined) {
+    return { conversationId };
+  }
   throw new Refusal("bad_args", "Specify one task or conversation");
 }

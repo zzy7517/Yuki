@@ -152,8 +152,9 @@ test("a git address is said as owner/repo, whichever way it was written", () => 
     ["kit", "kit"],
     // A local path as an address keeps its last two.
     ["/srv/git/acme/kit", "acme/kit"],
-  ] as const)
+  ] as const) {
     expect(shortGit(address)).toBe(short);
+  }
 });
 
 test("who cannot be ticked for a skill, and who reads it all the same", () => {

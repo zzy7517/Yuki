@@ -11,7 +11,7 @@ export function WorkspaceList<T extends { path: string }>(props: {
   items: T[];
   render: (node: T, depth: number) => JSX.Element;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const { state, tab } = props;
   const y = state.offsets[tab];
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -21,8 +21,9 @@ export function WorkspaceList<T extends { path: string }>(props: {
       style={{ ...grow, minHeight: 0 }}
       scrollbar={false}
       ref={(node) => {
-        if (y > 0)
+        if (y > 0) {
           timer = setTimeout(() => node.scrollTo({ y, animated: false }), 0);
+        }
       }}
       onScroll={({ offset }) => {
         state.offsets[tab] = offset.y;
@@ -44,13 +45,15 @@ function Branch<T extends { path: string }>(props: {
   nodes: TreeNode<T>[];
   render: (node: T, depth: number) => JSX.Element;
   depth: number;
-}) {
+}): JSX.Element {
   const { state } = props;
   return (
     <Each of={props.nodes}>
       {(entry) => {
         const node = entry();
-        if (!isFolder(node)) return props.render(node, props.depth);
+        if (!isFolder(node)) {
+          return props.render(node, props.depth);
+        }
         return (
           <Disclosure.Root
             open={() => state.expanded(node.path)}

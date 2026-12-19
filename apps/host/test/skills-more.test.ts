@@ -522,7 +522,7 @@ describe("a skill's other files", () => {
       const { files } = await client.call<{
         files: { path: string; size: number }[];
       }>("files", { id: skill.id });
-      expect([...files.map((one) => one.path)].sort()).toEqual([
+      expect(files.map((one) => one.path).sort()).toEqual([
         "SKILL.md",
         "logo.png",
         "reference/notes.md",
@@ -651,8 +651,12 @@ describe("what skills.sh lists", () => {
     const fetch: typeof globalThis.fetch = async (input) => {
       const url = String(input);
       asked.push(url);
-      if (with_.fail) return new Response("nope", { status: 500 });
-      if (url.endsWith("/")) return new Response(page);
+      if (with_.fail) {
+        return new Response("nope", { status: 500 });
+      }
+      if (url.endsWith("/")) {
+        return new Response(page);
+      }
       return Response.json(with_.search ?? { skills: [] });
     };
     return { fetch, asked };

@@ -39,7 +39,9 @@ const trigger = (zh = false) => (zh ? "label:主机" : "label:Host");
 
 /** Opens the list, unless it is open. */
 async function openList(app: App, zh = false) {
-  if (!(await app.shows("label:lab"))) await app.press(trigger(zh));
+  if (!(await app.shows("label:lab"))) {
+    await app.press(trigger(zh));
+  }
   await app.waitFor("label:lab");
 }
 
@@ -62,8 +64,9 @@ test("the list names this computer first, then each SSH host with how its connec
     "Disconnected - SSH",
     "Add remote host",
     "Add SSH host · Use an existing machine over SSH",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   // This computer first; the config's hosts are not set apart here, every host is one of a kind.
   const order = [
     "This computer",
@@ -80,10 +83,12 @@ test("the list names this computer first, then each SSH host with how its connec
     order.every((at, at2) => at >= 0 && (at2 === 0 || at > order[at2 - 1]!)),
   ).toBe(true);
   // A host not up has Connect beside it; one being brought up says so instead.
-  for (const name of ["nas", "old-box", "broken", "box"])
+  for (const name of ["nas", "old-box", "broken", "box"]) {
     expect(app.shows(`label:${name} >> label:Connect`)).toBe(true);
-  for (const name of ["build", "edge", "relay"])
+  }
+  for (const name of ["build", "edge", "relay"]) {
     expect(app.shows(`label:${name} >> label:Connecting`)).toBe(true);
+  }
   expect(app.shows("label:lab >> label:Connect")).toBe(false);
   expect(app.shows("label:This computer >> label:Connect")).toBe(false);
 });
@@ -292,8 +297,9 @@ test("in Chinese", async () => {
     "未连接 - SSH",
     "添加远程主机",
     "添加 SSH 主机 · 通过 SSH 使用一台现成的机器",
-  ])
+  ]) {
     expect(shown).toContain(text);
+  }
   expect(app.shows("label:box >> label:连接")).toBe(true);
   await app.press("label:box >> label:连接");
   await app.waitUntil(() => picks(app).length === 1);

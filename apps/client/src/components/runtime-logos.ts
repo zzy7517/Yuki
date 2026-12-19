@@ -50,8 +50,9 @@ export function runtimeLogo(
   id: string,
   label: string,
 ): string | ImageAsset | undefined {
-  if (!id.startsWith("acp."))
+  if (!id.startsWith("acp.")) {
     return Object.hasOwn(LOGOS, id) ? LOGOS[id] : undefined;
+  }
   const words = `${id.slice("acp.".length)} ${label}`.toLowerCase();
   const found = MATCHES.find(([pattern]) => pattern.test(words));
   return found === undefined ? undefined : LOGOS[found[1]];

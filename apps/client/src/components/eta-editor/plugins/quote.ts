@@ -9,7 +9,9 @@ import { oneStep } from "../step";
 /** `selected` as Markdown quote lines (`> ...`, a blank line as `>`); `""` when it is blank. */
 export function quoteMarkdown(selected: string): string {
   const text = selected.trim();
-  if (!text) return "";
+  if (!text) {
+    return "";
+  }
   return text
     .split(/\r?\n/)
     .map((line) => (line.trimEnd() ? `> ${line.trimEnd()}` : ">"))
@@ -38,7 +40,9 @@ export function quote(): TextPlugin & {
     },
     append(selected) {
       const markdown = quoteMarkdown(selected);
-      if (!editor || !markdown) return false;
+      if (!editor || !markdown) {
+        return false;
+      }
       const blocks = editor.doc().content ?? [];
       const size = blocks.reduce((sum, block) => sum + nodeSize(block), 0);
       // Blank lines at the end of the draft make way: the quote brings its own.
@@ -46,7 +50,9 @@ export function quote(): TextPlugin & {
       let from = size;
       while (kept > 0) {
         const block = blocks[kept - 1]!;
-        if (block.type !== DOC_NODES.paragraph || block.content?.length) break;
+        if (block.type !== DOC_NODES.paragraph || block.content?.length) {
+          break;
+        }
         from -= nodeSize(block);
         kept--;
       }

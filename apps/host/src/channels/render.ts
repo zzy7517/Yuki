@@ -31,7 +31,9 @@ export function telegramHtml(markdown: string): string {
         open = undefined;
         lang = "";
         code = [];
-      } else code.push(line);
+      } else {
+        code.push(line);
+      }
       continue;
     }
     const fence = openingFence(line);
@@ -42,19 +44,25 @@ export function telegramHtml(markdown: string): string {
     }
     out.push(formatLine(line));
   }
-  if (open !== undefined) out.push(codeBlock(lang, code));
+  if (open !== undefined) {
+    out.push(codeBlock(lang, code));
+  }
   return out.join("\n").replace(/\n+$/u, "");
 }
 
 function codeBlock(lang: string, lines: readonly string[]): string {
   const body = escapeHtml(lines.join("\n"));
-  if (lang === "") return `<pre>${body}</pre>`;
+  if (lang === "") {
+    return `<pre>${body}</pre>`;
+  }
   return `<pre><code class="language-${lang}">${body}</code></pre>`;
 }
 
 function formatLine(line: string): string {
   const heading = /^(#{1,6})\s+(.*)$/u.exec(line);
-  if (heading !== null) return `<b>${inline(heading[2] ?? "")}</b>`;
+  if (heading !== null) {
+    return `<b>${inline(heading[2] ?? "")}</b>`;
+  }
   return inline(line);
 }
 
@@ -160,7 +168,8 @@ export function slackMrkdwn(markdown: string): string {
   text = text.replace(/~~([^~\n]+)~~/gu, (_match, inner: string) =>
     stash(`~${inner}~`),
   );
-  for (let index = saved.length - 1; index >= 0; index -= 1)
+  for (let index = saved.length - 1; index >= 0; index -= 1) {
     text = text.replaceAll(`\u0000${index}\u0000`, saved[index] ?? "");
+  }
   return text;
 }

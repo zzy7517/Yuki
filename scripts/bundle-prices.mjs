@@ -12,11 +12,17 @@ for (const [id, provider] of Object.entries(data)) {
   for (const [key, { id, cost, canonical_model_id }] of Object.entries(
     provider.models ?? {},
   )) {
-    if (cost) models[key] = { id, cost, canonical_model_id };
+    if (cost) {
+      models[key] = { id, cost, canonical_model_id };
+    }
   }
-  if (Object.keys(models).length) catalog[id] = { id, models };
+  if (Object.keys(models).length) {
+    catalog[id] = { id, models };
+  }
 }
-if (!Object.keys(catalog).length) throw new Error("No model prices found");
+if (!Object.keys(catalog).length) {
+  throw new Error("No model prices found");
+}
 writeFileSync(
   new URL("../apps/host/src/usage/bundled-prices.json.gz", import.meta.url),
   gzipSync(JSON.stringify(catalog), { level: 9 }),

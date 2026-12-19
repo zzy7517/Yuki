@@ -86,8 +86,9 @@ function viewOf(plugins: TextPlugin[]) {
     ...plugins.flatMap((plugin) => plugin.view?.extensions ?? []),
   ];
   const renderers: NonNullable<ViewPart["renderCustom"]> = {};
-  for (const plugin of plugins)
+  for (const plugin of plugins) {
     Object.assign(renderers, plugin.view?.renderCustom);
+  }
   const actions = plugins.find((plugin) => plugin.view?.codeBlockActions)?.view;
   return {
     plugins,
@@ -138,11 +139,12 @@ function styles(
 export function createTextSystem(plugins: TextPlugin[]): TextSystem {
   const names = new Set<string>();
   for (const plugin of plugins) {
-    if (names.has(plugin.name))
+    if (names.has(plugin.name)) {
       throw new Error(`text plugin ${plugin.name} is given twice`);
+    }
     names.add(plugin.name);
   }
-  const read = (text: StoredText) => markdownToDoc(text);
+  const read = (text: StoredText): DocNode => markdownToDoc(text);
   const createEditor: TextSystem["createEditor"] = (options = {}) =>
     createEtaEditor({
       plugins: [...plugins, ...(options.plugins ?? [])],
@@ -174,13 +176,16 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
         return part ? [part] : [];
       });
       const renderers = { ...own.renderers };
-      for (const part of shown)
+      for (const part of shown) {
         for (const [name, draw] of Object.entries(part.renderCustom ?? {}))
-          renderers[name] = (node) => draw(node);
+          renderers[name] = (node): JSX.Element => draw(node);
+      }
       /** The text as the view reads it: its Markdown, and what its blocks stand for. */
       const source = computed(() => {
         let text = props.text;
-        for (const part of shown) if (part.source) text = part.source(text);
+        for (const part of shown) {
+          if (part.source) text = part.source(text);
+        }
         return viewSource(text);
       });
       /** Whether the view reads the Markdown itself (as it does fastest), its blocks taken back
@@ -198,7 +203,9 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
       });
       /** The document as read: its blocks with their attributes, before plugins arrange it. */
       const read = computed(() => {
-        if (direct()) return EMPTY;
+        if (direct()) {
+          return EMPTY;
+        }
         const { markdown, stands } = source();
         return viewDocument(
           TextView.parse(
@@ -210,12 +217,16 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
         );
       });
       const document = computed(() => {
-        if (direct()) return undefined;
+        if (direct()) {
+          return undefined;
+        }
         let doc = read();
-        for (const part of shown) if (part.document) doc = part.document(doc);
+        for (const part of shown) {
+          if (part.document) doc = part.document(doc);
+        }
         return doc;
       });
-      function readSelection(text: string) {
+      function readSelection(text: string): string {
         const { markdown, stands } = source();
         const whole = direct()
           ? viewDocument(
@@ -245,7 +256,8 @@ export function createTextSystem(plugins: TextPlugin[]): TextSystem {
             options={{ html: false, streaming: props.streaming }}
             selectable={props.selectable ?? true}
             onSelectionChange={(event) => {
-              const read = () => untracked(() => readSelection(event.text));
+              const read = (): string =>
+                untracked((): string => readSelection(event.text));
               selectShown(self, event.text, read);
               props.onSelectionChange?.({ ...event, read });
             }}

@@ -54,7 +54,7 @@ function FaceBox(props: {
   lit: boolean;
   testID?: string | undefined;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
   return (
@@ -88,9 +88,9 @@ export function AgentFaces(props: {
   agents: readonly ChipAgent[];
   has: readonly string[];
   testID?: ((id: string) => string) | undefined;
-}) {
-  const mine = () => new Set(props.has);
-  const names = () =>
+}): JSX.Element {
+  const mine = (): Set<string> => new Set(props.has);
+  const names = (): string[] =>
     props.agents.flatMap((one) => (mine().has(one.id) ? [one.name] : []));
   return (
     <View
@@ -142,7 +142,7 @@ function pickerRow(): ViewStyle {
 }
 
 /** A rule between the picker's parts. */
-function PickerRule() {
+function PickerRule(): JSX.Element {
   const c = colors();
   return (
     <MenuRule
@@ -157,7 +157,7 @@ function PickerRule() {
 
 /** The picker's title where it has no header of its own: the first thing in a popup. A sheet's
  * is under its grabber. */
-function Heading(props: { text: string }) {
+function Heading(props: { text: string }): JSX.Element {
   return (
     <If when={!inSheet()}>
       <View
@@ -185,7 +185,7 @@ function AgentRow(props: {
   fixed?: boolean;
   testID?: string | undefined;
   onToggle: () => void;
-}) {
+}): JSX.Element {
   return (
     <MenuRow
       label={props.agent.name}
@@ -251,7 +251,7 @@ export function BringInMenu(props: {
    * to choose from, `undefined`: the host does as it would unasked.
    */
   onBring: (agents: string[] | undefined) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
   const text = useText();
@@ -259,23 +259,30 @@ export function BringInMenu(props: {
   const ticked = signal(new Set<string>());
   // Each time it opens, it starts from what the page says.
   effect(() => {
-    if (!open()) return;
+    if (!open()) {
+      return;
+    }
     untracked(() => ticked.set(new Set(props.ticked)));
   });
-  const mine = () => new Set(props.has);
-  const havers = () => props.agents.filter((one) => mine().has(one.id));
-  const others = () => props.agents.filter((one) => !mine().has(one.id));
-  const toggle = (id: string) =>
+  const mine = (): Set<string> => new Set(props.has);
+  const havers = (): ChipAgent[] =>
+    props.agents.filter((one): boolean => mine().has(one.id));
+  const others = (): ChipAgent[] =>
+    props.agents.filter((one): boolean => !mine().has(one.id));
+  const toggle = (id: string): void =>
     ticked.update((now) => {
       const next = new Set(now);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
       return next;
     });
-  const bring = () => props.onBring([...ticked()]);
-  const size = () => props.size ?? control.sm;
+  const bring = (): void => props.onBring([...ticked()]);
+  const size = (): number => props.size ?? control.sm;
   const title = uiText("libraryBringFor");
-  if (props.agents.length === 0)
+  if (props.agents.length === 0) {
     return (
       <Button
         label={props.label}
@@ -284,6 +291,7 @@ export function BringInMenu(props: {
         onPress={() => props.onBring(undefined)}
       />
     );
+  }
   return (
     <MenuFrame
       align="end"
@@ -403,9 +411,9 @@ export function PickBar(props: {
   disabled?: boolean;
   onAll: (on: boolean) => void;
   onBring: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const every = () => props.picked > 0 && props.picked >= props.shown;
+  const every = (): boolean => props.picked > 0 && props.picked >= props.shown;
   const all = uiText("libraryPickAll");
   return (
     <View
@@ -454,8 +462,9 @@ export function AgentFilter(props: {
   count: (id: string | undefined) => number;
   value: () => string | undefined;
   onChange: (id: string | undefined) => void;
-}) {
-  const chosen = () => props.agents.find((one) => one.id === props.value());
+}): JSX.Element {
+  const chosen = (): ChipAgent | undefined =>
+    props.agents.find((one): boolean => one.id === props.value());
   const every = uiText("libraryAgentFilter");
   return (
     <ActionMenu

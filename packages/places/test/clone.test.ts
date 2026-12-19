@@ -28,8 +28,9 @@ const exec = promisify(execFile);
 const made: string[] = [];
 afterEach(async () => {
   delete process.env.FAKE_GIT_MODE;
-  for (const dir of made.splice(0))
+  for (const dir of made.splice(0)) {
     await rm(dir, { recursive: true, force: true });
+  }
 });
 
 async function home(): Promise<string> {
@@ -70,12 +71,15 @@ esac
 /** gh as asked: signed in and set to clone over `protocol`, or not there. */
 function gh(protocol?: "ssh" | "https"): PlaceRunner {
   return async (command, args): Promise<RunResult> => {
-    if (command === "git")
+    if (command === "git") {
       return { code: 0, stdout: "git version 2", stderr: "" };
-    if (protocol === undefined)
+    }
+    if (protocol === undefined) {
       return { code: 127, stdout: "", stderr: "", missing: true };
-    if (args[0] === "config")
+    }
+    if (args[0] === "config") {
       return { code: 0, stdout: `${protocol}\n`, stderr: "" };
+    }
     return { code: 0, stdout: "", stderr: "" };
   };
 }
@@ -175,10 +179,11 @@ describe("what is cloned, and how", () => {
       run: gh(),
       git: binary,
     });
-    for (const url of ["--upload-pack=evil", "not a repo"])
+    for (const url of ["--upload-pack=evil", "not a repo"]) {
       await expect(
         places.clone({ op: "clone", url, target: "~/x" }),
       ).rejects.toMatchObject({ failure: { code: "invalid" } });
+    }
     await expect(
       places.clone({ op: "clone", url: "a/b", target: "~/taken" }),
     ).rejects.toMatchObject({ failure: { code: "exists" } });
@@ -275,8 +280,9 @@ describe("a clone that does not finish", () => {
       ],
       ["fatal: something new", "other"],
     ];
-    for (const [stderr, code] of cases)
+    for (const [stderr, code] of cases) {
       expect(classifyCloneFailure(stderr).failure.code, stderr).toBe(code);
+    }
     const at = await home();
     const { binary } = await fakeGit(at);
     process.env.FAKE_GIT_MODE = "auth";

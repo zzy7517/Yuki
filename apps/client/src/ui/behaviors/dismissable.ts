@@ -12,14 +12,18 @@ interface DismissEntry {
 const stack = signal<DismissEntry[]>([]);
 let bound = false;
 
-function ensureBound() {
-  if (bound) return;
+function ensureBound(): void {
+  if (bound) {
+    return;
+  }
   bound = true;
   keymap.bind(
     "escape",
     () => {
       const top = stack().at(-1);
-      if (top && top.enabled()) top.dismiss();
+      if (top && top.enabled()) {
+        top.dismiss();
+      }
     },
     { when: "always" },
   );
@@ -30,7 +34,7 @@ function ensureBound() {
  * made last runs first, so a window-level Esc that chains into the stack (a card's, say) must
  * come after the stack's.
  */
-export function bindEscapeStack() {
+export function bindEscapeStack(): void {
   ensureBound();
 }
 
@@ -42,12 +46,14 @@ export function bindEscapeStack() {
 export function createDismissable(options: {
   onDismiss: () => void;
   enabled?: () => boolean;
-}) {
+}): { dismiss: () => void; isTop: () => boolean } {
   ensureBound();
-  const enabled = () => (options.enabled ? options.enabled() : true);
+  const enabled = (): boolean => (options.enabled ? options.enabled() : true);
   const entry: DismissEntry = {
     dismiss: () => {
-      if (enabled()) options.onDismiss();
+      if (enabled()) {
+        options.onDismiss();
+      }
     },
     enabled,
   };
@@ -57,7 +63,7 @@ export function createDismissable(options: {
   });
   return {
     dismiss: entry.dismiss,
-    isTop: () => stack().at(-1) === entry,
+    isTop: (): boolean => stack().at(-1) === entry,
   };
 }
 
@@ -68,7 +74,9 @@ export function createDismissable(options: {
  */
 export function topDismissable(): "absent" | "dismissable" | "blocked" {
   const top = stack().at(-1);
-  if (!top) return "absent";
+  if (!top) {
+    return "absent";
+  }
   return top.enabled() ? "dismissable" : "blocked";
 }
 
@@ -86,6 +94,6 @@ export function dismissTop(): boolean {
 }
 
 /** Current depth of the dismissable stack (useful for tests and layering guards). */
-export function dismissStackSize() {
+export function dismissStackSize(): number {
   return stack().length;
 }

@@ -10,7 +10,9 @@ const SHELL_TOOLS =
  * command line (by the tool's name: a string has no `command` field for `commandOf` to read), none
  * for other text. */
 function languageOf(name: string, input: unknown): string {
-  if (typeof input !== "string") return "json";
+  if (typeof input !== "string") {
+    return "json";
+  }
   return SHELL_TOOLS.test(name) ? "bash" : "";
 }
 
@@ -39,7 +41,7 @@ export function ToolInput(props: { name: string; input: unknown }) {
   const c = colors();
   const type = textFaces();
   // 13 lines and the code block's padding.
-  const height = () => type("small").prose * 13 + 16;
+  const height = (): number => type("small").prose * 13 + 16;
   return (
     <View
       testID="tool-input"

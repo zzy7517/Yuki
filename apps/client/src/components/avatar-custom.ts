@@ -30,7 +30,9 @@ export const runtimeSeed = "runtime:";
 /** What `avatarSeed` says, or that it says nothing (the default). */
 export function avatarOf(seed: string | null | undefined): Avatar {
   const value = seed ?? "";
-  if (value === runtimeSeed) return { kind: "runtime" };
+  if (value === runtimeSeed) {
+    return { kind: "runtime" };
+  }
   if (value.startsWith("char:")) {
     const text = [...value.slice(5).trim()].slice(0, charMax).join("");
     return text ? { kind: "char", text } : { kind: "default" };
@@ -41,13 +43,14 @@ export function avatarOf(seed: string | null | undefined): Avatar {
       ? { kind: "pattern", number }
       : { kind: "initial" };
   }
-  if (value.startsWith("image:data:image/"))
+  if (value.startsWith("image:data:image/")) {
     return { kind: "image", src: value.slice(6) };
+  }
   return { kind: "default" };
 }
 
 /** The seed saved when the user picks a picture. */
-export const imageSeed = (dataUrl: string) => `image:${dataUrl}`;
+export const imageSeed = (dataUrl: string): string => `image:${dataUrl}`;
 
 /**
  * The built-in patterns, each a picture of 100 by 100 drawn in `ink` on the identity fill: a
@@ -75,8 +78,9 @@ export async function pictureDataUrl(
 ): Promise<string> {
   const bytes = new Uint8Array(await file.arrayBuffer());
   let binary = "";
-  for (let at = 0; at < bytes.length; at += 0x8000)
+  for (let at = 0; at < bytes.length; at += 0x8000) {
     binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  }
   return `data:${type};base64,${btoa(binary)}`;
 }
 
@@ -102,7 +106,9 @@ export const avatarInitial = (name: string): string => {
 /** One fill per first letter: "firecrawl" and "figma" share it, whatever the case. */
 export const avatarFill = (name: string): string => {
   let h = 0;
-  for (const ch of avatarInitial(name)) h = (h * 31 + ch.codePointAt(0)!) >>> 0;
+  for (const ch of avatarInitial(name)) {
+    h = (h * 31 + ch.codePointAt(0)!) >>> 0;
+  }
   return AVATAR_FILLS[h % AVATAR_FILLS.length]!;
 };
 

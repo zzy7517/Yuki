@@ -86,12 +86,12 @@ export function GroupRow(props: {
   };
   /** Drawn over the row, such as its menu. */
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   // Reveal on navigation (including another notification for the same chat), never on a stream update.
   let node: ViewRef | null = null;
   let revealed = false;
   let lastJump: typeof props.locate;
-  function reveal() {
+  function reveal(): void {
     const jump = props.locate;
     if (!node || !props.selected || props.layout === "phone") {
       revealed = false;
@@ -100,8 +100,9 @@ export function GroupRow(props: {
     if (!revealed || (jump !== lastJump && jump?.id === props.group.id)) {
       const target = node;
       void target.measure().then((box) => {
-        if (box && node === target && props.selected)
+        if (box && node === target && props.selected) {
           target.reveal({ vertical: "nearest", animated: false });
+        }
       });
     }
     revealed = true;
@@ -109,26 +110,27 @@ export function GroupRow(props: {
   }
   effect(reveal);
   const menu = {
-    onContextMenu: (event: { position: Point }) =>
+    onContextMenu: (event: { position: Point }): void | undefined =>
       props.onMenu?.(event.position),
     onLongPress: touchScreen
-      ? (event: { position: Point }) => props.onMenu?.(event.position)
+      ? (event: { position: Point }): void | undefined =>
+          props.onMenu?.(event.position)
       : undefined,
   };
   const c = colors();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const skin = Skin();
-  const preview = () =>
+  const preview = (): string =>
     [props.project?.topicOf, props.group.preview || props.project?.leader]
       .filter(Boolean)
       .join(" · ");
-  const tree = () => !phone() && classic(skin());
-  const branched = () => tree() && Boolean(props.branch);
-  const current = () => props.selected && !archived();
-  const archived = () => !!props.restore;
-  const unread = () =>
+  const tree = (): boolean => !phone() && classic(skin());
+  const branched = (): boolean => tree() && Boolean(props.branch);
+  const current = (): boolean => props.selected && !archived();
+  const archived = (): boolean => !!props.restore;
+  const unread = (): string | undefined =>
     archived() ? undefined : formatUnread(props.group.unread);
-  const titleWeight = () =>
+  const titleWeight = (): 500 | 400 | 600 =>
     unread()
       ? weight.strong
       : current() || phone()
@@ -148,10 +150,11 @@ export function GroupRow(props: {
             },
           ]
         : props.group.participants.slice(0, 3);
-  const showTime = () =>
+  const showTime = (): boolean =>
     !props.group.directAgentId || !!props.group.lastMessageAt;
-  const time = () => relativeTime(props.activityAt ?? activityOf(props.group));
-  const restore = () => (
+  const time = (): string =>
+    relativeTime(props.activityAt ?? activityOf(props.group));
+  const restore = (): JSX.Element => (
     <Button
       label={props.restore!.label}
       tone="ghost"
@@ -161,12 +164,12 @@ export function GroupRow(props: {
       onPress={props.restore!.onPress}
     />
   );
-  const detailed = () => (
+  const detailed = (): JSX.Element => (
     <View
       role={archived() ? undefined : "button"}
       accessibilityLabel={archived() ? undefined : props.group.name}
       accessibilityState={archived() ? undefined : { selected: props.selected }}
-      onPress={archived() ? undefined : () => props.onPress()}
+      onPress={archived() ? undefined : (): void => props.onPress()}
       onPressDown={props.drag?.gesture.onPressDown}
       onPanStart={
         props.drag?.enabled() ? props.drag.gesture.onPanStart : undefined

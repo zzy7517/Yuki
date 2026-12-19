@@ -75,11 +75,12 @@ function refusing(
     ...runtime,
     session: async (...args: Parameters<Runtime["session"]>) => {
       const option = refusal(args[1]);
-      if (option !== null)
+      if (option !== null) {
         throw new UnsupportedOptionError(
           option,
           `${runtime.id} will not take ${option} here`,
         );
+      }
       return runtime.session(...args);
     },
   } as unknown as Runtime;

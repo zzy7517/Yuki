@@ -18,8 +18,9 @@ import ts from "typescript";
 import { expect, test } from "vitest";
 
 function isOpsName(name: ts.PropertyName, file: ts.SourceFile): boolean {
-  if (ts.isIdentifier(name) || ts.isStringLiteral(name))
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name)) {
     return name.text === "ops";
+  }
   return name.getText(file) === "ops";
 }
 

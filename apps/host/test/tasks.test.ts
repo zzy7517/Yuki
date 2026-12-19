@@ -179,12 +179,13 @@ describe("the task board", () => {
       });
       expect(outside[0]?.assigneeAgentId).toBe(outsider.id);
       // Only todo and backlog are statuses a task can start in.
-      for (const status of ["done", "in_progress", "cancelled"])
+      for (const status of ["done", "in_progress", "cancelled"]) {
         await expect(
           make(world, { ...inGroup, status, tasks: one(`Not ${status}`) }),
         ).rejects.toThrow(
           new RegExp(`a new task starts in todo or backlog, not ${status}`),
         );
+      }
       await expect(
         make(world, { ...inGroup, status: "later", tasks: one("Later") }),
       ).rejects.toThrow(/status must be one of backlog, todo, in_progress/);
@@ -661,10 +662,11 @@ describe("the task board", () => {
         "done",
         "cancelled",
         "backlog",
-      ])
+      ]) {
         expect((await update(world, task!.id, { status })).task.status).toBe(
           status,
         );
+      }
       await expect(
         update(world, task!.id, { status: "finished" }),
       ).rejects.toThrow(/status must be one of/);
@@ -860,10 +862,11 @@ describe("the task board", () => {
         "in_review",
         "blocked",
         "done",
-      ])
+      ]) {
         await expect(update(world, stage!.id, { status })).rejects.toThrow(
           /#1 takes its status from its subtasks \(#2, #3\); change theirs instead, or cancel it with all of them/,
         );
+      }
       expect(held(world, stage!.id)?.status).toBe("todo");
       // Its other fields are still the user's to change, and a step's status is its own.
       expect(
@@ -943,12 +946,13 @@ describe("the task board", () => {
         ["cancelled", was[3]! + 1],
         ["cancelled", was[4]],
       ]);
-      for (const step of [review!, read!, ship!])
+      for (const step of [review!, read!, ship!]) {
         expect(activity(world, step.id).at(-1)).toMatchObject({
           kind: "status",
           actor: { kind: "user", agentId: null },
           data: { to: "cancelled" },
         });
+      }
     } finally {
       await world.stop();
     }
@@ -998,19 +1002,21 @@ describe("the task board", () => {
         [review!, check!],
         [read!, read!],
       ];
-      for (const [taskId, parent] of circles)
+      for (const [taskId, parent] of circles) {
         await expect(under(taskId.id, parent.id)).rejects.toThrow(
           /cannot be the parent of .*: a task cannot be its own ancestor/,
         );
+      }
       // …nor where it would wait for itself: the stage waits for the launch, so the launch cannot
       // become part of the stage, nor the stage a part of the launch.
       for (const [taskId, parent] of [
         [launch!, stage!],
         [stage!, launch!],
-      ] as const)
+      ] as const) {
         await expect(under(taskId.id, parent.id)).rejects.toThrow(
           /cannot be a subtask of .*: that would close a cycle/,
         );
+      }
       await expect(under(read!.id, "no-such-task")).rejects.toThrow(
         /no such task: no-such-task/,
       );
@@ -1541,8 +1547,9 @@ describe("the task board", () => {
     });
     try {
       const agent = await world.agent("Ada");
-      for (const name of ["web", "api"])
+      for (const name of ["web", "api"]) {
         mkdirSync(join(world.dataDir, name), { recursive: true });
+      }
       const web = (await world.project(join(world.dataDir, "web"))).project;
       // A second directory of the same project: a project works in as many as it lists.
       const { directory: api } = await world.call<
@@ -1775,8 +1782,9 @@ describe("the task board", () => {
       for (const name of ["repo", "plain"]) {
         const dir = join(world.dataDir, name);
         mkdirSync(dir, { recursive: true });
-        if (name === "repo")
+        if (name === "repo") {
           execFileSync("git", ["init", "--quiet", dir], { stdio: "ignore" });
+        }
         const { project } = await world.project(dir);
         groups[name] = (await world.conversation(project.id, [agent.id])).id;
       }
@@ -1796,9 +1804,10 @@ describe("the task board", () => {
           mode: "worktree",
         });
       } finally {
-        for (const [name, value] of Object.entries(before))
+        for (const [name, value] of Object.entries(before)) {
           if (value === undefined) delete process.env[name];
           else process.env[name] = value;
+        }
       }
     } finally {
       await world.stop();
@@ -2519,11 +2528,12 @@ describe("the task board", () => {
       await update(world, stage!.id, { title: "Renamed stage" });
       await sent(one!.id, onePage, "the first step's page to be sent again");
       await sent(two!.id, twoPage, "the second step's page to be sent again");
-      for (const step of [one!, two!, three!])
+      for (const step of [one!, two!, three!]) {
         expect(held(world, step.id)?.ancestors?.at(-1)).toMatchObject({
           taskId: stage!.id,
           title: "Renamed stage",
         });
+      }
       expect(held(world, waits!.id)).toBe(waitsHeld);
 
       // What a step shows of what its parent waits for, through the parent, is read again when

@@ -184,7 +184,9 @@ const skill = (
 });
 
 function initialSkills(variant: string): SkillView[] {
-  if (variant === "empty") return [];
+  if (variant === "empty") {
+    return [];
+  }
   return [
     skill(
       "s-notes",
@@ -514,7 +516,7 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
       ]);
       const input = (args ?? {}) as Record<string, unknown>;
       if (target === "places") {
-        if (action === "capabilities")
+        if (action === "capabilities") {
           return {
             flavor: "posix",
             home: "/home/dev",
@@ -523,22 +525,27 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
             mkdir: true,
             cloneParent: { path: "/home/dev", display: "~" },
           } as T;
-        if (action === "resolve")
+        }
+        if (action === "resolve") {
           return {
             path: input.path,
             display: String(input.path).replace("/home/dev", "~"),
             exists: true,
             directory: true,
           } as T;
-        if (action === "list")
+        }
+        if (action === "list") {
           return listing(
             typeof input.path === "string" && input.path !== ""
               ? input.path.replace(/^~(?=\/|$)/, "/home/dev")
               : "/home/dev",
           ) as T;
+        }
         return {} as T;
       }
-      if (target !== "skills") return {} as T;
+      if (target !== "skills") {
+        return {} as T;
+      }
       const id = input.id as string;
       const one = (): SkillView => {
         const found = skills.find((item) => item.id === id);
@@ -566,12 +573,13 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
           requireThere();
           const text = input.text as string;
           // What a skill is called is read again from the file: a name another goes by is refused.
-          if (/^name:\s*deploy\b/m.test(text) && id !== "s-deploy")
+          if (/^name:\s*deploy\b/m.test(text) && id !== "s-deploy") {
             refuse(
               "nameTaken",
               "a skill named deploy is already in the library",
               { name: "deploy" },
             );
+          }
           files[id] = text;
           return put({ ...one(), edited: true });
         }
@@ -584,7 +592,7 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
           const mine = next.placements.find(
             (item) => item.where === input.where,
           );
-          if (mine)
+          if (mine) {
             return put({
               ...next,
               placements: next.placements.map((item) =>
@@ -593,11 +601,13 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
                   : item,
               ),
             });
+          }
           // A placement inside a project: the key says which, so every project is looked at.
           for (const [projectId, list0] of Object.entries(given)) {
             const mine0 = list0.find((item) => item.skillId === id);
-            if (!mine0?.placements.some((item) => item.where === input.where))
+            if (!mine0?.placements.some((item) => item.where === input.where)) {
               continue;
+            }
             given = {
               ...given,
               [projectId]: list0.map((item) =>
@@ -625,17 +635,19 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
           return put({ ...one(), update: checkResult(variant) });
         case "applyUpdate":
           one();
-          if (variant === "check-failed")
+          if (variant === "check-failed") {
             refuse(
               "gitFailed",
               "git could not fetch it: fatal: not a git repository",
             );
+          }
           // Changed in the library: not replaced without the word that says to.
-          if (!input.replaceEdited && one().edited)
+          if (!input.replaceEdited && one().edited) {
             refuse(
               "edited",
               "the skill was changed in the library since it was added",
             );
+          }
           return put({
             ...one(),
             edited: false,
@@ -649,32 +661,37 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
           const add = input as SkillLibraryArgs["add"];
           if (add.source === "folder") {
             const name = (add.path ?? "").split("/").at(-1) ?? "";
-            if (variant === "taken" || name === "deploy")
+            if (variant === "taken" || name === "deploy") {
               refuse(
                 "nameTaken",
                 "a skill named deploy is already in the library",
                 { name: "deploy" },
               );
-            if (name.startsWith("no-skill"))
+            }
+            if (name.startsWith("no-skill")) {
               refuse("noSkill", `no SKILL.md in ${add.path ?? ""}`, {
                 path: add.path ?? "",
               });
-            if (name.startsWith("not-a-folder"))
+            }
+            if (name.startsWith("not-a-folder")) {
               refuse("notAFolder", `${add.path ?? ""} is not a folder`, {
                 path: add.path ?? "",
               });
+            }
           } else {
             // An address has a host in it; one that would not fetch says why in the host's words.
-            if (!(add.url ?? "").includes("."))
+            if (!(add.url ?? "").includes(".")) {
               refuse(
                 "gitAddress",
                 `${add.url ?? "the address"} is not an address`,
               );
-            if ((add.url ?? "").includes("fails"))
+            }
+            if ((add.url ?? "").includes("fails")) {
               refuse(
                 "gitFailed",
                 "git could not fetch it: fatal: repository not found",
               );
+            }
           }
           const name =
             add.subPath?.split("/").at(-1) ||
@@ -735,23 +752,26 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
         }
         case "probe": {
           const where = String(input.where ?? "").trim();
-          if (where === "")
+          if (where === "") {
             refuse("noSkill", "write where to look for skills", {
               detail: "a folder on this computer, or a repository's address",
             });
+          }
           const path = where.replace(/^~(?=\/|$)/, "/home/dev");
           // A repository's address.
           if (!path.startsWith("/")) {
-            if (path === "not-an-address")
+            if (path === "not-an-address") {
               refuse("gitAddress", "not-an-address is not an address", {
                 detail: "not-an-address is not an address",
               });
-            if (path.includes("fails"))
+            }
+            if (path.includes("fails")) {
               refuse(
                 "gitFailed",
                 "git did not fetch it: fatal: repository not found",
                 { detail: "fatal: repository not found" },
               );
+            }
             const name =
               path
                 .replace(/\.git$/, "")
@@ -772,12 +792,14 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
             } as T;
           }
           const name = path.split("/").filter(Boolean).pop() ?? "";
-          if (name.startsWith("not-a-folder"))
+          if (name.startsWith("not-a-folder")) {
             refuse("notAFolder", `${where} is not a folder`, { path: where });
-          if (name.startsWith("no-skill"))
+          }
+          if (name.startsWith("no-skill")) {
             refuse("noSkill", `no SKILL.md in ${where}`, { path: where });
+          }
           // A skill's own folder is one skill; the folder that holds them lists them.
-          if (name === "skills")
+          if (name === "skills") {
             return {
               from: { kind: "folder", path },
               candidates: [
@@ -791,6 +813,7 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
                 },
               ],
             } as T;
+          }
           return {
             from: { kind: "folder", path },
             candidates: [
@@ -856,14 +879,16 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
           } as T;
         case "importSkill": {
           const one = foundSkills.find((it) => it.key === input.key);
-          if (!one)
+          if (!one) {
             return refuse(
               "notFound",
               "that skill is not in the agents' folders now",
             );
+          }
           // In `stubborn`, the one in `~/.agents/skills` cannot be brought in.
-          if (variant === "stubborn" && one.name === "lint")
+          if (variant === "stubborn" && one.name === "lint") {
             return refuse("unavailable", "lint's folder could not be read");
+          }
           // As the host does: those that already read it are ticked, and those asked for.
           const made = skill(
             `s-${one.name}`,
@@ -888,14 +913,16 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
         }
         case "create": {
           const name = String(input.name ?? "");
-          if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name))
+          if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) {
             refuse("nameUnusable", "that name cannot be a folder's name");
-          if (skills.some((item) => item.name === name))
+          }
+          if (skills.some((item) => item.name === name)) {
             refuse(
               "nameTaken",
               `a skill named ${name} is already in the library`,
               { name },
             );
+          }
           const made = skill(
             `s-${name}`,
             name,
@@ -923,18 +950,20 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
         case "readFile": {
           one();
           const path = String(input.path ?? "");
-          if (id !== "s-notes" || path !== "reference/notes.md")
+          if (id !== "s-notes" || path !== "reference/notes.md") {
             refuse("notAFile", `${path} is not a file of the skill`, { path });
+          }
           return { path, text: "# Notes\n\n- one\n" } as T;
         }
         case "checkUpdates": {
-          for (const item of skills)
+          for (const item of skills) {
             if (item.source.kind === "git" && item.update === null)
               skills = skills.map((it) =>
                 it.id === item.id
                   ? { ...it, update: checkResult(variant) }
                   : it,
               );
+          }
           draw();
           return { skills } as T;
         }
@@ -942,7 +971,9 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
           const missed: { id: string; why: string }[] = [];
           const replaceEdited = input.replaceEdited === true;
           for (const item of skills) {
-            if (item.update?.state !== "available") continue;
+            if (item.update?.state !== "available") {
+              continue;
+            }
             if (item.edited && !replaceEdited) {
               missed.push({
                 id: item.id,
@@ -965,11 +996,12 @@ void Storage.getItem("eta.appearance.palette").then((storedSkin) => {
         }
         case "market": {
           const words = String(input.query ?? "").trim();
-          if (words === "broken")
+          if (words === "broken") {
             return {
               skills: [],
               error: "skills.sh could not be reached",
             } as T;
+          }
           const listed: SkillMarketView[] = [
             {
               id: "anthropics/skills/pdf",

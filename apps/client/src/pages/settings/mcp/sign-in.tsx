@@ -21,7 +21,7 @@ export function SignInBox(props: { id: string }) {
   const host = useHost();
   const layout = Screen();
   const fonts = Fonts();
-  const server = () =>
+  const server = (): McpServerView | undefined =>
     host.list<McpServerView>("mcp").find((one) => one.id === props.id);
   const waiting = signal(server()?.signIn?.state === "waiting");
   const pasting = signal(false);
@@ -33,13 +33,16 @@ export function SignInBox(props: { id: string }) {
   // The browser came back, or the host stopped waiting.
   effect(() => {
     const one = server();
-    if (!waiting()) return;
+    if (!waiting()) {
+      return;
+    }
     if (one === undefined || one.auth === "signed_in") {
       untracked(() => reset());
       return;
     }
-    if (one.signIn === null && Date.now() - since > GRACE_MS)
+    if (one.signIn === null && Date.now() - since > GRACE_MS) {
       untracked(() => reset());
+    }
   });
 
   function reset(): void {
@@ -50,7 +53,9 @@ export function SignInBox(props: { id: string }) {
 
   async function signIn(): Promise<void> {
     const id = server()?.id;
-    if (id === undefined || busy()) return;
+    if (id === undefined || busy()) {
+      return;
+    }
     busy.set(true);
     try {
       const started = await host.call("mcp", "login", { id });
@@ -67,7 +72,9 @@ export function SignInBox(props: { id: string }) {
   async function finish(): Promise<void> {
     const id = server()?.id;
     const text = callback().trim();
-    if (id === undefined || text === "" || busy()) return;
+    if (id === undefined || text === "" || busy()) {
+      return;
+    }
     busy.set(true);
     try {
       await host.call("mcp", "completeLogin", { id, callback: text });
@@ -81,7 +88,9 @@ export function SignInBox(props: { id: string }) {
 
   async function signOut(): Promise<void> {
     const id = server()?.id;
-    if (id === undefined) return;
+    if (id === undefined) {
+      return;
+    }
     confirming.set(false);
     try {
       await host.call("mcp", "logout", { id });
@@ -90,9 +99,9 @@ export function SignInBox(props: { id: string }) {
     }
   }
 
-  const phone = () => layout() === "phone";
-  const signedIn = () => server()?.auth === "signed_in";
-  const refused = () => server()?.signIn?.state === "failed";
+  const phone = (): boolean => layout() === "phone";
+  const signedIn = (): boolean => server()?.auth === "signed_in";
+  const refused = (): boolean => server()?.signIn?.state === "failed";
   return (
     <View style={{ gap: space[8] }}>
       <If

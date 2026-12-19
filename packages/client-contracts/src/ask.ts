@@ -41,24 +41,39 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function questionOf(value: unknown): ChatAskQuestion | undefined {
-  if (!isRecord(value)) return undefined;
-  if (typeof value.id !== "string" || typeof value.question !== "string")
+  if (!isRecord(value)) {
     return undefined;
-  if (typeof value.multiSelect !== "boolean") return undefined;
-  if (typeof value.allowOther !== "boolean") return undefined;
-  if (typeof value.secret !== "boolean") return undefined;
+  }
+  if (typeof value.id !== "string" || typeof value.question !== "string") {
+    return undefined;
+  }
+  if (typeof value.multiSelect !== "boolean") {
+    return undefined;
+  }
+  if (typeof value.allowOther !== "boolean") {
+    return undefined;
+  }
+  if (typeof value.secret !== "boolean") {
+    return undefined;
+  }
   const header = value.header;
-  if (header !== undefined && typeof header !== "string") return undefined;
+  if (header !== undefined && typeof header !== "string") {
+    return undefined;
+  }
   let options: ChatAskOption[] | undefined;
   if (value.options !== undefined) {
-    if (!Array.isArray(value.options)) return undefined;
+    if (!Array.isArray(value.options)) {
+      return undefined;
+    }
     options = [];
     for (const option of value.options) {
-      if (!isRecord(option) || typeof option.label !== "string")
+      if (!isRecord(option) || typeof option.label !== "string") {
         return undefined;
+      }
       const description = option.description;
-      if (description !== undefined && typeof description !== "string")
+      if (description !== undefined && typeof description !== "string") {
         return undefined;
+      }
       options.push({
         label: option.label,
         ...(description === undefined ? {} : { description }),
@@ -79,13 +94,18 @@ function questionOf(value: unknown): ChatAskQuestion | undefined {
 /** The question on a reply row, when the row is waiting on one the runtime asked. */
 export function askOf(data: Record<string, unknown>): ChatAsk | undefined {
   const ask = data.ask;
-  if (!isRecord(ask) || typeof ask.requestId !== "string") return undefined;
-  if (!Array.isArray(ask.questions) || ask.questions.length === 0)
+  if (!isRecord(ask) || typeof ask.requestId !== "string") {
     return undefined;
+  }
+  if (!Array.isArray(ask.questions) || ask.questions.length === 0) {
+    return undefined;
+  }
   const questions: ChatAskQuestion[] = [];
   for (const question of ask.questions) {
     const read = questionOf(question);
-    if (read === undefined) return undefined;
+    if (read === undefined) {
+      return undefined;
+    }
     questions.push(read);
   }
   return { requestId: ask.requestId, questions };
@@ -93,28 +113,38 @@ export function askOf(data: Record<string, unknown>): ChatAsk | undefined {
 
 /** `conversations.answerAsk`'s answer, or undefined when it is not one. */
 export function parseChatAnswer(value: unknown): ChatAnswer | undefined {
-  if (!isRecord(value)) return undefined;
+  if (!isRecord(value)) {
+    return undefined;
+  }
   if (value.kind === "declined") {
-    if (value.reason !== undefined && typeof value.reason !== "string")
+    if (value.reason !== undefined && typeof value.reason !== "string") {
       return undefined;
+    }
     return {
       kind: "declined",
       ...(typeof value.reason === "string" ? { reason: value.reason } : {}),
     };
   }
-  if (value.kind !== "answered" || !isRecord(value.answers)) return undefined;
+  if (value.kind !== "answered" || !isRecord(value.answers)) {
+    return undefined;
+  }
   const answers: Record<string, { selected?: string[]; text?: string }> = {};
   for (const [id, given] of Object.entries(value.answers)) {
-    if (!isRecord(given)) return undefined;
+    if (!isRecord(given)) {
+      return undefined;
+    }
     const selected = given.selected;
     const text = given.text;
     if (
       selected !== undefined &&
       (!Array.isArray(selected) ||
         !selected.every((one) => typeof one === "string"))
-    )
+    ) {
       return undefined;
-    if (text !== undefined && typeof text !== "string") return undefined;
+    }
+    if (text !== undefined && typeof text !== "string") {
+      return undefined;
+    }
     answers[id] = {
       ...(selected === undefined ? {} : { selected: selected as string[] }),
       ...(text === undefined ? {} : { text }),

@@ -15,17 +15,24 @@ const keep = 500;
 const choices = signal<Record<string, 0 | 1>>({});
 let loaded = false;
 
-function load() {
-  if (loaded) return;
+function load(): void {
+  if (loaded) {
+    return;
+  }
   loaded = true;
   void Storage.getItem(key)
     .then((raw) => {
-      if (!raw) return;
+      if (!raw) {
+        return;
+      }
       const read: unknown = JSON.parse(raw);
-      if (typeof read !== "object" || read === null) return;
+      if (typeof read !== "object" || read === null) {
+        return;
+      }
       const saved: Record<string, 0 | 1> = {};
-      for (const [id, choice] of Object.entries(read))
+      for (const [id, choice] of Object.entries(read)) {
         if (choice === 0 || choice === 1) saved[id] = choice;
+      }
       // A choice made before storage answered is newer than what it held.
       choices.update((now) => ({ ...saved, ...now }));
     })
@@ -45,7 +52,9 @@ export function setCardOpen(id: string, open: boolean): void {
   const next = { ...choices() };
   delete next[id];
   next[id] = open ? 1 : 0;
-  for (const stale of Object.keys(next).slice(0, -keep)) delete next[stale];
+  for (const stale of Object.keys(next).slice(0, -keep)) {
+    delete next[stale];
+  }
   choices.set(next);
   void Storage.setItem(key, JSON.stringify(next)).catch(() => {});
 }

@@ -57,7 +57,7 @@ function IslandRowLine(props: {
 }) {
   const c = colors();
   // A question from a bare session has no page of its own: the card says it without offering it.
-  const opens = () => islandRowOpens(props.row());
+  const opens = (): boolean => islandRowOpens(props.row());
   return (
     <View
       role={opens() ? "button" : undefined}
@@ -90,7 +90,7 @@ function IslandGroupLines(props: {
   group: Accessor<IslandGroup>;
   onRow: (row: IslandRow) => void;
 }) {
-  const more = () => props.group().count - props.group().rows.length;
+  const more = (): number => props.group().count - props.group().rows.length;
   return (
     <View style={{ paddingVertical: space[4] }}>
       <View
@@ -126,7 +126,7 @@ function IslandCard(props: {
   onOpenInbox: () => void;
 }) {
   const c = colors();
-  const tasks = () =>
+  const tasks = (): boolean =>
     props.view.groups.some((group) => group.phase === "tasks");
   return (
     <View testID="island-card">
@@ -174,14 +174,15 @@ export function Island(props: {
   const insets = screenInsets();
   const skin = Skin();
   const type = textFaces();
-  const inCaption = () => !props.phone && classic(skin());
+  const inCaption = (): boolean => !props.phone && classic(skin());
   // `small` is 13/18. The float is that line, the air around it, and the hair
   // border, so the pill does not cut the glyphs. A fixed control height would
   // be the caption's own and would clip them.
-  const floatHeight = () => type("small").line + space[8] + border.hair * 2;
+  const floatHeight = (): number =>
+    type("small").line + space[8] + border.hair * 2;
   const notes = NotificationPreferences();
   const open = signal(false);
-  const view = () =>
+  const view = (): IslandView | undefined =>
     islandView({
       conversations: props.conversations(),
       inbox: props.inbox(),
@@ -189,27 +190,31 @@ export function Island(props: {
     });
   // One unread thing is named, the way a notch names the session you have not
   // opened. More than one is counted.
-  const alone = () =>
+  const alone = (): string =>
     view()?.total === 1 ? (view()?.lead.rows[0]?.title ?? "") : "";
-  const phrases = () => {
+  const phrases = (): string[] => {
     const name = alone();
-    if (name) return [name];
+    if (name) {
+      return [name];
+    }
     return (view()?.groups ?? []).map((group) =>
       uiText(islandPhraseKey(group.phase), { count: group.count }),
     );
   };
-  const lead = () => phrases()[0] ?? "";
-  const rest = () => phrases().slice(1).join(" · ");
-  const openRow = (line: IslandRow) => {
+  const lead = (): string => phrases()[0] ?? "";
+  const rest = (): string => phrases().slice(1).join(" · ");
+  const openRow = (line: IslandRow): void => {
     open.set(false);
     if (line.taskId) {
       props.onOpenTask(line.taskId);
       return;
     }
-    if (!line.conversationId) return;
+    if (!line.conversationId) {
+      return;
+    }
     props.onOpenConversation(line.conversationId);
   };
-  const width = () =>
+  const width = (): number =>
     props.phone ? windowSize().width - space[24] : islandWidth;
   return (
     <If when={notes.island()}>

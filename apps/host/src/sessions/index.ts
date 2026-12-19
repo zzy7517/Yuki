@@ -256,10 +256,13 @@ interface Turn {
 function estimateTokens(message: AssistantMessage): number {
   let chars = 0;
   for (const block of message.content) {
-    if (block.type === "text") chars += block.text.length;
-    else if (block.type === "thinking") chars += block.thinking.length;
-    else if (block.type === "toolCall")
+    if (block.type === "text") {
+      chars += block.text.length;
+    } else if (block.type === "thinking") {
+      chars += block.thinking.length;
+    } else if (block.type === "toolCall") {
       chars += block.name.length + JSON.stringify(block.arguments).length;
+    }
   }
   return Math.ceil(chars / 4);
 }
@@ -312,8 +315,12 @@ function contextOf(saved: ContextSaved | null): (string | number | null)[] {
 }
 
 function endOf(outcome: TurnOutcome): RunEnd {
-  if (outcome.kind === "completed") return { status: "completed" };
-  if (outcome.kind === "aborted") return { status: "aborted" };
+  if (outcome.kind === "completed") {
+    return { status: "completed" };
+  }
+  if (outcome.kind === "aborted") {
+    return { status: "aborted" };
+  }
   return {
     status: "failed",
     error: `${outcome.failure}: ${outcome.reason}`,
@@ -350,8 +357,12 @@ function turnEndedIn(session: Session, seq: number | null): boolean {
   let ended = false;
   const off = session.events(
     (event) => {
-      if (event.agentPath.length > 0 || event.sessionId !== session.id) return;
-      if (event.kind === "turn_ended") ended = true;
+      if (event.agentPath.length > 0 || event.sessionId !== session.id) {
+        return;
+      }
+      if (event.kind === "turn_ended") {
+        ended = true;
+      }
     },
     // What the machine keeps after that record: replayed at the subscribing, and synchronous.
     { cursor: { sessionId: session.id, afterSeq: seq ?? -1 } },
@@ -365,7 +376,9 @@ function turnEndedIn(session: Session, seq: number | null): boolean {
  */
 function withoutPictures<T extends { type: string }>(parts: readonly T[]): T[] {
   return parts.map((part) => {
-    if (part.type !== "image") return part;
+    if (part.type !== "image") {
+      return part;
+    }
     const picture = part as T & { data: string; bytes?: number };
     return picture.data.length <= INLINE_IMAGE_CHARS
       ? part
@@ -379,10 +392,12 @@ function withoutPictures<T extends { type: string }>(parts: readonly T[]): T[] {
 
 /** A message as a client is sent it. */
 function viewOf(message: AgentMessage): AgentMessage {
-  if (message.role === "toolResult")
+  if (message.role === "toolResult") {
     return { ...message, content: withoutPictures(message.content) };
-  if (message.role === "user" && Array.isArray(message.content))
+  }
+  if (message.role === "user" && Array.isArray(message.content)) {
     return { ...message, content: withoutPictures(message.content) };
+  }
   return message;
 }
 
@@ -398,7 +413,9 @@ function viewRow(row: Row): ViewMessageRow {
 
 /** The model's own name out of an agent's `runtime:modelId`. */
 function modelIdOf(model: string | null): string | null {
-  if (model === null) return null;
+  if (model === null) {
+    return null;
+  }
   const cut = model.indexOf(":");
   return cut <= 0 ? model : model.slice(cut + 1);
 }
@@ -462,21 +479,34 @@ export function disallowedToolsFor(
   refused: RefusedSessionOptions,
   hostQuestions = false,
 ): readonly string[] | undefined {
-  if (runtime !== "claude") return undefined;
-  if (refused.disallowedTools !== undefined) return undefined;
-  if (hostQuestions && refused.userQuestions === undefined) return undefined;
+  if (runtime !== "claude") {
+    return undefined;
+  }
+  if (refused.disallowedTools !== undefined) {
+    return undefined;
+  }
+  if (hostQuestions && refused.userQuestions === undefined) {
+    return undefined;
+  }
   return ["AskUserQuestion"];
 }
 
 /** The question a runtime→app request is, in the shape a reply row keeps (`data.ask`). */
 function questionOf(session: Session, event: Event): ChatAsk | null {
-  if (event.kind !== "app_request") return null;
+  if (event.kind !== "app_request") {
+    return null;
+  }
   for (const record of session.records()) {
-    if (record.kind !== "request" || record.id !== event.requestId) continue;
-    if (record.direction !== "toApp" || record.body.kind !== "native")
+    if (record.kind !== "request" || record.id !== event.requestId) {
+      continue;
+    }
+    if (record.direction !== "toApp" || record.body.kind !== "native") {
       return null;
+    }
     const prompt = userQuestionOf(event.type, record.body.native);
-    if (prompt === null) return null;
+    if (prompt === null) {
+      return null;
+    }
     return {
       requestId: event.requestId,
       questions: prompt.questions.map((question) => ({
@@ -789,7 +819,9 @@ export class Live {
     // one's alone is something made. (Told of any one's, as this was, every session of the machine
     // took the first to end for its own end, and ended its turn as failed.)
     this.#offClosed = options.closed?.((sessionId, reason) => {
-      if (sessionId === options.session.id) this.closed(reason);
+      if (sessionId === options.session.id) {
+        this.closed(reason);
+      }
     });
     this.#warn = options.warn;
     this.#onCommit = options.onCommit;
@@ -804,9 +836,11 @@ export class Live {
     this.#context = new SessionContext({
       session: record.id,
       runtime: record.runtime,
-      model: () => `${record.runtime}:${this.#model ?? "default"}`,
+      model: (): string => `${record.runtime}:${this.#model ?? "default"}`,
       saved: record.context,
-      save: (saved) => options.onContext(this, saved),
+      save: (saved): void => {
+        options.onContext(this, saved);
+      },
     });
     // A session taken up again replays what the machine said since the transcript stood: the
     // turn under way there is this host's before the first of it arrives, or it would be read by
@@ -815,8 +849,9 @@ export class Live {
       this.#skipBefore === null
         ? undefined
         : { sessionId: options.session.id, afterSeq: this.#skipBefore };
-    if (cursor !== undefined && options.underWay === true)
+    if (cursor !== undefined && options.underWay === true) {
       this.#rejoined = this.#outcome(this.#begin(options.taskRunId ?? null));
+    }
     // Claude Code's reading is in its turn's result frame: its frames are read, and before the
     // events oar read out of them (observers hear a record in the order they came). An instance
     // of an agent's context in a project is titled too: the title names the chat of the turn the
@@ -835,16 +870,21 @@ export class Live {
         ? options.session.rawEvents((record) => {
             // As below: a reader must not be taken down by what it told.
             try {
-              if (this.#skipBefore !== null && record.seq <= this.#skipBefore)
+              if (this.#skipBefore !== null && record.seq <= this.#skipBefore) {
                 return;
-              if (this.record.runtime === "claude") this.#context.frame(record);
+              }
+              if (this.record.runtime === "claude") {
+                this.#context.frame(record);
+              }
               if (onTitle) {
                 const title = sessionTitle(
                   this.record.runtime,
                   this.session.id,
                   record,
                 );
-                if (title !== undefined) onTitle(this.record, title);
+                if (title !== undefined) {
+                  onTitle(this.record, title);
+                }
               }
             } catch (error) {
               options.warn(
@@ -887,10 +927,13 @@ export class Live {
     argument: string,
   ): Promise<{ objective: string } | { controlText: string }> {
     const goal = this.session.goal;
-    if (!goal)
+    if (!goal) {
       throw new Unavailable("This session does not support native goals");
-    function check(outcome: ControlOutcome) {
-      if (outcome.kind !== "accepted") throw new Unavailable(outcome.reason);
+    }
+    function check(outcome: ControlOutcome): void {
+      if (outcome.kind !== "accepted") {
+        throw new Unavailable(outcome.reason);
+      }
     }
     const command = argument.toLowerCase();
     if (command === "clear") {
@@ -900,7 +943,9 @@ export class Live {
     if (!command || command === "pause" || command === "resume") {
       check(await goal.read());
       const current = this.nativeGoal();
-      if (!current) return { controlText: "No goal set" };
+      if (!current) {
+        return { controlText: "No goal set" };
+      }
       let status = current.status;
       if (command) {
         status = command === "pause" ? "paused" : "active";
@@ -925,10 +970,11 @@ export class Live {
       (!budget ||
         !Number.isSafeInteger(Number(budget[1])) ||
         Number(budget[1]) < 1)
-    )
+    ) {
       throw new Unavailable(
         "Use /goal --tokens <positive integer> <objective>",
       );
+    }
     const objective = budget?.[2] ?? argument;
     check(
       await goal.set({
@@ -954,7 +1000,9 @@ export class Live {
 
   /** The runtime's session file, read once. Null when it has none or cannot say. */
   async nativeFile(): Promise<string | null> {
-    if (this.session.nativeSessionFile === undefined) return null;
+    if (this.session.nativeSessionFile === undefined) {
+      return null;
+    }
     try {
       return await this.session.nativeSessionFile();
     } catch {
@@ -969,13 +1017,17 @@ export class Live {
 
   /** What fills the context window, read once from the runtime. Null when it cannot say. */
   async breakdown(): Promise<ContextBreakdown | null> {
-    if (this.session.contextBreakdown === undefined) return null;
+    if (this.session.contextBreakdown === undefined) {
+      return null;
+    }
     return await this.session.contextBreakdown();
   }
 
   /** Stop one native task. False when this runtime cannot, or it refused. */
   async stopTask(taskId: string): Promise<boolean> {
-    if (this.session.stopTask === undefined) return false;
+    if (this.session.stopTask === undefined) {
+      return false;
+    }
     try {
       const outcome = await this.session.stopTask(taskId);
       return outcome.kind === "accepted";
@@ -998,8 +1050,12 @@ export class Live {
     } = {},
     images: readonly InputImage[] = [],
   ): Promise<boolean> {
-    if (this.#gone || this.session.queue === undefined) return false;
-    if (this.#holds.some((hold) => hold.id === holdId)) return true;
+    if (this.#gone || this.session.queue === undefined) {
+      return false;
+    }
+    if (this.#holds.some((hold) => hold.id === holdId)) {
+      return true;
+    }
     let settle!: (outcome: RunOutcome) => void;
     const done = new Promise<RunOutcome>((resolve) => (settle = resolve));
     this.#holds.push({
@@ -1038,11 +1094,15 @@ export class Live {
   /** Take a held input back before its turn starts. False when it is already running or gone. */
   async withdrawHold(holdId: string): Promise<boolean> {
     const hold = this.#holds.find((one) => one.id === holdId);
-    if (hold === undefined || hold.turn !== undefined) return false;
+    if (hold === undefined || hold.turn !== undefined) {
+      return false;
+    }
     if (this.session.withdraw !== undefined) {
       try {
         const outcome = await this.session.withdraw(holdId);
-        if (outcome.kind !== "accepted") return false;
+        if (outcome.kind !== "accepted") {
+          return false;
+        }
       } catch {
         return false;
       }
@@ -1059,11 +1119,17 @@ export class Live {
    */
   async sendHeld(holdId: string): Promise<HeldLanding> {
     const hold = this.#holds.find((one) => one.id === holdId);
-    if (hold === undefined || hold.turn !== undefined) return "rejected";
-    if (this.session.withdraw === undefined) return "rejected";
+    if (hold === undefined || hold.turn !== undefined) {
+      return "rejected";
+    }
+    if (this.session.withdraw === undefined) {
+      return "rejected";
+    }
     try {
       const withdrawn = await this.session.withdraw(holdId);
-      if (withdrawn.kind !== "accepted") return "rejected";
+      if (withdrawn.kind !== "accepted") {
+        return "rejected";
+      }
     } catch {
       return "rejected";
     }
@@ -1088,8 +1154,9 @@ export class Live {
       this.#dropHold(holdId, { end: { status: "aborted" }, rows: [] });
       return "steered";
     }
-    if (delivered.landed === "prompted" || delivered.landed === "queued")
+    if (delivered.landed === "prompted" || delivered.landed === "queued") {
       return delivered.landed;
+    }
     return await this.#restoreHold(hold);
   }
 
@@ -1100,7 +1167,9 @@ export class Live {
         inputId: hold.id,
         ...inputExtras(this.#images ? hold.images : [], hold.origin),
       });
-      if (again.kind === "accepted") return "queued";
+      if (again.kind === "accepted") {
+        return "queued";
+      }
     } catch {
       // The words are no longer held. The caller is told, and the wait ends.
     }
@@ -1177,9 +1246,12 @@ export class Live {
     taskRunId: string | null = null,
   ): Promise<RunOutcome> {
     const runFrom = this.record.lastSeq;
-    if (this.#gone) throw new Gone();
-    if (this.#turn !== undefined)
+    if (this.#gone) {
+      throw new Gone();
+    }
+    if (this.#turn !== undefined) {
       throw new Unavailable("the session already has a turn under way");
+    }
     this.#disarmIdle();
     const fold = new Fold(
       this.record.runtime,
@@ -1233,12 +1305,16 @@ export class Live {
     onStart?: (start: { runFrom: number; sessionId: string }) => void,
     origin?: InputOrigin,
   ): Promise<RunOutcome> {
-    if (this.session.compact === undefined)
+    if (this.session.compact === undefined) {
       return this.prompt(text, onStart, [], origin);
+    }
     const runFrom = this.record.lastSeq;
-    if (this.#gone) throw new Gone();
-    if (this.#turn !== undefined)
+    if (this.#gone) {
+      throw new Gone();
+    }
+    if (this.#turn !== undefined) {
       throw new Unavailable("the session already has a turn under way");
+    }
     this.#disarmIdle();
     const fold = new Fold(
       this.record.runtime,
@@ -1314,8 +1390,9 @@ export class Live {
     origin?: InputOrigin,
   ): Promise<boolean> {
     const turn = this.#turn;
-    if (this.#gone || turn === undefined || this.session.steer === undefined)
+    if (this.#gone || turn === undefined || this.session.steer === undefined) {
       return false;
+    }
     let taken: ControlOutcome;
     try {
       taken = await this.session.steer(
@@ -1325,7 +1402,9 @@ export class Live {
     } catch {
       return false;
     }
-    if (taken.kind === "rejected") return false;
+    if (taken.kind === "rejected") {
+      return false;
+    }
     turn.fold.user(text);
     this.#commit(turn);
     this.#onChange(this);
@@ -1335,14 +1414,20 @@ export class Live {
   /** Stop the turn under way; it ends `aborted`. A session with no turn is left alone. */
   async abort(): Promise<void> {
     const turn = this.#turn;
-    if (turn === undefined) return;
+    if (turn === undefined) {
+      return;
+    }
     // Asked already: once is enough, and the second ask would be refused as nothing to stop.
-    if (this.#stopping === turn) return;
+    if (this.#stopping === turn) {
+      return;
+    }
     this.#stopping = turn;
     let code: string | undefined;
     try {
       const outcome = await this.session.abort();
-      if (outcome.kind === "rejected") code = outcome.code;
+      if (outcome.kind === "rejected") {
+        code = outcome.code;
+      }
     } catch (error) {
       code = error instanceof Error ? error.name : "error";
     }
@@ -1351,13 +1436,16 @@ export class Live {
       this.#finish(turn, { status: "aborted" });
       return;
     }
-    if (code !== undefined)
+    if (code !== undefined) {
       this.#warn(
         `[sessions] the runtime did not confirm the stop (${code}); waiting for the turn to end`,
       );
+    }
     // A stop nobody confirms must not hold the reply (and its lane) forever.
     setTimeout(() => {
-      if (this.#turn === turn) this.#finish(turn, { status: "aborted" });
+      if (this.#turn === turn) {
+        this.#finish(turn, { status: "aborted" });
+      }
     }, ABORT_GRACE_MS).unref();
   }
 
@@ -1370,11 +1458,12 @@ export class Live {
   closed(reason: string): void {
     void this.children.close();
     this.#gone = true;
-    if (this.#turn !== undefined)
+    if (this.#turn !== undefined) {
       this.#finish(this.#turn, {
         status: "failed",
         error: `the session was ended on the machine (${reason})`,
       });
+    }
   }
 
   /**
@@ -1433,9 +1522,10 @@ export class Live {
    */
   releasing(): void {
     this.#releasing = true;
-    for (const hold of [...this.#holds])
+    for (const hold of [...this.#holds]) {
       if (hold.turn === undefined)
         this.#dropHold(hold.id, { end: { status: "aborted" }, rows: [] });
+    }
   }
 
   /** Let the runtime's process go, after the turn under way (if any) is stopped, and its tools stop being served. */
@@ -1457,16 +1547,23 @@ export class Live {
 
   #see(event: Event): void {
     // What the transcript stands at already (a session taken up again): folded once, not twice.
-    if (this.#skipBefore !== null && event.seq <= this.#skipBefore) return;
+    if (this.#skipBefore !== null && event.seq <= this.#skipBefore) {
+      return;
+    }
     const before = this.#remoteSeq;
     this.#remoteSeq = event.seq;
-    if (event.kind === "usage" && event.seq <= this.#replayedUsage) return;
+    if (event.kind === "usage" && event.seq <= this.#replayedUsage) {
+      return;
+    }
     const active = this.#turn;
-    if (this.nativeChildren.see(event, this.session.id)) this.#onChange(this);
+    if (this.nativeChildren.see(event, this.session.id)) {
+      this.#onChange(this);
+    }
     if (this.record.runtime === "codex") {
       if (event.sessionId !== this.session.id) {
-        if (!active || (event.kind !== "model" && event.kind !== "usage"))
+        if (!active || (event.kind !== "model" && event.kind !== "usage")) {
           return;
+        }
         const edges = this.session.graph().edges;
         const parents = new Map(edges.map((edge) => [edge.child, edge.parent]));
         const seen = new Set<string>();
@@ -1475,18 +1572,24 @@ export class Live {
           seen.add(root);
           root = parents.get(root)!;
         }
-        if (root !== this.session.id) return;
+        if (root !== this.session.id) {
+          return;
+        }
         this.#span(active, event);
         active.fold.child(event, parents.get(event.sessionId)!);
         this.#commit(active);
         return;
       }
-      if (active) this.#span(active, event);
+      if (active) {
+        this.#span(active, event);
+      }
     }
     // Only the root agent is the transcript; a subagent's steps ride on the call they work in.
     if (event.agentPath.length > 0) {
       this.#turn?.fold.see(event);
-      if (active && event.kind === "usage") this.#commit(active);
+      if (active && event.kind === "usage") {
+        this.#commit(active);
+      }
       return;
     }
     this.#notice(event);
@@ -1504,8 +1607,9 @@ export class Live {
     if (event.kind === "exited") {
       // The process is gone; whatever it was doing ended with it.
       this.#gone = true;
-      if (this.#turn !== undefined)
+      if (this.#turn !== undefined) {
         this.#finish(this.#turn, { status: "failed", error: exitText(event) });
+      }
       return;
     }
     let turn = this.#turn;
@@ -1522,23 +1626,28 @@ export class Live {
       if (hold !== undefined) {
         hold.turn = turn;
         this.#holdTurn = turn;
-        if (hold.onAsk !== undefined) this.#onAsk = hold.onAsk;
+        if (hold.onAsk !== undefined) {
+          this.#onAsk = hold.onAsk;
+        }
         hold.onStart?.({
           runFrom: this.record.lastSeq,
           sessionId: this.record.id,
         });
       }
     }
-    if (turn === undefined) return;
+    if (turn === undefined) {
+      return;
+    }
     const openBefore = turn.fold.open;
     // What the runtime says about the conversation itself (a report, a compaction) is not a row:
     // it is the context reading.
-    if (event.kind === "usage")
+    if (event.kind === "usage") {
       this.#context.sample(event.usage.context, event.receivedAt, event.seq);
-    else if (event.kind === "compaction_started")
+    } else if (event.kind === "compaction_started") {
       this.#context.compacted(event.receivedAt, false);
-    else if (event.kind === "compaction_ended")
+    } else if (event.kind === "compaction_ended") {
       this.#context.compacted(event.receivedAt, event.outcome === "completed");
+    }
     if (event.kind === "turn_ended") {
       // The reading first: the turn's own result is part of what it said about the context.
       this.#context.ended(
@@ -1548,11 +1657,12 @@ export class Live {
       );
       if (event.outcome.kind === "completed") {
         turn.structuredOutput = event.outcome.structuredOutput;
-        if (event.forkAnchor)
+        if (event.forkAnchor) {
           turn.forkPoint = {
             session: this.record.id,
             anchor: event.forkAnchor,
           };
+        }
       }
       this.#finish(turn, endOf(event.outcome));
       return;
@@ -1560,17 +1670,22 @@ export class Live {
     turn.fold.see(event);
     // A message opened with this record: the transcript stands at the one before it, as the
     // next commit says.
-    if (turn.fold.open !== undefined && turn.fold.open !== openBefore)
+    if (turn.fold.open !== undefined && turn.fold.open !== openBefore) {
       this.#beforeOpen = before;
+    }
     this.#commit(turn);
     this.#pace(turn, event);
     this.#onChange(this);
   }
 
   #span(turn: Turn, event: Event): void {
-    if (!turn.taskRunId || !event.spanId) return;
+    if (!turn.taskRunId || !event.spanId) {
+      return;
+    }
     const key = JSON.stringify([event.sessionId, event.spanId]);
-    if (this.#spans.has(key)) return;
+    if (this.#spans.has(key)) {
+      return;
+    }
     this.#onSpan?.(event.sessionId, event.spanId, turn.taskRunId);
     this.#spans.add(key);
   }
@@ -1580,17 +1695,22 @@ export class Live {
     const rows = turn.fold.take();
     const requests = turn.fold.takeRequests();
     // A message that committed is over: how fast it was written is a fact now, not an estimate.
-    for (const row of rows)
+    for (const row of rows) {
       if (row.role === "assistant" && row === this.#measuring)
         this.#measure(turn.fold, row);
+    }
     const open = turn.fold.open;
     if (open !== this.#measuring) {
       // Another message is being written: its rate is measured anew. Until one is, the last
       // message's measured rate stands.
       this.#measuring = open;
-      if (open !== undefined) this.#restart();
+      if (open !== undefined) {
+        this.#restart();
+      }
     }
-    if (rows.length === 0 && requests.length === 0) return;
+    if (rows.length === 0 && requests.length === 0) {
+      return;
+    }
     turn.rows.push(...rows);
     // Where the transcript stands for the store: through the record just folded when no message
     // is being written, and before the one being written otherwise. What went into that one is in
@@ -1608,14 +1728,18 @@ export class Live {
 
   #dropHold(holdId: string, outcome: RunOutcome): void {
     const index = this.#holds.findIndex((hold) => hold.id === holdId);
-    if (index < 0) return;
+    if (index < 0) {
+      return;
+    }
     const [hold] = this.#holds.splice(index, 1);
     hold?.settle(outcome);
   }
 
   /** The runtime's own goal, when it reports one. */
   #goalOf(event: Event): void {
-    if (event.kind !== "goal_changed") return;
+    if (event.kind !== "goal_changed") {
+      return;
+    }
     this.#goal =
       event.goal === null
         ? null
@@ -1632,7 +1756,9 @@ export class Live {
   /** A native task beside the turn, as the step list draws it. Ambient work is left out. */
   #taskOf(event: Event): void {
     if (event.kind === "task_started") {
-      if (event.ambient === true) return;
+      if (event.ambient === true) {
+        return;
+      }
       this.#tasks.set(event.taskId, {
         id: event.taskId,
         content:
@@ -1641,7 +1767,9 @@ export class Live {
       });
     } else if (event.kind === "task_updated") {
       const current = this.#tasks.get(event.taskId);
-      if (current === undefined) return;
+      if (current === undefined) {
+        return;
+      }
       this.#tasks.set(event.taskId, {
         ...current,
         ...(event.description === undefined || event.description.trim() === ""
@@ -1651,7 +1779,9 @@ export class Live {
       });
     } else if (event.kind === "task_ended") {
       const current = this.#tasks.get(event.taskId);
-      if (current === undefined) return;
+      if (current === undefined) {
+        return;
+      }
       this.#tasks.set(event.taskId, {
         ...current,
         ...(event.summary === undefined || event.summary.trim() === ""
@@ -1659,26 +1789,36 @@ export class Live {
           : { content: event.summary }),
         status: event.status === "completed" ? "completed" : "cancelled",
       });
-    } else return;
+    } else {
+      return;
+    }
     this.#onChange(this);
   }
 
   /** A runtime→app request that is a question for the person, or the runtime taking one back. */
   #notice(event: Event): void {
     const tell = this.#onAsk;
-    if (tell === undefined || this.#turn === undefined) return;
+    if (tell === undefined || this.#turn === undefined) {
+      return;
+    }
     if (
       event.kind === "app_request_cancelled" ||
       event.kind === "app_answered"
     ) {
-      if (this.#asking !== event.requestId) return;
+      if (this.#asking !== event.requestId) {
+        return;
+      }
       this.#asking = undefined;
       tell(null);
       return;
     }
-    if (event.kind !== "app_request") return;
+    if (event.kind !== "app_request") {
+      return;
+    }
     const ask = questionOf(this.session, event);
-    if (ask === null) return;
+    if (ask === null) {
+      return;
+    }
     this.#asking = event.requestId;
     tell(ask);
   }
@@ -1689,23 +1829,30 @@ export class Live {
     // A turn the user asked to stop is stopped, however the machine ends it: by its own abort,
     // by the runtime going with its session (as from the SSH host's page), or by an error on the
     // way to either. Never failed: nothing was left for the model to fail at.
-    if (end.status === "failed" && this.#stopping === turn)
+    if (end.status === "failed" && this.#stopping === turn) {
       end = { status: "aborted" };
+    }
     turn.fold.end(end);
     this.#commit(turn);
-    if (this.#stopping === turn) this.#stopping = undefined;
-    if (this.#turn !== turn) return;
+    if (this.#stopping === turn) {
+      this.#stopping = undefined;
+    }
+    if (this.#turn !== turn) {
+      return;
+    }
     this.#turn = undefined;
     this.#charged = turn.fold.chargedBaseline;
     this.#context.end();
     this.#restart();
     const accounting = this.#onEnd?.(this, turn, end);
-    if (accounting)
+    if (accounting) {
       void accounting.then(
         () => turn.settle(end),
         () => turn.settle(end),
       );
-    else turn.settle(end);
+    } else {
+      turn.settle(end);
+    }
     if (this.#holdTurn === turn) {
       const hold = this.#holds[0];
       if (hold !== undefined && hold.turn === turn) {
@@ -1733,7 +1880,9 @@ export class Live {
   /** The generation in flight: an estimate of its rate, once it has written for a moment. */
   #pace(turn: Turn, event: Event): void {
     const open = turn.fold.open;
-    if (open === undefined || !OUTPUT.has(event.kind)) return;
+    if (open === undefined || !OUTPUT.has(event.kind)) {
+      return;
+    }
     const now = Date.now();
     this.#lastOutputAt = now;
     if (this.#firstOutputAt === undefined) {
@@ -1741,7 +1890,9 @@ export class Live {
       this.#nextEstimateAt = now + FIRST_RATE_AFTER;
       return;
     }
-    if (now < this.#nextEstimateAt) return;
+    if (now < this.#nextEstimateAt) {
+      return;
+    }
     // Each estimate waits as long again as the window it was measured over, up to a second, so
     // every new number rests on at least twice the output of the last one.
     const window = now - this.#firstOutputAt;
@@ -1754,10 +1905,14 @@ export class Live {
 
   /** A message ended that had written: what the runtime reported says how fast it was. */
   #measure(fold: Fold, message: AssistantMessage): void {
-    if (this.#firstOutputAt === undefined) return;
+    if (this.#firstOutputAt === undefined) {
+      return;
+    }
     const elapsed = this.#lastOutputAt - this.#firstOutputAt;
     this.#firstOutputAt = undefined;
-    if (elapsed <= 0) return;
+    if (elapsed <= 0) {
+      return;
+    }
     // A runtime that reported no output leaves the generation counted from its text.
     const output = fold.reported(message) ? message.usage.output : 0;
     this.#rate =
@@ -1779,17 +1934,24 @@ export class Live {
   /** Count the idle time from now, until the process is let go. */
   #armIdle(): void {
     this.#disarmIdle();
-    if (this.#gone) return;
+    if (this.#gone) {
+      return;
+    }
     this.#idle = setTimeout(() => {
       this.#idle = undefined;
-      if (this.children.busy) this.#armIdle();
-      else if (!this.running) this.#onIdle(this);
+      if (this.children.busy) {
+        this.#armIdle();
+      } else if (!this.running) {
+        this.#onIdle(this);
+      }
     }, IDLE_MS);
     this.#idle.unref();
   }
 
   #disarmIdle(): void {
-    if (this.#idle === undefined) return;
+    if (this.#idle === undefined) {
+      return;
+    }
     clearTimeout(this.#idle);
     this.#idle = undefined;
   }
@@ -1948,11 +2110,11 @@ export class Sessions {
   // Bound by the product once the conversation store is ready. Shared
   // contexts (including chatless requests) carry their own project id.
   #leader: (record: SessionRecord) => boolean = () => false;
-  useLeaderPolicy(resolve: (record: SessionRecord) => boolean) {
+  useLeaderPolicy(resolve: (record: SessionRecord) => boolean): void {
     this.#leader = resolve;
   }
 
-  isLeader(record: SessionRecord) {
+  isLeader(record: SessionRecord): boolean {
     return this.#leader(record);
   }
 
@@ -1984,10 +2146,14 @@ export class Sessions {
     const machine = this.#machineNamed(machineId);
     const key = `${machine ?? "here"}:${runtimeId}`;
     const cached = this.#imageCap.get(key);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      return cached;
+    }
     try {
       const runtime = this.#runtimeOf(runtimeId, machine);
-      if (runtime === undefined) return false;
+      if (runtime === undefined) {
+        return false;
+      }
       const installation = await this.#installed(
         runtime,
         { runtime: runtimeId },
@@ -2013,7 +2179,9 @@ export class Sessions {
     // This machine's is asked as this machine's, whatever name it was given.
     const machine = this.#machineNamed(machineId);
     const runtime = this.#runtimeOf(runtimeId, machine);
-    if (runtime === undefined) return {};
+    if (runtime === undefined) {
+      return {};
+    }
     try {
       const installation = await this.#installed(runtime, {
         runtime: runtimeId,
@@ -2022,7 +2190,9 @@ export class Sessions {
       // On an SSH machine the host's tools cross as a stdio server the machine starts
       // (`ssh/runtimes.ts`): a runtime that takes those, and no credentials with them, is given
       // them all the same.
-      if (machine === null) return refused;
+      if (machine === null) {
+        return refused;
+      }
       const cleared = { ...refused };
       delete cleared.mcpServerCredentials;
       return cleared;
@@ -2049,7 +2219,9 @@ export class Sessions {
    * is not there while the machine is not linked, and is said so as a page shows a refusal).
    */
   #runtimeOf(runtimeId: string, machineId: string | null): Runtime | undefined {
-    if (machineId === null) return this.#runtimes.seats.get(runtimeId)?.runtime;
+    if (machineId === null) {
+      return this.#runtimes.seats.get(runtimeId)?.runtime;
+    }
     const remote = this.#remote(machineId);
     remote.require();
     return remote.get(runtimeId);
@@ -2069,8 +2241,9 @@ export class Sessions {
     );
     for (const row of this.#store.all<Row>(
       `SELECT ${COLUMNS} FROM session WHERE retired = 0 AND purpose != 'naming'`,
-    ))
+    )) {
       this.#show(recordOf(row));
+    }
   }
 
   get(id: string): SessionRecord | undefined {
@@ -2172,9 +2345,10 @@ export class Sessions {
         this.#hide(one.id);
         this.#changed(one.id);
       }
-      for (const one of [...this.#live.values()])
+      for (const one of [...this.#live.values()]) {
         if (stale.some((gone) => gone.id === one.record.id))
           void this.#letGo(one);
+      }
     }
     const live = instances.filter((one) => one.runtime === agent.runtime);
     const currentId = this.#store.value<string>(
@@ -2187,7 +2361,9 @@ export class Sessions {
     // in the chat's member row until the instance leaves; another instance keeps it in `session_seen`.
     const shown = (one: SessionRecord): number => {
       const chat = input.conversationId;
-      if (chat === undefined) return 0;
+      if (chat === undefined) {
+        return 0;
+      }
       return Math.max(
         this.#store.value<number>(
           "SELECT last_seq FROM session_seen WHERE session_id = ? AND conversation_id = ?",
@@ -2212,8 +2388,9 @@ export class Sessions {
             ? 1
             : b.updatedAt - a.updatedAt),
     )[0];
-    if (current !== undefined && current === there)
+    if (current !== undefined && current === there) {
       return { record: current, carried: new Map(), reason: "current" };
+    }
     const now = this.#now();
     const record: SessionRecord = there ?? {
       id: newId(),
@@ -2236,10 +2413,12 @@ export class Sessions {
     };
     const carried = new Map<string, { from: number; upTo: number }>();
     this.#store.transaction(() => {
-      if (there === undefined) this.#insert(record);
+      if (there === undefined) {
+        this.#insert(record);
+      }
       const marks = input.marks();
       // What the instance leaving was shown each chat stays with it, for a turn that goes back.
-      if (current !== undefined)
+      if (current !== undefined) {
         for (const mark of marks)
           if (mark.sessionId === current.id)
             this.#store.run(
@@ -2248,6 +2427,7 @@ export class Sessions {
               mark.conversationId,
               mark.lastSeq,
             );
+      }
       for (const mark of marks) {
         const told =
           this.#store.value<number>(
@@ -2267,8 +2447,9 @@ export class Sessions {
         );
         // The context went on in that chat without this instance: what it got to there is handed
         // over by the caller.
-        if (mark.lastSeq > shown)
+        if (mark.lastSeq > shown) {
           carried.set(mark.conversationId, { from: shown, upTo: mark.lastSeq });
+        }
       }
       this.#store.run(
         "INSERT INTO agent_context (project_id, agent_id, session_id) VALUES (?, ?, ?) ON CONFLICT (project_id, agent_id) DO UPDATE SET session_id = excluded.session_id",
@@ -2277,7 +2458,9 @@ export class Sessions {
         record.id,
       );
     });
-    if (there === undefined) this.#show(record);
+    if (there === undefined) {
+      this.#show(record);
+    }
     this.#warn(
       `[sessions] ${agent.name} in ${projectId}: ${there === undefined ? "a new context instance" : "another context instance"} for ${input.cwd}${current === undefined ? "" : ` (was ${current.cwd})`}`,
     );
@@ -2424,14 +2607,18 @@ export class Sessions {
       });
     } catch (error) {
       const live = this.#live.get(record.id);
-      if (live) await this.#letGo(live);
+      if (live) {
+        await this.#letGo(live);
+      }
       throw error;
     }
     record.retired = false;
     this.#show(record);
     for (const id of old) {
       const live = this.#live.get(id);
-      if (live) void this.#letGo(live);
+      if (live) {
+        void this.#letGo(live);
+      }
       this.#hide(id);
       this.#changed(id);
     }
@@ -2532,7 +2719,9 @@ export class Sessions {
     // nobody yet: a runtime session that was still being opened when the turn ran out of time.
     const release = (): void => {
       const live = this.#live.get(record.id);
-      if (live !== undefined) void this.#letGo(live);
+      if (live !== undefined) {
+        void this.#letGo(live);
+      }
     };
     try {
       const late = new Promise<undefined>((resolve) => {
@@ -2569,7 +2758,9 @@ export class Sessions {
         timedOut: false,
       };
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
       // Over as soon as it answered, or as soon as its time ran out: the row says so, and its
       // process is let go now rather than when it goes idle.
       this.#store.run(
@@ -2627,8 +2818,9 @@ export class Sessions {
     const opening = this.#opening.get(record.id);
     if (opening !== undefined) {
       const live = await opening;
-      if (live.leader !== leader)
+      if (live.leader !== leader) {
         throw new Unavailable("Leader changed while opening. Retry.");
+      }
       live.watchAsk(turn?.onAsk);
       return live;
     }
@@ -2650,7 +2842,9 @@ export class Sessions {
       await this.#letGo(live);
       throw new Unavailable("Leader changed while opening. Retry.");
     }
-    if (this.#closing) live.releasing();
+    if (this.#closing) {
+      live.releasing();
+    }
     live.watchAsk(turn?.onAsk);
     return live;
   }
@@ -2681,7 +2875,9 @@ export class Sessions {
     if (hooks.chat !== undefined) {
       record.spokeIn = hooks.chat;
       const open = this.#live.get(record.id);
-      if (open !== undefined) open.record.spokeIn = hooks.chat;
+      if (open !== undefined) {
+        open.record.spokeIn = hooks.chat;
+      }
     }
     // Said before the session is opened too: its tools are served while it opens.
     this.#speaksFor(record, hooks.chat, hooks.request);
@@ -2689,8 +2885,9 @@ export class Sessions {
     first.chat = hooks.chat ?? null;
     first.record.spokeIn = hooks.chat ?? null;
     for (let attempt = 0; ; attempt++) {
-      if (hooks.go !== undefined && !hooks.go())
+      if (hooks.go !== undefined && !hooks.go()) {
         return { end: { status: "aborted" }, rows: [], record: first.record };
+      }
       try {
         // Prompt commands (including Claude /goal and /loop) stay verbatim.
         // Structured goals use the runtime's control channel and an ordinary
@@ -2707,19 +2904,21 @@ export class Sessions {
         let prompt = text;
         if (goal) {
           const result = await first.goalCommand(goal[1] ?? "");
-          if ("controlText" in result)
+          if ("controlText" in result) {
             return {
               end: { status: "completed" },
               rows: [],
               record: first.record,
               controlText: result.controlText,
             };
-          if (hooks.go && !hooks.go())
+          }
+          if (hooks.go && !hooks.go()) {
             return {
               end: { status: "aborted" },
               rows: [],
               record: first.record,
             };
+          }
           prompt = result.objective;
         }
         const words =
@@ -2738,7 +2937,9 @@ export class Sessions {
         };
       } catch (error) {
         // The process ended between the turns: open the conversation again, and give it the words.
-        if (!(error instanceof Gone) || attempt > 0) throw error;
+        if (!(error instanceof Gone) || attempt > 0) {
+          throw error;
+        }
         await this.#letGo(first);
         first = await this.open(record, agent, name, hooks);
         first.chat = hooks.chat ?? null;
@@ -2760,10 +2961,16 @@ export class Sessions {
     request: string | undefined,
   ): void {
     const key = this.#turnOf(record);
-    if (chat === undefined) this.#chats.delete(key);
-    else this.#chats.set(key, chat);
-    if (request === undefined) this.#requests.delete(key);
-    else this.#requests.set(key, request);
+    if (chat === undefined) {
+      this.#chats.delete(key);
+    } else {
+      this.#chats.set(key, chat);
+    }
+    if (request === undefined) {
+      this.#requests.delete(key);
+    } else {
+      this.#requests.set(key, request);
+    }
   }
 
   /** What a session is a turn of, as its tools' readers are kept by it. */
@@ -2789,7 +2996,9 @@ export class Sessions {
    */
   async letGo(recordId: string): Promise<void> {
     const live = this.#live.get(recordId);
-    if (live !== undefined) await this.#letGo(live);
+    if (live !== undefined) {
+      await this.#letGo(live);
+    }
   }
 
   /** The runtime session that is open for this one, while one is. */
@@ -2810,18 +3019,24 @@ export class Sessions {
   ): Promise<AnswerQuestionOutcome | null> {
     const live = this.#live.get(recordId);
     const ask = live?.session.answerQuestion;
-    if (live === undefined || ask === undefined) return null;
+    if (live === undefined || ask === undefined) {
+      return null;
+    }
     return await ask.call(live.session, requestId, answer);
   }
 
-  #toolsFor(record: SessionRecord) {
-    if (record.purpose !== "chat") return;
+  #toolsFor(
+    record: SessionRecord,
+  ): Promise<TaskToolServer | undefined> | undefined {
+    if (record.purpose !== "chat") {
+      return;
+    }
     // What a turn of this session is about is read each time a tool asks, never taken from when
     // the session was opened: the same session answers from each of a project's chats, and for
     // one request of another agent.
     const turn = {
-      chat: () => this.chatOf(record),
-      request: () => this.requestOf(record),
+      chat: (): string | null => this.chatOf(record),
+      request: (): string | null => this.requestOf(record),
     };
     if (record.conversationId) {
       // A chat's own session speaks in that chat whenever no turn says another: a task's run,
@@ -2835,11 +3050,12 @@ export class Sessions {
     // An instance of an agent's context in a project: the tools are served once for it and
     // read the chat of the turn under way each time they are asked, since the same session is
     // used from each of the project's chats.
-    if (record.projectId)
+    if (record.projectId) {
       return this.#conversationTools?.(record.agentId, null, {
         projectId: record.projectId,
         ...turn,
       });
+    }
     return;
   }
 
@@ -2873,7 +3089,14 @@ export class Sessions {
    * (a session with nothing under way is let go there when no host is connected). Nothing runs in
    * that session again: the next turn opens the conversation where it stood.
    */
-  async resumeTask(record: SessionRecord, agent: AgentSnapshot, runId: string) {
+  async resumeTask(
+    record: SessionRecord,
+    agent: AgentSnapshot,
+    runId: string,
+  ): Promise<
+    | { live: Live; outcome: Promise<RunOutcome> | null }
+    | { gone: true; why: string }
+  > {
     const tools = await this.#toolsFor(record);
     let attached = false;
     try {
@@ -2881,7 +3104,9 @@ export class Sessions {
       attached = !("gone" in taken);
       return taken;
     } finally {
-      if (!attached) await tools?.close().catch(() => undefined);
+      if (!attached) {
+        await tools?.close().catch(() => undefined);
+      }
     }
   }
 
@@ -2895,15 +3120,17 @@ export class Sessions {
     | { gone: true; why: string }
   > {
     const machineId = this.#machineNamed(agent.machineId);
-    if (machineId === null || record.nativeId === null)
+    if (machineId === null || record.nativeId === null) {
       return { gone: true, why: "the session is not on an SSH machine" };
+    }
     const remote = this.#remote(machineId);
     const runtime = remote.get(record.runtime);
-    if (runtime === undefined)
+    if (runtime === undefined) {
       return {
         gone: true,
         why: `${record.runtime} is not a runtime that SSH host has`,
       };
+    }
     let taken: Taken;
     const named = new Map<
       string,
@@ -2911,15 +3138,20 @@ export class Sessions {
     >();
     const yukiServed =
       tools === undefined ? undefined : remote.servedOf(tools.server);
-    if (tools !== undefined && yukiServed !== undefined)
+    if (tools !== undefined && yukiServed !== undefined) {
       named.set(tools.server.name, yukiServed);
+    }
     for (const server of this.#mcp?.serversFor(
       record.agentId,
       record.runtime,
     ) ?? []) {
-      if (!("type" in server) || server.type !== "http") continue;
+      if (!("type" in server) || server.type !== "http") {
+        continue;
+      }
       const served = remote.servedOf(server);
-      if (served !== undefined) named.set(server.name, served);
+      if (served !== undefined) {
+        named.set(server.name, served);
+      }
     }
     try {
       taken = await remote.resume(
@@ -2932,9 +3164,12 @@ export class Sessions {
     }
     const over = taken.reason ?? "the session is over on the machine";
     const ended = turnEndedIn(taken.session, record.remoteSeq);
-    if (!ended && !taken.underWay)
+    if (!ended && !taken.underWay) {
       await this.reconcile(record, taskRunId ?? null, remote, taken.session);
-    if (taken.dead && !ended) return { gone: true, why: over };
+    }
+    if (taken.dead && !ended) {
+      return { gone: true, why: over };
+    }
     const live = new Live({
       record,
       session: taken.session,
@@ -2942,9 +3177,13 @@ export class Sessions {
       instructed: true,
       warn: this.#warn,
       ...this.#accounting(record, remote),
-      onChange: (open) => this.#changed(open.record.id),
-      onIdle: (open) => void this.#letGo(open),
-      onContext: (open, saved) => this.#saveContext(open.record, saved),
+      onChange: (open): void => {
+        this.#changed(open.record.id);
+      },
+      onIdle: (open): undefined => void this.#letGo(open),
+      onContext: (open, saved): void => {
+        this.#saveContext(open.record, saved);
+      },
       onTitle: this.#titles?.fromSession.bind(this.#titles),
       skipBefore: record.remoteSeq ?? -1,
       // The turn is begun before the replay, as one still going there is, so that what it said
@@ -2952,7 +3191,7 @@ export class Sessions {
       underWay: taken.underWay || ended,
       taskRunId: taskRunId ?? null,
       remote: true,
-      closed: (handler) => remote.onClosed(handler),
+      closed: (handler): (() => void) => remote.onClosed(handler),
       tools,
       // No installation in hand: the machine's runtime answers without reading one.
       images: declaredImages(runtime),
@@ -2961,7 +3200,9 @@ export class Sessions {
     this.#changed(record.id);
     // The replay was at the taking up: what the turn said is in the transcript. The session is
     // over there, and says so here as one ended under a host does.
-    if (taken.dead) live.closed(over);
+    if (taken.dead) {
+      live.closed(over);
+    }
     return { live, outcome: live.rejoined };
   }
 
@@ -2971,8 +3212,9 @@ export class Sessions {
    * his own. A task's run that worked in one knows better than to take that for its end.
    */
   detachRemote(): void {
-    for (const live of [...this.#live.values()])
+    for (const live of [...this.#live.values()]) {
       if (live.remote && !live.detached && !live.gone) this.#detach(live);
+    }
   }
 
   /**
@@ -2991,8 +3233,9 @@ export class Sessions {
     } = {},
   ): Promise<RunOutcome & { record: SessionRecord }> {
     const live = await this.open(record, agent, name, hooks);
-    if (hooks.go !== undefined && !hooks.go())
+    if (hooks.go !== undefined && !hooks.go()) {
       return { end: { status: "aborted" }, rows: [], record: live.record };
+    }
     return {
       ...(await live.compact(text, hooks.onStart, hooks.origin)),
       record: live.record,
@@ -3017,7 +3260,9 @@ export class Sessions {
     images: readonly InputImage[] = [],
   ): Promise<boolean> {
     const live = this.#live.get(recordId);
-    if (!live || live.leader !== this.isLeader(live.record)) return false;
+    if (!live || live.leader !== this.isLeader(live.record)) {
+      return false;
+    }
     if (hooks.chat !== undefined) {
       live.chat = hooks.chat;
       live.record.spokeIn = hooks.chat;
@@ -3034,7 +3279,9 @@ export class Sessions {
   /** Deliver a held input now. `rejected` when it is not still waiting. */
   async sendHeld(recordId: string, holdId: string): Promise<HeldLanding> {
     const live = this.#live.get(recordId);
-    if (!live || live.leader !== this.isLeader(live.record)) return "rejected";
+    if (!live || live.leader !== this.isLeader(live.record)) {
+      return "rejected";
+    }
     return await live.sendHeld(holdId);
   }
 
@@ -3046,21 +3293,27 @@ export class Sessions {
   /** Take a held input back before its turn starts. */
   async withdrawHold(recordId: string, holdId: string): Promise<boolean> {
     const live = this.#live.get(recordId);
-    if (live === undefined) return false;
+    if (live === undefined) {
+      return false;
+    }
     return await live.withdrawHold(holdId);
   }
 
   /** Stop one native task of an open session. */
   async stopTask(recordId: string, taskId: string): Promise<boolean> {
     const live = this.#live.get(recordId);
-    if (live === undefined) return false;
+    if (live === undefined) {
+      return false;
+    }
     return await live.stopTask(taskId);
   }
 
   /** What fills an open session's context, asked once. Null when it cannot say. */
   async breakdown(recordId: string): Promise<ContextBreakdown | null> {
     const live = this.#live.get(recordId);
-    if (live === undefined) return null;
+    if (live === undefined) {
+      return null;
+    }
     return await live.breakdown();
   }
 
@@ -3072,15 +3325,31 @@ export class Sessions {
     origin?: InputOrigin,
   ): Promise<boolean> {
     const live = this.#live.get(recordId);
-    if (!live || live.leader !== this.isLeader(live.record)) return false;
+    if (!live || live.leader !== this.isLeader(live.record)) {
+      return false;
+    }
     return live.steer(text, images, origin);
   }
 
   /** Read against the installed version, on the session's own machine. */
-  async nativeActions(record: SessionRecord, agent: AgentSnapshot) {
+  async nativeActions(
+    record: SessionRecord,
+    agent: AgentSnapshot,
+  ): Promise<{
+    available: {
+      fork: boolean;
+      sideQuestion: boolean;
+      structuredOutput: boolean;
+    };
+    ask: (
+      question: string,
+    ) => Promise<{ usage?: { input: number; output: number }; answer: string }>;
+  }> {
     const machine = this.#machineNamed(agent.machineId);
     const runtime = this.#runtimeOf(record.runtime, machine);
-    if (!runtime) throw new Unavailable("The runtime is not available");
+    if (!runtime) {
+      throw new Unavailable("The runtime is not available");
+    }
     const installation = await this.#installed(runtime, record, machine);
     const refused = refusalsOf(runtime, installation);
     const nativeId = record.nativeId;
@@ -3094,9 +3363,15 @@ export class Sessions {
         sideQuestion: nativeId !== null && sideQuestion,
         structuredOutput: refused.outputSchema === undefined,
       },
-      ask: async (question: string) => {
-        if (!sideQuestion || !runtime.sideQuestion || nativeId === null)
+      ask: async (
+        question: string,
+      ): Promise<{
+        usage?: { input: number; output: number };
+        answer: string;
+      }> => {
+        if (!sideQuestion || !runtime.sideQuestion || nativeId === null) {
           throw new Unavailable("This session does not support side questions");
+        }
         const result = await runtime.sideQuestion(installation, {
           sessionId: nativeId,
           cwd: record.cwd,
@@ -3104,7 +3379,9 @@ export class Sessions {
           timeoutMs: 60_000,
           ...(record.model === null ? {} : { model: record.model }),
         });
-        if (result.kind !== "ok") throw new Unavailable(result.reason);
+        if (result.kind !== "ok") {
+          throw new Unavailable(result.reason);
+        }
         return {
           answer: result.answer,
           ...(result.usage
@@ -3131,7 +3408,9 @@ export class Sessions {
   ): Promise<boolean> {
     const goal = this.#live.get(recordId)?.session.goal;
     const objective = options.objective.trim();
-    if (goal === undefined || objective === "") return false;
+    if (goal === undefined || objective === "") {
+      return false;
+    }
     const trimmed = options.status?.trim();
     const status =
       trimmed !== undefined && trimmed !== "" && isGoalStatus(trimmed)
@@ -3158,7 +3437,9 @@ export class Sessions {
   /** Clear the runtime's native goal. False when this session has none. */
   async clearGoal(recordId: string): Promise<boolean> {
     const goal = this.#live.get(recordId)?.session.goal;
-    if (goal === undefined) return false;
+    if (goal === undefined) {
+      return false;
+    }
     try {
       const outcome = await goal.clear();
       return outcome.kind === "accepted";
@@ -3172,10 +3453,14 @@ export class Sessions {
     recordId: string,
   ): Promise<{ rss: number; processes: number } | null> {
     const read = this.#live.get(recordId)?.session.resources;
-    if (read === undefined) return null;
+    if (read === undefined) {
+      return null;
+    }
     try {
       const reading = await read();
-      if (reading === null) return null;
+      if (reading === null) {
+        return null;
+      }
       return { rss: reading.rss, processes: reading.processes };
     } catch {
       return null;
@@ -3185,7 +3470,9 @@ export class Sessions {
   /** The runtime's session file, while the session is open. */
   async nativeFile(recordId: string): Promise<string | null> {
     const live = this.#live.get(recordId);
-    if (live === undefined) return null;
+    if (live === undefined) {
+      return null;
+    }
     return await live.nativeFile();
   }
 
@@ -3201,8 +3488,9 @@ export class Sessions {
    * is told of the same for a task's run that works in it (`tasks/index.ts`).
    */
   stopOnMachine(nativeId: string): void {
-    for (const live of this.#live.values())
+    for (const live of this.#live.values()) {
       if (live.record.nativeId === nativeId) void live.abort();
+    }
   }
 
   /**
@@ -3354,10 +3642,15 @@ export class Sessions {
         );
       });
     });
-    for (const row of records) this.#hide(String(row.id));
-    for (const record of records) this.#changed(record.id);
-    for (const one of working)
+    for (const row of records) {
+      this.#hide(String(row.id));
+    }
+    for (const record of records) {
+      this.#changed(record.id);
+    }
+    for (const one of working) {
       this.#owed.set(one.record.id, () => this.#retire(one));
+    }
   }
 
   /**
@@ -3375,7 +3668,7 @@ export class Sessions {
       agentId,
       ...ids,
     );
-    for (const one of working)
+    for (const one of working) {
       this.#owed.set(one.record.id, () => {
         // The run's turn may have left the model it ran on in the row: the row says the agent's.
         this.#store.run(
@@ -3385,6 +3678,7 @@ export class Sessions {
         );
         void this.#letGo(one);
       });
+    }
     await this.releaseAgent(agentId, working);
   }
 
@@ -3394,7 +3688,9 @@ export class Sessions {
    */
   runOver(sessionId: string): void {
     const owed = this.#owed.get(sessionId);
-    if (owed === undefined) return;
+    if (owed === undefined) {
+      return;
+    }
     this.#owed.delete(sessionId);
     owed();
   }
@@ -3413,7 +3709,9 @@ export class Sessions {
    */
   closing(): void {
     this.#closing = true;
-    for (const live of this.#live.values()) live.releasing();
+    for (const live of this.#live.values()) {
+      live.releasing();
+    }
   }
 
   async closeAll(): Promise<void> {
@@ -3429,7 +3727,9 @@ export class Sessions {
 
   /** Let go of a session of an SSH machine as the host stops: nothing is asked of the machine. */
   #detach(live: Live): void {
-    if (!this.#live.delete(live.record.id)) return;
+    if (!this.#live.delete(live.record.id)) {
+      return;
+    }
     live.detach();
     this.#changed(live.record.id);
   }
@@ -3440,10 +3740,12 @@ export class Sessions {
    * following them: there is nothing left for them to read.
    */
   forgetTask(taskId: string): void {
-    for (const [id, task] of [...this.#tasksOf])
+    for (const [id, task] of [...this.#tasksOf]) {
       if (task === taskId) this.#hide(id);
-    for (const one of [...this.#live.values()])
+    }
+    for (const one of [...this.#live.values()]) {
       if (one.record.taskId === taskId) void this.#letGo(one);
+    }
   }
 
   /**
@@ -3452,8 +3754,9 @@ export class Sessions {
    * keeps reading them — the task itself is untouched (`tasks/cleanup.ts`).
    */
   letGoTask(taskId: string): void {
-    for (const one of [...this.#live.values()])
+    for (const one of [...this.#live.values()]) {
       if (one.record.taskId === taskId) void this.#letGo(one);
+    }
   }
 
   /**
@@ -3483,13 +3786,14 @@ export class Sessions {
       // all takes its mark back to the start as `retireAgent` does for the sides it retires
       // itself, so the member is told the conversation again. Only while the member still points
       // here: a session it was moved on to since is not this one's to undo.
-      if (conversationId !== null)
+      if (conversationId !== null) {
         this.#store.run(
           "UPDATE participant SET session_id = NULL, last_seq = 0 WHERE conversation_id = ? AND agent_id = ? AND session_id = ?",
           conversationId,
           agentId,
           live.record.id,
         );
+      }
     });
     this.#hide(live.record.id);
     this.#changed(live.record.id);
@@ -3505,8 +3809,9 @@ export class Sessions {
    */
   require(id: string): SessionRecord {
     const record = this.get(id);
-    if (record === undefined || record.retired)
+    if (record === undefined || record.retired) {
       throw new Error(`no session is ${id}`);
+    }
     this.#show(record);
     return record;
   }
@@ -3559,13 +3864,17 @@ export class Sessions {
       record.id,
       entryId,
     );
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     const message = JSON.parse(row.message as string) as AgentMessage;
     const content =
       message.role === "user" || message.role === "toolResult"
         ? message.content
         : undefined;
-    if (!Array.isArray(content)) return undefined;
+    if (!Array.isArray(content)) {
+      return undefined;
+    }
     const part = content[index] as
       | { type?: string; mimeType?: string; data?: string }
       | undefined;
@@ -3607,7 +3916,9 @@ export class Sessions {
   /** How full the model's context is (`context.ts`); between runs, and after a restart, the last reading. */
   context(record: SessionRecord): ContextReading {
     const live = this.#live.get(record.id);
-    if (live !== undefined) return live.context();
+    if (live !== undefined) {
+      return live.context();
+    }
     const saved = restored(
       record.context,
       `${record.runtime}:${record.model ?? "default"}`,
@@ -3666,28 +3977,34 @@ export class Sessions {
     // A process being let go still holds the conversation: the next one waits for it to be gone.
     await this.#lettingGo.get(first.id);
     const again = this.#live.get(first.id);
-    if (again !== undefined) return again;
+    if (again !== undefined) {
+      return again;
+    }
 
     const machineId = this.#machineNamed(agent.machineId);
     const remote = machineId === null ? null : this.#remote(machineId);
     const runtime = this.#runtimeOf(first.runtime, machineId);
-    if (runtime === undefined)
+    if (runtime === undefined) {
       throw new Unavailable(
         machineId === null
           ? `${first.runtime} is not a runtime this machine has`
           : `${first.runtime} is not a runtime that SSH host has`,
       );
+    }
     const installation = await this.#installed(runtime, first, machineId);
-    if (request?.forkFrom !== undefined && first.nativeId !== null)
+    if (request?.forkFrom !== undefined && first.nativeId !== null) {
       throw new Unavailable("A fork requires a fresh session");
+    }
     const refused = refusalsOf(runtime, installation);
-    if (request?.forkFrom !== undefined && refused.fork !== undefined)
+    if (request?.forkFrom !== undefined && refused.fork !== undefined) {
       throw new Unavailable(refused.fork);
+    }
     if (
       request?.outputSchema !== undefined &&
       refused.outputSchema !== undefined
-    )
+    ) {
       throw new Unavailable(refused.outputSchema);
+    }
     // A level nobody asked for needs no list from the runtime (which can be slow to give one).
     const askEffort =
       agent.thinkingLevel === null
@@ -3707,8 +4024,9 @@ export class Sessions {
       }
     }
     const tools = await this.#toolsFor(first);
-    if (leader && first.purpose === "chat" && !tools)
+    if (leader && first.purpose === "chat" && !tools) {
       throw new Unavailable("Leader sessions require the host tools.");
+    }
     this.#keepLaunchModel(first, agent.model);
     const options = this.#options(
       runtime,
@@ -3741,8 +4059,9 @@ export class Sessions {
           rust,
         );
       } catch (error) {
-        if (record.nativeId === null || !isUnlistedResume(error))
+        if (record.nativeId === null || !isUnlistedResume(error)) {
           throw unavailable(record, error);
+        }
         this.#warn(
           `[sessions] ${record.runtime} no longer has session ${record.nativeId}; the conversation starts a new one`,
         );
@@ -3778,13 +4097,16 @@ export class Sessions {
     const { session } = started;
     if (request?.forkFrom !== undefined && session.id === request.forkFrom) {
       // Never dispose a live source if a broken adapter handed us the same object.
-      if (![...this.#live.values()].some((live) => live.session === session))
+      if (![...this.#live.values()].some((live) => live.session === session)) {
         await session.dispose().catch(() => undefined);
+      }
       await tools?.close().catch(() => undefined);
       throw new Unavailable("The runtime did not create a separate session");
     }
     record.usageSeq = null;
-    if (record.runtime === "codex") record.chargedUsage = null;
+    if (record.runtime === "codex") {
+      record.chargedUsage = null;
+    }
     const live = new Live({
       record,
       session,
@@ -3793,9 +4115,13 @@ export class Sessions {
       instructed: started.instructed,
       warn: this.#warn,
       ...this.#accounting(record, remote),
-      onChange: (open) => this.#changed(open.record.id),
-      onIdle: (open) => void this.#letGo(open),
-      onContext: (open, saved) => this.#saveContext(open.record, saved),
+      onChange: (open): void => {
+        this.#changed(open.record.id);
+      },
+      onIdle: (open): undefined => void this.#letGo(open),
+      onContext: (open, saved): void => {
+        this.#saveContext(open.record, saved);
+      },
       onTitle: this.#titles?.fromSession.bind(this.#titles),
       tools,
       remote: remote !== null,
@@ -3806,7 +4132,7 @@ export class Sessions {
       ...(onAsk === undefined ? {} : { onAsk }),
       ...(remote === null
         ? {}
-        : { closed: (handler) => remote.onClosed(handler) }),
+        : { closed: (handler): (() => void) => remote.onClosed(handler) }),
     });
     // What the runtime calls it is how the conversation is continued next time.
     record.nativeId = session.id;
@@ -3820,17 +4146,22 @@ export class Sessions {
     this.#live.set(record.id, live);
     this.#rustActivations.set(record.id, started.rustActivation);
     this.#changed(record.id);
-    if (live.resumed) await this.reconcile(record, null, remote, session);
+    if (live.resumed) {
+      await this.reconcile(record, null, remote, session);
+    }
     // A resumed session may already have a goal. The report arrives as `goal_changed`.
-    if (session.goal !== undefined)
+    if (session.goal !== undefined) {
       void session.goal.read().catch(() => undefined);
+    }
     return live;
   }
 
   /** A stored display name is put back to the agent's id before the next launch. */
   #keepLaunchModel(record: SessionRecord, agentModel: string | null): void {
     const launch = modelForLaunch(record.model, agentModel);
-    if (record.model === launch) return;
+    if (record.model === launch) {
+      return;
+    }
     record.model = launch;
     this.#store.run(
       "UPDATE session SET model = ? WHERE id = ?",
@@ -3868,10 +4199,11 @@ export class Sessions {
   } {
     const refused = refusalsOf(runtime, installation);
     // A task's session that would be opened without its tools could never report: it is not opened.
-    if (record.taskId !== null && tools === undefined)
+    if (record.taskId !== null && tools === undefined) {
       throw new Unavailable(
         `a session on ${runtime.brand?.name ?? runtime.id} cannot be given the host's tools`,
       );
+    }
     // A naming turn asks for a title verbatim: the agent's own chat instructions must not steer it.
     const instructions =
       record.purpose === "naming" ? "" : agent.instructions.trim();
@@ -3956,7 +4288,7 @@ export class Sessions {
           : undefined;
         const env =
           kept.env && localRustEnv !== undefined
-            ? { ...localRustEnv, ...(leaderExtra?.env ?? {}) }
+            ? { ...localRustEnv, ...leaderExtra?.env }
             : leaderExtra?.env;
         const systemParts = [
           ...(kept.appendSystemPrompt && instructed ? [instructions] : []),
@@ -4051,7 +4383,7 @@ export class Sessions {
         : undefined;
     const open =
       runtime instanceof ThinRuntime
-        ? (built: SessionOptions) =>
+        ? (built: SessionOptions): Promise<Session> =>
             runtime.runtimes.open(
               runtime,
               installation,
@@ -4059,7 +4391,8 @@ export class Sessions {
               record.id,
               remoteRust,
             )
-        : (built: SessionOptions) => runtime.session(installation, built);
+        : (built: SessionOptions): Promise<Session> =>
+            runtime.session(installation, built);
     const kept: Kept = {
       effort: true,
       appendSystemPrompt: true,
@@ -4175,7 +4508,9 @@ export class Sessions {
           options.instructed &&
           error instanceof UnsupportedOptionError &&
           error.option === "appendSystemPrompt";
-        if (!refusedInstructions) throw error;
+        if (!refusedInstructions) {
+          throw error;
+        }
         kept.appendSystemPrompt = false;
         this.#warn(
           record.nativeId === null
@@ -4197,7 +4532,9 @@ export class Sessions {
     } catch (error) {
       throw unavailable(record, error);
     }
-    if (found?.kind === "available") return found;
+    if (found?.kind === "available") {
+      return found;
+    }
     const where = machineId === null ? "this machine" : "that SSH host";
     throw new Unavailable(
       found?.kind === "not_found"
@@ -4234,13 +4571,14 @@ export class Sessions {
       this.#insert(next);
       // The member keeps the new session, and its mark goes back to the start: this one was told
       // nothing of what was said before it, so its next wake is shown the conversation again.
-      if (record.conversationId !== null)
+      if (record.conversationId !== null) {
         this.#store.run(
           "UPDATE participant SET session_id = ?, last_seq = 0 WHERE conversation_id = ? AND agent_id = ?",
           next.id,
           record.conversationId,
           record.agentId,
         );
+      }
       // The instance of a context moves the same way: it is the context's current one now, and
       // every chat of the project's mark on the agent starts over with it.
       if (record.projectId !== null) {
@@ -4263,7 +4601,9 @@ export class Sessions {
   }
 
   async #letGo(live: Live): Promise<void> {
-    if (!this.#live.delete(live.record.id)) return;
+    if (!this.#live.delete(live.record.id)) {
+      return;
+    }
     const letting = live
       .release()
       .catch((error: unknown) =>
@@ -4301,7 +4641,21 @@ export class Sessions {
     );
   }
 
-  #accounting(record: SessionRecord, remote: RemoteRuntimes | null) {
+  #accounting(
+    record: SessionRecord,
+    remote: RemoteRuntimes | null,
+  ): {
+    onCommit: (
+      open: Live,
+      rows: AgentMessage[],
+      fold: Fold,
+      seq: number | null,
+      requests: readonly UsageDelta[],
+      runId: string | null,
+    ) => void;
+    onSpan: (thread: string, span: string, run: string) => void;
+    onEnd: (live: Live, turn: Turn, end: RunEnd) => Promise<void>;
+  } {
     return {
       onCommit: (
         open: Live,
@@ -4310,8 +4664,10 @@ export class Sessions {
         seq: number | null,
         requests: readonly UsageDelta[],
         runId: string | null,
-      ) => this.#append(open.record, rows, fold, seq, requests, runId),
-      onSpan: (thread: string, span: string, run: string) => {
+      ): void => {
+        this.#append(open.record, rows, fold, seq, requests, runId);
+      },
+      onSpan: (thread: string, span: string, run: string): void => {
         this.#store.run(
           "INSERT OR IGNORE INTO usage_turn(session_id,thread_id,turn_id,task_run_id) VALUES(?,?,?,?)",
           record.id,
@@ -4320,7 +4676,7 @@ export class Sessions {
           run,
         );
       },
-      onEnd: async (live: Live, turn: Turn, end: RunEnd) => {
+      onEnd: async (live: Live, turn: Turn, end: RunEnd): Promise<void> => {
         if (end.status !== "completed") {
           this.#store.run(
             "UPDATE usage SET status=?,error=? WHERE id=(SELECT max(id) FROM usage WHERE session_id=? AND request_key LIKE ?)",
@@ -4343,7 +4699,9 @@ export class Sessions {
     session?: Session,
   ): Promise<void> {
     const root = record.nativeId;
-    if (record.runtime !== "codex" || !root) return;
+    if (record.runtime !== "codex" || !root) {
+      return;
+    }
     try {
       const requests = remote
         ? await remote.rpc("session.nativeUsage", { sessionId: root }, 10_000)
@@ -4352,8 +4710,9 @@ export class Sessions {
         record.nativeId !== root ||
         !requests.length ||
         this.get(record.id)?.nativeId !== root
-      )
+      ) {
         return;
+      }
       const cutoff = this.#now() - RETENTION_MS;
       if (
         reconcileRequests(
@@ -4377,14 +4736,15 @@ export class Sessions {
     sessionId: string,
     runId: string | null,
     machineId: string | null,
-  ) {
+  ): Promise<void> {
     const record = this.get(sessionId);
     if (
       !record ||
       record.runtime !== "codex" ||
       this.#live.get(sessionId)?.running
-    )
+    ) {
       return;
+    }
     const machine = this.#machineNamed(machineId);
     await this.reconcile(
       record,
@@ -4415,7 +4775,9 @@ export class Sessions {
           JSON.stringify(row),
           row.timestamp,
         );
-        if (row.role === "assistant") this.#noteModel(record, row);
+        if (row.role === "assistant") {
+          this.#noteModel(record, row);
+        }
       }
       for (const [i, delta] of requests.entries()) {
         usageWritten =
@@ -4449,10 +4811,16 @@ export class Sessions {
       );
       record.lastSeq = seq;
       record.updatedAt = now;
-      if (remoteSeq !== null) record.remoteSeq = remoteSeq;
-      if (nextBaseline !== null) record.chargedUsage = nextBaseline;
+      if (remoteSeq !== null) {
+        record.remoteSeq = remoteSeq;
+      }
+      if (nextBaseline !== null) {
+        record.chargedUsage = nextBaseline;
+      }
     });
-    if (usageWritten) this.#onUsage?.(record);
+    if (usageWritten) {
+      this.#onUsage?.(record);
+    }
   }
 
   #noteModel(
@@ -4503,11 +4871,15 @@ export class Sessions {
   }
 
   #show(record: SessionRecord): void {
-    if (this.#shown.has(record.id)) return;
+    if (this.#shown.has(record.id)) {
+      return;
+    }
     // The row is read again each time: what a run changed (the model the runtime named, the
     // reading it kept) is in the row, not in the record this target was shown with.
     const now = (): SessionRecord => this.get(record.id) ?? record;
-    if (record.taskId !== null) this.#tasksOf.set(record.id, record.taskId);
+    if (record.taskId !== null) {
+      this.#tasksOf.set(record.id, record.taskId);
+    }
     this.#shown.set(
       record.id,
       publish(this.#wire, `sessions.${record.id}`, {
@@ -4527,7 +4899,9 @@ export class Sessions {
         ledger: () => this.#live.get(record.id)?.ledger() ?? null,
         liveFacts: () => {
           const live = this.#live.get(record.id);
-          if (live === undefined) return null;
+          if (live === undefined) {
+            return null;
+          }
           return {
             effort: live.session.effort().value,
             serviceTier: live.session.serviceTier().value,
@@ -4554,9 +4928,12 @@ export class Sessions {
 function answerOf(rows: readonly AgentMessage[]): string {
   const said: string[] = [];
   for (const row of rows) {
-    if (row.role !== "assistant") continue;
-    for (const block of row.content)
+    if (row.role !== "assistant") {
+      continue;
+    }
+    for (const block of row.content) {
       if (block.type === "text") said.push(block.text);
+    }
   }
   return said.join("\n").trim();
 }
@@ -4565,10 +4942,18 @@ function shownTaskStatus(
   status: string | undefined,
   current: ShownTask["status"],
 ): ShownTask["status"] {
-  if (status === undefined) return current;
-  if (status === "completed") return "completed";
-  if (status === "failed" || status === "stopped") return "cancelled";
-  if (status === "pending") return "pending";
+  if (status === undefined) {
+    return current;
+  }
+  if (status === "completed") {
+    return "completed";
+  }
+  if (status === "failed" || status === "stopped") {
+    return "cancelled";
+  }
+  if (status === "pending") {
+    return "pending";
+  }
   return "in_progress";
 }
 

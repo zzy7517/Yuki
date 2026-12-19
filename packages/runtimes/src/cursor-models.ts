@@ -67,8 +67,12 @@ export function splitCursorId(id: string): { family: string; effort: string } {
     s = s.slice(0, -9);
     thinking = true;
   }
-  if (thinking) s += "-thinking";
-  if (fast) s += "-fast";
+  if (thinking) {
+    s += "-thinking";
+  }
+  if (fast) {
+    s += "-fast";
+  }
   return { family: s, effort };
 }
 
@@ -80,7 +84,9 @@ function cursorLabel(level: string): string {
 function withoutWords(name: string, words: string): [string, boolean] {
   const ns = name.split(/\s+/).filter(Boolean);
   const ws = words.split(/\s+/).filter(Boolean);
-  if (ws.length === 0) return [name, false];
+  if (ws.length === 0) {
+    return [name, false];
+  }
   for (let i = 0; i + ws.length <= ns.length; i++) {
     if (ns.slice(i, i + ws.length).every((part, j) => part === ws[j])) {
       return [[...ns.slice(0, i), ...ns.slice(i + ws.length)].join(" "), true];
@@ -117,13 +123,17 @@ function byEffort(family: CursorFamily): Record<string, string> {
   for (let i = 0; i < family.variants.length; i++) {
     const effort = family.efforts[i]!;
     const id = family.variants[i]!.id;
-    if (out[effort] === undefined) out[effort] = id;
+    if (out[effort] === undefined) {
+      out[effort] = id;
+    }
     if (def < 0 && effort !== "") {
       const [, said] = withoutWords(
         family.variants[i]!.name,
         cursorLabel(effort),
       );
-      if (!said) def = i;
+      if (!said) {
+        def = i;
+      }
     }
   }
   if (def < 0) {
@@ -216,9 +226,11 @@ export function resolveCursorModelId(
   const groups = familiesOf(raw);
   const family =
     groups.find((entry) => entry.id === asked && entry.variants.length > 1) ??
-    (() => {
+    ((): CursorFamily | undefined => {
       const { family: base } = splitCursorId(asked);
-      if (base === asked) return undefined;
+      if (base === asked) {
+        return undefined;
+      }
       const found = groups.find(
         (entry) =>
           entry.id === base &&
@@ -227,11 +239,15 @@ export function resolveCursorModelId(
       );
       return found;
     })();
-  if (family === undefined) return asked;
+  if (family === undefined) {
+    return asked;
+  }
   const variants = byEffort(family);
   if (effort !== undefined && effort !== "") {
     const picked = variants[effort];
-    if (picked !== undefined) return picked;
+    if (picked !== undefined) {
+      return picked;
+    }
     throw new Error(
       `Cursor model ${family.id} does not offer effort ${effort}; it lists ${
         Object.keys(variants)

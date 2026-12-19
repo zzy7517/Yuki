@@ -26,14 +26,15 @@ export function Chip(props: {
 }) {
   const c = colors();
   const skin = Skin();
-  const tone = () => props.tone ?? "neutral";
+  const tone = (): "blue" | "warning" | "red" | "neutral" =>
+    props.tone ?? "neutral";
   const press = createPressable({
     label: () => props.accessibilityLabel ?? props.label,
     selected: () => props.selected,
     hoverBackground: () => (props.selected ? c().selected : c().selectedSoft),
     onPress: props.onPress,
   });
-  const removeName = () =>
+  const removeName = (): string =>
     props.removeLabel ?? uiText("chipRemove", { name: props.label });
   const removePress = createPressable({
     label: removeName,
@@ -41,9 +42,9 @@ export function Chip(props: {
     hoverBackground: () => c().selected,
     onPress: props.onRemove,
   });
-  const bg = () => (props.selected ? c().selected : c().surface);
-  const borderColor = () => (props.selected ? c().ink : c().border);
-  const textTone = () =>
+  const bg = (): string => (props.selected ? c().selected : c().surface);
+  const borderColor = (): string => (props.selected ? c().ink : c().border);
+  const textTone = (): "ink" | "red" | "mutedInk" | "blue" | "warningInk" =>
     tone() === "blue"
       ? "blue"
       : tone() === "warning"

@@ -19,12 +19,16 @@ interface TypeaheadOptions<T extends string = string> {
  */
 export function createTypeahead<T extends string = string>(
   options: TypeaheadOptions<T>,
-) {
+): {
+  onKeyDown: (event: KeyEvent) => boolean;
+  match: (char: string) => T | undefined;
+  reset: () => void;
+} {
   const timeoutMs = options.timeoutMs ?? 500;
   let buffer = "";
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  function reset() {
+  function reset(): void {
     buffer = "";
     clearTimeout(timer);
     timer = undefined;
@@ -39,7 +43,9 @@ export function createTypeahead<T extends string = string>(
     timer = setTimeout(reset, timeoutMs);
 
     const enabled = options.items().filter((item) => !item.disabled);
-    if (enabled.length === 0) return undefined;
+    if (enabled.length === 0) {
+      return undefined;
+    }
 
     const current = options.activeId?.();
     const currentIndex = enabled.findIndex((item) => item.id === current);
@@ -66,8 +72,9 @@ export function createTypeahead<T extends string = string>(
       event.modifiers.alt ||
       event.key.length !== 1 ||
       event.key === " "
-    )
+    ) {
       return false;
+    }
     return match(event.key) !== undefined;
   }
 

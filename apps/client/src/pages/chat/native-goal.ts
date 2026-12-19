@@ -8,7 +8,7 @@ export interface Goal {
   tokenBudget?: number | null;
 }
 
-export function goalDetail(goal: Goal) {
+export function goalDetail(goal: Goal): string {
   const statuses: Record<string, string> = {
     active: t("Active", "进行中"),
     paused: uiText("paused"),
@@ -33,10 +33,12 @@ export async function changeGoal(
   session: string,
   current: Goal,
   action: "pause" | "resume" | "clear",
-) {
+): Promise<string> {
   if (action === "clear") {
     const result = await host.call("sessions", "clearGoal", { session });
-    if (result.cleared) return t("Goal cleared", "目标已清除");
+    if (result.cleared) {
+      return t("Goal cleared", "目标已清除");
+    }
   } else {
     const result = await host.call("sessions", "setGoal", {
       session,
@@ -44,10 +46,11 @@ export async function changeGoal(
       status: action === "pause" ? "paused" : "active",
       ...(current.tokenBudget ? { tokenBudget: current.tokenBudget } : {}),
     });
-    if (result.set)
+    if (result.set) {
       return action === "pause"
         ? t("Goal paused", "目标已暂停")
         : t("Goal resumed", "目标已恢复");
+    }
   }
   throw new Error(t("Could not update goal", "未能更新目标"));
 }

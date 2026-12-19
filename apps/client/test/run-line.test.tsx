@@ -24,7 +24,9 @@ test("a task in progress says its run is running only while it is; once stopped,
   expect(dot("t8")).toBeNull();
   expect(dot("t1")).not.toBeNull();
   expect(dot("t5")).not.toBeNull();
-  for (const id of ["t2", "t3", "t4", "t6", "t7"]) expect(dot(id)).toBeNull();
+  for (const id of ["t2", "t3", "t4", "t6", "t7"]) {
+    expect(dot(id)).toBeNull();
+  }
   // The card says the run's state above its title.
   const stateAbove = (title: string) => texts[texts.indexOf(title) - 1];
   expect(stateAbove("Never ran")).toBe("In progress");

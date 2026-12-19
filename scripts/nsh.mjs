@@ -81,7 +81,9 @@ const pinned = join(
 );
 
 function runs(binary) {
-  if (!binary) return false;
+  if (!binary) {
+    return false;
+  }
   try {
     accessSync(binary, constants.X_OK);
   } catch {
@@ -106,14 +108,19 @@ function isPinnedArchive(archive, release) {
  * What is fetched is checked before anything is run from it, and is not kept if it differs.
  */
 function ensurePinned() {
-  if (existsSync(pinned)) return;
+  if (existsSync(pinned)) {
+    return;
+  }
   const release = RELEASES[`${process.platform}-${process.arch}`];
-  if (release === undefined) return;
+  if (release === undefined) {
+    return;
+  }
   const tools = join(root, ".tools");
   const archive = join(tools, release.archive);
   mkdirSync(tools, { recursive: true });
-  if (existsSync(archive) && !isPinnedArchive(archive, release))
+  if (existsSync(archive) && !isPinnedArchive(archive, release)) {
     rmSync(archive, { force: true });
+  }
   if (!existsSync(archive)) {
     console.error(`Fetching nsh ${VERSION} (${release.archive})…`);
     const curl = spawnSync(
@@ -147,19 +154,24 @@ function ensurePinned() {
   const tar = spawnSync("tar", ["-xzf", archive, "-C", into], {
     stdio: "inherit",
   });
-  if (tar.error !== undefined || tar.status !== 0)
+  if (tar.error !== undefined || tar.status !== 0) {
     throw new Error(
       `nsh ${VERSION}: the release archive could not be unpacked.`,
     );
+  }
 }
 
 function onPath(name) {
   for (const dir of (process.env.PATH ?? "").split(
     process.platform === "win32" ? ";" : ":",
   )) {
-    if (!dir) continue;
+    if (!dir) {
+      continue;
+    }
     const candidate = join(dir, name);
-    if (existsSync(candidate)) return candidate;
+    if (existsSync(candidate)) {
+      return candidate;
+    }
   }
   return undefined;
 }
@@ -169,7 +181,9 @@ function portOf(argv) {
   const at = argv.findIndex(
     (arg) => arg === "--port" || arg.startsWith("--port="),
   );
-  if (at === -1) return undefined;
+  if (at === -1) {
+    return undefined;
+  }
   const value = argv[at].startsWith("--port=")
     ? argv[at].slice("--port=".length)
     : argv[at + 1];
@@ -185,7 +199,9 @@ function forwardSignals(child) {
     listeners.push([signal, listener]);
   }
   child.once("exit", () => {
-    for (const [signal, listener] of listeners) process.off(signal, listener);
+    for (const [signal, listener] of listeners) {
+      process.off(signal, listener);
+    }
   });
 }
 
@@ -199,23 +215,29 @@ function run(command, argv) {
     process.exit(1);
   });
   child.once("exit", (code, signal) => {
-    if (signal) process.kill(process.pid, signal);
-    else process.exit(code ?? 1);
+    if (signal) {
+      process.kill(process.pid, signal);
+    } else {
+      process.exit(code ?? 1);
+    }
   });
 }
 
 async function main() {
   const argv = args.length > 0 ? args : ["--help"];
   if (APP_COMMANDS.has(args[0])) {
-    if (!existsSync(join(app, "node_modules")))
+    if (!existsSync(join(app, "node_modules"))) {
       throw new Error(
         "apps/client has no node_modules: run `pnpm install` first.",
       );
+    }
     const { writeAssets } = await import("./client-assets.mjs");
     await writeAssets(root);
   }
 
-  if (process.env.NSH === undefined) ensurePinned();
+  if (process.env.NSH === undefined) {
+    ensurePinned();
+  }
   const native = [process.env.NSH, pinned, onPath("nsh")].find(runs);
   if (native) {
     run(native, argv);
@@ -225,11 +247,12 @@ async function main() {
   if (
     !onPath("docker") ||
     spawnSync("docker", ["--version"], { stdio: "ignore" }).status !== 0
-  )
+  ) {
     throw new Error(
       `No nsh runs here: the pinned nsh ${VERSION} needs glibc 2.35 and there is no docker.\n` +
         "Install nsh on a machine that can run it and set NSH=<path to the nsh binary>.",
     );
+  }
   mkdirSync(home, { recursive: true });
   const port = portOf(args);
   const docker = [

@@ -92,7 +92,9 @@ const WINDOWS_HIDDEN = new Set([
 
 /** A search's own skips on one system: the macOS `Library` is millions of entries of nobody's code. */
 function skippedOn(os: string, name: string): boolean {
-  if (os === "darwin") return name === "Library";
+  if (os === "darwin") {
+    return name === "Library";
+  }
   return false;
 }
 
@@ -138,13 +140,13 @@ export class Places {
     this.#listings = new LRUCache<string, FsEntry[]>({
       max: SEARCH_LIMITS.cacheEntries,
       ttl: SEARCH_LIMITS.cacheMs,
-      perf: { now: () => this.#now() },
+      perf: { now: (): number => this.#now() },
       ttlResolution: 0,
     });
     this.#walks = new LRUCache({
       max: 4,
       ttl: SEARCH_LIMITS.cacheMs,
-      perf: { now: () => this.#now() },
+      perf: { now: (): number => this.#now() },
       ttlResolution: 0,
     });
     this.#capabilitiesMs = options.capabilitiesMs ?? 30_000;
@@ -161,8 +163,9 @@ export class Places {
   /** A typed path, or a failure saying why it cannot be one here. */
   #resolve(raw: string): string {
     const resolved = this.rules.resolve(raw);
-    if (!resolved.ok)
+    if (!resolved.ok) {
       throw new PlaceError(resolved.failure.code, resolved.failure.detail);
+    }
     return resolved.path;
   }
 
@@ -170,12 +173,18 @@ export class Places {
 
   async capabilities(): Promise<MachinePlaceResults["capabilities"]> {
     const cached = this.#capabilities;
-    if (cached !== undefined && this.#now() - cached.at < this.#capabilitiesMs)
+    if (
+      cached !== undefined &&
+      this.#now() - cached.at < this.#capabilitiesMs
+    ) {
       return await cached.value;
+    }
     const value = this.#askCapabilities();
     this.#capabilities = { at: this.#now(), value };
     value.catch(() => {
-      if (this.#capabilities?.value === value) this.#capabilities = undefined;
+      if (this.#capabilities?.value === value) {
+        this.#capabilities = undefined;
+      }
     });
     return await value;
   }
@@ -217,18 +226,28 @@ export class Places {
   async directory(raw: string): Promise<string> {
     const path = this.#resolve(raw);
     const found = await this.#fs.stat(path);
-    if (found === undefined) throw new PlaceError("not_found");
-    if (!found.directory) throw new PlaceError("not_directory");
+    if (found === undefined) {
+      throw new PlaceError("not_found");
+    }
+    if (!found.directory) {
+      throw new PlaceError("not_directory");
+    }
     return path;
   }
 
   /* ---------------------------------------------------------------- list */
 
   #hidden(entry: FsEntry): boolean {
-    if (entry.name.startsWith(".")) return true;
-    if (this.flavor !== "win32") return false;
+    if (entry.name.startsWith(".")) {
+      return true;
+    }
+    if (this.flavor !== "win32") {
+      return false;
+    }
     // Junctions (`My Documents` in a home) point somewhere already listed.
-    if (entry.kind === "link-directory") return true;
+    if (entry.kind === "link-directory") {
+      return true;
+    }
     return (
       entry.name.startsWith("$") || WINDOWS_HIDDEN.has(entry.name.toLowerCase())
     );
@@ -236,7 +255,9 @@ export class Places {
 
   async #entries(path: string, fresh = false): Promise<FsEntry[]> {
     const cached = fresh ? undefined : this.#listings.get(path);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      return cached;
+    }
     const entries = await this.#fs.list(path);
     this.#listings.set(path, entries);
     return entries;
@@ -251,7 +272,9 @@ export class Places {
   }
 
   async #drives(): Promise<string[]> {
-    if (this.flavor !== "win32") return [];
+    if (this.flavor !== "win32") {
+      return [];
+    }
     const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
     const found = await Promise.all(
       letters.map(async (letter) => {
@@ -341,9 +364,12 @@ export class Places {
       SEARCH_LIMITS.maxResults,
     );
     const typed = query.trim();
-    if (typed === "") return { query, matches: [], truncated: false };
-    if (isOpenablePath(typed, this.flavor))
+    if (typed === "") {
+      return { query, matches: [], truncated: false };
+    }
+    if (isOpenablePath(typed, this.flavor)) {
       return await this.#searchTyped(query, typed, max);
+    }
     return await this.#searchHome(query, typed, max);
   }
 
@@ -365,13 +391,17 @@ export class Places {
     const endsInSeparator = /[\\/]$/.test(typed) || typed === "~";
     const exact = await this.#fs.stat(resolved).catch(() => undefined);
     const matches: PlaceMatch[] = [];
-    if (exact?.directory === true) matches.push(await this.#match(resolved));
+    if (exact?.directory === true) {
+      matches.push(await this.#match(resolved));
+    }
     const parent =
       endsInSeparator && exact?.directory === true
         ? resolved
         : this.rules.parent(resolved);
     const term = endsInSeparator ? "" : this.rules.name(resolved);
-    if (parent === null) return { query, matches, truncated: false };
+    if (parent === null) {
+      return { query, matches, truncated: false };
+    }
     const entries = await this.#entries(parent).catch(() => [] as FsEntry[]);
     const ranked = entries
       .filter(
@@ -396,7 +426,9 @@ export class Places {
           byName(a.entry.name, b.entry.name),
       );
     for (const { entry } of ranked) {
-      if (matches.length >= max) break;
+      if (matches.length >= max) {
+        break;
+      }
       matches.push(await this.#match(this.rules.join(parent, entry.name)));
     }
     return { query, matches, truncated: ranked.length + 1 > max };
@@ -421,7 +453,9 @@ export class Places {
   async #walk(): Promise<{ dirs: string[]; truncated: boolean }> {
     const home = this.rules.home;
     const cached = this.#walks.get(home);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      return cached;
+    }
     const budget = AbortSignal.timeout(SEARCH_LIMITS.budgetMs);
     const dirs = await new Fdir({ fs: this.#fs.walker })
       .withPathSeparator(pathModule(this.flavor).sep as "/" | "\\")
@@ -465,7 +499,9 @@ export class Places {
     for (const dir of found) {
       const path = p.resolve(dir);
       const relative = p.relative(home, path);
-      if (relative === "" || relative.startsWith("..")) continue;
+      if (relative === "" || relative.startsWith("..")) {
+        continue;
+      }
       const segments = relative.split(p.sep);
       const name = scoreMatch(q, segments.at(-1)!);
       const whole =
@@ -473,7 +509,9 @@ export class Places {
           ? scorePathMatch(q, segments.join("/"))
           : null;
       const score = name !== null && name.tier <= 4 ? name : whole;
-      if (score === null) continue;
+      if (score === null) {
+        continue;
+      }
       ranked.push({
         path,
         // A match in the name beats one that runs across the path.
@@ -501,7 +539,9 @@ export class Places {
 
   async mkdir(parentRaw: string, rawName: string): Promise<PlaceRef> {
     const name = rawName.trim();
-    if (!this.rules.validName(name)) throw new PlaceError("invalid");
+    if (!this.rules.validName(name)) {
+      throw new PlaceError("invalid");
+    }
     const parent = await this.directory(parentRaw);
     const path = this.rules.join(parent, name);
     await this.#fs.mkdir(path);
@@ -514,11 +554,12 @@ export class Places {
 
   async repos(query: string): Promise<ReposResult> {
     const { gh } = await this.capabilities();
-    if (gh !== "ready")
+    if (gh !== "ready") {
       return {
         available: false,
         reason: gh === "missing" ? "gh_missing" : "gh_signed_out",
       };
+    }
     const typed = query.trim();
     const fields = "description,updatedAt,url";
     const result =
@@ -548,10 +589,13 @@ export class Places {
             ],
             { timeoutMs: 20_000 },
           );
-    if (result.timedOut === true) throw new PlaceError("timeout");
+    if (result.timedOut === true) {
+      throw new PlaceError("timeout");
+    }
     if (result.code !== 0) {
-      if (/auth|login/i.test(result.stderr))
+      if (/auth|login/i.test(result.stderr)) {
         throw new PlaceError("gh_signed_out");
+      }
       throw new PlaceError(
         classifyNetwork(result.stderr) ?? "other",
         result.stderr.trim().slice(0, 500),
@@ -570,7 +614,9 @@ export class Places {
       (item: unknown) => {
         const repo = item as Record<string, unknown>;
         const name = repo.nameWithOwner ?? repo.fullName;
-        if (typeof name !== "string") return [];
+        if (typeof name !== "string") {
+          return [];
+        }
         return [
           {
             id: `gh:${name}`,
@@ -601,12 +647,17 @@ export class Places {
   ): Promise<PlaceRef> {
     const target = this.#resolve(op.target);
     const parent = this.rules.parent(target);
-    if (parent === null) throw new PlaceError("invalid");
+    if (parent === null) {
+      throw new PlaceError("invalid");
+    }
     await this.directory(parent);
-    if ((await this.#fs.stat(target)) !== undefined)
+    if ((await this.#fs.stat(target)) !== undefined) {
       throw new PlaceError("exists");
+    }
     const { git, gh } = await this.capabilities();
-    if (!git) throw new PlaceError("no_git");
+    if (!git) {
+      throw new PlaceError("no_git");
+    }
     await clone({
       url: op.url,
       ...(op.protocol === undefined ? {} : { protocol: op.protocol }),
@@ -678,6 +729,8 @@ export class Places {
 function byName(a: string, b: string): number {
   const left = a.toLowerCase();
   const right = b.toLowerCase();
-  if (left !== right) return left < right ? -1 : 1;
+  if (left !== right) {
+    return left < right ? -1 : 1;
+  }
   return a < b ? -1 : a > b ? 1 : 0;
 }

@@ -56,7 +56,7 @@ const MARK_ORDER = [
   RICH_MARKS.code,
 ] as const;
 
-const rank = (mark: Mark) => {
+const rank = (mark: Mark): number => {
   const at = (MARK_ORDER as readonly string[]).indexOf(mark.type);
   return at < 0 ? MARK_ORDER.length : at;
 };
@@ -67,22 +67,23 @@ function marksOf(node: DocNode): Mark[] {
     .sort((a, b) => rank(a) - rank(b));
 }
 
-const sameMark = (a: Mark, b: Mark) =>
+const sameMark = (a: Mark, b: Mark): boolean =>
   a.type === b.type &&
   (a.type !== RICH_MARKS.link || a.attrs?.href === b.attrs?.href);
 
-const isList = (type: string) =>
+const isList = (type: string): boolean =>
   type === RICH_NODES.bulletList ||
   type === RICH_NODES.orderedList ||
   type === RICH_NODES.taskList;
 
-const sameMarks = (a: Mark[], b: Mark[]) =>
+const sameMarks = (a: Mark[], b: Mark[]): boolean =>
   a.length === b.length && a.every((mark, i) => sameMark(mark, b[i]!));
 
 /** A paste's text stands in the Markdown as one of these until the end: one character each. */
 export const TOKEN_BASE = 0xe000;
 export const TOKEN_END = 0xf8ff;
-const isToken = (code: number) => code >= TOKEN_BASE && code <= TOKEN_END;
+const isToken = (code: number): boolean =>
+  code >= TOKEN_BASE && code <= TOKEN_END;
 
 function escapeInline(text: string): string {
   return text.replace(/[\\`*_~[\]<>|]/g, "\\$&");
@@ -125,7 +126,7 @@ class Writer {
     let out = "";
     let open: Mark[] = [];
     let pending = "";
-    const closer = (mark: Mark) =>
+    const closer = (mark: Mark): string =>
       mark.type === RICH_MARKS.link
         ? linkEnd(mark)
         : mark.type === RICH_MARKS.bold
@@ -135,10 +136,12 @@ class Writer {
             : mark.type === RICH_MARKS.strike
               ? "~~"
               : "";
-    const opener = (mark: Mark) =>
+    const opener = (mark: Mark): string =>
       mark.type === RICH_MARKS.link ? "[" : closer(mark);
-    const close = (keep: number) => {
-      for (let i = open.length - 1; i >= keep; i--) out += closer(open[i]!);
+    const close = (keep: number): void => {
+      for (let i = open.length - 1; i >= keep; i--) {
+        out += closer(open[i]!);
+      }
       open = open.slice(0, keep);
     };
     for (const node of merge(nodes)) {
@@ -164,19 +167,24 @@ class Writer {
               ? escapeInline(core)
               : core,
         );
-      } else text = this.atom(node, heading);
+      } else {
+        text = this.atom(node, heading);
+      }
       let keep = 0;
       while (
         keep < open.length &&
         keep < marks.length &&
         sameMark(open[keep]!, marks[keep]!)
-      )
+      ) {
         keep++;
+      }
       close(keep);
       out += pending + lead;
       pending = trail;
       for (const mark of marks.slice(keep)) {
-        if (mark.type !== RICH_MARKS.code) out += opener(mark);
+        if (mark.type !== RICH_MARKS.code) {
+          out += opener(mark);
+        }
         open.push(mark);
       }
       out += text;
@@ -200,7 +208,9 @@ class Writer {
     switch (node.type) {
       case DOC_NODES.mention: {
         const id = String(node.attrs?.id ?? "");
-        if (id && !this.mentions.includes(id)) this.mentions.push(id);
+        if (id && !this.mentions.includes(id)) {
+          this.mentions.push(id);
+        }
         return `@${String(node.attrs?.label ?? id)}`;
       }
       case DOC_NODES.paste: {
@@ -306,7 +316,9 @@ class Writer {
             node.type === RICH_NODES.orderedList &&
             Number(node.attrs?.start ?? 1) !== 1
           );
-        if (!paragraphs && !nested) lines.push("");
+        if (!paragraphs && !nested) {
+          lines.push("");
+        }
       }
       lines.push(...this.block(node));
     });
@@ -320,18 +332,24 @@ class Writer {
  */
 function tableRows(nodes: DocNode[]): number[] {
   const out = nodes.map(() => 0);
-  const line = (node: DocNode | undefined) =>
+  const line = (node: DocNode | undefined): string | undefined =>
     node?.type === DOC_NODES.paragraph ? textOf(node) : undefined;
   let count = 0;
   for (let at = 0; at < nodes.length; at++) {
     const header = line(nodes[at]);
     const next = line(nodes[at + 1]);
-    if (!header?.includes("|") || next === undefined || !isTableDelimiter(next))
+    if (
+      !header?.includes("|") ||
+      next === undefined ||
+      !isTableDelimiter(next)
+    ) {
       continue;
+    }
     count++;
     let stop = at;
-    while (stop < nodes.length && line(nodes[stop])?.includes("|"))
+    while (stop < nodes.length && line(nodes[stop])?.includes("|")) {
       out[stop++] = count;
+    }
     at = stop - 1;
   }
   return out;
@@ -347,15 +365,19 @@ function merge(nodes: DocNode[]): DocNode[] {
       node.type === DOC_NODES.text &&
       last.type === DOC_NODES.text &&
       sameMarks(marksOf(last), marksOf(node))
-    )
+    ) {
       out[out.length - 1] = { ...last, text: (last.text ?? "") + node.text };
-    else out.push(node);
+    } else {
+      out.push(node);
+    }
   }
   return out;
 }
 
 function textOf(node: DocNode): string {
-  if (node.type === DOC_NODES.text) return node.text ?? "";
+  if (node.type === DOC_NODES.text) {
+    return node.text ?? "";
+  }
   return (node.content ?? []).map(textOf).join("");
 }
 
@@ -384,8 +406,9 @@ export function docToMarkdown(
         node.type === DOC_NODES.paragraph &&
         table[index - 1] === table[index]
       )
-    )
+    ) {
       lines.push("");
+    }
     const writer = writers[index]!;
     // Every writer numbers its pastes from 0: renumber them into the document's.
     const own = writer
@@ -398,8 +421,9 @@ export function docToMarkdown(
         ),
       );
     pastes.push(...writer.pastes);
-    for (const id of writer.mentions)
+    for (const id of writer.mentions) {
       if (!mentions.includes(id)) mentions.push(id);
+    }
     files.push(...writer.files);
     lines.push(...own);
   });
@@ -419,8 +443,9 @@ export function docToMarkdown(
       text += char;
       continue;
     }
-    if (paste.range)
+    if (paste.range) {
       ranges.push([text.length, text.length + paste.text.length]);
+    }
     text += paste.text;
   }
   return { text, blocks: ranges, mentions, files };
@@ -449,8 +474,10 @@ export function markdownSource(input: {
   mentions?: readonly MentionRef[];
 }): { source: string; stands: Stand[] } {
   const stands: Stand[] = [];
-  const stand = (node: Stand) => {
-    if (stands.length > TOKEN_END - TOKEN_BASE) return undefined;
+  const stand = (node: Stand): string | undefined => {
+    if (stands.length > TOKEN_END - TOKEN_BASE) {
+      return undefined;
+    }
     stands.push(node);
     return String.fromCharCode(TOKEN_BASE + stands.length - 1);
   };
@@ -459,7 +486,7 @@ export function markdownSource(input: {
     .filter((mention) => mention.label)
     .sort((a, b) => b.label.length - a.label.length);
   /** Text between pastes: mentions and private-use characters stood in for. */
-  const words = (part: string) => {
+  const words = (part: string): string => {
     let out = "";
     for (let at = 0; at < part.length; ) {
       const code = part.charCodeAt(at);
@@ -492,7 +519,9 @@ export function markdownSource(input: {
   let source = "";
   let end = 0;
   for (const [start, stop] of input.blocks ?? []) {
-    if (start < end || stop > text.length || start >= stop) continue;
+    if (start < end || stop > text.length || start >= stop) {
+      continue;
+    }
     const before = words(text.slice(end, start));
     const token = stand({
       type: DOC_NODES.paste,
@@ -500,7 +529,9 @@ export function markdownSource(input: {
     });
     source += before;
     end = start;
-    if (!token) continue;
+    if (!token) {
+      continue;
+    }
     source += token;
     end = stop;
   }
@@ -510,7 +541,9 @@ export function markdownSource(input: {
 
 /** A GFM table's delimiter row: `| --- | :-: |`. */
 function isTableDelimiter(line: string): boolean {
-  if (!line.includes("|") || /^ {4}/.test(line)) return false;
+  if (!line.includes("|") || /^ {4}/.test(line)) {
+    return false;
+  }
   const cells = line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|");
   return cells.every((cell) => /^:?-+:?$/.test(cell.trim()));
 }
@@ -539,8 +572,9 @@ function literals(
         opens &&
         opens[1]![0] === fence[0] &&
         opens[1]!.length >= fence.length
-      )
+      ) {
         fence = undefined;
+      }
       continue;
     }
     if (opens) {
@@ -554,11 +588,14 @@ function literals(
         stop < lines.length &&
         lines[stop]!.trim() &&
         lines[stop]!.includes("|")
-      )
+      ) {
         stop++;
+      }
       for (let row = at; row < stop; row++) {
         const text = lines[row]!;
-        if ([...text].some((char) => isToken(char.charCodeAt(0)))) continue;
+        if ([...text].some((char) => isToken(char.charCodeAt(0)))) {
+          continue;
+        }
         lines[row] = stand({ type: DOC_NODES.text, text }) ?? text;
       }
       at = stop - 1;
@@ -574,9 +611,12 @@ function literals(
 
 /** An inline block's text, where only text may go (a code block, inline code). */
 export function standText(node: Stand): string {
-  if (node.type === DOC_NODES.paste) return String(node.attrs?.text ?? "");
-  if (node.type === DOC_NODES.mention)
+  if (node.type === DOC_NODES.paste) {
+    return String(node.attrs?.text ?? "");
+  }
+  if (node.type === DOC_NODES.mention) {
     return `@${String(node.attrs?.label ?? "")}`;
+  }
   return node.text ?? "";
 }
 
@@ -597,11 +637,15 @@ function splitTokens(text: string, stands: readonly Stand[]): DocNode[] {
       run += node.text;
       continue;
     }
-    if (run) out.push({ type: DOC_NODES.text, text: run });
+    if (run) {
+      out.push({ type: DOC_NODES.text, text: run });
+    }
     run = "";
     out.push(JSON.parse(JSON.stringify(node)) as DocNode);
   }
-  if (run) out.push({ type: DOC_NODES.text, text: run });
+  if (run) {
+    out.push({ type: DOC_NODES.text, text: run });
+  }
   return out;
 }
 
@@ -615,8 +659,12 @@ function withMarks(node: DocNode, marks: Mark[] | undefined): DocNode {
 function cleanAttrs(node: DocNode): Record<string, unknown> | undefined {
   const attrs: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(node.attrs ?? {})) {
-    if (value === null || value === undefined) continue;
-    if (key === "textAlign") continue;
+    if (value === null || value === undefined) {
+      continue;
+    }
+    if (key === "textAlign") {
+      continue;
+    }
     attrs[key] = value;
   }
   return Object.keys(attrs).length ? attrs : undefined;
@@ -644,7 +692,7 @@ function restoreInline(nodes: DocNode[], stands: readonly Stand[]): DocNode[] {
     if (node.type === DOC_NODES.text) {
       const code = marks?.some((mark) => mark.type === RICH_MARKS.code);
       const text = node.text ?? "";
-      if (code)
+      if (code) {
         return [
           withMarks(
             {
@@ -662,10 +710,12 @@ function restoreInline(nodes: DocNode[], stands: readonly Stand[]): DocNode[] {
             marks,
           ),
         ];
+      }
       return splitTokens(text, stands).map((part) => withMarks(part, marks));
     }
-    if (node.type === RICH_NODES.hardBreak)
+    if (node.type === RICH_NODES.hardBreak) {
       return [{ type: RICH_NODES.hardBreak }];
+    }
     // An image or anything else inline the editor does not have: its text.
     const alt = String(node.attrs?.alt ?? node.attrs?.src ?? textOf(node));
     return alt ? [{ type: DOC_NODES.text, text: alt }] : [];
@@ -686,8 +736,12 @@ function splitLines(content: DocNode[]): DocNode[][] {
     }
     const parts = node.text.split("\n");
     parts.forEach((part, index) => {
-      if (index > 0) lines.push([]);
-      if (part) lines.at(-1)!.push({ ...node, text: part });
+      if (index > 0) {
+        lines.push([]);
+      }
+      if (part) {
+        lines.at(-1)!.push({ ...node, text: part });
+      }
     });
   }
   return lines.map((line) => trimLine(line));
@@ -699,14 +753,20 @@ function trimLine(line: DocNode[]): DocNode[] {
   const first = out[0];
   if (first?.type === DOC_NODES.text) {
     const text = (first.text ?? "").replace(/^[ \t]+/, "");
-    if (text) out[0] = { ...first, text };
-    else out.shift();
+    if (text) {
+      out[0] = { ...first, text };
+    } else {
+      out.shift();
+    }
   }
   const last = out.at(-1);
   if (last?.type === DOC_NODES.text) {
     const text = (last.text ?? "").replace(/[ \t]+$/, "");
-    if (text) out[out.length - 1] = { ...last, text };
-    else out.pop();
+    if (text) {
+      out[out.length - 1] = { ...last, text };
+    } else {
+      out.pop();
+    }
   }
   return out;
 }
@@ -777,14 +837,18 @@ function restoreBlocks(nodes: DocNode[], stands: readonly Stand[]): DocNode[] {
             node.type === RICH_NODES.taskItem ||
             node.type === RICH_NODES.blockquote) &&
           !content.length
-        )
+        ) {
           content = [{ type: DOC_NODES.paragraph }];
+        }
         const out: DocNode = { type: node.type };
-        if (node.type === RICH_NODES.taskItem)
+        if (node.type === RICH_NODES.taskItem) {
           out.attrs = { checked: !!attrs?.checked };
-        else if (node.type === RICH_NODES.orderedList)
+        } else if (node.type === RICH_NODES.orderedList) {
           out.attrs = { start: Number(attrs?.start ?? 1) };
-        if (content.length) out.content = content;
+        }
+        if (content.length) {
+          out.content = content;
+        }
         return [out];
       }
     }
@@ -809,14 +873,17 @@ function comparable(doc: DocNode): unknown {
   const inline = (nodes: DocNode[]): unknown[] =>
     merge(
       nodes.flatMap((node): DocNode[] => {
-        if (node.type === DOC_NODES.mention)
+        if (node.type === DOC_NODES.mention) {
           return [
             {
               type: DOC_NODES.text,
               text: `@${String(node.attrs?.label ?? "")}`,
             },
           ];
-        if (node.type === DOC_NODES.file) return [];
+        }
+        if (node.type === DOC_NODES.file) {
+          return [];
+        }
         return [node];
       }),
     ).map((node) =>

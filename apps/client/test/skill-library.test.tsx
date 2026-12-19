@@ -202,8 +202,9 @@ test("a skill's dialog ticks the agents and saves the whole list, says why one c
     const said = app.layout(`role:dialog >> text:${name} >> nth=0`)!;
     return Math.abs(box.y + box.height / 2 - (said.y + said.height / 2));
   };
-  for (const name of ["Ada", "Lin", "Bob", "Rex", "Zoe"])
+  for (const name of ["Ada", "Lin", "Bob", "Rex", "Zoe"]) {
     expect(beside(name)).toBeLessThan(4);
+  }
   const texts = app.texts();
   expect(texts.lastIndexOf("No skills folder for this runtime")).toBe(
     texts.lastIndexOf("Rex") + 1,
@@ -877,12 +878,13 @@ test("Bring in asks first who gets it: those that already read it stand ticked a
     "On another machine",
     "Bring in",
   ]);
-  for (const name of ["Ada", "Lin", "Bob"])
+  for (const name of ["Ada", "Lin", "Bob"]) {
     expect(app.accessibility(`role:menu >> label:${name}`)).toMatchObject({
       checked: "true",
       disabled: true,
       description: reads,
     });
+  }
   await app.press("role:menu >> label:Bring in");
   await app.waitUntil(() =>
     called(
@@ -1225,8 +1227,9 @@ test("says the same in Chinese", async () => {
     "全部 Agent",
     "发现",
     "添加",
-  ])
+  ]) {
     expect(app.texts()).toContain(text);
+  }
   // Who is ticked is the chips' own light here too.
   expect(lit(app, "id:skill-chip-s-deploy-ada")).toBe(true);
   expect(lit(app, "id:skill-chip-s-deploy-bob")).toBe(true);
@@ -1250,8 +1253,9 @@ test("says the same in Chinese", async () => {
     "这种运行方式没有技能文件夹",
     "在另一台机器上",
     "勾上的智能体的新会话会读到它，已经打开的会话不会",
-  ])
+  ]) {
     expect(app.texts()).toContain(text);
+  }
   await app.press("label:关闭");
   await app.waitUntil(() => app.count("role:dialog") === 0);
   // The rest of how a placement stands.
@@ -1260,8 +1264,9 @@ test("says the same in Chinese", async () => {
     "出错",
     "文件夹不见了",
     "它的文件夹已经不在资源库里了。重新添加，或在这里移除",
-  ])
+  ]) {
     expect(app.texts()).toContain(text);
+  }
   await app.press("label:关闭");
   await app.waitUntil(() => app.count("role:dialog") === 0);
   await openSkill(app, "release-notes", "放在哪里");

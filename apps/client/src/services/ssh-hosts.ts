@@ -43,7 +43,7 @@ export function useSshPrompt(): () => SshCredentialPrompt | undefined {
 export type SshTone = "green" | "warning" | "red";
 
 /** What a row says of an SSH host's connection, and what its button does. */
-interface SshStatus {
+export interface SshStatus {
   /** The status word; nothing while the host is simply not connected (orca draws none). */
   word: string | undefined;
   tone: SshTone | undefined;
@@ -177,9 +177,11 @@ export function useSshSaid(
   let stood = host();
   effect(() => {
     const now = host();
-    if (!underway()) stood = now;
+    if (!underway()) {
+      stood = now;
+    }
   });
-  const saying = () => underway() && shown();
+  const saying = (): boolean => underway() && shown();
   return { host: () => (underway() && !shown() ? stood : host()), saying };
 }
 
@@ -228,23 +230,28 @@ function sshStageLine(
  */
 export function sshConnectionNotes(host: SshHostView): string[] {
   const now = host.connection;
-  if (!now) return [];
+  if (!now) {
+    return [];
+  }
   const out: string[] = [];
   if (now.status === "deploying" || now.status === "connecting") {
-    if (now.stage !== null) out.push(sshStageLine(now.stage, host.name)!);
+    if (now.stage !== null) {
+      out.push(sshStageLine(now.stage, host.name)!);
+    }
     out.push(uiText("sshStageNote", { name: host.name }));
   }
-  if (now.status === "reconnecting")
+  if (now.status === "reconnecting") {
     out.push(
       sshNeverUp(host)
         ? uiText("sshFirstTryNote", { n: now.attempts })
         : uiText("sshConnectingNote"),
     );
+  }
   return out;
 }
 
 /** Whether an SSH host's standing connection is up. */
-export const sshUp = (host: SshHostView) =>
+export const sshUp = (host: SshHostView): boolean =>
   host.connection?.status === "connected";
 
 /** How the remote program stands on a connected host, as a row says of it. */
@@ -263,7 +270,9 @@ interface SshProgramNote {
  */
 export function sshProgram(host: SshHostView): SshProgramNote | undefined {
   const program = host.connection?.program;
-  if (!program || program.status === "running") return undefined;
+  if (!program || program.status === "running") {
+    return undefined;
+  }
   return program.status === "failed"
     ? {
         tone: "warning",
@@ -276,7 +285,9 @@ export function sshProgram(host: SshHostView): SshProgramNote | undefined {
 /** What the picker says under a connected host's name of its remote program; nothing when it runs. */
 export function sshProgramDetail(host: SshHostView): string | undefined {
   const program = host.connection?.program;
-  if (!program || program.status === "running") return undefined;
+  if (!program || program.status === "running") {
+    return undefined;
+  }
   return program.status === "failed"
     ? uiText("sshProgramFailedShort")
     : uiText("sshProgramUpdateShort");
@@ -299,15 +310,21 @@ interface SshTarget {
  */
 export function parseSshTarget(raw: string): SshTarget | null {
   const input = raw.trim();
-  if (input === "") return null;
+  if (input === "") {
+    return null;
+  }
   let rest = input;
   let username: string | undefined;
   if (/^ssh:\/\//i.test(input)) {
     try {
       const url = new URL(input);
-      if (url.protocol !== "ssh:" || !url.hostname) return null;
+      if (url.protocol !== "ssh:" || !url.hostname) {
+        return null;
+      }
       const port = url.port === "" ? undefined : Number(url.port);
-      if (port !== undefined && !Number.isInteger(port)) return null;
+      if (port !== undefined && !Number.isInteger(port)) {
+        return null;
+      }
       return {
         host: url.hostname.replace(/^\[|\]$/g, ""),
         ...(url.username === ""
@@ -325,10 +342,14 @@ export function parseSshTarget(raw: string): SshTarget | null {
     rest = rest.slice(at + 1).trim();
   }
   const match = rest.match(/^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/);
-  if (match === null) return null;
+  if (match === null) {
+    return null;
+  }
   const host = match[1]!.replace(/^\[|\]$/g, "");
   const port = match[2] === undefined ? undefined : Number(match[2]);
-  if (port !== undefined && !(port >= 1 && port <= 65535)) return null;
+  if (port !== undefined && !(port >= 1 && port <= 65535)) {
+    return null;
+  }
   return {
     host,
     ...(username === undefined || username === "" ? {} : { username }),
@@ -362,12 +383,13 @@ function sshTestStatus(host: SshHostView): {
   at: number | undefined;
 } {
   const test = host.lastTest;
-  if (test === null)
+  if (test === null) {
     return {
       label: localizedText("Not tested", "未测试"),
       tone: "untested",
       at: undefined,
     };
+  }
   return test.ok
     ? { label: localizedText("Connected", "已连接"), tone: "ok", at: test.at }
     : {

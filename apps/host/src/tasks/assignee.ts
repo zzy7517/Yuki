@@ -53,43 +53,52 @@ export function resolveAssignee(
   scope?: AssigneeScope,
 ): string | undefined {
   const wanted = assignee?.trim() ?? "";
-  if (wanted === "") return undefined;
+  if (wanted === "") {
+    return undefined;
+  }
 
   const all = agents.list();
   const scoped = scope?.memberIds !== undefined;
   const eligible = scoped ? all.filter((a) => scope.memberIds!.has(a.id)) : all;
 
   const listedEligible = (): string => {
-    if (eligible.length === 0)
+    if (eligible.length === 0) {
       return scoped
         ? `group "${scope.conversationName ?? ""}" has no eligible members`
         : "there are no agents";
+    }
     return scoped
       ? `the group's eligible members are: ${formatAgents(eligible)}`
       : `the agents are: ${formatAgents(eligible)}`;
   };
 
   const checkScope = (agent: { id: string; name: string }): string => {
-    if (scoped && !scope.memberIds!.has(agent.id))
+    if (scoped && !scope.memberIds!.has(agent.id)) {
       throw new Error(
         `agent "${agent.name}" (${agent.id}) is not a member of group "${scope.conversationName ?? ""}"; ${listedEligible()}`,
       );
+    }
     return agent.id;
   };
 
   const byId = agents.get(wanted);
-  if (byId !== undefined) return checkScope(byId);
+  if (byId !== undefined) {
+    return checkScope(byId);
+  }
 
   let named = eligible.filter((a) => a.name.trim() === wanted);
   if (named.length === 0) {
     const folded = wanted.toLowerCase();
     named = eligible.filter((a) => a.name.trim().toLowerCase() === folded);
   }
-  if (named.length === 1) return named[0]!.id;
-  if (named.length > 1)
+  if (named.length === 1) {
+    return named[0]!.id;
+  }
+  if (named.length > 1) {
     throw new Error(
       `more than one agent is called "${wanted}"; name the assignee by id: ${named.map((a) => a.id).join(", ")}`,
     );
+  }
 
   if (scoped) {
     let outside = all.filter((a) => a.name.trim() === wanted);
@@ -97,11 +106,14 @@ export function resolveAssignee(
       const folded = wanted.toLowerCase();
       outside = all.filter((a) => a.name.trim().toLowerCase() === folded);
     }
-    if (outside.length === 1) return checkScope(outside[0]!);
-    if (outside.length > 1)
+    if (outside.length === 1) {
+      return checkScope(outside[0]!);
+    }
+    if (outside.length > 1) {
       throw new Error(
         `agent "${wanted}" is not a member of group "${scope.conversationName ?? ""}"; ${listedEligible()}`,
       );
+    }
   }
 
   throw new Error(

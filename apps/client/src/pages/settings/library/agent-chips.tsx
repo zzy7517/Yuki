@@ -33,10 +33,10 @@ export function AgentChip(props: {
   why?: string | undefined;
   testID?: string | undefined;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
-  const blocked = () => props.why !== undefined;
+  const blocked = (): boolean => props.why !== undefined;
   const press = createPressable({
     label: () => (blocked() ? `${props.label}: ${props.why}` : props.label),
     disabled: blocked,
@@ -104,17 +104,22 @@ export function AgentChips(props: {
   id?: ((agent: string) => string) | undefined;
   onChange: (ticked: string[]) => void;
 }): JSX.Element {
-  const ticked = () => new Set(props.ticked);
+  const ticked = (): Set<string> => new Set(props.ticked);
   /** Those that can be ticked: "All" gives it to them, and to nobody who cannot. */
-  const able = () =>
+  const able = (): ChipAgent[] =>
     props.agents.filter((agent) => props.blocked?.(agent.id) === undefined);
-  const everyone = () =>
+  const everyone = (): boolean =>
     able().length > 0 && able().every((agent) => ticked().has(agent.id));
-  const toggle = (id: string) => {
-    if (props.disabled) return;
+  const toggle = (id: string): void => {
+    if (props.disabled) {
+      return;
+    }
     const now = ticked();
-    if (now.has(id)) now.delete(id);
-    else now.add(id);
+    if (now.has(id)) {
+      now.delete(id);
+    } else {
+      now.add(id);
+    }
     props.onChange([...now]);
   };
   return (

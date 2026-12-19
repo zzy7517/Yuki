@@ -32,7 +32,9 @@ const SAMPLES = 3;
  */
 const needsDiscard = (view: WorkspaceView): boolean => {
   const facts = view.facts;
-  if (facts === null || facts.state !== "present") return false;
+  if (facts === null || facts.state !== "present") {
+    return false;
+  }
   const changes = facts.changes;
   return (
     changes === null ||
@@ -68,18 +70,21 @@ export function WorkspaceRemoveDialog(props: {
   const protectedIgnored = (): boolean =>
     host.section<WorkspaceCleanupSettings>("workspaces", "settings")
       ?.keepIgnoredFiles !== false;
-  const withWork = () => views().some(needsDiscard);
-  const dead = () => views().some(isDead);
-  const losing = () => views().filter(atRiskOf);
-  const files = () =>
+  const withWork = (): boolean => views().some(needsDiscard);
+  const dead = (): boolean => views().some(isDead);
+  const losing = (): WorkspaceView[] => views().filter(atRiskOf);
+  const files = (): string[] =>
     [
       ...new Set(
         losing().flatMap((view) => view.facts?.atRisk?.samplePaths ?? []),
       ),
     ].slice(0, SAMPLES);
-  const branch = () => views().some((view) => view.kind === "task");
-  async function remove() {
-    if (busy()) return;
+  const branch = (): boolean =>
+    views().some((view): boolean => view.kind === "task");
+  async function remove(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     problem.set(undefined);
     const result = await host.action(() =>
@@ -92,7 +97,9 @@ export function WorkspaceRemoveDialog(props: {
     );
     busy.set(false);
     // A call that failed says why in the banner; one that answered says of each what it did.
-    if (result === undefined) return;
+    if (result === undefined) {
+      return;
+    }
     const failed = result.rows.find((row) => row.outcome === "failed");
     const kept = result.rows.find((row) => row.outcome === "kept");
     if (failed !== undefined) {

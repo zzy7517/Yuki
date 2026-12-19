@@ -112,8 +112,9 @@ describe("a comment entry", () => {
     expect(answerable("steer", ["grace"])).toBe(false);
     expect(answerable("steer", ["grace", "ada"])).toBe(true);
     // A note is handed to nobody, the executor included.
-    for (const delivery of ["steer", "queue", "restart", "record"] as const)
+    for (const delivery of ["steer", "queue", "restart", "record"] as const) {
       expect(answerable(delivery, [])).toBe(delivery !== "record");
+    }
     expect(answerable("record", ["ada"])).toBe(false);
   });
 });

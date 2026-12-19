@@ -29,7 +29,7 @@ export function hostQuestions(session: Session): {
   } | null = null;
   const wrapped = new Proxy(session, {
     get(target, prop, receiver) {
-      if (prop === "answerQuestion")
+      if (prop === "answerQuestion") {
         return async (requestId: string, answer: UserQuestionAnswer) => {
           if (pending?.requestId !== requestId)
             return {
@@ -56,7 +56,8 @@ export function hostQuestions(session: Session): {
             },
           };
         };
-      if (prop === "records")
+      }
+      if (prop === "records") {
         return () => {
           const rows = target.records();
           if (pending === null) return rows;
@@ -78,7 +79,8 @@ export function hostQuestions(session: Session): {
             },
           ];
         };
-      if (prop === "events")
+      }
+      if (prop === "events") {
         return (
           observer: (event: Event) => void,
           options?: Parameters<Session["events"]>[1],
@@ -90,6 +92,7 @@ export function hostQuestions(session: Session): {
             off();
           };
         };
+      }
       const value = Reflect.get(target, prop, receiver);
       return typeof value === "function"
         ? (value as (...args: unknown[]) => unknown).bind(target)
@@ -110,7 +113,9 @@ export function hostQuestions(session: Session): {
           seq: 1,
           receivedAt: Date.now(),
         } as Event;
-        for (const observer of observers) observer(event);
+        for (const observer of observers) {
+          observer(event);
+        }
       }),
   };
 }

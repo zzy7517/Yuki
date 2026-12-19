@@ -26,7 +26,7 @@ const REVEAL_STAGGER_MS = 40;
  * nothing in its place, not a flash of grey. Its region keeps it at least `motion.minShown`
  * (500 ms) with `settled` (pending.ts).
  */
-export function Revealed(props: { children: JSX.Element }) {
+export function Revealed(props: { children: JSX.Element }): JSX.Element {
   const shown = shownWhile(() => true);
   return <If when={shown()}>{props.children}</If>;
 }
@@ -40,7 +40,7 @@ export function SkeletonReveal(props: {
   index?: number;
   style?: ViewStyle;
   children: JSX.Element;
-}) {
+}): JSX.Element {
   const reduced = reduceMotion();
   const playing = signal(!reduced);
   const fade = createMotion({ initial: reduced ? undefined : { opacity: 0 } });
@@ -71,7 +71,7 @@ export function SkeletonBar(props: {
   height: number;
   borderless?: boolean;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const c = colors();
   const sweep = createMotion();
   effect(() => {
@@ -121,7 +121,10 @@ export function SkeletonBar(props: {
 }
 
 /** Loading · list: 36pt rows of a glyph, a title bar and a trailing bar. */
-export function ListSkeleton(props: { label: string; style?: ViewStyle }) {
+export function ListSkeleton(props: {
+  label: string;
+  style?: ViewStyle;
+}): JSX.Element {
   return (
     <Revealed>
       <View
@@ -158,7 +161,10 @@ export function ListSkeleton(props: { label: string; style?: ViewStyle }) {
 }
 
 /** Loading · detail: a title bar, a meta bar and five lines of text. */
-export function DetailSkeleton(props: { label: string; style?: ViewStyle }) {
+export function DetailSkeleton(props: {
+  label: string;
+  style?: ViewStyle;
+}): JSX.Element {
   return (
     <Revealed>
       <View
@@ -180,7 +186,10 @@ export function DetailSkeleton(props: { label: string; style?: ViewStyle }) {
 }
 
 /** Loading · compact inline preview: three short bars, delayed by `motion.reveal`. */
-export function CompactSkeleton(props: { label: string; style?: ViewStyle }) {
+export function CompactSkeleton(props: {
+  label: string;
+  style?: ViewStyle;
+}): JSX.Element {
   return (
     <Revealed>
       <View
@@ -197,7 +206,7 @@ export function CompactSkeleton(props: { label: string; style?: ViewStyle }) {
   );
 }
 
-function MessageBars(props: { width: number }) {
+function MessageBars(props: { width: number }): JSX.Element {
   return (
     <View style={{ gap: space[8] }}>
       <View style={{ ...row, gap: space[8] }}>
@@ -211,7 +220,10 @@ function MessageBars(props: { width: number }) {
 }
 
 /** Loading · messages: two messages around a reply bubble. */
-export function MessagesSkeleton(props: { label: string; style?: ViewStyle }) {
+export function MessagesSkeleton(props: {
+  label: string;
+  style?: ViewStyle;
+}): JSX.Element {
   return (
     <Revealed>
       <View

@@ -209,7 +209,9 @@ describe("an address", () => {
       try {
         parseAddress(address, base, given);
       } catch (error) {
-        if (error instanceof Refusal) return error.problem;
+        if (error instanceof Refusal) {
+          return error.problem;
+        }
         throw error;
       }
       throw new Error(`${address} was taken for an address`);
@@ -226,22 +228,24 @@ describe("an address", () => {
       "fd::3",
       "file::/x",
       "git::x",
-    ])
+    ]) {
       expect(why(address), address).toMatchObject({
         code: "gitAddress",
         params: { detail: expect.stringMatching(/transports?|runs a command/) },
       });
+    }
     // A password, in either way of writing one.
     for (const address of [
       "https://user:secret@github.com/o/r",
       "ssh://user:secret@github.com/o/r",
       "https://user:secret@github.com/o/r/tree/main/x",
       "user:secret@github.com:o/r",
-    ])
+    ]) {
       expect(why(address), address).toMatchObject({
         code: "gitAddress",
         params: { detail: expect.stringContaining("password") },
       });
+    }
     expect(why("   ")).toMatchObject({
       code: "gitAddress",
       params: { detail: expect.any(String) },

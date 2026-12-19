@@ -60,7 +60,9 @@ test("a heading takes no row, so the commands start at their count", async () =>
   await app.type(search, "e");
   expect(app.count("id:palette-row:6")).toBe(1);
   expect(app.shows("id:palette-row:7")).toBe(false);
-  for (let step = 0; step < 4; step++) await app.keyboard.press("down");
+  for (let step = 0; step < 4; step++) {
+    await app.keyboard.press("down");
+  }
   expect(app.accessibility("id:palette-row:4")?.selected).toBe(true);
   await app.submit(search);
   await app.waitFor("text:ran search");

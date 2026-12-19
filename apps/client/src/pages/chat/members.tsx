@@ -79,18 +79,24 @@ export function StewardMenu(props: {
   const skin = Skin();
   const pending = signal<string | null | undefined>(undefined);
   let turn = 0;
-  const activeSteward = () =>
+  const activeSteward = (): string | null | undefined =>
     pending() !== undefined ? pending() : (props.current ?? null);
-  function choose(agentId: string | null) {
-    if (props.disabled) return;
-    if (agentId === activeSteward()) return;
+  function choose(agentId: string | null): void {
+    if (props.disabled) {
+      return;
+    }
+    if (agentId === activeSteward()) {
+      return;
+    }
     const previousAgentId = props.current;
     const switchOp = props.projectChat
       ? "switchProjectAgent"
       : props.leader
         ? "switchGlobalLeader"
         : undefined;
-    if (switchOp && (previousAgentId == null || agentId == null)) return;
+    if (switchOp && (previousAgentId == null || agentId == null)) {
+      return;
+    }
     const currentTurn = ++turn;
     pending.set(agentId);
     props.onSwitching?.(true);
@@ -109,16 +115,24 @@ export function StewardMenu(props: {
           );
     void request
       .then(() => {
-        if (turn !== currentTurn) return;
-        if (agentId) props.onChosen?.(agentId);
-        if (switchOp) pending.set(undefined);
-        else
+        if (turn !== currentTurn) {
+          return;
+        }
+        if (agentId) {
+          props.onChosen?.(agentId);
+        }
+        if (switchOp) {
+          pending.set(undefined);
+        } else {
           setTimeout(() => {
             if (turn === currentTurn) pending.set(undefined);
           }, 1500);
+        }
       })
       .catch((problem: unknown) => {
-        if (turn !== currentTurn) return;
+        if (turn !== currentTurn) {
+          return;
+        }
         pending.set(undefined);
         showToast({
           title: uiText("saveFailed"),
@@ -131,15 +145,19 @@ export function StewardMenu(props: {
         });
       })
       .finally(() => {
-        if (turn === currentTurn) props.onSwitching?.(false);
+        if (turn === currentTurn) {
+          props.onSwitching?.(false);
+        }
       });
   }
   // A chat of several picks a steward among the members it has, or none at all. A bot's one seat
   // can be handed to any agent this chat's machine allows, not only whoever sits in it now;
   // current members stay first, so the person already here is the first choice.
-  const plural = () => !props.projectChat && props.members.length > 1;
-  const choices = () => {
-    if (plural()) return props.members.map((member) => member.agentId);
+  const plural = (): boolean => !props.projectChat && props.members.length > 1;
+  const choices = (): string[] => {
+    if (plural()) {
+      return props.members.map((member) => member.agentId);
+    }
     const conversation = host
       .conversations()
       .find((entry) => entry.id === props.conversationId);
@@ -150,16 +168,22 @@ export function StewardMenu(props: {
       project && project.kind !== "agent_home" ? project.machineId : undefined;
     const seen = new Set<string>();
     const ids: string[] = [];
-    const add = (id: string) => {
-      if (seen.has(id)) return;
+    const add = (id: string): void => {
+      if (seen.has(id)) {
+        return;
+      }
       seen.add(id);
       ids.push(id);
     };
-    for (const member of props.members) add(member.agentId);
+    for (const member of props.members) {
+      add(member.agentId);
+    }
     for (const agent of host.people()) {
       // In a general (`agent_home`) chat, switching steward migrates the conversation to the
       // incoming agent's own `agent_home`, so all available agents are eligible.
-      if (!agentAllowedOnMachine(agent, machineId, host.primaryId())) continue;
+      if (!agentAllowedOnMachine(agent, machineId, host.primaryId())) {
+        continue;
+      }
       add(agent.id);
     }
     return ids;
@@ -176,29 +200,32 @@ export function StewardMenu(props: {
   });
   const hovered = signal(false);
   const open = signal(false);
-  const tone = () => (hovered() || open() ? "ink" : "muted");
-  const inComposer = () => props.appearance === "composer";
-  const machines = () => host.list<MachineView>("machines");
-  const machine = (id: string) => {
+  const tone = (): "ink" | "muted" => (hovered() || open() ? "ink" : "muted");
+  const inComposer = (): boolean => props.appearance === "composer";
+  const machines = (): MachineView[] => host.list<MachineView>("machines");
+  const machine = (id: string): MachineView | undefined => {
     const machineId = host.agent(id)?.machineId;
     return machines().find((one) =>
       machineId ? one.id === machineId : one.kind === "primary",
     );
   };
-  const offline = (id: string) => {
+  const offline = (id: string): boolean => {
     const target = machine(id);
     return inComposer() && target?.kind === "ssh" && target.status !== "online";
   };
-  const location = (id: string) => {
+  const location = (id: string): string => {
     const target = machine(id);
-    if (!inComposer() || !target || machines().length < 2) return "";
+    if (!inComposer() || !target || machines().length < 2) {
+      return "";
+    }
     const name =
       target.kind === "primary" ? uiText("sshHostThisComputer") : target.name;
     return offline(id) ? name + " · " + uiText("machineOffline") : name;
   };
   /** Who answers a chat of one, even before a steward is named: its only member. */
-  const answering = () => activeSteward() ?? props.members[0]?.agentId;
-  const answeringName = () => host.agent(answering())?.name ?? uiText("agent");
+  const answering = (): string => activeSteward() ?? props.members[0]?.agentId;
+  const answeringName = (): string =>
+    host.agent(answering())?.name ?? uiText("agent");
 
   return (
     <MenuFrame
@@ -350,12 +377,12 @@ export function InviteAgents(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const phone = () => props.layout === "phone";
-  const title = () => uiText("inviteAgents");
+  const phone = (): boolean => props.layout === "phone";
+  const title = (): string => uiText("inviteAgents");
   const selected = signal<string[]>([]);
   const saving = signal(false);
   const agentsLoad = useLoadState({ targets: () => ["agents"] });
-  const projectMachineId = () => {
+  const projectMachineId = (): string | undefined => {
     const conversation = host
       .conversations()
       .find((entry) => entry.id === props.conversationId);
@@ -366,14 +393,14 @@ export function InviteAgents(props: {
       ? project.machineId
       : undefined;
   };
-  const machines = () => host.list<MachineView>("machines");
+  const machines = (): MachineView[] => host.list<MachineView>("machines");
   const candidates = () =>
     host
       .people()
       .filter(
         (agent) => !props.members.some((member) => member.agentId === agent.id),
       );
-  const inviteIds = () => {
+  const inviteIds = (): string[] => {
     const machineId = projectMachineId();
     return selected().filter((id) => {
       const found = candidates().find((agent) => agent.id === id);
@@ -383,9 +410,11 @@ export function InviteAgents(props: {
       );
     });
   };
-  async function invite() {
+  async function invite(): Promise<void> {
     const agentIds = inviteIds();
-    if (saving() || !agentIds.length) return;
+    if (saving() || !agentIds.length) {
+      return;
+    }
     saving.set(true);
     const result = await host.action(() =>
       host.call("conversations", "invite", {
@@ -394,9 +423,11 @@ export function InviteAgents(props: {
       }),
     );
     saving.set(false);
-    if (result) props.onClose();
+    if (result) {
+      props.onClose();
+    }
   }
-  const placement = () => ({
+  const placement = (): { left: number; top: number } => ({
     left: Math.max(
       16,
       Math.min(windowSize().width / 2 + 16, windowSize().width - 400),
@@ -453,9 +484,9 @@ export function InviteAgents(props: {
         >
           <Each of={candidates()} key={(agent) => agent.id}>
             {(agent, index) => {
-              const note = () =>
+              const note = (): string | undefined =>
                 onlyOnMachineNote(agent(), projectMachineId(), machines());
-              const disabled = () => note() !== undefined;
+              const disabled = (): boolean => note() !== undefined;
               return (
                 <CheckControl
                   size={icon.md}
@@ -463,7 +494,9 @@ export function InviteAgents(props: {
                   disabled={disabled()}
                   label={agent().name}
                   onChange={(checked) => {
-                    if (disabled()) return;
+                    if (disabled()) {
+                      return;
+                    }
                     selected.update((ids) =>
                       checked
                         ? [...ids, agent().id]
@@ -584,7 +617,9 @@ export function InviteAgents(props: {
         closeOnEscape={!saving()}
         closeOnBackdropPress={!saving()}
         onOpenChange={({ open }) => {
-          if (!open && !saving()) props.onClose();
+          if (!open && !saving()) {
+            props.onClose();
+          }
         }}
       >
         <View

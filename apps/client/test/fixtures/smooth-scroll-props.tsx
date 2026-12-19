@@ -14,10 +14,11 @@ function Fixture() {
   let node: ViewRef | undefined;
   const look = async () => {
     const at = await node?.measure();
-    if (at)
+    if (at) {
       box.set(
         `box: top ${Math.round(at.pagePosition.y)} height ${Math.round(at.bounds.size.height)}`,
       );
+    }
   };
   const later = () => setTimeout(() => void look(), 50);
   later();

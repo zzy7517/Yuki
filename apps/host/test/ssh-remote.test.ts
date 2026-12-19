@@ -83,17 +83,29 @@ async function stages(
   for (;;) {
     const connection: SshConnection | undefined = lab.connection(hostId);
     const key = `${connection?.status}:${connection?.stage ?? "-"}`;
-    if (seen.at(-1) !== key) seen.push(key);
+    if (seen.at(-1) !== key) {
+      seen.push(key);
+    }
     // How the program stands is said of a connection that is up, and of no other.
-    if (connection?.program !== undefined && connection.status !== "connected")
+    if (
+      connection?.program !== undefined &&
+      connection.status !== "connected"
+    ) {
       throw new Error(
         `the connection is ${key} and already says of its program: ${JSON.stringify(connection.program)}`,
       );
-    if (connection?.status === "connected") return seen;
-    if (connection?.status === "error" || connection?.status === "auth-failed")
+    }
+    if (connection?.status === "connected") {
+      return seen;
+    }
+    if (
+      connection?.status === "error" ||
+      connection?.status === "auth-failed"
+    ) {
       throw new Error(
         `the connection ended as ${key}: ${(await lab.details(hostId)).log}`,
       );
+    }
     await sleep(5);
   }
 }
@@ -165,13 +177,14 @@ function machineWithoutNode() {
     "cp",
     "tail",
     "gzip",
-  ])
+  ]) {
     symlinkSync(
       execFileSync("sh", ["-c", `command -v ${tool}`], {
         encoding: "utf8",
       }).trim(),
       join(tools, tool),
     );
+  }
   const shell = (name: string, body: string): string => {
     const path = join(fixture, name);
     writeFileSync(
@@ -325,7 +338,9 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
         .map((one) => one.at(-1)!.replaceAll("'\\''", "'"));
       const sent = scripts.filter((one) => one.includes('cat > "$f.part"'));
       expect(sent).toHaveLength(2);
-      for (const one of sent) expect(one).toContain("sha256sum");
+      for (const one of sent) {
+        expect(one).toContain("sha256sum");
+      }
       const start = scripts.find((one) => one.includes("'daemon'"))!;
       expect(start).toContain("trap '' HUP");
       expect(start).toContain("setsid");
@@ -531,7 +546,7 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
         join(lab.home, "srv"),
       );
       // Listing repositories is gh's there, as here: with none signed in, said as this machine says it.
-      if (capabilities.gh !== "ready")
+      if (capabilities.gh !== "ready") {
         expect(
           await world.call<ReposResult>("places", "repos", {
             machineId,
@@ -542,6 +557,7 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
           reason:
             capabilities.gh === "missing" ? "gh_missing" : "gh_signed_out",
         });
+      }
       // A clone runs there, its progress published here, and ends as this machine's does.
       const origin = join(lab.dir, "origin.git");
       repository(join(lab.dir, "seed"));
@@ -853,9 +869,12 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       const records: Seen[] = [];
       const closed: string[] = [];
       ssh.watch(host.machineId, (method, params) => {
-        if (method === "session.record")
+        if (method === "session.record") {
           records.push(params as unknown as Seen);
-        if (method === "session.closed") closed.push(String(params.sessionId));
+        }
+        if (method === "session.closed") {
+          closed.push(String(params.sessionId));
+        }
       });
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
@@ -1000,8 +1019,9 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       // The session is read on from where the host left off, to the end of its turn.
       const records: Seen[] = [];
       ssh.watch(host.machineId, (method, params) => {
-        if (method === "session.record")
+        if (method === "session.record") {
           records.push(params as unknown as Seen);
+        }
       });
       await again.attach(sessionId);
       await until(
@@ -1403,8 +1423,9 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       const ssh = world.host.ssh;
       const records: Seen[] = [];
       ssh.watch(host.machineId, (method, params) => {
-        if (method === "session.record")
+        if (method === "session.record") {
           records.push(params as unknown as Seen);
+        }
       });
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
@@ -1479,8 +1500,9 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
       const ssh = world.host.ssh;
       const records: Seen[] = [];
       ssh.watch(host.machineId, (method, params) => {
-        if (method === "session.record")
+        if (method === "session.record") {
           records.push(params as unknown as Seen);
+        }
       });
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
@@ -1730,10 +1752,13 @@ describe("the remote program on an SSH host", { timeout: 120_000 }, () => {
         .map((one) => String(one).padStart(2, "0"))
         .join(":");
       expect(log).not.toBe("");
-      for (const line of log.split("\n"))
+      for (const line of log.split("\n")) {
         expect(line.startsWith(`${here} `)).toBe(true);
+      }
       // Not UTC's, where this computer's clock is not on UTC.
-      if (here !== "10:32:03") expect(log.includes("10:32:03 ")).toBe(false);
+      if (here !== "10:32:03") {
+        expect(log.includes("10:32:03 ")).toBe(false);
+      }
     } finally {
       await lab.close();
     }

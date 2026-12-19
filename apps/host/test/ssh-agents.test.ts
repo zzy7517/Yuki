@@ -138,9 +138,12 @@ const goneFrom = async (
     const one = (await sessionsOf(world, hostId)).find(
       (it) => it.sessionId === native,
     );
-    if (one === undefined || !one.live) return;
-    if (Date.now() > end)
+    if (one === undefined || !one.live) {
+      return;
+    }
+    if (Date.now() > end) {
       throw new Error(`the session ${native} is live on the machine still`);
+    }
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
 };
@@ -177,7 +180,7 @@ const longTurns = (
   for (const args of [
     ["add", "."],
     ["commit", "--quiet", "-m", "Knobs"],
-  ])
+  ]) {
     execFileSync("git", [
       "-C",
       repo,
@@ -187,6 +190,7 @@ const longTurns = (
       "user.email=tests@example.invalid",
       ...args,
     ]);
+  }
 };
 
 /** The lab's fake `claude` on the "host's" PATH: through oar's own Claude adapter, which keeps a session's id when the conversation is resumed. */
@@ -740,8 +744,9 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
         record: { body?: { native?: Record<string, unknown> } };
       }[] = [];
       ssh.watch(host.machineId, (method, params) => {
-        if (method === "session.record")
+        if (method === "session.record") {
           said.push(params as (typeof said)[number]);
+        }
       });
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");
@@ -1727,7 +1732,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
       for (const args of [
         ["add", "."],
         ["commit", "--quiet", "-m", "Lockfile"],
-      ])
+      ]) {
         execFileSync("git", [
           "-C",
           repo,
@@ -1737,6 +1742,7 @@ describe("agents and tasks on an SSH machine", { timeout: 180_000 }, () => {
           "user.email=tests@example.invalid",
           ...args,
         ]);
+      }
       const { host } = await lab.lab();
       await lab.connect(host.id);
       await lab.standing(host.id, "connected");

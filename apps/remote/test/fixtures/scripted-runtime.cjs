@@ -47,10 +47,14 @@ class LineReader {
     this.#buffer += this.#decoder.write(chunk);
     for (;;) {
       const cut = this.#buffer.indexOf("\n");
-      if (cut === -1) break;
+      if (cut === -1) {
+        break;
+      }
       const line = this.#buffer.slice(0, cut).replace(/\r$/, "");
       this.#buffer = this.#buffer.slice(cut + 1);
-      if (line.trim() !== "") this.onLine(line);
+      if (line.trim() !== "") {
+        this.onLine(line);
+      }
     }
   }
 }
@@ -61,22 +65,25 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
   const cli = join(dirname(__filename), "scripted-cli.mjs");
 
   const session = async (installation, sessionOptions, context) => {
-    if (installation.via !== "executable")
+    if (installation.via !== "executable") {
       throw new Error("the scripted runtime needs an executable installation");
+    }
     if (
       sessionOptions.effort !== undefined &&
       !["low", "high"].includes(sessionOptions.effort)
-    )
+    ) {
       throw new UnsupportedOptionError(
         "effort",
         `the scripted runtime has no effort ${sessionOptions.effort}`,
       );
+    }
     for (const server of sessionOptions.mcpServers ?? []) {
-      if (server.type === "http")
+      if (server.type === "http") {
         throw new UnsupportedOptionError(
           "mcpServers",
           "the scripted runtime takes stdio MCP servers only",
         );
+      }
     }
     const kernel = createSessionKernel();
     kernel.opened(context ?? { requested: "auto", placement: "isolated" });
@@ -100,8 +107,9 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
         target === null ||
         target.stdin === null ||
         target.stdin.writableEnded
-      )
+      ) {
         return;
+      }
       target.stdin.write(`${JSON.stringify(message)}\n`);
     };
 
@@ -110,7 +118,7 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
       const { spawn } = require("node:child_process");
       const spawned = spawn(process.execPath, [cli], {
         cwd: sessionOptions.cwd,
-        env: { ...process.env, ...(sessionOptions.env ?? {}) },
+        env: { ...process.env, ...sessionOptions.env },
         detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -137,12 +145,13 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
       spawned.stdout.on("error", () => undefined);
       spawned.on("exit", (code, signal) => {
         const reason = signal === null ? undefined : `killed by ${signal}`;
-        if (stderr.trim() !== "")
+        if (stderr.trim() !== "") {
           kernel.frame({
             type: "scripted/stderr",
             native: { stderr: stderr.slice(-2000) },
             events: [],
           });
+        }
         // One exit record, whether or not anyone asked for it (the kernel answers an open dispose).
         kernel.processExited(code, reason);
         exited.resolve({ code, reason });
@@ -151,7 +160,9 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
     };
 
     const native = (message) => {
-      for (const hook of [...readyHooks]) hook(message);
+      for (const hook of [...readyHooks]) {
+        hook(message);
+      }
       const kind = String(message.n ?? "unknown");
       switch (kind) {
         case "ready":
@@ -283,14 +294,16 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
           child === null ||
           child.exitCode !== null ||
           child.signalCode !== null
-        )
+        ) {
           return {
             kind: "rejected",
             code: "runtime_exited",
             reason: "the scripted runtime exited",
           };
-        if (active !== null || held.length > 0)
+        }
+        if (active !== null || held.length > 0) {
           return { kind: "rejected", code: "busy", reason: "busy" };
+        }
         active = request;
         write({
           type: "prompt",
@@ -303,31 +316,32 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
       });
 
     const drain = async () => {
-      if (disposed || active !== null || kernel.unreachable() !== null) return;
+      if (disposed || active !== null || kernel.unreachable() !== null) {
+        return;
+      }
       const next = held.shift();
-      if (next === undefined) return;
+      if (next === undefined) {
+        return;
+      }
       await begin(next.input, { carries: [next.inputId] });
     };
 
     const sealed = sealSession({
       id: kernel.sessionId,
       capabilities,
-      prompt: async (input, inputOptions) =>
-        begin(input, { ...(inputOptions ?? {}) }),
+      prompt: async (input, inputOptions) => begin(input, { ...inputOptions }),
       steer: async (input, inputOptions) =>
-        kernel.control(
-          { kind: "steer", input, ...(inputOptions ?? {}) },
-          () => {
-            if (active === null)
-              return {
-                kind: "rejected",
-                code: "no_active_turn",
-                reason: "not_steerable: no active turn",
-              };
-            write({ type: "steer", text: input });
-            return { kind: "accepted" };
-          },
-        ),
+        kernel.control({ kind: "steer", input, ...inputOptions }, () => {
+          if (active === null) {
+            return {
+              kind: "rejected",
+              code: "no_active_turn",
+              reason: "not_steerable: no active turn",
+            };
+          }
+          write({ type: "steer", text: input });
+          return { kind: "accepted" };
+        }),
       queue: async (input, inputOptions) => {
         const inputId = inputOptions?.inputId ?? globalThis.crypto.randomUUID();
         const result = await kernel.control(
@@ -342,12 +356,13 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
       },
       abort: async () =>
         kernel.control({ kind: "abort" }, () => {
-          if (active === null)
+          if (active === null) {
             return {
               kind: "rejected",
               code: "no_active_turn",
               reason: "no active turn",
             };
+          }
           write({ type: "abort" });
           return { kind: "accepted" };
         }),
@@ -360,8 +375,9 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
           held.length = 0;
           await stop();
           // The child's exit was recorded by its exit handler, answering this request with `exited`.
-          if (kernel.unreachable()?.code !== "runtime_exited")
+          if (kernel.unreachable()?.code !== "runtime_exited") {
             kernel.respond(request.id, { kind: "accepted" });
+          }
         });
       },
     });
@@ -373,11 +389,14 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
         target === null ||
         target.exitCode !== null ||
         target.signalCode !== null
-      )
+      ) {
         return;
+      }
       const pid = target.pid;
       const signal = (name) => {
-        if (pid === undefined) return;
+        if (pid === undefined) {
+          return;
+        }
         try {
           process.kill(-pid, name);
         } catch {
@@ -392,14 +411,18 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
           setTimeout(() => resolve(null), KILL_GRACE_MS).unref(),
         ),
       ]);
-      if (gone === null) signal("SIGKILL");
+      if (gone === null) {
+        signal("SIGKILL");
+      }
       await exited.promise;
     };
 
     // Opened once the child said it is ready (a real adapter waits for its own handshake).
     const ready = Promise.withResolvers();
     const onReady = (message) => {
-      if (message.n === "ready") ready.resolve();
+      if (message.n === "ready") {
+        ready.resolve();
+      }
     };
     readyHooks.push(onReady);
     try {
@@ -411,10 +434,11 @@ module.exports = async function scripted({ oar, kernel: kernelNamespace }) {
           setTimeout(() => resolve({ gone: null }), 10_000).unref(),
         ),
       ]);
-      if (first.gone !== null)
+      if (first.gone !== null) {
         throw new Error(
           `the scripted runtime exited before it was opened (code ${first.gone?.code})`,
         );
+      }
     } finally {
       readyHooks.splice(readyHooks.indexOf(onReady), 1);
     }

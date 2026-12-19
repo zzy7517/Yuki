@@ -95,11 +95,14 @@ interface SqlRow {
 
 function jsonRecord(text: string): Record<string, string> {
   const parsed: unknown = JSON.parse(text);
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     return {};
+  }
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(parsed)) {
-    if (typeof value === "string") out[key] = value;
+    if (typeof value === "string") {
+      out[key] = value;
+    }
   }
   return out;
 }
@@ -112,16 +115,20 @@ function jsonStrings(text: string): string[] {
 }
 
 function parseAuth(text: string | null): OAuthTokens | null {
-  if (text === null || text === "") return null;
+  if (text === null || text === "") {
+    return null;
+  }
   try {
     const parsed = JSON.parse(text) as Partial<OAuthTokens>;
-    if (typeof parsed.accessToken !== "string" || parsed.accessToken === "")
+    if (typeof parsed.accessToken !== "string" || parsed.accessToken === "") {
       return null;
+    }
     if (
       typeof parsed.tokenEndpoint !== "string" ||
       typeof parsed.clientId !== "string"
-    )
+    ) {
       return null;
+    }
     return {
       accessToken: parsed.accessToken,
       ...(typeof parsed.refreshToken === "string"
@@ -210,7 +217,9 @@ export function viewOf(row: McpRow): McpRowView {
 export function scrubSecrets(text: string, secrets: readonly string[]): string {
   let out = text;
   for (const secret of secrets) {
-    if (secret.length < 8) continue;
+    if (secret.length < 8) {
+      continue;
+    }
     out = out.split(secret).join("…");
   }
   return out;
@@ -219,24 +228,33 @@ export function scrubSecrets(text: string, secrets: readonly string[]): string {
 /** What a row keeps that must not be said back: its variables' and headers' values, and its tokens. */
 export function secretsOf(row: McpRow): string[] {
   const secrets: string[] = [];
-  for (const value of Object.values(row.env)) secrets.push(value);
-  for (const value of Object.values(row.headers)) secrets.push(value);
+  for (const value of Object.values(row.env)) {
+    secrets.push(value);
+  }
+  for (const value of Object.values(row.headers)) {
+    secrets.push(value);
+  }
   if (row.auth !== null) {
     secrets.push(row.auth.accessToken);
-    if (row.auth.refreshToken !== undefined)
+    if (row.auth.refreshToken !== undefined) {
       secrets.push(row.auth.refreshToken);
-    if (row.auth.clientSecret !== undefined)
+    }
+    if (row.auth.clientSecret !== undefined) {
       secrets.push(row.auth.clientSecret);
+    }
   }
   return secrets.filter((secret) => secret.length >= 8);
 }
 
 function checkName(name: string): void {
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name))
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) {
     throw new Error(
       "a server's name starts with a letter or a digit, and then only those, _ or -",
     );
-  if (RESERVED.has(name)) throw new Error(`${name} is reserved`);
+  }
+  if (RESERVED.has(name)) {
+    throw new Error(`${name} is reserved`);
+  }
 }
 
 function checkUrl(url: string): void {
@@ -246,14 +264,17 @@ function checkUrl(url: string): void {
   } catch {
     throw new Error("the URL is not one");
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("the URL must be http or https");
+  }
 }
 
 function defined<T extends object>(draft: T): Partial<T> {
   const out: Partial<T> = {};
   for (const [key, value] of Object.entries(draft)) {
-    if (value !== undefined) (out as Record<string, unknown>)[key] = value;
+    if (value !== undefined) {
+      (out as Record<string, unknown>)[key] = value;
+    }
   }
   return out;
 }
@@ -269,7 +290,9 @@ function sorted(record: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const key of Object.keys(record).sort()) {
     const value = record[key];
-    if (value !== undefined) out[key] = value;
+    if (value !== undefined) {
+      out[key] = value;
+    }
   }
   return out;
 }
@@ -281,17 +304,24 @@ function merged(
   label: string,
   creating: boolean,
 ): Record<string, string> {
-  if (sent === undefined) return creating ? {} : saved;
+  if (sent === undefined) {
+    return creating ? {} : saved;
+  }
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(sent)) {
     if (value === null) {
-      if (creating)
+      if (creating) {
         throw new Error(
           `${label} ${key} must be a string when a server is added`,
         );
+      }
       const kept = saved[key];
-      if (kept !== undefined) out[key] = kept;
-    } else out[key] = value;
+      if (kept !== undefined) {
+        out[key] = kept;
+      }
+    } else {
+      out[key] = value;
+    }
   }
   return out;
 }
@@ -301,8 +331,12 @@ export const ABOUT_MAX = 200;
 
 function aboutOf(about: string | null | undefined): string | null {
   const line = (about ?? "").replace(/\s+/g, " ").trim();
-  if (line === "") return null;
-  if (line.length <= ABOUT_MAX) return line;
+  if (line === "") {
+    return null;
+  }
+  if (line.length <= ABOUT_MAX) {
+    return line;
+  }
   const cut = line.slice(0, ABOUT_MAX);
   const at = cut.lastIndexOf(" ");
   return `${at > ABOUT_MAX / 2 ? cut.slice(0, at) : cut}…`;
@@ -352,7 +386,9 @@ export class Catalog {
 
   require(id: string): McpRow {
     const row = this.get(id);
-    if (row === undefined) throw new Error("no such MCP server");
+    if (row === undefined) {
+      throw new Error("no such MCP server");
+    }
     return row;
   }
 
@@ -386,8 +422,9 @@ export class Catalog {
   /** Values that must not be repeated in an error a session can see. */
   secretsFor(agentId: string): string[] {
     const secrets: string[] = [];
-    for (const row of this.sharedFor(agentId).concat(this.directFor(agentId)))
+    for (const row of this.sharedFor(agentId).concat(this.directFor(agentId))) {
       secrets.push(...secretsOf(row));
+    }
     return secrets.filter((secret) => secret.length >= 8);
   }
 
@@ -461,23 +498,28 @@ export class Catalog {
       "SELECT id FROM mcp_server WHERE name = ?",
       name,
     ) as { id: string } | undefined;
-    if (taken !== undefined && taken.id !== id)
+    if (taken !== undefined && taken.id !== id) {
       throw new Error(`a server named ${name} is already in the catalog`);
+    }
     const transport = draft.transport ?? (creating ? undefined : "stdio");
-    if (transport !== "stdio" && transport !== "http" && transport !== "sse")
+    if (transport !== "stdio" && transport !== "http" && transport !== "sse") {
       throw new Error("the transport is stdio, http or sse");
+    }
     const command = draft.command?.trim() || null;
     const url = draft.url?.trim() || null;
     if (transport === "stdio") {
-      if (command === null) throw new Error("a command server needs a command");
+      if (command === null) {
+        throw new Error("a command server needs a command");
+      }
     } else if (url === null) {
       throw new Error("a URL server needs a URL");
     } else {
       checkUrl(url);
     }
     const direct = draft.direct === true;
-    if (direct && transport !== "stdio")
+    if (direct && transport !== "stdio") {
       throw new Error("only a command can be started in the project directory");
+    }
     return {
       name,
       enabled: draft.enabled !== false,

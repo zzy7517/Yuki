@@ -35,7 +35,9 @@ const x = (app: App, selector: string) => app.layout(selector)?.x;
 /** Where a thing is drawn: the sidebar's column, the page's, or nowhere. */
 const where = (app: App, selector: string) => {
   const at = x(app, selector);
-  if (at === undefined) return "gone";
+  if (at === undefined) {
+    return "gone";
+  }
   return at < sidebarWidth ? "sidebar" : "page";
 };
 
@@ -231,8 +233,9 @@ test("show more keeps the chat list its room, and Settings and its own way back 
       "label:Settings",
       "text:Show less",
       "text:Design review",
-    ])
+    ]) {
       expect(app.shows(kept)).toBe(true);
+    }
     expect(room(app, height).chatList).toBeGreaterThanOrEqual(150);
     expect(room(app, height).bottom).toBeLessThanOrEqual(height);
     // Every row is there to be scrolled to, inside the room the section has.

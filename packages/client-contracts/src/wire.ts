@@ -179,7 +179,9 @@ export function fromWebSocket(
 ): WireSocket {
   socket.addEventListener("open", () => events.open());
   socket.addEventListener("message", (event) => {
-    if (typeof event.data === "string") events.message(event.data);
+    if (typeof event.data === "string") {
+      events.message(event.data);
+    }
   });
   socket.addEventListener("close", () => events.close());
   // A close always follows; closing again makes sure it does.
@@ -204,10 +206,14 @@ export function wakeOnPageEvents(
     document: PageEventSource & { visibilityState: string };
   },
 ): () => void {
-  const visible = () => {
-    if (page.document.visibilityState === "visible") wire.wake();
+  const visible = (): void => {
+    if (page.document.visibilityState === "visible") {
+      wire.wake();
+    }
   };
-  const online = () => wire.wake();
+  const online = (): void => {
+    wire.wake();
+  };
   page.document.addEventListener("visibilitychange", visible);
   page.window.addEventListener("online", online);
   return () => {
@@ -241,7 +247,9 @@ function applyState(
       version: frame.version,
     };
   }
-  if (frame.patch === undefined || previous === undefined) return undefined;
+  if (frame.patch === undefined || previous === undefined) {
+    return undefined;
+  }
   const sections: Record<string, unknown> = {};
   for (const name of Object.keys(frame.patch.revisions)) {
     sections[name] =
@@ -257,7 +265,9 @@ function applyState(
 }
 
 function isServerFrame(value: unknown): value is ServerFrame {
-  if (typeof value !== "object" || value === null) return false;
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
   const type = (value as { type?: unknown }).type;
   return (SERVER_FRAME_TYPES as readonly unknown[]).includes(type);
 }
@@ -318,17 +328,25 @@ export class Wire<Store extends WireStore = WireStore> {
 
   /** Open the connection; it keeps itself open from here on, until `close`. */
   connect(): void {
-    if (this.closed || this.socket !== undefined) return;
+    if (this.closed || this.socket !== undefined) {
+      return;
+    }
     this.greeted = false;
     const socket: WireSocket = this.openSocket({
       open: () => {
-        if (this.socket === socket) this.opened();
+        if (this.socket === socket) {
+          this.opened();
+        }
       },
       message: (text) => {
-        if (this.socket === socket) this.receive(text);
+        if (this.socket === socket) {
+          this.receive(text);
+        }
       },
       close: () => {
-        if (this.socket === socket) this.lost();
+        if (this.socket === socket) {
+          this.lost();
+        }
       },
     });
     this.socket = socket;
@@ -337,7 +355,9 @@ export class Wire<Store extends WireStore = WireStore> {
 
   /** Try again now instead of waiting out the pause. */
   retryNow(): void {
-    if (this.closed || this.socket !== undefined) return;
+    if (this.closed || this.socket !== undefined) {
+      return;
+    }
     clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
     this.retryMs = this.initialRetryMs;
@@ -350,12 +370,16 @@ export class Wire<Store extends WireStore = WireStore> {
    * ping it at once, so one that died meanwhile is found out and replaced.
    */
   wake(): void {
-    if (this.closed) return;
+    if (this.closed) {
+      return;
+    }
     if (this.socket === undefined) {
       this.retryNow();
       return;
     }
-    if (this.greeted) this.beat();
+    if (this.greeted) {
+      this.beat();
+    }
   }
 
   /** Stop for good: no more retries, and every waiting call is rejected. */
@@ -389,8 +413,9 @@ export class Wire<Store extends WireStore = WireStore> {
     options: { timeoutMs?: number } = {},
   ): Promise<T> {
     const socket = this.socket;
-    if (socket === undefined || !this.live)
+    if (socket === undefined || !this.live) {
       return Promise.reject(new WireError("disconnected", "not connected"));
+    }
     this.requests += 1;
     const requestId = `c${this.requests}`;
     const frame: CallFrame = {
@@ -429,13 +454,19 @@ export class Wire<Store extends WireStore = WireStore> {
    * returned function releases this user, once.
    */
   subscribe(target: string): () => void {
-    if (this.closed) return () => undefined;
+    if (this.closed) {
+      return () => undefined;
+    }
     const count = this.users.get(target) ?? 0;
     this.users.set(target, count + 1);
-    if (count === 0) this.send({ op: "subscribe", target });
+    if (count === 0) {
+      this.send({ op: "subscribe", target });
+    }
     let released = false;
     return () => {
-      if (released) return;
+      if (released) {
+        return;
+      }
       released = true;
       const left = (this.users.get(target) ?? 1) - 1;
       if (left > 0) {
@@ -447,7 +478,9 @@ export class Wire<Store extends WireStore = WireStore> {
       if (this.eager.has(target)) {
         this.store.setState((state) => {
           const held = state.targets[target];
-          if (held === undefined) return {};
+          if (held === undefined) {
+            return {};
+          }
           return {
             targets: { ...state.targets, [target]: { ...held, version: 0 } },
           };
@@ -469,19 +502,24 @@ export class Wire<Store extends WireStore = WireStore> {
     this.listeners.set(target, listening);
     return () => {
       listening.delete(listener);
-      if (listening.size === 0) this.listeners.delete(target);
+      if (listening.size === 0) {
+        this.listeners.delete(target);
+      }
     };
   }
 
   private send(frame: ClientFrame): void {
-    if (this.live) this.socket?.send(JSON.stringify(frame));
+    if (this.live) {
+      this.socket?.send(JSON.stringify(frame));
+    }
   }
 
   /** A fresh socket holds no subscriptions: ask again for everything somebody still reads. */
   private opened(): void {
     this.live = true;
-    for (const target of this.users.keys())
+    for (const target of this.users.keys()) {
       this.send({ op: "subscribe", target });
+    }
   }
 
   private receive(text: string): void {
@@ -494,7 +532,9 @@ export class Wire<Store extends WireStore = WireStore> {
     } catch {
       return;
     }
-    if (!isServerFrame(frame)) return;
+    if (!isServerFrame(frame)) {
+      return;
+    }
     switch (frame.type) {
       case "hello":
         this.hello(frame);
@@ -509,8 +549,9 @@ export class Wire<Store extends WireStore = WireStore> {
           }));
           return;
         }
-        for (const listener of [...(this.listeners.get(frame.target) ?? [])])
+        for (const listener of [...(this.listeners.get(frame.target) ?? [])]) {
           listener({ name: frame.name, data: frame.data });
+        }
         return;
       case "reply":
         this.reply(frame);
@@ -530,7 +571,9 @@ export class Wire<Store extends WireStore = WireStore> {
     // What somebody still reads stays on screen until its new snapshot lands.
     for (const target of this.users.keys()) {
       const previous = held[target];
-      if (previous !== undefined) targets[target] = previous;
+      if (previous !== undefined) {
+        targets[target] = previous;
+      }
     }
     for (const [target, snapshot] of Object.entries(frame.state)) {
       targets[target] = {
@@ -547,7 +590,9 @@ export class Wire<Store extends WireStore = WireStore> {
       missing: {},
       error: undefined,
     });
-    if (!this.live) this.opened();
+    if (!this.live) {
+      this.opened();
+    }
     this.heartbeat = frame.heartbeat === true;
     this.scheduleBeat();
     this.observer.hello?.();
@@ -555,13 +600,19 @@ export class Wire<Store extends WireStore = WireStore> {
 
   private state(frame: Extract<ServerFrame, { type: "state" }>): void {
     // A frame that was in flight when the last user left has nowhere to go.
-    if (!this.users.has(frame.target)) return;
+    if (!this.users.has(frame.target)) {
+      return;
+    }
     const next = applyState(this.store.getState().targets[frame.target], frame);
-    if (next === undefined) return;
+    if (next === undefined) {
+      return;
+    }
     this.store.setState((state) => {
       const targets = { ...state.targets, [frame.target]: next };
       // Keep `missing` as it was unless this target was in it, so what reads it is not redrawn.
-      if (!(frame.target in state.missing)) return { targets };
+      if (!(frame.target in state.missing)) {
+        return { targets };
+      }
       const { [frame.target]: _found, ...missing } = state.missing;
       return { targets, missing };
     });
@@ -569,11 +620,16 @@ export class Wire<Store extends WireStore = WireStore> {
 
   private reply(frame: Extract<ServerFrame, { type: "reply" }>): void {
     const waiter = this.pending.get(frame.requestId);
-    if (waiter === undefined) return;
+    if (waiter === undefined) {
+      return;
+    }
     this.pending.delete(frame.requestId);
     clearTimeout(waiter.timer);
-    if (frame.ok) waiter.resolve(frame.result as never);
-    else waiter.reject(new WireError("server", frame.error, frame.problem));
+    if (frame.ok) {
+      waiter.resolve(frame.result as never);
+    } else {
+      waiter.reject(new WireError("server", frame.error, frame.problem));
+    }
   }
 
   private rejectPending(message: string): void {
@@ -587,7 +643,9 @@ export class Wire<Store extends WireStore = WireStore> {
   private scheduleBeat(): void {
     clearTimeout(this.beatTimer);
     this.beatTimer = undefined;
-    if (!this.heartbeat) return;
+    if (!this.heartbeat) {
+      return;
+    }
     this.beatTimer = setTimeout(() => {
       this.beatTimer = undefined;
       this.beat();
@@ -597,9 +655,13 @@ export class Wire<Store extends WireStore = WireStore> {
   /** Ping, and count the connection as dropped if nothing arrives in time. */
   private beat(): void {
     const socket = this.socket;
-    if (socket === undefined || !this.heartbeat) return;
+    if (socket === undefined || !this.heartbeat) {
+      return;
+    }
     this.scheduleBeat();
-    if (this.deadline !== undefined) return;
+    if (this.deadline !== undefined) {
+      return;
+    }
     this.expect(socket);
     try {
       const frame: ClientFrame = { op: "ping" };
@@ -614,7 +676,9 @@ export class Wire<Store extends WireStore = WireStore> {
     clearTimeout(this.deadline);
     this.deadline = setTimeout(() => {
       this.deadline = undefined;
-      if (this.socket !== socket) return;
+      if (this.socket !== socket) {
+        return;
+      }
       // Stop listening to it first: a socket whose peer is gone may take long to report its close.
       this.lost();
       socket.close();
@@ -637,14 +701,19 @@ export class Wire<Store extends WireStore = WireStore> {
     this.greeted = false;
     this.rejectPending("connection closed");
     this.store.setState({ status: "reconnecting" });
-    if (this.closed) return;
+    if (this.closed) {
+      return;
+    }
     const delay = this.retryMs;
     this.retryMs = nextRetryMs(this.retryMs, this.maxRetryMs);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       this.connect();
     }, delay);
-    if (greeted) this.observer.dropped?.();
-    else this.observer.attemptFailed?.();
+    if (greeted) {
+      this.observer.dropped?.();
+    } else {
+      this.observer.attemptFailed?.();
+    }
   }
 }

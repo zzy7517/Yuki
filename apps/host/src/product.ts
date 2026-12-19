@@ -207,10 +207,11 @@ function agentFields(args: Args, whole: boolean): Partial<AgentFields> {
   const level = args.nullableString("thinkingLevel");
   const machineId = args.nullableString("machineId");
   const plugins = args.strings("plugins");
-  if (level !== undefined && level !== null && !isThinkingLevel(level))
+  if (level !== undefined && level !== null && !isThinkingLevel(level)) {
     throw new Refusal("unknown_level", `${level} is not a thinking level`, {
       level,
     });
+  }
   return {
     ...(name === undefined ? {} : { name }),
     ...(instructions === undefined ? {} : { instructions }),
@@ -246,8 +247,9 @@ const UNASKED = new Set([
 
 /** What a failed step said of itself, for the detail a page shows underneath its own sentence. */
 function detailOf(error: unknown): string {
-  if (error instanceof PlaceError)
+  if (error instanceof PlaceError) {
     return error.failure.detail ?? error.failure.code;
+  }
   return messageOf(error);
 }
 
@@ -261,7 +263,9 @@ function stepFailed(
   error: unknown,
   params: Record<string, string>,
 ): Refusal {
-  if (error instanceof Refusal && UNASKED.has(error.problem.code)) return error;
+  if (error instanceof Refusal && UNASKED.has(error.problem.code)) {
+    return error;
+  }
   return new Refusal(code, text, { ...params, detail: detailOf(error) });
 }
 
@@ -281,33 +285,39 @@ async function freshProject(
 ): Promise<{ record: ProjectRecord; existed: boolean }> {
   const name = input.name;
   const rules = await machine.rules();
-  if (!folderNameOk(name, rules))
+  if (!folderNameOk(name, rules)) {
     throw new Refusal("name_invalid", NAME_INVALID, { name });
+  }
   const parent = await machine.place<PlaceResolved>({
     op: "resolve",
     path: input.parent,
   });
-  if (!parent.exists)
+  if (!parent.exists) {
     throw new Refusal("not_found", "there is nothing at that path", {
       path: parent.path,
     });
-  if (!parent.directory)
+  }
+  if (!parent.directory) {
     throw new Refusal("not_directory", `${parent.path} is not a directory`, {
       path: parent.path,
     });
+  }
   const target = rules.join(parent.path, name);
   const known = await machine.projectAt(target);
-  if (known !== undefined) return { record: known, existed: true };
+  if (known !== undefined) {
+    return { record: known, existed: true };
+  }
   const there = await machine.place<PlaceResolved>({
     op: "resolve",
     path: target,
   });
   let made = false;
   if (there.exists) {
-    if (!there.directory)
+    if (!there.directory) {
       throw new Refusal("not_directory", `${target} is not a directory`, {
         path: target,
       });
+    }
     let entries: PlaceListing["entries"];
     try {
       entries = (
@@ -325,12 +335,13 @@ async function freshProject(
         { path: target },
       );
     }
-    if (entries.length > 0)
+    if (entries.length > 0) {
       throw new Refusal(
         "target_not_empty",
         `${name} already exists at this location and is not empty`,
         { name, path: target },
       );
+    }
   } else {
     try {
       await machine.place<PlaceRef>({
@@ -370,16 +381,21 @@ export function registerProduct(deps: ProductDeps): Product {
     deps;
   function workspaceRuntime(agentId: string, projectId: string) {
     const agent = agents.get(agentId);
-    if (!agent) throw new Refusal("unknown_agent", "Unknown agent");
+    if (!agent) {
+      throw new Refusal("unknown_agent", "Unknown agent");
+    }
     const project = projects.require(projectId);
     const machineId = agent.machineId ?? primary.id;
-    if (project.machineId !== machineId)
+    if (project.machineId !== machineId) {
       throw agentOtherMachine(agent, project.machineId);
+    }
     const runtime =
       machineId === primary.id
         ? runtimes.seats.get(agent.runtime)?.runtime
         : ssh.requireRuntimes(machineId).get(agent.runtime);
-    if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
+    if (!runtime) {
+      throw new Refusal("unknown_runtime", "Unknown runtime");
+    }
     return { runtime, cwd: projects.requirePrimary(project).path };
   }
   const agentOf = (agentId: string): AgentSnapshot | undefined =>
@@ -390,14 +406,16 @@ export function registerProduct(deps: ProductDeps): Product {
    * stop, a reply that began or ended): the frames go now. What a runtime streams is not this:
    * a session's own state is paced (`sessions`), token by token.
    */
-  const pushChats = () => {
+  const pushChats = (): void => {
     wire.pushNow("conversations");
     wire.pushNow("archivedConversations");
   };
   const moved = (conversationIds: readonly string[]): void => {
     pushChats();
     wire.pushNow("agents");
-    for (const id of conversationIds) wire.pushNow(`conversations.${id}`);
+    for (const id of conversationIds) {
+      wire.pushNow(`conversations.${id}`);
+    }
   };
   const listsMoved = (): void => {
     wire.pushNow("agents");
@@ -421,17 +439,21 @@ export function registerProduct(deps: ProductDeps): Product {
    */
   const machineNamed = (machineId?: string | null): string | null => {
     const record = machineId == null ? undefined : ssh.byMachine(machineId);
-    if (record === undefined) return null;
+    if (record === undefined) {
+      return null;
+    }
     return machineInSentence(record.label);
   };
   const attachments = new Attachments(store, {
     dir: join(deps.dataDir, "attachments"),
     // A file for an agent on an SSH machine is pushed there, under the remote program's root.
     // One that cannot be put there is named with why (`Attachments.tell`); this never throws.
-    send: async (machineId, path, bytes) => {
+    send: async (machineId, path, bytes): Promise<string | undefined> => {
       try {
         const link = ssh.linkOf(machineId);
-        if (link === undefined) return undefined;
+        if (link === undefined) {
+          return undefined;
+        }
         const remote = `"$HOME"/.yuki-remote/uploads/${shellQuote(basename(dirname(path)))}/${shellQuote(basename(path))}`;
         return await link.putFile(remote, bytes);
       } catch {
@@ -474,25 +496,31 @@ export function registerProduct(deps: ProductDeps): Product {
     changed: moved,
     machines: {
       primaryId: primary.id,
-      online: (machineId) => ssh.online(machineId),
+      online: (machineId): boolean => ssh.online(machineId),
     },
-    onReply: (reply, conversation) => deliver?.(reply, conversation),
-    onWorking: (reply, conversation) => working?.(reply, conversation),
-    onEnd: (reply) => ended?.(reply),
-    onAsks: () => wire.pushNow("inbox"),
-    onUserMessage: (conversationId, messageId) =>
+    onReply: (reply, conversation): void | undefined =>
+      deliver?.(reply, conversation),
+    onWorking: (reply, conversation): void | undefined =>
+      working?.(reply, conversation),
+    onEnd: (reply): void | undefined => ended?.(reply),
+    onAsks: (): void => {
+      wire.pushNow("inbox");
+    },
+    onUserMessage: (conversationId, messageId): void | undefined =>
       onUserMessage?.(conversationId, messageId),
     // A project's main chat made with its first message is a target of its own from then on.
-    onCreated: (conversationId) => {
+    onCreated: (conversationId): void => {
       showConversation(conversationId);
       listsMoved();
     },
     // A host that starts again takes up the requests between agents it finds open.
-    onRecover: () => collaboration.recover(),
+    onRecover: (): void => {
+      collaboration.recover();
+    },
     // A Leader's turn opens with where the tasks it sees stand (`ADR-0004`): counts only, said
-    globalLeader: () => globalLeader(),
+    globalLeader: (): GlobalLeaderView | null => globalLeader(),
     // by the role the agent has in this turn (`tasks/standing.ts`).
-    overview: (who) => {
+    overview: (who): string | undefined => {
       const led = projectsLedBy(
         {
           agentId: who.agentId,
@@ -503,7 +531,9 @@ export function registerProduct(deps: ProductDeps): Product {
         globalLeader(),
         projects.list(),
       );
-      if (led === undefined) return undefined;
+      if (led === undefined) {
+        return undefined;
+      }
       // The global Leader's door sees every project, one project on the host or twenty.
       const door = globalLeader();
       const whole =
@@ -517,8 +547,9 @@ export function registerProduct(deps: ProductDeps): Product {
     reports: {
       for: (project, agentId, chat) =>
         sharedReports.for(project, agentId, chat),
-      told: (projectId, agentId, seen) =>
-        sharedReports.told(projectId, agentId, seen),
+      told: (projectId, agentId, seen): void => {
+        sharedReports.told(projectId, agentId, seen);
+      },
     },
   });
   // The default is host-owned and only consulted for new bindings.
@@ -551,8 +582,9 @@ export function registerProduct(deps: ProductDeps): Product {
       chatType(chat, projects.get(chat.projectId)) !== "free" ||
       chat.stewardId === null ||
       agents.get(chat.stewardId)?.systemRole !== null
-    )
+    ) {
       return null;
+    }
     return { conversationId: chat.id, agentId: chat.stewardId };
   };
   const globalLeader = (): GlobalLeaderView | null => {
@@ -563,11 +595,15 @@ export function registerProduct(deps: ProductDeps): Product {
   };
 
   sessions.useLeaderPolicy((record) => {
-    if (record.taskId !== null) return false;
+    if (record.taskId !== null) {
+      return false;
+    }
     const chat = record.conversationId
       ? engine.conversations.get(record.conversationId)
       : undefined;
-    if (chat?.taskId) return false;
+    if (chat?.taskId) {
+      return false;
+    }
     const projectId = record.projectId ?? chat?.projectId;
     return (
       leaderRole(
@@ -581,21 +617,27 @@ export function registerProduct(deps: ProductDeps): Product {
     );
   });
 
-  const syncLeader = () =>
+  const syncLeader = (): string[] =>
     projects.followHomeLeader(() => globalLeader()?.agentId ?? null);
   // A pre-Leader installation keeps its existing routes until the first home
   // selection. Explicitly clearing that selection also clears project routes.
-  if (settings.get("leader.globalChat") !== undefined) syncLeader();
-  const refreshLeader = () => {
+  if (settings.get("leader.globalChat") !== undefined) {
+    syncLeader();
+  }
+  const refreshLeader = (): void => {
     const changed = new Set(syncLeader());
-    if (!changed.size) return;
+    if (!changed.size) {
+      return;
+    }
     wire.pushNow("projects");
     for (const chat of engine.conversations.list()) {
-      if (changed.has(chat.projectId)) wire.pushNow(`conversations.${chat.id}`);
+      if (changed.has(chat.projectId)) {
+        wire.pushNow(`conversations.${chat.id}`);
+      }
     }
     pushChats();
   };
-  const defaultAgent = () => settings.get("chat.defaultAgent");
+  const defaultAgent = (): unknown => settings.get("chat.defaultAgent");
   const channels = registerChannels({
     defaultAgent,
     hasAgent: (id) => !!agents.get(id),
@@ -623,7 +665,9 @@ export function registerProduct(deps: ProductDeps): Product {
         attachments.save({ kind: "conversation", id: conversationId }, file),
       read: async (id) => {
         const found = await attachments.read(id);
-        if (found === undefined) return undefined;
+        if (found === undefined) {
+          return undefined;
+        }
         return {
           name: found.attachment.name,
           contentType: found.attachment.contentType,
@@ -632,9 +676,15 @@ export function registerProduct(deps: ProductDeps): Product {
       },
     },
   });
-  deliver = (reply, conversation) => channels.deliver(reply, conversation);
-  working = (reply, conversation) => channels.working(reply, conversation);
-  ended = (reply) => channels.done(reply);
+  deliver = (reply, conversation): void => {
+    channels.deliver(reply, conversation);
+  };
+  working = (reply, conversation): void => {
+    channels.working(reply, conversation);
+  };
+  ended = (reply): void => {
+    channels.done(reply);
+  };
   const views = new Views({
     conversations: engine.conversations,
     timeline: engine.timeline,
@@ -660,7 +710,7 @@ export function registerProduct(deps: ProductDeps): Product {
       : { tidyTimeoutMs: deps.namingTimeoutMs }),
   });
   sessions.useChatTitles(titles);
-  onUserMessage = (conversationId, messageId) => {
+  onUserMessage = (conversationId, messageId): void => {
     void titles.afterUserMessage(conversationId, messageId);
   };
   const places = new Places({
@@ -784,7 +834,9 @@ export function registerProduct(deps: ProductDeps): Product {
     projects,
     engine,
     warn: deps.warn,
-    changed: () => wire.push("collaboration"),
+    changed: (): void => {
+      wire.push("collaboration");
+    },
   });
   /** A request as the person reads it (`collaboration` target). */
   const requestView = (one: AgentRequest): AgentRequestView => {
@@ -815,13 +867,17 @@ export function registerProduct(deps: ProductDeps): Product {
       updatedAt: one.updatedAt,
     };
   };
-  deps.conversationTools.serve = (agentId, conversationId, scope) =>
+  deps.conversationTools.serve = (
+    agentId,
+    conversationId,
+    scope,
+  ): Promise<TaskToolServer> =>
     tasks.serveConversationTools(agentId, conversationId, scope);
 
   const usage = new UsageLedger(store, {
     pricing,
     now: deps.now,
-    onPricingChange: () => {
+    onPricingChange: (): void => {
       tasks.notifyAllUsage();
       sessions.pushAllUsage();
       for (const conversation of engine.conversations.list()) {
@@ -830,7 +886,7 @@ export function registerProduct(deps: ProductDeps): Product {
     },
   });
   if (deps.usageHook !== undefined) {
-    deps.usageHook.onUsage = (record) => {
+    deps.usageHook.onUsage = (record): void => {
       wire.push("usage");
       const chat = spokeIn(record);
       if (chat !== null) {
@@ -851,12 +907,13 @@ export function registerProduct(deps: ProductDeps): Product {
     }));
   };
   // Membership, title and history of an execution chat belong to its task.
-  const editableChat = (id: string) => {
-    if (engine.conversations.get(id)?.taskId)
+  const editableChat = (id: string): string => {
+    if (engine.conversations.get(id)?.taskId) {
       throw new Refusal(
         "task_chat",
         "This conversation is managed by its task.",
       );
+    }
     return id;
   };
   const conversationNow = (id: string) =>
@@ -875,13 +932,15 @@ export function registerProduct(deps: ProductDeps): Product {
     const request = adminRequest(raw);
     if (machineId !== undefined && machineId !== primary.id) {
       const remote = ssh.requireRuntimes(machineId);
-      if (!remote.get(runtimeId))
+      if (!remote.get(runtimeId)) {
         throw new Refusal("unknown_runtime", "Unknown machine runtime");
+      }
       return remote.rpc("runtime.admin", { runtimeId, request }, 660_000);
     }
     const runtime = runtimes.seats.get(runtimeId)?.runtime;
-    if (!runtime)
+    if (!runtime) {
       throw new Refusal("unknown_runtime", "Unknown machine runtime");
+    }
     return admin.run(runtime, request);
   };
   offs.push(
@@ -952,12 +1011,13 @@ export function registerProduct(deps: ProductDeps): Product {
   op(wire, "collaboration", "cancel", (args) => {
     const asked = collaboration.requests.require(args.string("requestId"));
     const open = collaboration.requests.open(asked.id);
-    if (open === undefined)
+    if (open === undefined) {
       throw new Refusal(
         "request_finished",
         "That request is finished already: there is nothing to take back.",
         { requestId: asked.id },
       );
+    }
     return {
       request: requestView(
         collaboration.cancel(open, "cancelled from the project's page", true),
@@ -968,7 +1028,9 @@ export function registerProduct(deps: ProductDeps): Product {
   /** A conversation is a target of its own, from startup or from its creation. */
   const shown = new Map<string, () => void>();
   const showConversation = (id: string): void => {
-    if (shown.has(id)) return;
+    if (shown.has(id)) {
+      return;
+    }
     shown.set(
       id,
       publish(wire, `conversations.${id}`, {
@@ -982,8 +1044,9 @@ export function registerProduct(deps: ProductDeps): Product {
       }),
     );
   };
-  for (const conversation of engine.conversations.list())
+  for (const conversation of engine.conversations.list()) {
     showConversation(conversation.id);
+  }
   sessions.showAll();
 
   /* ---------------------------------------------------------------- agents */
@@ -999,7 +1062,7 @@ export function registerProduct(deps: ProductDeps): Product {
     agentIds: readonly string[],
   ): void => {
     // The agents first, whatever stands: then the host it all is on.
-    for (const project of projects)
+    for (const project of projects) {
       for (const agentId of agentIds) {
         const agent = agents.get(agentId);
         if (agent === undefined) continue;
@@ -1007,9 +1070,11 @@ export function registerProduct(deps: ProductDeps): Product {
         if (machineId !== project.machineId)
           throw agentOtherMachine(agent, machineId);
       }
+    }
     const machines = new Set(projects.map((project) => project.machineId));
-    for (const machineId of machines)
+    for (const machineId of machines) {
       if (machineId !== primary.id) ssh.requireRuntimes(machineId);
+    }
   };
 
   offs.push(
@@ -1033,7 +1098,9 @@ export function registerProduct(deps: ProductDeps): Product {
     op(wire, "agents", "setDefault", (args) => {
       const agentId =
         args.raw("agentId") === null ? null : args.string("agentId");
-      if (agentId !== null) agents.require(agentId);
+      if (agentId !== null) {
+        agents.require(agentId);
+      }
       settings.set("chat.defaultAgent", agentId);
       wire.pushNow("agents");
       return { agentId };
@@ -1053,7 +1120,7 @@ export function registerProduct(deps: ProductDeps): Product {
       // A run of a task is work too: its session would be opened again under the run. The run is
       // stopped on the task, and an agent is changed once it has.
       const onATask = agents.running().has(agentId);
-      if (answering && status !== "idle")
+      if (answering && status !== "idle") {
         throw new Refusal(
           "busy",
           onATask
@@ -1064,25 +1131,29 @@ export function registerProduct(deps: ProductDeps): Product {
             status,
           },
         );
+      }
       const after = agents.update(agentId, fields, avatarSeed);
       // Where a skill is placed for the agent follows its runtime and its machine, so those are
       // looked at again (`skills/index.ts`).
       if (
         after.runtime !== before.runtime ||
         (after.machineId ?? primary.id) !== (before.machineId ?? primary.id)
-      )
+      ) {
         deps.placements.changed(agentId);
-      if (after.runtime !== before.runtime) sessions.retireAgent(agentId);
-      else if (
+      }
+      if (after.runtime !== before.runtime) {
+        sessions.retireAgent(agentId);
+      } else if (
         after.model !== before.model ||
         after.thinkingLevel !== before.thinkingLevel
-      )
+      ) {
         await sessions.remodel(
           agentId,
           after.model === null
             ? null
             : after.model.slice(after.runtime.length + 1),
         );
+      }
       listsMoved();
       return {
         agent: agents.view(
@@ -1101,19 +1172,21 @@ export function registerProduct(deps: ProductDeps): Product {
       const leading = projects
         .list()
         .filter((one) => one.leaderAgentId === agentId);
-      if (leading.length > 0)
+      if (leading.length > 0) {
         throw new Refusal(
           "agent_is_leader",
           `${agents.require(agentId).name} is the Leader of ${leading.map((one) => one.name).join(", ")}: choose another Leader for ${leading.length === 1 ? "it" : "them"} first.`,
           { projects: leading.map((one) => one.id).join(",") },
         );
+      }
       const door = globalLeader();
-      if (door?.agentId === agentId)
+      if (door?.agentId === agentId) {
         throw new Refusal(
           "global_leader_chat",
           "This agent is with the chat that is the global Leader's door. Choose another door, or end it, first.",
           { conversationId: door.conversationId },
         );
+      }
       // What it has in flight is stopped and has ended before it goes: no reply is written for an
       // agent that is not there, and no run of a task outlives its agent. The reason is the
       // host's own sentence, not the agent's name: a name is whatever its user wrote, and a page
@@ -1123,7 +1196,9 @@ export function registerProduct(deps: ProductDeps): Product {
       await sessions.releaseAgent(agentId);
       await engine.drained(agentId);
       agents.delete(agentId);
-      if (defaultAgent() === agentId) settings.set("chat.defaultAgent", null);
+      if (defaultAgent() === agentId) {
+        settings.set("chat.defaultAgent", null);
+      }
       wire.pushNow("channels");
       // It is not ticked for a skill any more: what was placed for it goes, where it was the last.
       deps.placements.changed(agentId);
@@ -1143,11 +1218,12 @@ export function registerProduct(deps: ProductDeps): Product {
           args.optionalString("machineId"),
           { action: "account" },
         );
-        if (result.kind !== "account")
+        if (result.kind !== "account") {
           throw new Refusal(
             "account_unavailable",
             "Runtime account unavailable",
           );
+        }
         return { account: result.account };
       },
       { unordered: true },
@@ -1212,38 +1288,46 @@ export function registerProduct(deps: ProductDeps): Product {
     machineId: string,
   ): { leaderAgentId: string | null } => {
     const asked = args.optionalString("leaderAgentId")?.trim();
-    if (asked === undefined || asked === "") return { leaderAgentId: null };
+    if (asked === undefined || asked === "") {
+      return { leaderAgentId: null };
+    }
     const agent = agents.get(asked);
-    if (agent === undefined)
+    if (agent === undefined) {
       throw new Refusal("unknown_leader", `no agent is ${asked}`, {
         id: asked,
       });
+    }
     // The binding first, whatever stands with the host: a machine that is away is for a moment,
     // an agent that cannot run in the project is for someone to fix.
-    if ((agent.machineId ?? primary.id) !== machineId)
+    if ((agent.machineId ?? primary.id) !== machineId) {
       throw agentOtherMachine(agent, machineId);
-    if (machineId !== primary.id) ssh.requireRuntimes(machineId);
+    }
+    if (machineId !== primary.id) {
+      ssh.requireRuntimes(machineId);
+    }
     return { leaderAgentId: agent.id };
   };
 
   /** This host has one machine: a call that names another is refused, as for a conversation. */
   const onPrimary = (args: Args): string => {
     const machineId = args.nullableString("machineId") ?? primary.id;
-    if (machineId !== primary.id)
+    if (machineId !== primary.id) {
       throw new Refusal("unknown_machine", "this host has one machine", {
         machineId,
       });
+    }
     return machineId;
   };
   /** A project that moved the lists: the recent places show it, and so does the page. */
   const projectMoved = (directoryChange?: string): void => {
     listsMoved();
-    if (directoryChange)
+    if (directoryChange) {
       for (const row of store.all<{ id: string }>(
         "SELECT id FROM conversation WHERE project_id = ? AND direct_agent_id IS NOT NULL",
         directoryChange,
       ))
         wire.pushNow(`conversations.${row.id}`);
+    }
     wire.pushNow("places");
   };
   /**
@@ -1302,8 +1386,9 @@ export function registerProduct(deps: ProductDeps): Product {
     op(wire, "projects", "createFresh", async (args) => {
       const machineId = args.nullableString("machineId") ?? primary.id;
       const name = (args.optionalString("name") ?? "").trim();
-      if (name === "")
+      if (name === "") {
         throw new Refusal("name_required", "a new project needs a name");
+      }
       const found = await freshProject(machineOf(machineId), {
         parent: args.string("parent"),
         name,
@@ -1342,8 +1427,9 @@ export function registerProduct(deps: ProductDeps): Product {
       });
       // Turned on: what was reported before is not news. Turned off, nothing more is told, and
       // what agents were already told is not taken back (`tasks/shared-reports.ts`).
-      if (!before.shareReports && project.shareReports)
+      if (!before.shareReports && project.shareReports) {
         settings.set(`reports.since.${project.id}`, deps.now?.() ?? Date.now());
+      }
       projectMoved();
       return { project: projects.view(project) };
     }),
@@ -1359,15 +1445,18 @@ export function registerProduct(deps: ProductDeps): Product {
         args.nullableString("agentId") ?? null,
         (agentId, current) => {
           const agent = agents.get(agentId);
-          if (agent === undefined)
+          if (agent === undefined) {
             throw new Refusal("unknown_leader", `no agent is ${agentId}`, {
               id: agentId,
             });
+          }
           // As for choosing one at the making (`chosenLeader`): the binding first.
-          if ((agent.machineId ?? primary.id) !== current.machineId)
+          if ((agent.machineId ?? primary.id) !== current.machineId) {
             throw agentOtherMachine(agent, current.machineId);
-          if (current.machineId !== primary.id)
+          }
+          if (current.machineId !== primary.id) {
             ssh.requireRuntimes(current.machineId);
+          }
         },
       );
       projectMoved();
@@ -1392,11 +1481,12 @@ export function registerProduct(deps: ProductDeps): Product {
       async (args) => {
         const project = projects.require(args.string("projectId"));
         const machineId = args.nullableString("machineId") ?? project.machineId;
-        if (machineId !== project.machineId)
+        if (machineId !== project.machineId) {
           throw directoryOtherMachine(
             { id: "", path: args.string("path") },
             project.machineId,
           );
+        }
         const found = await machineOf(machineId).directoryAt(
           args.string("path"),
         );
@@ -1465,18 +1555,23 @@ export function registerProduct(deps: ProductDeps): Product {
           named === undefined
             ? projects.requirePrimary(record)
             : projects.directory(named);
-        if (directory === undefined || directory.machineId !== record.machineId)
+        if (
+          directory === undefined ||
+          directory.machineId !== record.machineId
+        ) {
           throw new Refusal(
             "directory_not_in_project",
             `${named ?? ""} is not one of ${record.name}'s directories`,
             { projectId: record.id, directoryId: named ?? "" },
           );
-        if (!record.directories.some((one) => one.id === directory.id))
+        }
+        if (!record.directories.some((one) => one.id === directory.id)) {
           throw new Refusal(
             "directory_not_in_project",
             `${directory.path} is not one of ${record.name}'s directories`,
             { projectId: record.id, directoryId: directory.id },
           );
+        }
         return await machineOf(record.machineId).files(
           directory.path,
           args.optionalInteger("limit"),
@@ -1525,7 +1620,9 @@ export function registerProduct(deps: ProductDeps): Product {
   /** Only on first setup: a stored null means the user deliberately cleared the entry.
    * Never implicitly grant an SSH agent the cross-project view. */
   const initialGlobalLeader = (): AgentSnapshot | undefined => {
-    if (settings.get("leader.globalChat") !== undefined) return undefined;
+    if (settings.get("leader.globalChat") !== undefined) {
+      return undefined;
+    }
     const local = agents
       .list()
       .filter(
@@ -1546,30 +1643,39 @@ export function registerProduct(deps: ProductDeps): Product {
     agentId: string | null,
     name?: string,
   ) => {
-    if (project.kind !== "project")
+    if (project.kind !== "project") {
       throw new Refusal("project_required", "Choose a project");
-    if (project.archived)
+    }
+    if (project.archived) {
       throw new Refusal("project_archived", "Restore the project first.", {
         projectId: project.id,
       });
-    if (!agentId)
+    }
+    if (!agentId) {
       throw new Refusal("leader_required", "Choose a Leader first.", {
         projectId: project.id,
       });
+    }
     const agent = agents.require(agentId);
-    if (agent.systemRole)
+    if (agent.systemRole) {
       throw new Refusal("unknown_agent", "Choose a project agent.", {
         id: agentId,
       });
+    }
     const current = engine.conversations.directOf(project.id, agentId);
-    if (current)
+    if (current) {
       return current.archived
         ? engine.conversations.update(current.id, { archived: false })
         : current;
+    }
     projects.requirePrimary(project);
     const chosen = project.directories;
-    if (project.leaderAgentId !== agentId || !projects.followsHome(project.id))
+    if (
+      project.leaderAgentId !== agentId ||
+      !projects.followsHome(project.id)
+    ) {
       membersOn([project], [agentId]);
+    }
     return engine.conversations.create(
       {
         directoryIds: chosen.map((one) => one.id),
@@ -1623,14 +1729,16 @@ export function registerProduct(deps: ProductDeps): Product {
         let directories: DirectoryRecord[];
         const ownerId = givenProjectId || legacy[0];
         if (ownerId) {
-          if (legacy[0] && legacy[0] !== ownerId)
+          if (legacy[0] && legacy[0] !== ownerId) {
             throw new TypeError(
               "conversations.create: projectId is to be the first of projectIds",
             );
-          if (namedDirectories.length && legacy.length > 1)
+          }
+          if (namedDirectories.length && legacy.length > 1) {
             throw new TypeError(
               "Specify directoryIds or legacy projectIds, not both",
             );
+          }
           directories =
             legacy.length > 1
               ? projects.legacyDirectories(legacy, true)
@@ -1638,24 +1746,27 @@ export function registerProduct(deps: ProductDeps): Product {
           project = projects.require(ownerId);
         } else if (namedDirectories.length) {
           const owners = projects.projectsOfDirectory(namedDirectories[0]!);
-          if (owners.length !== 1)
+          if (owners.length !== 1) {
             throw new Refusal(
               "project_required",
               "Specify the project for these directories",
             );
+          }
           project = owners[0]!;
           directories = projects.selection(project.id, namedDirectories);
         } else {
           // No project: a free chat with the one agent named, in that agent's own directory.
-          if (agentIds.length === 0)
+          if (agentIds.length === 0) {
             throw new Refusal(
               "no_members",
               "a conversation needs at least one member",
             );
-          if (agentIds.length !== 1)
+          }
+          if (agentIds.length !== 1) {
             throw new Refusal("one_agent", "a bot has one agent", {
               count: agentIds.length,
             });
+          }
           return createFreeChat(
             agents.require(agentIds[0]!),
             args.optionalString("name"),
@@ -1676,11 +1787,14 @@ export function registerProduct(deps: ProductDeps): Product {
           );
         }
         const requested = new Set(agentIds);
-        if (named) requested.add(named);
-        if (requested.size > 1)
+        if (named) {
+          requested.add(named);
+        }
+        if (requested.size > 1) {
           throw new Refusal("one_agent", "A project chat has one agent.", {
             count: requested.size,
           });
+        }
         const chosen = named ?? agentIds[0];
         // Old clients specified the initial agent rather than setting the project Leader.
         if (
@@ -1692,17 +1806,19 @@ export function registerProduct(deps: ProductDeps): Product {
             engine.conversations
               .list()
               .every((one) => one.projectId !== project.id))
-        )
+        ) {
           project = projects.setLeader(project.id, chosen, () => {
             agents.require(chosen);
             membersOn([project], [chosen]);
           });
-        if (main && chosen && chosen !== project.leaderAgentId)
+        }
+        if (main && chosen && chosen !== project.leaderAgentId) {
           throw new Refusal(
             "not_addressable_here",
             "Only the Leader answers the main chat.",
             { agentId: chosen },
           );
+        }
         return projectChat(
           project,
           chosen ?? project.leaderAgentId,
@@ -1740,8 +1856,9 @@ export function registerProduct(deps: ProductDeps): Product {
       async (args) => {
         const chosen =
           args.optionalString("agentId") ?? namingSettings(settings).agentId;
-        if (chosen === null)
+        if (chosen === null) {
           throw new Refusal("no_agent", "no agent was chosen to name a chat");
+        }
         return await titles.tryWith(chosen, args.optionalString("text"));
       },
       { unordered: true },
@@ -1749,38 +1866,42 @@ export function registerProduct(deps: ProductDeps): Product {
     op(wire, "conversations", "update", (args) => {
       const id = editableChat(args.string("conversationId"));
       const archived = args.optionalBoolean("archived");
-      if (archived && globalLeader()?.conversationId === id)
+      if (archived && globalLeader()?.conversationId === id) {
         throw new Refusal(
           "global_leader_chat",
           "Change or unset the global Leader before archiving this chat.",
           { conversationId: id },
         );
+      }
       // The directories a topic works in, in their order (`ADR-0003`, `ADR-0004`): each one of the
       // chat's project, and at least one. Nothing that exists moves.
       if (args.raw("directoryIds") !== undefined) {
         const current = engine.conversations.require(id);
         const project = projects.get(current.projectId);
-        if (project === undefined || project.kind !== "project")
+        if (project === undefined || project.kind !== "project") {
           throw new Refusal(
             "directory_not_in_project",
             "This chat is not in a project, so it works in no directory of one.",
             { conversationId: id },
           );
+        }
         const named = [...new Set(args.strings("directoryIds"))].filter(
           (one) => one.trim() !== "",
         );
-        if (named.length === 0)
+        if (named.length === 0) {
           throw new Refusal(
             "directories_incomplete",
             "A chat works in at least one directory.",
             { conversationId: id },
           );
-        if (current.directAgentId)
+        }
+        if (current.directAgentId) {
           throw new Refusal(
             "project_directories",
             "Manage directories on the project.",
             { projectId: project.id },
           );
+        }
         const chosen = projects.selection(project.id, named);
         engine.conversations.setDirectories(
           id,
@@ -1805,11 +1926,12 @@ export function registerProduct(deps: ProductDeps): Product {
       const chat = engine.conversations.require(id);
       const one = args.optionalString("agentId");
       const joining = one === undefined ? args.strings("agentIds") : [one];
-      if (chat.directAgentId)
+      if (chat.directAgentId) {
         throw new Refusal(
           "one_agent",
           "Project chats cannot add participants.",
         );
+      }
       // A project's chat has no members to add: any agent that can work in the project can be
       // named in it already. For a client older than that this adds a record of who took part,
       // and changes who answers nobody.
@@ -1818,8 +1940,9 @@ export function registerProduct(deps: ProductDeps): Product {
           for (const agentId of [...new Set(joining)]) {
             const agent = agents.require(agentId);
             const project = projects.require(chat.projectId);
-            if ((agent.machineId ?? primary.id) !== project.machineId)
+            if ((agent.machineId ?? primary.id) !== project.machineId) {
               throw agentOtherMachine(agent, project.machineId);
+            }
             engine.conversations.touch(id, agentId);
           }
         });
@@ -1836,8 +1959,9 @@ export function registerProduct(deps: ProductDeps): Product {
       const id = editableChat(args.string("conversationId"));
       const chat = engine.conversations.require(id);
       // Who took part in a project's chat is a record of the past, and is kept.
-      if (chatType(chat, projects.get(chat.projectId)) !== "project")
+      if (chatType(chat, projects.get(chat.projectId)) !== "project") {
         await engine.part(id, args.string("agentId"));
+      }
       moved([id]);
       return { conversation: conversationNow(id) };
     }),
@@ -1856,11 +1980,12 @@ export function registerProduct(deps: ProductDeps): Product {
       const id = editableChat(args.string("conversationId"));
       const asked = engine.conversations.require(id);
       // Legacy clients cannot supply the previous recipient required for a handoff.
-      if (chatType(asked, projects.get(asked.projectId)) === "project")
+      if (chatType(asked, projects.get(asked.projectId)) === "project") {
         throw new Refusal(
           "leader_is_project_wide",
           "Open the other agent’s chat, or change the Leader in the project settings.",
         );
+      }
       const agentId = args.nullableString("agentId") ?? null;
       let createdHome = false;
       // Same machine check as an invite, before the seat changes hands.
@@ -1885,15 +2010,18 @@ export function registerProduct(deps: ProductDeps): Product {
         agentId !== null &&
         agentId !== engine.conversations.require(id).stewardId &&
         globalLeader()?.conversationId === id
-      )
+      ) {
         throw new Refusal(
           "global_leader_chat",
           "This chat is the global Leader's door. Choose another door, or end it, before changing who it is with.",
           { conversationId: id },
         );
+      }
       await engine.appoint(id, agentId);
       wire.pushNow("channels");
-      if (createdHome) wire.pushNow("projects");
+      if (createdHome) {
+        wire.pushNow("projects");
+      }
       moved([id]);
       return { conversation: conversationNow(id) };
     }),
@@ -1902,17 +2030,20 @@ export function registerProduct(deps: ProductDeps): Product {
     op(wire, "conversations", "ensureGlobalLeader", (args) => {
       const result = store.transaction(() => {
         const existing = globalLeader();
-        if (existing) return { globalLeader: existing, created: false };
+        if (existing) {
+          return { globalLeader: existing, created: false };
+        }
         const requested = args.optionalString("agentId");
         const agent =
           requested === undefined
             ? initialGlobalLeader()
             : agents.require(requested);
-        if (!agent || agent.systemRole !== null)
+        if (!agent || agent.systemRole !== null) {
           throw new Refusal(
             "global_leader_required",
             "Choose an agent for the global Leader chat.",
           );
+        }
         const chat = createFreeChat(agent);
         settings.set("leader.globalChat", chat.id);
         return {
@@ -1932,23 +2063,29 @@ export function registerProduct(deps: ProductDeps): Product {
       const previous = args.string("previousAgentId");
       const agentId = args.string("agentId");
       const current = globalLeader();
-      if (current?.conversationId !== id || current.agentId !== previous)
+      if (current?.conversationId !== id || current.agentId !== previous) {
         throw new Refusal(
           "leader_changed",
           "The Leader changed. Select the agent again.",
         );
-      if (previous === agentId) return { globalLeader: current };
+      }
+      if (previous === agentId) {
+        return { globalLeader: current };
+      }
       const next = agents.require(agentId);
-      if (next.systemRole !== null)
+      if (next.systemRole !== null) {
         throw new Refusal(
           "global_leader_required",
           "Choose an ordinary agent for the Leader chat.",
         );
+      }
       const createdHome = projects.homeOf(next.id) === undefined;
       membersOn([agents.ensureHome(next.id)], [next.id]);
       await engine.appoint(id, next.id, "idleOnly");
       refreshLeader();
-      if (createdHome) wire.pushNow("projects");
+      if (createdHome) {
+        wire.pushNow("projects");
+      }
       wire.pushNow("channels");
       moved([id]);
       return { globalLeader: { conversationId: id, agentId: next.id } };
@@ -1959,12 +2096,13 @@ export function registerProduct(deps: ProductDeps): Product {
      */
     op(wire, "conversations", "setGlobalLeader", (args) => {
       const asked = args.nullableString("conversationId") ?? null;
-      if (asked !== null && !leaderEntry(engine.conversations.require(asked)))
+      if (asked !== null && !leaderEntry(engine.conversations.require(asked))) {
         throw new Refusal(
           "not_a_free_chat",
           "The global Leader's door must be an unarchived free chat with one ordinary agent.",
           { conversationId: asked },
         );
+      }
       settings.set("leader.globalChat", asked);
       refreshLeader();
       pushChats();
@@ -1972,29 +2110,32 @@ export function registerProduct(deps: ProductDeps): Product {
     }),
     op(wire, "conversations", "send", async (args) => {
       const mode = args.optionalString("mode");
-      if (mode !== undefined && mode !== "queue" && mode !== "steer")
+      if (mode !== undefined && mode !== "queue" && mode !== "steer") {
         throw new Refusal("unknown_mode", `${mode} is not a way to send`, {
           mode,
         });
+      }
       const blocks = args.raw("blocks");
       const projectId = args.optionalString("projectId");
       const main = args.optionalBoolean("main") === true;
-      if (projectId !== undefined && !main)
+      if (projectId !== undefined && !main) {
         throw new Refusal(
           "bad_args",
           "projectId is for the main chat: say main",
         );
+      }
       // Check the project entry here and the actual chat recipient at send time.
       const expected = args.optionalString("expectedLeaderId");
       if (
         main &&
         expected !== undefined &&
         projects.require(args.string("projectId")).leaderAgentId !== expected
-      )
+      ) {
         throw new Refusal(
           "leader_changed",
           "Open the project to speak to its current Leader.",
         );
+      }
       return await engine.send({
         expectedAgentId: main
           ? expected
@@ -2066,8 +2207,9 @@ export function registerProduct(deps: ProductDeps): Product {
             !engine.conversations
               .participants(conversation.id)
               .some((one) => one.agentId === agentId))
-        )
+        ) {
           throw new Refusal("wrong_agent", "Choose an agent of this chat");
+        }
         const { runtime, cwd } = workspaceRuntime(
           agentId,
           conversation.projectId,
@@ -2080,21 +2222,24 @@ export function registerProduct(deps: ProductDeps): Product {
             location !== "cloud" &&
             location !== "host-local" &&
             location !== "unknown"
-          )
+          ) {
             throw new Refusal(
               "invalid_location",
               "Select the recognizer location",
             );
-          if (!validRecording(data))
+          }
+          if (!validRecording(data)) {
             return { kind: "unavailable" as const, code: "invalid_audio" };
+          }
           input = { kind: "transcribe", id: args.string("id"), location, data };
         }
-        if (runtime instanceof ThinRuntime)
+        if (runtime instanceof ThinRuntime) {
           return runtime.runtimes.rpc(
             "runtime.dictation",
             { runtimeId: runtime.id, cwd, input },
             90000,
           );
+        }
         return dictate(runtime, cwd, input);
       },
       { unordered: true },
@@ -2110,8 +2255,9 @@ export function registerProduct(deps: ProductDeps): Product {
           kind !== "skills" &&
           kind !== "mcpServers" &&
           kind !== "tools"
-        )
+        ) {
           throw new Refusal("bad_inventory", "Unknown inventory");
+        }
         const { runtime, cwd } = workspaceRuntime(
           args.string("agentId"),
           args.string("projectId"),
@@ -2131,7 +2277,9 @@ export function registerProduct(deps: ProductDeps): Product {
         const leader = leaderOf(conversation, project);
         // The commands of the agent a slash command would go to: who a message that names
         // nobody wakes. A chat whose agent is not there yet has none to list.
-        if (leader === null) return { commands: [] };
+        if (leader === null) {
+          return { commands: [] };
+        }
         const { runtime, cwd } = workspaceRuntime(
           leader,
           conversation.projectId,
@@ -2142,10 +2290,11 @@ export function registerProduct(deps: ProductDeps): Product {
     ),
     op(wire, "conversations", "resetContext", async (args) => {
       const scope = args.optionalString("scope");
-      if (scope !== undefined && scope !== "project")
+      if (scope !== undefined && scope !== "project") {
         throw new Refusal("bad_scope", "scope is project, or left out", {
           scope,
         });
+      }
       return await engine.resetContext(
         editableChat(args.string("conversationId")),
         scope,
@@ -2155,11 +2304,12 @@ export function registerProduct(deps: ProductDeps): Product {
     // through `Session.answerQuestion`, and the turn goes on.
     op(wire, "conversations", "answerAsk", async (args) => {
       const answer = parseChatAnswer(args.raw("answer"));
-      if (answer === undefined)
+      if (answer === undefined) {
         throw new Refusal(
           "bad_answer",
           "an answer is a choice, some text, or a decline",
         );
+      }
       return await engine.answerAsk({
         conversationId: args.string("conversationId"),
         messageId: args.string("messageId"),
@@ -2202,8 +2352,9 @@ export function registerProduct(deps: ProductDeps): Product {
           [beforeSeq, afterSeq, aroundMessageId].filter(
             (value) => value !== undefined,
           ).length > 1
-        )
+        ) {
           throw new Refusal("bad_args", "Choose one history cursor");
+        }
         return views.history(id, {
           ...(beforeSeq !== undefined ? { beforeSeq } : {}),
           ...(afterSeq !== undefined ? { afterSeq } : {}),
@@ -2254,8 +2405,9 @@ export function registerProduct(deps: ProductDeps): Product {
       async (args) => {
         engine.conversations.require(args.string("conversationId"));
         const file = await attachments.read(args.string("attachmentId"));
-        if (file === undefined)
+        if (file === undefined) {
           throw new Refusal("not_found", "there is no such file");
+        }
         return {
           contentType: file.attachment.contentType,
           data: (await readFile(file.path)).toString("base64"),
@@ -2278,13 +2430,18 @@ export function registerProduct(deps: ProductDeps): Product {
   const sessionChat = (
     source: SessionRecord,
   ): ConversationRecord | undefined => {
-    if (source.conversationId !== null)
+    if (source.conversationId !== null) {
       return engine.conversations.get(source.conversationId);
-    if (source.projectId === null) return undefined;
+    }
+    if (source.projectId === null) {
+      return undefined;
+    }
     const speaking = sessions.chatOf(source);
     const spoken =
       speaking === null ? undefined : engine.conversations.get(speaking);
-    if (spoken !== undefined) return spoken;
+    if (spoken !== undefined) {
+      return spoken;
+    }
     const direct = engine.conversations.directOf(
       source.projectId,
       source.agentId,
@@ -2293,8 +2450,9 @@ export function registerProduct(deps: ProductDeps): Product {
       direct !== undefined &&
       engine.conversations.participant(direct.id, source.agentId)?.sessionId ===
         source.id
-    )
+    ) {
       return direct;
+    }
     const mark = engine.conversations
       .participantsOfProject(source.projectId, source.agentId)
       .find((one) => one.sessionId === source.id);
@@ -2310,11 +2468,13 @@ export function registerProduct(deps: ProductDeps): Product {
       source.purpose !== "chat" ||
       (source.conversationId === null && source.projectId === null) ||
       source.taskId !== null
-    )
+    ) {
       throw new Refusal("inactive_session", "Choose an active chat session");
+    }
     const found = sessionChat(source);
-    if (found === undefined)
+    if (found === undefined) {
       throw new Refusal("inactive_session", "Choose an active chat session");
+    }
     const chat = found;
     const member = engine.conversations.participant(chat.id, source.agentId);
     const agent = agents.require(source.agentId);
@@ -2322,8 +2482,9 @@ export function registerProduct(deps: ProductDeps): Product {
       chat.archived ||
       member?.sessionId !== source.id ||
       agent.runtime !== source.runtime
-    )
+    ) {
       throw new Refusal("inactive_session", "The chat session has changed");
+    }
     const bound = [projects.require(chat.projectId)];
     membersOn(bound, [agent.id]);
     return { source, chat, agent, bound };
@@ -2336,23 +2497,27 @@ export function registerProduct(deps: ProductDeps): Product {
       async (args) => {
         const { source, chat, agent } = sourceOf(args);
         const live = sessions.live(source.id);
-        if (!live || live.gone)
+        if (!live || live.gone) {
           throw new Refusal(
             "inactive_session",
             "Send a message to reopen the chat first",
           );
+        }
         const action = args.string("action");
         if (action === "spawn") {
           const task = args.string("text").trim();
-          if (task.length > 64000)
+          if (task.length > 64000) {
             throw new Refusal("task_too_long", "Task too long");
+          }
           const machine = agent.machineId ?? primary.id;
           const runtimeId = args.optionalString("runtime") ?? source.runtime;
           const runtime =
             machine === primary.id
               ? runtimes.seats.get(runtimeId)?.runtime
               : ssh.requireRuntimes(machine).get(runtimeId);
-          if (!runtime) throw new Refusal("unknown_runtime", "Unknown runtime");
+          if (!runtime) {
+            throw new Refusal("unknown_runtime", "Unknown runtime");
+          }
           const id = await live.children.spawn(
             runtime,
             source.cwd,
@@ -2386,17 +2551,19 @@ export function registerProduct(deps: ProductDeps): Product {
       "exportVoyage",
       async (args) => {
         const { source } = sourceOf(args);
-        if (args.optionalBoolean("confirmed") !== true)
+        if (args.optionalBoolean("confirmed") !== true) {
           throw new Refusal(
             "confirmation_required",
             "Confirm the export first",
           );
+        }
         const live = sessions.live(source.id);
-        if (!live || live.gone)
+        if (!live || live.gone) {
           throw new Refusal(
             "inactive_session",
             "Send a message to reopen the chat first",
           );
+        }
         return exportVoyage(deps.dataDir, source, live.session);
       },
       { unordered: true },
@@ -2422,8 +2589,9 @@ export function registerProduct(deps: ProductDeps): Product {
       async (args) => {
         const { source, agent } = sourceOf(args);
         const question = args.string("question");
-        if (question.length > 64_000)
+        if (question.length > 64_000) {
           throw new Refusal("question_too_long", "Question too long");
+        }
         const actions = await sessions.nativeActions(source, agent);
         return actions.ask(question);
       },
@@ -2437,8 +2605,9 @@ export function registerProduct(deps: ProductDeps): Product {
         const { source, agent, chat } = sourceOf(args);
         const request = structuredRequest(args.string("schema"));
         const prompt = args.string("prompt");
-        if (prompt.length > 64_000)
+        if (prompt.length > 64_000) {
           throw new Refusal("question_too_long", "Prompt too long");
+        }
         const result = await sessions.oneshot(agent, {
           conversationId: chat.id,
           cwd: source.cwd,
@@ -2447,13 +2616,14 @@ export function registerProduct(deps: ProductDeps): Product {
           name: "JSON",
           timeoutMs: 120_000,
         });
-        if (result.end.status !== "completed")
+        if (result.end.status !== "completed") {
           throw new Refusal(
             "structured_failed",
             result.timedOut
               ? "The JSON request timed out"
               : "The JSON request failed",
           );
+        }
         return {
           json: request.result(
             result.structuredOutput,
@@ -2465,19 +2635,22 @@ export function registerProduct(deps: ProductDeps): Product {
     ),
     op(wire, "sessions", "fork", async (args) => {
       const { source, chat, agent, bound } = sourceOf(args);
-      if (chatType(chat, projects.get(chat.projectId)) === "project")
+      if (chatType(chat, projects.get(chat.projectId)) === "project") {
         throw new Refusal(
           "fork_unavailable",
           "Project chats have one timeline per agent.",
         );
+      }
       const name = args.string("name").trim();
-      if (name.length > 160 || name.includes("\0"))
+      if (name.length > 160 || name.includes("\0")) {
         throw new Refusal("invalid_name", "Use a name of up to 160 characters");
-      if (!source.nativeId || sessions.live(source.id)?.running)
+      }
+      if (!source.nativeId || sessions.live(source.id)?.running) {
         throw new Refusal(
           "session_busy",
           "Wait for the current reply to finish",
         );
+      }
       const messageId = args.optionalString("messageId");
       let forkThrough: string | undefined;
       if (messageId !== undefined) {
@@ -2490,11 +2663,12 @@ export function registerProduct(deps: ProductDeps): Product {
           row.data.forkSession !== source.id ||
           typeof row.data.forkAnchor !== "string" ||
           !row.data.forkAnchor.trim()
-        )
+        ) {
           throw new Refusal(
             "fork_unavailable",
             "This reply has no fork point in the current session",
           );
+        }
         forkThrough = row.data.forkAnchor;
       }
       // The child needs its own id and scoped MCP tools before the CLI starts.
@@ -2615,11 +2789,12 @@ export function registerProduct(deps: ProductDeps): Product {
           args.string("entryId"),
           args.optionalInteger("index") ?? -1,
         );
-        if (image === undefined)
+        if (image === undefined) {
           throw new Refusal(
             "not_found",
             "there is no such picture in that message",
           );
+        }
         return image;
       },
       { unordered: true },
@@ -2728,7 +2903,9 @@ export function registerProduct(deps: ProductDeps): Product {
   void projects
     .probeExisting()
     .then((written) => {
-      if (written > 0) wire.pushNow("projects");
+      if (written > 0) {
+        wire.pushNow("projects");
+      }
     })
     .catch((error: unknown) =>
       deps.warn(`[projects] git could not be asked: ${messageOf(error)}`),
@@ -2765,8 +2942,9 @@ export function registerProduct(deps: ProductDeps): Product {
             conversation === undefined ||
             conversation.taskId !== undefined ||
             !onThisMachine(agents.get(row.agentId ?? "")?.machineId ?? null)
-          )
+          ) {
             return [];
+          }
           return [{ kind: "reply" as const, name: conversation.name }];
         });
       return [...tasksAtWork, ...replies];
@@ -2774,7 +2952,9 @@ export function registerProduct(deps: ProductDeps): Product {
     channels,
     dispose(): void {
       channels.dispose();
-      for (const off of offs.reverse()) off();
+      for (const off of offs.reverse()) {
+        off();
+      }
     },
   };
 }

@@ -9,8 +9,12 @@ export function isFlatpakRuntime(
   env?: Record<string, string | undefined>,
   bundleUrl?: string,
 ): boolean {
-  if (os !== "linux") return false;
-  if (env?.FLATPAK_ID?.trim()) return true;
+  if (os !== "linux") {
+    return false;
+  }
+  if (env?.FLATPAK_ID?.trim()) {
+    return true;
+  }
   return Boolean(bundleUrl && bundleUrl.startsWith("file:///app/"));
 }
 

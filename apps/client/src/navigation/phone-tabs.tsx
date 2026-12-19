@@ -35,8 +35,9 @@ export function PhoneTabItem(props: {
     "PhoneTabItem",
     "apps/client/src/navigation/phone-tabs.tsx",
   );
-  const page = () => props.tab[0];
-  const glyph = () => {
+  const page = (): "more" | "chat" | "projects" | "tasks" | "pending" =>
+    props.tab[0];
+  const glyph = (): string => {
     const paths = phoneTabPaths[page()][props.selected ? "selected" : "idle"];
     const color = props.selected ? c().ink : c().muted;
     const markup = paths
@@ -101,7 +102,13 @@ export function PhoneNavigation(props: Navigation) {
   const host = useHost();
   // A phone's tabs are those the host has something to show in: the chats and More always.
   const features = useFeatures();
-  const tabs = () =>
+  const tabs = (): (
+    | readonly ["chat", "chat"]
+    | readonly ["pending", "pending"]
+    | readonly ["projects", "projects"]
+    | readonly ["tasks", "tasks"]
+    | readonly ["more", "more"]
+  )[] =>
     phoneTabs.filter(
       ([page]) =>
         page === "chat" ||
@@ -110,8 +117,8 @@ export function PhoneNavigation(props: Navigation) {
         (page === "tasks" && features.tasks()) ||
         (page === "pending" && features.pending()),
     );
-  const chats = () => chatUnreadTotal(host.conversations());
-  const waiting = () =>
+  const chats = (): number => chatUnreadTotal(host.conversations());
+  const waiting = (): number =>
     inboxOpenUnread(host.list<InboxItemView>("inbox", "items"));
   return (
     <View

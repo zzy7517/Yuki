@@ -34,12 +34,23 @@ export function TranscriptLine(props: {
   onToggle: () => void;
 }) {
   const c = colors();
-  const tool = () => (props.block.type === "tool" ? props.block : undefined);
-  const images = () =>
+  const tool = ():
+    | {
+        type: "tool";
+        id: string;
+        name: string;
+        input: unknown;
+        output?: string | undefined;
+        images?: RunImage[] | undefined;
+        details?: unknown;
+        status: "running" | "completed" | "failed";
+      }
+    | undefined => (props.block.type === "tool" ? props.block : undefined);
+  const images = (): RunImage[] =>
     props.block.type === "tool" || props.block.type === "user"
       ? (props.block.images ?? [])
       : [];
-  const output = () => {
+  const output = (): string | undefined => {
     const entry = tool();
     return entry && (fullOutputOf(entry) ?? entry.output);
   };
@@ -167,7 +178,10 @@ type RunPictureState = Signal<{ src?: string; failed?: boolean }>;
 // are fetched once (`sessions.image`) and kept, so the preview and the lightbox show them at once.
 const runPictures = new Map<string, RunPictureState>();
 
-function runPicture(session: string, image: RunImage) {
+function runPicture(
+  session: string,
+  image: RunImage,
+): { key: string; state: RunPictureState } {
   const key = `${session}:${image.entryId}:${image.index}`;
   let state = runPictures.get(key);
   if (!state) {
@@ -183,7 +197,9 @@ function runPicture(session: string, image: RunImage) {
 function sizeLabel(image: RunImage): string {
   const kind = image.mimeType.replace(/^image\//, "").toUpperCase();
   const bytes = image.bytes ?? Math.floor((image.data.length * 3) / 4);
-  if (bytes <= 0) return kind;
+  if (bytes <= 0) {
+    return kind;
+  }
   const size =
     bytes >= 1024 * 1024
       ? `${(bytes / 1024 / 1024).toFixed(1)} MB`
@@ -217,8 +233,9 @@ function TranscriptImages(props: {
         failed: () => state().failed === true,
         // Asked for once it is drawn, once each.
         load() {
-          if (state().src || asked.has(key) || host.state().status !== "open")
+          if (state().src || asked.has(key) || host.state().status !== "open") {
             return;
+          }
           asked.add(key);
           void host
             .call<SessionImage>("sessions", "image", {
@@ -228,11 +245,13 @@ function TranscriptImages(props: {
             })
             .then(
               (found) => {
-                if (found.data)
+                if (found.data) {
                   state.set({
                     src: `data:${image.mimeType};base64,${found.data}`,
                   });
-                else state.set({ failed: true });
+                } else {
+                  state.set({ failed: true });
+                }
               },
               () => {
                 asked.delete(key);
@@ -243,7 +262,7 @@ function TranscriptImages(props: {
       };
     }),
   );
-  const openAt = (key: string) =>
+  const openAt = (key: string): void =>
     open.set(pictures().findIndex((other) => other.key === key));
   return (
     <>
@@ -294,7 +313,7 @@ function TranscriptAttachments(props: { attachments: () => AttachmentView[] }) {
   const others = computed(() =>
     props.attachments().filter((file) => !isPicture(file)),
   );
-  const openAt = (key: string) =>
+  const openAt = (key: string): void =>
     open.set(pictures().findIndex((other) => other.key === key));
   return (
     <>

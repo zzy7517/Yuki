@@ -71,7 +71,9 @@ for (const phone of [false, true]) {
       expect(app.count("label:Character")).toBe(0);
       expect(app.count("label:Recent faces")).toBe(0);
       expect(app.count("id:recent:0:char:🦊")).toBe(0);
-      for (let i = 1; i <= 8; i++) expect(app.count(`id:pattern:${i}`)).toBe(0);
+      for (let i = 1; i <= 8; i++) {
+        expect(app.count(`id:pattern:${i}`)).toBe(0);
+      }
       expect(app.enabled(choose)).toBe(true);
       expect(app.enabled(reset)).toBe(true);
       const button = app.layout(reset)!;
@@ -188,6 +190,7 @@ test("agent settings stay independent of workspace discovery", async () => {
     "MCP servers",
     "Skills",
     "Tools",
-  ])
+  ]) {
     expect(app.shows("label:" + label)).toBe(false);
+  }
 });

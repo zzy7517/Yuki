@@ -7,10 +7,17 @@ import { useHost } from "../../services/host";
 
 export function ChildSessions(props: { session: string }) {
   const host = useHost();
-  const target = () => "sessions." + props.session;
-  const native = () =>
+  const target = (): string => "sessions." + props.session;
+  const native = (): NativeChildView[] =>
     host.section<NativeChildView[]>(target(), "nativeChildren") ?? [];
-  const nativeStatus = () => ({
+  const nativeStatus = (): {
+    running: string;
+    pending: string;
+    paused: string;
+    completed: string;
+    failed: string;
+    stopped: string;
+  } => ({
     running: t("Running", "运行中"),
     pending: t("Waiting", "等待中"),
     paused: t("Paused", "已暂停"),
@@ -19,8 +26,8 @@ export function ChildSessions(props: { session: string }) {
     stopped: t("Stopped", "已停止"),
   });
   const expanded = signal("");
-  const open = () => expanded() === props.session;
-  const running = () =>
+  const open = (): boolean => expanded() === props.session;
+  const running = (): number =>
     native().filter((child) => child.status === "running").length;
   return (
     <If when={native().length > 0}>

@@ -178,11 +178,12 @@ describe("a built web client on the port", () => {
         "/app.70e0c8c17b.js",
         "/browser.de8aa0f5a1/address.js",
         "/assets/fonts/Inter.693b77d4f3.woff2",
-      ])
+      ]) {
         expect(
           (await answer(served, path)).headers.get("cache-control"),
           path,
         ).toBe(kept);
+      }
       // The page and the manifest are asked about every time: nothing is an hour stale. The host
       // says when the copy a browser holds is still the one on disk, and sends nothing then.
       const page = await answer(served, "/");
@@ -209,11 +210,12 @@ describe("a built web client on the port", () => {
       ).toBe("no-cache");
       // The page is asked about every time at every route of the app, whatever the route is named:
       // a route whose name looks like a hash is still the page, which a new build rewrites.
-      for (const path of ["/conversations/abc", "/conversations/0123456789"])
+      for (const path of ["/conversations/abc", "/conversations/0123456789"]) {
         expect(
           (await answer(served, path)).headers.get("cache-control"),
           path,
         ).toBe("no-cache");
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -233,8 +235,9 @@ describe("a built web client on the port", () => {
         "/..%2fsecret.txt",
         "/%2e%2e/secret.txt",
         "/assets/..%2f..%2fsecret.txt",
-      ])
+      ]) {
         expect([403, 404], path).toContain((await answer(served, path)).status);
+      }
       // Only reads are answered: the port says not found to the rest.
       expect(
         await served(new Request("http://127.0.0.1:8788/", { method: "POST" })),

@@ -20,7 +20,8 @@ export function SearchField(props: {
   onChange: (value: string) => void;
   onSubmit?: () => void;
 }) {
-  const showClear = () => props.clearable !== false && props.value.length > 0;
+  const showClear = (): boolean =>
+    props.clearable !== false && props.value.length > 0;
   return (
     <View style={{ position: "relative", minWidth: 0, ...props.style }}>
       <Field

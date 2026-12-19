@@ -29,8 +29,9 @@ export function leftOut(record: RawEvent, bytes: number): RawEvent {
     bytes,
     kind: record.kind,
   };
-  if (record.kind === "frame") native.type = record.body.type;
-  else if (record.kind === "response") {
+  if (record.kind === "frame") {
+    native.type = record.body.type;
+  } else if (record.kind === "response") {
     native.requestId = record.requestId;
     native.body = record.body.kind;
   } else {
@@ -92,14 +93,18 @@ export class Ring {
     this.#sizes.push(size);
     this.#bytes += size;
     if (this.lastSeq < 0 || record.seq > this.lastSeq) {
-      if (this.lastSeq < 0) this.firstSeq = record.seq;
+      if (this.lastSeq < 0) {
+        this.firstSeq = record.seq;
+      }
       this.lastSeq = record.seq;
     }
     let dropped = false;
     while (this.#bytes > this.maxBytes && this.#records.length > 1) {
       const gone = this.#records.shift();
       this.#bytes -= this.#sizes.shift() ?? 0;
-      if (gone !== undefined) this.firstSeq = gone.seq + 1;
+      if (gone !== undefined) {
+        this.firstSeq = gone.seq + 1;
+      }
       dropped = true;
     }
     return dropped;
@@ -128,8 +133,11 @@ export class Ring {
     let high = this.#records.length;
     while (low < high) {
       const mid = (low + high) >>> 1;
-      if ((this.#records[mid]?.seq ?? 0) <= seq) low = mid + 1;
-      else high = mid;
+      if ((this.#records[mid]?.seq ?? 0) <= seq) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
     }
     return low < this.#records.length ? low : -1;
   }

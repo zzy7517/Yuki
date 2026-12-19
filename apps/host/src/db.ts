@@ -31,7 +31,9 @@ export function loadMigrations(dir: string): Migration[] {
   const migrations: Migration[] = [];
   for (const file of readdirSync(dir)) {
     const match = /^(\d{4})-([a-z0-9-]+)\.sql$/.exec(file);
-    if (match === null) throw new Error(`${dir}: not a migration: ${file}`);
+    if (match === null) {
+      throw new Error(`${dir}: not a migration: ${file}`);
+    }
     migrations.push({
       id: `${match[1]}-${match[2]}`,
       sql: readFileSync(join(dir, file), "utf8"),
@@ -41,8 +43,9 @@ export function loadMigrations(dir: string): Migration[] {
   for (const migration of migrations) {
     const number = migration.id.slice(0, 4);
     const also = numbers.get(number);
-    if (also !== undefined)
+    if (also !== undefined) {
       throw new Error(`${dir}: ${also} and ${migration.id} claim one number`);
+    }
     numbers.set(number, migration.id);
   }
   return migrations.sort((left, right) => left.id.localeCompare(right.id));
@@ -86,20 +89,25 @@ export function applyMigrations(
         ? applied.get("0035-project-directories")
         : undefined);
     if (known !== undefined) {
-      if (known !== checksum)
+      if (known !== checksum) {
         throw new Error(
           `migration ${migration.id} changed after it was applied`,
         );
+      }
       continue;
     }
     // A migration that rebuilds a table says so on its first line: the pragma cannot be changed
     // inside a transaction, so it is set before this one begins.
     const rebuild = migration.sql.startsWith(REBUILD);
-    if (rebuild) db.exec("PRAGMA foreign_keys = OFF");
+    if (rebuild) {
+      db.exec("PRAGMA foreign_keys = OFF");
+    }
     db.exec("BEGIN");
     try {
       db.exec(migration.sql);
-      if (rebuild) held(db);
+      if (rebuild) {
+        held(db);
+      }
       db.prepare(
         "INSERT INTO schema_migration (id, checksum, applied_at) VALUES (?, ?, ?)",
       ).run(migration.id, checksum, Date.now());
@@ -110,7 +118,9 @@ export function applyMigrations(
         `migration ${migration.id}: ${error instanceof Error ? error.message : String(error)}`,
       );
     } finally {
-      if (rebuild) db.exec("PRAGMA foreign_keys = ON");
+      if (rebuild) {
+        db.exec("PRAGMA foreign_keys = ON");
+      }
     }
     done.push(migration.id);
   }
@@ -126,7 +136,9 @@ const REBUILD = "-- rebuild: foreign keys off";
  */
 function held(db: DB): void {
   const broken = db.prepare("PRAGMA foreign_key_check").all();
-  if (broken.length === 0) return;
+  if (broken.length === 0) {
+    return;
+  }
   const named = broken
     .slice(0, 5)
     .map((row) => {

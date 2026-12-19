@@ -9,9 +9,19 @@ const modes = ["light", "dark"] as const;
 
 test("Appearance offers just the neutral default and the two classic windows", () => {
   expect([...paletteIds]).toEqual(["default", "xp", "win98"]);
-  for (const id of paletteIds) expect(storedPalette(id)).toBe(id);
-  for (const retired of ["mono", "ironfire", "dusk", "vercel", "unknown", null])
+  for (const id of paletteIds) {
+    expect(storedPalette(id)).toBe(id);
+  }
+  for (const retired of [
+    "mono",
+    "ironfire",
+    "dusk",
+    "vercel",
+    "unknown",
+    null,
+  ]) {
     expect(storedPalette(retired)).toBe("default");
+  }
   expect(storedPalette("local:local-paper")).toBe("local:local-paper");
 });
 
@@ -113,10 +123,11 @@ test("every palette reads, in both modes: its text, its four states and its bran
         least: number,
       ) => {
         const ratio = contrast(ink, ground);
-        if (ratio < least)
+        if (ratio < least) {
           failing.push(
             `${id} ${mode}: ${what} is ${ratio.toFixed(2)}:1 (${ink} on ${ground}), under ${least}`,
           );
+        }
       };
       reads("the text in an input", c.ink, c.input, 7);
       reads("the text on the page", c.ink, c.canvas, 7);
@@ -125,8 +136,9 @@ test("every palette reads, in both modes: its text, its four states and its bran
         ["page", c.canvas],
         ["shell", c.surface],
         ["chosen row", c.selected],
-      ] as const)
+      ] as const) {
         reads(`an explanation on the ${name}`, c.muted, ground, 4.5);
+      }
       reads("the faint on the page", c.faint, c.canvas, 3);
       for (const [state, colour] of [
         ["blue", c.blue],
@@ -134,8 +146,9 @@ test("every palette reads, in both modes: its text, its four states and its bran
         ["warning", c.warning],
         ["warning text", c.warningInk],
         ["red", c.red],
-      ] as const)
+      ] as const) {
         reads(`${state} on the page`, colour, c.canvas, 4.5);
+      }
       reads("the button's ink on the brand", c.buttonInk, c.brand, 4.5);
       reads("the primary button hovered", c.buttonInk, c.ink, 4.5);
       reads("the primary button pressed", c.buttonInk, c.mutedInk, 4.5);
@@ -153,8 +166,9 @@ test("only Mono switches colors; classic windows always draw the full light pale
     expect(onlyMode(id)).toBe("light");
     expect(palette("dark", id)).toEqual(palette("light", id));
   }
-  for (const role of ["canvas", "surface", "ink"] as const)
+  for (const role of ["canvas", "surface", "ink"] as const) {
     expect(palette("light")[role]).not.toBe(palette("dark")[role]);
+  }
 });
 
 test("each palette is drawn apart from the others", () => {
@@ -162,7 +176,9 @@ test("each palette is drawn apart from the others", () => {
     const drawn = paletteIds.map((id) => ({ id, c: palette(mode, id) }));
     for (const { id, c } of drawn) {
       for (const { id: rest, c: r } of drawn) {
-        if (rest === id) continue;
+        if (rest === id) {
+          continue;
+        }
         const same = (
           ["canvas", "surface", "selected", "ink", "brand"] as const
         ).every((role) => r[role].toLowerCase() === c[role].toLowerCase());

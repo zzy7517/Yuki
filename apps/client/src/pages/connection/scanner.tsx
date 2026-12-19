@@ -18,21 +18,28 @@ export function Scanner(props: {
   cleanup(() => {
     closed = true;
   });
-  if (platform.os === "android")
+  if (platform.os === "android") {
     cleanup(
       BackHandler.on("press", () => {
         props.onClose();
         return true;
       }),
     );
-  function unavailable() {
-    if (!closed) props.onUnavailable();
+  }
+  function unavailable(): void {
+    if (!closed) {
+      props.onUnavailable();
+    }
   }
   void fetch(decoder)
     .then(async (response) => {
-      if (!response.ok) throw new Error("QR decoder unavailable");
+      if (!response.ok) {
+        throw new Error("QR decoder unavailable");
+      }
       const source = await response.text();
-      if (!closed) html.set(scannerDocument(source));
+      if (!closed) {
+        html.set(scannerDocument(source));
+      }
     })
     .catch(unavailable);
   return (
@@ -52,15 +59,21 @@ export function Scanner(props: {
           scrollable={false}
           onError={unavailable}
           onMessage={({ data }) => {
-            if (closed || data.length > 8192) return;
+            if (closed || data.length > 8192) {
+              return;
+            }
             try {
               const result = JSON.parse(data) as {
                 code?: string;
                 close?: boolean;
               };
-              if (typeof result.code === "string") props.onCode(result.code);
-              else if (result.close) props.onClose();
-              else unavailable();
+              if (typeof result.code === "string") {
+                props.onCode(result.code);
+              } else if (result.close) {
+                props.onClose();
+              } else {
+                unavailable();
+              }
             } catch {
               unavailable();
             }

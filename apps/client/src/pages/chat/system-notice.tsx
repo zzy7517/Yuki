@@ -34,15 +34,15 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
   // A request between agents, arrived or answered: a folded card, not a line of notice.
   const event = () => agentRequestEvent(props.item);
   const request = useAgentRequest();
-  const requestId = () => {
+  const requestId = (): string | undefined => {
     const id = props.item.data.requestId;
     return typeof id === "string" ? id : undefined;
   };
-  const name = (id: string) =>
+  const name = (id: string): string =>
     host.agent(id)?.name ?? uiText("taskDeletedAgent");
   const notice = () => systemNoticeOf(props.item);
   /** The member the notice is about, when it names one. */
-  const about = () => {
+  const about = (): string | undefined => {
     const current = notice();
     switch (current.kind) {
       case "stewardChanged":
@@ -55,7 +55,7 @@ export function SystemNotice(props: { item: MessageView; phone: boolean }) {
         return undefined;
     }
   };
-  const text = () => {
+  const text = (): string => {
     const current = notice();
     switch (current.kind) {
       case "stewardChanged":

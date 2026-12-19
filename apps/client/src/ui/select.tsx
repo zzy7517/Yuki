@@ -74,16 +74,17 @@ export function LayoutSelect(
   const type = textFaces();
   const fonts = Fonts();
   const layout = Screen();
-  const presentation = () => menuPresentation(layout());
-  const sheet = () => presentation() === "sheet";
-  const native = () =>
+  const presentation = (): "sheet" | "popup" => menuPresentation(layout());
+  const sheet = (): boolean => presentation() === "sheet";
+  const native = (): boolean =>
     presentation() === "popup" && menuEngine("popup") === "menu";
   const text = useText();
   const open = signal(false);
-  const titled = () => sheet() && !!props.accessibilityLabel;
-  const items = () => props.items ?? [];
-  const itemStyle = () => (props.itemStyle ?? {}) as TextStyle;
-  const choose = (value: string) => props.onChange?.({ value });
+  const titled = (): boolean => sheet() && !!props.accessibilityLabel;
+  const items = (): SelectItem[] => props.items ?? [];
+  const itemStyle = (): TextStyle => (props.itemStyle ?? {}) as TextStyle;
+  const choose = (value: string): void | undefined =>
+    props.onChange?.({ value });
   const typeahead = createTypeahead({
     items: () =>
       items().map((item) => ({
@@ -166,7 +167,7 @@ export function LayoutSelect(
           >
             <Each of={items()} key={(item) => item.value}>
               {(item) => {
-                const chosen = () => item().value === props.value;
+                const chosen = (): boolean => item().value === props.value;
                 return (
                   <MenuRow
                     role="menuitemradio"
@@ -271,7 +272,7 @@ export function LayoutSelect(
 /** Models available from the host’s configured services. */
 export function useModels() {
   const host = useHost();
-  return () => {
+  return (): { id: string; name: string; provider: string | undefined }[] => {
     const configured =
       host.section<ProvidersView>("providers", "config")?.providers ?? [];
     return [
@@ -313,11 +314,12 @@ export function ModelSelect(props: {
   const type = textFaces();
   const fonts = Fonts();
   const layout = Screen();
-  const phone = () => layout() === "phone";
+  const phone = (): boolean => layout() === "phone";
   const surfaceInsets = screenInsets();
-  const bottomInset = () => Math.max(safeArea().bottom, surfaceInsets().bottom);
+  const bottomInset = (): number =>
+    Math.max(safeArea().bottom, surfaceInsets().bottom);
   const models = useModels();
-  const items = () => {
+  const items = (): SelectItem[] => {
     const given = props.items;
     const all: SelectItem[] = given
       ? [...given]
@@ -327,12 +329,13 @@ export function ModelSelect(props: {
           group: model.provider,
         }));
     // A model no list names any more stays choosable, by its id, until another is chosen.
-    if (props.value && !all.some((item) => item.value === props.value))
+    if (props.value && !all.some((item) => item.value === props.value)) {
       all.unshift(
         given
           ? { value: props.value, title: props.value }
           : { value: props.value, title: props.value, group: "Current model" },
       );
+    }
     return all;
   };
   return (

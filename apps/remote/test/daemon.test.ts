@@ -60,9 +60,12 @@ afterEach(async () => {
     await daemon.stop("SIGKILL");
     remove(daemon);
   }
-  for (const one of strangers.splice(0)) one.kill("SIGKILL");
-  for (const dir of dirs.splice(0))
+  for (const one of strangers.splice(0)) {
+    one.kill("SIGKILL");
+  }
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 async function daemon(
@@ -200,8 +203,9 @@ function answerMcp(
         note.method !== "mcp.write" ||
         note.params.bridgeId !== bridgeId ||
         answered.has(note)
-      )
+      ) {
         continue;
+      }
       answered.add(note);
       const line = JSON.parse(String(note.params.data)) as {
         id?: number | string;
@@ -224,7 +228,9 @@ function answerMcp(
           ),
         );
       };
-      if (line.method === undefined || hold.has(line.method)) continue;
+      if (line.method === undefined || hold.has(line.method)) {
+        continue;
+      }
       switch (line.method) {
         case "initialize":
           reply({
@@ -748,10 +754,11 @@ describe("the daemon", { timeout: 90_000 }, () => {
     for (const note of client.notes.filter(
       (each) =>
         each.method === "places.event" && each.params.callId === "clone",
-    ))
+    )) {
       expect(typeof (note.params.event as { phase: unknown }).phase).toBe(
         "string",
       );
+    }
     // What cannot be cloned is the machine's answer too.
     expect(
       await client.ask("places.serve", {
@@ -784,7 +791,9 @@ describe("the daemon", { timeout: 90_000 }, () => {
         op: { op: "workspace", root, scope: "chat", path, save },
       });
     const { value } = await ask("note");
-    if (!("file" in value)) throw new Error("Missing remote file");
+    if (!("file" in value)) {
+      throw new Error("Missing remote file");
+    }
     const version = value.file.edit!.version;
     expect(value.file.edit?.finalNewline).toBe(true);
     const save = { version, text: "saved\n" };
@@ -808,8 +817,9 @@ describe("the daemon", { timeout: 90_000 }, () => {
       "src/main.ts",
       "src/deep/a.ts",
       "node_modules/x/i.js",
-    ])
+    ]) {
       writeFileSync(join(dir, path), "");
+    }
     symlinkSync(join(dir, "src"), join(dir, "link"));
     const walk = (path: string, limit?: number) =>
       client.ask<{
@@ -1581,16 +1591,20 @@ describe("the daemon", { timeout: 90_000 }, () => {
         if (
           frame.type !== FrameType.Regular &&
           frame.type !== FrameType.Handshake
-        )
+        ) {
           continue;
+        }
         const message = parseJson(frame.payload);
-        if (!("method" in message)) replies.push(message);
-        else if (message.method === "session.record") {
+        if (!("method" in message)) {
+          replies.push(message);
+        } else if (message.method === "session.record") {
           records += 1;
           mostUnacked = Math.max(mostUnacked, records - acked);
         }
       }
-      if (autoAck && records - acked >= 2) ack();
+      if (autoAck && records - acked >= 2) {
+        ack();
+      }
     });
     client.socket.write(
       encodeJson(
@@ -2463,9 +2477,12 @@ describe("the daemon", { timeout: 90_000 }, () => {
     expect(native.sshClient).toBeNull();
     // Said by name, in the log and to the host: never a value.
     const said = `${one.log()}${JSON.stringify(saidOfIt)}`;
-    for (const name of Object.keys(values)) expect(said).toContain(name);
-    for (const value of Object.values(values))
+    for (const name of Object.keys(values)) {
+      expect(said).toContain(name);
+    }
+    for (const value of Object.values(values)) {
       expect(said).not.toContain(value);
+    }
     client.end();
   });
 });

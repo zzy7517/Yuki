@@ -17,14 +17,20 @@ export interface CustomPriceDraft {
 
 function parseRate(raw: string): number | null {
   const trimmed = raw.trim();
-  if (trimmed === "") return 0;
+  if (trimmed === "") {
+    return 0;
+  }
   const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || parsed < 0) return null;
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return null;
+  }
   return parsed;
 }
 
 function rateString(value: number | undefined): string {
-  if (value === undefined || value === 0) return "";
+  if (value === undefined || value === 0) {
+    return "";
+  }
   return String(value);
 }
 
@@ -48,7 +54,9 @@ export function UsagePriceDialog(props: {
 
   effect(() => {
     const d = props.draft;
-    if (d === null) return;
+    if (d === null) {
+      return;
+    }
     model.set(d.existing?.model ?? d.model);
     provider.set(d.existing?.provider ?? d.provider);
     inputRate.set(rateString(d.existing?.input));
@@ -60,8 +68,10 @@ export function UsagePriceDialog(props: {
     busy.set(false);
   });
 
-  const onSave = async () => {
-    if (busy()) return;
+  const onSave = async (): Promise<void> => {
+    if (busy()) {
+      return;
+    }
     const cleanModel = model().trim();
     const input = parseRate(inputRate());
     const output = parseRate(outputRate());
@@ -95,7 +105,9 @@ export function UsagePriceDialog(props: {
           cacheWrite1h,
         },
       );
-      if (saved) props.onSaved(saved);
+      if (saved) {
+        props.onSaved(saved);
+      }
       props.onClose();
     } catch (err) {
       error.set(
@@ -106,9 +118,11 @@ export function UsagePriceDialog(props: {
     }
   };
 
-  const onRemove = async () => {
+  const onRemove = async (): Promise<void> => {
     const existing = props.draft?.existing;
-    if (!existing || busy()) return;
+    if (!existing || busy()) {
+      return;
+    }
     busy.set(true);
     error.set(undefined);
     try {

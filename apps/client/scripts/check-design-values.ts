@@ -46,7 +46,9 @@ function run(args: string[]): ReturnType<typeof spawnSync> {
     encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,
   });
-  if (result.error) throw result.error;
+  if (result.error) {
+    throw result.error;
+  }
   return result;
 }
 
@@ -84,12 +86,18 @@ function allowed(
   // A comment alone on the line above (dprint moves a long trailing comment nowhere, but a
   // multi-line value reads better with it above).
   const above = lines[first - 1] ?? "";
-  if (/^\s*(?:\/\/|\/\*|\{\/\*)/.test(above)) candidates.push(above);
+  if (/^\s*(?:\/\/|\/\*|\{\/\*)/.test(above)) {
+    candidates.push(above);
+  }
   for (const line of candidates) {
     const found = allowance.exec(line);
-    if (!found) continue;
+    if (!found) {
+      continue;
+    }
     const reason = found[1]!.replace(/\*\/\}?\s*$/, "").trim();
-    if (reason) return { ok: true };
+    if (reason) {
+      return { ok: true };
+    }
     return {
       ok: false,
       reason: "`design-value:` needs a reason after it",
@@ -113,7 +121,9 @@ const found: Match[] = [];
 const unreasoned: string[] = [];
 for (const match of scan()) {
   const verdict = allowed(match, linesOf(match.file));
-  if (verdict.ok) continue;
+  if (verdict.ok) {
+    continue;
+  }
   if (verdict.reason) {
     unreasoned.push(
       `${match.file}:${match.range.start.line + 1}: ${verdict.reason}`,

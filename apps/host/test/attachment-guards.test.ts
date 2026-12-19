@@ -67,7 +67,9 @@ function open(): { attachments: Attachments; root: string; store: Store } {
 }
 
 afterEach(() => {
-  for (const one of opened.splice(0)) one.close();
+  for (const one of opened.splice(0)) {
+    one.close();
+  }
 });
 
 const chunk = (
@@ -106,10 +108,11 @@ describe("names", () => {
 
   it("refuses an upload id that is not one", async () => {
     const { attachments } = open();
-    for (const id of ["../x", "a/b", "", ".", "a".repeat(200), "a b"])
+    for (const id of ["../x", "a/b", "", ".", "a".repeat(200), "a b"]) {
       await expect(
         attachments.put(owner, chunk(0, true, Buffer.from("x"), { id })),
       ).rejects.toMatchObject({ problem: { code: "bad_upload_id" } });
+    }
   });
 });
 
@@ -133,7 +136,7 @@ describe("chunks", () => {
   it("puts a file together twice at once without mixing the two", async () => {
     const { attachments } = open();
     const bytes = Buffer.alloc(ATTACH_CHUNK_BYTES * 2 + 7, 9);
-    for (let index = 0; index < 2; index++)
+    for (let index = 0; index < 2; index++) {
       await attachments.put(
         owner,
         chunk(
@@ -145,6 +148,7 @@ describe("chunks", () => {
           ),
         ),
       );
+    }
     // Two last chunks for the same upload, both finalising the same staged bytes.
     const [one, two] = await Promise.all([
       attachments.put(

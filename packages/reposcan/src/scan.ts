@@ -93,8 +93,9 @@ export async function scanNested(
   path: string,
   os = process.platform,
 ): Promise<NestedScan> {
-  if ((await markerRoot(path)) !== null)
+  if ((await markerRoot(path)) !== null) {
     return { itself: true, repositories: [], truncated: false };
+  }
   const repositories: NestedRepository[] = [];
   let truncated = false;
   /** The directories still to read, in the order they were found: the walk's own queue. */
@@ -119,16 +120,21 @@ export async function scanNested(
         truncated = true;
         break;
       }
-      if (passedOver(name, folder.depth, os)) continue;
+      if (passedOver(name, folder.depth, os)) {
+        continue;
+      }
       const child = join(folder.path, name);
       if (await markedRepository(child)) {
         repositories.push({ path: child, name });
         continue;
       }
-      if (folder.depth < MAX_DEPTH)
+      if (folder.depth < MAX_DEPTH) {
         queue.push({ path: child, depth: folder.depth + 1 });
+      }
       // Below the deepest it reads: left unopened, and said so.
-      else truncated = true;
+      else {
+        truncated = true;
+      }
     }
   }
   return { itself: false, repositories, truncated };
@@ -138,6 +144,8 @@ export async function scanNested(
 function byName(left: string, right: string): number {
   const a = left.toLowerCase();
   const b = right.toLowerCase();
-  if (a !== b) return a < b ? -1 : 1;
+  if (a !== b) {
+    return a < b ? -1 : 1;
+  }
   return left < right ? -1 : left > right ? 1 : 0;
 }

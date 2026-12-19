@@ -17,6 +17,7 @@ import { sshStatus, sshUp, useSshHosts } from "../../../services/ssh-hosts";
 import {
   MachineLinkNote,
   machineLinkOf,
+  type MachineLink,
 } from "../../../components/machine-link";
 
 import { EditorRow } from "./editor-row";
@@ -31,23 +32,26 @@ interface MachineRow {
   online: boolean;
 }
 
-export function MachineField(props: { form: AgentForm }) {
+export function MachineField(props: { form: AgentForm }): JSX.Element {
   const { machineId, machines, creating, stacked, selectStyle, saved } =
     props.form;
   const c = colors();
   const sshHosts = useSshHosts();
   /** The SSH host a machine is, where it is one; what it says of its connection is the row's. */
-  const hostOf = (id: string) => sshHosts().find((one) => one.machineId === id);
-  const stateOf = (id: string) => {
+  const hostOf = (id: string) =>
+    sshHosts().find((one): boolean => one.machineId === id);
+  const stateOf = (id: string): string => {
     const one = hostOf(id);
-    if (!one) return uiText("sshStatusDisconnected");
+    if (!one) {
+      return uiText("sshStatusDisconnected");
+    }
     const { word, ready } = sshStatus(one, true);
     return ready
       ? `${word} - ${uiText("sshHostSsh")}`
       : (word ?? uiText("sshStatusDisconnected"));
   };
   /** The link to the machine chosen, where it is an SSH host's and down: said under the choice. */
-  const link = () =>
+  const link = (): MachineLink | undefined =>
     machineId() ? machineLinkOf(sshHosts(), machineId()) : undefined;
   // The editor lists where the agent runs as rows (the design's Runs on block); the creator
   // keeps a select.
@@ -72,7 +76,7 @@ export function MachineField(props: { form: AgentForm }) {
             ? Boolean(hostOf(item.id) && sshUp(hostOf(item.id)!))
             : item.status === "online",
       }));
-    const block = (rows: JSX.Element, note?: JSX.Element) => (
+    const block = (rows: JSX.Element, note?: JSX.Element): JSX.Element => (
       <View role="radiogroup" accessibilityLabel={uiText("runsOn")}>
         <View
           style={{
@@ -104,13 +108,13 @@ export function MachineField(props: { form: AgentForm }) {
         </If>
       </View>
     );
-    const rowOf = (item: MachineRow, change?: () => void) => (
+    const rowOf = (item: MachineRow, change?: () => void): JSX.Element => (
       <CheckControl
         role="radio"
         label={item.title}
         checked={change ? machineId() === item.id : true}
         disabled={change === undefined}
-        onChange={change ?? (() => {})}
+        onChange={change ?? ((): void => {})}
         size={icon.md}
         style={{
           ...row,
@@ -137,16 +141,17 @@ export function MachineField(props: { form: AgentForm }) {
     );
     // A saved external agent that says no machine is not as the host makes them: it may be
     // pinned, to this computer, where the host counts it anyway.
-    if (saved && !saved.machineId)
+    if (saved && !saved.machineId) {
       return block(
         <Each of={items()} key={(item) => item.id}>
           {(item) => rowOf(item(), () => machineId.set(item().id))}
         </Each>,
       );
+    }
     // An agent keeps the machine it was made on: its folder, its conversations and its sessions are
     // there, and the host refuses a change (`machine_fixed`). Where it runs is said, not chosen;
     // another machine means another agent.
-    const kept = () =>
+    const kept = (): MachineRow | undefined =>
       items().find((item) => item.id === machineId()) ??
       (machineId()
         ? {

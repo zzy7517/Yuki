@@ -66,8 +66,8 @@ export function CommandPalette(props: {
       chosen.set(0);
     }
   });
-  const wanted = () => query().trim().toLowerCase();
-  const matches = (text: string) =>
+  const wanted = (): string => query().trim().toLowerCase();
+  const matches = (text: string): boolean =>
     !wanted() || text.toLowerCase().includes(wanted());
   const entries = computed((): Entry[] => {
     const out: Entry[] = [];
@@ -75,7 +75,7 @@ export function CommandPalette(props: {
       for (const group of props
         .groups()
         .filter((one) => matches(one.name) || one.projects?.some(matches))
-        .slice(0, perKind))
+        .slice(0, perKind)) {
         out.push({
           key: `g:${group.id}`,
           kind: "group",
@@ -83,10 +83,11 @@ export function CommandPalette(props: {
           detail: formatUnread(group.unread ?? 0),
           run: () => props.onGroup(group.id),
         });
+      }
       for (const task of props
         .tasks()
         .filter((one) => matches(one.title) || matches(`#${one.number}`))
-        .slice(0, perKind))
+        .slice(0, perKind)) {
         out.push({
           key: `t:${task.id}`,
           kind: "task",
@@ -94,8 +95,11 @@ export function CommandPalette(props: {
           detail: `#${task.number}`,
           run: () => props.onTask(task.id),
         });
+      }
     }
-    for (const command of props.commands().filter((one) => matches(one.label)))
+    for (const command of props
+      .commands()
+      .filter((one) => matches(one.label))) {
       out.push({
         key: `c:${command.id}`,
         kind: "command",
@@ -103,15 +107,20 @@ export function CommandPalette(props: {
         icon: command.icon,
         run: command.run,
       });
+    }
     return out;
   });
   // The list changes under the chosen row: keep it on a row.
   effect(() => {
     const count = entries().length;
-    if (chosen() >= count) chosen.set(Math.max(count - 1, 0));
+    if (chosen() >= count) {
+      chosen.set(Math.max(count - 1, 0));
+    }
   });
-  const run = (entry: Entry | undefined) => {
-    if (!entry) return;
+  const run = (entry: Entry | undefined): void => {
+    if (!entry) {
+      return;
+    }
     props.onClose();
     entry.run();
   };
@@ -126,20 +135,28 @@ export function CommandPalette(props: {
     items: () => entries().map((one) => ({ id: one.key })),
     onFocusChange: (id) => {
       const at = entries().findIndex((one) => one.key === id);
-      if (at >= 0) chosen.set(at);
+      if (at >= 0) {
+        chosen.set(at);
+      }
     },
   });
-  const attachRow = (key: string, node: ViewRef | null) => {
+  const attachRow = (key: string, node: ViewRef | null): void => {
     roving.register(key, node);
-    if (node) rows.set(key, node);
-    else rows.delete(key);
+    if (node) {
+      rows.set(key, node);
+    } else {
+      rows.delete(key);
+    }
   };
-  const activeRow = () => rows.get(entries()[chosen()]?.key ?? "") ?? null;
+  const activeRow = (): ViewRef | null =>
+    rows.get(entries()[chosen()]?.key ?? "") ?? null;
   // The field keeps the focus, so typing goes on, and the row the keys land on is pointed at with
   // aria-activedescendant. A native input swallows the arrows itself, so they are bound as app
   // shortcuts while the palette is open, and dropped as it closes.
   effect(() => {
-    if (!props.open || composing()) return;
+    if (!props.open || composing()) {
+      return;
+    }
     const unbind = keymap.bind(
       {
         down: () => roving.move(1),
@@ -149,7 +166,7 @@ export function CommandPalette(props: {
       },
       { when: "always" },
     );
-    return () => unbind();
+    return (): void => unbind();
   });
   return (
     <If when={props.open}>

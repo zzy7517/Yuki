@@ -29,7 +29,9 @@ export function attachmentIdsInMarkdown(text: string): string[] {
     /!\[[^\]]*\]\(\/attachments\/([^)\s]+)\)/g,
   )) {
     const id = decodeURIComponent(match[1] ?? "");
-    if (!id || seen.has(id)) continue;
+    if (!id || seen.has(id)) {
+      continue;
+    }
     seen.add(id);
     ids.push(id);
   }
@@ -47,10 +49,10 @@ export function attachmentIdOfSrc(src: string): string | undefined {
   }
 }
 
-const isImage = (type: string) => type.startsWith("image/");
+const isImage = (type: string): boolean => type.startsWith("image/");
 
 /** Alt text safe inside `![…](…)`. */
-const altOf = (name: string) => name.replace(/[[\]]/g, "");
+const altOf = (name: string): string => name.replace(/[[\]]/g, "");
 
 /**
  * Pasted or picked pictures go into a task's description as Multica-style Markdown images
@@ -77,13 +79,17 @@ export function descriptionImages(options: {
     );
     return attachmentIdsInMarkdown(text).flatMap((id) => {
       const upload = uploads.state(id);
-      if (upload?.state === "done") return [upload.attachment];
+      if (upload?.state === "done") {
+        return [upload.attachment];
+      }
       const kept = known.get(id);
       return kept ? [kept] : [];
     });
   }
-  function insert(files: File[], editor: EtaEditorHandle) {
-    if (options.blocked?.()) return true;
+  function insert(files: File[], editor: EtaEditorHandle): boolean {
+    if (options.blocked?.()) {
+      return true;
+    }
     if (files.some(isBmp)) {
       void Promise.all(
         files.map((file) =>
@@ -96,7 +102,7 @@ export function descriptionImages(options: {
     }
     return place(files, editor);
   }
-  function place(files: File[], editor: EtaEditorHandle) {
+  function place(files: File[], editor: EtaEditorHandle): boolean {
     let room = MAX_ATTACHMENTS - options.used();
     const parts: string[] = [];
     for (const file of files) {
@@ -152,7 +158,9 @@ export function descriptionImages(options: {
       files: insert,
     },
     async pick(editor) {
-      if (options.blocked?.()) return;
+      if (options.blocked?.()) {
+        return;
+      }
       const chosen = await Picker.pickFiles({
         multiple: true,
         maxSize: MAX_ATTACHMENT_BYTES,

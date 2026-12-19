@@ -35,10 +35,14 @@ interface Rpc {
 }
 
 function authorized(header: string | undefined, secret: string): boolean {
-  if (header === undefined || !header.startsWith("Bearer ")) return false;
+  if (header === undefined || !header.startsWith("Bearer ")) {
+    return false;
+  }
   const got = Buffer.from(header.slice("Bearer ".length));
   const want = Buffer.from(secret);
-  if (got.length !== want.length || got.length === 0) return false;
+  if (got.length !== want.length || got.length === 0) {
+    return false;
+  }
   return timingSafeEqual(got, want);
 }
 
@@ -54,14 +58,16 @@ function argumentsOf(value: unknown): Record<string, unknown> {
         typeof parsed === "object" &&
         parsed !== null &&
         !Array.isArray(parsed)
-      )
+      ) {
         return parsed as Record<string, unknown>;
+      }
     } catch {
       return {};
     }
   }
-  if (typeof value === "object" && value !== null && !Array.isArray(value))
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
     return value as Record<string, unknown>;
+  }
   return {};
 }
 
@@ -226,7 +232,9 @@ export async function listenHub(options: {
             : `Tools of ${said}. A tool's name is the server, then the tool.`,
       };
     }
-    if (method === "ping" || method === "notifications/initialized") return {};
+    if (method === "ping" || method === "notifications/initialized") {
+      return {};
+    }
     if (method === "tools/list") {
       const { tools, servers } = await listed(catalog, pool, checks, agentId);
       const demand = !search && tools.length > ON_DEMAND_OVER;
@@ -273,13 +281,15 @@ export async function listenHub(options: {
         const tool = tools.find(
           (one) => one.router === callName || one.tool === callName,
         );
-        if (tool === undefined)
+        if (tool === undefined) {
           return toolError(`There is no tool ${callName || name}.`);
+        }
         const server = catalog
           .sharedFor(agentId)
           .find((one) => one.name === tool.server);
-        if (server === undefined || server.disabledTools.includes(tool.tool))
+        if (server === undefined || server.disabledTools.includes(tool.tool)) {
           return toolError(`The tool ${tool.router} is off.`);
+        }
         const result = await pool.use(server, (backend) =>
           backend.call(tool.tool, callArgs),
         );

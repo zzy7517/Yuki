@@ -54,34 +54,36 @@ export function ProjectSkills(props: {
 }) {
   const host = useHost();
   const features = useFeatures();
-  const project = () => props.project;
+  const project = (): ProjectView => props.project;
   /** The host has a library (`services/features`); only then is its target followed. */
-  const supported = () => features.skills();
+  const supported = (): boolean => features.skills();
   follow(() => (supported() ? "skills" : undefined));
   /**
    * On another machine than the library's, which is where its skills can be given: a project's
    * skills are given on the machine it is on. Not known until the library's roots arrive.
    */
-  const elsewhere = () => {
+  const elsewhere = (): boolean => {
     const machine = host.section<SkillRootsView>("skills", "roots")?.machineId;
     return machine !== undefined && project().machineId !== machine;
   };
   /** The library's state has arrived, or the host said it has none to send. */
-  const loaded = () => {
+  const loaded = (): boolean => {
     const state = host.state();
     return state.targets.skills !== undefined || state.missing.skills === true;
   };
-  const given = () =>
+  const given = (): ProjectSkillView[] =>
     host.section<Record<string, ProjectSkillView[]>>("skills", "projects")?.[
       project().id
     ] ?? [];
-  const library = () => host.list<SkillView>("skills");
+  const library = (): SkillView[] => host.list<SkillView>("skills");
   const picking = signal(false);
   const at = signal(false);
   const failure = signal<SkillFailure | undefined>(undefined);
   /** Does what was asked, saying why under the list; false when it did not go through. */
-  async function attempt(work: () => Promise<unknown>) {
-    if (at()) return false;
+  async function attempt(work: () => Promise<unknown>): Promise<boolean> {
+    if (at()) {
+      return false;
+    }
     at.set(true);
     failure.set(undefined);
     try {
@@ -94,14 +96,18 @@ export function ProjectSkills(props: {
       at.set(false);
     }
   }
-  const remove = (id: string) =>
+  const remove = (id: string): Promise<boolean> =>
     attempt(() =>
       host.call("skills", "removeFromProject", {
         projectId: project().id,
         id,
       }),
     );
-  const resolve = (id: string, where: string, choice: PlacementChoice) =>
+  const resolve = (
+    id: string,
+    where: string,
+    choice: PlacementChoice,
+  ): Promise<boolean> =>
     attempt(() => host.call("skills", "resolve", { id, where, choice }));
   return (
     <RailSection
@@ -177,7 +183,9 @@ export function ProjectSkills(props: {
                 id,
               }),
             ).then((done) => {
-              if (done) picking.set(false);
+              if (done) {
+                picking.set(false);
+              }
             })
           }
           onClose={() => picking.set(false)}
@@ -248,7 +256,7 @@ function ProjectSkillPicker(props: {
   onClose: () => void;
 }) {
   const c = colors();
-  const candidates = () =>
+  const candidates = (): SkillView[] =>
     props.library.filter((one) => !props.given.includes(one.id));
   return (
     <Modal

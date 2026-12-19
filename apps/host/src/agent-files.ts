@@ -70,7 +70,9 @@ export class AgentFiles {
   async handedTo(
     agent: Pick<AgentSnapshot, "runtime" | "machineId"> | undefined,
   ): Promise<Handing> {
-    if (agent === undefined) return { onThisMachine: true, images: false };
+    if (agent === undefined) {
+      return { onThisMachine: true, images: false };
+    }
     return {
       onThisMachine: onThisHost(this.#primary(), agent.machineId),
       images: await this.#takesImages(agent.runtime, agent.machineId),

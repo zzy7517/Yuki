@@ -28,12 +28,13 @@ it("only displays a matched and internally consistent observation", () => {
     { window: Infinity },
     { used: NaN },
     { reason: "compacted" },
-  ] as const)
+  ] as const) {
     expect(show(patch)).toMatchObject({
       label: "N/A",
       fraction: 0,
       detail: expect.stringMatching(/N\/A · .+/),
     });
+  }
   expect(show({ source: "harness" }).label).toBe("≈50%");
 });
 

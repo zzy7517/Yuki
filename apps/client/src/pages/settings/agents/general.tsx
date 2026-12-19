@@ -56,17 +56,19 @@ export function AgentGeneral(props: {
   } = props.form;
   const waiting = shownWhile(modelsLoading);
   // Use the shared reveal delay, but stop as soon as this runtime's ask settles.
-  const showSpinner = () => modelsLoading() && waiting();
+  const showSpinner = (): boolean => modelsLoading() && waiting();
   /**
    * A menu when this runtime has models, or when it has not answered yet and another
    * runtime already has a list: switching to the one still being asked spins this
    * box and does not turn that list into the free-text field.
    */
   const arrived = () => selectedRuntime()?.models;
-  const showMenu = () =>
+  const showMenu = (): boolean =>
     (arrived()?.length ?? 0) > 0 ||
     (modelsLoading() && arrived() === undefined && hasSelectableModels());
-  const modelInset = () =>
+  const modelInset = ():
+    | { paddingRight: number }
+    | { paddingRight?: undefined } =>
     showSpinner() ? { paddingRight: space[8] + icon.sm + space[8] } : {};
   const modelWarningLink = (variant: TextVariant, tone: "ink" | "mutedInk") => {
     return (
@@ -158,7 +160,7 @@ export function AgentGeneral(props: {
     );
   }
   /** Why a runtime cannot be picked, in a few words; its own words are under Details. */
-  const reasonOf = (id: string) => {
+  const reasonOf = (id: string): string | undefined => {
     const reason = runtimeReasonOf(id);
     return reason ? uiText(reasonText[reason]) : undefined;
   };

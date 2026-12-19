@@ -46,11 +46,17 @@ function Fixture(props: {
   };
   put(agent());
   host.call = (async (target: string, action: string, args: unknown) => {
-    if (target !== "agents" || action !== "update") return undefined;
+    if (target !== "agents" || action !== "update") {
+      return undefined;
+    }
     const { avatarSeed, name } = args as { avatarSeed?: string; name?: string };
     sent.set([...sent(), avatarSeed ?? `name=${name}`]);
-    if (props.save === "fail") throw new Error("disk full");
-    if (props.save === "hold") return new Promise(() => {});
+    if (props.save === "fail") {
+      throw new Error("disk full");
+    }
+    if (props.save === "hold") {
+      return new Promise(() => {});
+    }
     const current = agent();
     put({
       ...current,

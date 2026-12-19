@@ -7,11 +7,18 @@ import { Fonts } from "./theme";
 import { border, control, radius } from "./tokens";
 
 export const Skin = context<() => PaletteId>(() => "default");
-export const classic = (skin: PaletteId) => skin === "xp" || skin === "win98";
+export const classic = (skin: PaletteId): boolean =>
+  skin === "xp" || skin === "win98";
 
-export function windowFont(skin: PaletteId) {
-  if (skin === "xp") return "Tahoma";
-  if (skin === "win98") return "MS Sans Serif";
+export function windowFont(
+  skin: PaletteId,
+): "Tahoma" | "MS Sans Serif" | undefined {
+  if (skin === "xp") {
+    return "Tahoma";
+  }
+  if (skin === "win98") {
+    return "MS Sans Serif";
+  }
   return undefined;
 }
 
@@ -26,8 +33,8 @@ export function WindowTheme(props: {
   paletteId: () => PaletteId;
   fonts: () => Faces;
   children?: JSX.Element;
-}) {
-  const faces = () => {
+}): JSX.Element {
+  const faces = (): Faces => {
     const fonts = props.fonts();
     const fallback = windowFont(props.paletteId());
     return fonts.interface || !fallback
@@ -43,9 +50,16 @@ export function WindowTheme(props: {
   );
 }
 
-export function corner(skin: PaletteId, size: keyof typeof radius) {
-  if (skin === "win98") return 0;
-  if (skin === "xp") return size === "md" || size === "pill" ? radius.sm : 0;
+export function corner(
+  skin: PaletteId,
+  size: keyof typeof radius,
+): 0 | 4 | 6 | 8 | 12 | 999 {
+  if (skin === "win98") {
+    return 0;
+  }
+  if (skin === "xp") {
+    return size === "md" || size === "pill" ? radius.sm : 0;
+  }
   return radius[size];
 }
 
@@ -64,7 +78,42 @@ export function captionControls(
   skin: PaletteId,
   c: typeof light,
   close: boolean,
-) {
+): {
+  buttonInk: string;
+  selected: string;
+  ring: string;
+  canvas: string;
+  input: string;
+  surface: string;
+  chrome: string;
+  ink: string;
+  muted: string;
+  mutedInk: string;
+  faint: string;
+  border: string;
+  strong: string;
+  button: string;
+  brand: string;
+  blue: string;
+  blueFill: string;
+  green: string;
+  greenFill: string;
+  warning: string;
+  warningInk: string;
+  warningFill: string;
+  warningLine: string;
+  red: string;
+  redFill: string;
+  selectedSoft: string;
+  overlay: string;
+  scrim: string;
+  sheetScrim: string;
+  highlight: string;
+  chartInput: string;
+  chartOutput: string;
+  chartCacheWrite: string;
+  chartCacheRead: string;
+} {
   const xp = skin === "xp";
   return {
     ...c,
@@ -74,7 +123,7 @@ export function captionControls(
   };
 }
 
-export function captionHeight(skin: PaletteId) {
+export function captionHeight(skin: PaletteId): 28 | 32 {
   return skin === "win98" ? control.md : control.lg;
 }
 
@@ -96,7 +145,9 @@ export function captionStyle(
       borderBottomColor: c.border,
     };
   }
-  if (!xp && !focused) return { backgroundColor: inactive };
+  if (!xp && !focused) {
+    return { backgroundColor: inactive };
+  }
   return {
     backgroundColor: xp ? luna : navy,
     backgroundImage: xp
@@ -137,8 +188,12 @@ function bevel(base: string, inset: boolean): ViewStyle {
  */
 export function captionButton(skin: PaletteId, close: boolean): ViewStyle {
   const face = "#c0c0c0";
-  if (!classic(skin)) return {};
-  if (skin === "win98") return { backgroundColor: face, ...bevel(face, false) };
+  if (!classic(skin)) {
+    return {};
+  }
+  if (skin === "win98") {
+    return { backgroundColor: face, ...bevel(face, false) };
+  }
   return {
     borderRadius: radius.sm,
     borderWidth: border.hair,
@@ -153,8 +208,12 @@ export function captionButton(skin: PaletteId, close: boolean): ViewStyle {
 /** A window's own edge. The classic windows bevel or band it; every other skin takes a
  * hairline of its own border colour, enough to find the window on a page of the same tone. */
 export function windowEdge(skin: PaletteId, c: typeof light): ViewStyle {
-  if (skin === "win98") return bevel(c.canvas, false);
-  if (skin === "xp") return { borderWidth: border.thick, borderColor: luna };
+  if (skin === "win98") {
+    return bevel(c.canvas, false);
+  }
+  if (skin === "xp") {
+    return { borderWidth: border.thick, borderColor: luna };
+  }
   return { borderWidth: border.hair, borderColor: c.border };
 }
 
@@ -165,9 +224,13 @@ export function buttonFace(
   pressed = false,
   hovered = false,
 ): ViewStyle {
-  if (!classic(skin)) return {};
+  if (!classic(skin)) {
+    return {};
+  }
   const face = primary ? c.brand : c.canvas;
-  if (skin === "win98") return bevel(face, pressed);
+  if (skin === "win98") {
+    return bevel(face, pressed);
+  }
   // Luna's opaque gradient covers the ordinary hover background.
   const base =
     hovered && !pressed
@@ -183,8 +246,12 @@ export function buttonFace(
 }
 
 export function inputFace(skin: PaletteId, c: typeof light): ViewStyle {
-  if (skin === "win98") return bevel(c.canvas, true);
-  if (skin === "xp") return { borderColor: c.strong };
+  if (skin === "win98") {
+    return bevel(c.canvas, true);
+  }
+  if (skin === "xp") {
+    return { borderColor: c.strong };
+  }
   return {};
 }
 

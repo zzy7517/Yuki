@@ -12,7 +12,7 @@ const current = signal<ShownSelection | undefined>(undefined);
 let made = 0;
 
 /** A number for a selection made now, larger than every earlier one's. */
-export const selectionMade = () => ++made;
+export const selectionMade = (): number => ++made;
 
 /**
  * The text selected last in a shown text (a message, a reply, a description), while it stays
@@ -22,17 +22,26 @@ export const selectionMade = () => ++made;
  * made after the editor's own (`copyAround` in ./editor). nsh's plain `Input` does this itself;
  * its `RichEditor` does not (#385).
  */
-export const shownSelection = () => current();
+export const shownSelection = (): ShownSelection | undefined => current();
 
 /** Called by a shown text when its selection changes; `text` empty means it has none now. */
-export function selectShown(owner: object, text: string, read: () => string) {
-  if (text) current.set({ owner, made: selectionMade(), read });
-  else forgetShown(owner);
+export function selectShown(
+  owner: object,
+  text: string,
+  read: () => string,
+): void {
+  if (text) {
+    current.set({ owner, made: selectionMade(), read });
+  } else {
+    forgetShown(owner);
+  }
 }
 
 /** The shown text `owner` has no selection any more (it changed or it is gone). */
-function forgetShown(owner: object) {
-  if (current()?.owner === owner) current.set(undefined);
+function forgetShown(owner: object): void {
+  if (current()?.owner === owner) {
+    current.set(undefined);
+  }
 }
 
 /**
@@ -43,10 +52,12 @@ function forgetShown(owner: object) {
  * copies nothing. The key goes on to the platform as well (whose copy this one replaces once it is
  * written). Its selection is forgotten when the text goes.
  */
-export function takeShownCopies(owner: object) {
+export function takeShownCopies(owner: object): void {
   effect(() => {
     const shown = current();
-    if (shown?.owner !== owner) return;
+    if (shown?.owner !== owner) {
+      return;
+    }
     return keymap.bind(
       "mod+c",
       () => void Clipboard.writeText(shown.read()).catch(() => {}),

@@ -78,8 +78,9 @@ export class Args<A = unknown> {
   constructor(call: CallFrame) {
     this.#call = `${call.target}.${call.action}`;
     const raw = call.args ?? {};
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
       throw new Error(`${this.#call} takes an object`);
+    }
     this.#values = raw as Record<string, unknown>;
   }
 
@@ -91,26 +92,33 @@ export class Args<A = unknown> {
   /** A string field, or `undefined` when it is absent; anything else is refused. */
   #string(key: string): string | undefined {
     const value = this.#field(key);
-    if (value === undefined) return undefined;
-    if (typeof value !== "string")
+    if (value === undefined) {
+      return undefined;
+    }
+    if (typeof value !== "string") {
       throw new TypeError(`${this.#call}: ${key} must be a string`);
+    }
     return value;
   }
 
   /** An integer field, or `undefined` when it is absent; anything else is refused. */
   #integer(key: string): number | undefined {
     const value = this.#field(key);
-    if (value === undefined) return undefined;
-    if (typeof value !== "number" || !Number.isInteger(value))
+    if (value === undefined) {
+      return undefined;
+    }
+    if (typeof value !== "number" || !Number.isInteger(value)) {
       throw new TypeError(`${this.#call}: ${key} must be an integer`);
+    }
     return value;
   }
 
   /** A string that is there and not blank. */
   string<K extends string & ArgKey<A, string>>(key: K): string {
     const value = this.#string(key);
-    if (value === undefined || value.trim() === "")
+    if (value === undefined || value.trim() === "") {
       throw new Error(`${this.#call} needs ${key}`);
+    }
     return value;
   }
 
@@ -132,16 +140,21 @@ export class Args<A = unknown> {
     key: K,
   ): boolean | undefined {
     const value = this.#field(key);
-    if (value === undefined) return undefined;
-    if (typeof value !== "boolean")
+    if (value === undefined) {
+      return undefined;
+    }
+    if (typeof value !== "boolean") {
       throw new TypeError(`${this.#call}: ${key} must be true or false`);
+    }
     return value;
   }
 
   /** An integer that is there. */
   integer<K extends string & ArgKey<A, number>>(key: K): number {
     const value = this.#integer(key);
-    if (value === undefined) throw new TypeError(`${this.#call} needs ${key}`);
+    if (value === undefined) {
+      throw new TypeError(`${this.#call} needs ${key}`);
+    }
     return value;
   }
 
@@ -168,12 +181,15 @@ export class Args<A = unknown> {
     key: K,
   ): string[] {
     const value = this.#field(key);
-    if (value === undefined) return [];
+    if (value === undefined) {
+      return [];
+    }
     if (
       !Array.isArray(value) ||
       !value.every((item) => typeof item === "string")
-    )
+    ) {
       throw new TypeError(`${this.#call}: ${key} must be a list of strings`);
+    }
     return value as string[];
   }
 }

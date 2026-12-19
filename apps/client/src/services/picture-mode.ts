@@ -11,18 +11,22 @@ export const pictureModes = ["compact", "expanded"] as const;
 
 const storageKey = "eta.messages.pictures";
 
-export function createPictureMode() {
+export function createPictureMode(): {
+  mode: () => PictureMode;
+  set(next: PictureMode): void;
+} {
   const mode = signal<PictureMode>("compact");
   let changed = false;
   void Storage.getItem(storageKey)
     .then((stored) => {
-      if (!changed && (stored === "compact" || stored === "expanded"))
+      if (!changed && (stored === "compact" || stored === "expanded")) {
         mode.set(stored);
+      }
     })
     .catch(() => {});
   return {
-    mode: () => mode(),
-    set(next: PictureMode) {
+    mode: (): PictureMode => mode(),
+    set(next: PictureMode): void {
       changed = true;
       mode.set(next);
       void Storage.setItem(storageKey, next).catch(() => {});

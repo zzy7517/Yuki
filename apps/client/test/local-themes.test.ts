@@ -125,8 +125,9 @@ test("a built-in palette read back into a theme draws the same palette", () => {
         "blue",
         "brand",
         "button",
-      ] as const)
+      ] as const) {
         expect(back[key].toLowerCase()).toBe(drawn[key].toLowerCase());
+      }
     }
   }
   // A theme's own file is its table, and reads back to the palette it draws: what one device

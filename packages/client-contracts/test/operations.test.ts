@@ -18,7 +18,9 @@ const hostSources = fileURLToPath(
 function sources(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) return sources(path);
+    if (entry.isDirectory()) {
+      return sources(path);
+    }
     return entry.name.endsWith(".ts") ? [path] : [];
   });
 }

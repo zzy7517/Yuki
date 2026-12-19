@@ -22,7 +22,7 @@ interface TaskDetailProps {
  * The conversation owns a draft and a history cursor, both keyed to its id. */
 export function TaskDetail(props: TaskDetailProps) {
   const state = createTaskDetailState(props);
-  const chat = () =>
+  const chat = (): string | undefined =>
     !state.gone()
       ? (state.task()?.executionConversationId ?? state.task()?.id)
       : undefined;

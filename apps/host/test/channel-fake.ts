@@ -21,14 +21,19 @@ export const fakePlatform = (name: (typeof CHANNEL_PLATFORMS)[number]) => {
       signal,
     ),
   );
-  if (platform.senderName)
+  if (platform.senderName) {
     vi.spyOn(platform, "senderName").mockResolvedValue("test");
-  if (platform.typing) vi.spyOn(platform, "typing").mockResolvedValue();
-  if (platform.clearTyping)
+  }
+  if (platform.typing) {
+    vi.spyOn(platform, "typing").mockResolvedValue();
+  }
+  if (platform.clearTyping) {
     vi.spyOn(platform, "clearTyping").mockResolvedValue();
+  }
   vi.spyOn(platform, "send").mockImplementation(async (account, out) => {
-    if (broken)
+    if (broken) {
       throw new Error("denied " + account.token + " " + account.appKey);
+    }
     replies.push(account.id + "/" + out.replyTo);
   });
   return {

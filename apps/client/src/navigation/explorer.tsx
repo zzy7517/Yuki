@@ -28,9 +28,9 @@ export function NavIcon(props: {
 }) {
   const skin = Skin();
   const layout = Screen();
-  const picture = () =>
+  const picture = (): string | false | undefined =>
     layout() !== "phone" && classic(skin()) && artwork[props.name];
-  const size = () => Math.max(icon.md, props.size);
+  const size = (): number => Math.max(icon.md, props.size);
   return (
     <If when={picture()} else={<Icon {...props} />}>
       {(paths) => (

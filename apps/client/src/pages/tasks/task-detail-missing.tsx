@@ -13,12 +13,14 @@ export function TaskDetailMissing(props: {
   skeleton: JSX.Element;
   onBack?: () => void;
   fromChat?: boolean;
-}) {
+}): JSX.Element {
   const load = props.state.load;
   // Not gone and nothing failed: the task is here or on its way, and the skeleton holds its
   // least time (#380) rather than saying anything.
-  const status = () => {
-    if (props.state.gone()) return "error" as const;
+  const status = (): "loading" | "error" => {
+    if (props.state.gone()) {
+      return "error" as const;
+    }
     const now = load.shown();
     return now === "empty" ? ("loading" as const) : now;
   };

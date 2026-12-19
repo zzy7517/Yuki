@@ -52,15 +52,25 @@ function effectiveStatusOf(
   enabled: boolean,
   probe: RustHostProbe | null,
 ): RustHostEffectiveStatus {
-  if (!online) return "offline";
-  if (probe === null) return "unsupported";
-  if (!probe.supported) return "unsupported";
-  if (!probe.installed) return "not_installed";
+  if (!online) {
+    return "offline";
+  }
+  if (probe === null) {
+    return "unsupported";
+  }
+  if (!probe.supported) {
+    return "unsupported";
+  }
+  if (!probe.installed) {
+    return "not_installed";
+  }
   return enabled ? "active" : "disabled";
 }
 
 function mapError(error: unknown, fallbackCode: string): never {
-  if (error instanceof Refusal) throw error;
+  if (error instanceof Refusal) {
+    throw error;
+  }
   if (error instanceof RustAccelerationError) {
     throw new Refusal(error.code, error.message, { code: error.code });
   }
@@ -117,7 +127,9 @@ export class RustAccelerationService {
     return publish(this.#wire, "rustAcceleration", {
       hosts: () => {
         const hosts: Record<string, RustHostStatusView> = {};
-        for (const [id, view] of this.#cache) hosts[id] = view;
+        for (const [id, view] of this.#cache) {
+          hosts[id] = view;
+        }
         return hosts;
       },
     });
@@ -243,7 +255,9 @@ export class RustAccelerationService {
     const machine = this.#machine(machineId);
     if (enabled) {
       const current = await this.status(machine.id);
-      if (!current.online) throw offline(machine.id);
+      if (!current.online) {
+        throw offline(machine.id);
+      }
       if (!current.probe?.supported) {
         throw new Refusal(
           "unsupported_platform",
@@ -298,7 +312,7 @@ export class RustAccelerationService {
         );
         probe = await program.request(
           "rust.install",
-          { ...(version === undefined ? {} : { version }) },
+          version === undefined ? {} : { version },
           180_000,
         );
       }
@@ -331,11 +345,13 @@ export class RustAccelerationService {
         );
         result = await program.request(
           "rust.update",
-          { ...(version === undefined ? {} : { version }) },
+          version === undefined ? {} : { version },
           180_000,
         );
       }
-      if (result.changed) this.#bump(machine.id);
+      if (result.changed) {
+        this.#bump(machine.id);
+      }
       const host = this.#record(this.#buildView(machine, true, result.probe));
       return { host, changed: result.changed };
     } catch (error) {
@@ -364,7 +380,7 @@ export class RustAccelerationService {
         );
         probe = await program.request(
           "rust.rollback",
-          { ...(version === undefined ? {} : { version }) },
+          version === undefined ? {} : { version },
           30_000,
         );
       }
@@ -427,7 +443,9 @@ export class RustAccelerationService {
         : project.rustAcceleration === "disabled"
           ? false
           : this.isEnabled(project.machineId);
-    if (!desired) return { desired: false, signature: "off" };
+    if (!desired) {
+      return { desired: false, signature: "off" };
+    }
     const gen = this.#generations.get(project.machineId) ?? 0;
     if (project.machineId === this.#primary.id) {
       const local = await resolveRustSessionEnv({

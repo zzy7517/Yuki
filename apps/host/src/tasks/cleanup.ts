@@ -97,15 +97,18 @@ const matchedRule = (
 ): { rule: WorkspaceRule } | { waiting: WorkspaceVerdict } | null => {
   const task = input.task;
   const facts = input.facts;
-  if (task === null || facts === null) return null;
+  if (task === null || facts === null) {
+    return null;
+  }
 
   // A parent that is done because its subtasks are has nothing to take away yet: its work is the
   // thing being reviewed, and only archiving ends that.
   const finishedForUs =
     (task.status === "done" || task.status === "cancelled") &&
     !(task.hasChildren && !task.archived);
-  if (input.settings.finished && (finishedForUs || task.archived))
+  if (input.settings.finished && (finishedForUs || task.archived)) {
     return { rule: "finished" };
+  }
 
   const quiet = daysSince(task.updatedAt, now);
 
@@ -114,7 +117,9 @@ const matchedRule = (
   // tell "landed" from "never started", and neither loses anything.
   const mergedDays = input.settings.merged;
   if (mergedDays !== null && facts.ahead === 0) {
-    if (quiet >= mergedDays) return { rule: "merged" };
+    if (quiet >= mergedDays) {
+      return { rule: "merged" };
+    }
     return {
       waiting: {
         action: "keep",
@@ -127,7 +132,9 @@ const matchedRule = (
 
   const idleDays = input.settings.idle;
   if (idleDays !== null) {
-    if (quiet >= idleDays) return { rule: "idle" };
+    if (quiet >= idleDays) {
+      return { rule: "idle" };
+    }
     return {
       waiting: {
         action: "keep",
@@ -154,43 +161,58 @@ export function verdictOf(
   now: number = Date.now(),
 ): WorkspaceVerdict {
   // 1. Nothing is asked of a machine that is not linked: even its leftovers are its own to list.
-  if (!input.machineOnline) return { action: "keep", cause: "machine-offline" };
+  if (!input.machineOnline) {
+    return { action: "keep", cause: "machine-offline" };
+  }
 
   // 2. The directory is gone. Not kept — the host drops the path it had for it — and not removed.
-  if (input.facts !== null && input.facts.state === "missing")
+  if (input.facts !== null && input.facts.state === "missing") {
     return { action: "keep", cause: "missing" };
+  }
 
   // 3. A run is working in it, on any lane.
-  if (input.task !== null && input.task.running)
+  if (input.task !== null && input.task.running) {
     return { action: "keep", cause: "run-going" };
+  }
 
   // 4. Git would not say of it, so nothing is known of what is inside.
-  if (input.facts === null || input.facts.state === "unreadable")
+  if (input.facts === null || input.facts.state === "unreadable") {
     return { action: "keep", cause: "unreadable" };
+  }
 
   // 5. A directory no task claims: listed, and removed by hand alone.
-  if (input.kind === "leftover") return { action: "keep", cause: "leftover" };
+  if (input.kind === "leftover") {
+    return { action: "keep", cause: "leftover" };
+  }
 
   // 6. No rule switched on: nothing is ever taken automatically.
-  if (!anyRuleOn(input.settings)) return { action: "keep", cause: "rules-off" };
+  if (!anyRuleOn(input.settings)) {
+    return { action: "keep", cause: "rules-off" };
+  }
 
   // 7. The first rule that matches, one that counts days saying how far it has got.
   const matched = matchedRule(input, now);
-  if (matched === null) return { action: "keep", cause: "no-rule-matched" };
-  if ("waiting" in matched) return matched.waiting;
+  if (matched === null) {
+    return { action: "keep", cause: "no-rule-matched" };
+  }
+  if ("waiting" in matched) {
+    return matched.waiting;
+  }
   const rule = matched.rule;
 
   // 9. A rule matched: the two protections are what still keeps it.
-  if (!nothingUncommitted(input.facts.changes))
+  if (!nothingUncommitted(input.facts.changes)) {
     return { action: "keep", cause: "uncommitted", rule };
+  }
 
   // The rule of the ignored files is `@yuki/reposcan`'s (`keptForIgnoredFiles`), read here
   // rather than again: doubt keeps the worktree in one place.
   if (
     input.settings.keepIgnoredFiles &&
     keptForIgnoredFiles(input.facts.atRisk)
-  )
+  ) {
     return { action: "keep", cause: "ignored-files", rule };
+  }
 
   return { action: "remove", rule };
 }
@@ -316,8 +338,9 @@ const asView = (facts: WorktreeFacts): WorkspaceFactsView => ({
 
 /** The settings as saved, with the defaults for anything a host did not write. */
 function readSettings(saved: unknown): WorkspaceCleanupSettings {
-  if (saved === null || typeof saved !== "object")
+  if (saved === null || typeof saved !== "object") {
     return { ...DEFAULT_WORKSPACE_CLEANUP_SETTINGS };
+  }
   const at = saved as Record<string, unknown>;
   // A day count that is not one of the offered ones reads as off rather than as itself: what was
   // saved by an older host, or by hand, is not a rule this one knows.
@@ -402,7 +425,9 @@ export class WorkspaceCleanup {
    * nothing open (`unref`); `stop` clears it.
    */
   schedule(trigger: WorkspaceCleanupTrigger, delayMs = LOOK_DELAY_MS): void {
-    if (this.#lookTimer !== undefined) clearTimeout(this.#lookTimer);
+    if (this.#lookTimer !== undefined) {
+      clearTimeout(this.#lookTimer);
+    }
     this.#lookTimer = setTimeout(() => {
       this.#lookTimer = undefined;
       this.run(trigger).catch((error: unknown) => {
@@ -416,7 +441,9 @@ export class WorkspaceCleanup {
 
   /** No look asked for by a link goes after this: the host is stopping. */
   stop(): void {
-    if (this.#lookTimer !== undefined) clearTimeout(this.#lookTimer);
+    if (this.#lookTimer !== undefined) {
+      clearTimeout(this.#lookTimer);
+    }
     this.#lookTimer = undefined;
   }
 
@@ -434,24 +461,29 @@ export class WorkspaceCleanup {
     patch: Partial<WorkspaceCleanupSettings>,
   ): WorkspaceCleanupSettings {
     const next: WorkspaceCleanupSettings = { ...this.settings(), ...patch };
-    if (typeof next.finished !== "boolean")
+    if (typeof next.finished !== "boolean") {
       throw new TypeError("workspaces.setSettings: finished is a boolean");
-    if (typeof next.keepIgnoredFiles !== "boolean")
+    }
+    if (typeof next.keepIgnoredFiles !== "boolean") {
       throw new TypeError(
         "workspaces.setSettings: keepIgnoredFiles is a boolean",
       );
-    if (typeof next.deleteMergedBranch !== "boolean")
+    }
+    if (typeof next.deleteMergedBranch !== "boolean") {
       throw new TypeError(
         "workspaces.setSettings: deleteMergedBranch is a boolean",
       );
-    if (next.merged !== null && !MERGED_DAYS.includes(next.merged))
+    }
+    if (next.merged !== null && !MERGED_DAYS.includes(next.merged)) {
       throw new TypeError(
         `workspaces.setSettings: merged is one of ${MERGED_DAYS.join(", ")} or null`,
       );
-    if (next.idle !== null && !IDLE_DAYS.includes(next.idle))
+    }
+    if (next.idle !== null && !IDLE_DAYS.includes(next.idle)) {
       throw new TypeError(
         `workspaces.setSettings: idle is one of ${IDLE_DAYS.join(", ")} or null`,
       );
+    }
     this.#deps.settings.set(SETTINGS_KEY, next);
     this.#deps.onChange?.();
     return next;
@@ -464,8 +496,9 @@ export class WorkspaceCleanup {
 
   /** The directory a workspace is of, by its id: its machine, its path, and the project that lists it. */
   #directory(id: string): DirectoryRecord | undefined {
-    for (const project of this.#deps.projects())
+    for (const project of this.#deps.projects()) {
       for (const one of project.directories) if (one.id === id) return one;
+    }
     return undefined;
   }
 
@@ -474,7 +507,9 @@ export class WorkspaceCleanup {
     const out: Claimed[] = [];
     for (const task of this.#deps.tasks()) {
       for (const workspace of task.workspaces) {
-        if (workspace.path === null) continue;
+        if (workspace.path === null) {
+          continue;
+        }
         out.push({
           task,
           directoryId: workspace.directoryId,
@@ -494,7 +529,9 @@ export class WorkspaceCleanup {
     const out: WorkspaceView[] = [];
     for (const one of this.#claimed()) {
       const directory = this.#directory(one.directoryId);
-      if (directory === undefined) continue;
+      if (directory === undefined) {
+        continue;
+      }
       const machine = this.#machine(directory.machineId);
       const key = taskKey(one.task.id, one.directoryId);
       out.push({
@@ -658,8 +695,9 @@ export class WorkspaceCleanup {
     if (this.#scanGoing) {
       // Already going: what it finds is what the caller wanted, and a second pass costs the
       // machines the same again.
-      for (let waited = 0; waited < 60_000 && this.#scanGoing; waited += 100)
+      for (let waited = 0; waited < 60_000 && this.#scanGoing; waited += 100) {
         await new Promise((resolve) => setTimeout(resolve, 100));
+      }
       return { scanned: this.#facts.size };
     }
     this.#scanGoing = true;
@@ -674,7 +712,9 @@ export class WorkspaceCleanup {
       const byMachine = new Map<string, Claimed[]>();
       for (const one of this.#claimed()) {
         const directory = this.#directory(one.directoryId);
-        if (directory === undefined) continue;
+        if (directory === undefined) {
+          continue;
+        }
         const list = byMachine.get(directory.machineId) ?? [];
         list.push(one);
         byMachine.set(directory.machineId, list);
@@ -711,8 +751,9 @@ export class WorkspaceCleanup {
             });
             scanned += 1;
             // A directory that is gone is not a workspace any more: the path it was kept at goes.
-            if (facts.state === "missing")
+            if (facts.state === "missing") {
               this.#deps.clearWorktree(one.task.id, one.directoryId);
+            }
           }
           this.#scanState.done += 1;
           this.#deps.onChange?.();
@@ -733,11 +774,12 @@ export class WorkspaceCleanup {
           const facts = await machine
             .inspect({ path: leftover.path })
             .catch(() => undefined);
-          if (facts !== undefined)
+          if (facts !== undefined) {
             this.#facts.set(key, {
               facts: asView(facts),
               checkedAt: this.#now(),
             });
+          }
           found.push({ ...leftover, machineId: machine.id });
           scanned += 1;
         }
@@ -767,11 +809,14 @@ export class WorkspaceCleanup {
       // One at a time: a second pass would read the same worktrees and decide the same. It waits
       // for the one going instead of answering with its result, since what this call is about —
       // one task's finished run, a user's press — is not what that one looked at.
-      for (let waited = 0; waited < 60_000 && this.#runGoing; waited += 100)
+      for (let waited = 0; waited < 60_000 && this.#runGoing; waited += 100) {
         await new Promise((resolve) => setTimeout(resolve, 100));
+      }
       if (this.#runGoing) {
         const last = this.#runs()[0];
-        if (last !== undefined) return last;
+        if (last !== undefined) {
+          return last;
+        }
       }
     }
     this.#runGoing = true;
@@ -789,7 +834,9 @@ export class WorkspaceCleanup {
       const settings = this.settings();
       const wanted = only === undefined ? undefined : new Set(only);
       for (const one of this.#claimed()) {
-        if (wanted !== undefined && !wanted.has(one.task.id)) continue;
+        if (wanted !== undefined && !wanted.has(one.task.id)) {
+          continue;
+        }
         const key = taskKey(one.task.id, one.directoryId);
         const directory = this.#directory(one.directoryId);
         const machine =
@@ -802,7 +849,9 @@ export class WorkspaceCleanup {
           rows.push(keptRow(key, quick));
           continue;
         }
-        if (machine === undefined) continue;
+        if (machine === undefined) {
+          continue;
+        }
         // The rules matched: read again, judge again, and only what is still there goes. A machine
         // that would not answer on either read keeps the worktree: nothing is taken on an older
         // reading of it.
@@ -816,7 +865,7 @@ export class WorkspaceCleanup {
             rows.push(keptRow(key, looked.verdict));
             break;
           }
-          if (read === 1)
+          if (read === 1) {
             rows.push(
               await this.#takeOne(
                 one,
@@ -826,6 +875,7 @@ export class WorkspaceCleanup {
                 false,
               ),
             );
+          }
         }
       }
     } finally {
@@ -838,8 +888,9 @@ export class WorkspaceCleanup {
         trigger !== "finished" ||
         run.counts.removed > 0 ||
         run.counts.failed > 0
-      )
+      ) {
         this.#saveRun(run);
+      }
       this.#deps.onChange?.();
     }
     return run;
@@ -857,9 +908,13 @@ export class WorkspaceCleanup {
    */
   async releaseTask(taskId: string): Promise<WorkspaceCleanupRun> {
     const task = this.#deps.tasks().find((one) => one.id === taskId);
-    if (task === undefined) return emptyRun("finished", this.#now());
+    if (task === undefined) {
+      return emptyRun("finished", this.#now());
+    }
     const any = task.workspaces.some((one) => one.path !== null);
-    if (!any) return emptyRun("finished", this.#now());
+    if (!any) {
+      return emptyRun("finished", this.#now());
+    }
     return this.run("finished", [taskId]);
   }
 
@@ -891,11 +946,14 @@ export class WorkspaceCleanup {
         );
         return undefined;
       });
-    if (facts === undefined) return null;
+    if (facts === undefined) {
+      return null;
+    }
     const view = asView(facts);
     this.#facts.set(key, { facts: view, checkedAt: this.#now() });
-    if (view.state === "missing")
+    if (view.state === "missing") {
       this.#deps.clearWorktree(one.task.id, one.directoryId);
+    }
     const verdict = verdictOf(
       {
         kind: "task",
@@ -922,11 +980,15 @@ export class WorkspaceCleanup {
     machine: WorkspaceMachine | undefined,
     settings: WorkspaceCleanupSettings,
   ): WorkspaceVerdict | undefined {
-    if (machine === undefined || !machine.online)
+    if (machine === undefined || !machine.online) {
       return { action: "keep", cause: "machine-offline" };
-    if (this.#deps.running(one.task.id))
+    }
+    if (this.#deps.running(one.task.id)) {
       return { action: "keep", cause: "run-going" };
-    if (!anyRuleOn(settings)) return { action: "keep", cause: "rules-off" };
+    }
+    if (!anyRuleOn(settings)) {
+      return { action: "keep", cause: "rules-off" };
+    }
     return undefined;
   }
 
@@ -959,8 +1021,9 @@ export class WorkspaceCleanup {
         (workspace) =>
           workspace.directoryId === one.directoryId || workspace.path === null,
       );
-    if (this.#deps.running(one.task.id))
+    if (this.#deps.running(one.task.id)) {
       return { key, outcome: "kept", cause: "run-going" };
+    }
     this.#taking.add(one.task.id);
     try {
       const took = await machine.take({
@@ -971,13 +1034,14 @@ export class WorkspaceCleanup {
         ...(discardChanges ? { discardChanges: true } : {}),
         ...(deleteBranch ? { deleteBranch: true } : {}),
       });
-      if (took.result === "kept")
+      if (took.result === "kept") {
         return {
           key,
           outcome: "kept",
           cause: "uncommitted",
           ...(rule === undefined ? {} : { rule }),
         };
+      }
       this.#forget(one, nowhere);
       return {
         key,
@@ -1006,7 +1070,9 @@ export class WorkspaceCleanup {
     this.#facts.delete(taskKey(one.task.id, one.directoryId));
     // A session whose working directory was in there has nowhere to be: it is let go, once the
     // worktree the task's sessions work from is gone.
-    if (nowhere) this.#deps.letGo(one.task.id);
+    if (nowhere) {
+      this.#deps.letGo(one.task.id);
+    }
   }
 
   /**
@@ -1061,31 +1127,38 @@ export class WorkspaceCleanup {
     const directory = this.#directory(one.directoryId);
     const machine =
       directory === undefined ? undefined : this.#machine(directory.machineId);
-    if (machine === undefined || !machine.online)
+    if (machine === undefined || !machine.online) {
       return { key, outcome: "kept", cause: "machine-offline" };
-    if (this.#deps.running(one.task.id))
+    }
+    if (this.#deps.running(one.task.id)) {
       return { key, outcome: "kept", cause: "run-going" };
+    }
     const looked = await this.#look(one, machine, settings);
     // A machine that would not answer is not a removal refused: nothing is known of the worktree
     // now, so it stays.
-    if (looked === null) return { key, outcome: "kept", cause: "unreadable" };
+    if (looked === null) {
+      return { key, outcome: "kept", cause: "unreadable" };
+    }
     const { facts, verdict } = looked;
     if (
       verdict.action === "keep" &&
       (verdict.cause === "missing" || verdict.cause === "unreadable")
-    )
+    ) {
       return { key, outcome: "kept", cause: verdict.cause };
+    }
     const discard = options.discardChanges === true;
-    if (!discard && !nothingUncommitted(facts.changes))
+    if (!discard && !nothingUncommitted(facts.changes)) {
       return { key, outcome: "kept", cause: "uncommitted" };
+    }
     // The protection of the ignored files holds by hand as it does by rule, until the user says
     // to take them too: git removes them without a word, and nothing else would say they were there.
     if (
       settings.keepIgnoredFiles &&
       options.discardIgnoredFiles !== true &&
       keptForIgnoredFiles(facts.atRisk)
-    )
+    ) {
       return { key, outcome: "kept", cause: "ignored-files" };
+    }
     return this.#takeOne(
       one,
       machine,
@@ -1102,8 +1175,9 @@ export class WorkspaceCleanup {
     options: RemovalOptions,
   ): Promise<WorkspaceCleanupRunRow> {
     const machine = this.#machine(leftover.machineId);
-    if (machine === undefined || !machine.online)
+    if (machine === undefined || !machine.online) {
       return { key, outcome: "kept", cause: "machine-offline" };
+    }
     // Claimed since the scan that listed it (a task's run made its worktree here again): it is
     // that task's now, and a run may be going in it. It is nobody's to take away by hand.
     if (this.#claimed().some((one) => one.path === leftover.path)) {
@@ -1115,28 +1189,32 @@ export class WorkspaceCleanup {
     const facts = await machine
       .inspect({ path: leftover.path })
       .catch(() => undefined);
-    if (facts === undefined)
+    if (facts === undefined) {
       return { key, outcome: "kept", cause: "unreadable" };
+    }
     const view = asView(facts);
     this.#facts.set(key, { facts: view, checkedAt: this.#now() });
     if (view.state === "present") {
-      if (!discard && !nothingUncommitted(view.changes))
+      if (!discard && !nothingUncommitted(view.changes)) {
         return { key, outcome: "kept", cause: "uncommitted" };
+      }
       // No project to look for a copy in, so every ignored file of it counts as one that would
       // be lost: the protection holds here until the user says to take them too.
       if (
         settings.keepIgnoredFiles &&
         options.discardIgnoredFiles !== true &&
         keptForIgnoredFiles(view.atRisk)
-      )
+      ) {
         return { key, outcome: "kept", cause: "ignored-files" };
+      }
       try {
         const took = await machine.take({
           path: leftover.path,
           ...(discard ? { discardChanges: true } : {}),
         });
-        if (took.result === "kept")
+        if (took.result === "kept") {
           return { key, outcome: "kept", cause: "uncommitted" };
+        }
         this.#forgetLeftover(key, leftover);
         return {
           key,
@@ -1156,7 +1234,9 @@ export class WorkspaceCleanup {
       return { key, outcome: "removed", branch: "none" };
     }
     // Git would not say of it: as plain files, and only when the user said so.
-    if (!discard) return { key, outcome: "kept", cause: "unreadable" };
+    if (!discard) {
+      return { key, outcome: "kept", cause: "unreadable" };
+    }
     try {
       await machine.removeDead(leftover.path);
       this.#forgetLeftover(key, leftover);

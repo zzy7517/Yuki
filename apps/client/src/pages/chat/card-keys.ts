@@ -24,16 +24,17 @@ export function bindCardKeys(keys: {
   escape?: () => void;
   digit?: (digit: number) => void;
 }) {
-  const enabled = () => (keys.enabled ? keys.enabled() : true);
+  const enabled = (): boolean => (keys.enabled ? keys.enabled() : true);
   /** Whether the card is the one to take a key: its own, with nothing open above it. */
-  const free = () => enabled() && topDismissable() === "absent";
+  const free = (): boolean => enabled() && topDismissable() === "absent";
   const taken: Record<string, () => void> = {};
-  if (keys.enter)
-    taken.enter = () => {
+  if (keys.enter) {
+    taken.enter = (): void => {
       if (free()) keys.enter!();
     };
-  if (keys.escape)
-    taken.escape = () => {
+  }
+  if (keys.escape) {
+    taken.escape = (): void => {
       // Something is open above the card: it takes the Esc, as it does everywhere.
       if (topDismissable() !== "absent") {
         dismissTop();
@@ -41,23 +42,27 @@ export function bindCardKeys(keys: {
       }
       if (enabled()) keys.escape!();
     };
+  }
   // The stack's own Esc binding first, so this one is the newer and runs before it.
   bindEscapeStack();
   const unbinds: (() => void)[] = [];
-  if (Object.keys(taken).length)
+  if (Object.keys(taken).length) {
     unbinds.push(keymap.bind(taken, { when: "notEditing" }));
+  }
   // A digit is the key the least expected: when the card does not take it, it goes on.
   const digits: Record<string, () => void> = {};
-  if (keys.digit)
+  if (keys.digit) {
     for (let digit = 1; digit <= 9; digit++)
-      digits[String(digit)] = () => {
+      digits[String(digit)] = (): void => {
         if (free()) keys.digit!(digit);
       };
-  if (Object.keys(digits).length)
+  }
+  if (Object.keys(digits).length) {
     unbinds.push(
       keymap.bind(digits, { when: "notEditing", passThrough: true }),
     );
-  return () => unbinds.forEach((unbind) => unbind());
+  }
+  return (): void => unbinds.forEach((unbind): void => unbind());
 }
 
 /** A card that stands in for the composer, by what it answers. */

@@ -2,8 +2,12 @@ import type { AccessibilityNode } from "nsh/test";
 import { expect, open, test } from "nsh/test";
 
 function hasRole(node: AccessibilityNode | null, role: string): boolean {
-  if (!node) return false;
-  if (node.role === role) return true;
+  if (!node) {
+    return false;
+  }
+  if (node.role === role) {
+    return true;
+  }
   return node.children.some((child) => hasRole(child, role));
 }
 

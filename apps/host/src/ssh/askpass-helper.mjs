@@ -30,7 +30,9 @@ let done = false;
 
 /** End, having said the word (which ssh reads up to its end of line) or nothing. */
 const finish = (status, word) => {
-  if (done) return;
+  if (done) {
+    return;
+  }
   done = true;
   connection.destroy();
   if (word === undefined) {
@@ -48,7 +50,9 @@ connection.on("connect", () => {
 connection.on("data", (chunk) => {
   heard += chunk.toString("utf8");
   const end = heard.indexOf("\n");
-  if (end === -1) return;
+  if (end === -1) {
+    return;
+  }
   let answer = null;
   try {
     answer = JSON.parse(heard.slice(0, end));

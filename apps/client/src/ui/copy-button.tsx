@@ -26,10 +26,12 @@ export function CopyButton(props: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(timer));
 
-  async function copy() {
+  async function copy(): Promise<void> {
     const text =
       typeof props.value === "function" ? props.value() : props.value;
-    if (!text) return;
+    if (!text) {
+      return;
+    }
     try {
       await Clipboard.writeText(text);
       copied.set(true);

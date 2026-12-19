@@ -123,7 +123,9 @@ export function sendersOf(values: readonly string[]): string[] {
   const out: string[] = [];
   for (const value of values) {
     const sender = value.trim();
-    if (sender === "" || seen.has(sender)) continue;
+    if (sender === "" || seen.has(sender)) {
+      continue;
+    }
     seen.add(sender);
     out.push(sender);
   }
@@ -202,7 +204,9 @@ export class ChannelsStore {
     },
   ): void {
     const current = this.get(id);
-    if (current === undefined) return;
+    if (current === undefined) {
+      return;
+    }
     this.store.run(
       `UPDATE channel SET
          name = ?, conversation_id = ?, allowed_senders = ?, enabled = ?, token = ?,
@@ -224,7 +228,7 @@ export class ChannelsStore {
   }
 
   /** Pin a verified bot independently of credential rotation. Never expose its key. */
-  verify(id: string, hash: string) {
+  verify(id: string, hash: string): boolean {
     return (
       this.store.run(
         "UPDATE OR IGNORE channel SET account_hash = ? WHERE id = ? AND (account_hash IS NULL OR account_hash = ?)",
@@ -235,7 +239,7 @@ export class ChannelsStore {
     );
   }
 
-  chat(id: string, sender: string) {
+  chat(id: string, sender: string): string | undefined {
     return this.store.value<string>(
       "SELECT conversation_id FROM channel_chat WHERE channel_id = ? AND sender_id = ?",
       id,
@@ -243,14 +247,14 @@ export class ChannelsStore {
     );
   }
 
-  chats(id: string) {
+  chats(id: string): { senderId: string; conversationId: string }[] {
     return this.store.all<{ senderId: string; conversationId: string }>(
       "SELECT sender_id AS senderId, conversation_id AS conversationId FROM channel_chat WHERE channel_id = ?",
       id,
     );
   }
 
-  bind(id: string, sender: string, chat: string) {
+  bind(id: string, sender: string, chat: string): void {
     this.store.run(
       "INSERT INTO channel_chat VALUES (?, ?, ?)",
       id,
@@ -259,23 +263,24 @@ export class ChannelsStore {
     );
   }
 
-  repair(id: string, agentId: string, invalid: string[]) {
+  repair(id: string, agentId: string, invalid: string[]): void {
     this.store.transaction(() => {
       this.store.run(
         "UPDATE channel SET agent_id = ? WHERE id = ?",
         agentId,
         id,
       );
-      for (const chat of invalid)
+      for (const chat of invalid) {
         this.store.run(
           "DELETE FROM channel_chat WHERE channel_id = ? AND conversation_id = ?",
           id,
           chat,
         );
+      }
     });
   }
 
-  delivery(id: string, error: string | null) {
+  delivery(id: string, error: string | null): void {
     this.store.run(
       "UPDATE channel SET last_reply_at = coalesce(?, last_reply_at), reply_error = ? WHERE id = ?",
       error === null ? this.now() : null,
@@ -284,7 +289,7 @@ export class ChannelsStore {
     );
   }
 
-  rejected(id: string, key: string) {
+  rejected(id: string, key: string): boolean {
     return !!this.store.value(
       "SELECT 1 FROM channel_rejection WHERE channel_id = ? AND fingerprint = ?",
       id,
@@ -321,7 +326,9 @@ export class ChannelsStore {
       id,
       key,
     );
-    if (pairing) return;
+    if (pairing) {
+      return;
+    }
     this.store.run(
       "UPDATE channel SET dropped_count = dropped_count + 1, updated_at = ? WHERE id = ?",
       this.now(),

@@ -61,7 +61,9 @@ export class FramePacer {
 
   /** The state moved. Send now if the floor is up, otherwise coalesce into the next frame. */
   mark(): void {
-    if (this.disposed) return;
+    if (this.disposed) {
+      return;
+    }
     this.dirty = true;
     const wait = this.nextAt - this.now();
     if (wait <= 0) {
@@ -76,7 +78,9 @@ export class FramePacer {
    * attached. Still one frame: everything coalesced so far rides out together.
    */
   flush(): void {
-    if (this.disposed) return;
+    if (this.disposed) {
+      return;
+    }
     this.dirty = true;
     this.publish(true);
   }
@@ -101,13 +105,19 @@ export class FramePacer {
   }
 
   dispose(): void {
-    if (this.timer !== undefined) this.clearTimer();
+    if (this.timer !== undefined) {
+      this.clearTimer();
+    }
     this.disposed = true;
   }
 
   private publish(forced: boolean): void {
-    if (this.timer !== undefined) this.clearTimer();
-    if (!this.dirty) return;
+    if (this.timer !== undefined) {
+      this.clearTimer();
+    }
+    if (!this.dirty) {
+      return;
+    }
     const wait = this.nextAt - this.now();
     if (!forced && wait > 0) {
       this.arm(wait);
@@ -123,7 +133,9 @@ export class FramePacer {
       return;
     }
     this.dirty = false;
-    if (owed === undefined) return;
+    if (owed === undefined) {
+      return;
+    }
     const delivered = this.now();
     const budget =
       this.options.targetBytesPerSecond ?? DEFAULT_BYTES_PER_SECOND;
@@ -134,9 +146,12 @@ export class FramePacer {
   }
 
   private arm(ms: number): void {
-    if (this.timer !== undefined) return;
+    if (this.timer !== undefined) {
+      return;
+    }
     const schedule =
-      this.options.schedule ?? ((run, delay) => setTimeout(run, delay));
+      this.options.schedule ??
+      ((run, delay): NodeJS.Timeout => setTimeout(run, delay));
     this.timer = schedule(() => {
       this.timer = undefined;
       this.publish(false);
@@ -146,9 +161,14 @@ export class FramePacer {
   private clearTimer(): void {
     const timer = this.timer;
     this.timer = undefined;
-    if (timer === undefined) return;
-    if (this.options.unschedule !== undefined) this.options.unschedule(timer);
-    else clearTimeout(timer);
+    if (timer === undefined) {
+      return;
+    }
+    if (this.options.unschedule !== undefined) {
+      this.options.unschedule(timer);
+    } else {
+      clearTimeout(timer);
+    }
   }
 }
 

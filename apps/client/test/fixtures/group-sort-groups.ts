@@ -46,7 +46,9 @@ export function answerArchives(host: ReturnType<typeof createHost>) {
     action: string,
     args: { conversationId: string; archived?: boolean },
   ) => {
-    if (target !== "conversations" || action !== "update") return {};
+    if (target !== "conversations" || action !== "update") {
+      return {};
+    }
     const current = host
       .conversations()
       .find((item) => item.id === args.conversationId)!;

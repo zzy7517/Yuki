@@ -39,7 +39,7 @@ export function fileName(path: string): string {
   return last || trimmed;
 }
 
-const cut = (text: string) => {
+const cut = (text: string): string => {
   const squashed = text.trim().replace(/\s+/g, " ");
   return squashed.length <= objectLimit
     ? squashed
@@ -47,11 +47,15 @@ const cut = (text: string) => {
 };
 
 function field(input: unknown, keys: string[]): string | undefined {
-  if (!input || typeof input !== "object") return undefined;
+  if (!input || typeof input !== "object") {
+    return undefined;
+  }
   const fields = input as Record<string, unknown>;
   for (const key of keys) {
     const value = fields[key];
-    if (typeof value === "string" && value.trim()) return value;
+    if (typeof value === "string" && value.trim()) {
+      return value;
+    }
   }
   return undefined;
 }
@@ -60,11 +64,16 @@ function field(input: unknown, keys: string[]): string | undefined {
 export function toolLine(tool: ToolBlock): { verb: string; object: string } {
   const shape = shapeOf(tool);
   const input = tool.input;
-  const say = (verb: Verb, object: string) => ({
+  const say = (
+    verb: Verb,
+    object: string,
+  ): { verb: string; object: string } => ({
     verb: uiText(verb),
     object,
   });
-  if (shape.kind === "command") return say("toolRan", cut(shape.command));
+  if (shape.kind === "command") {
+    return say("toolRan", cut(shape.command));
+  }
   if (shape.kind === "patch") {
     const first = shape.files[0]?.path ?? "";
     return say(
@@ -73,13 +82,17 @@ export function toolLine(tool: ToolBlock): { verb: string; object: string } {
         (shape.files.length > 1 ? ` +${shape.files.length - 1}` : ""),
     );
   }
-  if (shape.kind === "write")
+  if (shape.kind === "write") {
     return say("toolWrote", cut(fileName(shape.path)));
-  if (shape.kind === "plan") return say("toolPlanned", "");
+  }
+  if (shape.kind === "plan") {
+    return say("toolPlanned", "");
+  }
   const key = keyOf(tool.name.split("__").at(-1) ?? tool.name);
   const path = field(input, ["file_path", "path", "file"]);
-  if (readTools.test(key) && path !== undefined)
+  if (readTools.test(key) && path !== undefined) {
     return say("toolRead", cut(fileName(path)));
+  }
   if (searchTools.test(key)) {
     const what =
       field(input, ["pattern", "query", "glob"]) ??
@@ -94,9 +107,12 @@ export function toolLine(tool: ToolBlock): { verb: string; object: string } {
   if (
     path !== undefined &&
     field(input, ["old_string", "oldText", "content"]) !== undefined
-  )
+  ) {
     return say("toolEdited", cut(fileName(path)));
-  if (path !== undefined) return say("toolRead", cut(fileName(path)));
+  }
+  if (path !== undefined) {
+    return say("toolRead", cut(fileName(path)));
+  }
   const detail = toolDescription(input);
   return { verb: tool.name, object: detail === tool.name ? "" : detail };
 }
@@ -115,13 +131,22 @@ export function callsLine(blocks: readonly RunBlock[]): string | undefined {
   const lines: string[] = [];
   let more = 0;
   for (const block of blocks) {
-    if (block.type !== "tool") continue;
+    if (block.type !== "tool") {
+      continue;
+    }
     const text = toolText(toolLine(block));
-    if (lines.at(-1) === text) continue;
-    if (lines.length >= spelledOut) more += 1;
-    else lines.push(text);
+    if (lines.at(-1) === text) {
+      continue;
+    }
+    if (lines.length >= spelledOut) {
+      more += 1;
+    } else {
+      lines.push(text);
+    }
   }
-  if (!lines.length) return undefined;
+  if (!lines.length) {
+    return undefined;
+  }
   const parts = more ? [...lines, uiText("toolMore", { count: more })] : lines;
   return parts.join(uiText("stepSeparator"));
 }

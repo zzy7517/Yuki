@@ -38,7 +38,9 @@ async function sendTurn(
   await world.follow(`conversations.${conversationId}`);
   const sent = await world.send({ conversationId, text });
   const replyId = sent.replies[0]?.id;
-  if (!replyId) throw new Error("expected a reply");
+  if (!replyId) {
+    throw new Error("expected a reply");
+  }
   await world.settled(conversationId, replyId, "done");
 }
 

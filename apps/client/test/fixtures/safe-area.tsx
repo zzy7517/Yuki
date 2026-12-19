@@ -76,7 +76,9 @@ function Where(props: { name: string; view: () => ViewRef | undefined }) {
   const verdict = signal("");
   const look = async () => {
     const at = await props.view()?.measure();
-    if (!at) return;
+    if (!at) {
+      return;
+    }
     const safe = safeArea();
     const keyboard = keyboardFrame().height;
     const { width, height } = windowSize();

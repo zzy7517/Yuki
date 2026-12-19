@@ -29,7 +29,9 @@ const MATCH_TIER = {
 } as const;
 
 function isWordBoundary(ch: string | undefined): boolean {
-  if (ch === undefined) return true;
+  if (ch === undefined) {
+    return true;
+  }
   return !/[a-z0-9]/.test(ch);
 }
 
@@ -38,7 +40,9 @@ function scoreSubstring(query: string, text: string): MatchScore | null {
   let from = 0;
   while (from <= text.length - query.length) {
     const found = text.indexOf(query, from);
-    if (found === -1) break;
+    if (found === -1) {
+      break;
+    }
     const startsAtBoundary = found === 0 || isWordBoundary(text[found - 1]);
     const endsAtBoundary = isWordBoundary(text[found + query.length]);
     const tier =
@@ -53,8 +57,9 @@ function scoreSubstring(query: string, text: string): MatchScore | null {
       best === null ||
       tier < best.tier ||
       (tier === best.tier && found < best.offset)
-    )
+    ) {
       best = { tier, offset: found };
+    }
     from = found + 1;
   }
   return best;
@@ -72,12 +77,18 @@ function scoreSubsequence(query: string, text: string): MatchScore | null {
       last = -1;
       continue;
     }
-    if (text[index] !== query[at]) continue;
-    if (first === -1) first = index;
+    if (text[index] !== query[at]) {
+      continue;
+    }
+    if (first === -1) {
+      first = index;
+    }
     last = index;
     at += 1;
   }
-  if (at !== query.length || first === -1) return null;
+  if (at !== query.length || first === -1) {
+    return null;
+  }
   return {
     tier: MATCH_TIER.subsequence,
     offset: first,
@@ -87,10 +98,14 @@ function scoreSubsequence(query: string, text: string): MatchScore | null {
 
 /** How `query` matches `text`, whatever the case; null when it does not. An empty query matches. */
 export function scoreMatch(query: string, text: string): MatchScore | null {
-  if (query === "") return { tier: MATCH_TIER.exact, offset: 0 };
+  if (query === "") {
+    return { tier: MATCH_TIER.exact, offset: 0 };
+  }
   const q = query.toLowerCase();
   const t = text.toLowerCase();
-  if (t === q) return { tier: MATCH_TIER.exact, offset: 0 };
+  if (t === q) {
+    return { tier: MATCH_TIER.exact, offset: 0 };
+  }
   return scoreSubstring(q, t) ?? scoreSubsequence(q, t);
 }
 
@@ -104,7 +119,9 @@ function compact(value: string): Compact {
   let text = "";
   const offsets: number[] = [];
   for (let index = 0; index < value.length; index += 1) {
-    if (!/[a-z0-9]/i.test(value[index]!)) continue;
+    if (!/[a-z0-9]/i.test(value[index]!)) {
+      continue;
+    }
     text += value[index]!.toLowerCase();
     offsets.push(index);
   }
@@ -118,18 +135,28 @@ function compact(value: string): Compact {
  */
 export function scorePathMatch(query: string, path: string): MatchScore | null {
   const direct = scoreMatch(query, path);
-  if (direct !== null) return direct;
+  if (direct !== null) {
+    return direct;
+  }
   const q = compact(query);
   const p = compact(path);
-  if (q.value === "" || p.value === "") return null;
+  if (q.value === "" || p.value === "") {
+    return null;
+  }
   const score = scoreMatch(q.value, p.value);
-  if (score === null) return null;
+  if (score === null) {
+    return null;
+  }
   return { ...score, offset: p.offsets[score.offset] ?? score.offset };
 }
 
 /** Better first: the tier, then the offset, then how spread out it is. */
 export function compareMatchScores(a: MatchScore, b: MatchScore): number {
-  if (a.tier !== b.tier) return a.tier - b.tier;
-  if (a.offset !== b.offset) return a.offset - b.offset;
+  if (a.tier !== b.tier) {
+    return a.tier - b.tier;
+  }
+  if (a.offset !== b.offset) {
+    return a.offset - b.offset;
+  }
   return (a.spread ?? 0) - (b.spread ?? 0);
 }

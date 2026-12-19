@@ -85,7 +85,9 @@ async function chat(
     },
   });
   await app.waitFor("text:Core team");
-  if (width < 600) await app.press("text:Core team");
+  if (width < 600) {
+    await app.press("text:Core team");
+  }
   await app.waitFor("id:conversation-messages");
   return app;
 }
@@ -128,7 +130,7 @@ test("a failed task chat retries its reply without rewinding history", async () 
   expect(app.storage().rewind).toBe(undefined);
 });
 
-for (const width of [1440, 1024, 390])
+for (const width of [1440, 1024, 390]) {
   test(`task card opens its own single-agent chat and returns to the task list (${width}px)`, async () => {
     const app = await chat(
       [card, { text: report, data: result }],
@@ -162,6 +164,7 @@ for (const width of [1440, 1024, 390])
     await app.waitFor("id:task-page");
     expect(app.shows(header)).toBe(false);
   });
+}
 
 async function detail(app: App, number = 83) {
   await app.waitFor("id:task-chat");
@@ -169,7 +172,7 @@ async function detail(app: App, number = 83) {
   expect(app.shows("id:conversation-messages")).toBe(true);
 }
 
-for (const skin of paletteIds)
+for (const skin of paletteIds) {
   for (const width of [1440, 1024, 390])
     test(`report and folded card open the task page and return to the list (${skin}, ${width}px)`, async () => {
       const app = await chat(
@@ -191,6 +194,7 @@ for (const skin of paletteIds)
       expect(app.shows(header)).toBe(false);
       expect(app.storage().rewind).toBe(undefined);
     });
+}
 
 test("only a report header links, including an older report without a task id", async () => {
   const app = await chat([
@@ -204,7 +208,7 @@ test("only a report header links, including an older report without a task id", 
   await detail(app);
 });
 
-for (const taskId of ["deleted", "other"])
+for (const taskId of ["deleted", "other"]) {
   test(`an unavailable id (${taskId}) never falls back to the visible number`, async () => {
     const app = await chat([{ text: report, data: { ...result, taskId } }]);
     await app.press(header);
@@ -212,6 +216,7 @@ for (const taskId of ["deleted", "other"])
     expect(app.shows("id:conversation-messages")).toBe(true);
     expect(app.storage().rewind).toBe(undefined);
   });
+}
 
 test("only a failure tied to a loaded user message can rewind", async () => {
   const app = await chat([

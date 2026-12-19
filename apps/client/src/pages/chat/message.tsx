@@ -77,7 +77,11 @@ import { Card, Disclosure, Popover, WarningLine } from "../../ui";
 import { subtasksOf, TaskSummary } from "../tasks/status";
 import { AskCard } from "./ask";
 import { Proposal, Question } from "./approvals";
-import { CaptainReview, reviewItemsOf } from "./captain-review";
+import {
+  CaptainReview,
+  reviewItemsOf,
+  type CaptainReviewItem,
+} from "./captain-review";
 import { cardOpen, setCardOpen } from "./card-folds";
 import { DeliveryLine } from "./composer-delivery";
 import { replyAnswer } from "./conversation-policy";
@@ -108,7 +112,7 @@ const replyBlockGap = 8;
 const CARET_BLINK_MS = 900;
 
 /** 2px accent caret shown at the end of a streaming AI answer (steady under reduced motion). */
-function StreamingCaret() {
+function StreamingCaret(): JSX.Element {
   const c = colors();
   const blink = createMotion();
   effect(() => {
@@ -174,7 +178,7 @@ function InsertTrigger(props: {
   onInsert: () => void;
   onInsertClose?: () => void;
   insertPanel?: () => JSX.Element;
-}) {
+}): JSX.Element {
   const skin = Skin();
   const c = colors();
   return (
@@ -186,8 +190,11 @@ function InsertTrigger(props: {
         offset={6}
         margin={8}
         onOpenChange={(open) => {
-          if (open) props.onInsert();
-          else props.onInsertClose?.();
+          if (open) {
+            props.onInsert();
+          } else {
+            props.onInsertClose?.();
+          }
         }}
         trigger={
           <View
@@ -227,8 +234,8 @@ function SenderIdentity(props: {
   name: () => string;
   role?: () => TaskMessageRole | undefined;
   color?: () => string | undefined;
-}) {
-  const roleText = () => taskRoleLabel(props.role?.());
+}): JSX.Element {
+  const roleText = (): string | undefined => taskRoleLabel(props.role?.());
   return (
     <>
       <AgentFace id={props.agentId} size={avatar.sm} />
@@ -265,14 +272,16 @@ function InsertedRows(props: {
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   return (
     <Each of={props.additions} key={(addition) => addition.id}>
       {(addition, index) => {
-        const sender = () => {
-          if (addition().author === "user") return undefined;
+        const sender = (): string | undefined => {
+          if (addition().author === "user") {
+            return undefined;
+          }
           const base =
             host.agent(addition().agentId)?.name ??
             (addition().author === "captain" ? "Captain" : uiText("agent"));
@@ -320,7 +329,7 @@ function InsertedBlock(props: {
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
   return (
@@ -365,7 +374,7 @@ function TurnSteps(props: {
   onViewMore: () => void;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
-}) {
+}): JSX.Element {
   return (
     <ProcessFlow
       pieces={props.pieces}
@@ -394,25 +403,26 @@ function ProgressReport(props: {
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const rowWidth = signal(0);
-  const measured = () => rowWidth() > 0;
-  const senderName = () =>
+  const measured = (): boolean => rowWidth() > 0;
+  const senderName = (): string =>
     host.agent(props.message().agentId)?.name ?? uiText("agent");
-  const senderRole = () =>
+  const senderRole = (): TaskMessageRole | undefined =>
     resolveTaskMessageRole(props.message(), props.taskContext, {
       progress: true,
     });
-  const senderColor = () =>
+  const senderColor = (): string =>
     faceColor(
       host.agent(props.message().agentId)?.avatarSeed ??
         props.message().agentId ??
         "agent",
       c().canvas,
     );
-  const accessibleSender = () => senderWithRole(senderName(), senderRole());
+  const accessibleSender = (): string =>
+    senderWithRole(senderName(), senderRole());
   return (
     <View
       testID="progress-report"
@@ -466,20 +476,21 @@ function SteeredInsert(props: {
   taskContext?: TaskRoleContext;
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const skin = Skin();
   const pictureModes = PictureModes();
   const rowWidth = signal(0);
-  const share = () => (props.phone ? bubbleShare.phone : bubbleShare.desktop);
-  const bubbleBorderAndPadding = () => 2 * (space[12] + border.hair);
-  const measured = () => rowWidth() > 0;
-  const lineRoom = () =>
+  const share = (): 0.72 | 0.84 =>
+    props.phone ? bubbleShare.phone : bubbleShare.desktop;
+  const bubbleBorderAndPadding = (): number => 2 * (space[12] + border.hair);
+  const measured = (): boolean => rowWidth() > 0;
+  const lineRoom = (): number =>
     measured()
       ? Math.max(0, rowWidth() * share() - bubbleBorderAndPadding())
       : 0;
-  const holdsChip = () => {
+  const holdsChip = (): boolean => {
     const message = props.message();
     const compact = pictureModes.mode() !== "expanded";
     return (
@@ -490,21 +501,22 @@ function SteeredInsert(props: {
       (compact && message.text.includes("!["))
     );
   };
-  const senderName = () =>
+  const senderName = (): string =>
     host.agent(props.message().agentId)?.name ??
     (props.message().author === "captain" ? "Captain" : uiText("agent"));
-  const senderRole = () =>
+  const senderRole = (): TaskMessageRole | undefined =>
     resolveTaskMessageRole(props.message(), props.taskContext, {
       steered: true,
     });
-  const senderColor = () =>
+  const senderColor = (): string =>
     faceColor(
       host.agent(props.message().agentId)?.avatarSeed ??
         props.message().agentId ??
         "agent",
       c().canvas,
     );
-  const accessibleSender = () => senderWithRole(senderName(), senderRole());
+  const accessibleSender = (): string =>
+    senderWithRole(senderName(), senderRole());
   return (
     <If
       when={props.message().author === "user"}
@@ -619,13 +631,19 @@ function SteeredInsert(props: {
 type FlowSpeaker = "none" | "executor" | "user" | "agent-insert";
 
 function speakerOfPiece(piece: RunFlowPiece | undefined): FlowSpeaker {
-  if (!piece) return "none";
-  if (piece.type === "segment" || piece.type === "progress") return "executor";
+  if (!piece) {
+    return "none";
+  }
+  if (piece.type === "segment" || piece.type === "progress") {
+    return "executor";
+  }
   return piece.message.author === "user" ? "user" : "agent-insert";
 }
 
 function needsExecutorHeader(previous: FlowSpeaker, isTask: boolean): boolean {
-  if (previous === "none" || previous === "agent-insert") return true;
+  if (previous === "none" || previous === "agent-insert") {
+    return true;
+  }
   return previous === "user" && isTask;
 }
 
@@ -643,14 +661,14 @@ function ProcessFlow(props: {
   textOf: (message: MessageView) => Parameters<typeof chatText.View>[0]["text"];
   plugins: Parameters<typeof chatText.View>[0]["plugins"];
   segment: (segment: () => ProcessSegment) => JSX.Element;
-}) {
+}): JSX.Element {
   const pieceKey = (piece: RunFlowPiece): string =>
     piece.type === "segment"
       ? `seg-${piece.segment.id}`
       : piece.type === "progress"
         ? `progress-${piece.message.id}`
         : `insert-${piece.message.id}`;
-  const isTask = () => props.taskContext?.isTask === true;
+  const isTask = (): boolean => props.taskContext?.isTask === true;
   return (
     <View style={{ gap: replyBlockGap, alignSelf: "stretch" }}>
       <Each of={props.pieces} key={pieceKey}>
@@ -664,7 +682,7 @@ function ProcessFlow(props: {
               : { id: "start", steps: [] };
           };
           if (piece().type === "insert") {
-            const current = () => {
+            const current = (): MessageView | undefined => {
               const item = piece();
               return item.type === "insert" ? item.message : undefined;
             };
@@ -683,7 +701,7 @@ function ProcessFlow(props: {
             );
           }
           if (piece().type === "progress") {
-            const current = () => {
+            const current = (): MessageView | undefined => {
               const item = piece();
               return item.type === "progress" ? item.message : undefined;
             };
@@ -703,11 +721,14 @@ function ProcessFlow(props: {
           }
           const prevSpeaker = (): FlowSpeaker => {
             const i = index();
-            if (i <= 0) return props.initialSpeaker();
+            if (i <= 0) {
+              return props.initialSpeaker();
+            }
             return speakerOfPiece(props.pieces[i - 1]);
           };
-          const showHeader = () => needsExecutorHeader(prevSpeaker(), isTask());
-          const headerStamp = () =>
+          const showHeader = (): boolean =>
+            needsExecutorHeader(prevSpeaker(), isTask());
+          const headerStamp = (): string | undefined =>
             prevSpeaker() === "none" ? props.initialStamp() : undefined;
           return (
             <View style={{ gap: replyBlockGap, alignSelf: "stretch" }}>
@@ -727,13 +748,15 @@ function TurnSegment(props: {
   detail: ReturnType<typeof createTaskProcess>;
   steps: () => RunBlock[];
   onViewMore: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const line = () => callsLine(props.steps());
+  const line = (): string | undefined => callsLine(props.steps());
   return (
     <Disclosure.Root
       onOpenChange={(open) => {
-        if (open) void props.detail.load();
+        if (open) {
+          void props.detail.load();
+        }
       }}
     >
       <Disclosure.Trigger
@@ -849,7 +872,7 @@ export function Message(props: {
   onEdit?: () => void;
   onReadDraft: (item: MessageView) => void;
   registerAction: (id: string, focus: () => void) => () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const skin = Skin();
@@ -862,7 +885,7 @@ export function Message(props: {
   const processOpen = signal<Record<string, boolean>>({});
   /** Downward-only minimum height reservation while the answer streams so height never jumps up. */
   const minAnswerHeight = signal(0);
-  const item = () => props.item;
+  const item = (): MessageView => props.item;
   const detail = createTaskProcess(item);
   let action: ViewRef | undefined;
   let reply: ViewRef | undefined;
@@ -872,10 +895,11 @@ export function Message(props: {
       message.kind === "task_draft" ||
       message.kind === "task_card" ||
       isCaptainDispatchMessage(message)
-    )
+    ) {
       return props.registerAction(message.id, () => action?.focus());
+    }
   });
-  const review = () => {
+  const review = (): CaptainReviewItem[] | undefined => {
     const items = reviewItemsOf(item());
     return items.length ? items : undefined;
   };
@@ -891,107 +915,130 @@ export function Message(props: {
     }
     previousId = id;
   });
-  const active = () => activeReply(item().status);
+  const active = (): boolean => activeReply(item().status);
   effect(() => {
-    if (!active()) stopping.set(false);
+    if (!active()) {
+      stopping.set(false);
+    }
   });
-  const replyName = () =>
+  const replyName = (): string =>
     host.agent(item().agentId)?.name ??
     (item().author === "captain" ? "Captain" : uiText("agent"));
-  const replyRole = () => resolveTaskMessageRole(item(), props.taskContext);
-  const accessibleReplyName = () => senderWithRole(replyName(), replyRole());
+  const replyRole = (): TaskMessageRole | undefined =>
+    resolveTaskMessageRole(item(), props.taskContext);
+  const accessibleReplyName = (): string =>
+    senderWithRole(replyName(), replyRole());
   /** The row's actions (insert, copy) show on hover, on focus inside, and always where
    * the pointer cannot hover or the layout is narrow (reveal.ts). */
   const reveal = createReveal({ narrow: () => props.phone });
-  const actionsShown = () => reveal.shown() || !!props.inserting;
+  const actionsShown = (): boolean => reveal.shown() || !!props.inserting;
   /** The member's name in the hue of its face (components/face-color.ts). */
-  const nameColor = () =>
+  const nameColor = (): string =>
     faceColor(
       host.agent(item().agentId)?.avatarSeed ?? item().agentId ?? "agent",
       c().canvas,
     );
-  const session = () =>
+  const session = (): string | null | undefined =>
     activeReply(item().status)
       ? props.members.find((member) => member.agentId === item().agentId)
           ?.sessionId
       : undefined;
-  const target = () => (session() ? `sessions.${session()}` : undefined);
+  const target = (): string | undefined =>
+    session() ? `sessions.${session()}` : undefined;
   /** The member's session, at work or not: the run panel reads the reply's run from it. */
-  const memberSession = () =>
+  const memberSession = (): string | null | undefined =>
     props.members.find((member) => member.agentId === item().agentId)
       ?.sessionId;
   follow(target);
-  const steps = () => {
+  const steps = (): RunBlock[] => {
     const id = target();
-    if (!id) return savedSteps(detail.reply());
+    if (!id) {
+      return savedSteps(detail.reply());
+    }
     const from = runFromOf(item().data);
     // The row says it is working before the runtime has taken the briefing, and says where the
     // run starts in the session only then. Until it does, the newest rows in the session are the
     // last run's: none of them is this reply's, so nothing is taken for its steps.
-    if (from === undefined) return [];
+    if (from === undefined) {
+      return [];
+    }
     const rows =
       host.section<TranscriptSection>(id, "transcript")?.messages ?? [];
     // The session's view is sent on a pace of its own, so it can still be the last run's, its
     // stream included, while the row already says where this run starts.
-    if (!runInView(rows, from)) return [];
+    if (!runInView(rows, from)) {
+      return [];
+    }
     return runBlocks(rows, host.section<ViewCore>(id, "core")?.streaming, from);
   };
   /** While streaming, the trailing assistant text block renders directly in the answer area. */
-  const streamingBlock = () => {
-    if (!active()) return undefined;
+  const streamingBlock = ():
+    | { type: "text"; id: string; text: string }
+    | undefined => {
+    if (!active()) {
+      return undefined;
+    }
     const last = steps().at(-1);
     return last?.type === "text" && last.text ? last : undefined;
   };
-  const processSteps = () =>
+  const processSteps = (): RunBlock[] =>
     streamingBlock() ? steps().slice(0, -1) : steps();
   /** Inserts that cut this reply, in the order the steers arrived. */
-  const inserts = () => props.inserts ?? [];
+  const inserts = (): MessageView[] => props.inserts ?? [];
   /** Mid-run progress reports posted by this reply's executor, in the order they were posted. */
-  const progressNotes = () => props.progress ?? [];
+  const progressNotes = (): MessageView[] => props.progress ?? [];
   /** An insert or progress note ends the process underway. Its words sit between the two in seq order. */
-  const pieces = () =>
+  const pieces = (): RunFlowPiece[] =>
     runFlowPieces(processSteps(), inserts(), progressNotes(), active());
-  const lastSegmentId = () => {
+  const lastSegmentId = (): string | undefined => {
     const list = pieces();
     for (let index = list.length - 1; index >= 0; index--) {
       const piece = list[index];
-      if (piece?.type === "segment") return piece.segment.id;
+      if (piece?.type === "segment") {
+        return piece.segment.id;
+      }
     }
     return undefined;
   };
   /** Steps across every thinking process; an insert is the boundary, not a step. */
-  const stepCount = () =>
+  const stepCount = (): number =>
     processSteps().filter((step) => step.type !== "steer").length;
-  const hasFlow = () =>
+  const hasFlow = (): boolean =>
     active() ||
     stepCount() > 0 ||
     inserts().length > 0 ||
     progressNotes().length > 0;
   /** Suppress the top header if the very first piece is an insert or progress report (which renders
    * its own header) so there is never a blank header above it. */
-  const showTopHeader = () => {
-    if (!hasFlow()) return true;
+  const showTopHeader = (): boolean => {
+    if (!hasFlow()) {
+      return true;
+    }
     const first = pieces()[0];
     return first === undefined || first.type === "segment";
   };
   const speakerBeforeAnswer = (): FlowSpeaker => {
-    if (!hasFlow()) return showTopHeader() ? "executor" : "none";
+    if (!hasFlow()) {
+      return showTopHeader() ? "executor" : "none";
+    }
     const last = pieces().at(-1);
     return last ? speakerOfPiece(last) : showTopHeader() ? "executor" : "none";
   };
-  const showAnswerHeader = () =>
+  const showAnswerHeader = (): boolean =>
     needsExecutorHeader(
       speakerBeforeAnswer(),
       props.taskContext?.isTask === true,
     );
-  const answerHeaderStamp = () => {
-    if (speakerBeforeAnswer() === "none") return stamp();
+  const answerHeaderStamp = (): string | undefined => {
+    if (speakerBeforeAnswer() === "none") {
+      return stamp();
+    }
     return !active() && item().updatedAt > 0
       ? messageTime(item().updatedAt, props.phone)
       : undefined;
   };
   /** What the process still at work says before its first step. */
-  const liveStatus = () =>
+  const liveStatus = (): string =>
     item().status === "queued"
       ? uiText("queued")
       : item().status === "stopping"
@@ -1000,10 +1047,11 @@ export function Message(props: {
           ? uiText("waitingForInput")
           : uiText("working");
   /** The answer text: streams live as it arrives, or shows the final saved reply text. */
-  const answer = () => replyAnswer(item(), streamingBlock()?.text);
-  const attached = () => attachmentsOf(item());
+  const answer = (): string | undefined =>
+    replyAnswer(item(), streamingBlock()?.text);
+  const attached = (): AttachmentView[] => attachmentsOf(item());
   /** The members as a message's text names them (`@label`), for its mentions. */
-  const mentionRefs = () => {
+  const mentionRefs = (): { id: string; label: string }[] => {
     const named = props.members.map((member) => ({
       id: member.agentId,
       name: host.agent(member.agentId)?.name ?? member.agentId,
@@ -1025,9 +1073,14 @@ export function Message(props: {
   };
   // A mention opens its member; a file saves, a picture opens.
   const shown = [shownMentions(props.onMember), shownFiles()];
-  const stamp = () => messageTime(item().createdAt, props.phone);
+  const stamp = (): string => messageTime(item().createdAt, props.phone);
   // While it works, everything is in the window and nothing outside it.
-  const widgets = () =>
+  const widgets = (): {
+    id: string;
+    title: string;
+    code: string;
+    streaming: boolean;
+  }[] =>
     (active() ? [] : steps()).flatMap((step) => {
       const widget = widgetFrom(step);
       return widget ? [widget] : [];
@@ -1038,7 +1091,7 @@ export function Message(props: {
     asked()
       ? undefined
       : host.pending().find((entry) => entry.replyId === item().id);
-  const operation = () => {
+  const operation = (): CaptainOperationView | undefined => {
     const proposal = captainProposalOf(item());
     return proposal
       ? host
@@ -1046,11 +1099,12 @@ export function Message(props: {
           .find((op) => op.id === proposal.operationId)
       : undefined;
   };
-  const tasks = () => [
+  const tasks = (): BoardTaskView[] => [
     ...host.tasks(),
     ...host.list<BoardTaskView>("tasks", "archived"),
   ];
-  const task = () => tasks().find((entry) => entry.id === item().data.taskId);
+  const task = (): BoardTaskView | undefined =>
+    tasks().find((entry): boolean => entry.id === item().data.taskId);
   // The runner prefixes a task_result with "#N title". Only that first line is a link.
   // Keep answer() intact for Copy and leave the rest to the selectable Markdown view.
   const report = computed(() => {
@@ -1060,33 +1114,41 @@ export function Message(props: {
       message.author !== "agent" ||
       message.data.event !== "task_result" ||
       active()
-    )
+    ) {
       return undefined;
+    }
     const header = /^(#([1-9]\d*)[ \t]+[^\r\n]+)(?:\r?\n){0,2}/.exec(
       message.text,
     );
-    if (!header) return undefined;
+    if (!header) {
+      return undefined;
+    }
     return {
       title: header[1]!,
       number: Number(header[2]),
       body: message.text.slice(header[0].length),
     };
   });
-  function openReport(number: number) {
+  function openReport(number: number): void {
     // Older reports may lack an id. Never substitute a number for an unavailable id.
     const target =
       item().data.taskId == null
         ? tasks().find((entry) => entry.number === number)
         : task();
-    if (target) props.onTask(target.id);
-    else showToast({ title: uiText("taskUnavailable"), tone: "red" });
+    if (target) {
+      props.onTask(target.id);
+    } else {
+      showToast({ title: uiText("taskUnavailable"), tone: "red" });
+    }
   }
-  const draftDescription = () =>
+  const draftDescription = (): string =>
     typeof item().data.description === "string"
       ? (item().data.description as string)
       : "";
-  const failure = () => {
-    if (props.sameFailureAsNext) return uiText("replySameFailure");
+  const failure = (): string => {
+    if (props.sameFailureAsNext) {
+      return uiText("replySameFailure");
+    }
     const code = String(item().data.code ?? "");
     const reason = failureReasons[code] ?? "replyFailed";
     // The host's own words say why; after a restart they only repeat it.
@@ -1094,26 +1156,27 @@ export function Message(props: {
       code === "restart" || !item().text ? "" : problemReason(item().text);
     return detail ? `${uiText(reason)} ${detail}` : uiText(reason);
   };
-  const discarded = () => item().data.discarded === true;
+  const discarded = (): boolean => item().data.discarded === true;
   const busy = signal(false);
   const rowWidth = signal(0);
-  const share = () => (props.phone ? bubbleShare.phone : bubbleShare.desktop);
-  const recessed = () => !props.phone && classic(skin());
-  const bubbleBorderAndPadding = () =>
+  const share = (): 0.72 | 0.84 =>
+    props.phone ? bubbleShare.phone : bubbleShare.desktop;
+  const recessed = (): boolean => !props.phone && classic(skin());
+  const bubbleBorderAndPadding = (): number =>
     2 *
     (space[12] +
       (recessed() && skin() === "win98" ? border.thick : border.hair));
-  const measured = () => rowWidth() > 0;
-  const lineRoom = () =>
+  const measured = (): boolean => rowWidth() > 0;
+  const lineRoom = (): number =>
     measured()
       ? Math.max(0, rowWidth() * share() - bubbleBorderAndPadding())
       : 0;
   const pictureModes = PictureModes();
   /** Chips sit under the text, so a bubble that holds one is never narrower than a chip:
    * the row under it has room to put them beside each other instead of over each other. */
-  const holdsChip = () => {
+  const holdsChip = (): boolean => {
     const compact = pictureModes.mode() !== "expanded";
-    const chipIn = (message: MessageView) =>
+    const chipIn = (message: MessageView): boolean =>
       attachmentsOf(message).some(
         (file) => compact || !isPictureType(file.contentType),
       ) ||
@@ -1129,15 +1192,19 @@ export function Message(props: {
    * That agent is the one whose running reply this message is held by; a chat of one (an older
    * host's, which says no `activeReplyId`) has it as its only member.
    */
-  const canSendNow = () => {
-    if (item().status !== "queued" || item().replyToId === null) return false;
+  const canSendNow = (): boolean => {
+    if (item().status !== "queued" || item().replyToId === null) {
+      return false;
+    }
     const holder = props.members.find(
       (member) => member.activeReplyId === item().replyToId,
     );
     const session = (
       holder ?? (props.members.length === 1 ? props.members[0] : undefined)
     )?.sessionId;
-    if (!session) return false;
+    if (!session) {
+      return false;
+    }
     return (
       host.section<{ canWithdraw: boolean } | null>(
         `sessions.${session}`,
@@ -1145,9 +1212,11 @@ export function Message(props: {
       )?.canWithdraw === true
     );
   };
-  function sendQueued() {
+  function sendQueued(): void {
     const parent = item().replyToId;
-    if (!parent || sendingNow()) return;
+    if (!parent || sendingNow()) {
+      return;
+    }
     sendingNow.set(true);
     void host
       .action(() =>
@@ -1157,14 +1226,15 @@ export function Message(props: {
         }),
       )
       .then((result) => {
-        if (result?.landed === "queued")
+        if (result?.landed === "queued") {
           showToast({ title: uiText("sendNowHeld") });
-        else if (result === undefined || result.landed === "rejected")
+        } else if (result === undefined || result.landed === "rejected") {
           showToast({ title: uiText("sendNowFailed") });
+        }
       })
       .finally(() => sendingNow.set(false));
   }
-  function stopRun() {
+  function stopRun(): void {
     stopping.set(true);
     void host
       .action(() =>
@@ -1174,11 +1244,15 @@ export function Message(props: {
         }),
       )
       .then((result) => {
-        if (result === undefined) stopping.set(false);
+        if (result === undefined) {
+          stopping.set(false);
+        }
       });
   }
-  async function discard() {
-    if (busy()) return;
+  async function discard(): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     await host.action(() =>
       host.call("tasks", "discardDraft", {
@@ -1188,15 +1262,17 @@ export function Message(props: {
     );
     busy.set(false);
   }
-  const isTaskCard = () =>
+  const isTaskCard = (): boolean =>
     item().kind === "task_card" || isCaptainDispatchMessage(item());
-  const cardTask = () => (isTaskCard() ? task() : undefined);
-  const captainName = () => host.agent(item().agentId)?.name ?? "Captain";
-  const dispatchedAssigneeName = () => {
+  const cardTask = (): BoardTaskView | undefined =>
+    isTaskCard() ? task() : undefined;
+  const captainName = (): string =>
+    host.agent(item().agentId)?.name ?? "Captain";
+  const dispatchedAssigneeName = (): string | undefined => {
     const id = task()?.assigneeAgentId ?? item().mentions[0] ?? null;
     return id ? host.agent(id)?.name : undefined;
   };
-  const captainNote = () => {
+  const captainNote = (): string => {
     const note = item().data.captainNote;
     return typeof note === "string" ? note.trim() : "";
   };
@@ -1205,28 +1281,32 @@ export function Message(props: {
    * that proposed it when it names none. The folded line says it, so a draft for another agent is
    * not read as one the proposer will do itself.
    */
-  const draftAssignee = () => {
+  const draftAssignee = (): string => {
     const named = item().data.assignee;
     const id =
       typeof named === "string" && named !== "" ? named : item().agentId;
-    if (id === null || id === "") return "";
+    if (id === null || id === "") {
+      return "";
+    }
     const name = host.state().missing.agents
       ? id
       : (host.agent(id)?.name ?? id);
     return uiText("draftFor", { name });
   };
   /** The target project name on a cross-project or general-chat draft, when explicitly named. */
-  const draftProject = () => {
+  const draftProject = (): string => {
     const id = item().data.projectId;
-    if (typeof id !== "string" || id === "") return "";
+    if (typeof id !== "string" || id === "") {
+      return "";
+    }
     return host.projects().find((entry) => entry.id === id)?.name ?? id;
   };
-  const card = () => isTaskCard() || item().kind === "task_draft";
+  const card = (): boolean => isTaskCard() || item().kind === "task_draft";
   // A draft and a task card are each one folded line until the reader opens
   // them. The task list is where a task is read; the card is a way there.
   // The reader's own choice stands, through a reload.
-  const cardIsOpen = () => cardOpen(item().id, false);
-  const toggleCard = () => setCardOpen(item().id, !cardIsOpen());
+  const cardIsOpen = (): boolean => cardOpen(item().id, false);
+  const toggleCard = (): void => setCardOpen(item().id, !cardIsOpen());
   /** The draft's folded line, with and without a description to open to. */
   const draftHeadStyle = {
     flexWrap: props.phone ? ("wrap" as const) : ("nowrap" as const),
@@ -1235,7 +1315,7 @@ export function Message(props: {
     paddingVertical: space[8],
     paddingHorizontal: space[12],
   };
-  const draftHead = () => (
+  const draftHead = (): JSX.Element => (
     <>
       <Label
         variant="caption"
@@ -1780,7 +1860,7 @@ export function Message(props: {
             <View
               role="button"
               accessibilityLabel={uiText("processViewMore")}
-              onPress={stepCount() ? () => process.set(true) : undefined}
+              onPress={stepCount() ? (): void => process.set(true) : undefined}
               hoverStyle={{ opacity: opacity.muted }}
               focusVisibleStyle={focusRing(c())}
               style={{ cursor: stepCount() ? "pointer" : undefined }}
@@ -1855,8 +1935,9 @@ export function Message(props: {
                     if (
                       active() &&
                       event.bounds.size.height > minAnswerHeight()
-                    )
+                    ) {
                       minAnswerHeight.set(event.bounds.size.height);
+                    }
                   }}
                   style={{
                     paddingHorizontal: space[2],
@@ -1954,7 +2035,9 @@ export function Message(props: {
               onPress={() =>
                 void host.action(async () => {
                   const value = answer();
-                  if (!value) return;
+                  if (!value) {
+                    return;
+                  }
                   await Clipboard.writeText(value);
                   showToast({ title: uiText("copied") });
                 })

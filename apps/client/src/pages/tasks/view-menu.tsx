@@ -26,7 +26,7 @@ export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
   const skin = Skin();
   const c = colors();
   const open = signal(false);
-  const on = () => usageShown();
+  const on = (): boolean => usageShown();
   return (
     <MenuFrame
       align="end"
@@ -137,7 +137,7 @@ export function ViewMenu(props: { phone?: boolean; tablet?: boolean }) {
 function UsageRow(props: { phone?: boolean; on: boolean }) {
   const skin = Skin();
   const c = colors();
-  const sheet = () => inSheet() || !!props.phone;
+  const sheet = (): boolean => inSheet() || !!props.phone;
   return (
     <MenuRow
       role="menuitemradio"

@@ -101,7 +101,9 @@ export async function runRelay(options: RelayOptions = {}): Promise<RelayEnd> {
   const ended = Promise.withResolvers<RelayEnd>();
   let settled = false;
   const end = (result: RelayEnd): void => {
-    if (settled) return;
+    if (settled) {
+      return;
+    }
     settled = true;
     ended.resolve(result);
   };
@@ -125,10 +127,14 @@ export async function runRelay(options: RelayOptions = {}): Promise<RelayEnd> {
   socket.write(encodeFrame(FrameType.Handshake, 1, 0, hello));
 
   socket.on("data", (chunk: Buffer) => {
-    if (!output.write(chunk)) socket.pause();
+    if (!output.write(chunk)) {
+      socket.pause();
+    }
   });
   input.on("data", (chunk: Buffer) => {
-    if (!socket.write(chunk)) input.pause();
+    if (!socket.write(chunk)) {
+      input.pause();
+    }
   });
   output.on("drain", () => socket.resume());
   socket.on("drain", () => input.resume());
@@ -162,7 +168,9 @@ export async function runRelay(options: RelayOptions = {}): Promise<RelayEnd> {
     guard === undefined
       ? undefined
       : setInterval(() => {
-          if (settled) return;
+          if (settled) {
+            return;
+          }
           const silentMs = guard.silentMs ?? SILENT_MS;
           const sshGone =
             (options.input === undefined || process.stdin === options.input) &&
@@ -170,7 +178,9 @@ export async function runRelay(options: RelayOptions = {}): Promise<RelayEnd> {
             process.ppid !== own.ppid;
           const daemonGone = daemon !== null && !living(daemon);
           const silent = Date.now() - heard > silentMs;
-          if (!sshGone && !daemonGone && !silent) return;
+          if (!sshGone && !daemonGone && !silent) {
+            return;
+          }
           output.end();
           socket.destroy();
           end({
@@ -184,7 +194,9 @@ export async function runRelay(options: RelayOptions = {}): Promise<RelayEnd> {
         }, guard?.intervalMs ?? GUARD_MS);
   watch?.unref();
   void ended.promise.then(() => {
-    if (watch !== undefined) clearInterval(watch);
+    if (watch !== undefined) {
+      clearInterval(watch);
+    }
   });
   output.on("error", () => {
     // EPIPE: ssh is gone and nobody reads what the daemon sends.

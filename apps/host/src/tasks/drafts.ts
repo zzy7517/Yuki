@@ -143,9 +143,12 @@ export class TaskDrafts {
     messageId: string,
   ): { row: MessageView; taskId: string } | undefined {
     const row = this.#timeline.get(messageId);
-    if (row === undefined || row.conversationId !== conversationId)
+    if (row === undefined || row.conversationId !== conversationId) {
       return undefined;
-    if (row.kind !== "task_card") return undefined;
+    }
+    if (row.kind !== "task_card") {
+      return undefined;
+    }
     const taskId = row.data.taskId;
     return typeof taskId === "string" ? { row, taskId } : undefined;
   }
@@ -160,17 +163,19 @@ export class TaskDrafts {
     messageId: string,
   ): { row: MessageView; data: TaskDraftData } {
     const row = this.#timeline.get(messageId);
-    if (row === undefined || row.conversationId !== conversationId)
+    if (row === undefined || row.conversationId !== conversationId) {
       throw new Refusal(
         "unknown_draft",
         `no draft is ${messageId} in this conversation`,
         { id: messageId },
       );
-    if (row.kind === "task_card")
+    }
+    if (row.kind === "task_card") {
       throw new Refusal("draft_confirmed", "this draft is already a task", {
         id: messageId,
       });
-    if (row.kind !== "task_draft")
+    }
+    if (row.kind !== "task_draft") {
       throw new Refusal(
         "not_a_draft",
         `this row is a ${row.kind}, not a draft`,
@@ -178,15 +183,18 @@ export class TaskDrafts {
           id: messageId,
         },
       );
+    }
     const data = row.data as Partial<TaskDraftData>;
-    if (data.discarded === true)
+    if (data.discarded === true) {
       throw new Refusal("draft_discarded", "this draft was discarded", {
         id: messageId,
       });
-    if (typeof data.title !== "string" || data.title.trim() === "")
+    }
+    if (typeof data.title !== "string" || data.title.trim() === "") {
       throw new Refusal("draft_no_title", "this draft has no title", {
         id: messageId,
       });
+    }
     return { row, data: data as TaskDraftData };
   }
 
@@ -255,6 +263,8 @@ export function landingStatus(
   draft: Partial<TaskDraftData>,
   edited: TaskDraftStatus | undefined,
 ): TaskDraftStatus {
-  if (edited === "todo" || edited === "backlog") return edited;
+  if (edited === "todo" || edited === "backlog") {
+    return edited;
+  }
   return draft.status === "backlog" ? "backlog" : "todo";
 }

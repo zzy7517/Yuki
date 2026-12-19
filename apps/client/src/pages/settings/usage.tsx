@@ -64,7 +64,7 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
   const host = useHost();
   const c = colors();
   const skin = Skin();
-  const phone = () => props.phone === true;
+  const phone = (): boolean => props.phone === true;
 
   const range = signal<UsageRangeKey>("7d");
   const metric = signal<UsageMetricKey>("tokens");
@@ -77,18 +77,22 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
 
   effect(() => follow(() => "usage"));
 
-  const hourly = () => host.section<UsageHourBucket[]>("usage", "hourly");
-  const since = () => host.section<number | null>("usage", "since");
-  const customPrices = () =>
+  const hourly = (): UsageHourBucket[] | undefined =>
+    host.section<UsageHourBucket[]>("usage", "hourly");
+  const since = (): number | null | undefined =>
+    host.section<number | null>("usage", "since");
+  const customPrices = (): CustomModelPrice[] =>
     host.section<CustomModelPrice[]>("usage", "customPrices") ?? [];
-  const legacyAgents = () =>
+  const legacyAgents = (): AgentUsage[] =>
     host.section<AgentUsage[]>("usage", "agents") ?? [];
-  const legacyDays = () => host.section<DayUsage[]>("usage", "days") ?? [];
-  const legacyProviders = () =>
+  const legacyDays = (): DayUsage[] =>
+    host.section<DayUsage[]>("usage", "days") ?? [];
+  const legacyProviders = (): ProviderUsage[] =>
     host.section<ProviderUsage[]>("usage", "providers") ?? [];
-  const legacyModels = () =>
+  const legacyModels = (): ModelUsage[] =>
     host.section<ModelUsage[]>("usage", "models") ?? [];
-  const pricing = () => host.section<UsagePricingStatus>("usage", "pricing");
+  const pricing = (): UsagePricingStatus | undefined =>
+    host.section<UsagePricingStatus>("usage", "pricing");
 
   const dashboard = computed(() =>
     buildUsageDashboard({
@@ -110,7 +114,9 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
   );
 
   const agentName = (agentId: string | null): string => {
-    if (agentId === null) return uiText("usageNoAgent");
+    if (agentId === null) {
+      return uiText("usageNoAgent");
+    }
     return host.agents().find((a) => a.id === agentId)?.name ?? agentId;
   };
 
@@ -130,8 +136,10 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
     );
   };
 
-  const onRefreshPricing = async () => {
-    if (refreshing()) return;
+  const onRefreshPricing = async (): Promise<void> => {
+    if (refreshing()) {
+      return;
+    }
     refreshing.set(true);
     statusNote.set(undefined);
     try {
@@ -152,14 +160,14 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
     }
   };
 
-  const toggleAgentFilter = (agentId: string | null) => {
+  const toggleAgentFilter = (agentId: string | null): void => {
     filter.update((prev) => ({
       ...prev,
       agentId: prev.agentId === agentId ? undefined : agentId,
     }));
   };
 
-  const toggleModelFilter = (provider: string, model: string) => {
+  const toggleModelFilter = (provider: string, model: string): void => {
     const key = modelFilterKey(provider, model);
     filter.update((prev) => ({
       ...prev,
@@ -167,56 +175,64 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
     }));
   };
 
-  const toggleProviderFilter = (provider: string) => {
+  const toggleProviderFilter = (provider: string): void => {
     filter.update((prev) => ({
       ...prev,
       provider: prev.provider === provider ? undefined : provider,
     }));
   };
 
-  const activeFilters = () => {
+  const activeFilters = (): ActiveFilter[] => {
     const items: ActiveFilter[] = [];
     const { agentId, modelKey, provider } = filter();
     const day = selectedDay();
-    if (day)
+    if (day) {
       items.push({
         id: "day",
         label: uiText("usageDaySelected", { day }),
         remove: () => selectedDay.set(null),
       });
-    if (agentId !== undefined)
+    }
+    if (agentId !== undefined) {
       items.push({
         id: "agent",
         label: uiText("usageFilterAgent", { name: agentName(agentId) }),
         remove: () =>
           filter.update((prev) => ({ ...prev, agentId: undefined })),
       });
-    if (modelKey !== undefined)
+    }
+    if (modelKey !== undefined) {
       items.push({
         id: "model",
         label: uiText("usageFilterModel", { name: activeModelLabel() }),
         remove: () =>
           filter.update((prev) => ({ ...prev, modelKey: undefined })),
       });
-    if (provider !== undefined)
+    }
+    if (provider !== undefined) {
       items.push({
         id: "provider",
         label: uiText("usageFilterProvider", { name: provider }),
         remove: () =>
           filter.update((prev) => ({ ...prev, provider: undefined })),
       });
+    }
     return items;
   };
 
-  const clearAllFilters = () => {
+  const clearAllFilters = (): void => {
     selectedDay.set(null);
     filter.set({});
   };
 
   const catalogCaption = (): string => {
-    if (statusNote() !== undefined) return statusNote()!;
+    if (statusNote() !== undefined) {
+      return statusNote()!;
+    }
     const p = pricing();
-    if (!p) return "";
+    if (!p) {
+      return "";
+    }
     const custom = p.customCount ?? customPrices().length;
     if (custom > 0) {
       return uiText("usagePricingCatalogWithCustom", {
@@ -228,7 +244,9 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
   };
 
   const deltaLabel = (change: number | null): string | undefined => {
-    if (change === null) return undefined;
+    if (change === null) {
+      return undefined;
+    }
     const cmp = dashboard().comparison;
     const suffix =
       cmp.baseDay !== null
@@ -256,12 +274,14 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
 
   const activeModelLabel = (): string => {
     const key = filter().modelKey;
-    if (key === undefined) return "";
+    if (key === undefined) {
+      return "";
+    }
     const idx = key.indexOf("\u0000");
     return idx >= 0 ? key.slice(idx + 1) : key;
   };
 
-  const locale = () => formatLocale();
+  const locale = (): "zh-CN" | "en-US" => formatLocale();
 
   const rangeOptions = () =>
     [
@@ -591,13 +611,14 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
                     key={(a) => a.agentId ?? "__none__"}
                   >
                     {(a) => {
-                      const active = () => filter().agentId === a().agentId;
-                      const val = () =>
+                      const active = (): boolean =>
+                        filter().agentId === a().agentId;
+                      const val = (): number =>
                         metric() === "cost"
                           ? (a().cost ?? 0)
                           : a().displayTokens;
 
-                      const detail = () => {
+                      const detail = (): string => {
                         const parts = [
                           tokens(a().displayTokens),
                           formatCost(a().cost, a().unpriced, locale()),
@@ -674,10 +695,11 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
                 <View>
                   <Each of={[...dashboard().models]} key={(m) => m.key}>
                     {(m) => {
-                      const active = () => filter().modelKey === m().key;
-                      const custom = () =>
+                      const active = (): boolean =>
+                        filter().modelKey === m().key;
+                      const custom = (): CustomModelPrice | undefined =>
                         findCustomPrice(m().provider, m().model);
-                      const subLine = () => {
+                      const subLine = (): string => {
                         const parts = [
                           m().provider,
                           uiText("usageRequests", {
@@ -788,10 +810,11 @@ export function UsageSettings(props: { phone?: boolean } = {}) {
                 <View style={{ gap: space[4] }}>
                   <Each of={[...dashboard().providers]} key={(p) => p.provider}>
                     {(p) => {
-                      const active = () => filter().provider === p().provider;
-                      const detail = () =>
+                      const active = (): boolean =>
+                        filter().provider === p().provider;
+                      const detail = (): string =>
                         `${tokens(p().displayTokens)} · ${formatCost(p().cost, p().unpriced, locale())}`;
-                      const val = () =>
+                      const val = (): number =>
                         metric() === "cost"
                           ? (p().cost ?? 0)
                           : p().displayTokens;

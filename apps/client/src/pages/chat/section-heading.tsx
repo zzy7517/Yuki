@@ -9,7 +9,7 @@ export function SectionHeading(props: {
   label: string;
   count?: number;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -40,7 +40,7 @@ export function ViewAll(props: {
   label: string;
   phone?: boolean;
   onPress: () => void;
-}) {
+}): JSX.Element {
   return (
     <Button
       label={uiText("viewAll")}

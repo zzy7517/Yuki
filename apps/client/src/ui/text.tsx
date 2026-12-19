@@ -26,7 +26,7 @@ export function Label(props: {
   tracking?: keyof typeof tracking;
   lines?: number;
   style?: TextStyle;
-}) {
+}): JSX.Element {
   const color = colors();
   const fonts = Fonts();
   const type = textFaces();
@@ -62,11 +62,11 @@ export function Icon(props: {
   /** When omitted, the icon is decorative and hidden from assistive technologies. */
   accessibilityLabel?: string;
   testID?: string;
-}) {
+}): JSX.Element {
   const color = colors();
   const density = densityDefaults();
-  const size = () => props.size ?? density().icon;
-  const src = () =>
+  const size = (): number => props.size ?? density().icon;
+  const src = (): string =>
     `data:image/svg+xml,${encodeURIComponent(
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path fill="${
         color()[props.tone ?? "ink"]
@@ -92,7 +92,7 @@ export function Caption(props: {
   text: string;
   tone?: keyof typeof light;
   style?: TextStyle;
-}) {
+}): JSX.Element {
   return (
     <Label
       variant="caption"
@@ -106,7 +106,7 @@ export function Caption(props: {
 }
 
 /** The 14px foreground caret at 45% in a 16px slot that ends phone list rows. */
-export function RowChevron() {
+export function RowChevron(): JSX.Element {
   return (
     <View
       accessibilityElementsHidden

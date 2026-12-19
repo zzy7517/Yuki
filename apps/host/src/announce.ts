@@ -49,10 +49,11 @@ export function startupLines(
   const lines = [
     `Yuki ${started.version}${started.commit === undefined ? "" : ` (${started.commit})`} is on ${started.url}${started.everywhere ? " and on every interface" : ""}   (data: ${started.dataDir})`,
   ];
-  if (!started.webClient)
+  if (!started.webClient) {
     lines.push(
       "No web client is built here: open the dev client (`pnpm dev:client`), or build one (`pnpm build:web`).",
     );
+  }
   if (started.token !== undefined) {
     // The first link is for this machine; then one for each network it is on, with the name of
     // the interface, so a person recognizes the network their own machine is on.

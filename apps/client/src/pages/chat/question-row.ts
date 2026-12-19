@@ -4,7 +4,9 @@ export function questionRowIndex(
   rows: readonly { id: string }[],
   replyId: string | null,
 ): number | undefined {
-  if (replyId === null) return undefined;
+  if (replyId === null) {
+    return undefined;
+  }
   const index = rows.findIndex((row) => row.id === replyId);
   return index < 0 ? undefined : index;
 }
@@ -27,7 +29,9 @@ export function questionSource(
   }[],
 ): QuestionSource | undefined {
   const index = questionRowIndex(rows, question.replyId);
-  if (index !== undefined) return { kind: "row", index };
+  if (index !== undefined) {
+    return { kind: "row", index };
+  }
   const task = tasks.find((entry) =>
     entry.runs.some((run) => run.sessionId === question.sessionId),
   );
@@ -48,7 +52,7 @@ export function conversationQuestions<
   pending: readonly T[],
   conversationId: string,
   runs: readonly { sessionId: string | null }[] = [],
-) {
+): { strip: T[]; standalone: T[]; first: T | undefined } {
   const sessions = new Set(
     runs.flatMap((run) => (run.sessionId ? [run.sessionId] : [])),
   );
@@ -57,12 +61,17 @@ export function conversationQuestions<
   let first: T | undefined;
   const seen = new Set<string>();
   for (const item of [...pending].sort((a, b) => a.createdAt - b.createdAt)) {
-    if (seen.has(item.id)) continue;
+    if (seen.has(item.id)) {
+      continue;
+    }
     seen.add(item.id);
-    if (item.replyId === null && sessions.has(item.sessionId))
+    if (item.replyId === null && sessions.has(item.sessionId)) {
       standalone.push(item);
-    else if (item.conversationId === conversationId) strip.push(item);
-    else continue;
+    } else if (item.conversationId === conversationId) {
+      strip.push(item);
+    } else {
+      continue;
+    }
     first ??= item;
   }
   return { strip, standalone, first };

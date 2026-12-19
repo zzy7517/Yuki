@@ -38,14 +38,17 @@ export const badRequest = (
 
 /** Any error, as the host is told of it. */
 export function shapeOf(error: unknown): RefusalShape {
-  if (error instanceof Refused) return error.shape;
+  if (error instanceof Refused) {
+    return error.shape;
+  }
   if (
     typeof error === "object" &&
     error !== null &&
     "code" in error &&
     "message" in error
-  )
+  ) {
     return error as RefusalShape;
+  }
   return { code: ErrorCode.runtime_error, message: errorMessage(error) };
 }
 
@@ -56,7 +59,7 @@ export function remoteError(error: unknown): RefusalShape {
       kind: "unsupported_option",
       option: error.option,
     };
-    if (error instanceof ResumeCwdError)
+    if (error instanceof ResumeCwdError) {
       Object.assign(data, {
         resumeCwd: {
           sessionId: error.sessionId,
@@ -64,15 +67,17 @@ export function remoteError(error: unknown): RefusalShape {
           reason: error.reason,
         },
       });
+    }
     return { code: ErrorCode.runtime_error, message: error.message, data };
   }
-  if (error instanceof SessionNotFoundError)
+  if (error instanceof SessionNotFoundError) {
     return {
       code: ErrorCode.runtime_error,
       message: error.message,
       data: { kind: "session_not_found", sessionId: error.sessionId },
     };
-  if (error instanceof SessionUnavailableError)
+  }
+  if (error instanceof SessionUnavailableError) {
     return {
       code: ErrorCode.runtime_error,
       message: error.message,
@@ -82,7 +87,8 @@ export function remoteError(error: unknown): RefusalShape {
         reason: error.reason,
       },
     };
-  if (error instanceof RuntimeFailureError)
+  }
+  if (error instanceof RuntimeFailureError) {
     return {
       code: ErrorCode.runtime_error,
       message: error.message,
@@ -92,7 +98,8 @@ export function remoteError(error: unknown): RefusalShape {
         status: error.status,
       },
     };
-  if (error instanceof ModelConfirmationError)
+  }
+  if (error instanceof ModelConfirmationError) {
     return {
       code: ErrorCode.runtime_error,
       message: error.message,
@@ -102,6 +109,7 @@ export function remoteError(error: unknown): RefusalShape {
         reported: error.reported,
       },
     };
+  }
   return {
     code: ErrorCode.runtime_error,
     message: errorMessage(error),

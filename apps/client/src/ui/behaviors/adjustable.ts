@@ -13,7 +13,11 @@ interface AdjustableOptions {
 /**
  * Keyboard step-adjustment behavior for `role="adjustable"` controls (split-pane handles, sliders).
  */
-export function createAdjustable(options: AdjustableOptions) {
+export function createAdjustable(options: AdjustableOptions): {
+  onKeyDown: (event: KeyEvent) => boolean;
+  captureKeys: readonly string[];
+  accessibilityValue: () => { min: number; max: number; now: number };
+} {
   const orientation = options.orientation ?? "horizontal";
   const step = options.step ?? 16;
   const largeStep = options.largeStep ?? 64;
@@ -22,7 +26,7 @@ export function createAdjustable(options: AdjustableOptions) {
   const decStroke = orientation === "horizontal" ? "left" : "down";
   const incStroke = orientation === "horizontal" ? "right" : "up";
 
-  function clamp(next: number) {
+  function clamp(next: number): number {
     return Math.max(options.min(), Math.min(options.max(), next));
   }
 
@@ -50,7 +54,7 @@ export function createAdjustable(options: AdjustableOptions) {
   return {
     onKeyDown,
     captureKeys: [decStroke, incStroke, "home", "end"] as readonly string[],
-    accessibilityValue: () => ({
+    accessibilityValue: (): { min: number; max: number; now: number } => ({
       min: options.min(),
       max: options.max(),
       now: options.value(),

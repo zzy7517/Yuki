@@ -35,8 +35,9 @@ export async function sendDingtalk(
   _channel: ChannelRecord,
   outbound: Outbound,
 ): Promise<void> {
-  if (!outbound.replyTo.startsWith("https://"))
+  if (!outbound.replyTo.startsWith("https://")) {
     throw new ChannelError("DingTalk did not give an address to answer at");
+  }
   for (const piece of outbound.pieces) {
     const response = await platformFetch(
       outbound.replyTo,
@@ -53,10 +54,11 @@ export async function sendDingtalk(
       },
       "",
     );
-    if ((response as { errcode?: number } | null)?.errcode !== 0)
+    if ((response as { errcode?: number } | null)?.errcode !== 0) {
       throw new ChannelError(
         "DingTalk refused the reply. Check the session webhook.",
       );
+    }
   }
 }
 
@@ -71,7 +73,9 @@ export async function pullDingtalk(
 ): Promise<OutboundFile | undefined> {
   try {
     const token = await accessToken(channel);
-    if (token === undefined) return undefined;
+    if (token === undefined) {
+      return undefined;
+    }
     const [code, robot] = file.ref.split("\n");
     const robotCode = robot || channel.appKey;
     if (
@@ -79,8 +83,9 @@ export async function pullDingtalk(
       code === "" ||
       robotCode === null ||
       robotCode === ""
-    )
+    ) {
       return undefined;
+    }
     const opened = await platformFetch(
       DOWNLOAD,
       {
@@ -94,10 +99,13 @@ export async function pullDingtalk(
       channel.token,
     );
     const url = (opened as { downloadUrl?: unknown }).downloadUrl;
-    if (typeof url !== "string" || !url.startsWith("https://"))
+    if (typeof url !== "string" || !url.startsWith("https://")) {
       return undefined;
+    }
     const bytes = await platformBytes(url, {}, MAX_ATTACHMENT_BYTES);
-    if (bytes === undefined) return undefined;
+    if (bytes === undefined) {
+      return undefined;
+    }
     return {
       name: file.name,
       contentType: file.contentType ?? "application/octet-stream",
@@ -114,9 +122,13 @@ async function accessToken(
   channel: ChannelRecord,
 ): Promise<string | undefined> {
   const key = channel.appKey;
-  if (key === null || key === "") return undefined;
+  if (key === null || key === "") {
+    return undefined;
+  }
   const cached = tokens.get(key);
-  if (cached !== undefined && cached.until > Date.now()) return cached.token;
+  if (cached !== undefined && cached.until > Date.now()) {
+    return cached.token;
+  }
   const body = await platformFetch(
     TOKEN,
     {
@@ -128,7 +140,9 @@ async function accessToken(
   );
   const token = (body as { accessToken?: unknown }).accessToken;
   const expireIn = (body as { expireIn?: unknown }).expireIn;
-  if (typeof token !== "string" || token === "") return undefined;
+  if (typeof token !== "string" || token === "") {
+    return undefined;
+  }
   const seconds = typeof expireIn === "number" ? expireIn : 7_200;
   tokens.set(key, {
     token,
@@ -143,8 +157,9 @@ async function connect(
   signal: AbortSignal,
   die: (error: Error) => void,
 ): Promise<{ account: string; close(): void }> {
-  if (channel.appKey === null || channel.appKey === "")
+  if (channel.appKey === null || channel.appKey === "") {
     throw new ChannelError("DingTalk needs an app key and an app secret");
+  }
   const opened = await platformFetch(
     OPEN,
     {
@@ -162,23 +177,28 @@ async function connect(
   );
   const endpoint = (opened as { endpoint?: unknown }).endpoint;
   const ticket = (opened as { ticket?: unknown }).ticket;
-  if (typeof endpoint !== "string" || typeof ticket !== "string")
+  if (typeof endpoint !== "string" || typeof ticket !== "string") {
     throw new ChannelError("DingTalk did not give a stream");
+  }
   const ws = new WebSocket(`${endpoint}?ticket=${encodeURIComponent(ticket)}`);
   const stop = (): void => {
     if (
       ws.readyState === WebSocket.OPEN ||
       ws.readyState === WebSocket.CONNECTING
-    )
+    ) {
       ws.close();
+    }
   };
   signal.addEventListener("abort", stop, { once: true });
   let ready = false;
   return new Promise((resolve, reject) => {
-    const fail = (error: Error) => {
+    const fail = (error: Error): void => {
       stop();
-      if (ready) die(error);
-      else reject(error);
+      if (ready) {
+        die(error);
+      } else {
+        reject(error);
+      }
     };
     ws.addEventListener("error", () =>
       fail(new ChannelError("DingTalk's stream closed")),
@@ -198,9 +218,12 @@ async function connect(
         return;
       }
       const read = dingtalkInbound(frame);
-      if (read !== undefined && ws.readyState === WebSocket.OPEN)
+      if (read !== undefined && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(read.ack));
-      if (read?.message !== undefined) onFrame(frame);
+      }
+      if (read?.message !== undefined) {
+        onFrame(frame);
+      }
     });
   });
 }

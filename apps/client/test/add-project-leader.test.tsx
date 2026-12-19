@@ -82,8 +82,9 @@ test("a folder added as it is names its Leader: the field opens on the first age
   await app.waitFor("text:Import repositories from folder");
   await app.press("label:Import separately");
   await app.waitUntil(() => calls(app, "projects.add").length === 3);
-  for (const call of calls(app, "projects.add"))
+  for (const call of calls(app, "projects.add")) {
     expect(call.leaderAgentId).toBe("a-ada");
+  }
 });
 
 test("the Leader this device remembers is the one a form opens with, even when the device says so after the form opened", async () => {
@@ -110,8 +111,9 @@ test("the Leader this device remembers is the one a form opens with, even when t
   await app.waitFor("text:Import repositories from folder");
   await app.press("label:Import separately");
   await app.waitUntil(() => calls(app, "projects.add").length === 3);
-  for (const call of calls(app, "projects.add"))
+  for (const call of calls(app, "projects.add")) {
     expect(call.leaderAgentId).toBe("a-op");
+  }
 });
 
 test("a Leader chosen for one project is the one the next opens with", async () => {
@@ -126,8 +128,9 @@ test("a Leader chosen for one project is the one the next opens with", async () 
   await app.waitFor("text:Import repositories from folder");
   await app.press("label:Import separately");
   await app.waitUntil(() => calls(app, "projects.add").length === 3);
-  for (const call of calls(app, "projects.add"))
+  for (const call of calls(app, "projects.add")) {
     expect(call.leaderAgentId).toBe("a-op");
+  }
   await app.waitUntil(
     () => !app.shows("label:Import repositories from folder"),
   );
@@ -233,8 +236,9 @@ test("on an older host there is no Leader to pick, and nothing of one is sent", 
   await app.waitFor("text:Import repositories from folder");
   await app.press("label:Import separately");
   await app.waitUntil(() => calls(app, "projects.add").length >= 2);
-  for (const call of calls(app, "projects.add"))
+  for (const call of calls(app, "projects.add")) {
     expect("leaderAgentId" in call).toBe(false);
+  }
 });
 
 test("single Leader imports each repository without a picker or an agent id", async () => {
@@ -246,6 +250,7 @@ test("single Leader imports each repository without a picker or an agent id", as
   await app.waitFor("text:Import repositories from folder");
   await app.press("label:Import separately");
   await app.waitUntil(() => calls(app, "projects.add").length === 3);
-  for (const call of calls(app, "projects.add"))
+  for (const call of calls(app, "projects.add")) {
     expect(call.leaderAgentId).toBe(undefined);
+  }
 });

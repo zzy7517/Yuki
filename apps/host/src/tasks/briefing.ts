@@ -16,7 +16,7 @@ export interface Said {
 
 /** The tool schemas describe their arguments. Only the turn boundary
  * and the available way to ask a question belong in the initial brief. */
-function reporting(native: boolean) {
+function reporting(native: boolean): string {
   const ask = native
     ? "Use the built-in question tool for decisions. The answer resumes this turn."
     : "For decisions, ask_user pauses the task until the user answers.";
@@ -50,8 +50,12 @@ const workingIn = (cwd: string, branch: string | null): string =>
  */
 const workingInAll = (where: readonly Where[]): string => {
   const first = where[0];
-  if (first === undefined) return "";
-  if (where.length === 1) return workingIn(first.cwd, first.branch);
+  if (first === undefined) {
+    return "";
+  }
+  if (where.length === 1) {
+    return workingIn(first.cwd, first.branch);
+  }
   const each =
     first.branch === null
       ? "each in a directory of its own"
@@ -68,10 +72,14 @@ const workingInAll = (where: readonly Where[]): string => {
  */
 const workIsAt = (where: readonly Where[]): string => {
   const first = where[0];
-  if (first === undefined) return "";
-  const line = (one: Where) =>
+  if (first === undefined) {
+    return "";
+  }
+  const line = (one: Where): string =>
     `${one.cwd}${one.branch === null ? "" : ` (the branch ${one.branch})`}`;
-  if (where.length === 1) return line(first);
+  if (where.length === 1) {
+    return line(first);
+  }
   const paths = where.map((one) => `- ${one.name} — ${line(one)}`).join("\n");
   return `This task works in ${where.length} directories. Your session starts in the first; the others are reached by their paths.\n\n${paths}`;
 };
@@ -85,10 +93,13 @@ const aboutProject = (where: readonly Where[]): string | undefined => {
   const told = where.filter(
     (one) => one.description !== undefined && one.description.trim() !== "",
   );
-  if (told.length === 0) return undefined;
+  if (told.length === 0) {
+    return undefined;
+  }
   const one = told[0]!;
-  if (told.length === 1 && where.length === 1)
+  if (told.length === 1 && where.length === 1) {
     return `## The project\n\nThe user's own description of the project you are working in, written for the agents that take its tasks:\n\n${one.description!.trim()}`;
+  }
   const each = told.map(
     (project) => `### ${project.name}\n\n${project.description!.trim()}`,
   );
@@ -107,8 +118,8 @@ export class TaskBriefing {
   readonly #files: AgentFiles;
   constructor(private readonly deps: Sources) {
     this.#files = new AgentFiles({
-      primary: () => deps.machine().id,
-      takesImages: (runtimeId, machineId) =>
+      primary: (): string => deps.machine().id,
+      takesImages: (runtimeId, machineId): Promise<boolean> =>
         deps.sessions.takesImages(runtimeId, machineId),
     });
   }
@@ -121,22 +132,25 @@ export class TaskBriefing {
     carriesOn: boolean,
     words: readonly Said[],
     native: boolean,
-  ) {
+  ): Promise<{ prompt: string; images: InputImage[] }> {
     // A continuing session already has its task and worktree instructions.
     // After a restart the queue can outlive the in-memory message list.
     let prompt = "";
-    if (reviewing)
+    if (reviewing) {
       prompt = this.#reviewBrief(task, agent.name, where, carriesOn);
-    else if (!carriesOn) prompt = this.#promptOf(task, where, native);
-    else if (!words.length)
+    } else if (!carriesOn) {
+      prompt = this.#promptOf(task, where, native);
+    } else if (!words.length) {
       prompt =
         "Open get_task and answer the latest request on the task timeline.";
+    }
 
     let images: InputImage[] = [];
     if (!carriesOn && task.descriptionAttachments.length > 0) {
       const files = await this.#descriptionFiles(task, agent);
-      if (files.lines.length > 0)
+      if (files.lines.length > 0) {
         prompt = `${prompt}\n\n${files.lines.join("\n")}`;
+      }
       images = [...files.images];
     }
     prompt = [prompt, ...words.map((item) => item.text)]
@@ -156,7 +170,9 @@ export class TaskBriefing {
     agent: AgentSnapshot,
   ): Promise<{ lines: string[]; images: readonly InputImage[] }> {
     const files = task.descriptionAttachments;
-    if (files.length === 0) return { lines: [], images: [] };
+    if (files.length === 0) {
+      return { lines: [], images: [] };
+    }
     const handed = await this.#files.handedTo(agent);
     const told = await this.deps.attachments.tell(
       { kind: "task", id: task.id },

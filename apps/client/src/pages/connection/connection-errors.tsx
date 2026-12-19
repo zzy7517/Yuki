@@ -30,7 +30,7 @@ function Mono(props: { children?: string }) {
   );
 }
 
-function lastSeen(address?: HostAddress, lastOnline?: number | null) {
+function lastSeen(address?: HostAddress, lastOnline?: number | null): string {
   const host = address?.origin ? new URL(address.origin).host : "";
   return lastOnline
     ? host +
@@ -61,7 +61,7 @@ export function ConnectionError(
   },
 ) {
   const c = colors();
-  const lost = () => props.tablet && props.problem === "lost";
+  const lost = (): boolean => props.tablet && props.problem === "lost";
   return (
     <View
       style={{

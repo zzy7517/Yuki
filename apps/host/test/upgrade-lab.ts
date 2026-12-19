@@ -125,8 +125,9 @@ export function lab(): Lab {
   git("branch", "--quiet", "--set-upstream-to=origin/lab", "lab");
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.npm_execpath;
-  for (const name of Object.keys(env))
+  for (const name of Object.keys(env)) {
     if (name.startsWith("YUKI_SUPERVISOR")) delete env[name];
+  }
   const hostDir = join(import.meta.dirname, "..");
   Object.assign(env, {
     HOME: dir,
@@ -195,11 +196,15 @@ export function kindsOf(
   calls: readonly { args: readonly string[] }[],
 ): string[] {
   return calls.map(({ args }) => {
-    if (args[0] === "install") return "install";
-    if (args[0] === "exec")
+    if (args[0] === "install") {
+      return "install";
+    }
+    if (args[0] === "exec") {
       return args.includes("package") ? "package" : "remote";
-    if (args[0] === "run")
+    }
+    if (args[0] === "run") {
       return args.includes("--version") ? "version" : "start";
+    }
     return args[0] ?? "?";
   });
 }

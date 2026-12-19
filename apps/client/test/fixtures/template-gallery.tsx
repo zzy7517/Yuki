@@ -49,12 +49,16 @@ function Fixture(props: {
   host.call = (async (target: string, action: string, args: unknown) => {
     sent.set([...sent(), `${target}.${action} ${JSON.stringify(args)}`]);
     if (target === "agents" && action === "create") {
-      if (props.fail) throw new Error("name taken");
+      if (props.fail) {
+        throw new Error("name taken");
+      }
       created.set("new-agent");
       return { agent: { id: "new-agent", homeProjectId: "home-new-agent" } };
     }
     if (target === "conversations" && action === "create") {
-      if (props.chatFail) throw new Error("no such project");
+      if (props.chatFail) {
+        throw new Error("no such project");
+      }
       return { conversation: { id: "new-conversation" } };
     }
     return {};

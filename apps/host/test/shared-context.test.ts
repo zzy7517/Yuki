@@ -310,7 +310,9 @@ describe("a context across directories", () => {
       more: turn.options.additionalDirectories ?? [],
       resume: turn.options.resume,
     });
-    if (!turn.input.includes("MAKE")) return turn.say("ok");
+    if (!turn.input.includes("MAKE")) {
+      return turn.say("ok");
+    }
     const tools = await toolsOf(turn);
     made.push(
       await tools!.call("draft_task", {

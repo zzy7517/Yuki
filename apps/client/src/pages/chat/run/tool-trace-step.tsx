@@ -25,11 +25,11 @@ export function ToolTraceStep(props: {
 }) {
   const c = colors();
   const title = computed(() => toolTitle(props.tool));
-  const label = () =>
+  const label = (): string =>
     [title().name, title().detail].filter(Boolean).join(" · ");
-  const running = () => props.tool.status === "running";
-  const failed = () => props.tool.status === "failed";
-  const status = () =>
+  const running = (): boolean => props.tool.status === "running";
+  const failed = (): boolean => props.tool.status === "failed";
+  const status = (): string =>
     uiText(
       running()
         ? props.compact
@@ -116,7 +116,7 @@ export function ToolTraceStep(props: {
   );
 }
 
-function toolTitle(tool: ToolBlock) {
+function toolTitle(tool: ToolBlock): { name: string; detail: string } {
   if (
     tool.name === "esmrun" &&
     tool.details &&

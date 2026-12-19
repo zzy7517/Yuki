@@ -119,10 +119,11 @@ it("checks agent_home membership, execution chats and machines", async () => {
     panel(["home"], ["peer"]),
     panel(["project"], ["remote"]),
     panel(["project"], ["agent"], "task"),
-  ])
+  ]) {
     await expect(denied.file(chat, file)).rejects.toMatchObject({
       problem: { code: "no_workspace" },
     });
+  }
   await expect(
     panel(["project", "elsewhere"]).status(chat, "elsewhere"),
   ).rejects.toThrow();
@@ -180,10 +181,11 @@ it("lists and edits only regular files under the root", async () => {
     "linked/same.txt",
     "../home/same.txt",
     ".git/config",
-  ])
+  ]) {
     await expect(api.file(chat, name)).rejects.toMatchObject({
       problem: { code: "bad_path" },
     });
+  }
 });
 
 it("refreshes HEAD-to-disk changes after a save including staged and new nested files", async () => {

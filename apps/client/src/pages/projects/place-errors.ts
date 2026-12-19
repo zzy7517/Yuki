@@ -7,11 +7,13 @@ export function placeFailure(error: unknown): PlaceFailure {
   const problem = error instanceof WireError ? error.problem : undefined;
   const code = PLACE_PROBLEMS.find((code) => code === problem?.code) ?? "other";
   const detail = problem?.params?.detail;
-  if (typeof detail === "string" && detail) return { code, detail };
+  if (typeof detail === "string" && detail) {
+    return { code, detail };
+  }
   return code === "other" ? { code, detail: String(error) } : { code };
 }
 
-export function failureText(failure: PlaceFailure) {
+export function failureText(failure: PlaceFailure): string {
   switch (failure.code) {
     case "offline":
       return localizedText("This machine is offline.", "这台机器已离线。");

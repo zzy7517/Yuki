@@ -58,7 +58,51 @@ const heading = (
  * a 2-wide rule in muted ink, code in the monospace face on the selected fill, code blocks square
  * on the surface with a border, links blue and underlined, rules one border wide.
  */
-function proseStyles(theme: TextTheme) {
+function proseStyles(theme: TextTheme): {
+  heading1: {
+    fontSize: number;
+    lineHeight: number;
+    fontWeight: 600;
+    marginTop: number;
+  };
+  heading2: {
+    fontSize: number;
+    lineHeight: number;
+    fontWeight: 600;
+    marginTop: number;
+  };
+  heading3: {
+    fontSize: number;
+    lineHeight: number;
+    fontWeight: 600;
+    marginTop: number;
+  };
+  blockquote: {
+    borderLeftWidth: 2;
+    borderColor: string;
+    paddingLeft: 12;
+    color: string;
+  };
+  list: { paddingLeft: 20 };
+  codeBlock: {
+    backgroundColor: string;
+    borderWidth: number;
+    borderColor: string;
+    borderRadius: number;
+    paddingVertical: 8;
+    paddingHorizontal: 12;
+    marginVertical: 2;
+    fontFamily: string;
+    fontSize: number;
+    lineHeight: number;
+  };
+  rule: { borderTopWidth: number; borderColor: string; marginVertical: 8 };
+  strong: { fontWeight: 600 };
+  emphasis: { fontStyle: "italic" };
+  strikethrough: { textDecorationLine: "line-through" };
+  code: { fontFamily: string; fontSize: number; backgroundColor: string };
+  link: { color: string; textDecorationLine: "underline" };
+} {
   const c = theme.colors;
   const small = theme.face("small");
   return {
@@ -102,7 +146,25 @@ function proseStyles(theme: TextTheme) {
 }
 
 /** The editor's own: task lists, list markers and the task box. */
-function proseEditor(theme: TextTheme) {
+function proseEditor(theme: TextTheme): {
+  nodes: {
+    taskList: { paddingLeft: number };
+    taskItem: { gap: 8 };
+    "taskItem[checked=true]": {
+      color: string;
+      textDecorationLine: "line-through";
+    };
+  };
+  classes: { taskCheckbox: string };
+  bulletMarker: { color: string };
+  orderedMarker: { color: string };
+  taskCheckbox: {
+    width: 16;
+    height: 16;
+    borderWidth: number;
+    borderColor: string;
+  };
+} {
   return {
     nodes: {
       taskList: { paddingLeft: 0 },
@@ -131,7 +193,25 @@ function proseEditor(theme: TextTheme) {
 
 /** The view's own: no room under headings and around blocks beyond what the editor leaves, the
  * markers and the task box as the editor draws them. */
-function proseView(theme: TextTheme) {
+function proseView(theme: TextTheme): {
+  heading1: { marginBottom: number };
+  heading2: { marginBottom: number };
+  heading3: { marginBottom: number };
+  blockquote: { marginVertical: number; gap: number };
+  list: { marginVertical: number; gap: number; paddingLeft: number };
+  listItem: { marginVertical: number; gap: number };
+  listItemContent: { gap: number };
+  listMarker: { color: string };
+  taskMarker: {
+    width: 16;
+    height: 16;
+    borderWidth: number;
+    borderRadius: number;
+    borderColor: string;
+    marginRight: 8;
+  };
+  taskMarkerChecked: { backgroundColor: string; borderColor: string };
+} {
   const none = { marginBottom: 0 };
   return {
     heading1: none,

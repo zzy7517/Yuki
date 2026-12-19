@@ -30,11 +30,15 @@ async function call(
   args: Record<string, unknown> = {},
 ): Promise<{ text: string; refused: boolean }> {
   const tool = tools.find((one) => one.name === name);
-  if (tool === undefined) throw new Error(`no tool is ${name}`);
+  if (tool === undefined) {
+    throw new Error(`no tool is ${name}`);
+  }
   const result = await tool.handler(args, {
     signal: new AbortController().signal,
   });
-  if (typeof result === "string") return { text: result, refused: false };
+  if (typeof result === "string") {
+    return { text: result, refused: false };
+  }
   return {
     text: result.content
       .map((part) => (part.type === "text" ? part.text : ""))
@@ -261,11 +265,12 @@ function depsOf(options: {
       }) as never,
       make: (() => [] as BoardTaskDetail[]) as never,
       whereTheyWork: (input) => {
-        if (input.projectId !== undefined)
+        if (input.projectId !== undefined) {
           return {
             projectId: input.projectId,
             directoryIds: [input.projectId],
           };
+        }
         return {
           projectId: currentConversation.projectId,
           directoryIds: [...currentConversation.directoryIds],
@@ -310,10 +315,12 @@ function depsOf(options: {
     },
     assigneeFits: (conversationId, agentId, parentId, projectId) => {
       fitsCalls.push({ conversationId, agentId, parentId, projectId });
-      if (conversationId !== currentConversation.id)
+      if (conversationId !== currentConversation.id) {
         throw new Error(`no such conversation: ${conversationId}`);
-      if (options.refuse !== undefined && options.refuse.agentId === agentId)
+      }
+      if (options.refuse !== undefined && options.refuse.agentId === agentId) {
         throw new Error(options.refuse.message);
+      }
     },
     turnOf: () => "row-0",
   };
@@ -344,8 +351,9 @@ describe("the tools of a chat session", () => {
       "ask_user",
       "update_task",
       "create_subtask",
-    ])
+    ]) {
       expect(tools.some((tool) => tool.name === name)).toBe(false);
+    }
   });
 
   it("list the agents with where they run, and whether they can work here", async () => {
@@ -719,8 +727,9 @@ describe("the tools of a chat session", () => {
               ? { conversationId, agentId }
               : { conversationId, agentId, parentId },
           );
-          if (parentId === parent.id && agentId === "lin")
+          if (parentId === parent.id && agentId === "lin") {
             throw new Error("Lin runs on gpu-box, not the parent's machine");
+          }
         },
       },
       who,

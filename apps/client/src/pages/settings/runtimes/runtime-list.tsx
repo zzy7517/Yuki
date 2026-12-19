@@ -41,15 +41,16 @@ import {
 const runtimeLaneWidth = 152;
 
 /** The CLI's own `--version` line may carry its name (`codex-cli 0.167.2`): the number alone. */
-function versionOf(runtime: AgentRuntimeInfo) {
+function versionOf(runtime: AgentRuntimeInfo): string | undefined {
   const number = runtime.version?.match(/\d+\.\d[\w.+-]*/)?.[0];
   return number === undefined ? runtime.version : `v${number}`;
 }
 
-const custom = (runtime: AgentRuntimeInfo) => runtime.id.startsWith("acp.");
+const custom = (runtime: AgentRuntimeInfo): boolean =>
+  runtime.id.startsWith("acp.");
 
 /** A small heading inside an open row. */
-function Part(props: { title: string; children?: JSX.Element }) {
+function Part(props: { title: string; children?: JSX.Element }): JSX.Element {
   return (
     <View style={{ gap: space[2] }}>
       <Label variant="small" weight={weight.regular}>
@@ -65,10 +66,27 @@ function AccountParts(props: {
   runtime: AgentRuntimeInfo;
   machine: MachineView;
   account: AgentRuntimeAccount;
-}) {
-  const auth = () => props.account.auth;
-  const usage = () => props.account.usage;
-  const command = () => LOGIN_COMMANDS[props.runtime.id];
+}): JSX.Element {
+  const auth = ():
+    | { kind: "logged_in"; email?: string; plan?: string; method?: string }
+    | { kind: "logged_out"; detail?: string }
+    | { kind: "unknown"; detail?: string }
+    | undefined => props.account.auth;
+  const usage = ():
+    | {
+        kind: "available";
+        plan?: string;
+        email?: string;
+        rateLimited: boolean;
+        resetsAvailable?: number;
+        credits?: { available: boolean; unlimited?: boolean; balance?: string };
+        windows: { label: string; usedRatio: number; resetsAt?: string }[];
+      }
+    | { kind: "reauth_required"; reason?: string }
+    | { kind: "unsupported"; reason?: string }
+    | { kind: "error"; detail: string }
+    | undefined => props.account.usage;
+  const command = (): string | undefined => LOGIN_COMMANDS[props.runtime.id];
   return (
     <>
       <If when={auth()}>
@@ -214,11 +232,15 @@ function RuntimeDetail(props: {
   runtime: AgentRuntimeInfo;
   weekTokens: number | undefined;
   phone: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   // A missing installation can still offer an installation plan.
-  const asksAccount = () => !custom(props.runtime);
-  const account = () => props.listing.account(props.machine, props.runtime.id);
+  const asksAccount = (): boolean => !custom(props.runtime);
+  const account = ():
+    | { state: "loading" }
+    | { state: "ready"; account: AgentRuntimeAccount }
+    | { state: "error"; message: string } =>
+    props.listing.account(props.machine, props.runtime.id);
   return (
     <View
       style={{
@@ -319,11 +341,13 @@ function RuntimeRow(props: {
   runtime: AgentRuntimeInfo;
   weekTokens: number | undefined;
   phone: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const open = signal(false);
-  const reason = () => runtimeReason(props.runtime);
-  const meta = () =>
+  const reason = ():
+    | ("failed" | "unauthenticated" | "missing" | "timeout")
+    | undefined => runtimeReason(props.runtime);
+  const meta = (): string =>
     [
       custom(props.runtime)
         ? uiText("runtimeCustom")
@@ -357,8 +381,9 @@ function RuntimeRow(props: {
         onPress={() => {
           const next = !open();
           open.set(next);
-          if (next && !custom(props.runtime))
+          if (next && !custom(props.runtime)) {
             props.listing.loadAccount(props.machine, props.runtime.id);
+          }
         }}
       />
       <If when={open()}>
@@ -380,12 +405,13 @@ function MachineRuntimes(props: {
   machine: MachineView;
   usage: ReadonlyMap<string, ProviderUsage> | undefined;
   phone: boolean;
-}) {
+}): JSX.Element {
   const c = colors();
   const host = useHost();
-  const runtimes = () => props.listing.runtimes(props.machine);
-  const online = () => reachable(props.machine);
-  const count = () => {
+  const runtimes = (): AgentRuntimeInfo[] | null | undefined =>
+    props.listing.runtimes(props.machine);
+  const online = (): boolean => reachable(props.machine);
+  const count = (): string => {
     const list = runtimes();
     return [
       props.machine.kind === "primary" ? uiText("runtimePrimary") : "",
@@ -398,7 +424,7 @@ function MachineRuntimes(props: {
       .filter(Boolean)
       .join(" · ");
   };
-  const notice = (text: string) => (
+  const notice = (text: string): JSX.Element => (
     <View
       style={{
         ...row,
@@ -497,11 +523,11 @@ function MachineRuntimes(props: {
 export function RuntimeList(props: {
   listing: RuntimeListing;
   phone: boolean;
-}) {
+}): JSX.Element {
   const host = useHost();
   follow(() => "usage");
   /** Each provider's usage; an external runtime's runs count under its id (`claude`, ...). */
-  const usage = () => {
+  const usage = (): Map<string, ProviderUsage> | undefined => {
     const providers = host.section<readonly ProviderUsage[]>(
       "usage",
       "providers",
@@ -510,7 +536,7 @@ export function RuntimeList(props: {
       ? undefined
       : new Map(providers.map((entry) => [entry.provider, entry]));
   };
-  const machines = () => [
+  const machines = (): MachineView[] => [
     ...props.listing.machines().filter(reachable),
     ...props.listing.machines().filter((machine) => !reachable(machine)),
   ];

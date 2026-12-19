@@ -30,7 +30,7 @@ const CARD_WIDTH = 180;
 const CARD_PICTURE = 96;
 const CARD_GAP = 8;
 
-const openLabel = (picture: ShownPicture) =>
+const openLabel = (picture: ShownPicture): string =>
   uiText("openPictureNamed", { name: picture.caption });
 
 /** Compact: the picture's name in its place; resting on it shows it, a press opens it. */
@@ -66,7 +66,7 @@ export function PictureCards(props: {
 }) {
   const c = colors();
   const room = signal(0);
-  const width = () =>
+  const width = (): number =>
     room() && room() < CARD_WIDTH * 2 + CARD_GAP
       ? Math.max(96, Math.floor((room() - CARD_GAP) / 2))
       : CARD_WIDTH;

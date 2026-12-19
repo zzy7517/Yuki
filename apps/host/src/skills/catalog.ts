@@ -138,8 +138,9 @@ export class Catalog {
   /** A skill: a refusal names what was asked for. */
   require(id: string): SkillRow {
     const row = this.get(id);
-    if (row === undefined)
+    if (row === undefined) {
       throw new Refusal("notFound", `no skill of the library is ${id}`, { id });
+    }
     return row;
   }
 
@@ -153,7 +154,9 @@ export class Catalog {
       "SELECT id FROM skill WHERE name = ? COLLATE NOCASE",
       name,
     );
-    if (taken === undefined || taken.id === exceptId) return;
+    if (taken === undefined || taken.id === exceptId) {
+      return;
+    }
     throw new Refusal(
       "nameTaken",
       `a skill named ${name} is already in the library`,
@@ -285,22 +288,24 @@ export class Catalog {
       "SELECT place FROM skill_kept WHERE skill_id = ?",
       id,
     );
-    for (const { place } of rows)
+    for (const { place } of rows) {
       if (!wanted.includes(place))
         this.store.run(
           "DELETE FROM skill_kept WHERE skill_id = ? AND place = ?",
           id,
           place,
         );
+    }
   }
 
   unkeep(id: string, wheres: readonly string[]): void {
-    for (const where of wheres)
+    for (const where of wheres) {
       this.store.run(
         "DELETE FROM skill_kept WHERE skill_id = ? AND place = ?",
         id,
         where,
       );
+    }
   }
 
   /** Forget every choice made for a skill: its name changed, and the choices were about folders of the old name. */

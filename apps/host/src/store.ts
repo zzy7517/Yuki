@@ -32,7 +32,9 @@ export class Store {
   /** Run a statement and return the value it gave back (`RETURNING`), if it gave one. */
   value<T>(sql: string, ...params: SQLInputValue[]): T | undefined {
     const row = this.db.prepare(sql).get(...params) as Row | undefined;
-    if (row === undefined) return undefined;
+    if (row === undefined) {
+      return undefined;
+    }
     return Object.values(row)[0] as T;
   }
 
@@ -61,7 +63,9 @@ export class Store {
     this.#depth = 1;
     try {
       const out = work();
-      if (this.#broken) throw new Error("a transaction inside this one failed");
+      if (this.#broken) {
+        throw new Error("a transaction inside this one failed");
+      }
       this.db.exec("COMMIT");
       return out;
     } catch (error) {

@@ -54,8 +54,9 @@ const alive = (pid: number): boolean => {
 
 const saved = { ...process.env };
 afterEach(() => {
-  for (const key of Object.keys(process.env))
+  for (const key of Object.keys(process.env)) {
     if (!(key in saved)) delete process.env[key];
+  }
   Object.assign(process.env, saved);
 });
 

@@ -23,12 +23,17 @@ type Env = Record<string, string | undefined>;
 /** A variable of the environment by the name a runtime reads it; on Windows a name has no case. */
 function variable(env: Env, name: string): string | undefined {
   const direct = env[name];
-  if (direct !== undefined && direct !== "") return direct;
-  if (process.platform !== "win32") return undefined;
+  if (direct !== undefined && direct !== "") {
+    return direct;
+  }
+  if (process.platform !== "win32") {
+    return undefined;
+  }
   const lower = name.toLowerCase();
-  for (const [key, value] of Object.entries(env))
+  for (const [key, value] of Object.entries(env)) {
     if (key.toLowerCase() === lower && value !== undefined && value !== "")
       return value;
+  }
   return undefined;
 }
 
@@ -137,19 +142,28 @@ const text = (value: Json): string | undefined =>
 
 /** A list of strings, or undefined when it is not one. */
 function strings(value: Json): string[] | undefined {
-  if (typeof value === "string") return value === "" ? undefined : [value];
-  if (!Array.isArray(value) || !value.every((item) => typeof item === "string"))
+  if (typeof value === "string") {
+    return value === "" ? undefined : [value];
+  }
+  if (
+    !Array.isArray(value) ||
+    !value.every((item) => typeof item === "string")
+  ) {
     return undefined;
+  }
   return value as string[];
 }
 
 /** A table of strings, or undefined when it is not one. */
 function table(value: Json): Record<string, string> | undefined {
-  if (!isTable(value)) return undefined;
+  if (!isTable(value)) {
+    return undefined;
+  }
   const out: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value))
+  for (const [key, item] of Object.entries(value)) {
     if (typeof item === "string" || typeof item === "number")
       out[key] = String(item);
+  }
   return out;
 }
 
@@ -168,14 +182,18 @@ export function loose(text: string): Json {
       if (char === "\\") {
         out += next ?? "";
         at += 1;
-      } else if (char === quote) quote = undefined;
+      } else if (char === quote) {
+        quote = undefined;
+      }
       continue;
     }
     if (char === '"' || char === "'") {
       quote = char;
       out += char;
     } else if (char === "/" && next === "/") {
-      while (at < text.length && text[at] !== "\n") at += 1;
+      while (at < text.length && text[at] !== "\n") {
+        at += 1;
+      }
       out += "\n";
     } else if (char === "/" && next === "*") {
       const end = text.indexOf("*/", at + 2);
@@ -184,19 +202,29 @@ export function loose(text: string): Json {
       // A comma before a closing bracket ends nothing: it is dropped.
       let look = at + 1;
       for (;;) {
-        while (look < text.length && /\s/.test(text[look]!)) look += 1;
+        while (look < text.length && /\s/.test(text[look]!)) {
+          look += 1;
+        }
         if (text[look] === "/" && text[look + 1] === "/") {
-          while (look < text.length && text[look] !== "\n") look += 1;
+          while (look < text.length && text[look] !== "\n") {
+            look += 1;
+          }
         } else if (text[look] === "/" && text[look + 1] === "*") {
           look =
             text.indexOf("*/", look + 2) === -1
               ? text.length
               : text.indexOf("*/", look + 2) + 2;
-        } else break;
+        } else {
+          break;
+        }
       }
       const after = text[look];
-      if (after !== "}" && after !== "]") out += char;
-    } else out += char;
+      if (after !== "}" && after !== "]") {
+        out += char;
+      }
+    } else {
+      out += char;
+    }
   }
   return JSON.parse(out) as Json;
 }
@@ -224,7 +252,9 @@ function assign(into: Record<string, Toml>, parts: string[], item: Toml): void {
       const made: Record<string, Toml> = {};
       holder[part] = made;
       holder = made;
-    } else holder = next as Record<string, Toml>;
+    } else {
+      holder = next as Record<string, Toml>;
+    }
   }
   holder[parts[parts.length - 1]!] = item;
 }
@@ -240,11 +270,15 @@ export function toml(
   const space = (): void => {
     while (at < source.length) {
       const char = source[at]!;
-      if (char === " " || char === "\t" || char === "\n" || char === "\r")
+      if (char === " " || char === "\t" || char === "\n" || char === "\r") {
         at += 1;
-      else if (char === "#") {
-        while (at < source.length && source[at] !== "\n") at += 1;
-      } else return;
+      } else if (char === "#") {
+        while (at < source.length && source[at] !== "\n") {
+          at += 1;
+        }
+      } else {
+        return;
+      }
     }
   };
   const key = (): string[] => {
@@ -252,10 +286,13 @@ export function toml(
     for (;;) {
       space();
       const char = source[at]!;
-      if (char === '"' || char === "'") parts.push(string(char));
-      else {
+      if (char === '"' || char === "'") {
+        parts.push(string(char));
+      } else {
         const bare = /^[A-Za-z0-9_-]+/.exec(source.slice(at))?.[0];
-        if (bare === undefined) throw new Error("a key was expected");
+        if (bare === undefined) {
+          throw new Error("a key was expected");
+        }
         parts.push(bare);
         at += bare.length;
       }
@@ -271,12 +308,18 @@ export function toml(
     const fence =
       source.slice(at, at + 3) === quote.repeat(3) ? quote.repeat(3) : quote;
     at += fence.length;
-    if (fence.length === 3 && source.slice(at, at + 1) === "\n") at += 1;
+    if (fence.length === 3 && source.slice(at, at + 1) === "\n") {
+      at += 1;
+    }
     const end = source.indexOf(fence, at);
-    if (end === -1) throw new Error("a string does not end");
+    if (end === -1) {
+      throw new Error("a string does not end");
+    }
     const body = source.slice(at, end);
     at = end + fence.length;
-    if (quote === "'") return body;
+    if (quote === "'") {
+      return body;
+    }
     // Basic strings: escapes as TOML writes them; a backslash at a line's end joins the lines.
     return body
       .replace(/\\\r?\n\s*/g, "")
@@ -292,8 +335,9 @@ export function toml(
             b: "\b",
             f: "\f",
           };
-          if (escape[0] === "u" || escape[0] === "U")
+          if (escape[0] === "u" || escape[0] === "U") {
             return String.fromCodePoint(parseInt(escape.slice(1), 16));
+          }
           return simple[escape] ?? escape;
         },
       );
@@ -301,7 +345,9 @@ export function toml(
   const value = (): Toml => {
     space();
     const char = source[at]!;
-    if (char === '"' || char === "'") return string(char);
+    if (char === '"' || char === "'") {
+      return string(char);
+    }
     if (char === "[") {
       at += 1;
       const items: Toml[] = [];
@@ -333,7 +379,9 @@ export function toml(
         }
         const parts = key();
         space();
-        if (source[at] !== "=") throw new Error("= was expected");
+        if (source[at] !== "=") {
+          throw new Error("= was expected");
+        }
         at += 1;
         assign(out, parts, value());
       }
@@ -356,14 +404,17 @@ export function toml(
   try {
     for (;;) {
       space();
-      if (at >= source.length) break;
+      if (at >= source.length) {
+        break;
+      }
       if (source[at] === "[") {
         const many = source[at + 1] === "[";
         at += many ? 2 : 1;
         const parts = key();
         space();
-        if (!source.startsWith(many ? "]]" : "]", at))
+        if (!source.startsWith(many ? "]]" : "]", at)) {
           throw new Error("a table header does not end");
+        }
         at += many ? 2 : 1;
         let into = root;
         for (const part of parts.slice(0, -1)) {
@@ -383,14 +434,18 @@ export function toml(
           list.push(fresh);
           current = fresh;
         } else {
-          if (tomlTable(into[last]) === undefined) into[last] = {};
+          if (tomlTable(into[last]) === undefined) {
+            into[last] = {};
+          }
           current = into[last] as Record<string, Toml>;
         }
         continue;
       }
       const parts = key();
       space();
-      if (source[at] !== "=") throw new Error("= was expected");
+      if (source[at] !== "=") {
+        throw new Error("= was expected");
+      }
       at += 1;
       assign(current, parts, value());
     }
@@ -434,7 +489,9 @@ const same = (
 
 /** Whether an address is one a session can reach a server at. */
 const address = (value: string | undefined): string | null => {
-  if (value === undefined) return null;
+  if (value === undefined) {
+    return null;
+  }
   try {
     const parsed = new URL(value);
     return parsed.protocol === "http:" || parsed.protocol === "https:"
@@ -471,7 +528,9 @@ function entry(
       headers: given.headers ?? {},
     };
   }
-  if (command === null) return undefined;
+  if (command === null) {
+    return undefined;
+  }
   return {
     name,
     transport: "stdio",
@@ -501,16 +560,20 @@ function serversOf(file: McpFile): Omit<Found, "key" | "from">[] {
         // Vibe writes an array of tables, each with its own name.
         for (const row of servers) {
           const name = text(tomlTable(row)?.name);
-          if (tomlTable(row) !== undefined && name !== undefined)
+          if (tomlTable(row) !== undefined && name !== undefined) {
             rows.push([name, row]);
+          }
         }
       } else {
         // Codex writes one table a server, named by its header.
-        for (const [name, value] of Object.entries(tomlTable(servers) ?? {}))
+        for (const [name, value] of Object.entries(tomlTable(servers) ?? {})) {
           rows.push([name, value]);
+        }
       }
       for (const [name, value] of rows) {
-        if (tomlTable(value) === undefined || name === "") continue;
+        if (tomlTable(value) === undefined || name === "") {
+          continue;
+        }
         const row = tomlTable(value)!;
         const transport = text(row.transport);
         const command = text(row.command);
@@ -526,15 +589,21 @@ function serversOf(file: McpFile): Omit<Found, "key" | "from">[] {
           ...(url !== undefined ? { url } : {}),
           ...(headers !== undefined ? { headers } : {}),
         });
-        if (made !== undefined) out.push(made);
+        if (made !== undefined) {
+          out.push(made);
+        }
       }
       return out;
     }
     const doc = loose(raw);
-    if (!isTable(doc)) return [];
+    if (!isTable(doc)) {
+      return [];
+    }
     if (file.shape === "opencode") {
       for (const [name, value] of Object.entries(tomlLike(doc.mcp))) {
-        if (!isTable(value)) continue;
+        if (!isTable(value)) {
+          continue;
+        }
         const kind = text(value.type);
         const transport = kind === "remote" ? "http" : kind;
         const command = Array.isArray(value.command)
@@ -554,12 +623,16 @@ function serversOf(file: McpFile): Omit<Found, "key" | "from">[] {
           ...(url !== undefined ? { url } : {}),
           ...(headers !== undefined ? { headers } : {}),
         });
-        if (made !== undefined) out.push(made);
+        if (made !== undefined) {
+          out.push(made);
+        }
       }
       return out;
     }
     for (const [name, value] of Object.entries(tomlLike(doc.mcpServers))) {
-      if (!isTable(value)) continue;
+      if (!isTable(value)) {
+        continue;
+      }
       const transport = text(value.type);
       const command = text(value.command);
       const args = strings(value.args);
@@ -577,7 +650,9 @@ function serversOf(file: McpFile): Omit<Found, "key" | "from">[] {
         ...(url !== undefined ? { url } : {}),
         ...(headers !== undefined ? { headers } : {}),
       });
-      if (made !== undefined) out.push(made);
+      if (made !== undefined) {
+        out.push(made);
+      }
     }
   } catch {
     // Not a file this can read: nothing in it is listed.
@@ -596,7 +671,7 @@ function tomlLike(value: Json): Record<string, Json> {
  */
 export function foundServers(home: string, env: Env): Found[] {
   const out = new Map<string, Found>();
-  for (const file of mcpFiles(home, env))
+  for (const file of mcpFiles(home, env)) {
     for (const made of serversOf(file)) {
       const key = createHash("sha256")
         .update(
@@ -614,6 +689,7 @@ export function foundServers(home: string, env: Env): Found[] {
       else if (!known.from.some((one) => one.runtime === file.runtime))
         known.from.push({ runtime: file.runtime, file: file.path });
     }
+  }
   return [...out.values()];
 }
 
@@ -638,12 +714,13 @@ export function viewOf(found: Found): Omit<McpFoundView, "has"> {
 /** The entry `key` names, as the files have it now; a refusal when no file has it any more. */
 export function requireFound(found: readonly Found[], key: string): Found {
   const one = found.find((item) => item.key === key);
-  if (one === undefined)
+  if (one === undefined) {
     throw new Refusal(
       "notFound",
       "no agent's configuration has that server any more",
       { key },
     );
+  }
   return one;
 }
 

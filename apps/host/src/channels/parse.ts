@@ -85,7 +85,7 @@ function telegramFiles(
   const photos = message.photo;
   if (Array.isArray(photos) && photos.length > 0) {
     const last = photos[photos.length - 1];
-    if (last !== undefined && typeof last.file_id === "string")
+    if (last !== undefined && typeof last.file_id === "string") {
       files.push({
         kind: "image",
         name: "photo.jpg",
@@ -93,6 +93,7 @@ function telegramFiles(
         contentType: "image/jpeg",
         ...(typeof last.file_size === "number" ? { size: last.file_size } : {}),
       });
+    }
   }
   const document = message.document;
   if (document !== undefined && typeof document.file_id === "string") {
@@ -120,15 +121,21 @@ export function telegramInbound(
   body: unknown,
 ): { messages: Inbound[]; cursor: string } | undefined {
   const result = (body as { ok?: unknown; result?: unknown } | null)?.result;
-  if (!Array.isArray(result)) return undefined;
+  if (!Array.isArray(result)) {
+    return undefined;
+  }
   const messages: Inbound[] = [];
   let cursor = "";
   for (const raw of result) {
     const update = raw as TelegramUpdate;
-    if (typeof update.update_id !== "number") continue;
+    if (typeof update.update_id !== "number") {
+      continue;
+    }
     cursor = String(update.update_id + 1);
     const message = update.message;
-    if (message?.chat?.type !== "private") continue;
+    if (message?.chat?.type !== "private") {
+      continue;
+    }
     const text =
       typeof message.text === "string"
         ? message.text
@@ -136,14 +143,18 @@ export function telegramInbound(
           ? message.caption
           : "";
     const files = telegramFiles(message);
-    if (text.trim() === "" && files.length === 0) continue;
+    if (text.trim() === "" && files.length === 0) {
+      continue;
+    }
     const from = message.from;
     const senderId = typeof from?.id === "number" ? String(from.id) : undefined;
     const chatId =
       typeof message.chat?.id === "number"
         ? String(message.chat.id)
         : undefined;
-    if (senderId === undefined || chatId === undefined) continue;
+    if (senderId === undefined || chatId === undefined) {
+      continue;
+    }
     const name =
       typeof from?.first_name === "string" && from.first_name !== ""
         ? from.first_name
@@ -183,10 +194,14 @@ interface DiscordMessage {
 }
 
 function discordFiles(message: DiscordMessage): InboundFile[] {
-  if (!Array.isArray(message.attachments)) return [];
+  if (!Array.isArray(message.attachments)) {
+    return [];
+  }
   const files: InboundFile[] = [];
   for (const row of message.attachments) {
-    if (typeof row.url !== "string" || row.url === "") continue;
+    if (typeof row.url !== "string" || row.url === "") {
+      continue;
+    }
     const name =
       typeof row.filename === "string" && row.filename !== ""
         ? row.filename
@@ -210,19 +225,28 @@ function discordFiles(message: DiscordMessage): InboundFile[] {
 /** A Discord Gateway dispatch, when it is a person's direct message. */
 export function discordInbound(event: unknown): Inbound | undefined {
   const frame = event as { t?: unknown; d?: DiscordMessage };
-  if (frame.t !== "MESSAGE_CREATE") return undefined;
+  if (frame.t !== "MESSAGE_CREATE") {
+    return undefined;
+  }
   const message = frame.d;
-  if (message === undefined || message.guild_id !== undefined) return undefined;
-  if (message.author?.bot === true) return undefined;
+  if (message === undefined || message.guild_id !== undefined) {
+    return undefined;
+  }
+  if (message.author?.bot === true) {
+    return undefined;
+  }
   if (
     typeof message.id !== "string" ||
     typeof message.channel_id !== "string" ||
     typeof message.author?.id !== "string"
-  )
+  ) {
     return undefined;
+  }
   const text = typeof message.content === "string" ? message.content : "";
   const files = discordFiles(message);
-  if (text.trim() === "" && files.length === 0) return undefined;
+  if (text.trim() === "" && files.length === 0) {
+    return undefined;
+  }
   return {
     id: message.id,
     cursor: message.id,
@@ -263,27 +287,37 @@ function dingParts(
   data: DingMessage,
 ): { text: string; files: InboundFile[] } | undefined {
   const type = data.msgtype;
-  if (String(data.conversationType) !== "1") return undefined;
-  if (type !== undefined && !DING_TYPES.has(String(type))) return undefined;
+  if (String(data.conversationType) !== "1") {
+    return undefined;
+  }
+  if (type !== undefined && !DING_TYPES.has(String(type))) {
+    return undefined;
+  }
   const robot = typeof data.robotCode === "string" ? data.robotCode : "";
   const content = data.content;
   const files: InboundFile[] = [];
   const texts: string[] = [];
   const add = (code: unknown, name: string, kind: "image" | "file"): void => {
-    if (typeof code !== "string" || code === "") return;
+    if (typeof code !== "string" || code === "") {
+      return;
+    }
     files.push({ kind, name, ref: dingRef(code, robot) });
   };
   if (type === "text" || type === undefined) {
-    if (typeof data.text?.content === "string") texts.push(data.text.content);
+    if (typeof data.text?.content === "string") {
+      texts.push(data.text.content);
+    }
   } else if (type === "picture") {
     const picture =
       content !== null && typeof content === "object"
         ? (content as { downloadCode?: unknown; pictureDownloadCode?: unknown })
         : {};
     const code = picture.downloadCode ?? picture.pictureDownloadCode;
-    if (typeof code === "string" && code !== "")
+    if (typeof code === "string" && code !== "") {
       add(code, "photo.jpg", "image");
-    else files.push({ kind: "image", name: "photo.jpg", ref: "" });
+    } else {
+      files.push({ kind: "image", name: "photo.jpg", ref: "" });
+    }
   } else if (type === "file") {
     const file =
       content !== null && typeof content === "object"
@@ -293,9 +327,11 @@ function dingParts(
       typeof file.fileName === "string" && file.fileName !== ""
         ? file.fileName
         : "file";
-    if (typeof file.downloadCode === "string" && file.downloadCode !== "")
+    if (typeof file.downloadCode === "string" && file.downloadCode !== "") {
       add(file.downloadCode, name, "file");
-    else files.push({ kind: "file", name, ref: "" });
+    } else {
+      files.push({ kind: "file", name, ref: "" });
+    }
   } else if (
     type === "richText" &&
     content !== null &&
@@ -304,25 +340,29 @@ function dingParts(
     const rich = (content as { richText?: unknown }).richText;
     if (Array.isArray(rich)) {
       for (const item of rich) {
-        if (item === null || typeof item !== "object") continue;
+        if (item === null || typeof item !== "object") {
+          continue;
+        }
         const row = item as {
           text?: unknown;
           type?: unknown;
           downloadCode?: unknown;
           pictureDownloadCode?: unknown;
         };
-        if (typeof row.text === "string" && row.text !== "")
+        if (typeof row.text === "string" && row.text !== "") {
           texts.push(row.text);
+        }
         if (
           row.type === "picture" ||
           row.downloadCode !== undefined ||
           row.pictureDownloadCode !== undefined
-        )
+        ) {
           add(
             row.downloadCode ?? row.pictureDownloadCode,
             "photo.jpg",
             "image",
           );
+        }
       }
     }
   }
@@ -342,15 +382,21 @@ export function dingtalkInbound(frame: unknown):
     data?: unknown;
   };
   const messageId = row.headers?.messageId;
-  if (typeof messageId !== "string") return undefined;
+  if (typeof messageId !== "string") {
+    return undefined;
+  }
   const ack = {
     code: 200,
     headers: { contentType: "application/json", messageId },
     message: "OK",
     data: "{}",
   };
-  if (row.type !== "CALLBACK") return { ack };
-  if (row.headers?.topic !== "/v1.0/im/bot/messages/get") return { ack };
+  if (row.type !== "CALLBACK") {
+    return { ack };
+  }
+  if (row.headers?.topic !== "/v1.0/im/bot/messages/get") {
+    return { ack };
+  }
   let data: DingMessage;
   try {
     data = JSON.parse(
@@ -372,8 +418,9 @@ export function dingtalkInbound(frame: unknown):
     senderId === undefined ||
     typeof data.msgId !== "string" ||
     typeof data.sessionWebhook !== "string"
-  )
+  ) {
     return { ack };
+  }
   return {
     ack,
     message: {
@@ -410,10 +457,14 @@ interface SlackEvent {
 }
 
 function slackFiles(event: SlackEvent): InboundFile[] {
-  if (!Array.isArray(event.files)) return [];
+  if (!Array.isArray(event.files)) {
+    return [];
+  }
   const files: InboundFile[] = [];
   for (const row of event.files) {
-    if (typeof row.url_private !== "string" || row.url_private === "") continue;
+    if (typeof row.url_private !== "string" || row.url_private === "") {
+      continue;
+    }
     const name =
       typeof row.name === "string" && row.name !== "" ? row.name : "file";
     const contentType =
@@ -446,20 +497,29 @@ export function slackInbound(frame: unknown):
     envelope_id?: unknown;
     payload?: { event?: SlackEvent };
   };
-  if (typeof row.envelope_id !== "string") return undefined;
+  if (typeof row.envelope_id !== "string") {
+    return undefined;
+  }
   const ack = { envelope_id: row.envelope_id };
   const event = row.payload?.event;
-  if (row.type !== "events_api" || event?.type !== "message") return { ack };
-  if (event.bot_id !== undefined) return { ack };
-  // A file arrives as `file_share`. Other subtypes (edits, joins) are not messages.
-  if (event.subtype !== undefined && event.subtype !== "file_share")
+  if (row.type !== "events_api" || event?.type !== "message") {
     return { ack };
+  }
+  if (event.bot_id !== undefined) {
+    return { ack };
+  }
+  // A file arrives as `file_share`. Other subtypes (edits, joins) are not messages.
+  if (event.subtype !== undefined && event.subtype !== "file_share") {
+    return { ack };
+  }
   const direct =
     event.channel_type === "im" ||
     (event.channel_type === undefined &&
       typeof event.channel === "string" &&
       event.channel.startsWith("D"));
-  if (!direct) return { ack };
+  if (!direct) {
+    return { ack };
+  }
   const text = typeof event.text === "string" ? event.text : "";
   const files = slackFiles(event);
   if (
@@ -467,8 +527,9 @@ export function slackInbound(frame: unknown):
     typeof event.channel !== "string" ||
     typeof event.ts !== "string" ||
     (text.trim() === "" && files.length === 0)
-  )
+  ) {
     return { ack };
+  }
   return {
     ack,
     message: {

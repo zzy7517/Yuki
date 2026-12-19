@@ -18,7 +18,9 @@ import {
 const sessions: CursorHookSession[] = [];
 
 afterEach(() => {
-  for (const session of sessions.splice(0)) session.close();
+  for (const session of sessions.splice(0)) {
+    session.close();
+  }
 });
 
 async function openHooks(): Promise<{

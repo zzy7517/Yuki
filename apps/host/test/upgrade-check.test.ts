@@ -120,9 +120,12 @@ async function standIn(): Promise<{
 const hosts: Host[] = [];
 const dirs: string[] = [];
 afterEach(async () => {
-  for (const host of hosts.splice(0)) await host.stop();
-  for (const dir of dirs.splice(0))
+  for (const host of hosts.splice(0)) {
+    await host.stop();
+  }
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 async function checked(options: {
@@ -220,8 +223,9 @@ describe("upgrade.check", () => {
     const other = join(one.dir, "other");
     execFileSync("git", ["clone", "--quiet", one.remote, other]);
     git(other, "checkout", "-q", "lab");
-    for (let at = 1; at <= 33; at += 1)
+    for (let at = 1; at <= 33; at += 1) {
       commit(other, "n.txt", `${at}\n`, `commit ${at}`);
+    }
     git(other, "push", "--quiet", "origin", "lab");
     const { view } = await checked({ root: one.checkout, supervisor: remote });
     expect(view.behind).toBe(33);
@@ -556,7 +560,9 @@ describe("the ssh a fetch runs", () => {
       );
       const run = gitRunner({ root: one.checkout });
       const branch = await branchOf(run);
-      if (branch === null) throw new Error("the lab has no branch");
+      if (branch === null) {
+        throw new Error("the lab has no branch");
+      }
       const step = await fetchUpstream(run, branch, 30_000);
       expect(step).toMatchObject({
         ok: false,
@@ -622,8 +628,9 @@ describe("how pnpm is run", () => {
     expect(shellWord("--frozen-lockfile")).toBe("--frozen-lockfile");
     const path = "C:\\Users\\Some One\\yuki\\apps\\remote\\dist\\.upgrade-next";
     expect(shellWord(path)).toBe(`"${path}"`);
-    for (const word of ['a"b', "a&b", "a%b", "a^b", "a|b", "a\nb"])
+    for (const word of ['a"b', "a&b", "a%b", "a^b", "a|b", "a\nb"]) {
       expect(() => shellWord(word)).toThrow(/run pnpm by its full path/);
+    }
   });
 });
 

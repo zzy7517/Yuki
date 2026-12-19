@@ -123,10 +123,14 @@ function claude(options: { turn: Turn; compact?: () => void }): {
           ? sessionOptions
           : withoutFork(sessionOptions);
       const session = await inner.session(installation, built, context);
-      if (options.compact === undefined) return session;
+      if (options.compact === undefined) {
+        return session;
+      }
       return new Proxy(session, {
         get(target, prop, receiver) {
-          if (prop === "compact") return compact;
+          if (prop === "compact") {
+            return compact;
+          }
           const value = Reflect.get(target, prop, receiver);
           return typeof value === "function"
             ? (value as (...args: unknown[]) => unknown).bind(target)
@@ -548,7 +552,9 @@ describe("a direct chat", () => {
     const inputs: string[] = [];
     const runtime = runtimeOf("claude", async (turn) => {
       inputs.push(turn.input);
-      if (inputs.length === 1) throw new Error("temporary failure");
+      if (inputs.length === 1) {
+        throw new Error("temporary failure");
+      }
       turn.say("Recovered.");
     });
     const world = await World.start({ runtimes: registryOf(runtime) });
@@ -583,7 +589,9 @@ describe("a direct chat", () => {
     const inputs: string[] = [];
     const runtime = runtimeOf("claude", async (turn) => {
       inputs.push(turn.input);
-      if (inputs.length === 1) return WAITING(turn);
+      if (inputs.length === 1) {
+        return WAITING(turn);
+      }
       turn.say("done");
     });
     const before = await World.start({ runtimes: registryOf(runtime) });

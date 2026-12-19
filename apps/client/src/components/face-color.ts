@@ -32,7 +32,7 @@ function hexOf([r, g, b]: Rgb): string {
 
 /** WCAG's relative luminance. */
 function luminance([r, g, b]: Rgb): number {
-  const linear = (value: number) => {
+  const linear = (value: number): number => {
     const channel = value / 255;
     return channel <= 0.03928
       ? channel / 12.92
@@ -51,7 +51,9 @@ function hslOf([r, g, b]: Rgb): { h: number; s: number; l: number } {
   const min = Math.min(r, g, b) / 255;
   const l = (max + min) / 2;
   const spread = max - min;
-  if (spread === 0) return { h: 0, s: 0, l };
+  if (spread === 0) {
+    return { h: 0, s: 0, l };
+  }
   const s = spread / (1 - Math.abs(2 * l - 1));
   const [red, green, blue] = [r, g, b].map((value) => value / 255);
   const h =
@@ -100,10 +102,14 @@ const step = 0.02;
 export function faceColor(seed: string, canvas: string): string {
   const key = `${seed}\n${canvas}`;
   const known = cache.get(key);
-  if (known !== undefined) return known;
+  if (known !== undefined) {
+    return known;
+  }
   const color = readableHue(nameHue, canvas);
   // Faces seen in one session are few; a draw adds four.
-  if (cache.size > 500) cache.clear();
+  if (cache.size > 500) {
+    cache.clear();
+  }
   cache.set(key, color);
   return color;
 }
@@ -118,7 +124,9 @@ export function readableHue(hue: string, canvas: string): string {
   let color = rgbOf(h, saturation, l);
   while (contrast(color, ground) < readable) {
     const next = towardWhite ? l + step : l - step;
-    if (next > darkMost || next < lightLeast) break;
+    if (next > darkMost || next < lightLeast) {
+      break;
+    }
     l = next;
     color = rgbOf(h, saturation, l);
   }

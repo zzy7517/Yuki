@@ -120,8 +120,9 @@ describe("the front matter of a SKILL.md", () => {
       "\n---\nname: docx\n---\n",
       "---docx\n",
       "name: docx\n",
-    ])
+    ]) {
       expect(identityOf(text, "my-skill"), text).toEqual(named("my-skill"));
+    }
     expect(readFrontMatter("# nothing")).toEqual({
       readable: true,
       name: undefined,
@@ -156,11 +157,12 @@ describe("the front matter of a SKILL.md", () => {
       "%directive",
       "@reserved",
       "`reserved",
-    ])
+    ]) {
       expect(
         unreadable(`---\nname: docx\ndescription: ${sign}\n---\n`),
         sign,
       ).toEqual(costs);
+    }
     // A list at the margin, and a nested one: not a mapping of scalars.
     expect(unreadable("---\nname: docx\ntags:\n- a\n- b\n---\n")).toEqual(
       costs,

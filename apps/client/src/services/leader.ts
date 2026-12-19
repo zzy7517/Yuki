@@ -16,12 +16,14 @@ function createPreference(key: string) {
   void Storage.getItem(key)
     .then((value) => value ?? Storage.getItem("yuki.last-leader.v1"))
     .then((id) => {
-      if (!chosen && id) read.set(id);
+      if (!chosen && id) {
+        read.set(id);
+      }
     })
     .catch(() => {});
   return {
     read,
-    choose(id: string) {
+    choose(id: string): void {
       chosen = true;
       read.set(id);
       void Storage.setItem(key, id).catch(() => {});
@@ -43,7 +45,7 @@ export function leaderPreference(
 }
 
 type Host = ReturnType<typeof useHost>;
-function primaryMachine(host: Host) {
+function primaryMachine(host: Host): string | undefined {
   return host
     .list<MachineView>("machines")
     .find((one) => one.kind === "primary")?.id;
@@ -53,9 +55,13 @@ export function rememberLeader(
   host: Host,
   choice: AgentView | string | undefined,
 ): void {
-  if (!choice) return;
+  if (!choice) {
+    return;
+  }
   const agent = typeof choice === "string" ? host.agent(choice) : choice;
-  if (!agent) return;
+  if (!agent) {
+    return;
+  }
   leaderPreference(
     host.address()?.origin,
     agent.machineId ?? primaryMachine(host),
@@ -91,8 +97,8 @@ export function useProjectLeader(
   const chosen = signal<string | undefined>(undefined);
   /** Whether the person picked the one chosen (it stands), or it was picked for them. */
   const picked = signal(false);
-  const primaryId = () => primaryMachine(host);
-  const candidates = () =>
+  const primaryId = (): string | undefined => primaryMachine(host);
+  const candidates = (): AgentView[] =>
     leaderCandidates(host.people(), machineId(), primaryId()).filter(
       (agent) => agent.id !== options.exclude?.(),
     );
@@ -108,7 +114,9 @@ export function useProjectLeader(
     const arrived =
       rememberedNow !== undefined && rememberedNow !== lastRemembered;
     lastRemembered = rememberedNow;
-    if (!repickLeader(current, picked(), list, arrived)) return;
+    if (!repickLeader(current, picked(), list, arrived)) {
+      return;
+    }
     chosen.set(
       pickAgentForMachine(list, rememberedNow, machineId(), primaryId())?.id,
     );
@@ -116,7 +124,7 @@ export function useProjectLeader(
   return {
     chosen,
     candidates,
-    pick: (id: string) => {
+    pick: (id: string): void => {
       picked.set(true);
       chosen.set(id);
     },

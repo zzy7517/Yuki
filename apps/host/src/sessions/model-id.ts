@@ -7,8 +7,12 @@
  * the ids these CLIs take do not.
  */
 export function modelAskedFor(value: string | null | undefined): string | null {
-  if (value === null || value === undefined) return null;
+  if (value === null || value === undefined) {
+    return null;
+  }
   const id = value.trim();
-  if (id === "" || /\s/u.test(id)) return null;
+  if (id === "" || /\s/u.test(id)) {
+    return null;
+  }
   return id;
 }

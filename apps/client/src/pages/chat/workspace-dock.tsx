@@ -35,7 +35,7 @@ type DockProps = {
 export function WorkspaceDock(props: DockProps) {
   const c = colors();
   const skin = Skin();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   const content = () => (
     <Compact>
       <Projects
@@ -87,26 +87,32 @@ export function WorkspaceDock(props: DockProps) {
 function Projects(props: DockProps) {
   const host = useHost();
   const chosen = signal("");
-  const id = () => (props.ids.includes(chosen()) ? chosen() : props.ids[0]);
-  const name = (key: string) => {
+  const id = (): string =>
+    props.ids.includes(chosen()) ? chosen() : props.ids[0];
+  const name = (key: string): string => {
     if (props.byDirectory) {
       const owner = host
         .projects()
         .find((p) => p.directories?.some((d) => d.id === key));
-      if (owner?.kind === "agent_home") return uiText("workspaceHome");
+      if (owner?.kind === "agent_home") {
+        return uiText("workspaceHome");
+      }
       const directory = owner?.directories?.find((d) => d.id === key);
       return directory?.display ?? key;
     }
     const project = host.projects().find((p) => p.id === key);
-    if (!project) return key;
+    if (!project) {
+      return key;
+    }
     if (
       props.ids.some(
         (id) =>
           id !== key &&
           host.projects().find((p) => p.id === id)?.name === project.name,
       )
-    )
+    ) {
       return project.path;
+    }
     return project.kind === "agent_home"
       ? uiText("workspaceHome")
       : project.name || project.path;

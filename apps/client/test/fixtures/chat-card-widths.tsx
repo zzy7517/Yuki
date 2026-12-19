@@ -165,8 +165,9 @@ function Fixture() {
     createAppearancePreferences();
   theme.set(initialTheme);
   const mode = parsed.searchParams.get("mode");
-  if (mode === "fullScreen" || mode === "maximized")
+  if (mode === "fullScreen" || mode === "maximized") {
     currentWindow().setMode(mode);
+  }
 
   const host = createHost();
   const folders = parsed.searchParams.has("folders");

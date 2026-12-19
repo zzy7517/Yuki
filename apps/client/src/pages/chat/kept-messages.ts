@@ -14,7 +14,7 @@ import type { MessageView } from "@eta/client-contracts";
  */
 export function keptMessages() {
   let kept = new Map<string, { json: string; message: MessageView }>();
-  return (messages: MessageView[]) => {
+  return (messages: MessageView[]): MessageView[] => {
     const next = new Map<string, { json: string; message: MessageView }>();
     const result = messages.map((message) => {
       const before = kept.get(message.id);

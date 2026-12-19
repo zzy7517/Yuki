@@ -41,14 +41,18 @@ for (const [layout, width, height] of [
         app.shows("text:/The host goes on serving until the restart/"),
       ).toBe(true);
       expect(app.shows("text:/pnpm install --frozen-lockfile/")).toBe(true);
-      for (const step of steps) expect(app.count(`text:${step}`)).toBe(1);
+      for (const step of steps) {
+        expect(app.count(`text:${step}`)).toBe(1);
+      }
       orders[skin] = app.texts().filter((line) => steps.includes(line));
       // The host still serves: the update can be ended from here.
       expect(app.shows("label:Cancel update")).toBe(true);
       app.dispose();
     }
     const baseline = orders[paletteIds[0]!]!;
-    for (const skin of paletteIds) expect(orders[skin]).toEqual(baseline);
+    for (const skin of paletteIds) {
+      expect(orders[skin]).toEqual(baseline);
+    }
     expect(baseline).toEqual(steps);
   });
 }
@@ -70,8 +74,9 @@ test("under way, installing: the steps before are done, the one at hand is marke
     "building",
     "restarting",
     "verifying",
-  ])
+  ]) {
     expect(app.shows(`id:upgrade-step-${id}`)).toBe(true);
+  }
   // How long it has been, and that the window comes back by itself.
   expect(app.shows("text:/reconnects by itself when the host is back/")).toBe(
     true,
@@ -183,13 +188,17 @@ for (const [state, words] of Object.entries(endings)) {
       },
     });
     await app.waitFor(`text:${words.title}`);
-    if (words.body !== undefined)
+    if (words.body !== undefined) {
       expect(app.shows(`text:/${words.body}/`)).toBe(true);
-    if (state === "cancelled" || state === "failed")
+    }
+    if (state === "cancelled" || state === "failed") {
       expect(app.shows("id:upgrade-failed-installing")).toBe(
         state === "failed",
       );
-    if (state === "done") expect(app.shows("text:/about to load/")).toBe(false);
+    }
+    if (state === "done") {
+      expect(app.shows("text:/about to load/")).toBe(false);
+    }
     expect(app.shows("label:Cancel update")).toBe(false);
     await app.press(`label:${words.button}`);
     // The way on puts the screen away: the steps are gone with it.
@@ -213,8 +222,9 @@ test("verified update: the success title and all six marks agree", async () => {
     "building",
     "restarting",
     "verifying",
-  ])
+  ]) {
     expect(app.shows(`id:upgrade-done-${phase}`)).toBe(true);
+  }
 });
 
 const attempt = {
@@ -382,8 +392,9 @@ for (const [name, result, title, failed] of [
     await app.waitFor("text:Updating Yuki");
     await app.clock!.runFor(2300);
     expect(app.shows(`text:${title}`)).toBe(true);
-    for (const phase of ["restarting", "verifying"])
+    for (const phase of ["restarting", "verifying"]) {
       expect(app.shows(`id:upgrade-failed-${phase}`)).toBe(phase === failed);
+    }
     expect(app.shows("id:upgrade-done-verifying")).toBe(false);
     expect(app.host.calls().length).toBe(0);
     await app.press("label:Back to Yuki");

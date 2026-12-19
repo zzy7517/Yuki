@@ -57,15 +57,17 @@ export interface Connection {
  * if it has one.
  */
 function problemOf(error: unknown): ErrorProblem | undefined {
-  if (typeof error !== "object" || error === null || !("problem" in error))
+  if (typeof error !== "object" || error === null || !("problem" in error)) {
     return undefined;
+  }
   const { problem } = error as { problem: unknown };
   if (
     typeof problem !== "object" ||
     problem === null ||
     typeof (problem as { code?: unknown }).code !== "string"
-  )
+  ) {
     return undefined;
+  }
   return problem as ErrorProblem;
 }
 
@@ -78,7 +80,9 @@ export function createConnection(
   let closed = false;
 
   const send = (frame: ServerFrame): void => {
-    if (closed) return;
+    if (closed) {
+      return;
+    }
     try {
       socket.send(frame);
     } catch (error) {
@@ -96,7 +100,9 @@ export function createConnection(
     // Every eager target's state, so a client that just connected draws without asking.
     state: Object.fromEntries(
       deps.wire.registry.eagerTargets().flatMap((target: string) => {
-        if (target === socket.defer) return [];
+        if (target === socket.defer) {
+          return [];
+        }
         const snapshot = deps.wire.snapshot(target);
         return snapshot === undefined ? [] : [[target, snapshot] as const];
       }),
@@ -134,7 +140,9 @@ export function createConnection(
       const outcome = await deps.wire.dispatch(frame, {
         reply: (frame) => send(frame),
       });
-      if (outcome.broadcast !== undefined) send(outcome.broadcast);
+      if (outcome.broadcast !== undefined) {
+        send(outcome.broadcast);
+      }
       if (!outcome.silent && requestId !== undefined) {
         send({
           type: "reply",

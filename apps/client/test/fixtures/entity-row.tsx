@@ -29,7 +29,9 @@ function App() {
                 />
               }
               controlRef={(node) => {
-                if (node) refReady.set(true);
+                if (node) {
+                  refReady.set(true);
+                }
               }}
               onPress={() => rowPresses.update((n) => n + 1)}
             />

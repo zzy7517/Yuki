@@ -39,7 +39,7 @@ import { signal, View } from "nsh";
 export type CreateChat = (projectId?: string) => void;
 export type ListDrag = ReturnType<typeof groupRowsDrag>;
 
-export function RunningChats(props: { count?: number }) {
+export function RunningChats(props: { count?: number }): JSX.Element {
   const c = colors();
   return (
     <View style={{ ...row, gap: space[4], flexShrink: 0 }}>
@@ -59,7 +59,7 @@ function FoldArrow(props: {
   open: boolean;
   name: string;
   onPress: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -123,26 +123,26 @@ export function ProjectHeading(props: {
   onCreate: CreateChat;
   onOpenProject?: (projectId: string) => void;
   onManageProject?: (projectId: string) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const id = () => props.folder.id;
-  const free = () => id() === freeChats;
-  const live = () => !free() && props.asChat;
+  const id = (): string => props.folder.id;
+  const free = (): boolean => id() === freeChats;
+  const live = (): boolean => !free() && props.asChat;
   // The pending main chat's project (`project`; "" while none is, which is the free folder's id).
-  const pending = () => !!props.project && props.project === id();
-  const current = () =>
+  const pending = (): boolean => !!props.project && props.project === id();
+  const current = (): boolean =>
     live()
       ? pending() || (props.main !== undefined && props.selected === props.main)
       : props.folder.chats.some((chat) => chat.id === props.selected) ||
         pending();
-  const draggable = () => canHover && !free();
+  const draggable = (): boolean => canHover && !free();
   const held = props.drag.gesture(id());
-  const topicLabel = () =>
+  const topicLabel = (): string =>
     uiText(free() || !props.asChat ? "chatNewInProject" : "newTopicIn", {
       project: props.folder.name,
     });
-  const fold = () => foldProjects([id()], props.open, props.direct);
-  const face = (children?: JSX.Element) => (
+  const fold = (): void => foldProjects([id()], props.open, props.direct);
+  const face = (children?: JSX.Element): JSX.Element => (
     <View
       ref={(node) => props.drag.register(id(), node)}
       role="button"
@@ -158,7 +158,9 @@ export function ProjectHeading(props: {
           : props.folder.project?.display,
         c,
       )}
-      onPress={live() ? () => props.onOpenProject?.(id()) : fold}
+      onPress={
+        live() ? (): void | undefined => props.onOpenProject?.(id()) : fold
+      }
       onPressDown={held.onPressDown}
       onPanStart={draggable() ? held.onPanStart : undefined}
       onPanEnd={draggable() ? held.onPanEnd : undefined}
@@ -212,9 +214,9 @@ export function ProjectHeading(props: {
   );
   const hovered = signal(false);
   const focused = signal(false);
-  const showCreate = () =>
+  const showCreate = (): boolean =>
     !live() || !canHover || touchScreen || current() || hovered() || focused();
-  const topic = () => (
+  const topic = (): JSX.Element => (
     <Button
       label={topicLabel()}
       tooltip={topicLabel()}

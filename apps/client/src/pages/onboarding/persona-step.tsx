@@ -162,12 +162,13 @@ export function PersonaStep(props: {
         <If when={ready()}>
           <Each of={props.cards} key={(card) => card.id}>
             {(card, index) => {
-              const installed = () => props.installed(card().id);
-              const checked = () => installed() || props.selected(card().id);
+              const installed = (): boolean => props.installed(card().id);
+              const checked = (): boolean =>
+                installed() || props.selected(card().id);
               // Installed rows, and every row on its way in, show the settled grey box.
-              const settledRow = () =>
+              const settledRow = (): boolean =>
                 installed() || (props.working && checked());
-              const active = () =>
+              const active = (): boolean =>
                 props.activeCard === card().id && !installed();
               return (
                 <SkeletonReveal index={index()}>

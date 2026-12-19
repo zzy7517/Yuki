@@ -14,14 +14,15 @@ import { Disclosure } from "../../ui";
 import { ToolOutput } from "./run/tool-code";
 import { ToolTraceStep } from "./run/tool-trace-step";
 
-export function ProcessStep(props: { value: RunBlock }) {
+export function ProcessStep(props: { value: RunBlock }): JSX.Element {
   const c = colors();
   const tool = () => (props.value.type === "tool" ? props.value : undefined);
   // A list recycles a step's view for another step: what was opened is kept
   // for the step it was opened on.
   const opened = signal<string | undefined>(undefined);
-  const expanded = () => opened() === props.value.id;
-  const toggle = () => opened.set(expanded() ? undefined : props.value.id);
+  const expanded = (): boolean => opened() === props.value.id;
+  const toggle = (): void =>
+    opened.set(expanded() ? undefined : props.value.id);
   return (
     <If
       when={tool()}
@@ -77,14 +78,15 @@ function TextStep(props: {
   id: string;
   kind: "thinking" | "note";
   text: string;
-}) {
+}): JSX.Element {
   const c = colors();
   // Toggled away from how it starts, for the step it was toggled on.
   const toggled = signal<string | undefined>(undefined);
-  const open = () => (props.kind === "note") !== (toggled() === props.id);
-  const setOpen = (next: boolean) =>
+  const open = (): boolean =>
+    (props.kind === "note") !== (toggled() === props.id);
+  const setOpen = (next: boolean): void =>
     toggled.set(next === (props.kind === "note") ? undefined : props.id);
-  const label = () =>
+  const label = (): string =>
     uiText(props.kind === "thinking" ? "runThinking" : "processNote");
   return (
     <View style={{ borderBottomWidth: 1, borderColor: c().border }}>
@@ -132,7 +134,7 @@ function TextStep(props: {
 export function ProcessWindow(props: {
   height: number;
   children: JSX.Element;
-}) {
+}): JSX.Element {
   let scroll: ScrollRef | undefined;
   let pinned = true;
   return (
@@ -149,8 +151,9 @@ export function ProcessWindow(props: {
     >
       <View
         onLayout={(event) => {
-          if (pinned)
+          if (pinned) {
             scroll?.scrollTo({ y: event.bounds.size.height, animated: false });
+          }
         }}
       >
         {props.children}

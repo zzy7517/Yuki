@@ -34,7 +34,9 @@ function Part(props: { dialog: boolean }) {
 }
 
 function Fixture(props: { region: string; dialog: boolean }) {
-  if (props.region === "regular") return <Part dialog={props.dialog} />;
+  if (props.region === "regular") {
+    return <Part dialog={props.dialog} />;
+  }
   return (
     <Compact when={props.region === "compact"}>
       <Part dialog={props.dialog} />

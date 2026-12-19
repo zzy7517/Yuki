@@ -62,26 +62,46 @@ export interface StandingOf {
  * under way, whatever its last run did.
  */
 export function standingOf(task: StandingOf): Standing | undefined {
-  if (task.status === "done" || task.status === "cancelled") return undefined;
-  if (isExecutingRunStatus(task.runStatus)) return "running";
-  if (task.runStatus === "queued") return "queued";
-  if (task.status === "blocked" || (task.waitingOn?.length ?? 0) > 0)
+  if (task.status === "done" || task.status === "cancelled") {
+    return undefined;
+  }
+  if (isExecutingRunStatus(task.runStatus)) {
+    return "running";
+  }
+  if (task.runStatus === "queued") {
+    return "queued";
+  }
+  if (task.status === "blocked" || (task.waitingOn?.length ?? 0) > 0) {
     return "waiting";
-  if (task.status === "in_review") return "review";
-  if (task.runStatus === "failed" || task.runStatus === "interrupted")
+  }
+  if (task.status === "in_review") {
+    return "review";
+  }
+  if (task.runStatus === "failed" || task.runStatus === "interrupted") {
     return "failed";
-  if (task.status === "in_progress") return "idle";
+  }
+  if (task.status === "in_progress") {
+    return "idle";
+  }
   return task.status === "backlog" ? "backlog" : "todo";
 }
 
 /** How long ago, as a model reads it at a glance. */
 export function ago(at: number | null | undefined, now: number): string {
-  if (at === null || at === undefined) return "never";
+  if (at === null || at === undefined) {
+    return "never";
+  }
   const minutes = Math.max(0, Math.round((now - at) / 60_000));
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 1) {
+    return "just now";
+  }
+  if (minutes < 60) {
+    return `${minutes}m ago`;
+  }
   const hours = Math.round(minutes / 60);
-  if (hours < 48) return `${hours}h ago`;
+  if (hours < 48) {
+    return `${hours}h ago`;
+  }
   return `${Math.round(hours / 24)}d ago`;
 }
 
@@ -98,14 +118,16 @@ export function leaderRole(
   who: Speaker,
   door: Door,
 ): "project" | "global" | undefined {
-  if (who.project?.kind === "project")
+  if (who.project?.kind === "project") {
     return who.project.leaderAgentId === who.agentId ? "project" : undefined;
+  }
   if (
     door &&
     door.agentId === who.agentId &&
     door.conversationId === who.conversationId
-  )
+  ) {
     return "global";
+  }
   return undefined;
 }
 
@@ -122,9 +144,11 @@ export function projectsLedBy(
   projects: readonly ProjectRecord[],
 ): ProjectRecord[] | undefined {
   const role = leaderRole(who, door);
-  if (role === "project" && who.project && !who.project.archived)
+  if (role === "project" && who.project && !who.project.archived) {
     return [who.project];
-  if (role === "global")
+  }
+  if (role === "global") {
     return projects.filter((one) => one.kind === "project" && !one.archived);
+  }
   return undefined;
 }

@@ -10,9 +10,10 @@ function chimeWav(): Uint8Array {
   const dataBytes = samples * 2;
   const bytes = new Uint8Array(44 + dataBytes);
   const view = new DataView(bytes.buffer);
-  const text = (at: number, value: string) => {
-    for (let index = 0; index < value.length; index++)
+  const text = (at: number, value: string): void => {
+    for (let index = 0; index < value.length; index++) {
       bytes[at + index] = value.charCodeAt(index);
+    }
   };
   text(0, "RIFF");
   view.setUint32(4, 36 + dataBytes, true);
@@ -45,8 +46,10 @@ let loading: Promise<void> | undefined;
 /** Plays the chime once. A platform with no audio, or a refused capability, stays quiet. */
 export function playChime(): void {
   if (!loading) {
-    loading = (async () => {
-      if (!(await Sound.available())) return;
+    loading = (async (): Promise<void> => {
+      if (!(await Sound.available())) {
+        return;
+      }
       loaded = await Sound.load(chimeWav());
     })().catch(() => {
       loading = undefined;

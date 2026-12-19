@@ -80,17 +80,19 @@ export function AddProjectMenu(props: {
 }) {
   const host = useHost();
   /** This host makes a project with its Leader together: the empty one has a Leader to pick too. */
-  const withLeader = () => hasLeader(host) && !singleLeader(host);
+  const withLeader = (): boolean => hasLeader(host) && !singleLeader(host);
   const empty = signal(false);
   const name = signal("");
   const busy = signal(false);
   const error = signal<string | undefined>(undefined);
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   /** The new project's Leader, among the agents of the host chosen for it. */
   const leader = useProjectLeader(() => machineId());
-  const leaderReady = () => !withLeader() || !!leader.chosen();
-  async function createEmpty() {
-    if (!name().trim() || busy() || !leaderReady()) return;
+  const leaderReady = (): boolean => !withLeader() || !!leader.chosen();
+  async function createEmpty(): Promise<void> {
+    if (!name().trim() || busy() || !leaderReady()) {
+      return;
+    }
     busy.set(true);
     try {
       const { project } = await host.call<ProjectResults["createEmpty"]>(
@@ -102,7 +104,9 @@ export function AddProjectMenu(props: {
           ...(withLeader() ? { leaderAgentId: leader.chosen()! } : {}),
         },
       );
-      if (withLeader()) rememberLeader(host, leader.chosen());
+      if (withLeader()) {
+        rememberLeader(host, leader.chosen());
+      }
       empty.set(false);
       props.onAdded(project.id);
     } catch (problem) {
@@ -125,20 +129,25 @@ export function AddProjectMenu(props: {
   const thisComputer = () => choices()[0];
   const chosen = () =>
     choices().find((one) => isHostChoice(machineId(), one, thisComputer()));
-  const hostName = () => chosen()?.name ?? uiText("sshHostThisComputer");
+  const hostName = (): string =>
+    chosen()?.name ?? uiText("sshHostThisComputer");
 
-  function show(next: boolean) {
-    if (!next) page.set("ways");
+  function show(next: boolean): void {
+    if (!next) {
+      page.set("ways");
+    }
     open.set(next);
   }
-  function choose(way: AddWay | "empty") {
+  function choose(way: AddWay | "empty"): void {
     open.set(false);
     page.set("ways");
     if (way === "empty") {
       name.set("");
       error.set(undefined);
       empty.set(true);
-    } else dialog.set(way);
+    } else {
+      dialog.set(way);
+    }
   }
 
   const capsule = () => (
@@ -285,8 +294,45 @@ export function AddProjectMenu(props: {
   );
 
   const surfaceInsets = screenInsets();
-  const bottomInset = () => Math.max(safeArea().bottom, surfaceInsets().bottom);
-  const popupStyle = () => ({
+  const bottomInset = (): number =>
+    Math.max(safeArea().bottom, surfaceInsets().bottom);
+  const popupStyle = ():
+    | {
+        transformOrigin?: undefined;
+        transitionProperty?: undefined;
+        transitionDuration?: undefined;
+        transitionTimingFunction?: undefined;
+        borderWidth: number;
+        borderColor: string;
+        borderRadius: number;
+        overflow: "hidden";
+        backgroundColor: string;
+        boxShadow: {
+          x: number;
+          y: number;
+          blur: number;
+          color: string;
+          spread?: number;
+        }[];
+      }
+    | {
+        transformOrigin: string;
+        transitionProperty: string;
+        transitionDuration: 160;
+        transitionTimingFunction: `cubic-bezier(${string})`;
+        borderWidth: number;
+        borderColor: string;
+        borderRadius: number;
+        overflow: "hidden";
+        backgroundColor: string;
+        boxShadow: {
+          x: number;
+          y: number;
+          blur: number;
+          color: string;
+          spread?: number;
+        }[];
+      } => ({
     borderWidth: 1,
     borderColor: c().strong,
     borderRadius: corner(skin(), "lg"),
@@ -381,7 +427,7 @@ export function AddProjectMenu(props: {
                 disabled={busy()}
                 onCreateAgent={
                   props.onCreateAgent
-                    ? () => props.onCreateAgent?.(machineId())
+                    ? (): void | undefined => props.onCreateAgent?.(machineId())
                     : undefined
                 }
               />

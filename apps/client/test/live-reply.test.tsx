@@ -289,7 +289,7 @@ test("a reply without tools streams directly in reply-answer with Stop header", 
 for (const [ending, status] of [
   ["End stopped", "Stopped"],
   ["End failed", "The run failed."],
-] as const)
+] as const) {
   test(`a reply that ends on a call says how it ended, and takes no words for an answer (${ending})`, async () => {
     const app = await open("./fixtures/live-reply.tsx", {
       width: 1440,
@@ -304,6 +304,7 @@ for (const [ending, status] of [
     expect(app.shows("id:reply-answer")).toBe(false);
     expect(app.shows(note)).toBe(false);
   });
+}
 
 /** The run panel a task's "View process" opens, here opened from a reply. */
 const panel = "label:Ada process";

@@ -19,10 +19,12 @@ for (const width of [1440, 834, 390]) {
       // The description shows formatted in its editor.
       expect(app.texts()).toContain("Keep the order.");
       const text = app.texts().join(" ");
-      for (const part of ["For Ada", "Executor", "starts when ready"])
+      for (const part of ["For Ada", "Executor", "starts when ready"]) {
         expect(text).toContain(part);
-      for (const field of ["Dependencies", "Base", "Parent task"])
+      }
+      for (const field of ["Dependencies", "Base", "Parent task"]) {
         expect(app.texts()).not.toContain(field);
+      }
       await app.press(leave);
       // The form goes out before it is gone.
       await app.waitUntil(() => !app.shows("label:Confirm and start"));
@@ -107,8 +109,9 @@ test("an empty title cannot be confirmed", async () => {
   await app.press("label:Edit and confirm");
   expect(app.value("label:Title")).toBe("");
   expect(app.enabled("label:Confirm and start")).toBe(false);
-  for (const field of ["Execution details", "Dependencies", "Parent task"])
+  for (const field of ["Execution details", "Dependencies", "Parent task"]) {
     expect(app.texts()).not.toContain(field);
+  }
 });
 
 test("shows the relationships already in the draft", async () => {
@@ -127,8 +130,9 @@ test("shows the relationships already in the draft", async () => {
     "second · In review or done",
     "parent",
     "Goes to Backlog",
-  ])
+  ]) {
     expect(text).toContain(part);
+  }
   expect(app.shows("label:Create")).toBe(true);
 });
 
@@ -206,8 +210,9 @@ test("a description written before opens as its text and, untouched, is confirme
   });
   await app.press("label:Edit and confirm");
   // Formatted: the heading and the list items are text of their own, not Markdown source.
-  for (const text of ["Steps", "reproduce on Safari 18", "ship"])
+  for (const text of ["Steps", "reproduce on Safari 18", "ship"]) {
     expect(app.texts()).toContain(text);
+  }
   expect(app.texts().join(" ")).not.toContain("### Steps");
   await app.press("label:Confirm and start");
   await app.waitFor("text:Calls: 1");
@@ -245,8 +250,9 @@ test("a description written before and edited is kept as Markdown that reads the
     "| browser | ok |\n| --- | --- |\n| Safari | no |",
     "snake_case",
     "Done when it is reviewed",
-  ])
+  ]) {
     expect(description).toContain(part);
+  }
 });
 
 for (const width of [1440, 390]) {

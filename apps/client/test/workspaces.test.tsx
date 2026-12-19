@@ -51,22 +51,25 @@ test("lists each worktree with what it holds and what the rules make of it", asy
     "Nothing uncommitted",
     "every commit landed",
     "It goes: A finished task's worktree goes",
-  ])
+  ]) {
     expect(shows(app, text)).toBe(true);
+  }
   // Work not committed, by kind, and how far ahead; kept for it.
   for (const text of [
     "1 staged, 0 unstaged, 2 untracked",
     "3 commits its base has not",
     "Work not committed",
-  ])
+  ]) {
     expect(shows(app, text)).toBe(true);
+  }
   // Ignored files the project has no copy of are counted in the row, and keep it.
   expect(shows(app, "1 ignored files the project has no copy of")).toBe(true);
   expect(shows(app, "Ignored files the project has no copy of")).toBe(true);
   // A directory no task claims, that git cannot read: nothing is said of what it holds, only
   // that git cannot say.
-  for (const text of ["Left behind", "Git would not say what is in it"])
+  for (const text of ["Left behind", "Git would not say what is in it"]) {
     expect(shows(app, text)).toBe(true);
+  }
   expect(shows(app, "Git did not say what is uncommitted")).toBe(false);
   // The row's Remove says which worktree, to a screen reader.
   await app.waitUntil(() => app.shows("label:Remove #12 Fix the leak"));
@@ -89,8 +92,9 @@ test("says the same in Chinese", async () => {
     "有被忽略的文件在项目里没有副本",
     "遗留目录",
     "Git 读不出来",
-  ])
+  ]) {
     expect(shows(app, text)).toBe(true);
+  }
 });
 
 test("a clean worktree goes on a confirm that names its path, and asks nothing else", async () => {

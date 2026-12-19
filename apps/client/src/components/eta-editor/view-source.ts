@@ -111,7 +111,7 @@ const standAt = (token: string | undefined, stands: readonly Stand[]) =>
  * read through. */
 function markLineEnds(source: string, stands: readonly Stand[]): string {
   const lines = source.split("\n");
-  const written = (line: string) =>
+  const written = (line: string): string =>
     line.replace(TOKEN, (token) => {
       const stand = standAt(token, stands);
       return stand?.type === DOC_NODES.text ? (stand.text ?? "") : token;
@@ -125,8 +125,9 @@ function markLineEnds(source: string, stands: readonly Stand[]): string {
         opened?.[0] === fence[0] &&
         opened.length >= fence.length &&
         !line.trim().slice(opened.length).trim()
-      )
+      ) {
         fence = undefined;
+      }
       continue;
     }
     if (opened) {
@@ -134,11 +135,17 @@ function markLineEnds(source: string, stands: readonly Stand[]): string {
       continue;
     }
     const next = written(lines[at + 1]!);
-    if (!line.trim() || !next.trim() || FENCE.test(next)) continue;
+    if (!line.trim() || !next.trim() || FENCE.test(next)) {
+      continue;
+    }
     // The next line starts a block of its own (an item, a heading), or this one is a
     // heading: there is no line of a paragraph to keep.
-    if (STARTS_BLOCK.test(next) || HEADING.test(line)) continue;
-    if (KEEP.some((rule) => rule.test(line))) continue;
+    if (STARTS_BLOCK.test(next) || HEADING.test(line)) {
+      continue;
+    }
+    if (KEEP.some((rule) => rule.test(line))) {
+      continue;
+    }
     lines[at] += LINE_END;
   }
   return lines.join("\n");
@@ -155,12 +162,15 @@ export function viewSource(text: ShownText): {
     !text.blocks?.length &&
     !(text.mentions?.length && text.text.includes("@")) &&
     !PLAIN_NOT.test(text.text)
-  )
+  ) {
     return { markdown: text.text, stands: [] };
+  }
   const { source, stands } = markdownSource(text);
   const tokens: string[] = [];
   for (const file of text.files ?? []) {
-    if (TOKEN_BASE + stands.length > TOKEN_END) break;
+    if (TOKEN_BASE + stands.length > TOKEN_END) {
+      break;
+    }
     stands.push({ type: DOC_NODES.file, attrs: { ...file } });
     tokens.push(String.fromCharCode(TOKEN_BASE + stands.length - 1));
   }
@@ -172,9 +182,13 @@ export function viewSource(text: ShownText): {
       char.length === 1 && code >= TOKEN_BASE && code <= TOKEN_END
         ? stands[code - TOKEN_BASE]
         : undefined;
-    if (!stand) markdown += char;
-    else if (stand.type === DOC_NODES.text) markdown += stand.text ?? "";
-    else markdown += markOf(stand.type) + char;
+    if (!stand) {
+      markdown += char;
+    } else if (stand.type === DOC_NODES.text) {
+      markdown += stand.text ?? "";
+    } else {
+      markdown += markOf(stand.type) + char;
+    }
   }
   return { markdown, stands };
 }
@@ -185,7 +199,9 @@ function plain(text: string, stands: readonly Stand[]): string {
   const chars = [...text];
   for (let at = 0; at < chars.length; at++) {
     const char = chars[at]!;
-    if (char === LINE_END) continue;
+    if (char === LINE_END) {
+      continue;
+    }
     if ((char.codePointAt(0) ?? 0) > KIND_BASE) {
       const stand = standAt(chars[at + 1], stands);
       if (stand) {
@@ -202,7 +218,8 @@ function plain(text: string, stands: readonly Stand[]): string {
   return out;
 }
 
-const isBreak = (node: TextViewInline | undefined) => node?.type === "break";
+const isBreak = (node: TextViewInline | undefined): boolean =>
+  node?.type === "break";
 
 function inline(
   nodes: readonly TextViewInline[],
@@ -224,7 +241,9 @@ function inline(
       case "text": {
         let text = plain(node.text, stands);
         // The line's own end, which CommonMark reads as a space.
-        if (afterBreak) text = text.replace(/^[ \t\n]+/, "");
+        if (afterBreak) {
+          text = text.replace(/^[ \t\n]+/, "");
+        }
         next = text ? { type: "text", text } : undefined;
         break;
       }
@@ -252,11 +271,17 @@ function inline(
         next = node;
     }
     afterBreak = false;
-    if (next) out.push(next);
+    if (next) {
+      out.push(next);
+    }
   }
   // A line end at the end of a block (the next line was a block of its own) breaks nothing.
-  while (isBreak(out.at(-1))) out.pop();
-  while (isBreak(out[0])) out.shift();
+  while (isBreak(out.at(-1))) {
+    out.pop();
+  }
+  while (isBreak(out[0])) {
+    out.shift();
+  }
   return out;
 }
 
@@ -266,7 +291,10 @@ const CODE_LIKE = /`|~~~|\]\(|<|(?:^|\n)(?: {4}|\t)/;
 
 /** Whether the view can read `markdown` itself, its blocks' custom nodes taken back one by one
  * as they are drawn (`standNode`): no line of a paragraph to keep, no block where code is. */
-export function readsDirectly(markdown: string, stands: readonly Stand[]) {
+export function readsDirectly(
+  markdown: string,
+  stands: readonly Stand[],
+): boolean {
   return (
     !markdown.includes(LINE_END) &&
     (!stands.some((stand) => stand.type !== DOC_NODES.text) ||
@@ -289,16 +317,18 @@ function custom(
   stands: readonly Stand[],
 ): TextViewInline {
   const stand = standAt(node.attributes?.["1"], stands);
-  if (!stand || stand.type !== node.name)
+  if (!stand || stand.type !== node.name) {
     return {
       type: "custom",
       ...node,
       ...(node.content ? { content: inline(node.content, stands) } : {}),
       ...(node.children ? { children: blocks(node.children, stands) } : {}),
     };
+  }
   const attributes: Record<string, string> = {};
-  for (const [key, value] of Object.entries(stand.attrs ?? {}))
+  for (const [key, value] of Object.entries(stand.attrs ?? {})) {
     attributes[key] = String(value);
+  }
   return {
     type: "custom",
     name: node.name,
@@ -390,7 +420,9 @@ export function swapInline(
   const nodes = (list: readonly TextViewInline[]): TextViewInline[] =>
     list.flatMap((node) => {
       const swapped = swap(node);
-      if (swapped) return swapped;
+      if (swapped) {
+        return swapped;
+      }
       switch (node.type) {
         case "link":
         case "strong":
@@ -406,7 +438,7 @@ export function swapInline(
           return [node];
       }
     });
-  const blank = (list: readonly TextViewInline[]) =>
+  const blank = (list: readonly TextViewInline[]): boolean =>
     list.every(
       (node) =>
         node.type === "break" || (node.type === "text" && !node.text.trim()),
@@ -471,7 +503,9 @@ export function someInline(
 ): boolean {
   const nodes = (list: readonly TextViewInline[]): boolean =>
     list.some((node) => {
-      if (visit(node)) return true;
+      if (visit(node)) {
+        return true;
+      }
       return "content" in node && Array.isArray(node.content)
         ? nodes(node.content)
         : false;

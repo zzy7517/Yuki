@@ -58,8 +58,9 @@ export async function readWorkspaceFile(
   checkout: Checkout,
   path: string,
 ): Promise<ReadFile> {
-  if (checkout.local)
+  if (checkout.local) {
     return readBytes((checkout.read ?? readDisk)(join(checkout.path, path)));
+  }
   const what = "reading the file";
   const reply = await checkout.machine.git(
     [
@@ -90,15 +91,21 @@ export async function readWorkspaceFile(
     // Grep matched nothing: an empty file, or none at the path.
     const empty: ReadFile = { kind: "text", lines: [], truncated: false };
     // Where there is no repository git knows nothing of any path: the listing named this one.
-    if (!(await isRepository(checkout))) return empty;
+    if (!(await isRepository(checkout))) {
+      return empty;
+    }
     const entry = await readCheckoutEntry(checkout, path);
-    if (entry !== undefined) return empty;
+    if (entry !== undefined) {
+      return empty;
+    }
     return (await knownToGit(checkout, path)) ? empty : { kind: "missing" };
   }
   const raw: string[] = [];
   let truncated = false;
   for (const line of rowsOf(reply.stdout)) {
-    if (line === `Binary file ${path} matches`) return { kind: "binary" };
+    if (line === `Binary file ${path} matches`) {
+      return { kind: "binary" };
+    }
     if (raw.length >= READ_LINES_MAX) {
       truncated = true;
       break;
@@ -114,7 +121,9 @@ export async function readWorkspaceFile(
     if (text.length > LINE_CHARS_MAX) {
       truncated = true;
       raw.push(text.slice(0, LINE_CHARS_MAX));
-    } else raw.push(text);
+    } else {
+      raw.push(text);
+    }
   }
   return { kind: "text", lines: raw, truncated };
 }
@@ -133,15 +142,23 @@ async function readDisk(path: string): Promise<Buffer | null> {
 /** A file's bytes read to be read: cut at the byte limit, split to lines, each line held readable. */
 async function readBytes(waiting: Promise<Buffer | null>): Promise<ReadFile> {
   const bytes = await waiting;
-  if (bytes === null) return { kind: "missing" };
-  if (bytes.length > 0 && bytes.subarray(0, FILE_TYPE_SAMPLE_BYTES).includes(0))
+  if (bytes === null) {
+    return { kind: "missing" };
+  }
+  if (
+    bytes.length > 0 &&
+    bytes.subarray(0, FILE_TYPE_SAMPLE_BYTES).includes(0)
+  ) {
     return { kind: "binary" };
+  }
   let truncated = bytes.length > READ_BYTES_MAX;
   const text = (truncated ? bytes.subarray(0, READ_BYTES_MAX) : bytes).toString(
     "utf8",
   );
   let split = text.split("\n");
-  if (split.at(-1) === "") split = split.slice(0, -1);
+  if (split.at(-1) === "") {
+    split = split.slice(0, -1);
+  }
   if (split.length > READ_LINES_MAX) {
     split = split.slice(0, READ_LINES_MAX);
     truncated = true;
@@ -151,7 +168,9 @@ async function readBytes(waiting: Promise<Buffer | null>): Promise<ReadFile> {
     if (line.length > LINE_CHARS_MAX) {
       truncated = true;
       lines.push(line.slice(0, LINE_CHARS_MAX));
-    } else lines.push(line.replace(/\r$/, ""));
+    } else {
+      lines.push(line.replace(/\r$/, ""));
+    }
   }
   return { kind: "text", lines, truncated };
 }

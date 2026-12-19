@@ -38,7 +38,7 @@ const shortDigest = (value: string | undefined): string | undefined =>
   value && /^[0-9a-f]{40,}$/.test(value) ? value.slice(0, 7) : value;
 
 /** When a session started: the time alone for today, the day before it for any other. */
-function startedAt(at: number) {
+function startedAt(at: number): string {
   const date = new Date(at);
   const time = clock(at);
   return date.toDateString() === new Date().toDateString()
@@ -69,7 +69,7 @@ function SessionRow(props: {
   onCancel: () => void;
 }) {
   const c = colors();
-  const live = () => props.item.live;
+  const live = (): boolean => props.item.live;
   return (
     <View style={{ gap: space[2] }}>
       <View style={{ ...row, alignItems: "center", gap: space[8] }}>
@@ -222,13 +222,13 @@ export function SshDetailsDialog(props: {
   onClose: () => void;
 }) {
   const host = useHost();
-  const phone = () => props.phone;
+  const phone = (): boolean => props.phone;
   /** What the host kept: undefined while it is asked for, null when it is not this host's to give. */
   const kept = signal<SshHostResults["details"] | null | undefined>(undefined);
   const remote = () =>
     kept()?.host.connection?.remote ?? props.item.connection?.remote;
-  const info = () => kept()?.host ?? props.item;
-  const log = () => kept()?.log ?? "";
+  const info = (): SshHostView => kept()?.host ?? props.item;
+  const log = (): string => kept()?.log ?? "";
   /** The sessions the remote program has on the computer: undefined while asked for (or not this host's to give), null when it could not be asked. */
   const sessions = signal<SshRemoteSession[] | null | undefined>(undefined);
   /** The session being ended, if any; why the last ending failed, if it did. */
@@ -236,8 +236,14 @@ export function SshDetailsDialog(props: {
   /** The task's session whose ending is being asked about, if any: the run in it is interrupted. */
   const asking = signal<string | undefined>(undefined);
   /** Whose a session is and what it is for, as the host's record of it says; nothing for one it does not know. */
-  const named = (one: SshRemoteSession) => {
-    if (one.agentId === undefined) return undefined;
+  const named = (
+    one: SshRemoteSession,
+  ):
+    | { agent: string; number: number | undefined; what: string | undefined }
+    | undefined => {
+    if (one.agentId === undefined) {
+      return undefined;
+    }
     const task =
       one.taskId === undefined || one.taskId === null
         ? undefined
@@ -265,14 +271,15 @@ export function SshDetailsDialog(props: {
   const askedAgain = signal(0);
   /** Whether the ended ones are listed under the running ones: they pile up on a machine used a while. */
   const showEnded = signal(false);
-  const running = () => (sessions() ?? []).filter((one) => one.live);
+  const running = (): SshRemoteSession[] =>
+    (sessions() ?? []).filter((one): boolean => one.live);
   // Newest first, so that one just ended is the first of them.
-  const ended = () =>
+  const ended = (): SshRemoteSession[] =>
     (sessions() ?? [])
       .filter((one) => !one.live)
       .sort((a, b) => b.startedAt - a.startedAt);
   // Only a connected host can be asked, as a place on that computer is.
-  const listsSessions = () =>
+  const listsSessions = (): boolean =>
     host.can("sshHosts.sessions") && sshUp(props.item);
   let alive = true;
   cleanup(() => {
@@ -292,10 +299,14 @@ export function SshDetailsDialog(props: {
       .call<SshHostResults["details"]>("sshHosts", "details", { hostId: id })
       .then(
         (value) => {
-          if (current && alive) kept.set(value);
+          if (current && alive) {
+            kept.set(value);
+          }
         },
         () => {
-          if (current && alive) kept.set(null);
+          if (current && alive) {
+            kept.set(null);
+          }
         },
       );
   });
@@ -317,10 +328,14 @@ export function SshDetailsDialog(props: {
       .call<SshHostResults["sessions"]>("sshHosts", "sessions", { hostId: id })
       .then(
         (value) => {
-          if (current && alive) sessions.set(value.sessions);
+          if (current && alive) {
+            sessions.set(value.sessions);
+          }
         },
         () => {
-          if (current && alive) sessions.set(null);
+          if (current && alive) {
+            sessions.set(null);
+          }
         },
       );
   });
@@ -328,14 +343,21 @@ export function SshDetailsDialog(props: {
    * End is pressed: a task's session is asked about first (its run is interrupted), any other is
    * ended at once.
    */
-  function end(one: SshRemoteSession) {
-    if (stopping()) return;
-    if (one.taskId === undefined || one.taskId === null) void stop(one);
-    else asking.set(one.sessionId);
+  function end(one: SshRemoteSession): void {
+    if (stopping()) {
+      return;
+    }
+    if (one.taskId === undefined || one.taskId === null) {
+      void stop(one);
+    } else {
+      asking.set(one.sessionId);
+    }
   }
   /** Ends a session there; it is then shown as ended, as the host will list it. */
-  async function stop(one: SshRemoteSession) {
-    if (stopping()) return;
+  async function stop(one: SshRemoteSession): Promise<void> {
+    if (stopping()) {
+      return;
+    }
     asking.set(undefined);
     stopping.set(one.sessionId);
     stopFailure.set(undefined);
@@ -359,8 +381,9 @@ export function SshDetailsDialog(props: {
     } catch (problem) {
       stopFailure.set(problemText(problem, host.names));
       // One the machine no longer has is gone from the list too: asked for again, as it stands.
-      if (machineRefusal(problem)?.code === "unknown_session")
+      if (machineRefusal(problem)?.code === "unknown_session") {
         askedAgain.update((count) => count + 1);
+      }
     } finally {
       stopping.set(undefined);
     }

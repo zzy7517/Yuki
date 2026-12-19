@@ -33,7 +33,7 @@ function CaptionActions(props: {
   onClose?: () => void;
   onSearch?: () => void;
   onAppearance?: () => void;
-}) {
+}): JSX.Element {
   const skin = Skin();
   const text = useText();
   const sidebar = () =>
@@ -128,20 +128,90 @@ export function WindowCaption(props: {
   onClose?: () => void;
   onSearch?: () => void;
   onAppearance?: () => void;
-}) {
+}): JSX.Element {
   const skin = Skin();
   const c = colors();
   // The classic captions paint their own grounds, so their title and actions read in white on
   // them; every other skin's caption is a quiet bar of the palette itself, read in its own ink.
-  const classicBar = () => classic(skin());
-  const showWordmark = () => props.wordmark !== false;
+  const classicBar = (): boolean => classic(skin());
+  const showWordmark = (): boolean => props.wordmark !== false;
   // On macOS the tools follow the traffic lights on the left.
-  const trailingActions = () =>
+  const trailingActions = (): boolean =>
     !!props.workspace && !classicBar() && !nativeWindowControls;
-  const caption = () => (classicBar() ? { ...c(), ink: titleInk } : { ...c() });
+  const caption = (): {
+    ink: string;
+    canvas: string;
+    input: string;
+    surface: string;
+    chrome: string;
+    selected: string;
+    muted: string;
+    mutedInk: string;
+    faint: string;
+    border: string;
+    strong: string;
+    button: string;
+    buttonInk: string;
+    brand: string;
+    blue: string;
+    blueFill: string;
+    green: string;
+    greenFill: string;
+    warning: string;
+    warningInk: string;
+    warningFill: string;
+    warningLine: string;
+    red: string;
+    redFill: string;
+    ring: string;
+    selectedSoft: string;
+    overlay: string;
+    scrim: string;
+    sheetScrim: string;
+    highlight: string;
+    chartInput: string;
+    chartOutput: string;
+    chartCacheWrite: string;
+    chartCacheRead: string;
+  } => (classicBar() ? { ...c(), ink: titleInk } : { ...c() });
   // A filled button's ink is the wrong color for a ghost on this bar: in the dark theme it is
   // black, so the icons disappeared into the black caption.
-  const controls = () =>
+  const controls = (): {
+    buttonInk: string;
+    selected: string;
+    ring: string;
+    canvas: string;
+    input: string;
+    surface: string;
+    chrome: string;
+    ink: string;
+    muted: string;
+    mutedInk: string;
+    faint: string;
+    border: string;
+    strong: string;
+    button: string;
+    brand: string;
+    blue: string;
+    blueFill: string;
+    green: string;
+    greenFill: string;
+    warning: string;
+    warningInk: string;
+    warningFill: string;
+    warningLine: string;
+    red: string;
+    redFill: string;
+    selectedSoft: string;
+    overlay: string;
+    scrim: string;
+    sheetScrim: string;
+    highlight: string;
+    chartInput: string;
+    chartOutput: string;
+    chartCacheWrite: string;
+    chartCacheRead: string;
+  } =>
     props.workspace
       ? classicBar()
         ? { ...c(), buttonInk: titleInk, ring: titleInk, selected: c().brand }

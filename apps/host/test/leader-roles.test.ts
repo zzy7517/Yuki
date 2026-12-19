@@ -49,8 +49,9 @@ function brain() {
   const turn = async (said: ScriptedTurn) => {
     const tools = (await toolsOf(said))!;
     if ((await tools.names()).includes("finish_task")) {
-      if (said.input.includes("ROLES-REPORT-77") && !said.options.launchArgs)
+      if (said.input.includes("ROLES-REPORT-77") && !said.options.launchArgs) {
         writeFileSync(join(said.options.cwd, "evidence.txt"), "Worker change");
+      }
       prompts.push({ run: true, input: said.input });
       if (said.input.includes("HOLDTASK") && !held) {
         held = true;
@@ -61,7 +62,9 @@ function brain() {
         return;
       }
       const asked = /REPORT (in_review|blocked) (.+)/.exec(said.input);
-      if (asked === null) throw new Error("a run's prompt says no REPORT line");
+      if (asked === null) {
+        throw new Error("a run's prompt says no REPORT line");
+      }
       const reply = await tools.call("finish_task", {
         summary: asked[2]!,
         status: asked[1],
@@ -269,8 +272,9 @@ describe("one agent as global Leader, project Leader and task executor", () => {
       DOOR_ONLY,
       "[project tasks —",
       "[projects —",
-    ])
+    ]) {
       expect(runPrompt).not.toContain(word);
+    }
     expect(
       board
         .activity(task.id)

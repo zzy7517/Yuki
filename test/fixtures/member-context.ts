@@ -27,7 +27,10 @@ export const memberReadings = {
 } satisfies Record<string, Partial<ContextReading>>;
 
 export type Replay = keyof typeof memberReadings;
-export function memberSnapshot(session: string, scenario: Replay) {
+export function memberSnapshot(
+  session: string,
+  scenario: Replay,
+): { context: ContextReading; spend: MemberSpend } {
   const context: ContextReading = {
     session,
     source: "oar",

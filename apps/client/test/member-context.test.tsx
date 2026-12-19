@@ -9,7 +9,9 @@ const bo = "Context 25% · 32,000 / 128,000 tokens";
 for (const width of [1440, 834] as const) {
   test(`a member row reads its context as a percentage, with no ring around the face, at ${width}px`, async () => {
     const app = await open(fixture, { width, height: 900, locale: "en-US" });
-    if (width === 834) await app.press("label:Panel");
+    if (width === 834) {
+      await app.press("label:Panel");
+    }
     expect(app.shows(`label:${ada}`)).toBe(true);
     expect(app.shows(`label:${bo}`)).toBe(true);
     expect(app.texts()).toContain("50%");

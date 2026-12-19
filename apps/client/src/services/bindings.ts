@@ -21,7 +21,9 @@ type Bindings = Pick<ConversationSummary, "projectId" | "projectIds">;
 /** Every project a group works in, the first the one its members' sessions start in. */
 export function projectsOf(conversation: Bindings): string[] {
   const all = conversation.projectIds;
-  if (all !== undefined && all.length > 0) return all;
+  if (all !== undefined && all.length > 0) {
+    return all;
+  }
   return conversation.projectId ? [conversation.projectId] : [];
 }
 
@@ -53,7 +55,9 @@ export function conversationProjectNames(
   projects: readonly ProjectView[],
 ): string | null {
   const list = conversationProjects(conversation, projects);
-  if (list.some((one) => one.kind === "agent_home")) return null;
+  if (list.some((one) => one.kind === "agent_home")) {
+    return null;
+  }
   return list.map((one) => one.name).join(" · ");
 }
 
@@ -63,7 +67,9 @@ type TaskBindings = Pick<BoardTaskView, "projectId" | "projectIds">;
 /** Every project a task works in, the first the one its runs start in. */
 export function taskProjectsOf(task: TaskBindings): string[] {
   const all = task.projectIds;
-  if (all !== undefined && all.length > 0) return all;
+  if (all !== undefined && all.length > 0) {
+    return all;
+  }
   return task.projectId ? [task.projectId] : [];
 }
 
@@ -77,7 +83,9 @@ export function workspacesOf(
   task: Pick<BoardTaskDetail, "projectId" | "workspace" | "workspaces">,
 ): ProjectWorkspace[] {
   const all = task.workspaces;
-  if (all !== undefined && all.length > 0) return all;
+  if (all !== undefined && all.length > 0) {
+    return all;
+  }
   const one: TaskWorkspace = task.workspace;
   return task.projectId === null ? [] : [{ projectId: task.projectId, ...one }];
 }

@@ -50,7 +50,9 @@ export function runProgram(
     let done = false;
     let child: ChildProcess;
     const settle = (code: number | null): void => {
-      if (done) return;
+      if (done) {
+        return;
+      }
       done = true;
       clearTimeout(timer);
       resolve({
@@ -64,7 +66,9 @@ export function runProgram(
       });
     };
     const stop = (): void => {
-      if (child.pid === undefined) return;
+      if (child.pid === undefined) {
+        return;
+      }
       if (process.platform !== "win32") {
         try {
           process.kill(-child.pid, "SIGKILL");
@@ -97,16 +101,18 @@ export function runProgram(
     }
     child.stdout?.on("data", (chunk: Buffer) => {
       outSize += chunk.length;
-      if (outSize <= maxStdout) out.push(chunk);
-      else if (!tooMuch) {
+      if (outSize <= maxStdout) {
+        out.push(chunk);
+      } else if (!tooMuch) {
         tooMuch = true;
         stop();
       }
     });
     child.stderr?.on("data", (chunk: Buffer) => {
       errSize += chunk.length;
-      if (errSize <= maxStderr) err.push(chunk);
-      else if (!tooMuch) {
+      if (errSize <= maxStderr) {
+        err.push(chunk);
+      } else if (!tooMuch) {
         tooMuch = true;
         stop();
       }

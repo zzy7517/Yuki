@@ -16,14 +16,15 @@ export function WorkspaceHistory(props: {
   onClose: () => void;
 }) {
   const selected = signal("");
-  const current = () => props.runs.find((run) => run.id === selected());
-  const summary = (run: Runs[number]) =>
+  const current = () =>
+    props.runs.find((run): boolean => run.id === selected());
+  const summary = (run: Runs[number]): string =>
     uiText("cleanupCounts", {
       removed: run.counts.removed,
       kept: run.counts.kept,
       failed: run.counts.failed,
     });
-  const time = (run: Runs[number]) =>
+  const time = (run: Runs[number]): string =>
     new Intl.DateTimeFormat(formatLocale(), {
       dateStyle: "short",
       timeStyle: "medium",

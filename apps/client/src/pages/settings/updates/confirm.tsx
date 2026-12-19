@@ -22,17 +22,20 @@ export function UpdateConfirm(props: {
   view: UpgradeCheckView;
   phone: boolean;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const busy = signal(false);
   const problem = signal<string | undefined>(undefined);
   const underWay = () => props.view.busy;
-  const counts = () => busyCounts(underWay());
+  const counts = (): { tasks: number; replies: number } =>
+    busyCounts(underWay());
   const named = () => underWay().slice(0, NAMED);
-  const target = () => shortCommit(props.view.target);
+  const target = (): string => shortCommit(props.view.target);
 
   async function start(force: boolean): Promise<void> {
-    if (busy()) return;
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     problem.set(undefined);
     try {

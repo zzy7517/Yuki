@@ -114,8 +114,9 @@ describe("a Windows machine's paths", () => {
       "NUL.txt",
 
       "lpt1",
-    ])
+    ]) {
       expect(win.validName(name), name).toBe(false);
+    }
     expect(win.validName("console")).toBe(true);
   });
 });

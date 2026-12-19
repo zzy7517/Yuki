@@ -32,7 +32,7 @@ export async function sendSlack(
   channel: ChannelRecord,
   outbound: Outbound,
 ): Promise<void> {
-  for (const piece of outbound.pieces)
+  for (const piece of outbound.pieces) {
     await post(channel, "chat.postMessage", {
       channel: outbound.replyTo,
       text: piece.body,
@@ -40,8 +40,10 @@ export async function sendSlack(
         ? {}
         : { thread_ts: outbound.quoteId }),
     });
-  for (const file of outbound.files)
+  }
+  for (const file of outbound.files) {
     await upload(channel, outbound.replyTo, file, outbound.quoteId);
+  }
 }
 
 /**
@@ -101,15 +103,20 @@ export async function pullSlack(
   channel: ChannelRecord,
   file: InboundFile,
 ): Promise<OutboundFile | undefined> {
-  if (!file.ref.startsWith("https://")) return undefined;
-  if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES)
+  if (!file.ref.startsWith("https://")) {
     return undefined;
+  }
+  if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES) {
+    return undefined;
+  }
   const bytes = await platformBytes(
     file.ref,
     { headers: { authorization: `Bearer ${channel.token}` } },
     MAX_ATTACHMENT_BYTES,
   );
-  if (bytes === undefined) return undefined;
+  if (bytes === undefined) {
+    return undefined;
+  }
   return {
     name: file.name,
     contentType: file.contentType ?? "application/octet-stream",
@@ -122,7 +129,9 @@ async function react(
   method: "reactions.add" | "reactions.remove",
   mark: ChannelMark,
 ): Promise<void> {
-  if (mark.messageId === undefined) return;
+  if (mark.messageId === undefined) {
+    return;
+  }
   await post(channel, method, {
     channel: mark.replyTo,
     timestamp: mark.messageId,
@@ -142,8 +151,9 @@ async function upload(
   });
   const uploadUrl = (opened as { upload_url?: unknown }).upload_url;
   const fileId = (opened as { file_id?: unknown }).file_id;
-  if (typeof uploadUrl !== "string" || typeof fileId !== "string")
+  if (typeof uploadUrl !== "string" || typeof fileId !== "string") {
     throw new ChannelError("Slack did not take the file");
+  }
   await putBytes(uploadUrl, file.bytes, file.contentType);
   await post(channel, "files.completeUploadExternal", {
     files: [{ id: fileId, title: file.name }],
@@ -168,7 +178,9 @@ async function putBytes(
   } catch {
     throw new ChannelError("Slack did not take the file");
   }
-  if (!response.ok) throw new ChannelError("Slack did not take the file");
+  if (!response.ok) {
+    throw new ChannelError("Slack did not take the file");
+  }
 }
 
 function stringOf(value: unknown): string | undefined {
@@ -202,7 +214,9 @@ async function post(
  */
 function refuseSlack(body: unknown): void {
   const read = body as { ok?: unknown; error?: unknown } | null;
-  if (read?.ok !== false) return;
+  if (read?.ok !== false) {
+    return;
+  }
   const error = typeof read.error === "string" ? read.error : "";
   if (
     error === "invalid_auth" ||
@@ -210,8 +224,9 @@ function refuseSlack(body: unknown): void {
     error === "token_revoked" ||
     error === "account_inactive" ||
     error === "token_expired"
-  )
+  ) {
     throw new ChannelAuthError();
+  }
   throw new ChannelError(
     error === ""
       ? "Slack refused the call"
@@ -225,8 +240,9 @@ async function connect(
   signal: AbortSignal,
   die: (error: Error) => void,
 ): Promise<{ account: string; close(): void }> {
-  if (channel.appKey === null || channel.appKey === "")
+  if (channel.appKey === null || channel.appKey === "") {
     throw new ChannelError("Slack needs an app-level token and a bot token");
+  }
   const opened = await platformFetch(
     "https://slack.com/api/apps.connections.open",
     {
@@ -248,26 +264,32 @@ async function connect(
     user_id?: string;
     team_id?: string;
   } | null;
-  if (!verified?.ok || !verified.user_id || !verified.team_id)
+  if (!verified?.ok || !verified.user_id || !verified.team_id) {
     throw new ChannelError("Slack could not verify the bot");
+  }
   const url = (opened as { ok?: unknown; url?: unknown }).url;
-  if ((opened as { ok?: unknown }).ok !== true || typeof url !== "string")
+  if ((opened as { ok?: unknown }).ok !== true || typeof url !== "string") {
     throw new ChannelError("Slack did not open a socket");
+  }
   const ws = new WebSocket(url);
   const stop = (): void => {
     if (
       ws.readyState === WebSocket.OPEN ||
       ws.readyState === WebSocket.CONNECTING
-    )
+    ) {
       ws.close();
+    }
   };
   signal.addEventListener("abort", stop, { once: true });
   let ready = false;
   return new Promise((resolve, reject) => {
-    const fail = (error: Error) => {
+    const fail = (error: Error): void => {
       stop();
-      if (ready) die(error);
-      else reject(error);
+      if (ready) {
+        die(error);
+      } else {
+        reject(error);
+      }
     };
     ws.addEventListener("error", () =>
       fail(new ChannelError("Slack's socket closed")),
@@ -290,12 +312,14 @@ async function connect(
         return;
       }
       const read = slackInbound(frame);
-      if (read?.ack !== undefined && ws.readyState === WebSocket.OPEN)
+      if (read?.ack !== undefined && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(read.ack));
+      }
       const team = (frame as { payload?: { team_id?: unknown } }).payload
         ?.team_id;
-      if (read?.message !== undefined && team === verified.team_id)
+      if (read?.message !== undefined && team === verified.team_id) {
         onFrame(frame);
+      }
     });
   });
 }

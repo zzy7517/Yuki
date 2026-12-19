@@ -89,7 +89,9 @@ function scripted(): {
       for (const message of reader.push(chunk)) {
         const rpc = message as { id?: number; method?: string };
         // One that could not be started says nothing at all.
-        if (rpc.id === undefined || script.problem !== undefined) continue;
+        if (rpc.id === undefined || script.problem !== undefined) {
+          continue;
+        }
         if (script.exit !== undefined) {
           stderr.write(script.stderr ?? "");
           stdout.end();
@@ -117,9 +119,11 @@ function scripted(): {
       stderr,
       kill: () => stdout.end(),
       onExit: (cb) => {
-        if (script.problem !== undefined)
+        if (script.problem !== undefined) {
           setImmediate(() => cb(null, script.problem));
-        else stdout.on("close", () => cb(script.exit ?? 0));
+        } else {
+          stdout.on("close", () => cb(script.exit ?? 0));
+        }
       },
     };
   };
@@ -152,7 +156,7 @@ async function rpc(
     method: "POST",
     headers: {
       "content-type": "application/json",
-      ...(entry.headers ?? {}),
+      ...entry.headers,
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }),
   });
@@ -160,7 +164,9 @@ async function rpc(
     result?: unknown;
     error?: { message?: string };
   };
-  if (body.error !== undefined) throw new Error(body.error.message ?? "rpc");
+  if (body.error !== undefined) {
+    throw new Error(body.error.message ?? "rpc");
+  }
   return (body.result ?? {}) as Record<string, unknown>;
 }
 
@@ -171,7 +177,9 @@ function httpOf(
     (server): server is Extract<McpServer, { type: "http" }> =>
       "url" in server && server.type === "http",
   );
-  if (found === undefined) throw new Error("no hub entry");
+  if (found === undefined) {
+    throw new Error("no hub entry");
+  }
   return found;
 }
 
@@ -180,7 +188,9 @@ const views = (wire: Wire): McpServerView[] =>
   (wire.snapshot("mcp")?.sections.list ?? []) as McpServerView[];
 const named = (wire: Wire, name: string): McpServerView => {
   const one = views(wire).find((server) => server.name === name);
-  if (one === undefined) throw new Error(`no server named ${name}`);
+  if (one === undefined) {
+    throw new Error(`no server named ${name}`);
+  }
   return one;
 };
 
@@ -211,9 +221,12 @@ const folders: string[] = [];
 
 afterEach(async () => {
   const all = running.splice(0);
-  for (const one of all) await one.stop();
-  for (const folder of folders.splice(0))
+  for (const one of all) {
+    await one.stop();
+  }
+  for (const folder of folders.splice(0)) {
     rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 describe("asking servers for their tools", () => {
@@ -513,7 +526,9 @@ describe("the servers the runtimes have of their own", () => {
     expect((await found()).map((one) => one.name)).not.toContain("fetch");
 
     // Brought in: a copy of the launch, ticked for the agents whose runtime did not already have it.
-    if (shared === undefined) throw new Error("shared was not found");
+    if (shared === undefined) {
+      throw new Error("shared was not found");
+    }
     const brought = await call<{ server: McpServerView }>(wire, "import", {
       key: shared.key,
     });
@@ -525,7 +540,9 @@ describe("the servers the runtimes have of their own", () => {
       enabled: true,
     });
     // Or for those asked for.
-    if (linear === undefined) throw new Error("linear was not found");
+    if (linear === undefined) {
+      throw new Error("linear was not found");
+    }
     const chosen = await call<{ server: McpServerView }>(wire, "import", {
       key: linear.key,
       agents: ["ada"],
@@ -534,7 +551,9 @@ describe("the servers the runtimes have of their own", () => {
     // The keyed one's value came along, and is still nowhere a page looks. Asked for nobody,
     // it is ticked for nobody, which is not the default.
     const keyed = first.find((one) => one.name === "keyed");
-    if (keyed === undefined) throw new Error("keyed was not found");
+    if (keyed === undefined) {
+      throw new Error("keyed was not found");
+    }
     const nobody = await call<{ server: McpServerView }>(wire, "import", {
       key: keyed.key,
       agents: [],
@@ -557,7 +576,7 @@ describe("the sign-in", () => {
     const token = "oauth-access-token-secret-value";
     const fetchImpl: typeof fetch = async (input) => {
       const url = String(input);
-      if (url.endsWith("/upstream"))
+      if (url.endsWith("/upstream")) {
         return new Response(null, {
           status: 401,
           headers: {
@@ -565,17 +584,21 @@ describe("the sign-in", () => {
               'Bearer resource_metadata="http://127.0.0.1/meta"',
           },
         });
-      if (url.endsWith("/meta"))
+      }
+      if (url.endsWith("/meta")) {
         return Response.json({
           authorization_servers: ["http://127.0.0.1/as"],
         });
-      if (url.includes("oauth-authorization-server"))
+      }
+      if (url.includes("oauth-authorization-server")) {
         return Response.json({
           authorization_endpoint: "http://127.0.0.1/authorize",
           token_endpoint: "http://127.0.0.1/token",
         });
-      if (url.endsWith("/token"))
+      }
+      if (url.endsWith("/token")) {
         return Response.json({ access_token: token, token_type: "Bearer" });
+      }
       return new Response("missing", { status: 404 });
     };
     const wire = createWire();
@@ -623,7 +646,9 @@ describe("Discover", () => {
     const fetchImpl: typeof fetch = async (input) => {
       const url = String(input);
       asked.push(url);
-      if (fail) return new Response("down", { status: 500 });
+      if (fail) {
+        return new Response("down", { status: 500 });
+      }
       return Response.json({
         servers: [
           {

@@ -43,13 +43,16 @@ function marked(dir: string): void {
 
 /** Directories under `root`. */
 const make = (root: string, paths: string[]): void => {
-  for (const path of paths) mkdirSync(join(root, path), { recursive: true });
+  for (const path of paths) {
+    mkdirSync(join(root, path), { recursive: true });
+  }
 };
 
 const made: string[] = [];
 afterEach(() => {
-  for (const dir of made.splice(0))
+  for (const dir of made.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /** A directory of the test's own, as the machine spells it (a temporary directory may be reached through a link). */
@@ -167,8 +170,9 @@ describe("the repositories inside a directory", () => {
     marked(join(root, "tools", ".h", "inner"));
     // Never looked into: what a project holds without being it, and a version control's own.
     make(root, ["site"]);
-    for (const name of ["node_modules/thing", "dist/x", "build/b", ".next/n"])
+    for (const name of ["node_modules/thing", "dist/x", "build/b", ".next/n"]) {
       marked(join(root, "site", name));
+    }
     make(root, ["site/src/lib"]);
     marked(join(root, "site", "src", "lib"));
     make(root, ["site/src/vendor"]);
@@ -243,8 +247,9 @@ describe("the repositories inside a directory", () => {
 
   it("stops at the hundredth repository, and says so when something was left", async () => {
     const names = (dir: string, count: number): void => {
-      for (let at = 0; at < count; at += 1)
+      for (let at = 0; at < count; at += 1) {
         marked(join(dir, `r${String(at).padStart(3, "0")}`));
+      }
     };
     // One more than the walk names.
     const many = yard();

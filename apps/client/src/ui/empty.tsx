@@ -27,15 +27,17 @@ export function Empty(props: {
   children?: JSX.Element;
   testID?: string;
   style?: ViewStyle;
-}) {
+}): JSX.Element {
   const layout = Screen();
-  const phone = () => layout() === "phone";
+  const phone = (): boolean => layout() === "phone";
   // A list that emptied, or a search that found nothing, is said once: the words come in where
   // they land (`motion.pageSwap`) rather than appearing under the eye. With less motion asked
   // for they are simply there.
   const arriving = passing();
   effect(() => {
-    if (untracked(() => reduceMotion())) return;
+    if (untracked(() => reduceMotion())) {
+      return;
+    }
     void arriving.play(fadeIn("below", motion.pageSwap), true);
   });
   return (

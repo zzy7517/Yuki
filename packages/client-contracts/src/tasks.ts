@@ -492,10 +492,13 @@ export function dependencyEntry(
   data: Record<string, unknown>,
 ): TaskDependencyEntry | undefined {
   const action = data.action;
-  if (typeof action !== "string" || !DEPENDENCY_ACTIONS.includes(action))
+  if (typeof action !== "string" || !DEPENDENCY_ACTIONS.includes(action)) {
     return undefined;
+  }
   const number = typeof data.number === "number" ? data.number : null;
-  if (number === null && action !== "unblocked") return undefined;
+  if (number === null && action !== "unblocked") {
+    return undefined;
+  }
   return {
     action: action as TaskDependencyEntry["action"],
     number,
@@ -514,7 +517,9 @@ interface TaskEntryRef {
 }
 
 const entryRef = (value: unknown): TaskEntryRef | null => {
-  if (typeof value !== "object" || value === null) return null;
+  if (typeof value !== "object" || value === null) {
+    return null;
+  }
   const { number, taskId, title } = value as Record<string, unknown>;
   return typeof number === "number"
     ? {
@@ -539,7 +544,9 @@ export function parentEntry(
 ): TaskParentEntry | undefined {
   const from = entryRef(data.from);
   const to = entryRef(data.to);
-  if (from === null && to === null) return undefined;
+  if (from === null && to === null) {
+    return undefined;
+  }
   return { from, to, deleted: data.deleted === true };
 }
 
@@ -552,15 +559,18 @@ type TaskSubtaskEntry =
 export function subtaskEntry(
   data: Record<string, unknown>,
 ): TaskSubtaskEntry | undefined {
-  if (data.action === "all_cancelled") return { action: "all_cancelled" };
+  if (data.action === "all_cancelled") {
+    return { action: "all_cancelled" };
+  }
   const task = entryRef(data);
   if (
     task === null ||
     (data.action !== "added" &&
       data.action !== "removed" &&
       data.action !== "deleted")
-  )
+  ) {
     return undefined;
+  }
   return { action: data.action, task };
 }
 
@@ -637,7 +647,9 @@ export function statusEntry(
   data: Record<string, unknown>,
 ): TaskStatusEntry | undefined {
   const to = entryStatus(data.to);
-  if (to === null) return undefined;
+  if (to === null) {
+    return undefined;
+  }
   return {
     from: entryStatus(data.from),
     to,
@@ -700,7 +712,9 @@ export function conversationEntry(
 ): TaskConversationEntry | undefined {
   const from = typeof data.from === "string" ? data.from : null;
   const to = typeof data.to === "string" ? data.to : null;
-  if (from === null && to === null) return undefined;
+  if (from === null && to === null) {
+    return undefined;
+  }
   return { from, to };
 }
 
@@ -758,11 +772,14 @@ export function commentForExecutor(
  * a steer, and a word that is not one of `COMMENT_DELIVERIES` is not a way to hand one over.
  */
 export function askedDelivery(value: unknown): CommentDelivery {
-  if (value === undefined) return "steer";
-  if (!(COMMENT_DELIVERIES as readonly unknown[]).includes(value))
+  if (value === undefined) {
+    return "steer";
+  }
+  if (!(COMMENT_DELIVERIES as readonly unknown[]).includes(value)) {
     throw new TypeError(
       `delivery is ${COMMENT_DELIVERIES.join(", ")}, not ${String(value)}`,
     );
+  }
   return value as CommentDelivery;
 }
 

@@ -9,7 +9,7 @@ interface Piece {
   drawn?: boolean;
 }
 
-function inlinePieces(nodes: readonly TextViewInline[], out: Piece[]) {
+function inlinePieces(nodes: readonly TextViewInline[], out: Piece[]): void {
   for (const node of nodes) {
     switch (node.type) {
       case "text":
@@ -40,7 +40,7 @@ function inlinePieces(nodes: readonly TextViewInline[], out: Piece[]) {
   }
 }
 
-function blockPieces(nodes: readonly TextViewBlock[], out: Piece[]) {
+function blockPieces(nodes: readonly TextViewBlock[], out: Piece[]): void {
   for (const node of nodes) {
     switch (node.type) {
       case "paragraph":
@@ -51,7 +51,9 @@ function blockPieces(nodes: readonly TextViewBlock[], out: Piece[]) {
         blockPieces(node.children, out);
         break;
       case "list":
-        for (const item of node.items) blockPieces(item.children, out);
+        for (const item of node.items) {
+          blockPieces(item.children, out);
+        }
         break;
       case "codeBlock":
         out.push({ text: node.code });
@@ -118,34 +120,45 @@ export function selectedText(
   const wanted = [...selected.replace(MARKER, "")].filter(
     (char) => !/\s/.test(char),
   );
-  if (!wanted.length) return undefined;
-  const blockEnd = (at: number) => {
+  if (!wanted.length) {
+    return undefined;
+  }
+  const blockEnd = (at: number): number => {
     let end = at;
-    while (end < whole.length && block[end] === block[at]) end++;
+    while (end < whole.length && block[end] === block[at]) {
+      end++;
+    }
     return end;
   };
   // Where `wanted` from `next` ends when matched from `at`: a drawn block matches whole, or is
   // passed over (the selection left it out).
   const match = (at: number, next: number): number | undefined => {
     while (next < wanted.length) {
-      if (at >= whole.length) return undefined;
+      if (at >= whole.length) {
+        return undefined;
+      }
       if (block[at]! >= 0) {
         const end = blockEnd(at);
         let read = next;
         let all = true;
-        for (let char = at; char < end; char++, read++)
+        for (let char = at; char < end; char++, read++) {
           if (whole[char] !== wanted[read]) {
             all = false;
             break;
           }
+        }
         if (all) {
           const found = match(end, read);
-          if (found !== undefined) return found;
+          if (found !== undefined) {
+            return found;
+          }
         }
         at = end;
         continue;
       }
-      if (whole[at] !== wanted[next]) return undefined;
+      if (whole[at] !== wanted[next]) {
+        return undefined;
+      }
       at++;
       next++;
     }
@@ -154,16 +167,21 @@ export function selectedText(
   for (let start = 0; start < whole.length; start++) {
     if (block[start]! >= 0) {
       // A selection starts in a drawn block only when it has all of it.
-      if (block[start - 1] === block[start]) continue;
+      if (block[start - 1] === block[start]) {
+        continue;
+      }
       const end = blockEnd(start);
       if (
         whole.slice(start, end).join("") !==
         wanted.slice(0, end - start).join("")
-      )
+      ) {
         continue;
+      }
     }
     const end = match(start, 0);
-    if (end !== undefined) return text.slice(from[start], to[end - 1]);
+    if (end !== undefined) {
+      return text.slice(from[start], to[end - 1]);
+    }
   }
   return undefined;
 }

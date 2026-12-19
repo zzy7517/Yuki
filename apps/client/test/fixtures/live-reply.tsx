@@ -235,20 +235,23 @@ function kept(ending: Ending): Partial<MessageView> {
     { type: "text", text: note },
     { type: "tool", id: "t1" },
   ];
-  if (ending === "plain")
+  if (ending === "plain") {
     return {
       status: "done",
       text: plain,
       data: { process: [{ type: "text", text: plain }] },
     };
-  if (ending === "stopped")
+  }
+  if (ending === "stopped") {
     return { status: "stopped", text: "", data: { activity, process } };
-  if (ending === "failed")
+  }
+  if (ending === "failed") {
     return {
       status: "failed",
       text: "Provider said 500.",
       data: { activity, process, code: "run_failed" },
     };
+  }
   return {
     status: "done",
     text: answer,

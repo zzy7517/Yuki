@@ -74,17 +74,17 @@ export function SshPromptDialog(props: { phone: boolean }) {
   const c = colors();
   const prompt = useSshPrompt();
   const sshHosts = useSshHosts();
-  const phone = () => props.phone;
+  const phone = (): boolean => props.phone;
   const value = signal("");
   const busy = signal(false);
   const failure = signal<string | undefined>(undefined);
   /** The prompt answered already, until the host takes it away. */
   const answered = signal<string | undefined>(undefined);
-  const shown = () => {
+  const shown = (): SshCredentialPrompt | undefined => {
     const now = prompt();
     return now && now.id !== answered() ? now : undefined;
   };
-  const name = () =>
+  const name = (): string =>
     sshHosts().find((one) => one.id === prompt()?.hostId)?.name ??
     prompt()?.detail ??
     "";
@@ -100,12 +100,17 @@ export function SshPromptDialog(props: { phone: boolean }) {
    * sent empty (the host would take an empty word for declining, and the sign-in would fail),
    * while a question's answer may be empty (orca's rule).
    */
-  const waiting = () => value() === "" && prompt()?.kind !== "verification";
+  const waiting = (): boolean =>
+    value() === "" && prompt()?.kind !== "verification";
   /** The answer: the word itself, or nothing for declining it. */
-  async function submit(word: string | null) {
+  async function submit(word: string | null): Promise<void> {
     const now = prompt();
-    if (!now || busy() || !host.can("sshHosts.submit")) return;
-    if (word !== null && waiting()) return;
+    if (!now || busy() || !host.can("sshHosts.submit")) {
+      return;
+    }
+    if (word !== null && waiting()) {
+      return;
+    }
     busy.set(true);
     failure.set(undefined);
     try {

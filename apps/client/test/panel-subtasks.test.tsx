@@ -13,7 +13,9 @@ const show = (surface: string, width = 1440, height = 900) =>
   });
 
 const absent = (texts: string[], titles: string[]) => {
-  for (const title of titles) expect(texts).not.toContain(title);
+  for (const title of titles) {
+    expect(texts).not.toContain(title);
+  }
 };
 
 test("Tasks tab: subtasks stay folded, and a parent that waits on you leads", async () => {
@@ -52,7 +54,9 @@ test("Tasks tab: opening a parent shows each subtask with its status", async () 
   await app.waitFor("text:Ship the onboarding");
   await app.press("label:Show subtasks of Ship the onboarding");
   const texts = app.texts();
-  for (const title of subtasks) expect(texts).toContain(title);
+  for (const title of subtasks) {
+    expect(texts).toContain(title);
+  }
   expect(texts).toContain("Completed");
   expect(texts).toContain("In review");
   expect(texts).not.toContain("1 needs you");
@@ -85,7 +89,9 @@ test("Context tab: one row per parent, its subtasks and their statuses when open
   expect(app.texts()).toContain("1/3");
   await app.press("label:Show subtasks of Ship the onboarding");
   const texts = app.texts();
-  for (const title of subtasks) expect(texts).toContain(title);
+  for (const title of subtasks) {
+    expect(texts).toContain(title);
+  }
   expect(texts).toContain("Completed");
   expect(texts).toContain("In review");
 });

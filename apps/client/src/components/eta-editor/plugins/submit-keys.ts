@@ -21,7 +21,7 @@ interface Parent {
   node: { textContent?: string; content?: { text?: string }[] };
 }
 
-const textOf = (found: Parent) =>
+const textOf = (found: Parent): string =>
   found.node.textContent ??
   (found.node.content ?? []).map((child) => child.text ?? "").join("");
 
@@ -46,20 +46,25 @@ function codeLine(editor: EtaEditorHandle, block: Parent): boolean {
   const text = textOf(block);
   const end = block.start + text.length;
   const caret = (editor.session.selection as { head?: number }).head;
-  if (caret === end && text.endsWith("\n\n"))
+  if (caret === end && text.endsWith("\n\n")) {
     return editor.session.run(
       chain([deleteRange({ from: end - 2, to: end }), command("exitCode")]),
     );
+  }
   return editor.session.run(command("newlineInCode"));
 }
 
 /** A paragraph that is only a fence (```` ```ts ````) as an empty code block of that language. */
 function fence(editor: EtaEditorHandle): boolean {
   const found = editor.session.findParentNode("paragraph") as Parent | null;
-  if (!found) return false;
+  if (!found) {
+    return false;
+  }
   const text = textOf(found);
   const match = /^```([\w#+.-]*)$/.exec(text);
-  if (!match) return false;
+  if (!match) {
+    return false;
+  }
   return editor.session.run(
     chain([
       deleteRange({ from: found.start, to: found.start + text.length }),
@@ -74,12 +79,20 @@ function fence(editor: EtaEditorHandle): boolean {
  * on a line that is only a fence the code block. Whether it did something.
  */
 function enterInPlace(editor: EtaEditorHandle): boolean {
-  if (!editor.rich) return false;
+  if (!editor.rich) {
+    return false;
+  }
   const session = editor.session;
   const code = session.findParentNode("codeBlock") as Parent | null;
-  if (code) return codeLine(editor, code);
-  if (session.findParentNode("listItem") || session.findParentNode("taskItem"))
+  if (code) {
+    return codeLine(editor, code);
+  }
+  if (
+    session.findParentNode("listItem") ||
+    session.findParentNode("taskItem")
+  ) {
     return session.run(listLine);
+  }
   return fence(editor);
 }
 
@@ -110,11 +123,20 @@ export function submitKeys(options: {
   const enter = new RichEditorPlugin("submitKeys").captureKeys(
     sends ? ["Enter"] : ["Enter", "Mod-Enter"],
     (key) => {
-      if (!handle || handle.session.composing || handle.composing()) return;
-      if (key === "Mod-Enter") return options.onSubmit?.();
-      if (enterInPlace(handle)) return;
-      if (sends) options.onSubmit?.();
-      else handle.session.run(handle.rich ? newLine : command("splitBlock"));
+      if (!handle || handle.session.composing || handle.composing()) {
+        return;
+      }
+      if (key === "Mod-Enter") {
+        return options.onSubmit?.();
+      }
+      if (enterInPlace(handle)) {
+        return;
+      }
+      if (sends) {
+        options.onSubmit?.();
+      } else {
+        handle.session.run(handle.rich ? newLine : command("splitBlock"));
+      }
     },
   );
   enter.capturing = true;

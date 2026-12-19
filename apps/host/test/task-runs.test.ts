@@ -94,9 +94,12 @@ interface Told {
 
 async function toolsOf(turn: ScriptedTurn): Promise<Tools | undefined> {
   const server = turn.options.mcpServers?.[0];
-  if (server === undefined) return undefined;
-  if (!("url" in server))
+  if (server === undefined) {
+    return undefined;
+  }
+  if (!("url" in server)) {
     throw new Error("the host's tools were not served over http");
+  }
   let id = 0;
   const ask = async <T>(
     method: string,
@@ -106,17 +109,20 @@ async function toolsOf(turn: ScriptedTurn): Promise<Tools | undefined> {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        ...(server.headers ?? {}),
+        ...server.headers,
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
     });
-    if (response.status !== 200)
+    if (response.status !== 200) {
       throw new Error(`the tools' server answered ${response.status}`);
+    }
     const reply = (await response.json()) as {
       result: T;
       error?: { message: string } | undefined;
     };
-    if (reply.error !== undefined) throw new Error(reply.error.message);
+    if (reply.error !== undefined) {
+      throw new Error(reply.error.message);
+    }
     return reply.result;
   };
   return {
@@ -166,14 +172,17 @@ function model(...acts: Act[]): { turn: Turn; told: Told[] } {
  * served the tools it dispatches work through (`conversation-tools.ts`), and holds no `finish_task`.
  */
 async function servesRun(tools: Tools | undefined): Promise<boolean> {
-  if (tools === undefined) return false;
+  if (tools === undefined) {
+    return false;
+  }
   return (await tools.names()).includes("finish_task");
 }
 
 /** The tools of a task's session; a turn that has none was opened wrong. */
 function served(tools: Tools | undefined): Tools {
-  if (tools === undefined)
+  if (tools === undefined) {
     throw new Error("the session was opened without the host's tools");
+  }
   return tools;
 }
 
@@ -258,7 +267,9 @@ const git = (cwd: string, ...args: string[]): string =>
 
 /** A repository with one commit on `main`; one that is there already is left as it is. */
 function repository(dir: string): void {
-  if (existsSync(join(dir, ".git"))) return;
+  if (existsSync(join(dir, ".git"))) {
+    return;
+  }
   mkdirSync(dir, { recursive: true });
   git(dir, "init", "--quiet", "-b", "main");
   writeFileSync(join(dir, "README.md"), "# Repo\n");
@@ -300,12 +311,13 @@ const logOf = (world: World, id: string): TaskActivityView[] => {
       "activity",
     ) ?? [];
   // Every run's end on a timeline says why in a sentence a page reads: said here, for each test.
-  for (const entry of log)
+  for (const entry of log) {
     if (
       (entry.kind === "run_failed" || entry.kind === "run_interrupted") &&
       entry.body != null
     )
       expect(reads(entry.body), entry.body).toBe(true);
+  }
   return log;
 };
 
@@ -357,7 +369,9 @@ async function runIs(
   const ended = read()!;
   // Why it ended badly, where it says why, is a sentence a page shows. (A run the board
   // withdrew says nothing of its own: the entry beside it does.)
-  if (ended.error !== null) expect(reads(ended.error), ended.error).toBe(true);
+  if (ended.error !== null) {
+    expect(reads(ended.error), ended.error).toBe(true);
+  }
   return ended;
 }
 
@@ -466,12 +480,16 @@ async function yard(options: {
     ...(options.git === undefined ? {} : { git: options.git }),
   });
   const repo = join(world.dataDir, "repo");
-  if (options.plain === true) mkdirSync(repo, { recursive: true });
-  else repository(repo);
+  if (options.plain === true) {
+    mkdirSync(repo, { recursive: true });
+  } else {
+    repository(repo);
+  }
   const agent = await world.agent(options.name ?? "Ada", options.runtime);
   const others: AgentView[] = [];
-  for (const other of options.others ?? [])
+  for (const other of options.others ?? []) {
     others.push(await world.agent(other.name, other.runtime));
+  }
   const { project } = await world.project(repo);
   const conversation = await world.conversation(project.id, [agent.id]);
   const task = async (fields: Record<string, unknown>) =>
@@ -598,7 +616,9 @@ describe("one execution flow for single-agent conversations", () => {
           : conversation.id;
         await world.follow(`conversations.${conversationId}`);
         const timeline = () => world.timeline(conversationId);
-        if (!made) await world.send({ conversationId, text: "Start" });
+        if (!made) {
+          await world.send({ conversationId, text: "Start" });
+        }
         await until(
           () =>
             ada.told.length === 1 &&
@@ -616,7 +636,9 @@ describe("one execution flow for single-agent conversations", () => {
         await world.send({ conversationId, text: "Do not run", mode: "queue" });
         await world.call("conversations", "stop", { conversationId });
         await world.settled(conversationId, active.id, "stopped");
-        if (made) await runIs(world, made.id, "interrupted");
+        if (made) {
+          await runIs(world, made.id, "interrupted");
+        }
         await until(() => ada.told[0]!.steered.length === 1, "one steer");
         expect(ada.told[0]!.steered[0]).toContain("Clarification");
         const { message } = await world.send({
@@ -630,7 +652,9 @@ describe("one execution flow for single-agent conversations", () => {
             ),
           "a failed reply",
         );
-        if (made) await runIs(world, made.id, "failed", 1);
+        if (made) {
+          await runIs(world, made.id, "failed", 1);
+        }
         const failed = timeline().find(
           (row) => row.replyToId === message.id && row.status === "failed",
         )!;
@@ -777,7 +801,9 @@ describe("a task's execution chat", () => {
         mode: "queue" as const,
         clientId: `retry-${index}`,
       }));
-      for (const input of inputs) await before.world.sendTask(made.id, input);
+      for (const input of inputs) {
+        await before.world.sendTask(made.id, input);
+      }
       expect(
         before.world.host.store.value(
           "SELECT count(*) FROM conversation_input",
@@ -814,8 +840,11 @@ describe("a task's execution chat", () => {
       const gate = latch();
       const ada = model(async (turn, tools) => {
         await holdsUntil(turn, gate);
-        if (result === "reported") await finishes("First.")(turn, tools);
-        else turn.say("No report.");
+        if (result === "reported") {
+          await finishes("First.")(turn, tools);
+        } else {
+          turn.say("No report.");
+        }
       }, finishes("Second."));
       const { world, task } = await yard({
         runtimes: [claude(ada.turn)],
@@ -840,17 +869,19 @@ describe("a task's execution chat", () => {
         expect(ada.told).toHaveLength(2);
         expect(ada.told[1]!.input).toBe(chatInput(made, "Only next"));
         expect(original).toHaveLength(1);
-        if (result === "reported")
+        if (result === "reported") {
           expect(original[0]).toMatchObject({
             text: "First.",
             status: "done",
             data: { taskReport: true },
           });
-        for (const row of original)
+        }
+        for (const row of original) {
           expect(row).toMatchObject({
             replyToId: request.id,
             rootMessageId: request.id,
           });
+        }
         expect(
           rows.filter((row) => row.replyToId === queued.message.id),
         ).toMatchObject([{ data: { taskRunId: next.id } }]);
@@ -914,13 +945,14 @@ describe("a task's execution chat", () => {
         assigneeAgent: "gone",
         status: "in_review",
       });
-      for (const item of [note, task])
+      for (const item of [note, task]) {
         store.record(
           item.id,
           "comment",
           { kind: "user", agentId: null },
           { body: "Keep this history." },
         );
+      }
       await world.halt();
       next = await World.start({
         dataDir: world.dataDir,
@@ -1904,7 +1936,9 @@ describe("a task's run", () => {
     const gates = [latch(), latch()];
     const ada = model(async (turn, tools) => {
       const number = numberOf(turn.input);
-      if (number < 3) await holdsUntil(turn, gates[number - 1]!);
+      if (number < 3) {
+        await holdsUntil(turn, gates[number - 1]!);
+      }
       await finishes("Done.")(turn, tools);
     });
     const { world, conversation, task } = await yard({
@@ -1920,7 +1954,9 @@ describe("a task's run", () => {
           dependsOn: [{ task: "#1" }],
         }),
       ];
-      for (const one of made) await page(world, one.id);
+      for (const one of made) {
+        await page(world, one.id);
+      }
       await runIs(world, made[0]!.id, "running");
       await runIs(world, made[1]!.id, "running");
       await until(
@@ -2010,12 +2046,13 @@ describe("a task's run", () => {
 
   it("keeps tool-heavy task replies together and loads the original process only on demand", async () => {
     const inspect = async (turn: ScriptedTurn) => {
-      for (let i = 0; i < 24; i++)
+      for (let i = 0; i < 24; i++) {
         await turn.tool(
           "inspect",
           JSON.stringify({ path: "config.json", body: "Only in details." }),
           () => "测".repeat(4000),
         );
+      }
     };
     const closing = latch();
     const followUp = latch();
@@ -2218,8 +2255,11 @@ describe("what a run reports back to the chat", () => {
     const ada = model(async (turn, tools) => {
       // A conversation's session is opened with the tools it dispatches work through; a run's
       // with its task's, which are the ones that report.
-      if (!(await servesRun(tools))) turn.say("Here, and ready.");
-      else await finishes("Added hello.txt.")(turn, tools);
+      if (!(await servesRun(tools))) {
+        turn.say("Here, and ready.");
+      } else {
+        await finishes("Added hello.txt.")(turn, tools);
+      }
     });
     const { world, conversation, task } = await yard({
       runtimes: [claude(ada.turn)],
@@ -2467,7 +2507,9 @@ describe("what a run does not change", () => {
 
   it("stops a run that waits before it ever starts", async () => {
     const ada = model(async (turn, tools) => {
-      if (numberOf(turn.input) < 3) await holds(turn, tools);
+      if (numberOf(turn.input) < 3) {
+        await holds(turn, tools);
+      }
       await finishes("Done.")(turn, tools);
     });
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -2477,7 +2519,9 @@ describe("what a run does not change", () => {
         await task({ title: "Two" }),
         await task({ title: "Three", dependsOn: [{ task: "#1" }] }),
       ];
-      for (const one of made) await page(world, one.id);
+      for (const one of made) {
+        await page(world, one.id);
+      }
       await runIs(world, made[0]!.id, "running");
       await runIs(world, made[1]!.id, "running");
       const waiting = runOf(world, made[2]!.id)!;
@@ -2604,7 +2648,9 @@ describe("the queue", () => {
   it("waits to start until what the task waits for is resolved", async () => {
     const gate = latch();
     const ada = model(async (turn, tools) => {
-      if (numberOf(turn.input) === 1) await holdsUntil(turn, gate);
+      if (numberOf(turn.input) === 1) {
+        await holdsUntil(turn, gate);
+      }
       await finishes(`Done: ${numberOf(turn.input)}.`)(turn, tools);
     });
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -2659,9 +2705,13 @@ describe("the queue", () => {
         await task({ title: "Two" }),
         await task({ title: "Three" }),
       ];
-      for (const one of made) await page(world, one.id);
+      for (const one of made) {
+        await page(world, one.id);
+      }
       // No run waits for another: all three are going together.
-      for (const one of made) await runIs(world, one.id, "running");
+      for (const one of made) {
+        await runIs(world, one.id, "running");
+      }
       expect(tasksTold(ada).toSorted()).toEqual([1, 2, 3]);
       for (const one of made) {
         expect(await taskIs(world, one.id, "in_progress")).toMatchObject({
@@ -2669,17 +2719,25 @@ describe("the queue", () => {
         });
       }
 
-      for (const gate of gates) gate.open();
-      for (const one of made) await runIs(world, one.id, "completed");
+      for (const gate of gates) {
+        gate.open();
+      }
+      for (const one of made) {
+        await runIs(world, one.id, "completed");
+      }
     } finally {
-      for (const gate of gates) gate.open();
+      for (const gate of gates) {
+        gate.open();
+      }
       await world.stop();
     }
   });
 
   it("blocks a task whose dependency is cancelled, and starts it once the dependency is gone", async () => {
     const ada = model(async (turn, tools) => {
-      if (numberOf(turn.input) === 1) return holds(turn, tools);
+      if (numberOf(turn.input) === 1) {
+        return holds(turn, tools);
+      }
       await finishes("Done: second.")(turn, tools);
     });
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -2824,7 +2882,9 @@ describe("the queue", () => {
     const gate = latch();
     const ada = model(async (turn, tools) => {
       const number = numberOf(turn.input);
-      if (number === 1) await holdsUntil(turn, gate);
+      if (number === 1) {
+        await holdsUntil(turn, gate);
+      }
       await finishes(`Done: ${number}.`)(turn, tools);
     });
     const runtimes = [claude(ada.turn)];
@@ -2922,7 +2982,9 @@ describe("the worktree", () => {
         writeFileSync(join(cwd, "clean.txt"), "clean\n");
         git(cwd, "add", ".");
         git(cwd, "commit", "--quiet", "-m", "Clean");
-      } else writeFileSync(join(cwd, "dirty.txt"), "dirty\n");
+      } else {
+        writeFileSync(join(cwd, "dirty.txt"), "dirty\n");
+      }
       await finishes("Done.")(turn, tools);
     });
     const { world, repo, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -3242,7 +3304,9 @@ describe("stopping", () => {
       const cancelled = await task({ title: "Cancel me" });
       const away = await task({ title: "Put me away" });
       const done = await task({ title: "Finish me" });
-      for (const one of [cancelled, away, done]) await page(world, one.id);
+      for (const one of [cancelled, away, done]) {
+        await page(world, one.id);
+      }
       await runIs(world, cancelled.id, "running");
       await runIs(world, away.id, "running");
       await runIs(world, done.id, "running");
@@ -4374,7 +4438,9 @@ describe("the host's tools", () => {
       await runIs(world, made.id, "completed");
 
       // The chat's agent does not limit who the work is for: a name, another case, a subtask.
-      for (const drafted of said) expect(drafted.refused).toBe(false);
+      for (const drafted of said) {
+        expect(drafted.refused).toBe(false);
+      }
       expect(said[2]).toEqual({
         text: 'Drafted "For a member" for the user to confirm, for Bob.',
         refused: false,
@@ -4606,10 +4672,11 @@ describe("the agent at work", () => {
         { model: "claude:opus" },
         { runtime: "codex" },
         { instructions: "Answer in French." },
-      ])
+      ]) {
         await expect(
           world.call("agents", "update", { agentId: agent.id, ...fields }),
         ).rejects.toThrow(/the agent is working on a task/);
+      }
 
       // What does not change how it answers does not wait.
       await world.call("agents", "update", {
@@ -4667,8 +4734,9 @@ describe("the agent at work", () => {
       });
       const number = numberOf(turn.input);
       // A first turn of a task waits; a continuation does not.
-      if (!turn.input.includes(", again."))
+      if (!turn.input.includes(", again.")) {
         await holdsUntil(turn, gates[number - 1]!);
+      }
       await finishes(`Done: ${number}.`)(turn, tools);
     });
     const { world, agent, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -4750,7 +4818,9 @@ describe("the agent at work", () => {
         `${brief(wave, world.conversations()[0]!, again.workspace!, "yuki/task-2")}\n\n${chatInput(wave, "Wave in Spanish too.")}`,
       );
     } finally {
-      for (const gate of gates) gate.open();
+      for (const gate of gates) {
+        gate.open();
+      }
       await world.stop();
     }
   });
@@ -4805,7 +4875,9 @@ describe("a run that was stopped", () => {
     try {
       const cancelled = await task({ title: "Cancel me" });
       const away = await task({ title: "Put me away" });
-      for (const one of [cancelled, away]) await page(world, one.id);
+      for (const one of [cancelled, away]) {
+        await page(world, one.id);
+      }
       const cancelledRun = await runIs(world, cancelled.id, "running");
       const awayRun = await runIs(world, away.id, "running");
 
@@ -4822,7 +4894,9 @@ describe("a run that was stopped", () => {
         runsOf(world, cancelled.id).at(-1)?.status === "running" &&
           runsOf(world, away.id).at(-1)?.status === "running",
       ).toBe(true);
-      for (const stop of stops) stop.open();
+      for (const stop of stops) {
+        stop.open();
+      }
 
       expect(await runIs(world, cancelled.id, "interrupted")).toMatchObject({
         id: cancelledRun.id,
@@ -4877,10 +4951,11 @@ describe("a run that was stopped", () => {
           (one) => one.id,
         ),
       ).not.toContain(away.id);
-      for (const one of [cancelled, away])
+      for (const one of [cancelled, away]) {
         expect(
           logOf(world, one.id).filter((entry) => entry.kind === "comment"),
         ).toEqual([]);
+      }
       expect(world.timeline(conversation.id)).toEqual([]);
       // Nor was a draft left in the conversation, for the user to find after the stop. The rows
       // are read from the store, not from what a client holds.
@@ -4893,7 +4968,9 @@ describe("a run that was stopped", () => {
           .map((row) => row.kind),
       ).toEqual([]);
     } finally {
-      for (const stop of stops) stop.open();
+      for (const stop of stops) {
+        stop.open();
+      }
       await world.stop();
     }
   });
@@ -5276,7 +5353,7 @@ describe("a worktree that could not be made", () => {
       });
       // Said on each timeline, in the host's own name: the run was to start from a branch that
       // is gone, and a run that quietly starts elsewhere is a thing a person should be told.
-      for (const gone of [waiting, named2])
+      for (const gone of [waiting, named2]) {
         expect(
           logOf(world, gone.id)
             .filter(
@@ -5287,6 +5364,7 @@ describe("a worktree that could not be made", () => {
         ).toEqual([
           "This run starts from the project's checkout: the base it was to start from, yuki/task-1, is no longer in the repository.",
         ]);
+      }
       expect(tasksTold(ada)).toEqual([1, 3, 4]);
     } finally {
       await world.stop();
@@ -5426,7 +5504,9 @@ describe("deleting a task", () => {
     const gates = [latch(), latch()];
     const ada = model(async (turn, tools) => {
       const number = numberOf(turn.input);
-      if (number <= 2) await holdsUntil(turn, gates[number - 1]!);
+      if (number <= 2) {
+        await holdsUntil(turn, gates[number - 1]!);
+      }
       await finishes(`Done: ${number}.`)(turn, tools);
     });
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
@@ -5439,8 +5519,12 @@ describe("deleting a task", () => {
         title: "Waiting",
         dependsOn: [{ task: "#1" }],
       });
-      for (const one of [...held, waiting]) await page(world, one.id);
-      for (const one of held) await runIs(world, one.id, "running");
+      for (const one of [...held, waiting]) {
+        await page(world, one.id);
+      }
+      for (const one of held) {
+        await runIs(world, one.id, "running");
+      }
       await until(
         () => runOf(world, waiting.id)?.queueReason === "waiting_deps",
         "the third run to wait for the first task",
@@ -5464,8 +5548,12 @@ describe("deleting a task", () => {
         ),
       ).toBe(0);
 
-      for (const gate of gates) gate.open();
-      for (const one of held) await runIs(world, one.id, "completed");
+      for (const gate of gates) {
+        gate.open();
+      }
+      for (const one of held) {
+        await runIs(world, one.id, "completed");
+      }
       // Nothing of the deleted task started once what it waited for resolved.
       expect(tasksTold(ada).toSorted()).toEqual([1, 2]);
 
@@ -5484,7 +5572,9 @@ describe("deleting a task", () => {
       const kept = await runIs(world, held[1]!.id, "completed");
       expect(sessions.get(kept.sessionId!)).not.toBe(undefined);
     } finally {
-      for (const gate of gates) gate.open();
+      for (const gate of gates) {
+        gate.open();
+      }
       await world.stop();
     }
   });
@@ -5497,10 +5587,11 @@ describe("where a worktree starts", () => {
     const ada = model(finishes("Done."));
     const { world, task } = await yard({ runtimes: [claude(ada.turn)] });
     try {
-      for (const base of ["--lock", " --no-checkout", "-b"])
+      for (const base of ["--lock", " --no-checkout", "-b"]) {
         await expect(task({ title: "Option", base })).rejects.toThrow(
           /a base is a branch, a commit or a task's number \(#N\), not an option of git/,
         );
+      }
       expect(
         (await world.call<TaskResults["list"]>("tasks", "list", {})).tasks,
       ).toEqual([]);
@@ -5565,7 +5656,9 @@ describe("how a run says it ended", () => {
       "The run ended without a reply or a task report.",
       REMEMBERED,
     ];
-    for (const sentence of said) expect(reads(sentence), sentence).toBe(true);
+    for (const sentence of said) {
+      expect(reads(sentence), sentence).toBe(true);
+    }
 
     // What the page would not show, and so is not written any more: a path first, a runtime's
     // own words, an agent's name as its user wrote it.
@@ -5574,8 +5667,9 @@ describe("how a run says it ended", () => {
       "claude could not open the session: spawn claude ENOENT",
       "Agent Bob [reviewer] was deleted.",
       "The worktree could not be made: /data/worktrees/p/task-400 is not a git repository",
-    ])
+    ]) {
       expect(reads(sentence), sentence).toBe(false);
+    }
   });
 });
 /* ---------------------------------------------------------------- a task in several directories */
@@ -5612,8 +5706,11 @@ async function pair(options: {
   const webDir = join(world.dataDir, "web");
   const apiDir = join(world.dataDir, "api");
   repository(webDir);
-  if (options.plainApi === true) mkdirSync(apiDir, { recursive: true });
-  else repository(apiDir);
+  if (options.plainApi === true) {
+    mkdirSync(apiDir, { recursive: true });
+  } else {
+    repository(apiDir);
+  }
   const agent = await world.agent("Ada");
   const web = (await world.project(webDir)).project;
   // The api is a second directory of the one project, not a project of its own: a project works in
@@ -6710,7 +6807,9 @@ describe("a task's question to the user", () => {
         inboxOf(world).filter((one) => one.status === "pending"),
       ).toHaveLength(4);
 
-      for (const [at, work] of works.entries()) await work.end(made[at]!.id);
+      for (const [at, work] of works.entries()) {
+        await work.end(made[at]!.id);
+      }
       // The task says it is not being worked on any more, and the question goes with it.
       expect(questionsOf(world, made[0]!.id).map((one) => one.status)).toEqual([
         "canceled",

@@ -62,7 +62,7 @@ export function panelAttention(
   host: ReturnType<typeof useHost>,
   id: string,
   _leaderProjectId?: string,
-) {
+): number {
   return (
     host.pending().filter((entry) => entry.conversationId === id).length +
     waitingProposals(host, id).length
@@ -102,35 +102,37 @@ export function ConversationPanel(props: {
   onCloseDrawer: () => void;
   /** Desktop only: the fold control, on the tab row's side toward the transcript. */
   edge?: JSX.Element;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const skin = Skin();
   // A tab is drawn where the host has what fills it (the context's own parts likewise).
   const features = useFeatures();
-  const tabs = () => panelTabs;
+  const tabs = (): readonly [readonly ["Context", "context", "chatContext"]] =>
+    panelTabs;
   const panel = props.tab;
   const model = props.model;
   const savingModel = signal(false);
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   /** The tablet drawer: tabs start at the left, the close button sits at the right. */
-  const docked = () => props.drawer && !phone();
+  const docked = (): boolean => props.drawer && !phone();
   /** The questions waiting in this conversation, oldest first: the first one takes the keys. */
   const questions = () =>
     host
       .pending()
       .filter((entry) => entry.conversationId === props.id)
       .sort((a, b) => a.createdAt - b.createdAt);
-  const proposals = () => waitingProposals(host, props.id);
+  const proposals = (): CaptainOperationView[] =>
+    waitingProposals(host, props.id);
   /** The questions drawn here: where the host has them, in a group (Captain's are its
    * proposals). */
   const asks = () =>
     props.captain ? [] : features.pending() ? questions() : [];
   /** What waits for the user here, as the status line counts it and the bottom lists it. */
-  const waiting = () => asks().length + proposals().length;
+  const waiting = (): number => asks().length + proposals().length;
   return <PanelTabs />;
 
-  function PanelTabs() {
+  function PanelTabs(): JSX.Element {
     let panelNode: ViewRef | undefined;
     const holdsFocus = signal(false);
     // F6 stops here too (DESIGN §12): the region takes the keys without a tab
@@ -211,7 +213,7 @@ export function ConversationPanel(props: {
                   >
                     <Each of={tabs()}>
                       {(tab) => {
-                        const selected = () => panel() === tab()[0];
+                        const selected = (): boolean => panel() === tab()[0];
                         return (
                           <View
                             role="button"
@@ -219,7 +221,9 @@ export function ConversationPanel(props: {
                             accessibilityState={{ selected: selected() }}
                             onPress={() => {
                               panel.set(tab()[0]);
-                              if (props.taskId) props.onCloseTask();
+                              if (props.taskId) {
+                                props.onCloseTask();
+                              }
                             }}
                             hoverStyle={{
                               backgroundColor: selected()
@@ -297,7 +301,9 @@ export function ConversationPanel(props: {
                     disabled={!model()}
                     busy={savingModel()}
                     onPress={() => {
-                      if (savingModel() || !model()) return;
+                      if (savingModel() || !model()) {
+                        return;
+                      }
                       savingModel.set(true);
                       void host
                         .action(async () => {

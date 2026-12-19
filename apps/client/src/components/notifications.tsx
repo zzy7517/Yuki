@@ -227,7 +227,12 @@ export function NotificationHost(props: {
   // Read surface safe-area insets outside the `<Overlay>` it pads (safe-area.tsx), and preserve
   // window `safeArea()` inside native `<Dialog>` surfaces whose own `safeAreaInsets()` starts at 0.
   const surfaceInsets = screenInsets();
-  const insets = () => {
+  const insets = (): {
+    top: number;
+    right: number;
+    bottom: number;
+    left: number;
+  } => {
     const root = safeArea();
     const surface = surfaceInsets();
     return {
@@ -249,7 +254,9 @@ export function NotificationHost(props: {
       if (active) {
         activeHosts.update((all) => {
           const existing = all.find((entry) => entry.id === id);
-          if (existing && existing.depth === depth) return all;
+          if (existing && existing.depth === depth) {
+            return all;
+          }
           return [
             ...all.filter((entry) => entry.id !== id),
             { id, depth, seq: ++nextHostSeq },
@@ -264,13 +271,14 @@ export function NotificationHost(props: {
     activeHosts.update((all) => all.filter((entry) => entry.id !== id)),
   );
 
-  const phone = () =>
+  const phone = (): boolean =>
     props.phone ?? (layout() === "phone" || windowSize().width < 600);
-  const isTop = () => topHostId(activeHosts()) === id;
-  const hasError = () => Boolean(host?.error());
-  const hasAny = () => hasToasts() || hasVisibleProgress() || hasError();
+  const isTop = (): boolean => topHostId(activeHosts()) === id;
+  const hasError = (): boolean => Boolean(host?.error());
+  const hasAny = (): boolean =>
+    hasToasts() || hasVisibleProgress() || hasError();
   // Top-center Toast (356) + top-right Progress (320) need >= 1080px usable width to clear horizontally.
-  const stackedTop = () =>
+  const stackedTop = (): boolean =>
     phone() ||
     (hasToasts() &&
       hasVisibleProgress() &&

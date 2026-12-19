@@ -35,10 +35,11 @@ const reasons = {
 type ContextReason = keyof typeof reasons;
 
 export function contextReason(reading: ContextReading): ContextReason | null {
-  if (reading.reason)
+  if (reading.reason) {
     return Object.hasOwn(reasons, reading.reason)
       ? reading.reason
       : "unverified";
+  }
   if (
     !reading.session ||
     !reading.model ||
@@ -51,16 +52,22 @@ export function contextReason(reading: ContextReading): ContextReason | null {
     ((reading.observation === "live" ||
       (reading.observation === undefined && reading.source !== "harness")) &&
       !reading.runId)
-  )
+  ) {
     return "unverified";
+  }
   const { used, window } = reading;
-  if (reading.source === "codex-last" && (used === null || window === null))
+  if (reading.source === "codex-last" && (used === null || window === null)) {
     return "codexLast";
-  if (used === null) return "missing";
-  if (window === null || !Number.isSafeInteger(window) || window <= 0)
+  }
+  if (used === null) {
+    return "missing";
+  }
+  if (window === null || !Number.isSafeInteger(window) || window <= 0) {
     return "window";
-  if (!Number.isSafeInteger(used) || used < 0 || used > window)
+  }
+  if (!Number.isSafeInteger(used) || used < 0 || used > window) {
     return "inconsistent";
+  }
   return null;
 }
 
@@ -69,17 +76,18 @@ export function displayContext(
   reading: ContextReading | undefined,
   session: string | null | undefined,
   locale: string,
-) {
+): { label: string; shortLabel: string; detail: string; fraction: number } {
   const current = reading?.session === session ? reading : undefined;
   const reason = current ? contextReason(current) : "missing";
   const zh = locale.startsWith("zh");
-  if (!current || reason !== null)
+  if (!current || reason !== null) {
     return {
       label: "N/A",
       shortLabel: "N/A",
       detail: `N/A · ${reasons[reason ?? "missing"][zh ? 1 : 0]}`,
       fraction: 0,
     };
+  }
   const used = current.used!;
   const window = current.window!;
   const fraction = used / window;
@@ -127,8 +135,10 @@ export interface GenerationRate {
 export function displaySpend(
   field: ReportedTokens | null | undefined,
   locale: string,
-) {
-  if (!field) return "—";
+): string {
+  if (!field) {
+    return "—";
+  }
   const count = field.value;
   const value =
     count >= 1_000_000

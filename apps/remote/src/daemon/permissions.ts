@@ -16,7 +16,8 @@ export function machineOptions(
     (given.mcpServers?.length ||
       bridged.length > 1 ||
       bridged.some((server) => server.name !== "yuki"))
-  )
+  ) {
     throw new Error("Leader sessions only accept the Yuki host bridge");
+  }
   return { ...given, mcpServers: [...(given.mcpServers ?? []), ...bridged] };
 }

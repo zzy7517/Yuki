@@ -23,34 +23,51 @@ interface RovingFocusOptions<T extends string = string> {
  */
 export function createRovingFocus<T extends string = string>(
   options: RovingFocusOptions<T>,
-) {
+): {
+  activeId: () => T | undefined;
+  focusId: (id: T) => void;
+  move: (delta: 1 | -1) => T | undefined;
+  focusEdge: (edge: "first" | "last") => T | undefined;
+  onKeyDown: (event: KeyEvent) => boolean;
+  captureKeys: readonly string[];
+  register(id: T, node: ViewRef | null | undefined): void;
+  isTabStop(id: T): boolean;
+} {
   const orientation = options.orientation ?? "horizontal";
   const loop = options.loop ?? true;
   const moveFocus = options.moveFocus ?? true;
   const refs = new Map<T, ViewRef>();
   const internal = signal<T | undefined>(undefined);
 
-  const enabledItems = () => options.items().filter((item) => !item.disabled);
+  const enabledItems = (): { id: T; disabled?: boolean }[] =>
+    options.items().filter((item): boolean => !item.disabled);
 
   const activeId = (): T | undefined => {
     const controlled = options.activeId?.();
-    if (controlled !== undefined) return controlled;
+    if (controlled !== undefined) {
+      return controlled;
+    }
     const current = internal();
     const list = enabledItems();
-    if (current !== undefined && list.some((item) => item.id === current))
+    if (current !== undefined && list.some((item) => item.id === current)) {
       return current;
+    }
     return list[0]?.id;
   };
 
-  function focusId(id: T) {
+  function focusId(id: T): void {
     internal.set(id);
     options.onFocusChange?.(id);
-    if (moveFocus) refs.get(id)?.focus();
+    if (moveFocus) {
+      refs.get(id)?.focus();
+    }
   }
 
-  function move(delta: 1 | -1) {
+  function move(delta: 1 | -1): T | undefined {
     const list = enabledItems();
-    if (list.length === 0) return undefined;
+    if (list.length === 0) {
+      return undefined;
+    }
     const current = activeId();
     const index = list.findIndex((item) => item.id === current);
     const start = index === -1 ? (delta > 0 ? -1 : list.length) : index;
@@ -59,14 +76,18 @@ export function createRovingFocus<T extends string = string>(
       ? (raw + list.length) % list.length
       : Math.max(0, Math.min(list.length - 1, raw));
     const target = list[nextIndex]?.id;
-    if (target !== undefined) focusId(target);
+    if (target !== undefined) {
+      focusId(target);
+    }
     return target;
   }
 
-  function focusEdge(edge: "first" | "last") {
+  function focusEdge(edge: "first" | "last"): T | undefined {
     const list = enabledItems();
     const target = edge === "first" ? list[0]?.id : list.at(-1)?.id;
-    if (target !== undefined) focusId(target);
+    if (target !== undefined) {
+      focusId(target);
+    }
     return target;
   }
 
@@ -102,11 +123,14 @@ export function createRovingFocus<T extends string = string>(
     focusEdge,
     onKeyDown,
     captureKeys: [prevStroke, nextStroke, "home", "end"] as readonly string[],
-    register(id: T, node: ViewRef | null | undefined) {
-      if (node) refs.set(id, node);
-      else refs.delete(id);
+    register(id: T, node: ViewRef | null | undefined): void {
+      if (node) {
+        refs.set(id, node);
+      } else {
+        refs.delete(id);
+      }
     },
-    isTabStop(id: T) {
+    isTabStop(id: T): boolean {
       return activeId() === id;
     },
   };

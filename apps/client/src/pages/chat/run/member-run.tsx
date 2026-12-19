@@ -54,7 +54,7 @@ import {
 } from "./run-timing";
 import { TranscriptLine } from "./transcript-line";
 
-function runDate(at: number) {
+function runDate(at: number): string {
   const date = new Date(at);
   const day =
     date.toDateString() === new Date().toDateString()
@@ -63,7 +63,9 @@ function runDate(at: number) {
           month: "short",
           day: "numeric",
         });
-  if (formatLocale() === "zh-CN") return `${day} ${clock(at)}`;
+  if (formatLocale() === "zh-CN") {
+    return `${day} ${clock(at)}`;
+  }
   const hour = date.getHours();
   const minutes = String(date.getMinutes()).padStart(2, "0");
   return `${day} ${hour % 12 || 12}:${minutes} ${hour < 12 ? "AM" : "PM"}`;
@@ -82,7 +84,9 @@ function savedLog(
   // so 查看全部 still has what was said once the session is gone.
   let insertAt = 0;
   const steps = savedSteps(reply).flatMap((block): LogBlock[] => {
-    if (block.type !== "steer") return [block];
+    if (block.type !== "steer") {
+      return [block];
+    }
     const insert = inserts[insertAt++];
     return insert ? [{ type: "user", id: insert.id, text: insert.text }] : [];
   });
@@ -108,7 +112,7 @@ export function MemberRun(props: {
   /** Tabs drawn in the header row before Expand and Close, off a phone (the member's Inspect). */
   tabs?: JSX.Element;
   onClose: () => void;
-}) {
+}): JSX.Element {
   const host = useHost();
   const c = colors();
   const expanded = signal(false);
@@ -118,10 +122,11 @@ export function MemberRun(props: {
   const refs = new Map<string, ViewRef>();
   const target = props.session ? `sessions.${props.session}` : "";
   followSession(() => props.session ?? undefined);
-  const transcript = () =>
+  const transcript = (): TranscriptSection | undefined =>
     host.section<TranscriptSection>(target, "transcript");
-  const core = () => host.section<ViewCore>(target, "core");
-  const systems = () =>
+  const core = (): ViewCore | undefined =>
+    host.section<ViewCore>(target, "core");
+  const systems = (): SessionViewSections["systems"] | undefined =>
     host.section<SessionViewSections["systems"]>(target, "systems");
   const modelSection = () =>
     host.section<SessionViewSections["model"]>(target, "model");
@@ -129,39 +134,45 @@ export function MemberRun(props: {
    * The session's level as it runs: the one asked for, or, where the model does not take it, the
    * model's default with the asked one named. A host too old to say what was asked shows what runs.
    */
-  const thinkingText = () => {
+  const thinkingText = (): string => {
     const section = modelSection();
-    if (section === undefined) return uiText("defaultThinking");
+    if (section === undefined) {
+      return uiText("defaultThinking");
+    }
     const asked =
       section.thinkingAsked === undefined
         ? section.thinkingLevel === "off"
           ? null
           : section.thinkingLevel
         : section.thinkingAsked;
-    if (asked === null) return uiText("defaultThinking");
+    if (asked === null) {
+      return uiText("defaultThinking");
+    }
     return asked === section.thinkingLevel
       ? uiText("runThinkingLevel", { level: asked })
       : uiText("runThinkingFellBack", { level: asked });
   };
-  const online = () => host.state().status === "open";
+  const online = (): boolean => host.state().status === "open";
   /** The reply is still being written. */
-  const replyLive = () =>
+  const replyLive = (): boolean =>
     props.reply !== undefined && activeReply(props.reply.status);
   /**
    * Whether the reply's run is in the view the panel reads: the reply is at work, its row says
    * where the run starts, and the view holds a row of it. Until then the view is the last run's,
    * its stream included, so a reply queued behind the run at work is not that run.
    */
-  const replyRunInView = () =>
+  const replyRunInView = (): boolean =>
     props.reply !== undefined &&
     replyLive() &&
     runInView(transcript()?.messages ?? [], runFromOf(props.reply.data));
-  const running = () =>
+  const running = (): boolean =>
     core()?.running === true && (!props.reply || replyRunInView());
   const stream = () =>
     running() || !props.reply ? core()?.streaming : undefined;
   effect(() => {
-    if (!running() || !online()) return;
+    if (!running() || !online()) {
+      return;
+    }
     now.set(Date.now());
     const timer = setInterval(() => now.set(Date.now()), 1000);
     cleanup(() => clearInterval(timer));
@@ -169,7 +180,7 @@ export function MemberRun(props: {
 
   const rows = computed(() => {
     const messages = transcript()?.messages ?? [];
-    if (props.reply)
+    if (props.reply) {
       return (
         replyRun(
           messages,
@@ -178,6 +189,7 @@ export function MemberRun(props: {
           savedTools(props.reply.data)[0]?.id,
         ) ?? []
       );
+    }
     const briefing = messages.findLastIndex(
       (entry) => entry.message.role === "user",
     );
@@ -212,28 +224,32 @@ export function MemberRun(props: {
     }
     return map;
   });
-  const headerName = () => {
+  const headerName = (): string => {
     const base = host.agent(props.agentId)?.name ?? uiText("agent");
-    if (!props.reply) return base;
+    if (!props.reply) {
+      return base;
+    }
     const role = resolveTaskMessageRole(props.reply, props.taskContext);
     return senderWithRole(base, role);
   };
   const timing = computed(() =>
     transcriptTiming(rows(), stream(), running() ? now() : undefined),
   );
-  const stamp = () => rows()[0]?.at ?? props.reply?.createdAt;
-  const failure = () => {
-    if (running() || blocks().some((block) => block.type === "error"))
+  const stamp = (): number => rows()[0]?.at ?? props.reply?.createdAt;
+  const failure = (): string | undefined => {
+    if (running() || blocks().some((block) => block.type === "error")) {
       return undefined;
+    }
     const from = rows()[0]?.seq;
     const failed = systems()?.rows.findLast(
       (entry) =>
         entry.kind === "run_failed" && from !== undefined && entry.seq >= from,
     );
-    if (failed)
+    if (failed) {
       return failed.args.error
         ? problemText(failed.args.error)
         : uiText("runGenericFailure");
+    }
     return props.reply?.status === "failed"
       ? props.reply.text || uiText("runGenericFailure")
       : undefined;
@@ -244,26 +260,35 @@ export function MemberRun(props: {
     ),
   );
 
-  const details = () => [running() ? uiText("running") : "", thinkingText()];
+  const details = (): string[] => [
+    running() ? uiText("running") : "",
+    thinkingText(),
+  ];
 
-  function toggleAll() {
+  function toggleAll(): void {
     const next = !expanded();
     expanded.set(next);
     open.set({});
-    if (!next) selected.set("");
+    if (!next) {
+      selected.set("");
+    }
   }
 
-  function select(ids: string[]) {
+  function select(ids: string[]): void {
     const step = blocks().find((block) => ids.includes(block.id));
-    if (!step) return;
+    if (!step) {
+      return;
+    }
     selected.set(step.id);
     open.update((items) => ({ ...items, [step.id]: true }));
     setTimeout(() => refs.get(step.id)?.reveal({ vertical: "nearest" }), 0);
   }
 
-  function selectKind(blocks: Iterable<string>) {
+  function selectKind(blocks: Iterable<string>): void {
     const ids = [...blocks];
-    if (!ids.length) return;
+    if (!ids.length) {
+      return;
+    }
     const current = ids.indexOf(selected());
     select([ids[(current + 1) % ids.length]!]);
   }
@@ -480,8 +505,11 @@ export function MemberRun(props: {
             {(block, index) => (
               <View
                 ref={(ref) => {
-                  if (ref) refs.set(block().id, ref);
-                  else refs.delete(block().id);
+                  if (ref) {
+                    refs.set(block().id, ref);
+                  } else {
+                    refs.delete(block().id);
+                  }
                 }}
               >
                 <TranscriptLine

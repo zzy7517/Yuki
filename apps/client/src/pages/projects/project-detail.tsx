@@ -42,7 +42,11 @@ import { groupInProject, taskInProject } from "../../services/bindings";
 import { useFeatures } from "../../services/features";
 import { follow, relativeTime, useHost } from "../../services/host";
 import { sshHostOf, useSshHosts } from "../../services/ssh-hosts";
-import { MachineLinkNote, machineLinkOf } from "../../components/machine-link";
+import {
+  MachineLinkNote,
+  machineLinkOf,
+  type MachineLink,
+} from "../../components/machine-link";
 import { statusName, TaskGlyph } from "../tasks/status";
 import { TaskWorkspace } from "../tasks/task-workspace";
 import { projectFailure, type ProjectFailure } from "./project-failure";
@@ -80,7 +84,7 @@ const propertyWidth = 64;
 const propertyHeight = 32;
 /** The Leader picker's width in the rail. */
 
-const activityOf = (project: ProjectView) =>
+const activityOf = (project: ProjectView): number =>
   project.lastActivityAt ?? project.updatedAt;
 
 /**
@@ -122,14 +126,16 @@ export function ProjectDetail(props: {
   const host = useHost();
   const c = colors();
   const features = useFeatures();
-  const phone = () => props.layout === "phone";
+  const phone = (): boolean => props.layout === "phone";
   /** This host has the Leader: the project names one, shares reports, and keeps requests between agents. */
-  const leaderHost = () => hasLeader(host);
+  const leaderHost = (): boolean => hasLeader(host);
   /** The project's Leader, changed here; saved at once, and remembered for the next project. */
   const changingLeader = signal(false);
-  function setLeader(agentId: string) {
+  function setLeader(agentId: string): void {
     const id = project().id;
-    if (changingLeader() || agentId === project().leaderAgentId) return;
+    if (changingLeader() || agentId === project().leaderAgentId) {
+      return;
+    }
     changingLeader.set(true);
     void host
       .optimistic(id, { leaderAgentId: agentId }, () =>
@@ -155,9 +161,11 @@ export function ProjectDetail(props: {
   }
   /** Whether the project's agents are told of task reports they have not seen. */
   const sharing = signal(false);
-  function setShareReports(shareReports: boolean) {
+  function setShareReports(shareReports: boolean): void {
     const id = project().id;
-    if (sharing()) return;
+    if (sharing()) {
+      return;
+    }
     sharing.set(true);
     void host
       .optimistic(id, { shareReports }, () =>
@@ -175,7 +183,7 @@ export function ProjectDetail(props: {
   /** Optional Rust cross-worktree build acceleration override for this project. */
   const savingRust = signal(false);
   const rustHostLocal = signal<RustHostStatusView | undefined>(undefined);
-  const rustSupported = () => host.can("rustAcceleration.status");
+  const rustSupported = (): boolean => host.can("rustAcceleration.status");
   follow(() => (rustSupported() ? "rustAcceleration" : undefined));
   const rustHost = (): RustHostStatusView | undefined => {
     const hosts = host.section<Record<string, RustHostStatusView>>(
@@ -190,7 +198,9 @@ export function ProjectDetail(props: {
   });
   effect(() => {
     const machineId = project().machineId;
-    if (!rustSupported()) return;
+    if (!rustSupported()) {
+      return;
+    }
     let current = true;
     cleanup(() => {
       current = false;
@@ -202,7 +212,9 @@ export function ProjectDetail(props: {
       })
       .then(
         (result) => {
-          if (current && projectAlive) rustHostLocal.set(result.host);
+          if (current && projectAlive) {
+            rustHostLocal.set(result.host);
+          }
         },
         () => undefined,
       );
@@ -268,9 +280,11 @@ export function ProjectDetail(props: {
       tone: "green",
     };
   };
-  function setRustAcceleration(rustAcceleration: RustAccelerationMode) {
+  function setRustAcceleration(rustAcceleration: RustAccelerationMode): void {
     const id = project().id;
-    if (savingRust() || rustAcceleration === rustMode()) return;
+    if (savingRust() || rustAcceleration === rustMode()) {
+      return;
+    }
     savingRust.set(true);
     void host
       .optimistic(id, { rustAcceleration }, () =>
@@ -288,34 +302,35 @@ export function ProjectDetail(props: {
   /** The SSH host the project is on, when it is not on this machine. */
   const sshHosts = useSshHosts();
   const remote = () => sshHostOf(sshHosts(), props.project.machineId);
-  const link = () => machineLinkOf(sshHosts(), props.project.machineId);
+  const link = (): MachineLink | undefined =>
+    machineLinkOf(sshHosts(), props.project.machineId);
   /**
    * A host that keeps connections puts its program on the SSH host: groups and tasks run there
    * too, and what the project's description says is read by the agents that take its tasks.
    */
-  const runsThere = () => !remote() || host.can("sshHosts.connect");
+  const runsThere = (): boolean => !remote() || host.can("sshHosts.connect");
   /** An SSH host this host cannot run anything on: said as it is, not as if one did. */
-  const remoteIdle = () => Boolean(remote()) && !runsThere();
+  const remoteIdle = (): boolean => Boolean(remote()) && !runsThere();
   /** Whether groups can be made at all: the host has the op, and the machine can run them. */
-  const hasDirectory = () => props.project.directories?.length !== 0;
-  const withGroups = () =>
+  const hasDirectory = (): boolean => props.project.directories?.length !== 0;
+  const withGroups = (): boolean =>
     hasDirectory() && host.can("conversations.create") && runsThere();
   const tab = signal<"overview" | "tasks" | "groups">(
     props.layout === "phone" ? "overview" : "tasks",
   );
   /** The rail stands beside the tasks instead of a tab of its own, so a wide page has no
    * Overview tab; a phone, which has no room for the rail, keeps it as one. */
-  const railBeside = () => props.layout !== "phone";
+  const railBeside = (): boolean => props.layout !== "phone";
   const dialog = signal<"" | "rename" | "remove">("");
   /** The rail's sections that are folded away; one not named here is open. */
   const folded = signal<string[]>([]);
-  const fold = (key: string) =>
+  const fold = (key: string): void =>
     folded.set(
       folded().includes(key)
         ? folded().filter((one) => one !== key)
         : [...folded(), key],
     );
-  const isFolded = (key: string) => folded().includes(key);
+  const isFolded = (key: string): boolean => folded().includes(key);
   follow(() => "projects");
   follow(() => (host.can("collaboration.list") ? "collaboration" : undefined));
   // The overview counts the board, and the other tab is it; the groups tab counts the groups.
@@ -326,7 +341,7 @@ export function ProjectDetail(props: {
     withGroups() && host.archiveCounts() ? "archivedConversations" : undefined,
   );
   /** The groups that work in this project, in any position, the one that changed last first. */
-  const groups = () =>
+  const groups = (): ConversationSummary[] =>
     host
       .conversations()
       .filter((one) => groupInProject(one, props.project.id))
@@ -335,7 +350,7 @@ export function ProjectDetail(props: {
           Number(a.archived) - Number(b.archived) ||
           (b.lastMessageAt ?? b.updatedAt) - (a.lastMessageAt ?? a.updatedAt),
       );
-  const project = () => props.project;
+  const project = (): ProjectView => props.project;
   /** Count a task once under the project that owns it, regardless of its directories. */
   const tasks = () =>
     features.tasks()
@@ -351,38 +366,54 @@ export function ProjectDetail(props: {
    */
   const onTheBoard = () =>
     tasks().filter((task) => task.status !== "cancelled");
-  const onBoard = () => project().tasks?.total ?? onTheBoard().length;
-  const counts = () =>
+  const onBoard = (): number => project().tasks?.total ?? onTheBoard().length;
+  const counts = (): {
+    status:
+      | "done"
+      | "cancelled"
+      | "backlog"
+      | "todo"
+      | "in_progress"
+      | "in_review"
+      | "blocked";
+    count: number;
+  }[] =>
     TASK_STATUSES.map((status) => ({
       status,
       count: onTheBoard().filter((task) => task.status === status).length,
     })).filter((entry) => entry.count > 0 || counted.includes(entry.status));
   /** The tabs: back to the Overview, the task open in the other one goes with it. */
-  const changeTab = (value: "overview" | "tasks" | "groups") => {
-    if (value !== "tasks") props.onLeaveTasks();
+  const changeTab = (value: "overview" | "tasks" | "groups"): void => {
+    if (value !== "tasks") {
+      props.onLeaveTasks();
+    }
     tab.set(value);
   };
   /** Off the page, to the list: the task open in it closes, and the related ones under it. */
-  const leave = () => {
+  const leave = (): void => {
     props.onLeaveTasks();
     props.onBack();
   };
 
   /* ---------------------------------------------------------------- what can be changed */
-  const saved = () => project().description ?? "";
+  const saved = (): string => project().description ?? "";
   const draft = signal(saved());
   const saving = signal(false);
   /** Why the description was refused: said under it, where it was written. */
   const draftFailure = signal<ProjectFailure | undefined>(undefined);
   /** Why anything else on the page was refused: in the dialog that asked, or else under the header. */
   const failure = signal<ProjectFailure | undefined>(undefined);
-  const dirty = () => draft() !== saved();
+  const dirty = (): boolean => draft() !== saved();
   // What is not being written follows what is saved, as another change of it comes in.
   effect(() => {
-    if (!dirty()) draft.set(saved());
+    if (!dirty()) {
+      draft.set(saved());
+    }
   });
-  async function saveDescription() {
-    if (!dirty() || saving()) return;
+  async function saveDescription(): Promise<void> {
+    if (!dirty() || saving()) {
+      return;
+    }
     saving.set(true);
     draftFailure.set(undefined);
     try {
@@ -402,10 +433,12 @@ export function ProjectDetail(props: {
   /** The name as the dialog has it, until it is saved. */
   const renamed = signal("");
   const renaming = signal(false);
-  const nameValid = () =>
+  const nameValid = (): boolean =>
     renamed().trim() !== "" && renamed().trim() !== project().name;
-  async function rename() {
-    if (!nameValid() || renaming()) return;
+  async function rename(): Promise<void> {
+    if (!nameValid() || renaming()) {
+      return;
+    }
     renaming.set(true);
     failure.set(undefined);
     try {
@@ -420,13 +453,13 @@ export function ProjectDetail(props: {
       renaming.set(false);
     }
   }
-  const askRename = () => {
+  const askRename = (): void => {
     renamed.set(project().name);
     failure.set(undefined);
     dialog.set("rename");
   };
   const removing = signal(false);
-  async function archive(archived: boolean) {
+  async function archive(archived: boolean): Promise<void> {
     removing.set(true);
     failure.set(undefined);
     try {
@@ -436,7 +469,9 @@ export function ProjectDetail(props: {
       });
       dialog.set("");
       // Taken out of the list: back to it, where it is under what was put away.
-      if (archived) leave();
+      if (archived) {
+        leave();
+      }
     } catch (problem) {
       failure.set(projectFailure(problem));
     } finally {
@@ -444,10 +479,11 @@ export function ProjectDetail(props: {
     }
   }
   /** A failure no dialog asks about (a restoration): said under the header, until it is put away. */
-  const notice = () => (dialog() === "" ? failure() : undefined);
+  const notice = (): ProjectFailure | undefined =>
+    dialog() === "" ? failure() : undefined;
 
   /** Which of the page's parts is shown: the tab, when that tab is one this page has. */
-  const shown = () =>
+  const shown = (): "tasks" | "overview" | "groups" =>
     tab() === "tasks" && !features.tasks()
       ? withGroups()
         ? "groups"
@@ -455,7 +491,11 @@ export function ProjectDetail(props: {
       : tab() === "groups" && !withGroups()
         ? "overview"
         : tab();
-  const tabs = () => [
+  const tabs = (): (
+    | { value: "overview"; label: string; count?: undefined }
+    | { value: "tasks"; label: string; count: number }
+    | { value: "groups"; label: string; count: number }
+  )[] => [
     ...(railBeside()
       ? []
       : [{ value: "overview" as const, label: uiText("projectOverview") }]),
@@ -543,7 +583,7 @@ export function ProjectDetail(props: {
                   onChange={setLeader}
                   onCreateAgent={
                     props.onCreateAgent
-                      ? () =>
+                      ? (): void | undefined =>
                           props.onCreateAgent?.(project().machineId, (agent) =>
                             setLeader(agent.id),
                           )
@@ -1133,8 +1173,8 @@ function ProjectGroups(props: {
 }) {
   const c = colors();
   const host = useHost();
-  const leaderHost = () => hasLeader(host);
-  const direct = () => hasProjectChats(host);
+  const leaderHost = (): boolean => hasLeader(host);
+  const direct = (): boolean => hasProjectChats(host);
   const available = () =>
     projectContacts(host, props.project, props.groups).filter(
       (person) => !person.chat,
@@ -1248,7 +1288,7 @@ function StatusTile(props: {
   onPress: () => void;
 }) {
   const c = colors();
-  const empty = () => props.count === 0;
+  const empty = (): boolean => props.count === 0;
   return (
     <View
       role="button"

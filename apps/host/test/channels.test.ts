@@ -648,10 +648,13 @@ function until(ready: () => boolean): Promise<void> {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const look = (): void => {
-      if (ready()) resolve();
-      else if (Date.now() - started > 1000)
+      if (ready()) {
+        resolve();
+      } else if (Date.now() - started > 1000) {
         reject(new Error(messageOf("timed out")));
-      else setTimeout(look, 10);
+      } else {
+        setTimeout(look, 10);
+      }
     };
     look();
   });

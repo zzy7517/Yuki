@@ -224,13 +224,14 @@ function Fixture() {
         messages = [...messages.slice(2), message(41), message(42)];
         seed(questions);
       }
-      if (scenario === "far" && afterSeq)
+      if (scenario === "far" && afterSeq) {
         return {
           conversationId: "group",
           messages: Array.from({ length: 12 }, (_, i) => message(i + 11)),
           hasMore: true,
           hasNewer: true,
         } satisfies HistoryResult as T;
+      }
       return {
         conversationId: "group",
         messages: Array.from({ length: 10 }, (_, i) => message(i + 1)),

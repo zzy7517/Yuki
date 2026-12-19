@@ -377,7 +377,9 @@ export const COMPOSIO_AUTH_CONFIGS_URL =
 function composioOwnScheme(
   toolkit: Pick<ComposioToolkit, "managed" | "authSchemes">,
 ): "API_KEY" | "BEARER_TOKEN" | "DCR_OAUTH" | undefined {
-  if (toolkit.managed) return undefined;
+  if (toolkit.managed) {
+    return undefined;
+  }
   return (["API_KEY", "BEARER_TOKEN", "DCR_OAUTH"] as const).find((scheme) =>
     toolkit.authSchemes.includes(scheme),
   );

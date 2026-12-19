@@ -38,12 +38,15 @@ export async function sendDiscord(
   channel: ChannelRecord,
   outbound: Outbound,
 ): Promise<void> {
-  for (const piece of outbound.pieces)
+  for (const piece of outbound.pieces) {
     await post(channel, outbound.replyTo, {
       content: piece.body,
       ...reference(outbound.quoteId),
     });
-  if (outbound.files.length === 0) return;
+  }
+  if (outbound.files.length === 0) {
+    return;
+  }
   const form = new FormData();
   form.append(
     "payload_json",
@@ -85,14 +88,19 @@ export async function pullDiscord(
   channel: ChannelRecord,
   file: InboundFile,
 ): Promise<OutboundFile | undefined> {
-  if (!file.ref.startsWith("https://")) return undefined;
-  if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES)
+  if (!file.ref.startsWith("https://")) {
     return undefined;
+  }
+  if (file.size !== undefined && file.size > MAX_ATTACHMENT_BYTES) {
+    return undefined;
+  }
   const headers = { authorization: `Bot ${channel.token}` };
   const bytes =
     (await platformBytes(file.ref, {}, MAX_ATTACHMENT_BYTES)) ??
     (await platformBytes(file.ref, { headers }, MAX_ATTACHMENT_BYTES));
-  if (bytes === undefined) return undefined;
+  if (bytes === undefined) {
+    return undefined;
+  }
   return {
     name: file.name,
     contentType: file.contentType ?? "application/octet-stream",
@@ -147,34 +155,44 @@ async function connect(
     token,
   );
   const url = (gateway as { url?: unknown }).url;
-  if (typeof url !== "string")
+  if (typeof url !== "string") {
     throw new ChannelError("Discord did not give a gateway");
+  }
   const ws = new WebSocket(`${url}?v=10&encoding=json`);
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let sequence: number | null = null;
   const stop = (): void => {
-    if (heartbeat !== undefined) clearInterval(heartbeat);
+    if (heartbeat !== undefined) {
+      clearInterval(heartbeat);
+    }
     heartbeat = undefined;
     if (
       ws.readyState === WebSocket.OPEN ||
       ws.readyState === WebSocket.CONNECTING
-    )
+    ) {
       ws.close();
+    }
   };
   signal.addEventListener("abort", stop, { once: true });
   let ready = false;
   return new Promise((resolve, reject) => {
-    const fail = (error: Error) => {
+    const fail = (error: Error): void => {
       stop();
-      if (ready) die(error);
-      else reject(error);
+      if (ready) {
+        die(error);
+      } else {
+        reject(error);
+      }
     };
     ws.addEventListener("error", () =>
       fail(new ChannelError("Discord's gateway closed")),
     );
     ws.addEventListener("close", (event) => {
-      if (event.code === 4004) fail(new ChannelAuthError());
-      else fail(new ChannelError("Discord's gateway closed"));
+      if (event.code === 4004) {
+        fail(new ChannelAuthError());
+      } else {
+        fail(new ChannelError("Discord's gateway closed"));
+      }
     });
     ws.addEventListener("message", (event) => {
       let frame: { op?: number; t?: string; s?: number | null; d?: unknown };
@@ -183,14 +201,17 @@ async function connect(
       } catch {
         return;
       }
-      if (typeof frame.s === "number") sequence = frame.s;
+      if (typeof frame.s === "number") {
+        sequence = frame.s;
+      }
       if (frame.op === 10) {
         const interval = (frame.d as { heartbeat_interval?: unknown })
           ?.heartbeat_interval;
         if (typeof interval === "number") {
           heartbeat = setInterval(() => {
-            if (ws.readyState === WebSocket.OPEN)
+            if (ws.readyState === WebSocket.OPEN) {
               ws.send(JSON.stringify({ op: 1, d: sequence }));
+            }
           }, interval);
         }
         ws.send(
@@ -212,16 +233,20 @@ async function connect(
       if (frame.op === 0 && frame.t === "READY") {
         const account = (frame.d as { user?: { id?: unknown } } | null)?.user
           ?.id;
-        if (typeof account !== "string")
+        if (typeof account !== "string") {
           return fail(new ChannelError("Discord could not verify the bot"));
+        }
         ready = true;
         resolve({ account, close: stop });
         return;
       }
-      if (frame.op === 0) onFrame(frame);
+      if (frame.op === 0) {
+        onFrame(frame);
+      }
       // Invalid Session is transient: reconnect. A refused token is close code 4004.
-      if (frame.op === 9)
+      if (frame.op === 9) {
         fail(new ChannelError("Discord's session was invalidated"));
+      }
     });
   });
 }

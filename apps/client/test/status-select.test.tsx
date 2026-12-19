@@ -101,7 +101,9 @@ for (const [surface, width] of surfaces) {
     const app = await openOn(surface, width);
     await app.press(trigger);
     // Down focuses Backlog, then To do, In progress, In review; Return chooses it.
-    for (let step = 0; step < 4; step++) await app.keyboard.press("down");
+    for (let step = 0; step < 4; step++) {
+      await app.keyboard.press("down");
+    }
     await app.keyboard.press("enter");
     expect(app.texts()).toContain("Sent: tasks.update in_review");
     await app.press("text:Answer");

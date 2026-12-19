@@ -31,7 +31,7 @@ export function screenInsets(): () => Edges {
 }
 
 /** Whether the on-screen keyboard is up. */
-export const keyboardShown = () => keyboardFrame().height > 0;
+export const keyboardShown = (): boolean => keyboardFrame().height > 0;
 
 /**
  * The one place the app keeps clear of the screen's unsafe edges: a view
@@ -53,9 +53,9 @@ export function SafeArea(props: {
   contentStyle?: ViewStyle;
   testID?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const own = props.insets ? undefined : screenInsets();
-  const insets = () => (props.insets ?? own!)();
+  const insets = (): Edges => (props.insets ?? own!)();
   return (
     <View
       style={{

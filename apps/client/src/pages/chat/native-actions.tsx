@@ -18,7 +18,7 @@ type Action =
   | { kind: "fork"; messageId: string; title: string }
   | { kind: "sideQuestion" | "exportVoyage" };
 
-function title(action: Action["kind"]) {
+function title(action: Action["kind"]): string {
   return uiText(action === "fork" ? "branchChat" : action);
 }
 
@@ -32,10 +32,11 @@ export function SessionMenu(props: {
 }) {
   const host = useHost();
   const selected = signal<string>();
-  const composer = () => props.kind === "sideQuestion";
-  const label = () =>
+  const composer = (): boolean => props.kind === "sideQuestion";
+  const label = (): string =>
     composer() ? t("Add to chat", "添加到对话") : t("Chat actions", "对话操作");
-  const targets = () => props.members.filter((m) => !!m.sessionId);
+  const targets = (): MemberView[] =>
+    props.members.filter((m): boolean => !!m.sessionId);
   return (
     <>
       <ActionMenu
@@ -154,10 +155,12 @@ function SessionDialog(props: {
       .catch((cause) => error.set(problemText(cause)))
       .finally(() => working.set(false));
   }
-  const locked = () =>
+  const locked = (): boolean =>
     working() || unavailable() || (!exporting && !value().trim());
-  async function submit() {
-    if (locked()) return;
+  async function submit(): Promise<void> {
+    if (locked()) {
+      return;
+    }
     working.set(true);
     error.set("");
     try {

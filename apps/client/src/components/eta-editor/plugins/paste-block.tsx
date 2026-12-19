@@ -13,9 +13,11 @@ import { oneStep } from "../step";
 import { standIn, swapInline } from "../view-source";
 
 /** Puts the folded paste back as its text, in its place: one undoable change. */
-function unfold(props: RichNodeViewProps) {
+function unfold(props: RichNodeViewProps): void {
   const pos = props.getPos();
-  if (pos == null) return;
+  if (pos == null) {
+    return;
+  }
   props.editor.run(
     oneStep(
       insertContentAt(
@@ -28,7 +30,7 @@ function unfold(props: RichNodeViewProps) {
 }
 
 function PasteView(props: RichNodeViewProps) {
-  const lines = () => lineCount(String(props.node.attrs.text));
+  const lines = (): number => lineCount(String(props.node.attrs.text));
   return (
     <Chip
       icon="lines"
@@ -133,7 +135,9 @@ export function pasteBlock(): TextPlugin {
         }),
       ],
       paste(action, editor) {
-        if (action.kind !== "block") return false;
+        if (action.kind !== "block") {
+          return false;
+        }
         editor.session.run(
           oneStep(
             insertContent({

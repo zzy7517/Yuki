@@ -185,7 +185,9 @@ export async function obtainNode(
       ),
     );
     child.once("close", (code) => {
-      if (code === 0) return resolve();
+      if (code === 0) {
+        return resolve();
+      }
       const detail = lastLines(said);
       reject(
         new NodeFailure(
@@ -228,7 +230,9 @@ export function nodeOk(version: string): boolean {
 /** Whether a glibc version (`2.31`) is late enough for the official builds. */
 export function glibcOk(version: string): boolean {
   const read = /^(\d+)\.(\d+)$/.exec(version.trim());
-  if (read === null) return false;
+  if (read === null) {
+    return false;
+  }
   const [major, minor] = MIN_GLIBC.split(".").map(Number) as [number, number];
   return (
     Number(read[1]) > major ||
@@ -242,8 +246,14 @@ export function targetOf(
   arch: string,
   libc: string | null,
 ): NodeTarget | null {
-  if (platform !== "linux" || libc !== "glibc") return null;
-  if (arch === "x64" || arch === "x86_64") return "linux-x64";
-  if (arch === "arm64" || arch === "aarch64") return "linux-arm64";
+  if (platform !== "linux" || libc !== "glibc") {
+    return null;
+  }
+  if (arch === "x64" || arch === "x86_64") {
+    return "linux-x64";
+  }
+  if (arch === "arm64" || arch === "aarch64") {
+    return "linux-arm64";
+  }
   return null;
 }

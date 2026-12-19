@@ -133,10 +133,12 @@ function Fixture() {
         ],
       };
     }
-    if (action === "resync" && session === "s-fay")
+    if (action === "resync" && session === "s-fay") {
       return new Promise(() => {});
-    if (action === "resync" && session === "s-dana")
+    }
+    if (action === "resync" && session === "s-dana") {
       throw new Error("no such session: s-dana");
+    }
     return undefined;
   }) as typeof host.call;
   const layout = (): Layout =>

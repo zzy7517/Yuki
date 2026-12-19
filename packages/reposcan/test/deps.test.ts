@@ -78,8 +78,9 @@ beforeEach(() => {
 
 afterEach(() => {
   process.env.PATH = savedPath;
-  for (const dir of dirs.splice(0))
+  for (const dir of dirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const warnings: string[] = [];

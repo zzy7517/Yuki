@@ -41,16 +41,16 @@ export function MachineDetail(props: {
   const c = colors();
   const fingerprint = signal("");
   const removing = signal(false);
-  const pending = () => props.item.status === "pending";
-  const candidates = () =>
+  const pending = (): boolean => props.item.status === "pending";
+  const candidates = (): BoardTaskView[] =>
     host.tasks().filter((item) => item.status === "in_progress");
-  const statusTone = () =>
+  const statusTone = (): "green" | "warning" | "muted" =>
     props.item.status === "online" ? "green" : pending() ? "warning" : "muted";
-  const statusLabel = () =>
+  const statusLabel = (): string =>
     props.item.status === "online"
       ? uiText("machineOnline")
       : machineStatus(props.item);
-  const active = () =>
+  const active = (): BoardTaskView[] =>
     candidates().filter((item) =>
       host
         .section<BoardTaskDetail>(`tasks.${item.id}`, "task")
@@ -60,7 +60,7 @@ export function MachineDetail(props: {
         ),
     );
   /** "#12 · Bo · 8m": the task, who runs it here, and for how long. */
-  const runMeta = (task: BoardTaskView) => {
+  const runMeta = (task: BoardTaskView): string => {
     const run = host
       .section<BoardTaskDetail>(`tasks.${task.id}`, "task")
       ?.runs.filter(
@@ -294,14 +294,20 @@ export function MachineDetail(props: {
   );
 }
 
-export function machineSystem(os: string | null) {
-  if (os === "darwin") return "macOS";
-  if (os === "linux") return "Linux";
-  if (os === "win32" || os === "windows") return "Windows";
+export function machineSystem(os: string | null): string | null {
+  if (os === "darwin") {
+    return "macOS";
+  }
+  if (os === "linux") {
+    return "Linux";
+  }
+  if (os === "win32" || os === "windows") {
+    return "Windows";
+  }
   return os;
 }
 
-function MachineTaskSubscription(props: { id: string }) {
+function MachineTaskSubscription(props: { id: string }): null {
   follow(() => `tasks.${props.id}`);
   return null;
 }

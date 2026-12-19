@@ -4,10 +4,14 @@
 export function createHost() {
   return {
     call(name, automaticId) {
-      if (name !== "reloadAfterUpgrade") throw new Error("Unknown page action");
+      if (name !== "reloadAfterUpgrade") {
+        throw new Error("Unknown page action");
+      }
       if (typeof automaticId === "string") {
         const key = "yuki.lastUpgradeReload";
-        if (sessionStorage.getItem(key) === automaticId) return false;
+        if (sessionStorage.getItem(key) === automaticId) {
+          return false;
+        }
         sessionStorage.setItem(key, automaticId);
       }
       window.location.reload();

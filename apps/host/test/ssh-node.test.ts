@@ -106,7 +106,9 @@ exit ${options.gives === "nothing" ? 23 : 0}
 
 /** What the asking came to: the failure it threw, or the error itself when it is not one. */
 const failureOf = (error: unknown): NodeFailure => {
-  if (!(error instanceof NodeFailure)) throw error;
+  if (!(error instanceof NodeFailure)) {
+    throw error;
+  }
   return error;
 };
 const ask = (...args: Parameters<typeof obtainNode>) =>
@@ -132,13 +134,14 @@ describe("the Node the host brings", () => {
     expect(Number(/^(\d+)/.exec(NODE_VERSION)?.[1])).toBeGreaterThanOrEqual(
       MIN_NODE,
     );
-    for (const target of ["linux-x64", "linux-arm64"] as const)
+    for (const target of ["linux-x64", "linux-arm64"] as const) {
       for (const kind of ["tar.gz", "tar.xz"] as const) {
         expect(NODE_BUILDS[target][kind].file).toBe(
           `node-v${NODE_VERSION}-${target}.${kind}`,
         );
         expect(NODE_BUILDS[target][kind].sha256).toMatch(/^[0-9a-f]{64}$/);
       }
+    }
   });
 
   it("is fetched into a directory that is not there yet, made by the host, and kept checked", async () => {

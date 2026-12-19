@@ -204,7 +204,9 @@ const refOf = (task: GraphTask): TaskRefView => ({
 const waitingOnOf = (graph: TaskGraph, id: string): TaskWaitView[] =>
   graph.heldBy(id).flatMap((edge) => {
     const state = graph.stateOf(edge);
-    if (state === "resolved") return [];
+    if (state === "resolved") {
+      return [];
+    }
     const owner = graph.task(edge.taskId)!;
     return [
       {
@@ -221,7 +223,9 @@ const subtasksOf = (
   id: string,
 ): { total: number; done: number } | null => {
   const children = graph.childrenOf(id);
-  if (children.length === 0) return null;
+  if (children.length === 0) {
+    return null;
+  }
   const live = children.filter((child) => child.status !== "cancelled");
   return {
     total: live.length,
@@ -358,8 +362,12 @@ export class TaskBoard {
       if (this.#deps.usageBrief !== undefined && options.usage !== false) {
         const own = this.#deps.usageBrief(task.id, false);
         const withSub = this.#deps.usageBrief(task.id, true);
-        if (own !== null) view.usage = own;
-        if (withSub !== null) view.usageWithSubtasks = withSub;
+        if (own !== null) {
+          view.usage = own;
+        }
+        if (withSub !== null) {
+          view.usageWithSubtasks = withSub;
+        }
       }
       return view;
     });
@@ -387,10 +395,13 @@ export class TaskBoard {
       directoryId !== null &&
       directoryId === task.workspaces[0]?.directoryId &&
       task.baseBranch !== null
-    )
+    ) {
       return { base: this.#branchNow(task.baseBranch) };
+    }
     const derived = this.graph().derivedBase(task.id, directoryId);
-    if (derived.kind !== "branch") return { base: null };
+    if (derived.kind !== "branch") {
+      return { base: null };
+    }
     return {
       base: derived.branch,
       why: `it starts at ${derived.branch}, the branch of ${nameOf(derived.task)}, the one task it depends on, which is not done`,
@@ -452,14 +463,15 @@ export class TaskBoard {
       parent !== undefined &&
       parent.projectId !== null &&
       parent.workspaces.length > 0
-    )
+    ) {
       return {
         projectId: parent.projectId,
         directoryIds: parent.workspaces.map((one) => one.directoryId),
       };
+    }
     if (input.projectId !== undefined) {
       const project = this.#deps.projects.get(input.projectId);
-      if (project === undefined)
+      if (project === undefined) {
         throw new Refusal(
           "unknown_project",
           `no project is ${input.projectId}`,
@@ -467,24 +479,27 @@ export class TaskBoard {
             id: input.projectId,
           },
         );
+      }
       const asked = [...new Set(input.directoryIds ?? [])];
       if (asked.length === 0) {
         const first = project.directories[0];
-        if (first === undefined)
+        if (first === undefined) {
           throw new Refusal(
             "project_has_no_directory",
             `${project.name} works in no directory: add one to the project before working in it.`,
             { projectId: project.id },
           );
+        }
         return { projectId: project.id, directoryIds: [first.id] };
       }
-      for (const id of asked)
+      for (const id of asked) {
         if (!project.directories.some((one) => one.id === id))
           throw new Refusal(
             "directory_not_in_project",
             `${id} is not one of ${project.name}'s directories: a task works in the directories of its project.`,
             { projectId: project.id, directoryId: id },
           );
+      }
       return { projectId: project.id, directoryIds: asked };
     }
     const conversationId =
@@ -499,15 +514,17 @@ export class TaskBoard {
     if (conversation !== undefined) {
       const bound = conversation.directoryIds;
       const asked = [...new Set(input.directoryIds ?? [])];
-      if (asked.length === 0)
+      if (asked.length === 0) {
         return { projectId: conversation.projectId, directoryIds: [...bound] };
-      for (const id of asked)
+      }
+      for (const id of asked) {
         if (!bound.includes(id))
           throw new Refusal(
             "directory_not_in_conversation",
             `this chat does not work in ${id}: a task works in the directories of its chat.`,
             { conversationId: conversation.id, directoryId: id },
           );
+      }
       return { projectId: conversation.projectId, directoryIds: asked };
     }
     throw new Error(
@@ -555,14 +572,18 @@ export class TaskBoard {
     },
     actor: TaskActor,
   ): BoardTaskDetail[] {
-    if (actor.kind !== "user")
+    if (actor.kind !== "user") {
       throw new Error(
         "only the user makes tasks this way; an agent drafts one for the user to confirm",
       );
-    if (input.tasks.length === 0) throw new Error("nothing to make");
+    }
+    if (input.tasks.length === 0) {
+      throw new Error("nothing to make");
+    }
     const { status } = this.#fieldsOf({ status: input.status ?? "todo" });
-    if (status !== "todo" && status !== "backlog")
+    if (status !== "todo" && status !== "backlog") {
       throw new Error(`a new task starts in todo or backlog, not ${status}`);
+    }
     const parent =
       input.parent === undefined || input.parent.trim() === ""
         ? undefined
@@ -583,25 +604,28 @@ export class TaskBoard {
     // Everything named is checked before anything is written.
     const planned = input.tasks.map((entry, index) => {
       const { title, description } = this.#fieldsOf(entry);
-      if (title === undefined)
+      if (title === undefined) {
         throw new Error(`task ${index + 1} needs a title`);
+      }
       const assigneeAgent = resolveAssignee(
         entry.assignee,
         this.#deps.agents,
         scope,
       );
-      if (assigneeAgent === undefined)
+      if (assigneeAgent === undefined) {
         throw new Error(`task ${index + 1} needs an executor`);
+      }
       // Whoever works in a project is to run on its machine: asked of the project it works in.
       this.#deps.executorFits?.(assigneeAgent, projectId);
       for (const at of [
         ...(entry.after ?? []),
         ...(entry.under === undefined ? [] : [entry.under]),
-      ])
+      ]) {
         if (!Number.isInteger(at) || at < 0 || at >= index)
           throw new Error(
             `task ${index + 1} can only point at a task before it in the batch, not ${at + 1}`,
           );
+      }
       return {
         title,
         description,
@@ -647,30 +671,45 @@ export class TaskBoard {
         const id = rows[index]!.id;
         const above =
           entry.under === undefined ? parent?.id : rows[entry.under]!.id;
-        if (above !== undefined) this.#setParent(id, above, actor);
+        if (above !== undefined) {
+          this.#setParent(id, above, actor);
+        }
       });
       planned.forEach((entry, index) => {
         const id = rows[index]!.id;
-        for (const edge of entry.dependsOn)
+        for (const edge of entry.dependsOn) {
           this.#addEdge(id, edge.taskId, edge.requireDone, actor);
-        for (const at of entry.after)
+        }
+        for (const at of entry.after) {
           this.#addEdge(id, rows[at]!.id, false, actor);
+        }
       });
       // A task of the batch with subtasks of its own takes their status, in this same write, and
       // so does the parent the batch went under.
-      for (const index of parents) this.#deriveIn(rows[index]!.id);
-      if (parent !== undefined) this.#deriveIn(parent.id);
+      for (const index of parents) {
+        this.#deriveIn(rows[index]!.id);
+      }
+      if (parent !== undefined) {
+        this.#deriveIn(parent.id);
+      }
       return rows;
     });
     // The new tasks first, so each has its page before anything is said of it; then every task
     // whose page reads one of them: the parent they went under, above all.
-    for (const task of made) this.#announce(task.id, "created");
-    for (const task of made) this.#tellReadersOf(task.id);
-    if (parent !== undefined) this.#adopted(parent.id);
+    for (const task of made) {
+      this.#announce(task.id, "created");
+    }
+    for (const task of made) {
+      this.#tellReadersOf(task.id);
+    }
+    if (parent !== undefined) {
+      this.#adopted(parent.id);
+    }
     // Leaves start; a parent does not.
-    for (const [index, task] of made.entries())
+    for (const [index, task] of made.entries()) {
       if (!parents.has(index) && workable(task.status))
         this.#runs?.start(task.id);
+    }
     this.#graphChanged();
     return made.map((task) => this.#detailOf(this.#existing(task.id)));
   }
@@ -693,13 +732,14 @@ export class TaskBoard {
       graph.derivesStatus(id) &&
       fields.status !== "cancelled" &&
       before.status !== "cancelled"
-    )
+    ) {
       throw new Error(
         `#${before.number} takes its status from its subtasks (${graph
           .childrenOf(id)
           .map((child) => `#${child.number}`)
           .join(", ")}); change theirs instead, or cancel it with all of them`,
       );
+    }
     // Cancelling a parent cancels the work under it that is not finished: it is the user saying the
     // whole of it is off.
     const cancelled =
@@ -714,8 +754,9 @@ export class TaskBoard {
       id,
       "changed",
       () => {
-        for (const below of cancelled)
+        for (const below of cancelled) {
           this.#deps.tasks.update(below.id, { status: "cancelled" }, actor);
+        }
         // Description files are claimed (or kept) in this write, as a comment's are.
         if (
           fields.description !== undefined &&
@@ -731,8 +772,9 @@ export class TaskBoard {
         if (
           updated &&
           (fields.description !== undefined || fields.title !== undefined)
-        )
+        ) {
           this.#deps.chats.updateRequest(updated);
+        }
       },
       [before.parentId],
     );
@@ -752,14 +794,17 @@ export class TaskBoard {
       if (after.status === "done" || after.status === "cancelled") {
         this.#runs?.stop(id, `The task is ${after.status}.`);
         this.#runs?.release(after);
-        if (after.status === "done") this.#deps.onCompleted?.(after);
+        if (after.status === "done") {
+          this.#deps.onCompleted?.(after);
+        }
       } else if (
         workable(after.status) &&
         !workable(before.status) &&
         this.#deps.runs.ofTask(id).length === 0 &&
         !graph.derivesStatus(id)
-      )
+      ) {
         this.#runs?.start(id);
+      }
       // What waits for this task reads it again (above), and may start, block or unblock.
       this.#graphChanged();
     }
@@ -799,13 +844,15 @@ export class TaskBoard {
     let removed = false;
     this.#commit(task.id, "changed", () => {
       removed = this.#deps.tasks.removeDependency(task.id, target.id);
-      if (removed)
+      if (removed) {
         this.#deps.tasks.record(task.id, "dependency", actor, {
           data: { action: "removed", ...this.#refOf(target) },
         });
+      }
     });
-    if (!removed)
+    if (!removed) {
       throw new Error(`#${task.number} does not wait for #${target.number}`);
+    }
     this.#announce(target.id, "changed");
     // A task the system blocked on what was removed may start again.
     this.#graphChanged();
@@ -826,7 +873,9 @@ export class TaskBoard {
     const next =
       parent === null || parent.trim() === "" ? null : this.#named(parent);
     const before = task.parentId;
-    if ((next?.id ?? null) === before) return this.#detailOf(task);
+    if ((next?.id ?? null) === before) {
+      return this.#detailOf(task);
+    }
     // Both parents take their status again in the same write.
     this.#commit(
       task.id,
@@ -836,10 +885,13 @@ export class TaskBoard {
       },
       [next?.id ?? null, before],
     );
-    for (const other of [before, next?.id ?? null])
+    for (const other of [before, next?.id ?? null]) {
       if (other !== null) this.#announce(other, "changed");
+    }
     // The new parent may have just become a plan.
-    if (next !== null) this.#adopted(next.id);
+    if (next !== null) {
+      this.#adopted(next.id);
+    }
     this.#graphChanged();
     return this.#detailOf(this.#existing(task.id));
   }
@@ -864,7 +916,9 @@ export class TaskBoard {
       data?: Record<string, unknown>;
     } = {},
   ): Promise<void> {
-    if (!text.trim()) throw new Error("a comment needs some text");
+    if (!text.trim()) {
+      throw new Error("a comment needs some text");
+    }
     const message = this.recordMessage(id, actor, () =>
       this.#deps.chats.append(
         id,
@@ -874,8 +928,9 @@ export class TaskBoard {
         options.data,
       ),
     );
-    if (options.deliver !== false && message.data.delivery !== "record")
+    if (options.deliver !== false && message.data.delivery !== "record") {
       await this.#runs?.receive(id, message, options.wake !== false);
+    }
   }
 
   recordMessage(
@@ -912,32 +967,36 @@ export class TaskBoard {
    */
   remove(id: string): void {
     const task = this.#existing(id);
-    if (this.#runs?.active(id) === true)
+    if (this.#runs?.active(id) === true) {
       throw new Error("a run is working on this task; stop it before deleting");
+    }
     const graph = this.graph();
     const waiting = graph.dependentsOf(id).map((edge) => edge.taskId);
     const awaited = graph.dependenciesOf(id).map((edge) => edge.dependsOnId);
     const children = graph.childrenOf(id);
     this.#write(() => {
       // Its subtasks stay, with no parent: they say so, and so does the parent it was under.
-      for (const child of children)
+      for (const child of children) {
         this.#commit(child.id, "changed", () => {
           this.#deps.tasks.record(child.id, "parent", SYSTEM, {
             data: { from: this.#refOf(task), to: null, deleted: true },
           });
         });
-      if (task.parentId !== null)
+      }
+      if (task.parentId !== null) {
         this.#commit(task.parentId, "changed", () => {
           this.#deps.tasks.record(task.parentId!, "subtask", SYSTEM, {
             data: { action: "deleted", ...this.#refOf(task) },
           });
         });
-      for (const dependent of waiting)
+      }
+      for (const dependent of waiting) {
         this.#commit(dependent, "changed", () => {
           this.#deps.tasks.record(dependent, "dependency", SYSTEM, {
             data: { action: "deleted", ...this.#refOf(task) },
           });
         });
+      }
       this.#commit(
         id,
         "removed",
@@ -947,7 +1006,9 @@ export class TaskBoard {
         [task.parentId],
       );
     });
-    for (const other of awaited) this.#announce(other, "changed");
+    for (const other of awaited) {
+      this.#announce(other, "changed");
+    }
     this.#graphChanged();
     this.#runs?.release(task);
   }
@@ -962,23 +1023,29 @@ export class TaskBoard {
    */
   blockOnCancelled(taskId: string): void {
     const task = this.#deps.tasks.get(taskId);
-    if (task === undefined) return;
+    if (task === undefined) {
+      return;
+    }
     const gate = this.graph().gate(taskId);
-    if (gate.state !== "broken") return;
+    if (gate.state !== "broken") {
+      return;
+    }
     this.#commit(
       taskId,
       "changed",
       () => {
-        for (const cancelled of gate.cancelled)
+        for (const cancelled of gate.cancelled) {
           this.#deps.tasks.record(taskId, "dependency", SYSTEM, {
             data: { action: "blocked", ...this.#refOf(cancelled) },
           });
-        if (task.status !== "blocked")
+        }
+        if (task.status !== "blocked") {
           this.#deps.tasks.update(
             taskId,
             { status: "blocked", statusReason: DEPENDENCY_CANCELLED },
             SYSTEM,
           );
+        }
       },
       [task.parentId],
     );
@@ -1001,9 +1068,13 @@ export class TaskBoard {
       actor?: TaskActor | undefined;
     },
   ): void {
-    if (this.#deps.tasks.get(taskId) === undefined) return;
+    if (this.#deps.tasks.get(taskId) === undefined) {
+      return;
+    }
     this.#commit(taskId, "changed", () => {
-      if (event === undefined) return;
+      if (event === undefined) {
+        return;
+      }
       const activity = this.#deps.tasks.record(
         taskId,
         event.kind,
@@ -1014,7 +1085,9 @@ export class TaskBoard {
           ...(event.data === undefined ? {} : { data: event.data }),
         },
       );
-      if (activity) this.#deps.chats.runEvent(taskId, activity);
+      if (activity) {
+        this.#deps.chats.runEvent(taskId, activity);
+      }
     });
   }
 
@@ -1045,12 +1118,15 @@ export class TaskBoard {
   ): BoardTaskDetail {
     const task = this.#existing(id);
     const tree = this.#archivable(task);
-    if (tree.length === 0) return this.#detailOf(task);
+    if (tree.length === 0) {
+      return this.#detailOf(task);
+    }
     const running = tree.filter((t) => this.#deps.runs.openOf(t.id).length > 0);
-    if (running.length > 0 && options.stopRuns !== true)
+    if (running.length > 0 && options.stopRuns !== true) {
       throw new Error(
         `${running.map((t) => `#${t.number}`).join(", ")} ${running.length === 1 ? "has a run" : "have runs"} that has not ended; archiving stops ${running.length === 1 ? "it" : "them"} (stopRuns)`,
       );
+    }
     const stopped = new Map<string, string[]>();
     for (const t of running) {
       stopped.set(
@@ -1062,7 +1138,7 @@ export class TaskBoard {
     const by =
       actor.kind === "agent" && actor.agentId !== null ? actor.agentId : "user";
     this.#write(() => {
-      for (const t of tree)
+      for (const t of tree) {
         this.#commit(t.id, "changed", () => {
           this.#deps.tasks.archive(t.id, by, actor, {
             reason: "manual",
@@ -1073,8 +1149,11 @@ export class TaskBoard {
             ...(t.id === task.id ? {} : { with: this.#refOf(task) }),
           });
         });
+      }
     });
-    for (const t of tree) this.#runs?.release(this.#existing(t.id));
+    for (const t of tree) {
+      this.#runs?.release(this.#existing(t.id));
+    }
     return this.#detailOf(this.#existing(task.id));
   }
 
@@ -1104,7 +1183,7 @@ export class TaskBoard {
     const roots = ids.map((id) => this.#named(id));
     const graph = this.graph();
     this.#write(() => {
-      for (const root of roots)
+      for (const root of roots) {
         for (const t of [
           root,
           ...graph.descendantsOf(root.id).map((d) => this.#existing(d.id)),
@@ -1118,6 +1197,7 @@ export class TaskBoard {
             });
           });
         }
+      }
     });
     return roots.map((root) => this.#detailOf(this.#existing(root.id)));
   }
@@ -1140,7 +1220,9 @@ export class TaskBoard {
     const ready = new Map<string, boolean>();
     const readyOf = (task: TaskRecord): boolean => {
       const known = ready.get(task.id);
-      if (known !== undefined) return known;
+      if (known !== undefined) {
+        return known;
+      }
       ready.set(task.id, false);
       const answer =
         isArchived(task) ||
@@ -1154,14 +1236,17 @@ export class TaskBoard {
       return answer;
     };
     const chosen = tasks.filter((task) => !isArchived(task) && readyOf(task));
-    if (chosen.length === 0) return [];
+    if (chosen.length === 0) {
+      return [];
+    }
     // The top of each tree that goes, so a subtask can say which one it went with.
     const topOf = (task: TaskRecord): TaskRecord => {
       let at = task;
       while (at.parentId !== null) {
         const parent = byId.get(at.parentId);
-        if (parent === undefined || isArchived(parent) || !readyOf(parent))
+        if (parent === undefined || isArchived(parent) || !readyOf(parent)) {
           break;
+        }
         at = parent;
       }
       return at;
@@ -1184,7 +1269,9 @@ export class TaskBoard {
         });
       }
     });
-    for (const task of chosen) this.#runs?.release(task);
+    for (const task of chosen) {
+      this.#runs?.release(task);
+    }
     return chosen.map((task) => task.id);
   }
 
@@ -1199,7 +1286,7 @@ export class TaskBoard {
     const moved = this.#write(() => {
       const out: Moved[] = [];
       let graph = this.graph();
-      const depth = (id: string) => graph.ancestorsOf(id).length;
+      const depth = (id: string): number => graph.ancestorsOf(id).length;
       const parents = this.#deps.tasks
         .list()
         .filter((task) => graph.derivesStatus(task.id))
@@ -1207,9 +1294,13 @@ export class TaskBoard {
         .sort((a, b) => depth(b) - depth(a));
       for (const id of parents) {
         const task = this.#deps.tasks.get(id);
-        if (task === undefined || task.status === "cancelled") continue;
+        if (task === undefined || task.status === "cancelled") {
+          continue;
+        }
         const derived = graph.derive(id);
-        if (derived === undefined || derived.status === task.status) continue;
+        if (derived === undefined || derived.status === task.status) {
+          continue;
+        }
         this.#deps.tasks.update(
           id,
           { status: derived.status, statusReason: RECOMPUTED },
@@ -1220,7 +1311,9 @@ export class TaskBoard {
       }
       return out;
     });
-    for (const { id } of moved) this.#tellOf(id, "changed");
+    for (const { id } of moved) {
+      this.#tellOf(id, "changed");
+    }
     this.#derived(moved);
     return moved.map((entry) => entry.id);
   }
@@ -1238,7 +1331,9 @@ export class TaskBoard {
   #branchNow(base: string): string {
     const number = taskNumberIn(base);
     const named = number === undefined ? undefined : this.find(String(number));
-    if (number === undefined || named === undefined) return base;
+    if (number === undefined || named === undefined) {
+      return base;
+    }
     return branchKnown({ number, branch: named.worktreeBranch });
   }
 
@@ -1251,21 +1346,27 @@ export class TaskBoard {
    */
   #baseOf(base: string): string | null {
     const trimmed = base.trim();
-    if (trimmed === "") return null;
+    if (trimmed === "") {
+      return null;
+    }
     const mentioned = /^#?(\d+)$/.exec(trimmed);
-    if (mentioned !== null)
+    if (mentioned !== null) {
       return this.#branchNow(branchOf(Number(mentioned[1])));
-    if (trimmed.startsWith("-"))
+    }
+    if (trimmed.startsWith("-")) {
       throw new Error(
         "a base is a branch, a commit or a task's number (#N), not an option of git",
       );
+    }
     return trimmed;
   }
 
   /** A task another one names: by `#N` or id. */
   #named(idOrNumber: string): TaskRecord {
     const task = this.#deps.tasks.find(idOrNumber.trim());
-    if (task === undefined) throw new Error(`no such task: ${idOrNumber}`);
+    if (task === undefined) {
+      throw new Error(`no such task: ${idOrNumber}`);
+    }
     return task;
   }
 
@@ -1292,10 +1393,11 @@ export class TaskBoard {
     const graph = this.graph();
     for (const id of found.keys()) {
       const task = graph.task(id)!;
-      if (task.status === "cancelled")
+      if (task.status === "cancelled") {
         throw new Error(
           `${nameOf(task)} is cancelled, so nothing can wait for it`,
         );
+      }
     }
     return [...found].map(([taskId, requireDone]) => ({ taskId, requireDone }));
   }
@@ -1317,7 +1419,9 @@ export class TaskBoard {
       dependsOnId,
       requireDone,
     );
-    if (before !== undefined && before.requireDone === requireDone) return;
+    if (before !== undefined && before.requireDone === requireDone) {
+      return;
+    }
     this.#deps.tasks.record(taskId, "dependency", actor, {
       data: {
         action: before === undefined ? "added" : "required",
@@ -1334,7 +1438,9 @@ export class TaskBoard {
   #setParent(taskId: string, parentId: string | null, actor: TaskActor): void {
     const graph = this.graph();
     const task = graph.task(taskId)!;
-    if (parentId !== null) graph.checkParent(taskId, parentId);
+    if (parentId !== null) {
+      graph.checkParent(taskId, parentId);
+    }
     const from = task.parentId === null ? undefined : graph.task(task.parentId);
     const to = parentId === null ? undefined : graph.task(parentId);
     this.#deps.tasks.setParent(taskId, parentId);
@@ -1344,14 +1450,16 @@ export class TaskBoard {
         to: to === undefined ? null : this.#refOf(to),
       },
     });
-    if (from !== undefined)
+    if (from !== undefined) {
       this.#deps.tasks.record(from.id, "subtask", actor, {
         data: { action: "removed", ...this.#refOf(task) },
       });
-    if (to !== undefined)
+    }
+    if (to !== undefined) {
       this.#deps.tasks.record(to.id, "subtask", actor, {
         data: { action: "added", ...this.#refOf(task) },
       });
+    }
   }
 
   /**
@@ -1370,13 +1478,18 @@ export class TaskBoard {
     let at = id;
     while (at !== null) {
       const task = this.#deps.tasks.get(at);
-      if (task === undefined || task.status === "cancelled") break;
+      if (task === undefined || task.status === "cancelled") {
+        break;
+      }
       const derived = this.graph().derive(at);
-      if (derived === undefined || derived.status === task.status) break;
-      if (derived.reason === "all_cancelled")
+      if (derived === undefined || derived.status === task.status) {
+        break;
+      }
+      if (derived.reason === "all_cancelled") {
         this.#deps.tasks.record(task.id, "subtask", SYSTEM, {
           data: { action: "all_cancelled" },
         });
+      }
       this.#deps.tasks.update(
         task.id,
         { status: derived.status, statusReason: derived.reason },
@@ -1396,18 +1509,23 @@ export class TaskBoard {
    * was not finished by hand (as in eta).
    */
   #derived(moved: readonly Moved[]): void {
-    for (const { id, status } of moved)
+    for (const { id, status } of moved) {
       if (status === "done") {
         this.#runs?.stop(id, "The task is done: all of its subtasks are.");
         const doneTask = this.#deps.tasks.get(id);
         if (doneTask !== undefined) this.#deps.onCompleted?.(doneTask);
       }
-    if (moved.length > 0) this.#graphChanged();
+    }
+    if (moved.length > 0) {
+      this.#graphChanged();
+    }
   }
 
   /** A queued executor of a newly formed plan yields to its children. */
   #adopted(parentId: string): void {
-    if (!this.isPlan(parentId)) return;
+    if (!this.isPlan(parentId)) {
+      return;
+    }
     // No words of its own: the `subtask` entry next to it says why, in the reader's language.
     this.#runs?.withdraw(parentId, "executor");
   }
@@ -1425,15 +1543,25 @@ export class TaskBoard {
    * task someone else blocked (the user, its executor) stays blocked: that is theirs to undo.
    */
   #settle(): void {
-    if (this.#settling) return;
+    if (this.#settling) {
+      return;
+    }
     this.#settling = true;
     try {
       for (const task of this.#deps.tasks.list()) {
-        if (task.status !== "blocked") continue;
+        if (task.status !== "blocked") {
+          continue;
+        }
         const last = this.#deps.tasks.lastStatusEntry(task.id);
-        if (last === undefined) continue;
-        if (statusEntry(last.data)?.reason !== DEPENDENCY_CANCELLED) continue;
-        if (this.graph().gate(task.id).state === "broken") continue;
+        if (last === undefined) {
+          continue;
+        }
+        if (statusEntry(last.data)?.reason !== DEPENDENCY_CANCELLED) {
+          continue;
+        }
+        if (this.graph().gate(task.id).state === "broken") {
+          continue;
+        }
         this.#commit(
           task.id,
           "changed",
@@ -1471,9 +1599,12 @@ export class TaskBoard {
       return out;
     } finally {
       this.#writing -= 1;
-      if (!kept) this.#news.length = queued;
-      if (this.#writing === 0)
+      if (!kept) {
+        this.#news.length = queued;
+      }
+      if (this.#writing === 0) {
         for (const change of this.#news.splice(0)) this.#tell(change);
+      }
     }
   }
 
@@ -1511,7 +1642,9 @@ export class TaskBoard {
 
   /** The news of a change to every task whose page reads `id`. */
   #tellReadersOf(id: string): void {
-    for (const other of this.#readersOf(id)) this.#announce(other, "changed");
+    for (const other of this.#readersOf(id)) {
+      this.#announce(other, "changed");
+    }
   }
 
   /**
@@ -1523,14 +1656,21 @@ export class TaskBoard {
   #readersOf(id: string): string[] {
     const graph = this.graph();
     const readers = new Set<string>();
-    for (const above of graph.ancestorsOf(id)) readers.add(above.id);
-    for (const below of graph.descendantsOf(id)) readers.add(below.id);
+    for (const above of graph.ancestorsOf(id)) {
+      readers.add(above.id);
+    }
+    for (const below of graph.descendantsOf(id)) {
+      readers.add(below.id);
+    }
     for (const edge of graph.dependentsOf(id)) {
       readers.add(edge.taskId);
-      for (const below of graph.descendantsOf(edge.taskId))
+      for (const below of graph.descendantsOf(edge.taskId)) {
         readers.add(below.id);
+      }
     }
-    for (const edge of graph.dependenciesOf(id)) readers.add(edge.dependsOnId);
+    for (const edge of graph.dependenciesOf(id)) {
+      readers.add(edge.dependsOnId);
+    }
     readers.delete(id);
     return [...readers];
   }
@@ -1538,12 +1678,17 @@ export class TaskBoard {
   /** The news of a change: now, or when the write going on around it is in. */
   #announce(taskId: string, kind: BoardChange["kind"]): void {
     const change = { taskId, kind };
-    if (this.#writing > 0) this.#news.push(change);
-    else this.#tell(change);
+    if (this.#writing > 0) {
+      this.#news.push(change);
+    } else {
+      this.#tell(change);
+    }
   }
 
   #tell(change: BoardChange): void {
-    for (const listener of this.#listeners) listener(change);
+    for (const listener of this.#listeners) {
+      listener(change);
+    }
   }
 
   #detailOf(task: TaskRecord): BoardTaskDetail {
@@ -1606,14 +1751,19 @@ export class TaskBoard {
 
   #existing(id: string): TaskRecord {
     const task = this.#deps.tasks.get(id);
-    if (task === undefined) throw new Error(`no such task: ${id}`);
+    if (task === undefined) {
+      throw new Error(`no such task: ${id}`);
+    }
     return task;
   }
 
   #conversation(id: string | undefined): string | undefined {
-    if (id === undefined) return undefined;
-    if (this.#deps.conversations.get(id) === undefined)
+    if (id === undefined) {
+      return undefined;
+    }
+    if (this.#deps.conversations.get(id) === undefined) {
       throw new Error(`no such conversation: ${id}`);
+    }
     return id;
   }
 
@@ -1625,10 +1775,14 @@ export class TaskBoard {
     const fields: Fields = {};
     if (input.title !== undefined) {
       const title = input.title.trim();
-      if (title === "") throw new Error("a task needs a title");
+      if (title === "") {
+        throw new Error("a task needs a title");
+      }
       fields.title = title;
     }
-    if (input.description !== undefined) fields.description = input.description;
+    if (input.description !== undefined) {
+      fields.description = input.description;
+    }
     if (input.status !== undefined) {
       if (!(TASK_STATUSES as readonly string[]).includes(input.status)) {
         throw new Error(

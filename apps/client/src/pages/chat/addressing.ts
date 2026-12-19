@@ -43,7 +43,8 @@ const atWord = new RegExp(
 /** An `@` that names something starts with a letter, a digit, `_` or `·`: `@@`, `@-` and `@.` are not names. */
 const aName = /^[\p{L}\p{N}_·]/u;
 
-const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const escaped = (text: string): string =>
+  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Where `@label` is written in `text`: the offset of each `@`. */
 const writtenAt = (text: string, label: string): number[] => {
@@ -52,8 +53,9 @@ const writtenAt = (text: string, label: string): number[] => {
     String.raw`(?:^|${boundary})@${escaped(label)}(?=${boundary}|$)`,
     "gu",
   );
-  for (let match = pattern.exec(text); match; match = pattern.exec(text))
+  for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
     out.push(match.index + match[0].length - 1 - label.length);
+  }
   return out;
 };
 
@@ -100,22 +102,26 @@ export function addressedIn(
   const found: Named[] = [];
   /** Where this node stands in the draft: what puts the names in the order they are written. */
   let at = 0;
-  const scan = (text: string, start: number) => {
+  const scan = (text: string, start: number): void => {
     const known = new Map<number, string>();
-    for (const { id, label } of labels)
+    for (const { id, label } of labels) {
       for (const offset of writtenAt(text, label)) {
         if (!known.has(offset)) known.set(offset, id);
       }
+    }
     atWord.lastIndex = 0;
     for (let match = atWord.exec(text); match; match = atWord.exec(text)) {
       const label = match[1] ?? "";
       const offset = match.index + match[0].length - 1 - label.length;
       const id = known.get(offset);
-      if (id !== undefined) found.push({ at: start + offset, label, id });
-      else if (aName.test(label)) found.push({ at: start + offset, label });
+      if (id !== undefined) {
+        found.push({ at: start + offset, label, id });
+      } else if (aName.test(label)) {
+        found.push({ at: start + offset, label });
+      }
     }
   };
-  const walk = (node: DocNode, quoted: boolean) => {
+  const walk = (node: DocNode, quoted: boolean): void => {
     switch (node.type) {
       // Code and a quote are not the person addressing anyone.
       case "codeBlock":
@@ -131,8 +137,11 @@ export function addressedIn(
           at,
           label: String(node.attrs?.label ?? id),
         };
-        if (addressable.has(id)) named.id = id;
-        else if (id) named.gone = id;
+        if (addressable.has(id)) {
+          named.id = id;
+        } else if (id) {
+          named.gone = id;
+        }
         found.push(named);
         at++;
         return;
@@ -144,25 +153,34 @@ export function addressedIn(
       case DOC_NODES.text: {
         const text = node.text ?? "";
         // Inline code is code too.
-        if (!quoted && !marksOf(node).includes("code")) scan(text, at);
+        if (!quoted && !marksOf(node).includes("code")) {
+          scan(text, at);
+        }
         at += text.length;
         return;
       }
       default:
-        for (const child of node.content ?? [])
+        for (const child of node.content ?? []) {
           walk(child, quoted || quoteLine(child));
+        }
     }
   };
-  for (const block of doc.content ?? []) walk(block, quoteLine(block));
+  for (const block of doc.content ?? []) {
+    walk(block, quoteLine(block));
+  }
   found.sort((a, b) => a.at - b.at);
   const ids: string[] = [];
   const nameless: NamelessMention[] = [];
   for (const one of found) {
     if (one.id !== undefined) {
-      if (!ids.includes(one.id)) ids.push(one.id);
-    } else if (one.gone !== undefined)
+      if (!ids.includes(one.id)) {
+        ids.push(one.id);
+      }
+    } else if (one.gone !== undefined) {
       nameless.push({ label: one.label, id: one.gone });
-    else nameless.push({ label: one.label });
+    } else {
+      nameless.push({ label: one.label });
+    }
   }
   return { ids, nameless };
 }

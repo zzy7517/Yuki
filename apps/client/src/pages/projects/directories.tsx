@@ -20,9 +20,11 @@ import { FolderBrowser } from "./add/folder-browser";
 import { projectFailure } from "./project-failure";
 import type { createDirectoryChoice } from "./directory-choice";
 
-export function projectLocation(project: ProjectView) {
+export function projectLocation(project: ProjectView): string {
   const count = project.directories?.length;
-  if (count === 0) return uiText("noProjectDirectories");
+  if (count === 0) {
+    return uiText("noProjectDirectories");
+  }
   return count && count > 1
     ? uiText("directoryCount", { count }) + " · " + project.display
     : project.display;
@@ -33,7 +35,7 @@ export function DirectoryPicker(props: {
   phone: boolean;
 }) {
   const choice = props.choice;
-  const summary = () =>
+  const summary = (): string =>
     choice
       .ids()
       .map((id) => {
@@ -68,7 +70,7 @@ export function DirectoryPicker(props: {
       >
         <Each of={choice.options()} key={(d) => d.id}>
           {(d) => {
-            const position = () => choice.ids().indexOf(d().id);
+            const position = (): number => choice.ids().indexOf(d().id);
             return (
               <ActionItem
                 label={d().display}
@@ -96,12 +98,12 @@ export function ProjectDirectories(props: {
   phone: boolean;
 }) {
   const host = useHost();
-  const dirs = () => props.project.directories ?? [];
+  const dirs = (): ProjectDirectoryView[] => props.project.directories ?? [];
   const removing = signal<ProjectDirectoryView | undefined>(undefined);
   const browsing = signal(false);
   const busy = signal(false);
   const error = signal<string | undefined>(undefined);
-  function close() {
+  function close(): void {
     removing.set(undefined);
     browsing.set(false);
     error.set(undefined);
@@ -116,8 +118,10 @@ export function ProjectDirectories(props: {
       | { directoryId: string }
       | { path: string }
       | { directoryIds: string[] },
-  ) {
-    if (busy()) return;
+  ): Promise<void> {
+    if (busy()) {
+      return;
+    }
     busy.set(true);
     error.set(undefined);
     try {
@@ -132,10 +136,12 @@ export function ProjectDirectories(props: {
       busy.set(false);
     }
   }
-  function move(index: number, delta: number) {
+  function move(index: number, delta: number): void {
     const ids = dirs().map((d) => d.id);
     const [id] = ids.splice(index, 1);
-    if (!id) return;
+    if (!id) {
+      return;
+    }
     ids.splice(index + delta, 0, id);
     void change("reorderDirectories", { directoryIds: ids });
   }

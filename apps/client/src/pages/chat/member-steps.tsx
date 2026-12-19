@@ -21,12 +21,12 @@ export function MemberStepsToggle(props: {
   onToggle: () => void;
 }) {
   const host = useHost();
-  const target = () => `sessions.${props.session}`;
+  const target = (): string => `sessions.${props.session}`;
   follow(target);
-  const steps = () => host.list<StoredTask>(target(), "tasks");
-  const count = () =>
+  const steps = (): StoredTask[] => host.list<StoredTask>(target(), "tasks");
+  const count = (): number =>
     steps().filter((step) => step.status === "completed").length;
-  const caption = () =>
+  const caption = (): string =>
     uiText("stepCount", { completed: count(), total: steps().length });
   const c = colors();
   return (
@@ -60,9 +60,10 @@ export function MemberStepsToggle(props: {
 export function MemberStepsLedger(props: { session: string }) {
   const host = useHost();
   const c = colors();
-  const target = () => `sessions.${props.session}`;
-  const steps = () => host.section<StoredTask[]>(target(), "tasks");
-  const online = () => host.state().status === "open";
+  const target = (): string => `sessions.${props.session}`;
+  const steps = (): StoredTask[] | undefined =>
+    host.section<StoredTask[]>(target(), "tasks");
+  const online = (): boolean => host.state().status === "open";
   return (
     <If when={steps()?.length}>
       <View

@@ -108,8 +108,12 @@ function Fixture() {
   /** What Ada is doing, on the host and as the client is told. */
   function setAda(next: MemberStatus, tellClient = true) {
     busyOnHost = next !== "idle";
-    if (tellClient) status = next;
-    if (!busyOnHost && held.length) messages.push(...held.splice(0));
+    if (tellClient) {
+      status = next;
+    }
+    if (!busyOnHost && held.length) {
+      messages.push(...held.splice(0));
+    }
     publish();
   }
   publish();
@@ -117,9 +121,15 @@ function Fixture() {
   host.state.update((state) => ({ ...state, status: "open" }));
   host.call = async <T,>(_target: string, action: string, raw?: unknown) => {
     const args = raw as Record<string, unknown> | undefined;
-    if (action !== "send") return undefined as T;
-    if (pause) await pause;
-    if (failing) throw new Error("the host went away");
+    if (action !== "send") {
+      return undefined as T;
+    }
+    if (pause) {
+      await pause;
+    }
+    if (failing) {
+      throw new Error("the host went away");
+    }
     const id = String(args!.clientId);
     // ADR-0001: omitted / steer joins a turn in flight; only explicit queue holds (legacy path).
     const queue = args!.mode === "queue";
@@ -129,8 +139,11 @@ function Fixture() {
       ...(join ? { joined: ["ada"] } : {}),
       ...(busyOnHost && queue ? { held: true } : {}),
     });
-    if (busyOnHost && queue) held.push(row);
-    else messages.push(row);
+    if (busyOnHost && queue) {
+      held.push(row);
+    } else {
+      messages.push(row);
+    }
     const result = {
       message: row,
       replies: [],

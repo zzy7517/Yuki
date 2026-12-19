@@ -10,9 +10,13 @@ export interface HostAddress {
  */
 export function parseConnectLink(text: string): HostAddress | undefined {
   const trimmed = text.trim();
-  if (!/^eta:\/\/connect\?/i.test(trimmed)) return undefined;
+  if (!/^eta:\/\/connect\?/i.test(trimmed)) {
+    return undefined;
+  }
   const query = new URLSearchParams(trimmed.slice(trimmed.indexOf("?") + 1));
   const address = query.get("address");
-  if (address === null || address === "") return undefined;
+  if (address === null || address === "") {
+    return undefined;
+  }
   return { address, token: query.get("token") ?? "" };
 }

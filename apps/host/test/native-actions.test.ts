@@ -87,7 +87,9 @@ describe("native actions on a chat member", () => {
       ...source.runtime,
       refusedSessionOptions: {},
       session: async (installation, options, context) => {
-        if (!options.fork) return source.session;
+        if (!options.fork) {
+          return source.session;
+        }
         opened.push(options);
         const { fork, resume, ...fresh } = options;
         return branch.session(installation, fresh, context);
@@ -283,8 +285,9 @@ it("saves a private, opt-in snapshot of retained OAR records under the host dire
       });
     const { path, count } = await save();
     expect(path.startsWith(join(dir, "capture-"))).toBe(true);
-    if (process.platform !== "win32")
+    if (process.platform !== "win32") {
       expect(statSync(path).mode & 0o777).toBe(0o600);
+    }
     const lines = readFileSync(path, "utf8")
       .trim()
       .split("\n")

@@ -56,7 +56,7 @@ import { MemberStepsLedger, MemberStepsToggle } from "./member-steps";
 function LeaderRow(props: { leaderId: string | null; onChange?: () => void }) {
   const host = useHost();
   const c = colors();
-  const name = () =>
+  const name = (): string =>
     props.leaderId
       ? (host.agent(props.leaderId)?.name ?? props.leaderId)
       : uiText("leaderUnset");
@@ -99,10 +99,15 @@ function LeaderRow(props: { leaderId: string | null; onChange?: () => void }) {
 }
 
 /** Labels for the one shared conversation usage line (`src/usage/format.ts`). */
-const usageLabels = () => ({
-  tok: (count: string) => uiText("usageTok", { count }),
-  unpriced: (count: string) => uiText("usageUnpricedCount", { count }),
-  cacheHit: (rate: string) => uiText("usageCacheHitShort", { rate }),
+const usageLabels = (): {
+  tok: (count: string) => string;
+  unpriced: (count: string) => string;
+  cacheHit: (rate: string) => string;
+  locale: string;
+} => ({
+  tok: (count: string): string => uiText("usageTok", { count }),
+  unpriced: (count: string): string => uiText("usageUnpricedCount", { count }),
+  cacheHit: (rate: string): string => uiText("usageCacheHitShort", { rate }),
   locale: formatLocale(),
 });
 
@@ -124,28 +129,29 @@ export function ConversationMembers(props: {
   const elsewhere = computed(() =>
     occupiedElsewhere(host, props.info?.projectId, props.info?.id),
   );
-  const busy = (member: MemberView) =>
+  const busy = (member: MemberView): boolean =>
     activeReply(member.status) || elsewhere().has(member.agentId);
-  const leaderHost = () => hasLeader(host);
+  const leaderHost = (): boolean => hasLeader(host);
   /**
    * This host says how the chat is placed; an older host's is read by where it sits. Until the
    * chat's own facts arrive it is not taken for a free chat: the global Leader's door would show
    * for a moment on every project's chat.
    */
-  const free = () =>
+  const free = (): boolean =>
     props.info
       ? props.info.type
         ? props.info.type === "free"
         : !projectOf(props.info.projectId)
       : false;
-  const projectChat = () => !!props.info && !free();
-  const leaderChat = () =>
+  const projectChat = (): boolean => !!props.info && !free();
+  const leaderChat = (): boolean =>
     leaderHost() &&
     projectChat() &&
     (!hasProjectChats(host) ||
       (props.info?.isMain === true && !props.info.projectEntryAgentId));
-  const isLeader = (id: string) => leaderChat() && id === props.leaderId;
-  const leaderParticipated = () =>
+  const isLeader = (id: string): boolean =>
+    leaderChat() && id === props.leaderId;
+  const leaderParticipated = (): boolean =>
     props.members.some((member) => isLeader(member.agentId));
   function projectOf(id: string | undefined) {
     return id ? host.projects().find((entry) => entry.id === id) : undefined;
@@ -156,20 +162,20 @@ export function ConversationMembers(props: {
    * On this host's version nobody is invited anywhere: a chat has no members, only agents that
    * can be named.
    */
-  const canInvite = () =>
+  const canInvite = (): boolean =>
     props.group &&
     !leaderHost() &&
     projectOf(props.info?.projectId)?.kind !== "agent_home";
-  const convUsage = () =>
+  const convUsage = (): ConversationUsage | undefined =>
     props.info
       ? (host.section<ConversationUsage | null>(
           `conversations.${props.info.id}`,
           "usage",
         ) ?? undefined)
       : undefined;
-  const convUsageLine = (u: ConversationUsage) =>
+  const convUsageLine = (u: ConversationUsage): string =>
     formatConversationUsageLine(u, usageLabels());
-  const convUsageHint = (u: ConversationUsage) => {
+  const convUsageHint = (u: ConversationUsage): string => {
     const locale = formatLocale();
     const lines = [
       uiText("usageBreakdown", {
@@ -205,7 +211,8 @@ export function ConversationMembers(props: {
           leaderId={props.leaderId ?? null}
           onChange={
             props.onManageProject && props.info
-              ? () => props.onManageProject?.(props.info!.projectId)
+              ? (): void | undefined =>
+                  props.onManageProject?.(props.info!.projectId)
               : undefined
           }
         />
@@ -506,13 +513,13 @@ function MemberFace(props: { agentId: string }) {
 function MemberRate(props: { session: string }) {
   const host = useHost();
   const c = colors();
-  const rate = () =>
+  const rate = (): GenerationRate | null | undefined =>
     host.section<GenerationRate | null>(`sessions.${props.session}`, "rate");
   return (
     <If when={rate()}>
       {(current) => {
-        const estimate = () => current().basis === "estimate";
-        const value = () => Math.round(current().tokensPerSec);
+        const estimate = (): boolean => current().basis === "estimate";
+        const value = (): number => Math.round(current().tokensPerSec);
         // The unit around the number, as the message places it.
         const [before, after] = uiText("memberRate", { rate: "\u0000" }).split(
           "\u0000",
@@ -524,16 +531,20 @@ function MemberRate(props: { session: string }) {
         let wanted = untracked(estimate);
         const marked = signal(wanted);
         effect(() => {
-          if (estimate() === wanted) return;
+          if (estimate() === wanted) {
+            return;
+          }
           wanted = estimate();
           if (wanted) {
             marked.set(true);
             void mark.play(fade(1, motion.counter.appear), true);
-          } else if (untracked(reduceMotion)) marked.set(false);
-          else
+          } else if (untracked(reduceMotion)) {
+            marked.set(false);
+          } else {
             void mark
               .play(fade(0, motion.counter.appear))
               .then(({ finished }) => finished && !wanted && marked.set(false));
+          }
         });
         return (
           <View
@@ -578,12 +589,14 @@ function MemberRate(props: { session: string }) {
 
 function NativeGoal(props: { session: string; archived: boolean }) {
   const host = useHost();
-  const goal = () =>
+  const goal = (): Goal | null | undefined =>
     host.section<Goal | null>("sessions." + props.session, "nativeGoal");
   const busy = signal(false);
-  function change(action: "pause" | "resume" | "clear") {
+  function change(action: "pause" | "resume" | "clear"): void {
     const current = goal();
-    if (!current || busy()) return;
+    if (!current || busy()) {
+      return;
+    }
     busy.set(true);
     void host
       .action(() => changeGoal(host, props.session, current, action))
@@ -645,18 +658,18 @@ function MemberStats(props: {
 }) {
   const host = useHost();
   const c = colors();
-  const target = () => `sessions.${props.session}`;
+  const target = (): string => `sessions.${props.session}`;
   const context = useContextUsage(() => props.session);
-  const spend = (key: keyof MemberSpend) =>
+  const spend = (key: keyof MemberSpend): string =>
     displaySpend(
       host.section<MemberSpend>(target(), "spend")?.[key],
       formatLocale(),
     );
-  const model = () =>
+  const model = (): string =>
     host.section<{ id: string }>(target(), "model")?.id ??
     props.model ??
     uiText("defaultModel");
-  const spent = () => {
+  const spent = (): string => {
     const mu = props.memberUsage;
     if (mu !== undefined && mu.requests > 0) {
       const summary = formatConversationUsageLine(mu, usageLabels());
@@ -668,9 +681,11 @@ function MemberStats(props: {
       cache: spend("cache"),
     });
   };
-  const spentTooltip = () => {
+  const spentTooltip = (): string => {
     const mu = props.memberUsage;
-    if (mu === undefined || mu.requests === 0) return model();
+    if (mu === undefined || mu.requests === 0) {
+      return model();
+    }
     const locale = formatLocale();
     const parts = [
       model(),
@@ -687,7 +702,7 @@ function MemberStats(props: {
     return parts.join("\n");
   };
   /** How full the context is, said whole for assistive technologies and a hover. */
-  const reading = () => {
+  const reading = (): string | undefined => {
     const current = context();
     return current && uiText("contextRing", { detail: current.detail });
   };

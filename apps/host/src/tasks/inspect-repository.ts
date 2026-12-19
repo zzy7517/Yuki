@@ -77,8 +77,9 @@ export function inspectRepository(
             typeof value !== "string" ||
             !value ||
             value.includes("\0")
-          )
+          ) {
             throw new Error("Invalid repository argument");
+          }
         }
         const { operation, project, directory, task, path, query } =
           input as Record<string, string>;
@@ -89,14 +90,16 @@ export function inspectRepository(
           (operation === "search") !== !!query ||
           (query && (query.length > 256 || /[\r\n]/.test(query))) ||
           (path && !validWorkspacePath(path))
-        )
+        ) {
           throw new Error("Invalid repository operation, path or query");
+        }
         const holder = resolve(project);
         let root: string | undefined;
         if (task) {
           const record = board.find(task);
-          if (!record || record.projectId !== holder.id)
+          if (!record || record.projectId !== holder.id) {
             throw new Error("Task outside this project");
+          }
           const places = board.detail(record.id)?.workspaces;
           const place = directory
             ? places?.find((one) => one.directoryId === directory)
@@ -104,27 +107,33 @@ export function inspectRepository(
           const bound = holder.directories.find(
             (one) => one.id === place?.directoryId,
           );
-          if (bound && place?.projectId === holder.id)
+          if (bound && place?.projectId === holder.id) {
             root =
               place.mode === "local" ? bound.path : (place.path ?? undefined);
+          }
         } else {
           root = directory
             ? holder.directories.find((one) => one.id === directory)?.path
             : holder.primary?.path;
         }
-        if (!root) throw new Error("No matching workspace");
+        if (!root) {
+          throw new Error("No matching workspace");
+        }
         const machine = machineOf(holder.machineId);
         const binding = { op: "workspace" as const, root, scope: holder.id };
-        if (!machine.workspace)
+        if (!machine.workspace) {
           throw new Error("Confined workspace inspection unavailable");
+        }
         const check = await machine.workspace(binding);
-        if (!("root" in check))
+        if (!("root" in check)) {
           throw new Error("Confined workspace inspection unavailable");
+        }
         let text: string;
         if (path) {
           const result = await machine.workspace({ ...binding, path });
-          if (!("file" in result) || result.file.kind !== "text")
+          if (!("file" in result) || result.file.kind !== "text") {
             throw new Error("No readable text file at that path");
+          }
           text =
             result.file.lines.join("\n") +
             (result.file.truncated ? "\n[truncated]" : "");
@@ -133,8 +142,9 @@ export function inspectRepository(
           text =
             list.files.join("\n") + (list.truncated ? "\n[truncated]" : "");
         } else {
-          if (!check.git && operation !== "search")
+          if (!check.git && operation !== "search") {
             throw new Error("Workspace is not a Git checkout");
+          }
           const result = await machine.git(
             [
               "--no-pager",
@@ -148,8 +158,9 @@ export function inspectRepository(
             root,
             "inspect repository",
           );
-          if (!result.ok && !(query && result.said.endsWith("(exit 1)")))
+          if (!result.ok && !(query && result.said.endsWith("(exit 1)"))) {
             throw new Error(result.said);
+          }
           text = result.ok ? result.stdout : "No matches";
         }
         return text.length > 48000

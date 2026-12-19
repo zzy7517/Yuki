@@ -61,7 +61,9 @@ export async function until(
 ): Promise<void> {
   const end = Date.now() + ms;
   while (!ready()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    if (Date.now() > end) {
+      throw new Error(`timed out waiting for ${what}`);
+    }
     await new Promise((resolve) => setTimeout(resolve, 15));
   }
 }

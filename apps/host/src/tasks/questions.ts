@@ -55,22 +55,26 @@ export function refuseOversizedAsk(input: {
   context: string;
   options: readonly string[];
 }): void {
-  if (input.prompt.length > ASK_QUESTION_MAX)
+  if (input.prompt.length > ASK_QUESTION_MAX) {
     throw new Error(
       `ask_user question is at most ${ASK_QUESTION_MAX} characters: shorten it`,
     );
-  if (input.context.length > ASK_CONTEXT_MAX)
+  }
+  if (input.context.length > ASK_CONTEXT_MAX) {
     throw new Error(
       `ask_user context is at most ${ASK_CONTEXT_MAX} characters: shorten it`,
     );
-  if (input.options.length > ASK_OPTIONS_MAX)
+  }
+  if (input.options.length > ASK_OPTIONS_MAX) {
     throw new Error(
       `ask_user accepts at most ${ASK_OPTIONS_MAX} options: offer fewer, or ask in words`,
     );
-  if (input.options.some((one) => one.length > ASK_OPTION_MAX))
+  }
+  if (input.options.some((one) => one.length > ASK_OPTION_MAX)) {
     throw new Error(
       `ask_user options are at most ${ASK_OPTION_MAX} characters each: shorten them`,
     );
+  }
 }
 
 /** The user, whose answers and comments these are. */
@@ -155,7 +159,9 @@ function answerText(response: InboxResponse): string {
   if (response.kind === "selection") {
     const picked = response.selections.join(", ");
     const comment = response.comment?.trim() ?? "";
-    if (comment === "") return picked;
+    if (comment === "") {
+      return picked;
+    }
     return picked === "" ? comment : `${picked}\n\n${comment}`;
   }
   return response.kind === "freeform" ? response.text.trim() : "";
@@ -246,29 +252,37 @@ export class TaskQuestions {
   async ask(input: Asked): Promise<InteractionView> {
     const { board, runner, store } = this.#deps;
     const task = board.find(input.taskId);
-    if (task === undefined) throw new Error(`no such task: ${input.taskId}`);
-    if (board.isPlan(task.id))
+    if (task === undefined) {
+      throw new Error(`no such task: ${input.taskId}`);
+    }
+    if (board.isPlan(task.id)) {
       throw new Error(
         `#${task.number} has subtasks: it takes its status from them, so it cannot ask the user itself. Ask on a subtask instead`,
       );
-    if (input.sessionId === null || input.sessionId === "")
+    }
+    if (input.sessionId === null || input.sessionId === "") {
       throw new Error(
         "this run has no session to be woken in, so it cannot ask the user",
       );
+    }
     const prompt = input.prompt.trim();
-    if (prompt === "") throw new Error("a question needs some words");
+    if (prompt === "") {
+      throw new Error("a question needs some words");
+    }
     const options = (input.options ?? [])
       .map((one) => one.trim())
       .filter((one) => one !== "");
     const context = input.context?.trim() ?? "";
     refuseOversizedAsk({ prompt, context, options });
     const pending = this.#pendingOf(task.id);
-    if (pending !== undefined && pending.run_id === input.runId)
+    if (pending !== undefined && pending.run_id === input.runId) {
       throw new Error(
         "this run has already asked the user: end your turn, and go on once they answer",
       );
-    if (pending !== undefined)
+    }
+    if (pending !== undefined) {
       this.cancelPendingOf(task.id, "the run asked again");
+    }
     const id = newId();
     const now = this.#now();
     store.run(
@@ -324,20 +338,27 @@ export class TaskQuestions {
   ): Promise<{ interaction: InteractionView; answered: boolean }> {
     const { board, runner } = this.#deps;
     const row = this.#row(id);
-    if (row === undefined) throw new Error(`no such question: ${id}`);
-    if (row.status !== "pending")
+    if (row === undefined) {
+      throw new Error(`no such question: ${id}`);
+    }
+    if (row.status !== "pending") {
       return { interaction: viewOf(row), answered: false };
+    }
     const now = this.#now();
     if (response.kind === "none") {
       // Nobody is waiting any more, and nothing goes on the timeline: the executor is told
       // instead, and decides what to do.
-      if (!this.#settle(row, "canceled", response, now))
+      if (!this.#settle(row, "canceled", response, now)) {
         return { interaction: viewOf(this.#row(id)!), answered: false };
-      if (row.run_id !== null) runner.answered(row.run_id);
+      }
+      if (row.run_id !== null) {
+        runner.answered(row.run_id);
+      }
       this.#changed();
       const task = board.find(row.task_id);
-      if (task === undefined)
+      if (task === undefined) {
         return { interaction: viewOf(this.#row(id)!), answered: true };
+      }
       // The run that asked is still going, and is told in its turn: the task is worked on again,
       // as it is when the user answers. One that ended leaves the task as it stands until the run
       // these words wake starts.
@@ -345,8 +366,9 @@ export class TaskQuestions {
         task.status === "blocked" &&
         !board.isPlan(task.id) &&
         runner.workingRunOf(task.id)?.id === row.run_id
-      )
+      ) {
         board.update(task.id, { status: "in_progress" }, USER);
+      }
       await runner.tell(task.id, notAnsweredText(row.prompt));
       return { interaction: viewOf(this.#row(id)!), answered: true };
     }
@@ -357,30 +379,38 @@ export class TaskQuestions {
       const outside = response.selections.filter(
         (one) => !offered.includes(one),
       );
-      if (outside.length > 0)
+      if (outside.length > 0) {
         throw new Error(
           `an answer is one of the options offered, or some words: ${outside.join(", ")} ${outside.length === 1 ? "was" : "were"} not offered`,
         );
-      if (row.multi === 0 && response.selections.length > 1)
+      }
+      if (row.multi === 0 && response.selections.length > 1) {
         throw new Error(
           "one option may be picked for this question: pick one, or answer in your own words",
         );
+      }
     }
     const text = answerText(response);
-    if (text === "")
+    if (text === "") {
       throw new Error(
         "an answer is one of the options, or some words: neither was given",
       );
-    if (!this.#settle(row, "answered", response, now))
+    }
+    if (!this.#settle(row, "answered", response, now)) {
       return { interaction: viewOf(this.#row(id)!), answered: false };
-    if (row.run_id !== null) runner.answered(row.run_id);
+    }
+    if (row.run_id !== null) {
+      runner.answered(row.run_id);
+    }
     this.#changed();
     const task = board.find(row.task_id);
-    if (task === undefined)
+    if (task === undefined) {
       return { interaction: viewOf(this.#row(id)!), answered: true };
+    }
     // The task is worked on again before the words arrive, so a run woken by them finds it so.
-    if (task.status === "blocked" && !board.isPlan(task.id))
+    if (task.status === "blocked" && !board.isPlan(task.id)) {
       board.update(task.id, { status: "in_progress" }, USER);
+    }
     await board.postMessage(task.id, text, USER);
     return { interaction: viewOf(this.#row(id)!), answered: true };
   }
@@ -403,7 +433,9 @@ export class TaskQuestions {
         now,
         row.id,
       ).changes > 0;
-    if (changed) this.#pending.delete(row.task_id);
+    if (changed) {
+      this.#pending.delete(row.task_id);
+    }
     return changed;
   }
 
@@ -421,9 +453,12 @@ export class TaskQuestions {
       taskId,
     ).changes;
     this.#pending.delete(taskId);
-    if (changed === 0) return 0;
-    if (pending !== undefined && pending.run_id !== null)
+    if (changed === 0) {
+      return 0;
+    }
+    if (pending !== undefined && pending.run_id !== null) {
       this.#deps.runner.answered(pending.run_id);
+    }
     this.#deps.warn?.(
       `[tasks] the question on task ${taskId} was cancelled: ${why}`,
     );
@@ -452,7 +487,9 @@ export class TaskQuestions {
       "DELETE FROM task_question WHERE status <> 'pending' AND updated_at < ?",
       now - KEEP_SETTLED_MS,
     ).changes;
-    if (gone > 0) this.#changed();
+    if (gone > 0) {
+      this.#changed();
+    }
     return gone;
   }
 
@@ -462,7 +499,9 @@ export class TaskQuestions {
    * user's after the question that is meant for the executor is their answer, in their own words.
    */
   #reconsider(taskId: string): void {
-    if (!this.#pending.has(taskId)) return;
+    if (!this.#pending.has(taskId)) {
+      return;
+    }
     const pending = this.#pendingOf(taskId);
     if (pending === undefined) {
       // The question went with its task (the rows cascade), and the inbox has not been told.
@@ -495,7 +534,8 @@ export class TaskQuestions {
           entry.createdAt >= asked &&
           commentForExecutor(commentEntry(entry.data), executor),
       );
-    if (answered)
+    if (answered) {
       this.cancelPendingOf(taskId, "the user answered with a comment");
+    }
   }
 }

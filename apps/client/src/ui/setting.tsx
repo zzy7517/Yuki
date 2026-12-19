@@ -18,7 +18,7 @@ export function SettingTitle(props: {
   title: string;
   /** What the group offers at its title's right end. */
   actions?: JSX.Element;
-}) {
+}): JSX.Element {
   const layout = Screen();
   return (
     <View
@@ -61,7 +61,7 @@ export function SettingGroup(props: {
   /** The card's, for a test. */
   testID?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
   return (
@@ -97,7 +97,7 @@ export function SettingCell(props: {
   style?: ViewStyle;
   testID?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   return (
     <View
@@ -131,9 +131,9 @@ export function SettingRow(props: {
   /** The cell's, for a test. */
   testID?: string;
   children: JSX.Element;
-}) {
+}): JSX.Element {
   const layout = Screen();
-  const stacked = () => props.wide === true && layout() === "phone";
+  const stacked = (): boolean => props.wide === true && layout() === "phone";
   return (
     <SettingCell
       testID={props.testID}

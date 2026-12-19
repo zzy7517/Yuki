@@ -46,16 +46,19 @@ export function shortGit(address: string): string {
 /** Where a skill came from, as a list row says it: a local folder, or `owner/repo`. */
 export function sourceShort(source: SkillSource): string {
   // A skill made in the library came from no folder.
-  if (source.kind === "folder")
+  if (source.kind === "folder") {
     return source.path === ""
       ? uiText("librarySourceNew")
       : uiText("librarySourceFolder");
+  }
   return shortGit(source.url);
 }
 
 /** Where a skill came from, as its dialog says it: the folder, or the address and what was read of the repository. */
 export function sourceParts(source: SkillSource): string[] {
-  if (source.kind === "folder") return [source.path];
+  if (source.kind === "folder") {
+    return [source.path];
+  }
   return [
     source.url,
     ...(source.ref === null ? [] : [source.ref]),
@@ -108,15 +111,22 @@ export function marksOf(skill: SkillView, given?: Given): SkillMark[] {
     ...projectPlacementsOf(skill.id, given),
   ];
   const out: SkillMark[] = [];
-  if (skill.missing) out.push({ key: "missing", tone: "red" });
+  if (skill.missing) {
+    out.push({ key: "missing", tone: "red" });
+  }
   // A fact, said because it is what an update will ask about first.
-  if (skill.edited) out.push({ key: "edited", tone: "neutral" });
-  if (skill.update?.state === "available")
+  if (skill.edited) {
+    out.push({ key: "edited", tone: "neutral" });
+  }
+  if (skill.update?.state === "available") {
     out.push({ key: "update", tone: "warning" });
-  if (placements.some((one) => one.state === "conflict"))
+  }
+  if (placements.some((one) => one.state === "conflict")) {
     out.push({ key: "conflict", tone: "warning" });
-  if (placements.some((one) => one.state === "copied"))
+  }
+  if (placements.some((one) => one.state === "copied")) {
     out.push({ key: "copy", tone: "neutral" });
+  }
   return out;
 }
 
@@ -183,11 +193,15 @@ export function tickBlocked(
   roots: SkillRootsView | undefined,
   primaryId: string | undefined,
 ): MessageKey | undefined {
-  if (!roots) return undefined;
-  if (agentMachine(agent, primaryId, roots) !== roots.machineId)
+  if (!roots) {
+    return undefined;
+  }
+  if (agentMachine(agent, primaryId, roots) !== roots.machineId) {
     return "libraryAgentOtherMachine";
-  if (!roots.runtimes.some((one) => one.runtime === agent.runtime))
+  }
+  if (!roots.runtimes.some((one) => one.runtime === agent.runtime)) {
     return "libraryAgentNoFolder";
+  }
   return undefined;
 }
 

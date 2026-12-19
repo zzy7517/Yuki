@@ -43,8 +43,13 @@ function parse(output: string): CursorListedModel[] {
   const models: CursorListedModel[] = [];
   for (const raw of output.split(/\r?\n/)) {
     const line = raw.trim();
-    if (line === "" || /^available models$/i.test(line) || /^tip:/i.test(line))
+    if (
+      line === "" ||
+      /^available models$/i.test(line) ||
+      /^tip:/i.test(line)
+    ) {
       continue;
+    }
     const marker = line.match(/\s+\(([^)]+)\)$/);
     const marks =
       marker?.[1]?.split(",").map((part) => part.trim().toLowerCase()) ?? [];
@@ -57,7 +62,9 @@ function parse(output: string): CursorListedModel[] {
     }
     const match = text.match(/^(\S+)(?:\s+-\s+(.+))?$/);
     const id = match?.[1]?.trim();
-    if (id === undefined) continue;
+    if (id === undefined) {
+      continue;
+    }
     const name = (match?.[2]?.trim() || id)
       .replace(/\u200b/g, "")
       .split(/\s+/)

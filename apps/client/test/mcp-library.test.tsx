@@ -1144,8 +1144,9 @@ test("on a phone and in Chinese the same is said, and nothing runs past the scre
     "选择",
     "全部带进来",
     "发现",
-  ])
+  ]) {
     expect(texts).toContain(said);
+  }
   await app.waitFor("text:1 个工具");
   // A row's switch is the last thing on its row, inside the screen.
   const edge = app.layout("label:开着 >> nth=0")!;

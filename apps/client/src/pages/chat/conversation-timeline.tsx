@@ -135,7 +135,7 @@ export function ConversationTimeline(props: {
   onMember?: (agentId: string) => void;
   /** Who answers a message that names nobody (`leaderId`); an older host leaves it out. */
   answering?: string | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
   const load = useLoadState({
     targets: () => [props.target],
@@ -144,12 +144,12 @@ export function ConversationTimeline(props: {
   const c = colors();
   let transcriptList: ListRef | undefined;
   const firstVisibleId = signal<string>();
-  const phone = () => props.phone;
+  const phone = (): boolean => props.phone;
   /**
    * Who an empty chat is with: the agent the host says answers (`answering`: the Leader, or a
    * free chat's agent), else (an older host) the one member of a chat of one.
    */
-  const greetingOf = () =>
+  const greetingOf = (): string | undefined =>
     props.answering !== undefined
       ? props.answering
       : props.members.length === 1
@@ -159,7 +159,7 @@ export function ConversationTimeline(props: {
   // event. The way back to the end is offered once the end is more than a screen away (§12).
   const fromEnd = signal(0);
   const viewport = signal(0);
-  const farFromEnd = () => fromEnd() > viewport();
+  const farFromEnd = (): boolean => fromEnd() > viewport();
   // A press inside the list, by pointer or by the keyboard, may open a fold there, growing the
   // content where the reader is: the list must not follow that growth, or the pressed row would
   // scroll up out of view (§12: a click does not move the page). Follow is held off from the
@@ -168,7 +168,7 @@ export function ConversationTimeline(props: {
   const following = signal(true);
   let followTimer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(followTimer));
-  const holdFollow = () => {
+  const holdFollow = (): void => {
     following.set(false);
     clearTimeout(followTimer);
     followTimer = setTimeout(() => following.set(true), followHold);
@@ -180,13 +180,17 @@ export function ConversationTimeline(props: {
   );
   const sameFailures = computed(() => sameFailureAsNext(rows()));
   const taskContext = computed((): TaskRoleContext | undefined => {
-    if (props.taskContext !== undefined) return props.taskContext;
+    if (props.taskContext !== undefined) {
+      return props.taskContext;
+    }
     const taskReply = rows().find(
       (message) =>
         typeof message.data.taskRunId === "string" ||
         typeof message.data.taskRole === "string",
     );
-    if (!taskReply) return undefined;
+    if (!taskReply) {
+      return undefined;
+    }
     const globalLeader = host.section<GlobalLeaderView | null>(
       "conversations",
       "globalLeader",
@@ -205,7 +209,7 @@ export function ConversationTimeline(props: {
   // (confirmed here, whose row update may come before the reply, or in another window) the form
   // has nothing left to confirm and closes; the card itself is the way to the task.
   const reading = signal<string>();
-  const selected = () => {
+  const selected = (): MessageView | undefined => {
     const id = reading();
     return id && props.accessible
       ? rows().find((row) => row.id === id && row.kind === "task_draft")
@@ -225,17 +229,20 @@ export function ConversationTimeline(props: {
   );
   props.revealer?.((replyId) => {
     const index = questionRowIndex(rows(), replyId);
-    if (index !== undefined)
+    if (index !== undefined) {
       transcriptList?.scrollToIndex({
         index,
         viewPosition: 0.5,
         animated: true,
       });
+    }
   });
   let shownSending: string | undefined;
   effect(() => {
     const id = props.sendingId;
-    if (!id || id === shownSending) return;
+    if (!id || id === shownSending) {
+      return;
+    }
     shownSending = id;
     // After the row is laid out.
     setTimeout(() => transcriptList?.scrollToEnd({ animated: true }), 0);
@@ -254,33 +261,38 @@ export function ConversationTimeline(props: {
     focused: () => holdsFocus(),
   });
 
-  function readDraft(message: MessageView) {
+  function readDraft(message: MessageView): void {
     pendingFocus = undefined;
     clearTimeout(focusTimer);
     top = undefined;
     const currentRows = rows();
     void transcriptList?.measureScrollPosition().then((position) => {
       const id = position && currentRows[position.index]?.id;
-      if (id && reading() === message.id) top = { id, offset: position.offset };
+      if (id && reading() === message.id) {
+        top = { id, offset: position.offset };
+      }
     });
     props.onReadDraft?.();
     reading.set(message.id);
   }
-  function closeDraft() {
+  function closeDraft(): void {
     const draft = reading();
-    if (!draft) return;
+    if (!draft) {
+      return;
+    }
     // The row, whether still a draft or by now the task's card: focus goes back to its action.
     const current = rows().find((row) => row.id === draft);
     reading.set(undefined);
     if (top) {
       const { id, offset } = top;
       const index = rows().findIndex((row) => row.id === id);
-      if (index >= 0)
+      if (index >= 0) {
         transcriptList?.scrollToIndex({
           index,
           viewOffset: -offset,
           animated: false,
         });
+      }
     }
     focusTimer = setTimeout(() => {
       if (!current) {
@@ -306,14 +318,18 @@ export function ConversationTimeline(props: {
     }, 0);
   }
   effect(() => {
-    if (!reading()) return;
+    if (!reading()) {
+      return;
+    }
     if (!props.accessible) {
       reading.set(undefined);
       props.onAccessLost();
-    } else if (!selected()) closeDraft();
+    } else if (!selected()) {
+      closeDraft();
+    }
   });
   const loaded = settled(() => props.loaded);
-  const chatId = () =>
+  const chatId = (): string | undefined =>
     props.target.startsWith("conversations.")
       ? props.target.slice("conversations.".length)
       : undefined;
@@ -334,16 +350,21 @@ export function ConversationTimeline(props: {
     const jump = focus && focus.conversationId === chatId() ? focus : undefined;
     const position = props.restore;
     const id = jump?.messageId ?? position?.id;
-    if (!id || locating === id || !loaded() || props.live === false) return;
+    if (!id || locating === id || !loaded() || props.live === false) {
+      return;
+    }
     const target = props.target;
     locating = id;
     untracked(async () => {
-      const resolveRowId = (targetId: string) =>
+      const resolveRowId = (targetId: string): string =>
         props.foldedTo?.get(targetId) ?? targetId;
-      if (!rows().some((row) => row.id === resolveRowId(id)))
+      if (!rows().some((row) => row.id === resolveRowId(id))) {
         await props.locate?.(id);
+      }
       setTimeout(() => {
-        if (disposed || target !== props.target || locating !== id) return;
+        if (disposed || target !== props.target || locating !== id) {
+          return;
+        }
         locating = undefined;
         const resolved = resolveRowId(id);
         const index = rows().findIndex((row) => row.id === resolved);
@@ -359,32 +380,43 @@ export function ConversationTimeline(props: {
         }
         if (index < 0 && position) {
           const chat = chatId();
-          if (chat) host.chatCache()?.rememberPosition(chat, undefined);
+          if (chat) {
+            host.chatCache()?.rememberPosition(chat, undefined);
+          }
         }
         props.onRestored?.();
-        if (jump && rowFocus() === jump) rowFocus.set(null);
+        if (jump && rowFocus() === jump) {
+          rowFocus.set(null);
+        }
       }, 0);
     });
   });
 
-  function rememberPosition(atEnd: boolean) {
+  function rememberPosition(atEnd: boolean): void {
     const id = chatId();
     const cache = host.chatCache();
-    if (!cache || !id || !props.live || locating || props.restore) return;
+    if (!cache || !id || !props.live || locating || props.restore) {
+      return;
+    }
     clearTimeout(measureTimer);
     const turn = ++measurement;
     if (atEnd && !props.detached) {
-      if (cache.read(id)?.position) cache.rememberPosition(id, undefined);
+      if (cache.read(id)?.position) {
+        cache.rememberPosition(id, undefined);
+      }
       return;
     }
     // Measure once scrolling settles, not on every native scroll event.
     measureTimer = setTimeout(() => {
       const currentRows = rows();
       void transcriptList?.measureScrollPosition().then((position) => {
-        if (!position || turn !== measurement || disposed) return;
+        if (!position || turn !== measurement || disposed) {
+          return;
+        }
         const top = currentRows[position.index];
-        if (top)
+        if (top) {
           cache.rememberPosition(id, { id: top.id, offset: position.offset });
+        }
       });
     }, 80);
   }
@@ -393,10 +425,12 @@ export function ConversationTimeline(props: {
   // message. Keep the latest visible row while the request is in flight, so a slow
   // response also respects any scrolling that happened after the request began.
   let captureAnchor: (() => void) | undefined;
-  async function pageOlder() {
-    if (props.paging || captureAnchor) return;
+  async function pageOlder(): Promise<void> {
+    if (props.paging || captureAnchor) {
+      return;
+    }
     let anchor: Promise<ReadingPosition | undefined> | undefined;
-    const capture = () => {
+    const capture = (): void => {
       const before = rows();
       anchor = transcriptList?.measureScrollPosition().then((place) => {
         const id = place && before[place.index]?.id;
@@ -411,9 +445,13 @@ export function ConversationTimeline(props: {
       captureAnchor = undefined;
     }
     const place = await anchor;
-    if (!place || disposed || locating) return;
+    if (!place || disposed || locating) {
+      return;
+    }
     const index = rows().findIndex((row) => row.id === place.id);
-    if (index < 0) return;
+    if (index < 0) {
+      return;
+    }
     transcriptList?.scrollToIndex({
       index,
       viewOffset: -place.offset,
@@ -421,7 +459,7 @@ export function ConversationTimeline(props: {
     });
   }
 
-  function pageNearEdge(offset: number, distance: number) {
+  function pageNearEdge(offset: number, distance: number): void {
     const previous = lastOffset;
     lastOffset = offset;
     if (
@@ -430,13 +468,15 @@ export function ConversationTimeline(props: {
       props.paging ||
       props.restore ||
       !props.live
-    )
+    ) {
       return;
+    }
     const threshold = Math.min(300, viewport() / 2);
-    if (props.hasOlder && offset <= threshold && offset < previous)
+    if (props.hasOlder && offset <= threshold && offset < previous) {
       void pageOlder();
-    else if (props.detached && distance <= threshold && offset > previous)
+    } else if (props.detached && distance <= threshold && offset > previous) {
       props.onPageNewer?.();
+    }
   }
   function registerAction(id: string, focus: () => void) {
     actions.set(id, focus);
@@ -444,8 +484,10 @@ export function ConversationTimeline(props: {
       pendingFocus = undefined;
       focusTimer = setTimeout(focus, 0);
     }
-    return () => {
-      if (actions.get(id) === focus) actions.delete(id);
+    return (): void => {
+      if (actions.get(id) === focus) {
+        actions.delete(id);
+      }
     };
   }
   const pagingShown = shownWhile(() => props.paging);
@@ -537,7 +579,9 @@ export function ConversationTimeline(props: {
             captureAnchor?.();
             rememberPosition(distance <= followThreshold);
             pageNearEdge(event.offset.y, distance);
-            if (onWindows) glide.onScroll(event);
+            if (onWindows) {
+              glide.onScroll(event);
+            }
           }}
           onViewableItemsChange={({ viewableItems }) => {
             firstVisibleId.set(viewableItems[0]?.item.id);
@@ -667,7 +711,7 @@ export function ConversationTimeline(props: {
                     props.onEditMessage &&
                     message().author === "user" &&
                     message().kind === "message"
-                      ? () => props.onEditMessage?.(message())
+                      ? (): void | undefined => props.onEditMessage?.(message())
                       : undefined
                   }
                   onMember={props.onMember}
@@ -703,10 +747,11 @@ export function ConversationTimeline(props: {
                     () => transcriptList?.scrollToEnd({ animated: false }),
                     0,
                   );
-                } else
+                } else {
                   transcriptList?.scrollToEnd({
                     animated: animateFollow(reduceMotion()),
                   });
+                }
               }}
             />
           </View>
@@ -734,7 +779,7 @@ export function ConversationTimeline(props: {
           >
             <Each of={["agent", "user"] as const}>
               {(author) => {
-                const entries = () =>
+                const entries = (): { message: MessageView; index: number }[] =>
                   rows()
                     .map((message, index) => ({ message, index }))
                     .filter((entry) => entry.message.author === author())
@@ -784,9 +829,9 @@ export function ChatGreeting(props: {
   globalLeader?: boolean;
   agentId: string;
   directory?: string | undefined;
-}) {
+}): JSX.Element {
   const host = useHost();
-  const name = () => host.agent(props.agentId)?.name ?? uiText("agent");
+  const name = (): string => host.agent(props.agentId)?.name ?? uiText("agent");
   return (
     <View
       style={{
@@ -833,7 +878,7 @@ const environmentFailures = new Set(["restart", "unavailable"]);
 
 /** Failed replies whose next reply, from the same member, failed the same
  * environment way: those say "for the reason below" instead of repeating it. */
-function sameFailureAsNext(rows: MessageView[]) {
+function sameFailureAsNext(rows: MessageView[]): Set<string> {
   const replies = rows.filter(
     (message) => message.author === "agent" && message.kind === "message",
   );
@@ -847,8 +892,9 @@ function sameFailureAsNext(rows: MessageView[]) {
       next?.agentId === message.agentId &&
       next.status === "failed" &&
       next.data.code === code
-    )
+    ) {
       ids.add(message.id);
+    }
   });
   return ids;
 }

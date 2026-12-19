@@ -15,17 +15,21 @@ const diffArgs = [
   "--find-renames",
 ];
 
-async function git(where: Checkout, ...args: string[]) {
+async function git(where: Checkout, ...args: string[]): Promise<string> {
   const reply = await where.machine.git(
     ["--no-replace-objects", ...args],
     where.path,
     "comparing branches",
   );
-  if (!reply.ok) throw new Refusal("git_failed", "Could not compare branches");
+  if (!reply.ok) {
+    throw new Refusal("git_failed", "Could not compare branches");
+  }
   return reply.stdout;
 }
 
-export async function remoteRefs(where: Checkout) {
+export async function remoteRefs(
+  where: Checkout,
+): Promise<{ refs: Map<string, string>; defaults: Map<string, string> }> {
   const refs = new Map<string, string>();
   const defaults = new Map<string, string>();
   const out = await git(
@@ -37,8 +41,11 @@ export async function remoteRefs(where: Checkout) {
   for (const row of rowsOf(out)) {
     const [ref, oid, link] = row.split("\t");
     const name = ref!.slice(prefix.length);
-    if (link) defaults.set(name, link.slice(prefix.length));
-    else if (oid && !name.endsWith("/HEAD")) refs.set(name, oid);
+    if (link) {
+      defaults.set(name, link.slice(prefix.length));
+    } else if (oid && !name.endsWith("/HEAD")) {
+      refs.set(name, oid);
+    }
   }
   return { refs, defaults };
 }
@@ -46,7 +53,7 @@ export async function remoteRefs(where: Checkout) {
 function automatic(
   { refs, defaults }: Awaited<ReturnType<typeof remoteRefs>>,
   base: string | null,
-) {
+): string | null {
   const hint = base?.replace(/^refs\/(heads|remotes)\//, "");
   const candidates = [
     ...(hint ? [hint, "origin/" + hint] : []),
@@ -64,7 +71,10 @@ function automatic(
 
 // Network access only on a deliberate refresh. Never honor configured fetch
 // destinations (which can point at local heads), prune or write FETCH_HEAD.
-async function fetchRemote(where: Checkout, target: string | null) {
+async function fetchRemote(
+  where: Checkout,
+  target: string | null,
+): Promise<boolean> {
   const remotes = rowsOf(await git(where, "remote")).filter((name) =>
     /^[\w.][\w.-]*$/.test(name),
   );
@@ -73,8 +83,10 @@ async function fetchRemote(where: Checkout, target: string | null) {
     : remotes.includes("origin")
       ? "origin"
       : remotes[0];
-  if (!remote) return false;
-  const refspec = (branch: string) =>
+  if (!remote) {
+    return false;
+  }
+  const refspec = (branch: string): string =>
     "+refs/heads/" + branch + ":" + prefix + remote + "/" + branch;
   // A tracked branch may have disappeared on the server. An explicit
   // refspec makes that a failure even when the local snapshot still exists.
@@ -97,8 +109,14 @@ async function fetchRemote(where: Checkout, target: string | null) {
 
 // --raw and --numstat describe the same diff in the same order. -z keeps
 // tabs, newlines and both names of a rename out of the metadata.
-async function changesBetween(where: Checkout, base: string, head: string) {
-  if (base === head) return [];
+async function changesBetween(
+  where: Checkout,
+  base: string,
+  head: string,
+): Promise<WorkspaceChangeView[]> {
+  if (base === head) {
+    return [];
+  }
   const out = (
     await git(where, ...diffArgs, "--raw", "--numstat", "-z", base, head, "--")
   ).split("\0");
@@ -126,7 +144,9 @@ async function changesBetween(where: Checkout, base: string, head: string) {
   }
   for (const change of changes) {
     const [plus, minus] = out[i++]!.split("\t");
-    if (change.from !== null) i += 2;
+    if (change.from !== null) {
+      i += 2;
+    }
     change.plus = plus === "-" ? -1 : Number(plus);
     change.minus = minus === "-" ? -1 : Number(minus);
   }
@@ -138,9 +158,11 @@ async function resolve(
   saved: unknown,
   refresh: boolean,
   view: WorkspaceComparison,
-) {
+): Promise<
+  { head: string; base: string; oid: string; snapshot: string } | undefined
+> {
   let available = await remoteRefs(where);
-  const target = () =>
+  const target = (): string | null =>
     typeof saved === "string" ? saved : automatic(available, where.base);
   view.target = target();
   if (refresh) {
@@ -181,7 +203,9 @@ async function resolve(
     return;
   }
   const bases = rowsOf(fork.stdout);
-  if (bases.length !== 1) return;
+  if (bases.length !== 1) {
+    return;
+  }
   const base = bases[0]!;
   return {
     head,
@@ -206,11 +230,13 @@ export async function compareCheckout(
   branch: string | null,
   saved: unknown,
   refresh: boolean,
-) {
+): Promise<WorkspaceComparison> {
   const view = initial(saved);
   try {
     const range = await resolve(where, saved, refresh, view);
-    if (!range) return view;
+    if (!range) {
+      return view;
+    }
     const { head, base, oid, snapshot } = range;
     const changes = await changesBetween(where, base, head);
     view.committed = {
@@ -220,20 +246,25 @@ export async function compareCheckout(
     };
     // Only ancestry proves integration. Identical trees after a non-empty
     // change can suggest a squash or rebase, never prove one.
-    if (view.freshness === "failed") view.state = "error";
-    else if (!branch) view.state = "detached";
-    else if (branch === view.target?.slice(view.target.indexOf("/") + 1))
+    if (view.freshness === "failed") {
+      view.state = "error";
+    } else if (!branch) {
+      view.state = "detached";
+    } else if (branch === view.target?.slice(view.target.indexOf("/") + 1)) {
       view.state = "same";
-    else if (base === head) view.state = "merged";
-    else if (base === oid) view.state = "ahead";
-    else {
+    } else if (base === head) {
+      view.state = "merged";
+    } else if (base === oid) {
+      view.state = "ahead";
+    } else {
       view.state = "diverged";
       if (changes.length) {
         const trees = rowsOf(
           await git(where, "rev-parse", head + "^{tree}", oid + "^{tree}"),
         );
-        if (trees.length === 2 && trees[0] === trees[1])
+        if (trees.length === 2 && trees[0] === trees[1]) {
           view.state = "equivalent";
+        }
       }
     }
   } catch {
@@ -250,14 +281,17 @@ export async function committedDiff(
 ) {
   // The client token only detects stale rows. Never pass it to Git as a revision.
   const range = await resolve(where, saved, false, initial(saved));
-  const gone = () =>
+  const gone = (): Refusal =>
     new Refusal("no_such_change", "No committed change for this path");
-  if (!range || range.snapshot !== snapshot)
+  if (!range || range.snapshot !== snapshot) {
     throw new Refusal("stale_comparison", "Refresh the comparison");
+  }
   const { base, head } = range;
   const changes = await changesBetween(where, base, head);
   const entry = changes.find((one) => one.path === path);
-  if (!entry) throw gone();
+  if (!entry) {
+    throw gone();
+  }
   const out = await git(
     where,
     "--literal-pathspecs",
@@ -270,6 +304,8 @@ export async function committedDiff(
     path,
   );
   const diff = readDiff(path, out);
-  if (!diff) throw gone();
+  if (!diff) {
+    throw gone();
+  }
   return { ...diff, change: entry.change, from: entry.from };
 }

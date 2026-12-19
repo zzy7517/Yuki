@@ -51,8 +51,9 @@ const summary = signal<ConversationSummary>({
 function seed(tall: boolean): MessageView[] {
   const count = tall ? 28 : 2;
   const rows: MessageView[] = [message(1, "ping")];
-  for (let seq = 2; seq < count; seq++)
+  for (let seq = 2; seq < count; seq++) {
     rows.push(message(seq, `Earlier ${seq}`));
+  }
   rows.push(message(count, "Hello from Ada"));
   return rows;
 }

@@ -118,7 +118,9 @@ async function readAll(
     );
     pages.push(page);
     const next = /call again with cursor "(\d+)"/.exec(page);
-    if (next === null) return pages;
+    if (next === null) {
+      return pages;
+    }
     cursor = next[1]!;
   }
   throw new Error("the list never ended");
@@ -189,8 +191,9 @@ async function stage(world: World): Promise<Staged> {
       { agentIds: [grace] },
     )
   ).conversation;
-  for (const id of [main.id, topic.id, qTopic.id, free.id])
+  for (const id of [main.id, topic.id, qTopic.id, free.id]) {
     world.client.wire.subscribe(`conversations.${id}`);
+  }
 
   const batch = async (args: TaskArgs["create"]) =>
     (await world.call<TaskResults["create"]>("tasks", "create", args)).tasks;
@@ -218,15 +221,17 @@ async function stage(world: World): Promise<Staged> {
   });
   const elsewhere = await batch({ projectId: q.id, tasks: of("q", 8, bob) });
   // Four made on the project's page, then said in a free chat: of this project, from elsewhere.
-  for (const one of direct.slice(0, 4))
+  for (const one of direct.slice(0, 4)) {
     await world.call("tasks", "link", {
       taskId: one.id,
       conversationId: free.id,
     });
+  }
 
   const move = async (tasks: BoardTaskDetail[], status: string) => {
-    for (const one of tasks)
+    for (const one of tasks) {
       await world.call("tasks", "update", { taskId: one.id, status });
+    }
   };
   await move(mainTasks.slice(0, 5), "in_progress");
   await move(mainTasks.slice(5, 9), "in_review");
@@ -236,8 +241,9 @@ async function stage(world: World): Promise<Staged> {
   await move(done, "done");
   await move(cancelled, "cancelled");
   const archived = [mainTasks[19]!, topicTasks[0]!];
-  for (const one of archived)
+  for (const one of archived) {
     await world.call("tasks", "archive", { taskId: one.id });
+  }
 
   const open = new Set(
     [...mainTasks, ...topicTasks, ...children, ...direct, ...backlog]
@@ -309,8 +315,9 @@ describe("a Leader's view of the project's tasks", () => {
       ...staged.done,
       ...staged.cancelled,
       ...staged.archived,
-    ])
+    ]) {
       expect(numbers).not.toContain(one.number);
+    }
     // The order is stable — by where the work stands, and there newest first — so reading it
     // all again gives the same pages.
     expect(await readAll(world, { scope: "leading" }, staged.main)).toEqual(
@@ -486,8 +493,9 @@ describe("a Leader's view of the project's tasks", () => {
       mainPage.indexOf(`${STANDING_SAID[standing]} (`);
     // What waits on something comes before work merely not started: waiting, then acceptance,
     // then in progress with no run, then to do.
-    for (const standing of ["idle", "review", "waiting", "todo"] as const)
+    for (const standing of ["idle", "review", "waiting", "todo"] as const) {
       expect(at(standing)).toBeGreaterThan(0);
+    }
     expect(at("waiting")).toBeLessThan(at("review"));
     expect(at("review")).toBeLessThan(at("idle"));
     expect(at("idle")).toBeLessThan(at("todo"));
@@ -510,8 +518,9 @@ describe("a Leader's view of the project's tasks", () => {
         `- #${staged.parent.number} \\[todo\\] .* — does not run itself: its status is its subtasks' — subtasks 0/3 done — `,
       ),
     );
-    for (const _child of staged.children)
+    for (const _child of staged.children) {
       expect(all).toContain(`subtask of #${staged.parent.number}`);
+    }
     // One made on the project's page and said in a free chat is the project's, and says where.
     const linked = all
       .split("\n")

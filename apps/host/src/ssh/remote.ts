@@ -191,8 +191,9 @@ export class RemoteProgram {
       const sessionId = String(params.sessionId);
       this.attached.delete(sessionId);
       const session = this.#sessions.get(sessionId);
-      if (session !== undefined)
+      if (session !== undefined) {
         session.lastSeq = Number(params.earliestSeq ?? -1) - 1;
+      }
     });
     this.on("daemon.stopping", (params) =>
       this.#end({
@@ -206,8 +207,9 @@ export class RemoteProgram {
   /** What the daemon said of itself; before the hello was answered there is none. */
   get hello(): Hello {
     const hello = this.#hello;
-    if (hello === null)
+    if (hello === null) {
       throw new Error("the remote program has not said hello yet");
+    }
     return hello;
   }
 
@@ -396,11 +398,12 @@ export class RemoteProgram {
     params: Record<string, unknown>,
     limitMs?: number,
   ): Promise<unknown> {
-    if (this.#ended !== null)
+    if (this.#ended !== null) {
       throw new RemoteRefusal(
         -1,
         `the remote program is not connected: ${this.#ended.why}`,
       );
+    }
     const id = ++this.#id;
     const limit = limitMs ?? this.#timings.requestMs;
     const message = await new Promise<JsonRpcResponse>((resolve, reject) => {
@@ -415,18 +418,21 @@ export class RemoteProgram {
         encodeJson({ jsonrpc: "2.0", id, method, params }, id, this.#applied),
       );
     });
-    if (message.error !== undefined)
+    if (message.error !== undefined) {
       throw new RemoteRefusal(
         message.error.code,
         message.error.message,
         message.error.data,
       );
+    }
     return message.result;
   }
 
   /** A notification: nothing is answered. */
   notify(method: string, params: Record<string, unknown> = {}): void {
-    if (this.#ended !== null) return;
+    if (this.#ended !== null) {
+      return;
+    }
     this.#write(
       encodeJson({ jsonrpc: "2.0", method, params }, ++this.#id, this.#applied),
     );
@@ -480,7 +486,9 @@ export class RemoteProgram {
       limitMs,
     );
     this.attached.set(sessionId, afterSeq);
-    if (session !== undefined) session.dead = attached.dead === true;
+    if (session !== undefined) {
+      session.dead = attached.dead === true;
+    }
     return attached;
   }
 
@@ -529,7 +537,9 @@ export class RemoteProgram {
   /** Attach again every session of this machine that is not closed, as a new client does after the connection went. */
   async reattach(limitMs?: number): Promise<void> {
     for (const session of this.#sessions.values()) {
-      if (session.dead) continue;
+      if (session.dead) {
+        continue;
+      }
       try {
         await this.attach(session.sessionId, limitMs);
       } catch (error) {
@@ -545,12 +555,13 @@ export class RemoteProgram {
             error.remoteCode === ErrorCode.gap
               ? "what the daemon kept of it was lost"
               : "not known on the machine any more";
-          for (const handler of this.#handlers.get("session.closed") ?? [])
+          for (const handler of this.#handlers.get("session.closed") ?? []) {
             handler({
               sessionId: session.sessionId,
               reason: session.reason,
               lastSeq: session.lastSeq,
             });
+          }
           continue;
         }
         throw error;
@@ -569,14 +580,20 @@ export class RemoteProgram {
   #took(sessionId: string, seq: number): void {
     this.#applied += 1;
     this.#seen.set(sessionId, Math.max(this.#seen.get(sessionId) ?? -1, seq));
-    if (this.attached.has(sessionId)) this.attached.set(sessionId, seq);
+    if (this.attached.has(sessionId)) {
+      this.attached.set(sessionId, seq);
+    }
     const session = this.#sessions.get(sessionId);
-    if (session !== undefined) session.lastSeq = seq;
+    if (session !== undefined) {
+      session.lastSeq = seq;
+    }
   }
 
   #write(frame: Buffer): void {
     const { stdin, stdout } = this.#stream;
-    if (stdin.writableEnded || stdin.destroyed) return;
+    if (stdin.writableEnded || stdin.destroyed) {
+      return;
+    }
     // Backpressure: while a write is waited for, nothing more is read of the daemon.
     if (!stdin.write(frame)) {
       stdout.pause();
@@ -586,10 +603,14 @@ export class RemoteProgram {
 
   /** What came from the daemon: the sentinel first, then frames. */
   #read(chunk: Buffer): void {
-    if (this.#ended !== null) return;
+    if (this.#ended !== null) {
+      return;
+    }
     if (!this.#sentinel.done) {
       const read = this.#sentinel.feed(chunk);
-      if (read.kind === "waiting") return;
+      if (read.kind === "waiting") {
+        return;
+      }
       if (read.kind === "refused") {
         const said =
           read.line === "" ? read.preamble.trim().slice(0, 200) : read.line;
@@ -607,13 +628,16 @@ export class RemoteProgram {
         });
         return;
       }
-      if (read.preamble !== "")
+      if (read.preamble !== "") {
         this.#note(
           `before the remote program spoke, the host printed: ${read.preamble.trim().slice(0, 200)}`,
         );
+      }
       this.#ready.resolve();
       chunk = read.rest;
-      if (chunk.length === 0) return;
+      if (chunk.length === 0) {
+        return;
+      }
     }
     this.#feed(chunk);
   }
@@ -622,7 +646,9 @@ export class RemoteProgram {
     let frames;
     try {
       frames = [...this.#decoder.feed(chunk)];
-      while (this.#decoder.hasPending) frames.push(...this.#decoder.flush());
+      while (this.#decoder.hasPending) {
+        frames.push(...this.#decoder.flush());
+      }
     } catch (error) {
       this.#end({
         why: `what the remote program sent could not be read: ${error instanceof Error ? error.message : String(error)}`,
@@ -634,12 +660,15 @@ export class RemoteProgram {
     }
     this.#lastSeen = Date.now();
     for (const frame of frames) {
-      if (frame.type === FrameType.KeepAlive) continue;
+      if (frame.type === FrameType.KeepAlive) {
+        continue;
+      }
       if (
         frame.type !== FrameType.Regular &&
         frame.type !== FrameType.Handshake
-      )
+      ) {
         continue;
+      }
       let message: JsonRpcMessage;
       try {
         message = parseJson(frame.payload);
@@ -648,7 +677,9 @@ export class RemoteProgram {
       }
       if (!("method" in message)) {
         const waiting = this.#waiting.get(message.id);
-        if (waiting === undefined) continue;
+        if (waiting === undefined) {
+          continue;
+        }
         clearTimeout(waiting.timer);
         this.#waiting.delete(message.id);
         waiting.resolve(message as JsonRpcResponse);
@@ -669,7 +700,9 @@ export class RemoteProgram {
 
   /** The daemon's keepalive answered by its own; nothing heard for too long, the client is over. */
   #tick(): void {
-    if (this.#ended !== null) return;
+    if (this.#ended !== null) {
+      return;
+    }
     const silent = Date.now() - this.#lastSeen;
     if (silent > this.#timings.timeoutMs) {
       this.#note(
@@ -690,12 +723,15 @@ export class RemoteProgram {
 
   /** A line for the Details of the host, as `host.note` tells it. */
   #note(line: string): void {
-    for (const handler of this.#handlers.get("host.note") ?? [])
+    for (const handler of this.#handlers.get("host.note") ?? []) {
       handler({ line });
+    }
   }
 
   #end(end: RemoteEnd): void {
-    if (this.#ended !== null) return;
+    if (this.#ended !== null) {
+      return;
+    }
     this.#ended = end;
     clearInterval(this.#keepalive);
     for (const { timer, reject } of this.#waiting.values()) {
@@ -710,6 +746,8 @@ export class RemoteProgram {
     this.#waiting.clear();
     this.attached.clear();
     const told = [...this.#endHandlers];
-    for (const handler of told) handler(end);
+    for (const handler of told) {
+      handler(end);
+    }
   }
 }

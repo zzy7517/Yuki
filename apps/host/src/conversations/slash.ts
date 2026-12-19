@@ -22,13 +22,19 @@ const HOST_COMMANDS = new Set(["clear", "new"]);
  */
 export function runtimeSlash(text: string): string | undefined {
   const line = text.trim();
-  if (line.includes("\n")) return undefined;
+  if (line.includes("\n")) {
+    return undefined;
+  }
   const match = /^\/([\p{L}\p{N}_][\p{L}\p{N}_.:-]*)(?:\s+(\S.*))?$/u.exec(
     line,
   );
-  if (match === null) return undefined;
+  if (match === null) {
+    return undefined;
+  }
   const name = match[1]!.toLowerCase();
-  if (HOST_COMMANDS.has(name)) return undefined;
+  if (HOST_COMMANDS.has(name)) {
+    return undefined;
+  }
   return line;
 }
 
@@ -69,7 +75,9 @@ export function slashCatalog(
   const add = (entry: SlashEntry): void => {
     const name = entry.name.trim().replace(/^\/+/, "");
     const key = name.toLowerCase();
-    if (!runtimeSlash("/" + name) || /\s/.test(name) || names.has(key)) return;
+    if (!runtimeSlash("/" + name) || /\s/.test(name) || names.has(key)) {
+      return;
+    }
     names.add(key);
     listed.push({
       name,
@@ -82,11 +90,16 @@ export function slashCatalog(
         : { argumentHint: entry.argumentHint }),
     });
   };
-  for (const command of commands) add(command);
-  for (const command of commands)
+  for (const command of commands) {
+    add(command);
+  }
+  for (const command of commands) {
     for (const alias of command.aliases ?? []) add({ ...command, name: alias });
+  }
   for (const skill of skills) {
-    if (skill.enabled === false || skill.userInvocable === false) continue;
+    if (skill.enabled === false || skill.userInvocable === false) {
+      continue;
+    }
     add({
       name: skill.name,
       ...(skill.userInvocable === undefined ? { uncertain: true } : {}),

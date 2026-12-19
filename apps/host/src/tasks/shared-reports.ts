@@ -59,8 +59,12 @@ const clip = (text: string, max: number): string => {
 
 const ago = (at: number, now: number): string => {
   const minutes = Math.max(0, Math.round((now - at) / 60_000));
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 1) {
+    return "just now";
+  }
+  if (minutes < 60) {
+    return `${minutes}m ago`;
+  }
   const hours = Math.round(minutes / 60);
   return hours < 48 ? `${hours}h ago` : `${Math.round(hours / 24)}d ago`;
 };
@@ -99,7 +103,9 @@ export class SharedReports {
     agentId: string,
     chat: { conversationId: string; upTo: number },
   ): ReportDigest | undefined {
-    if (!project.shareReports) return undefined;
+    if (!project.shareReports) {
+      return undefined;
+    }
     const now = this.#now();
     const cursor = this.#store.get<{ seen_at: number; seen_id: string }>(
       "SELECT seen_at, seen_id FROM report_cursor WHERE project_id = ? AND agent_id = ?",
@@ -137,7 +143,9 @@ export class SharedReports {
         agentId,
       )
       .filter((row) => Number(row.created_at) !== fromAt || row.id > fromId);
-    if (rows.length === 0) return undefined;
+    if (rows.length === 0) {
+      return undefined;
+    }
 
     const met = new Set<string>();
     const lines: string[] = [];
@@ -145,14 +153,18 @@ export class SharedReports {
     let givenAlready = 0;
     for (const row of rows) {
       // Of a task only its latest report: an earlier one said what was since corrected or redone.
-      if (met.has(row.task_id)) continue;
+      if (met.has(row.task_id)) {
+        continue;
+      }
       met.add(row.task_id);
       seen ??= { at: Number(row.created_at), id: row.id };
       if (this.#givenAlready(row, agentId, chat)) {
         givenAlready++;
         continue;
       }
-      if (lines.length >= MOST_REPORTS) continue;
+      if (lines.length >= MOST_REPORTS) {
+        continue;
+      }
       const earlier = this.#store.value(
         `SELECT COUNT(*) FROM message m JOIN conversation c ON c.id = m.conversation_id
           WHERE c.task_id = ? AND json_extract(m.data, '$.taskReport') = 1 AND m.created_at < ?`,
@@ -214,7 +226,9 @@ export class SharedReports {
     chat: { conversationId: string; upTo: number },
   ): boolean {
     const origin = row.origin_conversation_id;
-    if (origin === null) return false;
+    if (origin === null) {
+      return false;
+    }
     const posted = this.#store.get<{ seq: number }>(
       `SELECT seq FROM message
         WHERE conversation_id = ? AND author = 'agent'
@@ -224,9 +238,13 @@ export class SharedReports {
       row.task_id,
       row.created_at,
     );
-    if (posted === undefined) return false;
+    if (posted === undefined) {
+      return false;
+    }
     const seq = Number(posted.seq);
-    if (origin === chat.conversationId && seq <= chat.upTo) return true;
+    if (origin === chat.conversationId && seq <= chat.upTo) {
+      return true;
+    }
     return (this.#deps.shownIn(origin, agentId) ?? -1) >= seq;
   }
 }

@@ -150,15 +150,18 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
       ...all,
       `${target}.${action} ${JSON.stringify(args)}`,
     ]);
-    if (target === "upgrade" && action === "start") return { id: "u1" };
+    if (target === "upgrade" && action === "start") {
+      return { id: "u1" };
+    }
     return {};
   }) as typeof host.call;
   const page = stored.page || "settings";
   if (page === "watch") {
     host.watchUpgrade({ origin: "http://example.invalid" });
   } else if (page === "settings") {
-    if (stored.standing !== "none")
+    if (stored.standing !== "none") {
       host.upgradeCheck.set(views[stored.standing ?? "up-to-date"]);
+    }
   } else {
     const state = (stored.state || "running") as UpgradeStatusView["state"];
     const phase = (stored.phase || "installing") as UpgradeStatusView["phase"];
@@ -179,7 +182,9 @@ function Fixture(props: { props: Record<string, string>; skin: string }) {
       ],
     };
     host.upgrade.set(status);
-    if (state !== "running") host.upgradeOutcome.set(status);
+    if (state !== "running") {
+      host.upgradeOutcome.set(status);
+    }
     host.upgradeUnreachable.set(stored.unreachable === "1");
   }
   const c = () => palette(colorScheme(), paletteId());

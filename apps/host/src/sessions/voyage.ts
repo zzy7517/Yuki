@@ -10,7 +10,7 @@ export async function exportVoyage(
   root: string,
   source: SessionRecord,
   session: Session,
-) {
+): Promise<{ path: string; count: number }> {
   const records = session.records().slice();
   const dir = join(root, "voyages");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -30,7 +30,9 @@ export async function exportVoyage(
       let count = 0;
       for (const record of records) {
         recorder.record(redactRecord(record));
-        if (++count % 128 === 0) await setImmediate();
+        if (++count % 128 === 0) {
+          await setImmediate();
+        }
       }
     } finally {
       recorder.end("snapshot");

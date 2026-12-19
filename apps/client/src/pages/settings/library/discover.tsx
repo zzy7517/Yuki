@@ -52,9 +52,9 @@ export function Discover<I extends DiscoverItem>(props: {
   const failed = signal(false);
   const again = signal(0);
   const shown = signal(SHOWN);
-  const searching = () => query().trim() !== "";
-  const items = () => (searching() ? answer() : props.featured());
-  const left = () => items().length - shown();
+  const searching = (): boolean => query().trim() !== "";
+  const items = (): readonly I[] => (searching() ? answer() : props.featured());
+  const left = (): number => items().length - shown();
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   let asked = 0;
@@ -75,12 +75,16 @@ export function Discover<I extends DiscoverItem>(props: {
     timer = setTimeout(() => {
       void props.find(text).then(
         (found) => {
-          if (mine !== asked) return;
+          if (mine !== asked) {
+            return;
+          }
           answer.set(found);
           busy.set(false);
         },
         () => {
-          if (mine !== asked) return;
+          if (mine !== asked) {
+            return;
+          }
           answer.set([]);
           busy.set(false);
           failed.set(true);
@@ -94,8 +98,8 @@ export function Discover<I extends DiscoverItem>(props: {
   // room is what is inside the list's own sides (the width a layout tells of includes a view's
   // padding): a card as wide as the whole of it would run past the screen's edge.
   const room = signal(0);
-  const inner = () => room() - space[16] * 2;
-  const width = () => {
+  const inner = (): number => room() - space[16] * 2;
+  const width = (): number | undefined => {
     const all = inner();
     return room() === 0
       ? undefined

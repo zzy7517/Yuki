@@ -29,7 +29,9 @@ function Fixture() {
   // not buttons: the dialog the app opens covers the window, and nsh 0.9 refuses a press on a
   // view it covers, as a finger there would not reach one.
   effect(() => {
-    if (!variant.includes("drops")) return;
+    if (!variant.includes("drops")) {
+      return;
+    }
     const drop = keymap.bind(
       "d",
       () => void host.call("sshHosts", "disconnect", { hostId: "s-lab" }),

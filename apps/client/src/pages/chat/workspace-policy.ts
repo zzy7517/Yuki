@@ -22,10 +22,13 @@ import { problemText } from "../../services/problem-text";
 export function workspaceOf(
   task: Pick<BoardTaskDetail, "projectId" | "workspace" | "workspaces">,
 ): { projectId: string } | undefined {
-  if (task.workspace.mode === "local" && task.projectId !== null)
+  if (task.workspace.mode === "local" && task.projectId !== null) {
     return { projectId: task.projectId };
+  }
   const made = (task.workspaces ?? []).find((one) => one.path !== null);
-  if (made !== undefined) return { projectId: made.projectId };
+  if (made !== undefined) {
+    return { projectId: made.projectId };
+  }
   // A host older than `workspaces` tells of the one there is: the task's own project's.
   return task.workspaces === undefined &&
     task.workspace.path !== null &&
@@ -49,8 +52,12 @@ export function notGit(status: WorkspaceStatusView | undefined): boolean {
  * not.
  */
 export function branchWords(status: WorkspaceStatusView | undefined): string {
-  if (status === undefined) return "";
-  if (notGit(status)) return uiText("workspaceNotRepository");
+  if (status === undefined) {
+    return "";
+  }
+  if (notGit(status)) {
+    return uiText("workspaceNotRepository");
+  }
   return status.branch ?? uiText("workspaceBranchUnknown");
 }
 
@@ -97,13 +104,15 @@ export function commitFailure(problem: unknown): string {
  * none; else what went wrong.
  */
 export function openedFailure(problem: unknown): string {
-  if (codeOf(problem) === "stale_comparison") return uiText("workspaceStale");
+  if (codeOf(problem) === "stale_comparison") {
+    return uiText("workspaceStale");
+  }
   return codeOf(problem) === "no_such_change"
     ? uiText("workspaceNoChange")
     : workspaceProblem(problem);
 }
 
-export function workspaceProblem(problem: unknown) {
+export function workspaceProblem(problem: unknown): string {
   switch (codeOf(problem)) {
     case "file_changed":
       return uiText("workspaceChanged");

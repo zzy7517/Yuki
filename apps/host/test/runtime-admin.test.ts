@@ -19,7 +19,9 @@ describe("runtime administration", () => {
         },
       }),
       accountUsage: async (_installation, opts) => {
-        if (fail) throw new Error("private");
+        if (fail) {
+          throw new Error("private");
+        }
         expect(opts?.limitResetDetails).toBe(false);
         return {
           kind: "available",
@@ -97,7 +99,9 @@ describe("runtime administration", () => {
         privileges: false,
       }),
       install: async (opts) => {
-        if (opts?.line !== "stable") throw new Error("unexpected line");
+        if (opts?.line !== "stable") {
+          throw new Error("unexpected line");
+        }
         count++;
         return {
           kind: "installed",
@@ -142,7 +146,9 @@ describe("runtime administration", () => {
     const runtime: Runtime = {
       ...CLAUDE,
       login: async (_found, interaction, opts) => {
-        if (opts?.openBrowser !== false) throw new Error("browser");
+        if (opts?.openBrowser !== false) {
+          throw new Error("browser");
+        }
         interaction.onEvent({
           kind: "device_code",
           verificationUri: "https://example.invalid",
@@ -164,8 +170,9 @@ describe("runtime administration", () => {
       code: "device",
       prompt: { kind: "secret" },
     });
-    if (started.kind !== "pending" || !started.prompt)
+    if (started.kind !== "pending" || !started.prompt) {
       throw new Error("login not started");
+    }
     const {
       ticket,
       prompt: { id: promptId },
@@ -214,7 +221,9 @@ describe("runtime administration", () => {
       action: "login",
       confirmed: true,
     });
-    if (login.kind !== "pending") throw new Error("not pending");
+    if (login.kind !== "pending") {
+      throw new Error("not pending");
+    }
     expect(
       await admin.run(runtime, { action: "cancel", ticket: login.ticket }),
     ).toEqual({ kind: "done", status: "cancelled" });

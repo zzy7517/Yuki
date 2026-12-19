@@ -29,7 +29,9 @@ const reasonsOfHost = new Set(["gitAddress", "gitFailed"]);
  */
 export function skillFailure(problem: unknown): SkillFailure {
   const text = skillRefusalText(problem);
-  if (text === undefined) return { text: problemText(problem) };
+  if (text === undefined) {
+    return { text: problemText(problem) };
+  }
   const refusal = skillRefusal(problem);
   const detail =
     refusal !== undefined && reasonsOfHost.has(refusal.code)

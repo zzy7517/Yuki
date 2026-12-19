@@ -176,13 +176,17 @@ interface ServiceOptions {
 /** The directory asked of, absolute: a relative one is this process's, which is nobody's. */
 function directory(raw: unknown, name: string): string {
   const path = typeof raw === "string" ? raw : "";
-  if (!isAbsolute(path)) throw badRequest(`${name} must be an absolute path`);
+  if (!isAbsolute(path)) {
+    throw badRequest(`${name} must be an absolute path`);
+  }
   return path;
 }
 
 /** A directory the call may name: absent is undefined, and anything else is the directory's own complaint. */
 function maybeDirectory(raw: unknown, name: string): string | undefined {
-  if (raw === undefined || raw === null) return undefined;
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
   return directory(raw, name);
 }
 
@@ -192,11 +196,15 @@ const flag = (raw: unknown): boolean => raw === true;
 export async function makeServices(options: ServiceOptions): Promise<Services> {
   const { paths, login } = options;
   const warn =
-    options.warn ?? ((message: string) => console.warn(`[remote] ${message}`));
+    options.warn ??
+    ((message: string): void => {
+      console.warn(`[remote] ${message}`);
+    });
   // The daemon's environment is what it starts everything with: the login shell's PATH and
   // variables are applied to it once, here.
-  for (const [name, value] of Object.entries(login.overlay))
+  for (const [name, value] of Object.entries(login.overlay)) {
     process.env[name] = value;
+  }
 
   let extra: Runtime[] = [];
   if (options.withRuntimes !== undefined && options.withRuntimes !== "") {
@@ -229,15 +237,17 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
         env: gitEnvironment(),
         limitMs: WORKTREE_MS,
       });
-      if (run.missing)
+      if (run.missing) {
         return { ok: false, why: "missing", said: "git could not be run" };
-      if (run.timedOut)
+      }
+      if (run.timedOut) {
         return {
           ok: false,
           why: "timeout",
           said: `git ${args.join(" ")} in ${cwd} did not answer in ${WORKTREE_MS} ms`,
         };
-      if (run.code !== 0)
+      }
+      if (run.code !== 0) {
         return {
           ok: false,
           why: "refused",
@@ -245,6 +255,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
             run.stderr.trim() ||
             `git ${args.join(" ")} in ${cwd} answered ${run.code}`,
         };
+      }
       return { ok: true, stdout: run.stdout };
     },
   };
@@ -252,13 +263,14 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     const runtime = registry.get(
       typeof runtimeId === "string" ? runtimeId : "",
     );
-    if (runtime === undefined)
+    if (runtime === undefined) {
       throw new Refused(
         ErrorCode.unknown_runtime,
         offer.withheld.get(String(runtimeId))?.say ??
           `no runtime ${String(runtimeId)} on this machine`,
         { runtimes: registry.list().map((each) => each.id) },
       );
+    }
     return runtime;
   };
 
@@ -269,12 +281,14 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     cwd: unknown,
   ): Promise<unknown> => {
     const runtime = runtimeOf(runtimeId);
-    if (installation === null || typeof installation !== "object")
+    if (installation === null || typeof installation !== "object") {
       throw badRequest(`${kind} needs the installation`);
+    }
     const where = typeof cwd === "string" && cwd !== "" ? cwd : undefined;
-    return await runtime[kind](installation as AvailableInstallation, {
-      ...(where === undefined ? {} : { cwd: where }),
-    });
+    return await runtime[kind](
+      installation as AvailableInstallation,
+      where === undefined ? {} : { cwd: where },
+    );
   };
 
   return {
@@ -287,13 +301,15 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       try {
         // A project's files, walked here as the host walks its own (`project-files.ts`): an op of
         // the host's own over `places.serve`, which `@eta/places` has not.
-        if (op.op === "workspace")
+        if (op.op === "workspace") {
           return { ok: true, value: await workspaceFile(op) };
+        }
         if (op.op === "files") {
-          if (op.limit !== undefined && !Number.isInteger(op.limit))
+          if (op.limit !== undefined && !Number.isInteger(op.limit)) {
             throw badRequest(
               "files needs a whole number for its limit, or none",
             );
+          }
           return {
             ok: true,
             value: await walkProjectFiles(
@@ -313,13 +329,16 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     },
     cancelPlace(callId) {
       const controller = running.get(callId);
-      if (controller === undefined) return false;
+      if (controller === undefined) {
+        return false;
+      }
       controller.abort();
       return true;
     },
     async projectWorkspace(projectId, raw) {
-      if (!Array.isArray(raw) || new Set(raw).size < 2)
+      if (!Array.isArray(raw) || new Set(raw).size < 2) {
         throw badRequest("project.workspace requires at least two directories");
+      }
       const directories = raw.map((path) => directory(path, "directory"));
       try {
         return await prepareProjectWorkspace(
@@ -350,8 +369,9 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
       const args = Array.isArray(ask.args)
         ? ask.args.filter((one): one is string => typeof one === "string")
         : [];
-      if (args.length === 0 || args.length !== ask.args.length)
+      if (args.length === 0 || args.length !== ask.args.length) {
         throw badRequest("git.run needs arguments, all strings");
+      }
       const limit =
         ask.limitMs === undefined
           ? GIT_MS
@@ -409,7 +429,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           });
           return made;
         }
-        if (method === "worktree.inspect")
+        if (method === "worktree.inspect") {
           // What the worktree holds, by the rules of `@yuki/reposcan`'s `cleanup.ts`: the
           // same read as on the host's own machine, of the files that are on this one.
           return await inspectWorktree(worktrees, {
@@ -419,6 +439,7 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
               ? {}
               : { base: String(params.base) }),
           });
+        }
         if (method === "worktree.remove") {
           // The rule's own word for one kept (`kept`, `WorktreeTaking`), as the host reads it at
           // home. It was `unclean` here, a word of an earlier copy of the rule, turned back by the
@@ -441,14 +462,15 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
             ? taken
             : { result: taken.result };
         }
-        if (method === "worktree.list")
+        if (method === "worktree.list") {
           return {
             worktrees: await listWorktrees(
               worktrees,
               directory(params.projectPath, "projectPath"),
             ),
           };
-        if (method === "worktree.leftovers")
+        }
+        if (method === "worktree.leftovers") {
           // The worktrees under this machine's root that no path of `claimed` names.
           return {
             leftovers: await leftoverWorktrees(
@@ -460,25 +482,28 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
                 : [],
             ),
           };
+        }
         if (method === "worktree.removeDead") {
           // A leftover whose repository is gone goes as plain files, and only one git cannot
           // read: asked of it again here, so that nothing git can speak of is removed unread.
           const path = directory(params.path, "path");
           const read = await inspectWorktree(worktrees, { path });
-          if (read.state !== "unreadable")
+          if (read.state !== "unreadable") {
             throw badRequest(
               read.state === "missing"
                 ? "there is no such directory"
                 : "git reads this worktree: it is not removed as plain files",
             );
+          }
           await removeDeadWorktree(root, path);
           return { removed: true };
         }
       } catch (error) {
-        if (error instanceof WorktreeFailure)
+        if (error instanceof WorktreeFailure) {
           throw new Refused(ErrorCode.runtime_error, error.message, {
             said: error.said,
           });
+        }
         throw error;
       }
       throw badRequest(`no method ${method}`);
@@ -527,11 +552,12 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     },
     async models(runtimeId, installation) {
       const runtime = runtimeOf(runtimeId);
-      if (runtime.listModels === undefined)
+      if (runtime.listModels === undefined) {
         throw new Refused(
           ErrorCode.unknown_runtime,
           `no models for ${runtime.id}`,
         );
+      }
       return (await runtime.listModels(
         installation as AvailableInstallation,
         {},
@@ -541,11 +567,12 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
     closeAdmin: () => admin.dispose(),
     async authStatus(runtimeId, installation) {
       const runtime = runtimeOf(runtimeId);
-      if (runtime.authStatus === undefined)
+      if (runtime.authStatus === undefined) {
         throw new Refused(
           ErrorCode.unknown_runtime,
           `no auth status for ${runtime.id}`,
         );
+      }
       return await runtime.authStatus(
         installation as AvailableInstallation,
         {},
@@ -559,10 +586,11 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           checkLatest,
         });
       } catch (error) {
-        if (error instanceof RustAccelerationError)
+        if (error instanceof RustAccelerationError) {
           throw new Refused(ErrorCode.runtime_error, error.message, {
             code: error.code,
           });
+        }
         throw error;
       }
     },
@@ -573,10 +601,11 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           version,
         });
       } catch (error) {
-        if (error instanceof RustAccelerationError)
+        if (error instanceof RustAccelerationError) {
           throw new Refused(ErrorCode.runtime_error, error.message, {
             code: error.code,
           });
+        }
         throw error;
       }
     },
@@ -587,10 +616,11 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           version,
         });
       } catch (error) {
-        if (error instanceof RustAccelerationError)
+        if (error instanceof RustAccelerationError) {
           throw new Refused(ErrorCode.runtime_error, error.message, {
             code: error.code,
           });
+        }
         throw error;
       }
     },
@@ -601,10 +631,11 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           version,
         });
       } catch (error) {
-        if (error instanceof RustAccelerationError)
+        if (error instanceof RustAccelerationError) {
           throw new Refused(ErrorCode.runtime_error, error.message, {
             code: error.code,
           });
+        }
         throw error;
       }
     },
@@ -615,10 +646,11 @@ export async function makeServices(options: ServiceOptions): Promise<Services> {
           removeCache,
         });
       } catch (error) {
-        if (error instanceof RustAccelerationError)
+        if (error instanceof RustAccelerationError) {
           throw new Refused(ErrorCode.runtime_error, error.message, {
             code: error.code,
           });
+        }
         throw error;
       }
     },

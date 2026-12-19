@@ -134,7 +134,7 @@ function App() {
   requestedTemplate.set(takeTemplateFromPage());
   const userConnecting = signal(false);
   const openingWeb = signal(false);
-  const loadingWebWorkspace = () => {
+  const loadingWebWorkspace = (): boolean => {
     const page = UrlScheme.url();
     return (
       platform.os === "web" &&
@@ -152,8 +152,10 @@ function App() {
   const offeredAddress = signal<HostAddress | undefined>(openedWith);
   const applicationVersion = appInfo().version ?? undefined;
   cleanup(() => host.start(null));
-  if (initial) host.start(initial);
-  if (!initial)
+  if (initial) {
+    host.start(initial);
+  }
+  if (!initial) {
     void Storage.getItem(connectKey)
       .then(async (stored) => {
         if (!stored || host.address() || forcedConnect()) return;
@@ -185,8 +187,11 @@ function App() {
         }
       })
       .catch(() => {});
-  function connect(address: HostAddress) {
-    if (openingWeb()) return;
+  }
+  function connect(address: HostAddress): void {
+    if (openingWeb()) {
+      return;
+    }
     userConnecting.set(true);
     const current = UrlScheme.url();
     if (
@@ -199,13 +204,13 @@ function App() {
     connectInApp(address);
   }
 
-  function connectInApp(address: HostAddress) {
+  function connectInApp(address: HostAddress): void {
     offeredAddress.set(undefined);
     forcedConnect.set(false);
     host.start(address);
   }
 
-  async function openWebHost(address: HostAddress) {
+  async function openWebHost(address: HostAddress): Promise<void> {
     openingWeb.set(true);
     try {
       if (!address.token) {
@@ -220,16 +225,19 @@ function App() {
         }
       }
       const next = new URL(address.origin);
-      if (address.token) next.searchParams.set("token", address.token);
+      if (address.token) {
+        next.searchParams.set("token", address.token);
+      }
       await host.action(async () => {
-        if (!(await openUrl(next.href)).opened)
+        if (!(await openUrl(next.href)).opened) {
           throw new Error("The host address could not be opened.");
+        }
       });
     } finally {
       openingWeb.set(false);
     }
   }
-  if (platform.os !== "web")
+  if (platform.os !== "web") {
     cleanup(
       UrlScheme.on("open", ({ url }) => {
         const template = templateLinkId(url);
@@ -243,25 +251,29 @@ function App() {
         forcedConnect.set(true);
       }),
     );
+  }
   // One look for an update, a minute after the host said hello, each run of the app: when there
   // is one, the way to Settings carries a mark. Nothing is installed on its own.
   let looked = false;
   effect(() => {
-    if (looked || !host.can("upgrade.check")) return;
+    if (looked || !host.can("upgrade.check")) {
+      return;
+    }
     looked = true;
     const timer = setTimeout(() => void checkForUpdates(host), updateLookMs);
-    return () => clearTimeout(timer);
+    return (): void => clearTimeout(timer);
   });
   effect(() => {
-    if (platform.os !== "web" && host.hasConnected() && host.address())
+    if (platform.os !== "web" && host.hasConnected() && host.address()) {
       void Storage.setItem(connectKey, JSON.stringify(host.address())).catch(
         () => {},
       );
+    }
   });
   const c = computed(() => palette(colorScheme(), paletteId()));
   // The connection and loading screens use the same frame as the workspace.
   const win = useDesktopFrame();
-  const translucent = () =>
+  const translucent = (): boolean =>
     layout() !== "phone" && desktopTranslucent(paletteId());
   useWindowBackdrop(win, translucent);
   // The scroll bars are the app's own, redrawn in the palette's colours when it changes, and

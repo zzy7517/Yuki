@@ -20,16 +20,24 @@ export function rowsMoved(previous: WireState, next: WireState): boolean {
   const before = previous.targets ?? {};
   const after = next.targets ?? {};
   for (const name of Object.keys(after)) {
-    if (!collectionTarget.test(name)) continue;
+    if (!collectionTarget.test(name)) {
+      continue;
+    }
     const was = before[name]?.sections ?? {};
     const now = after[name]?.sections ?? {};
     for (const key of Object.keys(now)) {
       const rows = now[key];
-      if (!Array.isArray(rows)) continue;
+      if (!Array.isArray(rows)) {
+        continue;
+      }
       const older = was[key];
-      if (!Array.isArray(older) || older.length !== rows.length) return true;
+      if (!Array.isArray(older) || older.length !== rows.length) {
+        return true;
+      }
       for (let index = 0; index < rows.length; index++) {
-        if (rowId(older[index]) !== rowId(rows[index])) return true;
+        if (rowId(older[index]) !== rowId(rows[index])) {
+          return true;
+        }
       }
     }
   }

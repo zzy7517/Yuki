@@ -11,8 +11,10 @@ export function dotFace(state: {
   failed?: boolean;
   running?: boolean;
   size: number;
-}) {
-  if (state.failed) return state.size >= dotSize ? "cross" : "disc";
+}): "ring" | "cross" | "disc" {
+  if (state.failed) {
+    return state.size >= dotSize ? "cross" : "disc";
+  }
   return state.running ? "ring" : "disc";
 }
 
@@ -51,8 +53,8 @@ export function StatusDot(props: {
 }) {
   const skin = Skin();
   const layout = Screen();
-  const size = () => props.size ?? dotSize;
-  const face = () =>
+  const size = (): number => props.size ?? dotSize;
+  const face = (): "ring" | "cross" | "disc" =>
     dotFace({ failed: props.failed, running: props.running, size: size() });
   return (
     <View

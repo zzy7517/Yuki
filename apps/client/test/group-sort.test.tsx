@@ -28,7 +28,9 @@ async function sidebar(storage: Record<string, string> = {}) {
 /** Whether the list reads down the screen in this order. */
 function reads(app: App, names: string[]): boolean {
   const at = names.map((name) => app.texts().indexOf(name));
-  if (at.some((place) => place < 0)) return false;
+  if (at.some((place) => place < 0)) {
+    return false;
+  }
   return at.every((place, index) => index === 0 || place > at[index - 1]!);
 }
 

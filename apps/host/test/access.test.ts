@@ -114,10 +114,12 @@ describe("the origin check", () => {
       "LOCALHOST",
       "[::1]",
       "::1",
-    ])
+    ]) {
       expect(isLoopback(name), name).toBe(true);
-    for (const name of ["0.0.0.0", "192.168.1.8", "example.com", "::"])
+    }
+    for (const name of ["0.0.0.0", "192.168.1.8", "example.com", "::"]) {
       expect(isLoopback(name), name).toBe(false);
+    }
   });
 });
 

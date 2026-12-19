@@ -16,7 +16,7 @@ export function Descriptions(props: {
   layout?: "horizontal" | "vertical";
 }) {
   const screen = Screen();
-  const stacked = () =>
+  const stacked = (): boolean =>
     props.layout ? props.layout === "vertical" : screen() === "phone";
   return (
     <If when={props.items.length > 0}>

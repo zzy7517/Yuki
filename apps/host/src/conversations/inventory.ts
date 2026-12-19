@@ -57,10 +57,13 @@ export async function readList(
 ): Promise<RuntimeList> {
   try {
     const found = installation ?? (await runtime.installation?.());
-    if (found?.kind !== "available")
+    if (found?.kind !== "available") {
       return { kind: "unavailable", code: "installation" };
+    }
     const result = await runtime[kind](found, { cwd });
-    if (result.kind !== "ok") return { kind: result.kind, code: result.code };
+    if (result.kind !== "ok") {
+      return { kind: result.kind, code: result.code };
+    }
     const { observedAt, partial, view, items } = result;
     return { kind: "ok", observedAt, partial, view, items: items.map(project) };
   } catch {
@@ -73,8 +76,9 @@ export async function readSlash(
   cwd: string,
 ): Promise<SlashList> {
   const found = await runtime.installation?.().catch(() => undefined);
-  if (found?.kind !== "available")
+  if (found?.kind !== "available") {
     return { commands: [], status: "unavailable" };
+  }
   const [commands, skills] = await Promise.all([
     readList(runtime, cwd, "commands", found),
     readList(runtime, cwd, "skills", found),

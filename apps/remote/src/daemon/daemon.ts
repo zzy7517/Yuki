@@ -222,7 +222,9 @@ async function commandLineOf(pid: number): Promise<string | null> {
     (text) => text.split("\0").join(" "),
     () => null,
   );
-  if (fromProc !== null) return fromProc;
+  if (fromProc !== null) {
+    return fromProc;
+  }
   return await new Promise<string | null>((resolve) => {
     execFile("ps", ["-p", String(pid), "-o", "command="], (error, stdout) => {
       resolve(error === null ? stdout.toString() : null);
@@ -248,7 +250,9 @@ async function whoIsThere(
     const decoder = new FrameDecoder();
     let done = false;
     const finish = (value: Record<string, unknown> | null): void => {
-      if (done) return;
+      if (done) {
+        return;
+      }
       done = true;
       clearTimeout(timer);
       socket.destroy();
@@ -266,15 +270,18 @@ async function whoIsThere(
     });
     socket.on("data", (chunk: Buffer) => {
       for (const frame of [...decoder.feed(chunk), ...decoder.flush()]) {
-        if (frame.type !== FrameType.Regular) continue;
+        if (frame.type !== FrameType.Regular) {
+          continue;
+        }
         try {
           const message = parseJson(frame.payload);
           if (
             !("method" in message) &&
             message.id === 1 &&
             message.result !== undefined
-          )
+          ) {
             finish(message.result as Record<string, unknown>);
+          }
         } catch {
           // Not an answer.
         }
@@ -448,17 +455,26 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   };
 
   const pump = (client: Client): void => {
-    if (client.closed) return;
+    if (client.closed) {
+      return;
+    }
     for (;;) {
       let progress = false;
       for (const [sessionId, sent] of client.attached) {
         const entry = entries.get(sessionId);
-        if (entry === undefined) continue;
-        if (!client.writer.writable) return;
-        if (ackWindow > 0 && client.sentRecords - client.acked >= ackWindow)
+        if (entry === undefined) {
+          continue;
+        }
+        if (!client.writer.writable) {
           return;
+        }
+        if (ackWindow > 0 && client.sentRecords - client.acked >= ackWindow) {
+          return;
+        }
         const next = sent + 1;
-        if (next > entry.ring.lastSeq) continue;
+        if (next > entry.ring.lastSeq) {
+          continue;
+        }
         if (!entry.ring.has(sent)) {
           // The client fell behind what the ring keeps: it must attach again from further on.
           client.attached.delete(sessionId);
@@ -481,10 +497,14 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           continue;
         }
         const record = entry.ring.next(sent);
-        if (record === undefined) continue;
+        if (record === undefined) {
+          continue;
+        }
         client.writer.write(frameOf(sessionId, record));
         client.attached.set(sessionId, record.seq);
-        if (record.seq > entry.readTo) entry.readTo = record.seq;
+        if (record.seq > entry.readTo) {
+          entry.readTo = record.seq;
+        }
         client.sentRecords += 1;
         progress = true;
       }
@@ -496,12 +516,16 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             ? 0
             : (client.attached.get(waiting.sessionId) ??
               Number.MAX_SAFE_INTEGER);
-        if (sent < waiting.targetSeq) continue;
+        if (sent < waiting.targetSeq) {
+          continue;
+        }
         client.deferred.splice(client.deferred.indexOf(waiting), 1);
         waiting.run();
         progress = true;
       }
-      if (!progress) return;
+      if (!progress) {
+        return;
+      }
     }
   };
 
@@ -518,19 +542,23 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     targetSeq: number,
     frame: Buffer,
   ): void => {
-    if (client.closed) return;
+    if (client.closed) {
+      return;
+    }
     if (sessionId === null) {
       client.writer.write(frame);
       return;
     }
     const sent = client.attached.get(sessionId);
-    if (sent !== undefined && sent >= targetSeq) client.writer.write(frame);
-    else
+    if (sent !== undefined && sent >= targetSeq) {
+      client.writer.write(frame);
+    } else {
       client.deferred.push({
         sessionId,
         targetSeq,
         run: () => client.writer.write(frame),
       });
+    }
     pump(client);
   };
 
@@ -579,7 +607,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     method: string,
     params: Record<string, unknown>,
   ): void => {
-    if (client.closed) return;
+    if (client.closed) {
+      return;
+    }
     client.writer.write(
       encodeJson({ jsonrpc: "2.0", method, params }, nextId(), 0),
     );
@@ -596,15 +626,17 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         root &&
         record.kind === "response" &&
         (record.body.kind === "exited" || record.body.kind === "released")
-      )
+      ) {
         markDead(
           entry,
           record.body.kind === "exited"
             ? `exited: code ${String(record.body.code)}${record.body.reason === undefined ? "" : ` (${record.body.reason})`}`
             : "released",
         );
-      for (const client of hostClients())
+      }
+      for (const client of hostClients()) {
         if (client.attached.has(entry.sessionId)) pump(client);
+      }
     });
   };
 
@@ -616,7 +648,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const endBridges = (entry: Entry, reason: string): void => {
     for (const bridgeId of entry.bridges) {
       const bridge = bridges.get(bridgeId);
-      if (bridge === undefined) continue;
+      if (bridge === undefined) {
+        continue;
+      }
       const owner = bridge.owner;
       const shim = bridge.shim;
       bridge.owner = null;
@@ -625,15 +659,19 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       bridges.delete(bridgeId);
       owner?.bridges.delete(bridgeId);
       shim?.bridges.delete(bridgeId);
-      if (owner !== null && !owner.closed)
+      if (owner !== null && !owner.closed) {
         notify(owner, "mcp.close", { bridgeId, reason });
-      if (shim !== null && !shim.closed)
+      }
+      if (shim !== null && !shim.closed) {
         notify(shim, "mcp.close", { bridgeId, reason });
+      }
     }
   };
 
   const markDead = (entry: Entry, reason: string): void => {
-    if (entry.dead) return;
+    if (entry.dead) {
+      return;
+    }
     entry.dead = true;
     entry.diedAt = Date.now();
     // One the daemon is letting go says so to the host that comes back, and not the signal its
@@ -648,7 +686,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     });
     endBridges(entry, entry.reason);
     for (const client of hostClients()) {
-      if (!client.attached.has(entry.sessionId)) continue;
+      if (!client.attached.has(entry.sessionId)) {
+        continue;
+      }
       const lastSeq = entry.ring.lastSeq;
       client.deferred.push({
         sessionId: entry.sessionId,
@@ -675,7 +715,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const underWay = (entry: Entry): boolean => {
     try {
       const { value } = entry.session.status();
-      if (value.kind === "running") return true;
+      if (value.kind === "running") {
+        return true;
+      }
       return (
         value.activity !== undefined &&
         Date.now() - value.activity.lastEventAt < 60_000
@@ -711,10 +753,14 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         error: errorMessage(error),
       });
     }
-    if (!entry.dead) markDead(entry, LET_GO);
+    if (!entry.dead) {
+      markDead(entry, LET_GO);
+    }
     // Nothing of it was unread: the lines its going wrote are not held for a host, or the daemon
     // would stay for them. What it said before is held, as any session's is.
-    if (entry.readTo >= said) entry.readTo = entry.ring.lastSeq;
+    if (entry.readTo >= said) {
+      entry.readTo = entry.ring.lastSeq;
+    }
   };
 
   /** Goal fields the host may set. Status and budget are omitted when absent. */
@@ -738,8 +784,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
 
   const text = (params: Record<string, unknown>, name: string): string => {
     const value = params[name];
-    if (typeof value !== "string" || value === "")
+    if (typeof value !== "string" || value === "") {
       throw badRequest(`${name} must be a word`);
+    }
     return value;
   };
 
@@ -756,27 +803,30 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     const existing = [...entries.values()].find(
       (entry) => entry.hostId === hostId && !entry.dead,
     );
-    if (existing !== undefined)
+    if (existing !== undefined) {
       throw new Refused(
         ErrorCode.already_exists,
         `a session for ${hostId} is already open`,
         { sessionId: existing.sessionId },
       );
+    }
     const found = services.registry.get(runtimeId);
-    if (found === undefined)
+    if (found === undefined) {
       throw new Refused(
         ErrorCode.unknown_runtime,
         `no runtime ${runtimeId} on this machine`,
         { runtimes: services.registry.list().map((each) => each.id) },
       );
+    }
     // The host's instance asked for a placement: the same choice is made here, on the real runtime.
     const placement = params.placement;
     const runtime =
       placement === undefined || placement === "auto"
         ? found
         : found.withPlacement(placement as "auto" | "shared" | "isolated");
-    if (params.installation === undefined)
+    if (params.installation === undefined) {
       throw badRequest("session.start needs the installation");
+    }
     const given = (params.options ?? {}) as SessionOptions;
     const mcp = (params.mcp ?? []) as { name: string; bridgeId: string }[];
     // The host's tools come back over the bridge: a stdio MCP server the CLI starts, which is this program.
@@ -837,7 +887,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             ...baseOptions,
             env: {
               ...resolved.env,
-              ...(baseOptions.env ?? {}),
+              ...baseOptions.env,
             },
             ...(note === undefined
               ? {}
@@ -897,12 +947,17 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       // Nothing was opened for the bridges: a server that asked for one already is told so.
       for (const each of mcp) {
         const bridge = bridges.get(each.bridgeId);
-        if (bridge !== undefined && bridge.shim !== null && !bridge.shim.closed)
+        if (
+          bridge !== undefined &&
+          bridge.shim !== null &&
+          !bridge.shim.closed
+        ) {
           notify(bridge.shim, "mcp.close", {
             bridgeId: each.bridgeId,
             reason:
               "the session this server was started for could not be opened",
           });
+        }
         bridges.delete(each.bridgeId);
         client.bridges.delete(each.bridgeId);
       }
@@ -926,7 +981,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         bytes,
         kind: record.kind,
       });
-      for (const client of hostClients())
+      for (const client of hostClients()) {
         if (client.attached.has(session.id))
           notify(client, "session.record_left_out", {
             sessionId: session.id,
@@ -934,8 +989,11 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
             bytes,
             kind: record.kind,
           });
+      }
     });
-    for (const record of initial) ring.push(record);
+    for (const record of initial) {
+      ring.push(record);
+    }
     const entry: Entry = {
       sessionId: session.id,
       hostId,
@@ -1010,11 +1068,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     if (operationId !== undefined) {
       const prior = entry.ops.get(operationId);
       if (prior !== undefined) {
-        if (prior.fingerprint !== fingerprint)
+        if (prior.fingerprint !== fingerprint) {
           throw new Refused(
             ErrorCode.bad_request,
             `operation ${operationId} was asked with other arguments before`,
           );
+        }
         log("session", "control repeated", {
           sessionId: entry.sessionId,
           op,
@@ -1024,11 +1083,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         return { result: prior.result, targetSeq: -1 };
       }
     }
-    if (entry.dead)
+    if (entry.dead) {
       throw new Refused(
         ErrorCode.runtime_error,
         `session ${entry.sessionId} is closed (${entry.reason ?? "no reason"})`,
       );
+    }
     const session = entry.session;
     let result: Record<string, unknown>;
     let targetSeq = entry.ring.lastSeq;
@@ -1038,11 +1098,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       case "queue": {
         const method = op as "prompt" | "steer" | "queue";
         const member = session[method];
-        if (member === undefined)
+        if (member === undefined) {
           throw new Refused(
             ErrorCode.runtime_error,
             `this runtime cannot ${op}`,
           );
+        }
         const outcome = await member.call(
           session,
           String(args.input ?? ""),
@@ -1057,11 +1118,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         const member = session[op] as
           | ((value: never) => Promise<ControlOutcome>)
           | undefined;
-        if (member === undefined)
+        if (member === undefined) {
           throw new Refused(
             ErrorCode.runtime_error,
             `this runtime cannot ${op}`,
           );
+        }
         const outcome = await member.call(session, args.value as never);
         result = outcomeOf(outcome);
         targetSeq = outcome.response.seq;
@@ -1070,17 +1132,20 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       case "compact": {
         // Its outcome is its own type. The records it wrote are already on the ring; the host
         // folds those, and reads `kind` here for a compaction the stream had not ended yet.
-        if (session.compact === undefined)
+        if (session.compact === undefined) {
           throw new Refused(
             ErrorCode.runtime_error,
             "this runtime cannot compact",
           );
+        }
         const outcome = await session.compact();
         const seqs = [outcome.request.seq];
-        if ("response" in outcome && outcome.response !== undefined)
+        if ("response" in outcome && outcome.response !== undefined) {
           seqs.push(outcome.response.seq);
-        if ("frame" in outcome && outcome.frame !== undefined)
+        }
+        if ("frame" in outcome && outcome.frame !== undefined) {
           seqs.push(outcome.frame.seq);
+        }
         result = {
           kind: outcome.kind,
           ...("code" in outcome ? { code: outcome.code } : {}),
@@ -1092,11 +1157,12 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       case "goalSet":
       case "goalRead":
       case "goalClear": {
-        if (session.goal === undefined)
+        if (session.goal === undefined) {
           throw new Refused(
             ErrorCode.runtime_error,
             "this runtime has no goals",
           );
+        }
         const outcome =
           op === "goalSet"
             ? await session.goal.set(goalOptions(args.options))
@@ -1109,19 +1175,21 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       }
       case "answerQuestion": {
         // Its outcome is its own type: an answer names the response record; a decline leaves no record.
-        if (session.answerQuestion === undefined)
+        if (session.answerQuestion === undefined) {
           throw new Refused(
             ErrorCode.runtime_error,
             "this runtime cannot answerQuestion",
           );
+        }
         const outcome = await session.answerQuestion(
           String(args.requestId ?? ""),
           args.answer as never,
         );
         if (outcome.kind === "rejected") {
           const declined = { ...outcome };
-          if (operationId !== undefined)
+          if (operationId !== undefined) {
             entry.ops.set(operationId, { fingerprint, result: declined });
+          }
           return { result: declined, targetSeq: entry.ring.lastSeq };
         }
         result = { ...outcome };
@@ -1160,16 +1228,21 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
           ...(response === undefined ? {} : { response: response.body }),
         };
         targetSeq = produced.at(-1)?.seq ?? entry.ring.lastSeq;
-        if (!entry.dead) markDead(entry, "disposed");
+        if (!entry.dead) {
+          markDead(entry, "disposed");
+        }
         // The host asked for it: the lines its going wrote are not held for one to come and read.
-        if (entry.readTo >= said) entry.readTo = entry.ring.lastSeq;
+        if (entry.readTo >= said) {
+          entry.readTo = entry.ring.lastSeq;
+        }
         break;
       }
       default:
         throw badRequest(`no control ${op}`);
     }
-    if (operationId !== undefined)
+    if (operationId !== undefined) {
       entry.ops.set(operationId, { fingerprint, result });
+    }
     return {
       deferred: true,
       sessionId: entry.sessionId,
@@ -1304,12 +1377,13 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   const requireEntry = (params: Record<string, unknown>): Entry => {
     const sessionId = text(params, "sessionId");
     const entry = entries.get(sessionId);
-    if (entry === undefined)
+    if (entry === undefined) {
       throw new Refused(
         ErrorCode.unknown_session,
         `session ${sessionId} is not known here any more`,
         { earliestSeq: null },
       );
+    }
     return entry;
   };
 
@@ -1343,7 +1417,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
    * does not know is a line in the log, as it always was.
    */
   const notified = {
-    "client.hello": (client, params) => {
+    "client.hello": (client, params): void => {
       void log("client", "hello", {
         client: client.id,
         kind: params.kind,
@@ -1351,7 +1425,7 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         ppid: params.ppid,
       });
     },
-    "mcp.open": (client, params) => {
+    "mcp.open": (client, params): void => {
       const bridgeId = String(params.bridgeId ?? "");
       const bridge = bridges.get(bridgeId);
       if (bridge === undefined) {
@@ -1380,27 +1454,31 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         owner: bridge.owner?.id ?? null,
       });
     },
-    "mcp.write": (client, params) => {
+    "mcp.write": (client, params): void => {
       const bridgeId = String(params.bridgeId ?? "");
       const bridge = bridges.get(bridgeId);
       const data = String(params.data ?? "");
       if (bridge === undefined) {
         const parsed = parseMcp(data);
-        if (parsed?.id !== undefined && client.kind === "shim")
+        if (parsed?.id !== undefined && client.kind === "shim") {
           toShimError(client, bridgeId, parsed.id, `no bridge ${bridgeId}`);
+        }
         return;
       }
       if (client.kind === "shim") {
         const parsed = parseMcp(data);
-        if (parsed?.id !== undefined) bridge.pending.add(parsed.id);
+        if (parsed?.id !== undefined) {
+          bridge.pending.add(parsed.id);
+        }
         if (bridge.owner === null || bridge.owner.closed) {
-          if (parsed?.id !== undefined)
+          if (parsed?.id !== undefined) {
             toShimError(
               client,
               bridgeId,
               parsed.id,
               "the Yuki host is not connected to this machine right now; its tools cannot be reached until it reconnects",
             );
+          }
           return;
         }
         notify(bridge.owner, "mcp.write", { bridgeId, data });
@@ -1410,7 +1488,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       bridge.owner = client;
       client.bridges.add(bridgeId);
       const parsed = parseMcp(data);
-      if (parsed?.id !== undefined) bridge.pending.delete(parsed.id);
+      if (parsed?.id !== undefined) {
+        bridge.pending.delete(parsed.id);
+      }
       if (bridge.shim === null || bridge.shim.closed) {
         notify(client, "mcp.close", {
           bridgeId,
@@ -1420,33 +1500,37 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       }
       notify(bridge.shim, "mcp.write", { bridgeId, data });
     },
-    "mcp.close": (client, params) => {
+    "mcp.close": (client, params): void => {
       const bridgeId = String(params.bridgeId ?? "");
       const bridge = bridges.get(bridgeId);
-      if (bridge === undefined) return;
+      if (bridge === undefined) {
+        return;
+      }
       if (client.kind === "shim") {
         // The CLI's MCP server process ended (stdin's end or its exit). The bridge stays the
         // session's: the CLI starts its server again (a probe, a later turn), and that one
         // asks for the same id and is served on it. Only the session's end closes it.
         bridge.shim = null;
         client.bridges.delete(bridgeId);
-        if (bridge.owner !== null && !bridge.owner.closed)
+        if (bridge.owner !== null && !bridge.owner.closed) {
           notify(bridge.owner, "mcp.close", {
             bridgeId,
             reason: String(params.reason ?? "the CLI closed its MCP server"),
           });
+        }
         log("mcp", "shim closed", { bridgeId, pending: bridge.pending.size });
         bridge.pending.clear();
         return;
       }
       bridge.owner = null;
-      if (bridge.shim !== null && !bridge.shim.closed)
+      if (bridge.shim !== null && !bridge.shim.closed) {
         notify(bridge.shim, "mcp.close", {
           bridgeId,
           reason: String(params.reason ?? "closed by the host"),
         });
+      }
     },
-    "places.cancel": (_client, params) => {
+    "places.cancel": (_client, params): void => {
       services.cancelPlace(String(params.callId ?? ""));
     },
   } satisfies {
@@ -1513,12 +1597,13 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     "daemon.status": (client, id) => respond(client, id, status()),
     "daemon.stop": (client, id, params) => {
       const live = liveSessions();
-      if (live.length > 0 && params.force !== true)
+      if (live.length > 0 && params.force !== true) {
         throw new Refused(
           ErrorCode.busy,
           `${live.length} session(s) still open`,
           { sessions: live.map((entry) => entry.sessionId) },
         );
+      }
       respond(client, id, { stopping: true, sessions: live.length });
       void shutdown("request", live.length > 0);
     },
@@ -1556,7 +1641,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       ),
     "runtime.dictation": async (client, id, params) => {
       const runtime = services.registry.get(text(params, "runtimeId"));
-      if (!runtime) throw badRequest("Unknown runtime");
+      if (!runtime) {
+        throw badRequest("Unknown runtime");
+      }
       const { dictate } = await import("@yuki/runtimes");
       respond(
         client,
@@ -1606,8 +1693,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         !runtime?.sideQuestion ||
         installation?.kind !== "available" ||
         runtime.sessionCapabilities?.(installation).sideQuestion !== true
-      )
+      ) {
         throw badRequest("This runtime does not support side questions");
+      }
       respond(
         client,
         id,
@@ -1636,21 +1724,24 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       const sessionId = text(params, "sessionId");
       const afterSeq = Number(params.afterSeq);
       // What is asked is checked before what it asks of: a malformed attach is nobody's.
-      if (!Number.isInteger(afterSeq) || afterSeq < -1)
+      if (!Number.isInteger(afterSeq) || afterSeq < -1) {
         throw badRequest(
           `afterSeq must be an integer of at least -1, not ${String(params.afterSeq)}`,
         );
+      }
       const entry = entries.get(sessionId);
-      if (entry === undefined)
+      if (entry === undefined) {
         throw new Refused(
           ErrorCode.unknown_session,
           `session ${sessionId} is not known here`,
           { sessionId, afterSeq, earliestSeq: null },
         );
-      if (afterSeq > entry.ring.lastSeq)
+      }
+      if (afterSeq > entry.ring.lastSeq) {
         throw badRequest(
           `the host has records past the end (${afterSeq} > ${entry.ring.lastSeq})`,
         );
+      }
       if (!entry.ring.has(afterSeq)) {
         log("session", "gap", {
           sessionId,
@@ -1672,14 +1763,18 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       // The session's bridges speak over the newest connection that attached to it.
       let tookOver = 0;
       for (const bridge of bridges.values()) {
-        if (bridge.hostId !== entry.hostId) continue;
+        if (bridge.hostId !== entry.hostId) {
+          continue;
+        }
         bridge.owner?.bridges.delete(bridge.bridgeId);
         bridge.owner = client;
         client.bridges.add(bridge.bridgeId);
         tookOver += 1;
       }
       client.attached.set(sessionId, afterSeq);
-      if (afterSeq > entry.readTo) entry.readTo = afterSeq;
+      if (afterSeq > entry.readTo) {
+        entry.readTo = afterSeq;
+      }
       const toSeq = entry.ring.lastSeq;
       const replayed = toSeq - afterSeq;
       log("session", "attached", {
@@ -1728,7 +1823,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       if ("deferred" in outcome) {
         const targetSeq = outcome.targetSeq;
         respondAfter(client, id, outcome.reply(), outcome.sessionId, targetSeq);
-      } else respond(client, id, outcome.result);
+      } else {
+        respond(client, id, outcome.result);
+      }
     },
     "session.nativeUsage": async (client, id, params) => {
       const root = text(params, "sessionId");
@@ -1839,8 +1936,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     request: JsonRpcRequest,
   ): Promise<void> => {
     const method = request.method;
-    if (!Object.hasOwn(handling, method))
+    if (!Object.hasOwn(handling, method)) {
       throw badRequest(`no method ${method}`);
+    }
     await handling[method as MethodName](
       client,
       request.id,
@@ -1864,18 +1962,21 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       );
       return;
     }
-    if (!("method" in message)) return; // A response to a request of ours: this daemon makes none.
+    if (!("method" in message)) {
+      return;
+    } // A response to a request of ours: this daemon makes none.
     const request = message as JsonRpcRequest;
     try {
       await onRequest(client, request);
     } catch (error) {
       const shaped = shapeOf(error);
-      if (shaped.code !== ErrorCode.busy && request.method !== "ping")
+      if (shaped.code !== ErrorCode.busy && request.method !== "ping") {
         log("protocol", `${request.method} refused`, {
           op: (request.params as Record<string, unknown> | undefined)?.op,
           code: shaped.code,
           message: shaped.message,
         });
+      }
       reject(client, request.id, shaped);
     }
   };
@@ -1883,7 +1984,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   /* ---------------------------------------------------------------- connections */
 
   const closeClient = (client: Client): void => {
-    if (client.closed) return;
+    if (client.closed) {
+      return;
+    }
     client.closed = true;
     clients.delete(client);
     client.attached.clear();
@@ -1893,29 +1996,35 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         const bridge = bridges.get(bridgeId);
         // A server the CLI started after this one speaks for the bridge now: this one's going
         // says nothing of it.
-        if (bridge === undefined || bridge.shim !== client) continue;
+        if (bridge === undefined || bridge.shim !== client) {
+          continue;
+        }
         bridge.shim = null;
         bridge.pending.clear();
-        if (bridge.owner !== null && !bridge.owner.closed)
+        if (bridge.owner !== null && !bridge.owner.closed) {
           notify(bridge.owner, "mcp.close", {
             bridgeId,
             reason: "the CLI's MCP server process is gone",
           });
+        }
       }
     } else {
       for (const bridgeId of client.bridges) {
         const bridge = bridges.get(bridgeId);
-        if (bridge === undefined) continue;
+        if (bridge === undefined) {
+          continue;
+        }
         bridge.owner = null;
         // Calls the CLI is waiting on must not hang until a reconnect that may never come.
         if (bridge.shim !== null && !bridge.shim.closed) {
-          for (const pending of bridge.pending)
+          for (const pending of bridge.pending) {
             toShimError(
               bridge.shim,
               bridgeId,
               pending,
               "the Yuki host disconnected before answering; its tools cannot be reached",
             );
+          }
           // The shim stays: it is the CLI's MCP server, and the CLI's turn may outlive this connection.
           notify(bridge.shim, "mcp.hostLost", { bridgeId });
         }
@@ -1923,7 +2032,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       }
     }
     client.bridges.clear();
-    for (const callId of client.places) services.cancelPlace(callId);
+    for (const callId of client.places) {
+      services.cancelPlace(callId);
+    }
     client.places.clear();
     log("client", "disconnected", {
       client: client.id,
@@ -1941,7 +2052,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   /** Both counts start over, of the daemon's idling and of a session left open: a host came, or went. */
   const countAnew = (): void => {
     idleSince = null;
-    for (const entry of entries.values()) entry.quietSince = null;
+    for (const entry of entries.values()) {
+      entry.quietSince = null;
+    }
   };
 
   const server = createServer((socket) => {
@@ -1968,7 +2081,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
       let frames;
       try {
         frames = [...decoder.feed(chunk)];
-        while (decoder.hasPending) frames.push(...decoder.flush());
+        while (decoder.hasPending) {
+          frames.push(...decoder.flush());
+        }
       } catch (error) {
         log("protocol", "bad input", {
           client: client.id,
@@ -1982,7 +2097,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         // The host's ack travels on every frame it sends, keepalives included: read it first.
         if (frame.ack > client.acked) {
           client.acked = frame.ack;
-          if (ackWindow > 0) pump(client);
+          if (ackWindow > 0) {
+            pump(client);
+          }
         }
         if (frame.type === FrameType.KeepAlive) {
           // Answered at once: an idle connection must not look dead to the host's watch.
@@ -1994,8 +2111,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
         if (
           frame.type !== FrameType.Regular &&
           frame.type !== FrameType.Handshake
-        )
+        ) {
           continue;
+        }
         let message: JsonRpcMessage;
         try {
           message = parseJson(frame.payload);
@@ -2031,13 +2149,17 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   /** Only what is this daemon's: the pid file is compared before anything is taken away. */
   const takeAway = async (): Promise<void> => {
     const kept = await readFile(at.pidFile, "utf8").catch(() => "");
-    if (kept !== pidText) return;
+    if (kept !== pidText) {
+      return;
+    }
     await rm(at.pidFile, { force: true }).catch(() => undefined);
     await rm(at.socket, { force: true }).catch(() => undefined);
   };
 
   const shutdown = async (why: string, force: boolean): Promise<void> => {
-    if (stopping !== null) return;
+    if (stopping !== null) {
+      return;
+    }
     stopping =
       why === "idle" ? "idle" : why.startsWith("signal") ? "signal" : "request";
     log("daemon", "stopping", {
@@ -2051,7 +2173,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     await Promise.allSettled(
       liveSessions().map((entry) => entry.session.dispose()),
     );
-    for (const entry of entries.values()) entry.unsubscribe();
+    for (const entry of entries.values()) {
+      entry.unsubscribe();
+    }
     for (const client of [...clients]) {
       notify(client, "daemon.stopping", { why });
       client.socket.end();
@@ -2074,8 +2198,9 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   } catch (error) {
     // Not a daemon's word after all. The socket is left: a listen refused may have found one there.
     const kept = await readFile(at.pidFile, "utf8").catch(() => "");
-    if (kept === pidText)
+    if (kept === pidText) {
       await rm(at.pidFile, { force: true }).catch(() => undefined);
+    }
     throw error;
   }
   await chmod(at.socket, 0o600).catch(() => undefined);
@@ -2118,23 +2243,31 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
     if (stopping === null) {
       const attended = hostClients().length > 0;
       for (const entry of entries.values()) {
-        if (entry.dead || entry.lettingGo) continue;
+        if (entry.dead || entry.lettingGo) {
+          continue;
+        }
         if (attended || underWay(entry)) {
           entry.quietSince = null;
           continue;
         }
-        if (entry.quietSince === null) entry.quietSince = now;
-        else if (now - entry.quietSince >= unattendedMs) void letGo(entry);
+        if (entry.quietSince === null) {
+          entry.quietSince = now;
+        } else if (now - entry.quietSince >= unattendedMs) {
+          void letGo(entry);
+        }
       }
     }
     const busy =
       liveSessions().length > 0 ||
       hostClients().length > 0 ||
       [...entries.values()].some(unread);
-    if (busy) idleSince = null;
-    else if (idleSince === null) idleSince = now;
-    else if (now - idleSince >= idleMs && stopping === null)
+    if (busy) {
+      idleSince = null;
+    } else if (idleSince === null) {
+      idleSince = now;
+    } else if (now - idleSince >= idleMs && stopping === null) {
       void shutdown("idle", false);
+    }
   }, 1_000);
   sweep.unref?.();
 
@@ -2144,6 +2277,8 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonEnd> {
   });
 
   return await ended.promise.finally(() => {
-    if (sweep !== undefined) clearInterval(sweep);
+    if (sweep !== undefined) {
+      clearInterval(sweep);
+    }
   });
 }

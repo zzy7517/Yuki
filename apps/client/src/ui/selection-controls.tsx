@@ -16,7 +16,9 @@ const trackWidth = { compact: 28, regular: 36 } as const;
 
 /** A state change over `motion.check`, for the properties it changes. */
 function checkFade(properties: string): ViewStyle {
-  if (reduceMotion()) return {};
+  if (reduceMotion()) {
+    return {};
+  }
   return {
     transitionProperty: properties,
     transitionDuration: motion.check,
@@ -26,7 +28,7 @@ function checkFade(properties: string): ViewStyle {
 
 /** How far a switch's knob crosses: the track's inside (its box less its line and its inset on
  * each side), less the knob itself. */
-function knobTravel(compact: boolean, knob: number) {
+function knobTravel(compact: boolean, knob: number): number {
   const track = compact ? trackWidth.compact : trackWidth.regular;
   return track - 2 * space[1] - 2 * space[2] - knob;
 }
@@ -44,7 +46,7 @@ export function CheckControl(props: {
   hoverStyle?: ViewStyle;
   onChange: (checked: boolean) => void;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
   const skin = Skin();
   return (
@@ -106,9 +108,9 @@ export function ToggleSwitch(props: {
   disabled?: boolean;
   compact?: boolean;
   onChange: (checked: boolean) => void;
-}) {
+}): JSX.Element {
   const c = colors();
-  const thumbSize = () => (props.compact ? 10 : 14);
+  const thumbSize = (): 10 | 14 => (props.compact ? 10 : 14);
   return (
     <BaseSwitch
       accessibilityLabel={props.label}

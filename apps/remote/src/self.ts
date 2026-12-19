@@ -61,8 +61,9 @@ let sha: string | undefined;
 
 /** sha256 of this file: the content hash the host names a build by, and checks `hello` against. */
 function selfSha256(): string {
-  if (sha === undefined)
+  if (sha === undefined) {
     sha = createHash("sha256").update(readFileSync(selfPath())).digest("hex");
+  }
   return sha;
 }
 
@@ -86,7 +87,20 @@ export function version(): string {
 }
 
 /** What the program says of itself and of the machine (`--version`, `hello`). */
-export function identity() {
+export function identity(): {
+  name: string;
+  version: string;
+  protocol: number;
+  oar: string;
+  node: string;
+  execPath: string;
+  bundle: string;
+  sha256: string;
+  platform: NodeJS.Platform;
+  arch: NodeJS.Architecture;
+  libc: "darwin" | "glibc" | "musl" | "unknown" | null;
+  pid: number;
+} {
   return {
     name: NAME,
     version: version(),
@@ -105,8 +119,12 @@ export function identity() {
 
 /** The C library a Linux runs on: Node's own needs one, and the one the host sends is built for glibc. */
 export function libc(): "glibc" | "musl" | "darwin" | "unknown" | null {
-  if (process.platform === "darwin") return "darwin";
-  if (process.platform !== "linux") return null;
+  if (process.platform === "darwin") {
+    return "darwin";
+  }
+  if (process.platform !== "linux") {
+    return null;
+  }
   const report = process.report?.getReport() as
     | { header?: { glibcVersionRuntime?: string } }
     | string
@@ -115,13 +133,15 @@ export function libc(): "glibc" | "musl" | "darwin" | "unknown" | null {
     typeof report === "object" &&
     report !== null &&
     report.header?.glibcVersionRuntime
-  )
+  ) {
     return "glibc";
+  }
   for (const loader of [
     "/lib/ld-musl-x86_64.so.1",
     "/lib/ld-musl-aarch64.so.1",
-  ])
+  ]) {
     if (existsSync(loader)) return "musl";
+  }
   return "unknown";
 }
 

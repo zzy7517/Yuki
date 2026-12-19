@@ -22,12 +22,16 @@ let chatWidthLoaded = false;
 
 /** Read the saved chat width once. The settings page writes the same signal. */
 export function ensureChatWidth(): void {
-  if (chatWidthLoaded) return;
+  if (chatWidthLoaded) {
+    return;
+  }
   chatWidthLoaded = true;
   void Storage.getItem(chatWidthKey)
     .then((stored) => {
       const width = storedChatWidth(stored);
-      if (width) chatWidthPreference.set(width);
+      if (width) {
+        chatWidthPreference.set(width);
+      }
     })
     .catch(() => {});
 }
@@ -40,7 +44,9 @@ const paletteKey = "eta.appearance.palette";
 
 /** Resolve retired candidates on read, without rewriting the user's original preference. */
 export function storedPalette(stored: string | null): PaletteId {
-  if (stored && isLocalId(stored)) return stored;
+  if (stored && isLocalId(stored)) {
+    return stored;
+  }
   // Mono is now the default. Old ids, including "mono", resolve to it.
   return paletteIds.find((id) => id === stored) ?? "default";
 }
@@ -54,7 +60,7 @@ export function createAppearancePreferences() {
   void Storage.getItem(paletteKey)
     .then((stored) => paletteId.set(storedPalette(stored)))
     .catch(() => {});
-  function changePalette(next: PaletteId) {
+  function changePalette(next: PaletteId): void {
     paletteId.set(next);
     void Storage.setItem(paletteKey, next).catch(() => {});
   }
@@ -64,20 +70,26 @@ export function createAppearancePreferences() {
     .catch(() => {});
   void Storage.getItem(fontsKey)
     .then((value) => {
-      if (!value) return;
+      if (!value) {
+        return;
+      }
       const saved = JSON.parse(value);
-      if (typeof saved.interface === "string" && typeof saved.mono === "string")
+      if (
+        typeof saved.interface === "string" &&
+        typeof saved.mono === "string"
+      ) {
         fonts.set({
           interface: saved.interface.slice(0, 100),
           mono: saved.mono.slice(0, 100),
         });
+      }
     })
     .catch(() => {});
-  function changeChatRail(next: boolean) {
+  function changeChatRail(next: boolean): void {
     chatRail.set(next);
     void Storage.setItem(chatRailKey, String(next)).catch(() => {});
   }
-  function changeFonts(next: { interface: string; mono: string }) {
+  function changeFonts(next: { interface: string; mono: string }): void {
     const normalized = {
       interface: next.interface.slice(0, 100),
       mono: next.mono.slice(0, 100),
@@ -86,16 +98,18 @@ export function createAppearancePreferences() {
     void Storage.setItem(fontsKey, JSON.stringify(normalized)).catch(() => {});
   }
   ensureChatWidth();
-  function changeChatWidth(width: ChatWidth) {
+  function changeChatWidth(width: ChatWidth): void {
     chatWidthPreference.set(width);
     void Storage.setItem(chatWidthKey, width).catch(() => {});
   }
   void Storage.getItem(themeKey)
     .then((stored) => {
-      if (stored === "dark" || stored === "light") theme.set(stored);
+      if (stored === "dark" || stored === "light") {
+        theme.set(stored);
+      }
     })
     .catch(() => {});
-  function changeTheme(next: Theme) {
+  function changeTheme(next: Theme): void {
     theme.set(next);
     void Storage.setItem(themeKey, next).catch(() => {});
   }

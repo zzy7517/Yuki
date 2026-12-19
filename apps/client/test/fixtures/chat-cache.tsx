@@ -52,7 +52,9 @@ function Fixture() {
   const cache = createChatCache({ origin, token });
   async function start() {
     await cache.load();
-    if (cache.read("room") || cache.list()) throw new Error("unverified cache");
+    if (cache.read("room") || cache.list()) {
+      throw new Error("unverified cache");
+    }
     cache.identify(scenario === "different" ? "machine-2" : "machine-1");
     if (
       scenario === "write" ||
@@ -77,8 +79,9 @@ function Fixture() {
       return;
     }
     const chat = cache.read("room");
-    if (cache.read("evicted") || chat?.timeline?.held.length)
+    if (cache.read("evicted") || chat?.timeline?.held.length) {
       throw new Error("stale rows");
+    }
     result.set(
       chat
         ? [

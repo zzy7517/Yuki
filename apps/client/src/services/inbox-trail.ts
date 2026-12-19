@@ -24,11 +24,15 @@ export function snoozeUntil(
 ): number {
   const hours = { "1h": 1, "3h": 3, "1d": 24, "3d": 72, "1w": 24 * 7 }[choice];
   const until = now + hours * HOUR;
-  if (choice === "1h" || choice === "3h") return until;
+  if (choice === "1h" || choice === "3h") {
+    return until;
+  }
   const date = new Date(until);
   const hour = date.getHours();
   if (hour >= 22 || hour < 6) {
-    if (hour >= 22) date.setDate(date.getDate() + 1);
+    if (hour >= 22) {
+      date.setDate(date.getDate() + 1);
+    }
     date.setHours(9, 0, 0, 0);
     return date.getTime();
   }
@@ -43,7 +47,9 @@ export function parseSnoozeTime(
   const match = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(
     text.trim(),
   );
-  if (match === null) return undefined;
+  if (match === null) {
+    return undefined;
+  }
   const at = new Date(
     Number(match[1]),
     Number(match[2]) - 1,
@@ -51,7 +57,9 @@ export function parseSnoozeTime(
     Number(match[4]),
     Number(match[5]),
   ).getTime();
-  if (Number.isNaN(at) || at <= now) return undefined;
+  if (Number.isNaN(at) || at <= now) {
+    return undefined;
+  }
   return at;
 }
 
@@ -69,7 +77,7 @@ export function openFromInbox(
   ids: readonly string[],
   id: string,
   open: (id: string) => void,
-) {
+): void {
   inboxTrail.set([...ids]);
   open(id);
 }

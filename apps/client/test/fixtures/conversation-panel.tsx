@@ -454,7 +454,9 @@ function Fixture() {
     );
   }
   function Chat() {
-    if (skin === "default") return <ChatBody />;
+    if (skin === "default") {
+      return <ChatBody />;
+    }
     const paletteId = () => skin;
     const fonts = () => ({ interface: "", mono: "" });
     return (

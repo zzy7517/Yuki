@@ -153,9 +153,12 @@ function Fixture(props: { phone: boolean }) {
     },
   }));
   host.call = async <T,>(target: string, action: string, args?: unknown) => {
-    if (target === "agents" && action === "runtimes") return { runtimes } as T;
-    if (target === "agents" && action === "update")
+    if (target === "agents" && action === "runtimes") {
+      return { runtimes } as T;
+    }
+    if (target === "agents" && action === "update") {
       sent.set([...sent(), `agents.update ${JSON.stringify(args)}`]);
+    }
     return { agent: agents[0]! } as T;
   };
   return (

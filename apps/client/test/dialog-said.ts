@@ -15,8 +15,11 @@ export function addedTexts(app: Readable, page: readonly string[]): string[] {
   const added: string[] = [];
   for (const text of app.texts()) {
     const at = rest.indexOf(text);
-    if (at === -1) added.push(`text: ${text}`);
-    else rest.splice(at, 1);
+    if (at === -1) {
+      added.push(`text: ${text}`);
+    } else {
+      rest.splice(at, 1);
+    }
   }
   return added.sort();
 }
@@ -50,9 +53,13 @@ export function saidInDialog(
         node.expanded == null ? "" : String(node.expanded),
       ].join(" | "),
     );
-    for (const child of node.children) walk(child);
+    for (const child of node.children) {
+      walk(child);
+    }
   };
   const tree = app.accessibility(dialog);
-  if (tree) walk(tree);
+  if (tree) {
+    walk(tree);
+  }
   return said.sort();
 }

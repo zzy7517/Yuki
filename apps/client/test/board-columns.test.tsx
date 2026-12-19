@@ -24,7 +24,9 @@ test("the board's columns are all of one width, backlog and cancelled included",
   await app.wait(300);
   const heads = statuses.map((name) => {
     const layout = app.layout(`text:${name}`);
-    if (!layout) throw new Error(`"${name}" has no column on the board`);
+    if (!layout) {
+      throw new Error(`"${name}" has no column on the board`);
+    }
     return layout;
   });
   // One header line: no column's name runs down the side, below the others.

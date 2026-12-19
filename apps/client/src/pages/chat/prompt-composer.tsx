@@ -8,7 +8,7 @@ import { uiText } from "../../i18n";
 /** Individual files keep their retry and remove controls in the editor. */
 export function AttachmentSummary(props: {
   state: { files: number; uploading: number; failed: number };
-}) {
+}): JSX.Element {
   return (
     <If when={props.state.files > 0}>
       <View style={{ ...row, flexWrap: "wrap", gap: space[8] }}>
@@ -54,9 +54,9 @@ export function PromptComposerActions(props: {
   onSend: () => void;
   children?: JSX.Element;
   beforeSend?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
-  const size = () => (props.phone ? control.lg : control.sm);
+  const size = (): 24 | 32 => (props.phone ? control.lg : control.sm);
   return (
     <View
       style={{

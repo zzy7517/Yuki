@@ -55,13 +55,16 @@ export function restored(
   model: string,
   now: number,
 ): ContextSaved {
-  if (saved === null) return none(model, now);
-  if (saved.model !== model)
+  if (saved === null) {
+    return none(model, now);
+  }
+  if (saved.model !== model) {
     return {
       ...none(model, now),
       compactedAt: saved.compactedAt,
       reason: "model",
     };
+  }
   return {
     ...saved,
     reason:
@@ -94,14 +97,18 @@ function resultReading(
   result: Record<string, unknown>,
   model: string,
 ): { used: number; window: number } | undefined {
-  if (result.subtype !== "success" || result.num_turns !== 1) return;
+  if (result.subtype !== "success" || result.num_turns !== 1) {
+    return;
+  }
   // The native result.usage covers this turn's main loop. OAR's usage.tokens folds results into
   // a running total, and its input already includes cache.
   const usage = object(result.usage);
   const input = count(usage?.input_tokens);
   const read = count(usage?.cache_read_input_tokens);
   const write = count(usage?.cache_creation_input_tokens);
-  if (input === undefined || read === undefined || write === undefined) return;
+  if (input === undefined || read === undefined || write === undefined) {
+    return;
+  }
   const modelUsage = object(object(result.modelUsage)?.[model]);
   const window = count(modelUsage?.contextWindow);
   const used = input + read + write;
@@ -110,8 +117,9 @@ function resultReading(
     !Number.isSafeInteger(used) ||
     used <= 0 ||
     used > window
-  )
+  ) {
     return;
+  }
   return { used, window };
 }
 
@@ -130,7 +138,9 @@ class TurnResult {
 
   /** One of the runtime's frames, as oar keeps it (`Session.rawEvents`). */
   see(record: RawEvent): void {
-    if (record.kind !== "frame" || record.agentPath.length > 0) return;
+    if (record.kind !== "frame" || record.agentPath.length > 0) {
+      return;
+    }
     if (
       record.body.events.some(
         (event) =>
@@ -138,8 +148,9 @@ class TurnResult {
           event.kind === "compaction_started" ||
           event.kind === "compaction_ended",
       )
-    )
+    ) {
       this.#crossedBoundary = true;
+    }
     const frame = object(record.body.native);
     if (frame?.type === "assistant") {
       const model = object(frame.message)?.model;
@@ -148,8 +159,9 @@ class TurnResult {
         model.length > 0 &&
         model !== "<synthetic>"
       ) {
-        if (this.#model !== undefined && this.#model !== model)
+        if (this.#model !== undefined && this.#model !== model) {
           this.#crossedBoundary = true;
+        }
         this.#model = model;
       }
     } else if (frame?.type === "result") {
@@ -173,7 +185,13 @@ class TurnResult {
     this.#result = undefined;
   }
 
-  result(seq: number) {
+  result(seq: number):
+    | {
+        seq: number;
+        model: string | undefined;
+        reading: ReturnType<typeof resultReading>;
+      }
+    | undefined {
     return this.#result?.seq === seq ? this.#result : undefined;
   }
 }
@@ -258,7 +276,9 @@ export class SessionContext {
 
   /** The run ended: its last reading is kept, as the last one observed. */
   end(): void {
-    if (this.#active === null) return;
+    if (this.#active === null) {
+      return;
+    }
     this.#active = null;
     this.#live = false;
     // A turn's end still waiting for the frame that ended it (`ended`) keeps what it saw: the
@@ -275,8 +295,12 @@ export class SessionContext {
     this.#turn?.see(record);
     // The turn's end was told first, for want of the frame that ended it.
     const waiting = this.#waiting;
-    if (waiting === undefined || this.#turn?.result(waiting.seq) === undefined)
+    if (
+      waiting === undefined ||
+      this.#turn?.result(waiting.seq) === undefined
+    ) {
       return;
+    }
     this.#waiting = undefined;
     const afterEnd = this.#active === null;
     this.#settled(waiting.seq, waiting.at, true, afterEnd);
@@ -329,7 +353,7 @@ export class SessionContext {
         reading !== undefined &&
         result?.model !== undefined &&
         `${this.#runtime}:${result.model}` === this.#modelOf()
-      )
+      ) {
         this.#report(
           reading.used,
           reading.window,
@@ -338,7 +362,9 @@ export class SessionContext {
           undefined,
           afterEnd,
         );
-      else this.#report(null, null, at, "missing", undefined, afterEnd);
+      } else {
+        this.#report(null, null, at, "missing", undefined, afterEnd);
+      }
     }
     this.#turn?.reset();
     this.#reported = undefined;
@@ -348,9 +374,13 @@ export class SessionContext {
   sample(context: ContextUsage | undefined, at: number, seq: number): void {
     const tokens = context?.tokens ?? null;
     const reading = context !== undefined && tokens !== null && tokens !== 0;
-    if (this.#turn !== undefined) this.#reported = { seq, reading };
+    if (this.#turn !== undefined) {
+      this.#reported = { seq, reading };
+    }
     // Claude Code: a report with no tokens is no reading; the turn's result may be.
-    if (context === undefined || (this.#turn !== undefined && !reading)) return;
+    if (context === undefined || (this.#turn !== undefined && !reading)) {
+      return;
+    }
     const { contextWindow, percent } = context;
     // Without last, OAR leaves the Codex window null and only has cumulative input.
     const used = this.#codex && contextWindow === null ? null : tokens;
@@ -387,8 +417,9 @@ export class SessionContext {
     afterEnd = false,
   ): void {
     // A report is the runtime's word on a run; after the run, only the frame that ended it still is.
-    if ((this.#active === null && !afterEnd) || at < this.#latestReportAt)
+    if ((this.#active === null && !afterEnd) || at < this.#latestReportAt) {
       return;
+    }
     const model = this.#modelOf();
     // A report under a model that is neither the one this run first named nor the one named now
     // belongs to neither.
@@ -396,8 +427,9 @@ export class SessionContext {
       this.#runModel !== undefined &&
       model !== this.#runModel &&
       reason !== "model"
-    )
+    ) {
       return;
+    }
     this.#latestReportAt = at;
     this.#runModel = model;
     const reading = this.#reading;
@@ -409,8 +441,9 @@ export class SessionContext {
       (used === null || window === null) &&
       (used === null || used === reading.used) &&
       (window === null || window === reading.window)
-    )
+    ) {
       return;
+    }
     const next: ContextSaved = {
       ...reading,
       used,
@@ -420,16 +453,18 @@ export class SessionContext {
       reason: reason ?? null,
     };
     const why = this.#reasonOf(next);
-    if (why === null) this.#put(next);
-    else if (why === "compacted" || why === "model")
+    if (why === null) {
+      this.#put(next);
+    } else if (why === "compacted" || why === "model") {
       this.#invalidate(why, at, compactedAt);
-    else if (
+    } else if (
       why === "inconsistent" ||
       (reading.reason !== "compacted" &&
         reading.reason !== "model" &&
         reading.reason !== "nativeSession")
-    )
+    ) {
       this.#put({ ...next, reason: why });
+    }
   }
 
   /** What the contract's own rule says is wrong with a reading, as it would stand in this run. */
@@ -464,15 +499,18 @@ export class SessionContext {
       now.observedAt === next.observedAt &&
       now.compactedAt === next.compactedAt &&
       now.reason === next.reason
-    )
+    ) {
       return;
+    }
     this.#reading = next;
     this.#live = true;
     this.#unsaved = true;
   }
 
   #keep(): void {
-    if (!this.#unsaved) return;
+    if (!this.#unsaved) {
+      return;
+    }
     this.#unsaved = false;
     this.#save(this.#reading);
   }

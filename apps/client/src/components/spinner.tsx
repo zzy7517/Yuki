@@ -99,21 +99,31 @@ export function SpinningIcon(props: {
   let turning = false;
   let gone = false;
 
-  async function runCycle() {
+  async function runCycle(): Promise<void> {
     turning = true;
     try {
       const up = await spin.play(spinRampUp);
-      if (!up.finished || gone || reduceMotion()) return;
+      if (!up.finished || gone || reduceMotion()) {
+        return;
+      }
       const first = await spin.play(spinSustainFirst);
-      if (!first.finished || gone || reduceMotion()) return;
+      if (!first.finished || gone || reduceMotion()) {
+        return;
+      }
 
       while (untracked(() => props.running) && !reduceMotion()) {
-        if (gone) return;
+        if (gone) {
+          return;
+        }
         const bridge = await spin.play(spinFinishLinear);
-        if (!bridge.finished || gone || reduceMotion()) return;
+        if (!bridge.finished || gone || reduceMotion()) {
+          return;
+        }
         spin.reset();
         const next = await spin.play(spinSustainNext);
-        if (!next.finished || gone || reduceMotion()) return;
+        if (!next.finished || gone || reduceMotion()) {
+          return;
+        }
       }
 
       await spin.play(spinRampDown);
@@ -127,7 +137,9 @@ export function SpinningIcon(props: {
   }
 
   effect(() => {
-    if (props.running && !turning && !reduceMotion()) untracked(runCycle);
+    if (props.running && !turning && !reduceMotion()) {
+      untracked(runCycle);
+    }
   });
   cleanup(() => {
     gone = true;

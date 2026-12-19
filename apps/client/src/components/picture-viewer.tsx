@@ -53,15 +53,16 @@ function PictureImage(props: {
   maxWidth: number;
   maxHeight: number;
   actual?: boolean;
-}) {
+}): JSX.Element {
   const size = signal(sizes.get(props.picture.key));
-  const box = () => {
+  const box = (): { width: number; height: number } => {
     const known = size();
-    if (!known)
+    if (!known) {
       return {
         width: Math.min(240, props.maxWidth),
         height: Math.min(160, props.maxHeight),
       };
+    }
     return props.actual ? known : fit(known, props.maxWidth, props.maxHeight);
   };
   return (
@@ -92,7 +93,9 @@ function PictureImage(props: {
           accessibilityLabel={props.picture.caption}
           style={{ ...box(), objectFit: "contain" }}
           onLoad={(event) => {
-            if (event.size.width <= 0 || event.size.height <= 0) return;
+            if (event.size.width <= 0 || event.size.height <= 0) {
+              return;
+            }
             sizes.set(props.picture.key, event.size);
             size.set(event.size);
           }}
@@ -102,7 +105,7 @@ function PictureImage(props: {
   );
 }
 
-function PictureCaption(props: { children: string }) {
+function PictureCaption(props: { children: string }): JSX.Element {
   const fonts = Fonts();
   return (
     <Label
@@ -133,9 +136,9 @@ export function picturePreview(
   /** How long the pointer rests before it shows (shown text waits 300ms). */
   delay = 200,
 ): JSX.Element {
-  const outer = () => Math.min(windowSize().width * 0.9, size ?? 720);
-  const width = () => outer() - 10;
-  const height = () => (size ? size * 0.75 : windowSize().height * 0.7);
+  const outer = (): number => Math.min(windowSize().width * 0.9, size ?? 720);
+  const width = (): number => outer() - 10;
+  const height = (): number => (size ? size * 0.75 : windowSize().height * 0.7);
   return (
     <Tooltip
       delay={delay}
@@ -164,7 +167,7 @@ export function Lightbox(props: {
   pictures: () => readonly ViewedPicture[];
   index: () => number | undefined;
   onIndex: (index: number | undefined) => void;
-}) {
+}): JSX.Element {
   return (
     <If when={props.index() !== undefined && props.pictures().length > 0}>
       <LightboxDialog
@@ -182,16 +185,18 @@ function LightboxDialog(props: {
   pictures: () => readonly ViewedPicture[];
   index: () => number;
   onIndex: (index: number | undefined) => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const insets = screenInsets();
   const actual = signal(false);
   const stage = signal({ width: 0, height: 0 });
-  const count = () => props.pictures().length;
-  const picture = () => props.pictures()[props.index()]!;
-  const step = (by: number) => {
+  const count = (): number => props.pictures().length;
+  const picture = (): ViewedPicture => props.pictures()[props.index()]!;
+  const step = (by: number): void => {
     const next = props.index() + by;
-    if (next < 0 || next >= count()) return;
+    if (next < 0 || next >= count()) {
+      return;
+    }
     actual.set(false);
     props.onIndex(next);
   };
@@ -209,7 +214,9 @@ function LightboxDialog(props: {
       accessibilityDescription={uiText("pictureHint")}
       style={{ ...fill, backgroundColor: c().canvas }}
       onOpenChange={({ open }) => {
-        if (!open) props.onIndex(undefined);
+        if (!open) {
+          props.onIndex(undefined);
+        }
       }}
     >
       <View
@@ -236,9 +243,13 @@ function LightboxDialog(props: {
           }
           onPress={() => actual.update((was) => !was)}
           onPanEnd={(event) => {
-            if (actual() || event.cancelled) return;
+            if (actual() || event.cancelled) {
+              return;
+            }
             const { x, y } = event.translation;
-            if (Math.abs(x) < 48 || Math.abs(x) < Math.abs(y)) return;
+            if (Math.abs(x) < 48 || Math.abs(x) < Math.abs(y)) {
+              return;
+            }
             step(x < 0 ? 1 : -1);
           }}
           style={{

@@ -1,7 +1,7 @@
 import type { TextStyle, ViewStyle } from "nsh";
 import type { PaletteId } from "./palettes";
 import { setPalette } from "./palettes";
-import type { DensityName } from "./tokens";
+import type { DensityDefaults, DensityName } from "./tokens";
 import { colorScheme, context } from "nsh";
 import geist from "../../assets/Geist-Regular.woff2";
 import "../../assets/Geist-Medium.woff2";
@@ -113,7 +113,7 @@ export function palette(
   return setPalette(paletteId, mode) ?? fallback;
 }
 
-export function colors() {
+export function colors(): () => typeof light {
   return Palette();
 }
 
@@ -180,15 +180,17 @@ export const Fonts = context<() => { interface: string; mono: string }>(() => ({
   mono: "",
 }));
 
-export function fontFamily(family: string, fallback = systemFont) {
-  if (!family.trim()) return fallback;
+export function fontFamily(family: string, fallback = systemFont): string {
+  if (!family.trim()) {
+    return fallback;
+  }
   return `${JSON.stringify(family.trim())}, ${fallback}`;
 }
 
 /** A monospace surface's stack: the monospace font chosen in Appearance, then, for an empty
  * setting, `monospaceFont`. It does not follow the interface font: what is set in monospace is
  * so for its width, and the interface font may not have one. */
-export function monoFontFamily(fonts: { mono: string }) {
+export function monoFontFamily(fonts: { mono: string }): string {
   return fontFamily(fonts.mono, monospaceFont);
 }
 
@@ -209,7 +211,7 @@ export const Density = context<() => DensityName>(() => "regular");
  * then `props.size ?? d().icon`. */
 export function densityDefaults() {
   const density = Density();
-  return () => densities[density()];
+  return (): DensityDefaults => densities[density()];
 }
 
 /** A role of text. Text takes one of these, never a number: each role's size
@@ -284,7 +286,7 @@ const typeScale: Record<TextVariant, Record<Layout, TextFace>> = {
  * regular look is not the regular defaults (a 28px control): `const compact = inCompact();`. */
 export function inCompact() {
   const density = Density();
-  return () => density() === "compact";
+  return (): boolean => density() === "compact";
 }
 
 /** The type scale in the current layout: `const type = textFaces();` then
@@ -296,7 +298,10 @@ export function textFaces() {
 
 /** `{ fontSize, lineHeight }` of a role, for a style that is not a `Label`
  * (a text input, a TextView's styles). */
-export function textStyle(face: TextFace, leading: "line" | "prose" = "line") {
+export function textStyle(
+  face: TextFace,
+  leading: "line" | "prose" = "line",
+): { fontSize: number; lineHeight: number } {
   return { fontSize: face.size, lineHeight: face[leading] };
 }
 

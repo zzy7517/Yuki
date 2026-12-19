@@ -49,8 +49,11 @@ export function SkillFiles(props: {
   const host = useHost();
   const files = signal<readonly SkillFileView[] | undefined>(undefined);
   const open = (path: string): void => {
-    if (path === "SKILL.md") props.onEdit();
-    else props.onRead(path);
+    if (path === "SKILL.md") {
+      props.onEdit();
+    } else {
+      props.onRead(path);
+    }
   };
   effect(() => {
     const id = props.skillId;
@@ -92,7 +95,7 @@ function FileRow(props: {
   /** It is the skill's own file, which is edited, not only read. */
   edited: boolean;
   onOpen: () => void;
-}) {
+}): JSX.Element {
   const c = colors();
   const press = createPressable({ onPress: props.onOpen });
   return (
@@ -146,7 +149,7 @@ export function FileViewer(props: {
   const fonts = Fonts();
   const text = signal("");
   const failure = signal<SkillFailure | undefined>(undefined);
-  const bodyHeight = () =>
+  const bodyHeight = (): number =>
     Math.min(viewerHeight, windowSize().height - space[64] * 3);
   effect(() => {
     const { skillId, path } = props;

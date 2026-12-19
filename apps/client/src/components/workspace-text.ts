@@ -52,13 +52,15 @@ function causeText(cause: Exclude<WorkspaceKeepCause, "waiting">): string {
 
 /** What the rules would do with it, or did: one sentence, with the days a waiting rule counts. */
 export function verdictText(verdict: WorkspaceVerdict): string {
-  if (verdict.action === "remove")
+  if (verdict.action === "remove") {
     return uiText("workspacesWouldGo", { rule: ruleText(verdict.rule) });
-  if (verdict.cause === "waiting")
+  }
+  if (verdict.cause === "waiting") {
     return uiText("workspacesKeepWaiting", {
       elapsed: verdict.waiting?.elapsedDays ?? 0,
       after: verdict.waiting?.afterDays ?? 0,
     });
+  }
   return causeText(verdict.cause);
 }
 
@@ -81,8 +83,12 @@ export const atRiskOf = (view: WorkspaceView): boolean => {
 /** One line of what a machine last said of a worktree: its size, its changes, the ignored files a removal would lose, and how far ahead it is. Of one that is not there, or that git would not say of, nothing: the verdict's line says that. */
 export function factsText(view: WorkspaceView): string {
   const facts = view.facts;
-  if (facts === null) return uiText("workspacesNotScanned");
-  if (facts.state !== "present") return "";
+  if (facts === null) {
+    return uiText("workspacesNotScanned");
+  }
+  if (facts.state !== "present") {
+    return "";
+  }
   // B / KB / MB / GB are the same in both languages; `fileSize` already speaks them.
   const size =
     facts.sizeBytes === null

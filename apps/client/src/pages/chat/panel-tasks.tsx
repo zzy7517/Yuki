@@ -27,10 +27,11 @@ import {
   setParentOpen,
   taskRoots,
   treeRows,
+  type TreeRow,
 } from "./panel-tree";
 import { SectionHeading, ViewAll } from "./section-heading";
 
-const closed = (task: BoardTaskView) =>
+const closed = (task: BoardTaskView): boolean =>
   task.status === "done" || task.status === "cancelled";
 
 /**
@@ -38,7 +39,7 @@ const closed = (task: BoardTaskView) =>
  * folded, and the rank follows `needingYou` whether or not the parent is open, so opening it does
  * not reshuffle the list.
  */
-const waitsOnYou = (task: BoardTaskView, all: BoardTaskView[]) =>
+const waitsOnYou = (task: BoardTaskView, all: BoardTaskView[]): boolean =>
   task.status === "in_review" ||
   task.status === "blocked" ||
   needingYou(task, all) > 0;
@@ -104,7 +105,9 @@ const contextRowHeight = 32;
 
 /** Whose tasks a panel lists, on this host's version: a project's (its main chat) or one chat's. */
 export type TaskScope = "project" | "chat";
-const taskScopeLabel = (scope: TaskScope | undefined) =>
+const taskScopeLabel = (
+  scope: TaskScope | undefined,
+): "projectTasksLabel" | "chatTasksLabel" | "tasks2" =>
   scope === "project"
     ? "projectTasksLabel"
     : scope === "chat"
@@ -133,8 +136,9 @@ export function ContextTasks(props: {
   const host = useHost();
   const c = colors();
   const load = useLoadState({ targets: () => ["tasks"] });
-  const progress = () => props.scope === "project" && hasProjectChats(host);
-  const all = () => (progress() ? props.tasks : host.tasks());
+  const progress = (): boolean =>
+    props.scope === "project" && hasProjectChats(host);
+  const all = (): BoardTaskView[] => (progress() ? props.tasks : host.tasks());
   const listed = computed(() => props.tasks.filter((task) => !task.archivedAt));
   const open = computed(() =>
     taskRoots(
@@ -144,8 +148,9 @@ export function ContextTasks(props: {
   );
   const shown = computed(() => {
     const { roots } = open();
-    if (!progress())
+    if (!progress()) {
       return [...roots].sort((a, b) => a.number - b.number).slice(0, 6);
+    }
     // Keep live work above the backlog even when the project has many older tasks.
     const tasks = all();
     return roots
@@ -161,7 +166,7 @@ export function ContextTasks(props: {
       .slice(0, 6)
       .map((entry) => entry.task);
   });
-  const rows = () => treeRows(shown(), open().revealed, all());
+  const rows = (): TreeRow[] => treeRows(shown(), open().revealed, all());
   return (
     <View>
       <SectionHeading
@@ -242,7 +247,7 @@ export function ContextTasks(props: {
                   entry().parent
                     ? {
                         open: entry().open,
-                        onToggle: () =>
+                        onToggle: (): void =>
                           setParentOpen(entry().task.id, !entry().open),
                       }
                     : undefined
@@ -309,11 +314,13 @@ export function TasksTab(props: {
   const host = useHost();
   const load = useLoadState({ targets: () => ["tasks"] });
   const open = signal<BoardTaskStatus[]>([]);
-  const tasks = () =>
+  const tasks = (): BoardTaskView[] =>
     host
       .tasks()
       .filter((task) => {
-        if (task.archivedAt) return false;
+        if (task.archivedAt) {
+          return false;
+        }
         return props.projectId
           ? taskInProject(task, props.projectId)
           : task.conversationId === props.conversationId;
@@ -321,15 +328,16 @@ export function TasksTab(props: {
       .sort((a, b) => b.updatedAt - a.updatedAt);
   // Parents with their subtasks under them. Open roots wait on you first; every band is newest
   // first, and a parent's time is its newest subtask's.
-  const tree = () => taskRoots(tasks(), host.tasks());
-  const roots = () => {
+  const tree = (): { roots: BoardTaskView[]; revealed: Set<string> } =>
+    taskRoots(tasks(), host.tasks());
+  const roots = (): BoardTaskView[] => {
     const all = host.tasks();
     return tree()
       .roots.map((task) => ({ task, at: latestChange(task, all) }))
       .sort((a, b) => b.at - a.at)
       .map((entry) => entry.task);
   };
-  const openRoots = () => {
+  const openRoots = (): BoardTaskView[] => {
     const all = host.tasks();
     // `roots` is already newest first. A stable sort keeps that order inside each band.
     return roots()
@@ -359,9 +367,9 @@ export function TasksTab(props: {
       </Each>
       <Each of={folded}>
         {(group, index) => {
-          const items = () =>
+          const items = (): BoardTaskView[] =>
             roots().filter((task) => task.status === group()[0]);
-          const expanded = () => open().includes(group()[0]);
+          const expanded = (): boolean => open().includes(group()[0]);
           return (
             <If when={items().length}>
               <Disclosure.Root
@@ -447,12 +455,15 @@ function TaskBranch(props: {
   onTask: (id: string) => void;
 }) {
   const host = useHost();
-  const children = () => subtasksOf(host.tasks(), props.task);
-  const open = () =>
+  const children = (): BoardTaskView[] => subtasksOf(host.tasks(), props.task);
+  const open = (): boolean =>
     parentOpen(props.task.id, props.revealed.has(props.task.id));
-  const toggle = () =>
+  const toggle = (): { open: boolean; onToggle: () => void } | undefined =>
     children().length
-      ? { open: open(), onToggle: () => setParentOpen(props.task.id, !open()) }
+      ? {
+          open: open(),
+          onToggle: (): void => setParentOpen(props.task.id, !open()),
+        }
       : undefined;
   return (
     <>
@@ -553,22 +564,23 @@ function TaskRow(props: {
   const layout = Screen();
   const host = useHost();
   const c = colors();
-  const task = () => props.task;
+  const task = (): BoardTaskView => props.task;
   // A parent's time is its newest subtask's: what moved in it last.
-  const changed = () =>
+  const changed = (): string =>
     taskTime({ ...task(), updatedAt: latestChange(task(), host.tasks()) });
-  const waiting = () =>
+  const waiting = (): number =>
     !props.progress && props.toggle && !props.toggle.open
       ? needingYou(task(), host.tasks())
       : 0;
-  const executor = () => host.agent(executorOf(task()))?.name;
+  const executor = (): string | undefined =>
+    host.agent(executorOf(task()))?.name;
   // `taskTime`, not the routines' `runAgo`: a task's line says its own words ("Just now", "3 hours
   // ago", the date once it is a day old), and it says them without a relative-time formatter.
-  const meta = () =>
+  const meta = (): string =>
     [`#${task().number}`, executor(), changed()].filter(Boolean).join(" · ");
   const waitingFor = () =>
     task().status === "todo" ? task().waitingOn?.[0] : undefined;
-  const minutes = () =>
+  const minutes = (): number =>
     Math.max(0, Math.floor((Date.now() - task().updatedAt) / 60_000));
   return (
     <View

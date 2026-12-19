@@ -40,10 +40,10 @@ export interface Uploads {
   thumbnail: (id: string) => string | undefined;
 }
 
-const isImage = (type: string) => type.startsWith("image/");
+const isImage = (type: string): boolean => type.startsWith("image/");
 
 /** Why a file over the size limit cannot go. */
-export const tooLarge = (name: string) =>
+export const tooLarge = (name: string): string =>
   uiText("composerFileTooLarge", {
     name,
     limit: `${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`,
@@ -58,11 +58,13 @@ function FileView(input: {
   const uploads = input.uploads;
   const c = colors();
   const pictureOf = useAttachmentPictures();
-  const id = () => String(props.node.attrs.id);
-  const name = () => String(props.node.attrs.name);
-  const image = () => isImage(String(props.node.attrs.contentType));
-  const state = () => uploads.state(id());
-  const failure = () => {
+  const id = (): string => String(props.node.attrs.id);
+  const name = (): string => String(props.node.attrs.name);
+  const image = (): boolean => isImage(String(props.node.attrs.contentType));
+  const state = (): UploadState | undefined => uploads.state(id());
+  const failure = ():
+    | { state: "failed"; error: string; retry?: boolean }
+    | undefined => {
     const current = state();
     return current?.state === "failed" ? current : undefined;
   };
@@ -75,15 +77,20 @@ function FileView(input: {
   };
   effect(() => picture()?.load());
   /** Uploading, failed: said after the name. A done file says its size; a picture says it on hover. */
-  const status = () => {
+  const status = (): string | undefined => {
     const current = state();
-    if (!current) return uiText("uploadLost");
-    if (current.state === "uploading") return uiText("uploading");
-    if (current.state === "failed")
+    if (!current) {
+      return uiText("uploadLost");
+    }
+    if (current.state === "uploading") {
+      return uiText("uploading");
+    }
+    if (current.state === "failed") {
       return uiText(current.retry ? "uploadFailedRetry" : "uploadRefused");
+    }
     return undefined;
   };
-  const size = () => {
+  const size = (): string => {
     const current = state();
     return current?.state === "done" ? fileSize(current.attachment.size) : "";
   };
@@ -108,34 +115,42 @@ function FileView(input: {
           : undefined
       }
       selected={props.selected}
-      accessibilityLabel={(() => {
+      accessibilityLabel={((): string => {
         const current = state();
-        if (failure()?.retry) return uiText("retryUpload", { name: name() });
-        if (failure())
+        if (failure()?.retry) {
+          return uiText("retryUpload", { name: name() });
+        }
+        if (failure()) {
           return uiText("attachRefusedWhy", {
             name: name(),
             reason: failure()!.error,
           });
-        if (picture() && current?.state === "done")
+        }
+        if (picture() && current?.state === "done") {
           return uiText("openPicture", {
             name: name(),
             size: pictureSize(current.attachment.size),
           });
+        }
         return uiText(image() ? "imageKindNamed" : "fileKindNamed", {
           name: name(),
         });
       })()}
       onPress={() => {
         const failed = failure();
-        if (failed?.retry) uploads.retry(id());
+        if (failed?.retry) {
+          uploads.retry(id());
+        }
         // Refused before uploading: a press says why (a touch screen has no hover).
-        else if (failed)
+        else if (failed) {
           showToast({
             title: uiText("attachRefused", { name: name() }),
             body: failed.error,
             tone: "red",
           });
-        else if (picture()) input.onOpen(id());
+        } else if (picture()) {
+          input.onOpen(id());
+        }
       }}
       removeLabel={uiText("removeAttachment", { name: name() })}
       onRemove={() => props.deleteNode()}
@@ -151,7 +166,7 @@ function ShownFileChip(props: {
   const host = Host();
   const pictureOf = host ? useAttachmentPictures() : undefined;
   const open = signal(false);
-  const image = () => isImage(props.file.contentType);
+  const image = (): boolean => isImage(props.file.contentType);
   const picture = computed(() =>
     image() && pictureOf && isPicture(props.file)
       ? pictureOf(props.file)
@@ -182,7 +197,7 @@ function ShownFileChip(props: {
                 name: props.file.name,
               })
         }
-        onPress={picture() ? () => open.set(true) : undefined}
+        onPress={picture() ? (): void => open.set(true) : undefined}
       />
       <If when={picture()}>
         {(shown) => (
@@ -213,7 +228,7 @@ export function SavedFileChip(props: {
         name: props.file.name,
         size: fileSize(props.file.size),
       })}
-      onPress={files ? () => void files.save(props.file) : undefined}
+      onPress={files ? (): undefined => void files.save(props.file) : undefined}
     />
   );
 }
@@ -245,7 +260,7 @@ export function shownFiles(): TextPlugin {
 }
 
 /** How many attachment blocks the document holds. */
-function attachmentCount(editor: EtaEditorHandle) {
+function attachmentCount(editor: EtaEditorHandle): number {
   return docToDraft(editor.doc()).draft.filter((part) => part.type === "file")
     .length;
 }
@@ -266,8 +281,10 @@ export function attachment(options: {
   /** The lightbox's picture, by its block id. */
   const open = signal<string>();
   let handle: EtaEditorHandle | undefined;
-  function insert(files: File[], editor: EtaEditorHandle) {
-    if (options.blocked?.()) return true;
+  function insert(files: File[], editor: EtaEditorHandle): boolean {
+    if (options.blocked?.()) {
+      return true;
+    }
     // A Windows screenshot comes as a BMP, which neither the models nor Chromium take.
     if (files.some(isBmp)) {
       void Promise.all(
@@ -281,7 +298,7 @@ export function attachment(options: {
     }
     return place(files, editor);
   }
-  function place(files: File[], editor: EtaEditorHandle) {
+  function place(files: File[], editor: EtaEditorHandle): boolean {
     const room = MAX_ATTACHMENTS - attachmentCount(editor);
     const nodes = files.map((file, index) => {
       const id = crypto.randomUUID();
@@ -296,7 +313,9 @@ export function attachment(options: {
         },
       };
     });
-    if (nodes.length) editor.session.run(oneStep(insertContent(nodes)));
+    if (nodes.length) {
+      editor.session.run(oneStep(insertContent(nodes)));
+    }
     return true;
   }
   return {
@@ -364,7 +383,9 @@ export function attachment(options: {
         />
       ),
       paste(action, editor) {
-        if (action.kind !== "textFile") return false;
+        if (action.kind !== "textFile") {
+          return false;
+        }
         return insert(
           [
             new File([action.text], uiText("pastedFile"), {
@@ -376,7 +397,9 @@ export function attachment(options: {
       },
     },
     async pick(editor) {
-      if (options.blocked?.()) return;
+      if (options.blocked?.()) {
+        return;
+      }
       const chosen = await Picker.pickFiles({
         multiple: true,
         maxSize: MAX_ATTACHMENT_BYTES,
@@ -409,9 +432,11 @@ function PictureLightbox(props: {
         : [];
     }),
   );
-  const index = () => {
+  const index = (): number | undefined => {
     const id = props.open();
-    if (id === undefined) return undefined;
+    if (id === undefined) {
+      return undefined;
+    }
     const at = pictures().findIndex((picture) => picture.key === id);
     return at < 0 ? undefined : at;
   };
@@ -438,9 +463,14 @@ export function refusedFile(name: string, error: string): File {
 /** Why a file cannot go, before uploading it; nothing when it can. */
 function refusal(file: File, index: number, room: number): string | undefined {
   const error = refused.get(file);
-  if (error) return error;
-  if (index >= room)
+  if (error) {
+    return error;
+  }
+  if (index >= room) {
     return uiText("attachmentCountLimit", { count: MAX_ATTACHMENTS });
-  if (file.size > MAX_ATTACHMENT_BYTES) return tooLarge(file.name);
+  }
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    return tooLarge(file.name);
+  }
   return undefined;
 }

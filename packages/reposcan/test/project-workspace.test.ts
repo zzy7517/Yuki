@@ -39,8 +39,9 @@ function fixture() {
   };
 }
 afterEach(() => {
-  for (const home of roots.splice(0))
+  for (const home of roots.splice(0)) {
     rmSync(home, { recursive: true, force: true });
+  }
 });
 
 it("reuses a workspace across concurrent opens and reorders without mixing same-name checkouts", async () => {
@@ -75,8 +76,9 @@ it("isolates projects and changed directory sets without repointing a live works
   expect(after.cwd).not.toBe(before.cwd);
   expect(after.links.map((link) => link.path)).not.toContain(folders[0]);
   expect((await open(folders, "other")).cwd).not.toBe(before.cwd);
-  for (const { name, path } of before.links)
+  for (const { name, path } of before.links) {
     expect(realpathSync(join(before.cwd, name))).toBe(realpathSync(path));
+  }
 });
 
 it("leaves collisions and mismatched links untouched and refuses redirected workspace roots", async () => {

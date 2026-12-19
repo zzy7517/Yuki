@@ -154,7 +154,9 @@ it("upgrades a pre-chat database once, preserving files, comments and continued 
         db.value("SELECT count(*) FROM conversation WHERE task_id='t'"),
       ).toBe(1);
       expect(db.all("PRAGMA foreign_key_check")).toEqual([]);
-      if (first) expect(history).toEqual(first);
+      if (first) {
+        expect(history).toEqual(first);
+      }
       first = history;
       await world.halt();
       world = undefined;

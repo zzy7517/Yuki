@@ -18,9 +18,11 @@ export function OpenedFile(props: { state: WorkspaceState }) {
   const state = props.state;
   const at = state.opened;
   const problem = state.openedFailure;
-  function move(offset: number) {
+  function move(offset: number): void {
     const group = state.review();
-    if (!group) return;
+    if (!group) {
+      return;
+    }
     const { items } = group;
     const index = (group.index + offset + items.length) % items.length;
     void state.openChange(items[index]!, { items, index });

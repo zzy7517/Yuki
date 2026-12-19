@@ -50,7 +50,9 @@ function accessDenied(error: unknown): boolean {
 
 function bootstrap(): DesktopHostCommand[] {
   const version = appInfo().version ?? "0.1.0";
-  if (appInfo().development) return [];
+  if (appInfo().development) {
+    return [];
+  }
   const launcher = packagedHostBootstrap();
   const command = launcher
     ? desktopHostLauncherCommand(platform.os, launcher, version)
@@ -74,11 +76,14 @@ async function prepare(): Promise<HostAddress> {
         missing(cause) ||
         accessDenied(cause) ||
         (cause instanceof LocalHostError && cause.kind === "missing")
-      )
+      ) {
         return undefined;
+      }
       throw cause;
     });
-    if (result) return result;
+    if (result) {
+      return result;
+    }
   }
   const name = platform.os === "windows" ? "eta-host.exe" : "eta-host";
   let result;
@@ -87,21 +92,25 @@ async function prepare(): Promise<HostAddress> {
       timeoutMs: 12_000,
     });
   } catch (error) {
-    if (!missing(error)) throw error;
+    if (!missing(error)) {
+      throw error;
+    }
   }
   if (result) {
-    if (result.code !== 0)
+    if (result.code !== 0) {
       throw new Error("Couldn't check the installed Eta host.");
+    }
     const running = JSON.parse(result.stdout) as {
       address: string;
       token?: string;
       tokenFile?: string;
     } | null;
     if (running) {
-      if (running.tokenFile && !running.token)
+      if (running.tokenFile && !running.token) {
         throw new Error(
           "Enter the local host's token under Change connection.",
         );
+      }
       return { origin: addressFrom(running.address), token: running.token };
     }
     return spawnHost(
@@ -138,21 +147,23 @@ function spawnHost(
     });
     let detail = "";
     let timer: number | undefined;
-    function setDeadline(ms: number) {
+    function setDeadline(ms: number): void {
       clearTimeout(timer);
       timer = setTimeout(() => {
         owned.kill();
         reject(new Error("The host didn't start in time."));
       }, ms);
     }
-    function ready(address: HostAddress) {
+    function ready(address: HostAddress): void {
       clearTimeout(timer);
       localProgress.set(undefined);
       resolve(address);
     }
     setDeadline(30_000);
     owned.on("stderr", (line) => {
-      if (line.trim()) detail = line.trim().slice(0, 180);
+      if (line.trim()) {
+        detail = line.trim().slice(0, 180);
+      }
     });
     owned.on("stdout", (line) => {
       let frame: HostLine;

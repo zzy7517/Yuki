@@ -104,7 +104,9 @@ export function briefing(input: {
       row.data.event === "context_cleared" &&
       clearsContext(row, input.me)
     ) {
-      if (!blocked) seen = Math.max(seen, row.seq);
+      if (!blocked) {
+        seen = Math.max(seen, row.seq);
+      }
       continue;
     }
     const own = row.author === "agent" && row.agentId === input.me;
@@ -116,7 +118,9 @@ export function briefing(input: {
     // very reply, or one queued behind it: never its past.
     const mine = own && (IN_FLIGHT.includes(row.status) || (!report && !fresh));
     if (row.id === input.trigger.id || mine) {
-      if (!blocked) seen = Math.max(seen, row.seq);
+      if (!blocked) {
+        seen = Math.max(seen, row.seq);
+      }
       continue;
     }
     if (IN_FLIGHT.includes(row.status)) {
@@ -124,7 +128,9 @@ export function briefing(input: {
       // Its text is not final, but that it is being written is news: left out, a question being
       // answered right now reads as one nobody took up. Not for another agent answering the same
       // message as this one: that is not an earlier message.
-      if (row.replyToId === input.trigger.id) continue;
+      if (row.replyToId === input.trigger.id) {
+        continue;
+      }
       const to = activeRows.find((other) => other.id === row.replyToId);
       earlier.push(
         `- ${input.nameOf(row)} is still writing a reply${
@@ -135,11 +141,15 @@ export function briefing(input: {
       );
       continue;
     }
-    if (!blocked) seen = Math.max(seen, row.seq);
+    if (!blocked) {
+      seen = Math.max(seen, row.seq);
+    }
     // A reply that ended with nothing to say (stopped before it began) is not news. A message
     // that said nothing but carried a file did say something, and is passed on as one.
     const carried = filesOfRow(row).length;
-    if (row.text.trim() === "" && carried === 0) continue;
+    if (row.text.trim() === "" && carried === 0) {
+      continue;
+    }
     const to = addressee(row, { ...input, rows: activeRows });
     earlier.push(
       `- ${who(row, input, fresh, report)}: ${clip(row.text)}${
@@ -154,7 +164,9 @@ export function briefing(input: {
   const lines = omitted > 0 ? earlier.slice(omitted) : earlier;
   const parts = [`[conversation: ${input.conversation}]`];
   if (lines.length > 0) {
-    if (fresh) parts.push(FRESH);
+    if (fresh) {
+      parts.push(FRESH);
+    }
     parts.push(
       // Told back its own words, an agent reads them as something said to it unless the header
       // says otherwise; in a session it never spoke in, it has not looked at any of this.
@@ -169,13 +181,14 @@ export function briefing(input: {
   // What came with it: a message that names a file and hands over nothing reads as one without
   // files, so the files are said either way — with where they are, or why there is no path.
   const carried = input.filesOf?.(input.trigger) ?? [];
-  if (carried.length > 0)
+  if (carried.length > 0) {
     parts.push(
       carried.length === 1
         ? "It carries this file:"
         : "It carries these files:",
       ...carried,
     );
+  }
   return { text: parts.join("\n"), seen };
 }
 
@@ -195,8 +208,9 @@ function who(
 ): string {
   const own = row.author === "agent" && row.agentId === input.me;
   const name = input.nameOf(row);
-  if (own && (fresh || report))
+  if (own && (fresh || report)) {
     return `you (${name}${report ? ", task result" : ""})`;
+  }
   return report ? `${name} (task result)` : name;
 }
 
@@ -220,8 +234,11 @@ function addressee(
         )
       : [];
   const targets = [...new Set([...ids("woke"), ...ids("joined")])];
-  if (targets.length === 0) return "";
-  const name = (id: string) => (id === input.me ? "you" : input.agentName(id));
+  if (targets.length === 0) {
+    return "";
+  }
+  const name = (id: string): string =>
+    id === input.me ? "you" : input.agentName(id);
   const to = targets.map((id) =>
     id === input.me ? `${input.agentName(id)} — you` : input.agentName(id),
   );
@@ -250,9 +267,12 @@ function addressee(
       ),
   );
   const notes = [`to ${to.join(", ")}`];
-  if (replied.length > 0) notes.push(`${replied.map(name).join(", ")} replied`);
-  if (answering.length > 0)
+  if (replied.length > 0) {
+    notes.push(`${replied.map(name).join(", ")} replied`);
+  }
+  if (answering.length > 0) {
     notes.push(`${answering.map(name).join(", ")} still answering`);
+  }
   return `(${notes.join("; ")})`;
 }
 

@@ -22,10 +22,17 @@ export function chatColumnCap(
   width: ChatWidth,
   sidebarCollapsed: boolean,
 ): number | undefined {
-  if (width === "wide") return undefined;
-  if (width === "extra-narrow") return chatColumnCaps.extraNarrow;
-  if (width === "compact") return chatColumnCaps.compact;
-  if (width === "standard" && sidebarCollapsed)
+  if (width === "wide") {
+    return undefined;
+  }
+  if (width === "extra-narrow") {
+    return chatColumnCaps.extraNarrow;
+  }
+  if (width === "compact") {
+    return chatColumnCaps.compact;
+  }
+  if (width === "standard" && sidebarCollapsed) {
     return chatColumnCaps.standardNarrow;
+  }
   return chatColumnCaps.standard;
 }

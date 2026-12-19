@@ -7,12 +7,16 @@ const remembered = signal<string | undefined>(undefined);
 let loaded = false;
 let chosen = false;
 
-function load() {
-  if (loaded) return;
+function load(): void {
+  if (loaded) {
+    return;
+  }
   loaded = true;
   void Storage.getItem(key)
     .then((raw) => {
-      if (chosen || !raw) return;
+      if (chosen || !raw) {
+        return;
+      }
       remembered.set(raw);
     })
     .catch(() => {});

@@ -24,7 +24,9 @@ const shipped = loadMigrations(shippedDir);
 /** Where a migration the host ships sits in that order; a name it does not have is a stale test. */
 function at(id: string): number {
   const index = shipped.findIndex((one) => one.id === id);
-  if (index < 0) throw new Error(`${shippedDir}: no migration ${id}`);
+  if (index < 0) {
+    throw new Error(`${shippedDir}: no migration ${id}`);
+  }
   return index;
 }
 

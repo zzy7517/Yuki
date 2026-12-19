@@ -75,13 +75,15 @@ export function mergeMessages<
 >(groups: Groups): Merged<Groups> {
   const table = new Map<string, readonly string[]>();
   const twice: string[] = [];
-  for (const group of groups)
+  for (const group of groups) {
     for (const [key, text] of Object.entries(group)) {
       if (table.has(key)) twice.push(key);
       table.set(key, text);
     }
-  if (twice.length > 0)
+  }
+  if (twice.length > 0) {
     throw new Error(`two message objects define ${twice.join(", ")}`);
+  }
   return Object.fromEntries(table) as Merged<Groups>;
 }
 

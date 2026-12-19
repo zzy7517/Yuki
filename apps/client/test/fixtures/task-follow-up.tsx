@@ -73,7 +73,9 @@ function Fixture() {
       cache.identify("fixture");
       open.set(true);
     });
-  } else cache.identify("fixture");
+  } else {
+    cache.identify("fixture");
+  }
   host.chatCache = () => cache;
 
   // Model both old pages that shrink on settlement and new pages with a folded process.
@@ -84,7 +86,7 @@ function Fixture() {
         ? 2
         : 0;
     const messages = rows.slice(first, end);
-    if (deferred)
+    if (deferred) {
       messages[1] = {
         ...rows[1]!,
         data: {
@@ -93,7 +95,8 @@ function Fixture() {
           process: [{ type: "tool", id: "call" }],
         },
       };
-    if (working)
+    }
+    if (working) {
       messages[messages.length - 1] = {
         ...rows[3]!,
         status: "working",
@@ -101,6 +104,7 @@ function Fixture() {
         text: "",
         data: { taskRunId: "run4" },
       };
+    }
     host.state.update((s) => ({
       ...s,
       status: "open",
@@ -178,7 +182,9 @@ function Fixture() {
   if (url.includes("reopen")) {
     // Four individually valid pages can exceed the disk preview budget together.
     for (const message of rows) {
-      if (message.author !== "agent") continue;
+      if (message.author !== "agent") {
+        continue;
+      }
       const activity = Array.from({ length: 64 }, (_, i) => ({
         id: String(i),
         name: "inspect",
@@ -189,7 +195,9 @@ function Fixture() {
       message.data.process = activity.map(({ id }) => ({ type: "tool", id }));
     }
   }
-  if (!offline) publish(url.includes("reopen") ? 8 : 2);
+  if (!offline) {
+    publish(url.includes("reopen") ? 8 : 2);
+  }
   return (
     <Host.Provider value={host}>
       <Palette.Provider value={() => palette("light", skin)}>

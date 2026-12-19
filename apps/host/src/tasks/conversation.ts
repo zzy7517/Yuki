@@ -23,14 +23,19 @@ export interface Ended {
 }
 
 function failureFromThrown(error: unknown): RunFailure | undefined {
-  if (typeof error !== "object" || error === null || !("code" in error))
+  if (typeof error !== "object" || error === null || !("code" in error)) {
     return undefined;
+  }
   const code = error.code;
-  if (typeof code !== "string") return undefined;
-  if (code === "ENOENT")
+  if (typeof code !== "string") {
+    return undefined;
+  }
+  if (code === "ENOENT") {
     return { code: "configuration_missing", retryable: false };
-  if (code === "EACCES" || code === "EPERM")
+  }
+  if (code === "EACCES" || code === "EPERM") {
     return { code: "permission", retryable: false };
+  }
   return undefined;
 }
 
@@ -38,7 +43,9 @@ function failureFromThrown(error: unknown): RunFailure | undefined {
 function lastSaid(rows: readonly AgentMessage[]): string {
   for (let at = rows.length - 1; at >= 0; at--) {
     const row = rows[at];
-    if (row === undefined || row.role !== "assistant") continue;
+    if (row === undefined || row.role !== "assistant") {
+      continue;
+    }
     return row.content
       .map((block) => (block.type === "text" ? block.text : ""))
       .join("");
@@ -92,21 +99,22 @@ export class TaskConversation {
     this.inputStarted = resume;
   }
 
-  get nativeId() {
+  get nativeId(): string | null | undefined {
     return this.#execution?.session.nativeId;
   }
-  get opened() {
+  get opened(): boolean {
     return !!this.#execution;
   }
-  stop(reason: "interrupt" | "closing" | "failed", error?: string) {
+  stop(reason: "interrupt" | "closing" | "failed", error?: string): void {
     this.stopped ??= reason;
     this.stopError ??= error;
     this.#execution?.active?.stop();
   }
-  trySteer(input: MessageView | { text: string }) {
+  trySteer(input: MessageView | { text: string }): false | Promise<boolean> {
     const work = this.#execution;
-    if (!work?.active || this.reported || this.asked || this.stopped)
+    if (!work?.active || this.reported || this.asked || this.stopped) {
       return false;
+    }
     return this.deps.engine.trySteer(work.active, input, work.agent.id);
   }
 
@@ -119,13 +127,14 @@ export class TaskConversation {
     const { engine, runs } = this.deps;
     const reviewing = run.agentId !== null;
     const conversationId = engine.conversations.taskChatId(task.id);
-    if (conversationId === undefined)
+    if (conversationId === undefined) {
       return {
         ended: {
           status: "failed",
           error: "The execution conversation is gone.",
         },
       };
+    }
     const previous = run.continuesRunId
       ? (runs.get(run.continuesRunId)?.sessionId ?? null)
       : null;
@@ -138,13 +147,14 @@ export class TaskConversation {
         source,
         previous,
       );
-      if ("gone" in taken)
+      if ("gone" in taken) {
         return {
           ended: {
             status: "interrupted",
             error: `The host was restarted, and the run could not be read on from its machine (${taken.gone.replace(/[{}[\]<>]/g, "").slice(0, 120)}), so it is interrupted.`,
           },
         };
+      }
       this.#execution = taken;
       execution = taken;
     } catch (error) {
@@ -159,20 +169,24 @@ export class TaskConversation {
     try {
       let through: number | undefined;
       let bound = execution.session.id;
-      execution.onStart = (session) => {
+      execution.onStart = (session): void => {
         if (!this.inputStarted) {
           this.inputStarted = true;
-          if (through !== undefined)
+          if (through !== undefined) {
             engine.queue.consumed(conversationId, run.agentId, through);
+          }
         }
         if (session.id !== bound) {
           bound = session.id;
           runs.setSession(run.id, session.id, session.cwd);
         }
       };
-      if ("resume" in source)
+      if ("resume" in source) {
         return await this.#turn(execution, conversationId, "", [], []);
-      if (this.stopped) return { ended: { status: "interrupted" } };
+      }
+      if (this.stopped) {
+        return { ended: { status: "interrupted" } };
+      }
       source.started();
       const inputs = engine.queue.inputs(conversationId, run.agentId);
       const inputIds = inputs.flatMap((input) =>
@@ -182,7 +196,7 @@ export class TaskConversation {
       for (const input of inputs) {
         if (input.message_id) {
           const message = engine.timeline.get(input.message_id);
-          if (message && message.conversationId === conversationId)
+          if (message && message.conversationId === conversationId) {
             words.push(
               await engine.messageFor(
                 engine.conversations.require(conversationId),
@@ -190,7 +204,10 @@ export class TaskConversation {
                 message,
               ),
             );
-        } else if (input.note) words.push({ text: input.note });
+          }
+        } else if (input.note) {
+          words.push({ text: input.note });
+        }
       }
       const { prompt, images } = await this.briefing.initial(
         task,
@@ -233,8 +250,9 @@ export class TaskConversation {
         session.conversationId !== conversationId ||
         session.taskId !== task.id ||
         session.agentId !== agent.id
-      )
+      ) {
         return { gone: "its session was never opened" };
+      }
       const taken = await sessions.resumeTask(session, agent, run.id);
       if ("gone" in taken) {
         await sessions.recoverUsage(session.id, run.id, agent.machineId);
@@ -268,29 +286,32 @@ export class TaskConversation {
     let replyId: string | undefined;
     // A remote turn may have been taken up while a stop was arriving.
     // Let the engine stop and drain it before the run ends here.
-    if (this.stopped !== undefined && !execution.resumed)
+    if (this.stopped !== undefined && !execution.resumed) {
       return { ended: { status: "interrupted" } };
+    }
     let outcome;
     try {
       const input = {
         prompt,
         images,
         options: { taskRunId: run.id, hostQuestions: run.agentId === null },
-        go: () =>
+        go: (): boolean =>
           this.stopped === undefined &&
           (!this.closing() || execution.resumed !== undefined),
       };
       outcome = await engine.inSequence(conversationId, agent.id, () => {
-        if (run.agentId !== null)
+        if (run.agentId !== null) {
           return engine.turn(execution, input, { privateId: run.id });
+        }
         const reserved = this.deps.chats.reserveReply(
           conversationId,
           agent.id,
           run.id,
           { inputIds },
         );
-        if (!reserved)
+        if (!reserved) {
           throw new Error("The execution conversation has no request.");
+        }
         replyId = reserved.reply.id;
         return engine.turn(execution, input, {
           conversation: engine.conversations.require(conversationId),
@@ -307,8 +328,9 @@ export class TaskConversation {
         ),
       };
     }
-    if (this.stopped !== undefined || outcome.end.status === "aborted")
+    if (this.stopped !== undefined || outcome.end.status === "aborted") {
       return { ended: { status: "interrupted" } };
+    }
     if (outcome.end.status === "failed") {
       return {
         ended: {
@@ -324,7 +346,7 @@ export class TaskConversation {
     if (run.agentId !== null) {
       const lastAnswer = lastSaid(outcome.rows);
       // An answer that never went to the thread goes there now: what it said last is it.
-      if (!this.reported && lastAnswer.trim() !== "")
+      if (!this.reported && lastAnswer.trim() !== "") {
         await board.postMessage(
           run.taskId,
           lastAnswer,
@@ -334,6 +356,7 @@ export class TaskConversation {
             data: { taskRole: "reviewer" },
           },
         );
+      }
       return { ended: { status: "completed" } };
     }
     // A reply ends the run. Only an explicit report changes the task to
@@ -342,8 +365,9 @@ export class TaskConversation {
       this.reported ||
       this.asked ||
       (replyId && engine.timeline.get(replyId)?.text.trim())
-    )
+    ) {
       return { ended: { status: "completed" } };
+    }
     return {
       ended: {
         status: "failed",
@@ -363,10 +387,11 @@ export class TaskConversation {
     const said =
       (error instanceof Unavailable && error.cause === undefined) ||
       error instanceof Refusal;
-    if (!said)
+    if (!said) {
       this.deps.warn(
         `[tasks] run ${run.id} of task ${run.taskId} could not run: ${error instanceof Error ? error.message : messageOf(error)}`,
       );
+    }
     return {
       status: "failed",
       error: said

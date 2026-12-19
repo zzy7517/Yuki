@@ -12,7 +12,7 @@ for (const [locale, line, one] of [
     "读取 config.ts · 搜索 sameSite · 编辑 config.ts · 运行 pnpm test · 还有 1 个",
     "读取 config.ts",
   ],
-] as const)
+] as const) {
   test(`the folded line reads in ${locale}`, async () => {
     const app = await open("./fixtures/tool-line.tsx", {
       locale,
@@ -21,3 +21,4 @@ for (const [locale, line, one] of [
     });
     expect(app.texts()).toEqual([line, one]);
   });
+}

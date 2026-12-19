@@ -30,7 +30,7 @@ import {
 const DESCRIPTION_MAX = 20_000;
 
 /** A count with its thousands apart: 20 000. */
-const grouped = (count: number) =>
+const grouped = (count: number): string =>
   String(count).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
 
 /** The description being written: its editor and what the form reads from it. */
@@ -156,7 +156,7 @@ export function createDescription(options: {
   const limits = limit(DESCRIPTION_MAX);
   const count = signal(0);
   const members = useAgents(options.agents);
-  const takesFiles = () => host.can("tasks.attach");
+  const takesFiles = (): boolean => host.can("tasks.attach");
   const remembered = signal<AttachmentView[]>([...(options.attachments ?? [])]);
   const queue = createUploadQueue({
     onDone(id, attachment) {
@@ -173,7 +173,7 @@ export function createDescription(options: {
     : local!;
   const uploading = signal(0);
   let editor!: EtaEditorHandle;
-  function readLive() {
+  function readLive(): string {
     return descriptionText.write(editor.doc()).text;
   }
   const images = descriptionImages({
@@ -181,7 +181,9 @@ export function createDescription(options: {
     known: remembered,
     remember: (attachment) =>
       remembered.update((all) => {
-        if (all.some((file) => file.id === attachment.id)) return all;
+        if (all.some((file) => file.id === attachment.id)) {
+          return all;
+        }
         return [...all, attachment];
       }),
     used: () => attachmentIdsInMarkdown(readLive()).length,
@@ -197,8 +199,8 @@ export function createDescription(options: {
       {
         name: "count",
         editor: {
-          setup(handle) {
-            const measure = () => count.set(docText(handle.doc()).length);
+          setup(handle): () => void {
+            const measure = (): void => count.set(docText(handle.doc()).length);
             measure();
             return handle.onChange(measure);
           },
@@ -208,18 +210,25 @@ export function createDescription(options: {
   });
   effect(() => {
     editor.revision();
-    if (options.taskId) queue.states();
-    else local!.revision();
+    if (options.taskId) {
+      queue.states();
+    } else {
+      local!.revision();
+    }
     let n = 0;
     for (const id of attachmentIdsInMarkdown(readLive())) {
       const state = uploads.state(id);
-      if (state?.state === "uploading") n++;
-      if (state?.state === "failed") n++;
+      if (state?.state === "uploading") {
+        n++;
+      }
+      if (state?.state === "failed") {
+        n++;
+      }
     }
     uploading.set(n);
   });
   const first = untracked(() => editor.doc());
-  const busy = () =>
+  const busy = (): boolean =>
     uploading() > 0 ||
     attachmentIdsInMarkdown(readLive()).length > MAX_ATTACHMENTS;
   return {
@@ -236,7 +245,9 @@ export function createDescription(options: {
     attachments: () => images.ofMarkdown(readLive()),
     read() {
       const doc = editor.doc();
-      if (sameDoc(doc, first)) return options.text;
+      if (sameDoc(doc, first)) {
+        return options.text;
+      }
       return descriptionText.write(doc).text.trim();
     },
   };
@@ -262,7 +273,8 @@ export function DescriptionBox(props: {
   const skin = Skin();
   const c = colors();
   const editor = props.description.editor;
-  const height = () => (props.phone ? boxHeight.phone : boxHeight.regular);
+  const height = (): 240 | 200 =>
+    props.phone ? boxHeight.phone : boxHeight.regular;
   const foot = footHeight;
   return (
     <View

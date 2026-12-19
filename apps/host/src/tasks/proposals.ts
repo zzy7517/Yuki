@@ -44,9 +44,12 @@ export function proposedDescription(input: {
   const goal = input.goal?.trim() ?? "";
   const decided = input.decided?.trim() ?? "";
   const acceptance = input.acceptance?.trim() ?? "";
-  if (goal === "") throw new Error("a task needs a goal");
-  if (acceptance === "")
+  if (goal === "") {
+    throw new Error("a task needs a goal");
+  }
+  if (acceptance === "") {
     throw new Error("a task needs to say how the work will be judged done");
+  }
   return [
     "**Goal**",
     "",
@@ -110,7 +113,7 @@ export class TaskProposals {
    */
   write(proposal: Proposal): ProposalWritten {
     const { data, agentId, conversationId } = proposal;
-    if (!this.direct)
+    if (!this.direct) {
       return {
         message: this.#deps.drafts.propose({
           conversationId,
@@ -121,6 +124,7 @@ export class TaskProposals {
             : { turnMessageId: proposal.turnMessageId }),
         }),
       };
+    }
     // The task in the maker's name, as the user's own confirmation makes it: the board still acts
     // for the user, since the setting is what says a proposal may become a task unasked.
     const [task] = this.#deps.board.make(
@@ -137,7 +141,9 @@ export class TaskProposals {
       },
       USER,
     );
-    if (task === undefined) throw new Error("the proposal made no task");
+    if (task === undefined) {
+      throw new Error("the proposal made no task");
+    }
     return {
       task,
       message: this.#deps.drafts.made({
@@ -197,13 +203,14 @@ export function proposalSaid(input: {
     input.subtaskOf === undefined
       ? ""
       : ` It is a subtask of #${input.subtaskOf.number}.`;
-  if (task === undefined)
+  if (task === undefined) {
     return (
       `Drafted "${input.title}" for the user to confirm, for ${input.executor}.${under}` +
       (input.sayDraftWaits === true
         ? " Nothing has started: say that they decide, and wait for them."
         : "")
     );
+  }
   return (
     `Created #${task.number} "${task.title}" and assigned it to ${input.executor} ` +
     `[${task.status}].${
@@ -241,9 +248,15 @@ function duplicateOf(input: {
   const wanted = foldedTitle(input.title);
   const projects = new Set(input.projectIds);
   return input.tasks.find((task) => {
-    if (CLOSED.has(task.status)) return false;
-    if ((task.parentId ?? null) !== input.parentId) return false;
-    if (!projectsOf(task).some((id) => projects.has(id))) return false;
+    if (CLOSED.has(task.status)) {
+      return false;
+    }
+    if ((task.parentId ?? null) !== input.parentId) {
+      return false;
+    }
+    if (!projectsOf(task).some((id) => projects.has(id))) {
+      return false;
+    }
     return foldedTitle(task.title) === wanted;
   });
 }
@@ -265,7 +278,9 @@ export function requireNoDuplicate(input: {
   projectId?: string | undefined;
   allowDuplicate?: boolean | undefined;
 }): void {
-  if (input.allowDuplicate === true) return;
+  if (input.allowDuplicate === true) {
+    return;
+  }
   const parent = input.parentId ?? null;
   const { projectId } = input.board.whereTheyWork({
     ...(parent === null ? {} : { parent }),
@@ -278,7 +293,9 @@ export function requireNoDuplicate(input: {
     parentId: parent,
     projectIds: [projectId],
   });
-  if (same === undefined) return;
+  if (same === undefined) {
+    return;
+  }
   throw new Error(
     `#${same.number} is already open with this title [${same.status}] "${same.title}": ` +
       `this would be a second task for the same work. Say so, or pass allow_duplicate: true ` +

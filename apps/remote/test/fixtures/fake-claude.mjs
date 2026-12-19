@@ -70,11 +70,12 @@ const signalLog = env.YUKI_SCRIPT_SIGNAL_LOG;
 const traceFile = knob("LOG", undefined);
 const at = () => new Date().toISOString();
 const log = (line) => {
-  if (traceFile)
+  if (traceFile) {
     appendFileSync(
       traceFile,
       `${at()} [fake-claude ${String(process.pid)}] ${line}\n`,
     );
+  }
 };
 const say = (message) => {
   log(`said ${JSON.stringify(message).slice(0, 300)}`);
@@ -103,7 +104,9 @@ const argv = process.argv.slice(2);
 /** The value of a flag, given as `--flag value` or as `--flag=value`. */
 const value = (flag) => {
   const index = argv.indexOf(flag);
-  if (index !== -1) return argv[index + 1];
+  if (index !== -1) {
+    return argv[index + 1];
+  }
   const glued = argv.find((word) => word.startsWith(`${flag}=`));
   return glued === undefined ? undefined : glued.slice(flag.length + 1);
 };
@@ -143,7 +146,9 @@ const firstWords = (text) => {
 /** The MCP servers the config names: a file oar feeds (a FIFO), or the document itself. */
 const mcpServers = (() => {
   const given = value("--mcp-config");
-  if (given === undefined) return [];
+  if (given === undefined) {
+    return [];
+  }
   try {
     const document = JSON.parse(
       given.trimStart().startsWith("{") ? given : readFileSync(given, "utf8"),
@@ -303,7 +308,9 @@ async function runTurn(text) {
       },
     });
   }
-  if (turn !== mine) return;
+  if (turn !== mine) {
+    return;
+  }
   turn = null;
   endTurn(mine, mine.interrupted);
 }
@@ -351,7 +358,9 @@ const answer = (request) => {
 };
 
 const onLine = (line) => {
-  if (line.trim() === "") return;
+  if (line.trim() === "") {
+    return;
+  }
   let message;
   try {
     message = JSON.parse(line);
@@ -424,13 +433,14 @@ const onLine = (line) => {
       return;
     }
     // Claude Code's receipt of the input (`--replay-user-messages` echoes it after this).
-    if (message.uuid !== undefined)
+    if (message.uuid !== undefined) {
       say({
         type: "command_lifecycle",
         command_uuid: message.uuid,
         state: "started",
       });
-    if (message.uuid !== undefined)
+    }
+    if (message.uuid !== undefined) {
       say({
         type: "user",
         isReplay: true,
@@ -438,6 +448,7 @@ const onLine = (line) => {
         session_id: sessionId,
         message: { role: "user", content: [{ type: "text", text }] },
       });
+    }
     void runTurn(text);
   }
 };
@@ -454,11 +465,16 @@ process.stdin.on("data", (chunk) => {
   buffer += chunk;
   for (;;) {
     const cut = buffer.indexOf("\n");
-    if (cut === -1) return;
+    if (cut === -1) {
+      return;
+    }
     const line = buffer.slice(0, cut);
     buffer = buffer.slice(cut + 1);
-    if (ready) onLine(line);
-    else early.push(line);
+    if (ready) {
+      onLine(line);
+    } else {
+      early.push(line);
+    }
   }
 });
 process.stdin.on("end", () => {
@@ -484,14 +500,18 @@ for (const [name, server] of mcpServers) {
   }
 }
 ready = true;
-for (const line of early) onLine(line);
+for (const line of early) {
+  onLine(line);
+}
 early.length = 0;
 // It says it is initialized `INIT_MS` after it began, as the real one does after its own start:
 // the readbacks of an open were answered by then, and the host's prompt is what the init is taken for.
 setTimeout(initialize, Math.max(0, initMs - (Date.now() - began)));
 
 function initialize() {
-  if (initialized) return;
+  if (initialized) {
+    return;
+  }
   initialized = true;
   say({
     type: "system",
@@ -508,14 +528,16 @@ function initialize() {
     mcp_servers: mcpServers.map(([name]) => ({ name, status: "connected" })),
     capabilities: ["interrupt_cancel_queued_v1"],
   });
-  for (const line of held) onLine(line);
+  for (const line of held) {
+    onLine(line);
+  }
   held.length = 0;
 }
 
 /** A minimal MCP stdio client: starts one server, does the initialize handshake over lines of JSON-RPC. */
 async function connectMcp(server, log = () => undefined) {
   const child = spawn(server.command, server.args ?? [], {
-    env: { ...process.env, ...(server.env ?? {}) },
+    env: { ...process.env, ...server.env },
     stdio: ["pipe", "pipe", "pipe"],
   });
   child.stderr.on("data", (chunk) =>
@@ -528,10 +550,14 @@ async function connectMcp(server, log = () => undefined) {
     heard += chunk.toString("utf8");
     for (;;) {
       const cut = heard.indexOf("\n");
-      if (cut === -1) return;
+      if (cut === -1) {
+        return;
+      }
       const line = heard.slice(0, cut);
       heard = heard.slice(cut + 1);
-      if (line.trim() === "") continue;
+      if (line.trim() === "") {
+        continue;
+      }
       let message;
       try {
         message = JSON.parse(line);
@@ -546,8 +572,9 @@ async function connectMcp(server, log = () => undefined) {
     }
   });
   child.on("exit", (code, signal) => {
-    for (const { reject } of pending.values())
+    for (const { reject } of pending.values()) {
       reject(new Error(`MCP server exited (code ${code}, signal ${signal})`));
+    }
     pending.clear();
   });
   const request = (method, params) =>

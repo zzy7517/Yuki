@@ -20,7 +20,7 @@ export function charge(
   pricing: PriceCatalog,
   record: SessionRecord,
   entry: Charge,
-) {
+): number {
   const u = entry.usage;
   const providerCost =
     entry.providerCost ?? (u.cost.total > 0 ? u.cost.total : null);
@@ -67,7 +67,7 @@ export function charge(
   ).changes;
 }
 
-function sameTokens(a: ReturnType<typeof parseRawUsageRow>, b: Usage) {
+function sameTokens(a: ReturnType<typeof parseRawUsageRow>, b: Usage): boolean {
   return (
     a.output === b.output &&
     a.total === b.totalTokens &&
@@ -85,8 +85,10 @@ export function reconcileRequests(
   record: SessionRecord,
   batch: readonly NativeUsage[],
   runId: string | null,
-) {
-  if (!batch.length || !record.nativeId) return 0;
+): number {
+  if (!batch.length || !record.nativeId) {
+    return 0;
+  }
   return store.transaction(() => {
     const rows = store
       .all<Row>(
@@ -96,7 +98,7 @@ export function reconcileRequests(
         record.nativeId,
       )
       .map(parseRawUsageRow);
-    const identity = (thread: string, key: string) =>
+    const identity = (thread: string, key: string): string =>
       JSON.stringify([thread, key]);
     const known = new Map(
       rows
@@ -172,8 +174,9 @@ export function reconcileRequests(
         candidates.some(
           (r) => r.providerCost !== null && r.total >= usage.totalTokens,
         )
-      )
+      ) {
         continue;
+      }
       const owner =
         (turn && owners.get(identity(thread, turn))) ??
         match?.taskRunId ??
@@ -204,13 +207,19 @@ export function reconcileRequests(
         ...(status !== undefined ? { status } : {}),
         ...(error !== undefined ? { error } : {}),
       });
-      if (!inserted) continue;
+      if (!inserted) {
+        continue;
+      }
       added++;
-      if (!match) continue;
+      if (!match) {
+        continue;
+      }
       if (match.total === usage.totalTokens) {
         store.run("DELETE FROM usage WHERE id=?", match.id);
         const i = fallback.indexOf(match);
-        if (i !== -1) fallback.splice(i, 1);
+        if (i !== -1) {
+          fallback.splice(i, 1);
+        }
       } else {
         const rest = {
           ...match,

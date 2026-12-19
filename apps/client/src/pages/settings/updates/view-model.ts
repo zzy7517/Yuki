@@ -55,9 +55,13 @@ export const shortCommit = (commit: string | null | undefined): string =>
 
 /** When a commit was made: the day and the time, in the page's language. */
 export function commitTime(iso: string | null): string {
-  if (iso === null) return "";
+  if (iso === null) {
+    return "";
+  }
   const at = new Date(iso);
-  if (Number.isNaN(at.getTime())) return "";
+  if (Number.isNaN(at.getTime())) {
+    return "";
+  }
   return at.toLocaleString(formatLocale(), {
     month: "numeric",
     day: "numeric",
@@ -79,7 +83,9 @@ export type Standing =
 export function checkoutName(
   view: Pick<UpgradeCheckView, "branch" | "commit"> | undefined,
 ): string {
-  if (view === undefined || view.commit === null) return "";
+  if (view === undefined || view.commit === null) {
+    return "";
+  }
   return view.branch === null
     ? shortCommit(view.commit)
     : `${view.branch} · ${shortCommit(view.commit)}`;
@@ -94,12 +100,24 @@ export function standingOf(
   checking: boolean,
   status: UpgradeStatusView | undefined,
 ): Standing {
-  if (status?.state === "running") return "checking";
-  if (checking) return "checking";
-  if (view === undefined) return "never";
-  if (view.blocked !== null) return "blocked";
-  if (view.error !== null) return "failed";
-  if (view.available) return "behind";
+  if (status?.state === "running") {
+    return "checking";
+  }
+  if (checking) {
+    return "checking";
+  }
+  if (view === undefined) {
+    return "never";
+  }
+  if (view.blocked !== null) {
+    return "blocked";
+  }
+  if (view.error !== null) {
+    return "failed";
+  }
+  if (view.available) {
+    return "behind";
+  }
   return "up-to-date";
 }
 

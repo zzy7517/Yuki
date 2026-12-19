@@ -49,8 +49,12 @@ function spoken(app: App): string[] {
   const out: string[] = [];
   const walk = (node: any, inSidebar: boolean) => {
     const label: string | undefined = node?.label;
-    if (label && !inSidebar) out.push(label);
-    for (const child of node?.children ?? []) walk(child, inSidebar);
+    if (label && !inSidebar) {
+      out.push(label);
+    }
+    for (const child of node?.children ?? []) {
+      walk(child, inSidebar);
+    }
   };
   const root = app.accessibility() as any;
   for (const node of root?.children ?? []) {

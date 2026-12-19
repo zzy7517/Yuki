@@ -19,9 +19,9 @@ export function TimelineItem(props: {
   onOpen: () => void;
   openLabel?: string;
   children?: JSX.Element;
-}) {
+}): JSX.Element {
   const c = colors();
-  const meta = () =>
+  const meta = (): string =>
     [
       props.status === props.title ? undefined : props.status,
       props.time,

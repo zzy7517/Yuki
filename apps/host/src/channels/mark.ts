@@ -15,9 +15,13 @@ export interface ChannelMark {
 }
 
 export function channelMark(data: unknown): ChannelMark | undefined {
-  if (typeof data !== "object" || data === null) return undefined;
+  if (typeof data !== "object" || data === null) {
+    return undefined;
+  }
   const mark = (data as { channel?: unknown }).channel;
-  if (typeof mark !== "object" || mark === null) return undefined;
+  if (typeof mark !== "object" || mark === null) {
+    return undefined;
+  }
   const row = mark as Partial<ChannelMark>;
   if (
     typeof row.channelId !== "string" ||
@@ -25,18 +29,22 @@ export function channelMark(data: unknown): ChannelMark | undefined {
     typeof row.senderId !== "string" ||
     typeof row.senderName !== "string" ||
     typeof row.replyTo !== "string"
-  )
+  ) {
     return undefined;
+  }
   const found = row as ChannelMark;
-  if (typeof found.messageId !== "string" || found.messageId === "")
+  if (typeof found.messageId !== "string" || found.messageId === "") {
     delete found.messageId;
+  }
   return found;
 }
 
 /** The line the conversation shows: who wrote it, then their words, each quoted. */
 export function inboundText(mark: ChannelMark, text: string): string {
   const header = `[${mark.platform}] ${mark.senderName} (${mark.senderId})`;
-  if (text.trim() === "") return header;
+  if (text.trim() === "") {
+    return header;
+  }
   const body = text
     .split("\n")
     .map((line) => `> ${line}`)

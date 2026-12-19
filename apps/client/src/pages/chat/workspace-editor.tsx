@@ -44,7 +44,7 @@ export function WorkspaceEditor(props: { state: WorkspaceState }) {
   const layout = Screen();
   const confirm = signal(false);
   const comparing = signal(false);
-  const path = () => state.file()!.path;
+  const path = (): string => state.file()!.path;
   let timer: ReturnType<typeof setTimeout> | undefined;
   cleanup(() => clearTimeout(timer));
   keymap.bind("mod+s", () => void state.save(), { when: "always" });
@@ -142,7 +142,9 @@ export function WorkspaceEditor(props: { state: WorkspaceState }) {
         }}
         style={{ flex: 1, minHeight: 0, fontFamily: monoFontFamily(fonts()) }}
         inputRef={(node) => {
-          if (state.line() <= 1) return;
+          if (state.line() <= 1) {
+            return;
+          }
           timer = setTimeout(() => {
             const lines = state.text().split("\n");
             const index = Math.min(state.line(), lines.length) - 1;

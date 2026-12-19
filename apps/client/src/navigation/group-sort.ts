@@ -48,10 +48,14 @@ function compareFolded(a: string, b: string): number {
   for (let index = 0; index < Math.min(left.length, right.length); index++) {
     const one = left[index] as string;
     const other = right[index] as string;
-    if (one === other) continue;
+    if (one === other) {
+      continue;
+    }
     if (/^\d+$/.test(one) && /^\d+$/.test(other)) {
       const difference = Number(one) - Number(other);
-      if (difference !== 0) return difference;
+      if (difference !== 0) {
+        return difference;
+      }
     }
     return one < other ? -1 : 1;
   }
@@ -60,11 +64,12 @@ function compareFolded(a: string, b: string): number {
 
 /** Names compare as a person reads them: case and letter width do not count, digits do. */
 export function compareGroupNames(a: string, b: string): number {
-  if (collates)
+  if (collates) {
     return a.localeCompare(b, undefined, {
       sensitivity: "base",
       numeric: true,
     });
+  }
   return compareFolded(folded(a), folded(b)) || a.localeCompare(b);
 }
 
@@ -84,15 +89,18 @@ export function arrangeGroups(
   order: readonly string[],
   recentAt: (group: ConversationSummary) => number = activityOf,
 ): ConversationSummary[] {
-  const recent = (a: ConversationSummary, b: ConversationSummary) =>
+  const recent = (a: ConversationSummary, b: ConversationSummary): number =>
     recentAt(b) - recentAt(a) ||
     compareGroupNames(a.name, b.name) ||
     a.id.localeCompare(b.id);
-  if (mode === "recent") return [...groups].sort(recent);
-  if (mode === "az")
+  if (mode === "recent") {
+    return [...groups].sort(recent);
+  }
+  if (mode === "az") {
     return [...groups].sort(
       (a, b) => compareGroupNames(a.name, b.name) || a.id.localeCompare(b.id),
     );
+  }
   const placed = new Map(order.map((id, index) => [id, index]));
   const kept = groups.filter((group) => placed.has(group.id));
   const rest = groups.filter((group) => !placed.has(group.id));

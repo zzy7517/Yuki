@@ -37,7 +37,9 @@ export function desktopHostLauncherPath(
   platform: string,
   bundleURL: string | URL,
 ): string | undefined {
-  if (!isDesktopHostPlatform(platform)) return undefined;
+  if (!isDesktopHostPlatform(platform)) {
+    return undefined;
+  }
   return fileURLToPath(desktopHostLauncherURL(platform, bundleURL), platform);
 }
 
@@ -53,13 +55,15 @@ export function desktopHostLauncherCommand(
   launcher: string,
   version: string,
 ): DesktopHostCommand | undefined {
-  if (platform === "windows")
+  if (platform === "windows") {
     return {
       command: "cmd.exe",
       args: ["/d", "/c", "call", launcher, version],
     };
-  if (platform === "linux" || platform === "macos")
+  }
+  if (platform === "linux" || platform === "macos") {
     return { command: "env", args: [launcher, version] };
+  }
   return undefined;
 }
 
@@ -73,7 +77,9 @@ export function bootstrapExitKind(
   platform: string,
   code: number | null | undefined,
 ): "missing" | "start" {
-  if (code === 127 || (platform === "windows" && code === 1)) return "missing";
+  if (code === 127 || (platform === "windows" && code === 1)) {
+    return "missing";
+  }
   return "start";
 }
 
@@ -81,7 +87,9 @@ export function fileURLToPath(
   url: URL,
   platform: DesktopHostPlatform,
 ): string | undefined {
-  if (url.protocol !== "file:") return undefined;
+  if (url.protocol !== "file:") {
+    return undefined;
+  }
   const path = decodeURIComponent(url.pathname);
   if (platform === "windows") {
     const share = url.hostname ? `\\\\${url.hostname}` : "";

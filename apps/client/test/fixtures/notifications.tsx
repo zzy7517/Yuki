@@ -161,8 +161,11 @@ function Fixture(props: {
   };
 
   if (props.scene === "desktop-scene" || props.scene === "phone-scene") {
-    if (props.scene === "desktop-scene") focusedModalOpen.set(true);
-    else overlayModalOpen.set(true);
+    if (props.scene === "desktop-scene") {
+      focusedModalOpen.set(true);
+    } else {
+      overlayModalOpen.set(true);
+    }
     setTimeout(() => {
       showToast({
         title: "Plugin settings saved",

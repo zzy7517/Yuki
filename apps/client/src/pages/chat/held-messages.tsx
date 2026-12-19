@@ -26,11 +26,13 @@ function waitingNames(
   const ids = Array.isArray(message.data.woke)
     ? (message.data.woke as string[])
     : [];
-  if (ids.length === 0 || ids.length > MAX_NAMES) return uiText("queueThem");
+  if (ids.length === 0 || ids.length > MAX_NAMES) {
+    return uiText("queueThem");
+  }
   return ids.map(nameOf).join(uiText("queueSeparator"));
 }
 
-const reason = (error: unknown) => problemText(error);
+const reason = (error: unknown): string => problemText(error);
 
 /**
  * Messages that are written but not in the conversation yet, over the member strip and the box
@@ -76,16 +78,24 @@ export function HeldMessages(props: {
   // What the host said when an action did not do what was asked; it goes by itself.
   const notice = signal("");
   effect(() => {
-    if (!notice()) return;
+    if (!notice()) {
+      return;
+    }
     const timer = setTimeout(() => notice.set(""), 6000);
-    return () => clearTimeout(timer);
+    return (): void => clearTimeout(timer);
   });
-  const nameOf = (agentId: string) => host.agent(agentId)?.name ?? agentId;
+  const nameOf = (agentId: string): string =>
+    host.agent(agentId)?.name ?? agentId;
   // A second press before the first answer would only be told the first one took it.
   const inFlight = new Set<string>();
 
-  async function take(message: MessageView, kind: "pull" | "drop") {
-    if (inFlight.has(message.id)) return;
+  async function take(
+    message: MessageView,
+    kind: "pull" | "drop",
+  ): Promise<void> {
+    if (inFlight.has(message.id)) {
+      return;
+    }
     inFlight.add(message.id);
     busy.set({ id: message.id, kind });
     notice.set("");
@@ -100,8 +110,11 @@ export function HeldMessages(props: {
           uiText("queueTaken", { names: waitingNames(message, nameOf) }),
         );
         props.onSettled();
-      } else if (kind === "pull") props.onPullBack(message.text);
-      else props.onSettled();
+      } else if (kind === "pull") {
+        props.onPullBack(message.text);
+      } else {
+        props.onSettled();
+      }
     } catch (error) {
       notice.set(
         uiText(kind === "pull" ? "queuePullFailed" : "queueDropFailed", {
@@ -134,13 +147,15 @@ export function HeldMessages(props: {
           {(message, index) => {
             const id = message().id;
             const focused = signal(false);
-            const mine = () =>
+            const mine = (): Busy | undefined =>
               busy()?.id === id
                 ? busy()!.kind
                 : (undefined as Busy | undefined);
-            const names = () => waitingNames(message(), nameOf);
+            const names = (): string => waitingNames(message(), nameOf);
             effect(() => {
-              if (!focused()) return;
+              if (!focused()) {
+                return;
+              }
               return keymap.bind(
                 {
                   e: () => void take(message(), "pull"),
@@ -149,7 +164,7 @@ export function HeldMessages(props: {
                 { when: "always" },
               );
             });
-            const head = () => {
+            const head = (): string => {
               const kind = mine();
               const where =
                 index() === 0
@@ -169,7 +184,9 @@ export function HeldMessages(props: {
                 accessibilityLabel={a11y}
                 accessibilityState={{ disabled: !!mine() }}
                 onPress={() => {
-                  if (!mine()) press();
+                  if (!mine()) {
+                    press();
+                  }
                 }}
                 style={{
                   paddingHorizontal: space[8],
@@ -268,14 +285,14 @@ export function HeldMessages(props: {
         </Each>
         <Each of={props.sending} key={(entry) => entry.message.id}>
           {(entry) => {
-            const names = () => {
+            const names = (): string => {
               const ids = entry().waitsFor;
               return ids.length > MAX_NAMES
                 ? uiText("queueThem")
                 : ids.map(nameOf).join(uiText("queueSeparator"));
             };
             // Taken by the host: queued as any other, until its row comes.
-            const head = () =>
+            const head = (): string =>
               entry().landed
                 ? `${uiText("queueQueued")} · ${uiText("queueWaitsFor", { names: names() })}`
                 : `${uiText("sendingQueued")} · ${uiText("sendingWillQueue", { names: names() })}`;

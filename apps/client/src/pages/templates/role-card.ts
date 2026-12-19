@@ -12,14 +12,16 @@ const roleSection = "Role description — paste and fill the placeholders";
 /** The lines of section `title`, up to the next `## `. */
 function section(lines: string[], title: string): string[] {
   const start = lines.findIndex((line) => line.trim() === `## ${title}`);
-  if (start === -1) return [];
+  if (start === -1) {
+    return [];
+  }
   const end = lines.findIndex(
     (line, index) => index > start && line.startsWith("## "),
   );
   return lines.slice(start + 1, end === -1 ? undefined : end);
 }
 
-const bullets = (lines: string[]) =>
+const bullets = (lines: string[]): string[] =>
   lines.filter((line) => line.startsWith("- ")).map((line) => line.slice(2));
 
 /** Text wrapped by hand at a fixed width as running lines again: a list item or a line after a
@@ -29,8 +31,11 @@ export function unwrap(text: string): string {
   for (const line of text.split("\n")) {
     const previous = out[out.length - 1];
     const starts = !line.trim() || /^\s*(?:[-*]|\d+[.)])\s/.test(line);
-    if (previous === undefined || !previous.trim() || starts) out.push(line);
-    else out[out.length - 1] = `${previous} ${line.trim()}`;
+    if (previous === undefined || !previous.trim() || starts) {
+      out.push(line);
+    } else {
+      out[out.length - 1] = `${previous} ${line.trim()}`;
+    }
   }
   return out.join("\n");
 }
@@ -48,8 +53,9 @@ export function parseRoleCard(file: string, markdown: string): AgentTemplate {
   const close = role.findIndex(
     (line, index) => index > fence && line.startsWith("```"),
   );
-  if (!title || !category || fence === -1 || close === -1)
+  if (!title || !category || fence === -1 || close === -1) {
     throw new Error(`${file}: not a role card`);
+  }
   // The paragraph after the name and the `**…:**` lines.
   const body = lines.slice(1);
   const first = body.findIndex((line) => line.trim() && !line.startsWith("**"));

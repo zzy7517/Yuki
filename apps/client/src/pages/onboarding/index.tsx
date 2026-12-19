@@ -32,7 +32,9 @@ import { WelcomeStep } from "./welcome";
 
 // Footer buttons: 12pt from the edge to the label (the primary's 1pt border
 // counts), 8 before a leading icon, a 6pt gap, and half opacity when disabled.
-const footerButton = (disabled = false) => ({
+const footerButton = (
+  disabled = false,
+): { paddingHorizontal: 12; gap: 4; opacity: number } => ({
   paddingHorizontal: space[12],
   gap: space[4],
   opacity: disabled ? opacity.disabled : 1,
@@ -45,8 +47,10 @@ const sourceStateWidth = 80;
 const providerHeight = { phone: "90%", other: 560 } as const;
 
 /** "A", "A and B", "A, B and C". */
-function listText(items: string[]) {
-  if (items.length < 2) return items.join("");
+function listText(items: string[]): string {
+  if (items.length < 2) {
+    return items.join("");
+  }
   return uiText("listAnd", {
     items: items.slice(0, -1).join(uiText("listSeparator")),
     last: items.at(-1),
@@ -69,54 +73,69 @@ export function Onboard(props: { phone: boolean; onClose: () => void }) {
   const installClock = signal(0);
   const retryTick = signal(0);
   effect(() => {
-    if (!working()) return;
+    if (!working()) {
+      return;
+    }
     const timer = setInterval(() => installClock.set(Date.now()), 1000);
     cleanup(() => clearInterval(timer));
   });
-  const installEta = () => {
-    if (!working()) return "";
+  const installEta = (): string => {
+    if (!working()) {
+      return "";
+    }
     const started = installStartedAt();
     const completed = installedHere().length;
     const target = total();
-    if (!started || target <= 0) return "";
+    if (!started || target <= 0) {
+      return "";
+    }
     const elapsed = Math.max(0, installClock() - started);
-    if (elapsed < 1000 || completed <= 0) return uiText("progressEstimating");
-    if (completed >= target) return "";
+    if (elapsed < 1000 || completed <= 0) {
+      return uiText("progressEstimating");
+    }
+    if (completed >= target) {
+      return "";
+    }
     return formatRemaining((elapsed * (target - completed)) / completed);
   };
-  const cardsMissing = () =>
+  const cardsMissing = (): true =>
     host.state().missing.personas || host.state().status === "reconnecting";
-  const loadingCards = () => !host.state().targets.personas && !cardsMissing();
+  const loadingCards = (): boolean =>
+    !host.state().targets.personas && !cardsMissing();
   follow(() => {
     retryTick();
     return "personas";
   });
-  const providers = () => host.section<ProvidersView>("providers", "config");
+  const providers = (): ProvidersView | undefined =>
+    host.section<ProvidersView>("providers", "config");
   const models = useModels();
   const sources = () =>
     (providers()?.providers ?? []).filter((source) => source.id !== "llm");
-  const cards = () => host.list<Persona>("personas", "cards");
-  const installed = (id: string) =>
+  const cards = (): Persona[] => host.list<Persona>("personas", "cards");
+  const installed = (id: string): boolean =>
     installedHere().includes(id) ||
     host.people().some((agent) => agent.persona === id);
-  const selected = () =>
+  const selected = (): Persona[] =>
     cards().filter(
       (card) => !installed(card.id) && !unchecked().includes(card.id),
     );
   // The agents get the first usable model, as on the web.
-  const chosenModel = () => models()[0]?.id;
-  const installBlocked = () =>
+  const chosenModel = (): string => models()[0]?.id;
+  const installBlocked = (): boolean =>
     working() ||
     !chosenModel() ||
     !selected().length ||
     Boolean(cardsMissing());
-  const already = () => cards().filter((card) => installed(card.id)).length;
-  const showCount = () =>
+  const already = (): number =>
+    cards().filter((card): boolean => installed(card.id)).length;
+  const showCount = (): boolean =>
     step() === 3 ||
     (step() === 2 && !cardsMissing() && !loadingCards() && cards().length > 0);
-  async function install() {
+  async function install(): Promise<void> {
     const model = chosenModel();
-    if (!model || working()) return;
+    if (!model || working()) {
+      return;
+    }
     const queue = selected();
     const now = Date.now();
     installStartedAt.set(now);
@@ -126,7 +145,9 @@ export function Onboard(props: { phone: boolean; onClose: () => void }) {
     total.set(installedHere().length + queue.length);
     try {
       for (const card of queue) {
-        if (installed(card.id)) continue;
+        if (installed(card.id)) {
+          continue;
+        }
         activeCard.set(card.id);
         await host.call("agents", "create", {
           name: card.name,

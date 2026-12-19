@@ -293,8 +293,9 @@ describe("adding a project", () => {
 describe("a new project", () => {
   const saved = { ...process.env };
   afterEach(() => {
-    for (const key of Object.keys(process.env))
+    for (const key of Object.keys(process.env)) {
       if (!(key in saved)) delete process.env[key];
+    }
     Object.assign(process.env, saved);
   });
   /**
@@ -305,8 +306,9 @@ describe("a new project", () => {
    */
   let configDir: string | undefined;
   afterAll(() => {
-    if (configDir !== undefined)
+    if (configDir !== undefined) {
       rmSync(configDir, { recursive: true, force: true });
+    }
   });
   function authorConfig(withAuthor: boolean): void {
     configDir ??= mkdtempSync(join(tmpdir(), "yuki-gitconfig-"));
@@ -325,8 +327,9 @@ describe("a new project", () => {
       "GIT_COMMITTER_NAME",
       "GIT_COMMITTER_EMAIL",
       "EMAIL",
-    ])
+    ]) {
       delete process.env[key];
+    }
   }
 
   it("is a directory, a repository with a first commit, and then a project", async () => {
@@ -391,8 +394,9 @@ describe("a new project", () => {
         ".GIT",
         "con",
         "a:b",
-      ])
+      ]) {
         await refused(create(parent, name), "name_invalid");
+      }
       await refused(create(join(dir, "nowhere"), "Ideas"), "not_found");
       expect(page()).toEqual([]);
       expect(existsSync(join(parent, "Ideas"))).toBe(false);
@@ -735,7 +739,9 @@ describe("the projects there already are", () => {
       const plainAsked = asked(notes);
       expect(repositoryAsked).toBeGreaterThan(0);
       expect(plainAsked).toBeGreaterThan(0);
-      for (let i = 0; i < 5; i += 1) await after.call("tasks", "list", {});
+      for (let i = 0; i < 5; i += 1) {
+        await after.call("tasks", "list", {});
+      }
       await after.call("agents", "runtimes", {});
       expect(asked(code)).toBe(repositoryAsked);
       expect(asked(notes)).toBe(plainAsked);

@@ -47,7 +47,9 @@ function SteerTranscript(props: {
     onRetry: () => retryOutgoing(store, host, origin, props.id, id),
     onEdit: () => {
       const message = store.value().outgoing.find((item) => item.id === id);
-      if (message) store.editing.set(message);
+      if (message) {
+        store.editing.set(message);
+      }
     },
     onDiscard: () => discardOutgoing(store, host, props.id, id),
   });
@@ -158,16 +160,20 @@ function Fixture() {
       },
     ],
     async call(_target: string, action: string, args: Record<string, unknown>) {
-      if (action === "files") return { files: ["README.md"] };
-      if (action === "unattach")
+      if (action === "files") {
+        return { files: ["README.md"] };
+      }
+      if (action === "unattach") {
         result.set(
           `removed ${args.conversationId} ${uploadNames.get(String(args.attachmentId))}`,
         );
+      }
       if (action === "attach") {
-        if (args.name === "composer.test.tsx")
+        if (args.name === "composer.test.tsx") {
           await new Promise<void>((resolve) => {
             finishUpload = resolve;
           });
+        }
         if (
           args.name === "onboard.jpg" &&
           !uploadFailures.has(String(args.name))
@@ -201,7 +207,9 @@ function Fixture() {
             },
           });
         }
-        if (url.includes("refuse-plain")) throw new Error("the host went away");
+        if (url.includes("refuse-plain")) {
+          throw new Error("the host went away");
+        }
         resultBlocks.set(JSON.stringify(args.blocks));
         const sentFiles = (args.attachments as string[] | undefined) ?? [];
         resultFiles.set(
@@ -229,18 +237,20 @@ function Fixture() {
           },
         };
       }
-      if (action === "resetContext")
+      if (action === "resetContext") {
         result.set(`reset ${JSON.stringify(args)}`);
+      }
       if (action === "recall") {
         held.set([]);
         return { recalled: !handedOn };
       }
-      if (action === "stop")
+      if (action === "stop") {
         result.set(
           args.messageId
             ? `stopped ${args.conversationId}/${args.messageId}`
             : `stopped ${args.conversationId}`,
         );
+      }
       return {};
     },
   });
@@ -251,7 +261,7 @@ function Fixture() {
   // "?two-members": other agents in the chat, so the composer's recipient bar is drawn at any
   // width. At 640 a tablet's row is drawn with four.
   const twoMembers = UrlScheme.url()?.includes("two-members") === true;
-  if (windowSize().width === 640 || twoMembers)
+  if (windowSize().width === 640 || twoMembers) {
     for (const id of ["Bo", "Captain", "Cyrus", "Dana"])
       members.push({
         agentId: id,
@@ -259,6 +269,7 @@ function Fixture() {
         lastSeq: 0,
         status: "idle",
       });
+  }
   return (
     <Host.Provider value={host}>
       <View style={{ flex: 1, justifyContent: "center" }}>

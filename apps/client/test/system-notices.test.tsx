@@ -32,7 +32,7 @@ const unknown = "The launch checklist was archived by the host.";
 for (const [locale, lines] of [
   ["en-US", english],
   ["zh-CN", chinese],
-] as const)
+] as const) {
   test(`each event reads in the reader's language (${locale})`, async () => {
     const app = await open(fixture, { width: 1440, height: 1400, locale });
     for (const line of lines) expect(app.shows(`text:${line}`)).toBe(true);
@@ -40,6 +40,7 @@ for (const [locale, lines] of [
     // The host's English for a known event is not what the reader sees.
     expect(app.shows("text:Created by Captain.")).toBe(false);
   });
+}
 
 test("a renamed agent's notices use its new name", async () => {
   const app = await open(fixture, {
@@ -110,7 +111,7 @@ test("a notice is one centred line with the face of the member it is about, and 
 for (const [locale, expected] of [
   ["en-US", "New session · Context cleared"],
   ["zh-CN", "新会话 · 上下文已清空"],
-] as const)
+] as const) {
   test(`context_cleared renders a centred horizontal divider (${locale})`, async () => {
     const app = await open(fixture, { width: 1440, height: 1400, locale });
     expect(app.shows("id:context-cleared-divider")).toBe(true);
@@ -124,3 +125,4 @@ for (const [locale, expected] of [
     expect(Math.abs(labelMid - dividerMid)).toBeLessThanOrEqual(1);
     expect(divider.width).toBeGreaterThan(label.width + 80);
   });
+}

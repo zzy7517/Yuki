@@ -44,8 +44,12 @@ class ManualClock implements Clock {
     const due = this.#timers.filter(
       (timer) => !timer.dead && timer.at <= this.now,
     );
-    for (const timer of due) timer.dead = true;
-    for (const timer of due) timer.fn();
+    for (const timer of due) {
+      timer.dead = true;
+    }
+    for (const timer of due) {
+      timer.fn();
+    }
   }
 }
 
@@ -75,7 +79,9 @@ function scripted(): {
     stdin.on("data", (chunk: Buffer) => {
       for (const message of reader.push(chunk)) {
         const rpc = message as { id?: number; method?: string };
-        if (rpc.id === undefined) continue;
+        if (rpc.id === undefined) {
+          continue;
+        }
         const result =
           rpc.method === "initialize"
             ? {
@@ -132,7 +138,7 @@ async function rpc(
     method: "POST",
     headers: {
       "content-type": "application/json",
-      ...(entry.headers ?? {}),
+      ...entry.headers,
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
   });
@@ -140,7 +146,9 @@ async function rpc(
     result?: unknown;
     error?: { message?: string };
   };
-  if (body.error !== undefined) throw new Error(body.error.message ?? "rpc");
+  if (body.error !== undefined) {
+    throw new Error(body.error.message ?? "rpc");
+  }
   return body.result;
 }
 
@@ -148,7 +156,9 @@ const running: { stop: () => Promise<void> }[] = [];
 
 afterEach(async () => {
   const all = running.splice(0);
-  for (const one of all) await one.stop();
+  for (const one of all) {
+    await one.stop();
+  }
 });
 
 describe("MCP catalog", () => {
@@ -412,7 +422,9 @@ function httpOf(
     (server): server is Extract<McpServer, { type: "http" }> =>
       "type" in server && server.type === "http",
   );
-  if (found === undefined) throw new Error("no hub entry");
+  if (found === undefined) {
+    throw new Error("no hub entry");
+  }
   return found;
 }
 

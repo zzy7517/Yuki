@@ -81,12 +81,17 @@ export function deriveTitle(text: string): string | undefined {
       fenced = !fenced;
       continue;
     }
-    if (fenced || line === "" || MENTION_ONLY.test(line)) continue;
+    if (fenced || line === "" || MENTION_ONLY.test(line)) {
+      continue;
+    }
     // A command is not markdown: what was typed is the title.
-    if (line.startsWith("/"))
+    if (line.startsWith("/")) {
       return capped(line, DERIVED_TITLE_MAX) || undefined;
+    }
     const plain = unmarkdown(line);
-    if (plain !== "") return capped(plain, DERIVED_TITLE_MAX) || undefined;
+    if (plain !== "") {
+      return capped(plain, DERIVED_TITLE_MAX) || undefined;
+    }
   }
   return undefined;
 }
@@ -100,9 +105,13 @@ export function deriveFromFiles(
   files: readonly Pick<AttachmentView, "name" | "contentType">[],
 ): string | undefined {
   for (const file of files) {
-    if (isPictureType(file.contentType)) continue;
+    if (isPictureType(file.contentType)) {
+      continue;
+    }
     const name = file.name.trim();
-    if (name === "") continue;
+    if (name === "") {
+      continue;
+    }
     return capped(name, DERIVED_TITLE_MAX) || undefined;
   }
   return undefined;
@@ -116,9 +125,13 @@ export function messageWords(message: {
   text: string;
   data: Record<string, unknown>;
 }): string {
-  if (message.data.channel === undefined) return message.text;
+  if (message.data.channel === undefined) {
+    return message.text;
+  }
   const nl = message.text.indexOf("\n");
-  if (nl === -1) return "";
+  if (nl === -1) {
+    return "";
+  }
   // The words come quoted, a line each (`> `), as the timeline shows them.
   return message.text
     .slice(nl + 1)
@@ -133,7 +146,9 @@ export function deriveFromMessage(message: {
   data: Record<string, unknown>;
 }): string | undefined {
   const said = deriveTitle(messageWords(message));
-  if (said !== undefined) return said;
+  if (said !== undefined) {
+    return said;
+  }
   const files = Array.isArray(message.data.attachments)
     ? (message.data.attachments as Pick<
         AttachmentView,
@@ -149,7 +164,9 @@ export function cleanSessionTitle(raw: string): string | undefined {
     .replace(/\p{Cc}/gu, " ")
     .replace(/\s+/gu, " ")
     .trim();
-  if (!HAS_WORD.test(title)) return;
+  if (!HAS_WORD.test(title)) {
+    return;
+  }
   return capped(title, REFINED_TITLE_MAX) || undefined;
 }
 
@@ -164,7 +181,9 @@ export function tidyTitle(raw: string): string | undefined {
     .split(/\r?\n/)
     .map((one) => one.trim())
     .find((one) => one !== "");
-  if (line === undefined) return undefined;
+  if (line === undefined) {
+    return undefined;
+  }
   let text = line;
   // A model may wrap the label and the title together (`"Title: ..."` or `**标题：...**`): peel
   // markdown, wrappers and labels until none remain.
@@ -177,13 +196,18 @@ export function tidyTitle(raw: string): string | undefined {
         text.startsWith(open) &&
         text.endsWith(close),
     );
-    if (pair !== undefined)
+    if (pair !== undefined) {
       text = text.slice(pair[0].length, text.length - pair[1].length).trim();
+    }
     text = text.replace(TITLE_LABEL, "").trim();
-    if (text === before) break;
+    if (text === before) {
+      break;
+    }
   }
   text = text.replace(TRAILING_MARK, "").trim();
-  if (text === "" || !HAS_WORD.test(text)) return undefined;
+  if (text === "" || !HAS_WORD.test(text)) {
+    return undefined;
+  }
   return capped(text, REFINED_TITLE_MAX) || undefined;
 }
 
@@ -207,8 +231,9 @@ export function namingPrompt(text: string): string {
 function unmarkdown(line: string): string {
   let text = line;
   // A quote, a heading, a bullet or a number in front is the shape, not the words.
-  for (let round = 0; round < 4 && LINE_PREFIX.test(text); round++)
+  for (let round = 0; round < 4 && LINE_PREFIX.test(text); round++) {
     text = text.replace(LINE_PREFIX, "");
+  }
   return (
     text
       // An image is its alt text, if it has one; a link is the words that were linked.
@@ -234,7 +259,9 @@ function unmarkdown(line: string): string {
 function capped(text: string, max: number): string {
   const trimmed = text.trim();
   const points = [...trimmed];
-  if (points.length <= max) return trimmed;
+  if (points.length <= max) {
+    return trimmed;
+  }
   const head = points.slice(0, max).join("").replace(TRAILING_MARK, "");
   return head === "" ? "" : `${head}…`;
 }

@@ -217,10 +217,14 @@ export class Mirror {
    */
   apply(record: RawEvent): boolean {
     if (this.#first !== null) {
-      if (record.seq !== this.#first) return false;
+      if (record.seq !== this.#first) {
+        return false;
+      }
       this.#first = null;
     }
-    if (record.seq <= this.#lastSeq) return false;
+    if (record.seq <= this.#lastSeq) {
+      return false;
+    }
     if (record.seq !== this.#lastSeq + 1) {
       this.gap = new GapError(this.sessionId, this.#lastSeq, record.seq);
       throw this.gap;
@@ -232,10 +236,13 @@ export class Mirror {
       ...(record.spanId === undefined ? {} : { spanId: record.spanId }),
       ...(record.kind === "request" ? { id: record.id } : {}),
     };
-    if (record.kind === "frame") this.kernel.frame(record.body, at);
-    else if (record.kind === "request")
+    if (record.kind === "frame") {
+      this.kernel.frame(record.body, at);
+    } else if (record.kind === "request") {
       this.kernel.request(record.direction, record.body, at);
-    else this.kernel.respond(record.requestId, record.body, at);
+    } else {
+      this.kernel.respond(record.requestId, record.body, at);
+    }
     this.#lastSeq = record.seq;
     this.#wake();
     return true;
@@ -273,7 +280,9 @@ export class Mirror {
 
   /** Resolves once every record up to `seq` is applied (at once when they already are). */
   async until(seq: number, ms = 30_000): Promise<void> {
-    if (this.#lastSeq >= seq) return;
+    if (this.#lastSeq >= seq) {
+      return;
+    }
     await this.#wait(
       () => true,
       ms,
@@ -286,7 +295,9 @@ export class Mirror {
     ms: number,
     done: () => boolean = () => read() !== null,
   ): Promise<T | null> {
-    if (done()) return read();
+    if (done()) {
+      return read();
+    }
     return await new Promise<T | null>((resolve) => {
       const timer = setTimeout(() => {
         this.#waiters = this.#waiters.filter((entry) => entry !== check);
@@ -308,7 +319,9 @@ export class Mirror {
   #wake(): void {
     const waiters = this.#waiters;
     this.#waiters = [];
-    for (const waiter of waiters) waiter();
+    for (const waiter of waiters) {
+      waiter();
+    }
   }
 }
 
@@ -352,8 +365,10 @@ export class McpBridge {
   served(
     server: McpServer,
   ): { url: string; headers: Readonly<Record<string, string>> } | null {
-    if (!("type" in server) || server.type !== "http") return null;
-    return { url: server.url, headers: { ...(server.headers ?? {}) } };
+    if (!("type" in server) || server.type !== "http") {
+      return null;
+    }
+    return { url: server.url, headers: { ...server.headers } };
   }
 
   /** A bridge the host is about to ask the machine for: answered from now on when the CLI there writes. */
@@ -369,8 +384,9 @@ export class McpBridge {
     bridgeId: string,
     reason = "the host stopped serving these tools",
   ): void {
-    if (this.#served.delete(bridgeId))
+    if (this.#served.delete(bridgeId)) {
       this.#out?.("mcp.close", { bridgeId, reason });
+    }
   }
 
   /**
@@ -381,7 +397,9 @@ export class McpBridge {
    */
   shimGone(bridgeId: string): void {
     const entry = this.#served.get(bridgeId);
-    if (entry !== undefined) entry.mcpSessionId = null;
+    if (entry !== undefined) {
+      entry.mcpSessionId = null;
+    }
   }
 
   /** The host stops serving a bridge of its own accord: the session it was made for is over, or was never opened. */
@@ -416,9 +434,13 @@ export class McpBridge {
         body: data,
       });
       const session = response.headers.get("mcp-session-id");
-      if (session !== null) entry.mcpSessionId = session;
+      if (session !== null) {
+        entry.mcpSessionId = session;
+      }
       // 202: a notification, or a request answered on a stream (a stdio server has none): nothing to say.
-      if (response.status === 202) return;
+      if (response.status === 202) {
+        return;
+      }
       const text = await response.text();
       if (text === "") {
         this.#answerError(
@@ -452,7 +474,9 @@ export class McpBridge {
     code: number,
   ): void {
     this.#warn(`[ssh] bridge ${bridgeId.slice(0, 8)}: ${message}`);
-    if (ids.length === 0) return;
+    if (ids.length === 0) {
+      return;
+    }
     this.#toRemote(
       bridgeId,
       `${JSON.stringify({ jsonrpc: "2.0", id: ids[0], error: { code, message } })}\n`,
@@ -584,42 +608,54 @@ export class ThinRuntime implements Runtime {
 
   get minVersion(): string {
     const version = this.#inventory?.minVersion;
-    if (version !== undefined) return version;
+    if (version !== undefined) {
+      return version;
+    }
     // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
     return version;
   }
 
   get verifiedPlatforms(): readonly RuntimePlatform[] {
     const platforms = this.#inventory?.verifiedPlatforms;
-    if (platforms !== undefined) return platforms;
+    if (platforms !== undefined) {
+      return platforms;
+    }
     // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
     return platforms;
   }
 
   get refusedSessionOptions(): Record<string, string> {
     const options = this.#inventory?.refusedSessionOptions;
-    if (options !== undefined) return options;
+    if (options !== undefined) {
+      return options;
+    }
     // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
     return options;
   }
 
   get resumedSessionOptions(): ResumedSessionOptions {
     const options = this.#inventory?.resumedSessionOptions;
-    if (options !== undefined) return options;
+    if (options !== undefined) {
+      return options;
+    }
     // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
     return options;
   }
 
   get mcpToolsListChanged(): McpToolsListChanged {
     const changed = this.#inventory?.mcpToolsListChanged;
-    if (changed !== undefined) return changed;
+    if (changed !== undefined) {
+      return changed;
+    }
     // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
     return changed;
   }
 
   get manualCompaction(): ManualCompaction {
     const compaction = this.#inventory?.manualCompaction;
-    if (compaction !== undefined) return compaction;
+    if (compaction !== undefined) {
+      return compaction;
+    }
     // @ts-expect-error exactOptionalPropertyTypes: absence is undefined, the read of an optional property
     return compaction;
   }
@@ -706,7 +742,9 @@ function turnUnderWay(session: Session): boolean {
   const off = session.events(
     (event) => {
       // A subagent's steps ride on the call they work in: they say nothing of the turn itself.
-      if (event.agentPath.length > 0) return;
+      if (event.agentPath.length > 0) {
+        return;
+      }
       switch (event.kind) {
         case "turn_started":
           going = true;
@@ -716,7 +754,9 @@ function turnUnderWay(session: Session): boolean {
           going = false;
           break;
         case "control_rejected":
-          if (event.requestId === begun) going = false;
+          if (event.requestId === begun) {
+            going = false;
+          }
           break;
         case "exited":
           going = false;
@@ -779,7 +819,9 @@ export class RemoteRuntimes {
 
   /** The client, or `machine_offline` as a page shows it: the machine is not connected, or its program is not running. */
   require(): RemoteProgram {
-    if (this.#program === null) throw offline(this.machineId);
+    if (this.#program === null) {
+      throw offline(this.machineId);
+    }
     return this.#program;
   }
 
@@ -810,11 +852,16 @@ export class RemoteRuntimes {
 
   /** A new client of the daemon is joined: the runtimes, the mirrors and the bridges speak over it from now on. Before it is attached again, so that the first record replayed is fed too. */
   joinedBy(program: RemoteProgram): void {
-    for (const off of this.#offs.splice(0)) off();
+    for (const off of this.#offs.splice(0)) {
+      off();
+    }
     this.#program = program;
-    for (const id of program.hello.runtimes)
+    for (const id of program.hello.runtimes) {
       if (!this.#thin.has(id)) this.#thin.set(id, new ThinRuntime(this, id));
-    this.#bridge.out = (method, params) => program.notify(method, params);
+    }
+    this.#bridge.out = (method, params): void => {
+      program.notify(method, params);
+    };
     this.#offs.push(
       program.on("session.record", (params) => this.#record(params)),
       program.on("session.closed", (params) =>
@@ -853,10 +900,13 @@ export class RemoteRuntimes {
   #ended(sessionId: string, reason: string): void {
     this.#mirrors.get(sessionId)?.markClosed(reason);
     // Its bridges end with it: nothing is served for a session that can no longer run.
-    for (const bridgeId of this.#bridgesOf.get(sessionId) ?? [])
+    for (const bridgeId of this.#bridgesOf.get(sessionId) ?? []) {
       this.#bridge.forget(bridgeId);
+    }
     this.#bridgesOf.delete(sessionId);
-    for (const handler of [...this.#closed]) handler(sessionId, reason);
+    for (const handler of [...this.#closed]) {
+      handler(sessionId, reason);
+    }
   }
 
   /** A request answered with its result, its shapes from the protocol's catalog; what oar threw there is rebuilt here as the class it was. */
@@ -871,8 +921,9 @@ export class RemoteRuntimes {
       if (
         error instanceof RemoteRefusal &&
         error.remoteCode === ErrorCode.runtime_error
-      )
+      ) {
         throw rebuildRemoteError(error);
+      }
       throw error;
     }
   }
@@ -912,8 +963,9 @@ export class RemoteRuntimes {
       options === undefined &&
       kept !== undefined &&
       this.#now() - kept.at < STANDS_MS
-    )
+    ) {
       return kept.inventory;
+    }
     const inventory = await this.rpc(
       "runtime.inventory",
       {
@@ -943,10 +995,13 @@ export class RemoteRuntimes {
   info(id: string, fresh = false): Promise<AgentRuntimeInfo> {
     if (!fresh) {
       const hit = this.#rows.get(id);
-      if (hit !== undefined && this.#now() - hit.at < STANDS_MS)
+      if (hit !== undefined && this.#now() - hit.at < STANDS_MS) {
         return Promise.resolve(hit.info);
+      }
       const going = this.#pending.get(id);
-      if (going !== undefined) return going;
+      if (going !== undefined) {
+        return going;
+      }
     } else {
       this.#tokens.set(id, (this.#tokens.get(id) ?? 0) + 1);
       this.#rows.delete(id);
@@ -966,17 +1021,21 @@ export class RemoteRuntimes {
         : rowOf(runtime, this.#warn)
     )
       .then((info) => {
-        if ((this.#tokens.get(id) ?? 0) === token)
+        if ((this.#tokens.get(id) ?? 0) === token) {
           this.#rows.set(id, { at: this.#now(), info });
+        }
         return info;
       })
       .catch((error: unknown) => {
-        if (error instanceof RemoteRefusal && error.remoteCode === -1)
+        if (error instanceof RemoteRefusal && error.remoteCode === -1) {
           throw offline(this.machineId);
+        }
         throw error;
       })
       .finally(() => {
-        if (this.#pending.get(id) === pending) this.#pending.delete(id);
+        if (this.#pending.get(id) === pending) {
+          this.#pending.delete(id);
+        }
       });
     this.#pending.set(id, pending);
     return pending;
@@ -1001,7 +1060,9 @@ export class RemoteRuntimes {
     runtimeId: string,
     model: string | null,
   ): Promise<readonly string[] | undefined> {
-    if (model === null) return undefined;
+    if (model === null) {
+      return undefined;
+    }
     const listed = (await this.info(runtimeId)).models.find(
       (entry) => entry.id === model,
     );
@@ -1065,7 +1126,9 @@ export class RemoteRuntimes {
         180_000,
       );
     } catch (error) {
-      for (const { bridgeId } of bridges) this.#bridge.forget(bridgeId);
+      for (const { bridgeId } of bridges) {
+        this.#bridge.forget(bridgeId);
+      }
       // The machine still has the session this record names (a host that stopped before it could
       // write the id down, or one that let an idle session go on there): it is taken up, not begun.
       const open =
@@ -1073,18 +1136,23 @@ export class RemoteRuntimes {
         error.remoteCode === ErrorCode.already_exists
           ? (error.data as { sessionId?: unknown } | undefined)?.sessionId
           : undefined;
-      if (typeof open !== "string") throw error;
-      if (isLeaderLaunch(given))
+      if (typeof open !== "string") {
+        throw error;
+      }
+      if (isLeaderLaunch(given)) {
         throw new Error(
           "Cannot verify Leader permissions on an existing SSH process. Close that session and retry.",
         );
+      }
       const named = new Map<
         string,
         { url: string; headers: Readonly<Record<string, string>> }
       >();
       for (const server of given.mcpServers ?? []) {
         const one = this.#bridge.served(server);
-        if (one !== null) named.set(server.name, one);
+        if (one !== null) {
+          named.set(server.name, one);
+        }
       }
       return (await this.resume(open, named.get("yuki"), named)).session;
     }
@@ -1102,7 +1170,9 @@ export class RemoteRuntimes {
     } else {
       this.#rustActivations.delete(started.sessionId);
     }
-    if (this.held(started.sessionId)) return await this.#anew(started);
+    if (this.held(started.sessionId)) {
+      return await this.#anew(started);
+    }
     program.adopt(started.sessionId, started.hostId, false, null);
     const mirror = this.hold(started.sessionId);
     await mirror.until(started.lastSeq);
@@ -1134,8 +1204,9 @@ export class RemoteRuntimes {
         if (
           !(error instanceof RemoteRefusal) ||
           error.remoteCode !== ErrorCode.gap
-        )
+        ) {
           throw error;
+        }
         // Kept on the machine only from its `earliestSeq` record: that is the first this takes.
         const earliest = Number(
           (error.data as { earliestSeq?: unknown })?.earliestSeq ?? 0,
@@ -1184,8 +1255,9 @@ export class RemoteRuntimes {
       if (
         !(error instanceof RemoteRefusal) ||
         error.remoteCode !== ErrorCode.gap
-      )
+      ) {
         throw error;
+      }
       const earliest = Number(
         (error.data as { earliestSeq?: number })?.earliestSeq ?? 0,
       );
@@ -1202,8 +1274,11 @@ export class RemoteRuntimes {
     for (const bridge of attached.bridges) {
       const match =
         named === undefined ? again : (named.get(bridge.name) ?? null);
-      if (match === null) this.#bridge.forget(bridge.bridgeId);
-      else this.#bridge.register(bridge.bridgeId, match);
+      if (match === null) {
+        this.#bridge.forget(bridge.bridgeId);
+      } else {
+        this.#bridge.register(bridge.bridgeId, match);
+      }
     }
     const mirror = this.hold(sessionId);
     await mirror.until(attached.toSeq);
@@ -1244,7 +1319,9 @@ export class RemoteRuntimes {
   #record(params: Record<string, unknown>): void {
     const sessionId = String(params.sessionId);
     const record = params.record as RawEvent | undefined;
-    if (record === undefined) return;
+    if (record === undefined) {
+      return;
+    }
     let mirror = this.#mirrors.get(sessionId);
     if (mirror === undefined) {
       // Records of a session whose open has not answered yet.
@@ -1253,7 +1330,9 @@ export class RemoteRuntimes {
     try {
       mirror.apply(record);
     } catch (error) {
-      if (!(error instanceof GapError)) throw error;
+      if (!(error instanceof GapError)) {
+        throw error;
+      }
       // What came is past a hole: the session is not to be read on from here.
       mirror.markClosed("a record came that the host cannot place");
     }
@@ -1288,15 +1367,17 @@ function sealMirror(
     args: Record<string, unknown>,
   ): Promise<ControlResult> => {
     const answer = await runtimes.control(mirror.sessionId, op, args);
-    if (answer.requestId === undefined)
+    if (answer.requestId === undefined) {
       throw new Error(
         `the machine answered ${op} without naming its request record`,
       );
+    }
     const pair = await mirror.pairWhen(answer.requestId);
-    if (pair === null)
+    if (pair === null) {
       throw new Error(
         `the machine answered ${op}, but its records did not come`,
       );
+    }
     return pair;
   };
   const members = async (): Promise<MembersReply> =>

@@ -108,10 +108,13 @@ void Promise.all([
     : details;
 
   const archived = transcript ? [detail("archived", 77, "Past task")] : [];
-  for (const task of board)
+  for (const task of board) {
     task.executionConversationId =
       task.id === "avatars" ? "execution" : "chat-" + task.id;
-  if (archived[0]) archived[0].archivedAt = start;
+  }
+  if (archived[0]) {
+    archived[0].archivedAt = start;
+  }
   const paletteId = signal(storedPalette(storedSkin));
   const fonts = signal({ interface: "", mono: "" });
   const initialUnread = unread === "true";
@@ -224,7 +227,9 @@ void Promise.all([
         action: string,
         args?: unknown,
       ) => {
-        if (_target === "pullRequests") await Storage.setItem("prCall", action);
+        if (_target === "pullRequests") {
+          await Storage.setItem("prCall", action);
+        }
         if (_target === "conversations" && action === "send") {
           await Storage.setItem("sent", JSON.stringify(args));
           const { clientId, text } = args as { clientId: string; text: string };
@@ -234,15 +239,20 @@ void Promise.all([
             replies: [],
           } as T;
         }
-        if (_target === "conversations" && action === "read")
+        if (_target === "conversations" && action === "read") {
           await Storage.setItem("readChat", JSON.stringify(args));
-        if (action === "retry")
+        }
+        if (action === "retry") {
           await Storage.setItem("retry", JSON.stringify(args));
-        if (action === "rewind")
+        }
+        if (action === "rewind") {
           await Storage.setItem("rewind", JSON.stringify(args));
+        }
         return undefined as T;
       };
-    } else answerInbox(host);
+    } else {
+      answerInbox(host);
+    }
     // The sidebar section's fold state and trail are kept outside the page: each window starts new.
     inboxSectionFolded.set(false);
     inboxTrail.set(null);
