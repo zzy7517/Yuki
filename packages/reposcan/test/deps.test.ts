@@ -27,6 +27,7 @@ import {
   findInstallPoints,
   insideWorktree,
   lockfileKey,
+  MAX_KEPT_PER_DIRECTORY,
   prepareDeps,
 } from "../src/deps";
 
@@ -621,6 +622,174 @@ describe("taking away what nothing asks for", () => {
 
   it("says nothing was evicted where there is no cache at all", async () => {
     expect(await evictStale(join(somewhere("absent"), ".deps"), 0)).toBe(0);
+  });
+
+  it("evicts excess snapshots per directory by LRU while keeping other directories", async () => {
+    const cache = somewhere("cache-lru");
+    const now = Date.now();
+    const makeEntry = (
+      name: string,
+      directory: string | undefined,
+      ageMs: number,
+    ) => {
+      const at = join(cache, "project", name);
+      mkdirSync(join(at, "node_modules"), { recursive: true });
+      writeFileSync(
+        join(at, ".yuki-deps.json"),
+        `${JSON.stringify(directory === undefined ? {} : { directory })}\n`,
+      );
+      const t = new Date(now - ageMs);
+      utimesSync(join(at, ".yuki-deps.json"), t, t);
+      return at;
+    };
+
+    // 4 root entries (including 1 legacy unnamed root entry) + 2 nested entries.
+    const legacy = makeEntry("legacy0000000001", undefined, 40_000);
+    const rootOld = makeEntry("@0000000000000002", ".", 30_000);
+    const rootMid = makeEntry("@0000000000000003", ".", 20_000);
+    const rootNew = makeEntry("@0000000000000004", ".", 10_000);
+    const frontA = makeEntry("app+front@00000001", "app/front", 35_000);
+    const frontB = makeEntry("app+front@00000002", "app/front", 15_000);
+
+    const month = 30 * 24 * 60 * 60 * 1000;
+    expect(await evictStale(cache, month, now, 2)).toBe(2);
+    expect(existsSync(legacy)).toBe(false);
+    expect(existsSync(rootOld)).toBe(false);
+    expect(existsSync(rootMid)).toBe(true);
+    expect(existsSync(rootNew)).toBe(true);
+    expect(existsSync(frontA)).toBe(true);
+    expect(existsSync(frontB)).toBe(true);
+  });
+});
+
+describe("incremental sibling seeding and per-directory pruning", () => {
+  it("seeds a changed lockfile install from the latest sibling and cleans up on failure", async () => {
+    const first = project("seed-first");
+    const second = project("seed-second");
+    const third = project("seed-third");
+    const cache = somewhere("cache-seed");
+
+    // 1. Initial install creates a base package file in node_modules.
+    scriptPnpm(
+      `mkdir -p node_modules\nprintf base-pkg > node_modules/shared.txt\nprintf v1 > node_modules/ver.txt`,
+    );
+    expect(
+      await prepareDeps({
+        projectPath: first,
+        worktreePath: first,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "installed", directories: 1 });
+
+    // 2. Second worktree raises lockfile: installer asserts shared.txt was already seeded!
+    writeFileSync(
+      join(second, "pnpm-lock.yaml"),
+      "lockfileVersion: '9.0'\n# bump v2\n",
+    );
+    scriptPnpm(
+      `test -f node_modules/shared.txt || { echo "missing seed" >&2; exit 2; }\nprintf v2 > node_modules/ver.txt`,
+    );
+    expect(
+      await prepareDeps({
+        projectPath: second,
+        worktreePath: second,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "installed", directories: 1 });
+    expect(
+      readFileSync(join(second, "node_modules", "shared.txt"), "utf8"),
+    ).toBe("base-pkg");
+    expect(readFileSync(join(second, "node_modules", "ver.txt"), "utf8")).toBe(
+      "v2",
+    );
+
+    // 3. Third worktree raises lockfile again, but install fails: seeded node_modules MUST be removed.
+    writeFileSync(
+      join(third, "pnpm-lock.yaml"),
+      "lockfileVersion: '9.0'\n# bump v3 fails\n",
+    );
+    scriptPnpm(`exit 1`);
+    expect(
+      await prepareDeps({
+        projectPath: third,
+        worktreePath: third,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "none" });
+    expect(existsSync(join(third, "node_modules"))).toBe(false);
+  });
+
+  it("refreshes LRU mtime on clone and prunes overflow immediately on keep", async () => {
+    const cache = somewhere("cache-prune");
+    scriptPnpm(`mkdir -p node_modules\nprintf ok > node_modules/ok.txt`);
+
+    const makeWorktree = (label: string) => {
+      const wt = project(`prune-${label}`);
+      writeFileSync(
+        join(wt, "pnpm-lock.yaml"),
+        `lockfileVersion: '9.0'\n# ${label}\n`,
+      );
+      return wt;
+    };
+
+    const wts = Array.from({ length: MAX_KEPT_PER_DIRECTORY + 1 }, (_, idx) =>
+      makeWorktree(`v${String(idx + 1)}`),
+    );
+    const entries: string[] = [];
+
+    for (let i = 0; i < MAX_KEPT_PER_DIRECTORY; i++) {
+      const wt = wts[i]!;
+      await prepareDeps({
+        projectPath: wt,
+        worktreePath: wt,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      });
+      const entry = await keptTree(cache, wt);
+      entries.push(entry);
+      // Stagger mtimes cleanly so ordering is deterministic: v1 oldest, v2 middle, v3 newest.
+      const t = new Date(Date.now() - (MAX_KEPT_PER_DIRECTORY - i) * 60_000);
+      utimesSync(join(entry, ".yuki-deps.json"), t, t);
+    }
+
+    // Clone v1 into a fresh worktree: its marker mtime is refreshed so v2 becomes the LRU victim!
+    const cloneV1 = makeWorktree("v1");
+    expect(
+      await prepareDeps({
+        projectPath: cloneV1,
+        worktreePath: cloneV1,
+        cacheRoot: cache,
+        projectId: "project",
+        warn,
+      }),
+    ).toEqual({ kind: "cloned", directories: 1 });
+
+    // Installing v4 pushes the directory over MAX_KEPT_PER_DIRECTORY and immediately prunes v2.
+    const wt4 = wts[MAX_KEPT_PER_DIRECTORY]!;
+    await prepareDeps({
+      projectPath: wt4,
+      worktreePath: wt4,
+      cacheRoot: cache,
+      projectId: "project",
+      warn,
+    });
+    const entry4 = await keptTree(cache, wt4);
+
+    const remaining = readdirSync(join(cache, "project")).filter(
+      (name) => !name.endsWith(".lock"),
+    );
+    expect(remaining).toHaveLength(MAX_KEPT_PER_DIRECTORY);
+    expect(existsSync(entries[0]!)).toBe(true); // v1 survived because clone refreshed its LRU!
+    expect(existsSync(entries[1]!)).toBe(false); // v2 was least recently used -> pruned!
+    expect(existsSync(entries[2]!)).toBe(true);
+    expect(existsSync(entry4)).toBe(true);
   });
 });
 
